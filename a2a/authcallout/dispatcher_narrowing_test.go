@@ -133,6 +133,7 @@ func allowed(d decision) Grants {
 // The control connection presents the token alone and gets the entry's own
 // grants, exactly: nothing per-profile, whatever the map's profiles are.
 func TestTheDispatchersControlConnectionGetsTheFixedGrantsOnly(t *testing.T) {
+	t.Parallel()
 	a := profileHashingTo(3)
 	svc := newDispatcherTestService(t, renderMap(t, dispatcherEntry("gone"), profileEntry(a, "read")), dispatcherTokens())
 	d, err := connect(svc, dispatcherToken, "")
@@ -151,6 +152,7 @@ func TestTheDispatchersControlConnectionGetsTheFixedGrantsOnly(t *testing.T) {
 // gives them, its draining profiles' terminal grants, and its own inbox. It
 // gets nothing of another bucket's profiles and nothing of the control set.
 func TestABucketConnectionGetsItsProfilesGrantsAndNothingElse(t *testing.T) {
+	t.Parallel()
 	const b = 5
 	mine, other := profileHashingTo(b), profileHashingTo(b+1)
 	drainMine, drainOther := profileHashingTo(b, mine), profileHashingTo(b+1, other)
@@ -191,6 +193,7 @@ func TestABucketConnectionGetsItsProfilesGrantsAndNothingElse(t *testing.T) {
 // map grants it. Held and draining at once, it keeps a draining profile's
 // grants and none of its durables.
 func TestAHeldProfilesBucketMintsNoneOfItsSubjects(t *testing.T) {
+	t.Parallel()
 	const b = 3
 	live, held := profileHashingTo(b), ""
 	held = profileHashingTo(b, live)
@@ -234,6 +237,7 @@ func TestAHeldProfilesBucketMintsNoneOfItsSubjects(t *testing.T) {
 // An empty bucket is still a valid connection: its inbox on both sides, so
 // neither side is empty (which the server would read as unrestricted).
 func TestAnEmptyBucketHoldsOnlyItsInbox(t *testing.T) {
+	t.Parallel()
 	svc := newDispatcherTestService(t, renderMap(t, dispatcherEntry(), profileEntry(profileHashingTo(1), "read")), dispatcherTokens())
 	d, err := connect(svc, dispatcherToken, lib.DispatcherBucketCredential(2))
 	if err != nil {
@@ -247,6 +251,7 @@ func TestAnEmptyBucketHoldsOnlyItsInbox(t *testing.T) {
 
 // Across all K buckets every admitted profile's grants appear exactly once.
 func TestTheBucketsPartitionEveryProfilesGrants(t *testing.T) {
+	t.Parallel()
 	var ids []Identity
 	var names []string
 	for i := 0; i < 200; i++ {
@@ -275,6 +280,7 @@ func TestTheBucketsPartitionEveryProfilesGrants(t *testing.T) {
 // A bucket the callout doesn't accept is refused, and never served the
 // control connection's grants instead.
 func TestABadBucketIsRefusedNotServedTheControlGrants(t *testing.T) {
+	t.Parallel()
 	svc := newDispatcherTestService(t, renderMap(t, dispatcherEntry(), profileEntry("a", "read")), dispatcherTokens())
 	for _, bad := range []string{"7", "07/32", "-1/32", "32/32", "1/32/x", "7/16", " 7/32", "x"} {
 		if d, err := connect(svc, dispatcherToken, bad); err == nil {
@@ -291,6 +297,7 @@ func TestABadBucketIsRefusedNotServedTheControlGrants(t *testing.T) {
 // says a dispatcher bucket was refused and carries no part of the password,
 // through the same decide the server's request reaches.
 func TestARefusedBucketPasswordIsNotLogged(t *testing.T) {
+	t.Parallel()
 	const marker = "s3cr3t-credential"
 	svc := newDispatcherTestService(t, renderMap(t, dispatcherEntry(), profileEntry("a", "read")), dispatcherTokens())
 	var logged bytes.Buffer
@@ -328,6 +335,7 @@ func TestARefusedBucketPasswordIsNotLogged(t *testing.T) {
 // it is refused, and with no token it is read as the token, which the API
 // server does not vouch for.
 func TestABucketPasswordIsNotACredential(t *testing.T) {
+	t.Parallel()
 	svc := newDispatcherTestService(t, renderMap(t, dispatcherEntry(), profileEntry("a", "read")), dispatcherTokens())
 	pw := lib.DispatcherBucketCredential(lib.DispatcherBucket("a"))
 	if _, err := connect(svc, gatewayToken, pw); err == nil {
@@ -344,6 +352,7 @@ func TestABucketPasswordIsNotACredential(t *testing.T) {
 // The dispatcher's bucket users are reserved: a session pod named after one
 // would take that bucket's inbox.
 func TestASessionPodNamedForABucketUserIsRefused(t *testing.T) {
+	t.Parallel()
 	tokens := dispatcherTokens()
 	tokens["tok-squat"] = Attested{ServiceAccount: sessionSA, PodName: "dispatcher-b4", PodUID: "uid-s"}
 	svc := newDispatcherTestService(t, renderMap(t, dispatcherEntry(), profileEntry("a", "read")), tokens)
@@ -354,6 +363,7 @@ func TestASessionPodNamedForABucketUserIsRefused(t *testing.T) {
 
 // The map is refused where the dispatcher entry could be widened or collide.
 func TestTheMapRefusesAnUnsoundDispatcherEntry(t *testing.T) {
+	t.Parallel()
 	inApp := dispatcherEntry()
 	inApp.Account = AccountApp
 	emptyPub := dispatcherEntry()
@@ -399,6 +409,7 @@ func TestTheMapRefusesAnUnsoundDispatcherEntry(t *testing.T) {
 // skewed. The names here share long prefixes and run in sequence, the way an
 // installer stamping out profiles per team and cluster would name them.
 func TestTheLargestBucketsJWTAt2500SkewedProfiles(t *testing.T) {
+	t.Parallel()
 	const n = 2500
 	ids := []Identity{dispatcherEntry()}
 	perBucket := make([]int, lib.DispatcherBuckets)
@@ -442,6 +453,7 @@ func TestTheLargestBucketsJWTAt2500SkewedProfiles(t *testing.T) {
 // profile and on the control connection's fixed subjects. The control
 // connection is refused on every profile's.
 func TestABucketConnectionReachesItsProfilesOnARealServer(t *testing.T) {
+	t.Parallel()
 	const b = 9
 	mine, other := profileHashingTo(b), profileHashingTo(b+1)
 	h := startHarness(t, string(renderMap(t, dispatcherEntry(), profileEntry(mine, "read"), profileEntry(other, "read"))), dispatcherTokens())
@@ -474,6 +486,7 @@ func TestABucketConnectionReachesItsProfilesOnARealServer(t *testing.T) {
 // here, and a bucket connection against it gets tse's grants at both tiers
 // and the draining profile's terminal grants in their buckets.
 func TestTheOperatorsBucketedDispatcherMapParsesAndDerives(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(filepath.Join("testdata", "rendered-identity-map-dispatcher-bucketed.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -519,6 +532,7 @@ func TestTheOperatorsBucketedDispatcherMapParsesAndDerives(t *testing.T) {
 // the one the name hashes to included: one such name must not stop dispatch
 // for every profile (#5553, round 1).
 func TestADrainingNameTheCalloutReservesIsLeftOutNotRefused(t *testing.T) {
+	t.Parallel()
 	for _, reserved := range append(renderedFixtureAddressees(t)[:1], renderedFixtureAuthUsers(t)[0]) {
 		svc := newDispatcherTestService(t, renderMap(t, dispatcherEntry(reserved), profileEntry("a", "read")), dispatcherTokens())
 		for b := 0; b < lib.DispatcherBuckets; b++ {
@@ -542,6 +556,7 @@ func TestADrainingNameTheCalloutReservesIsLeftOutNotRefused(t *testing.T) {
 // A bucket user that names a static principal is refused: its inbox would
 // be that principal's.
 func TestABucketUserNamedForAStaticPrincipalIsRefused(t *testing.T) {
+	t.Parallel()
 	svc := newDispatcherTestService(t, renderMap(t, dispatcherEntry(), profileEntry("a", "read")), dispatcherTokens(), "dispatcher-b3")
 	if _, err := connect(svc, dispatcherToken, lib.DispatcherBucketCredential(3)); err == nil || !strings.Contains(err.Error(), "dispatcher-b3") {
 		t.Fatalf("bucket 3 with a static principal dispatcher-b3: %v", err)
@@ -557,6 +572,7 @@ func TestABucketUserNamedForAStaticPrincipalIsRefused(t *testing.T) {
 // bucket connection reaches tse's subjects and is refused on another
 // profile's and on the control set.
 func TestTheRealBucketOptionsConnectAgainstTheOperatorsBucketedMap(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(filepath.Join("testdata", "rendered-identity-map-dispatcher-bucketed.json"))
 	if err != nil {
 		t.Fatal(err)

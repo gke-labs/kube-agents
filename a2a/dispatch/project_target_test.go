@@ -16,6 +16,7 @@ import (
 // target shape is the submission's, as before, and so is a pinned
 // profile's.
 func TestAProjectShapedProfileTakesNoClusterFromTheSubmission(t *testing.T) {
+	t.Parallel()
 	projectOnly := testProfile("gce", 2)
 	projectOnly.Parameters = []lib.ProfileParameter{{Name: paramProject, Required: true}}
 	clusterShaped := testProfile("tse", 2)
@@ -58,6 +59,7 @@ func TestAProjectShapedProfileTakesNoClusterFromTheSubmission(t *testing.T) {
 // the verifier as a scope with an empty segment, for a project-shaped profile
 // or any other.
 func TestAnEmptyTargetFieldIsRefusedBeforeATargetIsBuilt(t *testing.T) {
+	t.Parallel()
 	prof := testProfile("gce", 2)
 	prof.Parameters = []lib.ProfileParameter{{Name: paramProject, Required: true}}
 	for _, params := range []string{
@@ -83,6 +85,7 @@ func TestAnEmptyTargetFieldIsRefusedBeforeATargetIsBuilt(t *testing.T) {
 // target never carries a permit, whatever changeRequested says, and so
 // neither the mint nor the Job rule reads one off it.
 func TestAProjectTargetNeverCarriesAPermit(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		target *taskcred.Target

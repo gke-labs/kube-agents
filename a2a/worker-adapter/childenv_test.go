@@ -224,10 +224,19 @@ var toolChildWithheldOnPurpose = map[string]string{
 	"NOTICES_FOR":             "read by hack/licenses/notices.sh, which runs in the image's build stage and does not ship in the image",
 	"FEEDBACK_PROMPT_DELAY":   "read by feedback_prompt.py's main(), the Hermes job's entry point; the helpers row runs feedback_prompt_row.py, which takes the delay as KA_PARAM_DELAY and imports feedback_prompt.py only for its message and delay parser",
 	"FEEDBACK_PROMPT_ENABLED": "read by feedback_prompt.py's main(), the Hermes job's entry point; the helpers row runs feedback_prompt_row.py, which takes the switch as KA_PARAM_ENABLED and imports feedback_prompt.py only for its message and delay parser",
+	// sa_role_watch.py ships in the image as the helpers profile's script entry.
+	// Script mode starts it with its own environment (script.go's scriptHandoffEnv
+	// plus KA_PARAM_<NAME>), not a tool child's, and its Hermes path runs on the
+	// Platform Agent, outside this image.
+	"KA_PARAM_MANAGEMENT_PROJECT": "a script-mode parameter (script.go's scriptParamPrefix), which script mode hands sa_role_watch.py itself; the script is not run as a tool child",
+	"KA_PARAM_NAMESPACE":          "a script-mode parameter (script.go's scriptParamPrefix), which script mode hands sa_role_watch.py itself; the script is not run as a tool child",
+	"KA_PARAM_DRY_RUN":            "a script-mode parameter (script.go's scriptParamPrefix), which script mode hands the script itself (sa_role_watch.py, the findings nudge); a script is not run as a tool child",
+	"SA_ROLE_WATCH_STATE":         "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
+	"SA_ROLE_WATCH_PROJECT":       "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
+	"GCP_PROJECT_ID":              "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
 	// The findings nudge and the modules it imports (scripts/findings-nudge,
 	// #5622): run as a profile's script task, which gets the script runner's
 	// own environment, never a tool child's.
-	"KA_PARAM_DRY_RUN":         "the findings nudge's script-task parameter, which the worker's script runner sets; a tool child is not a script task",
 	"SESSION_KV_ENDPOINT":      "the findings nudge's queue endpoint on the platform agent; a profile pod is given no Session KV address",
 	"SESSION_KV_API_KEY":       "the findings nudge's queue key on the platform agent; a profile pod is given no Session KV key",
 	"SESSION_KV_DB_PATH":       "chat_notify.py's Session KV database on the platform agent, imported by the findings nudge; a profile pod has none",

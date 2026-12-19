@@ -1,9 +1,11 @@
 package busmigrate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -71,7 +73,7 @@ func TestARaisedStreamSettlesWithItsDurable(t *testing.T) {
 	if err := RaiseReplicas(ctx, nc, "TASKS", 3); err != nil {
 		t.Fatal(err)
 	}
-	took, err := WaitRestored(ctx, nc, "TASKS", 3, durables)
+	took, err := WaitRestored(ctx, nc, "TASKS", 3, info.State.LastSeq, durables)
 	if err != nil {
 		t.Fatalf("WaitRestored = %v, want settled", err)
 	}
@@ -112,10 +114,9 @@ func TestExpectedConsumerReplicas(t *testing.T) {
 	}
 }
 
-// fakeJetStream answers the settle wait's three reads on a plain server, so
-// a test can hold the shape #6174 saw: the stream settled at three replicas,
-// the durable still listed by the cluster, and its info "not found".
-func fakeJetStream(t *testing.T, listed []string, worker string) *nats.Conn {
+// startFakeBus starts a plain embedded NATS server (in every test mode) for
+// stubbing raw JetStream API subjects and returns a connected client.
+func startFakeBus(t *testing.T) *nats.Conn {
 	t.Helper()
 	s, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoSigs: true, NoLog: true})
 	if err != nil {
@@ -125,12 +126,21 @@ func fakeJetStream(t *testing.T, listed []string, worker string) *nats.Conn {
 	if !s.ReadyForConnections(10 * time.Second) {
 		t.Fatal("server not ready")
 	}
-	t.Cleanup(func() { shutdown(bustest.Embedded{Server: s}) }) // a plain fake, embedded in every mode
+	t.Cleanup(func() { shutdown(bustest.Embedded{Server: s}) })
 	nc, err := nats.Connect(s.ClientURL())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
+	return nc
+}
+
+// fakeJetStream answers the settle wait's three reads on a plain server, so
+// a test can hold the shape #6174 saw: the stream settled at three replicas,
+// the durable still listed by the cluster, and its info "not found".
+func fakeJetStream(t *testing.T, listed []string, worker string) *nats.Conn {
+	t.Helper()
+	nc := startFakeBus(t)
 	answer := func(subject string, v any) {
 		b, _ := json.Marshal(v)
 		if _, err := nc.Subscribe(subject, func(m *nats.Msg) { _ = m.Respond(b) }); err != nil {
@@ -141,7 +151,7 @@ func fakeJetStream(t *testing.T, listed []string, worker string) *nats.Conn {
 	answer("$JS.API.STREAM.INFO.TASKS", map[string]any{
 		"config":  map[string]any{"name": "TASKS", "num_replicas": 3},
 		"cluster": map[string]any{"leader": "a2a-nats-0", "replicas": current},
-		"state":   map[string]any{"consumer_count": 1},
+		"state":   map[string]any{"consumer_count": 1, "last_seq": 5},
 	})
 	answer("$JS.API.CONSUMER.NAMES.TASKS", map[string]any{"total": len(listed), "consumers": listed})
 	// worker: "up", "no-leader" (placed, no leader elected yet), "r1" (up
@@ -184,7 +194,7 @@ func TestADurableNotYetOnItsLeaderKeepsWaiting(t *testing.T) {
 	} {
 		nc := fakeJetStream(t, []string{"worker"}, worker)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, err := WaitRestored(ctx, nc, "TASKS", 3, []DurableSpec{{"worker", 3}})
+		_, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{"worker", 3}})
 		cancel()
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: WaitRestored = %v, want a timeout naming %q", worker, err, want)
@@ -203,7 +213,7 @@ func TestADurableUpOrDeletedSettles(t *testing.T) {
 	}{{"up", []string{"worker"}, "up"}, {"deleted", nil, "not-found"}} {
 		nc := fakeJetStream(t, tc.listed, tc.worker)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if _, err := WaitRestored(ctx, nc, "TASKS", 3, []DurableSpec{{"worker", 3}}); err != nil {
+		if _, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{"worker", 3}}); err != nil {
 			t.Errorf("%s: WaitRestored = %v, want settled", tc.name, err)
 		}
 		cancel()
@@ -216,7 +226,7 @@ func TestAStreamNotRaisedNeverSettles(t *testing.T) {
 	defer stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, err := WaitRestored(ctx, nc, "TASKS", 3, []DurableSpec{{"worker", 3}})
+	_, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{"worker", 3}})
 	if err == nil || !strings.Contains(err.Error(), "config reads 1 replicas") {
 		t.Fatalf("WaitRestored on an R1 stream = %v, want a timeout naming the replicas", err)
 	}
@@ -233,7 +243,7 @@ func TestAFollowerNotCurrentKeepsWaiting(t *testing.T) {
 	}
 	wctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	if _, err := WaitRestored(wctx, nc, "TASKS", 3, []DurableSpec{{"worker", 3}}); err != nil {
+	if _, err := WaitRestored(wctx, nc, "TASKS", 3, 5, []DurableSpec{{"worker", 3}}); err != nil {
 		t.Fatalf("precondition: settled before the stop: %v", err)
 	}
 	stopS2()
@@ -249,7 +259,7 @@ func TestAFollowerNotCurrentKeepsWaiting(t *testing.T) {
 	}
 	short, cancel2 := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel2()
-	_, err := WaitRestored(short, nc, "TASKS", 3, []DurableSpec{{"worker", 3}})
+	_, err := WaitRestored(short, nc, "TASKS", 3, 5, []DurableSpec{{"worker", 3}})
 	if err == nil || !strings.Contains(err.Error(), "not current") {
 		t.Fatalf("WaitRestored with a follower down = %v, want a timeout naming a follower not current", err)
 	}
@@ -320,25 +330,6 @@ func TestRaiseReplicasRetriesTransientTimeouts(t *testing.T) {
 	oldPoll := restoreSettlePoll
 	restoreSettlePoll = 10 * time.Millisecond
 	t.Cleanup(func() { restoreSettlePoll = oldPoll })
-
-	startFakeBus := func(t *testing.T) *nats.Conn {
-		t.Helper()
-		s, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoSigs: true, NoLog: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		go s.Start()
-		if !s.ReadyForConnections(10 * time.Second) {
-			t.Fatal("server not ready")
-		}
-		t.Cleanup(func() { shutdown(bustest.Embedded{Server: s}) })
-		nc, err := nats.Connect(s.ClientURL())
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(nc.Close)
-		return nc
-	}
 
 	t.Run("retries failed calls and detects timed-out update that already applied", func(t *testing.T) {
 		nc := startFakeBus(t)
@@ -563,6 +554,678 @@ func TestRaiseReplicasRetriesTransientTimeouts(t *testing.T) {
 		err := RaiseReplicas(context.Background(), nc, "TASKS", 3)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("RaiseReplicas = %v, want context.DeadlineExceeded", err)
+		}
+	})
+}
+
+// When an empty peer wins leadership during a replica raise and settles all
+// followers at LastSeq < lastSeq, WaitRestored keeps polling while a follower
+// is still catching up and returns ErrLostRestoredState immediately once all
+// followers are current, without waiting out ctx or polling consumers. A
+// stream trimmed to zero messages keeps LastSeq and settles normally.
+func TestWaitRestoredReturnsErrLostRestoredStateOnceFollowersAreCurrent(t *testing.T) {
+	oldPoll := restoreSettlePoll
+	restoreSettlePoll = 10 * time.Millisecond
+	t.Cleanup(func() { restoreSettlePoll = oldPoll })
+
+	t.Run("polls until followers are current then returns ErrLostRestoredState at once", func(t *testing.T) {
+		nc := startFakeBus(t)
+		var mu sync.Mutex
+		infoCalls := 0
+		consumerCalls := 0
+
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) {
+			mu.Lock()
+			infoCalls++
+			call := infoCalls
+			mu.Unlock()
+			secondCurrent := call >= 3
+			b, _ := json.Marshal(map[string]any{
+				"config": map[string]any{"name": "TASKS", "num_replicas": 3},
+				"cluster": map[string]any{
+					"leader": "a2a-nats-1",
+					"replicas": []map[string]any{
+						{"name": "a2a-nats-0", "current": true},
+						{"name": "a2a-nats-2", "current": secondCurrent},
+					},
+				},
+				"state": map[string]any{"messages": 0, "last_seq": 0, "consumer_count": 1},
+			})
+			_ = m.Respond(b)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.CONSUMER.INFO.TASKS.worker", func(m *nats.Msg) {
+			mu.Lock()
+			consumerCalls++
+			mu.Unlock()
+			b, _ := json.Marshal(map[string]any{
+				"error": map[string]any{"code": 404, "err_code": jsConsumerNotFound, "description": "consumer not found"},
+			})
+			_ = m.Respond(b)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		took, err := WaitRestored(ctx, nc, "TASKS", 3, 20, []DurableSpec{{"worker", 3}})
+		if !errors.Is(err, ErrLostRestoredState) {
+			t.Fatalf("WaitRestored = %v, want ErrLostRestoredState", err)
+		}
+		if took >= time.Second {
+			t.Errorf("WaitRestored took %s, want immediate return once followers became current", took)
+		}
+		mu.Lock()
+		gotInfo, gotConsumer := infoCalls, consumerCalls
+		mu.Unlock()
+		if gotInfo != 3 {
+			t.Errorf("STREAM.INFO calls = %d, want 3 (2 while follower lagging, 1 settled below lastSeq)", gotInfo)
+		}
+		if gotConsumer != 0 {
+			t.Errorf("CONSUMER.INFO calls = %d, want 0 when stream lost restored state", gotConsumer)
+		}
+	})
+
+	t.Run("settles when trimmed to zero messages with LastSeq preserved", func(t *testing.T) {
+		nc := startFakeBus(t)
+		b, _ := json.Marshal(map[string]any{
+			"config": map[string]any{"name": "TASKS", "num_replicas": 3},
+			"cluster": map[string]any{
+				"leader": "a2a-nats-0",
+				"replicas": []map[string]any{
+					{"name": "a2a-nats-1", "current": true},
+					{"name": "a2a-nats-2", "current": true},
+				},
+			},
+			"state": map[string]any{"messages": 0, "first_seq": 21, "last_seq": 20},
+		})
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) { _ = m.Respond(b) }); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := WaitRestored(ctx, nc, "TASKS", 3, 20, nil); err != nil {
+			t.Fatalf("WaitRestored on trimmed stream = %v, want nil", err)
+		}
+	})
+}
+
+// When WaitRestored returns ErrLostRestoredState, restoreAllDirected deletes
+// the wiped stream and re-runs its R1 restore, AssignedDurables wait, and
+// RaiseReplicas without duplicating drift warnings, stopping with
+// ErrLostRestoredState once restoreRetries attempts are exhausted.
+func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing.T) {
+	oldPoll := restoreSettlePoll
+	restoreSettlePoll = 5 * time.Millisecond
+	t.Cleanup(func() { restoreSettlePoll = oldPoll })
+
+	var sink bytes.Buffer
+	oldLog := restoreLog
+	restoreLog = &sink
+	t.Cleanup(func() { restoreLog = oldLog })
+
+	meta, data := snapshotTasks(t)
+	policy := policyOf(meta.Config)
+	dir, run := stageTasks(t, meta, data, policy)
+
+	type fakeOpts struct {
+		wipeRaises         int
+		failDeletes        int
+		failTerminalDelete int
+		leaderlessInfos    int
+		laggingFollower    bool
+		retryRestoreLag    time.Duration
+	}
+
+	runAgainstFakeCluster := func(t *testing.T, ctx context.Context, opts fakeOpts) ([]string, time.Duration, error, int, int, int, bool) {
+		t.Helper()
+		nc := startFakeBus(t)
+
+		var mu sync.Mutex
+		exists := false
+		var curCfg nats.StreamConfig
+		var curMsgs, curLastSeq uint64
+		restores, raises, deletes, terminalDeletes, raisedInfos := 0, 0, 0, 0, 0
+
+		notFoundResp, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"code": 404, "err_code": jsStreamNotFound, "description": "stream not found"},
+		})
+		inUseResp, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"code": 400, "err_code": jsRestoreNameInUse, "description": "stream name already in use"},
+		})
+		deleteErrResp, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"code": 503, "err_code": 10008, "description": "meta leader unavailable"},
+		})
+		chunkSubject := "$JS.SNAPSHOT.RESTORE.TASKS.1"
+		restoreStartResp, _ := json.Marshal(map[string]any{"deliver_subject": chunkSubject})
+		restoreFinResp, _ := json.Marshal(map[string]any{"state": map[string]any{"consumer_count": 1}})
+		currentPeers := []map[string]any{
+			{"name": "a2a-nats-1", "current": true},
+			{"name": "a2a-nats-2", "current": true},
+		}
+		laggingPeers := []map[string]any{
+			{"name": "a2a-nats-1", "current": true},
+			{"name": "a2a-nats-2", "current": false},
+		}
+
+		var pendingCfg nats.StreamConfig
+		if _, err := nc.Subscribe("$JS.API.STREAM.RESTORE.TASKS", func(m *nats.Msg) {
+			var req struct {
+				Config nats.StreamConfig `json:"config"`
+			}
+			_ = json.Unmarshal(m.Data, &req)
+			mu.Lock()
+			if exists {
+				mu.Unlock()
+				_ = m.Respond(inUseResp)
+				return
+			}
+			restores++
+			call := restores
+			pendingCfg = req.Config
+			mu.Unlock()
+			if call > 1 && opts.retryRestoreLag > 0 {
+				time.Sleep(opts.retryRestoreLag)
+			}
+			_ = m.Respond(restoreStartResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe(chunkSubject, func(m *nats.Msg) {
+			if len(m.Data) > 0 {
+				_ = m.Respond(nil)
+				return
+			}
+			mu.Lock()
+			exists = true
+			curCfg = pendingCfg
+			curMsgs = meta.State.Msgs
+			curLastSeq = meta.State.LastSeq
+			mu.Unlock()
+			_ = m.Respond(restoreFinResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) {
+			mu.Lock()
+			present := exists
+			cfg := curCfg
+			msgs, lastSeq := curMsgs, curLastSeq
+			raisedCall := 0
+			if present && cfg.Replicas > 1 {
+				raisedInfos++
+				raisedCall = raisedInfos
+			}
+			mu.Unlock()
+			if !present {
+				_ = m.Respond(notFoundResp)
+				return
+			}
+			resp := map[string]any{
+				"config": cfg,
+				"state":  map[string]any{"messages": msgs, "last_seq": lastSeq, "consumer_count": 1},
+			}
+			if cfg.Replicas > 1 {
+				peers := currentPeers
+				if opts.laggingFollower {
+					peers = laggingPeers
+				}
+				leader := "a2a-nats-0"
+				if raisedCall <= opts.leaderlessInfos {
+					leader = ""
+				}
+				resp["cluster"] = map[string]any{"leader": leader, "replicas": peers}
+			}
+			b, _ := json.Marshal(resp)
+			_ = m.Respond(b)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.STREAM.UPDATE.TASKS", func(m *nats.Msg) {
+			var cfg nats.StreamConfig
+			_ = json.Unmarshal(m.Data, &cfg)
+			mu.Lock()
+			raises++
+			curCfg = cfg
+			if raises <= opts.wipeRaises {
+				curMsgs = 0
+				curLastSeq = 0
+			}
+			mu.Unlock()
+			b, _ := json.Marshal(map[string]any{"config": cfg})
+			_ = m.Respond(b)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.STREAM.DELETE.TASKS", func(m *nats.Msg) {
+			mu.Lock()
+			deletes++
+			if raises >= restoreRetries {
+				terminalDeletes++
+			}
+			if deletes <= opts.failDeletes || (raises >= restoreRetries && terminalDeletes <= opts.failTerminalDelete) {
+				mu.Unlock()
+				_ = m.Respond(deleteErrResp)
+				return
+			}
+			wasPresent := exists
+			exists = false
+			mu.Unlock()
+			if !wasPresent {
+				_ = m.Respond(notFoundResp)
+				return
+			}
+			b, _ := json.Marshal(map[string]any{"success": true})
+			_ = m.Respond(b)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		namesResp, _ := json.Marshal(map[string]any{"total": 1, "consumers": []string{"worker"}})
+		if _, err := nc.Subscribe("$JS.API.CONSUMER.NAMES.TASKS", func(m *nats.Msg) {
+			_ = m.Respond(namesResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.CONSUMER.INFO.TASKS.worker", func(m *nats.Msg) {
+			mu.Lock()
+			rep := curCfg.Replicas
+			mu.Unlock()
+			resp := map[string]any{
+				"name":   "worker",
+				"config": map[string]any{"durable_name": "worker"},
+			}
+			if rep > 1 {
+				resp["cluster"] = map[string]any{"leader": "a2a-nats-0", "replicas": currentPeers}
+			}
+			b, _ := json.Marshal(resp)
+			_ = m.Respond(b)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		warnings, settled, rerr := restoreAllDirected(ctx, nc, []string{"TASKS"}, dir, run, 3, true)
+		mu.Lock()
+		gotRestores, gotRaises, gotDeletes, stillPresent := restores, raises, deletes, exists
+		mu.Unlock()
+		return warnings, settled, rerr, gotRestores, gotRaises, gotDeletes, stillPresent
+	}
+
+	t.Run("recovers after wiped raises without duplicating warnings", func(t *testing.T) {
+		baseWarnings, _, err, _, _, _, _ := runAgainstFakeCluster(t, context.Background(), fakeOpts{})
+		if err != nil {
+			t.Fatalf("clean baseline restoreAllDirected = %v", err)
+		}
+		if len(baseWarnings) == 0 {
+			t.Fatal("expected non-empty drift warnings on seedBus TASKS to test warning deduplication")
+		}
+
+		warnings, _, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{wipeRaises: 2})
+		if err != nil {
+			t.Fatalf("restoreAllDirected after 2 wiped raises = %v, want nil", err)
+		}
+		if !present || restores != 3 || raises != 3 || deletes != 2 {
+			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=true restores=3 raises=3 deletes=2", present, restores, raises, deletes)
+		}
+		if len(warnings) != len(baseWarnings) {
+			t.Errorf("warnings = %v (%d), want %v (%d) without duplicates", warnings, len(warnings), baseWarnings, len(baseWarnings))
+		}
+	})
+
+	t.Run("stops at restoreRetries, deletes wiped stream, and returns ErrLostRestoredState", func(t *testing.T) {
+		_, settled, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{wipeRaises: restoreRetries + 5})
+		if !errors.Is(err, ErrLostRestoredState) {
+			t.Fatalf("restoreAllDirected with every raise wiped = %v, want ErrLostRestoredState", err)
+		}
+		if settled != 0 {
+			t.Errorf("settled = %s on failed restore, want 0", settled)
+		}
+		if present || restores != restoreRetries || raises != restoreRetries || deletes != restoreRetries {
+			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=false restores=%d raises=%d deletes=%d",
+				present, restores, raises, deletes, restoreRetries, restoreRetries, restoreRetries)
+		}
+	})
+
+	t.Run("re-restore runs under ctx and is excluded from SettleSeconds and restoreSettleTimeout", func(t *testing.T) {
+		oldSettleTimeout := restoreSettleTimeout
+		restoreSettleTimeout = time.Second
+		t.Cleanup(func() { restoreSettleTimeout = oldSettleTimeout })
+
+		_, settled, err, restores, raises, _, _ := runAgainstFakeCluster(t, context.Background(), fakeOpts{
+			wipeRaises:      1,
+			retryRestoreLag: 1200 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("restoreAllDirected with slow re-restore = %v, want nil (re-restore runs under ctx, not restoreSettleTimeout)", err)
+		}
+		if restores != 2 || raises != 2 {
+			t.Errorf("restores=%d raises=%d, want 2 and 2", restores, raises)
+		}
+		if settled >= restoreSettleTimeout {
+			t.Errorf("settled = %s, want < %s (excluding 1200ms re-restore lag)", settled, restoreSettleTimeout)
+		}
+	})
+
+	t.Run("retries transient delete errors without wasting attempts or arming abandonedRestoreWait", func(t *testing.T) {
+		checks := recordRestoredChecks(t)
+		_, _, err, restores, raises, deletes, _ := runAgainstFakeCluster(t, context.Background(), fakeOpts{
+			wipeRaises:  restoreRetries - 1,
+			failDeletes: 2,
+		})
+		if err != nil {
+			t.Fatalf("restoreAllDirected after %d wiped raises and 2 transient delete errors = %v, want nil on attempt %d", restoreRetries-1, err, restoreRetries)
+		}
+		if restores != restoreRetries || raises != restoreRetries || deletes != restoreRetries+1 {
+			t.Errorf("restores=%d raises=%d deletes=%d, want restores=%d raises=%d deletes=%d",
+				restores, raises, deletes, restoreRetries, restoreRetries, restoreRetries+1)
+		}
+		if len(*checks) != 1 || !(*checks)[0].until.IsZero() {
+			t.Errorf("post-restore checks %+v, want zero abandonedUntil (transient delete failure opened no restore)", *checks)
+		}
+	})
+
+	t.Run("surfaces persistent delete error when restoreDeleteTimeout expires", func(t *testing.T) {
+		oldDeleteTimeout := restoreDeleteTimeout
+		restoreDeleteTimeout = 500 * time.Millisecond
+		t.Cleanup(func() { restoreDeleteTimeout = oldDeleteTimeout })
+
+		_, _, err, restores, _, _, _ := runAgainstFakeCluster(t, context.Background(), fakeOpts{
+			wipeRaises:  1,
+			failDeletes: 1000,
+		})
+		if err == nil || !strings.Contains(err.Error(), "deleting wiped stream") || !strings.Contains(err.Error(), "10008") {
+			t.Fatalf("restoreAllDirected on persistent delete failure = %v, want deleting wiped stream naming 10008", err)
+		}
+		if restores != 1 {
+			t.Errorf("restores = %d, want 1 (must not start a doomed re-restore when delete failed)", restores)
+		}
+	})
+
+	t.Run("retries transient delete errors on terminal attempt when restoreRetries is exhausted", func(t *testing.T) {
+		_, settled, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{
+			wipeRaises:         restoreRetries + 5,
+			failTerminalDelete: 2,
+		})
+		if !errors.Is(err, ErrLostRestoredState) {
+			t.Fatalf("restoreAllDirected with terminal transient delete errors = %v, want ErrLostRestoredState", err)
+		}
+		if settled != 0 {
+			t.Errorf("settled = %s on failed restore, want 0", settled)
+		}
+		if present || restores != restoreRetries || raises != restoreRetries || deletes != restoreRetries+2 {
+			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=false restores=%d raises=%d deletes=%d",
+				present, restores, raises, deletes, restoreRetries, restoreRetries, restoreRetries+2)
+		}
+	})
+
+	t.Run("surfaces persistent terminal delete error while preserving ErrLostRestoredState", func(t *testing.T) {
+		oldDeleteTimeout := restoreDeleteTimeout
+		restoreDeleteTimeout = 500 * time.Millisecond
+		t.Cleanup(func() { restoreDeleteTimeout = oldDeleteTimeout })
+
+		_, _, err, restores, raises, _, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{
+			wipeRaises:         restoreRetries + 5,
+			failTerminalDelete: 1000,
+		})
+		if !errors.Is(err, ErrLostRestoredState) || !strings.Contains(err.Error(), "deleting wiped stream failed") || !strings.Contains(err.Error(), "10008") {
+			t.Fatalf("restoreAllDirected on persistent terminal delete failure = %v, want ErrLostRestoredState and deleting wiped stream failed naming 10008", err)
+		}
+		if !present || restores != restoreRetries || raises != restoreRetries {
+			t.Errorf("present=%v restores=%d raises=%d, want present=true restores=%d raises=%d",
+				present, restores, raises, restoreRetries, restoreRetries)
+		}
+	})
+
+	t.Run("deletes wiped stream on settle timeout when a follower is still catching up", func(t *testing.T) {
+		oldSettleTimeout := restoreSettleTimeout
+		restoreSettleTimeout = 250 * time.Millisecond
+		t.Cleanup(func() { restoreSettleTimeout = oldSettleTimeout })
+
+		_, settled, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{
+			wipeRaises:      1,
+			laggingFollower: true,
+			failDeletes:     1,
+		})
+		if err == nil || errors.Is(err, ErrLostRestoredState) || !strings.Contains(err.Error(), "not at R3 with its consumers") || !strings.Contains(err.Error(), "not current") {
+			t.Fatalf("restoreAllDirected on wiped settle timeout = %v, want non-ErrLostRestoredState settle timeout naming follower not current", err)
+		}
+		if settled != 0 {
+			t.Errorf("settled = %s on failed restore, want 0", settled)
+		}
+		if present || restores != 1 || raises != 1 || deletes != 2 {
+			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=false restores=1 raises=1 deletes=2",
+				present, restores, raises, deletes)
+		}
+	})
+
+	t.Run("deletes wiped stream via STREAM.INFO probe when settle budget was already exhausted", func(t *testing.T) {
+		oldSettleTimeout := restoreSettleTimeout
+		restoreSettleTimeout = 0
+		t.Cleanup(func() { restoreSettleTimeout = oldSettleTimeout })
+
+		_, _, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{
+			wipeRaises:  1,
+			failDeletes: 1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "not at R3 with its consumers") {
+			t.Fatalf("restoreAllDirected with zero settle budget = %v, want settle timeout error", err)
+		}
+		if present || restores != 1 || raises != 1 || deletes != 2 {
+			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=false restores=1 raises=1 deletes=2",
+				present, restores, raises, deletes)
+		}
+	})
+
+	t.Run("polls across leaderless STREAM.INFO answers before deleting wiped stream on settle timeout", func(t *testing.T) {
+		oldSettleTimeout := restoreSettleTimeout
+		restoreSettleTimeout = 0
+		t.Cleanup(func() { restoreSettleTimeout = oldSettleTimeout })
+
+		_, _, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{
+			wipeRaises:      1,
+			leaderlessInfos: 4,
+			failDeletes:     1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "not at R3 with its consumers") {
+			t.Fatalf("restoreAllDirected with leaderless post-raise polls = %v, want settle timeout error", err)
+		}
+		if present || restores != 1 || raises != 1 || deletes != 2 {
+			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=false restores=1 raises=1 deletes=2",
+				present, restores, raises, deletes)
+		}
+	})
+
+	t.Run("polls across leaderless STREAM.INFO answers and keeps intact stream once leader is elected", func(t *testing.T) {
+		oldSettleTimeout := restoreSettleTimeout
+		restoreSettleTimeout = 0
+		t.Cleanup(func() { restoreSettleTimeout = oldSettleTimeout })
+
+		_, _, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{
+			leaderlessInfos: 4,
+		})
+		if err == nil || !strings.Contains(err.Error(), "not at R3 with its consumers") {
+			t.Fatalf("restoreAllDirected on intact stream after leaderless polls = %v, want settle timeout error", err)
+		}
+		if !present || restores != 1 || raises != 1 || deletes != 0 {
+			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=true restores=1 raises=1 deletes=0",
+				present, restores, raises, deletes)
+		}
+	})
+
+	t.Run("keeps intact stream on settle timeout when leader retained snapshot sequence", func(t *testing.T) {
+		oldSettleTimeout := restoreSettleTimeout
+		restoreSettleTimeout = 250 * time.Millisecond
+		t.Cleanup(func() { restoreSettleTimeout = oldSettleTimeout })
+
+		_, _, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{
+			laggingFollower: true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "not at R3 with its consumers") {
+			t.Fatalf("restoreAllDirected on intact settle timeout = %v, want settle timeout error", err)
+		}
+		if !present || restores != 1 || raises != 1 || deletes != 0 {
+			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=true restores=1 raises=1 deletes=0",
+				present, restores, raises, deletes)
+		}
+	})
+
+	t.Run("keeps PROFILE_SUBMITS off the bus until earlier index streams settle", func(t *testing.T) {
+		multiDir := t.TempDir()
+		names := []string{"KV_PROFILE_LEASES", "PROFILE_SUBMITS"}
+		var policies []StreamPolicy
+		for _, name := range names {
+			m := *meta
+			m.Config.Name = name
+			m.Config.Subjects = []string{"a2a." + strings.ToLower(name) + ".>"}
+			sdir := filepath.Join(multiDir, name)
+			if err := os.MkdirAll(sdir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sdir, SnapshotDataFile), data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			mb, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sdir, SnapshotMetaFile), mb, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			policies = append(policies, policyOf(m.Config))
+		}
+		multiDigests, err := HashStaged(multiDir, names)
+		if err != nil {
+			t.Fatal(err)
+		}
+		multiRun := RunFile{Digests: multiDigests, Policies: policies}
+
+		nc := startFakeBus(t)
+		var mu sync.Mutex
+		submitsRestored := 0
+		leasesExists := false
+		var leasesCfg nats.StreamConfig
+		notFoundResp, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"code": 404, "err_code": jsStreamNotFound, "description": "stream not found"},
+		})
+		currentPeers := []map[string]any{
+			{"name": "a2a-nats-1", "current": true},
+			{"name": "a2a-nats-2", "current": true},
+		}
+		chunkSubject := "$JS.SNAPSHOT.RESTORE.KV_PROFILE_LEASES.1"
+		restoreStartResp, _ := json.Marshal(map[string]any{"deliver_subject": chunkSubject})
+		restoreFinResp, _ := json.Marshal(map[string]any{"state": map[string]any{"consumer_count": 0}})
+
+		if _, err := nc.Subscribe("$JS.API.STREAM.RESTORE.KV_PROFILE_LEASES", func(m *nats.Msg) {
+			var req struct {
+				Config nats.StreamConfig `json:"config"`
+			}
+			_ = json.Unmarshal(m.Data, &req)
+			mu.Lock()
+			leasesCfg = req.Config
+			mu.Unlock()
+			_ = m.Respond(restoreStartResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe(chunkSubject, func(m *nats.Msg) {
+			if len(m.Data) > 0 {
+				_ = m.Respond(nil)
+				return
+			}
+			mu.Lock()
+			leasesExists = true
+			mu.Unlock()
+			_ = m.Respond(restoreFinResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.KV_PROFILE_LEASES", func(m *nats.Msg) {
+			mu.Lock()
+			present := leasesExists
+			cfg := leasesCfg
+			mu.Unlock()
+			if !present {
+				_ = m.Respond(notFoundResp)
+				return
+			}
+			resp := map[string]any{
+				"config": cfg,
+				"state":  map[string]any{"messages": 0, "last_seq": 0},
+			}
+			if cfg.Replicas == 1 {
+				resp["state"] = map[string]any{"messages": meta.State.Msgs, "last_seq": meta.State.LastSeq}
+			} else {
+				resp["cluster"] = map[string]any{"leader": "a2a-nats-0", "replicas": currentPeers}
+			}
+			b, _ := json.Marshal(resp)
+			_ = m.Respond(b)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.STREAM.UPDATE.KV_PROFILE_LEASES", func(m *nats.Msg) {
+			var cfg nats.StreamConfig
+			_ = json.Unmarshal(m.Data, &cfg)
+			mu.Lock()
+			leasesCfg = cfg
+			mu.Unlock()
+			b, _ := json.Marshal(map[string]any{"config": cfg})
+			_ = m.Respond(b)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.STREAM.DELETE.KV_PROFILE_LEASES", func(m *nats.Msg) {
+			mu.Lock()
+			leasesExists = false
+			mu.Unlock()
+			b, _ := json.Marshal(map[string]any{"success": true})
+			_ = m.Respond(b)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		namesResp, _ := json.Marshal(map[string]any{"total": 0, "consumers": []string{}})
+		if _, err := nc.Subscribe("$JS.API.CONSUMER.NAMES.KV_PROFILE_LEASES", func(m *nats.Msg) {
+			_ = m.Respond(namesResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.STREAM.RESTORE.PROFILE_SUBMITS", func(m *nats.Msg) {
+			mu.Lock()
+			submitsRestored++
+			mu.Unlock()
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.PROFILE_SUBMITS", func(m *nats.Msg) {
+			_ = m.Respond(notFoundResp)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		_, _, rerr := restoreAllDirected(context.Background(), nc, names, multiDir, multiRun, 3, true)
+		if !errors.Is(rerr, ErrLostRestoredState) {
+			t.Fatalf("restoreAllDirected with failing index stream = %v, want ErrLostRestoredState", rerr)
+		}
+		mu.Lock()
+		gotSubmits, gotLeases := submitsRestored, leasesExists
+		mu.Unlock()
+		if gotSubmits != 0 {
+			t.Errorf("PROFILE_SUBMITS RESTORE calls = %d, want 0 when KV_PROFILE_LEASES never settled (#6287)", gotSubmits)
+		}
+		if gotLeases {
+			t.Error("wiped KV_PROFILE_LEASES remained on the bus after exhausting restoreRetries")
 		}
 	})
 }

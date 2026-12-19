@@ -210,6 +210,24 @@ spec:
                     Suspend skips every run while true. A slot that passes while
                     suspended is counted, not run later.
                   type: boolean
+                writes:
+                  description: |-
+                    Writes are the write families the PlatformAgent's
+                    spec.schedules.unattendedWrites opts this schedule into, cut to the
+                    families its built-in takes. The operator copies them here so that the
+                    schedule shows them; nothing reads them to give a permit. Only a
+                    built-in schedule, one the PlatformAgent renders, may carry them: any
+                    other schedule that does is not accepted, and never runs.
+                  items:
+                    description: |-
+                      AgentScheduleWriteFamily is a family of writes an unattended run may ask
+                      for.
+                    enum:
+                      - proposal
+                    type: string
+                  maxItems: 4
+                  type: array
+                  x-kubernetes-list-type: set
               required:
                 - profileRef
                 - schedule
@@ -418,8 +436,10 @@ spec:
                           deadline-exceeded, script-timeout or canceled-by-request, and never
                           its detail; or no-stored-report, a completed run whose schedule stores
                           its report that stored none; or no-cluster-in-scope, such a run on an
-                          install whose scope holds no cluster. Empty when the run succeeded, when the
-                          task gave no token the gateway knows, and on a Lost run.
+                          install whose scope holds no cluster; or scope-listing-unavailable,
+                          such a run whose cluster listing was unavailable. Empty when the run
+                          succeeded, when the task gave no token the gateway knows, and on a Lost
+                          run.
                         pattern: ^[A-Za-z0-9._-]{1,64}$
                         type: string
                       slotTime:

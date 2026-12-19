@@ -123,6 +123,19 @@ PlatformAgent CR carries repository and tag in separate fields, so joining
 them here would not suit every caller.
 ```
 
+## kube-agents.helpersScriptPinShips
+
+_before the define, above:_ `{{- define "kube-agents.helpersScriptPinShips" -}}`
+
+```text
+"true" when the release renders the kube-agents-helpers-script-paths admission
+policy (admissionPolicy.enabled, on Kubernetes >= 1.30), else "". It is the one
+guard for both halves: the policy template renders under it, and
+platform-agent-cr.yaml sets CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES=1 on the broker
+under it. The broker serves its sa-role-watch routes only with that variable,
+so they are never on where the profile they trust isn't pinned.
+```
+
 ## kube-agents.thirdPartyImage
 
 _before the define, above:_ `{{- define "kube-agents.thirdPartyImage" -}}`
@@ -683,7 +696,7 @@ value) would open 4317/4318 to a namespace that cannot exist. Either way the exp
 is blocked, and either way the render is the place to say so.
 ```
 
-_inside the define, above:_ `{{- $collectorNamespaceValue := .Values.telemetry.collectorNamespace | toString | trim -}}`
+_inside the define, above:_ `{{- $collectorNamespaceValue := (.Values.telemetry | default dict).collectorNamespace | default "" | toString | trim -}}`
 
 ```text
 The value route gets the same validation: an invalid namespace would stand this check
@@ -979,7 +992,7 @@ been seen writing its reasoning into the answer instead, under a first line
 `thought`, where nothing downstream can tell it from the answer; asking for
 the thoughts gives them a channel of their own. Of the
 settings LiteLLM maps to includeThoughts, this is the one that changes
-nothing else: with no budget_tokens, LiteLLM v1.108.18
+nothing else: with no budget_tokens, LiteLLM v1.108.33
 (VertexGeminiConfig._map_thinking_param) sends includeThoughts alone on
 Gemini 3.x, no thinkingLevel, so the model keeps its own depth; on 2.5 it
 sends no thinkingBudget either.
@@ -1064,8 +1077,9 @@ _inside the define, above:_ `{{- $budget := .budget | default dict -}}`
 ```text
 The spend ceiling, as router_settings.provider_budget_config for the one
 provider every alias routes to. LiteLLM's router budget limiter
-(litellm/router_strategy/budget_limiter.py, v1.108.18) adds each response's
-cost to a per-provider counter in the router's cache, filters the provider's
+(litellm/router_strategy/budget_limiter.py, v1.108.33) adds each response's
+cost, and the cost of a failed call whose logging payload carries one, to a
+per-provider counter in the router's cache, filters the provider's
 deployments out once the counter reaches budget_limit, and lets the counter
 expire time_period after the window opened (at router start for the first
 window, at the first spend after expiry for the next); its spend comes from
@@ -1097,7 +1111,7 @@ _inside the define, above:_ `require_auth_for_metrics_endpoint: false`
 
 ```text
 /metrics stays open to the scrape, as it was while the gateway had no
-master key: LiteLLM v1.108.18 runs its auth on /metrics unless this is
+master key: LiteLLM v1.108.33 runs its auth on /metrics unless this is
 false (litellm/__init__.py, prometheus_auth_middleware.py), and the
 managed-Prometheus scrape sends no key. Set as an attribute of the
 litellm module, like every other key here (proxy_server.py, load_config).

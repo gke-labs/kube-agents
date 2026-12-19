@@ -45,12 +45,12 @@ import request_reviewers as rr
 # The live config at .github/auto_request_review.yml, in the order that file
 # lists the globs -- `last_files_match_only` makes that order the deciding
 # input, so a test fixture that reorders them tests nothing.
-CONFIG = {
+LIVE = {
     "reviewers": {
         "defaults": ["repository-owners", "repository-reviewers"],
         "groups": {
-            "repository-owners": ["bradhoekstra", "jayantid", "toshiowang", "dshnayder", "bnaylor", "haoxuw"],
-            "repository-reviewers": ["lapis2002", "stalhaali", "Fuxiao-Gao"],
+            "repository-owners": ["bradhoekstra", "jayantid", "toshiowang", "dshnayder", "bnaylor", "haoxuw", "lapis2002", "stalhaali", "Fuxiao-Gao"],
+            "repository-reviewers": [],
             "eval-crew": ["jayantid", "lapis2002"],
         },
     },
@@ -71,6 +71,15 @@ CONFIG = {
         "robot_accounts": ["kyber775"],
     },
 }
+# The live `repository-reviewers` group is empty: each login of the other
+# groups is a root approver. The script still treats a reviewer who is not one
+# differently, so the tests run on the live config with that group filled by
+# logins no OWNERS file names. One is spelled in mixed case, as a login can be.
+REVIEWERS_ONLY = ["reviewer-one", "reviewer-two", "Reviewer-Three"]
+CONFIG = dict(LIVE, reviewers=dict(LIVE["reviewers"], groups=dict(LIVE["reviewers"]["groups"], **{"repository-reviewers": REVIEWERS_ONLY})))
+# An eval-crew member who is not a root approver. Both live members are root
+# approvers, so the tests that need one put this login into the group.
+EVAL_CREW_ONLY = "eval-crew-only"
 
 # hack/ci-eval-pr.sh, which grades every pull request with main's grader, and
 # the files that run inside it: they fall through to the root approvers and the
@@ -134,7 +143,7 @@ SELECTION_SEEDS = 40
 LIVE_CONFIG = REPO_ROOT / rr.DEFAULT_CONFIG_PATH
 
 # The OWNERS approvers the verdict check is handed in these tests, plus one
-# login outside them. The set mirrors the `repository-owners` group. What the
+# login outside them. The set is six of the `repository-owners` group. What the
 # fixtures below depend on is two memberships rather than the exact names:
 # `jayantid` is inside it, so an `APPROVED` review from him reads as an
 # approval, and `NON_APPROVER` is outside it, so the same review from him
@@ -142,8 +151,11 @@ LIVE_CONFIG = REPO_ROOT / rr.DEFAULT_CONFIG_PATH
 APPROVERS = {"bradhoekstra", "jayantid", "toshiowang", "dshnayder", "bnaylor", "haoxuw"}
 NON_APPROVER = "outside-contributor"
 
-# The root OWNERS, OWNERS_ALIASES and hack/OWNERS as they stand, for the walk
-# tests that need a tree they can also mutate.
+# A reduced OWNERS tree in the shape of the root OWNERS, OWNERS_ALIASES and
+# hack/OWNERS, for the walk tests that need a tree they can also mutate. In it
+# `lapis2002` and `stalhaali` are reviewers and not root approvers: the tests
+# of a reviewer's lgtm and of an eval-crew member outside the root approvers
+# need that, whatever the live root list holds.
 OWNERS_TREE = {
     "OWNERS": "approvers:\n- AntonTyb\n- bradhoekstra\n- jayantid\nreviewers:\n- bradhoekstra\n- lapis2002\n- stalhaali\n",
     "OWNERS_ALIASES": "aliases:\n  eval-crew:\n    - jayantid\n    - lapis2002\n",
@@ -339,6 +351,7 @@ class ConfigValidationTest(unittest.TestCase):
     """`validate_config` -- refuse what the port does not implement."""
 
     def test_the_live_config_is_accepted(self):
+        rr.validate_config(LIVE)
         rr.validate_config(CONFIG)
 
     def test_the_fixture_is_the_live_config(self):
@@ -347,8 +360,12 @@ class ConfigValidationTest(unittest.TestCase):
         # equality is order-blind, so the glob order is compared on its own:
         # it is the input `last_files_match_only` decides on.
         live = rr.load_config(LIVE_CONFIG)
-        self.assertEqual(live, CONFIG)
-        self.assertEqual(list(live["files"]), list(CONFIG["files"]))
+        self.assertEqual(live, LIVE)
+        self.assertEqual(list(live["files"]), list(LIVE["files"]))
+        # The config the other tests run on differs from it in one group alone.
+        self.assertEqual(list(CONFIG["files"]), list(LIVE["files"]))
+        groups = dict(CONFIG["reviewers"]["groups"], **{"repository-reviewers": LIVE["reviewers"]["groups"]["repository-reviewers"]})
+        self.assertEqual(dict(CONFIG, reviewers=dict(CONFIG["reviewers"], groups=groups)), LIVE)
 
     def test_per_author_is_refused(self):
         config = {"reviewers": {"per_author": {"alice": ["bob"]}}}
@@ -564,8 +581,9 @@ class SelectionTest(unittest.TestCase):
 
     def test_a_mixed_change_still_goes_to_eval_crew(self):
         # Last match wins, and eval-crew is listed last: the reviewer who can
-        # clear the roster half is asked. Not every member is a root owner;
-        # `draw_covering` then draws a root approver for the README half.
+        # clear the roster half is asked. A member who is not a root approver
+        # cannot clear the README half; `draw_covering` then draws a root
+        # approver for it.
         matched = rr.reviewers_by_changed_files(CONFIG, ["README.md", "hack/eval/presubmit-cases.txt"], "author")
         self.assertEqual(matched, EVAL_CREW)
 
@@ -650,20 +668,33 @@ class SelectionTest(unittest.TestCase):
         # Prow's `approved` is per file. A draw from the union of the
         # approvers could hand a replay-proxy change that also touched a doc
         # to a root approver alone, who cannot clear the replay-proxy half.
-        by_file = {
-            "examples/inference-replay/eval-design.md": {name.lower() for name in OWNERS},
-            "hack/replay-proxy/normalizer.py": set(EVAL_CREW),
-        }
+        # The second approver of that half is in the catch-all pool as a
+        # reviewer and is no root approver, so the doc half is still owed
+        # when the draw takes that one first.
+        crew = ["jayantid", EVAL_CREW_ONLY]
+        groups = dict(CONFIG["reviewers"]["groups"], **{"repository-reviewers": REVIEWERS + [EVAL_CREW_ONLY]})
+        config = dict(CONFIG, reviewers=dict(CONFIG["reviewers"], groups=groups))
+        doc, proxy = "examples/inference-replay/eval-design.md", "hack/replay-proxy/normalizer.py"
+        by_file = {doc: {name.lower() for name in OWNERS}, proxy: set(crew)}
+        first = set()
         for seed in range(40):
             with contextlib.redirect_stderr(io.StringIO()):
-                picked = rr.select_reviewers(CONFIG, list(by_file), "author", rng=random.Random(seed), approvers_by_file=by_file)
+                picked = rr.select_reviewers(config, list(by_file), "author", rng=random.Random(seed), approvers_by_file=by_file)
             with self.subTest(seed=seed):
-                self.assertIn(picked[0], EVAL_CREW)
+                self.assertIn(picked[0], crew)
+                first.add(picked[0])
                 for path, approvers in by_file.items():
                     self.assertTrue({name.lower() for name in picked} & approvers, path)
                 # jayantid approves both halves, so is asked alone.
                 if picked[0] == "jayantid":
                     self.assertEqual(picked, ["jayantid"])
+                # The other member approves the replay-proxy half alone, so a
+                # root approver is drawn for the doc.
+                else:
+                    self.assertEqual(len(picked), 2)
+                    self.assertIn(picked[1].lower(), by_file[doc])
+        # Both first picks came up, so both branches above ran.
+        self.assertEqual(first, set(crew))
 
     def test_covering_skips_files_the_author_approves(self):
         # lapis2002's own replay-proxy half opens approved; only the doc half
@@ -685,20 +716,20 @@ class SelectionTest(unittest.TestCase):
         # The roster glob routes the whole change to eval-crew. With no root
         # approver in the group, the README half is drawn for from the
         # defaults rather than left with nobody asked.
-        config = dict(CONFIG, reviewers=dict(CONFIG["reviewers"], groups=dict(CONFIG["reviewers"]["groups"], **{"eval-crew": ["lapis2002"]})))
-        by_file = {"README.md": {name.lower() for name in OWNERS}, "hack/eval/presubmit-cases.txt": {"lapis2002"}}
+        config = dict(CONFIG, reviewers=dict(CONFIG["reviewers"], groups=dict(CONFIG["reviewers"]["groups"], **{"eval-crew": [EVAL_CREW_ONLY]})))
+        by_file = {"README.md": {name.lower() for name in OWNERS}, "hack/eval/presubmit-cases.txt": {EVAL_CREW_ONLY}}
         for seed in range(20):
             with contextlib.redirect_stderr(io.StringIO()):
                 picked = rr.select_reviewers(config, list(by_file), "author", rng=random.Random(seed), approvers_by_file=by_file)
-            self.assertEqual(picked[0], "lapis2002", seed)
+            self.assertEqual(picked[0], EVAL_CREW_ONLY, seed)
             self.assertEqual(len(picked), 2, seed)
             self.assertIn(picked[1], OWNERS, seed)
 
     def test_a_pool_that_approves_nothing_still_owed_tries_the_defaults(self):
-        # lapis2002 has approved the roster half; the README half is owed, and
-        # the roster glob's pool (eval-crew, lapis2002 alone here) cannot
-        # approve it. A root approver is drawn, not lapis2002 again.
-        config = dict(CONFIG, reviewers=dict(CONFIG["reviewers"], groups=dict(CONFIG["reviewers"]["groups"], **{"eval-crew": ["lapis2002"]})))
+        # The eval-crew member has approved the roster half; the README half is
+        # owed, and the roster glob's pool (eval-crew, that one member here)
+        # cannot approve it. A root approver is drawn, not the member again.
+        config = dict(CONFIG, reviewers=dict(CONFIG["reviewers"], groups=dict(CONFIG["reviewers"]["groups"], **{"eval-crew": [EVAL_CREW_ONLY]})))
         files = ["README.md", "hack/eval/presubmit-cases.txt"]
         for seed in range(20):
             with contextlib.redirect_stderr(io.StringIO()):
@@ -752,16 +783,18 @@ class SelectionTest(unittest.TestCase):
             self.assertEqual(picked, ["lapis2002"], seed)
 
     def test_an_away_approver_of_one_file_leaves_the_other_file_to_someone_present(self):
-        # The roster half goes to lapis2002, the eval-crew member who is here,
-        # who does not approve the doc half; that goes to a root approver who
-        # is here, and jayantid, away, is not asked for either.
-        by_file = {"README.md": {name.lower() for name in OWNERS}, "hack/eval/presubmit-cases.txt": set(EVAL_CREW)}
+        # The roster half goes to the eval-crew member who is here, who does
+        # not approve the doc half; that goes to a root approver who is here,
+        # and jayantid, away, is not asked for either.
+        crew = ["jayantid", EVAL_CREW_ONLY]
+        config = dict(CONFIG, reviewers=dict(CONFIG["reviewers"], groups=dict(CONFIG["reviewers"]["groups"], **{"eval-crew": crew})))
+        by_file = {"README.md": {name.lower() for name in OWNERS}, "hack/eval/presubmit-cases.txt": set(crew)}
         for seed in range(20):
             with contextlib.redirect_stderr(io.StringIO()):
                 picked = rr.select_reviewers(
-                    CONFIG, list(by_file), "author", rng=random.Random(seed), approvers_by_file=by_file, away={"jayantid": AWAY_BACK}
+                    config, list(by_file), "author", rng=random.Random(seed), approvers_by_file=by_file, away={"jayantid": AWAY_BACK}
                 )
-            self.assertEqual(picked[0], "lapis2002", seed)
+            self.assertEqual(picked[0], EVAL_CREW_ONLY, seed)
             self.assertEqual(len(picked), 2, seed)
             self.assertIn(picked[1], set(OWNERS) - {"jayantid"}, seed)
 
@@ -796,17 +829,17 @@ class SelectionTest(unittest.TestCase):
         self.assertIn("drawing from the default reviewers", stderr.getvalue())
 
     def test_an_away_default_reviewer_is_the_last_resort_for_a_file_the_pool_cannot_approve(self):
-        # The roster glob routes the change to lapis2002 alone, who cannot
-        # approve the README half. Every root approver is away, so the one
-        # back soonest is asked for it, though the glob never matched them.
-        config = dict(CONFIG, reviewers=dict(CONFIG["reviewers"], groups=dict(CONFIG["reviewers"]["groups"], **{"eval-crew": ["lapis2002"]})))
-        by_file = {"README.md": {name.lower() for name in OWNERS}, "hack/eval/presubmit-cases.txt": {"lapis2002"}}
+        # The roster glob routes the change to one eval-crew member alone, who
+        # cannot approve the README half. Every root approver is away, so the
+        # one back soonest is asked for it, though the glob never matched them.
+        config = dict(CONFIG, reviewers=dict(CONFIG["reviewers"], groups=dict(CONFIG["reviewers"]["groups"], **{"eval-crew": [EVAL_CREW_ONLY]})))
+        by_file = {"README.md": {name.lower() for name in OWNERS}, "hack/eval/presubmit-cases.txt": {EVAL_CREW_ONLY}}
         away = {name.lower(): AWAY_BACK for name in OWNERS}
         away["dshnayder"] = AWAY_BACK_SOONER
         for seed in range(20):
             with contextlib.redirect_stderr(io.StringIO()):
                 picked = rr.select_reviewers(config, list(by_file), "author", rng=random.Random(seed), approvers_by_file=by_file, away=away)
-            self.assertEqual(picked, ["lapis2002", "dshnayder"], seed)
+            self.assertEqual(picked, [EVAL_CREW_ONLY, "dshnayder"], seed)
 
     def test_an_away_pick_does_not_stand_in_for_a_file_someone_here_approves(self):
         # Both eval-crew members are away and jayantid, back first, is a root
@@ -819,7 +852,7 @@ class SelectionTest(unittest.TestCase):
                 picked = rr.select_reviewers(CONFIG, list(by_file), "author", rng=random.Random(seed), approvers_by_file=by_file, away=away)
             self.assertEqual(picked[0], "jayantid", seed)
             self.assertEqual(len(picked), 2, seed)
-            self.assertIn(picked[1], set(OWNERS) - {"jayantid"}, seed)
+            self.assertIn(picked[1], set(OWNERS) - set(EVAL_CREW), seed)
 
     def test_an_away_pick_leaves_a_file_to_an_approver_in_the_pool_who_is_here(self):
         by_file = {"README.md": {"bradhoekstra", "jayantid"}, "hack/eval/presubmit-cases.txt": {"jayantid"}}
@@ -1079,7 +1112,7 @@ class OwnersTest(unittest.TestCase):
         # this fails, one of OWNERS, OWNERS_ALIASES, hack/OWNERS or the config
         # moved and the other did not.
         root_approvers = rr.applicable_approvers(["README.md"], REPO_ROOT)
-        self.assertTrue(set(OWNERS) <= root_approvers, root_approvers)
+        self.assertTrue({login.lower() for login in OWNERS} <= root_approvers, root_approvers)
         self.assertEqual(rr.applicable_approvers(["hack/eval/presubmit-cases.txt"], REPO_ROOT), set(EVAL_CREW))
         self.assertEqual(rr.applicable_approvers(["hack/eval/replay-presubmit-cases.txt"], REPO_ROOT), set(EVAL_CREW))
         # The script that pins a pull request's grader, and every file that
@@ -1100,7 +1133,7 @@ class OwnersTest(unittest.TestCase):
         # change besides eval-crew, and the file's own comment says so. Pin
         # both halves: the repeat, and hack/OWNERS still naming no reviewers.
         # eval-crew is pinned as well so its members keep lgtm repository-wide
-        # (lapis2002 is not a root approver).
+        # whether or not a member is a root approver.
         root_reviewers = {login.lower() for login in rr._read_yaml(REPO_ROOT / rr.OWNERS_FILENAME).get("reviewers") or []}
         self.assertTrue({login.lower() for login in root_approvers} <= root_reviewers, root_approvers - root_reviewers)
         self.assertTrue({login.lower() for login in EVAL_CREW} <= root_reviewers, set(EVAL_CREW) - root_reviewers)
@@ -1108,7 +1141,8 @@ class OwnersTest(unittest.TestCase):
         # them only while OWNERS lists them under `reviewers`; and none of them
         # is a root approver, or they belong in repository-owners, where the
         # narrowed pool for a non-approver's pull request can reach them.
-        reviewers = {login.lower() for login in REVIEWERS}
+        # The live group, which is empty today; the two lines hold whoever joins.
+        reviewers = {login.lower() for login in LIVE["reviewers"]["groups"]["repository-reviewers"]}
         self.assertTrue(reviewers <= root_reviewers, reviewers - root_reviewers)
         self.assertFalse(reviewers & {login.lower() for login in root_approvers}, reviewers & root_approvers)
         hack_owners = rr._read_yaml(REPO_ROOT / "hack" / rr.OWNERS_FILENAME)
@@ -1293,7 +1327,7 @@ class _MainHarness(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def run_main(
-        self, pull, reviews, *extra, files=("README.md",), check_runs=None, comments=(), check_runs_by_id=None, commits=()
+        self, pull, reviews, *extra, files=("README.md",), check_runs=None, comments=(), check_runs_by_id=None, commits=(), config=LIVE_CONFIG
     ):
         self.api = FakeAPI(
             pulls=[pull],
@@ -1307,7 +1341,7 @@ class _MainHarness(unittest.TestCase):
         # `--check-run-id` is the workflow's own path and excludes `--pr`: the
         # pull request is then resolved from the commit the entry names.
         target = [] if "--check-run-id" in extra else ["--pr", "1"]
-        argv = [*target, "--config", str(LIVE_CONFIG), "--owners-root", self.root.name, "--seed", "0", *extra]
+        argv = [*target, "--config", str(config), "--owners-root", self.root.name, "--seed", "0", *extra]
         self.stdout, self.stderr = io.StringIO(), io.StringIO()
         with mock.patch.object(rr, "GitHubAPI", return_value=self.api):
             with contextlib.redirect_stdout(self.stdout), contextlib.redirect_stderr(self.stderr):
@@ -1358,13 +1392,14 @@ class MainTest(_MainHarness):
         self.assertEqual(self.code, 0)
 
     def test_a_non_approver_author_is_sent_an_approver(self):
-        # The live roster now lists non-approvers in the catch-all pool, and
-        # "author" approves nothing in the fixture tree: whoever is asked has
-        # to be able to clear `approved`, or the pull request takes an lgtm it
-        # cannot use and sits with nobody asked for the rest.
+        # The catch-all pool of the live roster holds logins that the fixture
+        # tree does not make approvers, and "author" approves nothing in that
+        # tree: whoever is asked has to be able to clear `approved`, or the
+        # pull request takes an lgtm it cannot use and sits with nobody asked
+        # for the rest.
         # Against the fixture tree's approvers, not the config group's names:
-        # the group holds three logins the tree does not make approvers, and
-        # an implementation that narrowed by group name would hand them out.
+        # an implementation that narrowed by group name would hand out a
+        # login of the group that the tree does not make an approver.
         for seed in range(20):
             self.run_main(pull_request(), [], "--seed", str(seed))
             self.assertEqual(self.code, 0)
@@ -1429,10 +1464,14 @@ class MainTest(_MainHarness):
     def test_an_approver_author_draws_from_the_whole_pool(self):
         # bradhoekstra approves README.md in the fixture tree, so the pull
         # request opens approved and needs lgtm alone: the non-approver
-        # reviewers are in the draw, at the same weight as everyone else.
+        # reviewers are in the draw, at the same weight as everyone else. The
+        # live config names no such reviewer, so this run reads the tests'
+        # config from a file of its own.
+        config = Path(self.root.name) / "auto_request_review.yml"
+        config.write_text(yaml.safe_dump(CONFIG, sort_keys=False))
         picked = set()
-        for seed in range(60):
-            self.run_main(pull_request(user={"login": "bradhoekstra", "type": "User"}), [], "--seed", str(seed))
+        for seed in range(120):
+            self.run_main(pull_request(user={"login": "bradhoekstra", "type": "User"}), [], "--seed", str(seed), config=config)
             picked.update(self.requested())
         self.assertEqual(picked, set(POOL) - {"bradhoekstra"})
 

@@ -1,7 +1,7 @@
 """Tests for .github/workflows/docs-deploy.yml GA-stamped script staging and verification.
 
 GitHub Pages serves `install.sh`, `uninstall.sh`, and `upgrade.sh` at the site
-root (`https://gke-labs.github.io/kube-agents/<script>`). On `main`,
+root (`https://kubeagents.dev/<script>`). On `main`,
 `BAKED_RELEASE_VERSION` is empty (`""`), and `release-publish.yml` pushes
 `refs/tags/<X.Y.Z>` before promoting container images and publishing the Helm
 chart, so `docs-deploy.yml` resolves the latest completed, published GA GitHub

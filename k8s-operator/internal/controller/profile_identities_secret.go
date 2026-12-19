@@ -31,14 +31,13 @@ const (
 	credentialProxyProfileIdentitiesFileEnvVar   = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE"   // #nosec G101 -- Environment variable name, not a credential
 	credentialProxyProfileIdentitiesSHA256EnvVar = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256" // #nosec G101 -- Environment variable name, not a credential
 
-	profileIdentitiesSecretSuffix = "-profile-identities"
-	profileIdentitiesKey          = "identities.json"
-	profileIdentitiesVolumeName   = "profile-identities"
-	profileIdentitiesDir          = "/var/run/secrets/kubeagents/profile-identities"
+	profileIdentitiesKey        = "identities.json"
+	profileIdentitiesVolumeName = "profile-identities"
+	profileIdentitiesDir        = "/var/run/secrets/kubeagents/profile-identities"
 )
 
 func profileIdentitiesSecretName(agent *agentv1alpha1.PlatformAgent) string {
-	return agent.Name + profileIdentitiesSecretSuffix
+	return agentv1alpha1.ProfileIdentitiesSecretName(agent.Name)
 }
 
 func profileIdentitiesFilePath() string {

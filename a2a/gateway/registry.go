@@ -492,6 +492,14 @@ type TaskRef struct {
 	// on a run recorded by a gateway from before the field, which then asks
 	// for no script child.
 	TriggerScript string `json:"triggerScript,omitempty"`
+	// ScopeListingUnavailable records, on a scheduled run, that the
+	// scopeClusters page its delegate tool was given at submit
+	// (publishTriggerRun) listed no cluster and said it couldn't list them
+	// all (scopeListingUnavailable, #9652). A run that then stores no report
+	// is failed with scheduledCauseScopeListingUnavailable. False on every
+	// other task, and on a run recorded or rewritten by a gateway from before
+	// the field, which then keeps scheduledCauseNoStoredReport.
+	ScopeListingUnavailable bool `json:"scopeListingUnavailable,omitempty"`
 	// SubmissionKey is the door's hash of the caller, the messageId and the
 	// text of the turn that started this task (InboundMessage.SubmissionKey),
 	// on a chain's root only. A repeat of it on the conversation is answered with
@@ -672,6 +680,11 @@ type TaskRef struct {
 	// no line to close at 🛑, so its terminal posts its one "🛑 canceled"
 	// (relayTerminal). Entries written before it read false, as before.
 	Lineless bool `json:"lineless,omitempty"`
+	// SessionLine marks a session turn that keeps its rolling line on a
+	// backend that shows task status itself (sessionTurnKeepsLine): the
+	// line shows the turn's state alone and ends on the end's glyph
+	// (fixedStatusLine). Recorded at start, so the relay never re-derives it.
+	SessionLine bool `json:"sessionLine,omitempty"`
 	// LineNote is the task's "(delegated to <addressee>)" note, kept on
 	// the entry so a batch child, an ending parent (relayTerminal), or a
 	// profile parent restored after its child ends (deliverChildResult)
