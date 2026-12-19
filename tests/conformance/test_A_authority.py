@@ -9135,10 +9135,12 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         The check is a closed list, not a search for task-plane spellings: a
         grant can be spelled in more ways than a search names (another lib
         helper, a new helper, a formatted string, a wildcard, a second
-        assignment). So each of the two functions must be the lines below and
-        no other line, and the pod branch of `Service.authorize` must pass the
-        grant set on unchanged. A change of one of the three changes this row
-        with it. This reads the source text. The refusals on a real server
+        assignment). So each of the four functions (`profileGrants`,
+        `profileWorkerGrants`, `helpersCuratorGrants`, `mapServesCurator`) must
+        be the lines below and no other line, and the pod branch of
+        `Service.authorize` must pass the grant set on with nothing added but
+        the helpers profile's curator subjects (#9951), from one call site. A
+        change of any of them changes this row with it. This reads the source text. The refusals on a real server
         are the Go tests of `a2a/authcallout`
         (`TestOnARealServerThePodConnectionReachesNoTaskSubject`).
         """

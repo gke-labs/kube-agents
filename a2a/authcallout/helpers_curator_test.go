@@ -124,6 +124,11 @@ func TestAHelpersPodReachesTheCuratorWhileItIsRendered(t *testing.T) {
 			t.Errorf("subscribe %v covers %s", subs, other)
 		}
 	}
+	// A second helpers pod of the same profile gets its own prefix, and not the first's.
+	_, subs2 := podGrants(t, helpersCuratorService(t, true), tokenHelpers2)
+	if !slices.Contains(subs2, "a2a.memory.reply."+helpersPod2+".>") || grantsCover(subs2, "a2a.memory.reply."+helpersPod+".n1") {
+		t.Errorf("the second pod's subscribe %v is not its own reply prefix alone", subs2)
+	}
 }
 
 // TestNoCuratorSubjectWithoutTheCuratorOrOutsideHelpers: no curator identity

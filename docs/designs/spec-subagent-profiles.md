@@ -356,7 +356,8 @@ What the operator renders per profile, as built (amended 10/6):
   curator), the pod connection also gets the curator's subjects: publish on `a2a.memory.query`
   and `a2a.topics.agent.platform.curator-outcomes`, and subscribe on
   `a2a.memory.reply.<pod>.>`, its own reply prefix. A pod name that isn't one subject token
-  gets none of the three. The memory sweeps' helper scripts use these (#9951). After it accepts a task it opens a task connection with the token as the
+  gets none of the three. The memory sweeps' helper scripts are to use these (#9951), once a
+  script entry can opt into the bus; a script without that opt-in has no bus connection. After it accepts a task it opens a task connection with the token as the
   connection token and a task credential as the password. The dispatcher signs the
   credential (`a2a/taskcred`) and sends it on the confirm as `taskCredential`, with a
   `proxyToken` for the credential proxy when the task names a cluster (contract addendum 8;

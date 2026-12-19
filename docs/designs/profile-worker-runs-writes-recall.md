@@ -100,9 +100,11 @@ The harness of a profile worker is `core-agent` (`a2a/go.mod:9`).
   and the credential broker's credentialed port only"
   (`k8s-operator/internal/controller/agentprofile_namespace.go:295-297`), and the memory design
   rules it out for each "pod that executes model-chosen commands" (`memory.md:324`). The query
-  subject of the curator is granted to the `agent` bus principal alone
-  (`k8s-operator/internal/controller/platformagent_a2a_authmap.go:318-324`); a read-only query for
-  a profile "is proposed" and not built (`memory.md:366`). A profile can get a bus grant for the
+  subject of the curator is granted to the `agent` bus principal
+  (`k8s-operator/internal/controller/platformagent_a2a_authmap.go:318-324`) and, while the curator
+  is rendered, to the pod connection of the `helpers` profile's `unattended` tier
+  (`a2a/authcallout/helpers_curator.go`); no other profile holds it, and a read-only query for a
+  profile "is proposed" and not built (`memory.md:366`). A profile can get a bus grant for the
   topic `shared.blueprint`, which holds the decision digest of the curator: `bus.subscribeTopics`
   grants a topic (`agentprofile_types.go:382-389`), and the `tse` profile of the chart has that
   grant (`charts/kube-agents/values.yaml:2885-2886`). No tool of a worker reads a topic:
