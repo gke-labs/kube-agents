@@ -463,17 +463,21 @@ func (s *server) readEnvironment(ctx context.Context) environmentResponse {
 		AgentProfiles: []environmentAgentProfile{},
 		ReadAt:        time.Now().UTC().Format(time.RFC3339),
 	}
-	// Hermes' own version, from the health route the console already trusts.
-	var health struct {
-		Version string `json:"version"`
-	}
-	if resp, err := s.hermes(ctx, http.MethodGet, "/health/detailed", nil); err == nil {
-		if resp.StatusCode == http.StatusOK {
-			_ = json.NewDecoder(io.LimitReader(resp.Body, maxUpstreamBodyBytes)).Decode(&health)
+	// Hermes' own version, from the health route the console already trusts,
+	// only while the console still talks to Hermes: on the A2A gateway
+	// (s.door) there is no Hermes to ask, and the field is left out (#9348).
+	if s.door == nil {
+		var health struct {
+			Version string `json:"version"`
 		}
-		drainAndClose(resp)
+		if resp, err := s.hermes(ctx, http.MethodGet, "/health/detailed", nil); err == nil {
+			if resp.StatusCode == http.StatusOK {
+				_ = json.NewDecoder(io.LimitReader(resp.Body, maxUpstreamBodyBytes)).Decode(&health)
+			}
+			drainAndClose(resp)
+		}
+		out.Versions.Hermes = health.Version
 	}
-	out.Versions.Hermes = health.Version
 
 	k := s.kube
 	if k == nil {

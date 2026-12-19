@@ -22,7 +22,9 @@ import (
 // conversations that person owns (SessionRecord.Owner), on the reply subject
 // the ask names in a2a.console.reply.>. A refused or unchecked token, an ask naming a conversation someone
 // else owns or none owns, and an ask with no token setting all get a refusal
-// and nothing about any conversation.
+// and nothing about any conversation. Two asks read no person's records
+// (#9348): the install's scope, which any verified login may read, and a
+// ping, which needs no login and answers only that the route is up.
 
 const (
 	consoleReadRetry   = 10 * time.Second
@@ -60,17 +62,17 @@ func (g *Gateway) startConsoleReads(ctx context.Context) {
 					g.log.Info("console read ask dropped: unknown op, or a reply subject outside a2a.console.reply.>", "subject", m.Subject)
 					return
 				}
-				if inFlight.Add(1) > consoleReadInFlight {
-					inFlight.Add(-1)
-					g.respondConsoleRead(m, lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnavailable, Message: "the gateway is answering too many console reads; try again"})
-					return
-				}
-				go func(m *nats.Msg) {
-					defer inFlight.Add(-1)
-					actx, cancel := context.WithTimeout(ctx, consoleReadTimeout)
-					defer cancel()
-					g.respondConsoleRead(m, g.handleConsoleRead(actx, op, m.Data))
-				}(m)
+				// A ping is answered right here on the subscription's
+				// callback (dispatchConsoleRead): it reads nothing and takes
+				// no slot, so even an unauthenticated /api/status loop costs
+				// only serial bus pings.
+				dispatchConsoleRead(op, &inFlight,
+					func(ans lib.ConsoleReadAnswer) { g.respondConsoleRead(m, ans) },
+					func() lib.ConsoleReadAnswer {
+						actx, cancel := context.WithTimeout(ctx, consoleReadTimeout)
+						defer cancel()
+						return g.handleConsoleRead(actx, op, m.Data)
+					})
 			})
 			if err == nil {
 				select {
@@ -89,6 +91,27 @@ func (g *Gateway) startConsoleReads(ctx context.Context) {
 			case <-time.After(consoleReadRetry):
 			}
 		}
+	}()
+}
+
+// dispatchConsoleRead decides how one ask is answered. A ping is answered at
+// once, with no read and no slot taken, so a burst of pings can't crowd out a
+// person's reads (#9348). Any other ask takes one of consoleReadInFlight
+// slots and runs on its own goroutine; past the bound it is answered
+// unavailable rather than queued behind a TASKS read.
+func dispatchConsoleRead(op string, inFlight *atomic.Int32, respond func(lib.ConsoleReadAnswer), run func() lib.ConsoleReadAnswer) {
+	if op == lib.ConsoleReadPing {
+		respond(consolePingAnswer())
+		return
+	}
+	if inFlight.Add(1) > consoleReadInFlight {
+		inFlight.Add(-1)
+		respond(lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnavailable, Message: "the gateway is answering too many console reads; try again"})
+		return
+	}
+	go func() {
+		defer inFlight.Add(-1)
+		respond(run())
 	}()
 }
 
@@ -122,6 +145,8 @@ type consoleReader interface {
 	Probe(ctx context.Context, key, taskID string) (ConversationState, error)
 	// The report channels' reads (consoleReports).
 	consoleReportSource
+	// Scope is the install's scope as the gateway reads it (consoleScope).
+	Scope() (lib.ConsoleScope, error)
 }
 
 type gatewayConsoleReader struct {
@@ -135,6 +160,7 @@ func (r gatewayConsoleReader) Sessions(ctx context.Context) ([]*SessionRecord, e
 func (r gatewayConsoleReader) Get(ctx context.Context, key string) (*SessionRecord, error) {
 	return r.g.reg.Get(ctx, key)
 }
+func (r gatewayConsoleReader) Scope() (lib.ConsoleScope, error) { return r.g.consoleScope() }
 func (r gatewayConsoleReader) Probe(ctx context.Context, key, taskID string) (ConversationState, error) {
 	return r.g.probeConversation(ctx, key, taskID)
 }
@@ -146,6 +172,11 @@ func (g *Gateway) handleConsoleRead(ctx context.Context, op string, data []byte)
 // consoleRead answers one ask. The person is the token's, checked here; the
 // web console's word is never taken for who is asking.
 func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseudonymizer, r consoleReader, op string, data []byte) lib.ConsoleReadAnswer {
+	if op == lib.ConsoleReadPing {
+		// Ahead of the login check: an install that checks no console
+		// login still answers whether its route is up (#9348).
+		return consolePingAnswer()
+	}
 	if identity == nil {
 		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadRefused, Message: "this install checks no console login, so the console reads no conversations"}
 	}
@@ -168,6 +199,14 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 		return rec != nil && rec.Owner != nil && *rec.Owner == person && strings.HasPrefix(rec.Key, consoleKeyPrefix)
 	}
 	switch op {
+	case lib.ConsoleReadScope:
+		// Any verified login, the read floor (#9348).
+		sc, err := r.Scope()
+		if err != nil {
+			return lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnavailable, Message: "the gateway could not read the install's scope; try again"}
+		}
+		boundConsoleScope(&sc)
+		return lib.ConsoleReadAnswer{Scope: &sc}
 	case lib.ConsoleReadScheduled, lib.ConsoleReadAlerts:
 		return consoleReports(ctx, r, person, op, ask.Limit)
 	case lib.ConsoleReadConversations:
@@ -228,6 +267,10 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 	}
 	return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "not a console read op"}
 }
+
+// consolePingAnswer is the whole answer to a ping: empty. It says the route
+// is up and nothing else, no version, build or identity (#9348).
+func consolePingAnswer() lib.ConsoleReadAnswer { return lib.ConsoleReadAnswer{} }
 
 func consoleConversationOf(rec *SessionRecord) lib.ConsoleConversation {
 	turns := 0
