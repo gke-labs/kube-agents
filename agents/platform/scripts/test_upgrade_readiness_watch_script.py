@@ -202,8 +202,10 @@ class TheScriptSweep(unittest.TestCase):
         self.assertEqual(1, len(lines))
         self.assertIn(TARGET, lines[0])
         self.assertIn("c1", lines[0])
-        self.assertIn("Readiness isn't checked yet", lines[0])
-        self.assertNotIn("ready to upgrade.**", lines[0])
+        self.assertIn("Readiness isn't graded yet", lines[0])
+        # Never a readiness verdict: the word isn't in the line at all.
+        self.assertIsNone(re.search(r"\bready\b", lines[0], re.IGNORECASE), lines[0])
+        self.assertIn("pending for 1 cluster:", lines[0])
         self.assertIn(TARGET, ledger[watch.TARGETS_KEY])
 
     def test_the_next_day_says_nothing_and_a_complete_table_retires(self):
@@ -222,6 +224,15 @@ class TheScriptSweep(unittest.TestCase):
         self.assertTrue(any("123456789" in g for g in gaps))
         self.assertTrue(any("scope members" in g for g in gaps))
         self.assertTrue(any("declared scope wasn't listed" in line for line in lines))
+
+    def test_a_member_gap_is_said_once_while_it_stands(self):
+        roster = {"projects": [PROJECT], "notChecked": [], "membersNotRead": "no resolved scope"}
+        ledger, lines, _ = self.sweep(FakeBroker(roster=roster))
+        self.assertEqual(1, sum("declared scope wasn't listed" in line for line in lines))
+        self.now = self.now.replace(day=21)
+        _, lines, gaps = self.sweep(FakeBroker(roster=roster), ledger)
+        self.assertEqual(0, sum("declared scope wasn't listed" in line for line in lines))
+        self.assertTrue(any("scope members" in g for g in gaps), "still a gap in the store")
 
     def test_a_project_that_failed_keeps_its_clusters_and_is_a_partial_line_once(self):
         other = "proj-b"
@@ -279,7 +290,7 @@ class TheScriptRun(unittest.TestCase):
     def test_a_run_posts_the_due_version_and_keeps_its_ledger_in_the_store(self):
         code, out, _ = self.run_once()
         self.assertEqual(0, code)
-        self.assertIn("Readiness isn't checked yet", out)
+        self.assertIn("Readiness isn't graded yet", out)
         record = self.store.records[report_status.STATE_RECORD_PREFIX + self.task]
         self.assertIn(TARGET, json.loads(record)[watch.TARGETS_KEY])
         latest = json.loads(self.store.latest)
@@ -301,7 +312,7 @@ class TheScriptRun(unittest.TestCase):
     def test_a_dry_run_writes_nothing(self):
         code, out, _ = self.run_once(dry_run=True)
         self.assertEqual(0, code)
-        self.assertIn("Readiness isn't checked yet", out)
+        self.assertIn("Readiness isn't graded yet", out)
         self.assertEqual([], self.store.writes)
 
     def test_a_roster_the_broker_will_not_give_is_a_failed_run(self):
@@ -311,6 +322,27 @@ class TheScriptRun(unittest.TestCase):
         self.assertIn("didn't run today", out)
         latest = json.loads(self.store.latest)
         self.assertEqual(report_status.FAILED_OUTCOME, latest[report_status.OUTCOME_KEY])
+
+    def test_a_failure_is_said_once_and_its_recovery_said(self):
+        self.broker = FakeBroker(fail={"projects": "the broker answered HTTP 502"})
+        self.assertIn("didn't run today", self.run_once()[1])
+        self.task = "task-2"
+        self.assertEqual(watch.SILENT_MARKER, self.run_once()[1], "a standing failure is said once")
+        self.task = "task-3"
+        self.broker = FakeBroker()
+        out = self.run_once()[1]
+        self.assertTrue(out.startswith(watch.RECOVERED_LINE), out)
+        self.assertIn("Readiness isn't graded yet", out)
+
+    def test_a_failed_sweep_saves_the_ledger_as_it_was_loaded(self):
+        self.run_once()
+        before = json.loads(self.store.records[report_status.STATE_RECORD_PREFIX + self.task])
+        self.task = "task-2"
+        with mock.patch.object(watch, "decide", side_effect=RuntimeError("after the table")):
+            self.run_once()
+        after = json.loads(self.store.records[report_status.STATE_RECORD_PREFIX + self.task])
+        for key in (watch.TARGETS_KEY, watch.TABLE_RUNS_KEY, watch.LAST_TICK_KEY):
+            self.assertEqual(before.get(key), after.get(key), key)
 
     def test_no_broker_url_or_no_run_identity_does_not_start(self):
         with mock.patch.dict(os.environ, {watch.BROKER_URL_ENV: ""}):

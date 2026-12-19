@@ -25,14 +25,15 @@ import (
 // Hermes job. The script reads its roster and version table through the
 // broker's upgrade-readiness routes and keeps its ledger in its own
 // report-store stream (the canary's name); it doesn't grade per-cluster
-// readiness yet, which needs the cluster children, and says so in each line. Its
+// readiness yet, which needs the cluster children, and each due version's line says so. Its
 // result is delivered locally, as every canary's is. Going live comes after
 // readiness is graded too: the canary row goes and the live row comes in one
 // release, as feedback-prompt's does.
 const (
 	upgradeReadinessWatchCanaryName = "upgrade-readiness-watch" + builtinCanarySuffix
 	// Half an hour after the Hermes job (agents/platform/cron/jobs.json, 10 10 * * *),
-	// so the two don't read the fleet's versions at once.
+	// past its version table's 15-minute budget, so the two don't read the
+	// fleet's versions at once (its readiness reports may still be running).
 	upgradeReadinessWatchCanarySchedule = "40 10 * * *"
 	// The helpers profile's spec.scripts name for upgrade_readiness_watch.py,
 	// which the helpers script-paths admission policy pins.

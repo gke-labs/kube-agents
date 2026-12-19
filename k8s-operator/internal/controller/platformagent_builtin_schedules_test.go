@@ -831,12 +831,12 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 		"upgrade-retrospective-canary":   "0 18 * * 0",
 	}
 	rows := builtinSchedules(builtinTestAgent())
-	// The fleet-audit canaries, and the helpers profile's canaries: feedback-prompt
-	// and memory-dream (TestFeedbackPromptCanaryRow and TestMemoryDreamCanaryRow
-	// hold their shapes).
-	helpers := []string{feedbackPromptCanaryName, memoryDreamCanaryName}
-	if len(rows) != len(want)+len(helpers) || !slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == feedbackPromptCanaryName }) ||
-		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == memoryDreamCanaryName }) {
+	// The fleet-audit canaries, and the helpers profile's canaries: feedback-prompt,
+	// memory-dream and upgrade-readiness-watch (TestFeedbackPromptCanaryRow,
+	// TestMemoryDreamCanaryRow and TestUpgradeReadinessWatchCanaryRow hold their shapes).
+	helpers := []string{feedbackPromptCanaryName, memoryDreamCanaryName, upgradeReadinessWatchCanaryName}
+	shipped := func(name string) bool { return slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == name }) }
+	if len(rows) != len(want)+len(helpers) || !shipped(feedbackPromptCanaryName) || !shipped(memoryDreamCanaryName) || !shipped(upgradeReadinessWatchCanaryName) {
 		t.Fatalf("shipped rows %v, want %d fleet-audit canaries and %v", builtinScheduleNames(rows), len(want), helpers)
 	}
 	for _, row := range rows {

@@ -139,6 +139,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import dataclasses
 import io
 import json
@@ -2845,11 +2846,18 @@ BROKER_ANSWER_MAX_BYTES = 4096
 NO_FORGE_REPO = "no_forge/local"
 SCRIPT_CHECK_STAGE = "check"
 ERROR_KIND_NOT_CHECKED = "not checked"
+# A due version's line in script mode. It never reads as a readiness verdict:
+# this run grades versions only, and the word for a verdict isn't in it.
 SCRIPT_PENDING_LINE = (
-    "**{due}:** {names}. Readiness isn't checked yet: this run reads versions only, "
-    "so it says nothing about whether these clusters are ready to upgrade."
+    "**GKE {version} is pending for {count}:** {names}. "
+    "Readiness isn't graded yet: this run reads versions only."
 )
 SCRIPT_MEMBERS_LINE = "**Part of the declared scope wasn't listed today:** {gap}. Clusters there aren't in this table."
+# The ledger's announced-block keys script mode adds, so a failure and a scope gap
+# are each said once while they stand (the Hermes tick keeps its failure marker
+# on disk instead).
+SCRIPT_ANNOUNCED_FAILURE_KEY = "script_failure"
+SCRIPT_ANNOUNCED_MEMBERS_KEY = "members_gap"
 SCRIPT_PREFIX = "upgrade_readiness_watch"
 
 #: The broker the version table is read from in script mode, set by ``run_script``
@@ -3035,14 +3043,15 @@ def script_sweep(ledger: dict, roster: dict, now: datetime) -> tuple[list[str], 
     lines = [RETIRED_LINE.format(version=v) for v in retired]
     for version in sorted(due):
         clusters = pending[version]
-        lines.append(SCRIPT_PENDING_LINE.format(due=clusters_due(len(clusters), version), names=cluster_names(clusters)))
+        lines.append(SCRIPT_PENDING_LINE.format(version=version, count=counted(len(clusters), CLUSTER_FORMS), names=cluster_names(clusters)))
         ledger[TARGETS_KEY][version][LAST_REPORT_KEY] = iso(now)
     signature = partial_signature(read_errors) if read_errors else None
     if signature and signature != announced(ledger).get(ANNOUNCED_PARTIAL_KEY):
         lines.append(PARTIAL_LINE.format(names=chat_project_names(unread_places(read_errors)), next=failure_next(errors_need_admin(read_errors))))
     announced(ledger)[ANNOUNCED_PARTIAL_KEY] = signature
-    if members_gap:
+    if members_gap and members_gap != announced(ledger).get(SCRIPT_ANNOUNCED_MEMBERS_KEY):
         lines.append(SCRIPT_MEMBERS_LINE.format(gap=members_gap))
+    announced(ledger)[SCRIPT_ANNOUNCED_MEMBERS_KEY] = members_gap or None
     ledger[TABLE_ERRORS_KEY] = read_errors
     ledger[LAST_TICK_KEY] = iso(now)
     gaps = [f"{place}: {reason}" for place, reason in sorted({place_of(e): str(e.get(MESSAGE_KEY) or error_kind(e)) for e in read_errors}.items())]
@@ -3111,7 +3120,12 @@ def script_save(store, stream: str, repo: str, run: str, ledger: dict, envelope:
 
 def run_script(out=None, err=None, dry_run: bool = False) -> int:
     """Script mode's one run. Exit 2 for a run that can't start, 1 for a store
-    that can't be read or written (nothing is printed to ``out`` then), else 0."""
+    that can't be read or written (nothing is printed to ``out`` then), else 0.
+
+    ``dry_run`` is the --dry-run flag alone, which writes nothing. A canary row's
+    dry_run task parameter isn't read here: a canary writes only its own
+    report-store stream (the operator's builtinDryRunParameter contract), which
+    is all this run writes in any case, and its schedule is StoredReport."""
     global SCRIPT_BROKER
     out = out or sys.stdout
     err = err or sys.stderr
@@ -3138,13 +3152,26 @@ def run_script(out=None, err=None, dry_run: bool = False) -> int:
     broker = BrokerVersions(url)
     now = now_utc()
     failure = None
+    # A failed sweep keeps the ledger as it was loaded: the sweep changes it in
+    # place as it goes, and a half-changed ledger saved as the next baseline
+    # would record a version as reported that chat never heard of.
+    loaded = copy.deepcopy(ledger)
     SCRIPT_BROKER = broker
     try:
         roster = broker.projects()
         lines, gaps = script_sweep(ledger, roster, now)
     except Exception as exc:  # noqa: BLE001 - one plain line to chat, never a traceback
         failure = f"{type(exc).__name__}: {exc}" if not isinstance(exc, RuntimeError) else str(exc)
-        lines, gaps = [FAILED_TICK_LINE.format(reason=failure_reason(exc), next=next_attempt(needs_admin(exc)))], []
+        ledger = loaded
+        reason = failure_reason(exc)
+        # Said once while it stands, keyed on its kind, as the Hermes tick's marker is.
+        said = announced(ledger).get(SCRIPT_ANNOUNCED_FAILURE_KEY) == reason
+        lines = [] if said else [FAILED_TICK_LINE.format(reason=reason, next=next_attempt(needs_admin(exc)))]
+        announced(ledger)[SCRIPT_ANNOUNCED_FAILURE_KEY] = reason
+        gaps = []
+    else:
+        if announced(ledger).pop(SCRIPT_ANNOUNCED_FAILURE_KEY, None):
+            lines.insert(0, RECOVERED_LINE)
     finally:
         SCRIPT_BROKER = None
     if not dry_run:
