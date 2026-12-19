@@ -17,7 +17,8 @@ WHAT IT CHECKS, for a CREATE or UPDATE of an AgentProfile named `fleet-audit` in
 namespace, by anyone:
   1. spec.parameters names dry_run and may also name report_only, neither required, and no
      other parameter;
-  2. no spec.clusterRef;
+  2. no spec.clusterRef or spec.targetShape, and spec.yieldToPinned absent or
+     false: the profile takes no target and hands no task on;
   3. spec.repositoryReads and spec.scriptsOnly are absent or false, and spec.tools and
      spec.scripts absent or empty. spec.delegates may be true or false: the profile delegates
      by design;
@@ -91,8 +92,10 @@ spec:
         variables.parameters.exists(p, p.name == 'dry_run')
       message: "the fleet-audit AgentProfile's parameters must be dry_run and optionally report_only, neither required"
       reason: Forbidden
-    - expression: "!has(object.spec.clusterRef)"
-      message: "the fleet-audit AgentProfile must not be pinned to a cluster"
+    - expression: >-
+        !has(object.spec.clusterRef) && !has(object.spec.targetShape) &&
+        (!has(object.spec.yieldToPinned) || object.spec.yieldToPinned == false)
+      message: "the fleet-audit AgentProfile must not be pinned to a cluster, take a namespace target, or yield to a pinned profile"
       reason: Forbidden
     - expression: >-
         (!has(object.spec.repositoryReads) || object.spec.repositoryReads == false) &&

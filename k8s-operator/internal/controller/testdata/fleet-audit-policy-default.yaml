@@ -44,8 +44,10 @@ spec:
         variables.parameters.exists(p, p.name == 'dry_run')
       message: "the fleet-audit AgentProfile's parameters must be dry_run and optionally report_only, neither required"
       reason: Forbidden
-    - expression: "!has(object.spec.clusterRef)"
-      message: "the fleet-audit AgentProfile must not be pinned to a cluster"
+    - expression: >-
+        !has(object.spec.clusterRef) && !has(object.spec.targetShape) &&
+        (!has(object.spec.yieldToPinned) || object.spec.yieldToPinned == false)
+      message: "the fleet-audit AgentProfile must not be pinned to a cluster, take a namespace target, or yield to a pinned profile"
       reason: Forbidden
     - expression: >-
         (!has(object.spec.repositoryReads) || object.spec.repositoryReads == false) &&

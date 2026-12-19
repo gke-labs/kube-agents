@@ -229,6 +229,7 @@ func fleetAuditPolicyCasesFor(t *testing.T, policyFile, profileFile string) {
 			p.Spec.Parameters = append(p.Spec.Parameters, agentv1alpha1.AgentProfileParameter{Name: "report_only", Required: true})
 		}},
 		{"a clusterRef", fleetAuditClusterRefRefusal, withClusterRef},
+		{"yieldToPinned", fleetAuditClusterRefRefusal, func(p *agentv1alpha1.AgentProfile) { p.Spec.YieldToPinned = true }},
 		{"a tools image", fleetAuditWideningRefusal, func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "py", Image: "registry.example/tools:1"}}
 		}},
