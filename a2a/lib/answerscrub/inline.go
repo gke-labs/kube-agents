@@ -969,7 +969,10 @@ var gluedKeys = []string{"password", "passwd", "passphrase", "apikey", "secret",
 // sign, or a separator follows it), or that a quote or a backslash cuts
 // short, is not taken, so the next pair, or another quoted value, stays for
 // the rules to read; nor is a quoted value, whose opening and closing quotes
-// a forward read can't tell apart, or a value on another line. It reads
+// a forward read can't tell apart, or a value on another line. The token
+// also ends at a joiner (a comma, a semicolon or an ampersand), so a pair
+// joined on after it stays for the rules; it has no other length bound, so
+// a long word (a URL, a path) after a glued key is masked whole. It reads
 // only the run's last bytes and the token, so each run costs time linear in
 // what it reads.
 func gluedKeyValueEnd(out string, bracket, end int) int {
@@ -990,7 +993,7 @@ func gluedKeyValueEnd(out string, bracket, end int) int {
 	}
 	j := skipBlanks(out, i+n)
 	v := j
-	for v < len(out) && !strings.ContainsRune(" \t\r\n\"'`:=\\", rune(out[v])) {
+	for v < len(out) && !strings.ContainsRune(" \t\r\n\"'`:=\\,;&", rune(out[v])) {
 		v++
 	}
 	// A token cut short by a quote or a backslash may be part of another
