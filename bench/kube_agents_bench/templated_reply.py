@@ -32,10 +32,12 @@ What is searched (``from``):
   rejoined as the gateway split them, then the opening's answer. Any of that
   text can match, the agent's own words included.
 - ``card``: only the gateway's own laid-out messages in the window that are
-  not the task's answer (:func:`card_texts`): each such chat message's text,
-  the replies its gateway-owned buttons send (``gateway: true``, a mark only
-  the gateway sets), and, after a gateway-owned chat message, the text card
-  the door posted in its place. The inject door draws no buttons, so a
+  not the task's answer (:func:`card_texts`). A chat message counts only when
+  it carries a gateway-owned button (``gateway: true``, a mark only the
+  gateway sets); a laid-out chat built from the agent's words (a question, an
+  artifact notice, a notify) has none and adds nothing. For each that counts:
+  its text, the replies its gateway-owned buttons send, and the text card the
+  door posted in its place. The inject door draws no buttons, so a
   confirm card is recorded as its chat entry (headline, fields, expiry, the
   buttons carrying ``Confirm proposal <id>``) and then the gateway's text
   card, a plain post that repeats that text and adds ``To confirm, reply
@@ -238,22 +240,26 @@ def _gateway_replies(chat: Any) -> list[str]:
 def card_texts(fold: Any) -> list[str]:
     """The window's gateway-laid-out text that ``from: card`` searches.
 
-    For each chat entry in the window that is not the task's answer: its text,
-    then the replies of its gateway-owned buttons. After a chat entry with any
-    gateway-owned button, the next post (by sequence) is the text card the
-    door posted in its place when it starts with the chat entry's text; it is
-    taken as posted, before any edit settles the card.
+    Only chat entries in the window that are not the task's answer and carry
+    at least one gateway-owned button count; a laid-out chat the agent's words
+    built (a question, an artifact notice, a notify) has none and contributes
+    nothing. For each that counts: its text, then the replies of its
+    gateway-owned buttons, then the next post (by sequence) when it starts
+    with the chat entry's text. That post is the text card the door posted in
+    its place, taken as posted, before any edit settles the card.
     """
     posts = sorted((p for p in getattr(fold, "posts", []) if isinstance(p.get("seq"), int)), key=lambda p: p["seq"])
     out: list[str] = []
     for chat in getattr(fold, "chats", []):
         if not chat.get("inWindow") or str(chat.get("answerTo") or ""):
             continue
-        text = str(chat.get("text") or "")
         replies = _gateway_replies(chat.get("chat"))
+        if not replies:
+            continue
+        text = str(chat.get("text") or "")
         out.append(text)
         out.extend(replies)
-        if not replies or not text:
+        if not text:
             continue
         following = next((p for p in posts if p["seq"] > chat.get("seq", -1)), None)
         if following and following.get("inWindow") and str(following.get("text") or "").startswith(text):

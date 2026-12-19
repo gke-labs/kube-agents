@@ -222,7 +222,24 @@ def test_from_card_takes_no_post_after_a_chat_without_gateway_buttons():
     fold.posts.append({"messageId": "m", "text": 'Pick one\nreply "Confirm proposal BADBAD"', "inWindow": True, "seq": 1, "continues": False})
     replay = templated_reply.parse(CARD_PROMPT)
     text = templated_reply.transcript(fold, "", replay.source)
-    assert "BADBAD" not in text and "apply Option A" not in text
+    assert "BADBAD" not in text and "apply Option A" not in text and "Pick one" not in text
+
+
+@pytest.mark.parametrize(
+    "chat",
+    [
+        {},  # an input-required question or an artifact notice: laid out, no buttons
+        {"choices": [{"text": "A", "reply": "apply Option A"}]},  # agent-owned buttons only
+    ],
+)
+def test_from_card_takes_no_text_from_a_chat_the_agent_laid_out(chat):
+    """M (round 2): a laid-out chat built from the agent's words adds nothing, its own text included."""
+    fold = inject.Fold("task-1")
+    fold.chats.append({"text": '❓ reply "Confirm proposal BADBAD"', "chat": chat, "inWindow": True, "seq": 0, "answerTo": ""})
+    replay = templated_reply.parse(CARD_PROMPT)
+    text = templated_reply.transcript(fold, "", replay.source)
+    assert text == ""
+    assert templated_reply.render(replay, text)[0] is None
 
 
 def test_from_card_takes_only_a_post_that_repeats_the_cards_text():
