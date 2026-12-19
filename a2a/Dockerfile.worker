@@ -349,6 +349,30 @@ RUN cd /opt/kube-agents/scripts/helpers \
     && test "$(stat -c '%U %a' sa_role_watch.py)" = 'root 755' \
     && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import sa_role_watch, report_status, credential_proxy_client, gitops_workspace, repo_ref" \
     && PYTHONDONTWRITEBYTECODE=1 ./sa_role_watch.py --help | grep -q -- --dry-run
+# upgrade_readiness_watch.py the same way (#5622): it reads the broker's
+# upgrade-readiness routes for its roster and version table, keeps its ledger
+# in the store, and grades the table with the fleet-upgrade-verification report
+# script in its own process (fleet_upgrade_report.py, beside the readiness
+# modules above, which it imports from there), whose commands it answers from
+# the routes and refuses otherwise. Its module-level imports sit flat beside it;
+# none of them runs a sandbox or a gcloud in script mode.
+# tests/test_worker_upgrade_readiness_watch.py holds the lists to their sources.
+COPY --chmod=0755 agents/platform/scripts/upgrade_readiness_watch.py /opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py
+COPY --chmod=0644 agents/platform/scripts/cron_schedule.py \
+     agents/platform/scripts/fleet_scope_args.py \
+     agents/platform/scripts/fleet_scope_targets.py \
+     agents/platform/scripts/sandbox_exec.py \
+     agents/platform/scripts/script_log.py \
+     agents/platform/scripts/collector_run.py \
+     /opt/kube-agents/scripts/helpers/
+COPY --chmod=0644 agents/platform/skills/fleet-upgrade-verification/scripts/fleet_upgrade_report.py \
+     /opt/kube-agents/fleet-upgrade-verification/scripts/
+RUN cd /opt/kube-agents/scripts/helpers \
+    && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' upgrade_readiness_watch.py \
+    && test "$(head -n 1 upgrade_readiness_watch.py)" = '#!/usr/bin/python3 -sE' \
+    && test "$(stat -c '%U %a' upgrade_readiness_watch.py)" = 'root 755' \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import upgrade_readiness_watch as w, report_status, credential_proxy_client; assert w.report_module().__file__.startswith(w.WORKER_SKILL_SCRIPTS_DIR)" \
+    && PYTHONDONTWRITEBYTECODE=1 ./upgrade_readiness_watch.py --help | grep -q -- --dry-run
 # git for that skill's local half: the working copy `clone` unpacks from a
 # bundle, and `commit` and `publish` on it. It holds no credential; the profile
 # namespace's NetworkPolicy bounds the pod's egress. deploy/shared/worker-gitconfig,

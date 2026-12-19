@@ -215,7 +215,7 @@ func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Prompt:                upgradeRetroCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
-	}, feedbackPromptRow(agent), memoryDreamRow(agent)}
+	}, feedbackPromptRow(agent), memoryDreamRow(agent), upgradeReadinessWatchRow()}
 }
 
 func ptrInt64(v int64) *int64 { return &v }

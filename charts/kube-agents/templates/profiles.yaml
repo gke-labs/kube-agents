@@ -201,7 +201,7 @@ as script-run tasks, one script from spec.scripts per task, with no model turn.
 Its persona is agents/helpers/persona, published as the persona-helpers image,
 which grants no tools. Each helper's port adds its script to the worker image
 and its entry here, with the schedule that runs it (sa-role-watch's schedule
-comes with a later change). scriptsOnly is always set, so the gateway
+comes with a later change; upgrade-readiness-watch runs as a canary row). scriptsOnly is always set, so the gateway
 refuses a prompt task (a chat turn, a delegation, a schedule's prompt run). It
 takes no target; its parameters are the persona's non-target set. Off by
 default.
@@ -350,6 +350,9 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
     - name: sa-role-watch
       path: /opt/kube-agents/scripts/helpers/sa_role_watch.py
       timeoutSeconds: 600
+    - name: upgrade-readiness-watch
+      path: /opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py
+      timeoutSeconds: 1200
   {{- include "kube-agents.helpersProfileTail" $hp }}
 {{- end }}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpersCluster .Values.profiles.helpersCluster.enabled }}
