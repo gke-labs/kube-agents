@@ -214,7 +214,8 @@ func withProfileReleases(t *testing.T, this, marker, profiles, migrated string) 
 	hermesCronMarkerSince, hermesCronProfilesSince, hermesCronMigratedSince = marker, profiles, migrated
 }
 
-// Version 2 is written only from the release whose agent reads it; a
+// Version 2 is written only from the release after the one whose agent reads
+// it (an older pod may still run in that one); a
 // migrated job is marked only when the release before already fired migrated
 // schedules, read the profiles map and honoured the mark.
 func TestTheProfilesMapAndItsMarksWaitForTheirReleases(t *testing.T) {

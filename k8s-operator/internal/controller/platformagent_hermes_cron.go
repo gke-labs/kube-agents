@@ -661,11 +661,14 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		// stays the reason, with the failed write added: fixing the image
 		// comes first.
 		should := "no job"
-		if len(yield) > 0 {
+		n := hermesCronProfileIDs(profiles)
+		switch {
+		case len(yield) > 0 && n > 0:
+			should = namedList(yield) + fmt.Sprintf(", and %d migrated jobs under their profiles", n)
+		case len(yield) > 0:
 			should = namedList(yield)
-		}
-		if n := hermesCronProfileIDs(profiles); n > 0 {
-			should += fmt.Sprintf(", and %d migrated jobs under their profiles", n)
+		case n > 0:
+			should = fmt.Sprintf("%d migrated jobs under their profiles", n)
 		}
 		reason := reasonHermesCronYieldNotApplied
 		msg := fmt.Sprintf("the yield list can't be updated (%v); the agent may still skip a job whose built-in AgentSchedule was lost; it should yield exactly: %s", err, should)
