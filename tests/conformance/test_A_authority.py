@@ -4167,6 +4167,29 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual(200, status, body)
         self.assertEqual({"bindings": [{"role": "roles/owner", "members": [f"serviceAccount:{agent_gsa}"]}]}, body)
 
+    def test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships(self) -> None:
+        # #5622: the broker's sa-role-watch and upgrade-readiness watch routes
+        # trust the helpers profile's script entries, which only the
+        # kube-agents-helpers-script-paths admission policy holds. The chart
+        # sets each route switch on the broker exactly where it renders that
+        # policy, so with admission policies off neither the policy nor a
+        # switch is in the render, and the routes refuse every caller.
+        switches = ("CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES", "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES")
+        for sets, ships in (((), True), (("admissionPolicy.enabled=false",), False)):
+            with self.subTest(sets=sets):
+                docs = h.helm_rendered(*sets)
+                policy = [d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy" and d["metadata"]["name"] == "kube-agents-helpers-script-paths"]
+                agents = [d for d in docs if d.get("kind") == "PlatformAgent"]
+                self.assertEqual(1, len(agents))
+                env = {e["name"]: e.get("value") for e in (agents[0]["spec"].get("deployment") or {}).get("env") or []}
+                self.assertEqual(1 if ships else 0, len(policy))
+                for name in switches:
+                    self.assertEqual("1" if ships else None, env.get(name), name)
+                if ships:
+                    pinned = next(v["expression"] for v in policy[0]["spec"]["variables"] if v["name"] == "pinned")
+                    self.assertIn("'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'", pinned)
+                    self.assertIn("'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py'", pinned)
+
     def test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone(self) -> None:
         # #5622: a report credential also reaches the broker's two
         # upgrade-readiness watch reads, but only for a built-in run whose

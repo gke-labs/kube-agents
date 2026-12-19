@@ -1713,6 +1713,26 @@ MUTATIONS: list[Mutation] = [
         "task that only needed the install's own accounts",
     ),
     Mutation(
+        "A3-upgrade-readiness-watch-switch-always-rendered",
+        "charts/kube-agents/templates/platform-agent-cr.yaml",
+        ('    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n    {{- end }}\n',
+         '    {{- end }}\n    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n'),
+        "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
+        "set the watch's switch on every install, since the gate checks the "
+        "claim anyway -- until an install with no admission pin lets a "
+        "repointed helpers entry carry the version reads",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-path-unpinned",
+        "charts/kube-agents/templates/helpers-script-paths-admission-policy.yaml",
+        ("         'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}\n",
+         "        }\n"),
+        "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
+        "leave the watch's entry unpinned until the image ships the script -- "
+        "until a helpers entry by that name points at any file and still "
+        "reaches the broker's version reads",
+    ),
+    Mutation(
         "A3-upgrade-readiness-watch-switch-ignored",
         "agents/platform/scripts/credential_proxy.py",
         ("    if not upgrade_readiness_watch_routes_on():\n        return False\n",
