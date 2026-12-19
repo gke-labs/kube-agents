@@ -446,7 +446,7 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
             "authentication of any kind",
         )
 
-    def test_A3_the_findings_key_opens_the_findings_routes_alone(self) -> None:
+    def test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone(self) -> None:
         """The findings key reaches no route but the ten under /v1/findings, and the events key only GET /v1/events.
 
         The findings key is the key the planned findings listener in
@@ -508,8 +508,8 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         self.assertIn("if not expected:", events_check)
         self.assertIn("findings_key.matches_events(_presented_api_key(authorization, x_api_key), expected)", events_check)
 
-    def test_A3_no_findings_key_derives_from_an_empty_key(self) -> None:
-        """The three rules of the derived findings key, on the functions Session KV calls.
+    def test_A3_no_findings_or_events_key_derives_from_an_empty_key(self) -> None:
+        """The three rules of the derived findings and events keys, on the functions Session KV calls.
 
         The findings key is stored nowhere: it is derived from the session-KV
         key. A key derived from an empty value is one anyone can compute, so
@@ -551,7 +551,7 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         self.assertFalse(module.matches_events(key, key))
         self.assertFalse(module.matches(events, key))
 
-    def test_A3_the_findings_listener_forwards_the_findings_routes_alone(self) -> None:
+    def test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone(self) -> None:
         """The findings listener's allowlist is the ten findings routes and the events read of Session KV, no other.
 
         The listener forwards with the findings key. Its allowlist (`ROUTES`)

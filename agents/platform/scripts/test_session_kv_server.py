@@ -10606,12 +10606,11 @@ class TestEventsRead(unittest.TestCase):
                 self.assertEqual(self._get(since=self._ago(hours=1), since_id=bad).status_code, 400)
 
     def test_the_rows_carry_what_the_recap_reads_and_the_id(self):
-        drift = self._row("drift", reason=session_kv_server.DRIFT_LEDGER_REASON)
         failed = self._row("failed")
         session_kv_server.mark_delivery_failed(failed, "chat post failed")
         folded = self._row("folded", duplicate_of=failed)
         page = self._get(since=self._ago(hours=1)).json()
-        self.assertEqual([event["id"] for event in page["events"]], [drift, failed, folded])
+        self.assertEqual([event["id"] for event in page["events"]], [failed, folded])
         for event in page["events"]:
             self.assertEqual(set(event), self.COLUMNS)
         by_id = {event["id"]: event for event in page["events"]}
@@ -10624,8 +10623,23 @@ class TestEventsRead(unittest.TestCase):
             {"cluster": "gke-1", "namespace": "prod", "workload": "failed", "object_kind": "Pod", "occurrences": 2, "excluded": 0},
         )
         self.assertRegex(by_id[failed]["created_at"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
-        # The drift row is served: the recap leaves it out itself.
-        self.assertEqual(by_id[drift]["reason"], session_kv_server.DRIFT_LEDGER_REASON)
+
+    def test_drift_and_stall_rows_are_not_served(self):
+        """The recap leaves them out (eod_report_generator.load_intercepted_events), so the key reads none of them."""
+        before = self._row("before")
+        self._row("drift", reason=session_kv_server.DRIFT_LEDGER_REASON)
+        self._row("stall", reason=session_kv_server.STALL_LEDGER_REASON)
+        after = self._row("after")
+        page = self._get(since=self._ago(hours=1)).json()
+        self.assertEqual([event["id"] for event in page["events"]], [before, after])
+        self.assertEqual(page["next_since_id"], after)
+        # Paging over them still sees each served row once.
+        first = self._get(since=self._ago(hours=1), limit=1).json()
+        rest = self._get(since=self._ago(hours=1), since_id=first["next_since_id"], limit=1).json()
+        self.assertEqual(
+            ([e["id"] for e in first["events"]], first["truncated"], [e["id"] for e in rest["events"]], rest["truncated"]),
+            ([before], True, [after], False),
+        )
 
     def test_paging_with_since_id_returns_each_row_of_the_window_once_oldest_first(self):
         self._row("too-old", hours_ago=30)
@@ -10672,26 +10686,32 @@ class TestEventsRead(unittest.TestCase):
 
     def test_the_window_is_read_through_the_created_at_index(self):
         with closing_db() as conn:
-            plan = conn.execute("EXPLAIN QUERY PLAN " + session_kv_server._EVENTS_READ_SQL, (None, None, None)).fetchall()
+            plan = conn.execute("EXPLAIN QUERY PLAN " + session_kv_server._EVENTS_READ_SQL, (None,) * 5).fetchall()
         details = " ".join(str(row[-1]) for row in plan)
         self.assertIn("USING INDEX idx_intercepted_events_created_at (created_at>?)", details)
         self.assertNotIn("SCAN intercepted_events", details)
 
-    def _old_ledger(self, columns):
-        """A ledger of an earlier shape, with the window's index, as the route would find it."""
+    def _old_ledger(self, columns, index_column="created_at"):
+        """A ledger of an earlier shape, as the route would find it: with the window's index unless
+        `index_column` is None (it can stand on another column when the table has no `created_at`),
+        and no table at all when `columns` is empty."""
         from contextlib import closing
 
         path = Path(tempfile.mkdtemp()) / "old.db"
         self.addCleanup(shutil.rmtree, path.parent, True)
         with closing(sqlite3.connect(path)) as conn:
-            conn.execute(f"CREATE TABLE intercepted_events ({', '.join(columns)})")
-            conn.execute("CREATE INDEX idx_intercepted_events_created_at ON intercepted_events (created_at)")
-            names = [column.split()[0] for column in columns if column.split()[0] != "id"]
-            values = {"created_at": self._ago(minutes=5), "occurrences": 1, "notified": 0}
-            conn.execute(
-                f"INSERT INTO intercepted_events ({', '.join(names)}) VALUES ({', '.join('?' * len(names))})",
-                [values.get(name, f"{name}-value") for name in names],
-            )
+            if not columns:
+                conn.execute("CREATE TABLE other (id INTEGER)")
+            else:
+                conn.execute(f"CREATE TABLE intercepted_events ({', '.join(columns)})")
+                if index_column:
+                    conn.execute(f"CREATE INDEX idx_intercepted_events_created_at ON intercepted_events ({index_column})")
+                names = [column.split()[0] for column in columns if column.split()[0] != "id"]
+                values = {"created_at": self._ago(minutes=5), "occurrences": 1, "notified": 0}
+                conn.execute(
+                    f"INSERT INTO intercepted_events ({', '.join(names)}) VALUES ({', '.join('?' * len(names))})",
+                    [values.get(name, f"{name}-value") for name in names],
+                )
             conn.commit()
         patcher = patch.object(session_kv_server, "SESSION_KV_DB_PATH", str(path))
         patcher.start()
@@ -10719,6 +10739,33 @@ class TestEventsRead(unittest.TestCase):
                 response = self._get(since=self._ago(hours=1))
                 self.assertEqual(response.status_code, 503)
                 self.assertIn(missing, response.json()["detail"])
+
+    def test_a_ledger_the_statement_cannot_read_is_a_503_with_no_sql_in_it(self):
+        """No table, no window index, or no column the statement names: a 503, never a 500."""
+        without = lambda name: [column for column in self.OLD_COLUMNS if not column.startswith(name + " ")]  # noqa: E731
+        cases = {
+            "no table": ([], "created_at"),
+            "no index": (self.OLD_COLUMNS, None),
+            "no id": (without("id"), "created_at"),
+            "no created_at": (without("created_at"), "cluster"),
+            "no reason": (without("reason"), "created_at"),
+        }
+        self.assertIn("id", session_kv_server.EVENTS_READ_REQUIRED_COLUMNS)
+        self.assertIn("created_at", session_kv_server.EVENTS_READ_REQUIRED_COLUMNS)
+        for case, (columns, index_column) in cases.items():
+            with self.subTest(case=case):
+                self._old_ledger(columns, index_column)
+                with self.assertLogs(session_kv_server.logger, level="WARNING"):
+                    response = self._get(since=self._ago(hours=1))
+                self.assertEqual(
+                    (response.status_code, response.json()), (503, {"detail": session_kv_server.EVENTS_READ_UNREADABLE_DETAIL})
+                )
+
+    def test_no_ledger_file_is_a_503(self):
+        with patch.object(session_kv_server, "SESSION_KV_DB_PATH", str(Path(tempfile.gettempdir()) / f"absent-{uuid.uuid4()}.db")):
+            with self.assertLogs(session_kv_server.logger, level="WARNING"):
+                response = self._get(since=self._ago(hours=1))
+        self.assertEqual(response.status_code, 503)
 
 
 class TestTaskWorkerStepsFeed(unittest.TestCase):

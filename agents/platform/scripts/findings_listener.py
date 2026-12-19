@@ -31,9 +31,10 @@ Nothing of the caller's request goes to Session KV but the method, the path
 and query that the allowlist admits, and the body. A 401 of Session KV means
 the keys do not fit (the two containers can be of two releases): the
 listener answers 502 and does not try another key. A Session KV of a release
-without the events read answers it 404, which goes back as it is. Each other answer of
-Session KV goes back as it is. That includes a 503, which Session KV gives
-when its key is unset and when the findings queue is busy.
+without the events read answers it 404, which goes back as it is. Each other
+answer of Session KV goes back as it is. That includes a 503, which Session KV
+gives when its key is unset, when the findings queue is busy, and when the
+events ledger cannot be read.
 
 The operator does not set the listener's switch (FINDINGS_LISTENER_ENABLED)
 and reserves its name. No pod has a token of the listener's audience, so a
@@ -89,7 +90,12 @@ EVENTS_PREFIX = "/v1/events"
 # It has no "%" and no "/", so a segment that passes has one reading.
 SEGMENT_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?\Z")
 BODY_MAX_BYTES = 1 << 20
-# One list answer is at most findings_queue.MAX_LIST_LIMIT rows.
+# One list answer is at most findings_queue.MAX_LIST_LIMIT rows, and one
+# events answer at most session_kv_server.EVENTS_READ_MAX_LIMIT (500) ledger
+# rows, whose longest fields are cut at write (the message at
+# LEDGER_MESSAGE_MAX_CHARS, 512 by default; a delivery error at 500), about
+# 5 KiB a row at worst in UTF-8, so under 3 MiB. A page over the cap (a
+# raised message limit) is a 502, and a smaller `limit` reads it.
 ANSWER_MAX_BYTES = 8 << 20
 QUERY_MAX_BYTES = 2048
 FORWARD_TIMEOUT_SECONDS = 15.0

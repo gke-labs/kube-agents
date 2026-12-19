@@ -17,7 +17,8 @@ limitations under the License.
 package controller
 
 // The findings listener: the broker's door to the findings routes of Session
-// KV (docs/designs/platform-as-profile-state-homes.md, question 2).
+// KV (docs/designs/platform-as-profile-state-homes.md, question 2), and to its
+// read of the events ledger (GET /v1/events), each with a key of its own.
 //
 // The image holds the listener (agents/platform/scripts/findings_listener.py)
 // and its start (start_findings_listener in start-services.sh), which runs it
