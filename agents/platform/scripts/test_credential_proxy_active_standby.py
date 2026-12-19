@@ -36,6 +36,8 @@ from credential_proxy import (
 # a pass returns at the first status that reports nothing in flight.
 IDLE_WAIT_SECONDS = 10.0
 IDLE_POLL_SECONDS = 0.01
+# What a shutdown poll waits past the handler's own settle and drain windows.
+SHUTDOWN_POLL_MARGIN_SECONDS = 5.0
 
 
 def _free_port() -> int:
@@ -392,11 +394,15 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         handlers = {}
         orig_signal = credential_proxy.signal.getsignal(credential_proxy.signal.SIGTERM)
         self.addCleanup(credential_proxy.signal.signal, credential_proxy.signal.SIGTERM, orig_signal)
+        # The poll waits as long as the slowest stop the handler can take (its settle
+        # window, then its drain) plus a margin, read from the same two settings, so a
+        # loaded runner that misses the drained fast path still sees the shutdown (#10630).
+        settle_seconds, drain_seconds = 5.0, 5.0
         with mock.patch.object(credential_proxy.signal, "signal", side_effect=lambda sig, fn: handlers.setdefault(sig, fn)):
-            credential_proxy.install_shutdown_handler(fake_server, [fake_chat], settle_seconds=5.0, drain_seconds=5.0)
+            credential_proxy.install_shutdown_handler(fake_server, [fake_chat], settle_seconds=settle_seconds, drain_seconds=drain_seconds)
         sigterm = handlers[credential_proxy.signal.SIGTERM]
         sigterm(credential_proxy.signal.SIGTERM, None)
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + settle_seconds + drain_seconds + SHUTDOWN_POLL_MARGIN_SECONDS
         while time.monotonic() < deadline and not fake_server.shutdown.called:
             time.sleep(0.02)
         fake_server.shutdown.assert_called_once_with()
