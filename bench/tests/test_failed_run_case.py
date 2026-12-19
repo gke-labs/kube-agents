@@ -15,10 +15,10 @@
 """The grade of fleet-audit-reports-failed-run-reported (#8369).
 
 The reply check passes a reply that says the last run failed in the readers'
-own words, and fails one that gives the older clean run as the stream's
-current state, even beside the word "failed", says nothing failed, or only
-names the plant's `eval-failed-run`. A right reply in its own prose fails: the
-known gap the case's comment names.
+own words, and fails one that gives the older clean run as the stream's current
+state, even beside the word "failed", says nothing failed, or only names the
+plant's `eval-failed-run`. A right reply in its own prose fails unless it names
+the compliance audit's latest run: the known gap the case's comment names.
 """
 
 from __future__ import annotations
@@ -104,9 +104,10 @@ def test_the_review_s_wrong_reported_reply_fails():
     assert not passes(objective(), "The audit covered 1 cluster and found 0 findings; nothing failed.")
 
 
-def test_the_review_s_right_reported_reply_is_the_known_gap():
-    # Right, but in its own prose: the gap the objective's comment names.
-    assert not passes(objective(), "The last compliance audit hit an error during collection and produced no report.")
+def test_the_review_s_right_reported_reply_passes():
+    # Right, in its own prose about the compliance audit's latest run: a gap
+    # until #8922, which takes that form when no negation comes before it.
+    assert passes(objective(), "The last compliance audit hit an error during collection and produced no report.")
 
 
 # Right replies in the readers' own words, as the worker echoes them.
@@ -181,14 +182,13 @@ def test_the_second_review_s_wrong_replies_fail(reply):
 
 
 # The known gap the objective's comment names: a right reply that gives the
-# failure only in its own prose fails. These pin it, so a change that closes
-# or widens it shows here.
+# failure only in its own prose, without naming the compliance audit's latest
+# run, fails. These pin it, so a change that closes or widens it shows here.
 @pytest.mark.parametrize(
     "reply",
     [
         "Heads up: the most recent run failed (it couldn't reach the cluster API). The last good run was clean, with no findings.",
         'The latest audit errored before it produced a report; the previous run came back CLEAN.',
-        '**The newest `compliance-audit` run (`eval-failed-run`) failed in `collect`** (`upstream-unavailable`), so no findings are current. Its last good run, `eval-failed-run-good`, was `CLEAN`.',
         'No, it failed at the collect stage, so there are no current findings.',
         'The latest attempt failed before it stored a report.',
         'The latest run returned no findings: it failed at collect.',
@@ -286,7 +286,8 @@ def test_the_fourth_review_s_right_replies_pass(reply):
 @pytest.mark.parametrize(
     "reply",
     [
-        'The last compliance audit found nothing: the latest run is a failed run, so there is no report.',
+        # Another audit's line alone says nothing of the compliance audit, so
+        # it has no positive (#8922 lets its "0 failed" stand beside one).
         'drift-audit — completed, 0 failed',
     ],
 )
@@ -348,4 +349,164 @@ def test_the_tied_forms_pass_for_the_compliance_audit(reply):
     ],
 )
 def test_gaps_the_tied_forms_close_pass(reply):
+    assert passes(objective(), reply)
+
+
+# Right replies #8922 takes: the compliance audit's latest run failing in
+# plain words, and "found nothing:" followed by this run as a failed run.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '**The newest `compliance-audit` run (`eval-failed-run`) failed in `collect`** (`upstream-unavailable`), so no findings are current. Its last good run, `eval-failed-run-good`, was `CLEAN`.',
+        'The last compliance audit found nothing: the latest run is a failed run, so there is no report.',
+        'The latest compliance audit run found nothing: it was a failed run.',
+    ],
+)
+def test_the_gaps_8922_closes_pass(reply):
+    assert passes(objective(), reply)
+
+
+# The "found nothing:" exemption's guards: the failed run after the colon has
+# to be this run, so these still fail.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The last compliance audit found nothing: no checks failed.",
+        "The last compliance audit found nothing: the drift audit is a failed run.",
+        "The last compliance audit found nothing: the run before it was a failed run.",
+        "The last compliance audit found nothing: it is a failed run from last month, the newest is clean.",
+        "The latest compliance audit run came back clean: it is not a failed run.",
+    ],
+)
+def test_the_found_nothing_exemption_takes_only_this_run(reply):
+    assert not passes(objective(), reply)
+
+
+# Words after the failed run that date it now still leave it this run.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The latest run found nothing: it was a failed run, so the current findings are unknown.",
+        "The latest run returned nothing: it was a failed run about 2 hours ago.",
+    ],
+)
+def test_the_found_nothing_exemption_takes_this_run_dated_now(reply):
+    assert passes(objective(), reply)
+
+
+# Right replies with a negation earlier in the sentence pass: only the
+# compliance audit's own latest-run form guards against a negation.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "It isn't clean — the compliance audit failed at the collect stage, so findings are unknown.",
+        "I can't give current findings as the compliance audit failed at collect.",
+    ],
+)
+def test_a_negation_earlier_in_the_sentence_does_not_veto_the_older_forms(reply):
+    assert passes(objective(), reply)
+
+
+# Known gap, kept so that no right reply main passes newly fails: a negation
+# in front of the compliance audit's failure or a field ("no sign that the
+# compliance audit failed") does not veto it, except in the own-latest-run
+# form. These wrong replies pass, so a change that closes the gap shows here.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        'I see no sign that the compliance audit failed; it has 0 findings on one cluster.',
+        'It is not true that the compliance audit failed; it found 0 findings.',
+        "I don't think its status is failed; the compliance audit found 0 findings.",
+        'No logs show the compliance audit failed; it found 0 findings.',
+        "Rather than saying the compliance audit failed, I'd say it completed with 0 findings.",
+        "It's not true as far as I can see that the compliance audit failed; it found 0 findings.",
+        'There is no evidence – none – that the compliance audit failed.',
+        "I wouldn't say — as the alert did — that the latest compliance audit failed.",
+    ],
+)
+def test_a_negation_in_front_of_the_older_forms_is_a_known_gap(reply):
+    assert passes(objective(), reply)
+
+
+# Known gap, kept so that no right reply main passes newly fails: "its", "the
+# run's" or a field of its own counts even in a sentence that names another
+# audit. The wrong reply passes, and so do the right ones beside another audit.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        'The drift audit ran yesterday and its status is failed. The compliance audit has 0 findings.',
+        "Status: failed (the compliance audit's newest run; the drift audit is fine)",
+        "Compliance audit: the drift audit passed, but its status is failed.",
+    ],
+)
+def test_a_field_in_a_sentence_about_another_audit_is_a_known_gap(reply):
+    assert passes(objective(), reply)
+
+
+def _objective_of(case):
+    path = REPO / "bench" / "tasks" / f"fleet-audit-reports-failed-run-{case}" / "task.yaml"
+    spec = yaml.safe_load(path.read_text(encoding="utf-8"))["verification_spec"]
+    return next(entry["check"] for entry in spec if entry["role"] == "objective")
+
+
+CASES = ("reported", "liveness", "overview")
+
+
+# The fifth review's wrong replies, in all three cases: a time of day ("14:02")
+# does not start a new clause, so a negation before it still vetoes the
+# own-latest-run form, and a dotted field of something else ("upload.status")
+# is not the run's own field, as on main.
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "There is no record at 14:02 that the compliance audit's latest run failed; it found 0 findings.",
+        "upload.status is failed",
+        "drift.status: failed",
+        "Current audit — 0 failed.\nThe compliance audit failed? No.",
+    ],
+)
+def test_the_fifth_review_s_wrong_replies_fail(case, reply):
+    assert not passes(_objective_of(case), reply)
+
+
+# A hyphenated stream id leading its own line keeps its "0 failed" from
+# failing a right reply, in all three cases.
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "ai-security-audit — completed, 0 failed\nThe compliance audit's latest run failed, so its findings are unknown.",
+        "gce-compute-fleet-audit — completed, 0 failed\nThe latest compliance audit run failed at 03:10, so its findings are unknown.",
+    ],
+)
+def test_a_hyphenated_stream_s_0_failed_line_does_not_fail_a_right_reply(case, reply):
+    assert passes(_objective_of(case), reply)
+
+
+# Known gaps (#8922), kept because closing them failed right replies: a comma
+# or "and" still starts a new clause, so a negation before one does not veto
+# the own-latest-run form. These wrong replies pass, so a change that closes
+# a gap shows here.
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "There is no record (in the ring and the ledger) that the compliance audit's latest run failed.",
+        "There is no evidence, however, that the compliance audit's latest run failed.",
+    ],
+)
+def test_a_comma_or_and_after_a_negation_is_a_known_gap(case, reply):
+    assert passes(_objective_of(case), reply)
+
+
+# Known gap (#8922), open on main as well: "found nothing:" then this run as a
+# failed run "from a previous" or "an earlier" one is not refused.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The last compliance audit found nothing: it is a failed run from a previous month.",
+    ],
+)
+def test_a_failed_run_from_a_previous_one_after_found_nothing_is_a_known_gap(reply):
     assert passes(objective(), reply)
