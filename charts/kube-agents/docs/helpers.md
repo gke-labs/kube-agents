@@ -130,10 +130,12 @@ _before the define, above:_ `{{- define "kube-agents.helpersScriptPinShips" -}}`
 ```text
 "true" when the release renders the kube-agents-helpers-script-paths admission
 policy (admissionPolicy.enabled, on Kubernetes >= 1.30), else "". It is the one
-guard for both halves: the policy template renders under it, and
+guard for all three: the policy template renders under it,
 platform-agent-cr.yaml sets CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES=1 on the broker
-under it. The broker serves its sa-role-watch routes only with that variable,
-so they are never on where the profile they trust isn't pinned.
+under it, and operator-deployment.yaml sets HELPERS_PROFILE_IMAGE_REPOSITORIES
+on the operator under it. The broker serves its sa-role-watch routes only with
+that variable, and the operator renders sa-role-watch-canary only with its own,
+so neither is on where the profile they trust isn't pinned.
 ```
 
 ## kube-agents.thirdPartyImage

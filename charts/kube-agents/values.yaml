@@ -192,7 +192,8 @@ operator:
   # A2A bus images from global.thirdPartyImageRegistry) and the image values
   # below, so a
   # mirrored install does not need to hand-write them; anything set here is
-  # appended afterwards and therefore still wins.
+  # appended afterwards and therefore still wins. The one exception is
+  # HELPERS_PROFILE_IMAGE_REPOSITORIES: an entry of that name fails the render.
   extraEnv: []
   image:
     repository: ghcr.io/gke-labs/kube-agents/k8s-operator
@@ -3022,13 +3023,15 @@ profiles:
   # allowlist is the chart's, not a value: each entry is a ported Hermes job's
   # script, run by a built-in schedule: feedback-prompt, by the
   # feedback-prompt-canary built-in (13:00 UTC daily, a shadow run that posts
-  # nothing). It also holds sa-role-watch (no schedule runs it yet), and the
+  # nothing). It also holds sa-role-watch, run hourly by the
+  # sa-role-watch-canary built-in (a shadow run that posts nothing) only where
+  # the policy below ships and the live profile passes its pins. The
   # kube-agents-helpers-script-paths admission policy pins that entry,
   # scriptsOnly, an empty spec.tools and its harness and persona image
   # repositories. It always sets scriptsOnly (not a value), so the gateway
   # refuses a prompt task on it.
   # Enabling it needs this chart's AgentProfile CRD: apply crds/ first, since
-  # helm upgrade doesn't. Off until the first helper schedule runs on it.
+  # helm upgrade doesn't. Off by default.
   helpers:
     enabled: false
     description: >-

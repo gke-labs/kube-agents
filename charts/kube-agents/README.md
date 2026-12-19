@@ -211,7 +211,8 @@ Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream diges
 carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
-therefore wins.
+therefore wins, except `HELPERS_PROFILE_IMAGE_REPOSITORIES`: an entry of that
+name fails the render.
 
 `global.imagePullSecrets` is the pull identity for a mirror the nodes' own
 credentials cannot read — Harbor or Artifactory with token auth, rather than an
@@ -1795,7 +1796,8 @@ release's operator only: it refuses a change of `status.unattendedWrites` by the
 second release's operator, which then uses no entry of
 `spec.schedules.unattendedWrites`. The second release ships no
 `kube-agents-helpers-script-paths`, so its broker does not serve the
-sa-role-watch routes.
+sa-role-watch routes, and its operator gets no
+`HELPERS_PROFILE_IMAGE_REPOSITORIES` and renders no `sa-role-watch-canary`.
 
 ### Quota preflight
 

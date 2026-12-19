@@ -239,7 +239,8 @@ resources:
 {{- /* The helpers profile's values: values.yaml's profiles.helpers block over
 the defaults above, as the profile below merges them. The admission policy
 on the profile (helpers-script-paths-admission-policy.yaml) reads them through
-kube-agents.helpersProfileImageRepositories, so both follow one set of values. */}}
+kube-agents.helpersProfileImageRepositories, as does the operator's
+HELPERS_PROFILE_IMAGE_REPOSITORIES, so all three follow one set of values. */}}
 {{- define "kube-agents.helpersProfileValues" -}}
 {{- $set := (.Values.profiles | default dict).helpers | default dict -}}
 {{- mergeOverwrite (include "kube-agents.helpersProfileDefaults" . | fromYaml) (deepCopy $set) | toJson -}}
