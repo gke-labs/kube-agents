@@ -731,10 +731,9 @@ def scales_linearly(call, text, *args, quarter=None, deadline=30.0, max_ratio=8.
     """Whether `call(*args, text)` takes time linear in `text`: the full text against a
     quarter of it, in the same process, each timed best of `repetitions`.
 
-    A ratio, not a wall-clock bound, so a loaded runner slows both runs alike
+    A ratio, not a bound in seconds, so a slower runner slows both runs alike
     and the answer stays the same (#9809). The two sizes are timed in turn,
-    not in two blocks, so a burst of load lands on both. Linear is about 4
-    and quadratic about 16; `max_ratio` sits between them. A call that doesn't
+    not in two blocks. Linear is about 4 and quadratic about 16; `max_ratio` sits between them. A call that doesn't
     finish within `deadline` fails first, in a child process
     (`finishes_within`), so a quadratic regression on the full text fails by
     name rather than running on.
@@ -766,9 +765,10 @@ def scales_linearly(call, text, *args, quarter=None, deadline=30.0, max_ratio=8.
 
     # Each timing runs the call often enough that the quarter's takes at
     # least MIN_TIMED_SECONDS, the same count for both sizes: a call of a
-    # millisecond or less would let one preemption decide the ratio. The count
-    # is capped so the full text's timings together stay within half the
-    # deadline: a call worse than quadratic, or one that slows only above some
+    # millisecond or less would let clock resolution and cache noise decide
+    # the ratio. The count is capped so the full text's timings together take
+    # about half the deadline in CPU time (more in wall time on a loaded
+    # runner, which the clock doesn't count): a call worse than quadratic, or one that slows only above some
     # size, would otherwise run here for many times the deadline with no limit,
     # and the job's own timeout would fire instead of the test failing by name.
     once = timed(quarter, 1)

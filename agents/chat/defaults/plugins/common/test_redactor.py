@@ -852,9 +852,9 @@ def scales_linearly(call, text, *args, quarter=None, deadline=60.0, max_ratio=8.
 
     A copy of agents/platform/scripts/test_credential_shapes.py's, as
     `finishes_within` above is a copy of its: these two trees' tests don't
-    import each other. A ratio, not a wall-clock bound, so a loaded runner
-    slows both runs alike (#9809). The two sizes are timed in turn, so a
-    burst of load lands on both. Linear is about 4 and quadratic about 16;
+    import each other. A ratio, not a bound in seconds, so a slower runner
+    slows both runs alike (#9809). The two sizes are timed in turn. Linear
+    is about 4 and quadratic about 16;
     `max_ratio` sits between them. A call that doesn't finish within
     `deadline` fails first, in a child process, so a quadratic regression
     fails by name rather than running on.
@@ -885,9 +885,10 @@ def scales_linearly(call, text, *args, quarter=None, deadline=60.0, max_ratio=8.
 
     # Each timing runs the call often enough that the quarter's takes at
     # least MIN_TIMED_SECONDS, the same count for both sizes: a call of a
-    # millisecond or less would let one preemption decide the ratio. The count
-    # is capped so the full text's timings together stay within half the
-    # deadline: a call worse than quadratic, or one that slows only above some
+    # millisecond or less would let clock resolution and cache noise decide
+    # the ratio. The count is capped so the full text's timings together take
+    # about half the deadline in CPU time (more in wall time on a loaded
+    # runner, which the clock doesn't count): a call worse than quadratic, or one that slows only above some
     # size, would otherwise run here for many times the deadline with no limit,
     # and the job's own timeout would fire instead of the test failing by name.
     once = timed(quarter, 1)
