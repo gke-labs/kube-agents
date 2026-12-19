@@ -694,15 +694,17 @@ variable "api_server_key" {
   sensitive   = true
 
   validation {
-    # An empty string would be silently dropped from the credentials Secret
-    # (see local.credentials) and only fail at agent runtime. It stays
-    # required even though the chart can generate the key (#10237): without
-    # this check, an apply that forgets the live key (a generate-only recipe
-    # run in a new shell, a hand-run repair apply) would replace the key in
-    # an existing install's Secret, and the composition can't tell a new
-    # install from an existing one without reading the cluster.
+    # The chart now generates the key when none is supplied, and carries an
+    # existing install's key forward (#10237), so an empty value no longer
+    # breaks the agent. It stays required as this composition's hard stop
+    # for an apply run without the install's secrets exported (a
+    # generate-only recipe run in a new shell, a hand-run repair apply):
+    # that apply would also drop every empty provider key from the Secret
+    # the chart renders from local.credentials, and on a fresh install it
+    # would silently take a generated door key. The composition can't tell
+    # those cases apart without reading the cluster.
     condition     = length(var.api_server_key) > 0
-    error_message = "api_server_key must be non-empty — without it the platform-agent Secret lacks API_SERVER_KEY and the agent pod cannot start."
+    error_message = "api_server_key must be non-empty: an apply without it is usually one run without the install's secrets exported, which would also drop the model-provider keys from the platform-agent Secret. Export the install's secrets and apply again."
   }
 }
 
