@@ -360,7 +360,7 @@ class LeftoverTest(_MismatchBase):
                 code, c = check(cl)
                 self.assertEqual(code, want, c.findings)
 
-    def test_only_the_quoted_errors_first_line_says_absent(self):
+    def test_only_the_quoted_errors_error_line_says_absent(self):
         # The offset, the spelling and the line are each pinned: a NOT_FOUND: in the prefix, without its colon, in
         # another case, or on a line after the quoted error's ERROR: line is not the role absent; a WARNING: line
         # before it does not hide it.
@@ -394,6 +394,56 @@ class LeftoverTest(_MismatchBase):
         code, c = check(cl)
         self.assertEqual(code, pc.EXIT_MISMATCH)
         self.assertTrue(any("INVALID_ARGUMENT: the request was malformed" in f for f in c.findings), c.findings)
+
+    def test_the_error_line_rule_is_held_line_by_line(self):
+        # Which line is read, pinned case by case: the first ERROR: line wins over an earlier WARNING: line in both
+        # directions, leading spaces before ERROR: are allowed, and a second ERROR: line is not read. (With no
+        # ERROR: line the first line is read; gcloud always writes one, so that fallback is only recorded below.)
+        prefix = ("The platform agent GSA is bound to projects/kube-agents-evals-7/roles/kubeAgentsCalendarModeAdvice on "
+                  "kube-agents-evals-7, but the role could not be read (")
+        suffix = "), so the binding grants nothing"
+        for err, unread in (
+            ("WARNING: NOT_FOUND: a cached value was missing\nERROR: (gcloud.iam.roles.describe) INVALID_ARGUMENT: bad", True),
+            ("WARNING: impersonation\n  ERROR: (gcloud.iam.roles.describe) NOT_FOUND: The role named x was not found.", False),
+            ("ERROR: (gcloud.iam.roles.describe) INVALID_ARGUMENT: bad\nERROR: NOT_FOUND: a second error", True),
+            ("INVALID_ARGUMENT: bad\nNOT_FOUND: later", True),
+        ):
+            with self.subTest(err=err):
+                self.assertEqual(pc.unreadable_role(prefix + err + suffix), unread)
+
+    def test_the_word_boundary_and_the_detail_shape_are_pinned(self):
+        prefix = ("The platform agent GSA is bound to projects/kube-agents-evals-7/roles/kubeAgentsCalendarModeAdvice on "
+                  "kube-agents-evals-7, but the role could not be read (")
+        # NOT_FOUND: inside another word is not the status.
+        self.assertTrue(pc.unreadable_role(prefix + "ERROR: (gcloud.iam.roles.describe) XNOT_FOUND: y)"))
+        # The verifier's shape exactly: the "(" that opens the quoted error, and role and project as single tokens.
+        self.assertFalse(pc.unreadable_role(prefix[:-1] + "ERROR: INVALID_ARGUMENT: bad"))
+        self.assertFalse(pc.unreadable_role(
+            "The platform agent GSA is bound to a role with spaces on p, but the role could not be read (ERROR: x)"))
+        self.assertFalse(pc.unreadable_role(
+            "The platform agent GSA is bound to projects/p/roles/r on my project, but the role could not be read (ERROR: x)"))
+
+    def test_shapes_known_to_read_as_absent(self):
+        # Recorded, not endorsed: these read as the role absent today. gcloud prints one status per ERROR: line and
+        # always writes an ERROR: line when it fails, and the verifier only reaches this detail for an error that is
+        # neither refused nor transient, so none of these is a shape it has produced; a change that makes them fail
+        # closed should update this test.
+        prefix = ("The platform agent GSA is bound to projects/kube-agents-evals-7/roles/kubeAgentsCalendarModeAdvice on "
+                  "kube-agents-evals-7, but the role could not be read (")
+        suffix = "), so the binding grants nothing"
+        for err in (
+            "ERROR: (gcloud.iam.roles.describe) FAILED_PRECONDITION: x; NOT_FOUND: y",
+            "WARNING: NOT_FOUND: a cached value was missing\nno status here",
+            "NOT_FOUND: The role named x was not found.\nmore detail",
+        ):
+            with self.subTest(err=err):
+                self.assertFalse(pc.unreadable_role(prefix + err + suffix))
+
+    def test_the_public_guard_keeps_its_slash(self):
+        # An account whose slug only starts with "public" is still an account: its missing grant is ignorable.
+        self.assertTrue(pc.IAM_IGNORED_FINDING.match("iam/public-reader/missing"))
+        self.assertTrue(pc.IAM_IGNORED_FINDING.match("iam/publicity-gsa/absent"))
+        self.assertFalse(pc.IAM_IGNORED_FINDING.match("iam/public/missing"))
 
     def test_every_account_slug_the_verifier_emits_is_ignorable_and_no_other_shape_is(self):
         source = (pathlib.Path(__file__).resolve().parents[2] / "scripts" / "verify_ci_pool_project.py").read_text()
