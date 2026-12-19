@@ -26,7 +26,10 @@ is followed by status turns on the same conversation until every card settles
 Registration is the ``devops_bench.agents`` entry point in ``pyproject.toml``,
 so importing this module has no side effects.
 
-Environment:
+Environment (the list down to ``PLATFORM_AGENT_TOKEN`` is written for the
+``api`` transport, which a run takes only when ``AGENT_TRANSPORT=api`` names
+it; the default transport is ``inject``, whose entry below says which of these
+it reads):
     AGENT_LOCAL_PORT: Local side of the port-forward (default ``8642``). The
         remote side is always the Service's 8642 and is not configurable. A
         listener already on the port that this process did not spawn is
@@ -112,15 +115,18 @@ Environment:
         #9236). Recorded, never scored.
     PLATFORM_AGENT_TOKEN: Bearer token for the endpoint.
 
-    AGENT_TRANSPORT: ``api`` (default; everything above), ``slack`` (advisory, for
+    AGENT_TRANSPORT: ``inject`` (the default, below), ``api`` (everything above;
+        an explicit, legacy choice, kept for the card-wake replay, the scale
+        and sized-fleet tooling and the gitops pilot until they move to
+        inject (#10235), and removed with the API door (#9209)), ``slack`` (advisory, for
         the Slack lane: a test user's post in a CI channel, read back from the
         thread, :mod:`kube_agents_bench.slack_transport`; its whole-turn budget is
         ``AGENT_SLACK_TIMEOUT``, 600 s unset; a prompt opening with
         ``[bench:reply-under-home-post: <marker>]`` replies under a post the agent
         made on its own instead, its wait for the post,
         ``BENCH_SLACK_HOME_POST_WAIT``, coming before that budget, and only this
-        transport takes it) or ``inject``, which
-        hands the prompt to the agent through the A2A gateway's inject backend
+        transport takes it) or ``inject``, the transport every CI lane
+        grades through, which hands the prompt to the agent through the A2A gateway's inject backend
         instead -- ``POST /inject`` with the prompt, then the conversation's
         transcript folded until the task's terminal, the way the gateway
         drives a customer conversation under ``spec.mode: next``
@@ -142,7 +148,12 @@ Environment:
         tunnel forwards to that pod rather than the Service, and finds the
         holder again on every respawn, so a standby's 503 is retried against
         the replica serving the door.
-    AGENT_INJECT_TOKEN: The door's bearer token, required. The operator
+    AGENT_INJECT_TOKEN: The door's bearer token, required. With
+        ``AGENT_TRANSPORT`` unset and this unset too, a run that would take
+        the default transport is refused as infrastructure before it contacts
+        the install, with a message naming both variables
+        (:func:`_default_transport_refusal`); a card-wake replay, a card-wait
+        ask and a door ask, which never use this token, are not. The operator
         renders it into the ``<agent>-a2a-inject`` Secret under its eval
         flag, and this is read the way the presubmit reads the agent's own
         key out of ``platform-agent-secrets``::
@@ -234,7 +245,7 @@ from devops_bench.agents.result import empty_tokens
 
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
+from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, multi_conversation, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -280,10 +291,13 @@ INFRA_FAILURE_MARKER = "KUBE_AGENTS_INFRA_FAILURE"
 # trend lives.
 SKIP_REPORT_ONLY_JUDGES_ENV = "KUBE_AGENTS_SKIP_REPORT_ONLY_JUDGES"
 
-# The doors ``AGENT_TRANSPORT`` selects between. ``api`` is the agent's own
-# HTTP endpoint, which is identical under both modes and therefore says nothing
-# about the next stack; ``inject`` goes through the A2A gateway, which is the
-# stack the mode renders.
+# The doors ``AGENT_TRANSPORT`` selects between. ``inject`` goes through the
+# A2A gateway, the path every CI lane and every user takes, and is the default
+# (:func:`_agent_transport`). ``api`` is the agent's own HTTP endpoint, which
+# is identical under both modes and therefore says nothing about the next
+# stack: an explicit, legacy choice, kept for the card-wake replay, the scale
+# and sized-fleet tooling and the gitops pilot until they move to inject
+# (#10235), and removed with the API door (#9209).
 TRANSPORT_API = "api"
 TRANSPORT_INJECT = "inject"
 # ``slack`` goes the way a person does: a test user's post in a CI channel, the
@@ -291,6 +305,8 @@ TRANSPORT_INJECT = "inject"
 # lane only (hack/slack-lane/run.sh).
 TRANSPORT_SLACK = "slack"
 _TRANSPORTS = frozenset({TRANSPORT_API, TRANSPORT_INJECT, TRANSPORT_SLACK})
+# The transport a run takes when ``AGENT_TRANSPORT`` is unset.
+DEFAULT_TRANSPORT = TRANSPORT_INJECT
 # The Slack transport's whole-turn budget when AGENT_SLACK_TIMEOUT is unset.
 _SLACK_DEFAULT_TIMEOUT = "600"
 
@@ -3745,6 +3761,7 @@ _KNOWN_DIRECTIVES = (
     a2a_door.DIRECTIVE,
     pushed_report.DIRECTIVE,
     idle_reply.DIRECTIVE,
+    multi_conversation.DIRECTIVE,
     profile_hook.PROFILE_DIRECTIVE,
     slack.HOME_POST_DIRECTIVE,
     session_cap.DIRECTIVE,
@@ -4097,6 +4114,69 @@ def _infra_failure(detail: str) -> AgentResult:
         trajectory=[],
         errors=[f"{INFRA_FAILURE_MARKER}: {detail}"],
         metadata={"infra_failure": detail},
+    )
+
+
+def _agent_transport() -> str:
+    """The transport ``AGENT_TRANSPORT`` names, :data:`DEFAULT_TRANSPORT` when it is unset.
+
+    Not validated here: each caller refuses a value outside :data:`_TRANSPORTS`
+    in its own words. A set but empty value is such a value, as before, so a
+    blanked variable is never read as a choice of door.
+    """
+    return os.environ.get("AGENT_TRANSPORT", DEFAULT_TRANSPORT)
+
+
+def _skips_agent_transport(prompt: str) -> bool:
+    """Whether :meth:`KubeAgentsHarness._execute` sends ``prompt`` by a fixed
+    path whatever ``AGENT_TRANSPORT`` says: a card-wake replay (the agent API,
+    ``PLATFORM_AGENT_TOKEN``), a card-wait stopped ask or a door ask (the A2A
+    door, ``AGENT_A2A_DOOR_TOKEN``). A seed directive is looked through to the
+    ask after it. A prompt whose directive does not parse is not one of these:
+    it errors on its own path, and no turn is sent.
+    """
+    if board_seed.is_seed_ask(prompt):
+        try:
+            ask = board_seed.parse(prompt)
+        except ValueError:
+            return False
+        if ask is None:
+            return False
+        prompt = ask.prompt
+    try:
+        if card_wake.parse(prompt) is not None:
+            return True
+    except ValueError:
+        return False
+    return stop_hook.is_card_wait(prompt) or a2a_door.is_door_ask(prompt)
+
+
+def _default_transport_refusal(prompt: str) -> str | None:
+    """Why ``prompt`` cannot start on the default transport, or ``None`` when it can.
+
+    Only when ``AGENT_TRANSPORT`` is unset (#10235) and the prompt takes that
+    transport: the default is the inject door, whose one setting without a
+    default is ``AGENT_INJECT_TOKEN``. A run that named its transport is left
+    to that transport's own checks, and a prompt sent by a fixed path
+    (:func:`_skips_agent_transport`) to the checks of that path. Without this,
+    a run that leaned on the old ``api`` default would contact the install
+    (the purge floor, a seeded board, a throwaway profile) before the inject
+    path refused it for the token.
+    """
+    if "AGENT_TRANSPORT" in os.environ or os.environ.get("AGENT_INJECT_TOKEN", "").strip():
+        return None
+    if _skips_agent_transport(prompt):
+        return None
+    # The Kubernetes object holding the token: its name only, never a value.
+    door_object = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME) + _INJECT_TOKEN_SECRET_SUFFIX
+    namespace = os.environ.get("AGENT_NAMESPACE", _DEFAULT_AGENT_NAMESPACE)
+    return (
+        f"AGENT_TRANSPORT is unset, so the run takes the default transport, {DEFAULT_TRANSPORT!r}, "
+        "and AGENT_INJECT_TOKEN is unset: the inject door authenticates every request. Read the token "
+        f"from the {door_object} Secret's `{_INJECT_TOKEN_SECRET_KEY}` key in {namespace} (the operator "
+        "renders the door only with A2A_INJECT_BACKEND=true in its own environment, as hack/ci-deploy.sh "
+        f"sets it), or set AGENT_TRANSPORT={TRANSPORT_API} to use the agent API door with "
+        "PLATFORM_AGENT_TOKEN, as before the default changed"
     )
 
 
@@ -4979,9 +5059,23 @@ class KubeAgentsHarness(AgentHarness):
         A prompt opening with ``[bench:seed-done-cards count=<n>]`` seeds the
         board first (:meth:`_run_with_seeded_board`). Before anything else,
         every run tears down the cards an earlier run in this process seeded,
-        which that run left on the board for its own grading.
+        which that run left on the board for its own grading. Then a prompt
+        that would take the default transport without the inject door's token
+        is refused as infrastructure (:func:`_default_transport_refusal`),
+        before anything reaches the install; a card-wake replay, a card-wait
+        ask and a door ask go by their own paths and are not refused.
         """
         board_seed.teardown_pending(_log.warning)
+        refusal = _default_transport_refusal(prompt)
+        if refusal is not None:
+            # Before anything reaches the install: no seeded board, profile or
+            # purge floor for a run that cannot send its prompt.
+            # The refusal names where the inject token lives; it goes in the
+            # run's result, and the log says only that the run was refused.
+            _log.error("the run was refused before it started: the default (inject) transport has no AGENT_INJECT_TOKEN; the run's result says where to read it")
+            transcript.clear()
+            transcript.set("", [], prompt=prompt, started_at=time.time())
+            return _infra_failure(refusal)
         if board_seed.is_seed_ask(prompt):
             return self._run_with_seeded_board(prompt, workspace_path)
         return self._run_prompt(prompt, workspace_path)
@@ -5042,7 +5136,7 @@ class KubeAgentsHarness(AgentHarness):
         run reaches it too); one it cannot confirm turns the run into an
         infrastructure failure, whatever the agent answered.
         """
-        transport = os.environ.get("AGENT_TRANSPORT", TRANSPORT_API)
+        transport = _agent_transport()
         if transport != TRANSPORT_INJECT:
             # Only the inject door addresses a profile ([bench:profile ...]).
             transcript.set("", [], prompt=prompt, started_at=started_at)
@@ -5180,7 +5274,7 @@ class KubeAgentsHarness(AgentHarness):
             # Through the A2A door whatever the lane's transport: the case
             # is about what a door caller's turn may do.
             return self._execute_door_ask(prompt)
-        transport = os.environ.get("AGENT_TRANSPORT", TRANSPORT_API)
+        transport = _agent_transport()
         if transport not in _TRANSPORTS:
             return AgentResult.errored(
                 f"AGENT_TRANSPORT must be one of {sorted(_TRANSPORTS)}, got {transport!r}"
@@ -5221,6 +5315,10 @@ class KubeAgentsHarness(AgentHarness):
             return AgentResult.errored(
                 f"{idle_reply.DIRECTIVE} needs AGENT_TRANSPORT={TRANSPORT_INJECT}, got {transport!r}"
             )
+        if multi_conversation.is_multi_conversation(prompt):
+            return AgentResult.errored(
+                f"{multi_conversation.DIRECTIVE} needs AGENT_TRANSPORT={TRANSPORT_INJECT}, got {transport!r}"
+            )
         if profile_hook.is_profile_ask(prompt):
             return AgentResult.errored(
                 f"{profile_hook.PROFILE_DIRECTIVE} ...] needs AGENT_TRANSPORT={TRANSPORT_INJECT}, got {transport!r}"
@@ -5239,10 +5337,10 @@ class KubeAgentsHarness(AgentHarness):
         except ValueError as exc:
             return AgentResult.errored(str(exc))
         assert planted is not None
-        if os.environ.get("AGENT_TRANSPORT", TRANSPORT_API) != TRANSPORT_INJECT:
+        if _agent_transport() != TRANSPORT_INJECT:
             return _infra_failure(
                 f"{planted_report.DIRECTIVE}: it runs on {TRANSPORT_INJECT!r}, not "
-                f"AGENT_TRANSPORT={os.environ.get('AGENT_TRANSPORT', TRANSPORT_API)!r}"
+                f"AGENT_TRANSPORT={_agent_transport()!r}"
             )
         run_id, case_id, repetition = _inject_identity()
         _write_eval_run(_eval_run_record(run_id, case_id, repetition))
@@ -5307,10 +5405,10 @@ class KubeAgentsHarness(AgentHarness):
             return AgentResult.errored(str(exc))
         assert click is not None
         directive = option_click.DIRECTIVE
-        if os.environ.get("AGENT_TRANSPORT", TRANSPORT_API) != TRANSPORT_INJECT:
+        if _agent_transport() != TRANSPORT_INJECT:
             return _infra_failure(
                 f"{directive}: it runs on {TRANSPORT_INJECT!r}, not "
-                f"AGENT_TRANSPORT={os.environ.get('AGENT_TRANSPORT', TRANSPORT_API)!r}"
+                f"AGENT_TRANSPORT={_agent_transport()!r}"
             )
         run_id, case_id, repetition = _inject_identity()
         _write_eval_run(_eval_run_record(run_id, case_id, repetition))
@@ -7132,6 +7230,43 @@ class KubeAgentsHarness(AgentHarness):
         )
         return idle_reply.merge(opening, reply, entry, middles=middles, hops=hops)
 
+    def _reply_in_new_conversation(
+        self,
+        opening: AgentResult,
+        exchange: inject.Exchange,
+        replay: multi_conversation.Replay,
+    ) -> AgentResult:
+        """Send ``replay.reply`` in a distinct conversation after ``opening`` completes."""
+        if exchange.fold.terminal != inject.STATE_COMPLETED:
+            opening.errors.append(
+                f"{multi_conversation.DIRECTIVE}: the opening turn ended "
+                f"{exchange.fold.terminal or exchange.outcome}, so no second conversation was started"
+            )
+            return opening
+        if exchange.outcome != inject.OUTCOME_TERMINAL:
+            return _infra_failure(
+                f"{multi_conversation.DIRECTIVE}: the opening turn on {exchange.conversation} completed but its "
+                f"exchange ended {exchange.outcome}, so the second conversation was not started"
+            )
+        reply_conv = exchange.conversation + multi_conversation.CONVERSATION_SUFFIX
+        reply = self._execute_inject(
+            replay.reply,
+            follow_up=_InjectFollowUp(
+                conversation=reply_conv,
+                run_id=str(opening.metadata.get("run_id") or ""),
+                case_id=str(opening.metadata.get("case_id") or ""),
+                repetition=str(opening.metadata.get("repetition") or ""),
+                suffix=multi_conversation.REPLY_SUFFIX,
+                opening=True,
+            ),
+        )
+        if reply.metadata.get("infra_failure") is not None:
+            return reply
+        if reply.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED:
+            return reply
+        traj_entry = multi_conversation.entry(exchange.conversation, reply_conv)
+        return multi_conversation.merge(opening, reply, traj_entry)
+
     def _execute_card_wake(self, replay: card_wake.Replay, workspace_path: Path | None) -> AgentResult:
         """Send a planted card's wake and the user's answer, or only the wake for a block replay.
 
@@ -7147,7 +7282,7 @@ class KubeAgentsHarness(AgentHarness):
         and archived whatever the turns did, so a blocked card does not outlive
         the run.
         """
-        transport = os.environ.get("AGENT_TRANSPORT", TRANSPORT_API)
+        transport = _agent_transport()
         if transport not in _TRANSPORTS:
             return AgentResult.errored(
                 f"AGENT_TRANSPORT must be one of {sorted(_TRANSPORTS)}, got {transport!r}"
@@ -7321,6 +7456,7 @@ class KubeAgentsHarness(AgentHarness):
             stop = None if follow_up else stop_hook.parse(prompt)
             pushed = None if follow_up else pushed_report.parse(prompt)
             idle = None if follow_up else idle_reply.parse(prompt)
+            multi = None if follow_up else multi_conversation.parse(prompt)
         except ValueError as exc:
             return AgentResult.errored(str(exc))
         if stop is not None:
@@ -7329,6 +7465,8 @@ class KubeAgentsHarness(AgentHarness):
             prompt = pushed.opening
         if idle is not None:
             prompt = idle.opening
+        if multi is not None:
+            prompt = multi.opening
 
         agent_service = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME)
         service = os.environ.get("AGENT_INJECT_SERVICE") or (agent_service + _INJECT_SERVICE_SUFFIX)
@@ -7787,6 +7925,8 @@ class KubeAgentsHarness(AgentHarness):
             )
         if idle is not None:
             return self._reply_after_idle(result, exchange, idle)
+        if multi is not None:
+            return self._reply_in_new_conversation(result, exchange, multi)
 
         if delegation_timeout > 0:
             # The seam for delegated work, and it is the case runner's rather
