@@ -13,6 +13,12 @@
 # adding one is a hunk on this file for review to read) are in the script's
 # docstring; this file states only what is pinned and why.
 
+# #4331: the excluded-row fold, one correlated read per excluded event for the
+# newest row of the same object within EXCLUDED_ROW_FOLD_SECONDS. The index it
+# needs (cluster plus object_uid, over excluded rows) is a follow-up of pull
+# request #4648, which indexed the fold's other ledger lookups.
+agents/platform/scripts/session_kv_server.py post_excluded_event intercepted_events 1
+
 # Three one-shot writes per process start, each run once before the server
 # serves a request: stamping rows the previous process admitted and never
 # dispatched; pruning the reservations of triages that never started (the
