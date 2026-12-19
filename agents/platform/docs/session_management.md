@@ -279,10 +279,13 @@ The watcher then reports one of two things:
 - `POST /v1/triage-gate/{row}/started` with its `task_id`, once the task is submitted;
 - `POST /v1/triage-gate/{row}/legacy`, which starts this store's own triage for the row without
   posting the alert again. On a row answered `queued` whose post is still running, it claims the
-  row and answers at once, and the start follows when the post ends, with its thread, as `/inject`'s
-  start follows its post. A post that fails still starts it. If the post never ends, the expiry
-  sweep starts the row once the post has run longer than any send its walk can make (each
-  platform's send timeout after the route retries, plus one sweep).
+  row into `triage_state = gate-post-wait` and answers at once, and the start follows when the post
+  ends, with its thread, as `/inject`'s start follows its post. A post that fails still starts it.
+  The expiry sweep starts a waiting row whose post is no longer running: one a restart left, or one
+  whose post has run longer than every send its walk can make (each attempt killed at its timeout,
+  after the route retries, plus one sweep). An older store that a rollback brings back does not
+  know the state and leaves such rows as they are; `SELECT id FROM intercepted_events WHERE
+  triage_state = 'gate-post-wait'` lists them.
 
 Each answers `404` for an unknown row and `409` for a row not waiting to start. A row neither
 reaches within 15 minutes is handed to that start by the store's one expiry sweep, which looks
@@ -750,7 +753,7 @@ CREATE TABLE intercepted_events(
   backlog     INTEGER NOT NULL DEFAULT 0,  -- drift backlog: 1 owed a digest, 2 digested, 3 filed as a board card (no chat platform), 4 carded
   principal   TEXT NOT NULL DEFAULT '',    -- written on drift backlog rows only, for the digest's count
   payload     TEXT NOT NULL DEFAULT '',    -- drift backlog rows only: the record, to decide its digest and to card it from
-  triage_state TEXT NOT NULL DEFAULT '',   -- pending when the triage start is queued, then started or aborted; gate-allowed while a row the triage gate allowed waits for the watcher's start or its hand-off; '' when no start was queued (filtered, suppressed, or written before this column)
+  triage_state TEXT NOT NULL DEFAULT '',   -- pending when the triage start is queued, then started or aborted; gate-allowed while a row the triage gate allowed waits for the watcher's start or its hand-off; gate-post-wait while a row handed back waits for its queued alert post; '' when no start was queued (filtered, suppressed, or written before this column)
   duplicate_of INTEGER,                    -- the admitted row this event was folded into; NULL otherwise
   fold_key    TEXT NOT NULL DEFAULT '',    -- what the row folds on: a pod's owning workload (context.controller_ref; a Deployment's as its bare name, others as <Kind>/<name>) or, without one, the workload of a pod named like a Deployment's; a non-Pod object's name; '' when it cannot fold or anchor, was released, or predates the last server start
   workload_key TEXT NOT NULL DEFAULT '',   -- the workload an incident's fix belongs to (_incident_branch_workload); never cleared

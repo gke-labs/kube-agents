@@ -18098,6 +18098,8 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(body["alert"]["status"], "queued")
         self.assertEqual(len(held), 1)
         self.addCleanup(session_kv_server._QUEUED_GATE_POSTS.pop, int(body["ledger_row_id"]), None)
+        # A row a test leaves waiting would read, to the next test's sweep, as one a restart left.
+        self.addCleanup(session_kv_server._take_gate_post_wait, int(body["ledger_row_id"]))
         return int(body["ledger_row_id"]), (lambda: session_kv_server._post_alert_queued(*held[0]))
 
     def _no_thread_yet(self):
@@ -18106,19 +18108,29 @@ class TestTriageGate(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
+    def _restart(self):
+        """What a restart leaves of the running posts: nothing."""
+        session_kv_server._QUEUED_GATE_POSTS.clear()
+
     def test_legacy_on_a_queued_row_starts_after_the_post_with_its_notice_and_watchdog(self):
         self._no_thread_yet()
         row, post = self._queued_row()
         self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/legacy").json(), {"status": "ok"})
-        # Claimed, and nothing started before the post ends.
-        self.assertEqual(self._row(row)[0], "legacy")
+        # Claimed into the wait, in the ledger, and nothing started before the post ends.
+        self.assertEqual(self._row(row)[:2], ("legacy", "gate-post-wait"))
         self.assertEqual((self.pool.starts, self.watchdogs), ([], []))
         self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/legacy").status_code, 409)
+        self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/started", json={"task_id": "x"}).status_code, 409)
+        session_kv_server._start_gate_post_wait_rows()
+        self.assertEqual(self.pool.starts, [])  # the post is running: the sweep leaves the row alone
         post()
         self.assertEqual(len(self.pool.starts), 1)
         self.assertEqual(self.pool.starts[0][1][0].notice.thread_id, self.thread)
         self.assertEqual(len(self.watchdogs), 1)
+        self.assertEqual(self._row(row)[:2], ("legacy", "pending"))
         self.assertNotIn(row, session_kv_server._QUEUED_GATE_POSTS)
+        session_kv_server._start_gate_post_wait_rows()
+        self.assertEqual(len(self.pool.starts), 1)
 
     def test_legacy_after_the_queued_post_ended_starts_at_once(self):
         row, post = self._queued_row()
@@ -18128,6 +18140,30 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(len(self.pool.starts), 1)
         self.assertEqual(self.pool.starts[0][1][0].notice, session_kv_server._TriageNotice("google_chat", self.thread, ""))
         self.assertEqual(len(self.watchdogs), 1)
+
+    def test_a_post_that_ends_as_legacy_claims_leaves_the_start_to_legacy(self):
+        # The post ends after /legacy saw it running but before the claim: its
+        # end finds no row waiting, so /legacy itself takes the row, once.
+        row, post = self._queued_row()
+        claim = session_kv_server._claim_gate_row
+
+        def post_then_claim(*args):
+            post()
+            return claim(*args)
+
+        with patch.object(session_kv_server, "_claim_gate_row", side_effect=post_then_claim):
+            self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/legacy").status_code, 200)
+        self.assertEqual(len(self.pool.starts), 1)
+        self.assertEqual(self.pool.starts[0][1][0].notice.thread_id, self.thread)
+        session_kv_server._start_gate_post_wait_rows()
+        self.assertEqual(len(self.pool.starts), 1)
+
+    def test_only_one_caller_takes_a_row_out_of_the_wait(self):
+        row, _post = self._queued_row()
+        self.client.post(f"/v1/triage-gate/{row}/legacy")
+        self.assertEqual(
+            [session_kv_server._take_gate_post_wait(row) for _ in range(3)], [True, False, False]
+        )
 
     def test_a_queued_post_that_fails_still_starts_the_triage_once(self):
         self._no_thread_yet()
@@ -18146,29 +18182,108 @@ class TestTriageGate(unittest.TestCase):
         with patch.object(session_kv_server, "_post_alert_for_row", side_effect=RuntimeError("boom")):
             post()
         self.assertEqual(len(self.pool.starts), 1)
-        session_kv_server._start_overdue_queued_gate_rows()
+        session_kv_server._start_gate_post_wait_rows()
         self.assertEqual(len(self.pool.starts), 1)
+
+    def test_a_deferred_start_that_fails_abandons_the_row(self):
+        row, post = self._queued_row()
+        self.client.post(f"/v1/triage-gate/{row}/legacy")
+        with patch.object(session_kv_server, "_queue_triage_start", side_effect=RuntimeError("pool gone")):
+            post()
+        self.assertEqual(self._row(row)[1], "aborted")
+        self.assertEqual(self._row(row)[3], "")
 
     def test_a_queued_post_past_its_bound_is_started_by_the_sweep_once(self):
         self._no_thread_yet()
         row, post = self._queued_row()
         self.client.post(f"/v1/triage-gate/{row}/legacy")
-        session_kv_server._start_overdue_queued_gate_rows()
+        session_kv_server._start_gate_post_wait_rows()
         self.assertEqual(self.pool.starts, [])  # inside its bound: a slow post is waited for
-        with patch.object(session_kv_server, "_queued_gate_post_bound_s", return_value=0):
-            session_kv_server._start_overdue_queued_gate_rows()
-            session_kv_server._start_overdue_queued_gate_rows()
+        session_kv_server._QUEUED_GATE_POSTS[row].bound_s = 0
+        session_kv_server._start_gate_post_wait_rows()
+        self.assertEqual(len(self.pool.starts), 1)
+        session_kv_server._start_gate_post_wait_rows()
         self.assertEqual(len(self.pool.starts), 1)
         self.assertIsNone(self.pool.starts[0][1][0].notice)
+        self.assertNotIn(row, session_kv_server._QUEUED_GATE_POSTS)
         post()  # the post reports late: it starts nothing more
         self.assertEqual(len(self.pool.starts), 1)
 
-    def test_the_sweep_drops_a_queued_post_nobody_asked_to_start(self):
+    def test_a_queued_posts_bound_runs_from_when_the_post_begins(self):
+        # A wait for a worker before the post runs is not counted against its walk.
+        row, post = self._queued_row()
+        self.client.post(f"/v1/triage-gate/{row}/legacy")
+        entry = session_kv_server._QUEUED_GATE_POSTS[row]
+        entry.posted_at -= entry.bound_s
+        seen = []
+        real = session_kv_server._post_alert_for_row
+        with patch.object(
+            session_kv_server, "_post_alert_for_row",
+            side_effect=lambda *a, **k: (seen.append(session_kv_server._queued_gate_post_running(row)), real(*a, **k))[1],
+        ):
+            post()
+        self.assertEqual(seen, [True])
+        self.assertEqual(len(self.pool.starts), 1)
+
+    def test_a_row_a_restart_left_waiting_is_started_by_the_next_sweep_once(self):
+        self._no_thread_yet()
+        row, post = self._queued_row()
+        self.client.post(f"/v1/triage-gate/{row}/legacy")
+        self._restart()
+        session_kv_server._start_gate_post_wait_rows()
+        self.assertEqual(len(self.pool.starts), 1)
+        self.assertEqual(self._row(row)[:2], ("legacy", "pending"))
+        session_kv_server._start_gate_post_wait_rows()
+        post()
+        self.assertEqual(len(self.pool.starts), 1)
+
+    def test_the_gate_sweep_runs_the_wait_and_survives_a_failing_step(self):
+        self._no_thread_yet()
         row, _post = self._queued_row()
-        with patch.object(session_kv_server, "_queued_gate_post_bound_s", return_value=0):
-            session_kv_server._start_overdue_queued_gate_rows()
+        self.client.post(f"/v1/triage-gate/{row}/legacy")
+        self._restart()
+
+        class _Stop(BaseException):
+            pass
+
+        sleeps = iter([None, _Stop()])
+
+        def fake_sleep(_seconds):
+            nxt = next(sleeps)
+            if nxt is not None:
+                raise nxt
+
+        with patch.object(session_kv_server.time, "sleep", side_effect=fake_sleep), \
+                patch.object(session_kv_server, "_expire_waiting_gate_rows", side_effect=RuntimeError("ledger busy")):
+            with self.assertRaises(_Stop):
+                session_kv_server._gate_expiry_loop()
+        self.assertEqual(len(self.pool.starts), 1)
+
+    def test_an_older_store_does_not_see_a_waiting_row(self):
+        # Rollback: an older store's only ways in read watcher rows that are
+        # gate-allowed, so a row left waiting stays as it is (a known limit).
+        row, _post = self._queued_row()
+        self.client.post(f"/v1/triage-gate/{row}/legacy")
+        with closing_db() as conn:
+            expired = conn.execute(
+                session_kv_server._GATE_EXPIRED_SQL,
+                (session_kv_server.TRIAGE_ROUTE_WATCHER, session_kv_server.TRIAGE_STATE_GATE_ALLOWED, "+1 days"),
+            ).fetchall()
+        self.assertNotIn((row,), expired)
+
+    def test_the_sweep_drops_a_queued_post_nobody_claimed(self):
+        row, _post = self._queued_row()
+        session_kv_server._QUEUED_GATE_POSTS[row].bound_s = 0
+        session_kv_server._start_gate_post_wait_rows()
         self.assertNotIn(row, session_kv_server._QUEUED_GATE_POSTS)
         self.assertEqual(self.pool.starts, [])
+
+    def test_a_gate_call_that_fails_after_queueing_leaves_no_post_running(self):
+        self.routed = set()
+        with patch.object(session_kv_server, "_record_gate_allow", side_effect=RuntimeError("disk")), \
+                patch.object(session_kv_server, "_post_alert_queued"):
+            self.assertEqual(self._gate(self._event()).status_code, 503)
+        self.assertEqual(session_kv_server._QUEUED_GATE_POSTS, {})
 
     def test_the_expiry_of_a_queued_row_also_waits_for_its_post(self):
         self._no_thread_yet()
@@ -18179,33 +18294,50 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(len(self.pool.starts), 1)
         self.assertEqual(len(self.watchdogs), 1)
 
-    def test_a_queued_post_is_bounded_by_the_platforms_it_will_try(self):
+    def test_a_queued_post_is_bounded_by_the_walk_it_will_make(self):
         held = []
+        bound = session_kv_server._queued_gate_post_bound_s
         with patch.object(session_kv_server, "_post_alert_queued", side_effect=lambda *a: held.append(a)), \
                 patch.object(session_kv_server, "enabled_chat_platforms", return_value=["google_chat", "slack", "teams"]):
+            # The active platform unrouted: the whole walk is queued.
             self.routed = set()
             row = int(self._gate(self._event()).json()["ledger_row_id"])
             self.addCleanup(session_kv_server._QUEUED_GATE_POSTS.pop, row, None)
-            self.assertEqual(session_kv_server._QUEUED_GATE_POSTS[row].platforms, 3)
-            # A failed routed walk queues what it left out: here the two unrouted platforms.
+            self.assertEqual(session_kv_server._QUEUED_GATE_POSTS[row].bound_s, bound(["google_chat", "slack", "teams"]))
+            # Too little budget left for a routed send: the whole walk, routed platform included.
             self.routed = {"google_chat"}
+            with patch.object(session_kv_server, "TRIAGE_GATE_BUDGET_S", 0.0):
+                row = int(self._gate(self._event()).json()["ledger_row_id"])
+            self.addCleanup(session_kv_server._QUEUED_GATE_POSTS.pop, row, None)
+            self.assertEqual(session_kv_server._QUEUED_GATE_POSTS[row].bound_s, bound(["google_chat", "slack", "teams"]))
+            # A failed routed walk queues what it left out: here the two unrouted platforms.
             self.thread = None
             row = int(self._gate(self._event()).json()["ledger_row_id"])
             self.addCleanup(session_kv_server._QUEUED_GATE_POSTS.pop, row, None)
             self.assertEqual(held[-1][2], ["slack", "teams"])
-            self.assertEqual(session_kv_server._QUEUED_GATE_POSTS[row].platforms, 2)
+            self.assertEqual(session_kv_server._QUEUED_GATE_POSTS[row].bound_s, bound(["slack", "teams"]))
 
-    def test_a_queued_posts_bound_covers_every_send_its_walk_can_make(self):
-        per_platform = max(
-            session_kv_server.CHAT_SEND_TIMEOUT_SECONDS, chat_notify.NOTIFY_SUBPROCESS_TIMEOUT_SECONDS
-        ) + sum(chat_notify.NOTIFY_ROUTE_RETRY_DELAYS_SECONDS)
-        for platforms in (0, 1, 3):
-            with self.subTest(platforms=platforms):
-                self.assertEqual(
-                    session_kv_server._queued_gate_post_bound_s(platforms),
-                    max(1, platforms) * per_platform + session_kv_server.TRIAGE_GATE_SWEEP_SECONDS,
-                )
-        self.assertGreater(session_kv_server._queued_gate_post_bound_s(1), session_kv_server.CHAT_SEND_TIMEOUT_SECONDS)
+    def test_a_queued_posts_bound_covers_the_longest_send_of_each_platform(self):
+        # Measured from the send loop itself: every attempt finds no route, so
+        # every retry runs, and each attempt's kill timeout and wait is summed.
+        for platform, routed in (("google_chat", True), ("teams", False)):
+            with self.subTest(platform=platform):
+                spent = []
+
+                def no_route(*_args, timeout=None, **_kw):
+                    spent.append(timeout)
+                    raise subprocess.CalledProcessError(chat_notify.NOTIFY_ROUTE_UNAVAILABLE, "a2a")
+
+                with patch.object(chat_notify, "routes", return_value=routed), \
+                        patch.object(session_kv_server.subprocess, "run", side_effect=no_route), \
+                        patch.object(session_kv_server.time, "sleep", side_effect=spent.append):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        session_kv_server._run_alert_send(platform, "msg")
+                    self.assertEqual(session_kv_server._alert_send_bound_s(platform), sum(spent))
+                    self.assertEqual(
+                        session_kv_server._queued_gate_post_bound_s([platform, platform]),
+                        2 * sum(spent) + session_kv_server.TRIAGE_GATE_SWEEP_SECONDS,
+                    )
 
     # -- the expiry ---------------------------------------------------------------
 
