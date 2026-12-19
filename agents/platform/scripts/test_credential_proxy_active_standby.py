@@ -36,6 +36,16 @@ from credential_proxy import (
 # a pass returns at the first status that reports nothing in flight.
 IDLE_WAIT_SECONDS = 10.0
 IDLE_POLL_SECONDS = 0.01
+# The SIGTERM test's settle window, longer than its poll, so a handler that
+# waits it out instead of taking the drained fast path fails the poll; and the
+# poll's own budget for a loaded runner to schedule the shutdown thread. The
+# window is kept near the poll: a failing run leaves the shutdown thread
+# sleeping that long. The drain only needs to be above zero (the broker role's
+# draining stop); its wait counts from the signal and ends at once with nothing
+# in flight.
+DRAINED_SIGTERM_SETTLE_SECONDS = 20.0
+DRAINED_SIGTERM_DRAIN_SECONDS = 1.0
+DRAINED_SIGTERM_POLL_SECONDS = 10.0
 
 
 def _free_port() -> int:
@@ -392,11 +402,20 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         handlers = {}
         orig_signal = credential_proxy.signal.getsignal(credential_proxy.signal.SIGTERM)
         self.addCleanup(credential_proxy.signal.signal, credential_proxy.signal.SIGTERM, orig_signal)
+        # The lifecycle is drained (a terminal state), so SIGTERM takes the handler's
+        # fast path: hand back the late receipt and stop at once, on the shutdown
+        # thread. The poll allows a loaded runner DRAINED_SIGTERM_POLL_SECONDS for that
+        # thread to run (#10630), and stays below the settle window, so a handler that
+        # waited out its windows instead still fails here.
+        self.assertLess(DRAINED_SIGTERM_POLL_SECONDS, DRAINED_SIGTERM_SETTLE_SECONDS)
         with mock.patch.object(credential_proxy.signal, "signal", side_effect=lambda sig, fn: handlers.setdefault(sig, fn)):
-            credential_proxy.install_shutdown_handler(fake_server, [fake_chat], settle_seconds=5.0, drain_seconds=5.0)
+            credential_proxy.install_shutdown_handler(
+                fake_server, [fake_chat],
+                settle_seconds=DRAINED_SIGTERM_SETTLE_SECONDS, drain_seconds=DRAINED_SIGTERM_DRAIN_SECONDS,
+            )
         sigterm = handlers[credential_proxy.signal.SIGTERM]
         sigterm(credential_proxy.signal.SIGTERM, None)
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + DRAINED_SIGTERM_POLL_SECONDS
         while time.monotonic() < deadline and not fake_server.shutdown.called:
             time.sleep(0.02)
         fake_server.shutdown.assert_called_once_with()
