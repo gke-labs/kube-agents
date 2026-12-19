@@ -989,6 +989,63 @@ _KCC_OBJECT_KINDS: dict[str, tuple[str, ...]] = {
     "Cluster": ("ContainerCluster",),
     "NodePool": ("ContainerNodePool",),
 }
+
+# Object spellings that change a finding's id (#10602). The id derives from
+# `object`, so a hand-composed document that spells the cluster
+# `ContainerCluster/<n>` where the collector writes `Cluster/<n>`, or names a
+# Namespace where the check judges a workload, files one problem as resolved
+# and new at once. Per stream and per check, because the same kind is right
+# elsewhere: compliance 2.12 and 2.22 name Config Connector objects by their
+# own kinds, and 2.6 files `Namespace/<ns>`.
+#
+# The checks whose object is the cluster or a node pool itself, and the kind
+# the collector writes (`_cluster_object`, `NodePool/<pool>` in collect.py).
+CLUSTER_OBJECT_CHECKS: dict[str, dict[str, str]] = {
+    "compliance-audit": {
+        "public-control-plane": "Cluster",
+        "workload-identity-off": "Cluster",
+        "legacy-metadata": "NodePool",
+    },
+}
+# The checks that judge a workload (the collector's COMPLIANCE_WORKLOAD_KINDS,
+# or the owner it resolves), and the kinds that can't be one. Only a deny
+# list: a resolved owner can be any controller kind.
+WORKLOAD_OBJECT_CHECKS: dict[str, frozenset[str]] = {
+    "compliance-audit": frozenset({
+        "privileged-container",
+        "host-namespace",
+        "hostpath-mount",
+        "default-sa-automount",
+        "podsecurity-gaps",
+        "image-floating-tag",
+        "unbound-sa-automount",
+    }),
+}
+NOT_A_WORKLOAD_KINDS = frozenset({"Namespace", "ServiceAccount", "Cluster", "NodePool"})
+
+
+def object_respelling_error(audit_id: str, check: str, obj: str) -> str | None:
+    """Why `obj` is a spelling of `check`'s object that changes the finding's id, or None."""
+    kind, sep, name = obj.partition("/")
+    if not sep:
+        return None
+    want = CLUSTER_OBJECT_CHECKS.get(audit_id, {}).get(check)
+    if want is not None and kind in _KCC_OBJECT_KINDS[want]:
+        return (
+            f"{obj!r} names the {want.lower()} by its Config Connector kind; "
+            f"{check!r} names it {want}/{name}, as the collector does. The object "
+            "is part of the finding's id, so the other spelling files this finding "
+            "as a new one and the one it replaces as resolved"
+        )
+    if check in WORKLOAD_OBJECT_CHECKS.get(audit_id, frozenset()) and kind in NOT_A_WORKLOAD_KINDS:
+        return (
+            f"{obj!r} is not a workload; {check!r} judges each workload "
+            "(Deployment, StatefulSet, DaemonSet, CronJob, an unowned Pod, or the "
+            "controller that owns one) and names it, as the collector does. "
+            "Report the workload, once per workload"
+        )
+    return None
+
 _YAML_SUFFIXES = ("*.yaml", "*.yml")
 # The same two, as `str.endswith` wants them for a path the broker reports.
 _KCC_YAML_EXTENSIONS = (".yaml", ".yml")
@@ -7056,6 +7113,10 @@ def _validate_findings_document(data: object, audit_id: str, expiry_day: date | 
                     "digit in it, so it names nothing and cannot carry the "
                     "finding's identity"
                 )
+        if check_ok and object_ok:
+            respelled = object_respelling_error(audit_id, str(finding["check"]), str(finding["object"]))
+            if respelled:
+                raise ValidationError(f"findings[{i}].object: {respelled}")
 
         if check_ok and cluster_ok and object_ok:
             # Identity, computed once its components are valid; a run whose check,

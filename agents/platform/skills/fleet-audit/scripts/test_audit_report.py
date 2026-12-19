@@ -2211,6 +2211,56 @@ class TestValidation(unittest.TestCase):
         doc = make_doc(findings=[make_finding(cluster="project/acme-prod")])
         audit_report.validate_findings(doc, AUDIT)
 
+    def test_a_config_connector_spelling_of_the_cluster_object_is_refused(self):
+        # #10602: `ContainerCluster/<n>` where the collector writes `Cluster/<n>`
+        # derives a second id for the same control plane.
+        for check, obj, want in (
+            ("public-control-plane", "ContainerCluster/prod-us-east", "Cluster/prod-us-east"),
+            ("workload-identity-off", "ContainerCluster/prod-us-east", "Cluster/prod-us-east"),
+            ("legacy-metadata", "ContainerNodePool/default-pool", "NodePool/default-pool"),
+        ):
+            with self.subTest(check=check):
+                doc = make_doc(findings=[make_finding(check=check, namespace="", obj=obj)])
+                with self.assertRaises(audit_report.ValidationError) as exc:
+                    audit_report.validate_findings(doc, AUDIT)
+                self.assertIn("findings[0].object", str(exc.exception))
+                self.assertIn(want, str(exc.exception))
+
+    def test_the_collectors_spelling_of_the_cluster_object_passes(self):
+        for check, obj in (
+            ("public-control-plane", "Cluster/prod-us-east"),
+            ("legacy-metadata", "NodePool/default-pool"),
+            # 2.12 names a Config Connector object by its own kind.
+            ("kcc-object-wedged", "ContainerCluster/prod-us-east"),
+            ("kcc-object-wedged", "ContainerNodePool/default-pool"),
+        ):
+            with self.subTest(check=check, obj=obj):
+                audit_report.validate_findings(make_doc(findings=[make_finding(check=check, namespace="", obj=obj)]), AUDIT)
+
+    def test_a_per_workload_check_on_something_that_is_not_a_workload_is_refused(self):
+        for check in sorted(audit_report.WORKLOAD_OBJECT_CHECKS[AUDIT]):
+            for obj in ("Namespace/payments", "ServiceAccount/default"):
+                with self.subTest(check=check, obj=obj):
+                    doc = make_doc(findings=[make_finding(check=check, obj=obj)])
+                    with self.assertRaises(audit_report.ValidationError) as exc:
+                        audit_report.validate_findings(doc, AUDIT)
+                    self.assertIn("is not a workload", str(exc.exception))
+                    self.assertIn(repr(check), str(exc.exception))
+
+    def test_a_per_workload_check_on_a_workload_or_its_owner_passes(self):
+        for obj in ("Deployment/checkout", "StatefulSet/platform-agent-shell", "DaemonSet/node-agent",
+                    "CronJob/nightly", "Pod/debug", "PlatformAgent/platform-agent"):
+            with self.subTest(obj=obj):
+                audit_report.validate_findings(make_doc(findings=[make_finding(check="podsecurity-gaps", obj=obj)]), AUDIT)
+
+    def test_netpol_missing_still_files_the_namespace(self):
+        # 2.6 judges the namespace, so `Namespace/<ns>` is its collector's spelling.
+        audit_report.validate_findings(make_doc(findings=[make_finding(check="netpol-missing", obj="Namespace/payments")]), AUDIT)
+
+    def test_the_respelling_rules_are_the_compliance_streams_alone(self):
+        self.assertIsNone(audit_report.object_respelling_error("obtainability-audit", "public-control-plane", "ContainerCluster/x"))
+        self.assertIsNone(audit_report.object_respelling_error("obtainability-audit", "podsecurity-gaps", "Namespace/x"))
+
     def test_bare_name_of_a_qualified_scope_entry_is_rejected_with_the_entry(self):
         # A collector's qualified scope beside its `Cluster/<bare>` objects:
         # stripping the prefix off `object` gives the bare name, whose id no
@@ -14398,7 +14448,7 @@ class TestAutoPromotionInFinish(HarnessTestCase):
         """
         self.touch("clusters/prod-us-east/payments-netpol.yaml")
         a = make_finding(fid="a")
-        b = make_finding(fid="b", check="privileged-container", title="Privileged container")
+        b = make_finding(fid="b", check="privileged-container", title="Privileged container", obj="Deployment/b")
         doc = make_doc(findings=[a, b])
         a_id = audit_report.derive_finding_id(dict(a))
         b_id = audit_report.derive_finding_id(dict(b))
