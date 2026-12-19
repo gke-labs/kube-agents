@@ -196,7 +196,8 @@ Environment:
     to the eval record, which stores the three beside the task id. Each
     status turn of the delegation wait carries its own id,
     ``<run>/<case>/<rep>/status-<n>``, so the dedupe does not fold it into
-    the opening task.
+    the opening task. So does the confirm a profile directive's
+    ``then=confirm-offer`` sends, ``<run>/<case>/<rep>/confirm-offer``.
 """
 
 from __future__ import annotations
@@ -505,6 +506,16 @@ _MESSAGE_CONFIRM = "confirm"
 _TURN_OPENING = "opening"
 _TURN_REPLY = "reply"
 _TURN_CLICK = "click"
+# A [bench:profile ... then=confirm-offer] run (profile_hook): the confirm's
+# message-id suffix, the text it carries (the gateway asks the offer's summary
+# whatever a confirm says, askForOffer), and how long, and how often, the
+# door's read route is read for the live offer after the offer's turn ended.
+# The gateway records the offer as the relay takes the turn's terminal, so the
+# read the exchange ended on can come a moment before it.
+_OFFER_CONFIRM_SUFFIX = "/confirm-offer"
+_OFFER_CONFIRM_TEXT = "confirm"
+_OFFER_READ_SECONDS = 30.0
+_OFFER_READ_POLL_SECONDS = 2.0
 # How a turn "ended" in an error text when its record names no terminal state and no outcome.
 _NO_TERMINAL = "without a terminal"
 # No wait for delegated cards: the default of a replay driven without a delegation budget.
@@ -533,6 +544,14 @@ class _InjectFollowUp:
     reply_to: str = ""
     opening: bool = False
     clicked: str = ""
+    # A confirm of a live offer (profile_hook's ``then=confirm-offer``): the
+    # profile and parameters of the turn that made the offer, sent again so
+    # the confirm takes the same route, the ``confirm`` intent, and the
+    # offer's id (inject.OFFER_ID_FIELD). Empty sends the message as before.
+    profile: str = ""
+    parameters: tuple[tuple[str, str], ...] = ()
+    intent: str = ""
+    offer_id: str = ""
 # The three budgets both transports share, named here rather than spelled at
 # each _numeric_env call: one default per knob, or the two doors disagree
 # about how long a case may take.
@@ -6812,6 +6831,7 @@ class KubeAgentsHarness(AgentHarness):
         *,
         what: str = _MESSAGE_REPLY,
         holder: str = _TURN_OPENING,
+        confirm_offer: tuple[profile_hook.ProfileAsk, str] | None = None,
     ) -> tuple[AgentResult | None, AgentResult | None]:
         """Send one more message on ``conversation``, after a turn of this run that ended there.
 
@@ -6820,7 +6840,19 @@ class KubeAgentsHarness(AgentHarness):
         on that conversation; the message takes its identity triple. ``what``
         names the message in the failure texts and ``holder`` the turn whose
         record the relay holds; the defaults give a reply's texts.
+        ``confirm_offer``, the directive of the turn that made an offer and
+        the offer's id, sends the message as a confirm of it, to that turn's
+        profile with its parameters.
         """
+        address: dict[str, Any] = {}
+        if confirm_offer is not None:
+            target, offer_id = confirm_offer
+            address = {
+                "profile": target.name,
+                "parameters": tuple(sorted(target.parameters.items())),
+                "intent": inject.INTENT_CONFIRM,
+                "offer_id": offer_id,
+            }
         for attempt in range(1, _PUSHED_REPLY_ATTEMPTS + 1):
             suffix = suffix_base if attempt == 1 else f"{suffix_base}-{attempt}"
             reply = self._execute_inject(
@@ -6831,6 +6863,7 @@ class KubeAgentsHarness(AgentHarness):
                     case_id=str(earlier.metadata.get("case_id") or ""),
                     repetition=str(earlier.metadata.get("repetition") or ""),
                     suffix=suffix,
+                    **address,
                 ),
             )
             absorbed = (
@@ -6865,6 +6898,111 @@ class KubeAgentsHarness(AgentHarness):
             # beside an infrastructure failure.
             return None, reply
         return reply, None
+
+    def _confirm_live_offer(
+        self,
+        opening: AgentResult,
+        exchange: inject.Exchange,
+        task: inject.InjectTask,
+        target: profile_hook.ProfileAsk,
+        *,
+        retry_seconds: float = _PUSHED_REPLY_RETRY_SECONDS,
+        read_seconds: float | None = None,
+        poll_seconds: float | None = None,
+    ) -> AgentResult:
+        """Confirm the offer the opening turn's reply made (``then=confirm-offer``, #4429).
+
+        Runs after the opening turn, an unconfirmed ask to ``target``'s
+        profile, has been classified and graded into ``opening``. The door's
+        read route is read for the conversation's live offer
+        (:meth:`inject.InjectTask.live_offer`) until it shows one or
+        ``read_seconds`` pass (:data:`_OFFER_READ_SECONDS`, read every
+        ``poll_seconds``, :data:`_OFFER_READ_POLL_SECONDS`, when not given); then a confirm naming it goes on the same
+        conversation, to the same profile with the same parameters
+        (:meth:`_send_follow_up_turn`), and the run is graded on the
+        confirm's turn, with :data:`profile_hook.OFFER_ENTRY` between the two
+        turns' trajectories.
+
+        No offer is the agent's: its reply ended without the marker, so the
+        run is the opening as it stands, with that entry in ``error`` and an
+        error that says so, and no confirm goes. So is an opening an executor
+        ended other than ``completed``. A completed opening the harness read
+        only off the stream, or at its budget, is infrastructure, as a reply
+        after a pushed report is: the confirm can't be sent on a record the
+        relay still holds. So is a read the door never answered, and a last
+        read that carried no probe or whose probe could not look.
+        """
+        conversation = exchange.conversation
+        opening_task = str(opening.metadata.get("task_id") or "")
+
+        def _no_offer(why: str) -> AgentResult:
+            opening.trajectory.append(profile_hook.offer_entry(conversation, opening_task, not_found=why))
+            opening.errors.append(why)
+            return opening
+
+        if exchange.fold.terminal != inject.STATE_COMPLETED:
+            ended = exchange.fold.terminal or exchange.outcome or _NO_TERMINAL
+            return _no_offer(
+                f"{profile_hook.PROFILE_DIRECTIVE} {profile_hook.THEN_FIELD}={profile_hook.THEN_CONFIRM_OFFER}: "
+                f"the opening turn ended {ended}, so no offer was read and no confirm sent"
+            )
+        if exchange.outcome != inject.OUTCOME_TERMINAL:
+            return _infra_failure(
+                f"{profile_hook.PROFILE_DIRECTIVE} {profile_hook.THEN_FIELD}={profile_hook.THEN_CONFIRM_OFFER}: "
+                f"the opening turn on {conversation} completed but its exchange ended {exchange.outcome}, "
+                "so the confirm could not be sent on its record"
+            )
+        try:
+            _, _, respawn = _inject_door_access()
+        except planted_report.PlantUnavailable as exc:
+            return _infra_failure(str(exc))
+        read_seconds = _OFFER_READ_SECONDS if read_seconds is None else read_seconds
+        poll_seconds = _OFFER_READ_POLL_SECONDS if poll_seconds is None else poll_seconds
+        deadline = time.monotonic() + read_seconds
+        while True:
+            try:
+                probe = _transport_retrying(task.live_offer, what="the live offer read", respawn=respawn)
+            except inject.InjectUnavailable as exc:
+                return _infra_failure(f"the live offer on {conversation} could not be read: {exc}")
+            # A read that carried no probe, or whose probe could not look,
+            # saw nothing: it doesn't say the reply made no offer.
+            looked = probe is not None and probe.could_look
+            offer_id = probe.offer_id if looked and probe is not None else ""
+            if offer_id or time.monotonic() >= deadline:
+                break
+            time.sleep(poll_seconds)
+        if not looked:
+            why = "its answer carried no probe" if probe is None else f"its probe could not look: {probe.error}"
+            return _infra_failure(
+                f"{profile_hook.PROFILE_DIRECTIVE} {profile_hook.THEN_FIELD}={profile_hook.THEN_CONFIRM_OFFER}: "
+                f"the read route could not show the live offer on {conversation} ({why}), so no confirm was sent"
+            )
+        if not offer_id:
+            return _no_offer(
+                f"{profile_hook.PROFILE_DIRECTIVE} {profile_hook.THEN_FIELD}={profile_hook.THEN_CONFIRM_OFFER}: "
+                f"the read route showed no live offer on {conversation} within {read_seconds:g}s of the opening "
+                "turn's end, so no confirm was sent (the reply made no offer)"
+            )
+        entry = profile_hook.offer_entry(conversation, opening_task, offer_id)
+        confirm, failure = self._send_follow_up_turn(
+            opening,
+            conversation,
+            _OFFER_CONFIRM_TEXT,
+            profile_hook.PROFILE_DIRECTIVE,
+            _OFFER_CONFIRM_SUFFIX,
+            retry_seconds,
+            what=_MESSAGE_CONFIRM,
+            confirm_offer=(target, offer_id),
+        )
+        if failure is not None:
+            return failure
+        merged = pushed_report.fold_turns(opening, confirm, [entry])
+        merged.metadata["offer_confirm"] = {
+            "opening_final_message": str(opening.metadata.get("final_message") or opening.output),
+            "opening_task_id": opening_task or None,
+            "offer_id": offer_id,
+        }
+        return merged
 
     def _reply_after_idle(
         self,
@@ -7452,6 +7590,13 @@ class KubeAgentsHarness(AgentHarness):
             addressed["reply_to"] = follow_up.reply_to
         if follow_up is not None and follow_up.clicked:
             addressed["clicked"] = follow_up.clicked
+        if follow_up is not None and follow_up.profile:
+            addressed["profile"] = follow_up.profile
+            addressed["parameters"] = dict(follow_up.parameters)
+        if follow_up is not None and follow_up.intent:
+            addressed["intent"] = follow_up.intent
+        if follow_up is not None and follow_up.offer_id:
+            addressed["offer_id"] = follow_up.offer_id
         task = inject.InjectTask(
             base_url=base_url,
             conversation=conversation,
@@ -7630,6 +7775,8 @@ class KubeAgentsHarness(AgentHarness):
                 )
             return result
 
+        if target is not None and target.confirm_offer:
+            return self._confirm_live_offer(result, exchange, task, target)
         if pushed is not None:
             return self._reply_under_pushed_report(
                 result,

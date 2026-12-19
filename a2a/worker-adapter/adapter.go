@@ -716,9 +716,16 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 		return Result{}, err
 	}
 	defer closeBus()
+	// A pod that starts with a task writes on that task's logger from here:
+	// it has the task id, and the keys of the envelope once the fetch has
+	// it. A warm pod has no task yet.
+	startLog := cfg.Logger
+	if !cfg.Warm {
+		startLog = withTaskKey(cfg.Logger, cfg.TaskID)
+	}
 	// A file an earlier process of this pod left goes before anything waits
 	// or runs.
-	removeTurnCredential(cfg.TurnCredentialFile, cfg.Logger)
+	removeTurnCredential(cfg.TurnCredentialFile, startLog)
 	ClearActiveSkill(cfg.ActiveSkillFile)
 	defer ClearActiveSkill(cfg.ActiveSkillFile)
 	if cfg.Warm {
@@ -728,10 +735,8 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	// The pod exists because the message is already durable, so the fetch
 	// cannot miss (spec ordering rule) - but consumer setup can race pod
 	// start, so poll briefly rather than trusting one shot.
-	// The task's logger has the task id from here, and the keys of the
-	// envelope once the fetch has it.
 	turn := cfg
-	turn.Logger = withTaskKey(cfg.Logger, cfg.TaskID)
+	turn.Logger = startLog
 	a := newTaskAdapter(turn, b)
 	origin, originSeq, err := a.fetchOrigin(ctx)
 	if err != nil {

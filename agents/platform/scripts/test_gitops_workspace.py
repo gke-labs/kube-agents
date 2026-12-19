@@ -1113,6 +1113,41 @@ class TestReadersIgnoreWorkerSources(WorkspaceTestCase):
                 gitops_workspace.resolve_repo()
         self.assertIn("cannot use", str(caught.exception))
 
+    def test_the_report_publish_repository_refuses_what_it_cannot_use(self):
+        # The report store key's repository (the broker's
+        # report_publish_repository_for rule), read fail-closed: only a blank
+        # or empty list is no_forge.
+        state = self.mount / "managed_repos"
+        for text in ("", "[]"):
+            with self.subTest(no_forge=text):
+                state.write_text(text, encoding="utf-8")
+                self.assertIsNone(gitops_workspace.report_publish_repository())
+        for name, text in (
+            ("the operator's marker", "unusable: the operator could not copy this list from the gitops-state ConfigMap"),
+            ("not a list", '{"type": "github"}'),
+            ("an unserved forge", json.dumps([{"type": "gogs", "url": "https://gogs.example.com/acme/fleet"}])),
+        ):
+            with self.subTest(refused=name):
+                state.write_text(text, encoding="utf-8")
+                with self.assertRaises(RuntimeError) as caught:
+                    gitops_workspace.report_publish_repository()
+                self.assertIn("cannot use", str(caught.exception))
+        self.register("https://github.com/acme/fleet")
+        self.assertEqual("acme/fleet", gitops_workspace.report_publish_repository())
+        state.write_text(json.dumps([
+            {"type": "github", "url": "https://github.com/acme/fleet"},
+            {"type": "github", "url": "https://github.com/acme/infra"},
+        ]), encoding="utf-8")
+        self.assertIsNone(gitops_workspace.report_publish_repository())
+        (self.mount / "gitops_repo").write_text(
+            json.dumps({"type": "github", "url": "https://github.com/acme/infra"}), encoding="utf-8")
+        self.assertEqual("acme/infra", gitops_workspace.report_publish_repository())
+        with patch.object(gitops_workspace, "_read_state_text", side_effect=lambda key: (
+                state.read_text(encoding="utf-8") if key == gitops_workspace.MANAGED_REPOS_KEY
+                else (_ for _ in ()).throw(RuntimeError("unreadable")))):
+            with self.assertRaises(RuntimeError):
+                gitops_workspace.report_publish_repository()
+
     def test_a_registered_entry_this_image_cannot_use_is_not_called_unregistered(self):
         (self.mount / "managed_repos").write_text(
             json.dumps([{"type": "gogs", "url": "https://gogs.example.com/acme/fleet"}]), encoding="utf-8")
@@ -2549,3 +2584,18 @@ class TestGetContextRepoSpecs(WorkspaceTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestGitHubRegistrationSlugsTheGatewayMirrors(unittest.TestCase):
+    """The broker column of tests/data/github_registration_slugs.json. The
+    gateway reads the same rows (a2a/memory/broker_github_slug_test.go), so a
+    change to how the broker keys a github entry fails one side until both
+    agree on which repositories the planner may cite."""
+
+    def test_extract_github_slug_matches_every_row(self):
+        path = Path(__file__).resolve().parents[3] / "tests" / "data" / "github_registration_slugs.json"
+        cases = json.loads(path.read_text(encoding="utf-8"))["cases"]
+        self.assertGreater(len(cases), 20)
+        for case in cases:
+            with self.subTest(url=case["url"]):
+                self.assertEqual(gitops_workspace.extract_github_slug(case["url"]), case["broker"])

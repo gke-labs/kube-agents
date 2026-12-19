@@ -1959,7 +1959,7 @@
                   },
                   {
                     "name": "PATH",
-                    "value": "/opt/tools/kubectl/bin:/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                    "value": "/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/kubectl/bin"
                   },
                   {
                     "name": "A2A_CORE_AGENT_PERSONA_REQUIRED",
@@ -2378,7 +2378,7 @@
               },
               {
                 "name": "PATH",
-                "value": "/opt/tools/kubectl/bin:/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                "value": "/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/kubectl/bin"
               },
               {
                 "name": "PROFILE_WORKER_ONE_SHOT",
@@ -2957,7 +2957,7 @@
                   },
                   {
                     "name": "PATH",
-                    "value": "/opt/tools/kubectl/bin:/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                    "value": "/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/kubectl/bin"
                   },
                   {
                     "name": "A2A_CORE_AGENT_PERSONA_REQUIRED",
@@ -3500,7 +3500,7 @@
               },
               {
                 "name": "PATH",
-                "value": "/opt/tools/kubectl/bin:/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                "value": "/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/tools/kubectl/bin"
               },
               {
                 "name": "PROFILE_WORKER_ONE_SHOT",
