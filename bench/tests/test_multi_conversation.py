@@ -252,6 +252,7 @@ class ReplyInNewConversationTest(unittest.TestCase):
         fu = seen["follow_up"]
         self.assertEqual(fu.conversation, "inject:run/case/1-conv2")  # type: ignore[union-attr]
         self.assertTrue(fu.opening)  # type: ignore[union-attr]
+        self.assertFalse(fu.record_timing)  # type: ignore[union-attr]
         self.assertEqual(res.output, "prod-obsidian-419")
         self.assertTrue(any(e.get("name") == multi_conversation.ENTRY_NAME for e in res.trajectory))
 
@@ -298,8 +299,10 @@ class ReplyInNewConversationTest(unittest.TestCase):
         reply_fu = calls[1][1]
         self.assertEqual(middle_fu.conversation, "inject:run/case/1-middle-1")  # type: ignore[union-attr]
         self.assertEqual(middle_fu.author, "")  # type: ignore[union-attr]
+        self.assertFalse(middle_fu.record_timing)  # type: ignore[union-attr]
         self.assertEqual(reply_fu.conversation, "inject:run/case/1-conv2")  # type: ignore[union-attr]
         self.assertEqual(reply_fu.author, "eval-user-b")  # type: ignore[union-attr]
+        self.assertFalse(reply_fu.record_timing)  # type: ignore[union-attr]
         self.assertEqual(res.output, "I do not know.")
 
     def test_middle_non_completed_skips_final_conversation(self) -> None:
@@ -411,6 +414,62 @@ class ExecuteInjectAuthorTest(unittest.TestCase):
             author="",
         )
         self.assertEqual(self._run_inject_turn_capturing_author(fu), "eval-user-a")
+
+
+class FollowUpRecordTimingTest(unittest.TestCase):
+    def _run_completed_turn(self, *, record_timing: bool) -> tuple[mock.MagicMock, mock.MagicMock]:
+        h = harness.KubeAgentsHarness.__new__(harness.KubeAgentsHarness)
+        h._note_opening_return = mock.MagicMock()  # type: ignore[method-assign]
+        fu = harness._InjectFollowUp(
+            conversation="inject:r1/c1/1-conv2",
+            run_id="r1",
+            case_id="c1",
+            repetition="1",
+            suffix="/conv-2",
+            opening=True,
+            record_timing=record_timing,
+        )
+        exchange = SimpleNamespace(
+            conversation="inject:r1/c1/1-conv2",
+            outcome=inject_transport.OUTCOME_TERMINAL,
+            fold=SimpleNamespace(terminal=inject_transport.STATE_COMPLETED),
+            probe=None,
+        )
+        graded = AgentResult(
+            output="ok",
+            trajectory=[],
+            errors=[],
+            tokens={"total": 0, "prompt": 0, "completion": 0},
+            metadata={},
+        )
+        env = {
+            "AGENT_INJECT_URL": "http://127.0.0.1:1",
+            "AGENT_INJECT_TOKEN": "tok",
+        }
+        write_timing = mock.MagicMock()
+        with (
+            mock.patch.dict("os.environ", env),
+            mock.patch.object(harness, "_write_eval_run"),
+            mock.patch.object(harness, "_write_turn_timing", write_timing),
+            mock.patch.object(harness, "_bound_stray", return_value=(False, False)),
+            mock.patch.object(harness, "_inject_infrastructure", return_value=None),
+            mock.patch.object(harness, "_graded_inject_result", return_value=graded),
+            mock.patch.object(inject_transport.InjectTask, "preflight"),
+            mock.patch.object(inject_transport.InjectTask, "submit", return_value="task-1"),
+            mock.patch.object(inject_transport.InjectTask, "await_terminal", return_value=exchange),
+        ):
+            h._execute_inject_turn("hello", follow_up=fu)
+        return write_timing, h._note_opening_return
+
+    def test_record_timing_false_skips_turn_timing_and_opening_return(self) -> None:
+        write_timing, note_opening = self._run_completed_turn(record_timing=False)
+        write_timing.assert_not_called()
+        note_opening.assert_not_called()
+
+    def test_record_timing_true_records_turn_timing_and_opening_return(self) -> None:
+        write_timing, note_opening = self._run_completed_turn(record_timing=True)
+        write_timing.assert_called_once()
+        note_opening.assert_called_once()
 
 
 if __name__ == "__main__":

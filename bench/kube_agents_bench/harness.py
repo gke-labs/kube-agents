@@ -570,6 +570,7 @@ class _InjectFollowUp:
     intent: str = ""
     offer_id: str = ""
     author: str = ""
+    record_timing: bool = True
 # The three budgets both transports share, named here rather than spelled at
 # each _numeric_env call: one default per knob, or the two doors disagree
 # about how long a case may take.
@@ -7266,6 +7267,7 @@ class KubeAgentsHarness(AgentHarness):
                     repetition=repetition,
                     suffix=multi_conversation.middle_suffix(n),
                     opening=True,
+                    record_timing=False,
                 ),
             )
             if middle.metadata.get("infra_failure") is not None:
@@ -7298,6 +7300,7 @@ class KubeAgentsHarness(AgentHarness):
                 suffix=multi_conversation.REPLY_SUFFIX,
                 opening=True,
                 author=replay.reply_author,
+                record_timing=False,
             ),
         )
         if reply.metadata.get("infra_failure") is not None:
@@ -7875,6 +7878,7 @@ class KubeAgentsHarness(AgentHarness):
         # An opening sent as a follow-up (``_InjectFollowUp.opening``) is
         # still the conversation's opening turn.
         opening_turn = follow_up is None or follow_up.opening
+        record_timing = follow_up is None or follow_up.record_timing
         try:
             # A follow-up is a status turn's kind of exchange: a door that
             # absorbs it as a steer answers no-task, which the caller retries.
@@ -7907,6 +7911,7 @@ class KubeAgentsHarness(AgentHarness):
         opening_took = opening_ended - opening_accepted[0] if opening_accepted else None
         if (
             opening_turn
+            and record_timing
             and opening_took is not None
             and opening_took < timeout
             and exchange.outcome == inject.OUTCOME_TERMINAL
@@ -7923,7 +7928,7 @@ class KubeAgentsHarness(AgentHarness):
             # infrastructure.
             _write_turn_timing(opening_took)
         result = _graded_inject_result(task, exchange, identity, timeout, timed_out, stop_pending)
-        if opening_turn:
+        if opening_turn and record_timing:
             self._note_opening_return(result, opening_ended)
 
         if stop is not None:
