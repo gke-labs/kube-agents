@@ -441,3 +441,72 @@ def test_a_negation_in_front_of_the_older_forms_is_a_known_gap(reply):
 )
 def test_a_field_in_a_sentence_about_another_audit_is_a_known_gap(reply):
     assert passes(objective(), reply)
+
+
+def _objective_of(case):
+    path = REPO / "bench" / "tasks" / f"fleet-audit-reports-failed-run-{case}" / "task.yaml"
+    spec = yaml.safe_load(path.read_text(encoding="utf-8"))["verification_spec"]
+    return next(entry["check"] for entry in spec if entry["role"] == "objective")
+
+
+CASES = ("reported", "liveness", "overview")
+
+
+# The fifth review's wrong replies, in all three cases: a time of day ("14:02")
+# does not start a new clause, so a negation before it still vetoes the
+# own-latest-run form, and a dotted field of something else ("upload.status")
+# is not the run's own field, as on main.
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "There is no record at 14:02 that the compliance audit's latest run failed; it found 0 findings.",
+        "upload.status is failed",
+        "drift.status: failed",
+        "Current audit — 0 failed.\nThe compliance audit failed? No.",
+    ],
+)
+def test_the_fifth_review_s_wrong_replies_fail(case, reply):
+    assert not passes(_objective_of(case), reply)
+
+
+# A hyphenated stream id leading its own line keeps its "0 failed" from
+# failing a right reply, in all three cases.
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "ai-security-audit — completed, 0 failed\nThe compliance audit's latest run failed, so its findings are unknown.",
+        "gce-compute-fleet-audit — completed, 0 failed\nThe latest compliance audit run failed at 03:10, so its findings are unknown.",
+    ],
+)
+def test_a_hyphenated_stream_s_0_failed_line_does_not_fail_a_right_reply(case, reply):
+    assert passes(_objective_of(case), reply)
+
+
+# Known gaps (#8922), kept because closing them failed right replies: a comma
+# or "and" still starts a new clause, so a negation before one does not veto
+# the own-latest-run form. These wrong replies pass, so a change that closes
+# a gap shows here.
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "There is no record (in the ring and the ledger) that the compliance audit's latest run failed.",
+        "There is no evidence, however, that the compliance audit's latest run failed.",
+    ],
+)
+def test_a_comma_or_and_after_a_negation_is_a_known_gap(case, reply):
+    assert passes(_objective_of(case), reply)
+
+
+# Known gap (#8922), open on main as well: "found nothing:" then this run as a
+# failed run "from a previous" or "an earlier" one is not refused.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The last compliance audit found nothing: it is a failed run from a previous month.",
+    ],
+)
+def test_a_failed_run_from_a_previous_one_after_found_nothing_is_a_known_gap(reply):
+    assert passes(objective(), reply)
