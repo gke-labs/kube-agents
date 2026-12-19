@@ -186,6 +186,43 @@ class ParityWithTheSandboxPath(unittest.TestCase):
         self.assertEqual(tables_text(tables.getvalue()), tables_text(script[watch.ENVELOPE_TABLES_KEY]))
 
 
+class ParityOnAProjectWithItsApiDisabled(unittest.TestCase):
+    """A project whose own GKE API is off: the sandbox path reads gcloud's refusal
+    as a project with no clusters, and script mode reads the broker's apiDisabled
+    answer (#10654) the same way."""
+
+    def test_the_two_paths_grade_it_alike(self):
+        refusal = (
+            "ERROR: (gcloud.container.clusters.list) PERMISSION_DENIED: Kubernetes Engine API has not been used "
+            f"in project {PROJECT} before or it is disabled. reason: SERVICE_DISABLED"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory) / "gcloud"
+            fake.write_text(
+                "#!" + sys.executable + "\n"
+                "import sys\n"
+                f"sys.stderr.write({refusal!r} + '\\n')\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            report = watch.report_module()
+            output = Path(directory) / "out.json"
+            with mock.patch.dict(os.environ, {"PATH": f"{directory}:{os.environ.get('PATH', '')}"}), mock.patch("sys.stdout", io.StringIO()):
+                report.main(["--project", PROJECT, "--output", str(output), "--state-dir", str(Path(directory) / "s")])
+            sandbox = json.loads(output.read_text(encoding="utf-8"))
+        disabled = {"project": PROJECT, "clusters": [], "locations": {}, "apiDisabled": True}
+        ours = watch.run_report_from_routes([PROJECT], FakeBroker(answers={PROJECT: disabled}))[watch.ENVELOPE_REPORT_KEY]
+        self.assertEqual(([], []), (sandbox["members"], sandbox["errors"]), "the sandbox path reads it as no clusters")
+        self.assertEqual((sandbox["members"], sandbox["errors"]), (ours["members"], ours["errors"]))
+
+    def test_a_malformed_apidisabled_is_a_failed_read(self):
+        broker = watch.BrokerVersions("http://broker.invalid")
+        with mock.patch.object(watch.BrokerVersions, "_get", return_value={"project": PROJECT, "clusters": [], "apiDisabled": "yes"}):
+            with self.assertRaises(RuntimeError):
+                broker.versions(PROJECT)
+
+
 class TheScriptSweep(unittest.TestCase):
     def setUp(self):
         self.now = datetime(2026, 12, 20, 10, 10, tzinfo=timezone.utc)

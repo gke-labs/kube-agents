@@ -2892,6 +2892,8 @@ class BrokerVersions:
         answer = self._get(f"{client.UPGRADE_READINESS_WATCH_VERSIONS_ROUTE}?{query}")
         if not isinstance(answer, dict) or not isinstance(answer.get("clusters"), list):
             raise RuntimeError(f"the broker's versions answer for {project} is not a cluster list")
+        if "apiDisabled" in answer and answer["apiDisabled"] is not True:
+            raise RuntimeError(f"the broker's versions answer for {project} has a malformed apiDisabled")
         return answer
 
     def _get(self, path: str):
@@ -2925,11 +2927,15 @@ def route_runner(project: str, answer: dict):
     or the network."""
     listing = ["gcloud", "container", "clusters", "list", f"--project={project}", "--format=json"]
     configs = answer.get("locations") if isinstance(answer.get("locations"), dict) else {}
+    # The broker answers apiDisabled for a project whose own GKE API is off
+    # (#10654): the list is empty, as the report script reads that refusal itself
+    # on the sandbox path, so the project holds no cluster and is not unread.
+    clusters = [] if answer.get("apiDisabled") is True else (answer.get("clusters") or [])
 
     def run_cmd(cmd, timeout=0, env=None):  # noqa: ARG001 - the report script's signature
         argv = [str(word) for word in cmd]
         if argv == listing:
-            return 0, json.dumps(answer.get("clusters") or []), ""
+            return 0, json.dumps(clusters), ""
         if (
             len(argv) == 6
             and argv[:3] == ["gcloud", "container", "get-server-config"]
