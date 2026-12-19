@@ -24550,7 +24550,11 @@ def handle_assemble(args: argparse.Namespace) -> None:
     if more is not None and more != "unknown" and not (more.isdigit() and int(more) > 0):
         raise ValidationError(f"--listing-unavailable-more takes a positive count or `unknown`, not {more[:40]!r}")
     if not (pairs or args.manifest_file or unlisted):
-        raise ValidationError("assemble: give --record-file pairs, --manifest-file, or --listing-unavailable")
+        raise ValidationError(
+            "assemble: give --record-file pairs, --manifest-file, or --listing-unavailable. With no cluster in scope "
+            "and no project listed elsewhere there is no document to build: an audit that enumerated no clusters is a "
+            "failure, not a clean run, so end the run saying no cluster was in scope, and write no document by hand."
+        )
     out = Path(args.out or findings_path_for(audit_id))
     if not args.overwrite and _assembled_has_fills(out):
         raise SystemExit(
