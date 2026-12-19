@@ -3858,7 +3858,10 @@ type AgentUsageStatus struct {
 	// once the server answers it below status 400, unless it carries a
 	// non-empty relay, wake or eval-run marker header, which turns a
 	// kube-agents component starts on its own, or relays after the A2A
-	// gateway counted them, carry. Other agent API routes do not count.
+	// gateway counted them, carry. A session chat turn
+	// (/api/sessions/{id}/chat and its /stream) counts the same way only
+	// when it carries the web console's X-Kube-Agents-Person-Turn header.
+	// Other agent API routes do not count.
 	// Read every five minutes from the chat_metrics plugin's
 	// kubeagents_chat_messages_inbound_total on the platform-agent container
 	// of the gateway pod that runs Hermes (above one replica, the leader

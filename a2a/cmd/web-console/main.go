@@ -104,6 +104,19 @@ const (
 	defaultListenPort = "8080"
 	defaultHermesURL  = "http://127.0.0.1:8642"
 
+	// personTurnHeader marks a turn a person typed in the console. The
+	// gateway's API server counts a session chat turn as a person's inbound
+	// message only when it carries this header (apply_api_inbound_count.py),
+	// so the triage daemon and other machine posters on the same route never
+	// count. Self-asserted, like the gateway's other kube-agents headers.
+	personTurnHeader = "X-Kube-Agents-Person-Turn"
+	personTurnSource = "web-console"
+	// relayHeader is the gateway's machine-turn mark. A caller that scripts a
+	// turn through the console (the CI deploy's probe) sends it, and the
+	// console passes it on beside its person mark; the gateway does not count
+	// a turn that carries both.
+	relayHeader = "X-Kube-Agents-Relay"
+
 	envListenPort   = "PORT"
 	envHermesURL    = "HERMES_URL"
 	envAPIServerKey = "API_SERVER_KEY"
@@ -1019,7 +1032,8 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), turnTimeout)
 	defer cancel()
-	reply, err := s.runTurn(ctx, sid, msg)
+	relay := strings.TrimSpace(r.Header.Get(relayHeader))
+	reply, err := s.runTurn(ctx, sid, msg, relay)
 	if errors.Is(err, errSessionNotFound) && !agentSession {
 		// The agent pod's session store does not have this ID, for instance
 		// after the pod was replaced. Recreate it and run the turn once more.
@@ -1029,7 +1043,7 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		created = true
-		reply, err = s.runTurn(ctx, sid, msg)
+		reply, err = s.runTurn(ctx, sid, msg, relay)
 	}
 	if err != nil {
 		status, body := turnFailure(ctx, err, sid)
@@ -1265,13 +1279,13 @@ func (s *server) createSession(parent context.Context, sid string) error {
 // or more kanban_create cards on the session, runTurn waits for those cards to
 // reach a terminal status and returns the completed card report (or a
 // subsequent assistant synthesis message) instead of the routing stub.
-func (s *server) runTurn(ctx context.Context, sid, msg string) (string, error) {
+func (s *server) runTurn(ctx context.Context, sid, msg, relay string) (string, error) {
 	var beforeID int64
 	if latest, failure := s.fetchMessagesPage(ctx, fmt.Sprintf("/api/sessions/%s/messages?order=latest&limit=1&offset=0", url.PathEscape(sid))); failure == nil && len(latest) > 0 {
 		beforeID = latest[len(latest)-1].ID
 	}
 
-	resp, err := s.hermes(ctx, http.MethodPost, "/api/sessions/"+url.PathEscape(sid)+"/chat", map[string]string{"message": msg})
+	resp, err := s.hermesPersonTurn(ctx, "/api/sessions/"+url.PathEscape(sid)+"/chat", map[string]string{"message": msg}, relay)
 	if err != nil {
 		return "", err
 	}
@@ -1522,6 +1536,20 @@ func isTerminalKanbanStatus(status string) bool {
 
 // hermes sends one request to the gateway with the API key attached.
 func (s *server) hermes(ctx context.Context, method, path string, body any) (*http.Response, error) {
+	return s.hermesWithHeader(ctx, method, path, body, nil)
+}
+
+// hermesPersonTurn posts a turn typed into the console, marked with
+// personTurnHeader, and with the caller's relay mark when it sent one.
+func (s *server) hermesPersonTurn(ctx context.Context, path string, body any, relay string) (*http.Response, error) {
+	header := http.Header{personTurnHeader: {personTurnSource}}
+	if relay != "" {
+		header.Set(relayHeader, relay)
+	}
+	return s.hermesWithHeader(ctx, http.MethodPost, path, body, header)
+}
+
+func (s *server) hermesWithHeader(ctx context.Context, method, path string, body any, header http.Header) (*http.Response, error) {
 	var reader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -1536,6 +1564,11 @@ func (s *server) hermes(ctx context.Context, method, path string, body any) (*ht
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", contentTypeJSON)
+	}
+	for name, values := range header {
+		for _, value := range values {
+			req.Header.Add(name, value)
+		}
 	}
 	if s.cfg.APIServerKey != "" {
 		req.Header.Set("Authorization", bearerPrefix+s.cfg.APIServerKey)

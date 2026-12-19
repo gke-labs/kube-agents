@@ -24,6 +24,8 @@ from apply_api_inbound_count import (
     API_SERVER_RELATIVE,
     EVAL_RUN_HEADER,
     MARKER,
+    PERSON_TURN_HEADER,
+    PERSON_TURN_PLATFORM,
     RELAY_HEADER,
     ROUTES_ANCHOR,
     UNCOUNTED_HEADERS,
@@ -37,9 +39,24 @@ REPO = Path(__file__).resolve().parents[3]
 # module's own `wraps` and `logger`: the helper must bind every name it reads.
 API_SERVER_STUB = '''class APIServerAdapter:
     def _http_route_table(self):
-        return [("POST", "/v1/responses", self._handle_responses), ("GET", "/health", self._handle_health)]
+        return [
+            ("POST", "/v1/responses", self._handle_responses),
+            ("GET", "/health", self._handle_health),
+            ("POST", "/api/sessions", self._handle_create_session),
+            ("POST", "/api/sessions/{session_id}/chat", self._handle_session_chat),
+            ("POST", "/api/sessions/{session_id}/chat/stream", self._handle_session_chat_stream),
+        ]
 
     async def _handle_responses(self, request):
+        return request.answer
+
+    async def _handle_create_session(self, request):
+        return request.answer
+
+    async def _handle_session_chat(self, request):
+        return request.answer
+
+    async def _handle_session_chat_stream(self, request):
         return request.answer
 
     async def _handle_health(self, request):
@@ -181,6 +198,44 @@ class BehaviourTest(unittest.TestCase):
         answer = asyncio.run(self.handler("POST", "/v1/responses")(_Request(200)))
         self.assertEqual(200, answer.status)
 
+    SESSION_TURN_PATHS = (
+        "/api/sessions/{session_id}/chat",
+        "/p/{profile}/api/sessions/{session_id}/chat",
+        "/api/sessions/{session_id}/chat/stream",
+        "/p/{profile}/api/sessions/{session_id}/chat/stream",
+    )
+
+    def test_a_person_turn_on_a_session_route_counts_once_on_each_route_and_mirror(self):
+        for path in self.SESSION_TURN_PATHS:
+            asyncio.run(self.handler("POST", path)(_Request(200, {PERSON_TURN_HEADER: "web-console"})))
+        self.assertEqual([PERSON_TURN_PLATFORM] * len(self.SESSION_TURN_PATHS), self.calls)
+
+    def test_an_unmarked_or_blank_session_turn_does_not_count(self):
+        for path in self.SESSION_TURN_PATHS:
+            for headers in ({}, {PERSON_TURN_HEADER: "  "}):
+                asyncio.run(self.handler("POST", path)(_Request(200, headers)))
+        self.assertEqual([], self.calls)
+
+    def test_an_unanswered_person_turn_does_not_count(self):
+        # The console's 404 -> recreate -> retry: only the answered retry counts.
+        path = "/api/sessions/{session_id}/chat"
+        for status in (404, 400, 502, 200):
+            asyncio.run(self.handler("POST", path)(_Request(status, {PERSON_TURN_HEADER: "web-console"})))
+        self.assertEqual([PERSON_TURN_PLATFORM], self.calls)
+
+    def test_a_person_turn_that_also_carries_a_machine_marker_does_not_count(self):
+        for header in UNCOUNTED_HEADERS:
+            asyncio.run(self.handler("POST", "/api/sessions/{session_id}/chat")(
+                _Request(200, {PERSON_TURN_HEADER: "web-console", header: "1"})))
+        self.assertEqual([], self.calls)
+
+    def test_the_person_header_does_not_change_an_agent_api_turn(self):
+        asyncio.run(self.handler("POST", "/v1/responses")(_Request(200, {PERSON_TURN_HEADER: "web-console"})))
+        self.assertEqual(["api_server"], self.calls)
+
+    def test_session_create_is_registered_unwrapped(self):
+        self.assertEqual("_handle_create_session", self.handler("POST", "/api/sessions").__name__)
+
     def test_no_plugin_means_no_count_and_no_failure(self):
         sys.modules["chat_metrics"] = None
         with self.assertLogs("kube-agents.chat-turn-metrics", "INFO") as logged:
@@ -209,6 +264,21 @@ class ContractTest(unittest.TestCase):
 
     def test_the_verifier_checks_the_same_headers(self):
         self.assertEqual(tuple(verify.MARKER_HEADERS), UNCOUNTED_HEADERS)
+        self.assertEqual(verify.PERSON_TURN_HEADER, PERSON_TURN_HEADER)
+        self.assertEqual(verify.PERSON_TURN_PLATFORM, PERSON_TURN_PLATFORM)
+
+    def test_the_web_console_forwards_the_relay_header(self):
+        source = (REPO / "a2a" / "cmd" / "web-console" / "main.go").read_text()
+        self.assertRegex(source, rf'relayHeader\s*=\s*"{re.escape(RELAY_HEADER)}"')
+
+    def test_the_web_console_sends_the_person_turn_header(self):
+        source = (REPO / "a2a" / "cmd" / "web-console" / "main.go").read_text()
+        self.assertRegex(source, rf'personTurnHeader\s*=\s*"{re.escape(PERSON_TURN_HEADER)}"')
+        self.assertRegex(source, rf'personTurnSource\s*=\s*"{re.escape(verify.PERSON_TURN_VALUE)}"')
+
+    def test_the_person_turn_platform_has_a_chat_metrics_label(self):
+        source = (REPO / "agents" / "chat" / "defaults" / "plugins" / "chat_metrics" / "metrics.py").read_text()
+        self.assertIn(f'"{PERSON_TURN_PLATFORM}": "api"', source)
 
 
 class VerifierTest(unittest.TestCase):
@@ -246,6 +316,22 @@ class VerifierTest(unittest.TestCase):
         rc, failures = run_verifier(root)
         self.assertEqual(1, rc)
         self.assertTrue(any("was counted" in f for f in failures), failures)
+
+    def test_a_helper_that_counts_unmarked_session_turns_fails(self):
+        root = stage()
+        apply(root)
+        path = root / API_SERVER_RELATIVE
+        path.write_text(path.read_text().replace("(person or not opt_in)", "True"))
+        rc, failures = run_verifier(root)
+        self.assertEqual(1, rc)
+        self.assertTrue(any("unmarked turn was counted" in f for f in failures), failures)
+
+    def test_a_route_table_without_the_session_chat_route_fails(self):
+        root = stage(API_SERVER_STUB.replace('"/api/sessions/{session_id}/chat/stream"', '"/api/sessions/{session_id}/stream"'))
+        apply(root)
+        rc, failures = run_verifier(root)
+        self.assertEqual(1, rc)
+        self.assertTrue(any("no longer declares" in f for f in failures), failures)
 
 
 if __name__ == "__main__":
