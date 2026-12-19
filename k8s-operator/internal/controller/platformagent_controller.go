@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -880,6 +881,11 @@ type PlatformAgentReconciler struct {
 	// the identity map renders no profiles rather than listing a kind whose
 	// informer would never sync.
 	agentProfilesUnreadable bool
+
+	// saRoleWatchNoPolicyLogged is set once this process has logged that the
+	// sa-role-watch row is withheld for want of the admission policy
+	// (saRoleWatchVerdict): one line per operator process, no condition.
+	saRoleWatchNoPolicyLogged atomic.Bool
 
 	// tiersUnreadable is the same for Tiers (TierAccessDenied): the Tier
 	// watch is skipped and the tiers file renders an empty list, which serves

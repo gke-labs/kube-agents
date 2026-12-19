@@ -2090,7 +2090,8 @@ every pass against the repositories the chart passes it in
 `HELPERS_PROFILE_IMAGE_REPOSITORIES` (set where the policy ships;
 `operator.extraEnv` may not set it). Otherwise it removes it, and where the
 profile is installed says why on the PlatformAgent's `BuiltinSchedules`
-condition. Its persona is the `persona-helpers`
+condition. Where the policy doesn't ship, the variable is unset: the operator
+renders no row, sets no condition, and logs that once. Its persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,

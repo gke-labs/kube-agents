@@ -26,12 +26,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -310,6 +312,58 @@ func TestSARoleWatchIsWithheldWithoutImageRepositories(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Without the image repositories the row is withheld with no condition, and the operator
+// says so in its log once per process, across passes and both callers of the verdict; with
+// them set it says nothing.
+func TestSARoleWatchWithoutTheAdmissionPolicyIsLoggedOnce(t *testing.T) {
+	said := func(t *testing.T, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent, passes int) int {
+		t.Helper()
+		var lines []string
+		ctx := logf.IntoContext(context.Background(), funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{}))
+		for i := 0; i < passes; i++ {
+			r.withdrawSARoleWatchRow(ctx, agent)
+			if _, _, err := r.reconcileBuiltinSchedules(ctx, agent); err != nil {
+				t.Fatal(err)
+			}
+		}
+		n := 0
+		for _, l := range lines {
+			n += strings.Count(l, saRoleWatchNoPolicyLogMsg)
+		}
+		return n
+	}
+	t.Run("unset", func(t *testing.T) {
+		t.Setenv(helpersImageRepositoriesEnv, "")
+		os.Unsetenv(helpersImageRepositoriesEnv)
+		agent := saRoleWatchTestAgent()
+		c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, passingHelpersProfile(agent.Namespace)).Build()
+		r := saRoleWatchReconciler(c, saRoleWatchOnly)
+		if n := said(t, r, agent, 3); n != 1 {
+			t.Fatalf("logged %d times over three passes, want once", n)
+		}
+		if n := said(t, r, agent, 2); n != 0 {
+			t.Fatalf("logged %d more times on the same process, want none", n)
+		}
+		if renderedSARoleWatch(t, c) != nil {
+			t.Fatal("the row was rendered with no admission policy")
+		}
+		if cond, _, _ := r.reconcileBuiltinSchedules(context.Background(), agent); cond != nil {
+			t.Fatalf("condition %+v, want none", cond)
+		}
+	})
+	t.Run("set", func(t *testing.T) {
+		withHelpersImageRepositories(t)
+		agent := saRoleWatchTestAgent()
+		c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, passingHelpersProfile(agent.Namespace)).Build()
+		if n := said(t, saRoleWatchReconciler(c, saRoleWatchOnly), agent, 3); n != 0 {
+			t.Fatalf("logged %d times with the repositories set, want none", n)
+		}
+		if renderedSARoleWatch(t, c) == nil {
+			t.Fatal("the row was not rendered on a pinned profile")
+		}
+	})
 }
 
 // A PlatformAgent with no management project gets no row, and the condition says what to set.
