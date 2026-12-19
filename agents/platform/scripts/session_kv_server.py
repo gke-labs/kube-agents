@@ -25,6 +25,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
@@ -4121,8 +4122,9 @@ def _create_gateway_session(api_url: str, session_id: str, headers: Dict[str, st
 # stripped (untrusted_text.strip_unsafe), the shared prompt tokens blunted
 # (untrusted_text.LLM_PROMPT_DELIMITER_TOKENS), and a backtick, tab or line
 # break replaced with DRIFT_DEFANG_PLACEHOLDER, as _defang_drift_field does,
-# and a run of three or more hyphens shortened to two, so no value can spell
-# the copy-verbatim markers (--- BEGIN/END ... ---) that bound the card body;
+# a run of three or more hyphens shortened to two and the words "task body"
+# blunted, so no value can spell the copy-verbatim markers
+# (--- BEGIN/END ... TASK BODY ---) that bound the card body;
 # then cut. The field cap is room for a Kubernetes name (253 characters).
 EVENT_FIELD_MAX_CHARS = 256
 EVENT_MESSAGE_MAX_CHARS = 2048
@@ -4131,17 +4133,34 @@ _EVENT_PROMPT_TOKENS = tuple(
     for pattern, replacement in untrusted_text.LLM_PROMPT_DELIMITER_TOKENS
 )
 _EVENT_UNSAFE_CHARS_RE = re.compile(r"[`\r\n\t]")
-_EVENT_MARKER_DASHES_RE = re.compile(r"-{3,}")
+# Dash-like characters (Unicode Pd, the minus sign, the small hyphen-minus)
+# fold to "-" first, so a run spelled with en or em dashes, or with spaces
+# between, is caught too; and the marker's own words are blunted, so no value
+# spells a marker whatever it is bounded by.
+_EVENT_EXTRA_DASHES = frozenset("\u2212\ufe63")
+
+
+def _fold_event_dashes(text: str) -> str:
+    """Map every dash-like character (Unicode Pd, the minus signs) to "-"."""
+    return "".join(
+        "-" if ch in _EVENT_EXTRA_DASHES or unicodedata.category(ch) == "Pd" else ch for ch in text
+    )
+
+
+_EVENT_MARKER_DASHES_RE = re.compile(r"-(?:\s*-){2,}")
+_EVENT_MARKER_WORDS_RE = re.compile(r"task[\W_]*body", re.IGNORECASE)
 
 
 def _defang_event_field(value: Any, max_chars: int = EVENT_FIELD_MAX_CHARS) -> str:
     """One Event-supplied value made safe to put on a prompt line of its own."""
     text = "" if value is None else str(value)
-    text = untrusted_text.strip_unsafe(text)
+    text = unicodedata.normalize("NFKC", untrusted_text.strip_unsafe(text))
     for pattern, replacement in _EVENT_PROMPT_TOKENS:
         text = pattern.sub(replacement, text)
     text = _EVENT_UNSAFE_CHARS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, text)
+    text = _fold_event_dashes(text)
     text = _EVENT_MARKER_DASHES_RE.sub("--", text)
+    text = _EVENT_MARKER_WORDS_RE.sub("task-body", text)
     if len(text) > max_chars:
         text = text[:max_chars] + "…"
     return text
@@ -4280,6 +4299,8 @@ def _triage_task_body(payload: Dict[str, Any], open_pull_request: bool = False) 
     """
     event = _event_prompt_fields(payload)
     event_reason, message = event.reason, event.message
+    # The cluster and project are stamped by the watcher from its own
+    # configuration, not read off the Event, so they are left as sent.
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "platform-agent-host")
     # The watcher stamps the cluster's own project on the event; with a scope declared
     # (docs/designs/multi-project-scope.md) that is not always the project this pod runs
@@ -4849,6 +4870,8 @@ def _build_agent_query(payload: Dict[str, Any], session_id: str = "", open_pull_
 
     event = _event_prompt_fields(payload)
     event_reason, namespace, object_kind, object_name = event.reason, event.namespace, event.kind, event.name
+    # The cluster is the watcher's configured name, not Event data, so unlike
+    # the fields above it is left as sent.
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "platform-agent-host")
 
     return (
@@ -9996,10 +10019,14 @@ def _followup_message(session_id: str, payload: Dict[str, Any], now: Optional[da
     silence is all the watcher knows. The object comes from the payload: the
     watcher binds it on the entry when the alert goes out, and sends a
     follow-up for no entry that lacks it."""
-    namespace = payload.get("namespace") or ""
-    name = payload.get("name") or ""
+    # The object and reason are the Event's own data, and the line can land as
+    # a comment on the alert's card, where the card's next worker reads it, so
+    # they are defanged as the triage prompts' are. The cluster is the
+    # watcher's configured name, not Event data, so it is left as sent.
+    namespace = _defang_event_field(payload.get("namespace") or "")
+    name = _defang_event_field(payload.get("name") or "")
     cluster = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "")
-    reason = payload.get("reason") or "warning"
+    reason = _defang_event_field(payload.get("reason") or "warning")
     subject = f"`{namespace}/{name}`" if namespace and name else (f"`{name}`" if name else "the object")
     where = f" on `{cluster}`" if cluster else ""
     since = _hhmm_utc(payload.get("last_seen"))
