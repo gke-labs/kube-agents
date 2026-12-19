@@ -17632,11 +17632,39 @@ class TestTriageGate(unittest.TestCase):
         self.assertGreater(len(json.dumps(at, indent=4)), cap)
         self.assertNotEqual(resp.status_code, 413)
 
-    def test_an_event_nested_past_what_can_be_measured_is_refused(self):
-        with patch.object(session_kv_server, "_gate_message_bytes", side_effect=RecursionError):
-            resp = self._gate(self._event())
-        self.assertEqual(resp.status_code, 400)
-        self.assertEqual(self.posts, [])
+    @staticmethod
+    def _nested(depth):
+        """A value that brings a payload field to ``depth`` (the payload is one)."""
+        value = "leaf"
+        for level in range(depth - 1):
+            value = [value] if level % 2 else {"k": value}
+        return value
+
+    def test_an_event_nested_deeper_than_the_cap_is_refused(self):
+        cap = session_kv_server.GATE_PAYLOAD_MAX_DEPTH
+        at = self._event(extra=self._nested(cap))
+        self.assertEqual(session_kv_server._gate_payload_depth(at), cap)
+        self.assertEqual(self._gate(at).status_code, 200)
+        over = self._event(extra=self._nested(cap + 1))
+        self.assertEqual(session_kv_server._gate_payload_depth(over), cap + 1)
+        self.assertEqual(self._gate(over).status_code, 400)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_a_record_stored_at_the_depth_cap_is_handed_on_through_legacy(self):
+        """What the cap closes: a record the gate stored is read back when the row
+        is handed on, and its triage starts."""
+        payload = self._event(extra=self._nested(session_kv_server.GATE_PAYLOAD_MAX_DEPTH))
+        row = self._gate(payload).json()["ledger_row_id"]
+        self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/legacy").status_code, 200)
+        self.assertEqual(len(self.pool.starts), 1)
+        self.assertEqual(self.pool.starts[0][1][0].payload["extra"], payload["extra"])
+
+    def test_the_watchers_payloads_are_well_inside_the_depth_cap(self):
+        event = self._event(context={"controller_ref": "ReplicaSet/api", "labels": {"app": "api"}})
+        drift = self._drift(owners=[{"manager": "kubectl", "paths": ["spec.replicas"]}])
+        self.assertEqual(session_kv_server._gate_payload_depth(event), 3)
+        self.assertEqual(session_kv_server._gate_payload_depth(drift), 4)
+        self.assertEqual(session_kv_server._gate_payload_depth("x"), 0)
 
     def test_an_info_event_is_filtered(self):
         body = self._gate(self._event(type="Normal", reason="BackOff")).json()

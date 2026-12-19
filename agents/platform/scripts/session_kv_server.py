@@ -8994,13 +8994,36 @@ TRIAGE_GATE_SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
 # payload, which repeats its message, so a record stays within about twice this.
 # The store's chat-report bound, named here so the two can part later.
 GATE_MESSAGE_MAX_BYTES = CHAT_REPORT_MAX_BYTES
+# The deepest nesting of objects and lists the gate takes in an event's payload,
+# the payload itself counting as one. The watchers send at most four (a drift
+# record's owners, each owner's paths; an event's context labels are three), so
+# this leaves headroom, and stays far below the depth at which the record the
+# gate stores could not be read back when the row is handed on.
+GATE_PAYLOAD_MAX_DEPTH = 64
+
+
+def _gate_payload_depth(payload: Any) -> int:
+    """The deepest nesting of objects and lists in ``payload``, walked without recursion.
+
+    The payload itself counts as one; a scalar counts as none.
+    """
+    deepest = 0
+    stack = [(payload, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if isinstance(value, dict):
+            children = value.values()
+        elif isinstance(value, list):
+            children = value
+        else:
+            continue
+        deepest = max(deepest, depth)
+        stack.extend((child, depth + 1) for child in children)
+    return deepest
 
 
 def _gate_message_bytes(payload: Dict[str, Any]) -> int:
-    """UTF-8 bytes of the payload's JSON, as the gate's record keeps it.
-
-    Raises RecursionError for a payload nested past what `json.dumps` can walk.
-    """
+    """UTF-8 bytes of the payload's JSON, as the gate's record keeps it."""
     return len(json.dumps(payload).encode("utf-8"))
 
 
@@ -9370,11 +9393,9 @@ def triage_gate(
     if not TRIAGE_GATE_SESSION_ID_RE.fullmatch(session_id) or not _path_safe_session_id(session_id):
         raise HTTPException(status_code=400, detail="session_id is not a watcher session id")
     payload = _parse_inject_body(request_data)
-    try:
-        size = _gate_message_bytes(payload)
-    except RecursionError:
-        raise HTTPException(status_code=400, detail="the event is nested too deeply")
-    if size > GATE_MESSAGE_MAX_BYTES:
+    if _gate_payload_depth(payload) > GATE_PAYLOAD_MAX_DEPTH:
+        raise HTTPException(status_code=400, detail=f"the event is nested deeper than {GATE_PAYLOAD_MAX_DEPTH}")
+    if _gate_message_bytes(payload) > GATE_MESSAGE_MAX_BYTES:
         raise HTTPException(status_code=413, detail=f"the event is over {GATE_MESSAGE_MAX_BYTES} bytes")
     kind = payload.get("kind")
     if kind not in (INJECT_KIND_EVENT, INJECT_KIND_DRIFT):
