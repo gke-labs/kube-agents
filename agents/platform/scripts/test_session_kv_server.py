@@ -18183,6 +18183,11 @@ class TestTriageGate(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
+    def _overdue(self, row):
+        """The row's queued post, begun and past its bound."""
+        entry = session_kv_server._QUEUED_GATE_POSTS[row]
+        entry.posted_at, entry.bound_s = time.monotonic(), 0
+
     def _handed_back(self, row):
         with closing_db() as conn:
             return json.loads(conn.execute("SELECT gate_record FROM intercepted_events WHERE id = ?", (row,)).fetchone()[0]).get("handed_back")
@@ -18280,7 +18285,7 @@ class TestTriageGate(unittest.TestCase):
         self.client.post(f"/v1/triage-gate/{row}/legacy")
         session_kv_server._start_gate_post_wait_rows()
         self.assertEqual(self.pool.starts, [])  # inside its bound: a slow post is waited for
-        session_kv_server._QUEUED_GATE_POSTS[row].bound_s = 0
+        self._overdue(row)
         session_kv_server._start_gate_post_wait_rows()
         self.assertEqual(len(self.pool.starts), 1)
         session_kv_server._start_gate_post_wait_rows()
@@ -18290,21 +18295,26 @@ class TestTriageGate(unittest.TestCase):
         post()  # the post reports late: it starts nothing more
         self.assertEqual(len(self.pool.starts), 1)
 
-    def test_a_queued_posts_bound_runs_from_when_the_post_begins(self):
-        # A wait for a worker before the post runs is not counted against its walk.
+    def test_a_queued_post_waiting_for_a_worker_is_never_overdue(self):
+        # However long the post waits for a worker, the sweep leaves its row:
+        # the bound starts with the walk.
+        self._no_thread_yet()
         row, post = self._queued_row()
         self.client.post(f"/v1/triage-gate/{row}/legacy")
-        entry = session_kv_server._QUEUED_GATE_POSTS[row]
-        entry.posted_at -= entry.bound_s
+        session_kv_server._QUEUED_GATE_POSTS[row].bound_s = 0
+        session_kv_server._start_gate_post_wait_rows()
+        self.assertEqual(self.pool.starts, [])
+        self.assertIn(row, session_kv_server._QUEUED_GATE_POSTS)
         seen = []
         real = session_kv_server._post_alert_for_row
         with patch.object(
             session_kv_server, "_post_alert_for_row",
-            side_effect=lambda *a, **k: (seen.append(session_kv_server._queued_gate_post_running(row)), real(*a, **k))[1],
+            side_effect=lambda *a, **k: (seen.append(session_kv_server._QUEUED_GATE_POSTS[row].posted_at), real(*a, **k))[1],
         ):
             post()
-        self.assertEqual(seen, [True])
+        self.assertIsNotNone(seen[0])  # begun once the worker ran it
         self.assertEqual(len(self.pool.starts), 1)
+        self.assertEqual(self.pool.starts[0][1][0].notice.thread_id, self.thread)
 
     def test_a_row_a_restart_left_waiting_is_started_by_the_next_sweep_once(self):
         self._no_thread_yet()
@@ -18412,7 +18422,7 @@ class TestTriageGate(unittest.TestCase):
 
     def test_the_sweep_drops_a_queued_post_nobody_claimed(self):
         row, _post = self._queued_row()
-        session_kv_server._QUEUED_GATE_POSTS[row].bound_s = 0
+        self._overdue(row)
         session_kv_server._start_gate_post_wait_rows()
         self.assertNotIn(row, session_kv_server._QUEUED_GATE_POSTS)
         self.assertEqual(self.pool.starts, [])
@@ -18423,6 +18433,39 @@ class TestTriageGate(unittest.TestCase):
                 patch.object(session_kv_server, "_post_alert_queued"):
             self.assertEqual(self._gate(self._event()).status_code, 503)
         self.assertEqual(session_kv_server._QUEUED_GATE_POSTS, {})
+
+    def test_a_gate_call_whose_row_was_never_written_still_answers_503(self):
+        with patch.object(session_kv_server, "record_intercepted_event", return_value=None):
+            response = self._gate(self._event())
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["detail"]["reason"], session_kv_server.TRIAGE_GATE_FAILED)
+
+    def test_a_post_that_hangs_past_its_bound_is_started_by_the_sweep_once(self):
+        # The post began and is stuck in a send: past its bound the sweep
+        # starts the row, and the post that finally ends starts nothing more.
+        self._no_thread_yet()
+        row, post = self._queued_row()
+        self.client.post(f"/v1/triage-gate/{row}/legacy")
+        began, release = threading.Event(), threading.Event()
+        real = session_kv_server._post_alert_for_row
+
+        def stuck(*a, **k):
+            began.set()
+            release.wait(10)
+            return real(*a, **k)
+
+        with patch.object(session_kv_server, "_post_alert_for_row", side_effect=stuck):
+            worker = threading.Thread(target=post)
+            worker.start()
+            self.assertTrue(began.wait(10))
+            session_kv_server._start_gate_post_wait_rows()
+            self.assertEqual(self.pool.starts, [])  # begun, inside its bound
+            session_kv_server._QUEUED_GATE_POSTS[row].bound_s = 0
+            session_kv_server._start_gate_post_wait_rows()
+            self.assertEqual(len(self.pool.starts), 1)
+            release.set()
+            worker.join(10)
+        self.assertEqual(len(self.pool.starts), 1)
 
     def test_the_expiry_of_a_queued_row_also_waits_for_its_post(self):
         self._no_thread_yet()

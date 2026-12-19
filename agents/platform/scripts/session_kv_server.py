@@ -367,7 +367,9 @@ TRIAGE_STATE_PENDING = "pending"
 TRIAGE_STATE_STARTED = "started"
 TRIAGE_STATE_ABORTED = "aborted"
 # A row the triage gate (`triage_gate`) allowed, waiting for the watcher's
-# /started or /legacy, or for the expiry that hands it to legacy.
+# /started or /legacy, or for the expiry that hands it to legacy; a row handed
+# back while its queued post runs stays here until the post ends
+# (GATE_HANDED_BACK_KEY).
 TRIAGE_STATE_GATE_ALLOWED = "gate-allowed"
 # A gate-allowed row /legacy handed back while its queued alert post was still
 # running carries this key in its gate_record: its triage starts when the post
@@ -9161,16 +9163,19 @@ def _gate_replay(fingerprint: str) -> Optional[Dict[str, Any]]:
 # replica), so the post and /legacy always meet in it, and a restart, which
 # ends every post, empties it.
 class _QueuedGatePost:
-    """A queued gate post still running: since when, and how long its walk may legitimately take."""
+    """A queued gate post not yet ended: when it began (None while it waits for a worker), and how long its walk may take."""
 
     __slots__ = ("posted_at", "bound_s")
 
     def __init__(self, walk: list[str]) -> None:
-        self.posted_at = time.monotonic()
+        self.posted_at: Optional[float] = None
         self.bound_s = _queued_gate_post_bound_s(walk)
 
     def overdue(self) -> bool:
-        return time.monotonic() - self.posted_at >= self.bound_s
+        # A post still waiting for a worker is never overdue: its walk has not
+        # begun, and the worker runs it once one frees, each earlier send being
+        # bounded by its own kill timeout.
+        return self.posted_at is not None and time.monotonic() - self.posted_at >= self.bound_s
 
 
 _QUEUED_GATE_POSTS: Dict[int, _QueuedGatePost] = {}
@@ -9204,7 +9209,10 @@ def _queued_gate_post_running(row_id: int) -> bool:
         return entry is not None and not entry.overdue()
 
 
-def _end_queued_gate_post(row_id: int) -> None:
+def _end_queued_gate_post(row_id: Optional[int]) -> None:
+    if not row_id:
+        # The gate's failure path, for an event the ledger never took: no post was registered.
+        return
     with _QUEUED_GATE_POSTS_LOCK:
         _QUEUED_GATE_POSTS.pop(int(row_id), None)
 
@@ -9296,7 +9304,7 @@ def _post_alert_queued(session_id: str, alert: "_AlertArgs", candidates: Optiona
     with _QUEUED_GATE_POSTS_LOCK:
         entry = _QUEUED_GATE_POSTS.get(int(alert.event_row_id))
         if entry is not None:
-            # The bound is the walk's own: a wait for a worker is not counted against it.
+            # The bound is the walk's own, so it starts with the walk (`overdue`).
             entry.posted_at = time.monotonic()
     outcome: Optional[_AlertOutcome] = None
     try:
@@ -9714,7 +9722,7 @@ def triage_gate_started(row_id: int, request_data: Dict[str, Any]) -> Dict[str, 
 
 @app.post("/v1/triage-gate/{row_id}/legacy", dependencies=[Depends(verify_api_key)])
 def triage_gate_legacy(row_id: int) -> Dict[str, str]:
-    """Start a gate-allowed row's triage here, for a watcher whose submit was refused. Never re-posts the alert."""
+    """Start a gate-allowed row's triage here, for a watcher whose submit was refused, or after its queued alert post. Never re-posts the alert."""
     return _row_route_answer(_hand_gate_row_to_legacy(row_id), row_id)
 
 
