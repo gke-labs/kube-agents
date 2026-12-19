@@ -101,12 +101,14 @@ YIELD_FILE_ENV = "KUBE_AGENTS_HERMES_CRON_YIELD_FILE"
 
 #: The key and value the entrypoint writes on a job it turns off persistently,
 #: and that the image's cron syncs honour (cron_jobs_sync.merge_job,
-#: profile_scaffold.merge_cron_store).
+#: profile_scaffold.merge_cron_store and suspend_cron_jobs).
 MARK_FIELD = "disabled_by"
 MARK_VALUE = "kube-agents-hermes-cron"
 #: Beside the mark: the job's ``enabled`` before the mark set it false, so
-#: lifting the mark gives back what was there (a job the image, a suspension
-#: or a person had turned off stays off) rather than turning it on.
+#: lifting the mark gives back what was there rather than turning it on. For a
+#: job the image ships, the syncs refresh it on every start while the mark
+#: holds, to the image's value with the suspensions applied (#10537); a job a
+#: person paused stays off through its pause, which the lift checks.
 MARK_PRIOR_FIELD = "enabled_before_yield_mark"
 #: Hermes' run-now stamps (cron/jobs.py trigger_job); a yielded scan consumes them.
 MANUAL_RUN_FIELDS = ("manual_run_at", "manual_run_prompt")
@@ -557,8 +559,9 @@ def _reenable_unmarked(job: dict, scan: Any, next_run: Callable[[dict], Optional
     (its replacement was lost), without waiting for a restart: the mark step
     only runs at start, and until then the job would run nowhere. ``enabled``
     goes back to what the mark replaced (MARK_PRIOR_FIELD; true when absent),
-    so a job something else had turned off stays off, and a paused one is
-    never resumed.
+    which for a shipped job the syncs refresh on every start (the image's
+    value with the suspensions applied), so a job the image or a suspension
+    holds off stays off; a paused one is never resumed.
 
     Only a job carrying our mark is touched, and only on a list that could be
     read, so a planted mark can at most be cleared here and an unreadable list

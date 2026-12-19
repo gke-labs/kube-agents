@@ -14,8 +14,10 @@ replacement the previous release also runs, and this step writes on each:
 
 The cron syncs of this image and later keep a job that carries the mark off
 (``cron_jobs_sync.merge_job``, ``profile_scaffold.merge_cron_store`` and
-``suspend_cron_jobs``). A job the operator stops marking has the mark removed
-here, and the sync that runs next returns it to the image's ``enabled``.
+``suspend_cron_jobs``), and refresh the ``enabled`` the mark replaced to the
+value they'd write without it, so a lift gives back today's value. A job the
+operator stops marking has the mark removed here, and the sync that runs next
+returns it to the image's ``enabled``.
 
 **What it reads.** The list comes only from the operator's mounted file, read
 by the gate's own reader, so the two never disagree on what the file says.
@@ -97,7 +99,9 @@ def remark(jobs: list, mark_ids: frozenset | None, phase: str = PHASE_ALL) -> tu
     """Mark the jobs ``mark_ids`` names and unmark every other; None unmarks all.
 
     Changes ``jobs`` in place and returns the ids marked and unmarked. Marking
-    records the job's ``enabled`` beside the mark (YIELD_MARK_PRIOR_FIELD), once;
+    records the job's ``enabled`` beside the mark (YIELD_MARK_PRIOR_FIELD), once
+    (for a shipped job the cron syncs, which run first, refresh it on every
+    start while the mark holds, to the value they'd write without it);
     unmarking gives it back, so a job something else had turned off stays off
     and one the image doesn't ship isn't left off for good. The cron sync that
     runs next then gives a shipped job the image's value, as on any start.
