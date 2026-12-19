@@ -244,8 +244,7 @@ instead, because port-forward binds in the host-side netns and cannot see the sa
 
 That script is canonical on the dashboard's access path and on why the loopback bind is deliberate.
 The exec relay it uses to get inside the sandbox lives in
-[`scripts/exec_tunnel.py`](https://github.com/gke-labs/kube-agents/blob/main/scripts/exec_tunnel.py),
-shared with the E2E suite, which reaches the agent API the same way and for the same reason. The
+[`scripts/exec_tunnel.py`](https://github.com/gke-labs/kube-agents/blob/main/scripts/exec_tunnel.py). The
 container's readiness probe runs `curl` against loopback for the same reason a `tcpSocket` probe
 cannot work here: kubelet dials the pod IP, and nothing is listening on it.
 

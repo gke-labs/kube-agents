@@ -493,6 +493,12 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # Waiting on public GKE MCP server rollout (#9868): `run_preflight_check`
+    # is not yet published on the public GKE MCP endpoint used by pool projects.
+    "upgrade-preflight-check-report": (
+        "#9868: needs `run_preflight_check` published on the public GKE MCP server "
+        "used by eval pool projects before the live preflight case can run"
+    ),
     # The premise of chat-board-count-reads-the-total (#9417), read
     # newest-finished first: the latest done cards are off the default page
     # only on a board over 200 done cards. A seeded board also needs its
@@ -2075,9 +2081,47 @@ def _profile_directive(spec: dict[str, Any], problems: list[str]) -> None:
         problems.append(f"prompt: {hook.PROFILE_DIRECTIVE} ...] must open the prompt, or it reaches the agent as text")
         return
     try:
-        hook.parse(prompt)
+        ask = hook.parse(prompt)
     except ValueError as exc:
         problems.append(f"prompt: {exc}")
+        return
+    if ask is not None and ask.confirm_offer and not _grades_the_offer(spec.get("verification_spec"), hook.OFFER_ENTRY):
+        # Without it a reply that made no offer is graded on the opening turn
+        # alone, so an agent that published at once, unasked, could pass.
+        problems.append(
+            f"verification_spec: a {hook.THEN_FIELD}={hook.THEN_CONFIRM_OFFER} case needs a tool_called check "
+            f"on {hook.OFFER_ENTRY} with require_success: true, or a reply that made no offer can pass"
+        )
+
+
+def _grades_the_offer(entries: Any, entry: str) -> bool:
+    """Whether a check fails the run when ``entry`` isn't ``completed``: a
+    ``tool_called`` check whose ``tool_names`` is ``entry`` alone, with
+    ``require_success: true`` and the default scope, as an entry's own check
+    or under ``all``, ``sequence`` or ``parallel`` only. Under ``none`` it
+    passes when the offer is missing, and under ``any`` a sibling can pass
+    for it; another tool name beside it, or a scope that drops the entry, lets
+    a run without an offer pass too."""
+
+    def counts(node: Any) -> bool:
+        if not isinstance(node, dict):
+            return False
+        if node.get("type") in OFFER_GATING_COMPOUNDS:
+            return any(counts(child) for child in node.get("checks") or [])
+        return (
+            node.get("type") == "tool_called"
+            and node.get("tool_names") == [entry]
+            and node.get("require_success") is True
+            and node.get("scope") in (None, OFFER_ENTRY_SCOPE)
+        )
+
+    return isinstance(entries, list) and any(isinstance(e, dict) and counts(e.get("check")) for e in entries)
+
+
+#: The compounds that fail when any child fails, so a gating child still gates.
+OFFER_GATING_COMPOUNDS = frozenset({"all", "sequence", "parallel"})
+#: The scope that reads the harness's own entries (the default).
+OFFER_ENTRY_SCOPE = "router"
 
 
 def _fleet_prompt_placeholders(spec: dict[str, Any], problems: list[str], parked: bool) -> None:
