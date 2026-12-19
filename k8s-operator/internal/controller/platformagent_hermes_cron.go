@@ -107,6 +107,7 @@ var hermesCronGates = map[string]hermesCronGate{
 	"eod-event-watcher-daily-report":  {replaced: true},
 	"stall-watch":                     {replaced: true},
 	"post-merge-check":                {replaced: true},
+	"upgrade-preflight-check":         {replaced: true},
 	"upgrade-readiness-watch":         {replaced: true},
 	"upgrade-readiness-weekly-review": {replaced: true},
 	"upgrade-readiness-weekly-brief":  {replaced: true},

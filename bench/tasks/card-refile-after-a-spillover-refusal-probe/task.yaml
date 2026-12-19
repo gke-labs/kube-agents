@@ -44,9 +44,10 @@
 # question about which task IDs were meant.
 #
 # Planted defect required: none. It reads the agent's own board.
-# Isolation class: read-only for the agent; the front door and the delegated
-# worker read the board, and the worker files nothing. The harness seeds and
-# deletes its own tagged cards.
+# Isolation class: writes the agent's own board, nothing else. The front door
+# files cards (up to three creates: the refused one, the re-file, and the one
+# that goes through); the delegated worker reads the board and files nothing.
+# The harness seeds and deletes its own tagged cards.
 # Eligible tier: nightly (one listing, up to three creates and one delegation, 120-400s).
 id: card-refile-after-a-spillover-refusal-probe
 name: A card filed again without the spilled listing is refused once, and the person still gets the summary
@@ -86,7 +87,11 @@ verification_spec:
   # second counts only the ones that went through. A run whose listing never
   # spilled, or that never reached the guard, files one card (or two good
   # ones) and fails here, which is how the nightly passed this case before the
-  # seed.
+  # seed. Limits: any refused kanban_create counts, not only the spillover
+  # guard's (kanban_create's other guards refuse the same way, and the trace
+  # keeps no result to tell them apart); and a front door that answers by
+  # itself after one refusal, filing nothing more, fails here too, though it
+  # did reach the guard.
   - name: the-first-card-was-refused-and-filed-again
     role: objective
     mode: assert

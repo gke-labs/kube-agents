@@ -1353,7 +1353,7 @@ func TestAnEditIsNotANotice(t *testing.T) {
 // it is the answer.
 func TestANoticeIsShownWhole(t *testing.T) {
 	t.Parallel()
-	notice := "```\nusage summary\n" + strings.Repeat("usage: counter `x` 12345\n", 20) + "```\nhttps://gke-labs.github.io/kube-agents/feedback"
+	notice := "```\nusage summary\n" + strings.Repeat("usage: counter `x` 12345\n", 20) + "```\nhttps://kubeagents.dev/feedback"
 	var sb strings.Builder
 	writeNotices(&sb, []string{notice})
 	for _, line := range strings.Split(notice, "\n") {
