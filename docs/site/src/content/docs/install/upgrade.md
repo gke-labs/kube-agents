@@ -614,6 +614,11 @@ which fetch to run.
 Given no tag and no flag, a copy of the script built from `main` has no version to default to, and
 asks for one.
 
+The registry the install pulls from must hold the images at the target revision. `ghcr.io` holds
+releases only, so for a commit SHA set `REGISTRY_PREFIX` to a registry that holds that commit's
+images ([Docker images](/deploy/docker-images/)). The run checks this before it changes
+anything: see [When an upgrade is refused](#when-an-upgrade-is-refused).
+
 ## Previewing
 
 `--dry-run` and `--plan` are both previews and are deliberately not the same one. `--dry-run`
@@ -1109,10 +1114,10 @@ chart's default name.
 ## When an upgrade is refused
 
 Every one of these stops the run before any of the new release is applied. The first four are
-settled before the run touches the cluster at all. The last six need the cluster: they are settled
-after `kubectl` has been pointed at it, and except for the breaking-change check, after a real run's
-pre-flight Secret backfills (a plan skips those). They still run before any CRD, chart or Terraform
-change of the new release. One is the exception: the gVisor node-pool refusal comes from the
+settled before the run touches the cluster at all. The rest need the cluster: they are settled
+after `kubectl` has been pointed at it, and except for the breaking-change check and the image
+check, after a real run's pre-flight Secret backfills (a plan skips those). They still run before
+any CRD, chart or Terraform change of the new release. One is the exception: the gVisor node-pool refusal comes from the
 Terraform apply itself, so a full upgrade it stops has already applied the new release's CRDs.
 
 - **The sources do not match the release.** The checkout's `HEAD` is not the release's commit, the
@@ -1141,6 +1146,22 @@ Terraform apply itself, so a full upgrade it stops has already applied the new r
   names each one. Read them, then re-run with `--allow-breaking-downgrade`, in any mode. `--plan`
   warns instead. A move between two release tags to the newer one is not checked, and neither is a
   run whose tag is read off the install. See [Rolling back a release](/deploy/rollback/).
+- **The registry does not hold an image the install uses.** Before the Secret backfills, the run
+  asks the registry for each image this project builds, at the target tag, in every mode. A full
+  upgrade and `--plan` ask `REGISTRY_PREFIX` (or `ghcr.io/gke-labs/kube-agents`); the operator and
+  harness modes ask the registry the install serves for the image they move: the operator's, or
+  the agent's. The run stops and lists each missing reference when the registry says an image is
+  not there and a workload or kube-agents resource in the install's namespace names it. It also
+  stops when an image is missing and those workloads cannot be read.
+
+  Copy the images to the registry first (`make mirror-images` copies a release to a mirror), or
+  point `REGISTRY_PREFIX` at the registry that holds them. The operator and harness modes keep the
+  install's registry, so there that takes a full upgrade.
+  `--plan` warns instead, and says so again after the plan. A missing image that the install does
+  not name is a warning. So is a registry the run cannot ask: it reads GHCR without a login,
+  Artifact Registry with your `gcloud` login, and no other registry. `--skip-image-check` turns
+  the check off.
+
 - **The apply would destroy the gVisor node pool.** A full upgrade whose `ENABLE_GVISOR` resolves
   to `false` on a Standard install that runs the gVisor pool stops before `terraform apply`, after
   the CRDs (see above). With no
