@@ -51,6 +51,11 @@ type Envelope struct {
 	// the turn ends failed with ReasonMaxTurns. Zero (an older worker) is no
 	// cap.
 	MaxTurns int `json:"max_turns,omitempty"`
+	// DeadlineSeconds is the remaining wall-clock budget for this turn, in
+	// seconds (the task's deadline less kill grace). The harness uses it to
+	// expose the real time limit to the model and emit a single late wrap-up
+	// notice at 80% elapsed; zero means no wall-clock budget was advertised.
+	DeadlineSeconds int `json:"deadline_seconds,omitempty"`
 }
 
 // Policy is a turn's tool policy: the tools the model is offered and the
