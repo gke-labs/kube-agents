@@ -54,7 +54,9 @@ entry in ``error`` and an error that says so. A completed reply turn that the
 harness read only off the stream, or at its budget, is infrastructure, as it
 is for the opening. ``source`` is the writer's name of the stored row
 (``source`` in the body of ``POST /v1/incidents``), sent as the case writes
-it; without it the row has none, as the kanban notifier's has none.
+it; without it the row has none, as the cron relay's has none.  An ``apply``
+acts only on a row the kanban notifier names ``kanban-triage``, so a case
+that replies ``apply`` gives that source.
 
 It runs on the inject transport only, which every CI lane uses: the API
 server has no conversation the bridge keys the row to.
@@ -250,7 +252,8 @@ def plant_command(session_id: str, conversation: str, report: str, source: str =
     here (``inject_transport.InjectTask.submit``).
 
     ``source`` is the case's own word for the row's writer, sent as it is;
-    with ``""`` the body has no such key, as the kanban notifier's has none.
+    with ``""`` the body has no such key, as the cron relay's has none (the
+    kanban notifier names its rows ``kanban-triage``).
     The Session KV server refuses a word outside its rule for a source, and
     the plant then fails (:class:`PlantBroken`).
     """
