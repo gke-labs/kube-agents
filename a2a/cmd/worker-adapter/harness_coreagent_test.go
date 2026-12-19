@@ -324,6 +324,7 @@ func TestTheDelegateLineGoesWithTheDelegateTool(t *testing.T) {
 		"with the reads it depends on",
 		"unless they named another agent",
 		"only asked to propose is not a change",
+		"when you have what you need to answer",
 		// Read-only asks keep the view's latency win.
 		"answer yourself when you can",
 	} {

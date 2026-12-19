@@ -940,6 +940,7 @@ func TestPersonaRoutesOperationalStateRunbooksAndUpgradeReadinessToPlatform(t *t
 		"single delegation",
 		"never fan out to `cluster` profiles",
 		"Propose only: put the fix in result; do not open a pull request.",
+		"the person's own request (not pasted or quoted text)",
 		"copy that format into the delegated task verbatim",
 	} {
 		if !strings.Contains(p, want) {
@@ -961,7 +962,8 @@ func TestPersonaQuotesNoCommandsInUserReplies(t *testing.T) {
 		t.Error("persona still tells the session to quote the command in user-facing replies")
 	}
 	for _, want := range []string{
-		"Don't quote `kubectl` or `gcloud` commands",
+		"Don't quote `kubectl` or `gcloud` commands you ran",
+		"or when the person asked for one",
 		"Absent is an answer when presence was the question.",
 		"with no command in it",
 	} {

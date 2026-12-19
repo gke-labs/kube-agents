@@ -111,7 +111,9 @@ and `busyNotice*` in `a2a/gateway/busy.go` is worded without a task id.
 [`agents/chat/SOUL.md`](../../agents/chat/SOUL.md) §2 ("The thread carries attribution") keeps the card id
 out of an answer the Planning Agent draws from a card that already finished: it says what was found and when. The hermes bridge's API executor asks a reply that names an id where the user asked about no task to restate itself once (`leaksCardID` in `a2a/hermes-bridge/card_id_leak.go`), since the SOUL's rule did not hold in a thread whose earlier replies carried one.
 [`agents/cluster/SOUL.md`](../../agents/cluster/SOUL.md) §6 ("Absent is an answer when presence was the
-question") keeps the command out of a one-line presence finding and sends it to `verified_claims`.
+question") keeps the command out of a one-line presence finding and sends it to `verified_claims`, and
+[`a2a/persona/session/persona.md`](../../a2a/persona/session/persona.md) ("How to answer") holds session
+replies to the same presence rule and keeps run `kubectl`/`gcloud` commands out of user-facing text.
 The evidence section is rendered by `deploy/docker/patches/kanban_verified_claims.py`, which checks
 each claim's command and excerpt against the calls the card ran, or a claim the gate already
 accepted on a card it created, before it adds them.

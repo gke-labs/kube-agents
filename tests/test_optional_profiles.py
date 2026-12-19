@@ -20,11 +20,24 @@ _ENTRYPOINT = _REPO_ROOT / "deploy" / "shared" / "docker-entrypoint.sh"
 _PROJECT_PLANNER_PERSONA = (
     _REPO_ROOT / "agents" / "project-planner" / "persona" / "persona.yaml"
 )
-# Matches lib.DelegateTargetDescriptionMax in a2a/lib/payload.go.
-_DELEGATE_TARGET_DESCRIPTION_MAX = 200
+_A2A_PAYLOAD_GO = _REPO_ROOT / "a2a" / "lib" / "payload.go"
+_DELEGATE_TARGET_DESCRIPTION_MAX_RE = re.compile(
+    r"^\s*DelegateTargetDescriptionMax\s*=\s*(\d+)\b",
+    re.MULTILINE,
+)
 
 sys.path.insert(0, str(_HERE))
 from _lift_shell import lift_constant, lift_function  # noqa: E402
+
+
+def _delegate_target_description_max() -> int:
+    text = _A2A_PAYLOAD_GO.read_text(encoding="utf-8")
+    match = _DELEGATE_TARGET_DESCRIPTION_MAX_RE.search(text)
+    if match is None:
+        raise AssertionError(
+            f"DelegateTargetDescriptionMax not found in {_A2A_PAYLOAD_GO}"
+        )
+    return int(match.group(1))
 
 
 class EntrypointOptionalProfilesTest(unittest.TestCase):
@@ -1026,12 +1039,13 @@ class HelmProjectPlannerProfileTest(unittest.TestCase):
         values_desc = " ".join(values["profiles"]["projectPlanner"]["description"].split())
         rendered_desc = " ".join(rendered.split())
 
+        max_bytes = _delegate_target_description_max()
         self.assertEqual(values_desc, persona_desc)
         self.assertEqual(rendered_desc, persona_desc)
         self.assertLessEqual(
             len(rendered_desc.encode("utf-8")),
-            _DELEGATE_TARGET_DESCRIPTION_MAX,
-            f"project-planner description exceeds {_DELEGATE_TARGET_DESCRIPTION_MAX} bytes: {rendered_desc!r}",
+            max_bytes,
+            f"project-planner description exceeds {max_bytes} bytes: {rendered_desc!r}",
         )
         for required in ("managed repositories'", "alert history", "onboarding", "fleet-audit reports"):
             self.assertIn(required, rendered_desc)
