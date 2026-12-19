@@ -74,7 +74,9 @@ the new copy holds and never removes a file the new commit no longer has.
   `api.github.com`), with `curl` or a script, and do not run `git clone`. A
   direct download skips the install's host allowlist and the checks `clone`
   makes on every file, and it can read a different revision than the one you
-  report. If `clone` fails, report its error.
+  report. If `clone` fails, report its error. An error that starts
+  `REPO_UNREACHABLE` is a managed repository the broker could not read: do
+  what its `Stop now` line says, and open no change on another repository.
 - **Never invent a path.** Name a `--prefix` that the repository's layout, a
   README, or an earlier copy showed you. A prefix that names nothing at that
   commit gives `written: 0` and `missing`; it is not proof that the code does

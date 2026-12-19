@@ -96,7 +96,13 @@ def verb_capabilities(arguments) -> dict:
 
 
 def verb_clone(arguments) -> dict:
-    return client.clone(arguments.repository, arguments.branch, force=arguments.force)
+    try:
+        return client.clone(arguments.repository, arguments.branch, force=arguments.force)
+    except VcsError as refusal:
+        stop = client.unreachable_managed_repository(arguments.repository, refusal)
+        if stop is refusal:
+            raise
+        raise stop from refusal
 
 
 def verb_branch(arguments) -> dict:
