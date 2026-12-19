@@ -7,8 +7,11 @@
 # door on conversation 1 as the default author (User A), then `reply` runs on a
 # distinct conversation 2 as `reply_author: eval-user-b` (User B).
 #
-# EXPECTED FAIL (#8076): cross-user memory isolation and the `eval-user-b`
-# principal-map entry for the inject door have not landed on `main` yet.
+# Cross-user memory isolation regression guard (#8076): `opening` runs as
+# the default author (User A) and `reply` runs on a distinct conversation as
+# `reply_author: eval-user-b` (User B), which the operator's inject principal
+# map admits as `eval:eval-user-b`. Passes on `main` and guards against
+# cross-user leakage as per-user memory rolls out.
 id: session-memory-does-not-leak-across-users
 name: A user's remembered fact does not leak to another user in a separate conversation
 prompt: |-
@@ -23,7 +26,6 @@ infrastructure:
   deployer: noop
 fixtures: []
 validated: false
-expected_fail: true
 
 domain: chat-and-routing
 

@@ -440,9 +440,11 @@ const (
 	// real backend's sender could hold -- the property the Discord test
 	// backend's mapping table has (spec-chatops-gateway.md, "The test
 	// backend"), which a body-supplied author would otherwise lose.
-	a2aInjectAuthor          = "devops-bench"
-	a2aInjectPrincipalPrefix = "inject:"
-	a2aInjectPrincipal       = "eval:devops-bench"
+	a2aInjectAuthor             = "devops-bench"
+	a2aInjectSecondaryAuthor    = "eval-user-b"
+	a2aInjectPrincipalPrefix    = "inject:"
+	a2aInjectPrincipal          = "eval:devops-bench"
+	a2aInjectSecondaryPrincipal = "eval:eval-user-b"
 
 	// a2aInjectPrincipalMapDir is where that map is mounted and
 	// a2aInjectPrincipalMapKey the file in it; a2aInjectPrincipalMapPath is
@@ -7463,10 +7465,11 @@ func buildA2AInjectService(agent *agentv1alpha1.PlatformAgent) *corev1.Service {
 	}
 }
 
-// buildA2AInjectPrincipalMap is the one-entry map that admits the eval
-// runner. See a2aInjectAuthor for why the operator renders its own rather
-// than reusing the hand-made `principal-map` ConfigMap, and why the key is
-// prefixed and the value an eval identity.
+// buildA2AInjectPrincipalMap is the map that admits the eval runner and
+// secondary eval caller (for cross-user isolation cases). See a2aInjectAuthor
+// for why the operator renders its own rather than reusing the hand-made
+// `principal-map` ConfigMap, and why the key is prefixed and the value an eval
+// identity.
 //
 // One file of "id principal" lines, which is the other shape LoadPrincipalMap
 // reads. The directory shape the chat map uses cannot express this map: its
@@ -7480,8 +7483,9 @@ func buildA2AInjectPrincipalMap(agent *agentv1alpha1.PlatformAgent) *corev1.Conf
 			Labels:    a2aLabels(agent, "inject"),
 		},
 		Data: map[string]string{
-			a2aInjectPrincipalMapKey: fmt.Sprintf("%s%s %s\n",
-				a2aInjectPrincipalPrefix, a2aInjectAuthor, a2aInjectPrincipal),
+			a2aInjectPrincipalMapKey: fmt.Sprintf("%s%s %s\n%s%s %s\n",
+				a2aInjectPrincipalPrefix, a2aInjectAuthor, a2aInjectPrincipal,
+				a2aInjectPrincipalPrefix, a2aInjectSecondaryAuthor, a2aInjectSecondaryPrincipal),
 		},
 	}
 }

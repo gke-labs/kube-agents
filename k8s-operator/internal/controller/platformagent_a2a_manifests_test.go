@@ -5589,22 +5589,39 @@ func TestA2AInjectBackendRendersUnderTheFlag(t *testing.T) {
 	if err := cl.Get(ctx, types.NamespacedName{Name: a2aInjectName(agent), Namespace: agent.Namespace}, cm); err != nil {
 		t.Fatalf("inject principal map: %v", err)
 	}
-	// One line, "inject:<author> eval:<...>". Both halves are load-bearing:
+	// Lines of "inject:<author> eval:<...>". Both halves are load-bearing:
 	// the gateway looks up the prefixed key in this map alone, and refuses
 	// any value outside the eval namespace -- which is what keeps a door
 	// taking its author from a request body unable to assert a principal a
 	// real backend's sender could hold.
 	fixture := cm.Data[a2aInjectPrincipalMapKey]
-	lines := strings.Fields(strings.TrimSpace(fixture))
-	if len(cm.Data) != 1 || len(lines) != 2 {
-		t.Fatalf("the map is %q under %d keys, want one prefixed entry", fixture, len(cm.Data))
+	lines := strings.Split(strings.TrimSpace(fixture), "\n")
+	wantKeys := []string{
+		a2aInjectPrincipalPrefix + a2aInjectAuthor,
+		a2aInjectPrincipalPrefix + a2aInjectSecondaryAuthor,
 	}
-	if lines[0] != a2aInjectPrincipalPrefix+a2aInjectAuthor {
-		t.Errorf("the map's key is %q, want it qualified with %q", lines[0], a2aInjectPrincipalPrefix)
+	wantPrincipals := []string{
+		a2aInjectPrincipal,
+		a2aInjectSecondaryPrincipal,
 	}
-	if !strings.HasPrefix(lines[1], "eval:") {
-		t.Errorf("the map admits %q, which is not an eval identity; a synthetic door must be "+
-			"structurally incapable of asserting a cloud principal", lines[1])
+	if len(cm.Data) != 1 || len(lines) != len(wantKeys) {
+		t.Fatalf("the map is %q under %d keys, want %d prefixed entries", fixture, len(cm.Data), len(wantKeys))
+	}
+	for i, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			t.Fatalf("line %d is %q, want 2 fields", i, line)
+		}
+		if fields[0] != wantKeys[i] {
+			t.Errorf("line %d key is %q, want %q", i, fields[0], wantKeys[i])
+		}
+		if fields[1] != wantPrincipals[i] {
+			t.Errorf("line %d principal is %q, want %q", i, fields[1], wantPrincipals[i])
+		}
+		if !strings.HasPrefix(fields[1], "eval:") {
+			t.Errorf("the map admits %q, which is not an eval identity; a synthetic door must be "+
+				"structurally incapable of asserting a cloud principal", fields[1])
+		}
 	}
 
 	secret := &corev1.Secret{}
