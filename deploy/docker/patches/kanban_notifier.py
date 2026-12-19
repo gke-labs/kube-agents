@@ -45,6 +45,11 @@ The concerns, in the order the notifier reaches them:
    :func:`tell_unexplained` posts it after all if the wake does not happen;
    :func:`drop_superseded` drops it once the card recovers. This step cuts
    across steps 1 and 3 rather than following them.
+7. **Carry the block reason** into the wake text: :func:`append_block_reason`
+   reads the newest ``blocked`` or ``block_loop_detected`` event's ``reason``
+   payload, clips it with :func:`clip_handoff`, and appends ``\nReason: ...``
+   before the wake guidance footer so non-push adapters and the creator agent
+   receive the explanation.
 
 Step 3 is only defensible because steps 1 and 2 happened, which is the clearest
 argument for keeping them together: ``kanban.wake_on_events`` may drop
@@ -120,6 +125,10 @@ __all__ = [
     "drop_superseded",
     "hold_explained",
     "tell_unexplained",
+    "BLOCK_REASON_WAKE_KINDS",
+    "BLOCK_REASON_MAX_CHARS",
+    "BLOCK_REASON_PREFIX",
+    "append_block_reason",
 ]
 
 
@@ -1820,3 +1829,78 @@ async def tell_unexplained(
                 "dropping it, so the failure goes untold",
                 kind, sub.get("task_id"), TELL_ATTEMPTS, error,
             )
+
+
+# ---------------------------------------------------------------------------
+# 7. Carrying a blocked card's ``reason`` into the wake notification
+# ---------------------------------------------------------------------------
+#
+# Upstream's ``build_wake_text`` appends ``wake_handoff`` (from ``completed``)
+# and ``wake_review_detail`` (from ``changes_requested`` / ``review_requested``),
+# but drops the ``reason`` payload of ``blocked`` and ``block_loop_detected``
+# events. On non-push adapters such as ``api_server`` (used by the Web Console
+# and A2A bridge), the wake notification is the sole delivery into the thread,
+# so a blocked card arrived without its explanation. Appending ``\nReason: ...``
+# (keeping the start, where preflight and worker errors place the fact and
+# remedy) delivers the reason to both the creator agent and the Web Console.
+
+BLOCK_REASON_WAKE_KINDS = ("blocked", "block_loop_detected")
+BLOCK_REASON_MAX_CHARS = 800
+BLOCK_REASON_PREFIX = "Reason: "
+BLOCK_REASON_LINE_PREFIX = f"\n{BLOCK_REASON_PREFIX}"
+BLOCK_REASON_PAYLOAD_KEY = "reason"
+
+
+def _event_block_reason(event: object) -> str:
+    """Return the trimmed block reason string from ``event``, or ``""``."""
+    payload = getattr(event, "payload", None)
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except Exception:
+            return ""
+    if not isinstance(payload, dict):
+        return ""
+    raw = payload.get(BLOCK_REASON_PAYLOAD_KEY)
+    if not isinstance(raw, str):
+        return ""
+    return raw.strip()
+
+
+def append_block_reason(
+    events: Iterable[object],
+    wake_kinds: object,
+    synth: object,
+    limit: int = BLOCK_REASON_MAX_CHARS,
+) -> str:
+    """Append the newest blocked event's ``reason`` to ``synth`` before guidance.
+
+    Fail-soft: returns ``synth`` unchanged when no blocked kind is in
+    ``wake_kinds``, when ``synth`` already carries a ``Reason:`` line, when no
+    event supplies a non-empty string ``reason``, or on any unexpected input
+    shape. Preserves the start of long reasons when clipping at ``limit``.
+    """
+    if not isinstance(synth, str):
+        return ""
+    try:
+        kinds = set(wake_kinds or ())
+        if not kinds.intersection(BLOCK_REASON_WAKE_KINDS):
+            return synth
+        if BLOCK_REASON_LINE_PREFIX in synth:
+            return synth
+        reason = ""
+        for ev in reversed(list(events or ())):
+            if getattr(ev, "kind", None) not in BLOCK_REASON_WAKE_KINDS:
+                continue
+            reason = _event_block_reason(ev)
+            if reason:
+                break
+        if not reason:
+            return synth
+        reason = clip_handoff(reason, limit)
+        if not reason:
+            return synth
+        return f"{synth}{BLOCK_REASON_LINE_PREFIX}{reason}"
+    except Exception:
+        logger.warning("kanban notifier: appending block reason failed", exc_info=True)
+        return synth

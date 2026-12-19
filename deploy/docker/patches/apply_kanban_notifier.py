@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Wire gateway/kanban_notifier.py into the Hermes source tree.
 
-Run by ``deploy/docker/Dockerfile`` against ``/opt/hermes``. Five anchored
+Run by ``deploy/docker/Dockerfile`` against ``/opt/hermes``. Six anchored
 edits in ``gateway/kanban_watchers_notifier.py`` plus one import trailer. Two
 of the anchors are the same two sites this applier has always owned — the
 completion handoff and the wake set — the third carries the incident-store
 call, which used to share the wake anchor and no longer can (below), the
 fourth routes the completion message through ``completion_text`` so
-``KAGE_SLACK_UX`` can drop its head line on Slack, and the fifth settles the
-failure lines that flag held for the wake. One more anchor is substituted
-unchanged: the ``platform_str`` binding the completion message reads.
+``KAGE_SLACK_UX`` can drop its head line on Slack, the fifth settles the
+failure lines that flag held for the wake, and the sixth appends a blocked
+card's ``reason`` to the wake text before the guidance footer. One more anchor
+is substituted unchanged: the ``platform_str`` binding the completion message
+reads.
 
 Where the sites live, as of v2026.9.14. Upstream's September decomposition
 (``fd2bfa1893``) moved the notifier's per-subscription delivery out of the
@@ -46,6 +48,10 @@ object and an ``_EVENT_FORMATTERS`` table:
   block in ``_KanbanNotification.deliver()``, above the ``advance()`` tail.
   Each way out of it (no wake, wake admitted, wake raised) settles the failure
   lines anchor 5 describes; ``WakeNotAccepted`` leaves them held.
+* **The blocked-card wake reason** is the ``if self.wake_review_detail:`` block
+  in ``_KanbanNotification.build_wake_text()``, right above the guidance footer
+  assignment. Appending ``_kanban_append_block_reason`` there keeps the
+  guidance assignment verbatim for ``apply_slack_ux_moments.py``.
 
 The old ``LegacyEquivalenceTest`` claim — that this applier's output is
 byte-identical to three superseded appliers' — cannot be made against a
@@ -338,12 +344,37 @@ TELL_PATCHED = (
     f"{WAKE_TRY_INDENT}{TELL_NONE}"
 )
 
+# --- Anchor 6: the blocked-card wake reason -----------------------------------
+#
+# Anchored on upstream's ``wake_review_detail`` block right above
+# ``self.synth = synth + "\n\n" + t("gateway.kanban.wake.guidance")`` so the
+# guidance assignment stays verbatim for ``apply_slack_ux_moments.py``.
+# Appends ``\nReason: <reason>`` for ``blocked`` / ``block_loop_detected``
+# wakes; see section 7 of gateway/kanban_notifier.py.
+
+BLOCK_REASON_ANCHOR = (
+    f"{WAKE_INDENT}if self.wake_review_detail:\n"
+    f'{WAKE_INDENT}    synth += "\\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)\n'
+)
+
+BLOCK_REASON_CALL = (
+    'synth = _kanban_append_block_reason(self.d["events"], self.wake_kinds, synth)\n'
+)
+
+BLOCK_REASON_PATCHED = (
+    f"{WAKE_INDENT}if self.wake_review_detail:\n"
+    f'{WAKE_INDENT}    synth += "\\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)\n'
+    f"{WAKE_INDENT}# kube-agents patch: see gateway/kanban_notifier.py\n"
+    f"{WAKE_INDENT}{BLOCK_REASON_CALL}"
+)
+
 EDITS = (
     ("completion handoff", HANDOFF_ANCHOR, HANDOFF_PATCHED),
     ("wake set", WAKE_ANCHOR, WAKE_PATCHED),
     ("incident row", INCIDENT_ANCHOR, INCIDENT_PATCHED),
     ("completion message", COMPLETION_ANCHOR, COMPLETION_PATCHED),
     ("held failure lines", TELL_ANCHOR, TELL_PATCHED),
+    ("block reason", BLOCK_REASON_ANCHOR, BLOCK_REASON_PATCHED),
 )
 
 # Appended rather than inserted: unlike a `check_fn=`, these names are resolved
@@ -352,6 +383,7 @@ EDITS = (
 TRAILER = (
     "\n\n# kube-agents patch: see gateway/kanban_notifier.py\n"
     "from gateway.kanban_notifier import (  # noqa: E402\n"
+    "    append_block_reason as _kanban_append_block_reason,\n"
     "    clip_handoff as _clip_handoff,\n"
     "    completion_text as _kanban_completion_text,\n"
     "    handoff_with_result as _kanban_handoff_with_result,\n"
@@ -363,7 +395,7 @@ TRAILER = (
     ")\n"
 )
 
-#: Text that only exists after a successful run. All five edited anchors
+#: Text that only exists after a successful run. All six edited anchors
 #: are destroyed by their own replacement (the platform_str pin is not, and
 #: passes a re-run), so a re-run would already fail on
 #: "found 0" — but that message blames upstream drift for what is actually a
@@ -381,6 +413,7 @@ SENTINELS = (
     "_kanban_store_incident(",
     COMPLETION_CALL,
     "_kanban_tell_unexplained(self.runner",
+    "_kanban_append_block_reason(",
 )
 
 
