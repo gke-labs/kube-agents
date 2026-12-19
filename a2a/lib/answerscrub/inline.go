@@ -878,7 +878,16 @@ func scrubMarkerTails(s string) string {
 // It is a step for a text that is not scrubbed again: a caller that scrubs
 // a text, changes it and scrubs it again calls the step after its last
 // scrub only. Each byte is read a bounded number of times.
+//
+// The text then gets the read of the line after a key, which is a step for
+// such a text too (scrubNextLineValuesLast).
 func ScrubMarkerBracketRuns(out string) string {
+	return scrubNextLineValuesLast(scrubMarkerBracketRuns(out))
+}
+
+// scrubMarkerBracketRuns is ScrubMarkerBracketRuns up to the read of the
+// line after a key.
+func scrubMarkerBracketRuns(out string) string {
 	var b strings.Builder
 	last := 0
 	for i := 0; i < len(out); {
