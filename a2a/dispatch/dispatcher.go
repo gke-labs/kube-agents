@@ -1620,14 +1620,16 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		// naming no cluster, so there is nothing to confine it to. The
 		// broker takes it on the audit-report routes alone. The tier is the
 		// literal one taskcred and the broker require, not any
-		// unattended-mode tier: a grant binds a trigger only at it.
+		// unattended-mode tier: the gateway refuses a trigger run at a Tier
+		// resource of that mode that names no cluster (#9769).
 		proxyToken, h.proxyJTI, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, h.trigger, h.claims, now)
 		if err != nil {
 			return "", "", err
 		}
 	} else if h.trigger != nil {
-		// Admission checked the trigger, but a grant binds one only at the
-		// unattended tier, so this shouldn't happen. Said, not silent, and
+		// Admission checked the trigger, and the gateway starts a trigger
+		// run naming no cluster only at the built-in unattended tier
+		// (#9769), so this shouldn't happen. Said, not silent, and
 		// nothing is minted: a credential with no target confines nothing.
 		log.Warn("trigger dropped: the task names no cluster and is not at the unattended tier, so no credential-proxy token carries it", "pod", pod)
 	}
@@ -1652,7 +1654,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 // built-in schedule reaches the repository reads only through the broker's
 // schedule table (REPORT_VCS_READ_SCHEDULES), on the report credential of the
 // run it lists. Otherwise any scheduled run could reach them by delegating
-// to a profile that lists unattended. A user schedule's own run carries no
+// to a profile that takes a scheduled run's children. A user schedule's own run carries no
 // trigger and runs at its creator's tier, so at read it qualifies as its
 // creator's own turn would. It is
 // checked before claimsOnlyTurn, which an opted-in profile's interactive turn

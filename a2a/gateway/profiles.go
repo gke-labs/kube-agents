@@ -47,13 +47,14 @@ const (
 	noticeProfileTier        = "%s doesn't run at tier %s"
 	// noticeProfileScriptsOnly refuses a model turn for a profile that runs
 	// scheduled scripts alone (spec.scriptsOnly, #5622).
-	noticeProfileScriptsOnly = "%s accepts scripts only: it runs scheduled helper scripts, not requests; ask another agent"
-	noticePinnedTier         = "cluster %s is pinned to %s, which doesn't allow tier %s"
-	noticeProfileAmbiguous   = "more than one agent profile is pinned to cluster %s"
-	noticeProfileNoGeneric   = "no agent profile serves cluster %s"
-	noticeTargetExcluded     = "cluster %s is excluded from this install's scope"
-	noticeTargetOutOfScope   = "cluster %s is outside this install's scope"
-	noticeTargetUnconfirmed  = "can't confirm %s is in this install's scope yet"
+	noticeProfileScriptsOnly      = "%s accepts scripts only: it runs scheduled helper scripts, not requests; ask another agent"
+	noticePinnedTier              = "cluster %s is pinned to %s, which doesn't allow tier %s"
+	noticePinnedScheduledChildren = "cluster %s is pinned to %s, which doesn't take a scheduled run's tasks"
+	noticeProfileAmbiguous        = "more than one agent profile is pinned to cluster %s"
+	noticeProfileNoGeneric        = "no agent profile serves cluster %s"
+	noticeTargetExcluded          = "cluster %s is excluded from this install's scope"
+	noticeTargetOutOfScope        = "cluster %s is outside this install's scope"
+	noticeTargetUnconfirmed       = "can't confirm %s is in this install's scope yet"
 	// noticeTargetStale refuses a target the resolved scope would decide,
 	// when the resolved scope is missing, stale or from another declaration.
 	noticeTargetStale = "can't confirm %s is in this install's scope yet (the resolved scope is stale)"
@@ -72,8 +73,9 @@ const (
 	// platform, whose child would be minted wider than its parent.
 	noticeProfileParentToPlatform = "an agent profile's task delegates only to another agent profile"
 	// noticeUnattendedChild refuses a scheduled run's child whose profile
-	// doesn't allow unattended runs (#6744).
-	noticeUnattendedChild = "%s doesn't take scheduled work, so a scheduled run can't hand it a task"
+	// doesn't take a scheduled run's children (#6744, #9485): see
+	// cardTakesScheduledChildren.
+	noticeUnattendedChild = "%s doesn't take a scheduled run's tasks, so this run can't hand it one"
 	// noticeBelowScheduleSession refuses a delegation from a session turn
 	// in a chain a schedule started: such a turn never gets the delegate
 	// tool (wakeMayDelegate), so one arriving anyway is refused here too.
@@ -833,7 +835,9 @@ func (g *Gateway) profileRouteRunning(addressee string, params map[string]string
 // yield to pinned profiles keeps its persona there, but not a tier the pin
 // refuses (spec-profiles-dispatch.md, "Tiers and identity"). A pin only ever
 // narrows, so every profile pinned to the target is checked, and a card with
-// no tiers (an operator from before them) isn't.
+// no tiers (an operator from before them) isn't. The tier is matched by name:
+// a task runs with its tier's identity, so a pin that lists one tier of a mode
+// doesn't admit another of the same mode (#9769).
 func (g *Gateway) checkPinnedTiers(profile string, target *clusterTarget, tier capability.Tier) error {
 	if target == nil {
 		return nil
@@ -844,6 +848,52 @@ func (g *Gateway) checkPinnedTiers(profile string, target *clusterTarget, tier c
 		}
 		if card, ok := g.profiles.lookup(pin); ok && len(card.Tiers) > 0 && !slices.Contains(card.Tiers, string(tier)) {
 			return refused(noticePinnedTier, *target, pin, tier)
+		}
+	}
+	return nil
+}
+
+// cardTakesScheduledChildren reports whether a scheduled run's delegated
+// child may run on the profile of card (#9485): its spec.scheduledChildren,
+// raw on the card. Accept takes them and Refuse doesn't. Unset keeps the
+// earlier rule, a tier of the unattended mode on the card, by mode whatever it
+// is called (#9769), so a card from an operator that predates the field reads
+// as one with it unset. Any other value is refused: a value a newer operator
+// added is not read as consent.
+func cardTakesScheduledChildren(card lib.AgentCard) bool {
+	switch card.ScheduledChildren {
+	case lib.ScheduledChildrenAccept:
+		return true
+	case "":
+		return cardListsUnattendedMode(card)
+	default:
+		return false
+	}
+}
+
+// checkPinnedScheduledChildren holds every profile pinned to target, other
+// than profile, to taking a scheduled run's children (cardTakesScheduledChildren),
+// the question the target itself is asked. It is the scheduled-child rule's
+// pin check alone: that child runs at read, with read's identity, which
+// checkPinnedTiers holds to each pin, so only the pin's consent to a
+// scheduled run's children is asked here, not a tier the child never runs at.
+// A pin can so take such children on its cluster without running schedules
+// of its own, or refuse them while running its own. A card with no tiers and
+// no spec.scheduledChildren isn't checked, as in checkPinnedTiers.
+func (g *Gateway) checkPinnedScheduledChildren(profile string, target *clusterTarget) error {
+	if target == nil {
+		return nil
+	}
+	for _, pin := range g.profiles.pinnedTo(*target) {
+		if pin == profile {
+			continue
+		}
+		card, ok := g.profiles.lookup(pin)
+		if !ok || (len(card.Tiers) == 0 && card.ScheduledChildren == "") {
+			continue
+		}
+		if !cardTakesScheduledChildren(card) {
+			return refused(noticePinnedScheduledChildren, *target, pin)
 		}
 	}
 	return nil

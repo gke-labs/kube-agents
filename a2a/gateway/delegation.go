@@ -596,8 +596,11 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 	}
 	if addressee != targetPlatform {
 		tier := capability.Tier(parent.Tier)
-		if profileParent && tier == capability.TierUnattended {
-			// A child of an unattended task (#6744) is minted at the read
+		if profileParent && parent.belowSchedule() {
+			// A child of a scheduled run (#6744), at the built-in tier or a
+			// Tier resource of its mode (#9769), at a tier the table doesn't
+			// hold, or started by a built-in trigger whatever its Tier
+			// resource became since (belowSchedule), is minted at the read
 			// tier, as a fresh root on the parent's scope (the chain checks
 			// below hold it there), and carries no trigger: an unattended
 			// grant is bound to its trigger, and only the parent writes
@@ -639,22 +642,22 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 		}
 		if profileParent && parent.belowSchedule() {
 			// The child runs at read, but for a schedule, with nobody
-			// watching: only a profile whose card lists unattended takes
-			// it, as only such a profile takes the trigger itself. So
-			// does a grandchild: the mark rides the chain.
-			if card, ok := g.profiles.lookup(route.Profile); !ok || !cardAllowsTier(card, capability.TierUnattended) {
-				return nil, refuseEntry(ruleDelegationUnattendedChild, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnattendedChild, route.Profile), "child", route.Profile)
+			// watching: only a profile that takes a scheduled run's children
+			// takes it (cardTakesScheduledChildren: spec.scheduledChildren, or
+			// by default a tier of the unattended mode, #9485). So does a
+			// grandchild: the mark rides the chain.
+			if card, ok := g.profiles.lookup(route.Profile); !ok || !cardTakesScheduledChildren(card) {
+				return nil, refuseEntry(ruleDelegationUnattendedChild, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnattendedChild, route.Profile), "child", route.Profile, "setting", "spec.scheduledChildren")
 			}
-			// And a profile pinned to the child's target must list it
-			// too, as a trigger submitted there directly is held to
-			// (profileRouteFor's checkPinnedTiers at unattended).
+			// And a profile pinned to the child's target must take a
+			// scheduled run's children too, asked the same question.
 			// resolveProfile already succeeded for this address above.
 			_, target, rerr := resolveProfile(g.profiles, addressee, e.Parameters, routed)
 			if rerr == nil {
-				rerr = g.checkPinnedTiers(route.Profile, target, capability.TierUnattended)
+				rerr = g.checkPinnedScheduledChildren(route.Profile, target)
 			}
 			if rerr != nil {
-				return nil, refuseEntry(ruleDelegationUnattendedChild, refusalNotice(noticeDelegationRefusedFor, rerr), "child", route.Profile)
+				return nil, refuseEntry(ruleDelegationUnattendedChild, refusalNotice(noticeDelegationRefusedFor, rerr), "child", route.Profile, "setting", "spec.scheduledChildren")
 			}
 		}
 		if profileParent {
