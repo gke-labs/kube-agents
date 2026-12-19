@@ -279,7 +279,10 @@ CORROBORATION_MASTER_CATEGORIES = (
 CORROBORATION_POOL_CHECKS = ("pool-skew", "stale-image-type", "no-autoupgrade")
 CORROBORATION_FALLBACK_CHECKS = ("no-channel", "blocking-exclusion")
 
-VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-gke\.(\d+))?$")
+# `\Z`, not `$`: `$` also matches before a final newline, which made
+# `1.31.2-gke.100\n` a version to the sweep and no version to a child's record
+# (`record_version`), so the merge refused the record.
+VERSION_RE = re.compile(r"\A(\d+)\.(\d+)\.(\d+)(?:-gke\.(\d+))?\Z")
 
 # §1.5's skip list, verbatim. A cluster in one of these states is not a
 # cluster this audit has an opinion about: mid-flight or broken means its
@@ -3343,9 +3346,10 @@ RECORD_ENTRY_KEYS = frozenset({
     "checks_unevaluated", DIAGNOSIS_INSIGHT_NOTES_KEY, kcc_health.CLUSTER_STATUS_FIELD, kcc_health.ADDON_FIELD, *RECORD_KCC_FIELDS,
 })
 RECORD_NOT_COLLECTED_ENTRY_KEYS = frozenset({"name", "project", "location", "autopilot", "outcome", "error"})
-# One record's private fields reach other clusters' rows (3.3's laggard,
-# 3.10's fleet topic), so each is held to the shape `collect_project` writes
-# it in, not only to its type. The statuses a collected cluster can carry:
+# One record's private fields would reach other clusters' rows once the merge
+# runs the fleet passes (3.3's laggard, 3.10's fleet topic; #10284), so each is
+# held to the shape `collect_project` writes it in, not only to its type, by
+# the record_* rules both sides share. The statuses a collected cluster can carry:
 # GKE's enum less the ones `out_of_scope_reason` rules out.
 RECORD_PRIVATE_STATUSES = frozenset({"", "STATUS_UNSPECIFIED", "RUNNING", "RECONCILING", "DEGRADED"})
 # `notification_topic` is `notificationConfig.pubsub.topic` as GKE returns it:
@@ -3354,6 +3358,33 @@ RECORD_PRIVATE_STATUSES = frozenset({"", "STATUS_UNSPECIFIED", "RUNNING", "RECON
 # letters, digits and `-_.~+%`).
 RECORD_TOPIC = re.compile(rf"\Aprojects/(?:[a-z0-9.-]+:)?{_RECORD_LABEL}/topics/[A-Za-z][A-Za-z0-9\-_.~+%]{{2,254}}\Z")
 RECORD_KCC_REASONS = (kcc_health.READ_BY_FLAG, kcc_health.READ_IN_FLIGHT)
+
+
+# One rule per private field, which the child applies when it writes the
+# record (`_private_fields`) and the merge holds the record to
+# (`_private_problem`): the child carries a value in its rule's shape, or
+# clears it, so a cluster the child collected is never refused for it.
+def record_version(version: str) -> str:
+    """The master version as a record carries it: as listed when it parses,
+    which is exactly when `collect_project` puts `fleet-spread` in `commands`,
+    else ""."""
+    return version if parse_version(version) is not None else ""
+
+
+def record_status(status: str) -> str:
+    """GKE's status as a record carries it: uppercased, as
+    `out_of_scope_reason` reads it, and "" for one outside
+    RECORD_PRIVATE_STATUSES. The entry keeps the status as listed
+    (`kcc_health.CLUSTER_STATUS_FIELD`); `_private_disagreement` compares it
+    through this rule too."""
+    status = (status or "").upper()
+    return status if status in RECORD_PRIVATE_STATUSES else ""
+
+
+def record_topic(topic: str) -> str:
+    """The notification topic as a record carries it: one RECORD_TOPIC
+    reads, else ""."""
+    return topic if RECORD_TOPIC.match(topic or "") else ""
 
 
 def _canonical(value: object) -> str:
@@ -3519,13 +3550,11 @@ def _private_problem(private: object, collected: bool, name: str) -> str:
         return "the record's private fields are not text"
     if private["bare_name"] != name:
         return "the record's private fields are not its cluster's"
-    version = private["master_version"]
-    if version and (parse_version(version) is None or not VERSION_RE.fullmatch(version)):
+    if private["master_version"] != record_version(private["master_version"]):
         return "the record's master version is not a GKE version"
-    if private["status"] not in RECORD_PRIVATE_STATUSES:
+    if private["status"] != record_status(private["status"]):
         return "the record's status is not one a collected cluster has"
-    topic = private["notification_topic"]
-    if topic and not RECORD_TOPIC.match(topic):
+    if private["notification_topic"] != record_topic(private["notification_topic"]):
         return "the record's notification topic is not a Pub/Sub topic path"
     return ""
 
@@ -3534,11 +3563,11 @@ def _private_disagreement(private: dict, entry: dict) -> str:
     """Why a collected record's private fields contradict its own entry, or "".
     `collect_project` writes both from one listing, so where the entry holds
     the same fact they agree exactly: the status it keeps for the Config
-    Connector read, `fleet-spread` in `commands` exactly when the master
+    Connector read (as `record_status` normalises it), `fleet-spread` in `commands` exactly when the master
     version parses, and no `no-notifications` finding on a cluster that
     publishes upgrade notifications to a topic."""
     disagree = "the record's private fields disagree with its entry"
-    if entry.get(kcc_health.CLUSTER_STATUS_FIELD, "") != private["status"]:
+    if record_status(entry.get(kcc_health.CLUSTER_STATUS_FIELD, "")) != private["status"]:
         return disagree
     if any(c.get("check") == "fleet-spread" for c in entry["commands"]) != bool(private["master_version"]):
         return disagree
@@ -3599,14 +3628,15 @@ def _private_fields(entry: dict) -> dict | None:
     if entry.get("outcome") != OUTCOME_COLLECTED:
         return None
     private = {key: str(entry.pop(f"_{key}", "") or "") for key in RECORD_PRIVATE_KEYS}
-    # A master version that isn't a GKE version is one the fleet passes skip,
-    # and `collect_project` leaves `fleet-spread` out of `commands` for it, so
-    # the record carries none (the merge would refuse it): the merge then
-    # reads the cluster as the sweep does, collected with its version checks
-    # out of `commands`.
-    version = private["master_version"]
-    if parse_version(version) is None or not VERSION_RE.fullmatch(version):
-        private["master_version"] = ""
+    # Each field held to the rule the merge holds it to, cleared or normalised
+    # where the merge would refuse it, so the record agrees with its entry: a
+    # master version that isn't a GKE version is one `collect_project` leaves
+    # `fleet-spread` out of `commands` for, and the record carries none; a
+    # status outside the set, or a topic that isn't a topic path, is carried
+    # as "" (the status uppercased when it is in the set).
+    private["master_version"] = record_version(private["master_version"])
+    private["status"] = record_status(private["status"])
+    private["notification_topic"] = record_topic(private["notification_topic"])
     for key in _PER_CLUSTER_PRIVATE_FIELDS:
         entry.pop(key, None)
     return private

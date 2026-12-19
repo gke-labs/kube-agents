@@ -5389,6 +5389,102 @@ class MergeRecordsTest(SplitCase):
         )
         self.assertIn("no-channel", {c["check"] for c in merged["commands"]})
 
+    def set_quiet(self, **fields):
+        """Overwrite (or, with None, drop) fields of alpha/us-east1/quiet's listing."""
+        for c in self.fleet.listings["alpha"]:
+            if c["name"] == "quiet":
+                for key, value in fields.items():
+                    if value is None:
+                        c.pop(key, None)
+                    else:
+                        c[key] = value
+
+    def assert_merges_as_swept(self):
+        """Every cluster the sweep collects merges from its child's record as
+        collected, with the sweep's `commands` (fleet-spread aside, which the
+        merge never runs), and every other cluster with the sweep's outcome."""
+        swept = by_target(self.fleet.sweep())
+        merged = by_target(pr.merge_records(self.fleet.results()))
+        self.assertEqual(set(merged), set(swept))
+        for name, entry in swept.items():
+            with self.subTest(name=name):
+                self.assertEqual(merged[name]["outcome"], entry["outcome"], merged[name])
+                if entry["outcome"] == pr.OUTCOME_COLLECTED:
+                    self.assertEqual(
+                        by_target(without_fleet_claims({"clusters": [merged[name]]}))[name]["commands"],
+                        by_target(without_fleet_claims({"clusters": [entry]}))[name]["commands"],
+                    )
+        return swept, merged
+
+    def test_a_master_version_with_a_trailing_newline_keeps_its_cluster_collected(self):
+        """`$` matches before a final newline, so `1.31.2-gke.100\\n` used to
+        parse for the sweep (fleet-spread in `commands`) while the child's
+        record cleared it, and the merge refused the record. It is no GKE
+        version anywhere now: the sweep leaves fleet-spread out, and the child
+        merges as collected with the sweep's commands."""
+        self.scoped()
+        self.set_quiet(currentMasterVersion="1.31.2-gke.100\n")
+        swept, merged = self.assert_merges_as_swept()
+        quiet = "alpha/us-east1/quiet"
+        self.assertEqual(swept[quiet]["outcome"], pr.OUTCOME_COLLECTED)
+        self.assertNotIn("fleet-spread", {c["check"] for c in swept[quiet]["commands"]})
+        self.assertEqual(merged[quiet]["outcome"], pr.OUTCOME_COLLECTED, merged[quiet])
+
+    def test_a_status_outside_the_record_set_keeps_its_cluster_collected(self):
+        """`out_of_scope_reason` uppercases GKE's status, so a lowercase
+        `running`, or a status GKE adds later, is a collected cluster to the
+        sweep. The child's record carries it normalised, and merges collected.
+        The entry keeps the status as the sweep prints it."""
+        self.scoped()
+        for status, carried in (("running", "RUNNING"), ("Reconciling", "RECONCILING"), ("SUSPENDED", "")):
+            with self.subTest(status=status):
+                self.set_quiet(status=status)
+                self.assertEqual(self.fleet.record("alpha/us-east1/quiet")["private"]["status"], carried)
+                swept, merged = self.assert_merges_as_swept()
+                quiet = "alpha/us-east1/quiet"
+                self.assertEqual(merged[quiet]["outcome"], pr.OUTCOME_COLLECTED, merged[quiet])
+                self.assertEqual(merged[quiet][pr.kcc_health.CLUSTER_STATUS_FIELD], swept[quiet][pr.kcc_health.CLUSTER_STATUS_FIELD])
+                self.assertEqual(merged[quiet][pr.kcc_health.CLUSTER_STATUS_FIELD], status)
+
+    def test_a_topic_that_is_not_a_topic_path_keeps_its_cluster_collected(self):
+        """`notification_topic` returns `pubsub.topic` as GKE has it. One that
+        isn't a topic path RECORD_TOPIC reads is cleared by the child, not
+        carried to a merge that refuses it."""
+        self.scoped()
+        for topic in ("gke-upgrades", "projects/alpha/topics/ab", "projects/alpha/topics/x\n"):
+            with self.subTest(topic=topic):
+                self.set_quiet(notificationConfig={"pubsub": {"enabled": True, "topic": topic}})
+                _, merged = self.assert_merges_as_swept()
+                self.assertEqual(merged["alpha/us-east1/quiet"]["outcome"], pr.OUTCOME_COLLECTED, merged["alpha/us-east1/quiet"])
+
+    def test_odd_but_collectable_listings_round_trip_as_collected(self):
+        """Property: over odd but collectable listings, every cluster the sweep
+        collects goes through `cluster_record`, `seal_record` and
+        `merge_records` as collected, with equal `commands`."""
+        self.scoped()
+        topic = lambda t: {"pubsub": {"enabled": True, "topic": t}}  # noqa: E731
+        variants = [
+            {"currentMasterVersion": v}
+            for v in ("1.31.2-gke.100\n", "1.31.2-gke.100\r\n", "1.31.2", "1.31", "v1.31.2", " 1.31.2", "1.31.2-gke.100 ", "", "latest", None)
+        ] + [
+            {"status": s}
+            for s in ("running", "Running", "reconciling", "RECONCILING", "DEGRADED", "degraded", "STATUS_UNSPECIFIED", "SUSPENDED", "RUNNING ", "", None)
+        ] + [
+            {"notificationConfig": n}
+            for n in (topic("gke"), topic("projects/alpha/topics/ab"), topic("projects/alpha/topics/ok-topic\n"), topic(""), topic("projects/Alpha/topics/upper"),
+                      topic(SplitFleet.TOPIC), {"pubsub": {}}, {}, None)
+        ] + [
+            {"currentMasterVersion": "1.31.2-gke.100\n", "status": "running", "notificationConfig": topic("not a topic")},
+            {"currentMasterVersion": None, "status": None, "notificationConfig": None},
+        ]
+        defaults = {k: v for c in self.fleet.listings["alpha"] if c["name"] == "quiet" for k, v in c.items()}
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self.set_quiet(**{k: defaults.get(k) for k in ("currentMasterVersion", "status", "notificationConfig")})
+                self.set_quiet(**variant)
+                swept, merged = self.assert_merges_as_swept()
+                self.assertEqual(swept["alpha/us-east1/quiet"]["outcome"], pr.OUTCOME_COLLECTED)
+
     def test_the_digest_is_the_same_over_shuffled_record_orders(self):
         self.scoped()
         results = self.fleet.results()
