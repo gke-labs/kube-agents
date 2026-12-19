@@ -1187,7 +1187,7 @@ a reader that finds a part breaking that, or two parts, ignores them (`lib.Reply
 report up by the conversation alone.
 
 **Pushed report.** A turn under a report the gateway's notify route posted into the conversation
-carries `{"pushedReport": {"taskId"?, "text", "incidentSource"?}}`: the report's text, kept by the gateway from the
+carries `{"pushedReport": {"taskId"?, "text", "incidentSource"?, "cardSource"?}}`: the report's text, kept by the gateway from the
 report it posted (a post the kanban notifier marks as a card's report, `report`, naming its task
 with `reply_to` on a console post, or a scheduled run's report the gateway posted into the home
 channel; `spec-chatops-gateway.md`, "Proactive posts"), and, for a console
@@ -1206,8 +1206,19 @@ gateway keeps it with the report, in memory and on the stored row, so each turn 
 report carries it. It is the word that the stored incident row of a new alert thread has, and the two
 can differ: a reply of an alert run in a thread recorded with no source, and a thread delivery of an
 alert run, are stored under another source and relayed with `a2a-alert`. So an absent field does
-not say that the report is no alert run's. A reader frames the text the same
-way with or without it; the hermes-bridge writes it on the log line of the attach. A click on a choice button that
+not say that the report is no alert run's. `cardSource` is the source the kanban notifier's card relay
+named for a card's report (`a2a notify --report --source`, `lib.PushedReport.CardSource`): `kanban-triage`
+(`lib.IncidentSourceKanbanTriage`), the one value on `lib.CardReportSources`, on a completed card's report whose
+posted text passes `kanban_notifier.actionable_report` (the notifier stores a `kanban-triage` row from the same
+result when it has a threaded address and the write succeeds; `spec-chatops-gateway.md`, "Proactive posts"). The gateway keeps it
+with the report, in memory and on the stored row (`card_source`), on a console report and a thread's alike, and
+keeps any other value the request names as no source. It is absent on each other report, beside an
+`incidentSource`, from a gateway or a notifier from before the field, and on a row stored before it; a
+reader reads a value off the list as absent (`lib.PushedReportOf`), and `lib.PushedReport.Source` is
+`incidentSource`, else `cardSource`. It is a field of its own, not `incidentSource`: a reader from before it
+refuses an `incidentSource` without the `a2a-` prefix and drops the whole part, while it ignores a key it does not
+know, so an older reader takes the report with no source. A reader frames the text the same
+way with or without either; the hermes-bridge writes `incidentSource` on the log line of the attach. A click on a choice button that
 opens a turn in a chat thread carries the report kept as the message the click was made on, or no
 part, whatever the thread's newest is, on either route; the gateway reads its memory alone for
 the report of such a click. A stored report names the message of its post, and the gateway reads

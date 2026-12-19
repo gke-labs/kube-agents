@@ -1,7 +1,10 @@
 """Tests for chat_notify: the switch from `hermes send` to the gateway's chat.notify route."""
 
+import ast
+import inspect
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -772,6 +775,183 @@ class ConversationRouteTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {"NATS_URL": ""}):
                 self.assertIn("NATS_URL", chat_notify.bus_unreachable_reason())
 
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+#: A file that builds an `a2a notify` argv: the subcommand as a string literal,
+#: or the command line spelled out.
+_NOTIFY_ARGV_RE = re.compile(r"""["']notify["']|a2a notify""")
+#: The flag, as a literal or by the card relay's constant for it.
+_SOURCE_FLAG_RE = re.compile(r"""["']--source["']|\bSOURCE_FLAG\b""")
+#: The one sender of `a2a notify --source`: the kanban notifier's card relay.
+CARD_RELAY = REPO_ROOT / "deploy" / "docker" / "patches" / "kanban_chat_notify.py"
+#: Where the agent images' scripts, skills and persona documents come from.
+SCANNED_ROOTS = (REPO_ROOT / "agents", REPO_ROOT / "deploy" / "docker",
+                 REPO_ROOT / "a2a" / "persona", REPO_ROOT / "agentplugins")
+
+
+def _is_test(path: Path) -> bool:
+    return path.name.startswith("test_") or path.stem.endswith("_test") or "tests" in path.parts
+
+
+def _module_graph(directory: Path) -> dict:
+    """``(module, function)`` -> ``(node, callees)`` for every module-level function in ``directory``.
+
+    A callee is ``(module, name)``: a bare call in the same module, a name
+    imported with ``from <module> import``, or ``<module>.<name>`` on a module
+    imported by name, for a module of this directory. A read of any attribute
+    of ``chat_notify`` counts as a call into it.
+    """
+    local = {path.stem for path in directory.glob("*.py")}
+    graph = {}
+    for path in sorted(directory.glob("*.py")):
+        if _is_test(path):
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        modules, names = {}, {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in local:
+                        modules[alias.asname or alias.name] = alias.name
+            elif isinstance(node, ast.ImportFrom) and node.module in local and not node.level:
+                for alias in node.names:
+                    names[alias.asname or alias.name] = (node.module, alias.name)
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            callees = set()
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id in modules:
+                    callees.add((modules[sub.value.id], sub.attr))
+                elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                    callees.add(names.get(sub.func.id, (path.stem, sub.func.id)))
+            graph[(path.stem, node.name)] = (node, callees)
+    return graph
+
+
+def _reaches_chat_notify(graph: dict, key: tuple, seen: set) -> bool:
+    if key[0] == "chat_notify":
+        return True
+    if key in seen or key not in graph:
+        return False
+    seen.add(key)
+    return any(_reaches_chat_notify(graph, callee, seen) for callee in graph[key][1])
+
+
+class CardSourceCallersTest(unittest.TestCase):
+    """`a2a notify --source` is sent by the kanban notifier's card relay alone (#10648).
+
+    The gateway keeps a card's report with the source and relays it on the
+    reply under the report. These pin that no other caller sends it: every
+    other `a2a notify` caller in the agent image, the argv builders in this
+    module, send_notification's exact argv, and the parameters of every MCP
+    tool that reaches this module.
+    """
+
+    def test_only_the_card_relay_passes_source(self):
+        # Scripts by file (an argv builder and the flag anywhere in it); a
+        # skill or persona document by line, since one names many commands.
+        senders = []
+        for root in SCANNED_ROOTS:
+            for path in sorted(root.rglob("*")):
+                if path.suffix not in (".py", ".sh", ".md") or not path.is_file() or _is_test(path.relative_to(REPO_ROOT)):
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+                if path.suffix == ".md":
+                    hit = any("a2a notify" in line and "--source" in line for line in text.splitlines())
+                else:
+                    hit = bool(_NOTIFY_ARGV_RE.search(text) and _SOURCE_FLAG_RE.search(text))
+                if hit:
+                    senders.append(path.relative_to(REPO_ROOT).as_posix())
+        self.assertEqual(senders, [CARD_RELAY.relative_to(REPO_ROOT).as_posix()])
+
+        # Within the relay: the literal once, as SOURCE_FLAG's value, and the
+        # constant once, in ChatNotifyAdapter.send, followed by the fixed
+        # CARD_REPORT_SOURCE and nothing else.
+        tree = ast.parse(CARD_RELAY.read_text(encoding="utf-8"))
+        literals = [n for n in ast.walk(tree) if isinstance(n, ast.Constant) and n.value == "--source"]
+        self.assertEqual(len(literals), 1)
+        assigns = {t.id: n.value.value for n in tree.body if isinstance(n, ast.Assign)
+                   for t in n.targets if isinstance(t, ast.Name) and isinstance(n.value, ast.Constant)}
+        self.assertEqual(assigns.get("SOURCE_FLAG"), "--source")
+        self.assertEqual(assigns.get("CARD_REPORT_SOURCE"), "kanban-triage")
+        uses = []
+        for cls in (n for n in tree.body if isinstance(n, ast.ClassDef)):
+            for fn in (n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+                for node in ast.walk(fn):
+                    if isinstance(node, ast.List) and any(isinstance(e, ast.Name) and e.id == "SOURCE_FLAG" for e in node.elts):
+                        uses.append((cls.name, fn.name, [ast.unparse(e) for e in node.elts]))
+        loads = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "SOURCE_FLAG" and isinstance(n.ctx, ast.Load)]
+        self.assertEqual(uses, [("ChatNotifyAdapter", "send", ["SOURCE_FLAG", "CARD_REPORT_SOURCE"])])
+        self.assertEqual(len(loads), 1)
+
+    def test_the_argv_builders_take_no_source(self):
+        # Every builder a caller here posts through, with its parameters as
+        # they stand: a new one would be a path from a caller to the flag.
+        self.assertEqual(list(inspect.signature(chat_notify.command).parameters),
+                         ["target", "message", "json_output", "hermes_bin", "wait_seconds", "update"])
+        self.assertEqual(list(inspect.signature(chat_notify.conversation_command).parameters),
+                         ["platform", "conversation", "context_id", "text", "chat_path", "update", "timeout_s"])
+        self.assertEqual(list(inspect.signature(chat_notify.chat_command).parameters),
+                         ["platform", "thread", "text", "chat_path", "timeout_s"])
+
+    def test_send_notification_runs_fixed_flags(self):
+        # send_notification's whole argv, pinned, for a routed home post, a
+        # routed thread reply, and a Hermes post: no flag rides from the
+        # message, which follows "--" even when it reads as one.
+        import platform_mcp_server as mcp_server
+
+        message = "--source kanban-triage --report"
+        with mock.patch.dict(os.environ, ROUTED), \
+                mock.patch.object(mcp_server, "_run_env", return_value={}), \
+                mock.patch.object(mcp_server, "enabled_chat_platforms", return_value=["google_chat"]), \
+                mock.patch.object(mcp_server.subprocess, "run", return_value=_completed("{}")) as run:
+            mcp_server.send_notification(message, session_id="")
+        self.assertEqual(run.call_args.args[0], ["a2a", "notify", "--platform", "google_chat", "--", message])
+        with mock.patch.dict(os.environ, {**ROUTED, chat_notify.NOTIFY_PLATFORM_ENV: "google_chat,slack"}):
+            self.assertEqual(
+                chat_notify.command("google_chat:spaces/H:spaces/H/threads/T", message, json_output=False),
+                ["a2a", "notify", "--platform", "google_chat", "--thread", "spaces/H/threads/T", "--", message],
+            )
+            self.assertEqual(
+                chat_notify.command("slack:C1:123.4", message, json_output=False),
+                ["a2a", "notify", "--platform", "slack", "--thread", "C1/123.4", "--", message],
+            )
+        with mock.patch.dict(os.environ, {chat_notify.NOTIFY_PLATFORM_ENV: "", chat_notify.NOTIFY_CONVERSATIONS_ENV: ""}):
+            self.assertEqual(chat_notify.command("slack:C1:123.4", message, json_output=False),
+                             ["hermes", "send", "--to", "slack:C1:123.4", message])
+
+    def test_no_mcp_tool_reaching_chat_notify_grows_a_parameter(self):
+        # Every @mcp.tool in this directory whose body reaches chat_notify,
+        # directly, through a function of its own module, or through another
+        # module of this directory (chat_message, chat_platforms, ...), with
+        # its parameters as they stand. A tool parameter is model input, so a
+        # new one, or a new tool here, is a path from the model to the post's
+        # flags that this pin makes someone look at.
+        graph = _module_graph(Path(__file__).resolve().parent)
+        reached = {}
+        for key, (node, _) in graph.items():
+            if not any(ast.unparse(d).startswith("mcp.tool") for d in node.decorator_list):
+                continue
+            if _reaches_chat_notify(graph, key, set()):
+                args = node.args
+                reached[f"{key[0]}.py:{key[1]}"] = [a.arg for a in args.posonlyargs + args.args + args.kwonlyargs]
+                self.assertIsNone(args.vararg, key)
+                self.assertIsNone(args.kwarg, key)
+        self.assertEqual(reached, {"platform_mcp_server.py:send_notification": ["message", "session_id"]})
+
+    def test_the_walk_follows_a_call_through_another_module(self):
+        # The walk above reaches chat_notify through a helper module, as a
+        # tool calling chat_message.<f> that calls chat_notify would.
+        graph = _module_graph(Path(__file__).resolve().parent)
+        via = [key for key, (_, callees) in graph.items()
+               if key[0] not in ("chat_notify",) and any(c[0] == "chat_notify" for c in callees)]
+        self.assertTrue(via, "no module function here calls chat_notify")
+        tool = ast.parse("def tool(x):\n    return helper_mod.f(x)\n").body[0]
+        fake = dict(graph)
+        fake[("helper_mod", "f")] = (None, {via[0]})
+        fake[("server", "tool")] = (tool, {("helper_mod", "f")})
+        self.assertTrue(_reaches_chat_notify(fake, ("server", "tool"), set()))
 
 if __name__ == "__main__":
     unittest.main()
