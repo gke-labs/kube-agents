@@ -3599,6 +3599,14 @@ def _private_fields(entry: dict) -> dict | None:
     if entry.get("outcome") != OUTCOME_COLLECTED:
         return None
     private = {key: str(entry.pop(f"_{key}", "") or "") for key in RECORD_PRIVATE_KEYS}
+    # A master version that isn't a GKE version is one the fleet passes skip,
+    # and `collect_project` leaves `fleet-spread` out of `commands` for it, so
+    # the record carries none (the merge would refuse it): the merge then
+    # reads the cluster as the sweep does, collected with its version checks
+    # out of `commands`.
+    version = private["master_version"]
+    if parse_version(version) is None or not VERSION_RE.fullmatch(version):
+        private["master_version"] = ""
     for key in _PER_CLUSTER_PRIVATE_FIELDS:
         entry.pop(key, None)
     return private

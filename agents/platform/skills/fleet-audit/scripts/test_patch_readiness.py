@@ -5368,6 +5368,27 @@ class MergeRecordsTest(SplitCase):
         self.assertNotIn("checks_unevaluated", got["beta/us-central1/fresh"])
         self.assertNotIn('"_', json.dumps(merged))
 
+    def test_a_master_version_that_does_not_parse_keeps_its_cluster_collected(self):
+        """A cluster whose master version doesn't parse (here `1.31`) is a
+        collected cluster to the sweep: `fleet-spread` and the version checks
+        stay out of `commands`, and every other check runs. Its child's record
+        has to merge the same way, not come back gate-failed for carrying a
+        version the merge refuses."""
+        self.scoped()
+        for c in self.fleet.listings["alpha"]:
+            if c["name"] == "quiet":
+                c["currentMasterVersion"] = "1.31"
+        swept = by_target(self.fleet.sweep())["alpha/us-east1/quiet"]
+        merged = by_target(pr.merge_records(self.fleet.results()))["alpha/us-east1/quiet"]
+        self.assertEqual(swept["outcome"], pr.OUTCOME_COLLECTED)
+        self.assertEqual(merged["outcome"], pr.OUTCOME_COLLECTED, merged)
+        self.assertNotIn("fleet-spread", {c["check"] for c in merged["commands"]})
+        self.assertEqual(
+            {c["check"] for c in merged["commands"]},
+            {c["check"] for c in swept["commands"]},
+        )
+        self.assertIn("no-channel", {c["check"] for c in merged["commands"]})
+
     def test_the_digest_is_the_same_over_shuffled_record_orders(self):
         self.scoped()
         results = self.fleet.results()
