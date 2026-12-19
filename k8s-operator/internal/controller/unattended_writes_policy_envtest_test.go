@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -410,7 +411,8 @@ func TestTheUnattendedWritesListHoldsItsShapeEnvtest(t *testing.T) {
 	// An entry with two repositories, one with an empty list, one with the
 	// limit of repositories, and one with the strings of an item at their
 	// lengths and a segment that starts with a dot. The list is atomic and is
-	// stored as written: the API server does not compare its items.
+	// stored as written. Its items differ: the CRD refuses a repository that
+	// is in the list two times.
 	empty := entry("b")
 	empty["repositories"] = []any{}
 	full := entry("c", "proposal")
@@ -418,7 +420,7 @@ func TestTheUnattendedWritesListHoldsItsShapeEnvtest(t *testing.T) {
 	atTheLengths := entry("d", "proposal")
 	atTheLengths["repositories"] = []any{
 		repository(strings.Repeat("f", 63), strings.Repeat("h", 253), ".github/"+strings.Repeat("p", 504)),
-		fleet, repository("github", "github.com", "example/fleet"),
+		fleet, repository("github", "github.com", "example/apps"),
 	}
 	if err := c.Create(ctx, withList("stored-with-repositories",
 		withRepositories(fleet, repository("gitlab", "gitlab.example.com", "group/subgroup/apps")), empty, full, atTheLengths)); err != nil {
@@ -433,6 +435,168 @@ func TestTheUnattendedWritesListHoldsItsShapeEnvtest(t *testing.T) {
 		if len(stored) != want {
 			t.Errorf("entry %d: the stored entry has %d repositories, want %d", i, len(stored), want)
 		}
+	}
+}
+
+// TestARepositoryIsInTheListOfAnEntryOneTimeEnvtest: the CRD refuses an entry
+// whose repositories hold one repository two times, and a host with an
+// upper-case letter, at a create and at an update. It compares the items as
+// written: a second item that differs in its forge, in its host, in the case
+// of a letter of its path, in a .git at the end of its path or in the
+// spelling of its host is another repository, and is stored.
+func TestARepositoryIsInTheListOfAnEntryOneTimeEnvtest(t *testing.T) {
+	// The texts of the rule name the three keys of an item. With one more
+	// key, "one repository" needs a new reading in those texts and here.
+	if n := reflect.TypeFor[agentv1alpha1.AgentScheduleUnattendedRepository]().NumField(); n != 3 {
+		t.Fatalf("an item of repositories has %d keys, want the 3 that the texts of the rule name: forge, host and path", n)
+	}
+	cfg, scheme := startEnvtestConfig(t)
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	const (
+		namespace = "unattended-writes-one-time"
+		// The message of the CRD's rule, and the words of a refused pattern.
+		oneTime  = "a repository is in the list one time"
+		noMatch  = "should match"
+		maxItems = unattendedRepositoriesMaxItems
+	)
+	mustCreate(ctx, t, c, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
+	repository := func(forge, host, path string) map[string]any {
+		return map[string]any{"forge": forge, "host": host, "path": path}
+	}
+	// A PlatformAgent with one entry that holds the repositories.
+	withRepositories := func(name string, repositories ...any) *unstructured.Unstructured {
+		t.Helper()
+		content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(unattendedListPlatformAgent(namespace, name, false, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj := &unstructured.Unstructured{Object: content}
+		obj.SetGroupVersionKind(platformAgentGVK)
+		entry := map[string]any{"name": "a", "families": []any{"proposal"}, "setBy": "admin@example.com", "repositories": repositories}
+		if err := unstructured.SetNestedSlice(obj.Object, []any{entry}, "spec", "schedules", unattendedListField); err != nil {
+			t.Fatal(err)
+		}
+		return obj
+	}
+	fleet := repository("github", "github.com", "example/fleet")
+	apps := repository("github", "github.com", "example/apps")
+	// A full list of repositories that differ, and a full list whose last
+	// item is its first item again.
+	var full []any
+	for i := range maxItems {
+		full = append(full, repository("github", "github.com", fmt.Sprintf("example/repository-%d", i)))
+	}
+	fullWithOneTwoTimes := append(slices.Clone(full[:maxItems-1]), full[0])
+
+	for _, tc := range []struct {
+		name         string
+		repositories []any
+		want         string
+	}{
+		{"one repository two times", []any{fleet, repository("github", "github.com", "example/fleet")}, oneTime},
+		{"one repository two times with another one between", []any{fleet, apps, fleet}, oneTime},
+		{"the last two items are one repository", []any{fleet, apps, repository("github", "github.com", "example/apps")}, oneTime},
+		{"a full list with its first repository again at the end", fullWithOneTwoTimes, oneTime},
+		// One host for each of the six character classes of the pattern,
+		// with one upper-case letter at the place of that class.
+		{"a host with an upper-case first letter", []any{repository("github", "Github.com", "example/fleet")}, noMatch},
+		{"a host with an upper-case letter inside its first label", []any{repository("github", "gitHub.com", "example/fleet")}, noMatch},
+		{"a host with an upper-case last letter of its first label", []any{repository("github", "githuB.com", "example/fleet")}, noMatch},
+		{"a host with an upper-case first letter of a later label", []any{repository("github", "git.Example.com", "example/fleet")}, noMatch},
+		{"a host with an upper-case letter inside a later label", []any{repository("github", "git.exAmple.com", "example/fleet")}, noMatch},
+		{"a host with an upper-case last letter of a later label", []any{repository("github", "git.examplE.com", "example/fleet")}, noMatch},
+	} {
+		err := c.Create(ctx, withRepositories("refused", tc.repositories...))
+		if err == nil {
+			t.Errorf("%s: stored, want refused", tc.name)
+			if err := c.Delete(ctx, withRepositories("refused")); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: refused with %v, want it to say %q", tc.name, err, tc.want)
+		}
+	}
+
+	for i, tc := range []struct {
+		name         string
+		repositories []any
+	}{
+		{"two paths that differ only in the case of a letter", []any{fleet, repository("github", "github.com", "example/Fleet")}},
+		{"a path with .git at its end beside the path without it", []any{fleet, repository("github", "github.com", "example/fleet.git")}},
+		{"one host and one path under two forges", []any{fleet, repository("mirror", "github.com", "example/fleet")}},
+		{"one path on two hosts", []any{fleet, repository("github", "git.example.com", "example/fleet")}},
+		{"one path on github.com and on www.github.com", []any{fleet, repository("github", "www.github.com", "example/fleet")}},
+		{"a full list of repositories that differ", full},
+	} {
+		name := fmt.Sprintf("stored-%d", i)
+		if err := c.Create(ctx, withRepositories(name, tc.repositories...)); err != nil {
+			t.Errorf("%s: refused, want stored: %v", tc.name, err)
+			continue
+		}
+		list := storedUnattendedList(ctx, t, c, types.NamespacedName{Namespace: namespace, Name: name})
+		if len(list) != 1 {
+			t.Fatalf("%s: the stored list has %d entries, want 1", tc.name, len(list))
+		}
+		if stored, _ := list[0].(map[string]any)["repositories"].([]any); !reflect.DeepEqual(stored, tc.repositories) {
+			t.Errorf("%s: the stored repositories = %v, want them as written: %v", tc.name, stored, tc.repositories)
+		}
+	}
+
+	// An update of a stored list is held as a create is.
+	const updated = "updated"
+	if err := c.Create(ctx, withRepositories(updated, fleet)); err != nil {
+		t.Fatalf("an entry with one repository: refused, want stored: %v", err)
+	}
+	key := types.NamespacedName{Namespace: namespace, Name: updated}
+	update := func(repositories ...any) error {
+		t.Helper()
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(platformAgentGVK)
+		if err := c.Get(ctx, key, obj); err != nil {
+			t.Fatal(err)
+		}
+		want := withRepositories(updated, repositories...)
+		list, _, err := unstructured.NestedSlice(want.Object, "spec", "schedules", unattendedListField)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := unstructured.SetNestedSlice(obj.Object, list, "spec", "schedules", unattendedListField); err != nil {
+			t.Fatal(err)
+		}
+		return c.Update(ctx, obj)
+	}
+	for _, tc := range []struct {
+		name         string
+		repositories []any
+		want         string
+	}{
+		{"an update that gives a stored list one of its repositories again", []any{fleet, apps, fleet}, oneTime},
+		{"an update that gives a stored list a host with an upper-case letter", []any{fleet, repository("github", "Github.com", "example/apps")}, noMatch},
+	} {
+		err := update(tc.repositories...)
+		if err == nil {
+			t.Errorf("%s: stored, want refused", tc.name)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: refused with %v, want it to say %q", tc.name, err, tc.want)
+		}
+	}
+	if err := update(fleet, apps); err != nil {
+		t.Errorf("an update to a list of repositories that differ: refused, want stored: %v", err)
+	}
+	list := storedUnattendedList(ctx, t, c, key)
+	if len(list) != 1 {
+		t.Fatalf("after the updates the stored list has %d entries, want 1", len(list))
+	}
+	if stored, _ := list[0].(map[string]any)["repositories"].([]any); !reflect.DeepEqual(stored, []any{fleet, apps}) {
+		t.Errorf("after the updates the stored repositories = %v, want %v", stored, []any{fleet, apps})
 	}
 }
 

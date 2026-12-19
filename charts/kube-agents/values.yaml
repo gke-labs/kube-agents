@@ -2399,6 +2399,12 @@ platformAgent:
   # the values give that forge. An entry with no list reaches no repository.
   # The list is one value: a
   # change of an item or of the order of the items is a change of the entry.
+  # The host takes lower case only. A repository is in the list one time: a
+  # second item with the same forge, the same host and the same path is
+  # refused. The items are compared as written. Two items stay two
+  # repositories where they differ only in the case of a letter of the path,
+  # in a .git at the end of the path, or in the spelling of a host
+  # (github.com and www.github.com).
   #
   #   schedules:
   #     unattendedWrites:
