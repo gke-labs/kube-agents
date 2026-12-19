@@ -818,5 +818,513 @@ class Clocks(unittest.TestCase):
         self.assertEqual(self.epoch.now + 60, self.retry_at("issue-poll"))
 
 
+HOST = QuotaKey("gitlab.example.com")
+OTHER_HOST = QuotaKey("gitea.example.com")
+SLOT = forge_budget.PACE_SLOT_SECONDS
+HOUR = forge_budget.PACE_WINDOW_SECONDS
+
+
+class PaceCase(unittest.TestCase):
+    """A forge that reports no quota, paced at the assumed figure."""
+
+    CALLS = 1000
+    CONFIGURED = False
+    REPOSITORIES = {(HOST.host, HOST.scope): 2000, (OTHER_HOST.host, OTHER_HOST.scope): 10}
+
+    def setUp(self):
+        self.clock = Clock()
+        self.budget = self.new_budget()
+
+    def new_budget(self) -> ForgeBudget:
+        budget = ForgeBudget(
+            self.clock, calls_per_window=self.CALLS, monotonic=self.clock, calls_configured=self.CONFIGURED
+        )
+        budget.repositories = lambda: self.REPOSITORIES
+        return budget
+
+    def run_job(self, key: QuotaKey = HOST, job: str = "issue-poll", attempts: int = 5000) -> bool:
+        """One run of a walking job: it calls until it is held. Whether it was."""
+        for _ in range(attempts):
+            try:
+                with self.budget.named(job):
+                    self.budget.admit(key, "gitlab")
+            except WorkspaceError:
+                return True
+            self.budget.answered(key, "gitlab")
+        return False
+
+    def runs(self, count: int, key: QuotaKey = HOST, attempts: int = 5000) -> None:
+        """`count` runs, one in each 10-minute period."""
+        for _ in range(count):
+            self.run_job(key, attempts=attempts)
+            self.clock.now += SLOT
+
+    def pace(self, key: QuotaKey = HOST):
+        return next((pace for pace in self.budget.pace() if pace.host == key.host), None)
+
+    def refuse(self, count: int, key: QuotaKey = HOST) -> None:
+        for _ in range(count):
+            self.budget.admit(key, "gitlab")
+            self.budget.refused(key, "gitlab")
+            self.clock.now += 60
+
+
+class PaceBehind(PaceCase):
+    def test_it_is_raised_once_the_jobs_are_held_in_three_periods_of_an_hour(self):
+        self.runs(2)
+        self.assertFalse(self.pace().behind)
+        self.run_job()
+        self.assertEqual(
+            forge_budget.Pace(
+                host="gitlab.example.com", provider="gitlab", calls_per_hour=1000, source="default",
+                repositories=2000, needed=13333, behind=True, refusals=0, refused=False,
+            ),
+            self.pace(),
+        )
+
+    def owners_runs(self, owners: dict[str, int], count: int, host: str = "github.example.com") -> None:
+        """`count` runs of the issue poll, one call a repository for each owner, one run a 10-minute period."""
+        for _ in range(count):
+            for owner, repositories in owners.items():
+                self.run_job(QuotaKey(host, owner), attempts=repositories)
+            self.clock.now += SLOT
+
+    def test_where_the_quota_is_per_owner_the_figure_is_one_owners_not_the_hosts(self):
+        # Ten owners of 100 repositories on one host: each owner's quota carries its own 100, none is held.
+        owners = {f"org{n}": 100 for n in range(10)}
+        self.budget.repositories = lambda: {("github.example.com", owner): count for owner, count in owners.items()}
+        self.owners_runs(owners, 6)
+        pace = self.pace(QuotaKey("github.example.com"))
+        self.assertEqual((100, 900, False), (pace.repositories, pace.needed, pace.behind))
+
+    def test_where_the_quota_is_per_owner_the_owner_that_needs_most_is_the_one_named(self):
+        owners = {"small": 100, "large": 2000}
+        self.budget.repositories = lambda: {("github.example.com", owner): count for owner, count in owners.items()}
+        with self.assertLogs(forge_budget.LOGGER, "WARNING") as logged:
+            self.owners_runs(owners, 4)
+            pace = self.pace(QuotaKey("github.example.com"))
+        self.assertEqual((2000, 13333, True), (pace.repositories, pace.needed, pace.behind))
+        behind = [line for line in logged.output if "pace behind" in line]
+        self.assertEqual(1, len(behind))
+        self.assertIn("host=github.example.com scope=large resource=core", behind[0])
+        self.assertIn("repositories=2000 needed_calls_per_hour=13333:", behind[0])
+
+    def test_a_host_refused_on_one_quota_is_not_also_behind_on_another(self):
+        # Two owners on one host that reports no quota: one is held for allowance, the other is refused.
+        held, refusing = QuotaKey("github.example.com", "held"), QuotaKey("github.example.com", "refusing")
+        self.runs(3, held)
+        self.assertEqual((True, False), (self.pace(held).behind, self.pace(held).refused))
+        self.refuse(3, refusing)
+        self.assertEqual((False, True), (self.pace(held).behind, self.pace(held).refused))
+
+    def test_one_log_line_when_it_starts_and_one_when_it_ends_not_one_a_call(self):
+        self.runs(2)
+        with self.assertLogs(forge_budget.LOGGER, "INFO") as logged:
+            self.runs(4)
+            self.budget.pace()
+        lines = [line for line in logged.output if "pace" in line]
+        self.assertEqual(
+            [
+                "WARNING:forge_budget:forge budget: pace behind provider=gitlab host=gitlab.example.com scope= "
+                "resource=core calls_per_hour=1000 source=default repositories=2000 needed_calls_per_hour=13333: "
+                "the forge reports no request quota and priorities 2 to 4 are held at this figure, so background "
+                "work runs behind; set KUBEAGENTS_FORGE_CALLS_PER_HOUR in spec.deployment.env to what the forge "
+                "allows"
+            ],
+            lines,
+        )
+        self.clock.now += HOUR
+        with self.assertLogs(forge_budget.LOGGER, "INFO") as logged:
+            self.budget.pace()
+            self.budget.pace()
+        self.assertEqual(
+            [
+                "INFO:forge_budget:forge budget: pace warning over warning=behind provider=gitlab "
+                "host=gitlab.example.com scope= resource=core"
+            ],
+            logged.output,
+        )
+
+    def test_it_stays_while_any_period_of_the_last_hour_had_a_hold_and_ends_after_an_hour_with_none(self):
+        self.runs(3)
+        self.assertTrue(self.pace().behind)
+        # One held run in the hour keeps it: the raise needs three, the end none.
+        self.clock.now += HOUR - 2 * SLOT
+        self.assertTrue(self.pace().behind)
+        self.run_job()
+        self.clock.now += HOUR - SLOT
+        self.assertTrue(self.pace().behind)
+        self.clock.now += SLOT
+        self.assertFalse(self.pace().behind)
+
+    def test_two_periods_do_not_raise_it(self):
+        self.runs(2)
+        self.clock.now += HOUR
+        self.runs(2)
+        self.assertFalse(self.pace().behind)
+
+    def test_a_list_short_enough_is_never_held_and_raises_nothing(self):
+        # 40 repositories at the issue poll's 2 calls a run: 80 calls a period, under the 116 the allowance earns.
+        for _ in range(12):
+            self.assertFalse(self.run_job(attempts=80))
+            self.clock.now += SLOT
+        pace = self.pace()
+        self.assertFalse(pace.behind)
+        self.assertFalse(pace.refused)
+
+    def test_a_forge_that_reports_its_quota_is_not_listed_however_long_it_is_held(self):
+        self.budget.observe(HOST, "gitlab", reading(600, 600, self.clock.now + 60))
+        with self.assertNoLogs(forge_budget.LOGGER, "WARNING"):
+            for _ in range(6):
+                self.run_job()
+                self.clock.now += SLOT
+                self.budget.observe(HOST, "gitlab", reading(600, 600, self.clock.now + 60))
+        self.assertEqual([], self.budget.pace())
+
+    def test_it_ends_when_the_forge_starts_to_report_its_quota(self):
+        self.runs(3)
+        self.assertTrue(self.pace().behind)
+        with self.assertLogs(forge_budget.LOGGER, "INFO") as logged:
+            self.budget.observe(HOST, "gitlab", reading(5000, 5000, self.clock.now + 3600))
+            self.assertEqual([], self.budget.pace())
+        self.assertEqual(1, len([line for line in logged.output if "pace warning over warning=behind" in line]))
+
+    def test_a_call_that_answers_with_no_reading_on_a_host_that_reports_its_quota_is_not_listed(self):
+        # GitHub's identity lookup over the CLI reads no headers: its quota
+        # has no reading, on a host whose other quota reports one.
+        core, graphql = QuotaKey("github.com", "acme"), QuotaKey("github.com", "acme", "graphql")
+        self.budget.admit(core, "github")
+        self.budget.observe(core, "github", reading(5000, 4990, START + 3000))
+        self.budget.answered(core, "github")
+        for _ in range(3):
+            self.budget.admit(graphql, "github")
+            self.budget.refused(graphql, "github")
+            self.clock.now += 60
+        self.budget.admit(graphql, "github")
+        self.budget.answered(graphql, "github")
+        self.assertEqual([], self.budget.pace())
+        # The other way round: listed until the host's first reading, then gone with its warning.
+        other = QuotaKey("github.example.com", "acme", "graphql")
+        for _ in range(3):
+            self.budget.admit(other, "github")
+            self.budget.refused(other, "github")
+            self.clock.now += 60
+        self.assertTrue(self.pace(other).refused)
+        self.budget.observe(QuotaKey("github.example.com", "acme"), "github", reading(5000, 4990, START + 3000))
+        self.assertEqual([], self.budget.pace())
+
+    def test_a_forge_that_has_not_answered_is_not_listed(self):
+        with self.budget.named("issue-poll"):
+            self.budget.admit(HOST, "gitlab")
+        self.assertEqual([], self.budget.pace())
+
+    def test_two_forges_are_judged_apart(self):
+        for _ in range(3):
+            self.run_job(HOST)
+            self.assertFalse(self.run_job(OTHER_HOST, attempts=20))
+            self.clock.now += SLOT
+        self.assertTrue(self.pace(HOST).behind)
+        other = self.pace(OTHER_HOST)
+        self.assertFalse(other.behind)
+        self.assertEqual((10, 119), (other.repositories, other.needed))
+        self.assertEqual(["gitea.example.com", "gitlab.example.com"], [pace.host for pace in self.budget.pace()])
+
+    def test_a_restarted_broker_starts_with_no_warning_and_says_how_long_it_has_watched(self):
+        self.runs(3)
+        self.assertTrue(self.pace().behind)
+        self.assertEqual(3 * SLOT, self.budget.watched_seconds())
+        self.budget = self.new_budget()
+        self.assertEqual(0, self.budget.watched_seconds())
+        self.assertEqual([], self.budget.pace())
+        self.runs(2)
+        self.assertFalse(self.pace().behind)
+        self.run_job()
+        self.assertTrue(self.pace().behind)
+
+    def test_the_needed_figure_is_absent_when_the_list_cannot_be_read_or_nobody_counts(self):
+        self.runs(3)
+
+        def unreadable():
+            raise OSError("no list")
+
+        self.budget.repositories = unreadable
+        with self.assertLogs(forge_budget.LOGGER, "WARNING") as logged:
+            pace = self.pace()
+        self.assertEqual((None, None, True), (pace.repositories, pace.needed, pace.behind))
+        self.assertIn("were not counted type=OSError", logged.output[0])
+        self.budget.repositories = None
+        self.assertEqual((None, None), (self.pace().repositories, self.pace().needed))
+
+    def test_the_needed_figure_counts_only_the_jobs_that_asked(self):
+        self.runs(1)
+        self.assertEqual(13333, self.pace().needed)
+        self.run_job(job="proposal-listing")
+        self.assertEqual(26666, self.pace().needed)
+        # A job with no figure adds nothing.
+        self.run_job(job="memory-scan")
+        self.assertEqual(26666, self.pace().needed)
+
+
+class PaceShortWindow(PaceCase):
+    """A quota counted over a minute (GitLab's): the hourly arithmetic does not hold for a run's burst."""
+
+    MINUTE = 60.0
+    CONFIGURED = True
+    CALLS = 23911  # calls_per_hour_for(6 * 2000, 60.0): the hour's average carries the list
+
+    def poll(self, window: float, repositories: int = 2000, per_second: float = 20.0) -> int:
+        """One run of the issue poll, one listing a repository, stopped by its first hold. Repositories reached."""
+        for reached in range(repositories):
+            try:
+                with self.budget.named("issue-poll"):
+                    self.budget.admit(HOST, "gitlab", window)
+            except WorkspaceError:
+                return reached
+            self.budget.answered(HOST, "gitlab", window)
+            self.clock.now += 1 / per_second
+        return repositories
+
+    def polls(self, count: int, window: float) -> list[int]:
+        reached = []
+        for _ in range(count):
+            began = self.clock.now
+            reached.append(self.poll(window))
+            self.clock.now = began + SLOT
+        return reached
+
+    def test_the_figure_the_average_gives_does_not_carry_a_run_on_a_minute_window(self):
+        self.assertEqual(self.CALLS, forge_budget.calls_per_hour_for(6 * 2000, self.MINUTE))
+        reached = self.polls(6, self.MINUTE)
+        self.assertLess(max(reached), 2000 // 4)
+        self.assertTrue(self.pace().behind)
+
+    def test_no_figure_is_named_where_the_window_saves_less_than_a_timer_period(self):
+        with self.assertLogs(forge_budget.LOGGER, "WARNING") as logged:
+            self.polls(3, self.MINUTE)
+            pace = self.pace()
+        self.assertEqual((2000, None, True), (pace.repositories, pace.needed, pace.behind))
+        self.assertIn("repositories=2000 needed_calls_per_hour=unknown:", logged.output[0])
+
+    def test_the_boundary_is_the_saved_allowance_carrying_one_period(self):
+        for window, expected in ((60.0, None), (600.0, None), (1199.0, None), (1200.0, 26663), (3600.0, 26666)):
+            with self.subTest(window=window):
+                self.assertEqual(expected, ForgeBudget._needed(2000, [(12, window)]))
+        # A quota no walking job asked on does not take the host's figure away.
+        self.assertEqual(26666, ForgeBudget._needed(2000, [(12, 3600.0), (0, 60.0)]))
+
+    def test_on_an_hour_window_the_named_figure_carries_the_list(self):
+        self.budget = ForgeBudget(self.clock, calls_per_window=13333, monotonic=self.clock, calls_configured=True)
+        self.budget.repositories = lambda: self.REPOSITORIES
+        # At the smallest figure a run is now and then stopped once; it is not three periods of an hour.
+        reached = self.polls(12, HOUR)
+        self.assertGreaterEqual(reached.count(2000), 10)
+        self.assertEqual((13333, False), (self.pace().needed, self.pace().behind))
+
+
+class PaceConfigured(PaceCase):
+    CALLS = 5000
+    CONFIGURED = True
+
+    def test_the_source_is_the_installs_own_figure(self):
+        self.runs(3)
+        pace = self.pace()
+        self.assertEqual((5000, "configured", True), (pace.calls_per_hour, pace.source, pace.behind))
+
+    def test_the_setting_says_whether_it_is_the_installs(self):
+        env = forge_budget.CALLS_PER_HOUR_ENV
+        self.assertFalse(forge_budget.calls_per_hour_configured({}))
+        self.assertFalse(forge_budget.calls_per_hour_configured({env: " "}))
+        self.assertTrue(forge_budget.calls_per_hour_configured({env: "1000"}))
+        with self.assertNoLogs(forge_budget.LOGGER, "WARNING"):
+            self.assertFalse(forge_budget.calls_per_hour_configured({env: "many"}))
+            self.assertFalse(forge_budget.calls_per_hour_configured({env: "0"}))
+
+
+class PaceRefused(PaceCase):
+    CALLS = 50000
+    CONFIGURED = True
+
+    def test_three_refusals_in_one_second_are_one_burst_and_raise_nothing(self):
+        # A pass that names no job is never held: every repository it asks is refused at once.
+        with self.assertNoLogs(forge_budget.LOGGER, "WARNING"):
+            for _ in range(3):
+                self.budget.admit(HOST, "gitlab")
+                self.budget.refused(HOST, "gitlab")
+            self.assertEqual((3, False), (self.pace().refusals, self.pace().refused))
+            # A second burst, in another minute: two minutes held a refusal, not three.
+            self.clock.now += 240
+            for _ in range(3):
+                self.budget.admit(HOST, "gitlab")
+                self.budget.refused(HOST, "gitlab")
+            self.assertEqual((6, False), (self.pace().refusals, self.pace().refused))
+        # The third minute with a refusal raises it.
+        self.clock.now += 240
+        self.budget.admit(HOST, "gitlab")
+        self.budget.refused(HOST, "gitlab")
+        self.assertEqual((7, True), (self.pace().refusals, self.pace().refused))
+        # It ends an hour after the last refusal, as before.
+        self.clock.now += HOUR - 1
+        self.assertTrue(self.pace().refused)
+        self.clock.now += 60
+        self.assertEqual((0, False), (self.pace().refusals, self.pace().refused))
+
+    def test_it_is_raised_at_the_third_minute_with_a_refusal(self):
+        self.refuse(2)
+        self.assertEqual((2, False), (self.pace().refusals, self.pace().refused))
+        with self.assertLogs(forge_budget.LOGGER, "INFO") as logged:
+            self.refuse(3)
+            self.budget.pace()
+        self.assertEqual(
+            [
+                "WARNING:forge_budget:forge budget: pace refused provider=gitlab host=gitlab.example.com scope= "
+                "resource=core calls_per_hour=50000 source=configured refusals_last_hour=3: the forge reports no "
+                "request quota and refused calls for rate limit while no more than this figure was sent; set "
+                "KUBEAGENTS_FORGE_CALLS_PER_HOUR in spec.deployment.env to what the forge allows, lower than this"
+            ],
+            [line for line in logged.output if "pace" in line],
+        )
+        self.assertEqual((5, True), (self.pace().refusals, self.pace().refused))
+
+    def test_it_ends_after_an_hour_with_no_refusal(self):
+        self.refuse(3)
+        self.clock.now += HOUR - 120
+        self.assertEqual((1, True), (self.pace().refusals, self.pace().refused))
+        self.clock.now += 120
+        with self.assertLogs(forge_budget.LOGGER, "INFO") as logged:
+            self.assertEqual((0, False), (self.pace().refusals, self.pace().refused))
+        self.assertIn("pace warning over warning=refused", logged.output[0])
+
+    def test_refusals_while_more_than_the_figure_was_sent_are_not_the_figures_doing(self):
+        # Priority 1 is never held, so it can send more than the figure.
+        for _ in range(self.CALLS + 1):
+            self.budget.admit(HOST, "gitlab")
+        self.refuse(3)
+        self.assertEqual((3, False), (self.pace().refusals, self.pace().refused))
+
+    def test_a_forge_that_reports_its_quota_and_refuses_is_not_listed(self):
+        self.budget.observe(HOST, "gitlab", reading(600, 0, self.clock.now + 60), ends_refusals=False)
+        with self.assertNoLogs(forge_budget.LOGGER, "WARNING"):
+            self.refuse(5)
+        self.assertEqual([], self.budget.pace())
+
+    def test_the_brokers_own_hold_is_not_a_refusal(self):
+        inner = Inner([forge_budget.held(START + 60)] * 5)
+        transport = MeteredTransport(inner, self.budget, HOST, "gitlab")
+        for _ in range(5):
+            with self.assertRaises(WorkspaceError):
+                transport.api("GET", "projects/1")
+        self.assertEqual([], self.budget.pace())
+
+    def test_the_transport_counts_the_forges_refusals_and_its_answers(self):
+        refusal = WorkspaceError("rate limited", status=429, code="FORGE_RATE_LIMITED")
+        inner = Inner([{"ok": True}, refusal, refusal, refusal])
+        transport = MeteredTransport(inner, self.budget, HOST, "gitlab")
+        transport.api("GET", "projects/1")
+        self.assertEqual((0, False), (self.pace().refusals, self.pace().refused))
+        for _ in range(3):
+            with self.assertRaises(WorkspaceError):
+                transport.api("GET", "projects/1")
+            self.clock.now += 60
+        self.assertEqual((3, True), (self.pace().refusals, self.pace().refused))
+
+    def test_a_refusing_forge_is_not_also_behind(self):
+        budget = self.budget = ForgeBudget(self.clock, calls_per_window=1000, monotonic=self.clock)
+        self.runs(3)
+        self.assertTrue(self.pace().behind)
+        self.refuse(3)
+        self.assertEqual((False, True), (self.pace().behind, self.pace().refused))
+        self.assertIs(budget, self.budget)
+
+
+class PaceArithmetic(unittest.TestCase):
+    def test_the_allowance_of_a_figure_is_the_one_the_budget_paces_at(self):
+        for calls in (1, 17, 599, 600, 1000, 2999, 3000, 26667, 1_000_000):
+            for window in (60.0, 3600.0):
+                with self.subTest(calls=calls, window=window):
+                    budget = ForgeBudget(Clock(), calls_per_window=calls, monotonic=Clock())
+                    scope = budget._scope(HOST, "gitlab", window, START)
+                    self.assertEqual(
+                        budget._allowance(scope) * 3600.0 / window, forge_budget.allowance_per_hour(calls, window)
+                    )
+
+    def test_the_figure_needed_is_the_smallest_whose_allowance_carries_the_demand(self):
+        for demand, window, expected in (
+            (700, 3600.0, 1000),
+            (701, 3600.0, 1001),
+            (768, 3600.0, 1068),
+            (24000, 3600.0, 26666),
+            (36000, 3600.0, 39999),
+            (540, 60.0, 991),
+            (24000, 60.0, 41970),
+            (120, 3600.0, 239),
+        ):
+            with self.subTest(demand=demand, window=window):
+                found = forge_budget.calls_per_hour_for(demand, window)
+                self.assertEqual(expected, found)
+                self.assertGreaterEqual(forge_budget.allowance_per_hour(found, window), demand)
+                self.assertLess(forge_budget.allowance_per_hour(found - 1, window), demand)
+
+    def test_no_figure_for_no_demand_or_one_past_the_bounds(self):
+        self.assertIsNone(forge_budget.calls_per_hour_for(0))
+        self.assertIsNone(forge_budget.calls_per_hour_for(1_000_000))
+        self.assertEqual(999_999, forge_budget.calls_per_hour_for(900_000))
+
+
+class PaceChangesNoDecision(unittest.TestCase):
+    """The warnings read the budget and decide nothing: every call is sent or held as without them."""
+
+    JOBS = ("", "issue-poll", "proposal-listing", "revision-check", "readings-sweep", "made-up")
+    KEYS = (HOST, OTHER_HOST, QuotaKey("github.com", "acme"), QuotaKey("github.com", "acme", "search"))
+
+    def play(self, budget: ForgeBudget, clock: Clock, seed: int) -> list:
+        import random
+
+        rng = random.Random(seed)
+        seen = []
+        for _ in range(6000):
+            clock.now += rng.choice((0.0, 0.5, 7.0, 45.0, 400.0))
+            key = rng.choice(self.KEYS)
+            window = 60.0 if key.resource == "search" else rng.choice((None, 3600.0))
+            action = rng.random()
+            if action < 0.75:
+                try:
+                    with budget.named(rng.choice(self.JOBS)):
+                        budget.admit(key, "forge", window)
+                    seen.append("sent")
+                    budget.answered(key, "forge", window)
+                except WorkspaceError as exc:
+                    seen.append(("held", exc.fields["retry_at"]))
+            elif action < 0.85:
+                budget.refused(key, "forge", rng.choice((None, 30.0)), window)
+            elif key.host == "github.com":
+                budget.observe(
+                    key, "forge", reading(5000, rng.randrange(0, 5000), clock.now + rng.choice((60, 1800))), window
+                )
+            seen.append((budget.above_reserve(key), sorted(budget.quotas().items())))
+        seen.append((budget.calls(), budget.held_calls()))
+        for key in self.KEYS:
+            scope = budget._scopes.get(key)
+            if scope is not None:
+                seen.append((scope.jobs, scope.pools, scope.common, scope.remaining, scope.refused_until, scope.refusals))
+        return seen
+
+    def test_a_budget_with_the_warnings_cut_out_decides_the_same(self):
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                clock = Clock()
+                watched = ForgeBudget(clock, calls_per_window=1000, monotonic=clock)
+                watched.repositories = lambda: {(HOST.host, HOST.scope): 2000}
+                with_warnings = self.play(watched, clock, seed)
+                clock = Clock()
+                plain = ForgeBudget(clock, calls_per_window=1000, monotonic=clock)
+                with mock.patch.object(ForgeBudget, "_note_pace", lambda *a, **k: None), mock.patch.object(
+                    ForgeBudget, "_judge", lambda *a, **k: None
+                ), mock.patch.object(ForgeBudget, "answered", lambda *a, **k: None):
+                    without = self.play(plain, clock, seed)
+                self.assertEqual(without, with_warnings)
+                # The play is long enough to raise a warning: it is not a comparison of two idle budgets.
+                self.assertTrue(watched.held_calls())
+
+
 if __name__ == "__main__":
     unittest.main()

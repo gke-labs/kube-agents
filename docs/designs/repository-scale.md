@@ -7,7 +7,8 @@ walk and its one listing on the per-repository path (sections 7 and 6.3), the ba
 6.1 with section 6.6's per-repository answers, which no job calls yet, the shared listing's refresh
 on GitLab's combined request (section 6.7),
 the lag and listing-age series of section 9, the web console of section 8, as section 8.1
-describes it, and the pinned-bases file of section 4; nothing else in this document is. It extends
+describes it, the pinned-bases file of section 4, and the two warnings on the assumed figure
+(section 5, "When the assumed figure is wrong"); nothing else in this document is. It extends
 section 6 of [`version-control-support.md`](version-control-support.md), which
 owns the `forges` and `repositories` lists, and it changes five statements of
 [`proposal-outcome-readings.md`](proposal-outcome-readings.md), listed in section 6.4.
@@ -480,6 +481,135 @@ as done only when it finished everything there; what was held, deferred or unrea
 again on the next run.
 
 Nothing is skipped. It is visited later, and section 9 makes the lateness visible.
+
+### When the assumed figure is wrong
+
+Where a forge reports no quota, the pace is `KUBEAGENTS_FORGE_CALLS_PER_HOUR`, and nothing checks that
+figure against the forge or against the list. It can be wrong in two ways, and before this step
+both were silent:
+
+- too low for the repository list. The jobs that walk the list are held for most of every hour and
+  run hours behind. The hold shows only as a counter and one log line per priority;
+- higher than the forge allows. The forge refuses calls, and the broker holds priorities 2 to 4
+  after each refusal: for the time the forge names, or 60 seconds, doubling, up to an hour, when
+  it names none.
+
+The budget raises a warning for each. A warning changes no decision: the same calls are sent and
+held with it as without it. Each is one log line when it starts and one when it ends, a set of
+gauges on the broker's metrics endpoint, and a condition on the PlatformAgent that the operator
+writes from those gauges, by the path the `ForgeConnected` condition takes.
+
+| Warning   | Condition          | Raised when                                                                                                                                                   | Ends when                                                                    |
+| --------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `behind`  | `ForgePaceBehind`  | a call of priority 2 to 4 was held for allowance in three of the six 10-minute periods the budget keeps                                                       | none of those periods holds such a hold: 50 to 60 minutes after the last one |
+| `refused` | `ForgePaceRefused` | three different minutes of the last hour held a call the forge refused for rate limit, while the calls sent in that hour were no more than the assumed figure | 59 to 60 minutes after the last such refusal                                 |
+
+The 10-minute periods are the budget's own clock's, not a job's runs, so three of them can hold a
+hold a little over 10 minutes apart: one late in a period, one in the next, one early in the third.
+
+Both need the assumed figure to be what paces: the forge has answered a call on that quota, and no
+answer on any quota of that host has reported a count. The host is the unit because one kind of
+call can answer with no reading on a forge that reports its quota everywhere else: GitHub's
+identity lookup through the CLI reads no headers. A forge that reports its quota raises neither, however long its jobs
+are held and however often it refuses; its pace is the forge's own, and the quota gauges and the
+hold lines of section 9 already show it. A warning ends at once when the forge starts to report a
+count.
+
+**Why a measured trigger.** "Behind" is raised from holds the budget made, never from the length of
+the list. A list short enough for the figure is never held, so it raises nothing; no formula has to
+be right for that. A 10-minute period is the walking jobs' timer: one period with a hold is a
+first pass spending what a start saved, and three is three runs that each met a hold. The budget
+sees the hold and not what the job did next: a job that stops its run and a job that waits and
+goes on count the same, so a job that waits, retries and still ends inside its timer is reported
+behind as well.
+
+**Why the needed figure is arithmetic.** The budget cannot measure what the jobs want. A held call
+is not queued, and a job that is held stops its run, so "calls wanted" never reaches the budget:
+counting attempts gives the sent calls plus one held call for each run or retry, whatever the true
+need. So the figure a warning names is calculated: for each job that has asked on the quota, its
+calls an hour for one repository on the per-repository path (6 for the issue poll, its one
+listing a run of section 6.3; 6 for the refresh of the shared listing, section 6.5), times
+the managed repositories that spend that quota, and then the smallest figure whose allowance after
+the priority 1 reserve carries that many. The repositories that spend a quota are the whole host's,
+except on GitHub, where the budget keeps a quota per repository owner and they are that owner's.
+The setting is one figure, assumed of each quota alike, so where a host has several the figure
+reported is the largest any of them needs, with that quota's repositories beside it. Each change that moves a job onto the budget, or onto a
+combined request, sets that job's figure (`JOB_CALLS_PER_REPOSITORY_HOUR`). The message gives the
+needed figure only when it is above the figure in force; otherwise it says the jobs are held and
+names no number.
+
+That figure is an hour's average, and a run sends its calls in a burst at the start of each
+10-minute period. The average is enough only where the allowance the budget saves, half a window's
+worth, carries one period: a quota counted over 20 minutes or more, in practice the hour. On a
+quota counted over a minute, as GitLab's is, the budget saves half a minute of allowance, so a
+run is held at a figure whose hourly average would carry the list: at the figure the average gives
+for 2,000 repositories, the issue poll reaches under 300 of them a run. No figure is named there,
+in the log line, the gauge or the message: they say the jobs are held and to set what the forge
+allows.
+
+**What "refused" counts.** Answers of the forge with its rate-limit code that the broker saw, at
+any priority, by the minute they came in: three different minutes, not three answers. A call that
+names no job is never held, so one pass over many repositories can be refused many times in a
+second; that is one burst and raises nothing. The broker's own holds are not refusals. Priority 1 is never held, so it can send
+more than the assumed figure, and a forge that refuses then is not refusing because of the figure:
+the warning needs the calls sent in the hour to be within it. While a forge is refused it is not
+also reported behind, since asking for a higher figure is the wrong advice for it. That holds for
+the host as a whole: one that is refused on one of its quotas is not reported behind on another.
+
+**Two forges.** Each host is judged on its own, and the log names the host. The gauges are by
+provider, the closed label set the other forge series have: of two hosts of one provider the one
+that refuses is shown, then the one behind, then the one that needs the largest figure, so a
+refusing host is never hidden by one that is behind. The setting is one figure for every forge,
+so while any forge is reported refusing the operator writes no `ForgePaceBehind`, for that forge or
+for another. A condition's message
+names each provider with the hosts the spec declares for it; where it declares two or more, the
+message says the repositories counted are those of one of the hosts, and on GitHub it says they
+are one repository owner's. It holds no repository name, no
+count that moves from poll to poll, and nothing of a credential, since anyone who can read the
+PlatformAgent can read it.
+
+**After a broker restart** the budget has no history, and a restart is how a new figure is applied.
+A broker that has watched for less than an hour therefore cannot say a warning is over: the
+operator removes a condition only when the broker reports no warning and has watched an hour
+(`kubeagents_vcs_forge_pace_watched_seconds`), and writes one at once when the broker raises it. So
+a condition stays for up to an hour after the figure is corrected, and is not removed and written
+again around each restart. Two removals do not wait: when the broker reports a forge refusing,
+`ForgePaceBehind` goes at once, and when it reports a forge behind and none refusing,
+`ForgePaceRefused` goes at once, so advice to raise the figure never stands beside advice to lower
+it.
+
+A broker that serves none of these series leaves both conditions as they stand, as a poll that
+cannot read the broker does. So a condition written before the broker is rolled back to an image
+without the series stays on the PlatformAgent: nothing removes it until a broker that serves them
+has watched an hour.
+
+**The figure needed, by list size.** Arithmetic from the figures above, not a measurement, and no
+run has checked it. The value is the smallest `KUBEAGENTS_FORGE_CALLS_PER_HOUR` at which
+the walking jobs that name themselves today keep their 10-minute timer on a forge that reports no
+quota and counts its limit over an hour. There is no column for a quota counted over a minute:
+no figure is named for one, for the reason above.
+
+| Managed repositories on the forge | Issue poll | Issue poll and shared listing |
+| --------------------------------- | ---------- | ----------------------------- |
+| 64                                | 684        | 1,068                         |
+| 100                               | 900        | 1,500                         |
+| 250                               | 1,800      | 3,333                         |
+| 500                               | 3,333      | 6,666                         |
+| 800                               | 5,333      | 10,666                        |
+| 1,000                             | 6,666      | 13,333                        |
+| 2,000                             | 13,333     | 26,666                        |
+
+The figure is a floor. A repository with 100 open issues or more takes two calls a run of the
+issue poll, not one (section 6.3), and the readings sweep lists a repository when its proposals
+change (section 6.4); the arithmetic counts neither. An install that sets the figure and is still
+held is told so with no number.
+
+On an hour window the default of 1,000 carries 116 repositories for the issue poll alone and 58
+with the shared listing. On a minute window a run of the issue poll at the default is held after
+about nine repositories, whatever the list's length. The figure is an upper bound on
+what the broker sends for priorities 2 to 4, so it must also be one the forge allows: an
+administrator sets it in `spec.deployment.env` of the PlatformAgent, to what the forge's own rate
+limit setting permits and at least the needed figure, and the broker restarts to read it.
 
 ## 6. Fewer calls
 
@@ -1735,6 +1865,9 @@ Metrics, on the broker's existing endpoint, with closed label sets:
   with no incident held. A refused request adds none, the listing being off included. And the number of repositories
   the broker cannot list and would count at their last known rows for the incident count, by
   reason ("not found or not readable", or failed refreshes).
+
+For a forge that reports no quota, the six pace gauges, the two log lines and the two conditions
+of section 5, "When the assumed figure is wrong".
 
 Logs: one line when a priority starts being held for a quota scope and one when it stops, with the
 remaining quota and the reset time; one line a pass when a walking job finishes behind its timer,
