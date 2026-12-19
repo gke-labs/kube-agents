@@ -43,6 +43,11 @@ RUN CGO_ENABLED=0 GOOS=linux \
 # turn. core-agent is the worker's harness: an unset A2A_HARNESS selects it.
 RUN CGO_ENABLED=0 GOOS=linux \
     go build -trimpath -ldflags="-w -s" -o /out/core-agent-harness ./cmd/core-agent-harness
+# The decision-memory curator's client, for the helpers profile's scripts
+# whose entries opt in to the bus (spec.scripts[].bus, #9951): the same
+# a2a/cmd/curator the tools image ships. The worker never runs it itself.
+RUN CGO_ENABLED=0 GOOS=linux \
+    go build -trimpath -ldflags="-w -s" -o /out/curator ./cmd/curator
 # The session agent's persona and the cluster agent's read-only skills, in
 # the core-agent harness's layout (instructions.md and skills/), adapted for
 # a session by cmd/session-persona. agents/cluster/skills stays the one source
@@ -50,14 +55,14 @@ RUN CGO_ENABLED=0 GOOS=linux \
 COPY agents/cluster/skills/ /skills/
 RUN go run ./cmd/session-persona -skills /skills -persona persona/session/persona.md \
     -core-agent-out /out/core-agent-session
-# The license of each Go module in the two binaries, with the other license
+# The license of each Go module in the three binaries, with the other license
 # and notice files beside it, and this repository's LICENSE, for the image to
 # ship (hack/licenses/notices.sh). The
 # build fails if a dependency's license is not on hack/licenses/allowed-licenses.txt.
 COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
 COPY LICENSE /licenses/LICENSE
 RUN GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
-    /licenses/notices.sh save . /out/licenses ./cmd/worker-adapter ./cmd/core-agent-harness
+    /licenses/notices.sh save . /out/licenses ./cmd/worker-adapter ./cmd/core-agent-harness ./cmd/curator
 
 # --- runtime ---
 FROM ${DEBIAN_IMAGE}:${DEBIAN_VERSION}
@@ -268,6 +273,10 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
 RUN mkdir -p /opt/kube-agents/scripts/helpers
 COPY --chmod=0644 agents/platform/scripts/feedback_prompt.py /opt/kube-agents/scripts/helpers/
 COPY --chmod=0755 agents/platform/scripts/feedback_prompt_row.py /opt/kube-agents/scripts/helpers/
+# memory_dream_row.py (#9951), the memory_dream sweep's port: it imports only the
+# fleet-audit report_status.py, audit_report.py, gitops_workspace.py and
+# repo_ref.py above, from that directory.
+COPY --chmod=0755 agents/platform/scripts/memory_dream_row.py /opt/kube-agents/scripts/helpers/
 # The commands (collectors, and the fleet-audit seal) whose record a delegated child's worker returns as the
 # command printed it, not as its model retyped it (#5620,
 # a2a/worker-adapter/verbatimresult.go): read once at the worker's start, under
@@ -313,6 +322,34 @@ RUN cd /opt/kube-agents/scripts/fleet-audit \
     && PYTHONDONTWRITEBYTECODE=1 python3 fleet_drift.py --help | grep -q -- --vote-records \
     && PYTHONDONTWRITEBYTECODE=1 python3 upgrade_retrospective.py --help | grep -q -- --merge-reviews \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/fleet-audit && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = [\".\"]; import collect; assert collect._upgrade_readiness() is not None"'
+# The helpers AgentProfile's scripts (#5622): each helper a script-run task
+# execs by the path its spec.scripts entry names, with no arguments, so the
+# script itself is 0755 and starts with its interpreter line, and the modules
+# it imports sit flat beside it, as the fleet-audit scripts' do. sa_role_watch.py
+# reads through the broker's sa-role-watch routes (credential_proxy_client) and
+# keeps its run state in the audit-report store (report_status), under the
+# install's store key (gitops_workspace, repo_ref, from the gitops-state copy
+# the worker pod mounts). The kube-agents-helpers-script-paths admission policy
+# pins the helpers profile's entry to this path. Root-owned and not
+# worker-writable, as script mode requires;
+# tests/test_worker_helper_scripts.py holds the lists to their sources.
+# The image's copy names its interpreter by absolute path, not through env:
+# the worker execs the script with its own PATH, which an AgentProfile's
+# spec.tools puts tools images' bin/ directories ahead of, so `env python3`
+# would run the first python3 there. The source keeps its env line for the
+# platform agent's cron. The directory is made above, for feedback-prompt's copies.
+COPY --chmod=0755 agents/platform/scripts/sa_role_watch.py /opt/kube-agents/scripts/helpers/sa_role_watch.py
+COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/report_status.py \
+     agents/platform/scripts/credential_proxy_client.py \
+     agents/platform/scripts/gitops_workspace.py \
+     agents/platform/scripts/repo_ref.py \
+     /opt/kube-agents/scripts/helpers/
+RUN cd /opt/kube-agents/scripts/helpers \
+    && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' sa_role_watch.py \
+    && test "$(head -n 1 sa_role_watch.py)" = '#!/usr/bin/python3 -sE' \
+    && test "$(stat -c '%U %a' sa_role_watch.py)" = 'root 755' \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import sa_role_watch, report_status, credential_proxy_client, gitops_workspace, repo_ref" \
+    && PYTHONDONTWRITEBYTECODE=1 ./sa_role_watch.py --help | grep -q -- --dry-run
 # git for that skill's local half: the working copy `clone` unpacks from a
 # bundle, and `commit` and `publish` on it. It holds no credential; the profile
 # namespace's NetworkPolicy bounds the pod's egress. deploy/shared/worker-gitconfig,
@@ -385,6 +422,7 @@ ENV PATH="/opt/credential-proxy/bin:${PATH}"
 
 COPY --from=build /out/worker-adapter /usr/local/bin/worker-adapter
 COPY --from=build /out/core-agent-harness /usr/local/bin/core-agent-harness
+COPY --from=build /out/curator /usr/local/bin/curator
 # Licenses for what the image ships: the Go binaries' (from the build stage,
 # whose README also points at the page listing the OS packages), then where
 # kubectl's are (the layer that installs kubectl puts them there). The image

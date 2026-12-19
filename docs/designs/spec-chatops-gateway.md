@@ -2167,7 +2167,8 @@ core NATS request on `chat.notify.gchat` carrying `{"text", "thread"?, "wait_ms"
 under `chat.notify.reply.agent.`; the gateway posts the text into the home space
 (`googleChat.homeChannel`, carried as `A2A_GCHAT_HOME_CHANNEL`, else the learned space), as a new thread or as a reply
 on a thread of that space, and answers with `message_id` (the field `hermes send --json`
-prints) and `thread_id`, the thread it landed in, or an `error` naming why nothing was
+prints), `thread_id`, the thread it landed in, and `chat_id`, the space it posted into
+(the one its thread record keeps; on a home post alone), or an `error` naming why nothing was
 posted. A home request on a gateway that has no home channel is refused that way and kept
 (`a2a/gateway/notify_refused.go`): the text goes into the session-state bucket under the
 gateway's `refused.<backend>.` keys, at most fifty per backend, each pruned past thirty days

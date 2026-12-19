@@ -374,7 +374,9 @@ const TriggerOriginBuiltin = lib.TriggerOriginBuiltin
 // ReportTier is the tier of a report credential (#5619, ReportOnly): an
 // AudienceCredentialProxy credential with no Target and a Trigger, what an
 // unattended task a trigger started gets when it names no cluster. It
-// confines nothing, so the broker holds it to the audit-report routes alone.
+// confines nothing, so the broker holds it to the audit-report routes, the
+// version-control read verbs for a schedule it lists, and the sa-role-watch
+// reads for a built-in run of that script on the helpers profile.
 // A claims-only credential (ClaimsOnly), the other shape with no Target, is
 // never at this tier.
 // It is capability.TierUnattended, the only tier a grant may bind a trigger
@@ -843,7 +845,10 @@ func (c Claims) validateRepoRead() error {
 
 // ReportOnly reports whether c is a report credential (#5619): a proxy
 // credential with no target, at ReportTier, that a trigger started. It
-// confines no cluster, and the broker holds it to the audit-report routes.
+// confines no cluster, and the broker holds it to the audit-report routes,
+// the version-control read verbs for a schedule it lists, and the
+// sa-role-watch reads for a built-in run of that script on the helpers
+// profile.
 func (c Claims) ReportOnly() bool {
 	return c.Audience == AudienceCredentialProxy && c.Target == nil && c.Tier == ReportTier && c.Trigger != nil && !c.RepoRead
 }

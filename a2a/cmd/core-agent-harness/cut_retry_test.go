@@ -262,6 +262,9 @@ type cutFakeLLM struct {
 
 func (f *cutFakeLLM) Name() string { return "fake" }
 
+// Capabilities is model.LLM's (adk v2.9): the zero value, no optional capabilities.
+func (f *cutFakeLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (f *cutFakeLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {
 		f.calls.Add(1)
