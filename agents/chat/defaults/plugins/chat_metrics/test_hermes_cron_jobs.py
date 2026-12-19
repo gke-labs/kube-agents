@@ -116,6 +116,13 @@ class HermesCronJobsGaugeTest(unittest.TestCase):
         ])
         self.assertEqual(self.gauge().counts()[STATE_PAUSED], 1)
 
+    def test_a_state_that_is_not_a_string_counts_as_paused_and_never_fails_the_scrape(self):
+        self.store(self.root / "profiles" / "alice", [
+            {"id": "edited", "enabled": False, "state": []},
+            {"id": "edited-too", "enabled": False, "state": {"a": 1}},
+        ])
+        self.assertEqual(self.gauge().counts()[STATE_PAUSED], 2)
+
     def test_a_job_our_mark_turned_off_that_the_list_doesnt_mark_counts_as_running(self):
         marked = {"enabled": False, "disabled_by": "kube-agents-hermes-cron"}
         self.store(self.root / "profiles" / "platform", [{"id": "compliance-audit", **marked}, {"id": "stall-watch", **marked}])

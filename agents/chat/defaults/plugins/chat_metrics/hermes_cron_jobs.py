@@ -181,7 +181,10 @@ class HermesCronJobsGauge:
                 elif job.get(YIELD_MARK_FIELD) == YIELD_MARK_VALUE:
                     if job_id not in mark_ids:
                         running += 1
-                elif job_id not in shipped and job.get("state") not in TERMINAL_STATES:
+                elif job_id not in shipped and not (isinstance(job.get("state"), str) and job["state"] in TERMINAL_STATES):
+                    # A state that isn't a string (a hand edit) can't be hashed
+                    # into the set; it counts as paused, erring high, and never
+                    # fails the scrape.
                     paused += 1
         out[STATE_RUNNING] = running
         out[STATE_YIELDED] = yielded

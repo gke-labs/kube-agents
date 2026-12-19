@@ -220,8 +220,10 @@ def parse_yield_document(raw: bytes) -> YieldList:
         unknown = sorted(set(doc) - KNOWN_KEYS)
         if unknown:
             raise ValueError(f"unknown key(s) {', '.join(unknown)[:200]}")
-        if doc.get("version", SUPPORTED_VERSION) != SUPPORTED_VERSION:
-            raise ValueError(f"version {str(doc.get('version'))[:20]} is not {SUPPORTED_VERSION}")
+        version = doc.get("version", SUPPORTED_VERSION)
+        # Exactly the integer: JSON true and 1.0 compare equal to 1 in Python.
+        if type(version) is not int or version != SUPPORTED_VERSION:
+            raise ValueError(f"version {str(version)[:20]} is not {SUPPORTED_VERSION}")
         yield_ids = _ids(doc.get("yield"), "yield")
         mark_ids = _ids(doc.get("mark", []), "mark")
         sweeps = _sweeps(doc.get("sweeps"))
