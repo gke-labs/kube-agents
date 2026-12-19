@@ -1232,6 +1232,23 @@ a task id that is not a subject token, an incident source that is not one of the
 bridge looks the report up instead, while the worker, which has no lookup, runs the turn on the
 words alone. Only the gateway writes it; it is the gateway's own relay, not the sender's text.
 
+**User memory.** A `data` part on a human own-session turn submission:
+`{"userMemory":{"state":"attributed","entries":[{"id":"n-...","scope":"personal","text":"...","updatedAt":"2026-12-19T12:00:00Z"}]}}`
+(`entries` omitted when empty; `id` and `updatedAt` optional, RFC 3339). `state` is `attributed`,
+`shared-space`, `unattributable`, `unattended`, `off`, or `unavailable`; `scope` is `personal`
+(valid only under `attributed`) or `shared`, and `off` and `unavailable` carry no entries
+(`lib.UserMemoryPart`). Bounds: at most `50` entries (`lib.UserMemoryMaxEntries`), `2000` B per
+entry text (`lib.UserMemoryMaxEntryBytes`), `16 KiB` summed entry text
+(`lib.UserMemoryMaxTotalBytes`), `32 KiB` JSON-encoded payload (`lib.UserMemoryMaxEncodedBytes`),
+and `128` B per `id` (`lib.UserMemoryMaxIDBytes`, no spaces or control characters). Only the
+gateway writes it, on human own-session turns when `A2A_MEMORY_MODE=file` recalls at least one
+entry (`a2a/gateway/usermemory_recall.go`), failing closed on scope (`usermemory.Classify` and
+`scope.Personal()`) and failing open on store timeout or error. A malformed, out-of-bounds, or
+duplicate part is logged and ignored (`lib.UserMemoryOf` / `lib.ExtractUserMemory`), and the turn
+runs on the user's words alone. `a2a-worker` (`withUserMemory`) frames entries as untrusted data
+inside `<untrusted_user_memory state="...">` ahead of the user turn (`lib.FrameUserMemory`),
+leaving the static system prompt untouched.
+
 ### Card work after the task ends
 
 **A stopgap.** This retires when delegated work runs as bus tasks (cards as child tasks

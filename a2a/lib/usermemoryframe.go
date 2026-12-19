@@ -23,6 +23,7 @@ const (
 	userMemoryEntryScopeClose  = "] "
 	userMemoryEntryIndent      = "  "
 	userMemoryCarriageReturn   = "\r"
+	userMemoryCRLF             = "\r\n"
 	userMemoryNewline          = "\n"
 	userMemorySingleSpace      = " "
 	userMemoryOpenTagRepl      = "[untrusted_user_memory_tag]"
@@ -74,10 +75,14 @@ func UserMemoryTokens() []ReportToken {
 }
 
 // NeutralizeUserMemory blunts chat-template, security-notice, and untrusted
-// memory fence-escape tokens. It is idempotent so both the gateway and the
-// worker adapter can apply it safely as defense in depth.
+// memory fence-escape tokens. It normalizes CRLF and strips bare carriage
+// returns before matching so CR-split tokens cannot bypass neutralization and
+// reassemble later. It is idempotent so both the gateway and the worker
+// adapter can apply it safely as defense in depth.
 func NeutralizeUserMemory(text string) string {
-	out := NeutralizeReport(text)
+	out := strings.ReplaceAll(text, userMemoryCRLF, userMemoryNewline)
+	out = strings.ReplaceAll(out, userMemoryCarriageReturn, "")
+	out = NeutralizeReport(out)
 	for _, t := range userMemoryTokens {
 		out = t.Pattern.ReplaceAllString(out, t.Replacement)
 	}
@@ -89,8 +94,7 @@ func userMemoryOneLine(s string) string {
 }
 
 func formatUserMemoryEntryText(s string) string {
-	clean := strings.ReplaceAll(NeutralizeUserMemory(s), userMemoryCarriageReturn, "")
-	lines := strings.Split(clean, userMemoryNewline)
+	lines := strings.Split(NeutralizeUserMemory(s), userMemoryNewline)
 	for i := 1; i < len(lines); i++ {
 		lines[i] = userMemoryEntryIndent + lines[i]
 	}

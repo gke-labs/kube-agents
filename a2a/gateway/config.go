@@ -1085,10 +1085,12 @@ type Config struct {
 	// MemoryMode selects the gateway's pre-turn conversational memory store
 	// (A2A_MEMORY_MODE): MemoryModeOff (default when unset), MemoryModeFile
 	// (the gateway-only NATS KV bucket lib.UserMemoryBucket), or
-	// MemoryModeHindsight (Hindsight REST API at HindsightAPIURL).
+	// MemoryModeHindsight (parsed for operator compatibility; Hindsight recall
+	// is not wired yet and leaves pre-turn recall off).
 	MemoryMode string
 	// HindsightAPIURL is the Hindsight REST endpoint (HINDSIGHT_API_URL),
-	// rendered by the operator only on Hindsight-backed installs.
+	// rendered by the operator only on Hindsight-backed installs and parsed
+	// here for operator compatibility while Hindsight recall is not wired yet.
 	HindsightAPIURL string
 
 	// ScheduleCheck arms the schedule check (A2A_SCHEDULE_CHECK, which the
@@ -1298,6 +1300,8 @@ func FromEnv() (*Config, error) {
 	default:
 		return nil, fmt.Errorf("%s %q: want %q, %q, or %q", envMemoryMode, memoryMode, MemoryModeOff, MemoryModeFile, MemoryModeHindsight)
 	}
+	// Parsed for operator compatibility; Hindsight recall is not wired yet
+	// (MemoryModeHindsight logs and leaves pre-turn recall off).
 	cfg.HindsightAPIURL = strings.TrimSpace(os.Getenv(envHindsightAPIURL))
 	cfg.GchatRelayURL = os.Getenv("A2A_GCHAT_RELAY_URL")
 	cfg.GchatTokenPath = envOr("A2A_GCHAT_TOKEN_PATH", defaultGchatTokenPath)

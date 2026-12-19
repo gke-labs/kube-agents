@@ -10,7 +10,6 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
-	"github.com/gke-labs/kube-agents/a2a/memory"
 	"github.com/gke-labs/kube-agents/a2a/usermemory"
 )
 
@@ -34,6 +33,9 @@ const (
 	// userMemoryRecallCooldown pauses pre-turn recall briefly after a timeout
 	// so consecutive turns do not each stall for userMemoryRecallTimeout.
 	userMemoryRecallCooldown = 30 * time.Second
+	// userMemoryMaxQueryBytes bounds the turn query passed to Store.Recall,
+	// matching projectQueryTextCap in project_recall.go.
+	userMemoryMaxQueryBytes = 2048
 
 	userMemoryErrTimeout  = "timeout"
 	userMemoryErrNoBucket = "no-bucket"
@@ -155,12 +157,13 @@ func (g *Gateway) userMemoryRecallPart(ctx context.Context, rec *SessionRecord, 
 		return lib.Part{}, false
 	}
 
+	query := strings.TrimSpace(truncateBytes(strings.TrimSpace(ts.Text), userMemoryMaxQueryBytes))
 	rctx, cancel := context.WithTimeout(ctx, g.userMemoryTimeout())
 	defer cancel()
-	res, err := g.userMemoryStore.Recall(rctx, scope, strings.TrimSpace(ts.Text))
+	res, err := g.userMemoryStore.Recall(rctx, scope, query)
 	if err != nil {
 		reason := userMemoryErrorName(err)
-		if reason == userMemoryErrTimeout {
+		if reason == userMemoryErrTimeout && ctx.Err() == nil {
 			g.userMemoryPausedUntil.Store(time.Now().Add(g.userMemoryCooldown()).UnixNano())
 		}
 		g.log.Warn(userMemoryLogFailed,
@@ -205,7 +208,7 @@ func buildUserMemoryPayload(scope usermemory.Scope, notes []usermemory.Note) lib
 		default:
 			continue
 		}
-		sanitized := lib.NeutralizeUserMemory(memory.SanitizeUntrustedMemoryText(n.Text))
+		sanitized := lib.NeutralizeUserMemory(n.Text)
 		text := strings.TrimSpace(truncateBytes(strings.TrimSpace(sanitized), lib.UserMemoryMaxEntryBytes))
 		if text == "" {
 			continue
