@@ -546,9 +546,6 @@ class RecordsTest(unittest.TestCase):
         self.assertIn("only with --record-file", err)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class SealSettleTest(unittest.TestCase):
     """The seal covers the text the answer scrub leaves unchanged (#9847)."""
@@ -633,6 +630,42 @@ class SealSettleTest(unittest.TestCase):
         rec = self.parsed(audit_report.seal_record(self.record()))
         self.assertEqual(rec["clusters"], [])
 
+    def test_a_record_over_the_cap_is_refused_before_it_is_settled(self):
+        # The child is told to shorten it and seal again, not sealed as skipped.
+        self.stand_in("sys.stdin.read()\nsys.exit(2)\n")
+        rec = self.record()
+        rec["clusters"][0]["checks_run"] += [{"check": "c", "command": "x" * 200}] * 200
+        with self.assertRaises(audit_report.ValidationError) as caught:
+            audit_report.seal_record(rec)
+        self.assertIn("Shorten excerpts", str(caught.exception))
+
+    def test_a_settled_record_the_parent_would_refuse_is_sealed_as_skipped(self):
+        # The scrub masks a cluster name: the settled record names another
+        # cluster than the one delegated, so it is not sealed.
+        self.stand_in('sys.stdout.write(sys.stdin.read().replace("acme/us-central1/c0", "acme/us-central1/[redacted]"))\n')
+        rec = self.parsed(audit_report.seal_record(self.record()))
+        self.assertEqual(rec["clusters"], [])
+
+    def test_output_that_is_not_utf8_or_a_command_that_hangs_seals_as_skipped(self):
+        self.stand_in('sys.stdin.read()\nsys.stdout.buffer.write(b"\\xff")\n')
+        self.assertEqual(self.parsed(audit_report.seal_record(self.record()))["clusters"], [])
+        self.stand_in("import time\nsys.stdin.read()\ntime.sleep(5)\n")
+        with mock.patch.object(audit_report, "SETTLE_TIMEOUT_SECONDS", 0.5):
+            self.assertEqual(self.parsed(audit_report.seal_record(self.record()))["clusters"], [])
+
+    def test_a_record_sealed_as_skipped_says_which_check_failed_without_content(self):
+        self.stand_in("sys.stdin.read()\nsys.exit(3)\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            audit_report.seal_record(self.record())
+        self.assertIn("did not settle", err.getvalue())
+        self.assertNotIn("acme", err.getvalue())
+
+    def test_the_worker_image_puts_the_settle_command_where_the_seal_runs_it(self):
+        dockerfile = (Path(__file__).resolve().parents[5] / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
+        self.assertIn(f"COPY --from=build /out/answerscrub-settle {_SETTLE_COMMAND}\n", dockerfile)
+        self.assertIn("-o /out/answerscrub-settle ./cmd/answerscrub-settle", dockerfile)
+
     def test_the_skipped_reason_names_no_content(self):
         self.assertNotIn("{", audit_report.SEAL_UNSETTLED_REASON)
         self.assertLessEqual(len(audit_report.SEAL_UNSETTLED_REASON), audit_report.RECORD_REASON_CHARS)
@@ -653,6 +686,8 @@ class SealWithTheSettleCommandTest(unittest.TestCase):
             cwd=repo / "a2a", capture_output=True, text=True, check=False, env={**os.environ, "CGO_ENABLED": "0"},
         )
         if built.returncode != 0:
+            if os.environ.get("CI"):
+                raise RuntimeError("the settle command did not build in CI: " + built.stderr[-300:])
             raise unittest.SkipTest("the settle command did not build: " + built.stderr[-300:])
 
     @classmethod
@@ -675,3 +710,7 @@ class SealWithTheSettleCommandTest(unittest.TestCase):
         body, why = audit_report.parse_record("the child said:\n" + line, AUDIT)
         self.assertIsNotNone(body, why)
         self.assertEqual([c["name"] for c in body["clusters"]], ["acme/us-central1/c0"])
+
+
+if __name__ == "__main__":
+    unittest.main()

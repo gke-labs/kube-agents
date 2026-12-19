@@ -24350,23 +24350,31 @@ def _settled(text: str) -> str | None:
         return None
 
 
-def _settled_line(record: dict) -> str | None:
-    """The record sealed over the settled text, or None when it can't be: the
-    settled record must still be a findings record of the same audit, and the
-    sealed line, digest included, must come back from the scrub unchanged."""
+def _settled_line(record: dict) -> tuple[str | None, str]:
+    """The record sealed over the settled text, or None and which check it
+    failed (no content): the settled record must still be a findings record
+    of the same audit, naming the same clusters, that passes validation as
+    the parent will read it, and the sealed line, digest included, must come
+    back from the scrub unchanged."""
     settled = _settled(_record_canonical(record))
     if settled is None:
-        return None
+        return None, "the settle command did not settle the record"
     try:
         body = json.loads(settled)
     except (ValueError, RecursionError):
-        return None
+        return None, "the settled record is not JSON"
     if _record_shape_problem(body, record.get("audit")):
-        return None
+        return None, "the settled record is not a findings record of this audit"
+    if _record_clusters(body) != _record_clusters(record):
+        return None, "the settled record names other clusters"
+    try:
+        validate_record(body, record["audit"])
+    except ValidationError:
+        return None, "the settled record does not validate"
     line = RECORD_PREFIX + _record_canonical({**body, "digest": _record_digest(body)})
     if _settled(line) != line:
-        return None
-    return line
+        return None, "the scrub changes the sealed line"
+    return line, ""
 
 
 def seal_record(record: dict) -> str:
@@ -24374,22 +24382,30 @@ def seal_record(record: dict) -> str:
     text the answer scrub leaves unchanged (#9847). When it can't be, the line
     carries the same cluster as skipped, with SEAL_UNSETTLED_REASON, so the
     report shows the cluster as skipped and why."""
-    line = _settled_line(record)
+    unsettled = RECORD_PREFIX + _record_canonical({**record, "digest": _record_digest(record)})
+    if len(unsettled.encode("utf-8")) > RECORD_MAX_BYTES:
+        _refuse_over_cap(len(unsettled.encode("utf-8")))
+    line, why = _settled_line(record)
     if line is None:
+        log(f"--seal: {why}; the cluster is sealed as skipped ({SEAL_UNSETTLED_REASON})")
         skipped = empty_record(record["audit"])
         skipped["skipped"] = [{"cluster": name, "reason": SEAL_UNSETTLED_REASON} for name in _record_clusters(record)]
         # The skipped record holds only the audit id, the cluster names and the
         # fixed reason. Sealed over the settled text where the command answers;
         # where it doesn't (a missing command), sealed as it is: the parent's
         # digest check still holds it, and the cluster shows as skipped and why.
-        line = _settled_line(skipped) or RECORD_PREFIX + _record_canonical({**skipped, "digest": _record_digest(skipped)})
+        line = _settled_line(skipped)[0] or RECORD_PREFIX + _record_canonical({**skipped, "digest": _record_digest(skipped)})
     size = len(line.encode("utf-8"))
     if size > RECORD_MAX_BYTES:
-        raise ValidationError(
-            f"the sealed record is {size} bytes, over the {RECORD_MAX_BYTES}-byte cap a child's result carries. "
-            "Shorten excerpts and notes to what shows each problem, then seal again."
-        )
+        _refuse_over_cap(size)
     return line
+
+
+def _refuse_over_cap(size: int) -> None:
+    raise ValidationError(
+        f"the sealed record is {size} bytes, over the {RECORD_MAX_BYTES}-byte cap a child's result carries. "
+        "Shorten excerpts and notes to what shows each problem, then seal again."
+    )
 
 
 def parse_record(text: str, audit_id: str) -> tuple[dict | None, str]:
