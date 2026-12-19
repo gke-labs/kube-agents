@@ -4147,12 +4147,13 @@ def _default_transport_refusal(prompt: str) -> str | None:
         return None
     if _skips_agent_transport(prompt):
         return None
-    secret = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME) + _INJECT_TOKEN_SECRET_SUFFIX
+    # The Kubernetes object holding the token: its name only, never a value.
+    door_object = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME) + _INJECT_TOKEN_SECRET_SUFFIX
     namespace = os.environ.get("AGENT_NAMESPACE", _DEFAULT_AGENT_NAMESPACE)
     return (
         f"AGENT_TRANSPORT is unset, so the run takes the default transport, {DEFAULT_TRANSPORT!r}, "
         "and AGENT_INJECT_TOKEN is unset: the inject door authenticates every request. Read the token "
-        f"from the {secret} Secret's `{_INJECT_TOKEN_SECRET_KEY}` key in {namespace} (the operator "
+        f"from the {door_object} Secret's `{_INJECT_TOKEN_SECRET_KEY}` key in {namespace} (the operator "
         "renders the door only with A2A_INJECT_BACKEND=true in its own environment, as hack/ci-deploy.sh "
         f"sets it), or set AGENT_TRANSPORT={TRANSPORT_API} to use the agent API door with "
         "PLATFORM_AGENT_TOKEN, as before the default changed"
