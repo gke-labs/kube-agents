@@ -1540,6 +1540,14 @@ def managed_repo_key(repo: str, entries: list[dict[str, str]] | None = None) -> 
     spellings = [repo]
     if isinstance(repo, str) and repo and not any(mark in repo for mark in SPELLINGS_THAT_STATE_A_HOST):
         spellings.append(HOST_PATH_NAME_SCHEME + repo)
+    # A clone URL may name GitHub by an alias of its host (`www.github.com`,
+    # `ssh.github.com` for SSH over port 443), which a registration may not
+    # (`extract_github_slug`). It is the same repository, so the spelling is
+    # tried on the canonical host too, as `gitops_preflight._normalised` does.
+    for spelling in list(spellings):
+        ref = repo_ref.try_parse(spelling)
+        if ref is not None and ref.host in repo_ref.GITHUB_HOSTS and ref.host != repo_ref.GITHUB_CANONICAL_HOST:
+            spellings.append(f"{HOST_PATH_NAME_SCHEME}{repo_ref.GITHUB_CANONICAL_HOST}{repo_ref.PATH_SEPARATOR}{ref.path}")
     was_disabled, LOGGER.disabled = LOGGER.disabled, True
     try:
         for kind in kinds:

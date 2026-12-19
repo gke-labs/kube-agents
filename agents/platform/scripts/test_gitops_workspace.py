@@ -1301,6 +1301,25 @@ class TestManagedRepoKey(unittest.TestCase):
             self.assertEqual("github:ghe.example.com/acme/apps", gitops_workspace.managed_repo_key("ghe.example.com/acme/apps", entries))
             self.assertIsNone(gitops_workspace.managed_repo_key("ghe.example.com/acme/other", entries))
 
+    def test_a_clone_url_on_an_alias_of_githubs_host_has_its_key(self):
+        # A registration names github.com alone; a Config Sync root or a clone argument may name an alias.
+        for spelling in (
+            "ssh://git@ssh.github.com:443/acme/fleet.git", "https://www.github.com/acme/fleet",
+            "git@ssh.github.com:acme/fleet.git", "www.github.com/Acme/Fleet", "ssh.github.com/acme/fleet.git",
+        ):
+            with self.subTest(spelling=spelling):
+                self.assertEqual("github:github.com/acme/fleet", self.key(spelling))
+        for spelling in ("https://www.github.com/acme/other", "ssh://git@ssh.github.com:443/elsewhere/fleet.git"):
+            with self.subTest(spelling=spelling):
+                self.assertIsNone(self.key(spelling))
+
+    def test_an_alias_of_githubs_host_names_nothing_on_a_github_enterprise_install(self):
+        entries = [{"type": "github", "url": "https://ghe.example.com/acme/fleet"}]
+        with patch.object(gitops_workspace, "github_host", return_value="ghe.example.com"):
+            for spelling in ("https://www.github.com/acme/fleet", "ssh://git@ssh.github.com:443/acme/fleet.git", "https://github.com/acme/fleet"):
+                with self.subTest(spelling=spelling):
+                    self.assertIsNone(gitops_workspace.managed_repo_key(spelling, entries))
+
     def test_a_repository_the_list_does_not_hold_has_none(self):
         for spelling in ("acme/other", "https://github.com/elsewhere/fleet", "gitlab.com/acme/fleet", "", "nonsense"):
             with self.subTest(spelling=spelling):

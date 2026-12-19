@@ -639,6 +639,19 @@ class UnreachableManagedRepositoryTest(unittest.TestCase):
         self.assertEqual(("GIT_FAILED", "d", "abc"), (stop.code, stop.detail, stop.revision))
         self.assertTrue(str(stop).startswith("REPO_UNREACHABLE: acme/fleet: "), str(stop))
 
+    def test_a_clone_argument_on_an_alias_of_githubs_host_is_the_managed_repository(self):
+        entries = [{"type": "github", "url": "https://github.com/acme/fleet"}, {"type": "github", "url": "https://github.com/acme/apps"}]
+        for repository in (
+            "ssh://git@ssh.github.com:443/acme/fleet.git", "https://www.github.com/acme/fleet", "git@ssh.github.com:acme/fleet.git",
+        ):
+            with self.subTest(repository=repository):
+                refusal = vcs_client.VcsError("vcs clone failed", code="GIT_FAILED")
+                with mock.patch("gitops_workspace.mounted_repo_entries", return_value=entries):
+                    stop = vcs_client.unreachable_managed_repository(repository, refusal)
+                self.assertIsNot(refusal, stop)
+                self.assertTrue(str(stop).startswith(f"REPO_UNREACHABLE: {repository}: "), str(stop))
+                self.assertTrue(str(stop).endswith(vcs_client.STOP), str(stop))
+
 
 class ProposalOpenedRecordTest(unittest.TestCase):
     """`call()` writes one stderr record per proposal the broker opened, and nothing else."""

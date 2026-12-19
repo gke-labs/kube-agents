@@ -2319,6 +2319,20 @@ class PrepareForAWorkloadOfAnotherManagedRepositoryTest(unittest.TestCase):
         # Before the broker is asked anything: nothing was cloned or read there.
         self.assertEqual([], self.broker.calls)
 
+    def test_a_source_on_an_alias_of_githubs_host_is_refused_too(self):
+        # A Config Sync root over SSH on port 443, or written with `www.`, is still acme/target.
+        for source in (
+            "ssh://git@ssh.github.com:443/acme/target.git", "https://www.github.com/acme/target",
+            "git@ssh.github.com:acme/target.git",
+        ):
+            with self.subTest(source=source):
+                self.kubectl_answer = self.live_object({"repo": source})
+                with self.assertRaises(vcs_client.VcsError) as caught:
+                    self.prepare_for("gitlab.com/acme/infra")
+                self.assertEqual("NOT_THE_SOURCE_REPOSITORY", caught.exception.code)
+                self.assertIn("is delivered from acme/target ", str(caught.exception))
+                self.assertEqual([], self.broker.calls)
+
     def test_the_refusal_stands_in_either_direction(self):
         self.kubectl_answer = self.live_object({"repo": "https://gitlab.com/acme/infra.git"})
         with self.assertRaises(vcs_client.VcsError) as caught:
@@ -2329,6 +2343,7 @@ class PrepareForAWorkloadOfAnotherManagedRepositoryTest(unittest.TestCase):
         for source in (
             "https://github.com/acme/target", "https://github.com/Acme/Target.git",
             "git@github.com:acme/target.git", "github.com/acme/target",
+            "ssh://git@ssh.github.com:443/acme/target.git", "https://www.github.com/acme/target",
         ):
             with self.subTest(source=source):
                 self.kubectl_answer = self.live_object({"repo": source})
