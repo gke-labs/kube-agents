@@ -5685,14 +5685,16 @@ def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any]) -> tuple
 
 
 def upgrade_readiness_watch_member_hash(scope_file: str) -> str:
-    """The memberHash the scope publisher writes for the mounted scope.json (scope_publisher.member_hash)."""
-    import scope_publisher
+    """The memberHash the scope publisher writes for the mounted scope.json (scope_policy.member_hash).
 
+    scope_policy's, not the publisher's: the publisher imports the reconcile,
+    which the credential-proxy image does not ship.
+    """
     try:
         declared = json.loads(Path(scope_file).read_bytes())
     except (OSError, ValueError) as exc:
         raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED) from exc
-    return scope_publisher.member_hash(declared if isinstance(declared, dict) else {})
+    return scope_policy.member_hash(declared if isinstance(declared, dict) else {})
 
 
 def read_one_platform_agent(ns: str, read: Callable[..., Any]) -> dict:

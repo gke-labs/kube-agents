@@ -1712,6 +1712,27 @@ class ClustersMapTest(unittest.TestCase):
         self.assertLess(len(text.encode()) - without, 48 * 1024)
 
 
+class TheMemberHashLivesInScopePolicy(unittest.TestCase):
+    """scope_policy.member_hash is the one hash (the broker reads it without the
+    publisher's imports); its constants are the reconcile's and the publisher's."""
+
+    def test_its_constants_are_the_reconciles(self):
+        self.assertEqual(scope_policy.MEMBER_HASH_LIST_KEYS, pub.MEMBER_HASH_LIST_KEYS)
+        self.assertEqual(
+            scope_policy.MEMBER_HASH_LIST_KEYS[3:], (rec.SELECTOR_KIND_SHARED_VPC, rec.SELECTOR_KIND_METRICS_SCOPE)
+        )
+        self.assertEqual(scope_policy.MEMBER_HASH_CAP_KEY, rec.SCOPE_MAX_PROJECTS_KEY)
+        self.assertEqual(scope_policy.MEMBER_HASH_DEFAULT_CAP, rec.RESOLVED_SET_CAP)
+        self.assertEqual(scope_policy.MEMBER_HASH_PREFIX, pub.MEMBER_HASH_PREFIX)
+        self.assertEqual((scope_policy.MEMBER_HASH_EXCLUDE_KEY, scope_policy.MEMBER_HASH_EXCLUDE_PROJECTS_KEY), (pub.EXCLUDE_KEY, pub.EXCLUDE_PROJECTS_KEY))
+
+    def test_the_policys_hash_is_the_shared_vector(self):
+        self.assertEqual(scope_policy.member_hash(json.loads(MEMBER_HASH_VECTOR_INPUT)), MEMBER_HASH_VECTOR_HASH)
+        for cap in (None, 0, -1, True, "5", 7):
+            declared = {"projects": ["b", "a", "a", 3], "maxProjects": cap}
+            self.assertEqual(scope_policy.member_hash(declared), pub.member_hash(declared))
+
+
 if __name__ == "__main__":
     unittest.main()
 
