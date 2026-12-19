@@ -1,0 +1,137 @@
+{{- /*
+Admission control on the fleet-audit AgentProfile (#10332): one ValidatingAdmissionPolicy and
+its binding. Chart-native, with no source under k8s-operator/config/admission: what it pins comes
+from the chart's values, so a copy outside the chart could not know it. It follows the helpers
+profile's policy (helpers-script-paths-admission-policy.yaml) in shape.
+
+WHY. The fleet-audit profile is the parent of the install's fleet-wide scheduled audits: a
+built-in schedule's run on it is unattended, takes no target, and hands each cluster's checks to
+the cluster profile as delegated tasks. The operator points the fleet-audit built-ins at the
+profile by name (platformagent_builtin_schedules.go) and renders them wherever a profile of that
+name exists, so each run gets whatever the profile then holds: a profile edited to take a cluster
+pin, a write tier, tools, scripts, repository reads, bus topics, a ServiceAccount of its own, or
+another image would carry the built-ins' unattended runs to something else. Helm, not the operator, applies the chart's profiles, so no identity check could tell the
+chart's write from anyone else's. This is a content pin instead.
+
+WHAT IT CHECKS, for a CREATE or UPDATE of an AgentProfile named `fleet-audit` in this release's
+namespace, by anyone:
+  1. spec.parameters names dry_run and may also name report_only, neither required, and no
+     other parameter;
+  2. no spec.clusterRef;
+  3. spec.repositoryReads and spec.scriptsOnly are absent or false, and spec.tools and
+     spec.scripts absent or empty. spec.delegates may be true or false: the profile delegates
+     by design;
+  4. no spec.bus topics, published or subscribed, and no spec.identity.serviceAccountName;
+  5. every spec.allowedTiers entry is read or unattended, a ceiling written here and not read
+     from values;
+  6. spec.harness.image and spec.persona.image are in the repositories the chart renders for
+     the fleet-audit profile (profiles.fleetAudit.{harness,persona}.image.repository over the
+     fleet-audit defaults, through global.imageRegistry, as kube-agents.profileImage renders
+     them), followed by a tag, a sha256 digest, or both. Any tag or digest passes, so an upgrade
+     or a rollback that moves only the tag or the digest is admitted.
+Another profile passes, and so does a `fleet-audit` profile in another namespace, which is
+another release's. So does an UPDATE that leaves spec as it was on an object being deleted: the
+operator's finalizer removal must not be refused for a profile that does not match, which
+nothing can run once it is deleted. It renders whether or not profiles.fleetAudit.enabled, so a
+hand-made profile of that name is held to the same shape. Where it can't ship
+(admissionPolicy.enabled=false, or Kubernetes before 1.30) the profile still renders unpinned:
+built-in schedules run on it there.
+
+fleet_audit_policy_envtest_test.go runs rendered copies of this template
+(testdata/fleet-audit-policy-*.yaml) in a real API server against the chart's rendered profile
+(testdata/fleet-audit-profile-*.yaml), and tests/test_chart_fleet_audit_policy.py holds those
+copies equal to the render and the policy to the chart's fleet-audit profile.
+
+Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
+*/}}
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
+{{- $images := include "kube-agents.fleetAuditProfileImageRepositories" . | fromJson }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-fleet-audit-shape
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["agentprofiles"]
+  matchConditions:
+    - name: is-the-fleet-audit-profile
+      expression: "object.metadata.name == 'fleet-audit'"
+    - name: is-this-releases-namespace
+      expression: {{ printf "object.metadata.namespace == '%s'" .Release.Namespace | quote }}
+    - name: is-not-a-finalizer-removal
+      expression: >-
+        request.operation != 'UPDATE' || !has(object.metadata.deletionTimestamp) ||
+        has(object.spec) != has(oldObject.spec) || (has(object.spec) && object.spec != oldObject.spec)
+  variables:
+    - name: harnessRepository
+      expression: {{ $images.harness | toJson | quote }}
+    - name: personaRepository
+      expression: {{ $images.persona | toJson | quote }}
+    # What may follow the repository: a tag, a sha256 digest, or a tag and then a digest.
+    - name: imageSuffix
+      expression: >-
+        '^(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?$'
+    - name: harnessImage
+      expression: "has(object.spec.harness) && has(object.spec.harness.image) ? object.spec.harness.image : ''"
+    - name: personaImage
+      expression: "has(object.spec.persona) && has(object.spec.persona.image) ? object.spec.persona.image : ''"
+    - name: parameters
+      expression: "has(object.spec.parameters) ? object.spec.parameters : []"
+  validations:
+    - expression: >-
+        variables.parameters.all(p, p.name in ['dry_run', 'report_only'] && (!has(p.required) || p.required == false)) &&
+        variables.parameters.exists(p, p.name == 'dry_run')
+      message: "the fleet-audit AgentProfile's parameters must be dry_run and optionally report_only, neither required"
+      reason: Forbidden
+    - expression: "!has(object.spec.clusterRef)"
+      message: "the fleet-audit AgentProfile must not be pinned to a cluster"
+      reason: Forbidden
+    - expression: >-
+        (!has(object.spec.repositoryReads) || object.spec.repositoryReads == false) &&
+        (!has(object.spec.scriptsOnly) || object.spec.scriptsOnly == false) &&
+        (!has(object.spec.tools) || size(object.spec.tools) == 0) &&
+        (!has(object.spec.scripts) || size(object.spec.scripts) == 0)
+      message: "the fleet-audit AgentProfile must not read repositories, run scripts only, or carry tools or scripts"
+      reason: Forbidden
+    - expression: >-
+        (!has(object.spec.bus) ||
+          ((!has(object.spec.bus.publishTopics) || size(object.spec.bus.publishTopics) == 0) &&
+           (!has(object.spec.bus.subscribeTopics) || size(object.spec.bus.subscribeTopics) == 0))) &&
+        (!has(object.spec.identity) || !has(object.spec.identity.serviceAccountName) || object.spec.identity.serviceAccountName == '')
+      message: "the fleet-audit AgentProfile must have no bus topics and no ServiceAccount of its own"
+      reason: Forbidden
+    - expression: "!has(object.spec.allowedTiers) || object.spec.allowedTiers.all(t, t in ['read', 'unattended'])"
+      message: "the fleet-audit AgentProfile's tiers must be read or unattended"
+      reason: Forbidden
+    - expression: >-
+        size(variables.harnessImage) > size(variables.harnessRepository) &&
+        variables.harnessImage.startsWith(variables.harnessRepository) &&
+        variables.harnessImage.substring(size(variables.harnessRepository)).matches(variables.imageSuffix)
+      message: "the fleet-audit AgentProfile's harness image must be in the worker image repository the chart renders for it"
+      reason: Forbidden
+    - expression: >-
+        size(variables.personaImage) > size(variables.personaRepository) &&
+        variables.personaImage.startsWith(variables.personaRepository) &&
+        variables.personaImage.substring(size(variables.personaRepository)).matches(variables.imageSuffix)
+      message: "the fleet-audit AgentProfile's persona image must be in the persona image repository the chart renders for it"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-fleet-audit-shape
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-fleet-audit-shape
+  validationActions: ["Deny"]
+{{- end }}
