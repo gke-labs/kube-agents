@@ -580,7 +580,7 @@ class ChatMetrics:
             dispatch_stuck = sorted((b, since) for b, (since, _) in self._dispatch_stuck.items())
             self._dispatch_in_quarantine.intersection_update(set(self._dispatch_failures) | set(self._dispatch_stuck))
         lines = [
-            f"# HELP {CHAT_INBOUND_METRIC} Chat messages that reached the gateway's dispatch hook, by platform.",
+            f"# HELP {CHAT_INBOUND_METRIC} Chat messages that reached the gateway's dispatch hook, and answered agent-API turns no kube-agents component marked, by platform.",
             f"# TYPE {CHAT_INBOUND_METRIC} counter",
         ]
         for label, count in inbound:

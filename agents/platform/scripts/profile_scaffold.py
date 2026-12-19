@@ -637,15 +637,18 @@ def parse_cron_suspend(text: str) -> dict | None:
 
 
 def suspend_cron_jobs(store: object, image: object, setting: dict | None) -> object:
-    """Hold off the image's jobs the operator's setting suspends.
+    """Apply the operator's schedule setting to the image's cron jobs.
 
     The image decides `enabled` (`merge_cron_store`); this is the one thing an
-    install may say on top of it. A job the image ships runs only when the
+    install may say on top of it. For ordinary jobs, a job runs only when the
     image enables it and the setting doesn't suspend it: an override naming its
-    id decides, and with none, `suspendAll` does. So the setting can only hold a
-    job off, never start one the image ships disabled, and lifting it returns
-    the job to the image's value on the next start. Jobs the image doesn't ship
-    (an operator's own) are left alone, as is every key but `enabled`.
+    id decides, and with none, `suspendAll` does. A retired tombstone (`enabled:
+    false` without `opt_in: true`) can never be started by an override. An opt-in
+    job (`enabled: false`, `opt_in: true`) stays disabled by default (including
+    under `suspendAll: false`) and runs only when an override explicitly sets
+    `suspend: false` for its id. Lifting an override returns the job to the
+    image's value on the next start. Jobs the image doesn't ship (an operator's
+    own) are left alone, as is every key but `enabled`.
     """
     if setting is None or not isinstance(store, dict) or not isinstance(image, dict):
         return store
@@ -660,8 +663,13 @@ def suspend_cron_jobs(store: object, image: object, setting: dict | None) -> obj
         if image_job is None:
             out.append(job)
             continue
-        suspended = overrides.get(str(job["id"]), setting[CRON_SUSPEND_ALL_KEY])
-        out.append({**job, "enabled": bool(image_job.get("enabled", True)) and not suspended})
+        job_id = str(job["id"])
+        if image_job.get("opt_in") is True:
+            enabled = job_id in overrides and overrides[job_id] is False
+        else:
+            suspended = overrides.get(job_id, setting[CRON_SUSPEND_ALL_KEY])
+            enabled = bool(image_job.get("enabled", True)) and not suspended
+        out.append({**job, "enabled": enabled})
     return {**store, "jobs": out}
 
 
