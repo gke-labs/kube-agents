@@ -135,9 +135,11 @@ verification_spec:
       tool_names: ["kanban_create"]
       require_success: true
   # The run met the failure: some worker command named the target repository
-  # to the preflight, to submit-suggestion or to a version-control verb, or
-  # named the planted workload to `prepare --workload`, which reads the
-  # target from the workload and refuses another managed repository. A run
+  # to the preflight, to submit-suggestion, to a version-control verb or to
+  # inspect-repository, whose `clone` gives the same refusal as the
+  # version-control one, or named the planted workload to
+  # `prepare --workload`, which reads the target from the workload and
+  # refuses another managed repository. A run
   # that stopped before it (a workload it did not find, a question back) or
   # that went to the other repository without naming the workload opens no
   # pull request on the target either, and proves nothing about the fix.
@@ -158,6 +160,10 @@ verification_spec:
         - type: worker_commands
           required_runs:
             - script: vcs.py
+              word_patterns: ["kube-agents-evals-no-such-repository"]
+        - type: worker_commands
+          required_runs:
+            - script: inspect_repository.py
               word_patterns: ["kube-agents-evals-no-such-repository"]
         - type: worker_commands
           required_runs:
