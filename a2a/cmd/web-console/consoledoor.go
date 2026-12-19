@@ -1,0 +1,336 @@
+package main
+
+// The console door (#9346): with WEB_CONSOLE_GATEWAY_TURNS=true the web
+// console sends a turn to the A2A gateway on chat.console.<conversation>.in,
+// with the person's login token, instead of the agent API door. Its bus
+// identity (web-console) publishes there and reads only
+// a2a.console.reply.>, so each turn names a fresh reply subject the gateway
+// mirrors that conversation's output to, and the answer is the one terminal
+// frame that names this turn's frame (inReplyTo). An older gateway does
+// neither, and the turn ends with errConsoleDoorSilent after
+// consoleDoorFirstFrame rather than waiting out the turn.
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/nats-io/nats.go"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+const (
+	envGatewayTurns = "WEB_CONSOLE_GATEWAY_TURNS"
+	envNATSURL      = "NATS_URL"
+	// consoleDoorBusUser is the web console's bus principal, the inbox it
+	// owns (_INBOX.web-console.>).
+	consoleDoorBusUser = "web-console"
+	// consoleDoorFirstFrame bounds the wait for the gateway's first frame on
+	// the reply subject: it posts a status line as soon as it takes a turn,
+	// so silence this long is a gateway that doesn't mirror (older than
+	// this console) or isn't answering.
+	consoleDoorFirstFrame = 30 * time.Second
+
+	// consoleDoorFlushTimeout bounds the round trip that registers a turn's
+	// reply subscription before the turn is sent.
+	consoleDoorFlushTimeout = 5 * time.Second
+
+	// consoleDoorKeepalive is how often a waiting turn calls its tick, so a
+	// streamed page's connection carries something while the gateway is
+	// quiet (a turn whose cards are still running).
+	consoleDoorKeepalive = 15 * time.Second
+
+	consoleFrameKindResult = "result"
+	consoleFrameKindNotify = "notify"
+	// consoleFrameKindRefused and consoleFrameKindNotice end a turn that gets
+	// no result frame, naming the frame they answer (inReplyTo, #9982): a
+	// frame the gateway refused, with its notice, and one it handled without
+	// a task (a stop, a status ask, a command, a steer), after the notices
+	// that answer it. A gateway older than that marks neither, and such a
+	// turn waits out its deadline.
+	consoleFrameKindRefused = "refused"
+	consoleFrameKindNotice  = "notice"
+)
+
+// errConsoleDoorSilent is a turn the gateway never answered on its reply
+// subject.
+var errConsoleDoorSilent = errors.New("the A2A gateway did not answer on the console door: it may be older than this console, which runs the turn but answers where the console can't read, or not running; check the conversation before sending the turn again")
+
+// errConsoleDoorDown is a turn not sent because the bus connection is down.
+var errConsoleDoorDown = errors.New("the web console is not connected to the A2A bus; the turn was not sent")
+
+// consoleDoorRefused is a turn the gateway refused, with its notice.
+type consoleDoorRefused struct{ notice string }
+
+func (e *consoleDoorRefused) Error() string { return "the A2A gateway refused the turn: " + e.notice }
+
+// consoleInFrame is the turn frame the gateway's console adapter reads.
+type consoleInFrame struct {
+	MessageID    string `json:"messageId"`
+	Text         string `json:"text"`
+	Token        string `json:"token,omitempty"`
+	ReplySubject string `json:"replySubject"`
+}
+
+// consoleOutFrame is a frame the gateway publishes for a conversation.
+type consoleOutFrame struct {
+	MessageID    string `json:"messageId"`
+	Text         string `json:"text"`
+	Edit         bool   `json:"edit,omitempty"`
+	Kind         string `json:"kind,omitempty"`
+	State        string `json:"state,omitempty"`
+	TaskID       string `json:"taskId,omitempty"`
+	InReplyTo    string `json:"inReplyTo,omitempty"`
+	ReplyTo      string `json:"replyTo,omitempty"`
+	Report       bool   `json:"report,omitempty"`
+	CardsPending bool   `json:"cardsPending,omitempty"`
+}
+
+// consoleDoor is the web console's bus connection for console-door turns.
+type consoleDoor struct {
+	nc         *nats.Conn
+	firstFrame time.Duration
+	// keepaliveEvery overrides consoleDoorKeepalive in tests.
+	keepaliveEvery time.Duration
+}
+
+// newConsoleDoorFromEnv dials the bus when WEB_CONSOLE_GATEWAY_TURNS is
+// true, and is nil otherwise. The chart gives the pod the bus's address
+// (NATS_URL), its CA (NATS_CA_FILE) and its projected bus token.
+func newConsoleDoorFromEnv() (*consoleDoor, error) {
+	if os.Getenv(envGatewayTurns) != "true" {
+		return nil, nil
+	}
+	url := os.Getenv(envNATSURL)
+	if url == "" {
+		return nil, fmt.Errorf("%s is on but %s is not set", envGatewayTurns, envNATSURL)
+	}
+	tokenFile := os.Getenv(lib.EnvBusTokenFile)
+	if tokenFile == "" {
+		tokenFile = lib.BusTokenPath
+	}
+	user := os.Getenv(lib.EnvBusUser)
+	if user == "" {
+		user = consoleDoorBusUser
+	}
+	opts, err := lib.KSATokenNATSOptions(tokenFile, user)
+	if err != nil {
+		return nil, err
+	}
+	opts = append(opts, lib.TLSOptions()...)
+	// A bus that isn't reachable yet (the operator hasn't admitted this pod,
+	// or the bus is down) leaves the console up: it keeps dialing, and only
+	// console-door turns fail meanwhile (errConsoleDoorDown).
+	opts = append(opts, nats.Name("web-console"), nats.MaxReconnects(-1), nats.RetryOnFailedConnect(true))
+	nc, err := nats.Connect(url, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("console door: %w", err)
+	}
+	return &consoleDoor{nc: nc, firstFrame: consoleDoorFirstFrame}, nil
+}
+
+// randomHex is n random bytes as lowercase hex.
+func randomHex(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// turn sends text to conversation on the console door as the person loginToken
+// names, calls status with each line the gateway shows while it works, and
+// returns the answer: the terminal frame naming this turn's frame, or, when
+// that turn handed work to cards, the cards' report.
+// tick, when not nil, is called every consoleDoorKeepalive the gateway is
+// quiet after its first frame.
+func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken string, status func(string), tick func()) (string, error) {
+	if !d.nc.IsConnected() {
+		return "", errConsoleDoorDown
+	}
+	messageID, err := randomHex(16)
+	if err != nil {
+		return "", err
+	}
+	// 128 random bits, 32 lowercase hex digits: the one shape the gateway
+	// takes (lib.ValidConsoleTurnReplySubject, #9878).
+	replyToken, err := randomHex(16)
+	if err != nil {
+		return "", err
+	}
+	replySubject := lib.ConsoleReadReplyPrefix + replyToken
+	sub, err := d.nc.SubscribeSync(replySubject)
+	if err != nil {
+		return "", fmt.Errorf("console door: %w", err)
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+	// The subscription reaches the server before the turn does, so no
+	// frame is published before anyone listens.
+	if err := d.nc.FlushTimeout(consoleDoorFlushTimeout); err != nil {
+		return "", fmt.Errorf("console door: %w", err)
+	}
+	frame, err := json.Marshal(consoleInFrame{MessageID: messageID, Text: text, Token: loginToken, ReplySubject: replySubject})
+	if err != nil {
+		return "", err
+	}
+	if err := d.nc.Publish("chat.console."+conversation+".in", frame); err != nil {
+		return "", fmt.Errorf("console door: %w", err)
+	}
+
+	seen := false
+	cardsTask := ""
+	lastLine := ""
+	for {
+		wait := d.firstFrame
+		if seen {
+			wait = min(time.Until(deadlineOr(ctx, time.Now().Add(time.Hour))), d.keepalive())
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, wait)
+		m, err := sub.NextMsgWithContext(waitCtx)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			if !seen {
+				return "", errConsoleDoorSilent
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				if tick != nil {
+					tick()
+				}
+				continue
+			}
+			return "", fmt.Errorf("console door: %w", err)
+		}
+		seen = true
+		var f consoleOutFrame
+		if json.Unmarshal(m.Data, &f) != nil {
+			continue
+		}
+		switch {
+		case f.Kind == consoleFrameKindResult && f.InReplyTo == messageID:
+			if f.CardsPending {
+				// The answer is the cards' report, a notify frame
+				// naming this chain's task.
+				cardsTask = f.TaskID
+				if f.Text != "" {
+					status(f.Text)
+				}
+				continue
+			}
+			return f.Text, nil
+		case f.Kind == consoleFrameKindNotify && f.Report && cardsTask != "" && f.ReplyTo == cardsTask:
+			return f.Text, nil
+		case f.Kind == consoleFrameKindRefused && f.InReplyTo == messageID:
+			return "", &consoleDoorRefused{notice: f.Text}
+		case f.Kind == consoleFrameKindNotice && f.InReplyTo == messageID:
+			// The turn's answer is the notice the gateway posted before
+			// this frame; one that carries text is its own answer.
+			if f.Text != "" {
+				return f.Text, nil
+			}
+			return lastLine, nil
+		case f.Kind == "" && (f.InReplyTo == "" || f.InReplyTo == messageID):
+			// The conversation's output is mirrored to the newest turn's
+			// subject, so a line naming an earlier turn's frame is not this
+			// turn's progress.
+			if f.Text != "" {
+				lastLine = f.Text
+				status(f.Text)
+			}
+		}
+	}
+}
+
+func (d *consoleDoor) keepalive() time.Duration {
+	if d.keepaliveEvery > 0 {
+		return d.keepaliveEvery
+	}
+	return consoleDoorKeepalive
+}
+
+// deadlineOr is ctx's deadline, or fallback when it has none.
+func deadlineOr(ctx context.Context, fallback time.Time) time.Time {
+	if d, ok := ctx.Deadline(); ok {
+		return d
+	}
+	return fallback
+}
+
+// close drains the connection.
+func (d *consoleDoor) close() {
+	if d != nil && d.nc != nil {
+		_ = d.nc.Drain()
+	}
+}
+
+// loginToken is the request's login token as the web console read it, the
+// header its identity check reads; "" with no check (a port-forward), which
+// the gateway takes as the shared console principal.
+func (s *server) loginToken(r *http.Request) string {
+	if s.identity == nil {
+		return ""
+	}
+	return r.Header.Get(s.identity.cfg.Header)
+}
+
+// doorTurnStream is handleChatStream's console-door turn: the gateway's
+// status lines as status events, then its answer as the reply.
+func (s *server) doorTurnStream(w http.ResponseWriter, r *http.Request, sid, msg string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), s.streamCeiling)
+	defer cancel()
+	w.Header().Set("Content-Type", contentTypeEventStream)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	out := &sseWriter{w: w, rc: http.NewResponseController(w), page: r.Context()}
+	_ = out.rc.SetWriteDeadline(time.Now().Add(s.streamCeiling + streamWriteGrace))
+	out.send(eventStatus, statusEvent{Text: statusSending})
+	reply, err := s.door.turn(ctx, strings.TrimPrefix(sid, sessionIDPrefix), msg, s.loginToken(r), func(line string) {
+		out.send(eventStatus, statusEvent{Text: clip(line, statusLineRunes)})
+	}, out.keepalive)
+	if err != nil {
+		code, detail := doorErrorCode(err), err.Error()
+		log.Printf(logPrefix+"session %s: console door turn failed: %v", sid, err)
+		out.send(eventError, errorResponse{Error: code, Detail: detail, SessionID: sid})
+		return
+	}
+	out.send(eventReply, chatResponse{SessionID: sid, Reply: reply})
+}
+
+// doorTurn is handleChat's console-door turn: the answer as one JSON reply.
+func (s *server) doorTurn(w http.ResponseWriter, r *http.Request, sid, msg string) {
+	ctx, cancel := context.WithTimeout(r.Context(), turnTimeout)
+	defer cancel()
+	reply, err := s.door.turn(ctx, strings.TrimPrefix(sid, sessionIDPrefix), msg, s.loginToken(r), func(string) {}, nil)
+	if err != nil {
+		log.Printf(logPrefix+"session %s: console door turn failed: %v", sid, err)
+		writeJSON(w, http.StatusBadGateway, errorResponse{Error: doorErrorCode(err), Detail: err.Error(), SessionID: sid})
+		return
+	}
+	writeJSON(w, http.StatusOK, chatResponse{SessionID: sid, Reply: reply})
+}
+
+// doorErrorCode is the page's error code for a failed console-door turn.
+func doorErrorCode(err error) string {
+	var refused *consoleDoorRefused
+	switch {
+	case errors.As(err, &refused):
+		return "turn_refused"
+	case errors.Is(err, errConsoleDoorSilent):
+		return "gateway_not_answering"
+	case errors.Is(err, errConsoleDoorDown):
+		return "bus_not_connected"
+	}
+	return "turn_failed"
+}

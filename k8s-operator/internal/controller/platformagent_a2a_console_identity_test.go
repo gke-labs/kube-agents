@@ -103,3 +103,50 @@ func TestAConsoleIdentityTheGatewayCannotUseRendersNothing(t *testing.T) {
 		t.Errorf("inline jwks: env %v, reason %q", env, why)
 	}
 }
+
+// A web console on the bus gets the read route even with no login check to
+// render, so it can ping the route for its health (#9348). With no login
+// check the gateway refuses every read that needs a login, so the route alone
+// reads nothing. A login setting that can't be rendered still renders no
+// check. The route's env is set once, whichever way it comes.
+func TestAWebConsoleOnTheBusGetsTheReadRouteWithOrWithoutALoginCheck(t *testing.T) {
+	onBus := func(spec *agentv1alpha1.ConsoleIdentityTokenSpec) *agentv1alpha1.PlatformAgent {
+		a := consoleIdentityAgent(spec, nil)
+		a.Spec.Integration.Console.WebConsoleBus = &agentv1alpha1.WebConsoleBusSpec{Instance: "kube-agents"}
+		return a
+	}
+	usable := &agentv1alpha1.ConsoleIdentityTokenSpec{Issuer: "https://login.example.com", Audiences: []string{"a"}, JWKSURI: "https://login.example.com/jwks"}
+	unusable := &agentv1alpha1.ConsoleIdentityTokenSpec{Issuer: "https://login.example.com", Audiences: []string{"a"}, JWKS: "{not json"}
+	for name, tc := range map[string]struct {
+		agent        *agentv1alpha1.PlatformAgent
+		wantRead     bool
+		wantIdentity bool
+	}{
+		"neither":                          {consoleIdentityAgent(nil, nil), false, false},
+		"login check, not on the bus":      {consoleIdentityAgent(usable, nil), true, true},
+		"on the bus, no login check":       {onBus(nil), true, false},
+		"on the bus, unusable login check": {onBus(unusable), true, false},
+		"on the bus with a login check":    {onBus(usable), true, true},
+	} {
+		reads, identities := 0, 0
+		for _, c := range buildA2AGatewayDeployment(tc.agent).Spec.Template.Spec.Containers {
+			for _, e := range c.Env {
+				switch e.Name {
+				case a2aConsoleReadEnvVar:
+					reads++
+					if e.Value != "true" {
+						t.Fatalf("%s: %s = %q, want true", name, e.Name, e.Value)
+					}
+				case a2aConsoleIdentityEnvVar:
+					identities++
+				}
+			}
+		}
+		if (reads == 1) != tc.wantRead || reads > 1 {
+			t.Fatalf("%s: %s set %d times, want the route %v (once at most)", name, a2aConsoleReadEnvVar, reads, tc.wantRead)
+		}
+		if (identities == 1) != tc.wantIdentity || identities > 1 {
+			t.Fatalf("%s: %s set %d times, want the login check %v", name, a2aConsoleIdentityEnvVar, identities, tc.wantIdentity)
+		}
+	}
+}

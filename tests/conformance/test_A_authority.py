@@ -12342,6 +12342,44 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
 
 
+class A3TheWebConsoleReachesTheBusOnlyWithItsSwitchOn(unittest.TestCase):
+    """The web console's network path to the bus (#9346), read as source.
+
+    The bus NetworkPolicy admits the chart's web console pod only while
+    spec.integration.console.webConsoleBus is set, by its name and release
+    labels, in the agent's namespace, on the client port alone.
+    """
+
+    _MANIFESTS = "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
+
+    def test_A3_the_web_console_peer_exists_only_with_the_switch_and_only_on_the_client_port(self) -> None:
+        src = (h.REPO_ROOT / self._MANIFESTS).read_text()
+        peer = h.go_function_body(src, "webConsoleBusPeer")
+        self.assertIn("if in == nil || in.Console == nil || in.Console.WebConsoleBus == nil || in.Console.WebConsoleBus.Instance == \"\" {\n\t\treturn networkingv1.NetworkPolicyPeer{}, false", peer)
+        self.assertIn("\"app.kubernetes.io/name\":     webConsolePodName,", peer)
+        self.assertIn("\"app.kubernetes.io/instance\": in.Console.WebConsoleBus.Instance,", peer)
+        self.assertNotIn("NamespaceSelector", peer)
+        policy = h.go_function_body(src, "buildA2ANATSNetworkPolicy")
+        self.assertIn("if peer, ok := webConsoleBusPeer(agent); ok {", policy)
+        rule = policy[policy.index("if peer, ok := webConsoleBusPeer(agent); ok {"):]
+        self.assertIn("{Protocol: &tcp, Port: ptr.To(intstr.FromInt32(a2aNATSClientPort))},\n\t\t\t},\n\t\t\tFrom: []networkingv1.NetworkPolicyPeer{peer},", rule)
+        self.assertEqual(policy.count("webConsoleBusPeer("), 1)
+
+    _DOOR = "a2a/cmd/web-console/consoledoor.go"
+
+    def test_A3_a_door_turn_ends_only_on_a_frame_that_names_its_own(self) -> None:
+        # The conversation's output is mirrored to the newest turn's reply
+        # subject, so a result, refusal or notice ends this turn only when it
+        # names this turn's frame: another turn's answer is never shown as
+        # this person's.
+        turn = h.go_function_body((h.REPO_ROOT / self._DOOR).read_text(), "turn")
+        self.assertIn("case f.Kind == consoleFrameKindResult && f.InReplyTo == messageID:", turn)
+        self.assertIn("case f.Kind == consoleFrameKindRefused && f.InReplyTo == messageID:", turn)
+        self.assertIn("case f.Kind == consoleFrameKindNotice && f.InReplyTo == messageID:", turn)
+        self.assertIn("case f.Kind == consoleFrameKindNotify && f.Report && cardsTask != \"\" && f.ReplyTo == cardsTask:", turn)
+        self.assertEqual(turn.count("return f.Text, nil"), 3)
+
+
 class A3AConsoleTurnsReplySubjectIsOnlyTheConsoleReplyNamespace(unittest.TestCase):
     """A console turn's caller-named reply subject (#9346), read as source.
 
@@ -12406,6 +12444,61 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
         body = h.go_function_body((h.REPO_ROOT / self._REPORTS).read_text(), "consoleReportOf")
         self.assertNotIn("Creator", body)
         self.assertNotIn("Tier", body)
+
+
+class A3TheConsoleScopeAndPingReadNoMoreThanTheirLogin(unittest.TestCase):
+    """The console read route's scope and ping (#9348), read as source.
+
+    A ping needs no login and answers nothing but that the route is up: it is
+    answered ahead of the login check, and its answer is empty. The scope is
+    read only after the route's token check. The operator runs the route for
+    a web console on the bus with no login check by adding the route's switch
+    alone, never a login check of its own.
+    """
+
+    _READ = "a2a/gateway/console_read.go"
+    _ROUTE_ENV = "k8s-operator/internal/controller/platformagent_a2a_console_identity.go"
+
+    def test_A3_a_ping_is_answered_ahead_of_the_login_check(self) -> None:
+        src = (h.REPO_ROOT / self._READ).read_text()
+        body = h.go_function_body(src, "consoleRead")
+        ping = body.index("\tif op == lib.ConsoleReadPing {\n")
+        # Before the no-login refusal, or, should that ever go (its own
+        # test's concern), before the token check.
+        nil_check = body.find("\tif identity == nil {\n")
+        first_check = nil_check if nil_check != -1 else body.index("identity.Verify(ctx, ask.Token)")
+        self.assertLess(ping, first_check, "a ping must be answered before any login check")
+        self.assertIn("return consolePingAnswer()", body[ping:first_check])
+        dispatch = h.go_function_body(src, "dispatchConsoleRead")
+        inline = dispatch.index("if op == lib.ConsoleReadPing {\n\t\trespond(consolePingAnswer())\n\t\treturn\n\t}")
+        self.assertLess(inline, dispatch.index("inFlight.Add(1)"), "a ping takes no read slot")
+
+    def test_A3_the_scope_read_takes_the_routes_token_check(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._READ).read_text(), "consoleRead")
+        verify = body.index("subject, err := identity.Verify(ctx, ask.Token)")
+        scope = body.index("return lib.ConsoleReadAnswer{Scope: &sc}")
+        self.assertLess(verify, scope, "the scope must be read after the token check")
+        self.assertEqual(body.count("r.Scope()"), 1, "one scope read, after the token check")
+        self.assertEqual(body.count("Scope: &sc"), 1)
+
+    def test_A3_a_pings_answer_is_empty(self) -> None:
+        src = (h.REPO_ROOT / self._READ).read_text()
+        self.assertIn(
+            "\nfunc consolePingAnswer() lib.ConsoleReadAnswer { return lib.ConsoleReadAnswer{} }\n",
+            src,
+            "a ping answers only that the route is up: no version, build or identity",
+        )
+
+    def test_A3_a_web_console_on_the_bus_gets_the_route_switch_alone(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._ROUTE_ENV).read_text(), "a2aConsoleRouteEnv")
+        bus = body.index("if _, onBus := webConsoleBusPeer(agent); onBus {")
+        self.assertIn(
+            "if _, onBus := webConsoleBusPeer(agent); onBus {\n"
+            "\t\treturn []corev1.EnvVar{{Name: a2aConsoleReadEnvVar, Value: strconv.FormatBool(true)}}\n\t}",
+            body,
+        )
+        self.assertNotIn("a2aConsoleIdentityEnvVar", body[bus:], "the bus branch adds no login check of its own")
+        self.assertEqual(body.count("corev1.EnvVar{"), 1, "the route switch is the only env the bus branch adds")
 
 
 if __name__ == "__main__":  # pragma: no cover
