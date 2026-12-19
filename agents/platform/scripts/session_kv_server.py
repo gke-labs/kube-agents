@@ -10809,8 +10809,8 @@ INCIDENT_APPLY_SOURCES = frozenset({"kanban-triage"})
 INCIDENT_RELAY_SOURCE = "cron-relay"
 
 # kanban_notifier.actionable_report's patterns, copied because the notifier is
-# a gateway patch this server cannot import. The table both are tested on is
-# agents/platform/plugins/incident_context/testdata/actionable_reports.json.
+# a gateway patch this server cannot import. One shared test table holds both
+# to the same answers.
 _APPLY_WHAT_TO_DO_RE = re.compile(r"^ {0,3}#{1,6} +what to do\b", re.IGNORECASE | re.MULTILINE)
 _APPLY_OPTION_RE = re.compile(r"\bOption [A-Z]\b")
 _APPLY_AUTHORIZE_RE = re.compile(r"(?<![0-9A-Za-z])To authorize[*_]*:")

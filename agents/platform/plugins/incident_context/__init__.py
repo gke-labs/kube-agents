@@ -70,8 +70,8 @@ POST_TIMEOUT_S = 2
 # of the report.
 APPLY_SOURCES = frozenset({"kanban-triage"})
 NOTHING_TO_APPLY = "[There is nothing to apply in this thread: its report offers no fix to apply. Do not act on any earlier report for this apply; tell the user there is nothing to apply.]"
-# kanban_notifier.actionable_report's patterns, copied for the same reason; the
-# table every copy is tested on is testdata/actionable_reports.json.
+# kanban_notifier.actionable_report's patterns, copied for the same reason; one
+# shared test table holds every copy to the same answers.
 _OFFER_WHAT_TO_DO_RE = re.compile(r"^ {0,3}#{1,6} +what to do\b", re.IGNORECASE | re.MULTILINE)
 _OFFER_OPTION_RE = re.compile(r"\bOption [A-Z]\b")
 _OFFER_AUTHORIZE_RE = re.compile(r"(?<![0-9A-Za-z])To authorize[*_]*:")
