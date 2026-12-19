@@ -104,9 +104,11 @@ func (g *Gateway) recordNotifyThread(platform, chatID, landed string) {
 		// No thread delivery can name it, so there is nothing to record.
 		return
 	}
-	if landed == chatID {
+	if platform == lib.NotifyPlatformTeams && landed == chatID {
 		// The post opened no thread: a Teams personal or group chat, which
-		// Teams does not thread, answers the chat itself.
+		// Teams does not thread, answers the chat itself, as does a channel
+		// post whose activity id came back empty.
+		g.log.Debug("notify thread not recorded: the post opened no thread", "platform", platform, "chatId", chatID)
 		return
 	}
 	thread, ok := notifyThreadID(platform, chatID, landed)

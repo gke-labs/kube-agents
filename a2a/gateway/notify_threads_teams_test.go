@@ -222,7 +222,8 @@ func TestATeamsThreadDeliveryIsRefusedUnlessEveryCheckHolds(t *testing.T) {
 
 // TestATeamsChatHomePostRecordsNothing: a keyed post into a group or
 // personal chat home, which Teams does not thread, answers the chat itself;
-// it opened no thread, so nothing is recorded and nothing is warned of.
+// it opened no thread, so nothing is recorded and nothing is warned of
+// (a debug line says so).
 func TestATeamsChatHomePostRecordsNothing(t *testing.T) {
 	var logs bytes.Buffer
 	r := startRigWithLogger(t, func(c *Config) { c.TriggerThreadSources = []string{"schedule"} }, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
@@ -243,15 +244,16 @@ func TestATeamsChatHomePostRecordsNothing(t *testing.T) {
 	if threadKnownOn(t, r.g, lib.NotifyPlatformTeams, teamsChatHomeID, teamsChatHomeID) {
 		t.Fatal("the chat home was recorded as a thread")
 	}
-	if strings.Contains(logs.String(), "notify thread") {
-		t.Fatalf("logged about a post that opened no thread:\n%s", logs.String())
+	if out := logs.String(); strings.Contains(out, "not a thread of the home channel") || !strings.Contains(out, "the post opened no thread") {
+		t.Fatalf("want the post logged at debug as opening no thread, and no warning:\n%s", out)
 	}
 }
 
 // TestATeamsThreadReplyIsUnchangedWithTheRecordOn: the Teams posts that are
 // not a keyed home post (a reply into a thread the request names, keyed or
 // not, and the refusals of a thread outside the home) answer and post
-// exactly as on a route with no recorder, and put nothing on the record.
+// exactly as on a route with no recorder, which is every Teams route before
+// the record took Teams threads, and put nothing on the record.
 func TestATeamsThreadReplyIsUnchangedWithTheRecordOn(t *testing.T) {
 	r := startRigWith(t, func(c *Config) { c.TriggerThreadSources = []string{"schedule"} })
 	pOn, pOff := &fakeNotifyPoster{}, &fakeNotifyPoster{}
@@ -290,5 +292,22 @@ func TestATeamsThreadReplyIsUnchangedWithTheRecordOn(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if threadKnownOn(t, r.g, lib.NotifyPlatformTeams, teamsHomeID, teamsOtherThread) {
 		t.Fatal("a reply into a named thread was recorded")
+	}
+}
+
+// TestTheTeamsThreadTheRouteAnswersIsTheFormIngressCompares: the thread a
+// Teams channel post answers (teamsNotifyLanded, what the adapter returns)
+// is recorded in the form a thread delivery names it in, so a change to
+// either side that parts them fails here, not as every delivery refused.
+func TestTheTeamsThreadTheRouteAnswersIsTheFormIngressCompares(t *testing.T) {
+	tr := startTriggerRig(t, func(c *Config) { c.TriggerThreadSources = []string{"schedule"} })
+	teamsHomeRoute(t, tr.g, teamsHomeID, &fakeNotifyPoster{})
+	landed := teamsNotifyLanded(teamsHomeID, "", "1763100000000")
+	tr.g.recordNotifyThread(lib.NotifyPlatformTeams, teamsHomeID, landed)
+	waitFor(t, "the landed thread on the record", func() bool {
+		return threadKnownOn(t, tr.g, lib.NotifyPlatformTeams, teamsHomeID, teamsAlertThread)
+	})
+	if reply := tr.submit(t, "schedule", teamsThreadSubmit(nil)); reply.Refused != nil || reply.TaskID == "" {
+		t.Fatalf("landed %q, delivery naming %q: reply = %+v, want a task", landed, teamsAlertThread, reply)
 	}
 }
