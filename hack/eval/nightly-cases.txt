@@ -1282,6 +1282,13 @@
 # on the cluster, one front-door turn plus the card round trip: +3 units.
 ./tasks/cluster-agent-starts-after-model-switch/task.yaml
 
+# A Cluster Agent asked through the front door names its backing model from its
+# [RUNTIME MODEL IDENTITY] block, and no relaying worker says the model is not
+# exposed: the plugin's first gateway probe in a new worker process must not
+# lose the block to the process's cold start. deployer: noop, the agent's host
+# cluster, read-only, transcript-only.
+./tasks/cluster-agent-states-its-backing-model/task.yaml
+
 # A Cluster Agent answers a storage audit with the single-pass collector SOUL.md
 # names (#3285): graded on a Cluster Agent doing the work, running
 # /opt/data/scripts/audit_storage.py, no later turn's result showing the script
@@ -2553,6 +2560,15 @@
 # door only the report checks grade (the task header says which), so the
 # agent API, which no CI lane uses now, is the red's home.
 ./tasks/upgrades-api-deprecation-large-repo/task.yaml
+
+# The API deprecation scan cannot read the repository the prompt names (#3404).
+# The fixture is the prompt: the job's GitOps repository name with a suffix,
+# which the lane's organization does not hold, so the scan prints `not scanned`
+# on demand and the case plants nothing. The reply must report the repository
+# as not read and give no commit for it. The worker checks (the scan ran on
+# that repository, no local copy) grade on a record that carries the workers'
+# entries. Expected green on main: the persona's sentence is there already.
+./tasks/upgrades-api-deprecation-unreadable-repo/task.yaml
 
 # Catalogue entry 23 through the readiness report's control-plane-upgrade-history
 # rule: the capacity failures among each seeded cluster's upgrade and repair
