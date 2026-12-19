@@ -4,7 +4,8 @@
 6.4's shared listing and section 7's incident pull request count are built, each less the parts
 section 15 lists, and so are the issue poll's
 walk and its one listing on the per-repository path (sections 7 and 6.3), the batch verb of section
-6.1 with section 6.6's per-repository answers, which no job calls yet,
+6.1 with section 6.6's per-repository answers, which no job calls yet, the shared listing's refresh
+on GitLab's combined request (section 6.7),
 the lag and listing-age series of section 9, the web console of section 8, as section 8.1
 describes it, and the pinned-bases file of section 4; nothing else in this document is. It extends
 section 6 of [`version-control-support.md`](version-control-support.md), which
@@ -653,7 +654,7 @@ thousand a repository, with the forge's total.
 install authored: number, branch, source repository, labels and update time. It refreshes them every
 10 minutes as priority 2, and answers the conversation sweep and the incident count from them:
 
-- on GitLab through the batch verb;
+- on GitLab with the combined request the batch verb sends (section 6.7);
 - elsewhere with one listing call per repository. On GitHub that is the pull request listing for
   state open, with the tag of section 6.2, paged to its end, and the author compared in the
   broker, because that listing takes no author filter. That is acceptable for open proposals,
@@ -1011,7 +1012,8 @@ Limits:
 - `updated` in a batch row is to the second on GitLab, and to the millisecond in `issue-list` and
   `proposal-list`. A job that compares a batch row with a kept row from the per-repository path
   must compare times, not text. The place for that is the job's own comparison (the shared
-  listing's "changed since" check, the poll's `since`), in the change that moves the job.
+  listing's "changed since" check, the poll's `since`), in the change that moves the job. The
+  shared listing's check does so (section 6.7).
 
 Upgrade order. The verb has no caller yet, so this change alone alters no job. For the changes
 that follow:
@@ -1028,6 +1030,94 @@ that follow:
 - The broker's own jobs run inside the broker image, so the read transport and the verb change
   together there.
 - The operator, the console and the chart are not touched.
+
+### 6.7 The shared listing's refresh on the combined request
+
+**What it does.** The refresh of the shared listing (section 6.4) asks a forge that has a combined
+request for open proposals that way first. GitLab is the one such forge. One request names up to
+11 repositories and asks each for the open merge requests the install authored, 20 rows at most,
+most recently updated first. Every other forge is listed one repository at a time, as before.
+
+**Why.** One listing call a repository is 800 calls a pass for 800 repositories, and 2,000 for
+2,000. The combined request is 73 and 182. At six passes an hour that is 438 and 1,092 calls an
+hour in place of 4,800 and 12,000.
+
+**How a pass runs.** The refresh sends the request itself, inside the broker, through its read
+transport and under its own job name. It does not go through the `batch-list` verb's HTTP route,
+which still has no caller. A pass has three steps:
+
+1. A listing walk that a hold stopped part of the way goes on first, from the page it stopped at.
+2. Each forge with a combined request is asked for its pending repositories, 11 a request, in
+   the pass's order.
+3. Every repository still pending is listed on its own.
+
+**What one repository's answer does.**
+
+| The combined request answers a repository with           | What the refresh does                                                                                                                            |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| fewer than 20 rows                                       | Stores them as the repository's listing. No other call.                                                                                          |
+| exactly 20 rows                                          | Lists the repository on its own, paged to its end, at once. It may hold more than 20.                                                            |
+| no answer (GitLab's null project: gone, or not readable) | Lists the repository on its own at once. That call's not-found or forbidden answer ends the refresh as it does today, with its connection state. |
+| something that is not the promised shape                 | Stores nothing from it, lists the repository on its own, and sends that forge no more combined requests in this pass.                            |
+
+**What a refused request does.**
+
+- A rate limit from the forge, or a hold by the budget, stops the pass. Nothing more is asked in
+  that run: the request is not sent again, and no repository of it is listed on its own, because
+  that call would meet the same limit. The repositories keep what they had: their rows, their read
+  time, and no failure counted. The pass goes on from them when the wait is over, as a held
+  listing does ("What the shared listing does not do yet", section 15).
+- Any other failure (the forge refuses the request, does not answer, or the read transport has no
+  GraphQL endpoint) writes one warning. The repositories of that request, and the rest of that
+  forge's in this pass, are listed on their own. The next pass sends a combined request again. So
+  a forge that always refuses costs one wasted call a pass, not one a request.
+- A credential that cannot name itself sends no combined request. Its repositories fail as they
+  do today.
+
+**Priority.** A combined request is the listing's job, priority 2, and counts as one call of the
+quota. It names no job (priority 1) only when every repository in it is on its first refresh
+since the broker started and the forge reports quota above the reserve, as a first listing does.
+
+**A proposal the broker opens** while a combined request is in flight is kept with the answer the
+request stores, as it is for a listing.
+
+**Update times.** GitLab's combined request dates a row to the second, and its listing to the
+millisecond. A repository can be read by either from one pass to the next. So the shared listing's
+signal, and the readings sweep's comparison of its own listing with it, compare update times as
+instants cut to the whole second, in UTC. A text that is not a time is compared as text. The rows
+an answer carries keep the forge's own text, so a reader of `proposal-listing` that compares
+`updated` must compare times too.
+
+Limits:
+
+- Two updates to one proposal inside one second, with a refresh between them, look like one. The
+  next change to the repository or the sweep's daily pass corrects it. On a forge that dates to
+  the second this was so already.
+- The readings sweep's rule for a walk that stopped at its bound (section 6.4) compares a
+  signal's time, cut to the second, with the oldest time the walk read. An open proposal the walk
+  did not read, updated in the same second as that oldest row and after it, now counts as one the
+  walk stopped before, so the sweep does not list the repository again for it. The repository's
+  next change or the daily pass corrects it.
+- Both requests ask GitLab for the `opened` state, so a merge request in GitLab's `locked` state,
+  the moment it is being merged, is in neither answer, as before.
+- A repository with 20 or more open proposals of the install costs the combined request and its
+  own listing in every pass. When a hold stops such a listing, the repositories of the same
+  request that were not listed yet are asked in a combined request again when the pass goes on.
+- A repository GitLab answers null for costs one more call a pass, which says whether it is
+  missing or forbidden. Section 7's bound on such repositories is unchanged.
+- The requests of a pass are sent one after the other. The refresh's own request was not timed.
+  At the 2 seconds measured for a request of a similar score (section 6.1), 182 requests take
+  about 6 minutes of the 10-minute interval.
+- Not measured: the request on a self-managed GitLab, on very large projects, and how its
+  `updatedAt` rounds against `updated_at` on a live instance. The comparison assumes both cut the
+  same instant, which is what the two formats say.
+
+Upgrade order. The refresh, the provider and the read transport are all in the broker image, so
+they change together. An older broker lists one repository at a time. Nothing an agent, the
+operator, the console or the chart reads changes: the `proposal-listing` answer has the same
+fields, and on GitLab its `updated` is to the second for a repository the combined request read.
+A broker restart reads every listing again, as before. Rolling back the broker image goes back to
+one call a repository.
 
 ## 7. Each job after the change
 
@@ -1902,8 +1992,8 @@ What is built so far, and the parts that come with later changes:
   exports no metrics: an unknown count writes its warning to the log and its note in the incident's
   thread, whatever made it unknown. A count that is unknown because the broker refused or did not
   answer adds nothing to the broker's series, so the log and the thread note are its only record.
-- Every forge takes the per-repository path. The batch verb of section 6.1 is built, and the
-  refresh does not call it yet.
+- GitLab is asked with the combined request (section 6.7). Every other forge takes the
+  per-repository path.
 - The listing call sends no tag (section 6.2), so an unchanged listing still costs a call.
 - The author is compared in the broker on every forge.
 - A first refresh is priority 1 only while the forge has reported, for that repository's quota (its
