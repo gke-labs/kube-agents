@@ -16,9 +16,9 @@
 // credential carries a write permit on lib.TaskCredentialEndSubject, with a
 // heartbeat of its own. A second set (NewTaskSet) holds those under the same
 // rules, and the check API answers for it under kind=task. The two sets
-// share the connection, so a disconnect or a slow-consumer drop is a gap in
-// both; a missing or stale heartbeat, or a new publisher, is a gap only in
-// the set whose subject it is on.
+// share the connection, so a disconnect is a gap in both; a slow-consumer
+// drop on one subscription, a missing or stale heartbeat, or a new
+// publisher is a gap only in the set whose subject it is on.
 package sessionrevoke
 
 import (

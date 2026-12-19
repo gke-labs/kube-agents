@@ -159,6 +159,11 @@ const (
 	a2aCalloutAuthMapNameEnvVar   = "A2A_AUTHMAP_NAME"
 	a2aCalloutAuthMapShardsEnvVar = "A2A_AUTHMAP_SHARDS"
 
+	// a2aCalloutExtraAudiencesEnvVar names the token audiences besides the
+	// bus's that key map entries of their own (envExtraAudiences in
+	// a2a/cmd/authcallout).
+	a2aCalloutExtraAudiencesEnvVar = "A2A_TOKEN_EXTRA_AUDIENCES"
+
 	// a2aReservedAddresseesSeparator joins the list. The callout's
 	// authcallout.ParseReservedAddressees splits on a bare comma.
 	a2aReservedAddresseesSeparator = ","
@@ -838,7 +843,7 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 							// broker's task credential end reader
 							// (brokerTaskEndsIdentity). A token for one that no
 							// entry names resolves to nothing.
-							{Name: "A2A_TOKEN_EXTRA_AUDIENCES", Value: a2aBrokerTaskEndsTokenAudience},
+							{Name: a2aCalloutExtraAudiencesEnvVar, Value: a2aBrokerTaskEndsTokenAudience},
 							// The longest a profile task's credential may live
 							// (#3889): the same resolver the dispatch config
 							// clamps task deadlines with, so the dispatcher never

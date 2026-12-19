@@ -1424,7 +1424,7 @@ start_session_revocations() {
   local session=false task=false
   if [[ "${A2A_SESSION_REVOCATIONS:-}" == "1" ]]; then
     if [ -z "${A2A_SESSION_SIGNING_PUBLIC_KEYS:-}" ]; then
-      echo "start-services: A2A_SESSION_REVOCATIONS=1 but A2A_SESSION_SIGNING_PUBLIC_KEYS is empty; the session revocation process is not started" >&2
+      echo "start-services: A2A_SESSION_REVOCATIONS=1 but A2A_SESSION_SIGNING_PUBLIC_KEYS is empty; session turn ends are not subscribed" >&2
     else
       session=true
     fi
@@ -1437,6 +1437,9 @@ start_session_revocations() {
     fi
   fi
   [[ "${session}" == "true" || "${task}" == "true" ]] || return 0
+  local refused="session and task credentials are"
+  [[ "${task}" == "true" ]] || refused="every session credential is"
+  [[ "${session}" == "true" ]] || refused="every task credential is"
 
   (
     # The watcher supervisor's trap, for the same reason: see drain_supervised.
@@ -1449,7 +1452,7 @@ start_session_revocations() {
       if [[ "${ran}" -ge "${SESSION_REVOCATIONS_HEALTHY_RUN_SECONDS}" ]]; then
         delay="${SESSION_REVOCATIONS_RETRY_MIN_SECONDS}"
       fi
-      echo "start-services: ALERT the session revocation process exited after ${ran}s; every session credential is refused until it is back; retrying in ${delay}s" >&2
+      echo "start-services: ALERT the revocation process exited after ${ran}s; ${refused} refused until it is back; retrying in ${delay}s" >&2
       sleep "${delay}"
       delay=$((delay * 2))
       [[ "${delay}" -le "${SESSION_REVOCATIONS_RETRY_MAX_SECONDS}" ]] || delay="${SESSION_REVOCATIONS_RETRY_MAX_SECONDS}"

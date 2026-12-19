@@ -30,6 +30,9 @@ import (
 // the broker's revocation process (`a2a session-revocations`, which
 // start-services.sh runs inside the credential-proxy container) subscribes
 // and answers the broker's session gate on a unix socket in that container.
+// The same process tracks the end of a task credential that carries a
+// permit, which the dispatcher publishes on a2aTaskCredentialEndSubject,
+// wherever the broker verifies task credentials, and answers its task check.
 const (
 	// a2aSessionTurnEndSubject is lib.SessionTurnEndSubject: a top-level
 	// prefix of its own, outside a2a.*, so no a2a.> grant reaches it. The
@@ -40,8 +43,9 @@ const (
 	// a2aTaskCredentialEndSubject is lib.TaskCredentialEndSubject: the end
 	// of a task whose credential-proxy credential carries a write permit,
 	// and the dispatcher's heartbeat. Outside a2a.* as the session subject
-	// is. The dispatcher alone publishes it (dispatcherIdentity), and
-	// brokerBusIdentity alone subscribes.
+	// is. The dispatcher alone publishes it (dispatcherIdentity). The broker
+	// subscribes as brokerBusIdentity with the session view on, and as
+	// brokerTaskEndsIdentity, which grants nothing else, without it.
 	a2aTaskCredentialEndSubject = "credential.task.end"
 
 	// lib.SessionTurnCredentialAskWildcard and
@@ -54,7 +58,7 @@ const (
 	a2aSessionTurnCredentialAskWildcard   = "credential.session.turn.*"      // #nosec G101 -- a subject, not a credential
 	a2aSessionTurnCredentialReplyWildcard = "credential.session.turnreply.>" // #nosec G101 -- a subject, not a credential
 
-	// a2aBrokerBusUser is the broker's one bus identity's user, and its
+	// a2aBrokerBusUser is the broker's main bus identity's user, and its
 	// inbox prefix. The broker container carries it in A2A_BUS_USER
 	// (credentialProxySessionRevocationsEnv), which the revocation process
 	// reads as its inbox owner (sessionrevoke.InboxOwner). It was
@@ -87,8 +91,9 @@ const (
 	a2aScheduleReplyWildcard = "credential.schedule.reply.>"
 
 	// credentialProxySessionRevocationsEnvVar tells start-services.sh to run
-	// the revocation process: "1" on a broker that verifies session
-	// credentials, absent everywhere else.
+	// the revocation process's session half: "1" on a broker that verifies
+	// session credentials, absent everywhere else. Its task half has a
+	// switch of its own (A2A_TASK_REVOCATIONS).
 	credentialProxySessionRevocationsEnvVar = "A2A_SESSION_REVOCATIONS" // #nosec G101 -- Environment variable name, not hardcoded credentials
 
 	// credentialProxyTaskRevocationsEnvVar tells start-services.sh to run the
@@ -101,11 +106,13 @@ const (
 	credentialProxyNATSURLEnvVar = "NATS_URL" // #nosec G101 -- Environment variable name, not hardcoded credentials
 )
 
-// brokerBusIdentity is the broker's one bus identity, keyed on the
+// brokerBusIdentity is the broker's main bus identity, keyed on the
 // broker's own ServiceAccount (agentServiceAccountName, the credential-proxy
-// Deployment's). The callout allows one identity per ServiceAccount, so two
-// processes in the broker's container share it, each on a connection of its
-// own:
+// Deployment's) and the bus audience. The callout keys an identity on its
+// ServiceAccount and token audience, so two processes in the broker's
+// container share this one, each on a connection of its own (the other
+// identity on the same account, brokerTaskEndsIdentity, has its own
+// audience and is rendered only without the session view):
 //   - the revocation process (a2a session-revocations), which subscribes to
 //     the session turn-end subject, and, where the broker verifies task
 //     credentials, the task credential end subject (withBrokerTaskEnds);
@@ -300,15 +307,17 @@ func credentialProxySessionRevocationsEnv(agent *agentv1alpha1.PlatformAgent) []
 	}
 }
 
-// withCredentialProxySessionRevocations mounts the projected bus token and
-// the bus CA into the broker container. The check socket needs no volume: it
+// withCredentialProxySessionRevocations mounts the projected bus token (the
+// task reader's alone when taskReaderOnly) and the bus CA into the broker
+// container. The check socket needs no volume: it
 // is in the container's own credential-proxy-runtime emptyDir.
 func withCredentialProxySessionRevocations(agent *agentv1alpha1.PlatformAgent, spec *corev1.PodSpec, taskReaderOnly bool) {
 	// The CA bundle is created later in the pass than this Deployment
 	// (ensureA2ANATSTLS, in reconcileA2A), so its volume is optional, as the
 	// platform-agent pod's is: on a pass that stops before the bus exists
 	// the broker still starts, and the revocation process can't verify the
-	// bus, so it stays unsubscribed and every session credential is refused.
+	// bus, so it stays unsubscribed and every credential its gates check is
+	// refused.
 	ca := a2aNATSCABundleVolume(agent)
 	ca.ConfigMap.Optional = ptr.To(true)
 	// The task reader alone mounts its own token, and not the broker

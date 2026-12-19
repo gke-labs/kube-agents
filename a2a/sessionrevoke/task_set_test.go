@@ -208,6 +208,10 @@ func TestHandlerKinds(t *testing.T) {
 		{fmt.Sprintf("kind=task&kind=session&jti=turn&iat=%d", iat), http.StatusBadRequest},
 		{"kind=task&jti=turn", http.StatusBadRequest},
 		{"kind=task&iat=5", http.StatusBadRequest},
+		// A kind ParseQuery can't read would drop out and read as the
+		// session check, which passes jti=task: refused instead.
+		{fmt.Sprintf("kind=%%zz&jti=task&iat=%d", iat), http.StatusBadRequest},
+		{fmt.Sprintf("kind=task;x=1&jti=task&iat=%d", iat), http.StatusBadRequest},
 	} {
 		code, a := getKind(t, h, tc.query)
 		if code != tc.code || a.OK != (tc.code == http.StatusOK) {
@@ -586,6 +590,21 @@ func TestTheTaskAnswerEchoesItsKind(t *testing.T) {
 	} {
 		if code, got := body(tc.query); code != tc.code || got != tc.body {
 			t.Errorf("%s: %d %q, want %d %q", tc.query, code, got, tc.code, tc.body)
+		}
+	}
+}
+
+func TestRefusedCredentialsNamesTheHalvesThatRun(t *testing.T) {
+	for _, tc := range []struct {
+		skipSession, skipTask bool
+		want                  string
+	}{
+		{false, false, "session and task credentials"},
+		{false, true, "session credentials"},
+		{true, false, "task credentials"},
+	} {
+		if got := refusedCredentials(Config{SkipSession: tc.skipSession, SkipTask: tc.skipTask}); got != tc.want {
+			t.Errorf("skip session %v, task %v: %q, want %q", tc.skipSession, tc.skipTask, got, tc.want)
 		}
 	}
 }

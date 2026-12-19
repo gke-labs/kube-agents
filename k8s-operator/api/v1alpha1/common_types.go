@@ -1831,8 +1831,8 @@ type DeploymentSpec struct {
 
 	// SidecarVolumes specifies custom volumes to mount for the sidecar containers.
 	// An entry is refused at admission if it takes a reserved volume name, or if
-	// its source is a ServiceAccount token projection for the "a2a-bus" or
-	// "a2a-bus-agent-api-auth" audience, or a reference to a Secret with the name of one that the
+	// its source is a ServiceAccount token projection for the "a2a-bus",
+	// "a2a-bus-agent-api-auth" or "a2a-bus-broker-taskends" audience, or a reference to a Secret with the name of one that the
 	// operator writes for its own workloads (the A2A bus credentials, the
 	// inference gateway's caller keys), as either a secret volume or a
 	// projected secret source. The
@@ -1855,8 +1855,8 @@ type DeploymentSpec struct {
 
 	// ExtraVolumes specifies custom volumes to mount for the main container.
 	// The same reserved names and reserved sources as SidecarVolumes are refused
-	// at admission -- a ServiceAccount token projection for the "a2a-bus" or
-	// "a2a-bus-agent-api-auth" audience, or a reference to a Secret with the name of one that the
+	// at admission -- a ServiceAccount token projection for the "a2a-bus",
+	// "a2a-bus-agent-api-auth" or "a2a-bus-broker-taskends" audience, or a reference to a Secret with the name of one that the
 	// operator writes for its own workloads (the A2A bus credentials, the
 	// inference gateway's caller keys) -- and dropped from the render on an
 	// install running the A2A surface.

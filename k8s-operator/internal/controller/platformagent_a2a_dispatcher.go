@@ -276,7 +276,8 @@ func buildA2ADispatcherNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networ
 //     their only writer.
 //   - a task credential's end (a2aTaskCredentialEndSubject): publish only,
 //     core NATS, outside a2a.*. The dispatcher mints the credentials and is
-//     the subject's one writer; brokerBusIdentity is its one reader.
+//     the subject's one writer. The broker is its one reader, as
+//     brokerBusIdentity or brokerTaskEndsIdentity (credential_proxy_session_revocations.go).
 //
 // No subscribe on a2a.tasks.> or a2a.submit.>: it reads submissions only
 // through its durables, and never a task's .in or .events.

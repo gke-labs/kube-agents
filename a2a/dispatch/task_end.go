@@ -240,6 +240,10 @@ func (d *Dispatcher) noteBeat(now time.Time) {
 // waits before it is offered: from this process's start, and again after a
 // heartbeat silence, until permitHoldAfterFirstBeat past the anchor
 // (noteBeat), so the credential's iat clears the revocation process's mark.
+// It also waits while the silence lasts: once the last confirmed heartbeat
+// is older than lib.SessionTurnEndHeartbeatStale, the revocation process
+// takes the silence as a gap and will refuse a credential minted in it for
+// its life, so nothing is minted until a heartbeat anchors the hold again.
 // Without a signing key nothing is minted and nothing waits; a task with no
 // permit never waits.
 func (d *Dispatcher) permitHeld(permit bool, now time.Time) bool {
@@ -248,6 +252,9 @@ func (d *Dispatcher) permitHeld(permit bool, now time.Time) bool {
 	}
 	first := d.firstBeat.Load()
 	if first == 0 {
+		return true
+	}
+	if now.Sub(time.Unix(0, d.lastBeat.Load())) > lib.SessionTurnEndHeartbeatStale {
 		return true
 	}
 	hold := d.permitHold

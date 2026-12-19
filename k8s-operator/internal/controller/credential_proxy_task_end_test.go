@@ -144,9 +144,6 @@ func TestOnlyTheDispatcherPublishesAndOnlyTheBrokerReadsTaskCredentialEnds(t *te
 		t.Fatal(err)
 	}
 	maps["render with no profile"] = bareDoc.Identities
-	if err != nil {
-		t.Fatal(err)
-	}
 	body, err := json.Marshal(d)
 	if err != nil {
 		t.Fatal(err)
@@ -523,5 +520,65 @@ func TestTheCalloutAcceptsTheTaskReadersAudience(t *testing.T) {
 	}
 	if !seen {
 		t.Fatal("no entry keyed on an extra audience was rendered")
+	}
+}
+
+// With profile entries and the session view on, the broker's own identity
+// reads the task subject and the narrow task reader isn't rendered: the
+// combination no rendered fixture holds. Not parallel: the session view is
+// read from the operator's environment.
+func TestWithTheSessionViewTheBrokerReadsTaskCredentialEnds(t *testing.T) {
+	t.Setenv(a2aSessionClusterViewEnvVar, "true")
+	agent := authMapTestAgent()
+	d, err := renderA2AAuthMap(agent, []agentv1alpha1.AgentProfile{testAgentProfile(agent.Namespace, "auditor")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rendered struct {
+		Identities []struct {
+			User   string `json:"user"`
+			Grants struct {
+				Publish       []string `json:"publish"`
+				DenyPublish   []string `json:"denyPublish"`
+				Subscribe     []string `json:"subscribe"`
+				DenySubscribe []string `json:"denySubscribe"`
+			} `json:"grants"`
+		} `json:"identities"`
+	}
+	if err := json.Unmarshal(body, &rendered); err != nil {
+		t.Fatal(err)
+	}
+	var brokerReads, dispatcherPublishes bool
+	for _, e := range rendered.Identities {
+		reads := reachesTaskEnd(e.Grants.Subscribe, e.Grants.DenySubscribe)
+		publishes := reachesTaskEnd(e.Grants.Publish, e.Grants.DenyPublish)
+		switch e.User {
+		case a2aBrokerTaskEndsBusUser:
+			t.Errorf("the task reader is rendered with the session view on")
+		case a2aBrokerBusUser:
+			brokerReads = reads
+			if publishes {
+				t.Errorf("the broker may publish %s", a2aTaskCredentialEndSubject)
+			}
+		case a2aDispatcherUser:
+			dispatcherPublishes = publishes
+			if reads {
+				t.Errorf("the dispatcher may read %s", a2aTaskCredentialEndSubject)
+			}
+		default:
+			if reads || publishes {
+				t.Errorf("%s reaches %s (read %v, publish %v)", e.User, a2aTaskCredentialEndSubject, reads, publishes)
+			}
+		}
+	}
+	if !brokerReads {
+		t.Errorf("the broker doesn't read %s with the session view on", a2aTaskCredentialEndSubject)
+	}
+	if !dispatcherPublishes {
+		t.Errorf("the dispatcher may not publish %s", a2aTaskCredentialEndSubject)
 	}
 }

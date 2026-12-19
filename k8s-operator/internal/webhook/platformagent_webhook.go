@@ -68,7 +68,7 @@ const DefaultPort = 10250
 // matched, so the author reading the field error knows which line to change
 // and why.
 const (
-	busTokenAudienceForbiddenFmt             = "volume %q projects a serviceAccountToken for audience %q, which is an A2A bus token audience; the operator projects those tokens for its own containers alone"                             // #nosec G101 -- Error message format, not a credential
+	busTokenAudienceForbiddenFmt             = "volume %q projects a serviceAccountToken for audience %q, which is an A2A bus token audience; the operator projects those tokens for its own containers alone"                                      // #nosec G101 -- Error message format, not a credential
 	agentAPIAuthBusTokenAudienceForbiddenFmt = "volume %q projects a serviceAccountToken for audience %q, which is the A2A bus audience of the agent-api-auth container's own principal; the operator projects that token for agent-api-auth alone" // #nosec G101 -- Error message format, not a credential
 	watcherTokenAudienceForbiddenFmt         = "volume %q projects a serviceAccountToken for audience %q, which is the credential proxy's watcher token audience; the operator projects that token for the agent-api-auth container alone"          // #nosec G101 -- Error message format, not a credential
 	busCredsSecretForbiddenFmt               = "volume %q mounts Secret %q, which has the name of a Secret that the operator renders with A2A bus credentials for its own workloads; it may not be mounted by the CR"                               // #nosec G101 -- Error message format, not a credential

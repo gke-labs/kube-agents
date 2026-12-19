@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -90,7 +91,7 @@ func Handler(set *Set) http.Handler { return HandlerFor(set, nil) }
 // task, the task credential ends, either of which may be nil:
 //
 //	GET /check?jti=<jti>&iat=<unix seconds>            the session check: 200 {"ok":true}, or 403 {"ok":false,"reason":...}
-//	GET /check?kind=task&jti=<jti>&iat=<unix seconds>  the task check, answered the same way
+//	GET /check?kind=task&jti=<jti>&iat=<unix seconds>  the task check: 200 {"ok":true,"kind":"task"}, or 403 as above
 //	GET /healthz                                       200 while subscribed, 503 otherwise
 //
 // kind=session is the session check too. Any other kind, or kind given more
@@ -106,7 +107,13 @@ func HandlerFor(session, task *Set) http.Handler {
 			answer(w, http.StatusMethodNotAllowed, false, "GET only")
 			return
 		}
-		q := r.URL.Query()
+		// A pair ParseQuery can't read is dropped, and a dropped kind
+		// would read as the session check: a malformed query is refused.
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			answer(w, http.StatusBadRequest, false, "malformed query")
+			return
+		}
 		check, isTask := set, false
 		switch kinds := q["kind"]; {
 		case len(kinds) == 0 || (len(kinds) == 1 && kinds[0] == KindSession):
@@ -302,6 +309,7 @@ func Run(ctx context.Context, cfg Config) error {
 		_ = os.Remove(cfg.Socket)
 	}()
 
+	refused := refusedCredentials(cfg)
 	closed := make(chan struct{})
 	// subscribed is set once Subscribe has returned: a confirmation before
 	// then would vouch for a subscription the server may not hold yet.
@@ -315,7 +323,7 @@ func Run(ctx context.Context, cfg Config) error {
 			epochs[i] = s.Epoch()
 		}
 		if err := nc.FlushTimeout(confirmTimeout); err != nil {
-			log.Warn("the subscription is not confirmed; session and task credentials stay refused", "err", err)
+			log.Warn("the subscription is not confirmed; "+refused+" stay refused", "err", err)
 			return
 		}
 		for i, s := range sets {
@@ -337,7 +345,7 @@ func Run(ctx context.Context, cfg Config) error {
 		nats.ConnectHandler(func(nc *nats.Conn) { go confirm(nc) }),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
 			disconnected(sets)
-			log.Warn("disconnected from the bus; every session credential is refused until the subscription is confirmed again", "err", err)
+			log.Warn("disconnected from the bus; "+refused+" are refused until the subscription is confirmed again", "err", err)
 		}),
 		nats.ReconnectHandler(func(nc *nats.Conn) {
 			// A reconnect without a disconnect callback still starts a
@@ -440,4 +448,16 @@ func Run(ctx context.Context, cfg Config) error {
 			}
 		}
 	}
+}
+
+// refusedCredentials names the credentials a gap refuses in a process
+// running cfg's halves, for its log lines.
+func refusedCredentials(cfg Config) string {
+	switch {
+	case cfg.SkipTask:
+		return "session credentials"
+	case cfg.SkipSession:
+		return "task credentials"
+	}
+	return "session and task credentials"
 }

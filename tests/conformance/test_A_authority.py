@@ -12275,10 +12275,6 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
         self.assertNotIn("Tier", body)
 
 
-if __name__ == "__main__":  # pragma: no cover
-    unittest.main()
-
-
 class A3TheTaskEndReaderRendersWithTaskSigning(unittest.TestCase):
     """The broker's task credential end reader renders whenever task signing is on.
 
@@ -12417,3 +12413,7 @@ class A3TheTaskEndReaderRendersWithTaskSigning(unittest.TestCase):
         body = h.go_function_body(self._src("credential_proxy_session_revocations.go"), "brokerBusIdentity")
         subscribe = re.search(r"\n\t\tsubscribe:\s*\[\]string\{(.*?)\n\t\t\}", body, re.DOTALL)
         self.assertEqual(["a2aSessionTurnEndSubject", "a2aScheduleReplyWildcard"], re.findall(r"\b(a2a\w+),", subscribe.group(1)))
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

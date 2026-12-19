@@ -48,8 +48,56 @@ func TestAHeartbeatAfterASilenceReanchorsTheHold(t *testing.T) {
 	if d.firstBeat.Load() != t3.UnixNano() {
 		t.Fatal("a beat after a silence did not anchor the hold again")
 	}
-	if !d.permitHeld(true, t3.Add(time.Second)) || d.permitHeld(true, t3.Add(permitHoldAfterFirstBeat)) {
+	if !d.permitHeld(true, t3.Add(time.Second)) {
 		t.Fatal("the hold does not run from the new anchor")
+	}
+	end := t3.Add(permitHoldAfterFirstBeat)
+	beatUntil(d, t3, end)
+	if d.permitHeld(true, end) {
+		t.Fatal("held past the new anchor's hold with heartbeats on time")
+	}
+}
+
+// beatUntil confirms a heartbeat every interval after from, up to and
+// including to.
+func beatUntil(d *Dispatcher, from, to time.Time) {
+	for at := from.Add(lib.SessionTurnEndHeartbeatInterval); !at.After(to); at = at.Add(lib.SessionTurnEndHeartbeatInterval) {
+		d.noteBeat(at)
+	}
+}
+
+// A permit task is held during a heartbeat silence longer than the stale
+// bound, before any heartbeat ends it: the revocation process would refuse
+// a credential minted then for its life. A silence inside the bound holds
+// nothing.
+func TestAPermitTaskIsHeldWhileTheHeartbeatIsSilent(t *testing.T) {
+	t.Parallel()
+	d := &Dispatcher{mint: func(taskcred.Claims) (string, error) { return "", nil }}
+	t0 := time.Unix(1_800_000_000, 0)
+	d.noteBeat(t0)
+	past := t0.Add(permitHoldAfterFirstBeat)
+	beatUntil(d, t0, past)
+	if d.firstBeat.Load() != t0.UnixNano() || d.permitHeld(true, past) {
+		t.Fatal("held past the hold with heartbeats on time")
+	}
+	past = time.Unix(0, d.lastBeat.Load())
+	if d.permitHeld(true, past.Add(lib.SessionTurnEndHeartbeatStale)) {
+		t.Fatal("held at the stale bound")
+	}
+	if !d.permitHeld(true, past.Add(lib.SessionTurnEndHeartbeatStale+time.Second)) {
+		t.Fatal("not held during a silence past the stale bound")
+	}
+	if d.permitHeld(false, past.Add(time.Hour)) {
+		t.Fatal("a task with no permit was held during a silence")
+	}
+	back := past.Add(lib.SessionTurnEndHeartbeatStale + time.Minute)
+	d.noteBeat(back)
+	if !d.permitHeld(true, back.Add(time.Second)) {
+		t.Fatal("after the silence the hold does not run from the new anchor")
+	}
+	beatUntil(d, back, back.Add(permitHoldAfterFirstBeat))
+	if d.permitHeld(true, back.Add(permitHoldAfterFirstBeat)) {
+		t.Fatal("held past the new anchor's hold with heartbeats on time")
 	}
 }
 
