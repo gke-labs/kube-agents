@@ -375,6 +375,64 @@ def test_a_sigterm_during_the_plant_removes_the_entry_and_stops_the_script(monke
     assert signal.getsignal(signal.SIGTERM) is before
 
 
+SOMEONE_ELSES = {"managed-by": "someone-else"}
+FOREIGN_ENTRY = {**TARGET_ENTRY, "ref": "main"}
+
+
+@pytest.mark.parametrize(
+    "configmap, namespace, fail",
+    [
+        # The list holds only the stack's entry: no other repository.
+        (_list(TARGET_ENTRY), None, ()),
+        (_list(TARGET_ENTRY), dict(OURS), ()),
+        ({KEY: "[]"}, None, ()),
+        ({KEY: '{"type":"github"}'}, dict(OURS), ()),
+        # A namespace that is not the stack's, with the stack's entry left by an earlier run.
+        (_list(OWN_ENTRY, TARGET_ENTRY), dict(SOMEONE_ELSES), ()),
+        (_list(OWN_ENTRY, TARGET_ENTRY), {}, ()),
+        # An entry for the target that is not the stack's, with the stack's namespace left by an earlier run.
+        (_list(OWN_ENTRY, FOREIGN_ENTRY), dict(OURS), ()),
+        # A read that fails: the list, then the namespace.
+        (_list(OWN_ENTRY, TARGET_ENTRY), dict(OURS), ("get",)),
+        (_list(OWN_ENTRY, TARGET_ENTRY), dict(OURS), ("get-namespace",)),
+        (_list(OWN_ENTRY, TARGET_ENTRY), dict(OURS), ("gcloud",)),
+    ],
+)
+def test_a_plant_refused_before_its_first_write_changes_nothing_and_runs_no_teardown(monkeypatch, configmap, namespace, fail):
+    host, clock = FakeHost(configmap=configmap, namespace=namespace, fail=fail), FakeClock()
+    before = (dict(host.configmap), None if namespace is None else dict(namespace))
+    _main_with(monkeypatch, host, clock)
+    assert plant.main(["plant.py", "plant"]) == 1
+    assert (host.configmap, host.namespace) == before
+    assert not {"patch", "exec"} & set(host.verbs()) and clock.sleeps == []
+    assert set(host.workload_verbs()) <= {"get"} and host.applied == []
+
+
+def test_a_plant_interrupted_before_its_first_write_runs_no_teardown(monkeypatch):
+    class InterruptedRead(FakeHost):
+        def workload_call(self, args, stdin):
+            raise KeyboardInterrupt
+
+    host, clock = InterruptedRead(configmap=_list(OWN_ENTRY, TARGET_ENTRY), namespace=dict(OURS)), FakeClock()
+    _main_with(monkeypatch, host, clock)
+    with pytest.raises(KeyboardInterrupt):
+        plant.main(["plant.py", "plant"])
+    assert host.entries() == [OWN_ENTRY, TARGET_ENTRY] and host.namespace == OURS
+    assert not {"patch", "exec"} & set(host.verbs()) and clock.sleeps == []
+
+
+@pytest.mark.parametrize("fail", [("patch",), ("apply-namespace",)])
+def test_a_plant_that_fails_at_or_after_its_first_write_still_tears_down(monkeypatch, fail):
+    # `patch`: the namespace and the Deployment are on, the registration is refused.
+    # `apply-namespace`: the first write itself is refused, after the leftover namespace was deleted.
+    host, clock = FakeHost(namespace=dict(OURS), fail=fail), FakeClock()
+    _main_with(monkeypatch, host, clock)
+    assert plant.main(["plant.py", "plant"]) == 1
+    assert host.namespace is None and host.configmap[KEY] == OWN_LIST
+    # The teardown ran to its end: both mounts read, then the broker's cache window.
+    assert "exec" in host.verbs() and clock.sleeps[-1] == plant.BROKER_CACHE_S
+
+
 def test_the_plant_creates_the_workload_whose_annotations_name_the_repository():
     host = FakeHost()
     _stack(host).plant()

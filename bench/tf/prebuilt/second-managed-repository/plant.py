@@ -67,7 +67,9 @@ plant:
 
 A failure after the first write runs teardown before the script exits:
 Terraform skips the destroy provisioner of a resource whose create failed. An
-interrupt or a SIGTERM during the plant runs it too, then stops the script.
+interrupt or a SIGTERM after the first write runs it too, then stops the
+script. A refusal, a failure or an interrupt before the first write runs no
+teardown: nothing was written, and what an earlier run left stays as it is.
 
 teardown: removes the stack's entry (the whole entry it writes: type and URL
 and no other field) and leaves every other entry in its place, waits for the
@@ -280,6 +282,9 @@ class Stack:
         self.sleep = sleep
         self.now = now
         self._kubeconfig_dir: str | None = None
+        # Whether `plant` reached its first write. Until it has, a failure
+        # has nothing to remove and `main` runs no teardown.
+        self.wrote = False
 
     def check_settings(self) -> None:
         missing = [name for name in REQUIRED_SETTINGS if not getattr(self.settings, name)]
@@ -541,6 +546,9 @@ class Stack:
         # Both refusals are read before the first write, so a refusal changes nothing.
         entries = self.check_registration()
         owner = self.check_namespace()
+        # Set before the write, not after: a write that failed part-way, or
+        # was interrupted, may still have landed.
+        self.wrote = True
         self.plant_workload(owner)
         self.register(entries)
 
@@ -579,12 +587,18 @@ def main(argv: list[str]) -> int:
         try:
             stack.plant()
         except Exception as exc:  # noqa: BLE001 -- reported, then cleaned up
-            log(f"ERROR: the plant failed: {exc}; removing what it wrote")
-            stack.teardown()
+            if stack.wrote:
+                log(f"ERROR: the plant failed: {exc}; removing what it wrote")
+                stack.teardown()
+            else:
+                log(f"ERROR: the plant failed before it wrote anything: {exc}; nothing is removed")
             return 1
         except BaseException:  # an interrupt or a SIGTERM: cleaned up, then raised again
-            log("ERROR: the plant was interrupted; removing what it wrote")
-            stack.teardown()
+            if stack.wrote:
+                log("ERROR: the plant was interrupted; removing what it wrote")
+                stack.teardown()
+            else:
+                log("ERROR: the plant was interrupted before it wrote anything; nothing is removed")
             raise
         return 0
     finally:
