@@ -24188,8 +24188,9 @@ FILL_FIELDS = ("action", "rationale", "risk")
 # already pass.
 RECORD_PENDING_TEXT = "pending: the parent fills this recommendation with audit_report.py fill"
 RECORD_REASON_CHARS = 300
-# A delegated cluster no usable record covered. Which result was meant for it
-# isn't known when its record is refused, so the refusals are logged apart.
+# A delegated cluster no usable record covered: its pair named no saved
+# result, or the result's record was refused. Each refusal's reason is
+# logged with the saved path it was read from.
 RECORD_MISSING_REASON = "no usable findings record came back from its child task"
 # A cluster `--record-file` names twice: neither result is used.
 RECORD_CONTESTED_TEXT = "--record-file names {cluster!r} more than once, so neither result was used"
@@ -24275,7 +24276,10 @@ def load_record_file(path: str, audit_id: str) -> dict:
 def _record_commands(clusters: list) -> dict[str, dict[str, str]]:
     """Each scope entry's command per check, by cluster name."""
     return {
-        str(e.get("name")): {str(c.get("check")): str(c.get("command") or "") for c in e.get("checks_run") or [] if isinstance(c, dict)}
+        str(e.get("name")): {
+            str(c.get("check")): str(c.get("command") or "")
+            for c in (e.get("checks_run") if isinstance(e.get("checks_run"), list) else []) if isinstance(c, dict)
+        }
         for e in clusters if isinstance(e, dict)
     }
 
@@ -24363,7 +24367,7 @@ def validate_record(record: dict, audit_id: str) -> None:
     document, its recommendations aside. A record with no scope entry carries
     only skipped clusters, or the parent's own parts, which `assemble` checks
     in the whole document."""
-    in_scope = {e.get("name") for e in record["clusters"] if isinstance(e, dict)}
+    in_scope = {e.get("name") for e in record["clusters"] if isinstance(e, dict) and isinstance(e.get("name"), str)}
     named: set[str] = set()
     for i, entry in enumerate(record["skipped"]):
         problem = _skipped_problem(entry, f"skipped[{i}]")
@@ -24387,7 +24391,7 @@ def validate_record(record: dict, audit_id: str) -> None:
         for part in RECORD_BOUND_PARTS:
             for i, entry in enumerate(record[part]):
                 cluster = entry.get("cluster") if isinstance(entry, dict) else None
-                if cluster not in in_scope:
+                if not isinstance(cluster, str) or cluster not in in_scope:
                     raise ValidationError(
                         f"{part}[{i}]: names cluster {str(cluster)[:80]!r}, which has no scope entry in this record; "
                         "a record's entries are for the cluster it covers"
@@ -24522,6 +24526,10 @@ def assemble_document(
                 validate_record(record, audit_id)
             except ValidationError as exc:
                 record, reason = None, f"the record is refused: {str(exc).splitlines()[0]}"
+            except (TypeError, ValueError, AttributeError):
+                # A shape validation did not foresee: the record is refused,
+                # and only its own cluster is lost, never the run.
+                record, reason = None, "the record is refused: a field has the wrong type"
         if record is not None:
             names = _record_clusters(record)
             if len(names) != 1:
@@ -24720,8 +24728,9 @@ def _redacted_candidate(finding: dict) -> dict:
 
 
 def _fit_item(finding: dict) -> dict | None:
-    """`finding`, or a copy with its evidence excerpt and then its impact cut
-    to fit the one-item cap, marked as cut. Its id, check, object and
+    """`finding`, or a copy with the longer of its evidence excerpt and its
+    impact cut, then the other if still needed, to fit the one-item cap,
+    marked as cut. Its id, check, object and
     severity are kept, so a long excerpt can't take a finding out of the
     record. None only when it can't fit with both cut to nothing."""
     over = _item_size(finding) - RECORD_ITEM_MAX_BYTES
@@ -24737,7 +24746,14 @@ def _fit_item(finding: dict) -> dict | None:
     over = _item_size(out) - RECORD_ITEM_MAX_BYTES
     if over <= 0:
         return out
-    for path in (("evidence", "excerpt"), ("impact",)):
+    def text_len(path: tuple[str, ...]) -> int:
+        holder = out.get(path[0]) if len(path) == 2 else out
+        value = holder.get(path[-1]) if isinstance(holder, dict) else None
+        return len(value.encode("utf-8")) if isinstance(value, str) else 0
+
+    # The longer field first, so a short excerpt isn't cut away when the
+    # impact alone is what overflows (the excerpt goes first on a tie).
+    for path in sorted((("evidence", "excerpt"), ("impact",)), key=lambda p: -text_len(p)):
         holder = out.get(path[0]) if len(path) == 2 else out
         key = path[-1]
         if isinstance(holder, dict) and isinstance(holder.get(key), str) and holder[key]:
@@ -24759,7 +24775,7 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
     A busy cluster's candidates can outgrow the sealed record's cap. Then the
     findings go in by severity until the next would pass it. A candidate over
     the one-item cap keeps its id, check, object and severity, with its
-    excerpt, then its impact, cut and marked (`_fit_item`); every finding left out
+    longer of its excerpt and impact cut first, and marked (`_fit_item`); every finding left out
     is counted, by check, in the scope entry's limitations, which `finish`
     publishes as a coverage gap. So the record always seals, and no candidate
     is lost without a count."""
@@ -24792,33 +24808,54 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
     findings = sorted(document["findings"], key=lambda f: SEVERITY_RANK.get(str(f.get("severity")), len(SEVERITIES)))
     left_out: dict[str, int] = {}
     left_out_severity: dict[str, int] = {}
+
+    def leave_out(finding: dict) -> None:
+        left_out[finding["check"]] = left_out.get(finding["check"], 0) + 1
+        severity = str(finding.get("severity") or "unrated")
+        left_out_severity[severity] = left_out_severity.get(severity, 0) + 1
+
     # Room for the limitation that counts what is left out.
     budget = RECORD_MAX_BYTES - RECORD_LEFT_OUT_RESERVE
+    base = out
     commands = _record_commands(out["clusters"])
+    kept: list[dict] = []
     for drafted in findings:
         finding = _fit_item(compact_record_finding(_redacted_candidate(drafted), commands))
         if finding is None:
-            left_out[drafted["check"]] = left_out.get(drafted["check"], 0) + 1
-            severity = str(drafted.get("severity") or "unrated")
-            left_out_severity[severity] = left_out_severity.get(severity, 0) + 1
+            leave_out(drafted)
             continue
         trial = add_record_item(out, "findings", finding)
         if _sealed_size(trial) > budget:
-            left_out[finding["check"]] = left_out.get(finding["check"], 0) + 1
-            severity = str(finding.get("severity") or "unrated")
-            left_out_severity[severity] = left_out_severity.get(severity, 0) + 1
+            leave_out(finding)
             continue
         out = trial
-    if left_out and out["clusters"]:
-        entry = out["clusters"][-1]
-        parts = [f"{n} {sev}" for sev, n in sorted(left_out_severity.items(),
-                                                     key=lambda kv: SEVERITY_RANK.get(kv[0], len(SEVERITIES)))]
-        note = RECORD_LEFT_OUT_TEXT.format(
-            by_severity=parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1],
-            checks=", ".join(f"{check} {n}" for check, n in sorted(left_out.items(), key=lambda kv: (-kv[1], kv[0]))),
-        )
-        entry["limitations"] = "; ".join(part for part in (str(entry.get("limitations") or "").strip(), note) if part)
-    return out
+        kept.append(finding)
+    # The note can outgrow its reserve (a scope entry near the cap, or many
+    # checks left out): the least severe kept findings then go too, each
+    # counted in the note, until the record fits. One that can't fit even
+    # with none kept is refused, never sealed without its count.
+    while True:
+        result = copy.deepcopy(out)
+        if left_out and result["clusters"]:
+            entry = result["clusters"][-1]
+            parts = [f"{n} {sev}" for sev, n in sorted(left_out_severity.items(),
+                                                         key=lambda kv: SEVERITY_RANK.get(kv[0], len(SEVERITIES)))]
+            note = RECORD_LEFT_OUT_TEXT.format(
+                by_severity=parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1],
+                checks=", ".join(f"{check} {n}" for check, n in sorted(left_out.items(), key=lambda kv: (-kv[1], kv[0]))),
+            )
+            entry["limitations"] = "; ".join(part for part in (str(entry.get("limitations") or "").strip(), note) if part)
+        if _sealed_size(result) <= RECORD_MAX_BYTES:
+            return result
+        if not kept:
+            raise ValidationError(
+                f"--from-manifest: {cluster[:80]!r}'s scope entry and the count of its findings left out are over the "
+                f"{RECORD_MAX_BYTES}-byte sealed record cap; no record is sealed"
+            )
+        leave_out(kept.pop())
+        out = base
+        for finding in kept:
+            out = add_record_item(out, "findings", finding)
 
 
 def handle_record(args: argparse.Namespace) -> None:
@@ -24920,7 +24957,7 @@ def handle_assemble(args: argparse.Namespace) -> None:
     more = args.listing_unavailable_more
     if more is not None and not unlisted:
         raise ValidationError("--listing-unavailable-more: only beside --listing-unavailable, for the projects the page folded")
-    if more is not None and more != "unknown" and not (more.isdigit() and int(more) > 0):
+    if more is not None and more != "unknown" and not re.fullmatch(r"[1-9][0-9]{0,9}", more):
         raise ValidationError(f"--listing-unavailable-more takes a positive count or `unknown`, not {more[:40]!r}")
     if not (pairs or args.manifest_file or unlisted):
         raise ValidationError(

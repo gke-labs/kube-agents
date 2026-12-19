@@ -463,6 +463,32 @@ class RecordsTest(unittest.TestCase):
 
     # review gaps
 
+    def test_a_malformed_record_is_refused_and_the_other_clusters_assemble(self):
+        # A digest-valid record whose fields have the wrong types (written by
+        # hand, not by `record --seal`) costs its own cluster, never the run.
+        good = "acme-prod/us-east1/prod-a"
+        good_result = self.child_result(good, [finding(good)])
+        for tag, bad, mutate in (
+            ("checks-run-not-a-list", "acme-prod/us-east1/prod-b", lambda body, name: body["clusters"][0].update(checks_run=1)),
+            ("name-not-a-string", "acme-prod/us-east1/prod-c", lambda body, name: body["clusters"][0].update(name=[name])),
+            ("finding-cluster-a-list", "acme-prod/us-east1/prod-d",
+             lambda body, name: body["findings"].append(finding(name) | {"cluster": [name]})),
+        ):
+            with self.subTest(tag):
+                body = audit_report.empty_record(AUDIT)
+                body["clusters"].append(scope(bad))
+                mutate(body, bad)
+                saved = self.dir / f"{tag}.txt"
+                saved.write_text(audit_report.RECORD_PREFIX + audit_report._record_canonical({**body, "digest": audit_report._record_digest(body)}))
+                (self.dir / "findings.json").unlink(missing_ok=True)
+                rc, out, err = self.assemble([(good, good_result), (bad, saved)])
+                self.assertEqual(rc, 0, err)
+                document = json.loads(out.read_text())
+                self.assertEqual([c["name"] for c in document["scope"]["clusters"]], [good])
+                self.assertEqual(len(document["findings"]), 1)
+                self.assertIn({"cluster": bad, "reason": audit_report.RECORD_MISSING_REASON}, document["scope"]["skipped"])
+                self.assertIn(f"{saved}: the record is refused", err)
+
     def test_a_result_with_two_record_lines_is_refused(self):
         saved = self.child_result("acme-prod/us-east1/prod-a")
         line = [l for l in saved.read_text().splitlines() if l.startswith(audit_report.RECORD_PREFIX)][0]
@@ -684,6 +710,14 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         names = [c["name"] for c in json.loads(out.read_text())["scope"]["clusters"]]
         self.assertEqual(names, ["acme-prod/us-east1/prod-a", "project/acme-dev"])
+
+    def test_the_folded_count_is_a_plain_positive_number_or_unknown(self):
+        for more in ("0", "00005", "²", "١", "-3", "12345678901", "1" * 5000):
+            with self.subTest(more=more[:12]):
+                rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(self.dir / "f.json"),
+                                           "--listing-unavailable", "acme-prod", "--listing-unavailable-more", more])
+                self.assertEqual(rc, 2, err)
+                self.assertIn("--listing-unavailable-more takes a positive count", err)
 
     def test_the_folded_projects_are_counted_in_the_gap(self):
         for more, want in (("40", "plus 40 more projects not listed by name"), ("unknown", "plus an unknown number of more projects")):
@@ -938,6 +972,54 @@ class RecordsTest(unittest.TestCase):
         document = {"audit": AUDIT, "scope": {"clusters": record["clusters"], "skipped": []}, "findings": record["findings"]}
         self.assertTrue(any("left out of this cluster's findings record" in g
                             for g in audit_report.coverage_gaps(audit_report._with_pending_recommendations(document))))
+
+    def test_a_left_out_note_past_its_reserve_drops_kept_findings_and_counts_them(self):
+        # A note longer than the room reserved for it pushes the record over
+        # the cap: the least severe kept ones go too, and the note's count
+        # includes them.
+        k = audit_report.RECORD_MAX_BYTES // (24 * 1024)
+        cands = self.candidates(30 * k, "netpol-missing", "minor") + self.candidates(10 * k, "cluster-admin-binding", "critical")
+        manifest = json.loads(self.child_manifest(candidates=cands).read_text())
+        name = "acme-prod/us-east1/prod-a"
+        long_note = audit_report.RECORD_LEFT_OUT_TEXT + " " + "n" * (audit_report.RECORD_LEFT_OUT_RESERVE + 1024)
+        with mock.patch.object(audit_report, "RECORD_LEFT_OUT_TEXT", long_note):
+            record = audit_report.record_from_manifest(audit_report.empty_record(AUDIT), manifest, name, AUDIT)
+        self.assertLessEqual(audit_report._sealed_size(record), audit_report.RECORD_MAX_BYTES)
+        audit_report.seal_record(record)
+        entry = record["clusters"][0]
+        self.assertEqual(len(record["findings"]) + self.left_out_count(entry), 40 * k)
+        kept_minor = sum(1 for f in record["findings"] if f["severity"] == "minor")
+        self.assertEqual(self.left_out_by_severity(entry), {"minor": 30 * k - kept_minor})
+        # The overflow cost kept findings, beyond what the reserved budget left out.
+        reserved = audit_report.record_from_manifest(audit_report.empty_record(AUDIT), manifest, name, AUDIT)
+        self.assertLess(len(record["findings"]), len(reserved["findings"]))
+
+    def test_a_scope_entry_that_cant_carry_its_left_out_count_is_refused(self):
+        # Nothing kept and the count still doesn't fit: refused with a reason,
+        # never looped and never sealed without the count.
+        name = "acme-prod/us-east1/prod-a"
+        bare = audit_report.record_from_manifest(audit_report.empty_record(AUDIT), json.loads(self.child_manifest().read_text()), name, AUDIT)
+        manifest = json.loads(self.child_manifest(candidates=self.candidates(3)).read_text())
+        cap = audit_report._sealed_size(bare) + 8
+        with mock.patch.object(audit_report, "RECORD_MAX_BYTES", cap), \
+                mock.patch.object(audit_report, "RECORD_LEFT_OUT_RESERVE", 0):
+            with self.assertRaisesRegex(audit_report.ValidationError, "count of its findings left out are over"):
+                audit_report.record_from_manifest(audit_report.empty_record(AUDIT), manifest, name, AUDIT)
+
+    def test_an_oversized_impact_is_cut_before_a_short_excerpt(self):
+        name = "acme-prod/us-east1/prod-a"
+        item = finding(name, recommendation=False)
+        item["evidence"]["excerpt"] = "short evidence line"
+        item["impact"] = "i" * (audit_report.RECORD_ITEM_MAX_BYTES + 1024)
+        fitted = audit_report._fit_item(item)
+        self.assertEqual(fitted["evidence"]["excerpt"], "short evidence line")
+        self.assertTrue(fitted["impact"].endswith(audit_report.RECORD_CUT_MARK))
+        self.assertLessEqual(audit_report._item_size(fitted), audit_report.RECORD_ITEM_MAX_BYTES)
+        # An oversized excerpt is still the one cut when it is the longer.
+        item["evidence"]["excerpt"], item["impact"] = item["impact"], "short impact"
+        fitted = audit_report._fit_item(item)
+        self.assertEqual(fitted["impact"], "short impact")
+        self.assertTrue(fitted["evidence"]["excerpt"].endswith(audit_report.RECORD_CUT_MARK))
 
     def test_hundreds_of_resources_on_one_check_still_seal_and_are_all_counted(self):
         rec = self.dir / "rec.json"
