@@ -431,12 +431,15 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(self.fill(out, fid)[0], 0)
         state_dir = self.dir / "state"
         state_dir.mkdir()
-        env = {**os.environ, "CREDENTIAL_PROXY_URL": "", "FLEET_AUDIT_REPORT_STORE": "",
-               no_live_kubectl.STATE_PATH_ENV: str(state_dir / gitops_workspace.MANAGED_REPOS_KEY),
-               "FLEET_AUDIT_SCRATCH_DIR": str(self.dir / "scratch"), "FLEET_AUDIT_GITOPS_ROOT": str(self.dir / "gitops"),
-               "FLEET_AUDIT_REPORTS_DIR": str(self.dir / "reports")}
+        # The guards reach the child only through the environment install()
+        # writes (a stand-in kubectl first on PATH, KUBECONFIG, credentials),
+        # so the child's env is built after it.
         guards = [no_live_kubectl.install(), no_live_google_auth.install()]
         try:
+            env = {**os.environ, "CREDENTIAL_PROXY_URL": "", "FLEET_AUDIT_REPORT_STORE": "",
+                   no_live_kubectl.STATE_PATH_ENV: str(state_dir / gitops_workspace.MANAGED_REPOS_KEY),
+                   "FLEET_AUDIT_SCRATCH_DIR": str(self.dir / "scratch"), "FLEET_AUDIT_GITOPS_ROOT": str(self.dir / "gitops"),
+                   "FLEET_AUDIT_REPORTS_DIR": str(self.dir / "reports")}
             proc = subprocess.run([sys.executable, str(Path(audit_report.__file__).resolve()), "finish", "--audit", AUDIT,
                                    "--findings-file", str(out), "--assembled", "--dry-run",
                                    "--no-collector-manifest", "the children recorded what they read"],
