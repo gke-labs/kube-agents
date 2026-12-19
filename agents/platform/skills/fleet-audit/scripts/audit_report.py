@@ -1000,6 +1000,8 @@ _KCC_OBJECT_KINDS: dict[str, tuple[str, ...]] = {
 #
 # The checks whose object is the cluster or a node pool itself, and the kind
 # the collector writes (`_cluster_object`, `NodePool/<pool>` in collect.py).
+# Only the Config Connector spellings are refused there, the ones a run has
+# written (12-19's canary); another kind is not yet.
 CLUSTER_OBJECT_CHECKS: dict[str, dict[str, str]] = {
     "compliance-audit": {
         "public-control-plane": "Cluster",
@@ -1007,9 +1009,11 @@ CLUSTER_OBJECT_CHECKS: dict[str, dict[str, str]] = {
         "legacy-metadata": "NodePool",
     },
 }
-# The checks that judge a workload (the collector's COMPLIANCE_WORKLOAD_KINDS,
-# or the owner it resolves), and the kinds that can't be one. Only a deny
-# list: a resolved owner can be any controller kind.
+# The checks that judge a workload, and the kinds that can't be one. The
+# collector writes only its COMPLIANCE_WORKLOAD_KINDS and drops owned Pods, but
+# the SOP has a hand-written finding name an owned Pod's owning controller, and
+# that can be any kind. So only a deny list, and `Cluster` is not on it: a
+# custom resource of that kind (CloudNativePG's) owns its Pods.
 WORKLOAD_OBJECT_CHECKS: dict[str, frozenset[str]] = {
     "compliance-audit": frozenset({
         "privileged-container",
@@ -1023,7 +1027,7 @@ WORKLOAD_OBJECT_CHECKS: dict[str, frozenset[str]] = {
 }
 # Folded as the id folds the kind (`_object_kind_segment`): lower case, every
 # separator one `-`. The namespace spellings are the join's own
-# (`NAMESPACE_KIND_SPELLINGS`), and the cluster and node pool take their plurals.
+# (`NAMESPACE_KIND_SPELLINGS`), and the node pool takes its plural.
 # The Config Connector spellings of the cluster and the node pool, singular and
 # plural (`containerclusters`, the resource name), folded: the one set both
 # rules below refuse.
@@ -1035,7 +1039,7 @@ NOT_A_WORKLOAD_KINDS = frozenset(
     {
         *NAMESPACE_KIND_SPELLINGS,
         "serviceaccount", "serviceaccounts", "sa",
-        "cluster", "clusters", "nodepool", "nodepools",
+        "nodepool", "nodepools",
         *(kind for kinds in KCC_RESPELLED_KINDS.values() for kind in kinds),
     }
 )
@@ -1054,7 +1058,7 @@ def object_respelling_error(audit_id: str, check: str, obj: str) -> str | None:
     folded = _id_segment(obj)
     name = folded[len(kind) + 1:] if folded.startswith(kind + "-") else ""
     want = CLUSTER_OBJECT_CHECKS.get(audit_id, {}).get(check)
-    if want is not None and kind in KCC_RESPELLED_KINDS[want]:
+    if want is not None and kind in KCC_RESPELLED_KINDS.get(want, frozenset()):
         return (
             f"{obj!r} names the {want.lower()} by its Config Connector kind; "
             f"{check!r} names it {want}/{name or '<name>'}, as the collector does. The object "

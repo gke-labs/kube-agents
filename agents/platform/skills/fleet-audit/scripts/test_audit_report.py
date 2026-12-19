@@ -2233,6 +2233,8 @@ class TestValidation(unittest.TestCase):
             # 2.12 names a Config Connector object by its own kind.
             ("kcc-object-wedged", "ContainerCluster/prod-us-east"),
             ("kcc-object-wedged", "ContainerNodePool/default-pool"),
+            # 2.22 too (collect.py writes `ContainerNodePool/<name>`).
+            ("kcc-kubelet-cfs-quota-drift", "ContainerNodePool/default-pool"),
         ):
             with self.subTest(check=check, obj=obj):
                 audit_report.validate_findings(make_doc(findings=[make_finding(check=check, namespace="", obj=obj)]), AUDIT)
@@ -2249,7 +2251,9 @@ class TestValidation(unittest.TestCase):
 
     def test_a_per_workload_check_on_a_workload_or_its_owner_passes(self):
         for obj in ("Deployment/checkout", "StatefulSet/platform-agent-shell", "DaemonSet/node-agent",
-                    "CronJob/nightly", "Pod/debug", "PlatformAgent/platform-agent"):
+                    "CronJob/nightly", "Pod/debug", "PlatformAgent/platform-agent",
+                    # The SOP names an owned Pod's owning controller; CloudNativePG's is a `Cluster`.
+                    "Cluster/pg-main"):
             with self.subTest(obj=obj):
                 audit_report.validate_findings(make_doc(findings=[make_finding(check="podsecurity-gaps", obj=obj)]), AUDIT)
 
@@ -2283,8 +2287,8 @@ class TestValidation(unittest.TestCase):
                 with self.assertRaises(audit_report.ValidationError):
                     audit_report.validate_findings(doc, AUDIT)
 
-    def test_a_per_workload_check_on_the_cluster_or_a_node_pool_is_refused(self):
-        for obj in ("Cluster/prod-us-east", "NodePool/default-pool"):
+    def test_a_per_workload_check_on_a_node_pool_is_refused(self):
+        for obj in ("NodePool/default-pool", "nodepools/default-pool"):
             with self.subTest(obj=obj):
                 doc = make_doc(findings=[make_finding(check="privileged-container", obj=obj)])
                 with self.assertRaisesRegex(audit_report.ValidationError, "is not a workload"):
