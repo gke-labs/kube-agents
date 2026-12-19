@@ -1668,7 +1668,7 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		// closed.
 		if source == TerminalFromExecutor {
 			now := time.Now().UTC()
-			rec.LastActivity = now
+			rec.touch(now)
 			rec.LastTaskActivity = now
 		}
 	} else if parent, ok := rec.TaskRefFor(taskID); ok && parent.StatusMsgID != "" {

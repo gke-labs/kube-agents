@@ -8363,6 +8363,35 @@ Mutation(
         "transcript",
     ),
     Mutation(
+        "A3-web-console-bus-peer-always",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\tif in == nil || in.Console == nil || in.Console.WebConsoleBus == nil || in.Console.WebConsoleBus.Instance == \"\" {\n\t\treturn networkingv1.NetworkPolicyPeer{}, false",
+         "\tif in == nil || in.Console == nil || in.Console.WebConsoleBus == nil {\n\t\treturn networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{\"app.kubernetes.io/name\": webConsolePodName}}}, true"),
+        "test_A3_the_web_console_peer_exists_only_with_the_switch_and_only_on_the_client_port",
+        "admit the web console always, since its identity's grants bound it "
+        "anyway -- every install then opens a network path into the bus for "
+        "any pod labelled web-console",
+    ),
+    Mutation(
+        "A3-web-console-door-takes-any-result",
+        "a2a/cmd/web-console/consoledoor.go",
+        ("\t\tcase f.Kind == consoleFrameKindResult && f.InReplyTo == messageID:\n",
+         "\t\tcase f.Kind == consoleFrameKindResult:\n"),
+        "test_A3_a_door_turn_ends_only_on_a_frame_that_names_its_own",
+        "take the first result frame on the reply subject, since the subject "
+        "is this turn's -- the gateway mirrors the conversation's output to "
+        "it, so an earlier turn's answer is shown as this one's",
+    ),
+    Mutation(
+        "A3-web-console-bus-peer-any-instance",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\t\t\"app.kubernetes.io/instance\": in.Console.WebConsoleBus.Instance,\n", ""),
+        "test_A3_the_web_console_peer_exists_only_with_the_switch_and_only_on_the_client_port",
+        "select the web console by name alone, since the release is the only "
+        "one -- another workload labelled web-console in the namespace then "
+        "reaches the bus",
+    ),
+    Mutation(
         "A3-console-reply-subject-any-segment",
         "a2a/lib/console_read.go",
         ("\t\tif (c < '0' || c > '9') && (c < 'a' || c > 'f') {", "\t\tif c == ' ' {"),
@@ -8431,6 +8460,16 @@ Mutation(
         "test_A3_a_report_page_never_names_a_creator_or_a_tier",
         "say who made a report, since it helps the reader -- the creator's "
         "pseudonym and tier then leave the gateway",
+    ),
+    Mutation(
+        "A3-console-owner-checked-after-the-touch",
+        "a2a/gateway/gateway.go",
+        ("\tif backend == consoleBackend {\n\t\thadOwner := rec.Owner != nil\n",
+         "\trec.touch(time.Now())\n\trec.LastUserMessage = rec.LastActivity\n\tif backend == consoleBackend {\n\t\thadOwner := rec.Owner != nil\n"),
+        "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
+        "touch the record as the turn arrives, since every turn is activity "
+        "-- a refused non-owner's frame then moves the owner's conversation "
+        "up the list and resets its idle clock",
     ),
     Mutation(
         "A3-console-owner-claimed-behind-a-parked-turn",

@@ -1151,6 +1151,86 @@ What a reviewer should weigh, stated without softening:
    from before the origin field is shown to no one. No answer names a creator or a tier. A page
    holds at most 20 reports, each cut to 6KiB, read newest first by when the record was last
    written, from at most 500 records; `more` says records were left unread.
+   **Amended 12/18 (#10221):** the route answers three things: the asker's own console
+   conversations, the report channels they may read (`scheduled`, `alerts`), and `chats`, an
+   install-wide metadata list of chat conversations. Anyone whose login token the gateway checks
+   gets the install's Slack, Google Chat, Discord and Teams conversations, whoever's, most
+   recently active first, at most 100 a page with `more`. A channel conversation's row has a
+   stable id (an HMAC of the conversation key under the install salt, so no channel, thread or
+   space id), the platform, the kind and its exact last activity, and no title for now (below).
+   Direct conversations (DMs, and group DMs an adapter placed as one) get no
+   rows of their own by default: each platform gets one `dm` row with an id fixed per platform,
+   their `count`, and the latest one's activity to the hour. Both are frozen once per UTC hour.
+   The first read of the hour computes them: the count is of direct conversations whose record
+   was created before the hour, and the time is the latest activity any of them had before it.
+   The record keeps when it was created and, once any activity update (a turn, an executor's
+   terminal relayed or healed, a trigger run) moves its last activity into a later hour, the
+   activity before that, so a DM active again this hour still gives its earlier time.
+   The gateway stores the result in the session-state bucket, keyed by platform and hour
+   (`console.chats-direct.<platform>.<YYYYMMDDHH>`, outside the `sessions.` keys every session
+   scan, watch and reap reads), with a create only the first writer wins. Every later read that
+   hour, on any replica and after a restart, serves the stored values, whatever happens to the
+   records: a DM deleted by `/new` or the idle prune, or a conversation a turn marks as a group
+   DM, changes the row only once the hour turns. The bucket has no per-message expiry, so the
+   hour's first write deletes that platform's keys older than the previous hour. A read that
+   cannot read or store the hour's values omits that platform's row, logs it, and answers the
+   rest; it never serves an unfrozen count. A poller learns nothing finer than the hour. A
+   record without those times (from
+   before this change, or rewritten by a gateway rolled back past it) counts, and gives no time;
+   when no counted record has activity before the hour, the row's `lastActivity` is the zero time
+   (`0001-01-01T00:00:00Z`). A conversation no adapter has placed, neither a channel nor known to be direct (one from before
+   this change with no turn since, or a Slack thread the message shortcut could not place), is
+   in no row and no count until a turn places it. The gateway's `aggregateDirectChats`
+   switch, on until that is decided, can list them one by one instead, each with an id that
+   changes daily and its time to the UTC day; such rows can still be followed from day to day by
+   their times. No row carries a key, a requester, a turn count or any text, and none can be
+   opened: `conversation` and `transcript` still take only a console conversation the
+   asker owns.
+
+   **Channel rows are listed without titles for now**, and no turn stores one: titles wait for a
+   design that confirms a channel's openness at read time. The open state the gateway reads off
+   its records rests on the newest evidence it holds, and evidence that is lost (a record deleted
+   or reaped, a turn delivered late) can leave a channel made private reading open. A title an
+   earlier build stored stays on its record, unlisted. The gateway's `titleOpenChannels` switch
+   holds titles off; everything in the rest of this item is the title machinery behind it, kept
+   and tested with titles on, and none of it runs while the switch is off. The places the
+   adapters read (below) are still recorded on each turn.
+
+   With titles on, the title is stored on the conversation's record from its first ask that started a task
+   (not a click or a message action), through the Slack thread title's sanitizer. An ask that the
+   answer scrubber touches gives no title, nor does one holding a long token of mixed case and
+   digits, every combining mark (nonspacing, spacing and enclosing) taken out first; a later
+   clean ask can title the conversation. Later
+   asks don't change a title; a record `/new` or the idle prune removes is titled again by its
+   next qualifying ask, and a conversation from before this change by its next qualifying ask
+   after the upgrade. Each adapter reads the conversation's place off the platform. A Slack
+   public channel and a Google Chat `SPACE` discoverable to the org-default audience
+   (`accessState` `DISCOVERABLE`, `audience` `audiences/default`, the organization's default
+   target audience, which an admin can narrow) are open, and titled. The Slack message shortcut
+   reads the place from `conversations.info`: open only where Slack says the channel is public,
+   dated when the gateway places the turn, since Slack answers for the time of the read; with no
+   answer, a `C…` channel is taken as private, dated by the shortcut's `action_ts`, and a `G…` one,
+   which may be a group DM, is left unplaced. A later turn's own placement replaces the
+   shortcut's guess: a turn read as a group DM clears a record's channel marks, and one read as a
+   channel clears its group DM mark. A Slack private channel,
+   any other Google Chat space, and every Teams and Discord channel (neither platform gives a
+   signal to build on) are untitled while the gateway's `titlePrivateChannels` switch is off, its
+   default until that is decided. A channel made private after a thread was titled keeps the
+   title on that thread's record, but it is not listed. A channel's state is the newest any of its threads' turns
+   reported, by when the platform says the turn was sent (a Slack `ts`, a Google Chat
+   `createTime`; the gateway's clock where there is none): a turn in a new thread of a channel
+   made private hides every older thread's title, and a turn delivered late reopens nothing.
+   `/new` on a thread whose last turn saw its channel private keeps that word and its time on a
+   fresh record, with no title and the route the next message would get; one that saw it open is
+   dropped as before, which can only close the channel. A thread that says
+   private with no time keeps the channel closed. So does a thread of the channel with no channel
+   mark that was active after the newest thread that saw it open: a gateway rolled back past this
+   change rewrites a record without its marks, and that thread's turn may have seen the channel
+   made private.
+   A channel with no turns since keeps its last known state until its records are reaped. A Slack
+   `im` or `mpim`, a Google Chat `DIRECT_MESSAGE` or `GROUP_CHAT`, a Teams personal or group chat,
+   a Discord DM, and anything an adapter can't place (a legacy Google Chat `ROOM`) never get one.
+
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
    steered into creating a pod with the product's label in the ingress gateway's namespace. That pod
