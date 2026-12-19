@@ -7416,7 +7416,7 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 	// Per-room /room storage (a2a/gateway/room_pvc.go, ensureRoomPVC) only
 	// calls Create on persistentvolumeclaims and handles AlreadyExists, so
 	// create is the only verb the gateway Role needs.
-	if strings.TrimSpace(os.Getenv(a2aRoomPVCSizeEnvVar)) != "" {
+	if a2aRoomPVCSize() != "" {
 		role.Rules = append(role.Rules, rbacv1.PolicyRule{
 			APIGroups: []string{""},
 			Resources: []string{"persistentvolumeclaims"},
@@ -7870,6 +7870,22 @@ func a2aGatewayProxyEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 // is always armed (a2aConsoleDoorEnvVar), so a gateway with none of those
 // configured starts on the console door alone: every install renders it
 // at one replica.
+// a2aRoomPVCSize returns the configured A2A_ROOM_PVC_SIZE when it is a
+// positive Kubernetes quantity, or "" (logging the reason on an invalid value)
+// so a typo on the operator never forwards a crash-looping value to gateways.
+func a2aRoomPVCSize() string {
+	raw := strings.TrimSpace(os.Getenv(a2aRoomPVCSizeEnvVar))
+	if raw == "" {
+		return ""
+	}
+	qty, err := resource.ParseQuantity(raw)
+	if err != nil || qty.Sign() <= 0 {
+		logf.Log.WithName("a2a-room-pvc").Info("ignoring invalid A2A_ROOM_PVC_SIZE; expected a positive Kubernetes quantity", "value", raw, "err", err)
+		return ""
+	}
+	return raw
+}
+
 func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deployment {
 	name := a2aGatewayName(agent)
 	leaseEnv := a2aGatewayLeaseEnv(agent)
@@ -8330,7 +8346,7 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	env = append(env, tierIdentityEnv(agent)...)
 	env = append(env, clusterViewEnv...)
 	env = append(env, a2aTargetAllowlistEnv(agent)...)
-	if roomPVCSize := strings.TrimSpace(os.Getenv(a2aRoomPVCSizeEnvVar)); roomPVCSize != "" {
+	if roomPVCSize := a2aRoomPVCSize(); roomPVCSize != "" {
 		env = append(env, corev1.EnvVar{Name: a2aRoomPVCSizeEnvVar, Value: roomPVCSize})
 	}
 	env = append(env, a2aTierMembershipEnv(agent)...)

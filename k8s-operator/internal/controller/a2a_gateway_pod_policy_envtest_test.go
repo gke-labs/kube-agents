@@ -417,6 +417,23 @@ func TestTheGatewayPodPolicyHoldsGatewayPodsToTheSessionShape(t *testing.T) {
 	if err := other.Create(ctx, asOther); err == nil || !strings.Contains(err.Error(), "api-key of other-inference-key-a2a-session") {
 		t.Errorf("another gateway reading %s: %v, want refused for other-inference-key-a2a-session", gatewaySessionKeySecret, err)
 	}
+	// Room PVCs follow the requester's name too: another install's gateway may
+	// not mount this install's `<agent>-room-*` PVC.
+	otherRoomPVC := sessionPod("other-room-pvc", func(p *corev1.Pod) {
+		p.Spec.ServiceAccountName = "other-a2a-session"
+		withSessionKey(func(s *corev1.SecretKeySelector) { s.Name = "other-inference-key-a2a-session" })(p)
+		p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{
+			Name: "room",
+			VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+					ClaimName: gatewayPodPolicyAgent + "-room-0123456789ab",
+				},
+			},
+		})
+	})
+	if err := other.Create(ctx, otherRoomPVC); err == nil || !strings.Contains(err.Error(), "other-room-*") {
+		t.Errorf("another gateway mounting %s-room PVC: %v, want refused for other-room-*", gatewayPodPolicyAgent, err)
+	}
 
 	// Not selected: the same out-of-shape pod from an identity that is not a gateway.
 	if err := admin.Create(ctx, sessionPod("admin", func(p *corev1.Pod) { p.Spec.ServiceAccountName = gatewayPodPolicyAgent })); err != nil {

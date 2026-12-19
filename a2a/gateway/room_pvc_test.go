@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,7 +91,7 @@ func TestSpawnCreatesAndMountsPerRoomPVC(t *testing.T) {
 	if len(pvcs.Items) != 1 {
 		t.Fatalf("got %d PVCs for two threads in the same room, want 1", len(pvcs.Items))
 	}
-	wantPVC := roomPVCName("slack:C01OPS001")
+	wantPVC := roomPVCName("agent", "slack:C01OPS001")
 	pvc := pvcs.Items[0]
 	if pvc.Name != wantPVC {
 		t.Fatalf("PVC name = %q, want %q", pvc.Name, wantPVC)
@@ -169,5 +170,20 @@ func TestWarmPoolDisabledWithRoomPVC(t *testing.T) {
 	}
 	if warmClaimEligible(&cfg, rec) {
 		t.Fatalf("warmClaimEligible() = true with RoomPVCSize set, want false")
+	}
+}
+
+func TestAgentNameForConfigAndRoomPVCName(t *testing.T) {
+	if got := agentNameForConfig(&Config{OwnerDeployment: "alpha-a2a-gateway", SessionServiceAccount: "beta-a2a-session"}); got != "alpha" {
+		t.Fatalf("agentNameForConfig(OwnerDeployment) = %q, want alpha", got)
+	}
+	if got := agentNameForConfig(&Config{SessionServiceAccount: "beta-a2a-session"}); got != "beta" {
+		t.Fatalf("agentNameForConfig(SessionServiceAccount) = %q, want beta", got)
+	}
+	if got := agentNameForConfig(&Config{}); got != "" {
+		t.Fatalf("agentNameForConfig(empty) = %q, want empty", got)
+	}
+	if got := roomPVCName("alpha", "slack:C01OPS001"); !strings.HasPrefix(got, "alpha-room-") {
+		t.Fatalf("roomPVCName(alpha, ...) = %q, want prefix alpha-room-", got)
 	}
 }

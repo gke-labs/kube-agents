@@ -1228,7 +1228,7 @@
         {
           "name": "room",
           "persistentVolumeClaim": {
-            "claimName": "room-044660e205ff"
+            "claimName": "pa-room-044660e205ff"
           }
         }
       ],

@@ -21,6 +21,19 @@ func TestRoomPVCEnvAndRoleComeFromOperatorEnvironment(t *testing.T) {
 		}
 	}
 
+	for _, bad := range []string{"1GB", "0", "-1Gi", "false"} {
+		t.Setenv(a2aRoomPVCSizeEnvVar, bad)
+		if got := buildA2AGatewayRole(agent); hasPVCRule(got.Rules) {
+			t.Fatalf("buildA2AGatewayRole unexpectedly granted PVC rule when %s=%q", a2aRoomPVCSizeEnvVar, bad)
+		}
+		badDep := buildA2AGatewayDeployment(agent)
+		for _, e := range badDep.Spec.Template.Spec.Containers[0].Env {
+			if e.Name == a2aRoomPVCSizeEnvVar {
+				t.Fatalf("gateway env unexpectedly set %s=%q for invalid operator value %q", a2aRoomPVCSizeEnvVar, e.Value, bad)
+			}
+		}
+	}
+
 	t.Setenv(a2aRoomPVCSizeEnvVar, "1Gi")
 	if got := buildA2AGatewayRole(agent); !hasPVCRule(got.Rules) {
 		t.Fatalf("buildA2AGatewayRole missing PVC rule when %s=1Gi", a2aRoomPVCSizeEnvVar)

@@ -15,16 +15,18 @@ import (
 )
 
 const (
-	roomMountPath     = "/room"
-	roomVolumeName    = "room"
-	envRoomDir        = "A2A_ROOM_DIR"
-	roomPVCPrefix     = "room-"
-	roomPVCHashBytes  = 6
-	roomPVCLabelKey   = "kubeagents.x-k8s.io/room-pvc"
-	roomPVCLabelValue = "true"
-	threadSeparator   = "/"
-	gchatThreadInfix  = "/threads/"
-	teamsMsgInfix     = ";messageid="
+	roomMountPath           = "/room"
+	roomVolumeName          = "room"
+	envRoomDir              = "A2A_ROOM_DIR"
+	roomPVCPrefix           = "room-"
+	roomPVCHashBytes        = 6
+	roomPVCLabelKey         = "kubeagents.x-k8s.io/room-pvc"
+	roomPVCLabelValue       = "true"
+	gatewayDeploymentSuffix = "-a2a-gateway"
+	sessionAccountSuffix    = "-a2a-session"
+	threadSeparator         = "/"
+	gchatThreadInfix        = "/threads/"
+	teamsMsgInfix           = ";messageid="
 )
 
 // roomKeyForConversation maps a thread-level conversation key (e.g.
@@ -56,10 +58,30 @@ func roomKeyForConversation(conv string) string {
 	}
 }
 
-// roomPVCName returns a deterministic RFC 1123 PVC name for roomKey.
-func roomPVCName(roomKey string) string {
+// agentNameForConfig derives the PlatformAgent name from the gateway's own
+// Deployment (<agent>-a2a-gateway) or session ServiceAccount
+// (<agent>-a2a-session) so per-room PVCs are scoped to one install.
+func agentNameForConfig(cfg *Config) string {
+	if cfg == nil {
+		return ""
+	}
+	if name, ok := strings.CutSuffix(cfg.OwnerDeployment, gatewayDeploymentSuffix); ok && name != "" {
+		return name
+	}
+	if name, ok := strings.CutSuffix(cfg.SessionServiceAccount, sessionAccountSuffix); ok && name != "" {
+		return name
+	}
+	return ""
+}
+
+// roomPVCName returns a deterministic RFC 1123 PVC name for agent and roomKey.
+func roomPVCName(agent, roomKey string) string {
 	sum := sha256.Sum256([]byte(roomKey))
-	return roomPVCPrefix + hex.EncodeToString(sum[:roomPVCHashBytes])
+	base := roomPVCPrefix + hex.EncodeToString(sum[:roomPVCHashBytes])
+	if agent == "" {
+		return base
+	}
+	return agent + "-" + base
 }
 
 // ensureRoomPVC creates the per-room ReadWriteOnce PVC if it does not already
@@ -69,7 +91,7 @@ func (s *podSpawner) ensureRoomPVC(ctx context.Context, roomKey string) (string,
 	if err != nil || qty.Sign() <= 0 {
 		return "", fmt.Errorf("invalid %s %q: %w", envRoomPVCSize, s.cfg.RoomPVCSize, err)
 	}
-	name := roomPVCName(roomKey)
+	name := roomPVCName(agentNameForConfig(s.cfg), roomKey)
 	var owners []metav1.OwnerReference
 	if s.owner != nil {
 		owners = []metav1.OwnerReference{*s.owner}
@@ -104,7 +126,7 @@ func (s *podSpawner) attachRoomPVC(pod *corev1.Pod, rec *SessionRecord, warm boo
 	if s.cfg.RoomPVCSize == "" || warm || rec == nil || rec.Key == "" {
 		return
 	}
-	claimName := roomPVCName(roomKeyForConversation(rec.Key))
+	claimName := roomPVCName(agentNameForConfig(s.cfg), roomKeyForConversation(rec.Key))
 	if pod.Spec.SecurityContext == nil {
 		pod.Spec.SecurityContext = &corev1.PodSecurityContext{}
 	}
