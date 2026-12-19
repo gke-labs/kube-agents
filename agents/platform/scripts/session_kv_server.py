@@ -25,6 +25,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
@@ -43,6 +44,7 @@ import chat_notify
 import clean_merges
 import dial_state
 import findings_key
+import untrusted_text
 from fix_recipes import registry as fix_recipes_registry
 import cron_schedule
 import findings_nudge_card
@@ -581,9 +583,9 @@ _INCIDENT_BRANCH_UNSAFE_RE = re.compile(r"[^a-z0-9-]+")
 # exact words, and no other report template uses them, so a report that keeps
 # them is read the same way by all three and one that drops them by none.
 TRIAGE_OPEN_PR_MARKER = "is being opened automatically"
-# What an event payload's missing fields read as. `_triage_task_body` and
-# `_build_agent_query` inline the same values; the pull-request card names
-# them so the three cards for one incident describe it the same way.
+# What an event payload's missing fields read as. `_event_prompt_fields` applies
+# them for every event prompt and card, so the three cards for one incident
+# describe it the same way.
 TRIAGE_DEFAULT_REASON = "Unknown"
 TRIAGE_DEFAULT_NAMESPACE = "default"
 TRIAGE_DEFAULT_KIND = "Pod"
@@ -3032,6 +3034,9 @@ def _remind_fix_pull_request(session_id: str, workload: str, reason: str, url: s
     platform, chat_id, thread_id = _lookup_session_routing(session_id)
     if not (platform and thread_id) or not _claim_fix_pull_request_reminder(session_id):
         return
+    # The workload and reason are the Event's own data, and the reminder can
+    # reach a model when a member quotes it in a reply, so both are defanged.
+    workload, reason = _defang_event_field(workload), _defang_event_field(reason)
     message = f"`{workload}` is still failing ({reason}). The fix is waiting for review: {url}"
     if _send_to_chat(platform, message, chat_id, thread_id, timeout=FIX_PR_REMINDER_SEND_TIMEOUT_S) is None:
         logger.warning(f"Could not remind session {session_id}'s thread that {url} is waiting for review")
@@ -4114,6 +4119,81 @@ def _create_gateway_session(api_url: str, session_id: str, headers: Dict[str, st
         return _gateway_failure(exc, turn_sent=False)
 
 
+# The event triage prompts' defang (#10644). An event's object path, reason
+# and message are written by whoever wrote the Event, so each reaches the
+# prompts below as one line of data: invisible and control characters
+# stripped (untrusted_text.strip_unsafe), the shared prompt tokens blunted
+# (untrusted_text.LLM_PROMPT_DELIMITER_TOKENS), and a backtick, tab or line
+# break replaced with DRIFT_DEFANG_PLACEHOLDER, as _defang_drift_field does,
+# a run of three or more hyphens shortened to two and the words "task body"
+# blunted, so no value can spell the copy-verbatim markers
+# (--- BEGIN/END ... TASK BODY ---) that bound the card body;
+# then cut. The field cap is room for a Kubernetes name (253 characters).
+EVENT_FIELD_MAX_CHARS = 256
+EVENT_MESSAGE_MAX_CHARS = 2048
+_EVENT_PROMPT_TOKENS = tuple(
+    (re.compile(pattern, re.IGNORECASE), replacement)
+    for pattern, replacement in untrusted_text.LLM_PROMPT_DELIMITER_TOKENS
+)
+_EVENT_UNSAFE_CHARS_RE = re.compile(r"[`\r\n\t]")
+# Dash-like characters (Unicode Pd, the minus sign, the small hyphen-minus)
+# fold to "-" first, so a run spelled with en or em dashes, or with spaces
+# between, is caught too; and the marker's own words are blunted, so no value
+# spells a marker whatever it is bounded by.
+_EVENT_EXTRA_DASHES = frozenset("\u2212\ufe63")
+
+
+def _fold_event_dashes(text: str) -> str:
+    """Map every dash-like character (Unicode Pd, the minus signs) to "-"."""
+    return "".join(
+        "-" if ch in _EVENT_EXTRA_DASHES or unicodedata.category(ch) == "Pd" else ch for ch in text
+    )
+
+
+_EVENT_MARKER_DASHES_RE = re.compile(r"-(?:\s*-){2,}")
+_EVENT_MARKER_WORDS_RE = re.compile(r"task[\W_]*body", re.IGNORECASE)
+
+
+def _defang_event_field(value: Any, max_chars: int = EVENT_FIELD_MAX_CHARS) -> str:
+    """One Event-supplied value made safe to put on a prompt line of its own."""
+    text = "" if value is None else str(value)
+    text = unicodedata.normalize("NFKC", untrusted_text.strip_unsafe(text))
+    for pattern, replacement in _EVENT_PROMPT_TOKENS:
+        text = pattern.sub(replacement, text)
+    text = _EVENT_UNSAFE_CHARS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, text)
+    text = _fold_event_dashes(text)
+    text = _EVENT_MARKER_DASHES_RE.sub("--", text)
+    text = _EVENT_MARKER_WORDS_RE.sub("task-body", text)
+    if len(text) > max_chars:
+        text = text[:max_chars] + "…"
+    return text
+
+
+class _EventPromptFields(NamedTuple):
+    """The Event's fields as the triage prompts quote them, each defanged."""
+
+    reason: str
+    namespace: str
+    kind: str
+    name: str
+    message: str
+
+    @property
+    def object_ref(self) -> str:
+        return f"{self.namespace}/{self.kind}/{self.name}"
+
+
+def _event_prompt_fields(payload: Dict[str, Any]) -> _EventPromptFields:
+    """The event payload's reason, object and message for a triage prompt."""
+    return _EventPromptFields(
+        reason=_defang_event_field(payload.get("reason") or TRIAGE_DEFAULT_REASON),
+        namespace=_defang_event_field(payload.get("namespace") or TRIAGE_DEFAULT_NAMESPACE),
+        kind=_defang_event_field(payload.get("kind_of_object") or payload.get("kindOfObject") or TRIAGE_DEFAULT_KIND),
+        name=_defang_event_field(payload.get("name") or ""),
+        message=_defang_event_field(payload.get("message") or "", EVENT_MESSAGE_MAX_CHARS),
+    )
+
+
 def _triage_task_body(payload: Dict[str, Any], open_pull_request: bool = False) -> str:
     """The kanban card body the front door files for the failing cluster's agent.
 
@@ -4220,11 +4300,10 @@ def _triage_task_body(payload: Dict[str, Any], open_pull_request: bool = False) 
     expression's literals as the template, and a conditional inside it would put
     both arms into one exemplar.
     """
-    event_reason = payload.get("reason") or "Unknown"
-    namespace = payload.get("namespace") or "default"
-    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or "Pod"
-    object_name = payload.get("name") or ""
-    message = payload.get("message") or ""
+    event = _event_prompt_fields(payload)
+    event_reason, message = event.reason, event.message
+    # The cluster and project are stamped by the watcher from its own
+    # configuration, not read off the Event, so they are left as sent.
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "platform-agent-host")
     # The watcher stamps the cluster's own project on the event; with a scope declared
     # (docs/designs/multi-project-scope.md) that is not always the project this pod runs
@@ -4234,7 +4313,7 @@ def _triage_task_body(payload: Dict[str, Any], open_pull_request: bool = False) 
     workloads_project_query = f"?project={gcp_project}" if gcp_project else ""
     logs_project_query = f";project={gcp_project}" if gcp_project else ""
     last_seen = _hhmm_utc(payload.get("last_seen")) or "a few minutes ago"
-    object_ref = f"{namespace}/{object_kind}/{object_name}"
+    object_ref = event.object_ref
     single_authorize, single_authorize_note, lettered_authorize = _triage_authorize_clauses(open_pull_request)
     who_acts = _triage_who_acts(open_pull_request)
 
@@ -4705,10 +4784,8 @@ def _triage_pr_task_body(payload: Dict[str, Any], session_id: str) -> str:
     whole of the deduplication: ``submit-suggestion prepare`` hands back the open
     pull request for a branch that already has one.
     """
-    event_reason = payload.get("reason") or TRIAGE_DEFAULT_REASON
-    namespace = payload.get("namespace") or TRIAGE_DEFAULT_NAMESPACE
-    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or TRIAGE_DEFAULT_KIND
-    object_name = payload.get("name") or ""
+    event = _event_prompt_fields(payload)
+    event_reason, namespace, object_kind, object_name = event.reason, event.namespace, event.kind, event.name
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", TRIAGE_FALLBACK_CLUSTER)
     branch = _incident_branch(session_id, payload)
 
@@ -4794,10 +4871,10 @@ def _build_agent_query(payload: Dict[str, Any], session_id: str = "", open_pull_
     if _incident_triage_opens_pull_request() if open_pull_request is None else open_pull_request:
         return _build_agent_query_with_pull_request(payload, session_id)
 
-    event_reason = payload.get("reason") or "Unknown"
-    namespace = payload.get("namespace") or "default"
-    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or "Pod"
-    object_name = payload.get("name") or ""
+    event = _event_prompt_fields(payload)
+    event_reason, namespace, object_kind, object_name = event.reason, event.namespace, event.kind, event.name
+    # The cluster is the watcher's configured name, not Event data, so unlike
+    # the fields above it is left as sent.
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "platform-agent-host")
 
     return (
@@ -4841,10 +4918,8 @@ def _build_agent_query_with_pull_request(payload: Dict[str, Any], session_id: st
     alert's thread. The rules are the default's, with rules 2 and 3 rewritten
     for two cards: the second card is the only extra card this turn may file.
     """
-    event_reason = payload.get("reason") or TRIAGE_DEFAULT_REASON
-    namespace = payload.get("namespace") or TRIAGE_DEFAULT_NAMESPACE
-    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or TRIAGE_DEFAULT_KIND
-    object_name = payload.get("name") or ""
+    event = _event_prompt_fields(payload)
+    event_reason, namespace, object_kind, object_name = event.reason, event.namespace, event.kind, event.name
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", TRIAGE_FALLBACK_CLUSTER)
     incident = f"{namespace}/{object_kind}/{object_name} ({event_reason}) on {cluster_name}"
 
@@ -4974,8 +5049,8 @@ def _defang_drift_field(value: Any) -> str:
 
     This is the drift path's own defence and touches nothing the event path
     executes -- `inject_message` dispatches on `kind` before either renderer
-    runs. The event path has the same exposure with a different threat model
-    and is not changed here.
+    runs. The event prompts have their own, wider helper,
+    `_defang_event_field`.
 
     The blast radius if it is bypassed is bounded by what the two agents can
     do: the front door's only tool is `kanban_create` and the Cluster Agent is
@@ -9837,7 +9912,16 @@ def _event_alert_fields(
     label written `*Critical:*` therefore arrives italic, which is the opposite
     of the emphasis intended. `**Critical:**` is what becomes bold. (`_..._` is
     italic in both, so the second line needs no change.)
+
+    The Event's fields are defanged (`_defang_event_field`): the alert can reach
+    a model when a member quotes it in a reply. A line break in the message
+    becomes " / " first, so a multi-line kubelet message still reads as one line.
     """
+    clean_reason = _defang_event_field(clean_reason)
+    namespace = _defang_event_field(namespace)
+    clean_name = _defang_event_field(clean_name)
+    clean_msg = _defang_event_field(
+        " / ".join(line.strip() for line in clean_msg.splitlines() if line.strip()), EVENT_MESSAGE_MAX_CHARS)
     alert_msg = (
         f"{severity_emoji} **{severity_label}:** {clean_reason} `{namespace}/{clean_name}` — {clean_msg}\n"
         f"🌱 _Digging down to the root cause..._"
@@ -9947,10 +10031,16 @@ def _followup_message(session_id: str, payload: Dict[str, Any], now: Optional[da
     silence is all the watcher knows. The object comes from the payload: the
     watcher binds it on the entry when the alert goes out, and sends a
     follow-up for no entry that lacks it."""
-    namespace = payload.get("namespace") or ""
-    name = payload.get("name") or ""
+    # The object and reason are the Event's own data, and the line can land as
+    # a comment on the alert's card, where the card's next worker reads it, so
+    # they are defanged as the triage prompts' are. The cluster is the
+    # watcher's configured name, not Event data, so it is left as sent.
+    namespace = _defang_event_field(payload.get("namespace") or "")
+    name = _defang_event_field(payload.get("name") or "")
     cluster = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "")
-    reason = payload.get("reason") or "warning"
+    # Labelled before the defang, as the alert's reason is: the label spaces out
+    # CamelCase, which could otherwise spell a prompt token the defang let by.
+    reason = _defang_event_field(clean_reason_label(str(payload.get("reason") or "warning")))
     subject = f"`{namespace}/{name}`" if namespace and name else (f"`{name}`" if name else "the object")
     where = f" on `{cluster}`" if cluster else ""
     since = _hhmm_utc(payload.get("last_seen"))
@@ -9968,7 +10058,7 @@ def _followup_message(session_id: str, payload: Dict[str, Any], now: Optional[da
     first_text = f" (first at {first}{seen})" if first else ""
     head = f"{FOLLOWUP_EMOJI} **Quiet since {since}:**" if since else f"{FOLLOWUP_EMOJI} **Quiet:**"
     return (
-        f"{head} no new `{clean_reason_label(reason)}` events from {subject}{where}{quiet_for}{first_text}. "
+        f"{head} no new `{reason}` events from {subject}{where}{quiet_for}{first_text}. "
         "Read off events alone: the object was not re-read, so a recovered pod and a deleted one look the same. "
         "The triage above says what was true when it was written."
     )
