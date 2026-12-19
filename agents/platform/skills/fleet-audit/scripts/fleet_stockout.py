@@ -83,6 +83,7 @@ import argparse
 import functools
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -7033,7 +7034,9 @@ NO_CLUSTER_TARGET_REASON = (
 
 
 def _canonical(value: object) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    # allow_nan=False: NaN and Infinity aren't JSON, and a record holding one
+    # is refused (`_refuse_constant`), never sealed.
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
 
 
 def record_digest(body: dict) -> str:
@@ -7231,7 +7234,13 @@ def _is_int(value: object) -> bool:
 
 
 def _is_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _refuse_constant(name: str) -> object:
+    """`json.loads`'s parse_constant for a record: NaN, Infinity and
+    -Infinity aren't JSON, so a record holding one is refused."""
+    raise ValueError(f"the record holds {name}, which is not JSON")
 
 
 # The type of each Config Connector field a record's entry carries.
@@ -7250,14 +7259,15 @@ def parse_record(text: str) -> tuple[dict | None, str, str]:
     if len(text) > RECORD_MAX_CHARS:
         return None, "", "the record is longer than a child's result can carry"
     try:
-        body = json.loads(text)
+        body = json.loads(text, parse_constant=_refuse_constant)
     except (ValueError, RecursionError):
         return None, "", "the record is not JSON"
     if not isinstance(body, dict):
         return None, "", "the record is not a JSON object"
     target = body.get("target")
     claimed = target if isinstance(target, str) and RECORD_TARGET.match(target) else ""
-    if body.get("kind") != CLUSTER_RECORD_KIND or body.get("version") != CLUSTER_RECORD_VERSION:
+    # `type(...) is int`: true and 1.0 both equal 1, and neither is version 1.
+    if body.get("kind") != CLUSTER_RECORD_KIND or type(body.get("version")) is not int or body["version"] != CLUSTER_RECORD_VERSION:
         return None, claimed, "the record is not a version-1 fleet-stockout cluster record"
     if set(body) != RECORD_KEYS | {"digest"}:
         return None, claimed, "the record's keys are not a cluster record's"
@@ -7307,7 +7317,8 @@ def _entry_problem(entry: object, claimed: str, project: str, location: str) -> 
         if key in entry and not isinstance(entry[key], bool):
             return f"the record's entry has a {key} that is not true or false"
     outcome = entry.get("outcome")
-    if outcome not in RECORD_OUTCOMES:
+    # isinstance first: a list or object isn't hashable, and `in` a set would raise.
+    if not (isinstance(outcome, str) and outcome in RECORD_OUTCOMES):
         return "the record's entry has an outcome the collector doesn't give"
     if outcome != COLLECTED_OUTCOME:
         if set(entry) - RECORD_NOT_COLLECTED_ENTRY_KEYS or not isinstance(entry.get("error"), str):
@@ -7321,7 +7332,7 @@ def _entry_problem(entry: object, claimed: str, project: str, location: str) -> 
     if not _dicts(candidates) or not _dicts(commands):
         return "the record's entry has candidates or commands that are not lists of objects"
     for c in candidates:
-        if c.get("check") not in IMPACT or set(c) - RECORD_CANDIDATE_KEYS:
+        if not (isinstance(c.get("check"), str) and c["check"] in IMPACT) or set(c) - RECORD_CANDIDATE_KEYS:
             return "the record's entry has a candidate for no check of this audit"
         if not all(isinstance(c.get(k), str) for k in ("namespace", "object", "severity", "excerpt")):
             return "the record's entry has a candidate whose fields are not text"
@@ -7334,16 +7345,20 @@ def _entry_problem(entry: object, claimed: str, project: str, location: str) -> 
     written: set[str] = set()
     for cmd in commands:
         if RECORD_SAME_AS_KEY in cmd:
-            if set(cmd) != {"check", RECORD_SAME_AS_KEY} or not isinstance(cmd["check"], str) or cmd[RECORD_SAME_AS_KEY] not in written:
+            same_as = cmd[RECORD_SAME_AS_KEY]
+            if set(cmd) != {"check", RECORD_SAME_AS_KEY} or not isinstance(cmd["check"], str) or not (isinstance(same_as, str) and same_as in written):
                 return "the record's entry names a command it does not hold"
             continue
-        if set(cmd) - RECORD_COMMAND_KEYS or not (isinstance(cmd.get("check"), str) and isinstance(cmd.get("command"), str) and _is_int(cmd.get("rc"))):
+        if set(cmd) != RECORD_COMMAND_KEYS:
             return "the record's entry has a command that is not the collector's shape"
+        if not (isinstance(cmd["check"], str) and isinstance(cmd["command"], str) and _is_int(cmd["rc"])
+                and _is_number(cmd["duration_s"]) and isinstance(cmd["output_sha256"], str)):
+            return "the record's entry has a command with a value of the wrong type"
         written.add(cmd["check"])
     if "limitations" in entry and not isinstance(entry["limitations"], str):
         return "the record's entry has limitations that are not text"
     for key in ("checks_not_applicable", "checks_unevaluated"):
-        if key in entry and not (_dicts(entry[key]) and all(isinstance(d.get("check"), str) and isinstance(d.get("reason"), str) for d in entry[key])):
+        if key in entry and not (_dicts(entry[key]) and all(set(d) == {"check", "reason"} and isinstance(d["check"], str) and isinstance(d["reason"], str) for d in entry[key])):
             return f"the record's entry has a {key} that is not a list of checks with reasons"
     if RESERVED_POOLS_KEY in entry and (problem := _reserved_pools_problem(entry[RESERVED_POOLS_KEY])):
         return problem
@@ -7535,8 +7550,23 @@ def merge_records(
     `dr_region` or `knowledge_dir` asks for it. The clusters are ordered by
     project, location and name, and nothing in the digested part names when
     the merge ran, so two merges of the same records digest the same in any
-    order."""
+    order.
+
+    A declared scope with no project to sweep (the flags missing on a
+    sandbox that declares one, or only `--scope-unread`) is refused before
+    anything is merged, with the error the sweep's `get_target_projects`
+    raises: the manifest's top-level `error` and no clusters."""
     started_at = time.strftime(MANIFEST_TIMESTAMP_FORMAT, time.gmtime())
+    if declared_scope.declared and not declared_scope.projects:
+        return {
+            "version": MANIFEST_VERSION,
+            "checks_revision": CHECKS_REVISION,
+            "audit": AUDIT_ID,
+            "started_at": started_at,
+            "finished_at": time.strftime(MANIFEST_TIMESTAMP_FORMAT, time.gmtime()),
+            "error": declared_scope.empty_error(),
+            "clusters": [],
+        }
     good: dict[str, dict] = {}
     refused: dict[str, str] = {}
     # In the order the parent gave them; sorted below.
@@ -7559,6 +7589,10 @@ def merge_records(
             body, claimed, reason = parse_record(lines[0])
         except RecursionError:
             body, claimed, reason = None, "", "the record nests deeper than the merge reads"
+        except (TypeError, ValueError) as exc:
+            # A value of a type no check above expected: that cluster's gap,
+            # never the whole merge's.
+            body, claimed, reason = None, "", f"the record holds a value the merge can't read ({type(exc).__name__})"
         if body is None:
             refused[target] = reason
             if _claims_project_reads(lines[0]):
@@ -7577,10 +7611,16 @@ def merge_records(
     # that is the scope; without one the merge cannot know it, so every owner
     # project a record names counts as swept, and one whose reservations no
     # child read leaves its comparison unevaluated, never "outside the run".
-    scoped = declared_scope.projects is not None
+    # Scoped is the sweep's own predicate: a declared, non-empty project list
+    # (an empty one was refused above).
+    scoped = bool(declared_scope.projects)
     swept = frozenset(targets_by_project) | frozenset(declared_scope.projects or ())
     if not scoped:
         swept |= _owners_named(good.values())
+    # A declared project the install could not read (--scope-unread) is inside
+    # the fleet, its reservations unread: a pool's or class's comparison with
+    # one it owns is unevaluated, not "outside the run".
+    swept |= frozenset(p for p, _ in declared_scope.unread if p != fleet_scope_args.UNRESOLVED_SCOPE_ROW)
 
     cluster_rows: list[tuple[str, dict]] = []
     project_entries: list[dict] = []
@@ -7653,14 +7693,24 @@ def merge_records(
         "started_at": started_at,
         "finished_at": time.strftime(MANIFEST_TIMESTAMP_FORMAT, time.gmtime()),
     }
-    if not good:
+    if not seen:
+        manifest["error"] = "no child record to merge"
+    elif not any(body["entry"] is not None for body in good.values()):
+        # As the sweep fails when no project's cluster listing could be read:
+        # no child held a cluster entry, so nothing was read anywhere. One
+        # cluster quoted, the rest counted.
+        first = sorted(seen, key=_target_sort_key)[0]
         manifest["error"] = (
-            f"no cluster could be read: {len(refused)} child record(s) were refused or missing"
-            if refused else "no child record to merge"
+            f"no cluster could be read: {len(seen)} delegated cluster(s) were refused, missing or held no "
+            f"entry; first, {first}: {refused[first] if first in refused else good[first]['error']}"
         )
+    # The run's own row, as the sweep's discovery row: without a declared
+    # scope the merge read only its records' projects; with one, the declared
+    # projects it could not read (`DeclaredScope.note`).
+    discovery_error = NO_DECLARED_SCOPE_ERROR if not scoped else declared_scope.note()
     discovery_entries = (
-        [{"name": UNENUMERATED_PROJECTS_TARGET, "project": "", "location": "global", "outcome": GATE_FAILED_OUTCOME, "error": NO_DECLARED_SCOPE_ERROR}]
-        if not scoped
+        [{"name": UNENUMERATED_PROJECTS_TARGET, "project": "", "location": "global", "outcome": GATE_FAILED_OUTCOME, "error": discovery_error[:ERROR_EXCERPT_CHARS]}]
+        if discovery_error
         else []
     )
     manifest["clusters"] = cluster_entries + project_entries + discovery_entries

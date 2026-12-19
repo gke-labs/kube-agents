@@ -10237,9 +10237,6 @@ class SharedReservationConsumerSideTest(unittest.TestCase):
         self.assertIn("a consumer project names it as", section)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 # --------------------------------------------------------------------------- #
 # Profile work: a cluster child's record and the parent's merge (#10268)
@@ -10933,3 +10930,203 @@ class MergedManifestPrecheckTest(unittest.TestCase):
         merged["clusters"] = [e for e in merged["clusters"] if not e["name"].startswith("project/")]
         self.assertIsNone(manifest_delta.manifest_findings_changed_reason(merged))
         self.assertEqual(self.precheck(merged), (False, manifest_delta.VERDICT_UNCHANGED))
+
+
+class MergeReviewFindingsTest(unittest.TestCase):
+    """The merge refuses what the sweep refuses, carries the declared scope's
+    unread projects as the sweep does, and refuses a malformed record as its
+    cluster's gap, never the whole merge's."""
+
+    SLUG = "reservation-mismatch-risk"
+
+    def setUp(self):
+        os.environ.pop("KUBEAGENTS_SCOPE_DECLARED", None)
+        self.addCleanup(fs.declared_scope.set, None, None)
+
+    def one_cluster(self):
+        return SplitFleet({"acme": [{"name": "c1", "location": "us-central1", "status": "RUNNING"}]})
+
+    def main_rc(self, results, flags=()):
+        with TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            args = []
+            for target, text in results:
+                path = Path(tmp) / target.replace("/", "_")
+                path.write_text(text)
+                args.append(f"{target}={path}")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = fs.main(["--merge-records", *args, *flags])
+        return rc, json.loads(out.getvalue())
+
+    def assert_refused_as_the_sweep(self, fleet, results):
+        merged = fs.merge_records(results)
+        self.assertEqual(merged["error"], fs.declared_scope.empty_error())
+        self.assertEqual(merged["clusters"], [])
+        self.assertEqual(merged["error"], fleet.sweep()["error"])
+        return merged
+
+    def test_a_sandbox_that_declares_a_scope_with_no_flag_is_refused_as_the_sweep_refuses(self):
+        fleet = self.one_cluster()
+        results = fleet.results()
+        with patch.dict(os.environ, {"KUBEAGENTS_SCOPE_DECLARED": "true"}):
+            fs.declared_scope.set(None, None)
+            self.assertTrue(fs.declared_scope.args_missing)
+            self.assertEqual(fs.declared_scope.projects, [])
+            merged = self.assert_refused_as_the_sweep(fleet, results)
+            self.assertEqual(merged["error"], fs.fleet_scope_args.DECLARED_SCOPE_ARGS_MISSING_ERROR)
+            rc, printed = self.main_rc(results)
+        self.assertEqual(rc, 1)
+        self.assertEqual(printed["error"], fs.fleet_scope_args.DECLARED_SCOPE_ARGS_MISSING_ERROR)
+
+    def test_only_scope_unread_is_refused_as_the_sweep_refuses(self):
+        fleet = self.one_cluster()
+        results = fleet.results()
+        fs.declared_scope.set(None, "beta=permission_denied")
+        self.assertEqual(fs.declared_scope.projects, [])
+        merged = self.assert_refused_as_the_sweep(fleet, results)
+        self.assertIn("beta (permission_denied)", merged["error"])
+        rc, printed = self.main_rc(results, ["--scope-unread", "beta=permission_denied"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(printed["error"], merged["error"])
+
+    def test_scope_projects_with_scope_unread_carries_the_unread_project_s_gap(self):
+        """acme is swept; beta, declared but unread, owns the reservation
+        acme's pool names. The run's row names beta as the sweep's does, and
+        the pool's comparison is unevaluated, not filed as outside the run."""
+        fleet = SplitFleet(
+            {"acme": [{"name": "c1", "location": "us-central1", "status": "RUNNING", "nodePools": [reserved_node_pool("p", "projects/beta/reservations/r9")]}]},
+            reservations={"acme": [split_reservation("r-own", "us-central1-a", in_use="20")]},
+        )
+        results = fleet.results()
+        fs.declared_scope.set("acme", "beta=permission_denied")
+        sweep = by_name(fleet.sweep())
+        merged_manifest = fs.merge_records(results)
+        self.assertNotIn("error", merged_manifest)
+        merged = by_name(merged_manifest)
+        row = merged[fs.UNENUMERATED_PROJECTS_TARGET]
+        self.assertEqual(row, sweep[fs.UNENUMERATED_PROJECTS_TARGET])
+        self.assertEqual((row["outcome"], row["error"]), ("gate-failed", fs.declared_scope.note()))
+        self.assertIn("beta (permission_denied)", row["error"])
+        self.assertNotIn("project/beta", merged)
+        cluster = merged["acme/us-central1/c1"]
+        self.assertNotIn("NodePool/p", {c["object"] for c in cluster["candidates"] if c["check"] == self.SLUG})
+        [reason] = [e["reason"] for e in cluster["checks_unevaluated"] if e["check"] == self.SLUG]
+        self.assertIn("p (project beta)", reason)
+        # Scoped: the no-scope reason is not on the project.
+        [reason] = [e["reason"] for e in merged["project/acme"]["checks_unevaluated"] if e["check"] == self.SLUG]
+        self.assertEqual(reason, fs.CLUSTER_SET_UNCONFIRMED_REASON.format(project="acme"))
+        # Every declared project read: no row.
+        fs.declared_scope.set("acme", None)
+        self.assertNotIn(fs.UNENUMERATED_PROJECTS_TARGET, by_name(fs.merge_records(results)))
+
+    def test_no_child_holding_a_cluster_entry_is_the_manifest_s_error(self):
+        fleet = self.one_cluster()
+        results = [
+            (t, f"Done.\n{fs.seal_record(fleet.record(t, project_reads=t.endswith('gone')))}\n")
+            for t in ("acme/us-central1/gone", "acme/us-east1/gone2")
+        ]
+        merged = fs.merge_records(results)
+        self.assertTrue(merged["error"].startswith("no cluster could be read: 2 delegated cluster(s)"), merged["error"])
+        self.assertIn("first, acme/us-central1/gone: `clusters list --project acme` did not return us-central1/gone", merged["error"])
+        rc, printed = self.main_rc(results)
+        self.assertEqual(rc, 1)
+        self.assertEqual(printed["error"], merged["error"])
+        # One child with its cluster's entry is a run.
+        rc, printed = self.main_rc([*results, *fleet.results()])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("error", printed)
+
+    def resealed_merge(self, change):
+        """The merge of a two-cluster fleet with c1's record changed and
+        resealed: c1's row and c2's, beside c2's row from a clean merge."""
+        fleet = SplitFleet({"acme": [
+            {"name": "c1", "location": "us-central1", "status": "RUNNING", "nodePools": [reserved_node_pool("res-missing", "no-such")]},
+            {"name": "c2", "location": "us-east1", "status": "RUNNING"},
+        ]}, log_entries={"c1": [RESERVATION_NOT_FOUND_ENTRY]})
+        results = dict(fleet.results())
+        clean = by_name(fs.merge_records(list(results.items())))
+        body = json.loads(fs.record_lines(results["acme/us-central1/c1"])[0])
+        del body["digest"]
+        change(body)
+        results["acme/us-central1/c1"] = fs.seal_record(body)
+        merged = by_name(fs.merge_records(list(results.items())))
+        return merged["acme/us-central1/c1"], merged["acme/us-east1/c2"], clean["acme/us-east1/c2"]
+
+    def test_an_unhashable_value_is_its_cluster_s_gap(self):
+        def same_as(b):
+            first = next(c for c in b["entry"]["commands"] if fs.RECORD_SAME_AS_KEY not in c)
+            b["entry"]["commands"].append({"check": "x", fs.RECORD_SAME_AS_KEY: [first["check"]]})
+
+        cases = {
+            "outcome": lambda b: b["entry"].update(outcome=[]),
+            "candidate check": lambda b: b["entry"]["candidates"].append({"check": {}, "namespace": "", "object": "x", "severity": "major", "excerpt": "x"}),
+            "same_as": same_as,
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                c1, c2, clean_c2 = self.resealed_merge(change)
+                self.assertEqual(c1["outcome"], "gate-failed")
+                self.assertEqual(c2, clean_c2)
+
+    def test_a_type_error_anywhere_in_parsing_is_its_cluster_s_gap(self):
+        fleet = SplitFleet({"acme": [
+            {"name": "c1", "location": "us-central1", "status": "RUNNING"},
+            {"name": "c2", "location": "us-east1", "status": "RUNNING"},
+        ]})
+        results = fleet.results()
+        real = fs._record_shape_problem
+
+        def shape(body, claimed):
+            if claimed == "acme/us-central1/c1":
+                raise TypeError("unhashable type: 'list'")
+            return real(body, claimed)
+
+        with patch.object(fs, "_record_shape_problem", side_effect=shape):
+            merged = by_name(fs.merge_records(results))
+        self.assertEqual(merged["acme/us-central1/c1"]["outcome"], "gate-failed")
+        self.assertIn("TypeError", merged["acme/us-central1/c1"]["error"])
+        self.assertEqual(merged["acme/us-east1/c2"]["outcome"], "collected")
+
+    def test_each_shape_gap_is_refused(self):
+        def command(b):
+            return next(c for c in b["entry"]["commands"] if fs.RECORD_SAME_AS_KEY not in c)
+
+        cases = {
+            "command key more": lambda b: command(b).update(extra=1),
+            "command key less": lambda b: command(b).pop("duration_s"),
+            "command duration text": lambda b: command(b).update(duration_s="1"),
+            "command duration bool": lambda b: command(b).update(duration_s=True),
+            "command digest not text": lambda b: command(b).update(output_sha256=7),
+            "unevaluated key more": lambda b: b["entry"].update(checks_unevaluated=[{"check": "x", "reason": "y", "extra": 1}]),
+            "not applicable key less": lambda b: b["entry"].update(checks_not_applicable=[{"check": "x"}]),
+            "version true": lambda b: b.update(version=True),
+            "version float": lambda b: b.update(version=1.0),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                c1, c2, clean_c2 = self.resealed_merge(change)
+                self.assertEqual(c1["outcome"], "gate-failed")
+                self.assertEqual(c2, clean_c2)
+
+    def test_nan_and_infinity_are_refused(self):
+        fleet = self.one_cluster()
+        body = fleet.record("acme/us-central1/c1", project_reads=True)
+        with self.assertRaises(ValueError):
+            fs.seal_record({**body, "listing_error": float("nan")})
+        self.assertFalse(fs._is_number(float("inf")))
+        self.assertFalse(fs._is_number(float("nan")))
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            sealed = json.loads(fs.seal_record(body)[len(fs.CLUSTER_RECORD_PREFIX):])
+            text = json.dumps(sealed).replace(
+                f'"duration_s": {json.dumps(sealed["project_reads"]["reservations"]["duration_s"])}',
+                f'"duration_s": {constant}', 1,
+            )
+            self.assertIn(constant, text)
+            with self.subTest(constant):
+                self.assertEqual(fs.parse_record(text), (None, "", "the record is not JSON"))
+                merged = by_name(fs.merge_records([("acme/us-central1/c1", fs.CLUSTER_RECORD_PREFIX + text)]))
+                self.assertEqual(merged["acme/us-central1/c1"]["outcome"], "gate-failed")
+
+
+if __name__ == "__main__":
+    unittest.main()
