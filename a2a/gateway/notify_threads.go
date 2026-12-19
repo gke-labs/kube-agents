@@ -195,8 +195,9 @@ func (g *Gateway) threadDeliveryRefusal(ctx context.Context, source string, d li
 // again here, since it can change between the submission and the post, and
 // a thread outside the channel the route posts into now is never posted.
 // SCHEDULE_THREADS is not read: the thread is d's, not the day's.
-func (g *Gateway) postThreadDelivery(ctx context.Context, reporter homeReporter, home string, d lib.ScheduleDelivery, report ScheduledReport) (homePost, error) {
-	logArgs := []any{"jobKey", report.JobKey, "taskId", report.TaskID, "platform", d.Platform, "chatId", d.ChatID}
+// correlationID is the run's task's, for the log lines.
+func (g *Gateway) postThreadDelivery(ctx context.Context, reporter homeReporter, home string, d lib.ScheduleDelivery, report ScheduledReport, correlationID string) (homePost, error) {
+	logArgs := []any{"jobKey", report.JobKey, lib.LogKeyTask, report.TaskID, correlationAttr(correlationID), "platform", d.Platform, "chatId", d.ChatID}
 	if reporter.Backend() != d.Platform || home != d.ChatID {
 		return homePost{}, fmt.Errorf("the home channel is no longer the thread delivery's %s %s", d.Platform, d.ChatID)
 	}
@@ -204,7 +205,12 @@ func (g *Gateway) postThreadDelivery(ctx context.Context, reporter homeReporter,
 	if !ok {
 		return homePost{}, errors.New("the thread delivery's thread is not a thread of the home channel")
 	}
-	post, err := reporter.postHomeReport(ctx, home, thread, report.Text, report.Chat)
+	// The post is kept for the relay with the incident source of the run
+	// that posted report, as a chat delivery's is (reportRoute.post): the
+	// alert runs' own for an alert route's run. Its stored incident row has
+	// the delivery's own source below, which is never the alert runs'
+	// (lib.ValidIncidentSource).
+	post, err := reporter.postHomeReport(ctx, home, thread, report.Text, report.Chat, postedIncidentSource(report))
 	if err != nil {
 		return homePost{}, err
 	}

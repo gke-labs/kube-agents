@@ -68,6 +68,7 @@ func captureConsoleFrames(t *testing.T, url string) func() [][]byte {
 // address is a parameter name, not a confirm: the gateway's half is pinned
 // in the gateway package.
 func TestNoToolPublishesAConfirm(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	runFakeGateway(t, url, js, gatewayScenario{finish: true})
 	frames := captureConsoleFrames(t, url)
@@ -156,6 +157,7 @@ func TestNoToolPublishesAConfirm(t *testing.T) {
 // refuses a kind of any value, in any letter case the gateway would read,
 // and any field outside the message id, text and turn address.
 func TestConsoleFrameRefusesAConfirm(t *testing.T) {
+	t.Parallel()
 	for _, frame := range []string{
 		`{"messageId":"m","text":"go","kind":"confirm"}`,
 		`{"messageId":"m","text":"go","Kind":"confirm"}`,

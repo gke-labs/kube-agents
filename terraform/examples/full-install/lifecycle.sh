@@ -562,12 +562,19 @@ state_number_attr() {
 # node_pool block repeats the whole node_config. state show prints the nested
 # blocks after the attributes, sorted, so the first node_config block is the
 # resource's own.
+#
+# The output is read whole before it is filtered, as load_state reads the
+# state list: awk exits at its first match, and a terraform piped straight
+# into it and still writing dies of SIGPIPE, which `set -o pipefail` turns
+# into the exit of the whole run. A state show that fails still returns its
+# own status.
 node_config_attr() {
-  terraform state show -no-color "$1" 2>/dev/null |
-    awk -v attr="$2" '
-      /^ *node_config \{/ { in_block = 1; next }
-      in_block && $1 == attr && $2 == "=" { gsub(/"/, "", $3); print $3; exit }
-    '
+  local shown
+  shown=$(terraform state show -no-color "$1" 2>/dev/null) || return
+  awk -v attr="$2" '
+    /^ *node_config \{/ { in_block = 1; next }
+    in_block && $1 == attr && $2 == "=" { gsub(/"/, "", $3); print $3; exit }
+  ' <<<"$shown"
 }
 
 # terraform import configures every provider, and the helm provider here is built

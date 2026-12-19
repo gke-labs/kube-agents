@@ -16,6 +16,17 @@ func renderGatewayPod(agent *agentv1alpha1.PlatformAgent) corev1.PodSpec {
 	return buildPodTemplateSpec(agent, "h", "h", "h", "h", nil, renderOptions{}).Spec
 }
 
+// testStagerImage is an operator image by digest, as SetStagerImage records it.
+const testStagerImage = "registry.example/k8s-operator@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// renderStagedGatewayPod is the gateway pod staging one plugin with the
+// stager, the shape that adds the stager's init container and volume.
+func renderStagedGatewayPod(agent *agentv1alpha1.PlatformAgent) corev1.PodSpec {
+	plugin := pluginVolumeTestPlugin("x", agent.Name)
+	return buildPodTemplateSpec(agent, "h", "h", "h", "h", []*agentv1alpha1.AgentPlugin{plugin},
+		renderOptions{imageVolumeSupported: false, stagerImage: testStagerImage}).Spec
+}
+
 // gatewayVolumeGuarded reports whether a CR volume under name is refused and
 // stripped by one of the reservations the gateway pod has.
 func gatewayVolumeGuarded(agent *agentv1alpha1.PlatformAgent, name string) bool {
@@ -34,7 +45,11 @@ func TestEveryGatewayVolumeNameIsReserved(t *testing.T) {
 	// rendered under only one of them is still checked against the classifier.
 	rendered := map[string]bool{}
 	for shape, tc := range scheduleDestinationsAgents() {
-		for _, v := range renderGatewayPod(tc.agent).Volumes {
+		for _, v := range slices.Concat(renderGatewayPod(tc.agent).Volumes, renderStagedGatewayPod(tc.agent).Volumes) {
+			// A plugin's own volume has its own reservation (platformagent_plugin_volume_names.go).
+			if strings.HasPrefix(v.Name, pluginVolumeNamePrefix) {
+				continue
+			}
 			rendered[v.Name] = true
 			if !gatewayVolumeGuarded(tc.agent, v.Name) {
 				t.Errorf("%s: the gateway pod renders volume %q with no reservation: add it to platformagent_gateway_volume_names.go", shape, v.Name)
@@ -47,8 +62,37 @@ func TestEveryGatewayVolumeNameIsReserved(t *testing.T) {
 			}
 		}
 	}
+	// The Hermes cron yield list renders only while the switch is in effect,
+	// which none of the shapes above is; its name is reserved from the moment
+	// the switch is set, before it takes effect, so a CR volume can't be
+	// admitted then and clash later.
+	for _, tc := range []struct {
+		shape            string
+		agent            *agentv1alpha1.PlatformAgent
+		reserved, render bool
+	}{
+		{"hermesCron unset", hermesCronAgent("", 0), false, false},
+		{"hermesCron Enabled", hermesCronAgent("Enabled", 0), false, false},
+		{"hermesCron Disabled, not yet in effect", hermesCronAgent(hermesCronOff, 0), true, false},
+		{"hermesCron Disabled, in effect", hermesCronAgent(hermesCronOff, 3), true, true},
+	} {
+		renders := false
+		for _, v := range renderGatewayPod(tc.agent).Volumes {
+			rendered[v.Name] = true
+			renders = renders || v.Name == hermesCronYieldVolumeName
+			if !gatewayVolumeGuarded(tc.agent, v.Name) {
+				t.Errorf("%s: the gateway pod renders volume %q with no reservation: add it to platformagent_gateway_volume_names.go", tc.shape, v.Name)
+			}
+		}
+		if renders != tc.render {
+			t.Errorf("%s: the pod renders %q = %v, want %v", tc.shape, hermesCronYieldVolumeName, renders, tc.render)
+		}
+		if got := GatewayVolumeNameReserved(tc.agent, hermesCronYieldVolumeName); got != tc.reserved {
+			t.Errorf("%s: %q reserved = %v, want %v", tc.shape, hermesCronYieldVolumeName, got, tc.reserved)
+		}
+	}
 	listed := slices.Concat(gatewayPublicVolumeNames, gatewaySingleContainerVolumeNames, gatewayExecutorVolumeNames,
-		[]string{homeChannelProjectionVolumeName, scheduleDestinationsVolumeName})
+		[]string{homeChannelProjectionVolumeName, scheduleDestinationsVolumeName, hermesCronYieldVolumeName})
 	for _, name := range listed {
 		if !rendered[name] {
 			t.Errorf("volume %q is reserved but the gateway pod does not render it", name)

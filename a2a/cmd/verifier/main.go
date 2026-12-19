@@ -86,6 +86,16 @@ func run() int {
 		return 1
 	}
 
+	// The public keys an entry's signature is checked against (#9150). A
+	// list that does not parse is a start failure, not an empty list: an
+	// empty list refuses every signed entry, which would look like a
+	// gateway fault rather than this pod's.
+	keys, err := capability.ParseEntryKeys(os.Getenv(capability.EnvSigningPublicKeys))
+	if err != nil {
+		log.Error(capability.EnvSigningPublicKeys, "err", err)
+		return 1
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// The install's Tier resources, rendered by the operator (#3659).
@@ -153,7 +163,7 @@ func run() int {
 	go guard.watch(ctx, log, js, capBucketCheckInterval)
 
 	svc := &capability.Service{
-		Resolver: &capability.Resolver{Store: guardedStore{Store: store, guard: guard}},
+		Resolver: &capability.Resolver{Store: guardedStore{Store: store, guard: guard}, Keys: keys},
 		Log:      log,
 	}
 	// Handlers run under a context of their own, deliberately not the signal
@@ -176,7 +186,7 @@ func run() int {
 		return 1
 	}
 	log.Info("verifying", "subject", capability.VerifySubscribe, "queue", capability.VerifyQueue,
-		"bucket", capability.Bucket)
+		"bucket", capability.Bucket, "signing_keys", keys.Len())
 	serving.Store(true)
 
 	select {

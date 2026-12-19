@@ -1,0 +1,2 @@
+change: "a built-in schedule's run that stores no report leaves a Warning event"
+meets: "Installs that enable `profiles.fleetAudit`. A run the gateway records `Failed` for storing no report now also leaves a Warning event on its AgentSchedule: `RunStoredNoReport` for reason `no-stored-report`, or `RunHadNoClusterInScope` for `no-cluster-in-scope`. Alerting that watches Warning events sees them. Status is unchanged. An older operator leaves no event."

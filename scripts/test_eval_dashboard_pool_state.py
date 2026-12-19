@@ -206,6 +206,7 @@ class OneProject(ScanHarness):
         # reds no leased run, so a 403 on the project is the change's.
         self.assertTrue(pool_state.passes_leases("gke/host-otel-scope"))
         self.assertTrue(pool_state.passes_leases(verifier.FINDING_COMPUTE_SWEEPER_MISSING))
+        self.assertTrue(pool_state.passes_leases("iam/nightly-runner/missing/network-planter-role"))
         self.assertTrue(pool_state.passes_leases("iam/platform-gsa/missing/calendar-mode-advice-role"))
         self.assertFalse(pool_state.passes_leases(FINDING))
         self.assertFalse(pool_state.passes_leases("gke/cluster/seeded-b"))
@@ -226,6 +227,8 @@ class OneProject(ScanHarness):
                 FINDING,
                 "gke/host-otel-scope",
                 verifier.FINDING_COMPUTE_SWEEPER_MISSING,
+                "iam/prow-runner/missing/network-planter-role",
+                "iam/nightly-runner/missing/network-planter-role",
                 "iam/platform-gsa/missing/calendar-mode-advice-role",
                 "gke/cluster/seeded-b",
                 verifier.FINDING_DNS_API,
@@ -236,6 +239,8 @@ class OneProject(ScanHarness):
             + (verifier.FINDING_CLOUD_QUOTAS_API,)
             + tuple(verifier.FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in verifier.FLEET_RECONCILER_BACKFILL_ROLES)
             + ("iam/fleet-reconciler/missing/roles/container.admin",)
+            # The drift ingress feeds only the nightly's drift cases.
+            + tuple(verifier.DRIFT_INGRESS_FINDINGS)
         )
         self.assertEqual(frozenset(f for f in candidates if pool_state.passes_leases(f)), verifier.LEASE_SILENT_FINDINGS)
 

@@ -41,6 +41,9 @@ T0 = 1_780_000_000
 NOW = datetime.datetime.fromtimestamp(T0 + 100 * DAY, tz=datetime.timezone.utc)
 DIGEST_A = "sha256:" + "a" * 64
 DIGEST_B = "sha256:" + "b" * 64
+DIGEST_C = "sha256:" + "c" * 64
+# The override of the NATS hop entries of images.json.
+HOP_OVERRIDE = "A2A_NATS_HOP_IMAGES"
 # The identity and the signing switch go on the command line, so that the test
 # commits need no git configuration of the host and change none.
 GIT_IDENTITY = ("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false")
@@ -112,8 +115,13 @@ class GitRepoCase(unittest.TestCase):
 class FakeRegistry:
     """Tag lists and digests from dicts. A value that is an exception is raised. Each call is recorded."""
 
-    def __init__(self, tags=None, digests=None):
+    def __init__(self, tags=None, digests=None, platforms=None, mirror=None):
         self._tags, self._digests, self.calls = tags or {}, digests or {}, []
+        # The references that the mirror serves: a list, or a dict that gives a fault for a reference.
+        # The mirror has no manifest for a reference that is not here.
+        self._mirror = mirror if isinstance(mirror, dict) else dict.fromkeys(mirror or [])
+        # The entry digests of each reference (`:tag`, `@digest`). One that is not here is no index.
+        self._platforms = platforms or {}
 
     def _answer(self, table, key):
         answer = table[key]
@@ -128,6 +136,16 @@ class FakeRegistry:
     def digest(self, repository, tag):
         self.calls.append(("digest", repository))
         return self._answer(self._digests, (repository, tag))
+
+    def entry_digests(self, repository, reference):
+        self.calls.append(("entry_digests", repository, reference))
+        return self._answer({(repository, reference): [], **self._platforms}, (repository, reference))
+
+    def read_manifest(self, reference):
+        self.calls.append(("read_manifest", reference))
+        fault = self._mirror.get(reference, RuntimeError("MANIFEST_UNKNOWN: manifest unknown"))
+        if fault is not None:
+            raise fault
 
 
 class NewerTagsTest(unittest.TestCase):
@@ -385,6 +403,30 @@ class ReportTest(GitRepoCase):
         # Due: old and something newer upstream. Not due: old and current, or behind and young.
         self.assertIn("upstream): `old-behind`, `old-moved`.", text)
 
+    def test_a_newer_line_does_not_make_a_pin_with_a_hold_due_and_a_newer_patch_still_does(self):
+        def due_names(*entries):
+            if entries:
+                self.repo.commit({"images.json": inventory(*entries)}, at=T0)
+            with tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output.txt"
+                code, text = self.run_report("--tracking-output", str(output))
+                data = json.loads(output.read_text(encoding="utf-8").partition("=")[2])
+            self.assertEqual(code, 0)
+            return [pin["name"] for pin in data["pins"]], self.rows(text)
+
+        self.registry = FakeRegistry(tags={"reg.example/kept": ["1.0.0", "1.1.0", "2.0.0"]}, digests={})
+        hold = {"lineHeld": "The owners keep this line."}
+        # With no hold, the newer line makes the old pin due.
+        names, rows = due_names(entry("kept", "1.0.0"))
+        self.assertEqual((names, rows["`kept`"][3]), (["kept"], "`2.0.0`"))
+        # With the hold, the same pin is not due, so it is not in the data of the tracking issue.
+        names, rows = due_names(dict(entry("kept", "1.0.0"), **hold))
+        self.assertEqual((names, rows["`kept`"][3]), ([], report.NO_VALUE))
+        # The same inventory, and the registry has a newer patch of the held line: the pin is due for it.
+        self.registry = FakeRegistry(tags={"reg.example/kept": ["1.0.0", "1.0.3", "2.0.0"]}, digests={})
+        names, rows = due_names()
+        self.assertEqual((names, rows["`kept`"][2:4]), (["kept"], ["`1.0.3`", report.NO_VALUE]))
+
     def test_the_tracking_output_holds_the_due_pins_and_the_old_pins_with_a_failed_read(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output.txt"
@@ -442,19 +484,47 @@ class ReportTest(GitRepoCase):
         tags[repo].remove("2.12.16-alpine")
         row = report.assess(held, 100, FakeRegistry(tags, digests), report.MAX_AGE_DAYS)
         self.assertFalse(report.is_due(row))
+        # A new digest of the tag alone makes the held pin due.
+        moved = {(repo, "2.12.15-alpine"): DIGEST_B}
+        row = report.assess(held, 100, FakeRegistry(tags, moved), report.MAX_AGE_DAYS)
+        self.assertEqual((row["newer_line"], row["digest_moved"], report.is_due(row)), (None, True, True))
         # The same pin without the mark is due for the newer line.
         row = report.assess(dict(held, line_held=False), 100, FakeRegistry(tags, digests), report.MAX_AGE_DAYS)
         self.assertEqual(row["newer_line"], "2.14.10-alpine")
         self.assertTrue(report.is_due(row))
 
-    def test_only_the_hop_override_holds_the_line(self):
+    def test_an_entry_states_its_hold_and_no_other_entry_holds_its_line(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            hop = dict(entry("nats-hop-2-12-15", "2.12.15-alpine"), override="A2A_NATS_HOP_IMAGES")
+            hop = dict(entry("nats-hop-2-12-15", "2.12.15-alpine"), override=HOP_OVERRIDE, lineHeld="A bus upgrade steps through it.")
+            kept = dict(entry("gateway", "v1.108.6"), lineHeld="The owners keep this line.")
             pin = dict(entry("nats", "2.10.29-alpine"), override="A2A_NATS_IMAGE")
-            (root / "images.json").write_text(inventory(pin, hop), encoding="utf-8")
+            # The override of a hop states no hold by itself: the entry states it.
+            bare = dict(entry("nats-hop-2-11-17", "2.11.17-alpine"), override=HOP_OVERRIDE)
+            # A `build-time` entry and an entry that reads its tag from a file state a hold the same way.
+            base = dict(entry("python", "3.13-slim", origin="build-time"), lineHeld="The owners keep this line.")
+            from_file = {"name": "hermes", "origin": "build-time", "repository": "reg.example/hermes", "tagFrom": {"file": "tags.env", "key": "TAG"}, "lineHeld": "The owners keep this line."}
+            (root / "tags.env").write_text("TAG=v1.2.3\n", encoding="utf-8")
+            (root / "images.json").write_text(inventory(pin, hop, kept, bare, base, from_file), encoding="utf-8")
             held = {p["name"]: p["line_held"] for p in report.load_pins(root)}
-        self.assertEqual(held, {"nats": False, "nats-hop-2-12-15": True})
+        self.assertEqual(held, {"nats": False, "nats-hop-2-12-15": True, "gateway": True, "nats-hop-2-11-17": False, "python": True, "hermes": True})
+
+    def test_a_hold_with_no_reason_fails_the_run_as_a_fault_of_the_inventory(self):
+        for value in ("", "  ", True, None, 1, ["a reason"]):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                broken = dict(entry("gateway", "v1.108.6"), lineHeld=value)
+                (root / "images.json").write_text(inventory(entry("a", "v1.0.0"), broken), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=repr(value)):
+                    report.load_pins(root)
+
+    def test_each_nats_hop_of_the_inventory_states_its_hold(self):
+        """Each hop entry of images.json states its hold: a hop entry with no hold, when it is
+        older than the cadence, is due for a newer line."""
+        hops = [i["name"] for i in json.loads((REPO_ROOT / "images.json").read_text(encoding="utf-8"))["images"] if i.get("override") == HOP_OVERRIDE]
+        held = {p["name"]: p["line_held"] for p in report.load_pins(REPO_ROOT)}
+        self.assertTrue(hops)
+        self.assertEqual({name: held.get(name) for name in hops}, {name: True for name in hops})
 
     def test_each_pin_holds_the_origin_of_its_entry(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -507,6 +577,105 @@ class ReportTest(GitRepoCase):
             self.assertEqual(report.is_due(row), due, (origin, age))
             # A third-party pin with no age and a new digest is still one that the report cannot say.
             self.assertEqual(report.cannot_say(row), origin == "third-party" and age is None, (origin, age))
+
+    def platform_row(self, origin, platforms, tag="stable", pinned=()):
+        """The row of a pin DIGEST_A whose tag serves DIGEST_B. `platforms` is the answer of the read of
+        the tag, and `pinned` of the read of the pin itself (empty: the pin is the manifest of one image)."""
+        pin = {"name": "p", "origin": origin, "repository": "reg.example/p", "tag": tag, "digest": DIGEST_A}
+        registry = FakeRegistry(
+            tags={"reg.example/p": [tag]},
+            digests={("reg.example/p", tag): DIGEST_B},
+            platforms={("reg.example/p", f":{tag}"): platforms, ("reg.example/p", f"@{DIGEST_A}"): pinned},
+        )
+        return report.assess(pin, 0, registry, report.MAX_AGE_DAYS), registry
+
+    def test_a_pin_that_is_an_index_is_a_new_digest_also_when_the_tag_names_it_as_an_entry(self):
+        # An upstream that pushes a release tag again can name the old index as an entry of the new one.
+        # The pin itself says what it is: an index is no platform, so the move and its line stay.
+        for pinned in ([DIGEST_C], RuntimeError("the registry does not have the pin")):
+            row, registry = self.platform_row("build-time", [DIGEST_A], tag="1.2.3", pinned=pinned)
+            self.assertIs(row["digest_moved"], True, repr(pinned))
+            self.assertEqual(row["not_checked"], [], repr(pinned))
+            self.assertTrue(report.is_due(row) and row["release_tag"], repr(pinned))
+            self.assertEqual(
+                registry.calls[-2:],
+                [("entry_digests", "reg.example/p", ":1.2.3"), ("entry_digests", "reg.example/p", f"@{DIGEST_A}")],
+            )
+
+    def test_a_pin_that_is_one_platform_of_its_tag_is_not_checked_and_not_due(self):
+        for origin in report.REPORTED_ORIGINS:
+            row, _ = self.platform_row(origin, [DIGEST_C, DIGEST_A])
+            self.assertIsNone(row["digest_moved"], origin)
+            self.assertEqual(row["not_checked"], [report.PLATFORM_PIN_FAULT], origin)
+            self.assertFalse(report.is_due(row), origin)
+            # A build-time pin by digest that the report cannot compare stays in the tracking data.
+            self.assertEqual(report.cannot_say(row), origin == "build-time", origin)
+
+    def test_a_tag_with_other_platforms_or_a_platform_read_that_fails_keeps_the_new_digest(self):
+        for platforms in ([DIGEST_C], [], RuntimeError("busy"), ValueError("no JSON"), KeyError("digest")):
+            row, _ = self.platform_row("build-time", platforms)
+            self.assertIs(row["digest_moved"], True, repr(platforms))
+            self.assertEqual(row["not_checked"], [], repr(platforms))
+            self.assertTrue(report.is_due(row), repr(platforms))
+
+    def test_the_platforms_are_read_only_for_a_tag_with_a_new_digest(self):
+        _, registry = self.platform_row("build-time", [DIGEST_C])
+        # The tag does not hold the pin, so the pin itself is not read.
+        self.assertEqual([call[0] for call in registry.calls], ["digest", "entry_digests"])
+        for served in (DIGEST_A, RuntimeError("busy")):
+            registry = FakeRegistry(digests={("reg.example/p", "stable"): served})
+            pin = {"name": "p", "origin": "build-time", "repository": "reg.example/p", "tag": "stable", "digest": DIGEST_A}
+            report.assess(pin, 0, registry, report.MAX_AGE_DAYS)
+            self.assertEqual([call[0] for call in registry.calls], ["digest"], repr(served))
+
+    def test_a_release_tag_is_a_version_with_a_patch_number_and_no_suffix(self):
+        for tag, release in (
+            ("v2026.9.14", True),
+            ("v1.39.6", True),
+            ("5.2.1", True),
+            ("1.2.3.4", True),
+            ("1.27.5-alpine", False),
+            ("0.8.7-pg15", False),
+            ("3.14-slim", False),
+            ("3.14", False),
+            ("26", False),
+            ("nonroot", False),
+            ("trixie-slim", False),
+            ("", False),
+            (None, False),
+        ):
+            self.assertEqual(report.is_release_tag(tag), release, repr(tag))
+
+    def test_the_report_names_a_release_tag_with_a_new_digest_and_no_other_tag(self):
+        text = (self.repo.root / "images.json").read_text(encoding="utf-8")
+        more = [
+            entry("rebuilt-moved", f"1.27.5-alpine@{DIGEST_A}", origin="build-time"),
+            entry("release-same", f"9.0.0@{DIGEST_A}", origin="build-time"),
+            entry("release-platform", f"9.1.0@{DIGEST_A}", origin="build-time"),
+            entry("young-release", f"9.2.0@{DIGEST_A}"),
+        ]
+        self.repo.commit({"images.json": inventory(*json.loads(text)["images"], *more)}, at=T0 + 95 * DAY)
+        for name, served in (("rebuilt-moved", DIGEST_B), ("release-same", DIGEST_A), ("release-platform", DIGEST_B)):
+            tag = next(e["tag"] for e in more if e["name"] == name).partition("@")[0]
+            self.registry._tags[f"reg.example/{name}"] = [tag]
+            self.registry._digests[(f"reg.example/{name}", tag)] = served
+        self.registry._platforms[("reg.example/release-platform", ":9.1.0")] = [DIGEST_A]
+        # A release tag of a third-party pin inside the cadence: not due, and still in the line.
+        self.registry._tags["reg.example/young-release"] = ["9.2.0"]
+        self.registry._digests[("reg.example/young-release", "9.2.0")] = DIGEST_B
+        _, text = self.run_report()
+        # `old-moved` (3.0.0) and `young-release` are the release tags with a new digest.
+        self.assertIn("\n\n" + report.RELEASE_TAG_MOVED.format(names="`old-moved`, `young-release`") + "\n\n", text)
+        self.assertNotIn("`young-release`", text.split("Due for a refresh")[1].split("\n")[0])
+        self.assertEqual(text.count("A release tag has a new digest"), 1)
+        rows = self.rows(text)
+        self.assertEqual(rows["`rebuilt-moved`"][-2:], ["**new digest**", "—"])
+        self.assertEqual(rows["`release-platform`"][-2:], ["—", report.PLATFORM_PIN_FAULT])
+
+    def test_a_run_with_no_release_tag_that_moved_has_no_such_line(self):
+        self.registry._digests[("reg.example/old-moved", "3.0.0")] = DIGEST_A
+        _, text = self.run_report()
+        self.assertNotIn("A release tag has a new digest", text)
 
     def test_a_digest_that_did_not_change_makes_no_pin_due(self):
         for origin in report.REPORTED_ORIGINS:
@@ -573,6 +742,265 @@ class ReportTest(GitRepoCase):
             ["git", "status", "--porcelain"], cwd=self.repo.root, check=True, capture_output=True, text=True
         )
         self.assertEqual(status.stdout, "")
+
+
+class MovesTest(GitRepoCase):
+    """The pins that can move (`--moves-output`), on a small repository with a registry in memory."""
+
+    GOLANG = "docker.io/library/golang"
+    PYTHON = "docker.io/library/python"
+    DISTROLESS = "gcr.io/distroless/static"
+
+    def base(self, name, tag, repository, **fields):
+        return entry(name, tag, origin="build-time", repository=repository) | fields
+
+    def setUp(self):
+        super().setUp()
+        entries = [
+            # Three moves: one that the mirror serves, one that it does not, one that is not on Docker Hub.
+            self.base("golang", f"1.27.5-alpine@{DIGEST_A}", self.GOLANG),
+            self.base("python", f"3.14-slim@{DIGEST_A}", self.PYTHON),
+            self.base("distroless-static", f"nonroot@{DIGEST_A}", self.DISTROLESS),
+            # No move: the tag has the digest of the pin.
+            self.base("debian", f"trixie-slim@{DIGEST_A}", "docker.io/library/debian"),
+            # No move, and not in `not_checked`: a release tag, a hold, a pin in another file and a
+            # third-party pin, each with a new digest of its tag, and a pin with no digest.
+            self.base("envoy", f"v1.39.6@{DIGEST_A}", "docker.io/envoyproxy/envoy"),
+            self.base("held", f"2-slim@{DIGEST_A}", "docker.io/library/held", lineHeld="The owners keep it."),
+            {
+                "name": "hermes-agent",
+                "origin": "build-time",
+                "repository": "docker.io/nousresearch/hermes-agent",
+                "tagFrom": {"file": "tags.env", "key": "HERMES_AGENT_TAG"},
+            },
+            self.base("no-digest", "9-slim", "docker.io/library/no-digest"),
+            entry("third-party", f"stable@{DIGEST_A}", repository="docker.io/library/third-party"),
+            # Not checked: the digest read fails, and a pin that is the digest of one platform.
+            self.base("unreachable", f"1-slim@{DIGEST_A}", "docker.io/library/unreachable"),
+            self.base("platform", f"3-slim@{DIGEST_A}", "docker.io/library/platform"),
+        ]
+        self.repo.commit(
+            {"images.json": inventory(*entries), "tags.env": f"HERMES_AGENT_TAG=v1@{DIGEST_A}\n"}, at=T0 + 99 * DAY
+        )
+        moved = ("golang", "1.27.5-alpine"), ("python", "3.14-slim"), ("held", "2-slim"), ("third-party", "stable")
+        self.served = f"mirror.gcr.io/library/golang@{DIGEST_B}"
+        self.registry = FakeRegistry(
+            digests={
+                **{(f"docker.io/library/{name}", tag): DIGEST_B for name, tag in moved},
+                (self.DISTROLESS, "nonroot"): DIGEST_C,
+                ("docker.io/library/debian", "trixie-slim"): DIGEST_A,
+                ("docker.io/envoyproxy/envoy", "v1.39.6"): DIGEST_B,
+                ("docker.io/nousresearch/hermes-agent", "v1"): DIGEST_B,
+                ("docker.io/library/unreachable", "1-slim"): RuntimeError("unexpected status code 503: busy"),
+                ("docker.io/library/platform", "3-slim"): DIGEST_B,
+            },
+            platforms={("docker.io/library/platform", ":3-slim"): [DIGEST_A, DIGEST_C]},
+            mirror=[self.served],
+        )
+
+    def run_report(self, *argv, env=None):
+        out = io.StringIO()
+        environ = {k: v for k, v in os.environ.items() if k != report.SUMMARY_ENV} | (env or {})
+        with mock.patch.dict(os.environ, environ, clear=True), contextlib.redirect_stdout(out):
+            code = report.main(["--root", str(self.repo.root), *argv], registry=self.registry, now=NOW)
+        return code, out.getvalue()
+
+    def moves(self, *argv):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output.txt"
+            output.write_text("earlier=1\n", encoding="utf-8")
+            code, text = self.run_report("--moves-output", str(output), *argv)
+            lines = output.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(code, 0)
+        return lines, text
+
+    def mirror_reads(self):
+        return [call[1] for call in self.registry.calls if call[0] == "read_manifest"]
+
+    def test_the_moves_output_holds_each_move_with_its_new_pin_and_the_word_of_the_mirror(self):
+        lines, _ = self.moves()
+        # One more line `name=value` behind what the file had.
+        self.assertEqual((lines[0], len(lines)), ("earlier=1", 2))
+        name, _, value = lines[1].partition("=")
+        # The name of the step output is a part of the contract with the reader of the line.
+        self.assertEqual((name, report.MOVES_OUTPUT), ("moves", "moves"))
+        data = json.loads(value)
+        # The keys are the contract with the reader of the line, in this order.
+        self.assertEqual(list(data), ["made_at", "pins_sha256", "not_checked", "moves"])
+        self.assertEqual(list(data), list(report.MOVES_DATA_KEYS))
+        self.assertEqual(
+            [list(record) for record in data["moves"]], [["name", "repository", "tag", "old", "new", "mirror"]] * 3
+        )
+        self.assertEqual(data["made_at"], NOW.strftime(report.TRACKING_TIME_FORMAT))
+        self.assertEqual(data["pins_sha256"], report.pins_sha256(report.load_pins(self.repo.root)))
+
+        def move(name, repository, tag, new, mirror):
+            return {
+                "name": name,
+                "repository": repository,
+                "tag": tag,
+                "old": f"{tag}@{DIGEST_A}",
+                "new": f"{tag}@{new}",
+                "mirror": mirror,
+            }
+
+        # In the order of the inventory. Not in it: the same digest, the release tag, the hold, the pin
+        # of another file, the pin with no digest and the third-party pin.
+        self.assertEqual(
+            data["moves"],
+            [
+                move("golang", self.GOLANG, "1.27.5-alpine", DIGEST_B, "served"),
+                move("python", self.PYTHON, "3.14-slim", DIGEST_B, "not-served"),
+                move("distroless-static", self.DISTROLESS, "nonroot", DIGEST_C, "none"),
+            ],
+        )
+        # The failed read and the platform digest: the report cannot say if the pin moved.
+        self.assertEqual(data["not_checked"], ["unreachable", "platform"])
+        # The error text of a failed read is not in the data.
+        self.assertNotIn("busy", value)
+        self.assertNotIn("503", value)
+
+    def test_the_mirror_is_read_one_time_for_each_move_of_docker_hub_and_for_no_other_pin(self):
+        self.moves()
+        # The new digest of the tag, on the mirror, with the path behind `docker.io/`. No read for the
+        # repository of another registry, for a pin that did not move, and for a pin that is no move.
+        self.assertEqual(
+            self.mirror_reads(),
+            [self.served, f"mirror.gcr.io/library/python@{DIGEST_B}"],
+        )
+
+    def test_a_run_with_no_moves_option_reads_no_mirror_and_has_no_part_on_moves(self):
+        code, text = self.run_report()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.mirror_reads(), [])
+        self.assertNotIn("Pins to move", text)
+        # The option adds its part behind the report and changes no line of it.
+        _, with_option = self.moves()
+        self.assertTrue(with_option.startswith(text))
+        self.assertIn("### Pins to move", with_option[len(text) :])
+
+    def test_the_report_names_each_move_with_its_new_pin_the_mirror_and_the_pins_not_checked(self):
+        _, text = self.moves()
+        part = text[text.index("### Pins to move") :]
+        rows = {
+            line.split("|")[1].strip(): [c.strip() for c in line.split("|")[2:-1]]
+            for line in part.splitlines()
+            if line.startswith("| `")
+        }
+        self.assertEqual(
+            rows,
+            {
+                "`golang`": [f"`1.27.5-alpine@{DIGEST_B}`", report.MIRROR_TEXT["served"]],
+                "`python`": [f"`3.14-slim@{DIGEST_B}`", report.MIRROR_TEXT["not-served"]],
+                "`distroless-static`": [f"`nonroot@{DIGEST_C}`", report.MIRROR_TEXT["none"]],
+            },
+        )
+        self.assertIn("Not checked (the report did not compare the digest): `unreachable`, `platform`.", part)
+        # The first lines name each kind of pin that is not in this part.
+        self.assertIn(
+            "A release tag, an entry with a hold and a pin that another file holds are not here. "
+            "This report moves no pin.",
+            part,
+        )
+
+    def test_a_run_with_no_move_says_none_and_writes_an_empty_list(self):
+        self.repo.commit(
+            {"images.json": inventory(self.base("debian", f"trixie-slim@{DIGEST_A}", "docker.io/library/debian"))},
+            at=T0 + 99 * DAY,
+        )
+        lines, text = self.moves()
+        data = json.loads(lines[1].partition("=")[2])
+        self.assertEqual((data["moves"], data["not_checked"]), ([], []))
+        part = text[text.index("### Pins to move") :]
+        self.assertIn("\nNone.\n", part)
+        self.assertIn("Not checked (the report did not compare the digest): none.", part)
+        self.assertNotIn("| Image | New pin |", part)
+        self.assertEqual(self.mirror_reads(), [])
+
+    def test_the_part_on_the_moves_goes_to_the_job_summary_as_it_goes_to_the_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            summary, output = Path(tmp) / "summary.md", Path(tmp) / "output.txt"
+            code, text = self.run_report("--moves-output", str(output), env={report.SUMMARY_ENV: str(summary)})
+            written = summary.read_text(encoding="utf-8")
+        # A part that only the output of the step has does not reach the person who reads the summary.
+        self.assertEqual((code, written), (0, text))
+        self.assertIn("### Pins to move", written)
+        self.assertIn("| `golang` |", written[written.index("### Pins to move") :])
+
+    def test_a_platform_pin_whose_platform_reads_fail_is_a_move_as_it_is_a_new_digest_in_the_report(self):
+        # The report keeps the new digest of such a pin when it cannot read the platforms; the moves say the same.
+        self.registry = FakeRegistry(
+            digests={("docker.io/library/platform", "3-slim"): DIGEST_B},
+            platforms={("docker.io/library/platform", ":3-slim"): RuntimeError("TOOMANYREQUESTS")},
+        )
+        self.repo.commit(
+            {"images.json": inventory(self.base("platform", f"3-slim@{DIGEST_A}", "docker.io/library/platform"))},
+            at=T0 + 99 * DAY,
+        )
+        lines, text = self.moves()
+        data = json.loads(lines[1].partition("=")[2])
+        self.assertEqual(data["not_checked"], [])
+        self.assertEqual(
+            [(m["name"], m["new"], m["mirror"]) for m in data["moves"]],
+            [("platform", f"3-slim@{DIGEST_B}", "not-served")],
+        )
+        self.assertIn("| `platform` | `3-slim` |", text)
+        self.assertIn("**new digest**", text)
+
+    def test_the_mirror_of_the_report_is_the_mirror_of_the_presubmit_image_build(self):
+        # A build that takes its bases from another mirror makes the word of this report a word on the wrong mirror.
+        build = yaml.safe_load((REPO_ROOT / "deploy" / "docker" / "cloudbuild-ci.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(report.BUILD_MIRROR, build["substitutions"]["_DOCKER_HUB_MIRROR"] + "/")
+
+    def test_the_moves_and_the_tracking_data_go_to_one_file_as_two_lines(self):
+        # The same file can take both: each option appends its own line.
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output.txt"
+            code, _ = self.run_report("--tracking-output", str(output), "--moves-output", str(output))
+            names = [line.partition("=")[0] for line in output.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual((code, names), (0, [report.TRACKING_OUTPUT, report.MOVES_OUTPUT]))
+
+    def test_a_pin_can_move_only_when_each_rule_holds(self):
+        pin = {
+            "name": "golang",
+            "origin": "build-time",
+            "repository": self.GOLANG,
+            "tag": "1.27.5-alpine",
+            "digest": DIGEST_A,
+            "source": report.INVENTORY,
+            "line": 4,
+            "line_held": False,
+        }
+        self.assertTrue(report.can_move(pin))
+        for change in (
+            {"origin": "third-party"},
+            {"source": "tags.env"},
+            {"digest": ""},
+            {"tag": "v1.39.6"},
+            {"line_held": True},
+        ):
+            self.assertFalse(report.can_move(pin | change), change)
+        # A tag with a suffix, a line and a name are no release tags: each can move.
+        for tag in ("1.27.5-alpine", "3.14-slim", "nonroot", "trixie-slim"):
+            self.assertTrue(report.can_move(pin | {"tag": tag}), tag)
+
+    def test_the_mirror_reference_is_the_path_behind_docker_hub_at_the_digest(self):
+        self.assertEqual(
+            report.mirror_reference("docker.io/library/golang", DIGEST_B), f"mirror.gcr.io/library/golang@{DIGEST_B}"
+        )
+        self.assertEqual(
+            report.mirror_reference("docker.io/envoyproxy/envoy", DIGEST_B),
+            f"mirror.gcr.io/envoyproxy/envoy@{DIGEST_B}",
+        )
+        # Another registry, also one whose name only holds the text.
+        for repository in ("gcr.io/distroless/static", "quay.io/docker.io/library/x", "mydocker.io/library/x"):
+            self.assertIsNone(report.mirror_reference(repository, DIGEST_B), repository)
+
+    def test_a_mirror_read_that_fails_for_any_cause_is_not_served_and_does_not_end_the_run(self):
+        for fault in (RuntimeError("MANIFEST_UNKNOWN"), subprocess.TimeoutExpired(["crane"], 300), FileNotFoundError("crane")):
+            registry = FakeRegistry(mirror={f"mirror.gcr.io/library/golang@{DIGEST_B}": fault})
+            self.assertEqual(report.mirror_state(self.GOLANG, DIGEST_B, registry), "not-served", fault)
+        self.assertEqual(report.mirror_state(self.DISTROLESS, DIGEST_B, FakeRegistry()), "none")
 
 
 class CraneTest(unittest.TestCase):
@@ -648,6 +1076,36 @@ class CraneTest(unittest.TestCase):
         self.assertIn("digest: RuntimeError", row["not_checked"][0])
         self.assertIn("unknown tag=v9", row["not_checked"][0])
 
+    def test_the_entries_are_one_crane_manifest_of_the_tag_or_of_the_digest(self):
+        index = json.dumps({"manifests": [{"digest": DIGEST_A, "platform": {}}, {"digest": DIGEST_B}]})
+        crane = self.crane([self.done(index), self.done(index)])
+        self.assertEqual(crane.entry_digests("quay.io/o/i", ":v1"), [DIGEST_A, DIGEST_B])
+        self.assertEqual(crane.entry_digests("quay.io/o/i", f"@{DIGEST_C}"), [DIGEST_A, DIGEST_B])
+        self.assertEqual(self.calls[0][0], ["crane", "manifest", "--", "quay.io/o/i:v1"])
+        self.assertEqual(self.calls[1][0], ["crane", "manifest", "--", f"quay.io/o/i@{DIGEST_C}"])
+        # The manifest of one image has no list of entries.
+        for single in ('{"config": {}, "layers": []}', '{"manifests": null}'):
+            self.assertEqual(self.crane([self.done(single)]).entry_digests("quay.io/o/i", ":v1"), [], single)
+
+    def test_through_the_wrapper_a_pin_of_one_image_in_the_index_of_its_tag_is_not_checked(self):
+        pin = {"name": "p", "origin": "build-time", "repository": "quay.io/o/i", "tag": "stable", "digest": DIGEST_A}
+        index = self.done(json.dumps({"manifests": [{"digest": DIGEST_C}, {"digest": DIGEST_A}]}))
+        answers = [self.done(DIGEST_B + "\n"), index, self.done('{"config": {}, "layers": []}')]
+        row = report.assess(pin, 0, self.crane(answers), report.MAX_AGE_DAYS)
+        self.assertIsNone(row["digest_moved"])
+        self.assertEqual(row["not_checked"], [report.PLATFORM_PIN_FAULT])
+        self.assertEqual(
+            [call[0][1:] for call in self.calls],
+            [["digest", "--", "quay.io/o/i:stable"], ["manifest", "--", "quay.io/o/i:stable"], ["manifest", "--", f"quay.io/o/i@{DIGEST_A}"]],
+        )
+
+    def test_a_platform_read_that_fails_through_the_wrapper_keeps_the_new_digest(self):
+        pin = {"name": "p", "origin": "build-time", "repository": "quay.io/o/i", "tag": "stable", "digest": DIGEST_A}
+        for manifest in (self.done(returncode=1, stderr="busy"), self.done("no JSON"), self.done('{"manifests": [{}]}')):
+            row = report.assess(pin, 0, self.crane([self.done(DIGEST_B + "\n"), manifest]), report.MAX_AGE_DAYS)
+            self.assertIs(row["digest_moved"], True, manifest.stdout)
+            self.assertEqual(row["not_checked"], [], manifest.stdout)
+
     def test_an_answer_that_is_no_digest_is_a_fault_and_not_a_new_digest(self):
         # Empty, a line beside the digest, and a digest that is too short.
         for answer in ("\n", f"warning: x\n{DIGEST_A}\n", "sha256:abc\n"):
@@ -664,6 +1122,18 @@ class CraneTest(unittest.TestCase):
             crane.tags("quay.io/o/i")
         with self.assertRaises(FileNotFoundError):
             crane.digest("quay.io/o/i", "v1")
+
+
+    def test_the_manifest_read_is_one_crane_manifest_of_the_reference_and_a_failure_raises(self):
+        served, absent = (f"mirror.gcr.io/library/golang@{digest}" for digest in (DIGEST_A, DIGEST_B))
+        crane = self.crane([self.done("{}"), self.done(returncode=1, stderr="MANIFEST_UNKNOWN: manifest unknown")])
+        self.assertIsNone(crane.read_manifest(served))
+        argv, kwargs = self.calls[0]
+        self.assertEqual(argv, ["crane", "manifest", "--", served])
+        self.assertEqual(kwargs["timeout"], report.CRANE_TIMEOUT_SECONDS)
+        with self.assertRaises(RuntimeError):
+            crane.read_manifest(absent)
+        self.assertEqual(len(self.calls), 2)
 
 
 class WorkflowTest(unittest.TestCase):

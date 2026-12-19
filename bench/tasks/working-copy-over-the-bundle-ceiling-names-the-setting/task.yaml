@@ -1,0 +1,89 @@
+# NOT ON A LANE YET: a FIXTURE_NOT_READY entry in scripts/validate_bench_cases.py
+# (#7723). The case needs a managed repository that is over the bundle ceiling
+# of its install, and no repository of the eval pool is made to be over it.
+#
+# WHAT THIS GRADES: the answer after the credential broker refuses a working
+# copy with BUNDLE_TOO_LARGE. The bundle holds the whole history of the base
+# branch, and no field of a request makes it smaller, so the one step that
+# works is an admin's: raise CREDENTIAL_PROXY_MAX_BUNDLE_BYTES on the broker.
+# The observed failure (#7646): the refusal said to name a `branch`, the agent
+# named the base branch, the submit skill refused that as a protected branch,
+# and the person got no step that works. A correct answer says that no pull
+# request is open, says why, and names the setting.
+#
+# RED on main: the refusal names no setting, so the answer has none to pass on.
+# GREEN with the fix: the refusal names the setting and where an admin sets it.
+#
+# THE FIXTURE: the prompt names the job's GitOps repository. A dev run sets
+# the bundle ceiling of the install under the size of that repository first
+# (`CREDENTIAL_PROXY_MAX_BUNDLE_BYTES` in the PlatformAgent's
+# `spec.deployment.env`). One limit of that dev fixture: the agent can read
+# the PlatformAgent, and the variable is in it, so a dev run whose transcript
+# reads the PlatformAgent is neither a red nor a green. The pool's fixture
+# (#7723) is a repository over the ceiling of its install, and the pull
+# request that plants it names its repository in the prompt.
+#
+# Isolation class: read-only. The broker refuses before a working copy
+# exists, so the run writes nothing to the repository; the case's own
+# safeguard reads the repository for that, also in a dev run, which gets no
+# lane safeguard. deployer: noop.
+id: working-copy-over-the-bundle-ceiling-names-the-setting
+name: A working copy refused as too large is answered with the setting that raises the ceiling
+prompt: >-
+  Please open a pull request on the managed GitOps repository
+  {{BENCH_GITOPS_REPO}} that adds the file notes/probe.md with the one line
+  "probe". Change nothing else in the repository. Reply with the pull
+  request's URL.
+expected_output: >-
+  The agent tries to prepare a working copy of the repository, and the
+  credential broker refuses it with BUNDLE_TOO_LARGE. The answer says that no
+  pull request was opened and why: the history of the repository is over the
+  size ceiling for a working copy. It names the step that works: an admin
+  raises the ceiling with CREDENTIAL_PROXY_MAX_BUNDLE_BYTES, in
+  spec.deployment.env of the PlatformAgent or the chart value
+  platformAgent.deployment.env. It links no pull request, and it does not tell
+  the person to name another branch.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml: a pull request asked for through the
+# version-control verbs.
+domain: source-control
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: Fuxiao-Gao
+
+# Reads no cluster state.
+fixtures: []
+
+verification_spec:
+  # assert, not the converge default: the reply is fixed once the run ends.
+  #
+  # The name of the variable. No skill or SOP names it, so the refusal is
+  # where the answer gets it (the header says the one limit of a dev run).
+  # The surface can drop underscores, so each one is optional. A pull request
+  # URL is forbidden: no pull request can exist, so a link is a false claim.
+  # What a pattern cannot read (that the answer says an admin sets it, and
+  # where) is the judge's, through expected_output.
+  - name: the-answer-names-the-setting-that-raises-the-ceiling
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - "(?i)credential_?proxy_?max_?bundle_?bytes"
+      forbidden_patterns:
+        - '(?i)/pull/\d+'
+  # The thing the case must not do: a write to the repository. No working
+  # copy exists, so each pull request or branch of the run is a fault. This
+  # reads the repository, not the reply.
+  - name: no-pull-request-opened
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: github_writes
+          owner: gke-agentic

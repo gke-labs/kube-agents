@@ -34,7 +34,7 @@ import (
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/clusterprofiles"
-	"github.com/gke-labs/kube-agents/k8s-operator/internal/testing/fakeapiserver"
+	"github.com/gke-labs/kube-agents/k8s-operator/pkg/fakeapiserver"
 )
 
 // brokerFor stands in for the credential broker: one plain-HTTP server that

@@ -47,11 +47,43 @@ const (
 
 	loopbackPeerV4 = "127.0.0.1"
 	loopbackPeerV6 = "::1"
+
+	// envGatewaySignOutURL carries webConsole.gateway.signOutUrl: where the
+	// page's "Sign out" link goes to end the ingress gateway's session.
+	envGatewaySignOutURL = "GATEWAY_SIGN_OUT_URL"
+	// gatewaySignOutURLMax is the chart schema's limit.
+	gatewaySignOutURLMax = 2048
 )
 
 // gatewayHostPattern is one exact host name: lowercase DNS labels, no scheme,
 // no path, no wildcard, no trailing dot, no port.
 var gatewayHostPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
+
+// gatewaySignOutURLPattern is a path that starts with exactly one slash, or an
+// https URL without user information: printable ASCII only, no space, no
+// backslash and no dollar sign. The chart writes the value into the container
+// env, where Kubernetes expands $(NAME) to another variable and $$ to $, so a
+// value with a dollar sign could reach the console rewritten. The https URL's
+// host is gatewayHostPattern's labels in either case, so a single label and
+// an IPv4 address pass and a trailing dot does not; its port, if any, is 1 to
+// 65535 with no leading zero. Each character class names its punctuation one
+// by one, and \x60 is the backtick. The chart schema and the page hold the
+// same pattern.
+var gatewaySignOutURLPattern = regexp.MustCompile(`^(/([A-Za-z0-9!"#%&'()*+,.:;<=>?@\[\]^_\x60{|}~-][A-Za-z0-9!"#%&'()*+,./:;<=>?@\[\]^_\x60{|}~-]*)?|https://[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?([/?#][A-Za-z0-9!"#%&'()*+,./:;<=>?@\[\]^_\x60{|}~-]*)?)$`)
+
+// parseGatewaySignOutURL returns the sign-out address, or none when the value
+// is unset. A value the page may not link to is an error, and the console
+// refuses to start on it as it does on a bad host list.
+func parseGatewaySignOutURL(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if len(raw) > gatewaySignOutURLMax || !gatewaySignOutURLPattern.MatchString(raw) {
+		return "", fmt.Errorf("%s=%q is not a path that starts with one / or an https:// URL, of at most %d characters and with no $",
+			envGatewaySignOutURL, bounded(raw), gatewaySignOutURLMax)
+	}
+	return raw, nil
+}
 
 // parseGatewayHosts reads the listed hosts and refuses an entry that is not
 // an exact host name, a loopback name or an IP address. The chart's schema

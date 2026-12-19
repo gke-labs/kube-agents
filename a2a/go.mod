@@ -17,11 +17,7 @@ require (
 	github.com/nats-io/jwt/v2 v2.8.3
 	github.com/nats-io/nats-server/v2 v2.15.3
 	github.com/nats-io/nats.go v1.56.0
-	// Held below v0.5: with v0.5, IsValidPublicClusterKey also accepts an ML-DSA cluster key, so
-	// taskcred.ValidPublicKey and the operator would accept a task-signing key that the Python
-	// verifier refuses. The hold ends in the change that takes v0.5 and records that difference.
-	// k8s-operator and kube-proxy stay in step.
-	github.com/nats-io/nkeys v0.4.18
+	github.com/nats-io/nkeys v0.5.1
 	github.com/nats-io/nuid v1.0.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3

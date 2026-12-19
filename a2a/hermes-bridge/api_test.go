@@ -34,6 +34,7 @@ const testAPIKey = "loopback-key"
 // apiCall is what the stub API server saw of one request.
 type apiCall struct {
 	auth, sessionKey, sessionID, idempotency string
+	relay                                    string
 	prompt                                   string
 }
 
@@ -81,6 +82,7 @@ func (s *apiStub) serve(w http.ResponseWriter, r *http.Request) {
 		sessionKey:  r.Header.Get(apiSessionKeyHeader),
 		sessionID:   r.Header.Get(apiSessionIDHeader),
 		idempotency: r.Header.Get(apiIdempotencyHeader),
+		relay:       r.Header.Get(apiRelayHeader),
 	}
 	if len(req.Messages) > 0 {
 		c.prompt = req.Messages[len(req.Messages)-1].Content
@@ -220,6 +222,9 @@ func TestAPI_AConversationIsOneSession(t *testing.T) {
 		}
 		if got.auth != "Bearer "+testAPIKey {
 			t.Errorf("request %d Authorization = %q", i, got.auth)
+		}
+		if got.relay != apiRelayValue {
+			t.Errorf("request %d %s = %q, want %q: the agent counts an unmarked turn as a person's", i, apiRelayHeader, got.relay, apiRelayValue)
 		}
 	}
 }
@@ -461,6 +466,25 @@ func TestAPI_FailuresAreNamed(t *testing.T) {
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = io.WriteString(w, `{"error":{"message":"credits exhausted","code":"agent_incomplete"}}`)
 		}, "reason: hermes-rate-limited - HTTP 502; session: a2a-ctx-fail; body tail: "},
+		// The model provider's own 5xx, once Hermes's retries ran out
+		// (#9785): the provider failed the turn, not the agent's work.
+		{"turn failed on the provider's server error", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
+			w.Header().Set("X-Hermes-Completed", "false")
+			w.Header().Set("X-Hermes-Failure-Reason", "server_error")
+			w.Header().Set("X-Hermes-Error", "HTTP 500: Internal error encountered.")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":""},"finish_reason":"error"}],`+
+				`"hermes":{"completed":false,"partial":true,"failed":true,"error":"HTTP 500: Internal error encountered.","error_code":"agent_error"}}`)
+		}, "reason: hermes-provider-error - HTTP 200, turn failed; session: a2a-ctx-fail; error: HTTP 500: Internal error encountered."},
+		{"turn failed on a reason of the agent's own", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
+			w.Header().Set("X-Hermes-Failure-Reason", "tool_error")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"The tool failed."},"finish_reason":"error"}],`+
+				`"hermes":{"completed":false,"partial":false,"failed":true,"error":"tool failed","error_code":"agent_error"}}`)
+		}, "reason: hermes-api-failed - HTTP 200, turn failed; session: a2a-ctx-fail; error: tool failed"},
+		{"provider overloaded with no text", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
+			w.Header().Set("X-Hermes-Failure-Reason", "overloaded")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, `{"error":{"message":"HTTP 529: overloaded","code":"agent_incomplete"}}`)
+		}, "reason: hermes-provider-error - HTTP 502; session: a2a-ctx-fail; body tail: "},
 		{"other reason with no text", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
 			w.Header().Set("X-Hermes-Failure-Reason", "tool_error")
 			w.WriteHeader(http.StatusBadGateway)

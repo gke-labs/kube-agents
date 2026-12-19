@@ -2,9 +2,13 @@
 
 import hashlib
 import hmac
+import io
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -60,6 +64,62 @@ class MatchesTest(unittest.TestCase):
 
     def test_a_non_ascii_presented_key_is_no_match_rather_than_a_crash(self):
         self.assertFalse(findings_key.matches("café", KEY))
+
+
+class ListenerStartTest(unittest.TestCase):
+    """The start form: `findings_key.py <command>` runs the command without the Session KV key."""
+
+    def test_the_listener_environment_has_the_findings_key_and_not_the_session_kv_key(self):
+        environ = {findings_key.SESSION_KV_AUTH_ENV: KEY, "PATH": "/bin", findings_key.LISTENER_KEY_ENV: "set-by-a-cr"}
+        child = findings_key.listener_environment(environ)
+        self.assertEqual(child, {"PATH": "/bin", findings_key.LISTENER_KEY_ENV: findings_key.derive(KEY)})
+        self.assertNotIn(KEY, child.values())
+        self.assertEqual(environ[findings_key.SESSION_KV_AUTH_ENV], KEY)
+
+    def test_an_empty_session_kv_key_gives_no_listener_environment(self):
+        for environ in ({}, {findings_key.SESSION_KV_AUTH_ENV: ""}, {findings_key.SESSION_KV_AUTH_ENV: "  "}):
+            with self.subTest(environ=environ):
+                self.assertIsNone(findings_key.listener_environment(environ))
+
+    def test_no_command_starts_nothing(self):
+        with mock.patch.object(findings_key.os, "execvpe") as execvpe, mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(findings_key.main(["findings_key.py"]), findings_key.EXIT_USAGE)
+        execvpe.assert_not_called()
+
+    def test_an_empty_session_kv_key_starts_nothing(self):
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {findings_key.SESSION_KV_AUTH_ENV: ""}),
+            mock.patch.object(findings_key.os, "execvpe") as execvpe,
+            mock.patch.object(sys, "stderr", stderr),
+        ):
+            self.assertEqual(findings_key.main(["findings_key.py", "listener"]), findings_key.EXIT_NO_KEY)
+        execvpe.assert_not_called()
+        self.assertIn("nothing is started", stderr.getvalue())
+
+    def test_the_command_runs_in_place_without_the_session_kv_key(self):
+        """A real start: the program that runs is the command, and it prints what its environment has."""
+        program = (
+            "import os, sys; sys.path.insert(0, sys.argv[1]); import findings_key as k; "
+            "print(k.SESSION_KV_AUTH_ENV in os.environ, "
+            "os.environ.get(k.LISTENER_KEY_ENV) == k.derive(sys.argv[2]), os.environ.get('KEPT'))"
+        )
+        scripts = str(Path(__file__).resolve().parent)
+        result = subprocess.run(
+            [sys.executable, str(Path(scripts) / "findings_key.py"), sys.executable, "-c", program, scripts, KEY],
+            env={**os.environ, findings_key.SESSION_KV_AUTH_ENV: KEY, "KEPT": "kept"},
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "False True kept"), result.stderr)
+
+    def test_a_real_start_with_an_empty_key_runs_no_command(self):
+        scripts = Path(__file__).resolve().parent
+        result = subprocess.run(
+            [sys.executable, str(scripts / "findings_key.py"), sys.executable, "-c", "print('started')"],
+            env={**os.environ, findings_key.SESSION_KV_AUTH_ENV: ""},
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual((result.returncode, result.stdout), (findings_key.EXIT_NO_KEY, ""))
 
 
 if __name__ == "__main__":

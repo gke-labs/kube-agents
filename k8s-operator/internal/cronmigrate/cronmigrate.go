@@ -1,0 +1,554 @@
+// Package cronmigrate is the one-time import of hand-made Hermes cron jobs
+// into user AgentSchedules (scheduling-on-profiles.md section 6, "migration"):
+// each job in a profile's cron/jobs.json that is not a built-in becomes an
+// origin: user AgentSchedule that is suspended and names no creator, so it
+// reads NeedsAdoption and never runs until a person adopts it through the
+// schedule tool's confirm.
+//
+// A jobs.json is on the agent's own volume, which the agent can write, so
+// every field is untrusted input: nothing here runs it, a schedule is created
+// only where the reconciler would admit one, each object is held to a size,
+// and a person sees the whole job on the confirm card before it can run.
+// What the operator knows (which profiles exist, how many user schedules the
+// install already has) comes in as Inputs, never from the volume.
+package cronmigrate
+
+import (
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/controller"
+)
+
+// Labels and annotations a migrated schedule carries. The annotations keep
+// what the CRD has no field for, so the person adopting it sees what the
+// Hermes job did (its time zone, its delivery target, that it was paused).
+const (
+	MigratedFromLabel      = "kubeagents.x-k8s.io/migrated-from"
+	MigratedFromHermesCron = "hermes-cron"
+
+	JobIDAnnotation      = "kubeagents.x-k8s.io/migrated-job-id"
+	JobNameAnnotation    = "kubeagents.x-k8s.io/migrated-job-name"
+	TimezoneAnnotation   = "kubeagents.x-k8s.io/migrated-timezone"
+	DeliverAnnotation    = "kubeagents.x-k8s.io/migrated-deliver"
+	PausedAnnotation     = "kubeagents.x-k8s.io/migrated-paused"
+	DroppedAnnotation    = "kubeagents.x-k8s.io/migrated-dropped"
+	namePrefix           = "user-"
+	profileNamePartMax   = 40
+	nameHashLen          = 10
+	annotationValueMax   = 512
+	promptMaxBytes       = 16384
+	skillsMax            = 16
+	maxTurnsMin          = 1
+	maxTurnsMax          = 1000
+	objectMaxBytes       = 24 << 10
+	scheduleMaxLen       = 128
+	clipMax              = 64
+	deliverLocal         = "local"
+	scheduleKindCron     = "cron"
+	hermesStateCompleted = "completed"
+	hermesStatePaused    = "paused"
+)
+
+// retiredBuiltinIDs are built-in job ids an older image shipped and a volume
+// may still hold (deploy/shared/docker-entrypoint.sh retires them). Their
+// templates are gone, so they are skipped by id.
+var retiredBuiltinIDs = []string{
+	"blueprint-sync", "policy-propagation", "global-capacity-orchestrator",
+	"standardization-validator", "lifecycle-deprecation-manager",
+	"github-issue-resolver", "first-run-quick-value-audit",
+}
+
+//go:embed builtin_jobs.json
+var builtinJobsJSON []byte
+
+// builtinJob is a shipped roster entry (agents/platform/cron/jobs.json,
+// agents/chat/defaults/cron/jobs.json), with the prompt and script stripped.
+type builtinJob struct {
+	Roster string   `json:"roster"`
+	ID     string   `json:"id"`
+	Prompt string   `json:"prompt"`
+	Skills []string `json:"skills"`
+	Script string   `json:"script"`
+}
+
+// builtinJobs are the shipped roster entries by id, and the retired ids
+// with no entry. A job with one of these ids is skipped by its id alone:
+// the volume's copy tracks the agent image of the pod's last start, which
+// may be an older release than this operator's, so its prompt may differ
+// from today's roster even when nobody touched it, and importing it would
+// duplicate a built-in. The entry is kept to say when the job differs.
+func builtinJobs() map[string][]builtinJob {
+	var all []builtinJob
+	if err := json.Unmarshal(builtinJobsJSON, &all); err != nil {
+		panic(fmt.Sprintf("cronmigrate: builtin_jobs.json: %v", err))
+	}
+	byID := map[string][]builtinJob{}
+	for _, j := range all {
+		byID[j.ID] = append(byID[j.ID], j)
+	}
+	for _, id := range retiredBuiltinIDs {
+		if _, ok := byID[id]; !ok {
+			byID[id] = nil
+		}
+	}
+	return byID
+}
+
+// matchesTemplate is cron_job_template.py's rule: a shipped entry with
+// this id has the same stripped prompt and script and the same skills. The
+// SOP pins a prompt may hold are filled with numbers by the image build
+// (scripts/generate_sop_geography.py --fill), so each matches only the
+// shape the fill writes.
+func matchesTemplate(entries []builtinJob, j hermesJob, skills []string) bool {
+	for _, b := range entries {
+		bs, js := b.Skills, skills
+		if bs == nil {
+			bs = []string{}
+		}
+		if js == nil {
+			js = []string{}
+		}
+		if promptMatches(b.Prompt, strings.TrimSpace(j.Prompt)) && strings.TrimSpace(j.Script) == b.Script && slices.Equal(js, bs) {
+			return true
+		}
+	}
+	return false
+}
+
+var sopPins = map[string]string{
+	regexp.QuoteMeta("{sop-line-count}"):     `[0-9]+`,
+	regexp.QuoteMeta("{section-line-range}"): `[0-9]+-[0-9]+`,
+}
+
+func promptMatches(template, prompt string) bool {
+	if !strings.Contains(template, "{") {
+		return template == prompt
+	}
+	pattern := regexp.QuoteMeta(template)
+	for placeholder, shape := range sopPins {
+		pattern = strings.ReplaceAll(pattern, placeholder, shape)
+	}
+	re, err := regexp.Compile("^" + pattern + "$")
+	return err == nil && re.MatchString(prompt)
+}
+
+// Inputs is what the operator knows and the volume must not decide.
+type Inputs struct {
+	// Namespace is where the schedules are created (the PlatformAgent's).
+	Namespace string
+	// Profiles are the AgentProfiles a user schedule may name: existing,
+	// not scriptsOnly. A job whose profile is not here is skipped.
+	Profiles []string
+	// LiveUserSchedules is how many user schedules the install already has;
+	// the import creates at most MaxUserSchedules minus this many.
+	LiveUserSchedules int
+	// Timezones is each profile's Hermes time zone, where it is not UTC
+	// (HERMES_TIMEZONE or the profile's config.yaml); recorded, not applied.
+	Timezones map[string]string
+}
+
+// CapReason is the skip for a job past the install's cap.
+var CapReason = fmt.Sprintf("the install already has %d user schedules, the most it admits", controller.MaxUserSchedules)
+
+// Outcome is one job's result: the schedule to create, or why not.
+type Outcome struct {
+	Profile  string
+	JobID    string
+	Schedule *agentv1alpha1.AgentSchedule
+	// Skipped is the one-line reason the job was not imported, "" when
+	// Schedule is set.
+	Skipped string
+	// Notes are what the import changed or left out of an imported job.
+	Notes []string
+	// DifferingBuiltin is a skipped built-in whose content is not this
+	// release's template: an edit that is not migrated, so the result
+	// names it for the person (Result.DifferingBuiltins).
+	DifferingBuiltin bool
+}
+
+// File is one profile's cron/jobs.json, read whole.
+type File struct {
+	Profile string
+	Data    []byte
+	// Err is why the file could not be read; Plan reports it.
+	Err error
+}
+
+// Plan maps every job in files to an Outcome, in profile order then file
+// order. It never fails on a job or a file: a bad file or job is an Outcome
+// with a reason. The install's cap is Run's to apply, since only a create
+// that lands takes a place under it (CapReason).
+func Plan(files []File, in Inputs) []Outcome {
+	builtins := builtinJobs()
+	profiles := map[string]bool{}
+	for _, p := range in.Profiles {
+		profiles[p] = true
+	}
+	sorted := slices.Clone(files)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Profile < sorted[j].Profile })
+
+	var out []Outcome
+	for _, f := range sorted {
+		jobs, err := parseJobs(f.Data)
+		if f.Err != nil {
+			err = f.Err
+		}
+		if err != nil {
+			out = append(out, Outcome{Profile: f.Profile, Skipped: "the profile's cron/jobs.json is unreadable: " + err.Error()})
+			continue
+		}
+		seen := map[string]bool{}
+		for i, raw := range jobs {
+			out = append(out, planJob(f.Profile, i, raw, in, profiles, builtins, seen))
+		}
+	}
+	return out
+}
+
+// hermesJob is the part of a Hermes cron job the import reads.
+type hermesJob struct {
+	ID             string          `json:"id"`
+	Name           string          `json:"name"`
+	Schedule       json.RawMessage `json:"schedule"`
+	Prompt         string          `json:"prompt"`
+	Skills         json.RawMessage `json:"skills"`
+	Skill          string          `json:"skill"`
+	MaxTurns       json.RawMessage `json:"max_turns"`
+	Enabled        *bool           `json:"enabled"`
+	Deliver        json.RawMessage `json:"deliver"`
+	NoAgent        bool            `json:"no_agent"`
+	Script         string          `json:"script"`
+	State          string          `json:"state"`
+	PausedAt       json.RawMessage `json:"paused_at"`
+	Model          json.RawMessage `json:"model"`
+	EnabledToolset json.RawMessage `json:"enabled_toolsets"`
+	Risk           json.RawMessage `json:"risk"`
+}
+
+// parseJobs reads {"jobs": [...]} or a bare list (cron_jobs_sync.py reads
+// both). Each element stays raw, so one bad job does not lose the file.
+func parseJobs(data []byte) ([]json.RawMessage, error) {
+	var wrapped struct {
+		Jobs *[]json.RawMessage `json:"jobs"`
+	}
+	if err := json.Unmarshal(data, &wrapped); err == nil && wrapped.Jobs != nil {
+		return *wrapped.Jobs, nil
+	}
+	var bare []json.RawMessage
+	if err := json.Unmarshal(data, &bare); err != nil {
+		return nil, fmt.Errorf("not a jobs object or list")
+	}
+	return bare, nil
+}
+
+func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles map[string]bool, builtins map[string][]builtinJob, seen map[string]bool) Outcome {
+	skip := func(id, why string) Outcome { return Outcome{Profile: profile, JobID: id, Skipped: why} }
+	var j hermesJob
+	if err := json.Unmarshal(raw, &j); err != nil {
+		return skip("", fmt.Sprintf("job %d is not a job object", index))
+	}
+	id := strings.TrimSpace(j.ID)
+	if id == "" {
+		return skip("", fmt.Sprintf("job %d has no id", index))
+	}
+	if seen[id] {
+		return skip(id, "a second job with this id in the same file (the first was taken)")
+	}
+	seen[id] = true
+	skills, skillsOK := jobSkills(j)
+	if !skillsOK {
+		return skip(id, "its skills are not a list of names")
+	}
+	if entries, ok := builtins[id]; ok {
+		if entries != nil && !matchesTemplate(entries, j, skills) {
+			// Its content is not this release's template: edited, or from
+			// an older release. Either way it is not imported, and the
+			// result says so by name, so an edit is not lost unseen.
+			o := skip(id, "built-in "+strconv.Quote(id)+" differs from this release's template (edited, or from an older release) and was not migrated; create it again as your own schedule if you need the edit")
+			o.DifferingBuiltin = true
+			return o
+		}
+		return skip(id, "a built-in job (built-ins are the operator's)")
+	}
+	if j.NoAgent || strings.TrimSpace(j.Script) != "" {
+		return skip(id, "it runs a script, which a user schedule cannot")
+	}
+	if strings.EqualFold(strings.TrimSpace(j.State), hermesStateCompleted) {
+		return skip(id, "a one-shot job that already ran")
+	}
+	expr, why := cronExpr(j.Schedule)
+	if why != "" {
+		return skip(id, why)
+	}
+	if !profiles[profile] {
+		return skip(id, "its profile is not an AgentProfile a user schedule may name")
+	}
+	prompt := strings.TrimSpace(j.Prompt)
+	if prompt == "" {
+		return skip(id, "it has no prompt")
+	}
+	if len(prompt) > promptMaxBytes {
+		return skip(id, fmt.Sprintf("its prompt is over %d bytes", promptMaxBytes))
+	}
+	if len(skills) > skillsMax {
+		return skip(id, fmt.Sprintf("it names more than %d skills", skillsMax))
+	}
+	if dup := firstDuplicate(skills); dup != "" {
+		return skip(id, "it names the skill "+strconv.Quote(clip(dup))+" twice")
+	}
+	interval, err := controller.UserScheduleInterval(expr)
+	if errors.Is(err, controller.ErrScheduleNeverFires) {
+		return skip(id, "its schedule "+err.Error())
+	}
+	if err != nil {
+		return skip(id, "its schedule is not a cron expression the operator reads: "+err.Error())
+	}
+	if interval < controller.UserScheduleMinInterval {
+		return skip(id, fmt.Sprintf("it fires more often than every %s, the most a user schedule may", controller.UserScheduleMinInterval))
+	}
+
+	var notes []string
+	annotations := map[string]string{JobIDAnnotation: id}
+	if name := strings.TrimSpace(j.Name); name != "" {
+		annotations[JobNameAnnotation] = name
+	}
+	if tz := in.Timezones[profile]; tz != "" && tz != "UTC" {
+		annotations[TimezoneAnnotation] = tz
+		notes = append(notes, "its schedule was read in "+tz+" and is now read in UTC: adjust it when adopting")
+	}
+	mode, deliverNote, original := deliveryMode(j.Deliver)
+	if deliverNote != "" {
+		annotations[DeliverAnnotation] = original
+		notes = append(notes, deliverNote)
+	}
+	if paused(j) {
+		annotations[PausedAnnotation] = "true"
+		notes = append(notes, "it was paused in Hermes")
+	}
+	var dropped []string
+	for name, v := range map[string]json.RawMessage{"model": j.Model, "enabled_toolsets": j.EnabledToolset, "risk": j.Risk} {
+		if present(v) {
+			dropped = append(dropped, name)
+		}
+	}
+	sort.Strings(dropped)
+	if len(dropped) > 0 {
+		annotations[DroppedAnnotation] = strings.Join(dropped, ",")
+		notes = append(notes, "left out (no AgentSchedule field): "+strings.Join(dropped, ", "))
+	}
+	for k, v := range annotations {
+		if len(v) > annotationValueMax {
+			return skip(id, fmt.Sprintf("its %s is over %d bytes", strings.TrimPrefix(k, "kubeagents.x-k8s.io/"), annotationValueMax))
+		}
+	}
+	maxTurns, why := jobMaxTurns(j.MaxTurns)
+	if why != "" {
+		return skip(id, why)
+	}
+
+	s := &agentv1alpha1.AgentSchedule{
+		TypeMeta: metav1.TypeMeta{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "AgentSchedule"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      scheduleName(profile, id),
+			Namespace: in.Namespace,
+			Labels: map[string]string{
+				agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginUser,
+				MigratedFromLabel:                      MigratedFromHermesCron,
+			},
+			Annotations: annotations,
+		},
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:   expr,
+			Suspend:    true,
+			ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: profile},
+			Prompt:     prompt,
+			Skills:     skills,
+			Delivery:   agentv1alpha1.AgentScheduleDelivery{Mode: mode},
+			MaxTurns:   maxTurns,
+		},
+	}
+	if b, err := json.Marshal(s); err != nil || len(b) > objectMaxBytes {
+		return skip(id, fmt.Sprintf("the schedule it would make is over %d bytes", objectMaxBytes))
+	}
+	return Outcome{Profile: profile, JobID: id, Schedule: s, Notes: notes}
+}
+
+// jobSkills is the job's skill list as cron_job_template.py reads it: a
+// list, or a legacy single "skill", or none. Anything else is malformed.
+func jobSkills(j hermesJob) ([]string, bool) {
+	if present(j.Skills) {
+		var skills []string
+		if err := json.Unmarshal(j.Skills, &skills); err != nil {
+			return nil, false
+		}
+		return skills, true
+	}
+	if s := strings.TrimSpace(j.Skill); s != "" {
+		return []string{s}, true
+	}
+	return nil, true
+}
+
+// clip shortens an agent-written value for a log line.
+func clip(s string) string {
+	if len(s) <= clipMax {
+		return s
+	}
+	return s[:clipMax] + "…"
+}
+
+// firstDuplicate is the first name that appears twice, or "".
+func firstDuplicate(names []string) string {
+	seen := map[string]bool{}
+	for _, n := range names {
+		if seen[n] {
+			return n
+		}
+		seen[n] = true
+	}
+	return ""
+}
+
+// cronExpr is the job's 5-field cron expression, or why it has none: an
+// interval or a one-shot job has no expression an AgentSchedule can hold.
+func cronExpr(raw json.RawMessage) (string, string) {
+	if !present(raw) {
+		return "", "it has no schedule"
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return checkExpr(s)
+	}
+	var obj struct {
+		Kind string `json:"kind"`
+		Expr string `json:"expr"`
+	}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return "", "its schedule is neither a cron expression nor a schedule object"
+	}
+	if kind := strings.TrimSpace(obj.Kind); kind != "" && kind != scheduleKindCron {
+		return "", "its schedule is of kind " + strconv.Quote(kind) + ", which an AgentSchedule cannot hold"
+	}
+	return checkExpr(obj.Expr)
+}
+
+func checkExpr(expr string) (string, string) {
+	expr = strings.Join(strings.Fields(expr), " ")
+	if expr == "" {
+		return "", "its schedule has no cron expression"
+	}
+	if len(expr) > scheduleMaxLen || len(strings.Fields(expr)) != 5 {
+		return "", "its schedule is not a 5-field cron expression"
+	}
+	return expr, ""
+}
+
+// deliveryMode maps Hermes's deliver (a string or list, comma-separated) to
+// the CRD's two modes: local when every target is local, chat otherwise.
+// note is "" when the mapping loses nothing; original is what the job said.
+func deliveryMode(raw json.RawMessage) (mode, note, original string) {
+	var targets []string
+	if present(raw) {
+		var one string
+		var many []string
+		switch {
+		case json.Unmarshal(raw, &one) == nil:
+			targets = splitTargets([]string{one})
+		case json.Unmarshal(raw, &many) == nil:
+			targets = splitTargets(many)
+		default:
+			targets = []string{"(unreadable)"}
+		}
+	}
+	original = strings.Join(targets, ",")
+	if len(targets) > 0 && !slices.ContainsFunc(targets, func(t string) bool { return t != deliverLocal }) {
+		return agentv1alpha1.AgentScheduleDeliveryLocal, "", original
+	}
+	if len(targets) == 0 || (len(targets) == 1 && targets[0] == agentv1alpha1.AgentScheduleDeliveryChat) {
+		return agentv1alpha1.AgentScheduleDeliveryChat, "", original
+	}
+	return agentv1alpha1.AgentScheduleDeliveryChat, "it delivered to " + original + " and now reports to the home channel", original
+}
+
+func splitTargets(in []string) []string {
+	var out []string
+	for _, s := range in {
+		for _, t := range strings.Split(s, ",") {
+			if t = strings.TrimSpace(t); t != "" {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+// jobMaxTurns maps max_turns to maxTurns, within the CRD's bounds.
+func jobMaxTurns(raw json.RawMessage) (*int32, string) {
+	if !present(raw) {
+		return nil, ""
+	}
+	var n float64
+	if err := json.Unmarshal(raw, &n); err != nil || n != float64(int64(n)) {
+		return nil, "its max_turns is not a whole number"
+	}
+	if n < maxTurnsMin || n > maxTurnsMax {
+		return nil, fmt.Sprintf("its max_turns is outside %d to %d", maxTurnsMin, maxTurnsMax)
+	}
+	v := int32(n)
+	return &v, ""
+}
+
+// paused is any of Hermes's three ways to say a job is paused.
+func paused(j hermesJob) bool {
+	return (j.Enabled != nil && !*j.Enabled) || strings.EqualFold(strings.TrimSpace(j.State), hermesStatePaused) || present(j.PausedAt)
+}
+
+// present is a field that is there and not null or empty.
+func present(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s != "" && s != "null" && s != `""` && s != "[]" && s != "{}"
+}
+
+// scheduleName is the object's name: deterministic per profile and job id,
+// so a run again creates nothing new, and a valid DNS label.
+func scheduleName(profile, id string) string {
+	sum := sha256.Sum256([]byte(profile + "\x00" + id))
+	part := strings.Trim(dnsPart(profile), "-")
+	if len(part) > profileNamePartMax {
+		part = strings.Trim(part[:profileNamePartMax], "-")
+	}
+	name := namePrefix + part + "-" + hex.EncodeToString(sum[:])[:nameHashLen]
+	if part == "" {
+		name = namePrefix + hex.EncodeToString(sum[:])[:nameHashLen]
+	}
+	if errs := validation.IsDNS1123Label(name); len(errs) > 0 {
+		return namePrefix + hex.EncodeToString(sum[:])[:nameHashLen]
+	}
+	return name
+}
+
+func dnsPart(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	return b.String()
+}

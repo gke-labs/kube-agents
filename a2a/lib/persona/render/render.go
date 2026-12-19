@@ -15,14 +15,14 @@ import (
 // For returns the adapter for h, the harness value the worker is started
 // with.
 // Claude Code is a known harness the worker no longer runs, and Antigravity
-// one without an adapter yet (its agent file format is being settled):
+// an experimental, internal-only harness with no adapter:
 // refusing either by name is clearer than treating it as unknown.
 func For(h persona.Harness) (persona.Adapter, error) {
 	switch h {
 	case persona.ClaudeCode:
 		return nil, fmt.Errorf("harness %q has no persona adapter; render for %q", h, persona.CoreAgent)
 	case persona.Antigravity:
-		return nil, fmt.Errorf("harness %q has no persona adapter yet", h)
+		return nil, fmt.Errorf("harness %q has no persona adapter", h)
 	case persona.CoreAgent:
 		return coreagent.Adapter{}, nil
 	}

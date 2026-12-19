@@ -9,7 +9,7 @@ import (
 // relays a schedule tool call to the gateway as a core NATS request on
 // ScheduleAskPrefix plus the calling worker's pod, with a reply subject under
 // ScheduleReplyPrefix, and the gateway answers there. The broker asks as its
-// one bus identity (sessionrevoke.BusUser, "session-revocations").
+// one bus identity, "broker".
 //
 // A reply namespace of its own, not the broker's inbox, for the reason the
 // turn credential's answer has one (SessionTurnCredentialReplyPrefix): no

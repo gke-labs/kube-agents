@@ -5,7 +5,7 @@ sidebar:
   order: 11
 ---
 
-An `AgentPlugin` is one way to give the agent the tools of a remote MCP server that kube-agents does not ship. This page shows the form in which the plugin carries your own code: the code registers each tool with the agent runtime and sends each call to the server. kube-agents has no field that declares such a server. `spec.config` cannot add one, because the operator merges only the three subtrees that the [AgentPlugin CRD](/kube-agents/operator/agentplugin-crd/) page names.
+An `AgentPlugin` is one way to give the agent the tools of a remote MCP server that kube-agents does not ship. This page shows the form in which the plugin carries your own code: the code registers each tool with the agent runtime and sends each call to the server. kube-agents has no field that declares such a server. `spec.config` cannot add one, because the operator merges only the three subtrees that the [AgentPlugin CRD](/operator/agentplugin-crd/) page names.
 
 Know the level of support before you start. kube-agents ships no plugin that registers a tool, and its tests do not cover that path. The sample's code ran against stand-ins for the runtime and for the MCP server, and the statements about the runtime come from a read of its source. So treat the page as a starting point, and try it on a test install first.
 
@@ -13,15 +13,15 @@ The sample uses the plugin interface of the agent runtime (Hermes) as a read of 
 
 ## How it works
 
-The operator mounts the plugin image into the gateway Pod and enables the plugin for one profile. When that profile loads, the runtime imports the plugin's Python package and calls its `register(ctx)` function. By the runtime's source, a call to `ctx.register_tool` adds one tool to a toolset, and the tool's handler is your code. The [AgentPlugin CRD](/kube-agents/operator/agentplugin-crd/#architecture--how-it-works) page owns the mount, the profile targeting and the status.
+The operator mounts the plugin image into the gateway Pod and enables the plugin for one profile. When that profile loads, the runtime imports the plugin's Python package and calls its `register(ctx)` function. By the runtime's source, a call to `ctx.register_tool` adds one tool to a toolset, and the tool's handler is your code. The [AgentPlugin CRD](/operator/agentplugin-crd/#architecture--how-it-works) page owns the mount, the profile targeting and the status.
 
-The remote MCP servers that kube-agents ships are reached through the credential broker's relay, which holds the credential and a fixed table of servers and tools ([Credential isolation](/kube-agents/reference/credential-isolation/)). Your server is not in that table. The plugin connects to it from the gateway Pod with a key that you supply, so none of the relay's controls apply to it.
+The remote MCP servers that kube-agents ships are reached through the credential broker's relay, which holds the credential and a fixed table of servers and tools ([Credential isolation](/reference/credential-isolation/)). Your server is not in that table. The plugin connects to it from the gateway Pod with a key that you supply, so none of the relay's controls apply to it.
 
 ## Before you start
 
-- Permission to create an `AgentPlugin` is permission to run code in the agent pod. Read the [AgentPlugin trust boundary](/kube-agents/reference/security-and-iam/#change-control--safety) first.
+- Permission to create an `AgentPlugin` is permission to run code in the agent pod. Read the [AgentPlugin trust boundary](/reference/security-and-iam/#change-control--safety) first.
 - You need a registry that the cluster can pull from, and a key of the MCP server with the narrowest scope that the tools need. Prefer a read-only key.
-- [Security & IAM](/kube-agents/reference/security-and-iam/#change-control--safety) says that the gateway Pod's default network policy admits HTTPS on port 443 to public addresses only. A server on a private address or on another port needs an egress rule first, and the same section says how the egress boundary can move. With the [FQDN network policy](/kube-agents/deploy/kustomize/#gke-dataplane-v2--fqdn-network-policies) on, the operator leaves that port 443 rule out and renders an `FQDNNetworkPolicy` with its own list of host name patterns. Then a server on a public address needs an egress rule too, unless one of those patterns matches its host name. The list is in the `FQDNNetworkPolicy` object `<name>-fqdn-netpol` in the namespace of the `PlatformAgent`, and `<name>` is the name of that `PlatformAgent`.
+- [Security & IAM](/reference/security-and-iam/#change-control--safety) says that the gateway Pod's default network policy admits HTTPS on port 443 to public addresses only. A server on a private address or on another port needs an egress rule first, and the same section says how the egress boundary can move. With the [FQDN network policy](/deploy/kustomize/#gke-dataplane-v2--fqdn-network-policies) on, the operator leaves that port 443 rule out and renders an `FQDNNetworkPolicy` with its own list of host name patterns. Then a server on a public address needs an egress rule too, unless one of those patterns matches its host name. The list is in the `FQDNNetworkPolicy` object `<name>-fqdn-netpol` in the namespace of the `PlatformAgent`, and `<name>` is the name of that `PlatformAgent`.
 
 ## Add the server
 
@@ -210,7 +210,7 @@ The sample handles a server that answers one request with one JSON object or wit
 
 ### 2. Build and push the image
 
-The image holds the plugin files at its root, as the images of the shipped plugins do. The base image must have a shell, because some clusters stage the files with an init container ([requirements](/kube-agents/operator/agentplugin-crd/#requirements--compatibility-gating)).
+The image holds the plugin files at its root, as the images of the shipped plugins do. Some clusters stage the files with an init container ([requirements](/operator/agentplugin-crd/#requirements--compatibility-gating)). That container runs a copier from the operator's image, so the plugin image needs no shell. The sample keeps a small base image that has one, because the operator stages with a shell script when it can't read its own image digest at startup.
 
 ```dockerfile
 FROM busybox:musl
@@ -265,30 +265,30 @@ spec:
 
 ### 4. Check the result
 
-Applying the resource rolls the agent pod, because [plugin changes restart the agent](/kube-agents/operator/agentplugin-crd/#requirements--compatibility-gating). Then check the plugin's status and ask the agent for something that needs the tool:
+Applying the resource rolls the agent pod, because [plugin changes restart the agent](/operator/agentplugin-crd/#requirements--compatibility-gating). Then check the plugin's status and ask the agent for something that needs the tool:
 
 ```bash
 kubectl -n kubeagents-system get agentplugin examplemcp
 kubectl -n kubeagents-system describe agentplugin examplemcp
 ```
 
-By the [status table](/kube-agents/operator/agentplugin-crd/#status), `Ready` with the reason `Applied` means that the files are mounted. It does not mean that the server answered.
+By the [status table](/operator/agentplugin-crd/#status), `Ready` with the reason `Applied` means that the files are mounted. It does not mean that the server answered.
 
-With `targetProfile: platform`, only the Platform Agent has the tool. A question in chat goes to the Planning Agent, which delegates the work to the Platform Agent ([ChatOps](/kube-agents/concepts/chatops/)). The Planning Agent can answer that it does not have the tool in its own toolset. That answer is not a failure of the plugin: read the result of the delegated work, in the same answer or in a later message.
+With `targetProfile: platform`, only the Platform Agent has the tool. A question in chat goes to the Planning Agent, which delegates the work to the Platform Agent ([ChatOps](/concepts/chatops/)). The Planning Agent can answer that it does not have the tool in its own toolset. That answer is not a failure of the plugin: read the result of the delegated work, in the same answer or in a later message.
 
-If the result says that the Platform Agent does not have the tool, the plugin failed at its import or at its registration, and [Observability](/kube-agents/concepts/observability/) says where a kanban worker writes its log. If the result reports that the call failed, for example with a connection error, look first at the server's address, the egress rule of [Before you start](#before-you-start), and the key. Test the address and the key from outside the cluster.
+If the result says that the Platform Agent does not have the tool, the plugin failed at its import or at its registration, and [Observability](/concepts/observability/) says where a kanban worker writes its log. If the result reports that the call failed, for example with a connection error, look first at the server's address, the egress rule of [Before you start](#before-you-start), and the key. Test the address and the key from outside the cluster.
 
 To remove the server, delete the `AgentPlugin` and then the Secret. The removal is a plugin change too, so the pod rolls again.
 
 ## Security and isolation limits
 
-- The plugin's code is not sandboxed. It runs in the gateway container with that Pod's ServiceAccount and with the Pod's access to the credential broker ([AgentPlugin trust boundary](/kube-agents/reference/security-and-iam/#change-control--safety)).
-- The key is in the gateway container's environment, outside the credential broker. The `hermes-bridge` container of the same Pod gets a copy of that environment, so the key is there too. By [Security & IAM](/kube-agents/reference/security-and-iam/#change-control--safety), this is a supported way to give a plugin its own key. It does not keep the broker's boundary, which covers only the credentials that the broker itself holds.
-- The broker's relay serves the servers of its own table, and your server is not in it, so the relay's tool table and bounds do not apply ([Credential isolation](/kube-agents/reference/credential-isolation/)). The plugin registers the tools of its `TOOLS` table, and each call carries your key. So keep the table short and the scope of the key narrow.
-- The plugin's code connects where the gateway Pod's network policy lets it. By [Security & IAM](/kube-agents/reference/security-and-iam/#change-control--safety), the default policy admits public addresses on port 443 by address range and not by host name, so the plugin can reach any of them.
-- Treat the tools as available to every run of the target profile: a person's question, a scheduled job, and work that an alert started. The runtime picks a run's toolsets by its platform key (`cli` or `api_server` here; [Config reference](/kube-agents/reference/config/#platform_toolsets)), and that key does not name what started the work. So give the tools only to a profile whose every run can have them.
-- Only the target profile gets the tools. A Cluster Agent profile gets them only when a plugin targets that profile by its `cluster-<...>` name ([AgentPlugin CRD](/kube-agents/operator/agentplugin-crd/#architecture--how-it-works)). The operator mounts a plugin into the gateway Pod only: the gateway container, the `hermes-bridge` container that copies its mounts, and the init container that stages the files on some clusters. So an `AgentProfile` worker and an A2A session pod get no plugin.
+- The plugin's code is not sandboxed. It runs in the gateway container with that Pod's ServiceAccount and with the Pod's access to the credential broker ([AgentPlugin trust boundary](/reference/security-and-iam/#change-control--safety)).
+- The key is in the gateway container's environment, outside the credential broker. The `hermes-bridge` container of the same Pod gets a copy of that environment, so the key is there too. By [Security & IAM](/reference/security-and-iam/#change-control--safety), this is a supported way to give a plugin its own key. It does not keep the broker's boundary, which covers only the credentials that the broker itself holds.
+- The broker's relay serves the servers of its own table, and your server is not in it, so the relay's tool table and bounds do not apply ([Credential isolation](/reference/credential-isolation/)). The plugin registers the tools of its `TOOLS` table, and each call carries your key. So keep the table short and the scope of the key narrow.
+- The plugin's code connects where the gateway Pod's network policy lets it. By [Security & IAM](/reference/security-and-iam/#change-control--safety), the default policy admits public addresses on port 443 by address range and not by host name, so the plugin can reach any of them.
+- Treat the tools as available to every run of the target profile: a person's question, a scheduled job, and work that an alert started. The runtime picks a run's toolsets by its platform key (`cli` or `api_server` here; [Config reference](/reference/config/#platform_toolsets)), and that key does not name what started the work. So give the tools only to a profile whose every run can have them.
+- Only the target profile gets the tools. A Cluster Agent profile gets them only when a plugin targets that profile by its `cluster-<...>` name ([AgentPlugin CRD](/operator/agentplugin-crd/#architecture--how-it-works)). The operator mounts a plugin into the gateway Pod only: the gateway container, the `hermes-bridge` container that copies its mounts, and the init container that stages the files on some clusters. So an `AgentProfile` worker and an A2A session pod get no plugin.
 - A tool result is data from another system. It can hold text that the model reads as an instruction. Give the profile no tool whose result you would not show to an agent that can also act.
-- Each change of the plugin rolls the agent pod, and an image that cannot be pulled keeps the agent from starting ([requirements](/kube-agents/operator/agentplugin-crd/#requirements--compatibility-gating)).
+- Each change of the plugin rolls the agent pod, and an image that cannot be pulled keeps the agent from starting ([requirements](/operator/agentplugin-crd/#requirements--compatibility-gating)).
 
 Do not make alert handling depend on these tools alone. A proposed design, which no release has, runs some of the work that an alert starts at a read-only tier, and that tier does not load an install's own plugins.

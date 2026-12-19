@@ -214,11 +214,11 @@ func (g *Gateway) stopCardsAs(ctx context.Context, rec *SessionRecord, authority
 	taskID := "task-" + randHex(taskIDHexWidth)
 	correlationID := "corr-" + randHex(correlationIDHexWidth)
 	addressee := rec.Addressee
-	g.log.Info("card stop", "correlationId", correlationID, "taskId", taskID,
+	g.log.Info("card stop", correlationAttr(correlationID), lib.LogKeyTask, taskID,
 		"conversation", rec.Key, "addressee", addressee, "followUp", quiet)
 	notStarted := func(why string, err error) {
-		g.log.Error("card stop did not start: "+why, "taskId", taskID, "conversation", rec.Key, "err", err)
-		g.logCardStopEnded(rec.Key, taskID, "", "", cardStopOutcomeNotStarted)
+		g.log.Error("card stop did not start: "+why, lib.LogKeyTask, taskID, correlationAttr(correlationID), "conversation", rec.Key, "err", err)
+		g.logCardStopEnded(rec.Key, taskID, correlationID, "", "", cardStopOutcomeNotStarted)
 	}
 
 	capRef, err := g.mintCapability(ctx, taskID, addressee)
@@ -228,7 +228,7 @@ func (g *Gateway) stopCardsAs(ctx context.Context, rec *SessionRecord, authority
 			g.post(rec.Key, final)
 			return
 		}
-		g.log.Warn("A2A_CAPABILITY_REQUIRED=false; sending the card stop with no capability", "taskId", taskID, "err", err)
+		g.log.Warn("A2A_CAPABILITY_REQUIRED=false; sending the card stop with no capability", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 		capRef = nil
 	}
 	payload, err := cardStopPayload(taskID, rec.ContextID)
@@ -254,7 +254,7 @@ func (g *Gateway) stopCardsAs(ctx context.Context, rec *SessionRecord, authority
 	case quiet, voice.SlackStop:
 	case cardStopPlaceholderOn(backend):
 		if statusMsgID, err = g.adapter.Post(rec.Key, cardStopPlaceholder); err != nil {
-			g.log.Error("card stop placeholder post failed", "conversation", rec.Key, "err", err)
+			g.log.Error("card stop placeholder post failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 			statusMsgID = ""
 		}
 	default:
@@ -268,15 +268,15 @@ func (g *Gateway) stopCardsAs(ctx context.Context, rec *SessionRecord, authority
 	g.relays[taskID] = &relayState{local: true}
 	g.mu.Unlock()
 	if err := g.reg.IndexTask(ctx, taskID, rec.Key); err != nil {
-		g.log.Error("task index write failed", "taskId", taskID, "err", err)
+		g.log.Error("task index write failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	}
 	if err := g.reg.Put(ctx, rec); err != nil {
-		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
+		g.log.Error("session record write failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	}
 	if err := g.client.Publish(ctx, lib.TaskInSubject(addressee, taskID), env); err != nil {
 		notStarted("publish failed", err)
 		rec.CardStop = nil
-		g.retireTaskRoute(ctx, taskID)
+		g.retireTaskRoute(ctx, taskID, correlationID)
 		g.answerCardStop(rec.Key, statusMsgID, unconfirmed)
 		return
 	}
@@ -294,8 +294,8 @@ func (g *Gateway) stopCardsAs(ctx context.Context, rec *SessionRecord, authority
 // terminal's state and reason token when there was one, and the outcome
 // (cardStopOutcome*). A rejection with reason no-text-parts is a bridge
 // older than the control.
-func (g *Gateway) logCardStopEnded(conversation, taskID string, state lib.TaskState, reason, outcome string, attrs ...any) {
-	g.log.Info("card stop ended", append([]any{"conversation", conversation, "taskId", taskID,
+func (g *Gateway) logCardStopEnded(conversation, taskID, correlationID string, state lib.TaskState, reason, outcome string, attrs ...any) {
+	g.log.Info("card stop ended", append([]any{"conversation", conversation, lib.LogKeyTask, taskID, correlationAttr(correlationID),
 		"state", state, "reason", reasonToken(reason), "outcome", outcome}, attrs...)...)
 }
 
@@ -321,7 +321,7 @@ func (g *Gateway) applyCardStopEvent(ctx context.Context, rec *SessionRecord, rs
 	case lib.KindArtifactUpdate:
 		var a lib.ArtifactUpdate
 		if err := json.Unmarshal(env.Payload, &a); err != nil {
-			g.log.Error("relay: malformed artifact-update", "taskId", env.TaskID, "err", err)
+			g.log.Error("relay: malformed artifact-update", lib.LogKeyTask, env.TaskID, correlationAttr(rec.correlationFor(env.TaskID)), "err", err)
 			return
 		}
 		if a.Artifact.Name != lib.ArtifactResult {
@@ -335,7 +335,7 @@ func (g *Gateway) applyCardStopEvent(ctx context.Context, rec *SessionRecord, rs
 	case lib.KindStatusUpdate:
 		var s lib.StatusUpdate
 		if err := json.Unmarshal(env.Payload, &s); err != nil {
-			g.log.Error("relay: malformed status-update", "taskId", env.TaskID, "err", err)
+			g.log.Error("relay: malformed status-update", lib.LogKeyTask, env.TaskID, correlationAttr(rec.correlationFor(env.TaskID)), "err", err)
 			return
 		}
 		rs.state = s.Status.State
@@ -372,7 +372,7 @@ func (g *Gateway) finishCardStop(ctx context.Context, rec *SessionRecord, rs *re
 					result, ok = cardStopResultOf(art.Parts)
 				}
 			} else {
-				g.log.Error("relay: card stop replay failed", "taskId", taskID, "err", err)
+				g.log.Error("relay: card stop replay failed", lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID), "err", err)
 			}
 		}
 		if ok {
@@ -390,7 +390,7 @@ func (g *Gateway) finishCardStop(ctx context.Context, rec *SessionRecord, rs *re
 	if post {
 		g.answerCardStop(rec.Key, run.StatusMsgID, answer)
 	}
-	g.logCardStopEnded(rec.Key, taskID, s.Status.State, reason, outcome, "stopped", stopped, "source", source, "followUp", run.Quiet)
+	g.logCardStopEnded(rec.Key, taskID, run.CorrelationID, s.Status.State, reason, outcome, "stopped", stopped, "source", source, "followUp", run.Quiet)
 	g.endCardStop(ctx, rec)
 }
 
@@ -411,7 +411,7 @@ func (g *Gateway) endCardStop(ctx context.Context, rec *SessionRecord) {
 		rec.RetiredCardStops = slices.Clone(rec.RetiredCardStops[n-cardStopRetiredKept:])
 	}
 	g.stopCardStopTimer(run.TaskID)
-	g.retireTaskRoute(ctx, run.TaskID)
+	g.retireTaskRoute(ctx, run.TaskID, run.CorrelationID)
 	if run.Again != nil {
 		// A Slack Stop's follow-up answers its press in full: the press
 		// cancelled a turn, and its reply is that follow-up's.
@@ -432,17 +432,19 @@ func (g *Gateway) endCardStop(ctx context.Context, rec *SessionRecord) {
 // voice is the Slack Stop's when the button asked for the follow-up: it then
 // speaks with the button's replies, and a skip posts nothing.
 func (g *Gateway) followUpCardStop(ctx context.Context, rec *SessionRecord, authority Authority, voice CardStopRun) {
-	var why, notice string
+	// newer is the turn that runs when that is why: a task that is not the
+	// stop's, for the log line.
+	var why, notice, newer string
 	switch active := rec.ActiveTask; {
 	case !g.cfg.CardStop:
 		why, notice = "card stop off", cardStopOffNotice
 	case !g.cardStopRoute(rec):
 		why, notice = "route moved", cardStopMovedNotice
 	case active != nil && !active.Detached:
-		why, notice = "newer turn", cardStopSkippedNotice
+		why, notice, newer = "newer turn", cardStopSkippedNotice, active.TaskID
 	}
 	if notice != "" {
-		g.log.Info("card stop follow-up not sent", "conversation", rec.Key, "why", why)
+		g.log.Info("card stop follow-up not sent", "conversation", rec.Key, "why", why, otherTaskAttr(newer))
 		// A Slack Stop has no approved line for a skip, and "Press Stop
 		// again" would promise what a press cannot do here, so it posts
 		// nothing; the log line above says why.
@@ -505,15 +507,16 @@ func (g *Gateway) cardStopTimedOut(conversation, taskID string, authority Author
 		rec, e = g.reg.Get(ctx, conversation)
 		return e
 	}); err != nil {
-		g.log.Error("card stop timeout: session record unavailable", "conversation", conversation, "taskId", taskID, "err", err)
+		g.log.Error("card stop timeout: session record unavailable", "conversation", conversation, lib.LogKeyTask, taskID, "err", err)
 		return
 	}
 	if rec == nil || rec.CardStop == nil || rec.CardStop.TaskID != taskID {
 		return
 	}
+	run := rec.CardStop
 	g.abandonCardStop(ctx, rec, authority, cardStopOutcomeTimedOut)
 	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
+		g.log.Error("session record write failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID), "err", err)
 	}
 }
 
@@ -530,14 +533,14 @@ func (g *Gateway) expireCardStop(ctx context.Context, rec *SessionRecord, author
 	if timed {
 		// The timer fired and waits on this conversation's lock, which this
 		// turn holds; it answers once the turn ends.
-		g.log.Info("card stop past its bound; its timer answers after this turn", "conversation", rec.Key, "taskId", run.TaskID)
+		g.log.Info("card stop past its bound; its timer answers after this turn", "conversation", rec.Key, lib.LogKeyTask, run.TaskID, correlationAttr(run.CorrelationID))
 		return
 	}
 	g.abandonCardStop(ctx, rec, authority, cardStopOutcomeExpired)
 	// Written here as well as at the end of the turn: a turn that returns
 	// before its write would give the control up again on the next one.
 	if err := g.reg.Put(ctx, rec); err != nil {
-		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
+		g.log.Error("session record write failed", "conversation", rec.Key, lib.LogKeyTask, run.TaskID, correlationAttr(run.CorrelationID), "err", err)
 	}
 }
 
@@ -551,9 +554,9 @@ func (g *Gateway) abandonCardStop(ctx context.Context, rec *SessionRecord, autho
 	run := rec.CardStop
 	if outcome == cardStopOutcomeExpired {
 		g.log.Warn("card stop started before this gateway restarted and is past its bound; answering the fallback",
-			"conversation", rec.Key, "taskId", run.TaskID, "timeout", g.cfg.CardStopTimeout)
+			"conversation", rec.Key, lib.LogKeyTask, run.TaskID, correlationAttr(run.CorrelationID), "timeout", g.cfg.CardStopTimeout)
 	} else {
-		g.log.Warn("card stop timed out; answering the fallback", "conversation", rec.Key, "taskId", run.TaskID,
+		g.log.Warn("card stop timed out; answering the fallback", "conversation", rec.Key, lib.LogKeyTask, run.TaskID, correlationAttr(run.CorrelationID),
 			"timeout", g.cfg.CardStopTimeout)
 	}
 	env, err := lib.NewCancelEnvelope(gatewayParty, run.TaskID, rec.ContextID, run.CorrelationID,
@@ -563,10 +566,10 @@ func (g *Gateway) abandonCardStop(ctx context.Context, rec *SessionRecord, autho
 		err = g.client.Publish(ctx, lib.TaskInSubject(run.Addressee, run.TaskID), env)
 	}
 	if err != nil {
-		g.log.Warn("card stop cancel not sent", "taskId", run.TaskID, "err", err)
+		g.log.Warn("card stop cancel not sent", lib.LogKeyTask, run.TaskID, correlationAttr(run.CorrelationID), "err", err)
 	}
 	g.answerCardStop(rec.Key, run.StatusMsgID, run.unconfirmed())
-	g.logCardStopEnded(rec.Key, run.TaskID, "", "", outcome, "followUp", run.Quiet)
+	g.logCardStopEnded(rec.Key, run.TaskID, run.CorrelationID, "", "", outcome, "followUp", run.Quiet)
 	g.endCardStop(ctx, rec)
 }
 
