@@ -110,7 +110,7 @@ func LogOutcome(what string, out Outcome, err error) {
 	case out.Entry.Reply == ReplySubmitted:
 		log.Printf("%s row %d submitted as %s; /started %d", what, out.Row, out.Entry.TaskID, out.RouteStatus)
 	case out.Entry.Reply == ReplyNoDelivery:
-		log.Printf("%s row %d: no thread to deliver into, not submitted; handed back with /legacy %d", what, out.Row, out.RouteStatus)
+		log.Printf("%s row %d: no thread to deliver into (%s), not submitted; handed back with /legacy %d", what, out.Row, out.Entry.Refusal, out.RouteStatus)
 	case out.Entry.Reply == ReplyRefused:
 		log.Printf("%s row %d refused (%s); handed back with /legacy %d", what, out.Row, out.Entry.Refusal, out.RouteStatus)
 	default:

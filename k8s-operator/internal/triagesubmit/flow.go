@@ -91,13 +91,14 @@ func (f *Flow) Run(ctx context.Context, ans Answer, s Submission, gatedAt time.T
 	s.SessionID = ans.SessionID
 	s.Alert = ans.Alert
 	e := Entry{At: f.now(), GatedAt: gatedAt}
+	why := s.noDelivery()
 	var res Result
-	if s.Deliverable() {
+	if why == "" {
 		res = f.Submitter.Submit(ctx, s)
 	}
 	switch {
-	case !s.Deliverable():
-		e.Reply = ReplyNoDelivery
+	case why != "":
+		e.Reply, e.Refusal = ReplyNoDelivery, why
 	case res.Submitted():
 		e.Reply, e.TaskID = ReplySubmitted, res.TaskID
 	case res.Err == nil:

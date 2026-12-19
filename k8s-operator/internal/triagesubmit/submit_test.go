@@ -146,8 +146,8 @@ func TestDeliveryIsTheAlertsThreadOrNone(t *testing.T) {
 			s := sampleSubmission()
 			s.Alert = c.alert
 			got, ok := s.delivery()
-			if ok != (c.want != none) || s.Deliverable() != ok {
-				t.Fatalf("delivery ok=%v Deliverable=%v, want %v", ok, s.Deliverable(), c.want != none)
+			if why := s.noDelivery(); ok != (c.want != none) || (why == "") != ok {
+				t.Fatalf("delivery ok=%v noDelivery=%q, want ok=%v", ok, why, c.want != none)
 			}
 			if ok && got != c.want {
 				t.Errorf("delivery %+v, want %+v", got, c.want)

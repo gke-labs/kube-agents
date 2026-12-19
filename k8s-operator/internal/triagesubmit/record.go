@@ -30,14 +30,16 @@ const (
 	ReplyNone = "none"
 	// ReplyNoDelivery: the alert has no thread the gateway would post the
 	// result into, and the install is not headless, so nothing was
-	// submitted (Submission.Deliverable).
+	// submitted; Entry.Refusal says why.
 	ReplyNoDelivery = "no_delivery"
 )
 
 // Entry is what the watcher knows about one gated row.
 type Entry struct {
-	TaskID  string
-	Reply   string
+	TaskID string
+	Reply  string
+	// Refusal is the gateway's refusal reason, or for ReplyNoDelivery why
+	// the alert had no thread (content-free).
 	Refusal string
 	At      time.Time
 	GatedAt time.Time

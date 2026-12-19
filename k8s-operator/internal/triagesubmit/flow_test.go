@@ -195,11 +195,13 @@ func TestAnAlertThatCannotThreadIsHandedBackUnsubmitted(t *testing.T) {
 	for _, c := range []struct {
 		name  string
 		alert *Alert
+		why   string
 	}{
-		{"no alert", nil},
-		{"no chat id (a store before the gate named it)", &Alert{Status: "posted", GatewayHeld: true, Platform: "slack", ThreadID: "1700.1"}},
-		{"not gateway held", &Alert{Status: "posted", Platform: "slack", ChatID: "C1", ThreadID: "1700.1"}},
-		{"teams", &Alert{Status: "posted", GatewayHeld: true, Platform: "teams", ChatID: "19:x", ThreadID: "t1"}},
+		{"no alert", nil, "no alert in the answer"},
+		{"no chat id (a store before the gate named it)", &Alert{Status: "posted", GatewayHeld: true, Platform: "slack", ThreadID: "1700.1"}, "chat or thread not a plain target"},
+		{"no platform", &Alert{Status: "posted", GatewayHeld: true, ThreadID: "1700.1"}, "no platform in the answer"},
+		{"queued, not gateway held", &Alert{Status: "queued", Platform: "slack", ChatID: "C1", ThreadID: "1700.1"}, "alert queued, not held by the gateway"},
+		{"teams", &Alert{Status: "posted", GatewayHeld: true, Platform: "teams", ChatID: "19:x", ThreadID: "t1"}, "no thread delivery on teams"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			store := &fakeStore{}
@@ -208,7 +210,7 @@ func TestAnAlertThatCannotThreadIsHandedBackUnsubmitted(t *testing.T) {
 			ans := allow("8")
 			ans.Alert = c.alert
 			out, err := f.Run(context.Background(), ans, sampleSubmission(), clk.t)
-			if err != nil || out.Route != RouteLegacy || out.Entry.Reply != ReplyNoDelivery {
+			if err != nil || out.Route != RouteLegacy || out.Entry.Reply != ReplyNoDelivery || out.Entry.Refusal != c.why {
 				t.Fatalf("outcome %+v err %v", out, err)
 			}
 			if bus.count() != 0 {

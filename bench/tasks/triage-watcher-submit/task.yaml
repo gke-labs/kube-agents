@@ -13,8 +13,9 @@
 # `/v1/triage-gate/{row}/started`. A row with no route is the old path, where
 # the store started the triage from `/inject`, and a `legacy` row is one the
 # watcher handed back because the gateway refused or never answered or the
-# alert had no thread the gateway holds, or one the store's 15-minute expiry took back from a watcher that never reported a
-# start. Both are this case's red.
+# alert had no thread the gateway holds, or one the store's 15-minute expiry
+# took back from a watcher that never reported a start. Both are this case's
+# red.
 #
 # Needs spec.harness.tuning.triage.watcherSubmit on the install, and the
 # triage profile installed. With the switch off the verifier errors, naming the

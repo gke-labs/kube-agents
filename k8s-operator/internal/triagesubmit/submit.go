@@ -147,11 +147,25 @@ func (s Submission) delivery() (d delivery, ok bool) {
 	return d, true
 }
 
-// Deliverable reports whether s has a delivery the gateway posts (a thread)
-// or keeps (local). A submission without one is not sent.
-func (s Submission) Deliverable() bool {
-	_, ok := s.delivery()
-	return ok
+// noDelivery is why s has no delivery the gateway posts or keeps, a short
+// content-free reason for the log, or "" when it has one. It names no chat or
+// thread.
+func (s Submission) noDelivery() string {
+	if _, ok := s.delivery(); ok {
+		return ""
+	}
+	a := s.Alert
+	switch {
+	case a == nil:
+		return "no alert in the answer"
+	case !a.GatewayHeld:
+		return "alert " + a.Status + ", not held by the gateway"
+	case a.Platform == "":
+		return "no platform in the answer"
+	case !threadPlatforms[a.Platform]:
+		return "no thread delivery on " + a.Platform
+	}
+	return "chat or thread not a plain target"
 }
 
 // threadPlatforms are the platforms the gateway delivers into a thread on
@@ -236,7 +250,7 @@ type Result struct {
 func (r Result) Submitted() bool { return r.TaskID != "" }
 
 // ErrNoDelivery: the submission has no delivery the gateway posts or keeps
-// (Deliverable), so it was not sent.
+// (noDelivery), so it was not sent.
 var ErrNoDelivery = errors.New("triagesubmit: the alert has no thread to deliver into and the install is not headless")
 
 // Submitter submits triage runs.
