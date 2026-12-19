@@ -2250,15 +2250,22 @@ platformAgent:
     # Convenience for dev installs: create the Secret from `data` below.
     # Prefer a pre-created Secret (external secret management) in production.
     #
-    # Two further keys are read from this Secret and generated rather than
+    # Three keys are read from this Secret and generated rather than
     # required, because nobody has to choose their value:
+    #   API_SERVER_KEY      bearer key for the agent API door (agent-api-auth),
+    #                       which the web console presents
     #   SESSION_KV_API_KEY  bearer token for the pod-local Session KV server
     #   SESSION_KV_SALT     HMAC salt for pseudonymising chat identities
     # With create=true they are generated on install and carried forward on
-    # upgrade. With create=false (the production path) they come from whatever
-    # created the Secret — the terraform/examples/full-install composition
-    # generates them.
-    # If they are absent the pod still starts, but not everything in it does:
+    # upgrade (a value in `data` wins). With create=false (the production
+    # path) they come from whatever created the Secret. (The
+    # terraform/examples/full-install composition uses create=true and
+    # supplies all three through `data`.) Under
+    # `helm template` or `--dry-run` there is no cluster to carry a value from,
+    # so a rendered-only manifest shows a fresh one; a client-side render that
+    # is applied (Argo CD) uses create=false instead.
+    # If the Session KV pair is absent the pod still starts, but not
+    # everything in it does:
     #   - the in-pod k8s-event-watcher treats an empty SESSION_KV_API_KEY as
     #     fatal and exits on every start, so NO cluster events are watched.
     #     The container stays Ready, so its log is the only place this shows.
