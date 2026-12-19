@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -102,6 +103,21 @@ const (
 	// whyBatchCutShort: a gateway stopped partway through the batch, and
 	// its request could not finish it when it came back.
 	whyBatchCutShort = "the batch was cut short and could not be finished"
+)
+
+// JSON string-content byte lengths matching encoding/json.Marshal (with
+// escapeHTML enabled): two bytes for \", \\, \n, \r, \t; six bytes for
+// \uXXXX escapes (<, >, &, U+2028, U+2029, other ASCII control bytes < 0x20,
+// and invalid UTF-8 bytes). Treating \b, \f, and invalid UTF-8 as six bytes
+// matches legacy json/v1 exactly and stays a safe upper bound under json/v2
+// (which emits two bytes for \b/\f and three for U+FFFD).
+const (
+	jsonShortEscapeLen = 2
+	jsonHexEscapeLen   = 6
+	jsonControlLimit   = 0x20
+	jsonLineSep        = '\u2028'
+	jsonParaSep        = '\u2029'
+	wakeAskEllipsis    = "…"
 )
 
 // notStartedEnd is the DelegationEnd for a request that minted no child for
@@ -1100,25 +1116,75 @@ const wakeResultLabel = "Result from " + targetPlatform + " (not from the user):
 // reads a result to a question it never saw.
 const wakeAskLabel = "You were asked:"
 
-// wakeAskCap bounds the request copy on a history entry (TaskRef.Request), in
-// bytes, marker included. Smaller than lib.DelegateTextCap on purpose: every
-// human turn stores one, the record holds up to taskHistoryCap entries, and
-// 16 KiB each would put a full history near the KV's 1 MiB message-size
-// ceiling, where 4000 bytes keeps 50 entries at 200 KB (~195 KiB). Matches
+// wakeAskCap bounds the request copy on a history entry (TaskRef.Request) by
+// its JSON-encoded string-content byte length (excluding quotes), marker
+// included. Bounding JSON-encoded bytes rather than raw UTF-8 bytes prevents
+// characters that encoding/json escapes to six bytes (<, >, &, control bytes,
+// U+2028/U+2029) from expanding 50 full entries past NATS's 1 MiB
+// max_payload: 50 × 4000 bytes stays around 200 KB (~195 KiB) even in the
+// worst case, while normal prose gets the full 4000 bytes. Matches
 // feedbackAskMax and preserves long asks with trailing output-format
 // instructions across delegation wakes.
 const wakeAskCap = 4000
 
-// wakeAskTruncatedNote follows the "…" truncateRunes leaves on an ask cut at
-// wakeAskCap.
+// wakeAskTruncatedNote follows the "…" truncateJSONRunes leaves on an ask cut
+// at wakeAskCap.
 const wakeAskTruncatedNote = " (truncated)"
 
-// capAsk is text held to wakeAskCap bytes, cut on a rune boundary and marked.
+// jsonRuneLen is the byte length encoding/json.Marshal writes inside the
+// surrounding quotes for a rune (r, size) from utf8.DecodeRuneInString.
+func jsonRuneLen(r rune, size int) int {
+	if r == utf8.RuneError && size == 1 {
+		return jsonHexEscapeLen
+	}
+	switch r {
+	case '"', '\\', '\n', '\r', '\t':
+		return jsonShortEscapeLen
+	case '<', '>', '&', jsonLineSep, jsonParaSep:
+		return jsonHexEscapeLen
+	}
+	if r < jsonControlLimit {
+		return jsonHexEscapeLen
+	}
+	return size
+}
+
+// jsonStringLen is the byte length of s inside JSON quotes as
+// encoding/json.Marshal emits it.
+func jsonStringLen(s string) int {
+	n := 0
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		n += jsonRuneLen(r, size)
+		i += size
+	}
+	return n
+}
+
+// truncateJSONRunes bounds s's JSON-encoded string content to maxJSONBytes on
+// a rune boundary, appending wakeAskEllipsis when it cuts (the caller reserves
+// room for the ellipsis and any suffix, as with truncateRunes).
+func truncateJSONRunes(s string, maxJSONBytes int) string {
+	used := 0
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		n := jsonRuneLen(r, size)
+		if used+n > maxJSONBytes {
+			return s[:i] + wakeAskEllipsis
+		}
+		used += n
+		i += size
+	}
+	return s
+}
+
+// capAsk is text held to wakeAskCap JSON-encoded bytes (excluding surrounding
+// quotes), cut on a rune boundary and marked.
 func capAsk(text string) string {
-	if len(text) <= wakeAskCap {
+	if jsonStringLen(text) <= wakeAskCap {
 		return text
 	}
-	return truncateRunes(text, wakeAskCap-len("…")-len(wakeAskTruncatedNote)) + wakeAskTruncatedNote
+	return truncateJSONRunes(text, wakeAskCap-len(wakeAskEllipsis)-len(wakeAskTruncatedNote)) + wakeAskTruncatedNote
 }
 
 // wakeText is the wake turn's prompt. With the delegating turn's
