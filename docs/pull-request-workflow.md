@@ -228,6 +228,12 @@ it, because that stage may take no file but its pins (`tests/test_sandbox_yq_fro
 module proxy fetches stay exposed. `python3 -m unittest tests.test_go_fetch_retry` holds the helper's
 behaviour and checks that every other module fetch in those builds goes through it.
 
+`deploy/docker/Dockerfile` uses the same helper in `watcher-builder` and `a2a-builder`, because a
+failed `RUN` keeps no module and the step retry starts the download again. Each stage downloads its
+modules ahead of the sources and then sets `GOPROXY=off`, so the build and the notices read the
+module cache only; `tests.test_go_fetch_retry` holds the helper and that order in both stages. Its
+`gh-notices` stage goes without the helper, so its module proxy fetches stay exposed.
+
 `docs-deploy.yml` retries its `actions/deploy-pages` step with the same pause and retry steps,
 because the Pages service now and then refuses or times out a deployment that a later attempt
 completes. `python3 -m unittest tests.test_docs_deploy_retry` checks the shape.

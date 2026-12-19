@@ -87,7 +87,7 @@ go higher.
 
 `Info` events do arrive — nothing on the path from the kubelet to `inject_message` filters on `Event.Type`, and `BackOff` is on the watcher's default reason list emitted as `type: Normal` for image-pull back-off — but none of them ever bills this bucket, because the [severity gate](#severity-gate) drops every `Info` event before the claim. The `Info` row is kept regardless: deleting it would turn the entry into a `.get(severity, 0)` miss, and `_claim_alert_quota` treats that miss exactly as it treats a limit of `0` — allowed through, uncapped. Narrowing that gate afterwards would therefore send an unbounded `Info` stream to chat rather than restore a ceiling. Setting a limit to `0` turns that severity's cap off entirely, by the same branch.
 
-All four are tunable without rebuilding the image. Set them at install time: the `ALERT_DAILY_LIMIT_*` keys in `install.env`, the chart value `platformAgent.deployment.alertDailyLimits`, or the Terraform variable `alert_daily_limits`. Each route renders the keys that are set into the CR's `spec.deployment.env`. The [site's chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling) gives the routes and a sizing method. They reach the container because they are on the sandbox env allowlist in `safeSandboxEnvOverrides` (`k8s-operator/internal/controller/platformagent_manifests.go`) — `spec.deployment.env` is filtered, so an arbitrary variable set there is dropped, and a ceiling left off that allowlist is an override that renders, validates and silently does nothing.
+All four are tunable without rebuilding the image. Set them at install time: the `ALERT_DAILY_LIMIT_*` keys in `install.env`, the chart value `platformAgent.deployment.alertDailyLimits`, or the Terraform variable `alert_daily_limits`. Each route renders the keys that are set into the CR's `spec.deployment.env`. The [site's chatops page](https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling) gives the routes and a sizing method. They reach the container because they are on the sandbox env allowlist in `safeSandboxEnvOverrides` (`k8s-operator/internal/controller/platformagent_manifests.go`) — `spec.deployment.env` is filtered, so an arbitrary variable set there is dropped, and a ceiling left off that allowlist is an override that renders, validates and silently does nothing.
 
 An entry on the CR itself also works:
 
@@ -101,7 +101,7 @@ spec:
         value: "0" # uncapped
 ```
 
-On an install that the installer, the chart or Terraform manages, do not edit the CR. Each apply that changes the env list that the chart renders replaces the full list on the CR, and entries added by hand are lost. The [site's chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling) tells when this occurs. Use the install-time route for a ceiling, and `platformAgent.deployment.env` for another name.
+On an install that the installer, the chart or Terraform manages, do not edit the CR. Each apply that changes the env list that the chart renders replaces the full list on the CR, and entries added by hand are lost. The [site's chatops page](https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling) tells when this occurs. Use the install-time route for a ceiling, and `platformAgent.deployment.env` for another name.
 
 Behaviour worth knowing before relying on it:
 
@@ -222,6 +222,64 @@ signal: an old daemon answers `{"status": "ok"}` and nothing else, so a producer
 kind fails closed against one. A kind goes on the list only when the dispatch actually handles it:
 `k8s-event` because the event path is a real answer for it rather than a fallback, and
 `k8s-event-followup` because it has a branch of its own (below).
+
+### The triage gate: `POST /v1/triage-gate`
+
+A watcher that submits the triage task itself, under its own bus principal, asks this route
+instead of `/sessions/{id}/inject`. Nothing calls it yet. A watcher uses it only when `/healthz`
+lists `triage-gate` under `features` and it is switched on to submit; otherwise it keeps the
+inject, whose answer and triage start are unchanged.
+
+The request is the inject body with `session_id` beside it, and `X-Watcher-Features` has to list
+`submit-triage`. The bearer is the same `SESSION_KV_API_KEY`, so the route gives a caller nothing
+the inject did not. It serves `k8s-event` and `gitops-drift` and answers `400` for every other kind,
+and for a payload field its replay fingerprint reads (`TRIAGE_GATE_TEXT_FIELDS`) that is not a string.
+
+It runs the inject path's gates in the same order and writes the same ledger row. Then it posts the
+alert of an admitted event, and starts no triage. A `200` is a decision: `decision` (`allow`,
+`folded`, `filtered` or `suppressed`), `reason`, `duplicate_of`, `pull_request`, `ledger_row_id`
+and `session_id`. An `allow` adds `alert`, with its `status`, `gateway_held` and `thread_id`. The
+answer carries nothing the task is built from: no prompt, profile, parameters or key.
+
+The alert's `status`:
+
+- `posted`: the alert reached a thread. `gateway_held` is true when the gateway's chat route posted
+  it and recorded the thread, so the watcher may deliver the result there.
+- `queued`: the alert goes to a platform the gateway does not route. `hermes send` there can take
+  minutes, so the post runs after the answer, as the inject path's does. A post that later fails is
+  this store's to log.
+- `sent_without_thread`, `kept_for_digest`, `failed` and `headless`: as the inject path records
+  them. None of these, nor `queued`, has a thread.
+
+A routed send is bounded by what is left of an 8-second budget, under the watcher's 10, and isn't
+retried. A send with no answer reads as `sent_without_thread`, since it may have landed. When the
+gates before it leave too little of the budget, the post is queued instead. A gate that fails
+answers `503` with `{"detail": {"reason": "failed"}}` and releases the row's fold anchor, so the
+watcher's retry is gated again rather than folded.
+
+The gate writes an admitted row already allowed: its route, state and pending record go in the
+row's own insert, so no row is left with a fold anchor and no gate state. A retry of the same event
+then gets one of two answers:
+
+- while that call is still posting: `503` with `{"detail": {"reason": "deciding"}}` and a
+  `Retry-After`. It is not a failure, and the watcher asks again on its next sweep.
+- once it has answered: the stored answer again, with the same row and session and no second
+  alert.
+
+The match is on the event's workload as the fold names it, or the object's own name, with its
+cluster, namespace, kind and severity. For drift it is the `insert_id`.
+
+The watcher then reports one of two things:
+
+- `POST /v1/triage-gate/{row}/started` with its `task_id`, once the task is submitted;
+- `POST /v1/triage-gate/{row}/legacy`, which starts this store's own triage for the row without
+  posting the alert again.
+
+Each answers `404` for an unknown row and `409` for a row not waiting to start. A row neither
+reaches within 15 minutes is handed to that start by the store's one expiry sweep, which looks
+every 30 seconds and reads the ledger, so rows a restart left are handed on too. The sweep posts the
+alert first when the call that allowed the row died before answering. The ledger keeps the route in
+`triage_route`, the task in `triage_task_id`, and what a retry matches on in `gate_fingerprint`.
 
 ### The third producer: `controller-stall`
 
@@ -562,7 +620,12 @@ The follow-ups (`post_merge_followups.py`) act once on a `still_broken` or
 `post_merge_stepdown.py` in the shell sandbox; `verified_fixed` reads `clean_merges.ready_in` here and
 runs `post_merge_offer.py` only when it says ready. The script's answer goes in `followup_state` and
 `followup_detail`. A `retry` is run again, `FOLLOWUP_ATTEMPTS` (5) times in all or until the outcome
-is a day old, and then `followup_state` is `failed`; a step-down that ends that way comments once on
+is a day old, and then `followup_state` is `failed`. A `retry` whose answer carries
+`code: FORGE_RATE_LIMITED` failed on rate-limit refusals alone: `followup_attempts` stays as it was
+and the record is run again on the next run. An answer that also carries `retryAt` (epoch seconds) is
+kept in `followup_detail` and the record is not run before that time; no refusal on this path carries
+a time today. In one run such records are run after the others, and after one refusal the other
+records of that repository wait for the next run. A step-down that ends `failed` comments once on
 the fix, behind the step-down's marker, saying what did and did not open. A record with no `environment` yet
 waits. `reverted_at` is stamped once the revert a step-down opened merges, watched for
 eight days.
@@ -678,15 +741,21 @@ CREATE TABLE intercepted_events(
   backlog     INTEGER NOT NULL DEFAULT 0,  -- drift backlog: 1 owed a digest, 2 digested, 3 filed as a board card (no chat platform), 4 carded
   principal   TEXT NOT NULL DEFAULT '',    -- written on drift backlog rows only, for the digest's count
   payload     TEXT NOT NULL DEFAULT '',    -- drift backlog rows only: the record, to decide its digest and to card it from
-  triage_state TEXT NOT NULL DEFAULT '',   -- pending when the triage start is queued, then started or aborted; '' when no start was queued (filtered, suppressed, or written before this column)
+  triage_state TEXT NOT NULL DEFAULT '',   -- pending when the triage start is queued, then started or aborted; gate-allowed while a row the triage gate allowed waits for the watcher's start or its hand-off; '' when no start was queued (filtered, suppressed, or written before this column)
   duplicate_of INTEGER,                    -- the admitted row this event was folded into; NULL otherwise
   fold_key    TEXT NOT NULL DEFAULT '',    -- what the row folds on: a pod's owning workload (context.controller_ref; a Deployment's as its bare name, others as <Kind>/<name>) or, without one, the workload of a pod named like a Deployment's; a non-Pod object's name; '' when it cannot fold or anchor, was released, or predates the last server start
   workload_key TEXT NOT NULL DEFAULT '',   -- the workload an incident's fix belongs to (_incident_branch_workload); never cleared
   pull_request TEXT NOT NULL DEFAULT '',   -- the open fix pull request a recurrence was held for; '' otherwise
-  excluded    INTEGER NOT NULL DEFAULT 0   -- 1 on a row an alert-exclude rule held back in the watcher (POST /v1/excluded-events); 0 otherwise
+  excluded    INTEGER NOT NULL DEFAULT 0,  -- 1 on a row an alert-exclude rule held back in the watcher (POST /v1/excluded-events); 0 otherwise
+  triage_route TEXT NOT NULL DEFAULT '',   -- who starts the row's triage: '' (the inject path), watcher (the triage gate allowed it) or legacy (handed back to the store's own start)
+  triage_task_id TEXT NOT NULL DEFAULT '', -- the watcher's task id, once POST /v1/triage-gate/{row}/started reports it
+  gate_record TEXT NOT NULL DEFAULT '',    -- the triage gate's answer, payload, notice and alert (JSON), which a retry replays and /legacy starts from
+  gate_fingerprint TEXT NOT NULL DEFAULT '' -- what a retry of the gate's event matches on; never cleared at start-up, unlike fold_key
 );
 CREATE INDEX IF NOT EXISTS idx_intercepted_events_session_id
   ON intercepted_events (session_id);
+CREATE INDEX IF NOT EXISTS idx_intercepted_events_gate
+  ON intercepted_events (triage_route, triage_state, id DESC) WHERE triage_route != '';
 ```
 
 ##### When a triage cannot start
@@ -749,9 +818,9 @@ time and bounds nothing on disk; 512 keeps more than it shows, which leaves room
 ##### Which columns are migrated, and which are not
 
 `init_db` runs `ALTER TABLE intercepted_events ADD COLUMN ...` for `session_id`, `backlog`,
-`principal`, `payload`, `triage_state`, `duplicate_of`, `fold_key`, `dispatched_at`, `workload_key`, `pull_request` and `excluded` (which arrived after the table first shipped in 0.2.0, so released 0.2.0+
+`principal`, `payload`, `triage_state`, `duplicate_of`, `fold_key`, `dispatched_at`, `workload_key`, `pull_request`, `excluded`, `triage_route`, `triage_task_id`, `gate_record` and `gate_fingerprint` (which arrived after the table first shipped in 0.2.0, so released 0.2.0+
 databases carry `cluster`, `object_uid` and `delivery_error` and gain `session_id`, `backlog`,
-`principal`, `payload`, `triage_state`, `duplicate_of`, `fold_key`, `dispatched_at`, `workload_key`, `pull_request`, `excluded` and `idx_intercepted_events_session_id` in place on startup), and runs `CREATE TABLE IF NOT EXISTS` for everything else: there is no `ALTER TABLE` for
+`principal`, `payload`, `triage_state`, `duplicate_of`, `fold_key`, `dispatched_at`, `workload_key`, `pull_request`, `excluded`, `triage_route`, `triage_task_id`, `gate_record`, `gate_fingerprint` and `idx_intercepted_events_session_id` in place on startup), and runs `CREATE TABLE IF NOT EXISTS` for everything else: there is no `ALTER TABLE` for
 `cluster`, `object_uid` or `delivery_error` anywhere in the tree. Those three columns landed
 before the table ever shipped in a release, so the only databases carrying an earlier shape
 without them are pre-0.2.0 dev installs that ran an intermediate commit of the change that

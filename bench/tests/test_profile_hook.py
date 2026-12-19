@@ -104,3 +104,11 @@ def test_the_offer_entry_carries_the_offer_or_why_there_was_none() -> None:
     missing = profile_hook.offer_entry("c", "", not_found="no live offer")
     assert missing["status"] == "error" and missing["result"] == "no live offer"
     assert missing["args"] == {"conversation": "c", "after_task": None}
+
+
+@pytest.mark.parametrize("value", ["confirm", "Confirm-Offer", "confirm_offer", "offer", "yes", "1"])
+def test_an_unknown_then_is_refused_before_anything_is_sent(value: str) -> None:
+    # Refused at parse, so an unknown then= can never travel to the gateway as
+    # a profile parameter (a grader from before then= existed did exactly that).
+    with pytest.raises(ValueError, match="is not confirm-offer"):
+        profile_hook.parse(f"[bench:profile name=cluster then={value} project=p1] fix the budget")

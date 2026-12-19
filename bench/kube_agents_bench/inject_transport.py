@@ -193,8 +193,9 @@ REPLY_TO_FIELD = "replyTo"
 INTENT_CONFIRM = "confirm"
 INTENTS = frozenset({INTENT_CONFIRM})
 # The POST body's optional offerId (``injectRequest.OfferID`` in
-# ``a2a/gateway/inject.go``): the conversation's live confirm offer, which the
-# read route's probe reports under the same key (``probeReport.OfferID``), so
+# ``a2a/gateway/inject.go``, added by #10451): the conversation's live confirm
+# offer, which the read route's probe reports under the same key
+# (``probeReport.OfferID``), so
 # a confirm names the change the agent offered (#4429). The door answers 400
 # when it comes without the ``confirm`` intent or is not shaped as an id the
 # gateway mints, and this side refuses the first before sending.
@@ -330,7 +331,7 @@ PROBE_CHILD_ADDRESSEES_KEY = "childAddressees"
 # names the pod that ran a turn.
 PROBE_ROUTE_KEY = "route"
 PROBE_SESSION_POD_KEY = "sessionPod"
-# The read route's live confirm offer (``probeReport.OfferID``): absent when
+# The read route's live confirm offer (``probeReport.OfferID``, #10451): absent when
 # the conversation has none, or its newest was used or has expired.
 PROBE_OFFER_ID_KEY = OFFER_ID_FIELD
 ROUTE_PLATFORM = "platform"
@@ -2052,16 +2053,17 @@ class InjectTask:
             )
         return probe
 
-    def live_offer(self) -> str:
-        """One probed read of the conversation, and the live confirm offer it
-        reports (:attr:`Probe.offer_id`): ``""`` for none, or a door that
-        predates the field.
+    def live_offer(self) -> Probe | None:
+        """One probed read of the conversation. Its :attr:`Probe.offer_id` is
+        the live confirm offer: ``""`` for none, or a door that predates the
+        field. ``None`` when the answer carried no probe; a probe whose
+        :attr:`Probe.could_look` is false saw nothing either, so neither says
+        there is no offer.
 
         Raises:
             InjectUnavailable: The gateway could not be reached.
         """
-        probe = Probe.from_body(self._poll("", 0, 0))
-        return probe.offer_id if probe is not None else ""
+        return Probe.from_body(self._poll("", 0, 0))
 
     def submit(self) -> str:
         """POST the prompt and return the task id the gateway started.
