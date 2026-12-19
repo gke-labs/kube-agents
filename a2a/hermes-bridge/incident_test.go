@@ -644,23 +644,29 @@ func TestAPI_AReplyThatIsNotAnApplyIsNotRecorded(t *testing.T) {
 	}
 }
 
-// An apply under a report the gateway relayed with no apply source (the
-// gateway relays a kanban card's report with none) is decided by the row
-// stored for the conversation: with no row there, or a row that offers no
-// fix, nothing is recorded, the relayed report is not attached, and the turn
-// gets the user's words under lib.IncidentReportNothingToApply.
-func TestAPI_AnApplyUnderARelayedReportWithNoStoredFixIsNotActedOn(t *testing.T) {
+// An apply under a report the gateway relayed is acted on only when the
+// relayed report's own source is on the apply list and it offers a fix.
+// The gateway relays a kanban card's report with no source, and its text is
+// not the row the notifier stored (the post adds the status line's
+// separator and, past the limit, a clipped tail), so any other relayed
+// report is refused whatever is stored: nothing is recorded, the store is
+// not read, the relayed text is not attached, and the turn gets the user's
+// words under lib.IncidentReportNothingToApply.
+func TestAPI_AnApplyUnderARelayedReportNotOnTheApplyListIsRefused(t *testing.T) {
 	key := [2]string{"C0HOME", "1712.0001"}
 	cases := map[string]struct {
 		source  string
 		stored  map[[2]string]string
 		sources map[[2]string]string
 	}{
-		"relayed with no source, no row":    {"", nil, nil},
-		"relayed with no source, a '' row":  {"", map[[2]string]string{key: incidentApplyReport}, nil},
-		"relayed alert, no row":             {lib.IncidentSourceAlert, nil, nil},
-		"relayed thread delivery, a '' row": {lib.ScheduleDeliveryThreadSource, map[[2]string]string{key: incidentApplyReport}, nil},
-		"relayed with no source, alert row": {"", map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: lib.IncidentSourceAlert}},
+		"relayed with no source, no row":                      {"", nil, nil},
+		"relayed with no source, a '' row":                    {"", map[[2]string]string{key: incidentApplyReport}, nil},
+		"relayed alert, no row":                               {lib.IncidentSourceAlert, nil, nil},
+		"relayed thread delivery, a '' row":                   {lib.ScheduleDeliveryThreadSource, map[[2]string]string{key: incidentApplyReport}, nil},
+		"relayed with no source, alert row":                   {"", map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: lib.IncidentSourceAlert}},
+		"relayed with no source, notifier row":                {"", map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: lib.IncidentSourceKanbanTriage}},
+		"relayed alert, notifier row":                         {lib.IncidentSourceAlert, map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: lib.IncidentSourceKanbanTriage}},
+		"relayed with no source and no options, notifier row": {"", map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: lib.IncidentSourceKanbanTriage}},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -670,7 +676,11 @@ func TestAPI_AnApplyUnderARelayedReportWithNoStoredFixIsNotActedOn(t *testing.T)
 			stub := newAPIStub(t, nil)
 			startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
 			c := gatewayClient(t, url)
-			relayed, err := lib.PushedReportPart(lib.PushedReport{TaskID: "task-filed", Text: incidentApplyReport, IncidentSource: tc.source})
+			text := relayedCardReport
+			if strings.Contains(name, "no options") {
+				text = "Nightly report: all clear.\n"
+			}
+			relayed, err := lib.PushedReportPart(lib.PushedReport{TaskID: "task-filed", Text: text, IncidentSource: tc.source})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -682,6 +692,9 @@ func TestAPI_AnApplyUnderARelayedReportWithNoStoredFixIsNotActedOn(t *testing.T)
 			if got := store.applied(); len(got) != 0 {
 				t.Fatalf("applies = %+v, want none", got)
 			}
+			if gets := store.seen(); len(gets) != 0 {
+				t.Fatalf("lookups = %+v, want none", gets)
+			}
 			want := lib.IncidentApplyRefusedReply("yes, apply Option B")
 			if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != want {
 				t.Fatalf("prompt = %+v, want %q", calls, want)
@@ -691,47 +704,10 @@ func TestAPI_AnApplyUnderARelayedReportWithNoStoredFixIsNotActedOn(t *testing.T)
 }
 
 // relayedCardReport is a card's report as the gateway relays it, differing
-// from the row the notifier stored (incidentApplyReport), so a test can tell
-// which of the two was attached.
+// from the row the notifier stored (incidentApplyReport).
 const relayedCardReport = "## What's wrong\nRELAYED COPY.\n\n## What to do\n" +
 	"- **Option A (Raise the memory limit to 128Mi):** edit the limit.\n" +
 	"- **Option B (Restore the secret):** restore it from the backup.\n"
-
-// Under a report the gateway relayed with no apply source, the apply is
-// recorded at the thread the key names when the row the kanban notifier
-// stored there offers a fix, and the turn gets that stored report, never
-// the relayed one.
-func TestAPI_AnApplyUnderARelayedReportIsRecordedAtTheThread(t *testing.T) {
-	for _, source := range []string{"", lib.IncidentSourceAlert} {
-		t.Run("source="+source, func(t *testing.T) {
-			_, url := startServer(t)
-			store := newTriageStore(t, map[[2]string]string{{"C0HOME", "1712.0001"}: incidentApplyReport})
-			stub := newAPIStub(t, nil)
-			startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
-			c := gatewayClient(t, url)
-			relayed, err := lib.PushedReportPart(lib.PushedReport{TaskID: "task-filed", Text: relayedCardReport, IncidentSource: source})
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			submitParts(t, c, "task-rap", "ctx-rap", "slack:C0HOME/1712.0001", "yes, apply Option B", relayed)
-			if task := waitTerminal(t, c, "task-rap"); task.State != lib.StateCompleted {
-				t.Fatalf("state = %s, want completed", task.State)
-			}
-			got := store.applied()
-			if len(got) != 1 || got[0]["chat_id"] != "C0HOME" || got[0]["thread_id"] != "1712.0001" || got[0]["card_chat_id"] != "a2a-ctx-rap" {
-				t.Fatalf("applies = %+v, want one at the thread naming the session's card", got)
-			}
-			calls := stub.seen()
-			if len(calls) != 1 || calls[0].prompt != incidentReply(incidentApplyReport, "yes, apply Option B") {
-				t.Fatalf("prompt = %+v, want the stored report framed ahead of the reply", calls)
-			}
-			if strings.Contains(calls[0].prompt, "RELAYED COPY") {
-				t.Fatalf("prompt carries the relayed report: %q", calls[0].prompt)
-			}
-		})
-	}
-}
 
 // Any other reply under a relayed report still gets it.
 func TestAPI_AQuestionUnderARelayedReportStillCarriesIt(t *testing.T) {
@@ -829,5 +805,64 @@ func TestAPI_AnApplyUnderASessionKeyedReportIsNotRecorded(t *testing.T) {
 	}
 	if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != incidentReply(incidentApplyReport, "apply Option B") {
 		t.Fatalf("prompt = %+v, want the report framed ahead of the reply", calls)
+	}
+}
+
+// incidentScheduleReport is a scheduled report the gateway stored at a home
+// thread: under a2a-schedule, so an apply does not act on it.
+const incidentScheduleReport = "## Nightly audit\nSCHEDULED REPORT.\n\n## What to do\n- **Option A (Nothing):** nothing.\n"
+
+// newScheduleAndTriageStore holds a scheduled report at the home thread and
+// the notifier's report of a card filed in session a2a-<contextID> at
+// (session, key).
+func newScheduleAndTriageStore(t *testing.T, contextID string) *incidentStore {
+	t.Helper()
+	home := [2]string{"C0HOME", "1712.0001"}
+	card := [2]string{"a2a-" + contextID, "slack:C0HOME/1712.0001"}
+	store := newIncidentStore(t, map[[2]string]string{home: incidentScheduleReport, card: incidentApplyReport})
+	store.sources = map[[2]string]string{home: lib.IncidentSourceSchedule, card: lib.IncidentSourceKanbanTriage}
+	return store
+}
+
+// An apply whose first stored row offers no fix acts on the first row at the
+// remaining addresses that does: here the notifier's row at (session, key)
+// behind a scheduled report at the home thread. The apply is not recorded:
+// the recurrence hold reads applies only at the incident's home thread
+// (session_kv_server._incident_apply_times), and the row acted on is not
+// there.
+func TestAPI_AnApplyPassesOverAStoredRowThatOffersNoFix(t *testing.T) {
+	_, url := startServer(t)
+	store := newScheduleAndTriageStore(t, "ctx-pass")
+	stub := newAPIStub(t, nil)
+	startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	c := gatewayClient(t, url)
+
+	submitFrom(t, c, "task-pass", "ctx-pass", "slack:C0HOME/1712.0001", "apply Option B")
+	if task := waitTerminal(t, c, "task-pass"); task.State != lib.StateCompleted {
+		t.Fatalf("state = %s, want completed", task.State)
+	}
+	if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != incidentReply(incidentApplyReport, "apply Option B") {
+		t.Fatalf("prompt = %+v, want the notifier's report framed ahead of the reply", calls)
+	}
+	if got := store.applied(); len(got) != 0 {
+		t.Fatalf("applies = %+v, want none: the home thread's row was not acted on", got)
+	}
+}
+
+// Any other reply under the same rows gets the first row found, the home
+// thread's, as before.
+func TestAPI_AQuestionGetsTheFirstStoredRow(t *testing.T) {
+	_, url := startServer(t)
+	store := newScheduleAndTriageStore(t, "ctx-first")
+	stub := newAPIStub(t, nil)
+	startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	c := gatewayClient(t, url)
+
+	submitFrom(t, c, "task-first", "ctx-first", "slack:C0HOME/1712.0001", "what does this mean?")
+	if task := waitTerminal(t, c, "task-first"); task.State != lib.StateCompleted {
+		t.Fatalf("state = %s, want completed", task.State)
+	}
+	if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != incidentReply(incidentScheduleReport, "what does this mean?") {
+		t.Fatalf("prompt = %+v, want the home thread's report framed ahead of the reply", calls)
 	}
 }
