@@ -20,9 +20,9 @@ const (
 	// TaskCredentialEndSubject is outside a2a.* on purpose: no a2a.> grant
 	// any principal holds can reach it, and the dispatcher is its one
 	// writer.
-	TaskCredentialEndSubject = "credential.task.end"
+	TaskCredentialEndSubject = "credential.task.end" // #nosec G101 -- a subject name, not a credential
 
-	taskCredentialEndLabel = "task credential end"
+	taskCredentialEndLabel = "task credential end" // #nosec G101 -- an error-message label, not a credential
 )
 
 // TaskCredentialEnd is the record: the credential's jti and its expiry in

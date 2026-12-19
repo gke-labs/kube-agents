@@ -231,3 +231,37 @@ func TestAPermitHoldWithNoHeartbeatIsLogged(t *testing.T) {
 		t.Fatalf("health counts %d permit-held submissions, want 1", got)
 	}
 }
+
+// A permit task offered just as a heartbeat ends a silence is held whichever
+// way it interleaves with noteBeat: before it, the silence holds it; after,
+// the new anchor does. Never the silence over with the old anchor.
+func TestAPermitTaskIsHeldAsAHeartbeatEndsASilence(t *testing.T) {
+	t.Parallel()
+	t0 := time.Unix(1_800_000_000, 0)
+	quiet := t0.Add(time.Hour)
+	back := quiet.Add(lib.SessionTurnEndHeartbeatStale + time.Minute)
+	for i := 0; i < 2000; i++ {
+		d := &Dispatcher{mint: func(taskcred.Claims) (string, error) { return "", nil }}
+		d.firstBeat.Store(t0.UnixNano())
+		d.lastBeat.Store(quiet.UnixNano())
+		start := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			<-start
+			d.noteBeat(back)
+			close(done)
+		}()
+		close(start)
+		for {
+			if !d.permitHeld(true, back) {
+				t.Fatalf("iteration %d: a permit task passed as the heartbeat ended the silence", i)
+			}
+			select {
+			case <-done:
+			default:
+				continue
+			}
+			break
+		}
+	}
+}

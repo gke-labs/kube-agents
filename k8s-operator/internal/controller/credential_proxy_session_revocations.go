@@ -46,7 +46,7 @@ const (
 	// is. The dispatcher alone publishes it (dispatcherIdentity). The broker
 	// subscribes as brokerBusIdentity with the session view on, and as
 	// brokerTaskEndsIdentity, which grants nothing else, without it.
-	a2aTaskCredentialEndSubject = "credential.task.end"
+	a2aTaskCredentialEndSubject = "credential.task.end" // #nosec G101 -- a subject name, not a credential
 
 	// lib.SessionTurnCredentialAskWildcard and
 	// lib.SessionTurnCredentialReplyWildcard (#7878): a session pod asks

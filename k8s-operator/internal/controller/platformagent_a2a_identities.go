@@ -401,7 +401,8 @@ const (
 	// a2aBusTokenFileEnv is rendered by the operator only on the broker
 	// container, for the task-end reader's token on an install without the
 	// session view; everywhere else the client falls back to
-	// a2aBusTokenPath/a2aBusTokenFile, which is where the projection lands. It is named here only so the reservation can name it. Setting it
+	// a2aBusTokenPath/a2aBusTokenFile, which is where the projection lands. It's
+	// also named here so the reservation can name it. Setting it
 	// points the client at a different file to present as its bearer token,
 	// and a2a/cmd/a2a/main.go prefers it unconditionally with no fallback --
 	// deliberately, because a caller who names a token file and is quietly

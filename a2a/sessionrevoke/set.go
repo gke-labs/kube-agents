@@ -108,7 +108,7 @@ var (
 		credential: "session credential",
 		ended:      "its turn has ended",
 	}
-	taskKind = setKind{
+	taskKind = setKind{ // #nosec G101 -- log and refusal wording, not a credential
 		ends:       "task credential ends",
 		publisher:  "dispatcher",
 		credential: "task credential",

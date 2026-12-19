@@ -385,7 +385,13 @@ type Dispatcher struct {
 	// nanoseconds), for noteBeat's silence. permitHeldTasks are the permit
 	// tasks held lately, by task id, and permitHeldWarned when they were
 	// last logged at Warn (notePermitHeld); guarded by mu.
-	lastBeat         atomic.Int64
+	lastBeat atomic.Int64
+	// beatMu makes noteBeat's update of lastBeat and firstBeat, and
+	// permitHeld's read of both, one step each: a reader between the two
+	// stores, as a silence ends, would see the silence over and the old
+	// anchor, and let a permit task through the revocation process's new
+	// mark.
+	beatMu           sync.Mutex
 	permitHeldTasks  map[string]time.Time
 	permitHeldWarned time.Time
 }

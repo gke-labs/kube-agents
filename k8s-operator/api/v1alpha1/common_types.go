@@ -483,8 +483,9 @@ type BusCredentialRouteKind string
 
 const (
 	// BusCredentialRouteAudience is a projected serviceAccountToken source whose
-	// audience is A2ABusTokenAudience: a valid bus token for the pod's
-	// ServiceAccount, under whatever volume name the CR chose.
+	// audience is A2ABusTokenAudience or A2ABrokerTaskEndsBusTokenAudience: a
+	// valid bus token for the pod's ServiceAccount, under whatever volume name
+	// the CR chose.
 	BusCredentialRouteAudience BusCredentialRouteKind = "audience"
 	// BusCredentialRouteWatcherAudience is a projected serviceAccountToken source
 	// whose audience is WatcherTokenAudience: a valid watcher-role token for the

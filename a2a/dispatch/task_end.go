@@ -230,6 +230,8 @@ const (
 // (the revocation process takes either as a gap and moves its mark), anchors
 // the hold again.
 func (d *Dispatcher) noteBeat(now time.Time) {
+	d.beatMu.Lock()
+	defer d.beatMu.Unlock()
 	last := d.lastBeat.Swap(now.UnixNano())
 	if last == 0 || now.Sub(time.Unix(0, last)) > lib.SessionTurnEndHeartbeatStale {
 		d.firstBeat.Store(now.UnixNano())
@@ -250,11 +252,13 @@ func (d *Dispatcher) permitHeld(permit bool, now time.Time) bool {
 	if !permit || d.mint == nil {
 		return false
 	}
-	first := d.firstBeat.Load()
+	d.beatMu.Lock()
+	first, last := d.firstBeat.Load(), d.lastBeat.Load()
+	d.beatMu.Unlock()
 	if first == 0 {
 		return true
 	}
-	if now.Sub(time.Unix(0, d.lastBeat.Load())) > lib.SessionTurnEndHeartbeatStale {
+	if now.Sub(time.Unix(0, last)) > lib.SessionTurnEndHeartbeatStale {
 		return true
 	}
 	hold := d.permitHold
