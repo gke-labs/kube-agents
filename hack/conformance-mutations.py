@@ -1657,12 +1657,60 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-credential-any-route",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
+        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
          "        if False:\n"),
         "test_A3_a_report_credential_reaches_the_audit_report_routes_alone",
         "let a report credential reach every route, since a fleet audit only "
         "ever calls the store -- until its model output calls /v1/exec with "
         "no target to confine it",
+    ),
+    Mutation(
+        "A3-sa-role-watch-switch-ignored",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not sa_role_watch_routes_on():\n        return False\n    trigger = getattr(task, \"trigger\", None)\n",
+         "    if False:\n        return False\n    trigger = getattr(task, \"trigger\", None)\n"),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "serve the reads whatever the switch says, since the claim is checked "
+        "anyway -- until an install with no admission pin on the helpers "
+        "profile lets a repointed entry carry the grant",
+    ),
+    Mutation(
+        "A3-sa-role-watch-any-script",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if getattr(trigger, "script", "") != SA_ROLE_WATCH_SCRIPT:\n',
+         '    if False:\n'),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "let any built-in helper run on the profile use the reads, since every "
+        "helper there is the install's own -- until another script entry on "
+        "the profile reads every IAM policy with the broker's credential",
+    ),
+    Mutation(
+        "A3-sa-role-watch-any-profile",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if (getattr(task, "profile", None) or "") != SA_ROLE_WATCH_PROFILE:\n        return False\n    return method == "GET"',
+         '    if False:\n        return False\n    return method == "GET"'),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "key the reads on the script name alone, since names are unique -- "
+        "until a profile an admin wrote carries a script of that name",
+    ),
+    Mutation(
+        "A3-sa-role-watch-any-project",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if project not in projects:\n            raise SaRoleWatchProjectRefused(project)\n",
+         "        if False:\n            raise SaRoleWatchProjectRefused(project)\n"),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "serve any project the script names, since it only reads -- until the "
+        "route reads the policy of every project the broker's identity can see",
+    ),
+    Mutation(
+        "A3-sa-role-watch-uncut-policy",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return sa_role_watch_policy_view(policy, emails)\n",
+         "        return policy\n"),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "hand the script the whole policy, since it filters by account itself "
+        "-- until every member and condition title of the project reaches a "
+        "task that only needed the install's own accounts",
     ),
     Mutation(
         "A3-report-vcs-read-any-schedule",
@@ -2614,8 +2662,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-full-read-stopped-at-the-gate",
         "agents/platform/scripts/credential_proxy.py",
-        (" and not report_vcs_read_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
-         " and not report_vcs_read_permits(task, self.command, self.path):\n"),
+        (" and not report_sa_role_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
+         " and not report_sa_role_watch_permits(task, self.command, self.path):\n"),
         "test_A3_a_builtin_scheduled_run_on_a_listed_profile_reads_the_whole_findings_queue",
         "hold a report credential to the audit-report routes and the listed "
         "version-control reads again -- a built-in scheduled run on a listed "
@@ -9554,6 +9602,46 @@ Mutation(
         "appends a publish on the profile's events subject. No write to the "
         "grant set is in the function itself, and the pod connection then "
         "holds the publish with no task credential",
+    ),
+    Mutation(
+        'A3-helpers-curator-grant-without-the-curator',
+        'a2a/authcallout/helpers_curator.go',
+        ('|| !mapServesCurator(m) {',
+         '{'),
+        'test_A3_a_profile_pods_own_connection_holds_no_task_subject',
+        'grant the helpers profile the curator subjects whether or not the curator is rendered',
+    ),
+    Mutation(
+        'A3-helpers-curator-grant-to-every-profile',
+        'a2a/authcallout/helpers_curator.go',
+        ('if profile != helpersCuratorProfile || ',
+         'if '),
+        'test_A3_a_profile_pods_own_connection_holds_no_task_subject',
+        "grant the curator subjects to every profile's pods, not the helpers profile's only",
+    ),
+    Mutation(
+        'A3-helpers-curator-reply-prefix-widened',
+        'a2a/authcallout/helpers_curator.go',
+        ('curatorReplyPrefix + pod + ".>"',
+         'curatorReplyPrefix + ">"'),
+        'test_A3_a_profile_pods_own_connection_holds_no_task_subject',
+        "let a helpers pod subscribe to every caller's curator replies, not its own",
+    ),
+    Mutation(
+        'A3-helpers-curator-grant-for-a-multi-token-pod',
+        'a2a/authcallout/helpers_curator.go',
+        ('|| !lib.ValidSubjectToken(pod) ',
+         ''),
+        'test_A3_a_profile_pods_own_connection_holds_no_task_subject',
+        "grant the reply prefix to a pod name that isn't one subject token, so 'a' covers 'a.b''s replies",
+    ),
+    Mutation(
+        'A3-helpers-curator-grant-to-every-tier',
+        'a2a/authcallout/helpers_curator.go',
+        ('|| tier != helpersCuratorTier ',
+         ''),
+        'test_A3_a_profile_pods_own_connection_holds_no_task_subject',
+        "grant the curator subjects to every tier of the helpers profile, not its unattended tier only",
     ),
     Mutation(
         "A3-session-gains-publish-on-anothers-in-subject",

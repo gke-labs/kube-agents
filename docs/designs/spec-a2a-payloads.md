@@ -1117,7 +1117,9 @@ gate: a card that says it delegates, no `via`, a route set) carries
 one page of the clusters a `cluster` child delegation from that task would be accepted for, as far as
 the install's scope decides it. Both a task started from a turn and a scheduled run carry it. The
 source is the resolved scope document's `clusters` map, which the scope publisher writes for member
-projects (`{project: {at, clusters: [[location, name], …]}}`, `scope_publisher.py`) and the gateway
+projects (`{project: {at, clusters: [[location, name], …], complete, missingLocations?}}`,
+`scope_publisher.py`; `complete` is false, with the locations that did not answer, for a listing
+some locations did not respond to, #10388, and the page does not read it yet) and the gateway
 already reads with its own ServiceAccount. Each cluster is held to the delegation's own scope check
 (exclusions, the declaration, the resolved rows) and to the parent's scope, so the page offers
 nothing the delegation refuses on scope. It is checked on scope only, by design: a profile's own
@@ -1131,8 +1133,8 @@ can't be read, gets an empty page with a known `count` of 0.
   listing, and `truncated` is `count` past the page.
 - `cursor` is reserved for a later paging contract and is always empty; a reader ignores it.
 - `unknown` is set when the document has no `clusters` map to count from: no document, one that
-  isn't `ok`, or one the publisher wrote without the map (it drops the map first when the document
-  would pass its 900 KiB budget, and writes none when it has nothing listed). `count` is then only
+  isn't `ok`, or one the publisher wrote without the map (it drops the map, after the display-only
+  `retiring` list, when the document would pass its 900 KiB budget, and writes none when it has nothing listed). `count` is then only
   the clusters the gateway knows of, and `truncated` is always set. A dropped map is marked in the
   document as `clustersOmitted`, the number of projects whose listings went (#9649). The operator
   reports it as `ScopeClustersListed=False/TooLarge`, and the gateway logs it once per document. The

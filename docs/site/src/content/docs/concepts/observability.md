@@ -279,7 +279,7 @@ When a job store can't be read, `running`, `yielded` and `paused` are left out o
 - A job's three outcomes are served from `0` as soon as the job has a run in its ledger, so a rate sees the first failure after a restart. A skip reason has a series once the job has been skipped for it.
 - A run that is lost because the gateway itself restarts is counted only when the ledger records the loss after the listener has started.
 
-The operator serves the matching pair for an [`AgentSchedule`](/operator/agentschedule-crd/): `kubeagents_schedule_runs_total` and `kubeagents_schedule_skips_total`. Those name the schedule in a `schedule` label. The cron series use three of that counter's outcome words.
+The operator serves the matching pair for an [`AgentSchedule`](/operator/agentschedule-crd/): `kubeagents_schedule_runs_total` and `kubeagents_schedule_skips_total`. Those name the schedule in a `schedule` label. The cron series use three of that counter's outcome words. The operator also serves `kubeagents_schedule_deliveries_total`, which counts each run's report delivery once the A2A gateway's answer is final, by `delivery` (`posted`, `post_failed`, `post_unknown`, `silent`, `local`, `stored_no_home`, `no_delivery`) and, beside `post_failed` and `post_unknown`, the gateway's `reason` token. The PlatformAgent's `ChatDeliveryHealthy` condition reads the same record: it turns `False` when a schedule's last two posts failed.
 
 A job that attaches a skill loads it on every run, so the runs of that job are also the uses of the skill that `kubeagents_skill_invocations_total` does not count.
 
