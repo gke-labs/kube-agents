@@ -240,7 +240,8 @@ def describe_route(row: dict[str, Any]) -> str:
     route = row.get("triage_route") or ""
     if route == ROUTE_LEGACY:
         return (
-            "legacy: the watcher handed it back with /legacy, or never reported a start and the store's "
+            "legacy: the watcher handed it back with /legacy (the gateway refused or never answered, or the "
+            "alert had no thread the gateway holds), or never reported a start and the store's "
             "15-minute expiry took it; either way the store started its own triage"
         )
     if route == ROUTE_WATCHER:

@@ -726,7 +726,9 @@ store's `POST /v1/triage-gate` instead of the inject
 Backlog records keep their own route. On an `allow`, the detector submits the record's triage run
 itself, as the `drift-detector` source, on the A2A gateway's trigger ingress. Then it tells the
 store the task id, or hands the row back to the store's own triage start when the gateway refuses
-or never answers.
+or never answers. It submits only into the alert's thread, or kept local on a headless install;
+an alert with no thread the gateway holds is handed back unsubmitted, since the gateway posts an
+event trigger's run only into a thread (`deliversRunReport` in `a2a/gateway/scheduled_reports.go`).
 The prompt is built from this binary's payload alone.
 
 The gate call has a 10-second bound of its own rather than `perRecordInjectBudget`, because the
