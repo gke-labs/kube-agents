@@ -31,6 +31,10 @@ _REQUIRED = [
     "--set", "platformAgent.harness.clusterName=ci-cluster",
     "--set", "platformAgent.harness.location=us-central1",
     "--set", "platformAgent.harness.projectId=ci-project",
+    # The helpers profile's broker switch (CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES)
+    # is an entry of its own while admission policies are on; off so these
+    # renders show this file's entries alone.
+    "--set", "admissionPolicy.enabled=false",
 ]
 _KEY = "incidentWorkloadDedupSeconds"
 _ENV_NAME = "INCIDENT_WORKLOAD_DEDUP_SECONDS"
