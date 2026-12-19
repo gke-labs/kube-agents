@@ -13461,6 +13461,52 @@ class RepositoryRoleTest(unittest.TestCase):
             self.assertTrue(handler._repository_is_permitted("acme/gitops"))
 
 
+class AManagedListThatIsNotJSONOpensNoWriteTest(unittest.TestCase):
+    """`NaN`, `Infinity` and `-Infinity` are not JSON: a `managed_repos` list that holds one opens no write.
+
+    The operator's parser refuses such a list, so it removes no entry from
+    it, not even one the spec declares `context`. The gate reads the mounted
+    file through `gitops_workspace`, with no reader patched.
+    """
+
+    CONTEXT = '{"type": "github", "url": "https://github.com/acme/tf-live"}'
+    MANAGED = '{"type": "github", "url": "https://github.com/acme/gitops"}'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name) / "managed_repos"
+        environment = mock.patch.dict(os.environ, {"GITOPS_STATE_PATH": str(self.state)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        # The operator pod reads /etc/gitops whatever the environment names.
+        outside_the_pod = mock.patch("gitops_workspace.in_operator_pod", return_value=False)
+        outside_the_pod.start()
+        self.addCleanup(outside_the_pod.stop)
+
+    def is_managed(self, text):
+        self.state.write_text(text, encoding="utf-8")
+        with contextlib.ExitStack() as stack:
+            # The lists are cached for thirty seconds; each read here is of a new file.
+            for attribute in ("_managed_repository_cache", "_context_repository_cache", "_project_repository_cache"):
+                stack.enter_context(mock.patch.object(credential_proxy, attribute, None))
+            return [credential_proxy.repository_is_managed(name) for name in ("acme/tf-live", "acme/gitops")]
+
+    def test_no_repository_of_such_a_list_is_managed(self):
+        for token in ("NaN", "Infinity", "-Infinity"):
+            for text in (
+                f"[{token}, {self.CONTEXT}, {self.MANAGED}]",
+                '[{"type": "github", "url": "https://github.com/acme/tf-live", "weight": %s}, %s]' % (token, self.MANAGED),
+            ):
+                with self.subTest(text=text):
+                    with self.assertLogs("gitops_workspace", level="WARNING") as logs:
+                        self.assertEqual([False, False], self.is_managed(text))
+                    self.assertNotIn("acme", "\n".join(logs.output))
+
+    def test_a_number_json_has_leaves_the_list_as_it_reads(self):
+        self.assertEqual([True, True], self.is_managed(f"[1e999, {self.CONTEXT}, {self.MANAGED}]"))
+
+
 class ReadCredentialMintTest(unittest.TestCase):
     """The read-only mint: admitted by role, spelled with the helper's flag, token never logged."""
 
