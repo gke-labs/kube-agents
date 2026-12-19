@@ -218,6 +218,10 @@ type gatewayScenario struct {
 	// strayLine, on a profile turn, posts another turn's status line
 	// (another task, answering another frame) before this turn's own.
 	strayLine bool
+	// refuse, when set, is what the gateway publishes on .out for every
+	// frame instead of handling it, given the frame's id: a refusal, as the
+	// console door's queue bound or owner check answers.
+	refuse func(messageID string) []ConsoleOutFrame
 }
 
 // sentFrame is one console frame as the fake gateway read it.
@@ -278,6 +282,12 @@ func runFakeGateway(t *testing.T, url string, js jetstream.JetStream, sc gateway
 		}
 		notice := func(text string) {
 			_ = nc.Publish(fmt.Sprintf(consoleOutSubject, token), mustJSON(t, ConsoleOutFrame{MessageID: "n1", Text: text}))
+		}
+		if sc.refuse != nil {
+			for _, out := range sc.refuse(f.MessageID) {
+				_ = nc.Publish(fmt.Sprintf(consoleOutSubject, token), mustJSON(t, out))
+			}
+			return
 		}
 		// The addressee is read off the wire, not through the frame type
 		// under test.
@@ -3757,4 +3767,76 @@ func (c *consumerCreates) count(t *testing.T, id string) int {
 		}
 	}
 	return n
+}
+
+// The gateway's refusal texts (gateway.consoleQueueFullNotice, formatted,
+// and gateway.consoleOwnerNotice).
+const (
+	gatewayQueueFullNotice = "⚠️ 16 messages are already waiting in this conversation, so new ones are dropped until it catches up"
+	gatewayOwnerNotice     = "⚠️ this conversation belongs to someone else, so this message was not sent; start a new conversation"
+)
+
+// A turn the gateway refuses (its queue full, or the conversation another
+// person's) is answered with the refusal's notice, well before the turn's
+// wait runs out, whether the refusal on .out is a plain notice (as the
+// gateway sends it) or marked refused (#9982), and a text-less turn end
+// after it is read as nothing.
+func TestARefusedTurnIsAnsweredWithItsNotice(t *testing.T) {
+	t.Parallel()
+	for name, why := range map[string]string{"queue full": gatewayQueueFullNotice, "owner": gatewayOwnerNotice} {
+		for shape, kind := range map[string]string{"plain": "", "marked refused": frameKindRefused} {
+			t.Run(name+"/"+shape, func(t *testing.T) {
+				t.Parallel()
+				s, _, n, _ := turnServer(t, gatewayScenario{refuse: func(id string) []ConsoleOutFrame {
+					return []ConsoleOutFrame{
+						{MessageID: "c-1", Text: why, Kind: kind},
+						{MessageID: "c-2", Kind: frameKindNotice, InReplyTo: id},
+					}
+				}})
+				start := time.Now()
+				res := callTool(t, s, ToolSendMessage, map[string]any{"text": "how are the pods", "conversation": "ops"})
+				if res.IsError {
+					t.Fatalf("result = %+v", res)
+				}
+				mustContain(t, res.Content[0].Text, why)
+				mustNotContain(t, res.Content[0].Text, "did not answer")
+				if elapsed := time.Since(start); elapsed >= submissionWait {
+					t.Errorf("the refusal took %s; it must not wait out the turn's %s", elapsed, submissionWait)
+				}
+				if n.Load() != 0 {
+					t.Error("the fake gateway opened a task for a refused turn")
+				}
+
+				// A stop, which waits on no task, is answered with it too.
+				res = callTool(t, s, ToolTaskControl, map[string]any{"action": "stop", "conversation": "ops"})
+				if res.IsError {
+					t.Fatalf("stop result = %+v", res)
+				}
+				mustContain(t, res.Content[0].Text, why)
+			})
+		}
+	}
+}
+
+// noticeText reads a notice with no kind, as a gateway that predates #9982
+// sends every notice, and the text of a refused or notice frame; a turn end
+// with no text, a result and an edit read as nothing.
+func TestNoticeTextReadsTheTurnEndingKinds(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		f    ConsoleOutFrame
+		want string
+	}{
+		{ConsoleOutFrame{Text: "plain"}, "plain"},
+		{ConsoleOutFrame{Text: "no", Kind: frameKindRefused, InReplyTo: "m1"}, "no"},
+		{ConsoleOutFrame{Text: "said", Kind: frameKindNotice}, "said"},
+		{ConsoleOutFrame{Kind: frameKindNotice, InReplyTo: "m1"}, ""},
+		{ConsoleOutFrame{Text: "answer", Kind: frameKindResult}, ""},
+		{ConsoleOutFrame{Text: "report", Kind: frameKindNotify}, ""},
+		{ConsoleOutFrame{Text: "edited", Edit: true}, ""},
+	} {
+		if got := noticeText(&nats.Msg{Data: mustJSON(t, c.f)}); got != c.want {
+			t.Errorf("noticeText(%+v) = %q, want %q", c.f, got, c.want)
+		}
+	}
 }

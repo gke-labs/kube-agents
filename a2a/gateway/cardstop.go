@@ -426,7 +426,7 @@ func (g *Gateway) endCardStop(ctx context.Context, rec *SessionRecord) {
 	g.stopCardStopTimer(run.TaskID)
 	g.retireTaskRoute(ctx, run.TaskID, run.CorrelationID)
 	// The stop's console turn ends after the answer the caller just put up.
-	g.postConsoleTurnEnd(rec.Key, run.TurnMessageID, run.TurnReplySubject)
+	g.postConsoleTurnEnd(rec.Key, run.TurnMessageID, run.TurnReplySubject, true)
 	if run.Again != nil {
 		// A Slack Stop's follow-up answers its press in full: the press
 		// cancelled a turn, and its reply is that follow-up's.

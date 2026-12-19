@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -169,9 +170,22 @@ func TestConsoleFramesTheCapLineLetsGoAreEnded(t *testing.T) {
 	}
 }
 
-// On the wire: a refusal is kind refused and a turn end kind notice, each
-// naming its frame, and the turn end follows the notice before it on the
-// turn's reply subject.
+// oldNoticeText is how a console client that predates #9982 (the MCP
+// server's noticeText before it) reads a frame: a fresh frame with no kind is
+// a notice about the turn, and anything else is not.
+func oldNoticeText(data []byte) string {
+	var f ConsoleOutFrame
+	if json.Unmarshal(data, &f) != nil || f.Kind != "" || f.Edit {
+		return ""
+	}
+	return strings.TrimSpace(f.Text)
+}
+
+// On the wire: on the turn's reply subject a refusal is kind refused and a
+// turn end kind notice, each naming its frame, and the turn end follows the
+// notice before it. On .out the refusal is the plain notice a client that
+// predates the kinds reads, naming no frame, and an end kept off .out isn't
+// there.
 func TestConsoleTurnEndAndRefusalFramesOnTheWire(t *testing.T) {
 	r := startConsoleRig(t)
 	subject := lib.ConsoleTurnReplySubject(crReplyToken)
@@ -188,14 +202,17 @@ func TestConsoleTurnEndAndRefusalFramesOnTheWire(t *testing.T) {
 	if _, err := r.adapter.Post("console:tab-a", "🤷 nothing is running"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.adapter.PostTurnEnd("console:tab-a", "m-stop", subject); err != nil {
+	if err := r.adapter.PostTurnEnd("console:tab-a", "m-stop", subject, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.adapter.PostRefusal("console:tab-a", "refused", subject, "m-bob"); err != nil {
 		t.Fatal(err)
 	}
+	if err := r.adapter.PostTurnEnd("console:tab-a", "m-confirm", subject, false); err != nil {
+		t.Fatal(err)
+	}
 	var frames []ConsoleOutFrame
-	for range 3 {
+	for range 4 {
 		m, err := reply.NextMsg(5 * time.Second)
 		if err != nil {
 			t.Fatalf("after %d frames: %v", len(frames), err)
@@ -215,21 +232,202 @@ func TestConsoleTurnEndAndRefusalFramesOnTheWire(t *testing.T) {
 	if frames[2].Kind != consoleFrameKindRefused || frames[2].InReplyTo != "m-bob" || frames[2].Text != "refused" {
 		t.Fatalf("third frame = %+v, want the refusal naming m-bob", frames[2])
 	}
-	// On .out, which anyone with the conversation's token can make the
-	// gateway refuse a frame on, the refusal names no frame.
-	var last ConsoleOutFrame
+	if frames[3].Kind != consoleFrameKindNotice || frames[3].InReplyTo != "m-confirm" {
+		t.Fatalf("fourth frame = %+v, want the turn end naming m-confirm", frames[3])
+	}
+	// .out carries the notice, m-stop's end and the refusal, and nothing
+	// after: m-confirm's end was kept off it.
+	var outs [][]byte
 	for range 3 {
 		m, err := out.NextMsg(5 * time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
-		last = ConsoleOutFrame{}
-		if err := json.Unmarshal(m.Data, &last); err != nil {
+		outs = append(outs, m.Data)
+	}
+	if m, err := out.NextMsg(300 * time.Millisecond); err == nil {
+		t.Fatalf(".out carried a frame past the refusal: %s", m.Data)
+	}
+	// On .out, which anyone with the conversation's token can make the
+	// gateway refuse a frame on, the refusal names no frame, and a client
+	// that predates the refused kind reads it as the turn's notice.
+	var refusal ConsoleOutFrame
+	if err := json.Unmarshal(outs[2], &refusal); err != nil {
+		t.Fatal(err)
+	}
+	if refusal.Kind != "" || refusal.InReplyTo != "" {
+		t.Fatalf(".out's refusal = %+v, want a plain notice naming no frame", refusal)
+	}
+	if got := oldNoticeText(outs[2]); got != "refused" {
+		t.Fatalf("an older client reads .out's refusal as %q, want its text", got)
+	}
+	// The turn end has no text, so an older client reads it as nothing.
+	if got := oldNoticeText(outs[1]); got != "" {
+		t.Fatalf("an older client reads the turn end as %q, want nothing", got)
+	}
+}
+
+// The gateway's two refusals of a console frame (the conversation's queue
+// full, and the owner check) reach .out as notices a client that predates
+// the refused kind reads.
+func TestConsoleRefusalsReadAsNoticesToAnOlderClient(t *testing.T) {
+	r := startConsoleRig(t)
+	out, err := r.browser.SubscribeSync(consoleOutSubject("tab-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.browser.Flush()
+	g := &Gateway{ps: crPS, log: slog.Default(), adapter: r.adapter}
+	subject := lib.ConsoleTurnReplySubject(crReplyToken)
+	for _, notice := range []string{fmt.Sprintf(consoleQueueFullNotice, consoleQueueCap), consoleOwnerNotice} {
+		g.postConsoleRefusal(InboundMessage{Conversation: "console:tab-a", Backend: consoleBackend, MessageID: "m-1", ConsoleReplySubject: subject}, notice)
+		m, err := out.NextMsg(5 * time.Second)
+		if err != nil {
 			t.Fatal(err)
 		}
+		if got := oldNoticeText(m.Data); got != notice {
+			t.Fatalf("an older client reads the refusal %q as %q", notice, got)
+		}
 	}
-	if last.Kind != consoleFrameKindRefused || last.InReplyTo != "" {
-		t.Fatalf(".out's refusal = %+v, want kind refused naming no frame", last)
+}
+
+// A proposal's Confirm or Cancel typed in the console is answered ahead of
+// the owner check, and its turn is ended once, on its own reply subject
+// alone: unchecked, its id may be anyone's.
+func TestAConsoleProposalAnswerEndsItsTurnOnItsOwnSubject(t *testing.T) {
+	r := startRig(t)
+	conv := "console:" + crTokenA
+	subject := lib.ConsoleTurnReplySubject(crReplyToken)
+	for _, text := range []string{"Confirm proposal abc123", "Cancel proposal abc123"} {
+		id := "m-" + strings.Fields(text)[0]
+		r.adapter.inbox <- InboundMessage{Conversation: conv, Backend: consoleBackend, Kind: "dm", AuthorID: consoleAuthor, MessageID: id, Text: text, ConsoleReplySubject: subject}
+		waitFor(t, "the answer's turn ends", func() bool { n, _ := endsFor(r, id); return n > 0 })
+	}
+	time.Sleep(100 * time.Millisecond)
+	for _, text := range []string{"Confirm proposal abc123", "Cancel proposal abc123"} {
+		id := "m-" + strings.Fields(text)[0]
+		var got []fakeTurnEnd
+		for _, e := range r.adapter.ends() {
+			if e.InReplyTo == id {
+				got = append(got, e)
+			}
+		}
+		if len(got) != 1 || got[0].OnOut || got[0].ReplySubject != subject {
+			t.Fatalf("%s: ends %+v, want one, on its own subject alone", text, got)
+		}
+	}
+}
+
+// A console turn's retry from the session cap's line that returns before
+// the cap check (here the session lookup fails) leaves the line with its
+// queued notice closed first, and only then is its turn ended, once.
+func TestAConsoleCapRetryThatReturnsEarlyIsEndedAfterItsNotice(t *testing.T) {
+	r, _, free := queueRig(t, 1)
+	r.adapter.roster = []string{consoleAuthor}
+	r.g.capPollOverride.Store(int64(time.Hour))
+	r.g.kickCapQueue()
+	conv := "console:" + crTokenA
+	consoleSay(r, conv, "m1", "check the fleet")
+	waitFor(t, "the notice", noticeReads(r, conv, sessionQueuedNext))
+	if err := r.client.JetStream().DeleteKeyValue(context.Background(), lib.SessionStateBucket); err != nil {
+		t.Fatal(err)
+	}
+	free()
+	waitFor(t, "the notice closed", noticeReads(r, conv, sessionQueuedLeft))
+	waitFor(t, "the turn ends", func() bool { n, _ := endsFor(r, "m1"); return n > 0 })
+	time.Sleep(200 * time.Millisecond)
+	id := queuedNoticeOf(r, conv)
+	r.adapter.mu.Lock()
+	closedAt := -1
+	for i, e := range r.adapter.edits {
+		if e.MessageID == id && e.Text == sessionQueuedLeft {
+			closedAt = i
+		}
+	}
+	r.adapter.mu.Unlock()
+	var ends []fakeTurnEnd
+	for _, e := range r.adapter.ends() {
+		if e.InReplyTo == "m1" {
+			ends = append(ends, e)
+		}
+	}
+	if len(ends) != 1 || closedAt < 0 || ends[0].EditsBefore <= closedAt {
+		t.Fatalf("ends %+v, notice closed at edit %d: want one end, after the notice's close", ends, closedAt)
+	}
+}
+
+// A console turn's retry from the session cap's line that the gateway's
+// stop cuts short gets exactly one end, whichever comes first: the stop's
+// refusal of the line, or the retry's return. The retry may return before
+// the owner check (a session lookup or mint failing), or after it with the
+// cap check not reached (its slot not taken, or the pod list failing):
+// either way it ends no turn of its own while the line owns its end.
+func TestAConsoleCapRetryCutShortByTheStopIsEndedOnce(t *testing.T) {
+	for name, turn := range map[string]consoleTurnEnd{
+		"before the owner check": {},
+		"before the cap check":   {admitted: true},
+	} {
+		for _, stopFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/stop first %v", name, stopFirst), func(t *testing.T) {
+				adapter := newFakeAdapter()
+				ctx, cancel := context.WithCancel(context.Background())
+				g := &Gateway{ps: crPS, log: slog.Default(), adapter: adapter, runCtx: ctx}
+				g.spawner = &fakeSpawner{}
+				key := "console:" + crTokenA
+				g.capMu.Lock()
+				w := g.parkLocked(key, InboundMessage{Conversation: key, Backend: consoleBackend, MessageID: "m1"})
+				g.capTicket++
+				w.retry = g.capTicket
+				retry := w.msg
+				retry.capRetry = w.retry
+				g.capMu.Unlock()
+				cancel()
+				if stopFirst {
+					g.refuseParkedAtStop()
+				}
+				g.capRetryLeave(retry)
+				tt := turn
+				g.endConsoleTurn(retry, &tt)
+				if !stopFirst {
+					g.refuseParkedAtStop()
+				}
+				g.forgetCapEndedRetry(retry.capRetry)
+				if e := adapter.ends(); len(e) != 1 || e[0].InReplyTo != "m1" {
+					t.Fatalf("ends = %+v, want m1's once", e)
+				}
+			})
+		}
+	}
+}
+
+// A retry whose waiter a stop in line took out, and ended, gets no second
+// end as it returns early.
+func TestAConsoleCapRetryStoppedInLineIsEndedOnce(t *testing.T) {
+	adapter := newFakeAdapter()
+	g := &Gateway{ps: crPS, log: slog.Default(), adapter: adapter, runCtx: context.Background()}
+	g.spawner = &fakeSpawner{}
+	key := "console:" + crTokenA
+	g.capMu.Lock()
+	w := g.parkLocked(key, InboundMessage{Conversation: key, Backend: consoleBackend, MessageID: "m1"})
+	g.capTicket++
+	w.retry = g.capTicket
+	retry := w.msg
+	retry.capRetry = w.retry
+	g.capMu.Unlock()
+	g.routeParked(&SessionRecord{Key: key}, InboundMessage{Conversation: key, Backend: consoleBackend, MessageID: "m-stop", Text: "stop"}, consoleBackend, true, &consoleTurnEnd{admitted: true})
+	g.endConsoleTurn(retry, &consoleTurnEnd{})
+	g.forgetCapEndedRetry(retry.capRetry)
+	n := 0
+	for _, e := range adapter.ends() {
+		if e.InReplyTo == "m1" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("m1 ended %d times, want once: %+v", n, adapter.ends())
+	}
+	if len(g.capEndedRetries) != 0 {
+		t.Fatalf("a finished try's record was kept: %v", g.capEndedRetries)
 	}
 }
 

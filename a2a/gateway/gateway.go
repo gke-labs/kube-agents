@@ -693,8 +693,13 @@ type Gateway struct {
 	capTicket uint64
 	// capStopped, guarded by capMu, is set once the stop has refused the
 	// line (refuseParkedAtStop); no turn parks after it.
-	capStopped      bool
-	capAdmitted     map[uint64][]InboundMessage
+	capStopped  bool
+	capAdmitted map[uint64][]InboundMessage
+	// capEndedRetries, guarded by capMu, holds the tries in flight (by id)
+	// of console waiters the line let go of and ended the turns of (a stop
+	// in line, the gateway's stop), so the try's own return doesn't end the
+	// same turn again (capLineEndsRetry). The try's turn removes its id.
+	capEndedRetries map[uint64]bool
 	capKick         chan struct{}
 	capWaitOverride atomic.Int64
 	capPollOverride atomic.Int64
@@ -1672,9 +1677,19 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	// rather than as a guess about timing.
 	defer g.observeTurnFinished(msg.Conversation)
 	// The head of the session-cap line trying again: however this turn
-	// ends, the line must not stall behind it (capRetryDone).
+	// ends, the line must not stall behind it (capRetryDone). A console
+	// turn leaves the line before its end is posted (below), so the queued
+	// notice's last edit comes before the end frame; its follow-ups are
+	// replayed here either way, with the session lock released.
+	retryLeft := false
 	if msg.capRetry != 0 {
-		defer g.capRetryDone(msg)
+		defer func() {
+			g.forgetCapEndedRetry(msg.capRetry)
+			if !retryLeft {
+				g.capRetryLeave(msg)
+			}
+			g.replayFollowUps(msg)
+		}()
 	}
 
 	if g.droppedAtStop(msg) {
@@ -1752,6 +1767,10 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	}
 	turn := &consoleTurnEnd{messageID: msg.MessageID, replySubject: msg.ConsoleReplySubject}
 	g.routeTurn(withConsoleTurnEnd(withOptionClickVerdict(ctx, verdict), turn), msg, backend, principal)
+	if msg.capRetry != 0 {
+		g.capRetryLeave(msg)
+		retryLeft = true
+	}
 	g.endConsoleTurn(msg, turn)
 }
 
@@ -1982,6 +2001,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	if id, confirm, ok := parseProposalAnswer(msg.Text); ok && msg.Intent == "" {
 		presser := TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}
 		g.answerProposal(ctx, msg.Conversation, presser, msg, backend, id, confirm)
+		markConsoleTurnAnswered(ctx)
 		return
 	}
 	rec, err := g.reg.Get(ctx, msg.Conversation)
@@ -5852,6 +5872,12 @@ type consoleTurnEnd struct {
 	// deferred: the frame's answer comes later, and so does its end (a card
 	// stop's control, endCardStop).
 	deferred bool
+	// answered: the frame was a proposal's Confirm or Cancel, answered
+	// before the owner check (answerProposal). Its turn is ended on its own
+	// reply subject alone: unchecked, its id may be anyone's, the owner's
+	// included, so naming it on .out would let any token holder end the
+	// owner's turn there.
+	answered bool
 }
 
 type consoleTurnEndKey struct{}
@@ -5873,6 +5899,14 @@ func markConsoleTurnAdmitted(ctx context.Context) {
 	}
 }
 
+// markConsoleTurnAnswered records that routeTurn answered the console frame
+// as a proposal's Confirm or Cancel, ahead of the owner check.
+func markConsoleTurnAnswered(ctx context.Context) {
+	if turn := consoleTurnEndFrom(ctx); turn != nil {
+		turn.answered = true
+	}
+}
+
 // markConsoleTurnRefused records that the owner check refused the frame.
 func markConsoleTurnRefused(ctx context.Context) {
 	if turn := consoleTurnEndFrom(ctx); turn != nil {
@@ -5891,7 +5925,7 @@ func markConsoleTurnParked(ctx context.Context) {
 // ConsoleTurnEnder ends a console frame's turn that got no frame of its own
 // to end on (ConsoleAdapter.PostTurnEnd, #9982).
 type ConsoleTurnEnder interface {
-	PostTurnEnd(conversation, inReplyTo, replySubject string) error
+	PostTurnEnd(conversation, inReplyTo, replySubject string, onOut bool) error
 }
 
 // endConsoleTurn tells a console client its frame's turn is over when
@@ -5903,13 +5937,23 @@ type ConsoleTurnEnder interface {
 // never to another turn's. Only a frame the owner check admitted is ended.
 // A frame that started a chain ends on its terminal frame; one the session
 // cap's line holds is ended where it leaves the line, or handled again; a
-// card stop's is ended with its answer.
+// card stop's is ended with its answer. A session-cap retry whose waiter
+// the line itself let go, or will at the gateway's stop, is ended there
+// (capLineEndsRetry). A proposal's answer, which no owner check admits, is
+// ended on its own reply subject alone.
 func (g *Gateway) endConsoleTurn(msg InboundMessage, turn *consoleTurnEnd) {
-	admitted := turn.admitted || (msg.capRetry != 0 && !turn.refused)
-	if !admitted || turn.started || turn.parked || turn.deferred {
+	if turn.started || turn.parked || turn.deferred {
 		return
 	}
-	g.postConsoleTurnEnd(msg.Conversation, msg.MessageID, msg.ConsoleReplySubject)
+	if turn.answered {
+		g.postConsoleTurnEnd(msg.Conversation, msg.MessageID, msg.ConsoleReplySubject, false)
+		return
+	}
+	admitted := turn.admitted || (msg.capRetry != 0 && !turn.refused)
+	if !admitted || (msg.capRetry != 0 && g.capLineEndsRetry(msg)) {
+		return
+	}
+	g.postConsoleTurnEnd(msg.Conversation, msg.MessageID, msg.ConsoleReplySubject, true)
 }
 
 // endHeldConsoleTurns ends the turns of console frames the session cap's
@@ -5919,12 +5963,12 @@ func (g *Gateway) endConsoleTurn(msg InboundMessage, turn *consoleTurnEnd) {
 func (g *Gateway) endHeldConsoleTurns(msgs ...InboundMessage) {
 	for _, m := range msgs {
 		if isConsoleConversation(m.Conversation) {
-			g.postConsoleTurnEnd(m.Conversation, m.MessageID, m.ConsoleReplySubject)
+			g.postConsoleTurnEnd(m.Conversation, m.MessageID, m.ConsoleReplySubject, true)
 		}
 	}
 }
 
-func (g *Gateway) postConsoleTurnEnd(conversation, messageID, replySubject string) {
+func (g *Gateway) postConsoleTurnEnd(conversation, messageID, replySubject string, onOut bool) {
 	if messageID == "" {
 		return
 	}
@@ -5932,7 +5976,7 @@ func (g *Gateway) postConsoleTurnEnd(conversation, messageID, replySubject strin
 	if !ok {
 		return
 	}
-	if err := e.PostTurnEnd(conversation, messageID, replySubject); err != nil {
+	if err := e.PostTurnEnd(conversation, messageID, replySubject, onOut); err != nil {
 		g.log.Warn("console turn end not published", "conversation", conversation, "messageId", messageID, "err", err)
 	}
 }

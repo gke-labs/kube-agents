@@ -449,11 +449,40 @@ func (g *Gateway) capKeepOrGiveUp(w *capWaiter, after *[]func()) bool {
 	return false
 }
 
-// capStoppedNow reports whether the stop has refused the line.
-func (g *Gateway) capStoppedNow() bool {
+// noteCapEndedRetryLocked records that the line ends w's turns as it lets
+// w go, so w's try in flight, if it has one, doesn't end its turn again as
+// it returns (capLineEndsRetry). The caller holds capMu.
+func (g *Gateway) noteCapEndedRetryLocked(w *capWaiter) {
+	if w.retry == 0 || !isConsoleConversation(w.key) {
+		return
+	}
+	if g.capEndedRetries == nil {
+		g.capEndedRetries = map[uint64]bool{}
+	}
+	g.capEndedRetries[w.retry] = true
+}
+
+// capLineEndsRetry reports whether the line owns the end of retry msg's
+// turn, so the retry must not post one: the line let its waiter go and
+// ended its turn (a stop in line, the gateway's stop), or its waiter is
+// still in line with the gateway stopping (capRetryLeave leaves it there),
+// where the stop's refusal of the line will end it. Whichever of the two
+// takes the waiter, capMu orders it against this read, so one end goes out.
+func (g *Gateway) capLineEndsRetry(msg InboundMessage) bool {
 	g.capMu.Lock()
 	defer g.capMu.Unlock()
-	return g.capStopped
+	if g.capEndedRetries[msg.capRetry] {
+		return true
+	}
+	w, _ := g.capWaiterLocked(msg.Conversation)
+	return w != nil && w.retry == msg.capRetry
+}
+
+// forgetCapEndedRetry drops a finished try's record (capEndedRetries).
+func (g *Gateway) forgetCapEndedRetry(retry uint64) {
+	g.capMu.Lock()
+	defer g.capMu.Unlock()
+	delete(g.capEndedRetries, retry)
 }
 
 // capPark parks msg for key at the back of the line, or reports false with
@@ -612,6 +641,14 @@ func (g *Gateway) replayFollowUps(msg InboundMessage) {
 // line. At a stop it stays, for the stop's refusal post.
 func (g *Gateway) capRetryDone(msg InboundMessage) {
 	defer g.replayFollowUps(msg)
+	g.capRetryLeave(msg)
+}
+
+// capRetryLeave is capRetryDone without the replay of the follow-ups, which
+// needs the session lock released: the retry leaves the line and its
+// queued notice is closed. A console retry runs it before its turn's end
+// is posted (handleInbound), so the notice reads "not started" first.
+func (g *Gateway) capRetryLeave(msg InboundMessage) {
 	if g.runCtx.Err() != nil {
 		return
 	}
@@ -694,6 +731,7 @@ func (g *Gateway) routeParked(rec *SessionRecord, msg InboundMessage, backend st
 			return true
 		}
 		g.dequeueLocked(w)
+		g.noteCapEndedRetryLocked(w)
 		g.capMu.Unlock()
 		g.log.Info("session cap: queued turn stopped", "conversation", rec.Key)
 		if !g.closeCapNotice(w, sessionQueuedStopped) {
@@ -789,6 +827,7 @@ func (g *Gateway) refuseParkedAtStop() {
 	held := make([][]InboundMessage, len(line))
 	for i, w := range line {
 		w.closed.Store(true)
+		g.noteCapEndedRetryLocked(w)
 		held[i] = append([]InboundMessage{w.msg}, w.followUps...)
 	}
 	g.capMu.Unlock()
