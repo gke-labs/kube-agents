@@ -150,10 +150,14 @@ FIREWALL_READS: dict[str, dict] = {}
 # their host VPC's rules, Cloud NAT gateways, and load balancers.
 DEFAULT_DENY_READS: dict[str, dict] = {}
 # Each listed subnet's primary IPv4 CIDR, keyed by `(project, region, subnet)`,
-# populated by the subnet sweep (`audit_subnet_capacity`) when it runs so
-# `firewall-default-deny-missing-gke-rules` can match INGRESS `destinationRanges`
-# against a cluster's node subnet CIDR.
+# populated before `default_deny_gke` and `apply_fleet_firewall_reads` run (by
+# `read_subnet_usage` on `all` runs and by `default_deny_gke` on
+# `psc-routing-deadlock` runs) so `firewall-default-deny-missing-gke-rules`
+# can match INGRESS `destinationRanges` against a cluster's node subnet CIDR.
 SUBNET_CIDRS: dict[tuple[str, str, str], ipaddress.IPv4Network] = {}
+# Projects whose `subnets list` has already been read in this run so
+# `default_deny_gke` does not re-list subnets that `read_subnet_usage` read.
+SUBNET_LISTED_PROJECTS: set[str] = set()
 PROJECT_NUMBER_FORMAT = "--format=value(projectNumber)"
 PROJECT_FLAG = "--project"
 JSON_INDENT = 2
@@ -784,6 +788,7 @@ DIGITS = "0123456789"
 # The two source ranges that mean "every host on the internet", one per
 # address family: a rule or a deny covers a family only through its own range.
 WORLD_IPV4_RANGE = "0.0.0.0/0"
+WORLD_IPV4_NETWORK = ipaddress.IPv4Network(WORLD_IPV4_RANGE)
 WORLD_IPV6_RANGE = "::/0"
 WORLD_SOURCE_RANGES = (WORLD_IPV4_RANGE, WORLD_IPV6_RANGE)
 # The `version` that `ipaddress` gives an IPv4 address.
@@ -1392,6 +1397,31 @@ def read_attached_projects(cmd: list[str]) -> tuple[list[str], str | None]:
     return sorted(attached_ids), None
 
 
+def _record_subnet_cidrs(
+    project_id: str,
+    subnets: list,
+    subnet_cidrs: dict[tuple[str, str, str], ipaddress.IPv4Network],
+) -> None:
+    """Record each countable subnet's primary IPv4 CIDR into `subnet_cidrs`."""
+    for subnet in subnets:
+        if not isinstance(subnet, dict):
+            continue
+        name = subnet.get("name", "")
+        purpose = subnet.get("purpose") or ""
+        key = subnet_key(subnet.get("selfLink", ""), project_id) or (
+            project_id, str(subnet.get("region", "")).rsplit("/", 1)[-1], name
+        )
+        cidr = subnet.get("ipCidrRange", "")
+        if purpose not in COUNTABLE_SUBNET_PURPOSES or not cidr:
+            continue
+        try:
+            network = ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            continue
+        if isinstance(network, ipaddress.IPv4Network):
+            subnet_cidrs[key] = network
+
+
 def read_subnet_usage(
     projects: list[str], instance_cache: dict | None = None, cluster_cache: dict | None = None,
     network_hosts: list[str] | tuple = (),
@@ -1424,6 +1454,8 @@ def read_subnet_usage(
     primary_unread: set[str] = set()
     attached: dict[str, tuple[list[str], str | None]] = {}
     services_ranges: set[tuple[str, str, str, str]] = set()
+    subnets_by_project: dict[str, tuple[object, str | None, list[str]]] = {}
+    subnet_cidrs: dict[tuple[str, str, str], ipaddress.IPv4Network] = {}
     hosts = [host for host in network_hosts if host not in projects]
     for project_id in [*projects, *hosts]:
         own = limitations.setdefault(project_id, [])
@@ -1434,6 +1466,13 @@ def read_subnet_usage(
             cmds = subnet_commands(project_id)
             read_project_clusters(project_id, cmds[CLUSTERS_ROLE], own, pod_ranges, services_ranges,
                                   autopilot_networks, clusters_unread, cluster_cache)
+        subnet_warnings: list[str] = []
+        subnets, subnets_error = run_gcloud_json(cmds["subnets"], warnings=subnet_warnings)
+        subnets_by_project[project_id] = (subnets, subnets_error, subnet_warnings)
+        SUBNET_LISTED_PROJECTS.add(project_id)
+        if subnets_error is None and isinstance(subnets, list):
+            _record_subnet_cidrs(project_id, subnets, subnet_cidrs)
+            SUBNET_CIDRS.update(subnet_cidrs)
 
         primary_reads = {}
         for role, read in (("instances", "VM NICs"), ("addresses", "internal addresses"),
@@ -1486,6 +1525,10 @@ def read_subnet_usage(
         "attached": attached,
         # (owner, region, subnet, range) of each swept cluster's Services range.
         "services_ranges": services_ranges,
+        # Cached `subnets list` reads per project, reused by `audit_subnet_capacity`.
+        "subnets": subnets_by_project,
+        # Countable primary IPv4 CIDRs keyed by `(project, region, subnet)`.
+        "subnet_cidrs": subnet_cidrs,
     }
 
 
@@ -1605,8 +1648,13 @@ def audit_subnet_capacity(projects: list[str], usage: dict, skipped_targets: lis
         cmds = host_subnet_commands(project_id) if is_host else subnet_commands(project_id)
         floor = network_host_floor(project_id, projects, usage) if is_host else ""
         pods_unread = network_host_clusters_unread(project_id, projects, usage) if is_host else []
-        warnings: list[str] = []
-        subnets, error = run_gcloud_json(cmds["subnets"], warnings=warnings)
+        cached_subnets = (usage.get("subnets") or {}).get(project_id)
+        if cached_subnets is not None:
+            subnets, error, cached_warnings = cached_subnets
+            warnings = list(cached_warnings)
+        else:
+            warnings = []
+            subnets, error = run_gcloud_json(cmds["subnets"], warnings=warnings)
         if subnets == API_DISABLED:
             unlisted[project_id] = f"the Compute Engine API is disabled in {project_id}"
             continue
@@ -3320,31 +3368,53 @@ def _cluster_subnet_cidrs(
     return list(ipaddress.collapse_addresses(found)) if found else []
 
 
-def _ingress_destinations_cover_nodes(
-    rule: dict,
-    cluster_subnet_cidrs: list[ipaddress.IPv4Network] | None = None,
-) -> bool:
-    """Whether an INGRESS rule's `destinationRanges` can apply to cluster nodes.
-    An omitted `destinationRanges` applies to every destination on the VPC; a
-    `/32` or `/128` range (such as GKE 1.35.1+'s `k8s-fw-<hash>-deny` rules aimed
-    at a single external LoadBalancer IP) targets one VIP rather than the node
-    fleet. When `cluster_subnet_cidrs` is non-empty, at least one multi-address
-    IPv4 destination range must overlap one of the cluster's node subnet CIDRs,
-    so a rule aimed at a disjoint subnet on the same VPC is not credited to or
-    blamed on the cluster."""
+def _ingress_destination_networks(rule: dict) -> list[ipaddress.IPv4Network]:
+    """Multi-address IPv4 destination ranges on an INGRESS rule, or `[0.0.0.0/0]`
+    when `destinationRanges` is omitted. Single-address `/32` or `/128` ranges
+    (such as GKE 1.35.1+'s `k8s-fw-<hash>-deny` rules aimed at one external
+    LoadBalancer VIP) are ignored."""
     ranges = rule.get("destinationRanges") or []
     if not ranges:
-        return True
-    subnet_cidrs = cluster_subnet_cidrs or []
+        return [WORLD_IPV4_NETWORK]
+    nets: list[ipaddress.IPv4Network] = []
     for value in ranges:
         try:
             net = ipaddress.ip_network(str(value), strict=False)
         except ValueError:
             continue
         if isinstance(net, ipaddress.IPv4Network) and net.num_addresses > 1:
-            if not subnet_cidrs or any(net.overlaps(sub) for sub in subnet_cidrs):
-                return True
-    return False
+            nets.append(net)
+    return list(ipaddress.collapse_addresses(nets)) if nets else []
+
+
+def _ingress_denied_destination_slices(
+    rule: dict,
+    cluster_subnet_cidrs: list[ipaddress.IPv4Network] | None = None,
+) -> list[ipaddress.IPv4Network]:
+    """Collapsed IPv4 destination slices of `rule` that reach the cluster's
+    nodes. When `cluster_subnet_cidrs` is non-empty, returns the intersection
+    of `_ingress_destination_networks(rule)` with `cluster_subnet_cidrs`; when
+    empty, returns `_ingress_destination_networks(rule)`."""
+    dest_nets = _ingress_destination_networks(rule)
+    if not dest_nets:
+        return []
+    subnet_cidrs = cluster_subnet_cidrs or []
+    if not subnet_cidrs:
+        return dest_nets
+    slices: list[ipaddress.IPv4Network] = []
+    for sub in subnet_cidrs:
+        slices.extend(_networks_intersect_cidr(dest_nets, sub))
+    return list(ipaddress.collapse_addresses(slices)) if slices else []
+
+
+def _ingress_destinations_cover_nodes(
+    rule: dict,
+    cluster_subnet_cidrs: list[ipaddress.IPv4Network] | None = None,
+) -> bool:
+    """Whether an INGRESS rule's `destinationRanges` overlap the cluster's
+    nodes (omitted = `0.0.0.0/0`, or at least one multi-address IPv4 range
+    overlapping `cluster_subnet_cidrs` when known)."""
+    return bool(_ingress_denied_destination_slices(rule, cluster_subnet_cidrs))
 
 
 def _rule_covers_cluster_nodes(
@@ -3539,6 +3609,107 @@ def _rules_open_any_health_check_port_across_targets(
             if _rules_cover_source_targets(covering_rules, targets):
                 return True
     return False
+
+
+def _partition_dest_targets(
+    rules: list[dict],
+    dest_targets: list[ipaddress.IPv4Network],
+) -> list[list[dict]] | None:
+    """Partition `dest_targets` at every INGRESS rule's destination-range
+    boundaries and return the covering rule subset per elementary slice, or
+    `None` if any slice of `dest_targets` is uncovered."""
+    if not dest_targets:
+        return []
+    rule_dests = [
+        (rule, nets)
+        for rule in rules
+        if (nets := _ingress_destination_networks(rule))
+    ]
+    if not rule_dests:
+        return None
+    slices_rules: list[list[dict]] = []
+    for target in ipaddress.collapse_addresses(dest_targets):
+        t_low = int(target.network_address)
+        t_high = int(target.broadcast_address)
+        cuts = {t_low, t_high + 1}
+        for _, nets in rule_dests:
+            for net in nets:
+                n_low = int(net.network_address)
+                n_high = int(net.broadcast_address)
+                if t_low < n_low <= t_high:
+                    cuts.add(n_low)
+                if t_low <= n_high < t_high:
+                    cuts.add(n_high + 1)
+        ordered = sorted(cuts)
+        for idx in range(len(ordered) - 1):
+            seg_low = ordered[idx]
+            seg_high = ordered[idx + 1] - 1
+            covering = [
+                rule
+                for rule, nets in rule_dests
+                if any(
+                    int(net.network_address) <= seg_low and seg_high <= int(net.broadcast_address)
+                    for net in nets
+                )
+            ]
+            if not covering:
+                return None
+            slices_rules.append(covering)
+    return slices_rules
+
+
+def _rules_cover_source_and_dest_targets(
+    rules: list[dict],
+    source_targets: list[ipaddress.IPv4Network],
+    dest_targets: list[ipaddress.IPv4Network],
+) -> bool:
+    """Whether `rules` together cover every `(source, destination)` pair in
+    `source_targets x dest_targets`."""
+    if not source_targets or not dest_targets or not rules:
+        return False
+    dest_slices = _partition_dest_targets(rules, dest_targets)
+    if dest_slices is None:
+        return False
+    return all(_rules_cover_source_targets(covering, source_targets) for covering in dest_slices)
+
+
+def _rules_cover_source_dest_and_ports(
+    rules: list[dict],
+    source_targets: list[ipaddress.IPv4Network],
+    dest_targets: list[ipaddress.IPv4Network],
+    port_ranges: list[tuple[int, int]],
+) -> bool:
+    """Whether `rules` together open every TCP port in `port_ranges` across
+    every `(source, destination)` pair in `source_targets x dest_targets`."""
+    if not source_targets or not dest_targets or not port_ranges or not rules:
+        return False
+    dest_slices = _partition_dest_targets(rules, dest_targets)
+    if dest_slices is None:
+        return False
+    return all(
+        _rules_cover_source_targets_and_ports(covering, source_targets, port_ranges)
+        for covering in dest_slices
+    )
+
+
+def _rules_open_any_health_check_port_across_source_and_dest(
+    rules: list[dict],
+    source_targets: list[ipaddress.IPv4Network],
+    dest_targets: list[ipaddress.IPv4Network],
+    port_ranges: list[tuple[int, int]],
+) -> bool:
+    """Whether for every destination slice in `dest_targets`, `rules` covering
+    that slice together open at least one TCP port in `port_ranges` across
+    every address in `source_targets`."""
+    if not source_targets or not dest_targets or not port_ranges or not rules:
+        return False
+    dest_slices = _partition_dest_targets(rules, dest_targets)
+    if dest_slices is None:
+        return False
+    return all(
+        _rules_open_any_health_check_port_across_targets(covering, source_targets, port_ranges)
+        for covering in dest_slices
+    )
 
 
 def _egress_destination_networks(rule: dict) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
@@ -3852,13 +4023,16 @@ def check_default_deny_gke_rules(
                         ):
                             deny_prio = deny.get("priority", DEFAULT_FIREWALL_PRIORITY)
                             denied_slices = _rule_source_cidr_slices(deny, master_net)
+                            denied_dest_slices = _ingress_denied_destination_slices(deny, cluster_subnet_cidrs)
                             higher_allows = [
                                 a for a, allow_pools in ingress_allows
                                 if pool_idx in allow_pools
                                 and a.get("priority", DEFAULT_FIREWALL_PRIORITY) < deny_prio
                                 and _block_covers_tcp_port(a.get("allowed") or [], port)
                             ]
-                            if not _rules_cover_source_targets(higher_allows, denied_slices):
+                            if not _rules_cover_source_and_dest_targets(
+                                higher_allows, denied_slices, denied_dest_slices
+                            ):
                                 port_blocked = True
                                 cp_denies.add((deny_prio, str(deny.get("name", ""))))
                                 firewall_projects.add(str(deny.get(ORIGIN_PROJECT_KEY, project)))
@@ -3892,6 +4066,7 @@ def check_default_deny_gke_rules(
                     ):
                         deny_prio = deny.get("priority", DEFAULT_FIREWALL_PRIORITY)
                         denied_slices = _rule_source_cidr_slices(deny, probe_net)
+                        denied_dest_slices = _ingress_denied_destination_slices(deny, cluster_subnet_cidrs)
                         denied_hc_ranges = _health_check_tcp_ranges(deny.get("denied") or [])
                         higher_allows = [
                             a for a, allow_pools in ingress_allows
@@ -3913,12 +4088,12 @@ def check_default_deny_gke_rules(
                         )
                         explicit_hc_allow = (
                             not deny_names_probe_net
-                            and _rules_open_any_health_check_port_across_targets(
-                                explicit_hc_allows, denied_slices, denied_hc_ranges
+                            and _rules_open_any_health_check_port_across_source_and_dest(
+                                explicit_hc_allows, denied_slices, denied_dest_slices, denied_hc_ranges
                             )
                         )
-                        covers_deny = _rules_cover_source_targets_and_ports(
-                            higher_allows, denied_slices, denied_hc_ranges
+                        covers_deny = _rules_cover_source_dest_and_ports(
+                            higher_allows, denied_slices, denied_dest_slices, denied_hc_ranges
                         )
                         if not (explicit_hc_allow or covers_deny):
                             probe_blocked = True
@@ -4089,6 +4264,7 @@ def apply_fleet_firewall_reads(
     fleet_complete: bool = True,
     network_hosts: list | set = (),
     started: str | None = None,
+    subnet_cidrs: dict[tuple[str, str, str], ipaddress.IPv4Network] | None = None,
 ) -> None:
     """Measure again the §2.6 and §2.8 rules of each collected project target
     against the instances of every project, not its own only. A Shared VPC host holds the
@@ -4175,6 +4351,7 @@ def apply_fleet_firewall_reads(
                 fleet_backend_services,
                 routers_unread_projects=dd_routers_unread,
                 unattributed_lbs_out=dd_unattributed,
+                subnet_cidrs=subnet_cidrs,
             )
             entry["candidates"] = [
                 c for c in entry["candidates"] if c["check"] != DEFAULT_DENY_GKE_CHECK_SLUG
@@ -5022,6 +5199,11 @@ def collect_project_target(
             "evaluated": False,
             "limitations": limitations,
         }
+        if project not in SUBNET_LISTED_PROJECTS:
+            subnet_cmds = host_subnet_commands(project) if network_host else subnet_commands(project)
+            listed_subnets, listed_subnets_err = run_gcloud_json(subnet_cmds["subnets"])
+            if listed_subnets_err is None and isinstance(listed_subnets, list):
+                _record_subnet_cidrs(project, listed_subnets, SUBNET_CIDRS)
         if network_host:
             reads.pop(DEFAULT_DENY_GKE_CHECK_SLUG, None)
             not_applicable.append({"check": DEFAULT_DENY_GKE_CHECK_SLUG, "reason": DNS_CACHE_NETWORK_HOST_REASON})
@@ -5069,6 +5251,7 @@ def collect_project_target(
             project_backend_services,
             routers_unread_projects={project} if routers_unread else set(),
             unattributed_lbs_out=dd_unattributed,
+            subnet_cidrs=SUBNET_CIDRS,
         )
         candidates.extend(
             emit(DEFAULT_DENY_GKE_CHECK_SLUG, hit, default_deny_command(project, hit)) for hit in hits
@@ -5259,6 +5442,7 @@ def collect_fleet(project_id: str | None = None, check: str = CHECK_ALL) -> dict
     FIREWALL_READS.clear()
     DEFAULT_DENY_READS.clear()
     SUBNET_CIDRS.clear()
+    SUBNET_LISTED_PROJECTS.clear()
     # The subnet sweep's reads come first: the firewall check uses its clusters
     # read to find the networks that hold an Autopilot cluster.
     instance_cache: dict = {}
@@ -5286,6 +5470,7 @@ def collect_fleet(project_id: str | None = None, check: str = CHECK_ALL) -> dict
         apply_fleet_firewall_reads(
             entries, [*projects, *hosts], api_off, (usage or {}).get("autopilot_networks"),
             (usage or {}).get("clusters_unread"), cluster_cache, not notes, hosts, started_at,
+            subnet_cidrs=SUBNET_CIDRS,
         )
         if declared_scope.declared and not narrowed:
             note_undeclared_network_hosts(entries, cluster_cache, {*projects, *hosts})

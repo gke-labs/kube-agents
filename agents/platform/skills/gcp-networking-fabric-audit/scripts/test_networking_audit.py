@@ -6431,6 +6431,202 @@ class DefaultDenyMissingGkeRulesCollectTest(unittest.TestCase):
         svc_entry = {e["name"]: e for e in manifest["clusters"]}["project/svc"]
         self.assertNotIn("could not attribute", svc_entry.get("limitations", ""))
 
+    def test_collect_fleet_populates_subnet_cidrs_before_default_deny_evaluation(self):
+        """End-to-end `collect_fleet` (both `all` and `psc-routing-deadlock`)
+        learns node subnet CIDRs from `subnets list` before `default_deny_gke`
+        and `apply_fleet_firewall_reads` evaluate clusters whose `clusters list`
+        entry carries only `subnetwork` and no explicit node CIDR, and `all`
+        lists subnets only once per project."""
+        cluster_only_subnetwork = private_cluster(
+            name="priv-c",
+            subnetwork="projects/p1/regions/us-central1/subnetworks/gke-sub",
+        )
+        gke_subnet = subnet("gke-sub", "10.128.0.0/20")
+        disjoint_hc_allow = hc_allow(
+            name="allow-hc-other-subnet",
+            priority=900,
+            destinationRanges=["198.51.100.0/24"],
+        )
+        disjoint_deny = default_deny_ingress(
+            name="deny-other-subnet",
+            destinationRanges=["198.51.100.0/24"],
+        )
+        matching_hc_allow = hc_allow(
+            name="allow-hc-node-subnet",
+            priority=900,
+            destinationRanges=["10.128.0.0/20"],
+        )
+
+        for check_mode in (na.CHECK_ALL, na.PROJECT_CHECKS_CHOICE):
+            # 1. Disjoint allow does not clear blanket deny; subnets listed once.
+            subnet_list_calls = 0
+            base_fake = fake_run_cmd({
+                "p1": project_answers(**{
+                    "subnets list": [gke_subnet],
+                    "clusters list": [cluster_only_subnetwork],
+                    "firewall-rules list": [
+                        default_deny_ingress(),
+                        control_plane_allow(priority=900),
+                        disjoint_hc_allow,
+                    ],
+                    "forwarding-rules list": [passthrough()],
+                }),
+            })
+
+            def counting_fake(cmd, *args, **kwargs):
+                nonlocal subnet_list_calls
+                if "subnets" in cmd and "list" in cmd:
+                    subnet_list_calls += 1
+                return base_fake(cmd, *args, **kwargs)
+
+            with patch.object(networking_audit, "get_target_projects", return_value=["p1"]), \
+                    patch.object(networking_audit, "run_cmd", side_effect=counting_fake), \
+                    patch("sys.stderr", new_callable=io.StringIO):
+                manifest = networking_audit.collect_fleet(check=check_mode)
+            self.assertEqual(subnet_list_calls, 1, f"expected 1 subnets list call in {check_mode} mode")
+            p1_entry = {e["name"]: e for e in manifest["clusters"]}["project/p1"]
+            dd_cands = [c for c in p1_entry["candidates"] if c["check"] == na.DEFAULT_DENY_GKE_CHECK_SLUG]
+            self.assertEqual(len(dd_cands), 1, f"disjoint allow must not clear blanket deny in {check_mode} mode")
+            self.assertIn("health-check ingress", dd_cands[0]["excerpt"])
+
+            # 2. Disjoint deny does not flag the cluster.
+            per_project_disjoint_deny = {
+                "p1": project_answers(**{
+                    "subnets list": [gke_subnet],
+                    "clusters list": [cluster_only_subnetwork],
+                    "firewall-rules list": [disjoint_deny],
+                    "forwarding-rules list": [passthrough()],
+                }),
+            }
+            with patch.object(networking_audit, "get_target_projects", return_value=["p1"]), \
+                    patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project_disjoint_deny)), \
+                    patch("sys.stderr", new_callable=io.StringIO):
+                manifest = networking_audit.collect_fleet(check=check_mode)
+            p1_entry = {e["name"]: e for e in manifest["clusters"]}["project/p1"]
+            dd_cands = [c for c in p1_entry["candidates"] if c["check"] == na.DEFAULT_DENY_GKE_CHECK_SLUG]
+            self.assertEqual(dd_cands, [], f"disjoint deny must not flag cluster in {check_mode} mode")
+
+            # 3. Allow covering the node subnet clears the blanket deny.
+            per_project_matching_allow = {
+                "p1": project_answers(**{
+                    "subnets list": [gke_subnet],
+                    "clusters list": [cluster_only_subnetwork],
+                    "firewall-rules list": [
+                        default_deny_ingress(),
+                        control_plane_allow(priority=900),
+                        matching_hc_allow,
+                    ],
+                    "forwarding-rules list": [passthrough()],
+                }),
+            }
+            with patch.object(networking_audit, "get_target_projects", return_value=["p1"]), \
+                    patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project_matching_allow)), \
+                    patch("sys.stderr", new_callable=io.StringIO):
+                manifest = networking_audit.collect_fleet(check=check_mode)
+            p1_entry = {e["name"]: e for e in manifest["clusters"]}["project/p1"]
+            dd_cands = [c for c in p1_entry["candidates"] if c["check"] == na.DEFAULT_DENY_GKE_CHECK_SLUG]
+            self.assertEqual(dd_cands, [], f"matching allow must clear blanket deny in {check_mode} mode")
+
+    def test_partial_destination_allow_does_not_clear_full_subnet_deny(self):
+        """An INGRESS allow whose `destinationRanges` cover only part of the
+        cluster's node subnet does not clear a blanket deny for control-plane
+        or health-check traffic; the union of higher-priority allows must cover
+        the deny's destination intersection with the node subnet jointly with
+        its sources and ports."""
+        cluster_with_cidr = private_cluster(
+            name="priv-c",
+            subnetwork="projects/p1/regions/us-central1/subnetworks/gke-sub",
+            ipAllocationPolicy={"nodeIpv4CidrBlock": "10.128.0.0/20"},
+        )
+        # 1. Partial destination allow (/28 inside /20) fails to clear control-plane deny.
+        partial_cp_allow = control_plane_allow(
+            name="allow-cp-partial-dest",
+            priority=1000,
+            destinationRanges=["10.128.0.0/28"],
+        )
+        cp_hits = na.check_default_deny_gke_rules(
+            [cluster_with_cidr],
+            [default_deny_ingress(), partial_cp_allow],
+            "p1",
+        )
+        self.assertEqual(len(cp_hits), 1)
+        self.assertIn("control-plane ingress", cp_hits[0]["excerpt"])
+        self.assertIn("tcp:443, tcp:8443, tcp:9443, tcp:10250", cp_hits[0]["excerpt"])
+
+        # 2. Partial destination allow (/28 inside /20) fails to clear health-check deny.
+        partial_hc_allow = hc_allow(
+            name="allow-hc-partial-dest",
+            priority=1000,
+            destinationRanges=["10.128.0.0/28"],
+        )
+        hc_hits = na.check_default_deny_gke_rules(
+            [cluster_with_cidr],
+            [default_deny_ingress(), control_plane_allow(priority=1000), partial_hc_allow],
+            "p1",
+            forwarding_rules=[passthrough()],
+        )
+        self.assertEqual(len(hc_hits), 1)
+        self.assertIn("health-check ingress", hc_hits[0]["excerpt"])
+
+        # 3. Two allows whose destinations union to 10.128.0.0/20 clear both arms.
+        cp_half_a = control_plane_allow(name="allow-cp-a", priority=1000, destinationRanges=["10.128.0.0/21"])
+        cp_half_b = control_plane_allow(name="allow-cp-b", priority=1000, destinationRanges=["10.128.8.0/21"])
+        hc_half_a = hc_allow(name="allow-hc-a", priority=1000, destinationRanges=["10.128.0.0/21"])
+        hc_half_b = hc_allow(name="allow-hc-b", priority=1000, destinationRanges=["10.128.8.0/21"])
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [cluster_with_cidr],
+                [default_deny_ingress(), cp_half_a, cp_half_b, hc_half_a, hc_half_b],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
+
+        # 4. Mismatched 2D split (source half A x dest half A, source half B x dest half B)
+        # leaves cross-pairs uncovered and still flags the cluster.
+        cp_diag_a = control_plane_allow(
+            name="allow-cp-diag-a",
+            priority=1000,
+            source="172.16.0.0/29",
+            destinationRanges=["10.128.0.0/21"],
+        )
+        cp_diag_b = control_plane_allow(
+            name="allow-cp-diag-b",
+            priority=1000,
+            source="172.16.0.8/29",
+            destinationRanges=["10.128.8.0/21"],
+        )
+        diag_hits = na.check_default_deny_gke_rules(
+            [cluster_with_cidr],
+            [default_deny_ingress(), cp_diag_a, cp_diag_b],
+            "p1",
+        )
+        self.assertEqual(len(diag_hits), 1)
+        self.assertIn("control-plane ingress", diag_hits[0]["excerpt"])
+
+        # 5. A narrow deny targeting 10.128.0.0/24 is cleared by an allow covering 10.128.0.0/24.
+        narrow_deny = default_deny_ingress(name="deny-narrow-dest", destinationRanges=["10.128.0.0/24"])
+        narrow_cp_allow = control_plane_allow(
+            name="allow-cp-narrow-dest",
+            priority=1000,
+            destinationRanges=["10.128.0.0/24"],
+        )
+        narrow_hc_allow = hc_allow(
+            name="allow-hc-narrow-dest",
+            priority=1000,
+            destinationRanges=["10.128.0.0/24"],
+        )
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [cluster_with_cidr],
+                [narrow_deny, narrow_cp_allow, narrow_hc_allow],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
