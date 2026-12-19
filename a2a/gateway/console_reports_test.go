@@ -189,10 +189,10 @@ func TestTheGatewayReadsTheReportBucketsOnTheBus(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := gatewayReportSource{r.g}
-	if got := strings.Join(reportTasks(consoleReports(ctx, src, *crPerson("dave"), lib.ConsoleReadScheduled, 0)), ","); got != "t2,t1" {
+	if got := strings.Join(reportTasks(consoleReports(ctx, src, *crPerson("dave"), lib.ConsoleReadScheduled, 0, 0)), ","); got != "t2,t1" {
 		t.Fatalf("scheduled = %v", got)
 	}
-	if got := strings.Join(reportTasks(consoleReports(ctx, src, *crPerson("dave"), lib.ConsoleReadAlerts, 0)), ","); got != "t3" {
+	if got := strings.Join(reportTasks(consoleReports(ctx, src, *crPerson("dave"), lib.ConsoleReadAlerts, 0, 0)), ","); got != "t3" {
 		t.Fatalf("alerts = %v", got)
 	}
 }
@@ -221,13 +221,13 @@ func TestAPersonListedAtTheDefaultTierReadsNoUnlistedCreatorsReports(t *testing.
 	put("morning-check.t-unlisted", "t-unlisted", string(capability.TierRead))
 	put("morning-check.t-ops", "t-ops", "ops")
 	src := gatewayReportSource{r.g}
-	if got := reportTasks(consoleReports(ctx, src, atRead, lib.ConsoleReadScheduled, 0)); len(got) != 0 {
+	if got := reportTasks(consoleReports(ctx, src, atRead, lib.ConsoleReadScheduled, 0, 0)); len(got) != 0 {
 		t.Fatalf("a person listed at the default tier reads %v", got)
 	}
-	if got := strings.Join(reportTasks(consoleReports(ctx, src, atOps, lib.ConsoleReadScheduled, 0)), ","); got != "t-ops" {
+	if got := strings.Join(reportTasks(consoleReports(ctx, src, atOps, lib.ConsoleReadScheduled, 0, 0)), ","); got != "t-ops" {
 		t.Fatalf("a person listed at ops reads %v, want t-ops", got)
 	}
-	if got := len(reportTasks(consoleReports(ctx, src, creator, lib.ConsoleReadScheduled, 0))); got != 2 {
+	if got := len(reportTasks(consoleReports(ctx, src, creator, lib.ConsoleReadScheduled, 0, 0))); got != 2 {
 		t.Fatalf("the creator reads %d reports, want 2", got)
 	}
 }
