@@ -3699,6 +3699,27 @@ def _run_alert_send(
     raise AssertionError("unreachable: the last attempt returns or raises")
 
 
+class _AlertThread(str):
+    """A thread id with the chat it is in, when the poster named one.
+
+    The gateway's answer names the chat a home post landed in (``chat_id``),
+    the chat its thread record keeps; `hermes send` names none. A plain
+    ``str`` thread reads as one with no chat (`_alert_chat`).
+    """
+
+    chat_id: str = ""
+
+    def __new__(cls, thread: str, chat_id: str = "") -> "_AlertThread":
+        made = super().__new__(cls, thread)
+        made.chat_id = chat_id
+        return made
+
+
+def _alert_chat(thread: Optional[str]) -> str:
+    """The chat a `_post_initial_alert` thread is in, or "" when unnamed."""
+    return getattr(thread, "chat_id", "") or ""
+
+
 def _post_initial_alert(
     active_platform: str, alert_msg: str, session_id: str = "", wait_seconds: Optional[float] = None,
 ) -> str | None:
@@ -3711,13 +3732,17 @@ def _post_initial_alert(
     :data:`ALERT_KEPT_FOR_DIGEST` when the gateway kept it for want of a home
     channel (the caller records it as kept and does not re-send). The route's own docstring names that third case as one that has
     happened here, and it is the one where a retry does damage rather than good.
+    A thread id the gateway answered with carries the chat it named
+    (`_AlertThread`, read with `_alert_chat`).
     """
     try:
         res = _run_alert_send(active_platform, alert_msg, session_id, wait_seconds=wait_seconds)
         resp = json.loads(res.stdout)
         msg_id = resp.get("message_id", "")
         if msg_id:
-            return chat_notify.thread_from_response(active_platform, resp)
+            thread = chat_notify.thread_from_response(active_platform, resp)
+            chat_id = resp.get("chat_id") or ""
+            return _AlertThread(thread, chat_id if isinstance(chat_id, str) else "") if thread else thread
         # Sent, but unaddressable. Say which, so the caller does not re-send.
         logger.error(
             f"Alert posted to '{active_platform}' but its response carried no message id; "
@@ -5805,7 +5830,8 @@ class _AlertOutcome(NamedTuple):
     ``status`` is one of the ``ALERT_STATUS_*`` values the triage gate answers.
     ``thread_id`` is set on ``posted`` alone. ``gateway_held`` says the post went
     through the gateway's chat.notify route, which records the thread, so the
-    gateway will deliver into it. ``notice`` is where a "triage did not start"
+    gateway will deliver into it. ``chat_id`` is the chat the gateway named for
+    that thread, the one its record keeps; "" when it named none. ``notice`` is where a "triage did not start"
     line goes, as `_queue_triage_start` takes it.
     """
 
@@ -5814,6 +5840,7 @@ class _AlertOutcome(NamedTuple):
     thread_id: str
     gateway_held: bool
     notice: Optional["_TriageNotice"]
+    chat_id: str = ""
 
 
 def _post_alert_for_row(
@@ -5958,7 +5985,9 @@ def _post_alert_for_row(
     if headless:
         return _AlertOutcome(ALERT_STATUS_HEADLESS, "", "", False, None)
     if thread_id:
-        return _AlertOutcome(ALERT_STATUS_POSTED, active_platform, thread_id, chat_notify.routes(active_platform), notice)
+        return _AlertOutcome(
+            ALERT_STATUS_POSTED, active_platform, thread_id, chat_notify.routes(active_platform), notice, _alert_chat(thread_id)
+        )
     if kept:
         return _AlertOutcome(ALERT_STATUS_KEPT_FOR_DIGEST, active_platform, "", False, None)
     if notice is not None:
@@ -9316,6 +9345,30 @@ def _row_route_answer(claimed: str, row_id: int) -> Dict[str, str]:
     return {"status": "ok"}
 
 
+# The platforms whose alert threads the gateway records and takes a thread
+# delivery into (a2a/gateway/notify_threads.go, notifyThreadPlatform). Teams
+# has no thread form there, so a Teams alert names no thread target.
+GATEWAY_THREAD_PLATFORMS = frozenset({"slack", "google_chat"})
+
+
+def _gate_alert_answer(outcome: _AlertOutcome) -> Dict[str, Any]:
+    """The triage gate's ``alert``: status, gateway_held and thread_id always;
+    platform and chat_id together, and only when the gateway holds the thread,
+    all three name something, and the platform is one whose threads the gateway
+    records (GATEWAY_THREAD_PLATFORMS), since a thread delivery needs all three
+    and the gateway refuses one on any other platform."""
+    alert: Dict[str, Any] = {"status": outcome.status, "gateway_held": outcome.gateway_held, "thread_id": outcome.thread_id}
+    if (
+        outcome.gateway_held
+        and outcome.thread_id
+        and outcome.platform in GATEWAY_THREAD_PLATFORMS
+        and outcome.chat_id
+    ):
+        alert["platform"] = outcome.platform
+        alert["chat_id"] = outcome.chat_id
+    return alert
+
+
 @app.post("/v1/triage-gate", dependencies=[Depends(verify_api_key)])
 def triage_gate(
     request_data: Dict[str, Any],
@@ -9326,7 +9379,9 @@ def triage_gate(
 
     The answer: ``decision`` (allow, folded, filtered or suppressed), ``reason``,
     ``duplicate_of``, ``pull_request``, ``ledger_row_id`` and ``session_id``; on
-    allow, ``alert`` with its ``status``, ``gateway_held`` and ``thread_id``.
+    allow, ``alert`` with its ``status``, ``gateway_held`` and ``thread_id``, and
+    its ``platform`` and ``chat_id`` too when the gateway holds the thread and
+    named its chat (`_gate_alert_answer`): what a thread delivery into it names.
     A 200 is a decision. Anything else means the gate could not decide: 400 for
     a request it does not serve, 503 for a gate that failed or ran out of time.
     """
@@ -9407,7 +9462,7 @@ def triage_gate(
             raise RuntimeError("the admitted event has no ledger row")
         outcome = _gate_post_alert(session_id, alert, deadline, background_tasks)
         answer["ledger_row_id"] = str(row_id)
-        answer["alert"] = {"status": outcome.status, "gateway_held": outcome.gateway_held, "thread_id": outcome.thread_id}
+        answer["alert"] = _gate_alert_answer(outcome)
         _record_gate_allow(row_id, answer, payload, outcome.notice, alert)
     except Exception as exc:
         # Released before the 503, so the watcher's retry is gated again
