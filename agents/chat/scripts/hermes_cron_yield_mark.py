@@ -69,18 +69,20 @@ def log(msg: str) -> None:
     print(f"[HERMES-CRON-YIELD-MARK] {msg}", file=sys.stderr)
 
 
-def stores(home: Path) -> list[tuple[Path, str | None]]:
+def stores(home: Path, gate=None) -> list[tuple[Path, str | None]]:
     """The front door's store and every profile's, those that exist, each with
     its profile: None for the front door's (by position, whatever its
     directory is called); for ``profiles/<name>``'s, the profile the gate names
     for that home once resolved (profile_scaffold.yield_profile_for_home), as
     Hermes resolves it, so a symlinked home is named by its target and a name
-    no AgentProfile could carry is None (top-level ids alone)."""
+    no AgentProfile could carry is None (top-level ids alone). ``gate`` is the
+    gate module the list was read from, so a store's profile is named by the
+    same gate (``--gate``), not whichever the default lookup finds."""
     found: list[tuple[Path, str | None]] = [(home / JOBS_RELATIVE, None)]
     profiles = home / PROFILES_DIR
     if profiles.is_dir():
         found += sorted(
-            ((p / JOBS_RELATIVE, yield_profile_for_home(p)) for p in profiles.iterdir() if p.is_dir()),
+            ((p / JOBS_RELATIVE, yield_profile_for_home(p, gate)) for p in profiles.iterdir() if p.is_dir()),
             key=lambda pair: str(pair[0]),
         )
     return [(path, name) for path, name in found if path.is_file()]
@@ -161,7 +163,7 @@ def run(home: Path, gate_path: Path, phase: str = PHASE_ALL) -> int:
         if not listed.active:
             listed = None
     ok = True
-    for path, profile in stores(home):
+    for path, profile in stores(home, gate):
         # Each store takes the top-level marks and its own profile's, never
         # another profile's: an id is unique only within its profile.
         mark_ids = listed.ids_for(profile).mark_ids if listed is not None else None

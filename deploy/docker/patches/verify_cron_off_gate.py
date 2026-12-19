@@ -128,7 +128,9 @@ def main(root: Path) -> None:
             store = jobs.load_jobs()
             for job in store:
                 if job["id"] == in_alice:
-                    job["id"] = shared
+                    # Marked but on, as a run-now leaves it: only the profile's
+                    # mark can put it back off at the tick.
+                    job["id"], job["enabled"] = shared, True
             jobs.save_jobs(store)
             if not (alice_home / "cron" / "jobs.json").is_file():
                 problems.append("the profile's job was not written to the profile's store")

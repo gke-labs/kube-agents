@@ -463,14 +463,17 @@ def load_yield_gate(path: str | None = None):
     return _yield_gates[path]
 
 
-def yield_profile_for_home(home: Path | str | None) -> str | None:
+def yield_profile_for_home(home: Path | str | None, gate=None) -> str | None:
     """The profile whose ids apply to the cron store under ``home``, by the gate's
     own rule (cron_off_gate.profile_for_home): a named profile's home
     ($HERMES_HOME/profiles/<name>) is that profile; the front door's home, or
     any other, is None, which takes the operator's top-level ids alone. The
     home is resolved first, as Hermes resolves its own before the gate reads
-    it, so a symlinked profile home is named by its target here too."""
-    gate = load_yield_gate()
+    it, so a symlinked profile home is named by its target here too. ``gate``
+    is the gate module a caller already loaded (the mark step's ``--gate``);
+    without one, the image's own is loaded."""
+    if gate is None:
+        gate = load_yield_gate()
     if gate is None or home is None:
         return None
     try:

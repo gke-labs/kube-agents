@@ -336,6 +336,15 @@ class ProfileScopeTest(ListFixture):
         gate._reset_for_tests()
         return mark_step.run(self.home, GATE, phase)
 
+    def test_an_explicit_gate_names_the_stores_profiles_too(self):
+        # --gate with the image's default lookup pointing nowhere: the store's
+        # profile is named by the same gate the list was read with.
+        alice = self.store("profiles/alice", [{"id": "report", "enabled": True}])
+        self.list(self.DOC)
+        os.environ[profile_scaffold.YIELD_GATE_ENV] = str(self.home / "no-gate.py")
+        self.assertEqual(self.run_step(), 0)
+        self.assertEqual({k: self.jobs(alice)["report"][k] for k in MARK}, MARK)
+
     def test_the_step_marks_a_profiles_job_in_its_own_store_only(self):
         front = self.store(".", [{"id": "report", "enabled": True}])
         alice = self.store("profiles/alice", [{"id": "report", "enabled": True}, {"id": "compliance-audit", "enabled": True}])
