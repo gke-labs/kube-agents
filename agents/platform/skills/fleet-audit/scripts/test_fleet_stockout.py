@@ -10629,6 +10629,64 @@ class MergeRecordsTest(unittest.TestCase):
         self.assertIn("spot-scarcity-risk", {e["check"] for e in merged["acme/us-central1/c1"]["checks_not_applicable"]})
         self.assertNotIn("checks_unevaluated", merged["acme/us-central1/c1"])
 
+    def test_an_entry_that_accounts_for_no_check_leaves_every_cluster_check_unevaluated(self):
+        """The bare collected entry a reviewer wrote: sealed and well formed,
+        it says nothing of any check, so none reads as clean."""
+        target = "acme/us-central1/c1"
+        body = {
+            **fs._empty_record("acme", target),
+            "entry": {"name": target, "project": "acme", "location": "us-central1", "outcome": "collected", "candidates": [], "commands": []},
+        }
+        entry = by_name(fs.merge_records([(target, fs.seal_record(body))]))[target]
+        self.assertEqual(entry["outcome"], "collected")
+        self.assertEqual(
+            entry["checks_unevaluated"],
+            [{"check": slug, "reason": fs.UNACCOUNTED_CHECK_REASON} for slug in sorted(fs.CLUSTER_CHECKS)],
+        )
+        self.assertNotIn("quota-exhaustion-risk", fs.CLUSTER_CHECKS)
+        self.assertTrue(entry["limitations"].startswith(fs.UNACCOUNTED_CHECK_REASON), entry["limitations"])
+        # A check the entry does account for is left as it says.
+        body["entry"] = {**body["entry"], "checks_not_applicable": [{"check": "spot-scarcity-risk", "reason": "none"}]}
+        entry = by_name(fs.merge_records([(target, fs.seal_record(body))]))[target]
+        self.assertEqual({e["check"] for e in entry["checks_unevaluated"]}, fs.CLUSTER_CHECKS - {"spot-scarcity-risk"})
+        # A candidate alone is no record of the check's read.
+        body["entry"] = {**body["entry"], "candidates": [{"check": "single-zone-nodepool", "namespace": "", "object": "NodePool/p", "severity": "major", "excerpt": "x"}]}
+        entry = by_name(fs.merge_records([(target, fs.seal_record(body))]))[target]
+        self.assertIn({"check": "single-zone-nodepool", "reason": fs.UNACCOUNTED_CHECK_REASON}, entry["checks_unevaluated"])
+
+    def test_a_collected_entry_accounts_for_every_cluster_check_and_merges_unchanged(self):
+        """Standard, NAP and Autopilot clusters, a Spot shape and the rich
+        fleet: each child's entry accounts for every cluster check, so the
+        merge adds no unevaluated check of its own and holds the sweep's entry."""
+        spot = compute_class("spot-ccc", [{"machineType": "n2-standard-8", "spot": True}, {"machineFamily": "n2"}])
+        fleets = {
+            "rich": self.rich_fleet(),
+            "modes": SplitFleet(
+                {"acme": [
+                    {"name": "std", "location": "us-central1", "status": "RUNNING"},
+                    {"name": "nap", "location": "us-central1", "status": "RUNNING", "autoscaling": {"enableNodeAutoprovisioning": True}},
+                    {"name": "ap", "location": "us-east1", "status": "RUNNING", "autopilot": {"enabled": True}, "autoscaling": {"enableNodeAutoprovisioning": True}},
+                ]},
+                dumps={"std": [spot]},
+            ),
+        }
+        for label, fleet in fleets.items():
+            merged = by_name(fs.merge_records(fleet.results()))
+            sweep = by_name(fleet.sweep())
+            for target in fleet.targets():
+                with self.subTest(fleet=label, target=target):
+                    entry = fleet.record(target)["entry"]
+                    accounted = {c["check"] for c in entry["commands"]} | {
+                        e["check"] for b in ("checks_not_applicable", "checks_unevaluated") for e in entry.get(b, [])
+                    }
+                    self.assertEqual(fs.CLUSTER_CHECKS - accounted, set())
+                    self.assertNotIn(fs.UNACCOUNTED_CHECK_REASON, json.dumps(merged[target]))
+                    if label == "rich":
+                        self.assertEqual(merged[target], sweep[target])
+                    else:
+                        # The sweep reads the Spot shape's region; the child doesn't.
+                        self.assertEqual(without_check(merged[target], "spot-scarcity-risk"), without_check(sweep[target], "spot-scarcity-risk"))
+
     def test_one_gate_failed_child_affects_only_its_cluster(self):
         fleet = self.rich_fleet()
         good = by_name(fs.merge_records(fleet.results()))

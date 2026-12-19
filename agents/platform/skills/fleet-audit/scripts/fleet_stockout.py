@@ -6989,6 +6989,15 @@ RECORD_KCC_REASONS = (kcc_health.READ_BY_FLAG, kcc_health.READ_IN_FLIGHT)
 REGION_READ_UNDECIDED_REASON = "region-level read under a cluster target is undecided (#10272)"
 # The project half a merge evaluates from a --project-reads child.
 PROJECT_RESERVATION_CHECK = "reservation-mismatch-risk"
+# The checks a cluster's entry answers for. quota-exhaustion-risk is read
+# per project (`collect_project`), so only a project's entry holds it; every
+# other check `collect_cluster` records, on every path, as a command or in
+# `checks_not_applicable` or `checks_unevaluated`. The merge files any of
+# these a record's collected entry leaves out as unevaluated, so a cluster
+# whose record says nothing of a check never reads as clean for it.
+PROJECT_ONLY_CHECKS = frozenset({"quota-exhaustion-risk"})
+CLUSTER_CHECKS = frozenset(IMPACT) - PROJECT_ONLY_CHECKS
+UNACCOUNTED_CHECK_REASON = "the cluster's record doesn't account for this check"
 NO_PROJECT_READS_REASON = (
     "no cluster child of project {project} carried the project's reads (--project-reads), so its "
     "reservations were not read"
@@ -7527,6 +7536,27 @@ def _unevaluate_reservations(entry: dict, reason: str) -> None:
     entry["limitations"] = "; ".join([*filter(None, [entry.get("limitations")]), f"{PROJECT_RESERVATION_CHECK} could not be judged: {reason}"])
 
 
+def _unevaluate_unaccounted(entry: dict) -> dict:
+    """A record's collected entry with each of CLUSTER_CHECKS it neither ran
+    (a command) nor declared (`checks_not_applicable`, `checks_unevaluated`)
+    added to `checks_unevaluated`. A candidate alone doesn't count: a check
+    with findings and no record of its read is not one a run can stand on."""
+    if entry.get("outcome") != COLLECTED_OUTCOME:
+        return entry
+    accounted = {c["check"] for c in entry["commands"]}
+    for bucket in ("checks_not_applicable", "checks_unevaluated"):
+        accounted.update(e["check"] for e in entry.get(bucket, []))
+    missing = sorted(CLUSTER_CHECKS - accounted)
+    if missing:
+        unevaluated = [*entry.get("checks_unevaluated", []), *({"check": slug, "reason": UNACCOUNTED_CHECK_REASON} for slug in missing)]
+        entry["checks_unevaluated"] = sorted(unevaluated, key=lambda e: e["check"])
+        entry["limitations"] = "; ".join([
+            *filter(None, [entry.get("limitations")]),
+            f"{UNACCOUNTED_CHECK_REASON}: {', '.join(missing)}",
+        ])
+    return entry
+
+
 def merge_records(
     results: list[tuple[str, str]],
     *,
@@ -7633,7 +7663,7 @@ def merge_records(
             elif body["entry"] is None:
                 cluster_rows.append((target, _gate_failed_cluster(target, body["error"])))
             else:
-                cluster_rows.append((target, _restored_entry(json.loads(_canonical(body["entry"])))))
+                cluster_rows.append((target, _unevaluate_unaccounted(_restored_entry(json.loads(_canonical(body["entry"]))))))
         readers = [t for t in targets if t in good and (good[t]["project_reads"] is not None or good[t]["project_reads_dropped"])]
         refused_reader = next((t for t in targets if t in refused_readers), None)
         reader = good[readers[0]] if len(readers) == 1 else None
