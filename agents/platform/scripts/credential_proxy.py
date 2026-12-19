@@ -12,6 +12,7 @@ import instance_metadata
 import codecs
 import collections
 import contextlib
+import copy
 import ctypes
 import hashlib
 import hmac
@@ -1121,6 +1122,14 @@ WATCHER_K8S_ACCEPT_SHAPE = re.compile(r"^[\x20-\x7e]{1,256}\Z")
 # rather than relayed in part.
 WATCHER_POD_METADATA_MAX_BYTES = 1 << 20
 WATCHER_GCP_CONTENT_TYPE = "application/json"
+# The `error` text of the answer of the watcher relay and of the platform
+# Pub/Sub relay to a POST whose body is shorter than its Content-Length. The
+# Cloud API relay answers the same text.
+WATCHER_GCP_BODY_NOT_ARRIVED = "the request body did not arrive"
+# The `error` text of the same two relays' answer to a POST that has a
+# Transfer-Encoding, or whose Content-Length values are not one number. The
+# Cloud API relay answers the same text.
+WATCHER_GCP_BODY_NO_USABLE_LENGTH = "the request body has no usable Content-Length"
 WATCHER_K8S_TIMEOUT_CODE = "UPSTREAM_TIMEOUT"
 WATCHER_K8S_TIMEOUT_ERROR = "the API server did not answer within the relay deadline"
 WATCHER_K8S_UNRELAYABLE_CODE = "UPSTREAM_UNRELAYABLE"
@@ -4543,6 +4552,11 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # itself, matched whole or with "/" after it (_route_matches), and the
     # handler answers 404 to anything REPORT_CREDENTIAL_ROUTES does not match.
     (AUDIT_REPORTS_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE, CALLER_ROLE_A2A_REPORTS)),
+    # The sa-role-watch helper's three reads (#5622), each run by the broker
+    # with a fixed argv: the profile role's alone, and within it a report
+    # credential of that script on the helpers profile alone
+    # (report_sa_role_watch_permits, _handle_sa_role_watch).
+    (credential_proxy_client.SA_ROLE_WATCH_ROUTE_PREFIX, (CALLER_ROLE_PROFILE,)),
     # The findings read routes, relayed to the findings listener on the
     # gateway pod. The profile role alone, and findings_read_permitted decides
     # each read. No trailing slash: the list route is the prefix itself. The
@@ -4851,8 +4865,9 @@ REPORT_STORE_KEY_REFUSED_PARTS = frozenset({"", ".", ".."})
 # ["", "v1", "audit-reports", <audit id>, <store key>, ...]. The list route has none.
 REPORT_STORE_KEY_SEGMENT = 4
 
-# Every (method, path) a report credential reaches, and nothing else: a default-
-# deny allowlist. A report credential (task_credential.REPORT_TIER) names no
+# Every (method, path) a report credential reaches, and nothing else, except the
+# version-control read verbs (report_vcs_read_permits) and the sa-role-watch
+# reads (report_sa_role_watch_permits): a default-deny allowlist. A report credential (task_credential.REPORT_TIER) names no
 # target, so it confines nothing, and on any route that confines by target
 # (/v1/exec, the relays) it would read as a task with no cluster. So it is
 # refused on every route not listed here, by ``report_credential_permits``,
@@ -5092,6 +5107,307 @@ def report_vcs_read_permits(task: Any, method: str, path: str) -> bool:
     if not profile or (getattr(task, "profile", None) or "") != profile:
         return False
     return repo_read_credential_permits(method, path)
+
+
+# The sa-role-watch helper's reads (#5622): the helpers profile runs
+# sa_role_watch.py as a script, on a report credential, which names no target
+# and so can't use /v1/exec. These three GETs are its reads, each run by the
+# broker itself with a fixed argv, in its own install namespace
+# (PLATFORM_NAMESPACE_ENV), on its own credential: the caller sends no argv.
+# What each answers is cut to what the script reads (SA_ROLE_WATCH_*_FIELDS,
+# sa_role_watch_policy_view), and a policy is read only for a project the
+# broker derives itself from the PlatformAgent (sa_role_watch_policy_scope).
+# Admitted only by report_sa_role_watch_permits; every other credential, and
+# a caller with none, is refused on them (_handle_sa_role_watch).
+SA_ROLE_WATCH_SCRIPT = "sa-role-watch"
+SA_ROLE_WATCH_PROFILE = "helpers"
+# The routes' switch: they answer only while this is "1". The chart sets it on
+# the broker (through the PlatformAgent CR's spec.deployment.env) where it also
+# renders the kube-agents-helpers-script-paths admission policy, which pins
+# the helpers profile the routes trust (kube-agents.helpersScriptPinShips).
+SA_ROLE_WATCH_ROUTES_ENV = "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES"
+SA_ROLE_WATCH_ROUTES_ON = "1"
+# The executables the broker's own sa-role-watch reads run (execute_helper_read).
+SA_ROLE_WATCH_EXECUTABLES = frozenset({"gcloud", "kubectl"})
+SA_ROLE_WATCH_PREFIX = credential_proxy_client.SA_ROLE_WATCH_ROUTE_PREFIX
+SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE = credential_proxy_client.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE
+SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE = credential_proxy_client.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE
+SA_ROLE_WATCH_IAM_POLICY_ROUTE = credential_proxy_client.SA_ROLE_WATCH_IAM_POLICY_ROUTE
+# A project id (plain, domain-scoped or a number), the only value the policy
+# route's one query parameter takes; matched whole, so no escape, `&` or `#`.
+SA_ROLE_WATCH_PROJECT_RE = re.compile(r"(?:[a-z0-9][a-z0-9.-]{0,62}:)?[a-z0-9][a-z0-9-]{0,62}")
+_SA_ROLE_WATCH_PROJECT_QUERY_RE = re.compile(
+    re.escape(credential_proxy_client.SA_ROLE_WATCH_PROJECT_QUERY) + "=(" + SA_ROLE_WATCH_PROJECT_RE.pattern + ")"
+)
+
+
+def sa_role_watch_route(path: str) -> tuple[str, str | None] | None:
+    """(the route, the project) of a raw request path, or None for any other path.
+
+    The PlatformAgent and ServiceAccount routes are matched whole, with no
+    query; the policy route only with ``?project=<id>`` and nothing else. No
+    trailing slash, extra segment or escape is any of them.
+    """
+    route, sep, query = path.partition("?")
+    if route in (SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE, SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE):
+        return (route, None) if not sep else None
+    if route == SA_ROLE_WATCH_IAM_POLICY_ROUTE and sep:
+        match = _SA_ROLE_WATCH_PROJECT_QUERY_RE.fullmatch(query)
+        if match:
+            return route, match.group(1)
+    return None
+
+
+def sa_role_watch_routes_on() -> bool:
+    """Whether the sa-role-watch routes are switched on (SA_ROLE_WATCH_ROUTES_ENV is exactly "1")."""
+    return os.environ.get(SA_ROLE_WATCH_ROUTES_ENV, "") == SA_ROLE_WATCH_ROUTES_ON
+
+
+def report_sa_role_watch_permits(task: Any, method: str, path: str) -> bool:
+    """Whether a report credential may make this sa-role-watch read.
+
+    Its trigger must be of origin builtin and name the script
+    SA_ROLE_WATCH_SCRIPT (the script claim), its profile must be
+    SA_ROLE_WATCH_PROFILE, and the request a GET of one of the three routes,
+    matched whole (sa_role_watch_route). None is permitted while the routes'
+    switch (SA_ROLE_WATCH_ROUTES_ENV) is not on.
+    """
+    if not sa_role_watch_routes_on():
+        return False
+    trigger = getattr(task, "trigger", None)
+    if trigger is None or getattr(trigger, "origin", "") != REPORT_TRIGGER_ORIGIN:
+        return False
+    if getattr(trigger, "script", "") != SA_ROLE_WATCH_SCRIPT:
+        return False
+    if (getattr(task, "profile", None) or "") != SA_ROLE_WATCH_PROFILE:
+        return False
+    return method == "GET" and sa_role_watch_route(path) is not None
+
+
+# What the PlatformAgent route keeps of each PlatformAgent: the fields
+# sa_role_watch.py reads, in their own shape. A key maps to True for a scalar
+# kept as it is, to a dict for an object cut the same way, or to a one-item
+# list for a list of objects each cut by that item. Anything else, and a value
+# of another type than the entry expects, is dropped.
+SA_ROLE_WATCH_WORKLOAD_IDENTITY_ANNOTATION = "iam.gke.io/gcp-service-account"
+SA_ROLE_WATCH_HELPER_LABEL = "app.kubernetes.io/name"
+SA_ROLE_WATCH_PLATFORM_AGENT_FIELDS: Mapping[str, Any] = types.MappingProxyType({
+    "metadata": {"name": True},
+    "spec": {
+        "security": {
+            "serviceAccountName": True,
+            "serviceAccountAnnotations": {SA_ROLE_WATCH_WORKLOAD_IDENTITY_ANNOTATION: True},
+            "workloadIdentityFederation": {"audience": True, "serviceAccountEmail": True},
+            "scopedServiceAccountPool": {"serviceAccounts": [{"projectId": True, "serviceAccountEmail": True}]},
+        },
+        "integration": {
+            "googleChat": {"enabled": True, "projectId": True, "serviceAccountEmail": True},
+            "billingExport": {"jobProject": True},
+        },
+    },
+})
+# What the ServiceAccount route keeps of each ServiceAccount.
+SA_ROLE_WATCH_SERVICE_ACCOUNT_FIELDS: Mapping[str, Any] = types.MappingProxyType({
+    "metadata": {
+        "name": True,
+        "namespace": True,
+        "annotations": {SA_ROLE_WATCH_WORKLOAD_IDENTITY_ANNOTATION: True},
+        "labels": {SA_ROLE_WATCH_HELPER_LABEL: True},
+    },
+})
+# The policy route's members kept beside the derived accounts: the two public
+# principals (sa_role_watch.PUBLIC_MEMBERS), compared lower-cased.
+SA_ROLE_WATCH_PUBLIC_MEMBERS = frozenset({"allusers", "allauthenticatedusers"})
+SA_ROLE_WATCH_SERVICE_ACCOUNT_MEMBER_PREFIX = "serviceAccount:"
+# What a kept binding's condition becomes: only that there is one. The script
+# reads a condition's presence and never its title or expression.
+SA_ROLE_WATCH_CONDITION_MARKER: Mapping[str, Any] = types.MappingProxyType({"present": True})
+# Each read's bound, and the plain answers its failures get: no command's
+# output reaches the caller on any failure.
+SA_ROLE_WATCH_READ_TIMEOUT_SECONDS = 60
+SA_ROLE_WATCH_READ_FAILED = "the read failed"
+SA_ROLE_WATCH_READ_TIMED_OUT = "the read timed out"
+SA_ROLE_WATCH_NO_NAMESPACE = "the broker has no install namespace"
+SA_ROLE_WATCH_PROJECT_REFUSED = "the project is not one the watch checks"
+RULE_SA_ROLE_WATCH_ROUTE = "caller.sa-role-watch-route"
+# A Kubernetes object name (DNS-1123 subdomain), as the namespace and the
+# ServiceAccount a read names must be.
+SA_ROLE_WATCH_OBJECT_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
+RULE_SA_ROLE_WATCH_PROJECT = "sa-role-watch.project"
+
+
+def sa_role_watch_cut(value: Any, fields: Any) -> Any:
+    """``value`` cut to ``fields`` (SA_ROLE_WATCH_PLATFORM_AGENT_FIELDS' shape); None when nothing of it is kept."""
+    if fields is True:
+        return value if value is None or isinstance(value, (str, bool, int, float)) else None
+    if isinstance(fields, list):
+        if not isinstance(value, list):
+            return None
+        return [cut for item in value if (cut := sa_role_watch_cut(item, fields[0])) is not None]
+    if not isinstance(value, dict):
+        return None
+    kept = {}
+    for key, sub in fields.items():
+        if key in value:
+            cut = sa_role_watch_cut(value[key], sub)
+            if cut is not None:
+                kept[key] = cut
+    return kept
+
+
+def sa_role_watch_list_view(listed: Any, fields: Mapping[str, Any]) -> dict:
+    """A kubectl list (``{"items": [...]}``) with each item cut to ``fields``."""
+    items = listed.get("items") if isinstance(listed, dict) else None
+    return {"items": [sa_role_watch_cut(item, fields) for item in items or [] if isinstance(item, dict)]}
+
+
+def sa_role_watch_policy_view(policy: Any, emails: set[str] | frozenset[str]) -> dict:
+    """An IAM policy cut to what sa_role_watch.roles_beyond_read_only reads of it.
+
+    A binding is kept only with a member that is ``serviceAccount:<email>``
+    for one of ``emails`` or a public principal, compared lower-cased as the
+    script compares them, and keeps only those members. A condition becomes
+    SA_ROLE_WATCH_CONDITION_MARKER. Every other key, the etag and the version
+    included, is dropped.
+    """
+    wanted = {(SA_ROLE_WATCH_SERVICE_ACCOUNT_MEMBER_PREFIX + email).lower() for email in emails}
+    bindings = []
+    for binding in (policy.get("bindings") if isinstance(policy, dict) else None) or []:
+        if not isinstance(binding, dict) or not isinstance(binding.get("role"), str):
+            continue
+        members = [
+            member
+            for member in binding.get("members") or []
+            if isinstance(member, str) and (member.lower() in wanted or member.lower() in SA_ROLE_WATCH_PUBLIC_MEMBERS)
+        ]
+        if not members:
+            continue
+        kept: dict[str, Any] = {"role": binding["role"], "members": members}
+        if binding.get("condition"):
+            kept["condition"] = dict(SA_ROLE_WATCH_CONDITION_MARKER)
+        bindings.append(kept)
+    return {"bindings": bindings}
+
+
+class SaRoleWatchReadFailed(Exception):
+    """One of the broker's own sa-role-watch reads failed; its text is a plain SA_ROLE_WATCH_READ_* answer."""
+
+
+def sa_role_watch_reader(run: Callable[[list[str], int], "ExecutionResult"], ns: str) -> Callable[..., Any]:
+    """A reader for sa_role_watch's derivation functions, on the broker's own commands.
+
+    It answers the argvs those functions send, and only the ones the three
+    routes need: the PlatformAgents, one ServiceAccount and the ServiceAccount
+    list, in ``ns`` or ``<ns>-profiles``, and one project's policy. ``run``
+    runs a fixed argv with its bound (CommandExecutor.execute_helper_read).
+    Any other argv, a failure, a timeout, a cut answer or one that isn't JSON
+    raises SaRoleWatchReadFailed with a plain text.
+    """
+    namespaces = {ns, ns + "-profiles"}
+
+    def allowed(argv: list[str]) -> bool:
+        if argv[-2:] != ["-o", "json"] and argv[-1:] != ["--format=json"]:
+            return False
+        if argv[:3] == ["kubectl", "get", "platformagents.kubeagents.x-k8s.io"]:
+            return argv[3:] == ["-n", ns, "-o", "json"]
+        if argv[:3] == ["kubectl", "get", "serviceaccounts"]:
+            return len(argv) == 7 and argv[3] == "-n" and argv[4] in namespaces
+        if argv[:3] == ["kubectl", "get", "serviceaccount"]:
+            return len(argv) == 8 and argv[4:6] == ["-n", ns] and SA_ROLE_WATCH_OBJECT_NAME_RE.fullmatch(argv[3]) is not None
+        if argv[:3] == ["gcloud", "projects", "get-iam-policy"]:
+            return len(argv) == 5 and SA_ROLE_WATCH_PROJECT_RE.fullmatch(argv[3]) is not None
+        return False
+
+    def read(argv: list[str], *, timeout: float = SA_ROLE_WATCH_READ_TIMEOUT_SECONDS) -> Any:  # noqa: ARG001 - the broker's bound
+        argv = [str(word) for word in argv]
+        if not allowed(argv):
+            raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_FAILED)
+        try:
+            result = run(argv, SA_ROLE_WATCH_READ_TIMEOUT_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - every failure is one plain answer
+            raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_FAILED) from exc
+        if result.timed_out:
+            raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_TIMED_OUT)
+        if result.exit_code != 0 or result.truncated or getattr(result, "abandoned", False):
+            raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_FAILED)
+        try:
+            return json.loads(result.stdout or "null")
+        except (ValueError, RecursionError) as exc:
+            raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_FAILED) from exc
+
+    return read
+
+
+def _sa_role_watch_module() -> Any:
+    """sa_role_watch, beside this module in every image that runs the broker; imported on first use."""
+    import sa_role_watch
+
+    return sa_role_watch
+
+
+def sa_role_watch_management_project(agent: Any) -> str:
+    """The management project the PlatformAgent names (spec.harness.projectId); raises when it names none."""
+    harness = ((agent.get("spec") if isinstance(agent, dict) else None) or {}).get("harness") or {}
+    project = harness.get("projectId") if isinstance(harness, dict) else None
+    if not isinstance(project, str) or not SA_ROLE_WATCH_PROJECT_RE.fullmatch(project):
+        raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_FAILED)
+    return project
+
+
+def sa_role_watch_policy_scope(ns: str, read: Callable[..., Any]) -> tuple[set[str], set[str]]:
+    """(the accounts, the projects) the watch checks for the management project, derived here.
+
+    sa_role_watch.management_watch on the broker's reader, for the management
+    project the PlatformAgent itself names: the management project and the
+    projects the scoped pool accounts are mapped to, never the fleet scope's.
+    A derivation that fails (nothing names an account, a value that is not an
+    email) is SaRoleWatchReadFailed. Each distinct read runs once per request:
+    the derivation asks for the PlatformAgent more than once.
+    """
+    watch = _sa_role_watch_module()
+    answered: dict[tuple[str, ...], Any] = {}
+
+    def once(argv: list[str], *args: Any, **kwargs: Any) -> Any:
+        key = tuple(argv)
+        if key not in answered:
+            answered[key] = read(argv, *args, **kwargs)
+        return copy.deepcopy(answered[key])
+
+    try:
+        management = sa_role_watch_management_project(watch.read_platform_agent(ns, once))
+        return watch.management_watch(ns, management, once)
+    except SaRoleWatchReadFailed:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the derivation's own refusals are one plain answer
+        raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_FAILED) from exc
+
+
+class SaRoleWatchProjectRefused(Exception):
+    """The policy route was asked for a project the derivation doesn't name."""
+
+
+def sa_role_watch_answer(route: str, project: str | None, ns: str, read: Callable[..., Any]) -> dict:
+    """The body of one sa-role-watch read (sa_role_watch_route's route and project) in namespace ``ns``."""
+    if route == SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE:
+        listed = read(["kubectl", "get", "platformagents.kubeagents.x-k8s.io", "-n", ns, "-o", "json"])
+        return sa_role_watch_list_view(listed, SA_ROLE_WATCH_PLATFORM_AGENT_FIELDS)
+    if route == SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE:
+        return {
+            "namespaces": {
+                where: sa_role_watch_list_view(
+                    read(["kubectl", "get", "serviceaccounts", "-n", where, "-o", "json"]),
+                    SA_ROLE_WATCH_SERVICE_ACCOUNT_FIELDS,
+                )
+                for where in (ns, ns + "-profiles")
+            }
+        }
+    if route == SA_ROLE_WATCH_IAM_POLICY_ROUTE and project:
+        emails, projects = sa_role_watch_policy_scope(ns, read)
+        if project not in projects:
+            raise SaRoleWatchProjectRefused(project)
+        policy = read(["gcloud", "projects", "get-iam-policy", project, "--format=json"])
+        return sa_role_watch_policy_view(policy, emails)
+    raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_FAILED)
 
 # Each refusal's rule, one per condition, so a 403 says which one failed.
 RULE_REPORT_ROLE = "audit-report.role"
@@ -10491,7 +10807,7 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self._drain_request_body()
             self.send_error(HTTPStatus.FORBIDDEN)
             return
-        # The three refusals below cannot drain -- see _drain_request_body -- so a
+        # The four refusals below cannot drain -- see _drain_request_body -- so a
         # caller that sent a body may read the close before the response. They are
         # answers to a malformed or oversized request, where the framing is already
         # in doubt; the 401 above is the one a working client hits by holding the
@@ -10507,7 +10823,22 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if content_length < 0 or content_length > self.max_request_bytes:
             self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             return
+        # The rule of the Cloud API relay's request parser for the length
+        # headers: each Content-Length value is a number, and the values are
+        # one number. No body is read for a request that has more than one.
+        try:
+            lengths = {int(value) for value in self.headers.get_all("Content-Length") or ["0"]}
+        except ValueError:
+            lengths = set()
+        if len(lengths) != 1:
+            self.send_error(HTTPStatus.BAD_REQUEST)
+            return
         body = self.rfile.read(content_length) if content_length else None
+        if body is not None and len(body) < content_length:
+            # The read ended before the announced length. The bytes that
+            # arrived are not parsed and not forwarded.
+            self.send_error(HTTPStatus.BAD_REQUEST)
+            return
         if body:
             refused, body_candidates = self._bridge_session_body_candidates(body)
             if refused:
@@ -17422,6 +17753,30 @@ class CommandExecutor:
         """
         return self._execute(argv, cwd=cwd)
 
+    def execute_helper_read(self, argv: list[str], timeout_seconds: int, caller: socket.socket | None = None) -> ExecutionResult:
+        """Run one of the broker's own fixed reads (the sa-role-watch routes), bounded by ``timeout_seconds``.
+
+        Not agent-selected: the route builds the argv and the caller sends
+        none. kubectl or gcloud alone, on the broker's own credential: kubectl
+        on the base kubeconfig, the broker's own cluster, and no pool member
+        (the scoped pool bounds what the agent's commands reach, and this is
+        not one), held to the install's exclusions as any ambient kubectl is. ``caller`` is
+        the connection the read answers: its hang-up stops the read.
+        """
+        executable = argv[0] if argv else ""
+        if executable not in SA_ROLE_WATCH_EXECUTABLES:
+            raise ValueError("executable is not one the helper reads run")
+        executable_path = self.executables.get(executable)
+        if not executable_path:
+            raise RuntimeError(f"supported executable is unavailable: {executable}")
+        command = [executable_path, *argv[1:]]
+        if executable == "kubectl":
+            ambient = self._ambient_target()
+            if ambient is not None:
+                self._refuse_excluded(ambient)
+            command = [executable_path, f"--request-timeout={DEFAULT_KUBECTL_REQUEST_TIMEOUT}", *argv[1:]]
+        return self._execute(command, timeout_seconds=timeout_seconds, caller=caller)
+
     def tls_refusal(self, output: str):
         """The FORGE_TLS_UNTRUSTED refusal git's `output` stands for, or None.
 
@@ -21734,9 +22089,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         commands; one with a credential that fails is refused whole, so a
         stale or foreign credential is loud rather than quietly downgraded.
         The token is never logged; a bound one is, by jti, in ``caller``. A
-        report credential is admitted and then held to REPORT_CREDENTIAL_ROUTES
-        and, for a findings read, to FINDINGS_READ_ROUTES:
-        anything else is answered 403 with ``caller.report-credential-route``.
+        report credential is admitted and then held to REPORT_CREDENTIAL_ROUTES,
+        except the version-control read verbs (report_vcs_read_permits), the
+        sa-role-watch reads (report_sa_role_watch_permits) and, for a findings
+        read, FINDINGS_READ_ROUTES: anything else is answered 403 with
+        ``caller.report-credential-route``.
         A repository-read credential likewise to REPO_READ_CREDENTIAL_ROUTES,
         with ``caller.repo-read-credential-route``, and a credential with a
         namespace target to NAMESPACE_CREDENTIAL_ROUTES, with
@@ -21779,13 +22136,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return False
         task = self.principal.task
-        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):
+        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):
             # Default deny (REPORT_CREDENTIAL_ROUTES): a credential with no
             # target never reaches a route that confines by one. A schedule
             # REPORT_VCS_READ_SCHEDULES lists also reaches the version-control
-            # read verbs (I-145). A report credential also passes on a findings
-            # read route (FINDINGS_READ_ROUTES), where findings_read_permitted
-            # decides the read.
+            # read verbs (I-145), and a built-in run of the helpers profile's
+            # sa-role-watch script its three reads (#5622). A report credential
+            # also passes on a findings read route (FINDINGS_READ_ROUTES), where
+            # findings_read_permitted decides the read.
             LOGGER.warning(
                 "refused a report credential outside the audit-report routes method=%s path=%s principal=%s",
                 _sanitize_for_logging(self.command),
@@ -21799,7 +22157,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "status": "blocked",
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_REPORT_CREDENTIAL_ROUTE,
-                    "message": "A report credential names no cluster and reaches only the audit-report routes, and the version-control read verbs for a schedule the broker lists.",
+                    "message": "A report credential names no cluster and reaches only the audit-report routes, the version-control read verbs for a schedule the broker lists, and the sa-role-watch reads for a built-in run of that helper script on the helpers profile.",
                 },
             )
             return False
@@ -22218,6 +22576,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if is_audit_report_path(self.path):
             self._handle_audit_reports()
             return
+        if self.path.startswith(SA_ROLE_WATCH_PREFIX):
+            self._handle_sa_role_watch()
+            return
         if is_findings_path(self.path):
             self._handle_findings_read()
             return
@@ -22329,6 +22690,78 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:  # noqa: N802
         self._serve_audit_report_write()
+
+    def _handle_sa_role_watch(self) -> None:
+        """Answer one of the sa-role-watch helper's reads (#5622), run by the broker itself.
+
+        After authentication, the role table (the profile role alone), the
+        task gate, the drain and the exec pod. The caller must hold a report
+        credential that report_sa_role_watch_permits admits for this request;
+        anyone else, a profile task with a target or no credential included,
+        is answered 403. The broker then reads in its own install namespace
+        with fixed argvs (sa_role_watch_answer): a policy only for a project
+        the derivation names (403 otherwise). A failed read is a 502 with a
+        plain text, never a command's output.
+        """
+        principal = self.principal
+        task = principal.task if principal is not None else None
+        if task is None or not getattr(task, "report_only", False) or not report_sa_role_watch_permits(task, self.command, self.path):
+            LOGGER.warning(
+                "refused an sa-role-watch read method=%s path=%s principal=%s",
+                _sanitize_for_logging(self.command),
+                _sanitize_for_logging(self.path),
+                _sanitize_for_logging(principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_SA_ROLE_WATCH_ROUTE,
+                    "message": "These reads are the sa-role-watch helper script's, on a report credential of the helpers profile.",
+                },
+            )
+            return
+        route, project = sa_role_watch_route(self.path) or ("", None)
+        ns = os.environ.get(PLATFORM_NAMESPACE_ENV, "").strip()
+        executor = getattr(self, "executor", None)
+        if not SA_ROLE_WATCH_OBJECT_NAME_RE.fullmatch(ns) or executor is None:
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": SA_ROLE_WATCH_NO_NAMESPACE})
+            return
+        caller = getattr(self, "connection", None)
+        read = sa_role_watch_reader(lambda argv, bound: executor.execute_helper_read(argv, bound, caller=caller), ns)
+        # The profile role's own share and its admission class, as /v1/exec
+        # and the vcs routes take them: this route is the profile role's alone.
+        try:
+            with self._session_slot(CALLER_ROLE_PROFILE), self._request_slot(admission_class(CALLER_ROLE_PROFILE)):
+                body = sa_role_watch_answer(route, project, ns, read)
+        except SaRoleWatchProjectRefused:
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_SA_ROLE_WATCH_PROJECT,
+                    "message": SA_ROLE_WATCH_PROJECT_REFUSED,
+                },
+            )
+            return
+        except CallerHungUp:
+            return
+        except CommandSlotUnavailable as exc:
+            LOGGER.warning("an sa-role-watch read %s: %s", _busy_phrase(exc), exc)
+            self._busy(exc)
+            return
+        # A 502 is counted once, by log_request (BROKER_FAILURE_STATUS_CODES).
+        except SaRoleWatchReadFailed as exc:
+            LOGGER.warning("an sa-role-watch read failed path=%s reason=%s", _sanitize_for_logging(self.path), exc)
+            self._json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+            return
+        except Exception as exc:  # noqa: BLE001 - no failure's own text reaches the caller
+            LOGGER.warning("an sa-role-watch read failed path=%s type=%s", _sanitize_for_logging(self.path), type(exc).__name__)
+            self._json(HTTPStatus.BAD_GATEWAY, {"error": SA_ROLE_WATCH_READ_FAILED})
+            return
+        self._json(HTTPStatus.OK, body)
 
     def _serve_audit_report_write(self) -> None:
         """PUT and DELETE: the audit-report store's writes, and nothing else (#5619).
@@ -25089,7 +25522,20 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 LOGGER.warning("%s rejected request_id=%s reason=content-length", label, request_id)
                 self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "request body too large"})
                 return
+            if getattr(self, "_body_length", None) is None:
+                # The length `parse_request` framed the request with: None for
+                # a Transfer-Encoding, and for Content-Length values that are
+                # not one number. No body is read.
+                LOGGER.warning("%s rejected request_id=%s reason=content-length", label, request_id)
+                self._json(HTTPStatus.BAD_REQUEST, {"error": WATCHER_GCP_BODY_NO_USABLE_LENGTH})
+                return
             body = self.rfile.read(length)
+            if len(body) < length:
+                # The read ended before the announced length. The bytes that
+                # arrived go to no check and to no upstream.
+                LOGGER.warning("%s rejected request_id=%s reason=body", label, request_id)
+                self._json(HTTPStatus.BAD_REQUEST, {"error": WATCHER_GCP_BODY_NOT_ARRIVED})
+                return
         # The Cloud API relay's own checks on the query too: its shape and its
         # length cap, before the key check below narrows it to two keys.
         problem = api_relay_target_problem(host, path, parts.query)

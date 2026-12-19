@@ -726,8 +726,9 @@ log bucket. Most runs end at its gate, green, with one `Re-record gate:` line na
 a trigger it leases a pool project for about two hours and records the cases presubmits replay
 ([`hack/replay-proxy/README.md`](../hack/replay-proxy/README.md#re-recording-after-mains-prompts-move)).
 It needs no grant beyond the nightly runner's (section 3). It ships switched off
-(`EVAL_REPLAY_RERECORD=false`) with the pre-record check enforced, and is switched on once that
-check passes on healthy projects. ci-health watches it
+(`EVAL_REPLAY_RERECORD=false`) with the pre-record check enforced on what can reach the answer
+path (the IAM check reports before it claims), and is switched on once the enforced checks pass on
+healthy projects. ci-health watches it
 ([the watched periodics](ci-health.md#the-watched-periodics)), so a red or stalled run is a health
 note. A red gate names its error class in its `Re-record gate:` line: a `permission_denied` read
 means a grant was lost, `recording_model_unknown` that the newest recording's own shadow lines
