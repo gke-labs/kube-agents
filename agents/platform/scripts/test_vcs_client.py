@@ -626,6 +626,23 @@ class UnreachableManagedRepositoryTest(unittest.TestCase):
         self.assertEqual(gitops_preflight.STOP, vcs_client.STOP)
         self.assertEqual(gitops_preflight.REPOSITORY_CODES, vcs_client.UNREACHABLE_CODES - {"GIT_FAILED"})
 
+    def test_a_profile_workers_stop_names_no_tool(self):
+        """A profile persona has no kanban_block: its line says to report in the answer."""
+        self.assertTrue(vcs_client.PROFILE_STOP.startswith("Stop now: run no further commands. "), vcs_client.PROFILE_STOP)
+        self.assertIn("Report this line in your answer", vcs_client.PROFILE_STOP)
+        self.assertNotIn("kanban", vcs_client.PROFILE_STOP)
+        refusal = vcs_client.VcsError("vcs clone failed", code="GIT_FAILED")
+        entries = [{"type": "github", "url": "https://github.com/acme/fleet"}]
+        with mock.patch("gitops_workspace.mounted_repo_entries", return_value=entries):
+            stop = vcs_client.unreachable_managed_repository("acme/fleet", refusal, vcs_client.PROFILE_STOP)
+            default = vcs_client.unreachable_managed_repository("acme/fleet", refusal)
+        self.assertTrue(str(stop).startswith("REPO_UNREACHABLE: acme/fleet: "), str(stop))
+        self.assertTrue(str(stop).endswith(vcs_client.PROFILE_STOP), str(stop))
+        self.assertNotIn("kanban", str(stop))
+        # With no instruction named, the text is the one it was.
+        self.assertEqual(str(default), str(stop).replace(vcs_client.PROFILE_STOP, vcs_client.STOP))
+        self.assertIn('kanban_block(kind="needs_input")', str(default))
+
     def test_a_refusal_it_does_not_change_is_the_same_object(self):
         refusal = vcs_client.VcsError("vcs clone failed", code="GIT_FAILED")
         with mock.patch("gitops_workspace.mounted_repo_entries", return_value=[]):

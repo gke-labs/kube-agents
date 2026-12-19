@@ -143,6 +143,12 @@ STOP = (
     'kanban_block(kind="needs_input") with this line; change nothing, and do not '
     "look for another route or check again another way."
 )
+# The same instruction for a profile worker, whose persona has no tool to block
+# a card with: its answer is where the line goes.
+PROFILE_STOP = (
+    "Stop now: run no further commands. Report this line in your answer; change "
+    "nothing, and do not look for another route or check again another way."
+)
 
 DECISION_MEMORY_DIRS = (
     "knowledge/decision",
@@ -206,7 +212,7 @@ class VcsError(RuntimeError):
         return answer
 
 
-def unreachable_managed_repository(repository: str, refusal: VcsError) -> VcsError:
+def unreachable_managed_repository(repository: str, refusal: VcsError, stop: str = STOP) -> VcsError:
     """`refusal`, or the stop that names `repository` when it is a managed one the broker could not read.
 
     A worker that read `vcs clone failed` for the repository a change belonged
@@ -215,7 +221,8 @@ def unreachable_managed_repository(repository: str, refusal: VcsError) -> VcsErr
     REPO_UNREACHABLE line says, and that the change goes nowhere else. The
     code, the detail and the revision stay the refusal's. A repository that is
     not on the managed list, a list that is not mounted, and any other
-    refusal are answered with `refusal` itself.
+    refusal are answered with `refusal` itself. `stop` is the instruction the
+    line ends with: a caller on a profile worker passes PROFILE_STOP.
     """
     if refusal.code not in UNREACHABLE_CODES:
         return refusal
@@ -235,7 +242,7 @@ def unreachable_managed_repository(repository: str, refusal: VcsError) -> VcsErr
         f"REPO_UNREACHABLE: {name}: the broker could not read it ({refusal.code}: {refusal}). "
         "It is a managed repository of this install, and a change that belongs in it has no "
         "other place: do not open it on another repository. Check the repository exists and "
-        f"the install's forge credential can read it. {STOP}",
+        f"the install's forge credential can read it. {stop}",
         code=refusal.code,
         detail=refusal.detail,
         revision=refusal.revision,
