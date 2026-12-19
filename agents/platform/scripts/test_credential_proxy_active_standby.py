@@ -37,8 +37,10 @@ from credential_proxy import (
 IDLE_WAIT_SECONDS = 10.0
 IDLE_POLL_SECONDS = 0.01
 # Upper bound for waiting on the background SIGTERM shutdown thread to call
-# server.shutdown() and exit. Exceeds the test's settle_seconds + drain_seconds
-# (5.0 + 5.0) so CI scheduling stalls do not flake the wait.
+# server.shutdown() and exit. The BROKER_STATE_DRAINED fast path skips both
+# settle_seconds and drain_seconds, so this bound only absorbs CI thread
+# scheduling stalls; the fast-path log assertion verifies it did not fall
+# through to the settle sleep.
 SHUTDOWN_WAIT_SECONDS = 15.0
 
 
@@ -408,18 +410,23 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         with mock.patch.object(credential_proxy.signal, "signal", side_effect=lambda sig, fn: handlers.setdefault(sig, fn)):
             credential_proxy.install_shutdown_handler(fake_server, [fake_chat], settle_seconds=5.0, drain_seconds=5.0)
         sigterm = handlers[credential_proxy.signal.SIGTERM]
-        sigterm(credential_proxy.signal.SIGTERM, None)
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as shutdown_logs:
+            sigterm(credential_proxy.signal.SIGTERM, None)
+            self.assertTrue(
+                shutdown_called.wait(timeout=SHUTDOWN_WAIT_SECONDS),
+                f"waited {SHUTDOWN_WAIT_SECONDS}s for SIGTERM shutdown handler to call server.shutdown()",
+            )
+            for thread in threading.enumerate():
+                if thread.name == credential_proxy.SHUTDOWN_THREAD_NAME:
+                    thread.join(timeout=SHUTDOWN_WAIT_SECONDS)
+                    self.assertFalse(
+                        thread.is_alive(),
+                        f"shutdown thread {thread.name!r} still alive after {SHUTDOWN_WAIT_SECONDS}s",
+                    )
         self.assertTrue(
-            shutdown_called.wait(timeout=SHUTDOWN_WAIT_SECONDS),
-            f"waited {SHUTDOWN_WAIT_SECONDS}s for SIGTERM shutdown handler to call server.shutdown()",
+            any("shutdown: handoff drain already complete" in entry for entry in shutdown_logs.output),
+            f"expected BROKER_STATE_DRAINED fast-path log, got: {shutdown_logs.output}",
         )
-        for thread in threading.enumerate():
-            if thread.name == credential_proxy.SHUTDOWN_THREAD_NAME:
-                thread.join(timeout=SHUTDOWN_WAIT_SECONDS)
-                self.assertFalse(
-                    thread.is_alive(),
-                    f"shutdown thread {thread.name!r} still alive after {SHUTDOWN_WAIT_SECONDS}s",
-                )
         fake_server.shutdown.assert_called_once_with()
         self.assertEqual(1, fake_chat.released)
 
