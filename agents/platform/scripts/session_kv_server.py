@@ -9102,19 +9102,133 @@ def _gate_replay(fingerprint: str) -> Optional[Dict[str, Any]]:
     return answer
 
 
+# A gate row answered `queued` has its alert posted after the answer, and a
+# watcher that holds no thread hands it back with /legacy at once (#10634). Its
+# triage start then waits for the post, as /inject's start follows its post, so
+# the start has the post's notice and the card watchdog its thread. The waiting
+# rows are kept here, in memory: the store is one process (one uvicorn worker,
+# bound to loopback in the gateway pod's primary container, and the gateway one
+# replica), so the post and /legacy always meet in it. The ledger's claim stays
+# the only way in, so a row reaches this table's start at most once.
+class _QueuedGatePost:
+    """A queued gate post still running: when it began, its walk's length, and whether /legacy asked for the start."""
+
+    __slots__ = ("posted_at", "platforms", "start_requested")
+
+    def __init__(self, platforms: int) -> None:
+        self.posted_at = time.monotonic()
+        self.platforms = max(1, platforms)
+        self.start_requested = False
+
+
+_QUEUED_GATE_POSTS: Dict[int, _QueuedGatePost] = {}
+_QUEUED_GATE_POSTS_LOCK = threading.Lock()
+
+
+def _queued_gate_post_bound_s(platforms: int) -> float:
+    """How long a queued post may legitimately run before the sweep starts its row anyway.
+
+    Each platform of the walk can take a send killed at its timeout (the larger
+    of CHAT_SEND_TIMEOUT_SECONDS and what `a2a notify` may take), after the
+    route retries, and the sweep looks once per TRIAGE_GATE_SWEEP_SECONDS. A
+    healthy post always ends inside this, so the safety net never starts a row
+    whose post is merely slow.
+    """
+    per_platform = max(CHAT_SEND_TIMEOUT_SECONDS, chat_notify.NOTIFY_SUBPROCESS_TIMEOUT_SECONDS) + sum(
+        chat_notify.NOTIFY_ROUTE_RETRY_DELAYS_SECONDS
+    )
+    return max(1, platforms) * per_platform + TRIAGE_GATE_SWEEP_SECONDS
+
+
+def _queue_gate_post(
+    background_tasks: BackgroundTasks, session_id: str, alert: "_AlertArgs", candidates: Optional[list[str]], platforms: int,
+) -> None:
+    """Register a gate row's queued post, then schedule it: registered first, so /legacy always finds it."""
+    with _QUEUED_GATE_POSTS_LOCK:
+        _QUEUED_GATE_POSTS[int(alert.event_row_id)] = _QueuedGatePost(platforms)
+    background_tasks.add_task(_post_alert_queued, session_id, alert, candidates)
+
+
+def _take_queued_gate_start(row_id: int, *, overdue_only: bool) -> bool:
+    """Whether the caller starts the row now: its entry asked for the start and is removed here, under the lock.
+
+    The post's end takes any entry (``overdue_only`` False): one that asked is
+    started by it, one that did not is dropped, and /legacy then starts it with
+    the thread the post registered. The sweep takes an entry only once its post
+    has run past its bound: one that asked is started by the sweep, and one that
+    did not (a post that never ran, as when the gate's answer failed after it
+    was queued) is dropped. Whoever removes the entry starts the row; the other
+    finds nothing.
+    """
+    with _QUEUED_GATE_POSTS_LOCK:
+        entry = _QUEUED_GATE_POSTS.get(int(row_id))
+        if entry is None:
+            return False
+        if overdue_only and time.monotonic() - entry.posted_at < _queued_gate_post_bound_s(entry.platforms):
+            return False
+        del _QUEUED_GATE_POSTS[int(row_id)]
+        return entry.start_requested
+
+
+def _defer_gate_start_to_queued_post(row_id: int) -> bool:
+    """Ask the row's queued post to start its triage when it ends; False when no post is running for it."""
+    with _QUEUED_GATE_POSTS_LOCK:
+        entry = _QUEUED_GATE_POSTS.get(int(row_id))
+        if entry is None:
+            return False
+        entry.start_requested = True
+        return True
+
+
+def _start_gate_row_now(row_id: int, outcome: Optional["_AlertOutcome"]) -> None:
+    """Arm the watchdog and queue the start for a claimed row, from its queued post's outcome or, with None, the routing."""
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+            session_id, raw = conn.execute(
+                "SELECT session_id, gate_record FROM intercepted_events WHERE id = ?", (int(row_id),)
+            ).fetchone()
+        payload = json.loads(raw)["payload"]
+        if outcome is None or outcome.notice is None:
+            notice = _routed_triage_notice(session_id)
+            outcome = _AlertOutcome("", "", notice.thread_id if notice else "", False, notice)
+        _arm_card_watchdog(session_id, outcome)
+        _queue_triage_start(session_id, payload, row_id, outcome.notice)
+    except Exception as exc:
+        logger.error(f"Could not start the triage of gate-allowed ledger row {row_id}: {exc}")
+        abandon_gate_row(row_id)
+
+
+def _start_overdue_queued_gate_rows() -> None:
+    """The sweep's safety net: start each row whose queued post has run past its bound, if /legacy asked for it."""
+    with _QUEUED_GATE_POSTS_LOCK:
+        rows = list(_QUEUED_GATE_POSTS)
+    for row_id in rows:
+        if _take_queued_gate_start(row_id, overdue_only=True):
+            logger.warning(
+                f"The queued alert post of gate-allowed ledger row {row_id} has not ended within its bound; "
+                "started its triage without it"
+            )
+            _start_gate_row_now(row_id, None)
+
+
 def _post_alert_queued(session_id: str, alert: "_AlertArgs", candidates: Optional[list[str]]) -> None:
     """The background post of a gate-allowed row's alert (ALERT_STATUS_QUEUED).
 
     A failure is this store's to log, as the inject path's is: the watcher has
-    its answer and cannot see this post.
+    its answer and cannot see this post. Whatever the post did, it ends by
+    starting the row's triage if /legacy asked for it meanwhile (#10634).
     """
+    outcome: Optional[_AlertOutcome] = None
     try:
-        _post_alert_for_row(
+        outcome = _post_alert_for_row(
             session_id, alert.alert_msg, alert.event_row_id, slack_alert_msg=alert.slack_alert_msg,
             alert_title=alert.alert_title, alert_kind=alert.alert_kind, candidates=candidates,
         )
     except Exception as exc:
         logger.error(f"Queued alert for gate-allowed session {session_id} failed: {exc}")
+    finally:
+        if _take_queued_gate_start(alert.event_row_id, overdue_only=False):
+            _start_gate_row_now(alert.event_row_id, outcome)
 
 
 def _gate_post_alert(
@@ -9139,14 +9253,14 @@ def _gate_post_alert(
     unrouted = [p for p in walk if not chat_notify.routes(p)]
     queued = _AlertOutcome(ALERT_STATUS_QUEUED, "", "", False, None)
     if not chat_notify.routes(active_platform):
-        background_tasks.add_task(_post_alert_queued, session_id, alert, None)
+        _queue_gate_post(background_tasks, session_id, alert, None, len(walk))
         return queued
     if deadline - time.monotonic() < TRIAGE_GATE_MIN_SEND_S:
         # The gates before the post (the fix-pull-request lookup can take its
         # own 8 s) left too little for a send: queue it, as for an unrouted
         # platform, rather than answer 503 for a row already written and a
         # quota already claimed.
-        background_tasks.add_task(_post_alert_queued, session_id, alert, None)
+        _queue_gate_post(background_tasks, session_id, alert, None, len(walk))
         return queued
     left_out: list[str] = []
     outcome = _post_alert_for_row(
@@ -9156,7 +9270,7 @@ def _gate_post_alert(
     )
     if outcome.status == ALERT_STATUS_FAILED and (left_out or unrouted):
         # The routed platforms the budget left untried, then the unrouted ones.
-        background_tasks.add_task(_post_alert_queued, session_id, alert, left_out + unrouted)
+        _queue_gate_post(background_tasks, session_id, alert, left_out + unrouted, len(left_out + unrouted))
         return queued
     return outcome
 
@@ -9244,6 +9358,7 @@ def _gate_expiry_loop() -> None:
     while True:
         time.sleep(TRIAGE_GATE_SWEEP_SECONDS)
         _expire_waiting_gate_rows()
+        _start_overdue_queued_gate_rows()
 
 
 # The two ways an allowed row moves on (`_claim_gate_row`), as literals for
@@ -9295,6 +9410,12 @@ def _hand_gate_row_to_legacy(row_id: int) -> str:
         raise
 
 
+def _routed_triage_notice(session_id: str) -> Optional["_TriageNotice"]:
+    """The notice of the thread a queued post registered for ``session_id``, or None before it did."""
+    platform, _chat, thread = _lookup_session_routing(session_id)
+    return _TriageNotice(platform, thread, "") if thread else None
+
+
 def _start_claimed_gate_row(row_id: int) -> str:
     """The hand-off's steps after its claim: post the alert if the gate never answered, arm the watchdog, queue the start."""
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
@@ -9314,12 +9435,15 @@ def _start_claimed_gate_row(row_id: int) -> str:
         _arm_card_watchdog(session_id, outcome)
         _queue_triage_start(session_id, record["payload"], row_id, outcome.notice)
         return "ok"
+    if (record.get("answer") or {}).get("alert", {}).get("status") == ALERT_STATUS_QUEUED and _defer_gate_start_to_queued_post(row_id):
+        # The queued post is still running: it starts the triage when it ends,
+        # with its notice and thread, as /inject's start follows its post. The
+        # sweep starts it if the post never ends (_start_overdue_queued_gate_rows).
+        return "ok"
     notice = _TriageNotice(*record["notice"]) if record.get("notice") else None
     if notice is None:
         # A queued alert's thread is known only once its post registered it.
-        platform, _chat, thread = _lookup_session_routing(session_id)
-        if thread:
-            notice = _TriageNotice(platform, thread, "")
+        notice = _routed_triage_notice(session_id)
     _arm_card_watchdog(session_id, _AlertOutcome("", "", notice.thread_id if notice else "", False, notice))
     _queue_triage_start(session_id, record["payload"], row_id, notice)
     return "ok"

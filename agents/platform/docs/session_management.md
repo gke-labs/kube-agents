@@ -278,7 +278,11 @@ The watcher then reports one of two things:
 
 - `POST /v1/triage-gate/{row}/started` with its `task_id`, once the task is submitted;
 - `POST /v1/triage-gate/{row}/legacy`, which starts this store's own triage for the row without
-  posting the alert again.
+  posting the alert again. On a row answered `queued` whose post is still running, it claims the
+  row and answers at once, and the start follows when the post ends, with its thread, as `/inject`'s
+  start follows its post. A post that fails still starts it. If the post never ends, the expiry
+  sweep starts the row once the post has run longer than any send its walk can make (each
+  platform's send timeout after the route retries, plus one sweep).
 
 Each answers `404` for an unknown row and `409` for a row not waiting to start. A row neither
 reaches within 15 minutes is handed to that start by the store's one expiry sweep, which looks
