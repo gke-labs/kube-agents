@@ -302,9 +302,8 @@ func scriptEnv(origin *lib.Envelope, getenv func(string) string) ([]string, erro
 // the curator's subjects; without the opt-in, on any other profile or tier,
 // or with any of the worker's own settings missing, nothing. A script runs
 // as the worker's user and can already read the token, so these only point
-// at it. The image's own directories come first on PATH, ahead of a
-// profile's tools images, and the helpers admission policy keeps the helpers
-// profile's spec.tools empty, so `curator` resolves to the image's client.
+// at it. The image's own directories come first on PATH, ahead of any
+// tools images, so `curator` resolves to the image's client.
 func scriptBusEnv(sc lib.DispatchScript, cfg Config, tier string, getenv func(string) string) []string {
 	if !sc.Bus || cfg.Profile != lib.ScriptBusProfile || tier != lib.ScriptBusTier || cfg.NATSURL == "" || cfg.BusTokenFile == "" || !lib.ValidSubjectToken(cfg.PodName) {
 		return nil

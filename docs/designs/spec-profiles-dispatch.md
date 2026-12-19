@@ -529,7 +529,7 @@ leave open:
   `NATS_URL`, `NATS_CA_FILE` and bus token path (`A2A_BUS_TOKEN_FILE`), and the pod name as
   `A2A_BUS_USER`, so the curator client the worker image ships connects as the pod. The script runs as
   the worker's user and can already read that token file, so the variables only point at it; what the
-  connection may do is the callout's grant to helpers pods. (A model
+  connection may do is the callout's grant to the helpers profile's unattended-tier pods. (A model
   turn's harness, unlike a script, also gets a triggered task's stream and origin as
   `PROFILE_TRIGGER_STREAM` and `PROFILE_TRIGGER_ORIGIN`, read from the submission's authority block,
   which the dispatcher held to the grant; the broker still decides any report write from the signed
