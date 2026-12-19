@@ -1856,6 +1856,19 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         confined = h.task_confinement.confine(["kubectl", "get", "pods"], None, self.TARGET)
         self.assertEqual(self.TARGET.context_name, confined.kubeconfig_context)
 
+    def test_A3_a_profile_instance_template_read_names_only_its_tasks_project(self) -> None:
+        # The networking audit's template read (#10242): a read confined to the
+        # task's project like the compute list reads beside it. The broker's
+        # metadata projection and redaction (instance_metadata) apply to it
+        # for every caller, as they do on the shell.
+        with self.assertRaises(h.task_confinement.ConfinementRefusal):
+            h.task_confinement.confine(["gcloud", "compute", "instance-templates", "list", "--project=proj-b"], None, self.TARGET)
+        confined = h.task_confinement.confine(["gcloud", "compute", "instance-templates", "list"], None, self.TARGET)
+        self.assertIn("--project=proj-a", confined.argv)
+        for verb in ("describe", "create", "delete"):
+            with self.subTest(verb=verb), self.assertRaises(h.task_confinement.ConfinementRefusal):
+                h.task_confinement.confine(["gcloud", "compute", "instance-templates", verb, "t"], None, self.TARGET)
+
     def test_A3_a_profile_workers_collector_run_without_scope_flags_refuses_and_sweeps_nothing(self) -> None:
         # The operator tells a profile worker pod that its scope is its task's (KUBEAGENTS_SCOPE_DECLARED),
         # so a fleet collector run there without scope flags lists nothing rather than falling back to its
