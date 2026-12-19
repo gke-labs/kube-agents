@@ -66,7 +66,7 @@ func TestUpgradeReadinessWatchScriptIsTheProfilesEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const path = "/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"
+	const path = upgradeReadinessWatchScriptPath
 	if !strings.Contains(string(profiles), "- name: "+upgradeReadinessWatchScript+"\n      path: "+path+"\n") {
 		t.Fatalf("charts/kube-agents/templates/profiles.yaml has no helpers entry %s at %s", upgradeReadinessWatchScript, path)
 	}

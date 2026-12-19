@@ -885,7 +885,7 @@ type PlatformAgentReconciler struct {
 	agentProfilesUnreadable bool
 
 	// saRoleWatchNoPolicyLogged is set once this process has logged that the
-	// sa-role-watch row is withheld for want of the admission policy
+	// pinned helpers rows are withheld for want of the admission policy
 	// (saRoleWatchVerdict): one line per operator process, no condition.
 	saRoleWatchNoPolicyLogged atomic.Bool
 
@@ -1344,7 +1344,8 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			result.RequeueAfter = d
 		}
 	}()
-	// 0. The sa-role-watch row, before every other stage: a withheld one is deleted
+	// 0. The pinned helpers rows (sa-role-watch's, upgrade-readiness-watch's), before every
+	// other stage: a withheld one is deleted
 	// here, so a stage below that fails or parks the pass cannot leave it in place to
 	// fire (withdrawSARoleWatchRow). It never stops the pass; a failure asks for another
 	// look, which an error or a sooner requeue below takes precedence over.

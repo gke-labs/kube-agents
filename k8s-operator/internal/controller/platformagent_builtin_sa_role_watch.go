@@ -321,7 +321,9 @@ const saRoleWatchWithdrawRequeue = time.Minute
 // stops the pass: a failure is logged, written to the BuiltinSchedules condition, and
 // answered with a requeue (the returned duration, the soonest any row asked for; zero when
 // every row finished). Only the pass's first failure writes the condition: two rows writing
-// over each other's would enqueue a pass every time, since every status write does.
+// over each other's would enqueue a pass every time, since every status write does. So while
+// an earlier row's withdrawal keeps failing, a later row's failure reaches only the log and
+// the requeue, never the condition, until the earlier row's clears.
 func (r *PlatformAgentReconciler) withdrawSARoleWatchRow(ctx context.Context, agent *agentv1alpha1.PlatformAgent) time.Duration {
 	if r.schedulesUnreadable {
 		// No AgentSchedule CRD, or a role that can't read schedules: there is no row to see.

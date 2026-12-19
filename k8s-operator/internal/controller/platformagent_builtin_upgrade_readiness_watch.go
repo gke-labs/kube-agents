@@ -41,7 +41,8 @@ const (
 	// upgradeReadinessWatchScriptPath is where a2a/Dockerfile.worker puts the
 	// script, the path the chart's profile entry and its admission policy's
 	// `pinned` variable name (TestUpgradeReadinessWatchScriptIsTheProfilesEntry
-	// holds the three equal).
+	// and TestSARoleWatchScriptPathIsTheChartsPin hold the chart's two equal to
+	// it; tests/test_worker_upgrade_readiness_watch.py holds the image's).
 	upgradeReadinessWatchScriptPath = "/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"
 )
 

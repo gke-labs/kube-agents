@@ -246,8 +246,9 @@ const (
 	// one of its platforms, is left out of the destinations table
 	// (platformagent_schedule_destinations.go).
 	builtinSchedulesReasonDestinationNotHonoured = "DestinationNotHonoured"
-	// builtinSchedulesReasonWithheld: the sa-role-watch row's profile is installed but the
-	// row isn't rendered (withheldSARoleWatchRows), or a withheld row couldn't be removed
+	// builtinSchedulesReasonWithheld: a pinned helpers row's profile is installed
+	// (helpersPinnedRows: sa-role-watch's or upgrade-readiness-watch's) but the row isn't
+	// rendered (withheldSARoleWatchRows), or a withheld row couldn't be removed
 	// (withdrawSARoleWatchRow): the profile couldn't be read or fails a pin, or the
 	// PlatformAgent or the operator lacks what the row needs. The message says which.
 	builtinSchedulesReasonWithheld = "BuiltinWithheld"
@@ -516,7 +517,7 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 		}
 	}
 	gated, withheld := r.withheldSARoleWatchRows(ctx, agent, r.builtinScheduleRows(agent))
-	// A withheld sa-role-watch row is deleted first, before any schedule read or write here
+	// A withheld pinned row is deleted first, before any schedule read or write here
 	// can fail the pass and leave it in place (withdrawSARoleWatchRow, at the top of
 	// Reconcile, has already tried).
 	withdrawn, conflicted, err := r.deleteWithheldSARoleWatchRows(ctx, agent, gated, refused)

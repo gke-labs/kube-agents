@@ -209,6 +209,11 @@ func TestTwoRefusedWithdrawalsWriteOneCondition(t *testing.T) {
 	if cond == nil || !strings.HasPrefix(cond.Message, saRoleWatchWithdrawPrefix(saRoleWatchCanaryName, saRoleWatchWithdrawDelete, refused("delete", &agentv1alpha1.AgentSchedule{ObjectMeta: metav1.ObjectMeta{Name: saRoleWatchCanaryName}}))) {
 		t.Fatalf("condition %+v, want the first row's refused delete", cond)
 	}
+	// The second row's refused delete reaches the log and the requeue only, while the
+	// first's keeps failing.
+	if strings.Contains(cond.Message, upgradeReadinessWatchCanaryName) {
+		t.Fatalf("condition %q names the second row too", cond.Message)
+	}
 	for i := 1; i <= 3; i++ {
 		read()
 		if d := r.withdrawSARoleWatchRow(context.Background(), &stored); d != saRoleWatchWithdrawRequeue {
@@ -221,5 +226,53 @@ func TestTwoRefusedWithdrawalsWriteOneCondition(t *testing.T) {
 	}
 	if scheduleIn(t, cl, agent.Namespace, saRoleWatchCanaryName) == nil || scheduleIn(t, cl, agent.Namespace, upgradeReadinessWatchCanaryName) == nil {
 		t.Fatal("setup: a row went under a refused delete")
+	}
+}
+
+// Every pinned row is held to the gate's install-wide terms, not only sa-role-watch's: none
+// renders, and an earlier one goes, outside the release namespace or without the image
+// repositories (an install without the admission policy), and neither says anything.
+func TestEveryPinnedRowNeedsTheReleaseNamespaceAndThePolicy(t *testing.T) {
+	tables := map[string]func(*agentv1alpha1.PlatformAgent) []builtinSchedule{
+		saRoleWatchCanaryName:           saRoleWatchOnly,
+		upgradeReadinessWatchCanaryName: upgradeReadinessWatchOnly,
+	}
+	owned := map[string]func(*testing.T, *agentv1alpha1.PlatformAgent) *agentv1alpha1.AgentSchedule{
+		saRoleWatchCanaryName:           ownedSARoleWatchSchedule,
+		upgradeReadinessWatchCanaryName: ownedUpgradeReadinessWatchSchedule,
+	}
+	for _, pin := range helpersPinnedRows {
+		table, existing := tables[pin.name], owned[pin.name]
+		if table == nil || existing == nil {
+			t.Fatalf("pinned row %s has no case here", pin.name)
+		}
+		for _, c := range []struct {
+			name      string
+			namespace string
+			policy    bool
+		}{
+			{"another namespace", "team-a", true},
+			{"no admission policy", builtinTestNS, false},
+		} {
+			t.Run(pin.name+"/"+c.name, func(t *testing.T) {
+				if c.policy {
+					withHelpersImageRepositories(t)
+				} else {
+					t.Setenv(helpersImageRepositoriesEnv, "")
+				}
+				agent := saRoleWatchTestAgent()
+				agent.Namespace = c.namespace
+				cl := fake.NewClientBuilder().WithScheme(setupScheme()).
+					WithObjects(agent, passingHelpersProfile(agent.Namespace), existing(t, agent)).Build()
+				r := saRoleWatchReconciler(cl, table)
+				cond, _, err := r.reconcileBuiltinSchedules(context.Background(), agent)
+				if err != nil || cond != nil {
+					t.Fatalf("err = %v, condition = %+v, want neither", err, cond)
+				}
+				if scheduleIn(t, cl, agent.Namespace, pin.name) != nil {
+					t.Fatalf("%s rendered, or stayed", pin.name)
+				}
+			})
+		}
 	}
 }
