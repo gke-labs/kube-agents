@@ -580,6 +580,20 @@ type Gateway struct {
 	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
 	// answers every schedule submission unavailable while the check is on.
 	schedules scheduleSource
+	// scheduleStore is the AgentSchedules the schedule tool's writer acts on
+	// (schedule_writer.go); nil until SetScheduleSource, and then the tool
+	// answers not available.
+	scheduleStore scheduleStore
+	// scheduleCommitLocks serialize one requester's confirmed creates, so
+	// the per-person cap is counted and the schedule written as one step
+	// (schedule_confirm.go). The elected gateway alone commits.
+	scheduleCommitLocks sync.Map // requester key -> *sync.Mutex
+	// scheduleKindGeneration counts schedule-kind registrations, under
+	// proposals.mu, so a lease's end unregisters only its own.
+	scheduleKindGeneration uint64
+	// schedulePub is the session-signing seed's public half, derived once
+	// per version of the seed file (sessionPubCache).
+	schedulePub sessionPubCache
 	// relayInFlight counts the relay batches rendering (relayBatch), which a
 	// stop waits for.
 	relayInFlight inFlight
@@ -1448,6 +1462,7 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	// Session pods' asks for the credential their turn's submission could
 	// not carry (#7878), answered by the elected gateway alone.
 	g.startSessionCredentialAsks(ctx)
+	g.startScheduleAsks(ctx)
 	// The web console's read asks (#9208), behind A2A_CONSOLE_READ.
 	if g.cfg.ConsoleRead {
 		g.startConsoleReads(ctx)

@@ -897,6 +897,43 @@ SOURCES: dict[str, Source] = {
             "a2aBridgeUser",
         ),
     ),
+    # The schedule tool's writer on the gateway (cron epic #4685, piece 4):
+    # the checks it makes of a relayed call's credential itself, and the
+    # actions it allows.
+    "a2a_gateway_schedule_writer": Source(
+        "a2a/gateway/schedule_writer.go",
+        (
+            "func (g *Gateway) startScheduleAsks(",
+            "func (g *Gateway) handleScheduleAsk(",
+            "func scheduleCallerRefusal(",
+            "func (g *Gateway) scheduleTaskRefusal(",
+            "func scheduleOwnedBy(",
+            "func scheduleIsBuiltin(",
+            "func (g *Gateway) scheduleAction(",
+            "type scheduleArguments struct",
+        ),
+    ),
+    # The schedule tool's create and update on the gateway: proposed on the
+    # call, committed on the person's confirm from the proposal record alone.
+    "a2a_gateway_schedule_confirm": Source(
+        "a2a/gateway/schedule_confirm.go",
+        (
+            "func (g *Gateway) proposeScheduleWrite(",
+            "func (g *Gateway) commitScheduleProposal(",
+            "func newUserSchedule(",
+            "func scheduleAdoptionRefusal(",
+            "type scheduleWriteArguments struct",
+        ),
+    ),
+    # The gateway's Role, whose AgentSchedule grant the writer acts under.
+    "a2a_gateway_role": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        (
+            "func buildA2AGatewayRole(",
+            "func withA2AGatewayScheduleCreate(",
+            "func (r *PlatformAgentReconciler) agentScheduleCreatorPolicyUID(",
+        ),
+    ),
     # The broker's one bus identity, `broker` (#9149), is built in its own file
     # too: the session revocation process and the schedule relay (cron epic
     # #4685, piece 4) share it, since the callout allows one identity per
