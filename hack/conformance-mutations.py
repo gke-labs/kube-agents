@@ -1745,7 +1745,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-upgrade-readiness-watch-another-projects-id-is-api-disabled",
         "agents/platform/scripts/credential_proxy.py",
-        ("        return re.search(rf\"\\b(?i:projects?)[ /]['\\\"\\[]?{re.escape(project)}(?![\\w-])\", refusal) is not None\n",
+        ("        return re.search(UPGRADE_READINESS_WATCH_REFUSED_ID_PATTERN.format(project=re.escape(project)), refusal) is not None\n",
          "        return True\n"),
         "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
         "read a disabled-API refusal naming no number as this project's, since "

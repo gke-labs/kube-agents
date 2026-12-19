@@ -5370,7 +5370,9 @@ def helper_reader(run: Callable[[list[str], int], "ExecutionResult"], allowed: C
             failed = HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
             # The command's own refusal, for a caller that recognises one (the
             # upgrade-readiness watch's disabled-API read); never answered.
-            failed.refusal = "" if result.truncated else str(result.stderr or "")
+            # A cut answer, or a command a drain ended, has its stderr cut short.
+            cut = result.truncated or result.exit_code == DRAINED_COMMAND_EXIT_CODE
+            failed.refusal = "" if cut else str(result.stderr or "")
             raise failed
         try:
             return json.loads(result.stdout or "null")
@@ -5682,6 +5684,12 @@ def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any], numbers:
         else:
             members_gap = UPGRADE_READINESS_WATCH_MEMBERS_UNREADABLE
     wanted = {management} | {p for p in (declared | members) if not policy._excluded_by(p, excludes)}
+    if numbers is not None:
+        # Numbers come from the member rows alone, and serve member projects alone:
+        # the publisher writes no row for the management project or a declared one,
+        # so a number for either is not one it vouches for.
+        for project in [p for p in numbers if p == management or p in declared or p not in members]:
+            del numbers[project]
     projects, not_checked = [], []
     for project in sorted(wanted):
         if project.isascii() and project.isdigit():
@@ -5714,6 +5722,7 @@ class UpgradeReadinessWatchProjectRefused(Exception):
 # held equal by test_upgrade_readiness_watch_routes.
 UPGRADE_READINESS_WATCH_API_DISABLED_MARKERS = ("SERVICE_DISABLED", "accessNotConfigured", "has not been used in project")
 UPGRADE_READINESS_WATCH_REFUSED_NUMBER_RE = re.compile(r"\bprojects?[ /](\d+)\b")
+UPGRADE_READINESS_WATCH_REFUSED_ID_PATTERN = r"\b(?i:projects?)[ /]['\"\[]?{project}(?![\w-])"
 # The resolved scope row's project number (scope_publisher.ROW_NUMBER).
 UPGRADE_READINESS_WATCH_ROW_NUMBER_KEY = "number"
 
@@ -5729,7 +5738,7 @@ def upgrade_readiness_watch_api_disabled(project: str, refusal: str, number: str
         return False
     named = set(UPGRADE_READINESS_WATCH_REFUSED_NUMBER_RE.findall(refusal))
     if not named:
-        return re.search(rf"\b(?i:projects?)[ /]['\"\[]?{re.escape(project)}(?![\w-])", refusal) is not None
+        return re.search(UPGRADE_READINESS_WATCH_REFUSED_ID_PATTERN.format(project=re.escape(project)), refusal) is not None
     return bool(number) and named == {number}
 
 
@@ -23159,8 +23168,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         fixed argvs (upgrade_readiness_watch_answer): a version table only for
         a project the derivation names (403 otherwise). A failed derivation or
         cluster-list read is a 502 with a plain text, never a command's
-        output; one location's failed server-config read is an error in that
-        location of a 200.
+        output, except the project's own disabled-API refusal, a 200 with no
+        clusters (#10654); one location's failed server-config read is an error
+        in that location of a 200.
         """
         principal = self.principal
         task = principal.task if principal is not None else None
