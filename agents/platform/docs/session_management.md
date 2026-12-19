@@ -245,11 +245,12 @@ answer carries nothing the task is built from: no prompt, profile, parameters or
 The alert's `status`:
 
 - `posted`: the alert reached a thread. `gateway_held` is true when the gateway's chat route posted
-  it. On Slack and Google Chat the gateway also records the thread, so the watcher may deliver the
-  result there. The alert then also carries `platform` and `chat_id`, the chat the gateway named
-  for that thread and keeps on its record, so a delivery into the thread names all three. Both are
-  left out together on Teams, where the gateway records no thread and takes no delivery into one,
-  when the gateway named no chat (an older gateway), and whenever `gateway_held` is false.
+  it. On Slack, Google Chat and Teams the gateway also records the thread, so the watcher may
+  deliver the result there. The alert then also carries `platform` and `chat_id`, the chat the
+  gateway named for that thread and keeps on its record, so a delivery into the thread names all
+  three. A Teams thread is the channel id with `;messageid=` and the root post's id. Both are left
+  out together on any other platform, on a Teams group or personal chat home (no threads), when the gateway named no chat (an older gateway), and
+  whenever `gateway_held` is false.
 - `queued`: the alert goes to a platform the gateway does not route. `hermes send` there can take
   minutes, so the post runs after the answer, as the inject path's does. A post that later fails is
   this store's to log.
