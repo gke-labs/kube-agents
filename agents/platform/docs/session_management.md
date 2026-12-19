@@ -239,7 +239,7 @@ It runs the inject path's gates in the same order and writes the same ledger row
 alert of an admitted event, and starts no triage. A `200` is a decision: `decision` (`allow`,
 `folded`, `filtered` or `suppressed`), `reason`, `duplicate_of`, `pull_request`, `ledger_row_id`
 and `session_id`. An `allow` adds `alert`, with its `status`, `gateway_held` and `thread_id`, and on a
-gateway-held `posted` alert on Slack or Google Chat its `platform` and `chat_id`. The
+gateway-held `posted` alert on Slack, Google Chat or a Teams channel its `platform` and `chat_id`. The
 answer carries nothing the task is built from: no prompt, profile, parameters or key.
 
 The alert's `status`:
