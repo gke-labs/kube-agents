@@ -415,12 +415,38 @@ func TestScopeClustersWithNoScopeFile(t *testing.T) {
 	g := scGateway(nil)
 	g.cfg.ScopeFile = filepath.Join(t.TempDir(), "absent.json")
 	requester := TaskRequester{Backend: consoleBackend, Subject: "hmac:00"}
-	got := g.profileScopeClusters(TaskRef{Addressee: "chat", Tier: string(capability.TierRead), Scope: installScope, Requester: &requester})
+	got := g.profileScopeClusters(TaskRef{Addressee: "chat", Tier: string(capability.TierRead), Scope: installScope, Requester: &requester}, "task-1")
 	want := lib.ScopeClusters{Clusters: []lib.ScopeCluster{}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("no scope file: %+v, want %+v", got, want)
 	}
 	mustPart(t, got)
+}
+
+// TestTheLineOfAnUnreadableResolvedScopeCarriesTheTaskOfTheSubmission: the
+// parent ref of a turn holds no id, so the line takes the task id that its
+// caller hands it, with the correlation id of the ref.
+func TestTheLineOfAnUnreadableResolvedScopeCarriesTheTaskOfTheSubmission(t *testing.T) {
+	t.Parallel()
+	scope := filepath.Join(t.TempDir(), "scope.json")
+	if err := os.WriteFile(scope, []byte(scTestScope), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs := &syncBuffer{}
+	g := scGateway(nil)
+	g.cfg.ScopeFile = scope
+	g.log = slog.New(slog.NewJSONHandler(logs, nil))
+	g.resolvedScope = &fakeResolvedSource{err: fmt.Errorf("no read")}
+	requester := TaskRequester{Backend: consoleBackend, Subject: "hmac:00"}
+	// The ref as a turn builds it: no ID.
+	parent := TaskRef{Addressee: "chat", CorrelationID: "corr-1", Tier: string(capability.TierRead), Scope: installScope, Requester: &requester}
+	if parts := g.scopeClustersParts(parent, "task-1"); len(parts) != 1 {
+		t.Fatalf("parts = %d, want the one page", len(parts))
+	}
+	line := lineKeys(t, strings.TrimSpace(logs.String()))
+	if line["msg"] != "resolved scope unreadable; the scope clusters page lists none" || line[lib.LogKeyTask] != "task-1" || line[lib.LogKeyCorrelationID] != "corr-1" {
+		t.Errorf("the line = %v, want the message of the unreadable scope with %s task-1 and %s corr-1", line, lib.LogKeyTask, lib.LogKeyCorrelationID)
+	}
 }
 
 // scScaleDocument is a resolved scope of rows member projects, each with
@@ -495,13 +521,13 @@ func TestScopeClustersAtScale(t *testing.T) {
 		parent := TaskRef{Addressee: "chat", Tier: string(capability.TierRead), Scope: installScope, Requester: &requester}
 		g.cfg.Namespace = chainTestNamespace
 
-		got := g.profileScopeClusters(parent) // the read, the parse, and the first build
+		got := g.profileScopeClusters(parent, "task-1") // the read, the parse, and the first build
 		// This test isn't parallel, so no other test builds an index while
 		// the hook counts (parallel tests wait for the sequential ones).
 		indexes := 0
 		onResolvedIndex = func() { indexes++ }
 		for range 5 {
-			again := g.profileScopeClusters(parent)
+			again := g.profileScopeClusters(parent, "task-1")
 			if !reflect.DeepEqual(again, got) {
 				t.Fatalf("a second build differs: %+v", again)
 			}
@@ -558,15 +584,15 @@ func TestAResolvedScopeWithoutItsMapForSizeIsWarnedOncePerDocument(t *testing.T)
 		return &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: at, ClustersOmitted: json.RawMessage(fmt.Sprint(n))}
 	}
 	const line = "resolved scope has no clusters map (omitted for size)"
-	g.warnClustersOmitted(omitted("2026-12-14T10:00:00Z", 3630))
-	g.warnClustersOmitted(omitted("2026-12-14T10:00:00Z", 3630))
+	g.warnClustersOmitted(omitted("2026-12-14T10:00:00Z", 3630), false)
+	g.warnClustersOmitted(omitted("2026-12-14T10:00:00Z", 3630), false)
 	if n := strings.Count(logs.String(), line); n != 1 {
 		t.Fatalf("warned %d times for one document, want once: %s", n, logs.String())
 	}
 	if !strings.Contains(logs.String(), "projectsOmitted=3630") {
 		t.Fatalf("warning lacks the count: %s", logs.String())
 	}
-	g.warnClustersOmitted(omitted("2026-12-14T10:15:00Z", 3631))
+	g.warnClustersOmitted(omitted("2026-12-14T10:15:00Z", 3631), false)
 	if n := strings.Count(logs.String(), line); n != 2 {
 		t.Fatalf("a new document warned %d times in all, want 2", n)
 	}
@@ -580,8 +606,10 @@ func TestAResolvedScopeWithoutItsMapForSizeIsWarnedOncePerDocument(t *testing.T)
 		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T10:30:00Z", Clusters: json.RawMessage(`{}`)},
 		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T10:45:00Z"},
 	} {
-		g.warnClustersOmitted(doc)
+		g.warnClustersOmitted(doc, false)
 	}
+	// A page the listings' own ConfigMap served isn't short of them (#9662).
+	g.warnClustersOmitted(omitted("2026-12-14T12:00:00Z", 3632), true)
 	if logs.String() != before {
 		t.Fatalf("a document without the mark warned: %s", strings.TrimPrefix(logs.String(), before))
 	}

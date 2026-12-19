@@ -434,6 +434,16 @@ class GuardTest(TrackingCase):
                 call()
         self.assertEqual(self.github.calls, [])
 
+    def test_each_request_names_the_user_agent_of_this_script(self):
+        agents = []
+
+        def opener(request):
+            agents.append(request.get_header("User-agent"))
+            return self.github.opener(request)
+
+        tracking.GitHubAPI(REPO, "t", opener=opener).labelled_issues()
+        self.assertEqual(agents, ["kube-agents-image-pin-tracking"])
+
     def test_a_run_that_writes_needs_the_ref_main(self):
         for ref in ("refs/heads/a-branch", "refs/pull/5/merge", ""):
             code, _, err = self.run_tracking(self.data(self.alpha), ref=ref)
@@ -659,7 +669,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.jobs["dry-run"]["permissions"], {"contents": "read", "issues": "read"})
         self.assertEqual(self.jobs["track"]["permissions"], {"contents": "read", "issues": "write"})
 
-    def test_only_the_two_tracking_jobs_hold_the_token_and_they_run_the_tracking_script_only(self):
+    def test_the_report_job_holds_no_token_and_the_two_tracking_jobs_run_the_tracking_script_only(self):
         # The job that installs `crane` and reads the registries has no token; the jobs with
         # the token run one line each, and it is not the report.
         self.assertNotIn("secrets.", json.dumps(self.jobs["report"]))
@@ -699,11 +709,13 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotIn("ref", checkout("report"))
 
     def test_the_runs_that_write_share_one_group_and_a_dry_run_has_its_own(self):
+        # A dispatch that writes for the tool pin issues is in the group of the runs that
+        # write, also with `dry_run` on: test_tool_pin_issues.py holds that part.
         concurrency = self.document["concurrency"]
         self.assertEqual(
             concurrency["group"],
             "${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.dry_run "
-            "&& github.run_id || 'write' }}",
+            "&& inputs.tool_pin_issues != 'write' && github.run_id || 'write' }}",
         )
         self.assertIs(concurrency["cancel-in-progress"], False)
 

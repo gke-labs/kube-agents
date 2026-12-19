@@ -46,12 +46,14 @@ _ALWAYS_KEYS = (
     "config.yaml",
     "litellm_thinking_replay_callback.py",
     "litellm_cache_control_strip_callback.py",
+    "litellm_call_log_callback.py",
     "litellm_caller_auth.py",
 )
 _ALWAYS_CALLBACKS = [
     "prometheus",
     "litellm_thinking_replay_callback.proxy_handler_instance",
     "litellm_cache_control_strip_callback.proxy_handler_instance",
+    "litellm_call_log_callback.proxy_handler_instance",
 ]
 _MOUNT_DIR = "/app"
 # The ConfigMap volume. The container also mounts an emptyDir scratch

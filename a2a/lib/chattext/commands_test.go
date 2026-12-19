@@ -169,7 +169,7 @@ func TestFeedbackLinksAreTheOnesThePersonasHandOut(t *testing.T) {
 	if FeedbackTrackerURL != "https://github.com/gke-labs/kube-agents/issues" {
 		t.Errorf("tracker = %q", FeedbackTrackerURL)
 	}
-	if FeedbackFormURL != "https://gke-labs.github.io/kube-agents/feedback" {
+	if FeedbackFormURL != "https://kubeagents.dev/feedback" {
 		t.Errorf("form short link = %q", FeedbackFormURL)
 	}
 }

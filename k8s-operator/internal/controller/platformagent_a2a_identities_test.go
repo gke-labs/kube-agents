@@ -64,7 +64,7 @@ func TestEveryPrincipalMaySubscribeToItsOwnInbox(t *testing.T) {
 			continue
 		}
 		want := "_INBOX." + id.user + ".>"
-		if id.user == a2aSessionRevocationsUser {
+		if id.user == a2aBrokerBusUser {
 			// Waits on no reply in its inbox: it publishes only the
 			// schedule asks, answered in the schedule reply namespace, and
 			// subscribes to the turn-end subject and that namespace,
@@ -302,7 +302,7 @@ func TestEveryCalloutPrincipalHasAClientThatCanPresentAToken(t *testing.T) {
 	// web console, which the chart renders (templates/web-console.yaml) with
 	// the same projection, pinned to these constants by
 	// tests/test_chart_web_console.py's WebConsoleBusTokenTest.
-	want := []string{"provision", a2aKVCompactUser, "session", a2aAgentBusUser, "verifier", a2aSessionRevocationsUser, a2aWebConsoleBusUser}
+	want := []string{"provision", a2aKVCompactUser, "session", a2aAgentBusUser, "verifier", a2aBrokerBusUser, a2aWebConsoleBusUser}
 	if !slices.Equal(got, want) {
 		t.Errorf("callout principals = %v, want %v.\nA new callout principal needs a rendered workload that mounts an a2a-bus token for its ServiceAccount (a2aBusTokenVolumeSource / a2aBusTokenVolumeMount). Without one the entry authorizes nobody and misreports who authenticates.", got, want)
 	}

@@ -15,10 +15,17 @@ broker's report routes. Nothing else writes that stream.
     planner_state.py fingerprint --items items.json
         Prints the digest's fingerprint: a hash of its items' refs and
         standings, never its text.
-    planner_state.py save --file state.json [--digest digest.md]
+    planner_state.py save --file state.json [--digest digest.md] [--repo <project repo clone> --rev HEAD]
         Checks the state and the digest against the rules below, prunes
-        `named`, and writes `state-<task>`, the ring entry and `latest`. With
+        `named`, reads the plans again as `plans` does, and writes `state-<task>`, the ring entry and `latest`. With
         --digest it writes `report-<task>` too. A silent run passes no --digest.
+    planner_state.py plans [--repo <project repo clone>] [--rev HEAD] [--last last.json]
+        Prints each active plan's open phase and gate result (the state's
+        `plans`), the plans whose result changed since the last review, and
+        each changed plan's digest line, read from the clone's revision.
+        The managed repositories come from vcs.py identity, never an argument;
+        unreadable, it exits 1.
+        No project repository: no plans.
     planner_state.py proposal --type lesson --id LES-2026-014 --title ... \
             --source pr:acme/infra#12 --managed acme/infra --project-repo acme/records \
             --scope-resource Deployment/shop/checkout-api --body-file body.md
@@ -46,6 +53,10 @@ The rules `save` holds, so a run can't break them by wording:
   says nothing: a candidate's merged fix is closed when it's first named.
 - `reported` drops an entry when its item is closed or merged (the run lists
   its ref in `closed`), or when it's older than REPORTED_MAX_AGE_DAYS.
+- `save` reads the plans itself, and the saved `plans` is what it read. A
+  silent run has no plan whose phase or gate result changed from the last
+  saved state's `plans`. The digest's lines aren't checked against the plans
+  (#9937). Without --repo, `save` reads no plans.
 
 Every subcommand prints one JSON object on stdout. Exit 0 on success, 2 on a
 refusal (the object's `error` says why), 1 on a store that can't answer.
@@ -57,8 +68,10 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
 import re
 import sys
+import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -110,7 +123,7 @@ LINK_IN_TEXT_RE = re.compile(r"https?://")
 DIGEST_OPENING = "Project review, "
 
 RING_STAMP_FORMAT = "%Y%m%dT%H%M%S.%fZ"
-STATE_KEYS = {"v", "window_end", "digest_fingerprint", "reported", "named", "config_note", "recorded", "closed"}
+STATE_KEYS = {"v", "window_end", "digest_fingerprint", "reported", "named", "config_note", "recorded", "closed", "plans"}
 # What the run tells `save` to prune; never kept in the saved state.
 PRUNE_KEYS = ("recorded", "closed")
 
@@ -261,6 +274,7 @@ def check_state(state: Any) -> dict:
     note = state.get("config_note")
     if note is not None and note != CONFIG_NOTE:
         raise Refused("config_note is only ever the window subcommand's note")
+    check_plan_results(state.get("plans", {}))
     return state
 
 
@@ -275,8 +289,13 @@ def prune(table: dict, done: set[str], now: datetime, max_age_days: int) -> dict
     return kept
 
 
-def next_state(previous: dict, given: dict, digest: str | None, now: datetime) -> dict:
-    """The state to save: ``given`` checked against ``previous`` and the digest, pruned. Refuses on a broken rule."""
+def next_state(previous: dict, given: dict, digest: str | None, now: datetime, plans: dict | None = None,
+               plans_complete: bool = True) -> dict:
+    """The state to save: ``given`` checked against ``previous`` and the digest, pruned. Refuses on a broken rule.
+
+    ``plans`` is plan_results' answer for this run, computed by `save` itself
+    (none without a project repository): the saved `plans` and the digest's
+    plan lines come from it, never from what the run wrote."""
     given = check_state(given)
     recorded = set(given.get("recorded", []))
     previous_named = previous.get("named", {}) if isinstance(previous.get("named"), dict) else {}
@@ -300,9 +319,18 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime) -
     for key in new:
         if parse_time(named[key]) is None or abs(parse_time(named[key]) - now) > timedelta(days=1):
             raise Refused(f"a newly named candidate is stamped with this run's time: {key[:120]!r}")
+    previous_plans = previous.get("plans") if isinstance(previous.get("plans"), dict) else {}
+    # Without a project repository the plans weren't read: nothing about them changes, and a state that has
+    # no plans key gets none, so a state saved here still loads in a script from before plans (rollback).
+    report = plans_report(plans, previous_plans, plans_complete)
+    changed = report["changed"]
+    if "plans" in given and given["plans"] != report["plans"]:
+        raise Refused("the state's plans differ from what the plans check reads now; run plans again and use its answer")
     if digest is None:
         if new:
             raise Refused("a silent run names no candidate")
+        if changed:
+            raise Refused(f"a silent run reports no plan, and these plans' gate results changed: {changed}")
     else:
         check_digest(digest)
         in_digest = digest_candidates(digest)
@@ -313,6 +341,8 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime) -
             raise Refused("the candidates the digest names must be exactly the state's newly named ones")
     out = {key: value for key, value in given.items() if key not in PRUNE_KEYS}
     out["named"] = named
+    if plans is not None or "plans" in previous:
+        out["plans"] = report["plans"]
     out["reported"] = prune(given.get("reported", {}), set(given.get("closed", [])), now, REPORTED_MAX_AGE_DAYS)
     data = record_bytes(out)
     if len(data) > STATE_MAX_BYTES:
@@ -360,8 +390,9 @@ SCOPE_KEYS = ("resources", "paths", "checks")
 SCOPE_VALUE_RE = re.compile(r"\A[^\s\x00-\x1f]{1,200}\Z")
 
 
-def source_refusal(source: Any, managed: frozenset[str]) -> str:
-    """The named refusal for one `{type, ref}` source, or "" when it stands."""
+def source_refusal(source: Any, managed: frozenset[str] | None) -> str:
+    """The named refusal for one `{type, ref}` source, or "" when it stands.
+    With ``managed`` None, only whether it parses: a plan's sources as the curator checks them."""
     if not isinstance(source, dict):
         return REFUSAL_UNKNOWN_TYPE
     kind = _GO_EDGE_SPACE.sub("", source.get("type")) if isinstance(source.get("type"), str) else ""
@@ -372,7 +403,7 @@ def source_refusal(source: Any, managed: frozenset[str]) -> str:
         return "" if SOURCE_INCIDENT_REF.fullmatch(ref) else REFUSAL_UNPARSEABLE
     if not SOURCE_FORGE_REF.fullmatch(ref):
         return REFUSAL_UNPARSEABLE
-    return "" if ref.split("#", 1)[0].lower() in managed else REFUSAL_NOT_MANAGED
+    return "" if managed is None or ref.split("#", 1)[0].lower() in managed else REFUSAL_NOT_MANAGED
 
 
 def sources_refusal(sources: list, managed: frozenset[str]) -> str:
@@ -446,6 +477,667 @@ def proposal(kind: str, record_id: str, title: str, sources: list[dict], managed
     return {"path": path, "file": text, "link": link if with_file else base, "link_has_file": with_file}
 
 
+# --- plans and their gates ----------------------------------------------------------
+#
+# A plan is a reviewed record in the project repository (knowledge/plan/PLN-*.md,
+# a2a/memory/plan.go). Each weekly run takes every active plan's open phase,
+# the last approved one, and reads its gate: every item holds (met), one is
+# known not to hold (not met), or one can't be read here (unknown, never met).
+# The digest reports a plan only when that result changed since the last run,
+# by id, phase and gate items' refs: never the plan's own text.
+#
+# This version reads pr-merged and issue-closed items. A record-active or
+# quiet-for item is unknown: the project repository's records and history
+# aren't read here yet, so nothing they say can make a gate read met.
+#
+# Everything is read from git objects at one revision of the clone (the
+# default branch the review cloned), never from its working tree: a link in
+# the tree is a blob like any other and is skipped, and uncommitted edits
+# count for nothing.
+
+PLAN_LEAVES = ("plan", "plans")
+KNOWLEDGE_LEAF_SUFFIXES = ("/decision", "/decisions", "/lesson", "/lessons")
+# The curator's isSkippedRootKnowledgeFile (a2a/memory/types.go): files in a record directory that are no record.
+SKIP_RECORD_FILES = frozenset({"index.md", "log.md", "readme.md", "state_of_being.md"})
+# Bounds, so a large knowledge tree can't stall the weekly run. A plan file
+# past them is skipped and counted; a gate item past them is unknown.
+PLAN_FILES_MAX = 100
+RECORD_FILE_MAX_BYTES = 1 << 20
+# Every git read one run makes, and every pull request or issue it reads.
+GIT_CALLS_MAX = 1000
+FORGE_READS_MAX = 50
+# The digest stays a chat message: at most this many plan lines, then one line
+# counting the rest, and a line lists its unknown refs only while they're short.
+PLAN_LINES_MAX = 5
+PLAN_LINES_MAX_BYTES = 1024
+PLAN_LINE_MAX_BYTES = 300
+LINE_REFS_MAX_CHARS = 200
+# A record's frontmatter past this isn't loaded; the pure-Python loader is slow on big ones.
+FRONTMATTER_MAX_BYTES = 64 << 10
+# One run's plan check stops reading here, and what's left is skipped or unknown.
+RUN_SECONDS_MAX = 300
+# The curator's rePlanID: at most six digits after the year, so no plan's line outgrows the digest.
+PLAN_ID_RE = re.compile(r"\APLN-(?P<year>[0-9]{4})-[0-9]{3,6}\Z")
+GATE_RECORD_ID_RE = re.compile(r"(?:DEC|LES)-[0-9]{4}-[0-9]{3,}")
+PLAN_STATUSES = ("proposed", "active", "done", "abandoned")
+PLAN_ACTIVE = "active"
+PLAN_MAX_PHASES = 6
+PLAN_MAX_GATE_ITEMS = 8
+PLAN_MAX_QUIET_DAYS = 365
+GATE_PR_MERGED = "pr-merged"
+GATE_ISSUE_CLOSED = "issue-closed"
+GATE_RECORD_ACTIVE = "record-active"
+GATE_QUIET_FOR = "quiet-for"
+# Each gate kind and the keys it reads (plan.go's closed set).
+GATE_READS = {
+    GATE_PR_MERGED: ("ref",),
+    GATE_ISSUE_CLOSED: ("ref",),
+    GATE_RECORD_ACTIVE: ("ref",),
+    GATE_QUIET_FOR: ("days", "cites"),
+}
+PLAN_PHASE_KEYS = frozenset({"name", "approved", "gate"})
+PLAN_GATE_KEYS = frozenset({"kind", "ref", "days", "cites"})
+
+GATE_MET = "met"
+GATE_NOT_MET = "not-met"
+GATE_UNKNOWN = "unknown"
+GATE_RESULTS = (GATE_MET, GATE_NOT_MET, GATE_UNKNOWN)
+def _plain(value: Any) -> str:
+    """A string field as the curator reads and trims it, else ""."""
+    return _GO_EDGE_SPACE.sub("", value) if isinstance(value, str) else ""
+
+
+def _whole_number_in(value: Any, lo: int, hi: int) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    # The range first: float() of an int past about 1.8e308 raises.
+    return lo <= value <= hi and float(value).is_integer()
+
+
+def plan_problems(meta: dict) -> list[str]:
+    """A plan's frontmatter problems, as the curator's validatePlan finds them
+    for a project record (decision_memory.py's validate_plan; a test holds the
+    two to tests/data/plan_records.json). A plan with any is never indexed, so
+    the review leaves it alone."""
+    errs = []
+    if not PLAN_ID_RE.fullmatch(record_id(meta)):
+        errs.append("id")
+    raw_status = meta.get("status")
+    status = PLAN_ACTIVE if raw_status in (None, "") else (raw_status if isinstance(raw_status, str) else "")
+    if status not in PLAN_STATUSES:
+        errs.append("status")
+    title = meta.get("title")
+    if not (_plain(title) if isinstance(title, str) else isinstance(title, (int, float, bool))):
+        errs.append("title")
+    if not _plain(meta.get("intent")):
+        errs.append("intent")
+    sources = meta.get("sources")
+    if not isinstance(sources, list) or not sources or any(source_refusal(s, None) for s in sources):
+        errs.append("sources")
+    phases = meta.get("phases")
+    if not isinstance(phases, list) or not phases or len(phases) > PLAN_MAX_PHASES:
+        return [*errs, "phases"]
+    names, approved = set(), []
+    for i, phase in enumerate(phases):
+        if not isinstance(phase, dict):
+            errs.append(f"phases[{i}]")
+            continue
+        name = _plain(phase.get("name"))
+        if set(phase) - PLAN_PHASE_KEYS or not name or name in names or not isinstance(phase.get("approved"), bool):
+            errs.append(f"phases[{i}]")
+        names.add(name)
+        approved.append(phase.get("approved") is True)
+        gate = phase.get("gate")
+        if not isinstance(gate, list) or not gate or len(gate) > PLAN_MAX_GATE_ITEMS:
+            errs.append(f"phases[{i}].gate")
+            continue
+        for j, item in enumerate(gate):
+            if gate_item_problem(item):
+                errs.append(f"phases[{i}].gate[{j}]")
+    if any(approved[i] and not approved[i - 1] for i in range(1, len(approved))):
+        errs.append("approved order")
+    if status in (PLAN_ACTIVE, "done") and approved and not approved[0]:
+        errs.append("first phase")
+    return errs
+
+
+def gate_item_problem(item: Any) -> bool:
+    if not isinstance(item, dict) or set(item) - PLAN_GATE_KEYS:
+        return True
+    kind = _plain(item.get("kind"))
+    reads = GATE_READS.get(kind)
+    if reads is None or any(key in item for key in PLAN_GATE_KEYS - {"kind", *reads}):
+        return True
+    if kind in (GATE_PR_MERGED, GATE_ISSUE_CLOSED):
+        return not SOURCE_FORGE_REF.fullmatch(_plain(item.get("ref")))
+    if kind == GATE_RECORD_ACTIVE:
+        return not GATE_RECORD_ID_RE.fullmatch(_plain(item.get("ref")))
+    return not (_whole_number_in(item.get("days"), 1, PLAN_MAX_QUIET_DAYS) and SOURCE_FORGE_REF.fullmatch(_plain(item.get("cites"))))
+
+
+def _no_alias_loader():
+    """yaml.SafeLoader that refuses any alias: plans and records never need one,
+    and refusing them outright is simpler than bounding what they expand to."""
+    import yaml  # noqa: PLC0415 -- the worker image's python3-yaml; only the plan reads need it
+
+    class NoAliasLoader(yaml.SafeLoader):
+        def compose_node(self, parent, index):
+            if self.check_event(yaml.events.AliasEvent):
+                raise yaml.composer.ComposerError(None, None, "an alias is refused here", self.peek_event().start_mark)
+            return super().compose_node(parent, index)
+
+    # A timestamp reads as the string written, as the curator's string fields
+    # and the validator's loader (decision_memory._TextTimestampLoader) read it.
+    NoAliasLoader.yaml_implicit_resolvers = {
+        ch: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:timestamp"]
+        for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+    return NoAliasLoader
+
+
+def load_mapping(text: str | None) -> dict | None:
+    """YAML text as a mapping, or None when it isn't one, is too big, or won't
+    load. Safe and alias-free: the files are repository content the review
+    didn't write, so nothing in them constructs anything but plain data, and
+    nothing that doesn't load can stop the run."""
+    import yaml  # noqa: PLC0415 -- the worker image's python3-yaml; only the plan reads need it
+
+    if text is None or len(text) > FRONTMATTER_MAX_BYTES:
+        return None
+    try:
+        loaded = yaml.load(text, Loader=_no_alias_loader())  # noqa: S506 -- a SafeLoader subclass
+    except Exception:  # noqa: BLE001 -- safe_load also raises ValueError (a bad date) and RecursionError (deep nesting)
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+# What a record file's text is to the review.
+NO_FRONTMATTER = "no-frontmatter"   # the curator skips it too
+UNREADABLE = "unreadable"           # it has frontmatter the review couldn't load: maybe a record the curator reads
+
+
+def record_meta(text: str | None) -> dict | str:
+    """A record file's frontmatter as the curator's ParseRecord finds it
+    (a2a/memory/types.go: a leading BOM dropped, `---` and a newline first,
+    the frontmatter up to the next newline-`---`), else NO_FRONTMATTER or UNREADABLE."""
+    if text is None:
+        return UNREADABLE
+    trimmed = text[1:] if text.startswith("\ufeff") else text
+    if not (trimmed.startswith("---\n") or trimmed.startswith("---\r\n")):
+        return NO_FRONTMATTER
+    rest = trimmed[4:]
+    end = rest.find("\n---")
+    if end < 0:
+        return NO_FRONTMATTER
+    meta = load_mapping(rest[:end])
+    return as_curator_keys(meta) if meta is not None else UNREADABLE
+
+
+# RecordMeta's json tags (a2a/memory/types.go; a test holds the two equal).
+RECORD_META_KEYS = ("type", "id", "title", "status", "date", "repo", "role", "untrusted", "declares", "scope",
+                    "guard", "evidence", "supersedes", "superseded_by", "sources", "intent", "phases")
+
+
+def as_curator_keys(meta: dict) -> dict:
+    """The frontmatter's top-level keys as the curator matches them. sigs.k8s.io/yaml goes through JSON,
+    which matches a struct field by case-folded name, and its keys arrive sorted, so of `status`,
+    `Status` and `STATUS` the last in byte order wins. Nested keys (a phase's, a gate's) are matched
+    exactly there, and here."""
+    view = {key: value for key, value in meta.items() if go_fold(key) not in RECORD_META_KEYS}
+    named = sorted((key for key in meta if go_fold(key) in RECORD_META_KEYS), key=lambda key: key.encode("utf-8", "surrogatepass"))
+    for key in named:
+        view[go_fold(key)] = meta[key]
+    return view
+
+
+# The only code points outside ASCII that Go's simple case folding takes to an ASCII letter.
+_GO_FOLDS_TO_ASCII = str.maketrans({"\u212a": "k", "\u017f": "s"})
+
+
+def go_fold(key: Any) -> str | None:
+    """A key folded as encoding/json matches a field name (bytes.EqualFold, one code point at a time),
+    for comparing with the ASCII field names: str.casefold would also fold a ligature such as U+FB06
+    to "st", which Go never matches."""
+    if not isinstance(key, str):
+        return None
+    return "".join(ch.lower() if ch.isascii() else ch for ch in key.translate(_GO_FOLDS_TO_ASCII))
+
+
+def record_id(meta: dict) -> str:
+    """A record's id as text; never str() of a container, which an alias-built one could make huge."""
+    value = meta.get("id")
+    if isinstance(value, str):
+        return value
+    return str(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else ""
+
+
+def is_active(meta: dict) -> bool:
+    return meta.get("status") in (None, "", PLAN_ACTIVE)
+
+
+def _log(text: str) -> None:
+    print(f"planner_state: {text}", file=sys.stderr)
+
+
+class TooMany(Exception):
+    """A bound was reached: the evidence behind it can't be read in full."""
+
+
+LINK_MODE = "120000"
+FILE_MODES = ("100644", "100755")
+
+
+class Git:
+    """One revision of the project repository clone, read from git objects."""
+
+    def __init__(self, repo: Path, rev: str = "HEAD", deadline: float | None = None):
+        self.repo, self.calls = repo, 0
+        self._entry_cache: dict[str, tuple[str, int | None]] = {}
+        self.deadline = deadline if deadline is not None else time.monotonic() + RUN_SECONDS_MAX
+        resolved = self._run("rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}")
+        # Resolved once, after --end-of-options so no value reads as an option; every later read names the commit.
+        if not resolved or not re.fullmatch(r"[0-9a-f]{40,64}", resolved.strip()):
+            raise Refused(f"--rev {rev!r} is not a revision of the project repository clone")
+        self.rev = resolved.strip()
+
+    def _run(self, *args: str) -> str | None:
+        import subprocess  # noqa: PLC0415 -- only the plan reads run git
+
+        self.calls += 1
+        if self.calls > GIT_CALLS_MAX:
+            raise TooMany(f"the plan check reached its bound of {GIT_CALLS_MAX} git reads")
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TooMany(f"the plan check reached its bound of {RUN_SECONDS_MAX} seconds")
+        # The clone named by -C, not one a GIT_DIR or GIT_WORK_TREE in the environment points at.
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        try:
+            done = subprocess.run(["git", "--literal-pathspecs", "-C", str(self.repo), *args], capture_output=True,
+                                  stdin=subprocess.DEVNULL, env=env, text=True, errors="replace", check=False,
+                                  timeout=min(60, left))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            # ValueError: a path from the clone's own files with a NUL or a lone surrogate, which no argv
+            # can carry. git couldn't say, so the path is left out, as an unreadable one is.
+            return None
+        return done.stdout if done.returncode == 0 else None
+
+    def _entries(self, spec: str) -> list[tuple[str, str, int | None]] | None:
+        out = self._run("ls-tree", "-z", "--long", self.rev, "--", spec)
+        if out is None:
+            return None
+        found = []
+        for entry in out.split("\0"):
+            meta, _, path = entry.partition("\t")
+            fields = meta.split()
+            if len(fields) == 4 and path:
+                found.append((fields[0], path, int(fields[3]) if fields[3].isdigit() else None))
+        return found
+
+    def entry(self, path: str) -> tuple[str, int | None] | None:
+        """The entry's mode and size at the revision, ("", None) when there's none, None when git couldn't say.
+        Answers are kept, as one revision never changes, and a path under a missing directory is missing
+        without asking git; an answer git couldn't give is asked again."""
+        if path in self._entry_cache:
+            return self._entry_cache[path]
+        parts = path.split("/")
+        if any(self._entry_cache.get("/".join(parts[:i])) == ("", None) for i in range(1, len(parts))):
+            return ("", None)
+        entries = self._entries(path)
+        if entries is None:
+            return None
+        found = next(((mode, size) for mode, name, size in entries if name == path), ("", None))
+        self._entry_cache[path] = found
+        return found
+
+    def mode(self, path: str) -> str | None:
+        found = self.entry(path)
+        return None if found is None else found[0]
+
+    def files(self, folder: str) -> tuple[list[tuple[str, int]], int] | None:
+        """The regular files directly in ``folder`` at the revision with their sizes, and how many links."""
+        entries = self._entries(f"{folder}/")
+        if entries is None:
+            return None
+        files = [(name, size) for mode, name, size in entries if mode in FILE_MODES and size is not None]
+        links = sum(1 for mode, name, _ in entries if mode == LINK_MODE)
+        return files, links
+
+    def read(self, path: str) -> str | None:
+        return self._run("show", f"{self.rev}:{path}")
+
+
+def linked_on_the_way(git: Git, path: str) -> bool | None:
+    """Whether any directory on ``path``'s way, or ``path`` itself, is a link (None: git couldn't say).
+    The curator follows a link that stays in the clone; the review doesn't, so such a path is uncertain."""
+    parts = path.split("/")
+    for i in range(1, len(parts) + 1):
+        mode = git.mode("/".join(parts[:i]))
+        if mode is None:
+            return None
+        if mode == LINK_MODE:
+            return True
+        if mode == "":
+            return False
+    return False
+
+
+def record_roots(git: Git) -> tuple[list[str], bool]:
+    """The knowledge roots the curator reads (a2a/memory/types.go intentRoots):
+    the paths .kube-agents/intent.yaml names, else knowledge; and whether that
+    couldn't be told for sure."""
+    intent_path = ".kube-agents/intent.yaml"
+    linked = linked_on_the_way(git, intent_path)
+    if linked is not False:
+        return ["knowledge"], True
+    found = git.entry(intent_path)
+    if found is None:
+        return ["knowledge"], True
+    mode, size = found
+    if mode in FILE_MODES and (size is None or size > RECORD_FILE_MAX_BYTES):
+        return ["knowledge"], True
+    text = git.read(intent_path) if mode in FILE_MODES else None
+    if mode in FILE_MODES and text is None:
+        return ["knowledge"], True
+    roots = []
+    intent = load_mapping(text)
+    if text is not None and intent is None and text.strip():
+        # The curator falls back to knowledge on a file it can't read too; this one may be one it can.
+        return ["knowledge"], True
+    if intent and isinstance(intent.get("paths"), list):
+        for raw in intent["paths"]:
+            clean = _plain(raw).strip("/") if isinstance(raw, str) else ""
+            if clean and clean != "." and ".." not in clean and clean not in roots:
+                roots.append(clean)
+    return roots or ["knowledge"], False
+
+
+def strip_knowledge_leaf(root: str) -> str:
+    for leaf in KNOWLEDGE_LEAF_SUFFIXES:
+        if root.endswith(leaf):
+            return root[: -len(leaf)]
+    return root
+
+
+def plan_folders(roots: list[str]) -> list[str]:
+    """Where the curator reads plans (plan.go LoadPlanRecords): each root's base, plan and plans.
+
+    Each directory is cleaned as filepath.Join cleans it, so one root spelled two ways is read
+    once, and one with a dot-led segment (.kube-agents, or the snapshot's own .repos and
+    .staging) is left out, as the curator leaves it out. tests/data/plan_record_dirs.json holds
+    this to the curator's planRecordDirs and decision_memory.py's _plan_record_dirs.
+    """
+    folders = []
+    for root in roots:
+        base = strip_knowledge_leaf(root)
+        for leaf in PLAN_LEAVES:
+            folder = posixpath.normpath(f"{base}/{leaf}")
+            if folder not in folders and not any(part.startswith(".") for part in folder.split("/")):
+                folders.append(folder)
+    return folders
+
+
+def plan_files(git: Git) -> tuple[list[str], int]:
+    """The plan files the curator reads, at most PLAN_FILES_MAX of them, and how
+    many the review left out: past a bound, behind a link, or unreadable."""
+    roots, uncertain = record_roots(git)
+    found, left_out = [], int(uncertain)
+    for folder in plan_folders(roots):
+        linked = linked_on_the_way(git, folder)
+        if linked is not False:
+            left_out += 1
+            continue
+        if git.entry(folder) == ("", None):
+            continue  # no such folder: nothing to list
+        listed = git.files(folder)
+        if listed is None:
+            left_out += 1
+            continue
+        files, links = listed
+        left_out += links
+        for path, size in files:
+            name = path.rsplit("/", 1)[-1]
+            if not name.endswith(".md") or name.lower() in SKIP_RECORD_FILES or path in found:
+                continue
+            if size > RECORD_FILE_MAX_BYTES or len(found) >= PLAN_FILES_MAX:
+                left_out += 1
+                continue
+            found.append(path)
+    return found, left_out
+
+
+class ManagedUnreadable(Exception):
+    """The install's managed repositories couldn't be read, so no gate ref can be judged managed."""
+
+
+class Forge:
+    """Pull request and issue states, and the managed repositories, read through the version-control skill's vcs.py."""
+
+    def __init__(self, vcs: str):
+        self.vcs = vcs
+
+    def managed(self, timeout: float = 60) -> list[str]:
+        """The managed repositories as `host/owner/name`, from `vcs.py identity --managed`'s `managedRepositories`.
+
+        `--managed`, because the review has cloned by now: a plain `identity` with a clone present
+        names that clone's repository, and the broker answers its identity, not the managed list.
+
+        The broker answers each as `host/owner/name`, the name a forge read takes, kept as listed
+        (managed_names matches gate refs to them); a name of any other shape can't be a gate
+        ref's repository. The model never
+        passes this list: it is the scope check for which refs are read. Anything unreadable raises
+        ManagedUnreadable, never an empty list, so the review fails closed rather than reading
+        every gate as unknown.
+        """
+        import subprocess  # noqa: PLC0415 -- only the plan reads call the forge
+
+        try:
+            done = subprocess.run([sys.executable, self.vcs, "identity", "--managed"], capture_output=True,
+                                  stdin=subprocess.DEVNULL, text=True, check=False, timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ManagedUnreadable(f"vcs.py identity didn't run: {type(exc).__name__}") from None
+        if done.returncode != 0:
+            raise ManagedUnreadable(f"vcs.py identity exited {done.returncode}")
+        try:
+            names = json.loads(done.stdout).get(MANAGED_KEY)
+        except (ValueError, AttributeError):
+            raise ManagedUnreadable("vcs.py identity didn't answer a JSON object") from None
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise ManagedUnreadable(f"vcs.py identity's answer has no {MANAGED_KEY} list")
+        return [name for name in names if name.partition("/")[0] and MANAGED_NAME_RE.fullmatch(name.partition("/")[2])]
+
+    def state(self, kind: str, repo: str, number: int, timeout: float = 120) -> str | None:
+        import subprocess  # noqa: PLC0415 -- only the plan reads call the forge
+
+        noun = "proposal" if kind == GATE_PR_MERGED else "issue"
+        try:
+            done = subprocess.run([sys.executable, self.vcs, noun, "view", str(number), "--repo", repo],
+                                  capture_output=True, stdin=subprocess.DEVNULL, text=True, check=False, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if done.returncode != 0:
+            return None
+        try:
+            found = json.loads(done.stdout).get(noun)
+        except (ValueError, AttributeError):
+            return None
+        state = found.get("state") if isinstance(found, dict) else None
+        return state.lower() if isinstance(state, str) else None
+
+
+# The key the broker's `identity` answers the install's managed repositories under
+# (credential_proxy.PROFILE_IDENTITY_MANAGED_KEY), and the `owner/name` after each
+# `host/` that a gate ref is matched by.
+MANAGED_KEY = "managedRepositories"
+MANAGED_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# The version-control skill beside this one, whose vcs.py reads the forge through the broker.
+VCS_SCRIPT = str(Path(__file__).resolve().parents[2] / "version-control" / "scripts" / "vcs.py")
+
+
+def managed_names(names: list[str]) -> dict[str, str]:
+    """Each managed `owner/name`, case folded, to the `host/owner/name` the broker listed.
+
+    A gate ref names no host, so it's matched by `owner/name`, and read by the full name:
+    the broker refuses a name with no host when the install serves more than one forge.
+    A name two hosts share is left out, as a ref can't say which host it means.
+    """
+    found: dict[str, dict[str, str]] = {}
+    for name in names:
+        host, _, path = name.partition("/")
+        if host and MANAGED_NAME_RE.fullmatch(path):
+            found.setdefault(path.lower(), {}).setdefault(name.lower(), name)
+    return {slug: next(iter(full.values())) for slug, full in found.items() if len(full) == 1}
+
+
+class Evidence:
+    """What one run reads, each once: each pull request's or issue's state, up to FORGE_READS_MAX of them."""
+
+    def __init__(self, managed: dict[str, str], forge: Forge, deadline: float):
+        self.managed, self.forge, self.deadline = managed, forge, deadline
+        self._states: dict[tuple[str, str], str | None] = {}
+
+    def state(self, kind: str, ref: str, repo: str) -> str | None:
+        if (kind, ref) not in self._states:
+            if len(self._states) >= FORGE_READS_MAX:
+                _log(f"the plan check reached its bound of {FORGE_READS_MAX} pull request and issue reads; {ref} is unknown")
+                return None
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                _log(f"the plan check reached its bound of {RUN_SECONDS_MAX} seconds; {ref} is unknown")
+                return None
+            number = ref.partition("#")[2]
+            self._states[(kind, ref)] = self.forge.state(kind, repo, int(number), timeout=min(120, left))
+        return self._states[(kind, ref)]
+
+    def item(self, item: dict) -> tuple[str, str]:
+        """One gate item's result and the ref the digest names it by."""
+        kind = _plain(item.get("kind"))
+        ref = _plain(item.get("cites") if kind == GATE_QUIET_FOR else item.get("ref"))
+        # Not read here yet: the records and history they need come in their own change.
+        repo = self.managed.get(ref.partition("#")[0].lower())
+        if kind not in (GATE_PR_MERGED, GATE_ISSUE_CLOSED) or repo is None:
+            return GATE_UNKNOWN, ref
+        state = self.state(kind, ref, repo)
+        if state is None:
+            return GATE_UNKNOWN, ref
+        return (GATE_MET if state == ("merged" if kind == GATE_PR_MERGED else "closed") else GATE_NOT_MET), ref
+
+
+def plan_line(plan_id: str, result: dict) -> str:
+    """The plan's digest line: its id, the open phase, the gate's result, and gate refs only."""
+    head = f"- plan: {plan_id} phase {result['shown']}: gate "
+    if result["gate"] == GATE_MET:
+        tail = f"Phase {result['next']} awaits approval: ask me to approve it." if result["next"] else "That was its last phase."
+        return head + f"met ({result['of']}/{result['of']}). " + tail
+    if result["gate"] == GATE_NOT_MET:
+        return head + f"not met ({result['met']}/{result['of']})."
+    refs = " ".join(result["unknown"])
+    if len(refs) > LINE_REFS_MAX_CHARS:
+        refs = f"{len(result['unknown'])} items"
+    return head + "unknown: " + refs + " can't be read here."
+
+
+def plan_results(repo: Path | None, managed: list[str], forge: Forge, rev: str = "HEAD", git_for=Git) -> dict:
+    """Each active, valid plan's open phase and gate result, by plan id. No project repository: no plans."""
+    return plan_read(repo, managed, forge, rev, git_for)[0]
+
+
+def plan_read(repo: Path | None, managed: list[str], forge: Forge, rev: str = "HEAD", git_for=Git) -> tuple[dict, bool]:
+    """plan_results, and whether every plan file was read: a file left out or unreadable, a bound or the
+    deadline reached, or a --repo that isn't a directory, and a plan missing here may only be unread."""
+    if repo is None or not repo.is_dir():
+        return {}, False
+    deadline = time.monotonic() + RUN_SECONDS_MAX
+    evidence = Evidence(managed_names(managed), forge, deadline)
+    try:
+        git = git_for(repo, rev, deadline)
+        paths, left_out = plan_files(git)
+    except TooMany as exc:
+        _log(f"{exc}; no plan was read")
+        return {}, False
+    seen: dict[str, int] = {}
+    found = {}
+    complete = True
+    for path in paths:
+        try:
+            meta = record_meta(git.read(path))
+        except TooMany as exc:
+            _log(f"{exc}; the plans left were not read")
+            complete = False
+            break
+        if meta == UNREADABLE:
+            left_out += 1
+            continue
+        if not isinstance(meta, dict) or meta.get("type") != "plan" or plan_problems(meta):
+            continue
+        plan_id = record_id(meta)
+        seen[plan_id] = seen.get(plan_id, 0) + 1
+        if not is_active(meta):
+            continue
+        phases = meta["phases"]
+        index = max(i for i, phase in enumerate(phases) if phase["approved"] is True)
+        items = [evidence.item(item) for item in phases[index]["gate"]]
+        results = [result for result, _ in items]
+        gate = GATE_NOT_MET if GATE_NOT_MET in results else GATE_UNKNOWN if GATE_UNKNOWN in results else GATE_MET
+        following = phases[index + 1] if index + 1 < len(phases) else None
+        found[plan_id] = {
+            "phase": index + 1,
+            "gate": gate,
+            # By number only: a phase's name is author text.
+            "shown": str(index + 1),
+            "next": str(index + 2) if following else None,
+            "met": results.count(GATE_MET),
+            "of": len(results),
+            "unknown": sorted({ref for result, ref in items if result == GATE_UNKNOWN}),
+        }
+    if left_out:
+        _log(f"{left_out} plan files or folders past the bounds ({PLAN_FILES_MAX} files, {RECORD_FILE_MAX_BYTES} bytes each),"
+             " behind a link, or unreadable were not read")
+    # Two files claiming one id: the review can't tell which the curator kept, so it reports neither.
+    return {plan_id: result for plan_id, result in found.items() if seen[plan_id] == 1}, complete and not left_out
+
+
+def changed_plans(previous: dict, current: dict) -> list[str]:
+    """The plans whose phase or gate result differs from the last review's, sorted."""
+    return sorted(plan_id for plan_id, now in current.items() if previous.get(plan_id) != now)
+
+
+def plans_report(results: dict | None, previous: dict, complete: bool = True) -> dict:
+    """The plans to save and the digest's plan lines. results None: the plans weren't read, and nothing about
+    them changes. An incomplete read keeps the last review's entry for each plan it didn't see, so the next
+    complete read doesn't report it again as new; a kept entry is only that, never reported or a line."""
+    if results is None:
+        return {"plans": dict(previous), "changed": [], "lines": []}
+    state = {plan_id: {"phase": r["phase"], "gate": r["gate"]} for plan_id, r in results.items()}
+    changed = changed_plans(previous, state)
+    if not complete:
+        state = {**{plan_id: entry for plan_id, entry in previous.items() if plan_id not in state}, **state}
+    # The plan lines stay a small part of the digest, whatever the plans hold: past
+    # the bounds, a changed plan is counted in one last line instead of named.
+    lines, size, more = [], 0, 0
+    for plan_id in changed:
+        line = plan_line(plan_id, results[plan_id])
+        cost = len(line.encode("utf-8")) + 1
+        if len(lines) < PLAN_LINES_MAX and cost <= PLAN_LINE_MAX_BYTES and size + cost <= PLAN_LINES_MAX_BYTES:
+            lines.append(line)
+            size += cost
+        else:
+            more += 1
+    if more:
+        lines.append(f"- plan: {more} more plans changed since the last review; ask me about them.")
+    return {"plans": state, "changed": changed, "lines": lines}
+
+
+def check_plan_results(plans: Any) -> None:
+    if not isinstance(plans, dict):
+        raise Refused("plans maps each plan id to its open phase and gate result")
+    for plan_id, entry in plans.items():
+        if not (isinstance(plan_id, str) and PLAN_ID_RE.fullmatch(plan_id)):
+            raise Refused(f"plans is keyed by plan id: {str(plan_id)[:40]!r}")
+        if (not isinstance(entry, dict) or set(entry) != {"phase", "gate"} or entry["gate"] not in GATE_RESULTS
+                or not _whole_number_in(entry["phase"], 1, PLAN_MAX_PHASES)):
+            raise Refused(f"{plan_id} in plans is {{\"phase\": 1-{PLAN_MAX_PHASES}, \"gate\": one of {list(GATE_RESULTS)}}}, as the plans subcommand prints it")
+
+
 # --- a drafted plan, for a person to commit ------------------------------------------
 #
 # A plan is a project record at knowledge/plan/PLN-YYYY-NNN.md (a2a/memory/plan.go).
@@ -455,15 +1147,8 @@ def proposal(kind: str, record_id: str, title: str, sources: list[dict], managed
 # validate_plan for the frontmatter this script writes;
 # tests/data/plan_records.json holds the three to the same rows.
 
-PLAN_ID_RE = re.compile(r"\APLN-(?P<year>[0-9]{4})-[0-9]{3,6}\Z")
-PLAN_STATUSES = ("proposed", "active", "done", "abandoned")
 PLAN_GATE_KINDS = ("pr-merged", "issue-closed", "record-active", "quiet-for")
 PLAN_GATE_READS = {"pr-merged": ("ref",), "issue-closed": ("ref",), "record-active": ("ref",), "quiet-for": ("days", "cites")}
-PLAN_PHASE_KEYS = frozenset({"name", "approved", "gate"})
-PLAN_GATE_KEYS = frozenset({"kind", "ref", "days", "cites"})
-PLAN_MAX_PHASES = 6
-PLAN_MAX_GATE_ITEMS = 8
-PLAN_MAX_QUIET_DAYS = 365
 PLAN_RECORD_REF_RE = re.compile(r"(DEC|LES)-[0-9]{4}-[0-9]{3,}")
 PLAN_INTENT_MAX = 600
 
@@ -482,24 +1167,17 @@ def _unreadable_char(value: str) -> str:
 
     Control characters but tab, which json.dumps escapes (DEL and C1 among
     them: the curator drops DEL), lone surrogates, line and paragraph
-    separators, and the byte-order mark."""
+    separators, the byte-order mark, and U+FFFE and U+FFFF, which YAML leaves
+    out of its printable set, so both readers refuse a file that carries
+    them raw."""
     for char in value:
-        if char != "\t" and unicodedata.category(char) in ("Cc", "Cs", "Zl", "Zp") or char == "\ufeff":
+        if char != "\t" and unicodedata.category(char) in ("Cc", "Cs", "Zl", "Zp") or char in ("\ufeff", "\ufffe", "\uffff"):
             return f"U+{ord(char):04X}"
     return ""
 
 
 def _go_trim(value: Any) -> str:
     return _GO_EDGE_SPACE.sub("", value) if isinstance(value, str) else ""
-
-
-def _whole_number_in(value: Any, lo: int, hi: int) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    if isinstance(value, int):
-        # Exact, and no float() of an integer too large for one.
-        return lo <= value <= hi
-    return value.is_integer() and lo <= value <= hi
 
 
 def _gate_refusals(at: str, item: Any) -> list[str]:
@@ -787,7 +1465,8 @@ def _read(path: str) -> str:
         raise Refused(f"{path} could not be read: {exc}") from None
 
 
-def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now) -> tuple[int, dict]:
+def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now,
+        forge_factory=lambda: Forge(VCS_SCRIPT)) -> tuple[int, dict]:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("load")
@@ -798,6 +1477,11 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now) ->
     save = commands.add_parser("save")
     save.add_argument("--file", required=True)
     save.add_argument("--digest")
+    plans = commands.add_parser("plans")
+    plans.add_argument("--last")
+    for sub in (plans, save):
+        sub.add_argument("--repo")
+        sub.add_argument("--rev", default="HEAD")
     prop = commands.add_parser("proposal")
     prop.add_argument("--type", required=True, dest="kind")
     prop.add_argument("--id", required=True, dest="record_id")
@@ -838,6 +1522,16 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now) ->
             return 0, proposal(args.kind, args.record_id, args.title, sources, args.managed, args.project_repo,
                                args.branch, _read(args.body_file), args.date or now().strftime("%Y-%m-%d"),
                                {"resources": args.scope_resource, "paths": args.scope_path, "checks": args.scope_check})
+        if args.command == "plans":
+            last = {}
+            if args.last:
+                try:
+                    last = json.loads(_read(args.last))
+                except ValueError:
+                    raise Refused(f"{args.last} is not JSON") from None
+            previous = last.get("plans") if isinstance(last, dict) and isinstance(last.get("plans"), dict) else {}
+            found, complete = read_plans(args, forge_factory) if args.repo else (None, True)
+            return 0, plans_report(found, previous, complete)
         if args.command == "window":
             text = _read(args.config) if args.config and os.path.exists(args.config) else None
             days, note = stall_days(text)
@@ -859,12 +1553,20 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now) ->
             raise Refused(f"{args.file} is not JSON") from None
         digest = _read(args.digest) if args.digest else None
         when = now()
-        state = next_state(store.current(), given, digest, when)
+        previous = store.current()
+        found, complete = read_plans(args, forge_factory) if args.repo else (None, True)
+        state = next_state(previous, given, digest, when, found, complete)
         return 0, {"saved": store.save(state, digest, when), "named": len(state["named"])}
     except Refused as exc:
         return 2, {"error": str(exc)}
-    except StoreError as exc:
+    except (StoreError, ManagedUnreadable) as exc:
         return 1, {"error": str(exc)}
+
+
+def read_plans(args: argparse.Namespace, forge_factory) -> tuple[dict, bool]:
+    """plan_read for --repo at --rev, with the managed repositories the broker answers. Called only with --repo."""
+    forge = forge_factory()
+    return plan_read(Path(args.repo), forge.managed(), forge, args.rev)
 
 
 def main() -> int:

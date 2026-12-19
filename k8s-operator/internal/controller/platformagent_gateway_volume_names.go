@@ -61,6 +61,7 @@ var (
 		managedVolumeName,
 		scopeVolumeName,
 		resolvedScopeVolumeName,
+		scopeClustersVolumeName,
 		fluentBitConfigVolumeName,
 		systemMetadataVolumeName,
 		settingsVolumeName,
@@ -100,6 +101,11 @@ func GatewayVolumeNameReserved(agent *agentv1alpha1.PlatformAgent, name string) 
 		return a2aHomeChannelProjected(agent)
 	case name == scheduleDestinationsVolumeName:
 		return scheduleDestinationsMounted(agent)
+	case name == hermesCronYieldVolumeName:
+		// Reserved from the moment the switch is set, not only once it takes
+		// effect: at admission offSinceGeneration is still 0, and a CR volume
+		// admitted then would clash with the list's volume later (#8853).
+		return hermesCronSetting(agent) == hermesCronOff
 	}
 	return false
 }

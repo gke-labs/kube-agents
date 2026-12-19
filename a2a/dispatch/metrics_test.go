@@ -13,6 +13,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/spans"
 )
 
 // series finds the series of family name with exactly these label values
@@ -80,6 +81,7 @@ func totalEnds(t *testing.T, m *Metrics) float64 {
 // Every terminal the dispatcher writes names one end; the failed_ ends are
 // the health rule's, so a failure never reads as a cancel or a refusal.
 func TestEndOfNamesEachDispatcherEnd(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		state  lib.TaskState
 		reason string
@@ -104,6 +106,7 @@ func TestEndOfNamesEachDispatcherEnd(t *testing.T) {
 // A kind outside the closed list counts as other; a duration is observed
 // only when it is known; a nil Metrics counts nothing and does not panic.
 func TestTaskEndedLabelsAndDurations(t *testing.T) {
+	t.Parallel()
 	m := NewMetrics()
 	m.taskEnded("p", "read", lib.SubmitKindTop, EndFinished, 3*time.Second, true)
 	m.taskEnded("p", "read", "made-up", EndRejected, 0, false)
@@ -125,6 +128,7 @@ func TestTaskEndedLabelsAndDurations(t *testing.T) {
 
 // The handler serves both series by name.
 func TestMetricsHandlerServesTheSeries(t *testing.T) {
+	t.Parallel()
 	m := NewMetrics()
 	m.taskEnded("p", "read", lib.SubmitKindTop, EndFailedLease, time.Second, true)
 	rec := httptest.NewRecorder()
@@ -143,6 +147,7 @@ func TestMetricsHandlerServesTheSeries(t *testing.T) {
 // A task its worker finishes is counted once as finished, with a duration,
 // and the state its final renewal names is counted apart as the worker's word.
 func TestAFinishedTaskIsCountedOnce(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	b.worker("tse", "read", "tse-0", answerAccept, 1500*time.Millisecond)
@@ -168,6 +173,7 @@ func TestAFinishedTaskIsCountedOnce(t *testing.T) {
 // A lost worker and a passed deadline are the dispatcher's failures, each
 // counted once under its own end.
 func TestTheDispatchersFailuresAreCountedByReason(t *testing.T) {
+	t.Parallel()
 	t.Run("lease", func(t *testing.T) {
 		b := newBus(t, "tse-0")
 		b.ensure("tse", 2, 0, "read")
@@ -209,6 +215,7 @@ func TestTheDispatchersFailuresAreCountedByReason(t *testing.T) {
 // A refusal at admission and a stop before a worker held the task end
 // tasks that never ran: each counted once, with no duration.
 func TestUnstartedEndsAreCountedWithoutADuration(t *testing.T) {
+	t.Parallel()
 	t.Run("rejected", func(t *testing.T) {
 		b := newBus(t, "tse-0")
 		b.ensure("tse", 2, 0, "read")
@@ -253,6 +260,7 @@ func TestUnstartedEndsAreCountedWithoutADuration(t *testing.T) {
 // Every configured profile, tier and kind has its counter series at zero
 // before any task ends, so increase() sees the first end.
 func TestTheCounterSeriesStartAtZero(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	d, _ := b.runDispatcher(testConfig(), oneProfile("tse", 2, "tse-0"), &fakeVerifier{})
@@ -297,6 +305,7 @@ func workerStatesOf(t *testing.T, m *Metrics, profile, tier, kind, state string)
 // The worker-state label takes the terminal states a worker publishes; any
 // other counts as other, and a final renewal that named none as unstated.
 func TestWorkerStatedLabels(t *testing.T) {
+	t.Parallel()
 	m := NewMetrics()
 	m.workerStated("p", "read", lib.SubmitKindTop, lib.StateFailed)
 	m.workerStated("p", "read", lib.SubmitKindTop, "")
@@ -314,6 +323,7 @@ func TestWorkerStatedLabels(t *testing.T) {
 // the field (no state on its final renewal) counts as unstated. An end the
 // dispatcher decided counts no worker state.
 func TestOnlyAFinishedTaskCountsAWorkerState(t *testing.T) {
+	t.Parallel()
 	d := &Dispatcher{metrics: NewMetrics(), now: time.Now}
 	rec := lib.LeaseRecord{ConfirmedAt: time.Now().Add(-time.Minute)}
 	d.countSettled(&holding{profile: "p", tier: "read", kind: lib.SubmitKindTop}, rec)
@@ -337,6 +347,7 @@ func workerStateSample(t *testing.T, m *Metrics, profile, tier, kind, state stri
 // terminal state stays, none stays none, and any other text, however long,
 // becomes the word other before a log, the holding or the released map sees it.
 func TestAWorkersStateTextIsBoundedToItsLabel(t *testing.T) {
+	t.Parallel()
 	long := lib.TaskState(strings.Repeat("x", 100*1024))
 	for in, want := range map[lib.TaskState]lib.TaskState{
 		lib.StateCompleted: lib.StateCompleted,
@@ -422,6 +433,7 @@ func noTombstoneUser(profile, tier, taskID string) []*natsserver.User {
 // dispatcher stops has no tombstone, so it has no counted end, and no
 // terminal either: the end is decided at the next delivery's attempt.
 func TestAnUnstartedEndIsNotCountedBeforeItsTombstoneIsWritten(t *testing.T) {
+	recorder := recordSpans(t)
 	b := newBusWith(t, noTombstoneUser("tse", "read", "task-refused"), "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	var g grantSwitch
@@ -451,5 +463,47 @@ func TestAnUnstartedEndIsNotCountedBeforeItsTombstoneIsWritten(t *testing.T) {
 	}
 	if n := len(b.terminalsOf("task-refused")); n != 0 {
 		t.Errorf("%d terminals with no tombstone written, want none", n)
+	}
+	// Nor is it on its delivery span: endOnSpan follows the tombstone as the
+	// count does.
+	var delivery []string
+	for _, s := range endedNamed(recorder, deliverySpanName) {
+		attrs := attrsOf(s)
+		if attrs[spans.AttrTask] != "task-refused" {
+			continue
+		}
+		delivery = append(delivery, s.Name())
+		if end, ok := attrs[spans.AttrEnd]; ok {
+			t.Errorf("the delivery span carries end %q with no tombstone written, want none", end)
+		}
+	}
+	if len(delivery) == 0 {
+		t.Error("no delivery span recorded for the refused submission")
+	}
+}
+
+// metricsWorkerStateLabels names every terminal state among the states lib
+// names today, and no other: a state made terminal without a label here would
+// be counted as "other", and a label here for a state that isn't terminal
+// would be seeded but never counted. A state added to lib must be added to
+// the list below too.
+func TestWorkerStateLabelsAreTheTerminalStates(t *testing.T) {
+	labels := map[string]bool{}
+	for _, label := range metricsWorkerStateLabels {
+		labels[label] = true
+	}
+	all := []lib.TaskState{
+		lib.StateSubmitted, lib.StateWorking, lib.StateInputRequired, lib.StateCompleted,
+		lib.StateFailed, lib.StateCanceled, lib.StateRejected, lib.StateAuthRequired,
+	}
+	for _, state := range all {
+		if state.Terminal() != labels[string(state)] {
+			t.Errorf("state %q: Terminal() is %v, but a worker_state label: %v", state, state.Terminal(), labels[string(state)])
+		}
+	}
+	for label := range labels {
+		if label != metricsLabelOther && label != workerStateUnstated && !lib.TaskState(label).Terminal() {
+			t.Errorf("worker_state label %q is not a terminal state", label)
+		}
 	}
 }

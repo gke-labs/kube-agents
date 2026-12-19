@@ -114,7 +114,7 @@ install without the interview.
   changes the env list that the chart renders replaces the `PlatformAgent`'s
   `spec.deployment.env`, and entries added to the CR by hand are lost. Set
   those through `platformAgent.deployment.env` in `extra_helm_values`. The
-  [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling)
+  [chatops page](https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling)
   gives the buckets, the defaults and a sizing method.
 - With `install_helm_releases = false`, neither chart is installed: the apply
   builds only the Google Cloud side, and
@@ -170,7 +170,7 @@ install without the interview.
   `_CLIENT_SECRET`) get their credentials. With `model_provider = "vertex_ai"`
   it carries a custom endpoint host under `VERTEXAI_API_BASE`, beside
   `vertex_project_id` and `vertex_location`:
-  [Vertex AI and Model Garden](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#vertex-ai-and-model-garden).
+  [Vertex AI and Model Garden](https://kubeagents.dev/concepts/inference-gateway/#vertex-ai-and-model-garden).
 - Optionally (`model_provider = "vertex_ai"`) the Vertex AI / Model Garden path:
   a second [`kube-agents-iam`](../../modules/kube-agents-iam) instantiation for
   the gateway's service account, `roles/aiplatform.user` on
@@ -696,7 +696,7 @@ agent Deployment and shell sandbox StatefulSet the operator resolves at reconcil
 time; the fluent-bit logging sidecar follows `third_party_image_registry`); the
 [chart README](../../../charts/kube-agents/README.md) explains how.
 Add `third_party_image_registry` to mirror third-party images (cert-manager,
-LiteLLM, fluent-bit, the NATS bus, the GitHub token minter, Hindsight); empty leaves them on
+LiteLLM, fluent-bit, the NATS bus, Hindsight); empty leaves them on
 their upstream registries.
 
 `IMAGE_TAG` is not optional here. The first-party images take whatever tag
@@ -1009,11 +1009,19 @@ purely configuration — the Slack app itself is a manual step (below).
   takes the drain, grant, and topic in `create_after` so the cluster stops emitting
   before they are destroyed. Raising `TF_VAR_stockout_pubsub_sink_drain_duration`
   also requires an apply (`upgrade.sh` or `lifecycle.sh apply`) before teardown so
-  `time_sleep` records the new `destroy_duration` in state. Because `install.sh` and
-  `upgrade.sh` regenerate `terraform.tfvars` wholesale, set
+  `time_sleep` records the new `destroy_duration` in state. The sink has the filter
+  of `agentplugins/gke-stockout-investigator/install.sh`: it exports the scale-up
+  failure entries that name the cluster, from the cluster autoscaler's visibility
+  log and from the synthetic `test-stockout` log.
+  `stockout_pubsub_sink_test_log_only = true` (default `false`) narrows it to the
+  `test-stockout` log alone, for a deployment that exercises the alert path with
+  synthetic alerts: no capacity failure of the cluster itself then starts an
+  investigation. Because `install.sh` and `upgrade.sh` regenerate
+  `terraform.tfvars` wholesale, set
   `TF_VAR_stockout_pubsub_sink_writer_identity_override`,
-  `TF_VAR_stockout_pubsub_sink_drain_duration`, or
-  `TF_VAR_stockout_pubsub_logging_identity_propagation_duration` in `install.env`
+  `TF_VAR_stockout_pubsub_sink_drain_duration`,
+  `TF_VAR_stockout_pubsub_logging_identity_propagation_duration`, or
+  `TF_VAR_stockout_pubsub_sink_test_log_only` in `install.env`
   rather than editing `terraform.tfvars` directly. Automatically enables the
   `pubsub-platform` adapter (`AgentPlugin/pubsubplatform`) for alert ingress.
 
@@ -1252,6 +1260,10 @@ leaves the ingress running, still exporting and still billing.
   page describes (`docs/site/src/content/docs/install/slack-app.md`), pass the
   tokens as `slack_bot_token` / `slack_app_token`, and set
   `slack_allowed_users` to Slack member IDs (`U0123ABCD`), not emails.
+
+### Changes the evaluation pool needs (`pool-reconcile-targets.json`)
+
+The maintainers' evaluation pool projects are installed from this directory once and never re-applied whole. `pool-reconcile-targets.json` lists the resource and module addresses `hack/pool_install_reconcile.py` applies to them afterwards, each with its reason and the change that added it. A change here that the pool needs adds its addresses to that file in the same pull request, and entries stay. A Helm release, a Kubernetes resource, the cluster and its node pools cannot be listed. `pool-reconcile-allow.json` lists the addresses that job may update in place: the cluster's ordering gate (`terraform_data.create_after`), the drift audit sink (`google_logging_project_sink.drift_audit`), and what a later change adds. [`docs/ci-pool-projects.md`](../../../docs/ci-pool-projects.md#64-the-pool-install-reconcile) has the rest. An install outside the pool reads neither file.
 
 ## Standalone use outside this repository
 
