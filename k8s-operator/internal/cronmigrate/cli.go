@@ -110,10 +110,6 @@ type Result struct {
 	SuspendedNonUTCOmitted int `json:"suspendedNonUTCOmitted,omitempty"`
 }
 
-// SuspendedNonUTCReason is the one-line reason the operator shows beside
-// each SuspendedNonUTC name.
-const SuspendedNonUTCReason = controller.MigratedNonUTCReason
-
 // JSON is the Result within resultMaxBytes: names are dropped from the end
 // of the longer list, and counted, until it fits.
 func (r Result) JSON() []byte {

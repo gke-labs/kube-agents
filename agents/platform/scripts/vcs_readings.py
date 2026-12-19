@@ -283,6 +283,8 @@ RATE_LIMITED_CODE = "FORGE_RATE_LIMITED"
 THREAD_NAME = "vcs-readings"
 UTC_SUFFIX = "Z"
 UTC_OFFSET = "+00:00"
+# How `mark_time` writes an update time: UTC, to the second.
+MARK_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
 @dataclass(frozen=True)
@@ -417,6 +419,20 @@ def _epoch(stamp: str) -> float | None:
     return parsed.timestamp()
 
 
+def mark_time(stamp: str) -> str:
+    """An update time as the shared listing's signal and step 1's listing compare it.
+
+    The instant in UTC, cut to the whole second: one forge can write one
+    update time to the millisecond in a listing and to the second in a
+    combined request, and with another offset. A text that is no ISO-8601
+    instant stays as it is.
+    """
+    instant = _epoch(stamp)
+    if instant is None:
+        return stamp
+    return time.strftime(MARK_TIME_FORMAT, time.gmtime(math.floor(instant)))
+
+
 def quota_floor(limit: int | None) -> int:
     """The remaining quota at or under which step 2 stops, for a forge's `limit`."""
     if limit is None:
@@ -506,7 +522,7 @@ def _reason(exc: BaseException) -> str:
 
 def _open_marks(proposals: list[dict]) -> frozenset[tuple[Any, str]]:
     """The number and update time of each open proposal step 1 listed, as the shared listing's signal marks its rows."""
-    return frozenset((p.get("number"), str(p.get("updated") or "")) for p in proposals if p.get("state") == STATE_OPEN)
+    return frozenset((p.get("number"), mark_time(str(p.get("updated") or ""))) for p in proposals if p.get("state") == STATE_OPEN)
 
 
 def _past_the_bound(signal: Any, proposals: list[dict]) -> frozenset[tuple[Any, str]]:

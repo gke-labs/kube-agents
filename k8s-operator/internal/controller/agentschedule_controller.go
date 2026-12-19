@@ -89,19 +89,25 @@ const (
 	// agentScheduleEventRunNowIgnored: the Warning a not-admitted user
 	// schedule's run-now token gets (ignoreUserRunNow).
 	agentScheduleEventRunNowIgnored = "RunNowIgnored"
-	// agentScheduleEventRunStoredNoReport and
-	// agentScheduleEventRunHadNoClusterInScope: the Warnings a built-in run
-	// gets when the gateway fails it for storing no report (#9934), apart so
-	// they filter apart: the second is the install's scope holding no
-	// cluster, a configuration state rather than a run going wrong.
-	agentScheduleEventRunStoredNoReport      = "RunStoredNoReport"
-	agentScheduleEventRunHadNoClusterInScope = "RunHadNoClusterInScope"
-	// agentScheduleCauseNoStoredReport and agentScheduleCauseNoClusterInScope
-	// are the reasons the gateway fails such a run with (#7966, #9372). The
+	// agentScheduleEventRunStoredNoReport,
+	// agentScheduleEventRunHadNoClusterInScope and
+	// agentScheduleEventRunScopeListingUnavailable: the Warnings a built-in
+	// run gets when the gateway fails it for storing no report (#9934), one
+	// per cause so they filter apart: the second is the install's scope
+	// holding no cluster, a configuration state rather than a run going
+	// wrong; the third is the run's cluster listing being unavailable
+	// (#9652), so whether the scope held a cluster is not known.
+	agentScheduleEventRunStoredNoReport          = "RunStoredNoReport"
+	agentScheduleEventRunHadNoClusterInScope     = "RunHadNoClusterInScope"
+	agentScheduleEventRunScopeListingUnavailable = "RunScopeListingUnavailable"
+	// agentScheduleCauseNoStoredReport, agentScheduleCauseNoClusterInScope and
+	// agentScheduleCauseScopeListingUnavailable are the reasons the gateway
+	// fails such a run with (#7966, #9372, #9652). The
 	// modules can't import each other, so both hold their constants to
 	// a2a/lib/testdata/schedule-run-causes.json.
-	agentScheduleCauseNoStoredReport   = "no-stored-report"
-	agentScheduleCauseNoClusterInScope = "no-cluster-in-scope"
+	agentScheduleCauseNoStoredReport          = "no-stored-report"
+	agentScheduleCauseNoClusterInScope        = "no-cluster-in-scope"
+	agentScheduleCauseScopeListingUnavailable = "scope-listing-unavailable"
 	// agentScheduleReasonNeedsAdoption: a user schedule with no creator
 	// stamped on it that isn't a migrated one (one written around the
 	// broker, say), a creator not written under the live creator policy
@@ -298,10 +304,18 @@ var (
 		Name: "kubeagents_schedule_skips_total",
 		Help: "Scheduled slots that did not run, by reason.",
 	}, []string{"schedule", "reason"})
+	// agentScheduleDeliveriesTotal counts each run's report delivery once,
+	// when the gateway's answer is final (recordDelivery), by delivery and,
+	// beside post_failed and post_unknown, the gateway's reason token. It is
+	// the alerting hook beside the ChatDeliveryHealthy condition (#5622).
+	agentScheduleDeliveriesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "kubeagents_schedule_deliveries_total",
+		Help: "Scheduled runs' report deliveries once final, by delivery (posted, post_failed, post_unknown, silent, local, stored_no_home, no_delivery) and, for post_failed and post_unknown, the gateway's reason token.",
+	}, []string{"schedule", "delivery", "reason"})
 )
 
 func init() {
-	metrics.Registry.MustRegister(agentScheduleRunsTotal, agentScheduleSkipsTotal)
+	metrics.Registry.MustRegister(agentScheduleRunsTotal, agentScheduleSkipsTotal, agentScheduleDeliveriesTotal)
 }
 
 // schedulePass is one Reconcile's state: the metrics it counted, which go
@@ -327,6 +341,14 @@ type schedulePass struct {
 	// stored is the status as last read or written, so an unchanged status
 	// isn't written again.
 	stored agentv1alpha1.AgentScheduleStatus
+	// capReadPolicy is whether the user schedule cap's verdict rested on an
+	// admission policy this schedule doesn't itself need: the provenance
+	// policy (a migrated schedule ahead counted only while it holds), or, for
+	// a migrated schedule, the creator policy (a stamped one ahead counted
+	// only while it holds). Nothing watches either policy, and the
+	// neighbours' own status moves don't requeue it, so such a schedule is
+	// retried.
+	capReadPolicy bool
 }
 
 func (p *schedulePass) count(c prometheus.Counter) { p.metrics = append(p.metrics, c) }
@@ -519,9 +541,15 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// retried. So is an admitted migrated schedule, whose admission holds
 		// only while the provenance policy does: a policy deleted or
 		// loosened is seen within the retry, not at the next unrelated event.
+		// And so is any user schedule whose place under the cap counted
+		// neighbours by a policy it doesn't itself need (capReadPolicy): a
+		// policy change, or a neighbour's own status move, requeues nothing,
+		// so without the retry a schedule kept out by neighbours that no
+		// longer count (or let in while they didn't) would keep its verdict
+		// until an unrelated event.
 		if c := meta.FindStatusCondition(sched.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted); c != nil &&
 			(c.Reason == agentScheduleReasonCreatorPolicyMissing || c.Reason == agentScheduleReasonProvenancePolicyMissing ||
-				(c.Reason == agentScheduleReasonUserDeferred && migratedSchedule(&sched))) {
+				(c.Reason == agentScheduleReasonUserDeferred && migratedSchedule(&sched)) || pass.capReadPolicy) {
 			return ctrl.Result{RequeueAfter: creatorPolicyRetry}, r.writeStatus(ctx, &sched, pass)
 		}
 		return ctrl.Result{}, r.writeStatus(ctx, &sched, pass)
@@ -554,8 +582,9 @@ func (r *AgentScheduleReconciler) forgetNamespace(namespace string) {
 // accept sets the Accepted condition: the schedule parses and its name is
 // valid; for a built-in, its profile exists, allows the unattended tier, and
 // lists the schedule's script if it names one; for a user schedule,
-// userScheduleProblem's checks (a creator, the limits, the profile exists,
-// no tier check). The gateway checks the tier again at every submission, and the
+// userScheduleProblem's checks (a creator or the migration's marks, the
+// limits, the profile exists; a tier only for a migrated one, whose profile
+// must allow unattended). The gateway checks the tier again at every submission, and the
 // dispatcher the script, since a profile can change after this ran.
 func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alpha1.AgentSchedule, pass *schedulePass) (cron.Schedule, *agentv1alpha1.PlatformAgent, bool, error) {
 	cond := metav1.Condition{Type: agentv1alpha1.AgentScheduleConditionAccepted, ObservedGeneration: sched.Generation}
@@ -623,7 +652,7 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 			cond.Reason = agentScheduleReasonBuiltinNotFromOperator
 			cond.Message = "labelled builtin, but not a built-in schedule this install's PlatformAgent renders, so it runs as nothing"
 		default:
-			reason, msg, err := r.userScheduleProblem(ctx, sched, agent, cronSched)
+			reason, msg, err := r.userScheduleProblem(ctx, sched, agent, cronSched, pass)
 			if err != nil {
 				return nil, nil, false, err
 			}
@@ -766,7 +795,7 @@ func (r *AgentScheduleReconciler) fire(ctx context.Context, sched *agentv1alpha1
 	// delivered? Asked before the run in flight is tracked, so a run that
 	// ends on this pass, whose answer was just read, isn't asked again until
 	// the next one.
-	r.trackDeliveries(ctx, sched, now)
+	r.trackDeliveries(ctx, sched, now, pass)
 	// 1b. A run in flight: did it end, or vanish, or outlive its deadline?
 	if st.ActiveTaskID != "" {
 		r.trackActive(ctx, sched, now, pass)
@@ -917,7 +946,7 @@ func (r *AgentScheduleReconciler) trackActive(ctx context.Context, sched *agentv
 	case state.Found && state.Terminal:
 		taskID := st.ActiveTaskID
 		r.settle(pass, sched, state.Outcome, state.Reason, state.CompletedAt)
-		recordDelivery(st, taskID, state.Delivery, state.DeliveryReason)
+		countDelivery(pass, sched, recordDelivery(st, taskID, state.Delivery, state.DeliveryReason))
 	case !state.Found:
 		r.settle(pass, sched, agentv1alpha1.AgentScheduleOutcomeLost, "", now)
 	case st.ActiveTaskStartedAt != nil && now.Sub(st.ActiveTaskStartedAt.UTC()) > deadline+agentScheduleLostGrace:
@@ -941,7 +970,7 @@ func awaitingDelivery(run agentv1alpha1.AgentScheduleRun, active string, now tim
 // trackDeliveries asks the gateway, for each recent run still awaiting it, how
 // its report was delivered, and records a final answer. A run settles when it
 // ends, so this never holds up the next slot.
-func (r *AgentScheduleReconciler) trackDeliveries(ctx context.Context, sched *agentv1alpha1.AgentSchedule, now time.Time) {
+func (r *AgentScheduleReconciler) trackDeliveries(ctx context.Context, sched *agentv1alpha1.AgentSchedule, now time.Time, pass *schedulePass) {
 	st := &sched.Status
 	for i := range st.RecentRuns {
 		if !awaitingDelivery(st.RecentRuns[i], st.ActiveTaskID, now) {
@@ -952,25 +981,36 @@ func (r *AgentScheduleReconciler) trackDeliveries(ctx context.Context, sched *ag
 			logf.FromContext(ctx).Error(err, "reading a scheduled run's delivery", "schedule", sched.Name, "task", st.RecentRuns[i].TaskID)
 			return
 		}
-		recordDelivery(st, st.RecentRuns[i].TaskID, state.Delivery, state.DeliveryReason)
+		countDelivery(pass, sched, recordDelivery(st, st.RecentRuns[i].TaskID, state.Delivery, state.DeliveryReason))
 	}
+}
+
+// countDelivery counts a delivery recordDelivery just made final, through the
+// pass, so it goes out only once the status write that records it succeeds.
+func countDelivery(pass *schedulePass, sched *agentv1alpha1.AgentSchedule, run *agentv1alpha1.AgentScheduleRun) {
+	if run == nil {
+		return
+	}
+	pass.count(agentScheduleDeliveriesTotal.WithLabelValues(sched.Name, run.Delivery, run.DeliveryReason))
 }
 
 // recordDelivery stores delivery on taskID's run when it is final and one the
 // status's enum admits, once, counting post_failed and post_unknown. posting, empty or an
 // unknown spelling leaves the run as it was. reason is stored beside a
 // post_failed or post_unknown alone, when it has the CRD's shape
-// (knownDeliveryReason).
-func recordDelivery(st *agentv1alpha1.AgentScheduleStatus, taskID, delivery, reason string) {
+// (knownDeliveryReason). It returns the run it made final, or nil.
+func recordDelivery(st *agentv1alpha1.AgentScheduleStatus, taskID, delivery, reason string) *agentv1alpha1.AgentScheduleRun {
 	switch delivery {
 	case agentv1alpha1.AgentScheduleReportNone, agentv1alpha1.AgentScheduleReportLocal, agentv1alpha1.AgentScheduleReportSilent,
 		agentv1alpha1.AgentScheduleReportStoredNoHome, agentv1alpha1.AgentScheduleReportPosted, agentv1alpha1.AgentScheduleReportPostFailed,
 		agentv1alpha1.AgentScheduleReportPostUnknown:
 	default:
-		return
+		return nil
 	}
+	var made *agentv1alpha1.AgentScheduleRun
 	for i := range st.RecentRuns {
 		if st.RecentRuns[i].TaskID == taskID && st.RecentRuns[i].Delivery == "" {
+			made = &st.RecentRuns[i]
 			st.RecentRuns[i].Delivery = delivery
 			switch delivery {
 			case agentv1alpha1.AgentScheduleReportPostFailed:
@@ -980,6 +1020,39 @@ func recordDelivery(st *agentv1alpha1.AgentScheduleStatus, taskID, delivery, rea
 				st.PostUnknown++
 				st.RecentRuns[i].DeliveryReason = knownDeliveryReason(reason)
 			}
+		}
+	}
+	if made != nil {
+		trackDeliveryFailing(st, made)
+	}
+	return made
+}
+
+// trackDeliveryFailing updates DeliveryFailing for a run whose delivery just
+// became final: a post clears it; a failed post sets it once the newest
+// chatDeliveryFailureStreak pieces of evidence (posted or
+// post_failed, newest first) are all failures, and refreshes its reason.
+// Every other delivery is no evidence and leaves it as it was, so it
+// outlives the runs RecentRuns keeps.
+func trackDeliveryFailing(st *agentv1alpha1.AgentScheduleStatus, run *agentv1alpha1.AgentScheduleRun) {
+	switch run.Delivery {
+	case agentv1alpha1.AgentScheduleReportPosted:
+		st.DeliveryFailing, st.DeliveryFailingReason = false, ""
+	case agentv1alpha1.AgentScheduleReportPostFailed:
+		if !st.DeliveryFailing {
+			streak := 0
+			for _, r := range st.RecentRuns { // newest first
+				if r.Delivery == agentv1alpha1.AgentScheduleReportPosted {
+					break
+				}
+				if r.Delivery == agentv1alpha1.AgentScheduleReportPostFailed {
+					streak++
+				}
+			}
+			st.DeliveryFailing = streak >= chatDeliveryFailureStreak
+		}
+		if st.DeliveryFailing {
+			st.DeliveryFailingReason = run.DeliveryReason
 		}
 	}
 }
@@ -1053,6 +1126,8 @@ func (r *AgentScheduleReconciler) warnNoReport(pass *schedulePass, sched *agentv
 		event, message = agentScheduleEventRunStoredNoReport, "run %s completed without storing its report, so it is recorded as Failed"
 	case agentScheduleCauseNoClusterInScope:
 		event, message = agentScheduleEventRunHadNoClusterInScope, "run %s stored no report because the install's scope holds no cluster; it is recorded as Failed"
+	case agentScheduleCauseScopeListingUnavailable:
+		event, message = agentScheduleEventRunScopeListingUnavailable, "run %s stored no report and its cluster listing was unavailable; it is recorded as Failed"
 	default:
 		return
 	}
@@ -1413,13 +1488,14 @@ var (
 // ProfileNotFound with no profile, CreatorPolicyMissing without the creator
 // admission policy in place, NeedsAdoption with a creator not written under
 // it (its provenance), UserLimitExceeded past the cap, and otherwise
-// admitted, which still reads UserSchedulesDeferred: the run's tier
-// is its creator's, resolved by the gateway when it fires, so no tier is
-// checked here, and the operator doesn't submit user schedules yet (the
+// admitted, which still reads UserSchedulesDeferred: a schedule with a
+// creator runs at the creator's tier, resolved by the gateway when it fires,
+// so no tier is checked here for it (a migrated one runs at its profile's
+// unattended tier, which its profile must allow), and the operator doesn't submit user schedules yet (the
 // gateway takes them since #5624's fire path). The checks before the cap make the schedule fully
 // admissible, so the cap compares it only with schedules as admissible.
 func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched *agentv1alpha1.AgentSchedule,
-	agent *agentv1alpha1.PlatformAgent, cronSched cron.Schedule) (string, string, error) {
+	agent *agentv1alpha1.PlatformAgent, cronSched cron.Schedule, pass *schedulePass) (string, string, error) {
 	self := r.operatorUsername
 	if r.OperatorUsername != nil {
 		self = r.OperatorUsername
@@ -1501,7 +1577,19 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 		creatorPolicy = func() (types.UID, error) { return policyUID, nil }
 		msg = userScheduleAdmittedMessage
 	}
-	over, err := r.beyondUserScheduleCap(ctx, sched, agent, creatorPolicy, provenancePolicy)
+	// A stamped schedule needs the creator policy itself (checked above), so
+	// a change to it re-decides the schedule anyway; a migrated one doesn't.
+	capCreatorPolicy := creatorPolicy
+	if migrated {
+		capCreatorPolicy = func() (types.UID, error) {
+			pass.capReadPolicy = true
+			return creatorPolicy()
+		}
+	}
+	over, err := r.beyondUserScheduleCap(ctx, sched, agent, capCreatorPolicy, func() (provenancePolicyInForce, error) {
+		pass.capReadPolicy = true
+		return provenancePolicy()
+	})
 	if err != nil {
 		return "", "", err
 	}

@@ -46,7 +46,8 @@
 #      migrated, at the profile's unattended tier), so an adopted schedule, which keeps the marks
 #      and names its adopter, must not be turned back into a migrated one by removing them.
 #
-# Anything else passes: a schedule without the marks is untouched. Adopting a migrated schedule,
+# Anything else passes. A schedule without the marks is held only to not gaining them or the
+# wait annotations; nothing else about it is checked. Adopting a migrated schedule,
 # to run it at a person's tier (a later change), creates a new schedule through the schedule
 # tool's confirm, carrying the marks from the one it replaces; that writer gets its own exception
 # here when it ships.
