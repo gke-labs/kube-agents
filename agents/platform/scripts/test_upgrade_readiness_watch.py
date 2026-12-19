@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -28,6 +29,21 @@ TARGET = "1.35.8-gke.1225000"
 OLDER_TARGET = "1.34.9-gke.1000000"
 ARGV_LINE_PREFIX = "ARGV = "
 HERMES_NO_AGENT_KILL_SECONDS = 3600
+
+
+# fleet_scope_targets refuses a profile worker's task that names no scope
+# render, and a worker's shell carries the variable that marks one; these
+# tests read the scope as the agent pod does, so run them without it.
+_NOT_ON_A_PROFILE_WORKER = unittest.mock.patch.dict(os.environ)
+
+
+def setUpModule():
+    _NOT_ON_A_PROFILE_WORKER.start()
+    os.environ.pop("CREDENTIAL_PROXY_TASK_TOKEN_FILE", None)
+
+
+def tearDownModule():
+    _NOT_ON_A_PROFILE_WORKER.stop()
 
 
 def member(cluster: str, status: str, target: str = TARGET, readiness: str | None = None, project: str = "p1") -> dict:

@@ -8,6 +8,7 @@ import re
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +30,21 @@ OTHER_PROJECT = "acme-dev"
 # ISO date, an exit code, and the internal terms the lines used to carry.
 CHAT_PLUMBING = re.compile(r"(?<![\w.-])/|\d{4}-\d{2}-\d{2}|\bexited? \d|upgrade readiness weekly review:|project\(s\)|finding\(s\)|completeness claim|sandbox|record")
 SCOPE = watch.fleet_scope_targets.ScopeTargets(projects=(PROJECT,), unread=(), resolved_at=None, path="fleet_scope.json", excluded=(), retiring=())
+
+
+# fleet_scope_targets refuses a profile worker's task that names no scope
+# render, and a worker's shell carries the variable that marks one; these
+# tests read the scope as the agent pod does, so run them without it.
+_NOT_ON_A_PROFILE_WORKER = unittest.mock.patch.dict(os.environ)
+
+
+def setUpModule():
+    _NOT_ON_A_PROFILE_WORKER.start()
+    os.environ.pop("CREDENTIAL_PROXY_TASK_TOKEN_FILE", None)
+
+
+def tearDownModule():
+    _NOT_ON_A_PROFILE_WORKER.stop()
 
 
 def member(cluster: str, status: str = "ready", project: str = PROJECT, **readiness) -> dict:
