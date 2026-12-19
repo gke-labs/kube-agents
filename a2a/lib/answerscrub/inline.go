@@ -873,12 +873,44 @@ func scrubMarkerTails(s string) string {
 // ScrubMarkerBracketRuns reads out, the output of Scrub or ScrubInline, for
 // this package's marker with a "]" straight after it (markerWithBracket).
 // Where a token-shaped run of letters and digits is glued onto that "]",
-// the marker takes the "]" and the run. The step changes nothing else.
+// the marker takes the "]" and the run, and any further "]" and run glued
+// on after it. Then it settles the text: with a run gone, ScrubInline can
+// read words or punctuation the run had hidden, the separator step can read
+// a pair it moved, and one scrub pass can leave a value a second pass takes,
+// so it runs ScrubInline, ScrubKeySeparatorForms and the step again until
+// nothing changes, at most markerBracketRounds times. A caller that passes
+// Scrub's output gets ScrubInline, with no seen set, on the later rounds;
+// the seen values are masked by then.
+// When it settles within the bound, its output is a fixed point of the whole
+// chain after a last scrub (ScrubInline, ScrubKeySeparatorForms, this step),
+// which both executors and the gateway's pass over a child's result (#9807)
+// run, so a record sealed over an executor's output survives that pass
+// (#9847). A text that needs more rounds stops at the bound, having masked
+// no less than any earlier round; a caller that needs a settled text runs
+// the chain once more and refuses a text it changes.
 //
 // It is a step for a text that is not scrubbed again: a caller that scrubs
 // a text, changes it and scrubs it again calls the step after its last
-// scrub only. Each byte is read a bounded number of times.
+// scrub only. Each round reads each byte a bounded number of times, and a
+// text that changes nothing costs one extra ScrubInline pass.
 func ScrubMarkerBracketRuns(out string) string {
+	out = scrubMarkerBracketRunsOnce(out)
+	for range markerBracketRounds {
+		next := scrubMarkerBracketRunsOnce(ScrubKeySeparatorForms(ScrubInline(out)))
+		if next == out {
+			break
+		}
+		out = next
+	}
+	return out
+}
+
+// markerBracketRounds bounds ScrubMarkerBracketRuns' rounds. Each round only
+// adds markers, so a text cut off at the bound masks no less than one that
+// settled; a seal over it is refused instead (#9847).
+const markerBracketRounds = 8
+
+func scrubMarkerBracketRunsOnce(out string) string {
 	var b strings.Builder
 	last := 0
 	for i := 0; i < len(out); {
@@ -887,22 +919,106 @@ func ScrubMarkerBracketRuns(out string) string {
 			break
 		}
 		bracket := i + j + len(Redacted)
-		end := bracket + 1
-		for end < len(out) && isWordByte(out[end]) {
-			end++
+		// The runs glued on after the marker, each after a "]": the chain is
+		// taken through its last token-shaped run, so a run that is not one
+		// (a short word) doesn't stop it short of a token after it.
+		end, take := bracket, -1
+		for end < len(out) && out[end] == ']' {
+			next := end + 1
+			for next < len(out) && isWordByte(out[next]) {
+				next++
+			}
+			if next == end+1 {
+				break
+			}
+			if valueTokenShaped(out[end+1 : next]) {
+				take = next
+			}
+			end = next
 		}
-		i = end
-		if !valueTokenShaped(out[bracket+1 : end]) {
+		if take < 0 {
+			i = max(end, bracket+1)
 			continue
 		}
+		end = take
+		// A run that ends in a credential key glued onto its separator
+		// (key->, key: , key=) hid that key's value from the rules: the
+		// value after the separator is taken with the run. No byte of the
+		// run is given back.
+		end = gluedKeyValueEnd(out, bracket, end)
 		b.WriteString(out[last:bracket])
 		last = end
+		i = end
 	}
 	if last == 0 {
 		return out
 	}
 	b.WriteString(out[last:])
 	return b.String()
+}
+
+// gluedKeys are the credential key words gluedKeyValueEnd reads for. A run
+// holds letters and digits only, so a key with an underscore can't end one.
+var gluedKeys = []string{"password", "passwd", "passphrase", "apikey", "secret", "token", "credential"}
+
+// gluedKeyValueEnd is where the masking of a run at out[bracket:end] ends:
+// end itself, or, when the run ends in a credential key (gluedKeys, in any
+// letter case) glued onto a separator (an arrow, a colon or an equals sign,
+// after blanks) and one unquoted token follows on the same line, the end of
+// that token. A token that is itself a key (it holds a colon or an equals
+// sign, or a separator follows it), or that a quote or a backslash cuts
+// short, is not taken, so the next pair, or another quoted value, stays for
+// the rules to read; nor is a quoted value, whose opening and closing quotes
+// a forward read can't tell apart, or a value on another line. The token has
+// no length bound, so a long word (a URL, a path) after a glued key is
+// masked whole. It reads
+// only the run's last bytes and the token, so each run costs time linear in
+// what it reads.
+func gluedKeyValueEnd(out string, bracket, end int) int {
+	key := false
+	for _, k := range gluedKeys {
+		if end-len(k) > bracket+1 && strings.EqualFold(out[end-len(k):end], k) {
+			key = true
+			break
+		}
+	}
+	if !key {
+		return end
+	}
+	i := skipBlanks(out, end)
+	n := separatorLen(out[i:])
+	if n == 0 {
+		return end
+	}
+	j := skipBlanks(out, i+n)
+	v := j
+	for v < len(out) && !strings.ContainsRune(" \t\r\n\"'`:=\\", rune(out[v])) {
+		v++
+	}
+	// A token cut short by a quote or a backslash may be part of another
+	// quoted value, whose quotes only the rules can pair: it is left alone.
+	if v == j || (v < len(out) && strings.ContainsRune("\"'`\\", rune(out[v]))) || separatorLen(out[skipBlanks(out, v):]) > 0 {
+		return end
+	}
+	return v
+}
+
+func skipBlanks(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	return i
+}
+
+// separatorLen is the length of the key/value separator at the start of s,
+// or 0: an arrow, a colon or an equals sign.
+func separatorLen(s string) int {
+	for _, sep := range []string{"->", "=>", "→", "⇒", ":", "="} {
+		if strings.HasPrefix(s, sep) {
+			return len(sep)
+		}
+	}
+	return 0
 }
 
 // scrubMarkerTailWords reads the words after a marker that ends at at, as
