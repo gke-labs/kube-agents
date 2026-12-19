@@ -125,11 +125,6 @@ var platformAgentConditionDocs = []conditionDoc{
 		Meaning: "Whether the AgentSchedule provenance admission policy (`kube-agents-agentschedule-provenance`) and its binding are in the cluster as shipped, so only the operator can mark a schedule as migrated from Hermes cron. `True`, `ProvenancePolicyInPlace`: it holds. `False`, `ProvenancePolicyMissing`: it or its binding is gone, can't be read, or differs from what ships (the message says how); while it's `False`, migrated schedules aren't admitted (they read `ProvenancePolicyMissing`). It's read fresh on each reconcile and never carried over from the last one.",
 	},
 	{
-		Type:    platformAgentConditionProvenancePolicy,
-		Written: "Always, on every reconcile",
-		Meaning: "Whether the AgentSchedule provenance admission policy (`kube-agents-agentschedule-provenance`) and its binding are in the cluster as shipped, so only the operator can mark a schedule as migrated from Hermes cron. `True`, `ProvenancePolicyInPlace`: it holds. `False`, `ProvenancePolicyMissing`: it or its binding is gone, can't be read, or differs from what ships (the message says how); while it's `False`, migrated schedules aren't admitted (they read `ProvenancePolicyMissing`). It's read fresh on each reconcile and never carried over from the last one.",
-	},
-	{
 		Type:    tierIdentityReadyConditionType,
 		Written: "While `spec.security.tierIdentity` is set (`Disabled` or `Enabled`); removed when it is unset",
 		Meaning: "Whether per-tier identity can run on this install. `False` with `PrerequisitesMissing` when this release lacks a piece it needs (the message names them, and nothing changes); `TiersWithoutPermissions` when a Tier has no `spec.permissions`; `ProbeUnavailable` or `ProbeStale` when the broker serves no current tier-identity probe results; `NoClustersProbed`, or `ClustersNotReady` naming each cluster and tier whose token mint or allowed read failed. `True` with `ReadyNotEnabled` when every cluster and tier passed and the switch is `Disabled`, or `Ready` when it is `Enabled`. With `Enabled`, the switch takes effect the first time this is `True` (`status.tierIdentity.activatedGeneration`) and then stays on: a later `False` says so, and the broker and kube-proxy refuse commands on the clusters and tiers it names.",
