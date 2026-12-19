@@ -254,7 +254,7 @@ The Helm chart on its own is the one path that never installs cert-manager: a ch
 ```bash
 helm repo add jetstack https://charts.jetstack.io
 helm repo update
-helm install cert-manager jetstack/cert-manager --version v1.21.3 \
+helm install cert-manager jetstack/cert-manager --version v1.21.4 \
   --namespace cert-manager \
   --create-namespace \
   --set crds.enabled=true
@@ -269,7 +269,7 @@ Autopilot blocks leader-election Leases in `kube-system`. Move them to the `cert
 ```bash
 helm repo add jetstack https://charts.jetstack.io
 helm repo update
-helm install cert-manager jetstack/cert-manager --version v1.21.3 \
+helm install cert-manager jetstack/cert-manager --version v1.21.4 \
   --namespace cert-manager \
   --create-namespace \
   --set crds.enabled=true \
@@ -281,7 +281,7 @@ helm install cert-manager jetstack/cert-manager --version v1.21.3 \
 If Helm isn't available:
 
 ```bash
-kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml
+kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.4/cert-manager.yaml
 ```
 
 The manifest cannot move the leader-election Leases: it writes them to `kube-system` and has no RBAC for another namespace. On Autopilot, patch the controller and cainjector deployments to append `--leader-elect=false` instead. Because argument indices vary by cert-manager version, verify the arg list before patching — a positional JSON patch (`/args/1`) will silently corrupt an unexpected version.
