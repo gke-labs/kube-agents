@@ -919,27 +919,29 @@ func scrubMarkerBracketRunsOnce(out string) string {
 			break
 		}
 		bracket := i + j + len(Redacted)
-		end := bracket + 1
-		for end < len(out) && isWordByte(out[end]) {
-			end++
-		}
-		i = end
-		if !valueTokenShaped(out[bracket+1 : end]) {
-			continue
-		}
-		b.WriteString(out[last:bracket])
-		// With the run gone, a "]" and another run after it are glued onto
-		// the same marker: take them too, so a chain settles in one round.
+		// The runs glued on after the marker, each after a "]": the chain is
+		// taken through its last token-shaped run, so a run that is not one
+		// (a short word) doesn't stop it short of a token after it.
+		end, take := bracket, -1
 		for end < len(out) && out[end] == ']' {
 			next := end + 1
 			for next < len(out) && isWordByte(out[next]) {
 				next++
 			}
-			if !valueTokenShaped(out[end+1 : next]) {
+			if next == end+1 {
 				break
+			}
+			if valueTokenShaped(out[end+1 : next]) {
+				take = next
 			}
 			end = next
 		}
+		if take < 0 {
+			i = max(end, bracket+1)
+			continue
+		}
+		end = take
+		b.WriteString(out[last:bracket])
 		last = end
 		i = end
 	}
