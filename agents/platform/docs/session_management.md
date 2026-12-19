@@ -226,9 +226,12 @@ kind fails closed against one. A kind goes on the list only when the dispatch ac
 ### The triage gate: `POST /v1/triage-gate`
 
 A watcher that submits the triage task itself, under its own bus principal, asks this route
-instead of `/sessions/{id}/inject`. Nothing calls it yet. A watcher uses it only when `/healthz`
-lists `triage-gate` under `features` and it is switched on to submit; otherwise it keeps the
-inject, whose answer and triage start are unchanged.
+instead of `/sessions/{id}/inject`. The event watcher and the drift detector use it only when
+`TRIAGE_SUBMIT` is `true` in their environment (the operator renders it with
+`spec.harness.tuning.triage.watcherSubmit`) and `/healthz` lists `triage-gate` under `features`;
+otherwise they keep the inject, whose answer and triage start are unchanged. The event watcher reads
+`/healthz` before each gate call. The drift detector reads it at start, and again if the route
+answers `404`, when it sends that record by the inject.
 
 The request is the inject body with `session_id` beside it, and `X-Watcher-Features` has to list
 `submit-triage`. The bearer is the same `SESSION_KV_API_KEY`, so the route gives a caller nothing
@@ -268,6 +271,14 @@ then gets one of two answers:
 
 The match is on the event's workload as the fold names it, or the object's own name, with its
 cluster, namespace, kind and severity. For drift it is the `insert_id`.
+
+On an `allow` the watcher builds the task from the event it observed: a prompt of the event's own
+facts, the `triage` profile, the event's project, cluster and location as parameters, and the key
+`<source>/<kind>/<session_id>` under the answer's session, so a replayed allow is the same run. The
+result goes into the alert's thread only when the answer names the thread's platform and chat as
+well as its `thread_id`, and the gateway holds it. Otherwise it goes to the home channel, or stays
+local on a headless install. It submits on the gateway's trigger ingress, retrying an `unavailable`
+refusal or a lost reply up to three times under the same key.
 
 The watcher then reports one of two things:
 

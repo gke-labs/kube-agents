@@ -717,6 +717,24 @@ The same reply's `features` is read too, and does not gate the start: without `d
 backlog records are sent as cards ([The backlog](#the-backlog)), and without `drift-own-release`
 beside it no write is marked as the install's own ([The install's own release](#the-installs-own-release)).
 
+## The triage gate
+
+With `TRIAGE_SUBMIT=true` and `triage-gate` on the store's `features`, a live record goes to the
+store's `POST /v1/triage-gate` instead of the inject
+([session_management.md](../../../agents/platform/docs/session_management.md#the-triage-gate-post-v1triage-gate)).
+Backlog records keep their own route. On an `allow`, the detector submits the record's triage run
+itself, as the `drift-detector` source, on the A2A gateway's trigger ingress. Then it tells the
+store the task id, or hands the row back to the store's own triage start when the gateway refuses.
+The prompt is built from this binary's payload alone.
+
+The gate call has a 10-second bound of its own rather than `perRecordInjectBudget`, because the
+store may spend 8 seconds posting the alert. A `5xx` or a transport fault is retried once with the
+same payload, so the store matches the retry to the first call's row by `insert_id`. A `400` and
+"still deciding" are not retried: a row the store has already admitted is started by its own
+15-minute expiry. The submission runs off the batch's goroutine and spends none of its join budget.
+A `404` from the route means the store was rolled back under a running detector: `/healthz` is read
+again and the record is sent by the inject.
+
 ## The backlog
 
 A record that reached the detector late is backlog. The subscriber marks it (`subscriber.backlog`)
