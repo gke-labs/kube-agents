@@ -323,6 +323,13 @@ const (
 	// without it would mean an install that flips next pulls an image no
 	// operator input can redirect.
 	a2aWorkerImageEnvVar = "A2A_WORKER_IMAGE"
+	// a2aRoomPVCSizeEnvVar enables opt-in per-room ReadWriteOnce PVCs mounted
+	// at /room on multi-thread room surfaces (Slack, Google Chat, Teams).
+	// ReadWriteOnce assumes at most one active session pod per room;
+	// concurrent live threads in the same room on multi-node clusters can
+	// stall on Multi-Attach until single-pod-per-room routing or RWX storage
+	// lands.
+	a2aRoomPVCSizeEnvVar = "A2A_ROOM_PVC_SIZE"
 	// a2aSessionHarnessEnvVar carries spec.harness.sessionWorker.type to
 	// the gateway (a2a/gateway/config.go reads it).
 	a2aSessionHarnessEnvVar = "A2A_SESSION_HARNESS"
@@ -7412,6 +7419,16 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 			Verbs:         []string{"get"},
 		})
 	}
+	// Per-room /room storage (a2a/gateway/room_pvc.go, ensureRoomPVC) only
+	// calls Create on persistentvolumeclaims and handles AlreadyExists, so
+	// create is the only verb the gateway Role needs.
+	if a2aRoomPVCSize() != "" {
+		role.Rules = append(role.Rules, rbacv1.PolicyRule{
+			APIGroups: []string{""},
+			Resources: []string{"persistentvolumeclaims"},
+			Verbs:     []string{"create"},
+		})
+	}
 	return role
 }
 
@@ -7848,6 +7865,22 @@ func a2aGatewayProxyEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 		out = append(out, ev)
 	}
 	return out
+}
+
+// a2aRoomPVCSize returns the configured A2A_ROOM_PVC_SIZE when it is a
+// positive Kubernetes quantity, or "" (logging the reason on an invalid value)
+// so a typo on the operator never forwards a crash-looping value to gateways.
+func a2aRoomPVCSize() string {
+	raw := strings.TrimSpace(os.Getenv(a2aRoomPVCSizeEnvVar))
+	if raw == "" {
+		return ""
+	}
+	qty, err := resource.ParseQuantity(raw)
+	if err != nil || qty.Sign() <= 0 {
+		logf.Log.WithName("a2a-room-pvc").Info("ignoring invalid A2A_ROOM_PVC_SIZE; expected a positive Kubernetes quantity", "value", raw, "err", err)
+		return ""
+	}
+	return raw
 }
 
 // buildA2AGatewayDeployment renders the A2A gateway (the chatops gateway of
@@ -8319,6 +8352,9 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	env = append(env, tierIdentityEnv(agent)...)
 	env = append(env, clusterViewEnv...)
 	env = append(env, a2aTargetAllowlistEnv(agent)...)
+	if roomPVCSize := a2aRoomPVCSize(); roomPVCSize != "" {
+		env = append(env, corev1.EnvVar{Name: a2aRoomPVCSizeEnvVar, Value: roomPVCSize})
+	}
 	env = append(env, a2aTierMembershipEnv(agent)...)
 	if scopePublisherRendered(agent) {
 		env = append(env, corev1.EnvVar{Name: a2aResolvedScopeConfigMapEnvVar, Value: scopeResolvedConfigMapName(agent)},

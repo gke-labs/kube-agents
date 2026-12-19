@@ -457,6 +457,13 @@ func (s *podSpawner) resolveOwner(ctx context.Context) error {
 // on the agent side is two narrower principals, neither of them reachable
 // from a session pod.
 func (s *podSpawner) Spawn(ctx context.Context, rec *SessionRecord, taskID, primer string, originSeq uint64) (string, error) {
+	if s.cfg.RoomPVCSize != "" && rec != nil && rec.Key != "" {
+		if roomKey, ok := roomKeyForConversation(rec.Key); ok {
+			if _, err := s.ensureRoomPVC(ctx, roomKey); err != nil {
+				return "", err
+			}
+		}
+	}
 	created, err := s.client.CoreV1().Pods(s.cfg.Namespace).Create(ctx, s.sessionPodSpec(rec, taskID, primer, originSeq, false), metav1.CreateOptions{})
 	if err != nil {
 		// AlreadyExists included: session names are minted per incarnation,
@@ -741,6 +748,7 @@ func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, o
 		}
 		c.Env = append(c.Env, corev1.EnvVar{Name: envHarnessUnisolated, Value: ""})
 	}
+	s.attachRoomPVC(pod, rec, warm)
 	if s.cfg.SessionClusterView {
 		c := &pod.Spec.Containers[0]
 		c.Env = append(c.Env,

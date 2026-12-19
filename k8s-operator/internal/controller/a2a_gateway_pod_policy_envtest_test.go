@@ -417,6 +417,41 @@ func TestTheGatewayPodPolicyHoldsGatewayPodsToTheSessionShape(t *testing.T) {
 	if err := other.Create(ctx, asOther); err == nil || !strings.Contains(err.Error(), "api-key of other-inference-key-a2a-session") {
 		t.Errorf("another gateway reading %s: %v, want refused for other-inference-key-a2a-session", gatewaySessionKeySecret, err)
 	}
+	// Room PVCs follow the requester's name too: another install's gateway may
+	// not mount this install's `<agent>-room-*` PVC.
+	otherRoomPVC := sessionPod("other-room-pvc", func(p *corev1.Pod) {
+		p.Spec.ServiceAccountName = "other-a2a-session"
+		withSessionKey(func(s *corev1.SecretKeySelector) { s.Name = "other-inference-key-a2a-session" })(p)
+		p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{
+			Name: "room",
+			VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+					ClaimName: gatewayPodPolicyAgent + "-room-0123456789ab",
+				},
+			},
+		})
+	})
+	if err := other.Create(ctx, otherRoomPVC); err == nil || !strings.Contains(err.Error(), "other-room-<12 hex>") {
+		t.Errorf("another gateway mounting %s-room PVC: %v, want refused for other-room-<12 hex>", gatewayPodPolicyAgent, err)
+	}
+	// Exact <agent>-room-<12 hex> shape: agent `pa` cannot mount another
+	// install `pa-room-prod`'s PVCs (`pa-room-prod-data` or
+	// `pa-room-prod-room-<12 hex>`).
+	for _, badClaim := range []string{gatewayPodPolicyAgent + "-room-prod-data", gatewayPodPolicyAgent + "-room-prod-room-0123456789ab"} {
+		badPod := sessionPod("bad-room-"+badClaim, func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{
+				Name: "room",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+						ClaimName: badClaim,
+					},
+				},
+			})
+		})
+		if err := gateway.Create(ctx, badPod); err == nil || !strings.Contains(err.Error(), gatewayPodPolicyAgent+"-room-<12 hex>") {
+			t.Errorf("gateway mounting %s: %v, want refused for %s-room-<12 hex>", badClaim, err, gatewayPodPolicyAgent)
+		}
+	}
 
 	// Not selected: the same out-of-shape pod from an identity that is not a gateway.
 	if err := admin.Create(ctx, sessionPod("admin", func(p *corev1.Pod) { p.Spec.ServiceAccountName = gatewayPodPolicyAgent })); err != nil {

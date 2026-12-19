@@ -134,6 +134,12 @@ const (
 // envSlackHomeChannel carries the Slack home channel's id the chat.notify
 // route posts to; the operator renders it from slack.homeChannel.
 const envSlackHomeChannel = "A2A_SLACK_HOME_CHANNEL"
+// envRoomPVCSize enables opt-in per-room ReadWriteOnce PVCs mounted at
+// /room on multi-thread room surfaces (Slack, Google Chat, Teams). ReadWriteOnce
+// assumes at most one active session pod per room; concurrent live threads in
+// the same room on multi-node clusters can stall on Multi-Attach until
+// single-pod-per-room routing or RWX storage lands.
+const envRoomPVCSize = "A2A_ROOM_PVC_SIZE"
 
 // envSessionRuntimeClass names the RuntimeClass every spawned session pod runs
 // under (Config.SessionRuntimeClass).
@@ -1091,6 +1097,12 @@ type Config struct {
 	// count tells people about a wait that is not there. FromEnv refuses a
 	// value under 1.
 	BusyNoticeAt int
+
+	// RoomPVCSize enables per-room persistent storage for spawned session pods
+	// when set to a positive Kubernetes storage quantity (A2A_ROOM_PVC_SIZE,
+	// e.g. "1Gi"). Each room gets a ReadWriteOnce PVC mounted at /room
+	// (A2A_ROOM_DIR=/room) without altering $HOME or the ephemeral /scratch dir.
+	RoomPVCSize string
 }
 
 // Backends lists every REAL chat backend this config arms, in backendArms'
@@ -1241,6 +1253,7 @@ func FromEnv() (*Config, error) {
 		WorkerImage:         envOr("A2A_WORKER_IMAGE", defaultWorkerRepository+":"+defaultWorkerTag),
 		SessionHarness:      os.Getenv(envSessionHarness),
 		SessionRuntimeClass: strings.TrimSpace(os.Getenv(envSessionRuntimeClass)),
+		RoomPVCSize:         strings.TrimSpace(os.Getenv(envRoomPVCSize)),
 
 		SessionServiceAccount:  os.Getenv("A2A_SESSION_SERVICE_ACCOUNT"),
 		StrictEventsWriter:     os.Getenv("A2A_STRICT_EVENTS_WRITER") == "true",
@@ -1486,6 +1499,12 @@ func FromEnv() (*Config, error) {
 	// bridge-only install.
 	if cfg.SpawnSessions && cfg.SessionServiceAccount == "" {
 		return nil, fmt.Errorf("A2A_SESSION_SERVICE_ACCOUNT is required when A2A_SPAWN_SESSIONS is true; session pods authenticate to the bus as it, and there is no safe default")
+	}
+	if cfg.RoomPVCSize != "" {
+		qty, err := resource.ParseQuantity(cfg.RoomPVCSize)
+		if err != nil || qty.Sign() <= 0 {
+			return nil, fmt.Errorf("%s %q: need a positive Kubernetes storage quantity (e.g. 1Gi)", envRoomPVCSize, cfg.RoomPVCSize)
+		}
 	}
 	cfg.defaultCapabilityCeiling()
 	// Validated at boot rather than at mint: a bad tier or scope would

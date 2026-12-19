@@ -26,7 +26,7 @@ var sessionPodFixture = filepath.Join("..", "..", "k8s-operator", "internal", "c
 
 // TestSpawnedSessionPodsMatchTheAdmissionFixture spawns the session pod in
 // each shape Spawn has (plain, with the bus CA, reused for its conversation,
-// with the cluster view, with a named harness, under gVisor) and the warm
+// with the cluster view, with a named harness, under gVisor, with a room PVC) and the warm
 // pool's (SpawnWarm) under the namespace and account names the envtest uses,
 // and compares them with the fixture. Run with -update-session-pods to rewrite
 // it, then run the operator's TestTheGatewayPodPolicy envtest.
@@ -57,6 +57,10 @@ func TestSpawnedSessionPodsMatchTheAdmissionFixture(t *testing.T) {
 		}},
 		{"harness", func(c *Config, _ *SessionRecord) { c.SessionHarness = "core-agent" }},
 		{"gvisor", func(c *Config, _ *SessionRecord) { c.SessionRuntimeClass = gvisorRuntimeClass }},
+		{"room-pvc", func(c *Config, rec *SessionRecord) {
+			c.RoomPVCSize = "1Gi"
+			rec.Key = "slack:C01OPS001/1700000000.000100"
+		}},
 	}
 	var pods []corev1.Pod
 	for _, shape := range shapes {

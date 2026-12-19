@@ -27,9 +27,9 @@
 #
 #   1. The pod runs as `<name>-a2a-session`, the session ServiceAccount, which holds no RBAC.
 #   2. automountServiceAccountToken is set and false, so no default-audience token is mounted.
-#   3. Volumes are emptyDir, downwardAPI, configMap or projected only, and a projected volume holds
-#      only serviceAccountToken, downwardAPI and configMap sources. No Secret, hostPath, PVC or
-#      other source.
+#   3. Volumes are emptyDir, downwardAPI, configMap, projected (holding only serviceAccountToken,
+#      downwardAPI and configMap sources), or a persistentVolumeClaim named `room` whose
+#      claimName matches `<name>-room-<12 hex>`. No Secret, hostPath or other source.
 #   4. Every projected ServiceAccount token names an audience, and the audience is the bus's
 #      (`a2a-bus`) or the credential broker's session audience. A token with no audience would be
 #      valid against the API server.
@@ -161,10 +161,15 @@ spec:
     - expression: >-
         variables.volumes.all(v,
           has(v.emptyDir) || has(v.downwardAPI) || has(v.configMap) ||
+          (has(v.persistentVolumeClaim) && v.name == 'room' &&
+            has(v.persistentVolumeClaim.claimName) &&
+            size(v.persistentVolumeClaim.claimName) == size(variables.agent) + 18 &&
+            v.persistentVolumeClaim.claimName.startsWith(variables.agent + '-room-') &&
+            v.persistentVolumeClaim.claimName.substring(size(variables.agent) + 6).matches('^[0-9a-f]{12}$')) ||
           (has(v.projected) &&
             (!has(v.projected.sources) ||
              v.projected.sources.all(s, has(s.serviceAccountToken) || has(s.downwardAPI) || has(s.configMap)))))
-      message: "a pod the A2A gateway creates may mount only emptyDir, downwardAPI, configMap and projected (token, downwardAPI, configMap) volumes"
+      messageExpression: "'a pod the A2A gateway creates may mount only emptyDir, downwardAPI, configMap, room persistentVolumeClaim (' + variables.agent + '-room-<12 hex>) and projected (token, downwardAPI, configMap) volumes'"
       reason: Forbidden
     - expression: >-
         variables.volumes.all(v,
