@@ -794,7 +794,10 @@ class _LifecycleBase(unittest.TestCase):
         # otherwise; each run's argv goes to FAKE_PRERECORD_CALLS when set.
         self.prerecord = self.tmp / "prerecord_check.py"
         self.prerecord.write_text(textwrap.dedent("""\
-            import os, sys
+            import os, shutil, sys
+            seen = os.environ.get("FAKE_PRERECORD_HELM")
+            if seen:
+                open(seen, "w").write(shutil.which("helm") or "")
             calls = os.environ.get("FAKE_PRERECORD_CALLS")
             if calls:
                 open(calls, "a").write(" ".join(sys.argv[1:]) + "\\n")
@@ -822,9 +825,12 @@ class _LifecycleBase(unittest.TestCase):
         functions = "".join(lift_function(n, text, _CI_ENV) for n in (
             *_RESOLVE, *_PRESUBMIT_CASES, "_replay_shadow_deployed_env", "_replay_shadow_deployed_mode", "_replay_shadow_deployed_kind",
             "_replay_checkout_commit", "_replay_lane_commit_source",
-            "_replay_prerecord_check",
+            "_replay_prerecord_check", "replay_preclaim_check",
             "start_replay_shadow_collector", "signal_replay_shadow_collector", "wait_replay_shadow_collector"))
-        return ("set -euo pipefail\n" + constants + f"REPLAY_SHADOW_COLLECTOR_SCRIPT={str(self.fake)!r}\n"
+        # ensure_helm stands in for ci-env.sh's: it fetches nothing, and puts
+        # FAKE_HELM_DIR on PATH when a test names one.
+        ensure_helm = 'ensure_helm() { [ -z "${FAKE_HELM_DIR:-}" ] || export PATH="$FAKE_HELM_DIR:$PATH"; }\n'
+        return ("set -euo pipefail\n" + constants + ensure_helm + f"REPLAY_SHADOW_COLLECTOR_SCRIPT={str(self.fake)!r}\n"
                 + f"REPLAY_PRERECORD_CHECK_SCRIPT={str(self.prerecord)!r}\nREPLAY_PRERECORD_VERIFIER=/v.py\n"
                 + 'REPLAY_SHADOW_COLLECTOR_PID=""\n' + functions + body)
 
@@ -1054,6 +1060,23 @@ class ModeCollectorTest(_LifecycleBase):
         self.assertTrue(flags["--report"].endswith("/replay-prerecord-check.json"))
         # Its own budget ends before the outer bound, so it writes its report first.
         self.assertEqual(flags["--deadline-seconds"], "165")
+
+    def test_the_pre_record_check_runs_with_helm_on_its_path(self):
+        # hack/ci-eval-pr.sh never put helm on PATH, so the answer-path check
+        # read every night as "No such file or directory: 'helm'" (#9151).
+        helm_dir = self.tmp / "helm-bin"
+        helm_dir.mkdir()
+        (helm_dir / "helm").write_text("#!/bin/sh\nexit 0\n")
+        (helm_dir / "helm").chmod(0o755)
+        seen = self.tmp / "prerecord-helm"
+        self._start(FAKE_GCLOUD_ACCOUNT=_RECORDER, FAKE_DEPLOYED="record", FAKE_HELM_DIR=str(helm_dir),
+                    FAKE_PRERECORD_HELM=str(seen))
+        self._argv_pairs()
+        self.assertEqual(seen.read_text(), str(helm_dir / "helm"))
+
+    def test_ci_env_defines_the_helm_the_check_asks_for(self):
+        # The stand-in above replaces ci-env.sh's ensure_helm; this holds the name it stands in for.
+        self.assertIn("\nensure_helm() {", _CI_ENV.read_text())
 
     def test_only_a_recording_night_runs_the_pre_record_check(self):
         calls = self.tmp / "prerecord-calls"
@@ -2671,6 +2694,98 @@ class JobKindsAgreeTest(unittest.TestCase):
             with self.subTest(where=where):
                 self.assertEqual(kinds, expected)
 
+
+
+class PrerecordScopeTest(_LifecycleBase):
+    """I-871: the re-record enforces eight checks after its deploy, and runs IAM before it claims."""
+
+    def _call(self, body, **overrides):
+        self.artifacts.mkdir(parents=True, exist_ok=True)
+        calls = self.tmp / "prerecord-calls"
+        proc = self._run(body + '\necho "rc=$rc"\n', FAKE_PRERECORD_CALLS=str(calls), PROJECT_ID="p", **overrides)
+        argv = calls.read_text().split() if calls.exists() else []
+        return proc, dict(zip(argv[::2], argv[1::2])), argv
+
+    def test_the_re_record_enforces_the_eight_that_reach_the_answer_path_after_its_deploy(self):
+        proc, flags, _ = self._call('rc=0; _replay_prerecord_check kubeagents-system "$ARTIFACTS" || rc=$?',
+                                    EVAL_REPLAY_RERECORD="true")
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertEqual(flags["--checks"].split(","), [
+            "check_webhooks", "check_kube_dns", "check_namespace", "check_daemonsets", "check_host_pods",
+            "check_controller_templates", "check_dns_zones", "check_answer_path"])
+        self.assertNotIn("--enforce", flags, "every check it runs counts")
+
+    def test_the_nightly_runs_every_check_as_before(self):
+        proc, _, argv = self._call('rc=0; _replay_prerecord_check kubeagents-system "$ARTIFACTS" || rc=$?')
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertNotIn("--checks", argv)
+        self.assertNotIn("--enforce", argv)
+
+    def test_the_pre_claim_check_runs_iam_report_only(self):
+        proc, flags, _ = self._call('rc=0; replay_preclaim_check kubeagents-system "$ARTIFACTS" || rc=$?',
+                                    EVAL_REPLAY_RERECORD="true")
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertEqual(flags["--checks"].split(","), ["check_iam"])
+        self.assertEqual(flags["--enforce"], "none")
+        # Without the verifier the IAM check reads nothing and passes, so the claim would follow a check that
+        # checked nothing.
+        self.assertEqual(flags["--verifier"], "/v.py")
+        self.assertTrue(flags["--report"].endswith("/replay-preclaim-check.json"))
+
+    def test_a_pre_claim_check_that_cannot_run_returns_non_zero(self):
+        # --enforce none: a finding never fails it, so any non-zero exit is the check failing to run (1 a crash,
+        # 2 its own budget running out, 124 the outer timeout), and the periodic gives the project back before it
+        # claims.
+        for code in ("1", "2", "124"):
+            with self.subTest(code=code):
+                proc, _, _ = self._call('rc=0; replay_preclaim_check kubeagents-system "$ARTIFACTS" || rc=$?',
+                                        EVAL_REPLAY_RERECORD="true", FAKE_PRERECORD_EXIT=code)
+                self.assertIn("rc=1", proc.stdout, proc.stderr)
+                self.assertIn("goes back without a claim", proc.stderr)
+
+    def _preclaim_script(self, **env):
+        # The script itself, beside a stand-in ci-env.sh that records the call it makes.
+        d = self.tmp / "preclaim"
+        d.mkdir(exist_ok=True)
+        shutil.copy(_ROOT / "hack" / "ci-replay-preclaim-check.sh", d / "ci-replay-preclaim-check.sh")
+        calls = d / "calls"
+        calls.unlink(missing_ok=True)
+        (d / "ci-env.sh").write_text(
+            "dump_prow_artifacts_on_failure() { [ $? -eq 0 ] || echo trap >> \"$PRECLAIM_CALLS\"; }\n"
+            "get_cluster_credentials() { echo \"creds $*\" >> \"$PRECLAIM_CALLS\"; }\n"
+            "replay_preclaim_check() { echo \"check $*\" >> \"$PRECLAIM_CALLS\"; return \"${FAKE_PRECLAIM_RC:-0}\"; }\n")
+        env.setdefault("ARTIFACTS", str(self.artifacts))
+        env = {k: v for k, v in env.items() if v is not None}
+        proc = subprocess.run([shutil.which("bash"), str(d / "ci-replay-preclaim-check.sh")], capture_output=True,
+                              text=True, stdin=subprocess.DEVNULL, timeout=_WAIT_SECONDS,
+                              env=_env(PRECLAIM_CALLS=str(calls), **env))
+        return proc, calls.read_text().splitlines() if calls.exists() else []
+
+    def test_the_pre_claim_script_runs_only_in_the_re_record_and_runs_the_check(self):
+        for value in ("", "false"):
+            with self.subTest(EVAL_REPLAY_RERECORD=value):
+                proc, calls = self._preclaim_script(EVAL_REPLAY_RERECORD=value)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertFalse([c for c in calls if c.startswith("check")], calls)
+        proc, calls = self._preclaim_script(EVAL_REPLAY_RERECORD="true", TARGET_NAMESPACE="ns")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls, [f"check ns {self.artifacts}"], "one check, and no cluster credentials fetched")
+        # The defaults the periodic relies on: it sets neither TARGET_NAMESPACE nor ARTIFACTS for this step.
+        proc, calls = self._preclaim_script(EVAL_REPLAY_RERECORD="true", TARGET_NAMESPACE=None, ARTIFACTS=None)
+        self.assertEqual(calls, ["check kubeagents-system /tmp/artifacts"], proc.stderr)
+        proc, calls = self._preclaim_script(EVAL_REPLAY_RERECORD="true", FAKE_PRECLAIM_RC="1")
+        self.assertNotEqual(proc.returncode, 0, "a check that could not run stops the periodic before it claims")
+        self.assertIn("trap", calls, "a failed step still dumps its diagnostics")
+
+    def test_the_pre_claim_and_post_deploy_sets_split_all_nine_checks(self):
+        sys.path.insert(0, str(_ROOT / "hack" / "replay-proxy"))
+        import prerecord_check
+        text = _CI_ENV.read_text()
+        before = re.search(r'^readonly REPLAY_PRECLAIM_CHECKS="([^"]+)"', text, re.MULTILINE).group(1).split(",")
+        after = re.search(r'^readonly REPLAY_RERECORD_POSTDEPLOY_CHECKS="([^"]+)"', text, re.MULTILINE).group(1).split(",")
+        self.assertEqual(sorted(before + after), sorted(prerecord_check.CHECK_NAMES), "each check runs once")
+        # Only IAM, reach during the run rather than state on the answer path, is report-only.
+        self.assertEqual(before, ["check_iam"])
 
 if __name__ == "__main__":
     unittest.main()

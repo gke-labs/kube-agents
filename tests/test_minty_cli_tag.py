@@ -51,7 +51,7 @@ _CLONE_START = re.compile(
 # end of a Markdown code span.
 _COMMAND_END = re.compile(r"&&|\|\||[;|\n`]")
 # Upstream's repository, over https, ssh or as gh names it, and not a fork whose name starts the same.
-_HOST = r"(?<![\w.-])github\.com(?::\d+)?[:/]"
+_HOST = r"(?<![\w.-])(?:www\.)?github\.com(?::\d+)?[:/]"
 _UPSTREAM = re.compile(rf"(?i)(?:^|{_HOST})abcxyz/github-token-minter(?:\.git)?/?$")
 # Upstream's address, or install.sh's variable, anywhere on a line that clones: each must be in a clone read
 # above, or the line is a clone this test cannot read, and is reported.
@@ -176,8 +176,12 @@ class MintyCliTagTest(unittest.TestCase):
                 self.assertNotIn(None, tags, f"{name} clones upstream with no tag")
                 self.assertEqual(set(tags), {self.tag})
 
-    def test_no_other_text_file_clones_upstream(self) -> None:
-        """A new procedure that clones upstream joins the list, so it is held too."""
+    def test_no_other_markdown_shell_terraform_yaml_make_or_docker_file_clones_upstream(self) -> None:
+        """A new procedure that clones upstream joins the list, so it is held too.
+
+        The scan reads Markdown and MDX, shell scripts, Terraform, YAML, Makefiles and Dockerfiles: the kinds a
+        procedure is written in. Other files (Python, JSON, templates) are not read; the tests here carry example
+        clones of their own."""
         known = {*_CLONING_FILES, "install.sh"}
         others = []
         for pattern in ("*.md", "*.mdx", "*.sh", "*.tf", "*.yaml", "*.yml", "Makefile", "Dockerfile*"):
@@ -196,6 +200,7 @@ class MintyCliTagTest(unittest.TestCase):
         self.assertEqual(clone_tags("git clone --branch v1 https://github.com/example/other.git"), [])
         self.assertEqual(clone_tags("git clone --branch v1 https://github.com/abcxyz/github-token-minter-fork.git"), [])
         self.assertEqual(clone_tags("git clone --branch v1 https://evilgithub.com/abcxyz/github-token-minter.git"), [])
+        self.assertEqual(clone_tags("git clone --branch v1 https://evilwww.github.com/abcxyz/github-token-minter.git"), [])
 
     def test_the_clone_pattern_takes_linear_time(self) -> None:
         """A long run of options that is not a clone: the pattern before the fix took about four times longer for each
@@ -230,6 +235,7 @@ class MintyCliTagTest(unittest.TestCase):
             (f"echo \"git clone -b'v2.7.0' {url} dir\"", "v2.7.0"),
             ("git clone -b v2.7.0 ssh://git@github.com:22/abcxyz/github-token-minter.git", "v2.7.0"),
             ("git clone -b v2.7.0 https://GitHub.com/abcxyz/github-token-minter", "v2.7.0"),
+            ("git clone -b v2.7.0 https://www.github.com/abcxyz/github-token-minter.git", "v2.7.0"),
             # Forms this test does not read: the address is still on a line that clones, so it counts with no tag.
             (f'git clone --branch "$(cat tag | tr -d x)" {url}', None),
             (f'git -C "/tmp/my dir" clone -b v2.7.0 {url}', None),

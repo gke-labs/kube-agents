@@ -1557,11 +1557,13 @@ type fakeSpawner struct {
 	uidReads []string
 	// warm is what WarmPods lists; warmSpawns records SpawnWarm's names,
 	// each added to warm as a pod not yet Ready; warmSpawnErr fails
-	// SpawnWarm and warmErr fails WarmPods.
+	// SpawnWarm and warmErr fails WarmPods. warmLists counts WarmPods
+	// calls: one per pool pass, and one per claim tried.
 	warm         []warmPod
 	warmSpawns   []string
 	warmSpawnErr error
 	warmErr      error
+	warmLists    int
 	// liveSpawns makes each spawn count in live, as the pod it creates
 	// would in the cluster, and maxLive the most live has been since; the
 	// session-cap line's tests free a slot by lowering live.

@@ -80,22 +80,41 @@ PROPOSAL_STATE_UNREAD_CODE = "PROPOSAL_STATE_UNREAD"
 # in one request. A request asks one shape.
 BATCH_ISSUES_UPDATED = "issues-updated"
 BATCH_ISSUES_LABELLED = "issues-labelled"
+BATCH_ISSUES_UNLABELLED = "issues-unlabelled"
 BATCH_PROPOSALS_OPEN = "proposals-open"
 BATCH_HEAD_REVISION = "head-revision"
 BATCH_SHAPES: tuple[str, ...] = (
     BATCH_ISSUES_UPDATED,
     BATCH_ISSUES_LABELLED,
+    BATCH_ISSUES_UNLABELLED,
     BATCH_PROPOSALS_OPEN,
     BATCH_HEAD_REVISION,
 )
 # The shapes that list issues, which a forge with no issue tracker refuses.
-BATCH_ISSUE_SHAPES = frozenset({BATCH_ISSUES_UPDATED, BATCH_ISSUES_LABELLED})
+BATCH_ISSUE_SHAPES = frozenset({BATCH_ISSUES_UPDATED, BATCH_ISSUES_LABELLED, BATCH_ISSUES_UNLABELLED})
+# The shapes that only a combined request answers: no forge has a
+# per-repository call for them (`Forge.batch_rows` refuses), so a forge with
+# no size for one refuses the shape.
+BATCH_COMBINED_SHAPES = frozenset({BATCH_ISSUES_UNLABELLED})
 # The key a repository's rows are under, by shape. `head-revision` has no rows.
 BATCH_ROWS_KEY = {
     BATCH_ISSUES_UPDATED: "issues",
     BATCH_ISSUES_LABELLED: "issues",
+    BATCH_ISSUES_UNLABELLED: "issues",
     BATCH_PROPOSALS_OPEN: "proposals",
 }
+# `issues-unlabelled` names the labels in this field, as `issue-list` does:
+# open issues that carry none of them. At most this many names, each at most
+# this many characters (the longest label title a forge here stores).
+BATCH_EXCLUDE_LABELS_FIELD = "excludeLabels"
+BATCH_EXCLUDE_LABELS_MAX = 10
+BATCH_LABEL_LENGTH_MAX = 255
+# The refusal when a forge's combined request does not take a shape's filter,
+# as an older self-managed instance does not: the whole request, with a code
+# of its own, so a caller can tell it from a rate limit or a refused
+# credential and read the repositories one by one.
+BATCH_FILTER_UNSUPPORTED_CODE = "FORGE_FILTER_UNSUPPORTED"
+BATCH_FILTER_UNSUPPORTED_STATUS = 501
 # The fields of a row. A subset of what the single-repository listings carry
 # under the same names, so that a combined request stays small.
 BATCH_ROW_FIELDS = {
@@ -109,6 +128,21 @@ BATCH_ROWS_MAX = 20
 # How `since` is handed to a forge: UTC, to the second.
 BATCH_SINCE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 BATCH_VERB = "batch-list"
+# A repository's answer when the forge has none for it: `{"missing": true}`,
+# with no rows and no revision. The forge says the same for a repository that
+# is gone and for one the credential cannot read, so this does not say which.
+BATCH_MISSING = "missing"
+# The refusals of a per-repository call that are that answer: the forge's
+# not-found and forbidden (`errors.GUIDANCE`). Every other refusal (rate
+# limit, a refused credential, a forge that did not answer) fails the
+# request, because the next repository would get it too.
+BATCH_MISSING_CODES = frozenset({"FORGE_NOT_FOUND", "FORGE_FORBIDDEN"})
+# The request field that asks for combined requests alone, and its one value.
+# With it a repository whose forge has no combined request for the shape is
+# answered `{"combined": false}` and is not asked, and the answer carries the
+# field back at its top level so that a caller can tell it was read.
+BATCH_COMBINED = "combined"
+BATCH_COMBINED_ONLY = "only"
 
 # The states a commit status has to the broker, whatever the forge calls them.
 STATUS_SUCCESS = "success"
@@ -131,7 +165,14 @@ __all__ = [
     "BATCH_HEAD_REVISION",
     "BATCH_ISSUES_LABELLED",
     "BATCH_ISSUES_UPDATED",
+    "BATCH_ISSUES_UNLABELLED",
     "BATCH_ISSUE_SHAPES",
+    "BATCH_COMBINED_SHAPES",
+    "BATCH_EXCLUDE_LABELS_FIELD",
+    "BATCH_EXCLUDE_LABELS_MAX",
+    "BATCH_LABEL_LENGTH_MAX",
+    "BATCH_FILTER_UNSUPPORTED_CODE",
+    "BATCH_FILTER_UNSUPPORTED_STATUS",
     "BATCH_PROPOSALS_OPEN",
     "BATCH_ROWS_DEFAULT",
     "BATCH_ROWS_KEY",
@@ -139,7 +180,13 @@ __all__ = [
     "BATCH_ROW_FIELDS",
     "BATCH_SHAPES",
     "BATCH_VERB",
+    "BATCH_MISSING",
+    "BATCH_MISSING_CODES",
+    "BATCH_COMBINED",
+    "BATCH_COMBINED_ONLY",
     "batch_answer",
+    "batch_combined_only",
+    "batch_missing",
     "batch_query",
     "newest_update_first",
     "empty_repository",
@@ -394,8 +441,10 @@ def batch_query(payload: Mapping[str, Any]) -> dict[str, Any]:
 
     `shape` is one of `BATCH_SHAPES`. `rows` is how many rows each repository
     answers at most, 1 to `BATCH_ROWS_MAX`. `issues-updated` needs `since`, a
-    time with its UTC offset, and `issues-labelled` needs `label`; a field of
-    another shape is refused, so a request cannot ask two shapes at once.
+    time with its UTC offset, `issues-labelled` needs `label`, and
+    `issues-unlabelled` needs `excludeLabels`, 1 to `BATCH_EXCLUDE_LABELS_MAX`
+    label names; a field of another shape is refused, so a request cannot ask
+    two shapes at once.
     """
     shape = payload.get("shape")
     if not isinstance(shape, str) or shape not in BATCH_SHAPES:
@@ -422,7 +471,43 @@ def batch_query(payload: Mapping[str, Any]) -> dict[str, Any]:
         query["label"] = validate_labels([label])[0]
     elif label is not None:
         raise WorkspaceError(f"label is not a field of the {shape} shape")
+    excluded = payload.get(BATCH_EXCLUDE_LABELS_FIELD)
+    if shape == BATCH_ISSUES_UNLABELLED:
+        query[BATCH_EXCLUDE_LABELS_FIELD] = _batch_exclude_labels(excluded)
+    elif excluded is not None:
+        raise WorkspaceError(f"{BATCH_EXCLUDE_LABELS_FIELD} is not a field of the {shape} shape")
     return query
+
+
+def _batch_exclude_labels(value: Any) -> list[str]:
+    """The label names of `issues-unlabelled`, or a refusal for a list that is empty, too long or holds too long a name."""
+    if not isinstance(value, list) or not value:
+        raise WorkspaceError(f"{BATCH_EXCLUDE_LABELS_FIELD} must be a list of 1 to {BATCH_EXCLUDE_LABELS_MAX} label names")
+    if len(value) > BATCH_EXCLUDE_LABELS_MAX:
+        raise WorkspaceError(f"{BATCH_EXCLUDE_LABELS_FIELD} names more than {BATCH_EXCLUDE_LABELS_MAX} labels")
+    labels = validate_labels(value)
+    if any(len(label) > BATCH_LABEL_LENGTH_MAX for label in labels):
+        raise WorkspaceError(f"a name in {BATCH_EXCLUDE_LABELS_FIELD} is longer than {BATCH_LABEL_LENGTH_MAX} characters")
+    return labels
+
+
+def batch_combined_only(payload: Mapping[str, Any]) -> bool:
+    """Whether a batch listing asks for combined requests alone. No call is made.
+
+    `combined` is absent or `BATCH_COMBINED_ONLY`; anything else is refused,
+    so a misspelt value is not read as "ask every forge".
+    """
+    asked = payload.get(BATCH_COMBINED)
+    if asked is None:
+        return False
+    if asked != BATCH_COMBINED_ONLY or not isinstance(asked, str):
+        raise WorkspaceError(f"{BATCH_COMBINED} must be `{BATCH_COMBINED_ONLY}` when it is given")
+    return True
+
+
+def batch_missing(refused: WorkspaceError) -> bool:
+    """Whether a forge's refusal of one repository's call is the `missing` answer."""
+    return refused.fields.get("code") in BATCH_MISSING_CODES
 
 
 def _batch_since(value: Any) -> str:
@@ -589,7 +674,8 @@ class Forge:
     # How many repositories one combined request of `batch_list` names, by
     # shape (`BATCH_SHAPES`), set under what the forge refuses at
     # `BATCH_ROWS_MAX` rows. A shape that is absent has no combined request
-    # here, and the broker asks `batch_rows` of each repository in turn. A
+    # here, and the broker asks `batch_rows` of each repository in turn; a
+    # shape of `BATCH_COMBINED_SHAPES` has no such call and is refused. A
     # forge whose credential is per repository declares none: one token must
     # be able to read every repository in a request.
     batch_sizes: Mapping[str, int] = {}
@@ -980,7 +1066,9 @@ class Forge:
         updated first, and `complete`. A `proposals-open` row carries `author`,
         and the broker keeps the rows whose author is the install. For
         `head-revision`, `{"revision": <commit id>}`, the head of the default
-        branch.
+        branch. A refusal is raised as the forge gave it; the broker answers
+        `missing` for the ones `batch_missing` names. A shape in
+        `BATCH_COMBINED_SHAPES` has no such call and is refused by name.
         """
         return self._unsupported(f"{BATCH_VERB} {query.get('shape')}")
 
@@ -990,7 +1078,9 @@ class Forge:
         Called only for a shape in `batch_sizes`, with at most that many
         repositories. `graphql(query, variables)` is the transport's call to
         `graphql_url`. The result is keyed by the names in `repos`, and holds
-        every one of them and nothing else.
+        every one of them and nothing else. A repository the forge has no
+        answer for (gone, or one the credential cannot read) is
+        `{BATCH_MISSING: True}`; the others still answer.
         """
         return self._unsupported(f"{BATCH_VERB} {query.get('shape')}")
 
