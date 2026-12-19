@@ -52,7 +52,7 @@ func Main(ctx context.Context, args []string, w io.Writer) int {
 	dir := fl.String("profiles-dir", "", "the profiles directory, mounted read-only")
 	ns := fl.String("namespace", "", "the namespace to create schedules in")
 	profiles := fl.String("profiles", "", "comma-separated AgentProfiles a user schedule may name")
-	live := fl.Int("live-user-schedules", -1, "user schedules the install already has with a creator stamped (not migrated ones awaiting adoption, so a run again counts the same)")
+	live := fl.Int("live-user-schedules", -1, "user schedules the install already has with a creator stamped (not migrated ones: this run counts each it creates or finds there, so a run again counts the same)")
 	tz := fl.String("default-timezone", "", "the agent's HERMES_TIMEZONE, if set")
 	resultFile := fl.String("result-file", "", "where to write the run's Result as JSON (the pod's termination message, say)")
 	if err := fl.Parse(args); err != nil {
@@ -101,18 +101,30 @@ type Result struct {
 	DifferingBuiltins []string `json:"differingBuiltins,omitempty"`
 	// DifferingBuiltinsOmitted is how many names did not fit.
 	DifferingBuiltinsOmitted int `json:"differingBuiltinsOmitted,omitempty"`
+	// SuspendedNonUTC are the schedules created suspended because their
+	// Hermes time zone isn't UTC, as profile/job id: each waits for a person
+	// to adopt it (AgentSchedule has no time zone, #10035), so the operator
+	// names them where an admin looks for what still holds Hermes cron.
+	SuspendedNonUTC []string `json:"suspendedNonUTC,omitempty"`
+	// SuspendedNonUTCOmitted is how many names did not fit.
+	SuspendedNonUTCOmitted int `json:"suspendedNonUTCOmitted,omitempty"`
 }
 
 // JSON is the Result within resultMaxBytes: names are dropped from the end
-// of the list, and counted, until it fits.
+// of the longer list, and counted, until it fits.
 func (r Result) JSON() []byte {
 	for {
 		b, _ := json.Marshal(r)
-		if len(b) <= resultMaxBytes || len(r.DifferingBuiltins) == 0 {
+		switch {
+		case len(b) <= resultMaxBytes || len(r.DifferingBuiltins)+len(r.SuspendedNonUTC) == 0:
 			return b
+		case len(r.SuspendedNonUTC) > len(r.DifferingBuiltins):
+			r.SuspendedNonUTC = r.SuspendedNonUTC[:len(r.SuspendedNonUTC)-1]
+			r.SuspendedNonUTCOmitted++
+		default:
+			r.DifferingBuiltins = r.DifferingBuiltins[:len(r.DifferingBuiltins)-1]
+			r.DifferingBuiltinsOmitted++
 		}
-		r.DifferingBuiltins = r.DifferingBuiltins[:len(r.DifferingBuiltins)-1]
-		r.DifferingBuiltinsOmitted++
 	}
 }
 
@@ -160,7 +172,14 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		case err == nil:
 			room--
 			res.Created++
-			fmt.Fprintf(w, "created %s from %s (suspended, needs adoption)\n", o.Schedule.Name, where)
+			if o.Schedule.Spec.Suspend && o.Schedule.Annotations[TimezoneAnnotation] != "" {
+				res.SuspendedNonUTC = append(res.SuspendedNonUTC, o.Profile+"/"+o.JobID)
+			}
+			state := "runs at its profile's unattended tier"
+			if o.Schedule.Spec.Suspend {
+				state = "suspended: see its notes"
+			}
+			fmt.Fprintf(w, "created %s from %s (%s)\n", o.Schedule.Name, where, state)
 		case apierrors.IsAlreadyExists(err):
 			room--
 			res.Existed++

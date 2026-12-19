@@ -243,14 +243,18 @@ and for a payload field its replay fingerprint reads (`TRIAGE_GATE_TEXT_FIELDS`)
 It runs the inject path's gates in the same order and writes the same ledger row. Then it posts the
 alert of an admitted event, and starts no triage. A `200` is a decision: `decision` (`allow`,
 `folded`, `filtered` or `suppressed`), `reason`, `duplicate_of`, `pull_request`, `ledger_row_id`
-and `session_id`. An `allow` adds `alert`, with its `status`, `gateway_held` and `thread_id`. The
+and `session_id`. An `allow` adds `alert`, with its `status`, `gateway_held` and `thread_id`, and on a
+gateway-held `posted` alert on Slack or Google Chat its `platform` and `chat_id`. The
 answer carries nothing the task is built from: no prompt, profile, parameters or key.
 
 The alert's `status`:
 
 - `posted`: the alert reached a thread. `gateway_held` is true when the gateway's chat route posted
-  it and recorded the thread. The watcher delivers into that thread only when the answer also names
-  the thread's platform and chat, which this store doesn't send yet.
+  it. On Slack and Google Chat the gateway also records the thread, so the watcher may deliver the
+  result there. The alert then also carries `platform` and `chat_id`, the chat the gateway named
+  for that thread and keeps on its record, so a delivery into the thread names all three. Both are
+  left out together on Teams, where the gateway records no thread and takes no delivery into one,
+  when the gateway named no chat (an older gateway), and whenever `gateway_held` is false.
 - `queued`: the alert goes to a platform the gateway does not route. `hermes send` there can take
   minutes, so the post runs after the answer, as the inject path's does. A post that later fails is
   this store's to log.
@@ -278,11 +282,14 @@ cluster, namespace, kind and severity. For drift it is the `insert_id`.
 On an `allow` the watcher builds the task from the event it observed: a prompt of the event's own
 facts, the `triage` profile, the event's project, cluster and location as parameters, and the key
 `<source>/<kind>/<session_id>` under the answer's session, so a replayed allow is the same run. The
-result goes into the alert's thread only when the answer names the thread's platform and chat as
-well as its `thread_id`, and the gateway holds it. The answer above names no platform or chat, so
-today every result goes to the home channel, or stays local on a headless install. It submits on
-the gateway's trigger ingress, making up to three tries under the same key when the gateway refuses
-`unavailable` or doesn't reply.
+result goes into the alert's thread when the answer names the thread's platform and chat as well
+as its `thread_id`, and the gateway holds it, or stays local on a headless install. With neither
+(Teams, an older gateway, an alert the gateway didn't post) the watcher submits nothing and hands
+the row back with `/legacy`: the gateway posts an event trigger's run only into a thread
+(`deliversRunReport` in `a2a/gateway/scheduled_reports.go`), so a chat delivery would be a run
+whose result nobody sees. It submits on the gateway's trigger ingress, making up to three tries
+under the same key when the gateway refuses `unavailable` or doesn't reply. A refusal is never
+resent as chat.
 
 The watcher then reports one of two things:
 
