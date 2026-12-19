@@ -551,18 +551,47 @@ class RuntimeTest(unittest.TestCase):
                 report = REPORT.replace("- **Option B", cut + "- **Option B")
                 self.assertEqual([rec for _label, _reply, rec in runtime.parse_triage(report)["choices"]], [False, True])
 
-    def test_a_whats_wrong_opening_with_a_code_span_still_gives_the_headline(self):
+    def test_a_whats_wrong_opening_with_a_code_span_keeps_the_threaded_reply(self):
         lines = REPORT.split("\n")
         at = next(i for i, line in enumerate(lines) if "What's wrong" in line) + 1
         lines.insert(at, "```payments-api``` is crashlooping on OOM.\n")
+        self.assertIsNone(runtime.parse_triage("\n".join(lines)))
+
+    def test_a_whats_wrong_opening_with_a_code_span_gives_the_headline_when_the_option_part_reads_alike(self):
+        # A second line of that kind in "Why": the two fence rules read the option part alike, so
+        # the report has its card, and the headline is the sentence of the first line.
+        lines = REPORT.split("\n")
+        at = next(i for i, line in enumerate(lines) if "What's wrong" in line) + 1
+        lines.insert(at, "```payments-api``` is crashlooping on OOM.\n")
+        lines.insert(next(i for i, line in enumerate(lines) if "## Why" in line) + 1, "```kubectl logs``` shows the exit.")
         triage = runtime.parse_triage("\n".join(lines))
         self.assertEqual(triage["headline"], "payments-api is crashlooping on OOM.")
-
-    def test_a_line_opening_with_a_code_span_is_not_a_fence(self):
-        report = REPORT.replace("- ✅ **Recommended", "```kubectl rollout undo``` is the command.\n- ✅ **Recommended")
-        triage = runtime.parse_triage(report)
         self.assertEqual([rec for _label, _reply, rec in triage["choices"]], [False, True])
-        self.assertEqual([label for label, _url in triage["links"]], ["GKE Workloads", "Cloud Logs"])
+
+    def test_a_line_opening_with_a_code_span_in_the_option_part_keeps_the_threaded_reply(self):
+        report = REPORT.replace("- ✅ **Recommended", "```kubectl rollout undo``` is the command.\n- ✅ **Recommended")
+        self.assertIsNone(runtime.parse_triage(report))
+
+    def test_a_block_that_the_two_fence_rules_read_alike_keeps_the_card(self):
+        # Fails when the second reading refuses a report whose lines both rules mark alike.
+        report = REPORT.replace("- ✅ **Recommended", "```\nkubectl rollout undo\n```\n- ✅ **Recommended")
+        self.assertEqual(runtime.parse_triage(report), runtime.parse_triage(REPORT))
+
+    def test_a_link_line_that_one_fence_rule_reads_as_code_keeps_the_threaded_reply(self):
+        # Each report holds a links line that is code for one rule and prose for the other, so the
+        # two readings give two link lists. Fails when the two readings are not compared. In the
+        # last report the two readings differ in their links only: it fails when the links are
+        # not compared.
+        link = "🔗 [Runbook](https://example.com/runbook)"
+        blocks = {
+            "a line that starts with the opener inside a block": f"```\nkubectl get pods\n```text\nmore output\n```\n{link}\n```\n",
+            "a line that starts with a code span": f"```kubectl get pods``` shows it.\n{link}\n```\n",
+        }
+        reports = {name: REPORT.replace("- ✅ **Recommended", block + "- ✅ **Recommended", 1) for name, block in blocks.items()}
+        reports["only a links line behind a line that starts with a code span"] = f"{REPORT}\n```kubectl get pods``` shows it.\n{link}\n```\n"
+        for name, report in reports.items():
+            with self.subTest(name=name):
+                self.assertIsNone(runtime.parse_triage(report))
 
     def test_an_option_named_only_in_a_heading_keeps_the_threaded_reply(self):
         report = REPORT.replace("- ✅ **Recommended", "### Option C (Drain the node)\nmoves the pods.\n- ✅ **Recommended")
