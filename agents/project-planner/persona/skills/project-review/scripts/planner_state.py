@@ -660,6 +660,8 @@ def load_mapping(text: str | None) -> dict | None:
 # mappings and lists, one-line flow lists, RecordMeta's keys but declares, intent and phases, lower-case extra
 # keys, scalars no YAML 1.1 resolver reads as other than text, double-quoted text with escapes both read
 # alike, single-quoted text, and comments. Outside it, the file's ids are uncertain (RecordSet.unsure). What proposal writes is inside.
+# With plan, the grammar is a plan's: type plan, a plan id, intent, and the phases block plan_proposal writes
+# (_fm_phases); the other keys are as above, and declares is still outside. plan_read leaves out a file outside it.
 
 _FM_ID = r"(?:DEC|LES)-[0-9]{4}-[0-9]{3,71}"  # reSafeDocRecordID keeps 80 characters; a longer id is renamed
 _FM_ODD = "\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029\\ufeff\\ufffe\\uffff\\ud800-\\udfff"
@@ -1240,7 +1242,8 @@ def plan_folders(roots: list[str]) -> list[str]:
 
 def plan_files(git: Git) -> tuple[list[str], int]:
     """The plan files the curator reads, at most PLAN_FILES_MAX of them, and how
-    many the review left out: past the file count, or unreadable. A link or a file over 4 MiB holds
+    many the review left out: past the file count, an unlistable folder or one git can't tell is linked, or
+    roots intent.yaml leaves uncertain. A link, a file over 4 MiB, or a path the snapshot doesn't carry holds
     nothing: the snapshot drops it."""
     roots, uncertain = record_roots(git)
     found, left_out = [], int(uncertain)
@@ -1737,8 +1740,9 @@ def plan_results(repo: Path | None, managed: list[str], forge: Forge, rev: str =
 
 
 def plan_read(repo: Path | None, managed: list[str], forge: Forge, rev: str = "HEAD", git_for=Git) -> tuple[dict, bool]:
-    """plan_results, and whether every plan file was read: a file left out or unreadable, a bound or the
-    deadline reached, or a --repo that isn't a directory, and a plan missing here may only be unread."""
+    """plan_results, and whether every plan file was read: a file left out, unreadable or outside the plan form,
+    a bound or the deadline reached, a tree that may not fit one broker snapshot or whose size git can't read
+    (no plan is read then), or a --repo that isn't a directory; a plan missing here may only be unread."""
     if repo is None or not repo.is_dir():
         return {}, False
     deadline = time.monotonic() + RUN_SECONDS_MAX

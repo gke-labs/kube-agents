@@ -1097,7 +1097,7 @@ def load_records(repo: Path) -> List[Record]:
 def _plan_record_dirs(repo: Path) -> List[str]:
     """<root>/plan and <root>/plans for each knowledge root, as the curator's
     LoadPlanRecords finds them: the roots intent.yaml names (knowledge when it
-    names none), each with a trailing decision or lesson leaf dropped."""
+    names none or its decode fails, as on a list or mapping entry in paths), each with a trailing decision or lesson leaf dropped."""
     roots: List[str] = []
     intent_file = repo / ".kube-agents" / "intent.yaml"
     if intent_file.is_file():

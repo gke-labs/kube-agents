@@ -369,8 +369,9 @@ class TheOpenPhaseAndItsGate(PlanCase):
 
 
 class PlansReadThroughTheStrictForm(PlanCase):
-    """A plan file is read only in the form plan_proposal writes, which reads the same in PyYAML and the curator's
-    decode; anything else is left out and counted, so the read is incomplete and nothing in it is reported."""
+    """A plan file is read only in the plan grammar: plan_proposal's keys and phases block, plus the record grammar's
+    other keys and lower-case extra keys, which read the same in PyYAML and the curator's decode. Anything else is
+    left out and counted, so the read is incomplete and nothing in it is reported."""
 
     def read(self, text, path=PLAN_PATH):
         self.repo.commit({path: text}, NOW - timedelta(days=8))
@@ -1017,7 +1018,7 @@ class AnIntentRootTheCuratorMaySpellOtherwise(unittest.TestCase):
 
 
 class AnIntentRootGitCantTakeIsLeftOut(unittest.TestCase):
-    def test_a_root_with_a_nul_or_a_lone_surrogate_is_left_out_and_the_rest_read(self):
+    def test_a_root_with_a_nul_or_a_lone_surrogate_makes_the_roots_knowledge_and_uncertain(self):
         for bad in ('"a\\0b"', '"x\\ud800"'):
             with self.subTest(root=bad), tempfile.TemporaryDirectory() as tmp:
                 repo = Repo(Path(tmp))
