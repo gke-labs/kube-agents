@@ -92,10 +92,12 @@ class ListFixture(unittest.TestCase):
 
 
 class _OneScan:
-    """The least of cron/jobs.py's due scan the gate's in-process lift reads."""
+    """The least of cron/jobs.py's due scan the gate's scan reads."""
 
     def __init__(self, raw):
-        self.raw_jobs, self.needs_save = raw, False
+        from datetime import datetime, timezone
+
+        self.raw_jobs, self.needs_save, self.now = raw, False, datetime(2026, 12, 19, tzinfo=timezone.utc)
 
     def find(self, job_id):
         return next((j for j in self.raw_jobs if j.get("id") == job_id), None)
@@ -125,11 +127,28 @@ class PriorRefreshTest(ListFixture):
         job = store["jobs"][0]
         self.assertEqual((job["enabled"], job[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD]), (False, True))
         # No restart: the replacement is lost and the list stops marking it;
-        # the gate's in-process lift gives back today's value.
-        raw = [dict(job)]
-        gate._reenable_unmarked(dict(job), _OneScan(raw), lambda j: None)
-        self.assertIs(raw[0]["enabled"], True)
+        # the gate's due scan lifts the mark in-process and gives back today's
+        # value.
+        self.assertIs(self.lift_in_process(job)["enabled"], True)
+
+    def lift_in_process(self, job):
+        """The list stops marking ``job``; one due scan through the gate."""
+        self.list({"yield": [], "mark": []})
+        gate._reset_for_tests()
+        raw = [dict(job, schedule={"kind": "interval", "minutes": 5})]
+        with self.assertLogs(gate.logger, "WARNING"):
+            gate.scan_job(dict(raw[0]), _OneScan(raw), lambda j: None, lambda d: d, lambda r: None)
         self.assertNotIn(gate.MARK_FIELD, raw[0])
+        return raw[0]
+
+    def test_a_paused_job_stays_off_though_its_prior_was_refreshed(self):
+        # A person paused it in Hermes: the refreshed prior is the image's on,
+        # and the lift still keeps it off.
+        self.list({"yield": ["compliance-audit"], "mark": ["compliance-audit"]})
+        live = {"jobs": [{"id": "compliance-audit", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: False, "state": "paused"}]}
+        job = self.start(live, NO_SUSPEND)["jobs"][0]
+        self.assertIs(job[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD], True)
+        self.assertIs(self.lift_in_process(job)["enabled"], False)
 
     def test_the_prior_follows_the_setting_while_marked(self):
         self.list({"yield": ["compliance-audit"], "mark": ["compliance-audit"]})

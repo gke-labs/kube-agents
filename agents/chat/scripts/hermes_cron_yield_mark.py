@@ -14,8 +14,10 @@ replacement the previous release also runs, and this step writes on each:
 
 The cron syncs of this image and later keep a job that carries the mark off
 (``cron_jobs_sync.merge_job``, ``profile_scaffold.merge_cron_store`` and
-``suspend_cron_jobs``). A job the operator stops marking has the mark removed
-here, and the sync that runs next returns it to the image's ``enabled``.
+``suspend_cron_jobs``), and refresh the ``enabled`` the mark replaced to the
+value they'd write without it, so a lift gives back today's value. A job the
+operator stops marking has the mark removed here, and the sync that runs next
+returns it to the image's ``enabled``.
 
 **What it reads.** The list comes only from the operator's mounted file, read
 by the gate's own reader, so the two never disagree on what the file says.
