@@ -5069,7 +5069,9 @@ class KubeAgentsHarness(AgentHarness):
         if refusal is not None:
             # Before anything reaches the install: no seeded board, profile or
             # purge floor for a run that cannot send its prompt.
-            _log.error("%s", refusal)
+            # The refusal names where the inject token lives; it goes in the
+            # run's result, and the log says only that the run was refused.
+            _log.error("the run was refused before it started: the default (inject) transport has no AGENT_INJECT_TOKEN; the run's result says where to read it")
             transcript.clear()
             transcript.set("", [], prompt=prompt, started_at=time.time())
             return _infra_failure(refusal)

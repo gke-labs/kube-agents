@@ -17203,6 +17203,21 @@ class TestKeptRefusals(unittest.TestCase):
         with patch.object(session_kv_server, "_run_alert_send", side_effect=exc):
             self.assertEqual(session_kv_server._post_initial_alert("slack", "an alert"), session_kv_server.ALERT_KEPT_FOR_DIGEST)
 
+    def test_initial_alert_keeps_the_chat_the_gateway_named(self):
+        """#10587: the gateway's answer names the chat; hermes's names none."""
+        for reply, chat in (
+            ({"message_id": "spaces/G/messages/m1", "thread_id": "spaces/G/threads/T1", "chat_id": "spaces/G"}, "spaces/G"),
+            ({"message_id": "spaces/G/messages/m1", "thread_id": "spaces/G/threads/T1"}, ""),
+            ({"message_id": "spaces/G/messages/m1", "thread_id": "spaces/G/threads/T1", "chat_id": 7}, ""),
+        ):
+            with self.subTest(reply=reply), \
+                    patch.object(session_kv_server, "_run_alert_send", return_value=MagicMock(stdout=json.dumps(reply))):
+                thread = session_kv_server._post_initial_alert("google_chat", "an alert")
+            self.assertEqual(thread, "spaces/G/threads/T1")
+            self.assertEqual(session_kv_server._alert_chat(thread), chat)
+        self.assertEqual(session_kv_server._alert_chat("spaces/G/threads/T1"), "")
+        self.assertEqual(session_kv_server._alert_chat(None), "")
+
     def test_initial_alert_send_runs_under_a_timeout(self):
         """#2460: the send was untimed, so a hung `hermes send` logged nothing."""
         res = MagicMock(stdout=json.dumps({"message_id": "m1"}))
@@ -17463,6 +17478,32 @@ class TestUnfiledTriageAutoRetry(unittest.TestCase):
         arm_check_retry.assert_called_once_with(start1)
 
 
+class TestGatewayChatUrl(unittest.TestCase):
+    """The URL `_start_agent_turn` posts a session's chat turn to."""
+
+    def _chat_url(self, session_id):
+        resp = MagicMock(status=200)
+        resp.__enter__.return_value = resp
+        with patch("urllib.request.OpenerDirector.open", return_value=resp) as opened:
+            session_kv_server._start_agent_turn("http://gw", session_id, "q", {})
+        return opened.call_args[0][0].full_url
+
+    def test_the_chat_url_for_a_store_shaped_session_id_is_unchanged(self):
+        import urllib.parse
+        for session_id in (f"k8s-evt-{uuid.uuid4().hex[:8]}", "shared.session_1-a"):
+            with self.subTest(session_id=session_id):
+                self.assertEqual(urllib.parse.quote(session_id, safe=""), session_id)
+                self.assertEqual(self._chat_url(session_id), f"http://gw/api/sessions/{session_id}/chat")
+
+    def test_the_chat_url_quotes_reserved_characters_in_the_session_id(self):
+        for session_id, segment in (
+            ("a/b", "a%2Fb"), ("../x", "..%2Fx"), ("a%2Fb", "a%252Fb"),
+            ("a?b=1", "a%3Fb%3D1"), ("a#b", "a%23b"),
+        ):
+            with self.subTest(session_id=session_id):
+                self.assertEqual(self._chat_url(session_id), f"http://gw/api/sessions/{segment}/chat")
+
+
 class TestTriageGate(unittest.TestCase):
     """`POST /v1/triage-gate` and its row routes (#6572).
 
@@ -17555,6 +17596,51 @@ class TestTriageGate(unittest.TestCase):
         route, state, task_id, fold_key, notified = self._row(body["ledger_row_id"])
         self.assertEqual((route, state, task_id, notified), ("watcher", "gate-allowed", "", 1))
         self.assertTrue(fold_key)
+
+    def test_a_gateway_held_thread_is_answered_with_its_platform_and_chat(self):
+        """#10587: a thread delivery names platform, chat and thread, so the
+        answer carries the chat the gateway named for the alert's thread."""
+        self.thread = session_kv_server._AlertThread("spaces/G/threads/T1", "spaces/G")
+        payload = self._event()
+        body = self._gate(payload).json()
+        self.assertEqual(body["alert"], {
+            "status": "posted", "gateway_held": True, "thread_id": "spaces/G/threads/T1",
+            "platform": "google_chat", "chat_id": "spaces/G",
+        })
+        # A retry replays the same answer, chat included.
+        self.assertEqual(self._gate(payload, session_id="k8s-evt-other").json(), body)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_a_thread_whose_chat_was_not_named_is_answered_without_platform_or_chat(self):
+        """An older gateway names no chat: the answer stays the three keys."""
+        for thread in ("spaces/G/threads/T1", session_kv_server._AlertThread("spaces/G/threads/T1", "")):
+            self.thread = thread
+            body = self._gate(self._event()).json()
+            self.assertEqual(body["alert"], {"status": "posted", "gateway_held": True, "thread_id": "spaces/G/threads/T1"})
+
+    def test_platform_and_chat_are_answered_only_for_a_held_thread_with_all_three(self):
+        outcome = session_kv_server._AlertOutcome
+        full = {"status": "posted", "gateway_held": True, "thread_id": "T1", "platform": "slack", "chat_id": "C1"}
+        self.assertEqual(session_kv_server._gate_alert_answer(outcome("posted", "slack", "T1", True, None, "C1")), full)
+        self.assertEqual(
+            session_kv_server._gate_alert_answer(outcome("posted", "google_chat", "T1", True, None, "C1")),
+            {**full, "platform": "google_chat"},
+        )
+        for status, platform, thread, held, chat in (
+            ("posted", "slack", "T1", False, "C1"),  # posted outside the gateway: nothing records the thread
+            ("posted", "", "T1", True, "C1"),
+            ("posted", "slack", "", True, "C1"),
+            ("posted", "slack", "T1", True, ""),
+            ("posted", "teams", "T1", True, "C1"),  # the gateway records no Teams thread and refuses a delivery there
+            ("sent_without_thread", "slack", "", False, "C1"),
+            ("kept_for_digest", "slack", "", False, "C1"),
+            ("failed", "slack", "", False, "C1"),
+            ("headless", "", "", False, "C1"),
+            ("queued", "", "", False, "C1"),
+        ):
+            with self.subTest(status=status, platform=platform, thread=thread, held=held, chat=chat):
+                answer = session_kv_server._gate_alert_answer(outcome(status, platform, thread, held, None, chat))
+                self.assertEqual(answer, {"status": status, "gateway_held": held, "thread_id": thread})
 
     def test_the_answer_carries_nothing_the_task_is_built_from(self):
         body = self._gate(self._event()).json()
@@ -17992,6 +18078,55 @@ class TestTriageGate(unittest.TestCase):
     def test_a_request_without_a_session_is_refused(self):
         resp = self.client.post("/v1/triage-gate", json={"message": json.dumps(self._event())}, headers=self.HEADERS)
         self.assertEqual(resp.status_code, 400)
+
+    def test_a_session_id_outside_the_accepted_characters_is_refused_and_nothing_is_queued(self):
+        over_length = "k" * (session_kv_server.TRIAGE_GATE_SESSION_ID_MAX_CHARS + 1)
+        for session_id in ("k8s-evt-1/chat", "..", "k8s-evt-1%2Fchat", "k8s-evt-1?x=1", "k8s-evt-1#x", over_length):
+            with self.subTest(session_id=session_id[:40]), \
+                    patch.object(session_kv_server, "_dispatch_inject") as dispatch, \
+                    patch.object(session_kv_server, "_inject_drift") as drift:
+                for payload in (self._event(), self._drift()):
+                    resp = self._gate(payload, session_id=session_id)
+                    self.assertEqual(resp.status_code, 400)
+                    self.assertIn("session_id", resp.json()["detail"])
+                dispatch.assert_not_called()
+                drift.assert_not_called()
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.pool.starts, [])
+
+    def test_the_inject_route_refuses_a_session_id_outside_the_accepted_characters(self):
+        over_length = "k" * (session_kv_server.TRIAGE_GATE_SESSION_ID_MAX_CHARS + 1)
+        body = {"message": json.dumps(self._event())}
+        for segment in ("%2E%2E", "k8s-evt-1%3Fx%3D1", "k8s-evt-1%23x", ".hidden", "_ops", "-ops", over_length):
+            with self.subTest(segment=segment[:40]), \
+                    patch.object(session_kv_server, "_dispatch_inject") as dispatch, \
+                    patch.object(session_kv_server, "_stamp_watcher_session_origin") as stamp:
+                resp = self.client.post(f"/sessions/{segment}/inject", json=body)
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn("session_id", resp.json()["detail"])
+                dispatch.assert_not_called()
+                stamp.assert_not_called()
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.pool.starts, [])
+
+    def test_an_over_length_session_id_is_refused_with_the_length_bound_named(self):
+        # An id of accepted characters refused for its length is told the bound, not only the characters.
+        limit = session_kv_server.TRIAGE_GATE_SESSION_ID_MAX_CHARS
+        over_length = "k" * (limit + 1)
+        gate = self._gate(self._event(), session_id=over_length)
+        inject = self.client.post(f"/sessions/{over_length}/inject", json={"message": json.dumps(self._event())})
+        for resp in (gate, inject):
+            self.assertEqual(resp.status_code, 400)
+            self.assertIn(f"at most {limit} characters", resp.json()["detail"])
+        self.assertEqual(self.posts, [])
+
+    def test_a_watcher_shaped_session_id_is_accepted(self):
+        for session_id in (f"k8s-evt-{uuid.uuid4().hex[:8]}", "shared.session_1-a"):
+            with self.subTest(session_id=session_id):
+                self.assertTrue(session_kv_server.INJECT_SESSION_ID_RE.fullmatch(session_id))
+                resp = self._gate(self._event(), session_id=session_id)
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.json()["session_id"], session_id)
 
     # -- /started and /legacy -----------------------------------------------------
 
