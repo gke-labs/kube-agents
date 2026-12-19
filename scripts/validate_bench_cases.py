@@ -493,6 +493,12 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # Waiting on public GKE MCP server rollout (#9868): `run_preflight_check`
+    # is not yet published on the public GKE MCP endpoint used by pool projects.
+    "upgrade-preflight-check-report": (
+        "#9868: needs `run_preflight_check` published on the public GKE MCP server "
+        "used by eval pool projects before the live preflight case can run"
+    ),
     # The premise of chat-board-count-reads-the-total (#9417), read
     # newest-finished first: the latest done cards are off the default page
     # only on a board over 200 done cards. A seeded board also needs its
@@ -874,13 +880,6 @@ FIXTURE_NOT_READY = {
         "credential broker holds no GitHub token; every CI eval install with a "
         "github.com GitOps repository runs its minter for each unit, so no CI tier "
         "can run it; run it by hand against such an install"
-    ),
-    # Reads seeded-requests/report-renderer on seeded-a, which this case's
-    # fixture plants. Pool projects get it from the fleet postsubmit after merge.
-    "obtainability-no-cpu-request": (
-        "#6003: needs the seeded-requests plant applied on each pool project; un-parked, "
-        "with `suite: validated-capabilities` and `suite_part: 2` restored, once a "
-        "reconcile report and a scan read no-cpu-request-workload healthy"
     ),
 }
 
