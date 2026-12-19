@@ -2561,6 +2561,16 @@
 # agent API, which no CI lane uses now, is the red's home.
 ./tasks/upgrades-api-deprecation-large-repo/task.yaml
 
+# The scan over a long list: 500 local trees, some with a removed apiVersion.
+# Over 50 sources the report counts the clean ones and prints a section only
+# for a source that needs attention; the case holds that every such source
+# still reaches the answer with the count of clean ones. Which trees, and how
+# many, comes from a program the prompt carries and the worker runs as
+# written. It makes its own list in the sandbox, so it needs no fixture. On
+# a dev install it was green three times of three on the base build (not
+# red on main) and three of three on the change. `validated: false`.
+./tasks/upgrades-api-deprecation-long-list/task.yaml
+
 # The API deprecation scan cannot read the repository the prompt names (#3404).
 # The fixture is the prompt: the job's GitOps repository name with a suffix,
 # which the lane's organization does not hold, so the scan prints `not scanned`
