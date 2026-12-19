@@ -1557,3 +1557,150 @@ func TestChildWaitRoundTripsAndSkipsWhatIsNotOne(t *testing.T) {
 		}
 	}
 }
+
+func TestUserMemoryRoundTrip(t *testing.T) {
+	t.Parallel()
+	in := UserMemoryPayload{
+		State: UserMemoryStateAttributed,
+		Entries: []UserMemoryEntry{
+			{ID: "n-0123456789abcdef", Scope: UserMemoryScopePersonal, Text: "scratch cluster is dev-alice-01", UpdatedAt: "2026-12-19T12:00:00Z"},
+			{ID: "n-fedcba9876543210", Scope: UserMemoryScopeShared, Text: "payments owns clusters/prod-eu/payments"},
+		},
+	}
+	part, err := UserMemoryPart(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if part.Kind != "data" {
+		t.Fatalf("kind = %q, want data", part.Kind)
+	}
+	got, found, err := UserMemoryOf([]Part{{Kind: "text", Text: "check pods"}, part})
+	if err != nil || !found || !reflect.DeepEqual(got, in) {
+		t.Fatalf("UserMemoryOf = %+v, found=%v, err=%v; want %+v", got, found, err, in)
+	}
+
+	rawMsg, err := json.Marshal(Message{
+		Role:      "user",
+		MessageID: "msg-1",
+		Parts:     []Part{{Kind: "text", Text: "check pods"}, part},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extracted, found, err := ExtractUserMemory(rawMsg)
+	if err != nil || !found || extracted == nil || !reflect.DeepEqual(*extracted, in) {
+		t.Fatalf("ExtractUserMemory = %+v, found=%v, err=%v; want %+v", extracted, found, err, in)
+	}
+
+	// Absent part returns (nil, false, nil).
+	noPartMsg, err := json.Marshal(Message{Role: "user", MessageID: "msg-2", Parts: []Part{{Kind: "text", Text: "hello"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if extracted, found, err := ExtractUserMemory(noPartMsg); err != nil || found || extracted != nil {
+		t.Fatalf("absent part: got %+v, found=%v, err=%v; want nil, false, nil", extracted, found, err)
+	}
+
+	// State-only payloads (0 entries) are valid for every known state.
+	for _, state := range []string{
+		UserMemoryStateAttributed,
+		UserMemoryStateSharedSpace,
+		UserMemoryStateUnattributable,
+		UserMemoryStateUnattended,
+		UserMemoryStateOff,
+		UserMemoryStateUnavailable,
+	} {
+		stateOnly := UserMemoryPayload{State: state}
+		p, err := UserMemoryPart(stateOnly)
+		if err != nil {
+			t.Fatalf("state %q rejected: %v", state, err)
+		}
+		got, found, err := UserMemoryOf([]Part{p})
+		if err != nil || !found || got.State != state || len(got.Entries) != 0 {
+			t.Fatalf("state %q round-trip: %+v found=%v err=%v", state, got, found, err)
+		}
+	}
+}
+
+func TestExtractUserMemoryValidation(t *testing.T) {
+	t.Parallel()
+	tooMany := make([]UserMemoryEntry, UserMemoryMaxEntries+1)
+	for i := range tooMany {
+		tooMany[i] = UserMemoryEntry{Scope: UserMemoryScopeShared, Text: fmt.Sprintf("note %d", i)}
+	}
+	overTotal := make([]UserMemoryEntry, 0, 10)
+	chunk := strings.Repeat("a", UserMemoryMaxEntryBytes)
+	for len(overTotal)*UserMemoryMaxEntryBytes <= UserMemoryMaxTotalBytes {
+		overTotal = append(overTotal, UserMemoryEntry{Scope: UserMemoryScopeShared, Text: chunk})
+	}
+	// Heavy JSON escaping: "<" becomes "\u003c" (6 bytes), so 6000 bytes of "<"
+	// stays under UserMemoryMaxTotalBytes (16 KiB) while exceeding
+	// UserMemoryMaxEncodedBytes (32 KiB).
+	escapedChunk := strings.Repeat("<", UserMemoryMaxEntryBytes)
+	overEncoded := make([]UserMemoryEntry, 3)
+	for i := range overEncoded {
+		overEncoded[i] = UserMemoryEntry{Scope: UserMemoryScopeShared, Text: escapedChunk}
+	}
+
+	badPayloads := map[string]UserMemoryPayload{
+		"empty state":                {State: ""},
+		"unknown state":              {State: "admin"},
+		"personal in shared-space":   {State: UserMemoryStateSharedSpace, Entries: []UserMemoryEntry{{Scope: UserMemoryScopePersonal, Text: "secret"}}},
+		"personal in unattributable": {State: UserMemoryStateUnattributable, Entries: []UserMemoryEntry{{Scope: UserMemoryScopePersonal, Text: "secret"}}},
+		"personal in unattended":     {State: UserMemoryStateUnattended, Entries: []UserMemoryEntry{{Scope: UserMemoryScopePersonal, Text: "secret"}}},
+		"entries when off":           {State: UserMemoryStateOff, Entries: []UserMemoryEntry{{Scope: UserMemoryScopeShared, Text: "x"}}},
+		"entries when unavailable":   {State: UserMemoryStateUnavailable, Entries: []UserMemoryEntry{{Scope: UserMemoryScopeShared, Text: "x"}}},
+		"invalid scope":              {State: UserMemoryStateAttributed, Entries: []UserMemoryEntry{{Scope: "team", Text: "x"}}},
+		"empty entry text":           {State: UserMemoryStateAttributed, Entries: []UserMemoryEntry{{Scope: UserMemoryScopeShared, Text: "   \n\t"}}},
+		"entry text over byte cap":   {State: UserMemoryStateAttributed, Entries: []UserMemoryEntry{{Scope: UserMemoryScopeShared, Text: strings.Repeat("x", UserMemoryMaxEntryBytes+1)}}},
+		"too many entries":           {State: UserMemoryStateAttributed, Entries: tooMany},
+		"total bytes over cap":       {State: UserMemoryStateAttributed, Entries: overTotal},
+		"encoded bytes over cap":     {State: UserMemoryStateAttributed, Entries: overEncoded},
+		"id with newline":            {State: UserMemoryStateAttributed, Entries: []UserMemoryEntry{{ID: "n-1\nforged", Scope: UserMemoryScopeShared, Text: "x"}}},
+		"id with space":              {State: UserMemoryStateAttributed, Entries: []UserMemoryEntry{{ID: "n 1", Scope: UserMemoryScopeShared, Text: "x"}}},
+		"id over cap":                {State: UserMemoryStateAttributed, Entries: []UserMemoryEntry{{ID: strings.Repeat("a", UserMemoryMaxIDBytes+1), Scope: UserMemoryScopeShared, Text: "x"}}},
+		"bad updatedAt":              {State: UserMemoryStateAttributed, Entries: []UserMemoryEntry{{Scope: UserMemoryScopeShared, Text: "x", UpdatedAt: "not-a-time"}}},
+	}
+	for name, bad := range badPayloads {
+		t.Run(name, func(t *testing.T) {
+			if _, err := UserMemoryPart(bad); err == nil {
+				t.Errorf("UserMemoryPart accepted %s", name)
+			}
+			rawPart, err := json.Marshal(map[string]UserMemoryPayload{userMemoryKey: bad})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawMsg, err := json.Marshal(Message{
+				Role:      "user",
+				MessageID: "msg-bad",
+				Parts:     []Part{{Kind: "data", Data: rawPart}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, found, err := ExtractUserMemory(rawMsg); err == nil || !found || got != nil {
+				t.Errorf("ExtractUserMemory(%s) = %+v, found=%v, err=%v; want nil, true, error", name, got, found, err)
+			}
+		})
+	}
+
+	t.Run("duplicate userMemory part refused", func(t *testing.T) {
+		p, err := UserMemoryPart(UserMemoryPayload{State: UserMemoryStateSharedSpace, Entries: []UserMemoryEntry{{Scope: UserMemoryScopeShared, Text: "ok"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawMsg, err := json.Marshal(Message{Role: "user", MessageID: "msg-dup", Parts: []Part{p, p}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, found, err := ExtractUserMemory(rawMsg); err == nil || !found || got != nil {
+			t.Fatalf("duplicate: got %+v, found=%v, err=%v; want nil, true, error", got, found, err)
+		}
+	})
+
+	t.Run("invalid message json", func(t *testing.T) {
+		if got, found, err := ExtractUserMemory([]byte("{not-json")); err == nil || found || got != nil {
+			t.Fatalf("invalid json: got %+v, found=%v, err=%v; want nil, false, error", got, found, err)
+		}
+	})
+}

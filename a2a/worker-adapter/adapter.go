@@ -64,6 +64,14 @@ const (
 	// message of the line says which id it is. The task of a line is
 	// lib.LogKeyTask, from the task's logger (tasklog.go).
 	logKeyOtherTask = "otherTask"
+
+	// userMemoryIgnoredWarn and userMemoryAttachedLog log pre-turn memory
+	// framing outcomes without ever logging note text or user identifiers.
+	userMemoryIgnoredWarn = "userMemory part ignored; the turn runs without recalled memory"
+	userMemoryAttachedLog = "user memory attached from gateway recall"
+	userMemoryLogState    = "state"
+	userMemoryLogEntries  = "entries"
+	userMemoryLogErr      = "err"
 )
 
 var (
@@ -1085,9 +1093,10 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		return done(Result{State: state}, err)
 	}
 	// The kind is the ask's words, as the bridge reads them: the message's
-	// own text, before any report or primer.
+	// own text, before any report, recalled memory, or primer.
 	a.askKind = askkind.Kind(prompt)
 	prompt = a.withPushedReport(origin, prompt, plan.framed)
+	prompt = a.withUserMemory(origin, prompt)
 	prompt = withPrimer(plan.primer, prompt)
 
 	// The live in-subject consumer opens positioned just after the
@@ -3665,6 +3674,26 @@ func (a *adapter) withPushedReport(origin *lib.Envelope, prompt string, framed *
 	a.log.Info("pushed report attached from the gateway's relay",
 		"reportTask", report.TaskID, "bytes", len(report.Text))
 	return lib.FrameReport(report.Text, prompt)
+}
+
+// withUserMemory prepends the gateway's recalled conversational memories as a
+// fenced untrusted data block ahead of the user message (lib.FrameUserMemory)
+// when the submission carries a validated userMemory part with entries.
+// Leaving the static system prompt untouched preserves prompt caching across
+// turns and keeps recalled notes at user-data privilege. A malformed or
+// duplicate part is logged and ignored so the turn runs on the person's words
+// alone.
+func (a *adapter) withUserMemory(origin *lib.Envelope, prompt string) string {
+	mem, found, err := lib.ExtractUserMemory(origin.Payload)
+	if err != nil {
+		a.log.Warn(userMemoryIgnoredWarn, userMemoryLogErr, err)
+		return prompt
+	}
+	if !found || len(mem.Entries) == 0 {
+		return prompt
+	}
+	a.log.Info(userMemoryAttachedLog, userMemoryLogState, mem.State, userMemoryLogEntries, len(mem.Entries))
+	return lib.FrameUserMemory(*mem, prompt)
 }
 
 func textFromParts(parts []lib.Part) string {

@@ -24,6 +24,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
 	"github.com/gke-labs/kube-agents/a2a/lib/identitytoken"
 	"github.com/gke-labs/kube-agents/a2a/memory"
+	"github.com/gke-labs/kube-agents/a2a/usermemory"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel/trace"
@@ -576,6 +577,15 @@ type Gateway struct {
 	// projectRecallPausedUntil is when the project recall may run again
 	// (UnixNano), after a round trip that timed out or found no curator.
 	projectRecallPausedUntil atomic.Int64
+	// userMemoryStore serves pre-turn conversational memory recall on human
+	// session turns (usermemory_recall.go); nil when A2A_MEMORY_MODE is off
+	// or unconfigured. userMemoryPausedUntil holds the cooldown deadline
+	// (UnixNano) after a store timeout. The duration fields are test hooks;
+	// zero uses userMemoryRecallTimeout / userMemoryRecallCooldown.
+	userMemoryStore          usermemory.Store
+	userMemoryPausedUntil    atomic.Int64
+	userMemoryRecallTimeout  time.Duration
+	userMemoryRecallCooldown time.Duration
 	// schedules is the AgentSchedule watch the schedule check reads
 	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
 	// answers every schedule submission unavailable while the check is on.
@@ -1201,6 +1211,10 @@ func New(o Options) (*Gateway, error) {
 	}
 	if o.Config.SessionClusterView && o.Config.CredentialProxyURL == "" {
 		return nil, fmt.Errorf("A2A_SESSION_CLUSTER_VIEW=true requires A2A_CREDENTIAL_PROXY_URL: a session pod with the view and no broker address would have wrappers that dial nothing")
+	}
+	g.userMemoryStore = newUserMemoryStore(o.Config, o.Client)
+	if o.Config.MemoryMode == MemoryModeHindsight {
+		log.Info(userMemoryLogHindsightPending)
 	}
 	g.metrics = o.Metrics
 	if g.metrics == nil {
@@ -4967,6 +4981,15 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 				extra = append(extra, part)
 				threadReportRead = seq
 			}
+		}
+	}
+	// A human turn on the conversation's own session pod carries the
+	// gateway-classified conversational memory notes permitted for its scope
+	// (usermemory_recall.go). Wakes, delegated children, profile tasks, and
+	// A2A_MEMORY_MODE=off do no recall; store timeouts or errors fail open.
+	if ownSession && ts.Route == nil && ts.Role == "" {
+		if part, ok := g.userMemoryRecallPart(ctx, rec, ts, ownSession, taskID, correlationID); ok {
+			extra = append(extra, part)
 		}
 	}
 	// A task to the project planner carries the project records its

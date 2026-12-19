@@ -47,6 +47,38 @@ const (
 	// 24 bytes each in JSON, so 2048 of them are about 48 KiB of a session
 	// record that one 1 MiB bus message holds.
 	DelegateRoundsReadCeiling = 64
+
+	// UserMemoryMaxEntries bounds how many recalled conversational memory
+	// entries one turn's userMemory data part may carry.
+	UserMemoryMaxEntries = 50
+	// UserMemoryMaxEntryBytes bounds one entry's UTF-8 text length in bytes,
+	// matching usermemory.DefaultMaxNoteBytes.
+	UserMemoryMaxEntryBytes = 2000
+	// UserMemoryMaxTotalBytes bounds the summed entry text bytes across one
+	// userMemory part so pre-turn recall stays budget-bounded in prompt context.
+	UserMemoryMaxTotalBytes = 16 * 1024
+	// UserMemoryMaxEncodedBytes bounds the JSON-encoded UserMemoryPayload so
+	// heavy escaping cannot inflate one bus message past a compact ceiling.
+	UserMemoryMaxEncodedBytes = 32 * 1024
+	// UserMemoryMaxIDBytes bounds an optional entry ID token.
+	UserMemoryMaxIDBytes = 128
+
+	userMemoryKey      = "userMemory"
+	userMemoryPartKind = "data"
+
+	// UserMemoryPayload.State values: the gateway's classified conversational
+	// memory scope state (matching usermemory.State) plus off and unavailable.
+	UserMemoryStateAttributed     = "attributed"
+	UserMemoryStateSharedSpace    = "shared-space"
+	UserMemoryStateUnattributable = "unattributable"
+	UserMemoryStateUnattended     = "unattended"
+	UserMemoryStateOff            = "off"
+	UserMemoryStateUnavailable    = "unavailable"
+
+	// UserMemoryEntry.Scope values: personal notes (valid only under
+	// UserMemoryStateAttributed) or shared notes.
+	UserMemoryScopePersonal = "personal"
+	UserMemoryScopeShared   = "shared"
 )
 
 // TaskState is the A2A task state machine, plus rejected. auth-required is
@@ -1221,6 +1253,155 @@ func PushedReportOf(parts []Part) (PushedReport, bool, error) {
 		return PushedReport{}, false, nil
 	}
 	return *found, true, nil
+}
+
+// UserMemoryEntry is one recalled conversational memory note carried on a
+// session turn's submission.
+type UserMemoryEntry struct {
+	ID        string `json:"id,omitempty"`
+	Scope     string `json:"scope"`
+	Text      string `json:"text"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
+}
+
+// UserMemoryPayload is the userMemory data part attached by the gateway on a
+// human session turn's submission: the classified memory state and the bounded,
+// gateway-sanitized notes permitted for that turn's scope. Written by the
+// gateway only; older workers ignore unknown data parts, and current workers
+// frame entries as untrusted data on the user turn without mutating the static
+// system prompt.
+type UserMemoryPayload struct {
+	State   string            `json:"state"`
+	Entries []UserMemoryEntry `json:"entries,omitempty"`
+}
+
+func validUserMemoryState(s string) bool {
+	switch s {
+	case UserMemoryStateAttributed, UserMemoryStateSharedSpace, UserMemoryStateUnattributable,
+		UserMemoryStateUnattended, UserMemoryStateOff, UserMemoryStateUnavailable:
+		return true
+	}
+	return false
+}
+
+func validUserMemoryID(id string) bool {
+	if len(id) > UserMemoryMaxIDBytes {
+		return false
+	}
+	for _, r := range id {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateUserMemory(p UserMemoryPayload) error {
+	if !validUserMemoryState(p.State) {
+		return fmt.Errorf("user memory: unknown state %q", p.State)
+	}
+	if (p.State == UserMemoryStateOff || p.State == UserMemoryStateUnavailable) && len(p.Entries) > 0 {
+		return fmt.Errorf("user memory: state %q cannot carry entries", p.State)
+	}
+	if len(p.Entries) > UserMemoryMaxEntries {
+		return fmt.Errorf("user memory: %d entries, at most %d", len(p.Entries), UserMemoryMaxEntries)
+	}
+	totalBytes := 0
+	for i, e := range p.Entries {
+		switch e.Scope {
+		case UserMemoryScopePersonal:
+			if p.State != UserMemoryStateAttributed {
+				return fmt.Errorf("user memory: entry %d carries personal scope in state %q", i, p.State)
+			}
+		case UserMemoryScopeShared:
+		default:
+			return fmt.Errorf("user memory: entry %d has invalid scope %q", i, e.Scope)
+		}
+		if strings.TrimSpace(e.Text) == "" {
+			return fmt.Errorf("user memory: entry %d has empty text", i)
+		}
+		if len(e.Text) > UserMemoryMaxEntryBytes {
+			return fmt.Errorf("user memory: entry %d has %d bytes of text, at most %d", i, len(e.Text), UserMemoryMaxEntryBytes)
+		}
+		totalBytes += len(e.Text)
+		if totalBytes > UserMemoryMaxTotalBytes {
+			return fmt.Errorf("user memory: total text %d bytes exceeds %d", totalBytes, UserMemoryMaxTotalBytes)
+		}
+		if e.ID != "" && !validUserMemoryID(e.ID) {
+			return fmt.Errorf("user memory: entry %d has invalid id", i)
+		}
+		if e.UpdatedAt != "" {
+			if _, err := time.Parse(time.RFC3339, e.UpdatedAt); err != nil {
+				return fmt.Errorf("user memory: entry %d has invalid updatedAt %q", i, e.UpdatedAt)
+			}
+		}
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return fmt.Errorf("user memory: %w", err)
+	}
+	if len(raw) > UserMemoryMaxEncodedBytes {
+		return fmt.Errorf("user memory: encoded %d bytes exceeds %d", len(raw), UserMemoryMaxEncodedBytes)
+	}
+	return nil
+}
+
+// UserMemoryPart is p as a data part, refused when p breaks the state, scope,
+// or size bounds.
+func UserMemoryPart(p UserMemoryPayload) (Part, error) {
+	if err := validateUserMemory(p); err != nil {
+		return Part{}, err
+	}
+	data, err := json.Marshal(map[string]UserMemoryPayload{userMemoryKey: p})
+	if err != nil {
+		return Part{}, err
+	}
+	return Part{Kind: userMemoryPartKind, Data: data}, nil
+}
+
+// UserMemoryOf finds the userMemory part among parts. A part breaking the
+// bounds, or a second one, is an error (found true), and the reader goes on as
+// though the turn carried none.
+func UserMemoryOf(parts []Part) (UserMemoryPayload, bool, error) {
+	var found *UserMemoryPayload
+	for _, p := range parts {
+		raw, ok := wrappedData(p, userMemoryKey)
+		if !ok {
+			continue
+		}
+		if found != nil {
+			return UserMemoryPayload{}, true, errors.New("user memory: more than one userMemory part")
+		}
+		var um UserMemoryPayload
+		if err := json.Unmarshal(raw, &um); err != nil {
+			return UserMemoryPayload{}, true, fmt.Errorf("user memory: %w", err)
+		}
+		if err := validateUserMemory(um); err != nil {
+			return UserMemoryPayload{}, true, err
+		}
+		found = &um
+	}
+	if found == nil {
+		return UserMemoryPayload{}, false, nil
+	}
+	return *found, true, nil
+}
+
+// ExtractUserMemory decodes an A2A Message payload and extracts its validated
+// userMemory data part, if present.
+func ExtractUserMemory(payload []byte) (*UserMemoryPayload, bool, error) {
+	var m Message
+	if err := json.Unmarshal(payload, &m); err != nil {
+		return nil, false, fmt.Errorf("user memory: %w", err)
+	}
+	um, found, err := UserMemoryOf(m.Parts)
+	if err != nil {
+		return nil, found, err
+	}
+	if !found {
+		return nil, false, nil
+	}
+	return &um, true, nil
 }
 
 // ChildResult is the childResult data part: a child task's end, which the
