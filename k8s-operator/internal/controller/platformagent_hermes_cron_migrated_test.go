@@ -625,6 +625,7 @@ func TestTheMigratedScheduleWatchFollowsWhatChangesTheYield(t *testing.T) {
 		{"a schedule that isn't migrated", nil, other, false},
 		{"its spec changed (suspended)", base, suspended, true},
 		{"it lost Accepted", base, lost, true},
+		{"it gained Accepted", lost, base, true},
 		{"being deleted", base, deleting, true},
 		{"a slot's status, nothing else", base, slot, false},
 	} {
