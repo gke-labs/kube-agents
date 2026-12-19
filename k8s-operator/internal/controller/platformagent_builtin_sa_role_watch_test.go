@@ -506,9 +506,16 @@ func TestSARoleWatchScriptPathIsTheChartsPin(t *testing.T) {
 		for _, v := range policy.Spec.Variables {
 			vars[v.Name] = strings.TrimSpace(v.Expression)
 		}
-		pinned := regexp.MustCompile(`'([^']+)':\s*'([^']+)'`).FindAllStringSubmatch(vars["pinned"], -1)
-		if len(pinned) != 1 || pinned[0][1] != saRoleWatchScript || pinned[0][2] != saRoleWatchScriptPath {
-			t.Errorf("%s: the policy pins %q, want only %s at %s", name, vars["pinned"], saRoleWatchScript, saRoleWatchScriptPath)
+		// The policy pins other helpers scripts too (upgrade-readiness-watch, #10439): the
+		// operator's pin must be sa-role-watch's one entry among them.
+		var at []string
+		for _, m := range regexp.MustCompile(`'([^']+)':\s*'([^']+)'`).FindAllStringSubmatch(vars["pinned"], -1) {
+			if m[1] == saRoleWatchScript {
+				at = append(at, m[2])
+			}
+		}
+		if len(at) != 1 || at[0] != saRoleWatchScriptPath {
+			t.Errorf("%s: the policy pins %q, want one %s entry at %s", name, vars["pinned"], saRoleWatchScript, saRoleWatchScriptPath)
 		}
 		if want := "'" + helpersImageSuffix.String() + "'"; vars["imageSuffix"] != want {
 			t.Errorf("%s: the policy's imageSuffix %s, the operator's %s", name, vars["imageSuffix"], want)
