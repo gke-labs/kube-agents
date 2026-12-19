@@ -54,7 +54,7 @@ class DecideTest(unittest.TestCase):
         _, state = row.decide(previous, ["acme/a"], now, DAY)
         self.assertEqual(list(state["repos"]), ["acme/a"])
 
-    def test_a_malformed_or_future_entry_reads_as_never_dreamed(self):
+    def test_a_malformed_entry_reads_as_never_dreamed(self):
         now = NOW.timestamp()
         for entry in ("x", {"last_dream_at": "yesterday"}, {"last_dream_at": True}):
             with self.subTest(entry=entry):
