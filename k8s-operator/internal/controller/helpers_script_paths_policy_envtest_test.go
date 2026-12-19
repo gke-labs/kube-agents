@@ -57,7 +57,7 @@ const (
 	helpersToolsRefusal          = "must have no spec.tools"
 	helpersHarnessImageRefusal   = "harness image must be in the worker image repository"
 	helpersPersonaImageRefusal   = "persona image must be in the persona image repository"
-	helpersSaRoleWatchPath       = "/opt/kube-agents/scripts/helpers/sa_role_watch.py"
+	helpersSaRoleWatchPath       = saRoleWatchScriptPath // the operator's own pin: the policy must admit it
 	helpersUpgradeReadinessPath  = "/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"
 	helpersScriptPathsActivation = 30 * time.Second
 	helpersScriptPathsPoll       = 250 * time.Millisecond
