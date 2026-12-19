@@ -474,10 +474,11 @@ func TestAStepThatReadsAsAFixedOptionReplyIsNoButton(t *testing.T) {
 	}
 }
 
-// A final "[confirm: <summary>]" line is the gateway's offer marker: the
+// A final "[confirm: <summary>]" line the gateway takes as an offer: the
 // layout leaves it out of the headline and the detail and makes no choice of
-// it, while the answer's text keeps it for the gateway to read. A "[confirm:"
-// line anywhere else is prose (#4429).
+// it, while the answer's text keeps it for the gateway to read. The refusals
+// and the lines that stay prose are the shared cases' (chat_cases.json,
+// TestAnswerChatMatchesThePresenter) (#4429).
 func TestAnswerChatLeavesTheConfirmMarkerOut(t *testing.T) {
 	marker := "[confirm: upgrade seeded-c to 1.33.4]"
 	answer := "seeded-c is behind. It runs 1.32.9.\n\n" + marker
@@ -496,58 +497,103 @@ func TestAnswerChatLeavesTheConfirmMarkerOut(t *testing.T) {
 			t.Errorf("%s(%q) = %q; want the answer as written", name, answer, got)
 		}
 	}
-	// Spaces and a CR around it, and blank lines after it, don't hide it.
-	if msg, ok := answerChat("Up.\r\n\r\n  " + marker + "  \r\n\r\n"); !ok || msg.Headline != "Up." || msg.Detail != "" {
-		t.Errorf("a spaced marker: %+v, %v; want a headline alone", msg, ok)
-	}
 	// A step line just above it is still the answer's step.
 	msg, ok = answerChat("Up.\n\n[next: check seeded-b]\n" + marker)
 	if !ok || msg.Headline != "Up." || msg.Detail != "" || len(msg.Choices) != 1 || msg.Choices[0].Text != "check seeded-b" || !msg.Choices[0].Next {
 		t.Errorf("a step line then the marker: %+v, %v; want the step as the one choice", msg, ok)
 	}
-	// Not the last line, inside a fence, or another case: prose, kept.
-	for in, detail := range map[string]string{
-		"Up.\n\n" + marker + "\n\nSay the word.":        marker + "\n\nSay the word.",
-		"Up. Below.\n\n```\n" + marker:                  "Below.\n\n```\n" + marker,
-		"Up. Below.\n\n```\n" + marker + "\n```":        "Below.\n\n```\n" + marker + "\n```",
-		"Up. Below.\n\n~~~\n" + marker:                  "Below.\n\n~~~\n" + marker,
-		"Up.\n\n[CONFIRM: upgrade seeded-c]":            "[CONFIRM: upgrade seeded-c]",
-		"Up.\n\n" + marker + "\n[next: check seeded-b]": marker,
-		"Up. [confirm: inline]":                         "[confirm: inline]",
-	} {
-		msg, ok := answerChat(in)
-		if !ok || msg.Detail != detail {
-			t.Errorf("answerChat(%q) detail = %q, %v; want %q", in, msg.Detail, ok, detail)
-		}
-	}
-	// A closed fence above it doesn't hold it.
-	if msg, ok := answerChat("Up. Run:\n\n```\nkubectl get pods\n```\n\n" + marker); !ok || strings.Contains(msg.Detail, "[confirm:") {
-		t.Errorf("a marker after a closed fence: %+v, %v; want it out", msg, ok)
-	}
-	// A reply that is only the marker has nothing to lay out: it posts as
-	// text, as written.
-	if msg, ok := answerChat(marker); ok {
-		t.Errorf("answerChat(%q) = %+v; want no chat message", marker, msg)
+	// A reply that is only the marker makes no offer, so its line is prose
+	// and shows.
+	if msg, ok := answerChat(marker); !ok || msg.Headline != marker {
+		t.Errorf("answerChat(%q) = %+v, %v; want the line as the headline", marker, msg, ok)
 	}
 	if got := VisibleOr(marker); got != marker {
 		t.Errorf("VisibleOr(%q) = %q; want it as written", marker, got)
 	}
 }
 
-func TestWithoutOffer(t *testing.T) {
-	for in, want := range map[string]string{
-		"Up.\n\n[confirm: a]":          "Up.",
-		"Up.\n[confirm: a]\n\n":        "Up.",
-		"Up.\n[confirm: a] b":          "Up.\n[confirm: a] b",
-		"Up.\n[confirm: a]\nMore.":     "Up.\n[confirm: a]\nMore.",
-		"```\n[confirm: a]":            "```\n[confirm: a]",
-		"```\nx\n```\n[confirm: a]":    "```\nx\n```",
-		"[confirm: a]":                 "",
-		"":                             "",
-		"Up.\n[next: a]\n[confirm: b]": "Up.\n[next: a]",
+// OfferMarker is the gateway's parseConfirmMarker, refusals included.
+func TestOfferMarker(t *testing.T) {
+	long := strings.Repeat("x", offerSummaryMax)
+	for in, want := range map[string]struct {
+		summary, rest string
+		ok            bool
+	}{
+		"Up.\n\n[confirm: a]":             {"a", "Up.", true},
+		"\r\nUp.\n[confirm:  a b ]\r\n\n": {"a b", "Up.", true},
+		"Up.\n[confirm: " + long + "]":    {long, "Up.", true},
+		"Up.\n```\nx\n```\n[confirm: a]":  {"a", "Up.\n```\nx\n```", true},
+		"Up.\n[next: a]\n[confirm: b]":    {"b", "Up.\n[next: a]", true},
+		"Up.\n[confirm: " + long + "x]":   {"", "", false},
+		"Up.\n[confirm: ]":                {"", "", false},
+		"Up.\n[confirm: a [b]]":           {"", "", false},
+		"Up.\n[confirm: a\u200eb]":        {"", "", false},
+		"Up.\n[confirm: a\x7fb]":          {"", "", false},
+		"Up.\n[confirm: a\xffb]":          {"", "", false},
+		"Up.\n[confirm: a]\x1f":           {"", "", false},
+		"Up.\n[confirm: a]\n[confirm: b]": {"", "", false},
+		"Up.\n[confirm: a]\nMore.":        {"", "", false},
+		"Up.\n```\n[confirm: a]":          {"", "", false},
+		"Up.\n```\n[confirm: a]\n```":     {"", "", false},
+		"[confirm: a]":                    {"", "", false},
+		"[CONFIRM: a]":                    {"", "", false},
+		"":                                {"", "", false},
 	} {
-		if got := withoutOffer(in); got != want {
-			t.Errorf("withoutOffer(%q) = %q, want %q", in, got, want)
+		summary, rest, ok := OfferMarker(in)
+		if !want.ok {
+			want.rest = in
+		}
+		if summary != want.summary || rest != want.rest || ok != want.ok {
+			t.Errorf("OfferMarker(%q) = %q, %q, %v; want %q, %q, %v", in, summary, rest, ok, want.summary, want.rest, want.ok)
+		}
+	}
+}
+
+// The text keeps a marker the gateway takes last, with the step lines above
+// it taken off as they are at the end of any answer; one it refuses is prose,
+// so a step line above it isn't the answer's last line and stays.
+func TestVisibleTextSetsTheOfferAside(t *testing.T) {
+	for in, want := range map[string]string{
+		"Up.\n[next: a]\n[confirm: b]":             "Up.\n\n[confirm: b]",
+		"Up.\n\n[next: a]\n\n  [confirm: b]  \n\n": "Up.\n\n[confirm: b]",
+		"Up.\n[next: a]\n[next: c]\n[confirm: b]":  "Up.\n\n[confirm: b]",
+		"Up.\n[confirm: b]":                        "Up.\n[confirm: b]",
+		"[next: a]\n[confirm: b]":                  "",
+		"Up.\n[next: a]\n[confirm: [b]]":           "Up.\n[next: a]\n[confirm: [b]]",
+		"Up.\n[confirm: b]\n[next: a]":             "Up.\n[confirm: b]",
+	} {
+		got := visibleText(in)
+		if got != want {
+			t.Errorf("visibleText(%q) = %q, want %q", in, got, want)
+		}
+		if _, _, ok := OfferMarker(in); ok && got != "" {
+			if summary, rest, ok := OfferMarker(got); !ok || strings.Contains(rest, "[next:") || summary != "b" {
+				t.Errorf("visibleText(%q) = %q: OfferMarker gives %q, %q, %v; want the offer kept and no step line", in, got, summary, rest, ok)
+			}
+		}
+	}
+	if got := VisibleOr("[next: a]\n[confirm: b]"); got != "[next: a]\n[confirm: b]" {
+		t.Errorf("VisibleOr with nothing but a step and an offer = %q; want it as written", got)
+	}
+}
+
+// A note goes above a marker the gateway takes, which has to stay last, and
+// above any step line there; after one it refuses, as after any prose.
+func TestWithNoteKeepsTheOfferLast(t *testing.T) {
+	note := "\n\n(note)"
+	for in, want := range map[string]string{
+		"Up.\n\n[confirm: b]":            "Up.\n\n(note)\n\n[confirm: b]",
+		"Up.\n\n[next: a]\n[confirm: b]": "Up.\n\n(note)\n\n[next: a]\n\n[confirm: b]",
+		"Up.\n\n[confirm: [b]]":          "Up.\n\n[confirm: [b]]\n\n(note)",
+	} {
+		got := WithNote(in, note)
+		if got != want {
+			t.Errorf("WithNote(%q) = %q, want %q", in, got, want)
+		}
+		if _, _, ok := OfferMarker(in); ok {
+			if _, rest, ok := OfferMarker(got); !ok || !strings.Contains(rest, "(note)") {
+				t.Errorf("WithNote(%q) = %q lost the offer", in, got)
+			}
 		}
 	}
 }

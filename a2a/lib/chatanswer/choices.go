@@ -682,8 +682,27 @@ func answerChoices(rest string) (answerOffer, bool) {
 
 // visibleText is slack_moments.visible_text: answer with every step-shaped
 // line at its end taken off, since the "[next: ...]" line is plumbing no
-// surface shows as text; the answer as written when it ends on none.
+// surface shows as text; the answer as written when it ends on none. A
+// confirm marker the gateway takes (OfferMarker) stays last, with the step
+// lines above it taken off; when nothing else is left the result is empty.
 func visibleText(answer string) string {
+	// A confirm marker the gateway takes is set aside, so step lines above
+	// it come off, and put back last, where the gateway reads it.
+	if head, line, ok := offerSplit(answer); ok {
+		shown := steplessText(head)
+		switch {
+		case shown == head:
+			return answer
+		case shown == "":
+			return ""
+		}
+		return shown + "\n\n" + line
+	}
+	return steplessText(answer)
+}
+
+// steplessText is visibleText without the confirm marker's handling.
+func steplessText(answer string) string {
 	// One pass from the end: blank lines and step lines come off until
 	// anything else.
 	lines := strings.Split(strings.TrimRightFunc(answer, isPySpace), "\n")
@@ -698,44 +717,92 @@ func visibleText(answer string) string {
 	return strings.TrimRightFunc(strings.Join(lines[:end], "\n"), isPySpace)
 }
 
-// withoutOffer is slack_moments.without_offer: answer without the confirm
-// marker that ends it, the gateway's notion of one (parseConfirmMarker in
-// a2a/gateway): its last line that isn't blank, outside any fenced block,
-// reading "[confirm: <summary>]" once trimmed. The gateway draws the offer's
-// Confirm control itself, so the layout neither shows the line nor makes a
-// choice of it; only the layout drops it, and the answer's text keeps it,
-// since the gateway reads the offer there. A "[confirm:" line anywhere else
-// is prose, and the answer comes back as written.
-func withoutOffer(answer string) string {
-	lines := strings.Split(answer, "\n")
-	at := len(lines) - 1
-	for at >= 0 && pyStrip(lines[at]) == "" {
-		at--
+// OfferMarker is the gateway's confirm marker rule (parseConfirmMarker in
+// a2a/gateway), slack_moments.offer_marker: the one offer a reply carries
+// is its last line that isn't blank, outside any fenced block, reading
+// "[confirm: <summary>]" once trimmed (strings.TrimSpace). It returns the
+// summary and the reply with that line taken out, and false, with the reply
+// as it was, when there is no marker line, more than one outside a fence,
+// one that isn't last, or one whose summary is empty, longer than
+// offerSummaryMax runes, invalid UTF-8, or holds a control or format
+// character or a bracket; and when nothing but the marker is left, since
+// there would be no reply to post. The layout hides only a marker this
+// accepts: a refused one is no offer, and its line is prose.
+func OfferMarker(text string) (summary, rest string, ok bool) {
+	lines, at, summary, ok := offerMarkerLine(text)
+	if !ok {
+		return "", text, false
 	}
-	if at < 0 {
-		return answer
-	}
-	last := pyStrip(lines[at])
-	if !strings.HasPrefix(last, confirmMarkerOpen) || !strings.HasSuffix(last, confirmMarkerClose) {
-		return answer
-	}
-	fenced := false
-	for _, line := range lines[:at] {
-		if t := pyStrip(line); strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+	rest = strings.Join(append(lines[:at:at], lines[at+1:]...), "\n")
+	return summary, strings.TrimRight(strings.TrimLeft(rest, "\r\n"), " \t\r\n"), true
+}
+
+// offerMarkerLine is OfferMarker's reading: the reply's lines, the index of
+// its marker line, and the summary.
+func offerMarkerLine(text string) (lines []string, at int, summary string, ok bool) {
+	lines = strings.Split(text, "\n")
+	at, last, fenced := -1, -1, false
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
 			fenced = !fenced
+			last = i
+			continue
+		}
+		if t != "" {
+			last = i
+		}
+		if fenced || !strings.HasPrefix(t, confirmMarkerOpen) || !strings.HasSuffix(t, confirmMarkerClose) {
+			continue
+		}
+		if at >= 0 {
+			return nil, -1, "", false
+		}
+		at = i
+		summary = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(t, confirmMarkerOpen), confirmMarkerClose))
+	}
+	if at < 0 || at != last || fenced || !offerSummaryWellFormed(summary) {
+		return nil, -1, "", false
+	}
+	if strings.TrimSpace(strings.Join(append(lines[:at:at], lines[at+1:]...), "\n")) == "" {
+		return nil, -1, "", false
+	}
+	return lines, at, summary, true
+}
+
+// offerSummaryWellFormed is the gateway's check on an offer's summary: not
+// empty, at most offerSummaryMax runes, valid UTF-8, and no control
+// character, format character (a bidi override among them) or bracket.
+func offerSummaryWellFormed(s string) bool {
+	if s == "" || !utf8.ValidString(s) || utf8.RuneCountInString(s) > offerSummaryMax {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '[' || r == ']' {
+			return false
 		}
 	}
-	if fenced {
-		return answer
+	return true
+}
+
+// offerSplit is a reply with an offer split at its marker: the text above
+// the marker line, trailing space trimmed, and the marker line trimmed;
+// false when OfferMarker finds no offer.
+func offerSplit(text string) (head, line string, ok bool) {
+	lines, at, _, ok := offerMarkerLine(text)
+	if !ok {
+		return "", "", false
 	}
-	return strings.TrimRightFunc(strings.Join(lines[:at], "\n"), isPySpace)
+	return strings.TrimRightFunc(strings.Join(lines[:at], "\n"), unicode.IsSpace), strings.TrimSpace(lines[at]), true
 }
 
 // confirmMarkerOpen and confirmMarkerClose bound the confirm marker's line,
-// matched with case as the gateway's are.
+// matched with case as the gateway's are; offerSummaryMax is the gateway's
+// confirmOfferSummaryMax.
 const (
 	confirmMarkerOpen  = "[confirm:"
 	confirmMarkerClose = "]"
+	offerSummaryMax    = 200
 )
 
 // stepLineOpen is how a step line opens, matched without regard to case as
@@ -832,8 +899,13 @@ func stepShaped(line string) bool {
 }
 
 // withNote is answer with note added above any step lines at its end, so
-// the step line stays last, where every reader looks for it.
+// the step line stays last, where every reader looks for it, and above a
+// confirm marker the gateway takes (OfferMarker), which has to be the very
+// last line.
 func withNote(answer, note string) string {
+	if head, line, ok := offerSplit(answer); ok {
+		return withNote(head, note) + "\n\n" + line
+	}
 	shown := visibleText(answer)
 	if shown == answer {
 		return answer + note

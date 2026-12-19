@@ -15,9 +15,10 @@
 //     as choices (answer_choices, choices.go);
 //   - one that declares its next step on a last line of its own offers that
 //     step as its one choice (next_step);
-//   - one that ends on a confirm marker, "[confirm: <summary>]", is laid
-//     out without it and makes no choice of it, since the gateway draws the
-//     offer's Confirm control (without_offer).
+//   - one that ends on a confirm marker the gateway takes as an offer,
+//     "[confirm: <summary>]", is laid out without it and makes no choice of
+//     it, since the gateway draws the offer's Confirm control (offer_marker,
+//     OfferMarker).
 //
 // The Hermes bridge and the worker adapter both lay out their answers with
 // it, so a chat user reads the same structure from either executor.
@@ -113,10 +114,13 @@ func pyStrip(s string) string { return strings.TrimFunc(s, isPySpace) }
 // its length or a bracket (refusedStep) is said in words at the end of the
 // rest instead, so the offer is not lost with its line; a command word is
 // not, since saying it would invite the typed command its button was
-// refused to prevent. A confirm marker ending the answer comes off first
-// (withoutOffer), so a step line just above it is still the answer's step.
+// refused to prevent. A confirm marker the gateway takes as an offer
+// (OfferMarker) comes off first, so a step line just above it is still the
+// answer's step; one it refuses stays, as prose.
 func answerChat(answer string) (chatmsg.Message, bool) {
-	answer = withoutOffer(answer)
+	if _, rest, ok := OfferMarker(answer); ok {
+		answer = rest
+	}
 	_, step := nextStep(answer)
 	refused := refusedStep(answer)
 	answer = visibleText(answer)

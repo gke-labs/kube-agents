@@ -225,8 +225,35 @@ class ConfirmMarkerTest(unittest.TestCase):
             with self.subTest(answer=answer):
                 self.assertEqual(cm.answer_message(answer)["detail"], detail)
 
-    def test_only_a_marker_posts_as_text(self):
-        self.assertIsNone(cm.answer_message(self.MARKER))
+    def test_only_a_marker_is_no_offer_and_shows(self):
+        self.assertEqual(cm.answer_message(self.MARKER)["headline"], self.MARKER)
+
+    def test_offer_marker_is_the_gateways_rule(self):
+        om = cm._moments.offer_marker
+        long = "x" * cm._moments.OFFER_SUMMARY_MAX
+        self.assertEqual(om("Up.\n\n[confirm: a]"), ("a", "Up.", True))
+        self.assertEqual(om("\r\nUp.\n[confirm:  a b ]\r\n\n"), ("a b", "Up.", True))
+        self.assertEqual(om(f"Up.\n[confirm: {long}]"), (long, "Up.", True))
+        self.assertEqual(om("Up.\n[next: a]\n[confirm: b]"), ("b", "Up.\n[next: a]", True))
+        for text in (f"Up.\n[confirm: {long}x]", "Up.\n[confirm: ]", "Up.\n[confirm: a [b]]",
+                     "Up.\n[confirm: a\u200eb]", "Up.\n[confirm: a\x7fb]", "Up.\n[confirm: a\ud800b]",
+                     "Up.\n[confirm: a]\x1f", "Up.\n[confirm: a]\n[confirm: b]", "Up.\n[confirm: a]\nMore.",
+                     "Up.\n```\n[confirm: a]", "[confirm: a]", "[CONFIRM: a]", ""):
+            with self.subTest(text=text):
+                self.assertEqual(om(text), ("", text, False))
+
+    def test_visible_text_sets_the_offer_aside(self):
+        vt = cm._moments.visible_text
+        for text, shown in (
+            ("Up.\n[next: a]\n[confirm: b]", "Up.\n\n[confirm: b]"),
+            ("Up.\n\n[next: a]\n\n  [confirm: b]  \n\n", "Up.\n\n[confirm: b]"),
+            ("Up.\n[confirm: b]", "Up.\n[confirm: b]"),
+            ("[next: a]\n[confirm: b]", ""),
+            ("Up.\n[next: a]\n[confirm: [b]]", "Up.\n[next: a]\n[confirm: [b]]"),
+            ("Up.\n[confirm: b]\n[next: a]", "Up.\n[confirm: b]"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(vt(text), shown)
 
 
 class NextStepTest(unittest.TestCase):
