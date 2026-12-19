@@ -1252,9 +1252,21 @@ func scopeClusterSetPartOf(s ScopeClusterSet) (Part, error) {
 }
 
 // ScopeClusterSetPart is s as a data part, refused when s breaks the bounds.
+// A nil Projects or a project's nil Clusters is carried as an empty list, as
+// NewScopeClusterSet carries it, so ScopeClusterSetOf reads back every part
+// this accepts; the caller's slices are not changed.
 func ScopeClusterSetPart(s ScopeClusterSet) (Part, error) {
 	if s.Projects == nil {
 		s.Projects = []ScopeClusterSetProject{}
+	} else {
+		projects := make([]ScopeClusterSetProject, len(s.Projects))
+		for i, p := range s.Projects {
+			if p.Clusters == nil {
+				p.Clusters = [][]string{}
+			}
+			projects[i] = p
+		}
+		s.Projects = projects
 	}
 	if err := validateScopeClusterSet(s); err != nil {
 		return Part{}, err

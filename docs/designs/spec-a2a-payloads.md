@@ -1203,7 +1203,8 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
 - `unknown` is set as the page's is: the gateway has no listing to build from (the set then names
   every project in scope, none complete), or the scope declares no boundary. It is also set for a
   parent scoped to one cluster, whose set is empty. An empty set with no `unknown` means the gateway
-  read a listing and the scope admitted nothing for that parent.
+  read a listing and the scope admitted nothing for that parent, or that the parent gets an empty,
+  known page (a delegation it refuses outright, or past the depth limit).
 - Under an unbounded scope, `unknown` comes with per-project entries that may be complete: only
   projects with a listing are listed, so `unknown` there means the set of projects is open, not that
   no project's clusters are known.
