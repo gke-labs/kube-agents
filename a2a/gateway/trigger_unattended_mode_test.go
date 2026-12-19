@@ -368,3 +368,32 @@ func TestAPendingBuiltinRunIsHeldToTheTierItWasMintedAt(t *testing.T) {
 		})
 	}
 }
+
+// A built-in run's child is minted at read whatever becomes of the run's
+// Tier resource (#9769): a Tier deleted and made again at the interactive
+// mode under the same name, while the run is in flight, leaves the run below
+// a schedule by its recorded origin, so its child still runs at read rather
+// than at the run's own tier.
+func TestABuiltinRunsChildStaysAtReadWhenItsTierTurnsInteractive(t *testing.T) {
+	loadModeTiers(t)
+	tr := startTriggerRig(t, nil)
+	tr.g.profiles.put("cluster", &lib.AgentCard{Name: "cluster", Tiers: []string{"read", "nightly"}, Parameters: clusterParams, Delegates: true})
+	tr.g.profiles.put("kids", &lib.AgentCard{Name: "kids", Tiers: []string{"read", "nightly", "unattended"}, Parameters: clusterParams})
+	s := clusterSchedule()
+	origin := scheduledOrigin(t, tr, s)
+	parent := tr.execFor(t, &origin, "cluster")
+	if err := parent.PublishStatus(context.Background(), lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	if skipped := capability.LoadTiers([]capability.TierDefinition{{Name: "nightly", Mode: capability.TierModeInteractive}, {Name: "oncall", Mode: capability.TierModeInteractive}}); len(skipped) != 0 {
+		t.Fatalf("skipped %v", skipped)
+	}
+	key := triggerConversationKey(lib.TriggerSourceSchedule, s.Schedule)
+	child, end := delegateFromScheduledParent(t, tr, key, origin, parent, map[string]any{"addressee": "kids", "text": "look", "parameters": targetParams("p1", "us-east1", "prod")})
+	if child == nil {
+		t.Fatalf("no child; the delegation ended %q", end)
+	}
+	if profile, tier, _, _, _ := lib.ParseSubmitSubject(child.Subject); profile != "kids" || tier != string(capability.TierRead) {
+		t.Fatalf("child submitted on %s, want a read child of kids", child.Subject)
+	}
+}
