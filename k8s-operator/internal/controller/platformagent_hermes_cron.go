@@ -569,9 +569,14 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 			if gauge == nil {
 				log.V(1).Info("Hermes cron: the agent's gauge can't be read; remaining is a lower bound or unset", "why", why)
 			}
-			if gauge != nil && gauge.YieldUnreadable {
+			// An overridden image already empties the list and says so; the
+			// override, not the reader, is what to fix first.
+			if gauge != nil && gauge.YieldUnreadable && v.reason != reasonHermesCronImagesOverridden {
 				v.status, v.reason = metav1.ConditionFalse, reasonHermesCronYieldUnreadable
-				v.message = "the agent can't read the yield list it mounts, so no job yields there and a job whose built-in AgentSchedule runs may run on Hermes cron too; it should yield: " + namedList(v.yield)
+				v.message = "the agent can't read the yield list it mounts, so no job yields there"
+				if len(v.yield) > 0 {
+					v.message += " and a job whose built-in AgentSchedule runs may run on Hermes cron too; it should yield: " + namedList(v.yield)
+				}
 				if len(lost) > 0 {
 					v.message += "; and these replacing AgentSchedules are missing or suspended: " + namedList(lost)
 				}
@@ -672,8 +677,14 @@ func (r *PlatformAgentReconciler) noteHermesCronEcho(ctx context.Context, agent 
 	r.prunedNewerFieldsMu.Lock()
 	defer r.prunedNewerFieldsMu.Unlock()
 	if field == "" {
-		delete(r.prunedNewerFields[key], hermesCronNewerField)
-		delete(r.prunedNewerFields[key], hermesCronRemainingNewerField)
+		// Only a write that sent a field and saw it stored clears its record:
+		// one that left remaining out (its record fresh) says nothing about it.
+		if wrote != nil {
+			delete(r.prunedNewerFields[key], hermesCronNewerField)
+			if wrote.Remaining != nil {
+				delete(r.prunedNewerFields[key], hermesCronRemainingNewerField)
+			}
+		}
 		return
 	}
 	if r.prunedNewerFields == nil {

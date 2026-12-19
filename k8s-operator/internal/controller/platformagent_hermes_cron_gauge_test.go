@@ -264,18 +264,19 @@ func TestReconcileHermesCronRemainingAndYieldUnreadable(t *testing.T) {
 			}
 			return gauge, ""
 		}}
-	pass := func() *agentv1alpha1.PlatformAgent {
+	passImage := func(image string) *agentv1alpha1.PlatformAgent {
 		t.Helper()
 		r.hermesCronGauges = nil // a fresh reading each pass
 		got := &agentv1alpha1.PlatformAgent{}
 		if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), got); err != nil {
 			t.Fatal(err)
 		}
-		if err := r.reconcileHermesCron(ctx, got, hermesCronTestImage()); err != nil {
+		if err := r.reconcileHermesCron(ctx, got, image); err != nil {
 			t.Fatal(err)
 		}
 		return got
 	}
+	pass := func() *agentv1alpha1.PlatformAgent { t.Helper(); return passImage(hermesCronTestImage()) }
 
 	// In effect, both jobs yield; the agent can't be read: the operator's count
 	// is zero, so remaining can't be told.
@@ -297,6 +298,42 @@ func TestReconcileHermesCronRemainingAndYieldUnreadable(t *testing.T) {
 	}
 	if ev := strings.Join(drainEvents(rec), "\n"); !strings.Contains(ev, reasonHermesCronYieldUnreadable) {
 		t.Fatalf("no YieldUnreadable event: %q", ev)
+	}
+	// An overridden agent image while the list is still unreadable: the
+	// override is the condition (it empties the list), not the reader.
+	got = passImage("registry.example/custom/platform-agent:mine")
+	if cond = apimeta.FindStatusCondition(got.Status.Conditions, hermesCronConditionType); cond == nil || cond.Reason != reasonHermesCronImagesOverridden || strings.Contains(cond.Message, "it should yield") {
+		t.Fatalf("overridden and unreadable: condition %+v", cond)
+	}
+	if ev := strings.Join(drainEvents(rec), "\n"); !strings.Contains(ev, reasonHermesCronImagesOverridden) {
+		t.Fatalf("no ImagesOverridden event: %q", ev)
+	}
+	// Every replacement lost while the list is unreadable: nothing is listed,
+	// so the message names no jobs it should yield.
+	for _, name := range []string{"compliance-audit", "stall-watch"} {
+		s := &agentv1alpha1.AgentSchedule{}
+		if err := cl.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: name}, s); err != nil {
+			t.Fatal(err)
+		}
+		s.Spec.Suspend = true
+		if err := cl.Update(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got = pass()
+	if cond = apimeta.FindStatusCondition(got.Status.Conditions, hermesCronConditionType); cond == nil || cond.Reason != reasonHermesCronYieldUnreadable || strings.Contains(cond.Message, "it should yield") || !strings.Contains(cond.Message, "stall-watch") {
+		t.Fatalf("all lost and unreadable: condition %+v", cond)
+	}
+	drainEvents(rec)
+	for _, name := range []string{"compliance-audit", "stall-watch"} {
+		s := &agentv1alpha1.AgentSchedule{}
+		if err := cl.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: name}, s); err != nil {
+			t.Fatal(err)
+		}
+		s.Spec.Suspend = false
+		if err := cl.Update(ctx, s); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// Enabled: nothing yields, the gauge isn't read, and the operator's count
 	// (both jobs) stands.
@@ -733,5 +770,60 @@ func TestReconcileHermesCronAgentImageOverride(t *testing.T) {
 	}
 	if got, cond = pass(hermesCronTestImage()); cond == nil || cond.Reason != reasonHermesCronOff || !strings.Contains(yieldDoc(), `"yield":["compliance-audit"]`) {
 		t.Fatalf("the operator's image again: condition %+v, list %s", cond, yieldDoc())
+	}
+}
+
+// An IPv6 pod address is bracketed in the scrape URL, as every other pod
+// scraper here does (net.JoinHostPort).
+func TestScrapeHermesCronGaugeReadsAnIPv6Pod(t *testing.T) {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 loopback here: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(gaugeExposition))
+	}))
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+	port := ln.Addr().(*net.TCPAddr).Port
+	agent := hermesCronAgent(hermesCronOff, 3)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: agent.Namespace, Labels: gatewayPodSelector(agent)},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: platformAgentContainerName,
+			Ports: []corev1.ContainerPort{{Name: chatMetricsPortName, ContainerPort: int32(port)}}}}}, // #nosec G115 -- a test server's port
+		Status: corev1.PodStatus{PodIP: "::1", ContainerStatuses: []corev1.ContainerStatus{{Name: platformAgentContainerName, Ready: true}}},
+	}
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
+	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	if got, why := r.scrapeHermesCronGauge(context.Background(), agent); got == nil || !got.Counted {
+		t.Fatalf("IPv6 pod: gauge %+v (%s)", got, why)
+	}
+}
+
+// A write that left remaining out (its prune record fresh) keeps the record:
+// only a write that sent remaining and saw it stored clears it, so a pass in
+// the reprobe window doesn't send a write the CRD will prune again.
+func TestAWriteWithoutRemainingKeepsItsPruneRecord(t *testing.T) {
+	ctx := context.Background()
+	r := &PlatformAgentReconciler{}
+	agent := hermesCronAgent(hermesCronOff, 2)
+	wrote := &agentv1alpha1.HermesCronStatus{LastImage: "img", OffSinceGeneration: 2, Yielded: 1, Remaining: ptr.To(int32(3))}
+	agent.Status.HermesCron = &agentv1alpha1.HermesCronStatus{LastImage: "img", OffSinceGeneration: 2, Yielded: 1}
+	r.noteHermesCronEcho(ctx, agent, wrote) // the CRD pruned remaining
+	if !r.hermesCronRemainingPruned(agent) {
+		t.Fatal("no record for a pruned remaining")
+	}
+	without := &agentv1alpha1.HermesCronStatus{LastImage: "img2", OffSinceGeneration: 2, Yielded: 2}
+	agent.Status.HermesCron = without.DeepCopy()
+	r.noteHermesCronEcho(ctx, agent, without) // remaining left out, the rest stored
+	if !r.hermesCronRemainingPruned(agent) {
+		t.Fatal("a write without remaining cleared its record")
+	}
+	agent.Status.HermesCron = wrote.DeepCopy()
+	r.noteHermesCronEcho(ctx, agent, wrote) // a CRD that stores remaining
+	if r.hermesCronRemainingPruned(agent) {
+		t.Fatal("a write that stored remaining kept the record")
 	}
 }

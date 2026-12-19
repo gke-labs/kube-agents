@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -134,7 +135,7 @@ func (r *PlatformAgentReconciler) scrapeHermesCronGauge(ctx context.Context, age
 			why = append(why, "pod "+pod.Name+" has no "+chatMetricsPortName+" port")
 			continue
 		}
-		gauge, err := readHermesCronGauge(ctx, httpClient, fmt.Sprintf("%s%s:%d%s", usageScrapeScheme, pod.Status.PodIP, port, usageMetricsPath))
+		gauge, err := readHermesCronGauge(ctx, httpClient, usageScrapeScheme+net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(int(port)))+usageMetricsPath)
 		if err != nil {
 			why = append(why, "pod "+pod.Name+": "+err.Error())
 			continue
