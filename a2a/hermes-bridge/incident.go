@@ -180,12 +180,27 @@ func incidentThread(key string) (incidentAddress, bool) {
 // attachPushedReport returns prompt with the report the reply is under
 // ahead of it, framed as untrusted data: the report the gateway relayed on
 // the submission (a pushedReport part, kept from the notify post it made
-// into the conversation), else the one stored in session-kv for the
-// conversation. The prompt is unchanged when the submission carries no
-// report and the bridge has no route store, the conversation names no
-// thread, no report is stored, or the lookup fails. A failed lookup is logged and
-// the turn goes on without the report, as the hook's does: a reply the
-// agent has to find its way back from beats one it never answers.
+// into the conversation), else the first one stored in session-kv at the
+// conversation's addresses (incidentAddresses, in order). The prompt is
+// unchanged when the submission carries no report and the bridge has no
+// route store, the conversation names no thread, no report is stored, or
+// the lookup fails. A failed lookup is logged and the turn goes on without
+// the report, as the hook's does: a reply the agent has to find its way
+// back from beats one it never answers.
+//
+// An `apply` (lib.IsIncidentApply) acts only on a report that offers a fix
+// (lib.IncidentOffersFix):
+//   - A relayed report is acted on only when its own incident source and
+//     text offer a fix; under any other the apply is refused, with no read
+//     of the store. The gateway relays a kanban card's report with no
+//     source, so an apply under it is refused until the gateway names the
+//     card relay's source.
+//   - Under a stored report, when the first row found offers no fix, the
+//     apply acts on the first row at the remaining addresses that does.
+//
+// A refused apply gets lib.IncidentApplyRefusedReply and records nothing.
+// Any other reply gets the relayed report, or the first row found, as
+// before.
 func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *lib.Envelope, parts []lib.Part, prompt string) string {
 	auth, err := parseRouteAuthority(env)
 	if err != nil {
@@ -198,17 +213,58 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		replyTo = b.incidentReplyTo(env, parts)
 	}
 	addrs := incidentAddresses(key, sessionID, replyTo)
-	if report, ok := b.relayedReport(env, parts); ok {
-		b.cfg.Logger.Info("pushed report attached from the gateway's relay",
-			"task", env.TaskID, "session", sessionID, "conversation", key, "reportTask", report.TaskID, "bytes", len(report.Text),
-			incidentSourceLogKey, report.IncidentSource)
-		if lib.IsIncidentApply(prompt, report.Text) {
-			b.recordIncidentApply(ctx, env, sessionID, key)
-		}
-		return incidentReply(report.Text, prompt)
+	home, hasHome := incidentThread(key)
+	offersFix := func(r storedIncident) bool {
+		return lib.IsIncidentApply(prompt, r.report) && lib.IncidentOffersFix(r.source, r.report)
 	}
-	if b.cfg.RouteURL == "" || strings.TrimSpace(b.cfg.RouteKey) == "" {
+	if report, ok := b.relayedReport(env, parts); ok {
+		apply := lib.IsIncidentApply(prompt, report.Text)
+		if !apply || lib.IncidentOffersFix(report.IncidentSource, report.Text) {
+			b.cfg.Logger.Info("pushed report attached from the gateway's relay",
+				"task", env.TaskID, "session", sessionID, "conversation", key, "reportTask", report.TaskID, "bytes", len(report.Text),
+				incidentSourceLogKey, report.IncidentSource)
+			if apply {
+				b.recordIncidentApply(ctx, env, sessionID, key)
+			}
+			return incidentReply(report.Text, prompt)
+		}
+		return b.refuseIncidentApply(env, sessionID, key, report.IncidentSource, prompt)
+	}
+	first, addr, ok := b.findIncident(ctx, env, sessionID, addrs, func(storedIncident) bool { return true })
+	if !ok {
 		return prompt
+	}
+	if lib.IsIncidentApply(prompt, first.report) && !lib.IncidentOffersFix(first.source, first.report) {
+		incident, at, found := b.findIncident(ctx, env, sessionID, addrs, offersFix)
+		if !found {
+			return b.refuseIncidentApply(env, sessionID, key, first.source, prompt)
+		}
+		first, addr = incident, at
+	}
+	b.cfg.Logger.Info("pushed report attached to the reply under it",
+		"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID,
+		"bytes", len(first.report), incidentSourceLogKey, first.source)
+	if lib.IsIncidentApply(prompt, first.report) && hasHome && addr == home {
+		b.recordIncidentApply(ctx, env, sessionID, key)
+	}
+	return incidentReply(first.report, prompt)
+}
+
+// refuseIncidentApply is the prompt of an `apply` under a report that
+// offers nothing to apply: the user's words under
+// lib.IncidentReportNothingToApply, nothing recorded.
+func (b *Bridge) refuseIncidentApply(env *lib.Envelope, sessionID, key, source, prompt string) string {
+	b.cfg.Logger.Info("apply not acted on: the report in its thread offers nothing to apply",
+		"task", env.TaskID, "session", sessionID, "conversation", key, incidentSourceLogKey, source)
+	return lib.IncidentApplyRefusedReply(prompt)
+}
+
+// findIncident is the first report stored at addrs, in order, that accept
+// takes, with its address, when the bridge has a route store. A failed
+// lookup is logged and ends the search with none.
+func (b *Bridge) findIncident(ctx context.Context, env *lib.Envelope, sessionID string, addrs []incidentAddress, accept func(storedIncident) bool) (storedIncident, incidentAddress, bool) {
+	if b.cfg.RouteURL == "" || strings.TrimSpace(b.cfg.RouteKey) == "" {
+		return storedIncident{}, incidentAddress{}, false
 	}
 	for _, addr := range addrs {
 		incident, err := b.getIncident(ctx, addr)
@@ -218,17 +274,13 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		if err != nil {
 			b.cfg.Logger.Warn("pushed report not attached; the turn runs without it",
 				"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID, "err", err)
-			return prompt
+			return storedIncident{}, incidentAddress{}, false
 		}
-		b.cfg.Logger.Info("pushed report attached to the reply under it",
-			"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID,
-			"bytes", len(incident.report), incidentSourceLogKey, incident.source)
-		if lib.IsIncidentApply(prompt, incident.report) {
-			b.recordIncidentApply(ctx, env, sessionID, key)
+		if accept(incident) {
+			return incident, addr, true
 		}
-		return incidentReply(incident.report, prompt)
 	}
-	return prompt
+	return storedIncident{}, incidentAddress{}, false
 }
 
 // relayedReport is the report the gateway put on the submission, when it

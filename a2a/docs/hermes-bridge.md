@@ -576,7 +576,7 @@ writes it as `source` on the log line of the attach; it changes nothing that the
 prompt as typed; a steer queued during the task is not looked up, since its session has read the
 report, and a later message on the conversation is a new task and is.
 
-When the opening reply under an alert's report is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
+When the opening reply under the kanban notifier's report of a triage card is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
 `_is_apply`, typed `apply`, `apply Option B` or `apply B: <option text>`, plus an option led by its label,
 `<label> — apply Option B` whose label is the title of the option it names, or `<label> — apply` whose label is the
 report's single proposed fix, both read from the report's "What to do" bullets as the buttons are made; a title the
@@ -588,6 +588,22 @@ Teams thread; a session-keyed row is no alert's incident) and the address a card
 refused or failed record is logged and the turn goes on. A Google Chat quote-reply is not recorded: its prompt is the
 ask the gateway composes around the quoted message (`InboundMessage.Quoted`), the member's words followed by the quote,
 so nothing in it reads as an `apply`. That fails closed: no fix is recorded and the recurrence is announced.
+
+An `apply` acts only on a report that offers a fix (`lib.IncidentOffersFix`): the row's source, or the relayed
+report's `IncidentSource`, is on the apply list (`lib.IncidentApplySources`, today only the kanban notifier's
+`kanban-triage`), and the report carries a "What to do" heading followed by a lettered option or the
+`To authorize:` call to action (`lib.ActionableReport`, the kanban notifier's `actionable_report`). Under any other
+report, the gateway's own posted reports included, the `apply` is not recorded and the report is not attached: the
+turn gets the user's words under the line `lib.IncidentReportNothingToApply`. Any other reply gets the report as
+before. session-kv holds `POST /v1/incidents/apply` to the same rule, answering 409. A relayed report is
+acted on only under its own source, and the store is not read for an `apply` under one that is not on the list. The
+gateway relays a kanban card's report with no incident source, and the posted text is not the row the notifier
+stored (the post adds the status line's separator and, past the limit, a clipped tail), so an `apply` under a
+triage card's relayed report on the A2A path is refused until the gateway names the card relay's source. Under a
+stored report, when the first row found at the conversation's addresses offers no fix, an `apply` acts on the first
+row at the remaining addresses that does; any other reply gets the first row found, as before. The `apply` is
+recorded only when the row it acts on is the home-channel thread's, since the recurrence hold reads applies there
+alone.
 
 Hermes can also run a wake turn in the session that filed a card: a synthetic message saying how the card ended, with the worker's result. On a conversation with no notify route, Slack included, a finished card (or one sent for review) wakes the session. On Google Chat only a card that failed, timed out or blocked does, because #2734 posts the finished card's report itself. The wake turn's reply isn't delivered anywhere, since the bridge only reads answers to its own task turns, but it stays in the session's history for the next turn. The wake turn can't file a card: in an `a2a-ctx-*` session, or one descended from it such as its compressed continuation, `kanban_create` refuses on a wake turn and says to wait for the person to ask (#2610, `deploy/docker/patches/kanban_wake_guard.py`). So does `kanban_unblock`: a blocked card's question is for the person, and their reply, a turn of its own, can unblock it.
 
