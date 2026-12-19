@@ -1111,3 +1111,185 @@ func TestAGatewayWithNoPoolSweepsTheWarmPodsAnEarlierPoolLeft(t *testing.T) {
 		})
 	}
 }
+
+// warmKickBound is how soon a claim's pass must show: a third of the
+// timer's interval, so only the claim's kick can have run it.
+const warmKickBound = warmPoolInterval / 3
+
+// runWarmLoop runs g's pool loop until the test ends, and waits for it to
+// stop before the rig is torn down.
+func runWarmLoop(t *testing.T, g *Gateway) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		g.warmPoolLoop(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+}
+
+func firstTurnRecord(conv string) *SessionRecord {
+	return &SessionRecord{Key: conv, Profile: sessionProfile, SessionRouted: true}
+}
+
+// #10340: a turn that claims the warm pod starts its replacement then, not
+// at the timer's next pass, so a second conversation moments later finds
+// one warm too.
+func TestAClaimStartsTheWarmPodsReplacementWithoutWaitingForTheTimer(t *testing.T) {
+	t.Parallel()
+	r, spawn := startWarmRig(t)
+	waitFor(t, "the leader's first warm pod", func() bool { return len(spawn.warmSpawned()) == 1 })
+	first := spawn.warmSpawned()[0]
+	spawn.setWarm(readyWarm(first))
+	say(r, "discord:g1/t-kick-claim", "m1", "what pods are failing")
+	r.awaitTask(t, first)
+	if !pollUntilWithin(warmKickBound, func() bool { return len(spawn.warmSpawned()) == 2 }) {
+		t.Fatalf("no replacement within %s of the claim (creates %v); the pool waited for its timer", warmKickBound, spawn.warmSpawned())
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := len(spawn.warmSpawned()); n != 2 {
+		t.Fatalf("%d warm creates after one claim, want the one replacement", n)
+	}
+}
+
+// Kicks that arrive while a pass runs are one more pass, not one each: the
+// running pass fills the pool, the queued one finds it full, and the pool
+// never goes past its warm count.
+func TestABurstOfClaimKicksIsOnePass(t *testing.T) {
+	g, spawn, _ := warmPassRig(t)
+	if !g.acquireCapCheck(context.Background()) {
+		t.Fatal("the cap check wasn't free")
+	}
+	runWarmLoop(t, g)
+	// The start pass has listed the pods and waits on the cap check.
+	waitFor(t, "the start pass's pod list", func() bool { return spawn.warmListCount() == 1 })
+	for range 10 {
+		g.kickWarmPool()
+	}
+	g.releaseCapCheck()
+	if !pollUntilWithin(warmKickBound, func() bool { return spawn.warmListCount() == 2 }) {
+		t.Fatalf("%d passes; want the start pass and one for the burst", spawn.warmListCount())
+	}
+	time.Sleep(300 * time.Millisecond)
+	if n := spawn.warmListCount(); n != 2 {
+		t.Fatalf("%d passes for a burst of ten kicks, want 2 (the start pass and one queued)", n)
+	}
+	if got := spawn.warmSpawned(); len(got) != 1 {
+		t.Fatalf("warm creates %v, want one: the warm count", got)
+	}
+}
+
+// The claim's pass sizes the pool as the timer's does, counting the pod
+// just claimed as a live session: a replacement while the cap has a slot to
+// spare beyond it, and none when it leaves only the cap's last slot. The
+// spawner lists the claimed pod as the warm pod it is, so a pass that left
+// it out of the live count would take that last slot.
+func TestAClaimsPassRespectsTheSessionCap(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		others int
+		wants  int
+	}{
+		{"room under the cap", 0, 1},
+		// Two others and the claimed pod of a cap of four: the pool never
+		// takes the last slot.
+		{"the cap full but its last slot", 2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, spawn, _ := warmPassRig(t)
+			const pod = "chat-otter-wcap"
+			spawn.setWarm(readyWarm(pod))
+			listed := []sessionPod{{PodName: pod, Warm: true}}
+			for i := range tc.others {
+				listed = append(listed, sessionPod{PodName: fmt.Sprintf("chat-live-%d", i), SessionKey: fmt.Sprintf("discord:g1/t-live-%d", i)})
+			}
+			spawn.setSessionPods(listed...)
+			runWarmLoop(t, g)
+			waitFor(t, "the start pass", func() bool { return spawn.warmListCount() == 1 })
+			rec := firstTurnRecord("discord:g1/t-kick-cap")
+			g.claimOrMint(context.Background(), rec)
+			if rec.warmClaim != pod {
+				t.Fatalf("claimed %q, want %s", rec.warmClaim, pod)
+			}
+			// One list for the claim, one for the pass it kicked.
+			if !pollUntilWithin(warmKickBound, func() bool { return spawn.warmListCount() == 3 }) {
+				t.Fatalf("the claim ran no pass (%d pod lists)", spawn.warmListCount())
+			}
+			// Bounded too, so the timer's pass can't stand in for the claim's.
+			pollUntilWithin(warmKickBound, func() bool { return len(spawn.warmSpawned()) >= tc.wants })
+			time.Sleep(200 * time.Millisecond)
+			if got := spawn.warmSpawned(); len(got) != tc.wants {
+				t.Fatalf("warm creates %v with %d others and the claimed pod live of a cap of 4, want %d", got, tc.others, tc.wants)
+			}
+		})
+	}
+}
+
+// With warmSessions 0 there is no pool: nothing is claimed, so nothing
+// queues a pass. This pins behaviour older than the kick (claimWarm returns
+// before any claim when the pool is off), so it passes with the kick removed.
+func TestWarmSessionsZeroClaimsNothingSoQueuesNoPass(t *testing.T) {
+	g, spawn, _ := warmPassRig(t)
+	g.cfg.WarmSessions = 0
+	spawn.setWarm(readyWarm("chat-otter-wzero"))
+	rec := firstTurnRecord("discord:g1/t-kick-zero")
+	g.claimOrMint(context.Background(), rec)
+	if rec.warmClaim != "" {
+		t.Fatalf("claimed %s at warmSessions 0", rec.warmClaim)
+	}
+	if n := len(g.warmKick); n != 0 {
+		t.Fatalf("%d pool passes queued at warmSessions 0", n)
+	}
+	if got := spawn.warmSpawned(); len(got) != 0 {
+		t.Fatalf("warm pods created at warmSessions 0: %v", got)
+	}
+}
+
+// A deposed leader queues no pass on a turn and its kicked pass creates
+// nothing, as its timed one doesn't: its claim is fenced off by the newer
+// term, and the new leader sizes the pool.
+func TestADeposedLeadersClaimPassCreatesNoWarmPod(t *testing.T) {
+	g, spawn, _ := warmPassRig(t)
+	ctx := context.Background()
+	kv, err := g.reg.kv(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kv.Put(ctx, termKey, []byte("5")); err != nil {
+		t.Fatal(err)
+	}
+	g.reg = NewRegistry(g.reg.c)
+	g.reg.setEpoch(4)
+	spawn.setWarm(readyWarm("chat-otter-wdeposed"))
+	runWarmLoop(t, g)
+	waitFor(t, "the start pass", func() bool { return spawn.warmListCount() == 1 })
+	rec := firstTurnRecord("discord:g1/t-kick-deposed")
+	g.claimOrMint(ctx, rec)
+	if rec.warmClaim != "" {
+		t.Fatalf("a deposed leader claimed %s", rec.warmClaim)
+	}
+	// One list for the claim tried; no pass follows a claim that failed.
+	// With the pool empty, the kicked pass has a slot to fill and only the
+	// lost lease keeps it from filling it.
+	spawn.setWarm()
+	g.kickWarmPool()
+	if !pollUntilWithin(warmKickBound, func() bool { return spawn.warmListCount() == 3 }) {
+		t.Fatalf("the kick ran no pass (%d pod lists)", spawn.warmListCount())
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := spawn.warmListCount(); n != 3 {
+		t.Fatalf("%d pod lists, want 3: a fenced claim queued a pass", n)
+	}
+	if got := spawn.warmSpawned(); len(got) != 0 {
+		t.Fatalf("a deposed leader's kicked pass created warm pods %v", got)
+	}
+	g.reg.setEpoch(5)
+	g.kickWarmPool()
+	if !pollUntilWithin(warmKickBound, func() bool { return len(spawn.warmSpawned()) == 1 }) {
+		t.Fatalf("the leader's kicked pass created %v, want one warm pod", spawn.warmSpawned())
+	}
+}

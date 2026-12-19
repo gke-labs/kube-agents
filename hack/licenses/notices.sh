@@ -61,7 +61,7 @@ REPORT_TEMPLATE='{{range .}}{{.Name}}{{"\t"}}{{.LicensePath}}{{"\n"}}{{end}}'
 REPO_MODULE_PREFIX=github.com/gke-labs/kube-agents/
 REPO_URL=https://github.com/gke-labs/kube-agents
 # The docs page that lists each image's operating system packages and their source.
-SOURCE_PAGE=https://gke-labs.github.io/kube-agents/reference/third-party-software/
+SOURCE_PAGE=https://kubeagents.dev/reference/third-party-software/
 GO_LICENSES_PKG=github.com/google/go-licenses/v2
 # One line for each package of the build that is in a module: its import path,
 # its directory, and the directory of its module's source.
