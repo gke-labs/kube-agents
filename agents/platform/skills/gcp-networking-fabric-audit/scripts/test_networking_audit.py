@@ -6090,9 +6090,15 @@ class DefaultDenyMissingGkeRulesTest(unittest.TestCase):
 class DefaultDenyMissingGkeRulesCollectTest(unittest.TestCase):
     def setUp(self):
         networking_audit.PROJECT_NUMBERS.clear()
+        networking_audit.FIREWALL_READS.clear()
+        networking_audit.DEFAULT_DENY_READS.clear()
+        networking_audit.SUBNET_CIDRS.clear()
+        networking_audit.SUBNET_LISTED_PROJECTS.clear()
         self.addCleanup(networking_audit.PROJECT_NUMBERS.clear)
         self.addCleanup(networking_audit.FIREWALL_READS.clear)
         self.addCleanup(networking_audit.DEFAULT_DENY_READS.clear)
+        self.addCleanup(networking_audit.SUBNET_CIDRS.clear)
+        self.addCleanup(networking_audit.SUBNET_LISTED_PROJECTS.clear)
 
     def test_single_project_target_emits_cluster_candidate_with_all_three_families(self):
         answers = project_answers(**{
@@ -6626,6 +6632,156 @@ class DefaultDenyMissingGkeRulesCollectTest(unittest.TestCase):
             ),
             [],
         )
+
+    def test_split_destination_health_check_allows_on_different_ports_do_not_clear_deny(self):
+        """Explicit probe-range allows that open different TCP ports on
+        disjoint halves of the node subnet do not open one port across the
+        whole node subnet, so the blanket deny stays flagged."""
+        cluster_with_cidr = private_cluster(
+            name="priv-c",
+            subnetwork="projects/p1/regions/us-central1/subnetworks/gke-sub",
+            ipAllocationPolicy={"nodeIpv4CidrBlock": "10.128.0.0/20"},
+        )
+        hc_half_a_p80 = hc_allow(
+            name="allow-hc-a-80",
+            priority=1000,
+            allowed=[{"IPProtocol": "tcp", "ports": ["80"]}],
+            destinationRanges=["10.128.0.0/21"],
+        )
+        hc_half_b_p10256 = hc_allow(
+            name="allow-hc-b-10256",
+            priority=1000,
+            allowed=[{"IPProtocol": "tcp", "ports": ["10256"]}],
+            destinationRanges=["10.128.8.0/21"],
+        )
+        hits = na.check_default_deny_gke_rules(
+            [cluster_with_cidr],
+            [default_deny_ingress(), control_plane_allow(priority=1000), hc_half_a_p80, hc_half_b_p10256],
+            "p1",
+            forwarding_rules=[passthrough()],
+        )
+        self.assertEqual(len(hits), 1)
+        self.assertIn("health-check ingress", hits[0]["excerpt"])
+
+        # Opening the same port (80) on both halves clears the deny.
+        hc_half_b_p80 = hc_allow(
+            name="allow-hc-b-80",
+            priority=1000,
+            allowed=[{"IPProtocol": "tcp", "ports": ["80"]}],
+            destinationRanges=["10.128.8.0/21"],
+        )
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [cluster_with_cidr],
+                [default_deny_ingress(), control_plane_allow(priority=1000), hc_half_a_p80, hc_half_b_p80],
+                "p1",
+                forwarding_rules=[passthrough()],
+            ),
+            [],
+        )
+
+    def test_shared_vpc_cluster_subnet_keys_ignore_bare_service_project_subnetwork(self):
+        """When a Shared VPC cluster carries both a full host-project
+        `networkConfig.subnetwork` and a bare top-level `subnetwork`,
+        `_cluster_subnet_keys` resolves only the host subnet and does not pull
+        in a same-named local subnet's CIDR or forwarding rule."""
+        host_net = "https://www.googleapis.com/compute/v1/projects/host-p/global/networks/shared-vpc"
+        xpn_cluster = private_cluster(
+            name="xpn-c",
+            location="us-central1",
+            network=host_net,
+            subnetwork="default",
+            networkConfig={
+                "network": host_net,
+                "subnetwork": "projects/host-p/regions/us-central1/subnetworks/default",
+            },
+        )
+        self.assertEqual(
+            na._cluster_subnet_keys(xpn_cluster, "svc-p"),
+            {("host-p", "us-central1", "default")},
+        )
+        subnet_cidrs = {
+            ("host-p", "us-central1", "default"): na.ipaddress.ip_network("10.10.0.0/20"),
+            ("svc-p", "us-central1", "default"): na.ipaddress.ip_network("10.99.0.0/20"),
+        }
+        host_deny = default_deny_ingress(network=host_net)
+        host_cp_allow = control_plane_allow(
+            network=host_net, priority=1000, destinationRanges=["10.10.0.0/20"]
+        )
+        # Local service-project forwarding rule on svc-p's own `default` subnet must not
+        # attribute a load balancer to the host VPC, and svc-p's local CIDR must not be
+        # added to the cluster's node CIDRs.
+        local_fwd = {
+            "name": "local-ilb",
+            "subnetwork": "projects/svc-p/regions/us-central1/subnetworks/default",
+            na.ORIGIN_PROJECT_KEY: "svc-p",
+        }
+        self.assertEqual(
+            na.check_default_deny_gke_rules(
+                [xpn_cluster],
+                [host_deny, host_cp_allow],
+                "svc-p",
+                forwarding_rules=[local_fwd],
+                subnet_cidrs=subnet_cidrs,
+            ),
+            [],
+        )
+
+    def test_tag_matches_cluster_uses_cluster_id_for_truncated_and_same_named_clusters(self):
+        """When `cluster['id']` is present, GKE's auto-generated node tag
+        matches on the 8-hex cluster id prefix (handling truncated long cluster
+        names and preventing crossover between same-named clusters on one VPC)."""
+        long_cluster = private_cluster(
+            name="prod-us-central1-platform-workloads-01",
+            id="1a2b3c4d5e6f7a8b",
+        )
+        truncated_allow = control_plane_allow(
+            targetTags=["gke-prod-us-central1-platfo-1a2b3c4d-node"],
+            priority=1000,
+        )
+        self.assertEqual(
+            na.check_default_deny_gke_rules([long_cluster], [default_deny_ingress(), truncated_allow], "p1"),
+            [],
+        )
+        truncated_deny = default_deny_ingress(targetTags=["gke-prod-us-central1-platfo-1a2b3c4d-node"])
+        self.assertEqual(
+            len(na.check_default_deny_gke_rules([long_cluster], [truncated_deny], "p1")),
+            1,
+        )
+
+        # Two same-named clusters in different regions on the same VPC must not
+        # match each other's GKE node tag.
+        prod_central = private_cluster(name="prod", location="us-central1", id="11111111aaaaaaaa")
+        prod_east = private_cluster(name="prod", location="us-east1", id="22222222bbbbbbbb")
+        central_only_allow = control_plane_allow(targetTags=["gke-prod-11111111-node"], priority=1000)
+        hits = na.check_default_deny_gke_rules(
+            [prod_central, prod_east],
+            [default_deny_ingress(), central_only_allow],
+            "p1",
+        )
+        self.assertEqual([h["object"] for h in hits], ["Cluster/us-east1/prod"])
+
+        central_only_deny = default_deny_ingress(targetTags=["gke-prod-11111111-node"])
+        deny_hits = na.check_default_deny_gke_rules([prod_central, prod_east], [central_only_deny], "p1")
+        self.assertEqual([h["object"] for h in deny_hits], ["Cluster/us-central1/prod"])
+
+    def test_autopilot_node_pool_auto_config_network_tags_scope_allows_and_denies(self):
+        """Autopilot `nodePoolAutoConfig.networkTags.tags` are included in the
+        cluster's node tags for both higher-priority allows and targeted denies."""
+        autopilot_cluster = private_cluster(
+            name="ap-c",
+            autopilot={"enabled": True},
+            nodePoolAutoConfig={"networkTags": {"tags": ["autopilot-nodes"]}},
+        )
+        ap_allow = control_plane_allow(targetTags=["autopilot-nodes"], priority=1000)
+        self.assertEqual(
+            na.check_default_deny_gke_rules([autopilot_cluster], [default_deny_ingress(), ap_allow], "p1"),
+            [],
+        )
+        ap_deny = default_deny_ingress(targetTags=["autopilot-nodes"])
+        hits = na.check_default_deny_gke_rules([autopilot_cluster], [ap_deny], "p1")
+        self.assertEqual(len(hits), 1)
+        self.assertIn("control-plane ingress", hits[0]["excerpt"])
 
 
 if __name__ == "__main__":

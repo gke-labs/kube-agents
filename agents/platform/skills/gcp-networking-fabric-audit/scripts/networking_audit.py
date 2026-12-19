@@ -3243,8 +3243,10 @@ def _cluster_subnet_keys(cluster: dict, project: str) -> set[tuple[str, str, str
         parsed = subnet_key(raw, project)
         if parsed:
             keys.add(parsed)
+            break
         elif region:
             keys.add((project, region, raw.strip()))
+            break
     for pool in cluster.get("nodePools") or []:
         if not isinstance(pool, dict):
             continue
@@ -3289,7 +3291,14 @@ def _cluster_node_tags_and_accounts(cluster: dict) -> tuple[set[str], set[str]]:
 def _cluster_node_pool_targets(cluster: dict) -> list[tuple[set[str], set[str]]]:
     """One `(tags, service_accounts)` target set per node pool on `cluster` (or
     one cluster-level target set when `nodePools` is omitted or empty)."""
-    base_tags = _extract_string_items(cluster.get("tags")) | _extract_string_items(cluster.get("targetTags"))
+    auto_tags = (
+        ((cluster.get(AUTO_CONFIG_FIELD) or {}).get(AUTO_NETWORK_TAGS_FIELD) or {}).get(AUTO_TAGS_FIELD)
+    )
+    base_tags = (
+        _extract_string_items(cluster.get("tags"))
+        | _extract_string_items(cluster.get("targetTags"))
+        | _extract_string_items(auto_tags)
+    )
     base_accounts: set[str] = set()
     cluster_sa = cluster.get("serviceAccount")
     if isinstance(cluster_sa, str) and cluster_sa.strip() and cluster_sa.strip().lower() != DEFAULT_SERVICE_ACCOUNT:
@@ -3317,16 +3326,28 @@ def _cluster_node_pool_targets(cluster: dict) -> list[tuple[set[str], set[str]]]
     return targets
 
 
-def _tag_matches_cluster(tag: str, cluster_name: str, cluster_tags: set[str]) -> bool:
+def _tag_matches_cluster(
+    tag: str,
+    cluster_name: str,
+    cluster_tags: set[str],
+    cluster_id: str = "",
+) -> bool:
     """Whether a firewall target tag covers `cluster`'s nodes: an explicit tag on
-    the node pool, GKE's auto-generated `gke-<cluster>-<hash>-node` /
-    `gke-<cluster>-node` node tag shape (which GKE applies to every node VM
-    even when the pool also lists custom network tags), or a generic `gke-node`
-    tag when the pool listing carries no explicit custom tags."""
+    the node pool, GKE's auto-generated `gke-<cluster>-<id8>-node` tag matched
+    by `cluster_id` when present (or `gke-<cluster>[-<hash>]-node` by name when
+    `cluster_id` is absent), or a generic `gke-node` tag when the pool listing
+    carries no explicit custom tags."""
     if tag in cluster_tags:
         return True
     lowered_name = cluster_name.lower()
-    if lowered_name:
+    id_prefix = cluster_id.strip().lower()[:CLUSTER_ID_PREFIX_CHARS]
+    if len(id_prefix) == CLUSTER_ID_PREFIX_CHARS:
+        match = GKE_NODE_TAG_RE.fullmatch(tag)
+        if match:
+            return match.group("id") == id_prefix and (
+                not lowered_name or lowered_name.startswith(match.group("cluster"))
+            )
+    elif lowered_name:
         prefix = f"{GKE_NODE_TAG_PREFIX}{lowered_name}"
         if tag == prefix:
             return True
@@ -3434,7 +3455,8 @@ def _rule_covers_cluster_nodes(
     if not rule_tags and not rule_sas:
         return True
     cluster_name = str(cluster.get("name", ""))
-    if rule_tags and any(_tag_matches_cluster(t, cluster_name, cluster_tags) for t in rule_tags):
+    cluster_id = str(cluster.get(CLUSTER_ID_FIELD, "") or "")
+    if rule_tags and any(_tag_matches_cluster(t, cluster_name, cluster_tags, cluster_id) for t in rule_tags):
         return True
     if rule_sas and bool(rule_sas & cluster_sas):
         return True
@@ -3576,41 +3598,6 @@ def _rules_cover_source_cidr_and_ports(
     return _rules_cover_source_targets_and_ports(rules, [cidr], port_ranges)
 
 
-def _rules_open_any_health_check_port_across_targets(
-    rules: list[dict],
-    targets: list[ipaddress.IPv4Network],
-    port_ranges: list[tuple[int, int]],
-) -> bool:
-    """Whether `rules` together open at least one TCP port in `port_ranges`
-    across every address in `targets`."""
-    if not targets or not port_ranges or not rules:
-        return False
-    rule_port_ranges = [
-        (rule, ranges)
-        for rule in rules
-        if (ranges := _tcp_port_ranges(rule.get("allowed") or []))
-    ]
-    if not rule_port_ranges:
-        return False
-    for p_low, p_high in port_ranges:
-        cuts = {p_low, p_high + 1}
-        for _, ranges in rule_port_ranges:
-            for r_low, r_high in ranges:
-                if p_low < r_low <= p_high:
-                    cuts.add(r_low)
-                if p_low <= r_high < p_high:
-                    cuts.add(r_high + 1)
-        ordered = sorted(cuts)
-        for idx in range(len(ordered) - 1):
-            seg = (ordered[idx], ordered[idx + 1] - 1)
-            covering_rules = [
-                rule for rule, ranges in rule_port_ranges if _ranges_cover(ranges, [seg])
-            ]
-            if _rules_cover_source_targets(covering_rules, targets):
-                return True
-    return False
-
-
 def _partition_dest_targets(
     rules: list[dict],
     dest_targets: list[ipaddress.IPv4Network],
@@ -3698,18 +3685,34 @@ def _rules_open_any_health_check_port_across_source_and_dest(
     dest_targets: list[ipaddress.IPv4Network],
     port_ranges: list[tuple[int, int]],
 ) -> bool:
-    """Whether for every destination slice in `dest_targets`, `rules` covering
-    that slice together open at least one TCP port in `port_ranges` across
-    every address in `source_targets`."""
+    """Whether `rules` together open at least one TCP port in `port_ranges`
+    across every `(source, destination)` pair in `source_targets x dest_targets`."""
     if not source_targets or not dest_targets or not port_ranges or not rules:
         return False
-    dest_slices = _partition_dest_targets(rules, dest_targets)
-    if dest_slices is None:
+    rule_port_ranges = [
+        (rule, ranges)
+        for rule in rules
+        if (ranges := _tcp_port_ranges(rule.get("allowed") or []))
+    ]
+    if not rule_port_ranges:
         return False
-    return all(
-        _rules_open_any_health_check_port_across_targets(covering, source_targets, port_ranges)
-        for covering in dest_slices
-    )
+    for p_low, p_high in port_ranges:
+        cuts = {p_low, p_high + 1}
+        for _, ranges in rule_port_ranges:
+            for r_low, r_high in ranges:
+                if p_low < r_low <= p_high:
+                    cuts.add(r_low)
+                if p_low <= r_high < p_high:
+                    cuts.add(r_high + 1)
+        ordered = sorted(cuts)
+        for idx in range(len(ordered) - 1):
+            seg = (ordered[idx], ordered[idx + 1] - 1)
+            covering_rules = [
+                rule for rule, ranges in rule_port_ranges if _ranges_cover(ranges, [seg])
+            ]
+            if _rules_cover_source_and_dest_targets(covering_rules, source_targets, dest_targets):
+                return True
+    return False
 
 
 def _egress_destination_networks(rule: dict) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
