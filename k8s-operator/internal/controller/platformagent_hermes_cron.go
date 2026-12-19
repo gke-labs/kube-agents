@@ -563,9 +563,11 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		}
 		runClaimsOn := runClaimsDecide(agent).on
 		if !runClaimsOn {
-			// Every run of a user schedule is refused at the gateway while
-			// run claims are off, whatever its Accepted status says, so no
-			// migrated job stands down: its Hermes copy keeps running.
+			// Off requires run claims, and their check is also what verifies
+			// the gateway is the operator's own (an older gateway refuses
+			// every migrated run, whatever the schedule's Accepted says). So
+			// while they aren't on, no migrated job stands down: its Hermes
+			// copy keeps running.
 			migrated.clear()
 			migrated.runClaimsOff = true
 		}

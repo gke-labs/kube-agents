@@ -96,8 +96,10 @@ type hermesCronMigrated struct {
 	untrusted bool
 	// total is how many distinct migrated jobs there are.
 	total int
-	// runClaimsOff is whether run claims are off, so no user schedule's run
-	// is admitted and nothing migrated yields.
+	// runClaimsOff is whether run claims aren't on (runClaimsDecide), so
+	// nothing migrated yields: the switch requires them, and their check is
+	// also what verifies the gateway is the operator's own, where an older
+	// gateway refuses every migrated run.
 	runClaimsOff bool
 }
 
@@ -324,7 +326,7 @@ func hermesCronMigratedClause(m hermesCronMigrated, profilesWritable bool) strin
 	}
 	switch {
 	case m.runClaimsOff:
-		out += "; migrated jobs run on Hermes cron alone while run claims are off (their AgentSchedules' runs are refused)"
+		out += "; migrated jobs run on Hermes cron alone while run claims aren't on (spec.harness.tuning.runClaims true and the RunClaims condition Enabled, which also verifies the gateway is the one this operator ships)"
 	case m.untrusted:
 		out += "; migrated jobs run on Hermes cron alone while the AgentSchedule provenance policy isn't in place or can't be read (their AgentSchedules don't fire until it is)"
 	case !profilesWritable:

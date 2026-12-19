@@ -689,7 +689,7 @@ func TestNoMigratedJobYieldsWhileRunClaimsAreOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := apimeta.FindStatusCondition(cur.Status.Conditions, hermesCronConditionType)
-	if strings.Contains(cm.Data[hermesCronYieldKey], "j1") || c == nil || !strings.Contains(c.Message, "run claims are off") || *cur.Status.HermesCron.Remaining != 1 {
+	if strings.Contains(cm.Data[hermesCronYieldKey], "j1") || c == nil || !strings.Contains(c.Message, "run claims aren't on") || *cur.Status.HermesCron.Remaining != 1 {
 		t.Fatalf("list %s, condition %+v, remaining %v", cm.Data[hermesCronYieldKey], c, cur.Status.HermesCron.Remaining)
 	}
 }
