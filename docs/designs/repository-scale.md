@@ -4,9 +4,10 @@
 6.4's shared listing and section 7's incident pull request count are built, each less the parts
 section 15 lists, and so are the issue poll's
 walk and its one listing on the per-repository path (sections 7 and 6.3), the batch verb of section
-6.1 with section 6.6's per-repository answers, which no job calls yet,
-the lag and listing-age series of section 9, and the web console of section 8, as section 8.1
-describes it; nothing else in this document is. It extends
+6.1 with section 6.6's per-repository answers, which no job calls yet, the shared listing's refresh
+on GitLab's combined request (section 6.7),
+the lag and listing-age series of section 9, the web console of section 8, as section 8.1
+describes it, and the pinned-bases file of section 4; nothing else in this document is. It extends
 section 6 of [`version-control-support.md`](version-control-support.md), which
 owns the `forges` and `repositories` lists, and it changes five statements of
 [`proposal-outcome-readings.md`](proposal-outcome-readings.md), listed in section 6.4.
@@ -223,6 +224,116 @@ too large for it with a message that names the setting.
 The web console had two caps of 50 entries of its own, one on the list read from the variable and
 one on a save. One constant of 2,000, `maxRepositoriesCount` in
 `a2a/cmd/web-console/repositories.go`, has replaced both (section 8.1).
+
+### The pinned bases reach the broker as a file
+
+This part is built.
+
+A third size limit sat in the credential broker. A `gitops` or `managed` entry may set `baseBranch`,
+and the broker holds every proposal onto that repository to that branch and refuses a direct push
+to it ([`version-control-support.md`](version-control-support.md)). The operator rendered all of
+those bases into one environment variable of the broker, `CREDENTIAL_PROXY_PINNED_BASES`, as a
+JSON array of `{"repository": "https://<host>/<path>", "branch": "<base>"}`. An entry is about 93
+bytes, so the variable passed Linux's 128 KiB near 1,400 repositories that set a base, and sooner
+with long names. Past it the broker's container does not start, and the install has no broker.
+That is above the 800 of this section, and it is removed so that it is not the next limit met.
+
+The operator now writes the same JSON array to a ConfigMap of its own,
+`<agent>-credential-proxy-pinned-bases`, under the key `pinned-bases.json`. The PlatformAgent owns
+it, so it is deleted with the PlatformAgent. It exists only while a base is set: when the last
+base is removed the operator deletes it, after the broker's Deployment and the exec tier's have
+both been applied without the mount, so a list never outlives its bases. While a base is set, the broker's pod, and each exec-tier pod,
+mounts the key read-only at `/etc/credential-proxy/pinned-bases.json`, and
+`CREDENTIAL_PROXY_PINNED_BASES_FILE` names that path. The format is unchanged so that one parser
+reads both sources. An entry of another kind, such as a default for a group, can be added to the
+array later: a broker that does not know it refuses the whole list, as it refuses any entry it
+cannot read.
+
+It is a ConfigMap of its own and not a key of the broker's policy ConfigMap. The list then has the
+whole 1 MiB to itself, and a change of it does not move the policy hash that the gateway and
+kube-proxy pods also carry.
+
+The broker reads the file once, when it starts. A changed variable changed the pod template, so
+the broker restarted on every changed base; a changed ConfigMap changes no pod template. The
+operator therefore puts the SHA-256 of the list on the broker's pod template as the annotation
+`kubeagents.x-k8s.io/pinned-bases-hash`, and a changed base restarts the broker's pods and the
+exec tier's, whose template is a copy of the broker's, and no other pod, as before. The operator
+applies the ConfigMap before either Deployment, and the mount is of one key
+(`subPath`), which a running pod never sees change, so a broker keeps the list it started on.
+
+The annotation restarts the pod, but it does not say which file the new pod is given. A node can
+hand a starting pod the ConfigMap as it was before the change, and that pod would then run on the
+old list under the new hash with nothing left to restart it. So the operator also renders the same
+SHA-256 into the environment of both Deployments as `CREDENTIAL_PROXY_PINNED_BASES_SHA256`, and
+the broker checks it when it starts: it hashes the bytes of the file and refuses to start when the
+digest differs. The annotation and the variable are one value, the lowercase hexadecimal SHA-256
+of exactly the bytes stored under `pinned-bases.json`, with no trailing newline. The digest covers
+the file only, never the `CREDENTIAL_PROXY_PINNED_BASES` variable beside it; the broker that reads
+the file is the one that checks, and a broker that reads the variable does not know the digest. A
+test on each side hashes the same document to the same value, so the two cannot come to hash
+different bytes unnoticed.
+
+A broker that refuses this way exits, and its container restarts with the usual back-off. The
+pod shows `CrashLoopBackOff` with the container's last state `Error`, and its Deployment counts
+it as unavailable. The operator adds no event of its own. The broker's log names the file and the
+first 12 characters of each digest, never the list. Each restart mounts the key again, so the pod
+starts once the node serves the current ConfigMap. A node that never does keeps the pod from
+starting: no broker runs on a list the operator did not render for it.
+
+The same check has two more effects. A pod of the previous template that starts, or whose
+container restarts, after the ConfigMap changed and before the rollout replaced it finds the new
+file under its old digest and stays down until the rollout replaces it; if the operator wrote the
+ConfigMap and then failed to apply a Deployment, that lasts until a reconcile succeeds. And a ConfigMap edited
+by hand no longer matches: the next broker to start refuses it until the operator, which watches
+the ConfigMap, writes its own list back.
+
+The broker refuses to start, as it does on a variable that does not parse, when the file it is
+given is missing, unreadable, empty, not the JSON array, an array of no entry, holds an entry it
+refuses, or does not hash to the digest it is given. A digest that is not 64 lowercase
+hexadecimal characters, or one with no file named, is refused too. It never
+falls back from a named file to the variable or to "no base". The volume is not optional, so a pod
+whose ConfigMap or key is missing does not start either. The operator names a file only while a
+base is set; with none, the broker gets no mount, no file variable and no digest, and pins
+nothing, as before. `spec.deployment.env` can set none of the three variables.
+
+The upgrade keeps the variable for one release, because the operator and the broker image can be
+at different versions for a time:
+
+| Operator | Broker image | Short list (64 KiB or less)                                                    | Longer list                                                                                                      |
+| -------- | ------------ | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| old      | old          | The variable, as before.                                                       | The variable, as before; past 128 KiB the broker does not start.                                                 |
+| old      | new          | The broker is given no file and reads the variable.                            | The same, with the same 128 KiB limit: the old operator renders only the variable.                               |
+| new      | old          | The operator renders the file and the variable; the broker reads the variable. | The variable holds a notice that is not JSON, and the broker refuses to start on it. It never runs with no base. |
+| new      | new          | The broker reads the file and ignores the variable.                            | The broker reads the file. The variable holds the notice, which it ignores.                                      |
+
+So an install upgrades in either order while its list is short, which every list of 64 entries
+is: at 486 bytes an entry, 64 KiB holds 134. A list longer than 64 KiB needs the broker image of
+this release or later, and a broker pinned to an older image stays down, logging that it cannot
+read the variable, until the pin is moved. The release after this one stops rendering the variable and stops reading it.
+
+The digest follows the file through the same mixes. An old operator renders no digest, and a new
+broker under it reads the variable, or a file it is given, unchecked, as before the check. An old
+broker under a new operator ignores the digest, as it ignores the file. A new broker under a new
+operator reads the file and checks it. When the last base is removed the digest goes with the
+mount and the file variable, in the same pod template.
+
+The sizes: an accepted repository's URL is at most 256 characters and a base at most 200, so an
+entry is at most 486 bytes and 2,000 entries at most 972,001 bytes of the ConfigMap's 1,048,576.
+At 93 bytes an entry the ConfigMap holds about 11,000. The operator still checks the size, because the list
+limit and this arithmetic are held in different places: a list past 1 MiB is refused before the
+broker's step of the reconcile writes any of its objects (the control Secret, this ConfigMap, the
+Service, the Deployment and the exec tier), the PlatformAgent gets a `PinnedBasesOverLimit`
+Warning event and the reconcile fails, so the running broker keeps the bases it has. The steps
+before it in the same pass, the broker's policy ConfigMap among them, have already run. The operator's existing
+permission to write ConfigMaps in the agent's namespace covers the new object; no role changes.
+
+Two cases are left as they are:
+
+- A ConfigMap of this name that the PlatformAgent does not own is taken over when a base is set.
+  One is never deleted.
+- When the last base is removed, the ConfigMap goes once both Deployments are applied without the
+  mount, not once they have rolled. A pod of the old template that is replaced during a stalled
+  rollout waits for the rollout to finish.
 
 ## 5. One forge-call budget
 
@@ -543,7 +654,7 @@ thousand a repository, with the forge's total.
 install authored: number, branch, source repository, labels and update time. It refreshes them every
 10 minutes as priority 2, and answers the conversation sweep and the incident count from them:
 
-- on GitLab through the batch verb;
+- on GitLab with the combined request the batch verb sends (section 6.7);
 - elsewhere with one listing call per repository. On GitHub that is the pull request listing for
   state open, with the tag of section 6.2, paged to its end, and the author compared in the
   broker, because that listing takes no author filter. That is acceptable for open proposals,
@@ -901,7 +1012,8 @@ Limits:
 - `updated` in a batch row is to the second on GitLab, and to the millisecond in `issue-list` and
   `proposal-list`. A job that compares a batch row with a kept row from the per-repository path
   must compare times, not text. The place for that is the job's own comparison (the shared
-  listing's "changed since" check, the poll's `since`), in the change that moves the job.
+  listing's "changed since" check, the poll's `since`), in the change that moves the job. The
+  shared listing's check does so (section 6.7).
 
 Upgrade order. The verb has no caller yet, so this change alone alters no job. For the changes
 that follow:
@@ -918,6 +1030,94 @@ that follow:
 - The broker's own jobs run inside the broker image, so the read transport and the verb change
   together there.
 - The operator, the console and the chart are not touched.
+
+### 6.7 The shared listing's refresh on the combined request
+
+**What it does.** The refresh of the shared listing (section 6.4) asks a forge that has a combined
+request for open proposals that way first. GitLab is the one such forge. One request names up to
+11 repositories and asks each for the open merge requests the install authored, 20 rows at most,
+most recently updated first. Every other forge is listed one repository at a time, as before.
+
+**Why.** One listing call a repository is 800 calls a pass for 800 repositories, and 2,000 for
+2,000. The combined request is 73 and 182. At six passes an hour that is 438 and 1,092 calls an
+hour in place of 4,800 and 12,000.
+
+**How a pass runs.** The refresh sends the request itself, inside the broker, through its read
+transport and under its own job name. It does not go through the `batch-list` verb's HTTP route,
+which still has no caller. A pass has three steps:
+
+1. A listing walk that a hold stopped part of the way goes on first, from the page it stopped at.
+2. Each forge with a combined request is asked for its pending repositories, 11 a request, in
+   the pass's order.
+3. Every repository still pending is listed on its own.
+
+**What one repository's answer does.**
+
+| The combined request answers a repository with           | What the refresh does                                                                                                                            |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| fewer than 20 rows                                       | Stores them as the repository's listing. No other call.                                                                                          |
+| exactly 20 rows                                          | Lists the repository on its own, paged to its end, at once. It may hold more than 20.                                                            |
+| no answer (GitLab's null project: gone, or not readable) | Lists the repository on its own at once. That call's not-found or forbidden answer ends the refresh as it does today, with its connection state. |
+| something that is not the promised shape                 | Stores nothing from it, lists the repository on its own, and sends that forge no more combined requests in this pass.                            |
+
+**What a refused request does.**
+
+- A rate limit from the forge, or a hold by the budget, stops the pass. Nothing more is asked in
+  that run: the request is not sent again, and no repository of it is listed on its own, because
+  that call would meet the same limit. The repositories keep what they had: their rows, their read
+  time, and no failure counted. The pass goes on from them when the wait is over, as a held
+  listing does ("What the shared listing does not do yet", section 15).
+- Any other failure (the forge refuses the request, does not answer, or the read transport has no
+  GraphQL endpoint) writes one warning. The repositories of that request, and the rest of that
+  forge's in this pass, are listed on their own. The next pass sends a combined request again. So
+  a forge that always refuses costs one wasted call a pass, not one a request.
+- A credential that cannot name itself sends no combined request. Its repositories fail as they
+  do today.
+
+**Priority.** A combined request is the listing's job, priority 2, and counts as one call of the
+quota. It names no job (priority 1) only when every repository in it is on its first refresh
+since the broker started and the forge reports quota above the reserve, as a first listing does.
+
+**A proposal the broker opens** while a combined request is in flight is kept with the answer the
+request stores, as it is for a listing.
+
+**Update times.** GitLab's combined request dates a row to the second, and its listing to the
+millisecond. A repository can be read by either from one pass to the next. So the shared listing's
+signal, and the readings sweep's comparison of its own listing with it, compare update times as
+instants cut to the whole second, in UTC. A text that is not a time is compared as text. The rows
+an answer carries keep the forge's own text, so a reader of `proposal-listing` that compares
+`updated` must compare times too.
+
+Limits:
+
+- Two updates to one proposal inside one second, with a refresh between them, look like one. The
+  next change to the repository or the sweep's daily pass corrects it. On a forge that dates to
+  the second this was so already.
+- The readings sweep's rule for a walk that stopped at its bound (section 6.4) compares a
+  signal's time, cut to the second, with the oldest time the walk read. An open proposal the walk
+  did not read, updated in the same second as that oldest row and after it, now counts as one the
+  walk stopped before, so the sweep does not list the repository again for it. The repository's
+  next change or the daily pass corrects it.
+- Both requests ask GitLab for the `opened` state, so a merge request in GitLab's `locked` state,
+  the moment it is being merged, is in neither answer, as before.
+- A repository with 20 or more open proposals of the install costs the combined request and its
+  own listing in every pass. When a hold stops such a listing, the repositories of the same
+  request that were not listed yet are asked in a combined request again when the pass goes on.
+- A repository GitLab answers null for costs one more call a pass, which says whether it is
+  missing or forbidden. Section 7's bound on such repositories is unchanged.
+- The requests of a pass are sent one after the other. The refresh's own request was not timed.
+  At the 2 seconds measured for a request of a similar score (section 6.1), 182 requests take
+  about 6 minutes of the 10-minute interval.
+- Not measured: the request on a self-managed GitLab, on very large projects, and how its
+  `updatedAt` rounds against `updated_at` on a live instance. The comparison assumes both cut the
+  same instant, which is what the two formats say.
+
+Upgrade order. The refresh, the provider and the read transport are all in the broker image, so
+they change together. An older broker lists one repository at a time. Nothing an agent, the
+operator, the console or the chart reads changes: the `proposal-listing` answer has the same
+fields, and on GitLab its `updated` is to the second for a repository the combined request read.
+A broker restart reads every listing again, as before. Rolling back the broker image goes back to
+one call a repository.
 
 ## 7. Each job after the change
 
@@ -1231,6 +1431,46 @@ priority 4.
 **On-demand scans over every repository.** Unchanged in shape, priority 4, with a saved position.
 Named with a repository they are priority 1.
 
+**Post-merge follow-ups.** The `post-merge-check` job runs every 5 minutes. For a fix that merged on
+its own and is still broken it runs the step-down in the shell sandbox: a revert pull request and,
+with auto-merge on, a deny rule. A step-down that fails is run again on later runs, 5 attempts in
+all, and then the fix gets one comment that says the step-down stopped. Every failure used to count
+as an attempt. A forge that refused for rate limit for 20 minutes used all 5, and the revert was
+never opened.
+
+A rate-limit refusal no longer uses up an attempt. The step-down script answers
+`code: FORGE_RATE_LIMITED` when rate-limit refusals were the only failures of its run. The job reads
+the code, never the message text. It leaves the count of attempts as it was, keeps the answer in the
+record's `followup_detail` column, and runs the record again on the next run, 5 minutes later.
+Nothing is tried twice inside one run. The offer of auto-merge runs through the same code and follows
+the same rule.
+
+A refusal that carries a time to try again is honoured: the script answers it as `retryAt` (epoch
+seconds) and the job does not run the record before it. No refusal on this path carries a time
+today. Only the broker's hold names one (`retry_at`); the step-down's calls name no job, so they are
+priority 1 and the broker never holds them, and a refusal by the forge itself reaches the sandbox
+with the code and no time. Until the broker passes the forge's own wait on, the wait is the next
+run.
+
+Two rules keep the refused records from costing the others. A run acts on at most 20 records,
+newest first. Records whose last answer was a rate-limit refusal are run after all the others in the
+run, so they cannot fill the 20 ahead of an older record that would succeed. And after one
+follow-up is refused for rate limit, the other records of the same repository are not run in that
+run: they stay as they were, with no attempt counted, and the refusing forge gets one follow-up a
+repository a run. Each refusal by the forge makes the broker hold the background jobs for longer
+(section 5), so fewer refused calls also means a shorter hold. Two repositories that share one quota
+are still asked once each.
+
+The limits stay. A failure of any other kind, or a run with one rate-limit refusal and one other
+failure, counts as an attempt, and 5 of them end the step-down. An outcome more than 1 day old is
+given up with the comment whatever the count, so a forge that refuses all day costs at most 289
+runs for one fix. A time to try again that lies past that day does not move the day's end.
+
+No table changes and nothing is migrated. The agent image and the sandbox image can roll in either
+order. A sandbox script from before this change reports no code, so the job counts every failure
+as it did. A new sandbox script under an agent from before this change adds two keys the job does
+not read, and every failure counts as it did.
+
 **Preflight printout.** `gitops_preflight.py` prints the whole managed list in three places: the
 `REGISTERED:` line of its default form, the `(registered: ...)` part of the refusal that `--repo`
 gives for a name that is not registered, and the `MANAGED:` and `CONTEXT:` lines of `--list`. The
@@ -1263,6 +1503,87 @@ Ending that needs a new line and new instruction text, which the model reads, an
 The script runs from the sandbox image, so the change arrives with that image alone and needs no
 upgrade order. An install whose operator does not yet set the terminal's limit to 180 seconds runs
 its terminal at 60 seconds, and there a wait is cut by the terminal before the line prints.
+
+### Answers that print one row for each repository
+
+Some scripts print one row for each repository into text the model reads, the quiet repositories
+included. At 2,000 repositories that is tens to hundreds of kilobytes in one answer. It costs
+tokens, and the rows that matter are harder to find among the rest. One rule covers these answers:
+
+- A list of 50 repositories or fewer prints exactly what it printed before, byte for byte. The
+  number is a named constant in each script (`FULL_LIST_MOST`).
+- Over 50, every repository that needs attention is still printed, however many there are.
+  Nothing is capped, paged or dropped. Only the rows that say "nothing to do here" give way to one
+  count, with the totals beside it, for example "2,000 repositories checked, 120 need attention;
+  1,880 repositories checked and quiet".
+- `--all-repositories` prints every row as before, for when the agent or a person needs every name.
+- The script still checks every repository. Only the printed text changes.
+- A row counts as quiet only when it plainly says there is nothing to do. An error, a repository
+  that was skipped or not read, a warning and a partial read are all attention rows.
+- An answer a program parses is not changed unless every reader changes with it.
+
+The count is on the rows of the answer, not on the install's `managed_repos` length, so an answer
+that also covers context repositories counts those rows too.
+
+**Issue poll, the plain form.** `resolver.py poll` without `--walk` is what the
+`github-issue-resolver` skill has the model run. Its `NO_ISSUES` answer carried `managed_repos`,
+every name, and any answer carried `untracked_repos` when there were some: every repository on a
+forge with no issue tracker or no labels. Over 50 both are left out and `repository_summary` takes
+their place: `checked`, `need_attention`, `quiet`, `untracked`, and `line`, the same in words with
+the flag named. `unreachable_repos`, `refusals` and `errors` are attention rows and keep every entry, so an
+answer in which all 2,000 repositories refused is as long as before (about 310 KB). A quiet answer
+at 2,000 goes from about 60 KB to under 1 KB. The answer that found an issue never carried
+`managed_repos`; it gains the summary, about 400 bytes, and loses `untracked_repos`. That answer
+names one issue, and other repositories may hold more, so its summary does not call the others
+quiet: it has `not_named` where the other answers have `quiet`, and its line says they answered
+and may hold other open issues. The walking
+poll (`--walk`) is read by `github_scan_gate.py`, a program, which reads `status`,
+`unreachable_repos`, `walk` and the issue's fields; its answer is unchanged at any size. The skill
+text says what the summary is, that a count of quiet repositories is not a fault, and when to add
+the flag.
+
+Upgrade order for the poll: the model runs the script from the sandbox image and reads the skill
+text from the agent image. A newer sandbox with an older agent prints the summary to a model whose
+skill text does not describe it; `line` says what it is and names the flag. An older sandbox with
+a newer agent prints every name as before, and refuses `--all-repositories` as an unknown argument
+with exit 2, which the model reads as a usage error and can drop. Neither mix changes what the gate
+does.
+
+**Runbook lookup.** `runbook_lookup.py` prints, as JSON, one `searched_repos` row for each managed
+and context repository it searched: the name, the role, the pin, the revision read and the number
+of runbooks scanned, about 186 bytes a row. `decision_memory.py runbook` prints the same result.
+The model reads both; the instructions act on `status`, `matches`, `stale` and `warnings`, and a
+match carries its own repository and revision. Over 50 rows the printed `searched_repos` keeps
+only the rows that need attention, and `searched_repos_summary` (`searched`, `need_attention`,
+`quiet`, `line`) follows it. A row needs attention when it has no revision, which means the
+repository was not read, or when any warning contains its name, which covers a path that failed
+and a pin that was refused. The name is matched anywhere in the warning, so a repository whose
+name is part of another's is kept when in doubt. `matches`, `stale` and `warnings` are never
+shortened. A quiet answer at 2,000 goes from about 372 KB to under 1 KB; an answer in which every
+repository failed is as long as before (about 442 KB). The shortening is in the two command lines
+only: `lookup_runbooks()`, the function other code calls, returns every row, and `--markdown`
+never printed the rows. When the lookup moves to the kept folder of this section, a repository
+never yet downloaded is an attention row by the same rule, as long as it is listed without a
+revision or named in a warning.
+
+Upgrade order for the lookup: as for the poll, the model runs the sandbox image's copy of the
+script and reads the agent image's instruction text. A newer sandbox with an older agent prints
+the summary, and `line` explains it. An older sandbox with a newer agent prints every row and
+refuses `--all-repositories` as an unknown argument. The Cluster Agent runs the same script and
+its instructions do not mention `searched_repos`; `line` explains the count there too.
+
+**Left as they are.** `gitops_preflight.py` has its own step (the preflight printout above), and
+a program parses its `--list` lines. The fleet audit's `start` prints `context_repos`,
+`declared_intent_repos`, `declared_intent_searched`, `declared_intent_sources` and
+`declared_intent_unsearched`: these cover the GitOps repository and the context repositories, not
+the managed list, and the worker needs every row, because `finish` requires the document's
+`declared_intent_searched` to cover every repository `start` named that the harness did not read.
+The broker's answer to `identity` with no repository is the list of managed repositories itself,
+which is the question asked. The refusals that print the whole managed list when a named
+repository is not in it (`audit_report.py`, `pr_conversation.py`, `submit_suggestion.py`,
+`gitops_workspace.resolve_repo`, and `resolver.py`'s `claim` and `transition`) are not shortened here; they have no quiet rows to count and
+need the "first 50 names and the count" form the preflight step uses. The scan gate's chat
+warnings name only repositories with a fault.
 
 ## 8. The web console
 
@@ -1671,8 +1992,8 @@ What is built so far, and the parts that come with later changes:
   exports no metrics: an unknown count writes its warning to the log and its note in the incident's
   thread, whatever made it unknown. A count that is unknown because the broker refused or did not
   answer adds nothing to the broker's series, so the log and the thread note are its only record.
-- Every forge takes the per-repository path. The batch verb of section 6.1 is built, and the
-  refresh does not call it yet.
+- GitLab is asked with the combined request (section 6.7). Every other forge takes the
+  per-repository path.
 - The listing call sends no tag (section 6.2), so an unchanged listing still costs a call.
 - The author is compared in the broker on every forge.
 - A first refresh is priority 1 only while the forge has reported, for that repository's quota (its

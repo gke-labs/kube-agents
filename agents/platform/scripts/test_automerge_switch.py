@@ -338,7 +338,7 @@ class TestMain(unittest.TestCase):
         self.assertIn("no workflow for kube-agents:auto-merge", result["mergeBlocker"])
         body = dict(forge.calls)["proposal-create"]["body"]
         self.assertIn("**Unattended merge check:**", body)
-        self.assertIn("https://gke-labs.github.io/kube-agents/reference/automation-rules/", body)
+        self.assertIn("https://kubeagents.dev/reference/automation-rules/", body)
 
     def test_on_clear_repo_omits_merge_blocker_from_pr_body(self):
         workflow = "on:\n  pull_request:\njobs:\n  merge:\n    if: contains(github.event.pull_request.labels.*.name, 'kube-agents:auto-merge')\n"

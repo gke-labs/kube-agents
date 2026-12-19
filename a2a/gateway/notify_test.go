@@ -576,7 +576,7 @@ type fakeConversations struct {
 	kept, keptMessages []string
 }
 
-func (f *fakeConversations) KeepReport(conversation, root, message, text string) {
+func (f *fakeConversations) KeepReport(conversation, root, message, text, incidentSource string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.kept = append(f.kept, conversation+" "+root+" "+text)

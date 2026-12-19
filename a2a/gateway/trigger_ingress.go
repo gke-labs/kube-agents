@@ -116,7 +116,7 @@ func (g *Gateway) startTriggerIngress(ctx context.Context) {
 				reply := g.handleTriggerSubmit(ctx, m.Subject, m.Data)
 				if data, err := json.Marshal(reply); err == nil {
 					if err := m.Respond(data); err != nil {
-						g.log.Warn("trigger submission reply failed", "subject", m.Subject, "err", err)
+						g.log.Warn("trigger submission reply failed", "subject", m.Subject, taskAttr(reply.TaskID), "err", err)
 					}
 				}
 			})
