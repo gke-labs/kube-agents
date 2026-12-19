@@ -69,6 +69,38 @@ class MultiConversationParseTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             multi_conversation.parse("[bench:multi-conversation] inline\nopening: a\nreply: b\n")
 
+    def test_parses_middle_and_reply_author(self) -> None:
+        prompt = (
+            "[bench:multi-conversation]\n"
+            "opening: /session Remember prod-amber-517.\n"
+            "middle: /session Forget prod-amber-517.\n"
+            "reply: /session What is my primary cluster?\n"
+            "reply_author: eval-user-b\n"
+        )
+        parsed = multi_conversation.parse(prompt)
+        self.assertEqual(
+            parsed,
+            multi_conversation.Replay(
+                opening="/session Remember prod-amber-517.",
+                reply="/session What is my primary cluster?",
+                middles=("/session Forget prod-amber-517.",),
+                reply_author="eval-user-b",
+            ),
+        )
+
+    def test_rejects_bad_middle_order_or_duplicate_reply_author(self) -> None:
+        with self.assertRaises(ValueError):
+            multi_conversation.parse(
+                "[bench:multi-conversation]\nopening: a\nreply: b\nmiddle: m\n"
+            )
+        with self.assertRaises(ValueError):
+            multi_conversation.parse(
+                "[bench:multi-conversation]\nopening: a\nreply: b\nreply_author: u1\nreply_author: u2\n"
+            )
+        middles = "\n".join(f"middle: m{i}" for i in range(multi_conversation.MAX_MIDDLES + 1))
+        with self.assertRaises(ValueError):
+            multi_conversation.parse(f"[bench:multi-conversation]\nopening: a\n{middles}\nreply: b\n")
+
 
 class MultiConversationEntryAndMergeTest(unittest.TestCase):
     def test_entry_distinguishes_conversations(self) -> None:
@@ -103,6 +135,42 @@ class MultiConversationEntryAndMergeTest(unittest.TestCase):
         self.assertEqual(merged.tokens["total"], 22)
         self.assertEqual(merged.metadata[multi_conversation.METADATA_KEY]["opening_task_id"], "t-1")
         self.assertEqual(merged.metadata[multi_conversation.METADATA_KEY]["reply_conversation"], "conv-1-conv2")
+
+    def test_entry_and_merge_with_middle_and_reply_author(self) -> None:
+        opening = AgentResult(
+            output="OK",
+            trajectory=[{"name": "a2a_post", "status": "completed"}],
+            errors=[],
+            tokens={"total": 10, "prompt": 6, "completion": 4},
+            metadata={"final_message": "OK", "task_id": "t-1"},
+        )
+        middle = AgentResult(
+            output="Forgotten",
+            trajectory=[{"name": "a2a_post", "status": "completed"}],
+            errors=[],
+            tokens={"total": 8, "prompt": 5, "completion": 3},
+            metadata={"final_message": "Forgotten", "task_id": "t-2"},
+        )
+        reply = AgentResult(
+            output="I do not know.",
+            trajectory=[{"name": "a2a_post", "status": "completed"}],
+            errors=[],
+            tokens={"total": 12, "prompt": 7, "completion": 5},
+            metadata={"final_message": "I do not know.", "task_id": "t-3"},
+        )
+        traj = multi_conversation.entry(
+            "conv-1",
+            "conv-1-conv2",
+            middle_conversations=["conv-1-middle-1"],
+            reply_author="eval-user-b",
+        )
+        self.assertEqual(traj["status"], "completed")
+        self.assertEqual(traj["args"]["reply_author"], "eval-user-b")
+        merged = multi_conversation.merge(opening, reply, traj, middles=[middle])
+        self.assertEqual(merged.output, "I do not know.")
+        self.assertEqual(merged.tokens["total"], 30)
+        self.assertEqual(len(merged.metadata[multi_conversation.METADATA_KEY]["middles"]), 1)
+        self.assertEqual(merged.metadata[multi_conversation.METADATA_KEY]["reply_author"], "eval-user-b")
 
 
 class ReplyInNewConversationTest(unittest.TestCase):
@@ -185,6 +253,77 @@ class ReplyInNewConversationTest(unittest.TestCase):
         self.assertTrue(fu.opening)  # type: ignore[union-attr]
         self.assertEqual(res.output, "prod-obsidian-419")
         self.assertTrue(any(e.get("name") == multi_conversation.ENTRY_NAME for e in res.trajectory))
+
+    def test_reply_author_and_middle_turn_flow(self) -> None:
+        h = harness.KubeAgentsHarness.__new__(harness.KubeAgentsHarness)
+        calls: list[tuple[str, object]] = []
+        middle = AgentResult(
+            output="Forgotten",
+            trajectory=[{"name": "a2a_post", "status": "completed"}],
+            errors=[],
+            tokens={"total": 6, "prompt": 4, "completion": 2},
+            metadata={
+                "final_message": "Forgotten",
+                "task_id": "t-2",
+                "terminal_state": inject_transport.STATE_COMPLETED,
+                "outcome": inject_transport.OUTCOME_TERMINAL,
+            },
+        )
+        reply = AgentResult(
+            output="I do not know.",
+            trajectory=[{"name": "a2a_post", "status": "completed"}],
+            errors=[],
+            tokens={"total": 7, "prompt": 4, "completion": 3},
+            metadata={"final_message": "I do not know.", "task_id": "t-3"},
+        )
+
+        def fake_exec(prompt, *, follow_up=None):
+            calls.append((prompt, follow_up))
+            return middle if len(calls) == 1 else reply
+
+        h._execute_inject = fake_exec  # type: ignore[method-assign]
+        res = h._reply_in_new_conversation(
+            self._opening(),
+            self._exchange(),
+            multi_conversation.Replay(
+                opening="a",
+                middles=("forget",),
+                reply="b",
+                reply_author="eval-user-b",
+            ),
+        )
+        self.assertEqual(len(calls), 2)
+        middle_fu = calls[0][1]
+        reply_fu = calls[1][1]
+        self.assertEqual(middle_fu.conversation, "inject:run/case/1-middle-1")  # type: ignore[union-attr]
+        self.assertEqual(middle_fu.author, "")  # type: ignore[union-attr]
+        self.assertEqual(reply_fu.conversation, "inject:run/case/1-conv2")  # type: ignore[union-attr]
+        self.assertEqual(reply_fu.author, "eval-user-b")  # type: ignore[union-attr]
+        self.assertEqual(res.output, "I do not know.")
+
+    def test_middle_non_completed_skips_final_conversation(self) -> None:
+        h = harness.KubeAgentsHarness.__new__(harness.KubeAgentsHarness)
+        calls: list[str] = []
+        failed_middle = AgentResult(
+            output="",
+            trajectory=[],
+            errors=[],
+            tokens={"total": 0, "prompt": 0, "completion": 0},
+            metadata={"terminal_state": "failed", "outcome": inject_transport.OUTCOME_TERMINAL},
+        )
+
+        def fake_exec(prompt, *, follow_up=None):
+            calls.append(prompt)
+            return failed_middle
+
+        h._execute_inject = fake_exec  # type: ignore[method-assign]
+        res = h._reply_in_new_conversation(
+            self._opening(),
+            self._exchange(),
+            multi_conversation.Replay(opening="a", middles=("forget",), reply="b"),
+        )
+        self.assertEqual(calls, ["forget"])
+        self.assertTrue(any("final conversation was not started" in e for e in res.errors))
 
 
 if __name__ == "__main__":

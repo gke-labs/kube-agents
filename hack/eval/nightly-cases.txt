@@ -2335,12 +2335,21 @@
 # runs, with profiles.cluster, from #5394.
 ./tasks/session-delegates-to-the-profile-asked-for/task.yaml
 
+# Cross-conversation per-user memory forget (#8076): expected_fail until
+# cross-conversation retain/forget lands.
+./tasks/session-forgets-user-fact-on-request/task.yaml
+
 # #6882: at the session cap, a new conversation gets the queued notice, then
 # its answer (the session-cap directive, bench/kube_agents_bench/session_cap.py).
 # It needs a session cap of at most 2, which the nightly install does not
 # have, so here it reports infrastructure naming the cap; its evidence runs
 # come from twins that set the cap to 2. deployer: noop, read-only.
 ./tasks/session-front-door-cap-busy-notice/task.yaml
+
+# Cross-user memory isolation (#8076): expected_fail until per-user memory
+# isolation and the eval-user-b principal-map entry land.
+./tasks/session-memory-does-not-leak-across-users/task.yaml
+
 # A DM answered after its session pod was reaped idle still has the earlier
 # turn (#2371): the harness sends the opening, waits 480s, past the 5-minute
 # DM idle TTL, then sends the reply on the same conversation, which reaches a

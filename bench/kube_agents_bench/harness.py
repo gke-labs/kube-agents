@@ -568,6 +568,7 @@ class _InjectFollowUp:
     parameters: tuple[tuple[str, str], ...] = ()
     intent: str = ""
     offer_id: str = ""
+    author: str = ""
 # The three budgets both transports share, named here rather than spelled at
 # each _numeric_env call: one default per knob, or the two doors disagree
 # about how long a case may take.
@@ -5474,7 +5475,9 @@ class KubeAgentsHarness(AgentHarness):
                 result.errors.append(confirm_step["result"])
             return result
 
-        author = os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
+        author = (
+            follow_up.author if follow_up is not None and follow_up.author else ""
+        ) or os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
         message_id = inject.message_id(run_id, case_id, repetition)
         identity: dict[str, Any] = {"run_id": run_id, "case_id": case_id, "repetition": repetition, "message_id": message_id}
         first = inject.InjectTask(
@@ -5680,7 +5683,9 @@ class KubeAgentsHarness(AgentHarness):
         assert ask is not None
         agent_service = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME)
         service = os.environ.get("AGENT_INJECT_SERVICE") or (agent_service + _INJECT_SERVICE_SUFFIX)
-        author = os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
+        author = (
+            follow_up.author if follow_up is not None and follow_up.author else ""
+        ) or os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
         token = os.environ.get("AGENT_INJECT_TOKEN", "").strip()
         if not token:
             return _infra_failure("AGENT_INJECT_TOKEN is unset and the inject door authenticates every request")
@@ -5935,7 +5940,9 @@ class KubeAgentsHarness(AgentHarness):
         directive = burst_reads.DIRECTIVE
         agent_service = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME)
         service = os.environ.get("AGENT_INJECT_SERVICE") or (agent_service + _INJECT_SERVICE_SUFFIX)
-        author = os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
+        author = (
+            follow_up.author if follow_up is not None and follow_up.author else ""
+        ) or os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
         token = os.environ.get("AGENT_INJECT_TOKEN", "").strip()
         if not token:
             return _infra_failure("AGENT_INJECT_TOKEN is unset and the inject door authenticates every request")
@@ -7236,7 +7243,7 @@ class KubeAgentsHarness(AgentHarness):
         exchange: inject.Exchange,
         replay: multi_conversation.Replay,
     ) -> AgentResult:
-        """Send ``replay.reply`` in a distinct conversation after ``opening`` completes."""
+        """Send optional ``replay.middles`` and ``replay.reply`` in distinct conversations after ``opening`` completes."""
         if exchange.fold.terminal != inject.STATE_COMPLETED:
             opening.errors.append(
                 f"{multi_conversation.DIRECTIVE}: the opening turn ended "
@@ -7248,24 +7255,68 @@ class KubeAgentsHarness(AgentHarness):
                 f"{multi_conversation.DIRECTIVE}: the opening turn on {exchange.conversation} completed but its "
                 f"exchange ended {exchange.outcome}, so the second conversation was not started"
             )
+        run_id = str(opening.metadata.get("run_id") or "")
+        case_id = str(opening.metadata.get("case_id") or "")
+        repetition = str(opening.metadata.get("repetition") or "")
+        middles: list[AgentResult] = []
+        middle_convs: list[str] = []
+        for n, middle_text in enumerate(replay.middles, start=1):
+            middle_conv = multi_conversation.middle_conversation(exchange.conversation, n)
+            middle = self._execute_inject(
+                middle_text,
+                follow_up=_InjectFollowUp(
+                    conversation=middle_conv,
+                    run_id=run_id,
+                    case_id=case_id,
+                    repetition=repetition,
+                    suffix=multi_conversation.middle_suffix(n),
+                    opening=True,
+                ),
+            )
+            if middle.metadata.get("infra_failure") is not None:
+                return middle
+            if middle.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED:
+                return middle
+            middle_terminal = middle.metadata.get("terminal_state")
+            if middle_terminal != inject.STATE_COMPLETED:
+                middle.errors.append(
+                    f"{multi_conversation.DIRECTIVE}: middle turn {n} ended "
+                    f"{middle_terminal or middle.metadata.get('outcome') or 'without a terminal'}, "
+                    "so the final conversation was not started"
+                )
+                return middle
+            if middle.metadata.get("outcome") != inject.OUTCOME_TERMINAL:
+                return _infra_failure(
+                    f"{multi_conversation.DIRECTIVE}: middle turn {n} on {middle_conv} completed but its "
+                    f"exchange ended {middle.metadata.get('outcome')}, so the final conversation was not started"
+                )
+            middles.append(middle)
+            middle_convs.append(middle_conv)
+
         reply_conv = exchange.conversation + multi_conversation.CONVERSATION_SUFFIX
         reply = self._execute_inject(
             replay.reply,
             follow_up=_InjectFollowUp(
                 conversation=reply_conv,
-                run_id=str(opening.metadata.get("run_id") or ""),
-                case_id=str(opening.metadata.get("case_id") or ""),
-                repetition=str(opening.metadata.get("repetition") or ""),
+                run_id=run_id,
+                case_id=case_id,
+                repetition=repetition,
                 suffix=multi_conversation.REPLY_SUFFIX,
                 opening=True,
+                author=replay.reply_author,
             ),
         )
         if reply.metadata.get("infra_failure") is not None:
             return reply
         if reply.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED:
             return reply
-        traj_entry = multi_conversation.entry(exchange.conversation, reply_conv)
-        return multi_conversation.merge(opening, reply, traj_entry)
+        traj_entry = multi_conversation.entry(
+            exchange.conversation,
+            reply_conv,
+            middle_conversations=middle_convs,
+            reply_author=replay.reply_author,
+        )
+        return multi_conversation.merge(opening, reply, traj_entry, middles=middles)
 
     def _execute_card_wake(self, replay: card_wake.Replay, workspace_path: Path | None) -> AgentResult:
         """Send a planted card's wake and the user's answer, or only the wake for a block replay.
@@ -7470,7 +7521,9 @@ class KubeAgentsHarness(AgentHarness):
 
         agent_service = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME)
         service = os.environ.get("AGENT_INJECT_SERVICE") or (agent_service + _INJECT_SERVICE_SUFFIX)
-        author = os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
+        author = (
+            follow_up.author if follow_up is not None and follow_up.author else ""
+        ) or os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
         token = os.environ.get("AGENT_INJECT_TOKEN", "").strip()
         if not token:
             # Infrastructure rather than an error: a run with no token never
