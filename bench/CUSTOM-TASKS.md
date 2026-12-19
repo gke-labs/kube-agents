@@ -1288,10 +1288,12 @@ must have no side effects.
 ## A worked example
 
 Everything above is in use in this directory: `kube_agents_bench/harness.py` and
-`kube_agents_bench/parsing.py` are a harness that talks to an in-cluster agent over a port-forward,
+`kube_agents_bench/parsing.py` are a harness that talks to an in-cluster agent over a port-forward
+(to the A2A gateway's inject door by default, or to the agent API with `AGENT_TRANSPORT=api`),
 `tasks/` holds both a no-infrastructure smoke task and provisioned ones, and `tf/prebuilt/` holds
 their stacks.
 
-That port-forward cannot reach an agent running under GKE Sandbox, so the harness needs either a
-standard-runtime install or a relay named by `AGENT_URL` ([README](README.md#sandboxed-installs)).
+On the `api` transport that port-forward cannot reach an agent running under GKE Sandbox, so the
+harness needs either a standard-runtime install or a relay named by `AGENT_URL`
+([README](README.md#sandboxed-installs)).
 If you model your own transport on it, `scripts/exec_tunnel.py` is the relay this repository uses.

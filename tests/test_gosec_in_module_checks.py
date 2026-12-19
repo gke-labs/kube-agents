@@ -19,7 +19,7 @@ the step leaving a module's workflow, a gate or `continue-on-error` of its own
 a Go module `make gosec` does not reach, an operator `-exclude=` list that
 differs between the Makefile and the workflow that scans the operator, and a
 gosec step in any other workflow, which is the shape that misled the reader of
-#5228's checks.
+#5228's checks. A pool copy of a module check is the one exception.
 """
 
 import re
@@ -31,6 +31,12 @@ from tests.test_workflow_pins_and_fork_guards import REPO_ROOT, WORKFLOWS_DIR, _
 
 #: The scanner, as a `run:` command or as the action upstream documents.
 _GOSEC_MARKERS = ("github.com/securego/gosec", "securego/gosec@")
+#: Workflows that copy a module check's job onto the self-hosted runner pool as a
+#: check that is not required. A copy runs its hosted job's steps, the scan
+#: among them, with no condition or `continue-on-error` of its own on the job
+#: or the step (tests/test_go_tests_pool_copy.py holds that), so a red scan
+#: there is red in the module check too, which is the one that blocks.
+_POOL_COPY_WORKFLOWS = frozenset({"go-tests-pool.yml"})
 #: The one module that pins gosec; every scan builds from it (`go -C <here>`).
 _PIN_MODULE = "k8s-operator"
 #: gosec's module path, as a `require` line in a go.mod names it.
@@ -51,8 +57,18 @@ _MODULE_CHECKS = {
     "hack/chart-release-size": ("chart-release-size-test.yml", "Test", None),
     "mocks/fleet": ("mock-fleet-test.yml", "Test", None),
 }
-#: How the pin module's own step runs the scanner, with no build step.
-_PIN_MODULE_RUN = re.compile(r"^go run github\.com/securego/gosec/v2/cmd/gosec ")
+#: How the pin module's own step runs the scanner, with no build step: a line
+#: of its script.
+_PIN_MODULE_RUN = re.compile(r"^go run github\.com/securego/gosec/v2/cmd/gosec ", re.MULTILINE)
+#: The pin module's step runs gosec from a short symlink to the module, not the
+#: checkout's own path: go/packages type-checks a file list over 16383 bytes in
+#: separate chunks, and internal/controller's absolute paths on the runner's
+#: long checkout path come to that (#10485). The link points at the module, and
+#: the step runs from it.
+_PIN_MODULE_LINK = re.compile(r'^ln -s "\$GITHUB_WORKSPACE/k8s-operator" "\$link"$', re.MULTILINE)
+_PIN_MODULE_CD = re.compile(r'^cd "\$link"$', re.MULTILINE)
+#: Its output goes through sed, so pipefail keeps gosec's exit status as the step's.
+_PIN_MODULE_PIPEFAIL = re.compile(r"^set -o pipefail$", re.MULTILINE)
 #: The glob a module's own workflow lists, which covers the pin inputs for it.
 _PIN_MODULE_GLOB = f"{_PIN_MODULE}/**"
 _CONTINUE_ON_ERROR = "continue-on-error"
@@ -134,11 +150,9 @@ class GosecInModuleChecksTest(unittest.TestCase):
                 run = str(gosec[0].get("run", ""))
                 if module == _PIN_MODULE:
                     self.assertRegex(run, _PIN_MODULE_RUN, f"{name}: the pin module's step does not `go run` its own gosec")
-                    self.assertEqual(
-                        _PIN_MODULE,
-                        gosec[0].get("working-directory"),
-                        f"{name}: the pin module's step does not run inside {_PIN_MODULE}/",
-                    )
+                    self.assertRegex(run, _PIN_MODULE_LINK, f"{name}: the pin module's step does not link {_PIN_MODULE}/ to a short path (#10485)")
+                    self.assertRegex(run, _PIN_MODULE_CD, f"{name}: the pin module's step does not run from its short link to {_PIN_MODULE}/")
+                    self.assertRegex(run, _PIN_MODULE_PIPEFAIL, f"{name}: the pin module's step pipes gosec without pipefail, so its exit status is lost")
                 else:
                     self.assertRegex(
                         run,
@@ -166,7 +180,7 @@ class GosecInModuleChecksTest(unittest.TestCase):
     def test_gosec_runs_in_no_other_workflow(self) -> None:
         module_workflows = {name for name, _step, _key in _MODULE_CHECKS.values()}
         for path in _workflow_files(WORKFLOWS_DIR):
-            if path.name in module_workflows:
+            if path.name in module_workflows or path.name in _POOL_COPY_WORKFLOWS:
                 continue
             with self.subTest(workflow=path.name):
                 _text, doc = _load(path)

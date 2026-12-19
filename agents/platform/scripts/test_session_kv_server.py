@@ -8,6 +8,8 @@ import sys
 import tempfile
 import threading
 import time
+import subprocess
+import uuid
 from datetime import datetime, timedelta, timezone
 import unittest
 from unittest.mock import MagicMock, patch
@@ -109,6 +111,7 @@ class ParkedTriagePool:
 def park_triage_starts():
     pool = ParkedTriagePool()
     session_kv_server._TRIAGE_START_POOL = pool
+    session_kv_server.UNFILED_TRIAGE_RETRY_SECONDS = 0
     return pool
 
 
@@ -1688,6 +1691,11 @@ class TestSessionKvServerAuth(unittest.TestCase):
     PROTECTED_ROUTES = (
         ("POST", "/sessions", None),
         ("POST", "/sessions/sess-1/inject", {"message": "{}"}),
+        # The triage gate refuses a body without its feature header after the
+        # key check, and the row routes a row that does not exist.
+        ("POST", "/v1/triage-gate", {"session_id": "sess-1", "message": "{}"}),
+        ("POST", "/v1/triage-gate/9999/started", {"task_id": "t"}),
+        ("POST", "/v1/triage-gate/9999/legacy", None),
         # A kind the route refuses after the key check, so the authorised half
         # of the test writes no backlog row and starts no digest worker.
         ("POST", "/v1/drift-backlog", {"kind": "not-drift"}),
@@ -1782,7 +1790,8 @@ class TestSessionKvServerAuth(unittest.TestCase):
                 .replace("t-1", "{task_id}")
                 .replace("j-1", "{job_id}")
                 .replace("tk-1", "{ticket}")
-                .replace("publication/backlog", "publication/{publisher}"),
+                .replace("publication/backlog", "publication/{publisher}")
+                .replace("/9999/", "/{row_id}/"),
             )
             for method, path, _ in self.PROTECTED_ROUTES
         } | {("GET", "/healthz")}
@@ -17194,6 +17203,21 @@ class TestKeptRefusals(unittest.TestCase):
         with patch.object(session_kv_server, "_run_alert_send", side_effect=exc):
             self.assertEqual(session_kv_server._post_initial_alert("slack", "an alert"), session_kv_server.ALERT_KEPT_FOR_DIGEST)
 
+    def test_initial_alert_keeps_the_chat_the_gateway_named(self):
+        """#10587: the gateway's answer names the chat; hermes's names none."""
+        for reply, chat in (
+            ({"message_id": "spaces/G/messages/m1", "thread_id": "spaces/G/threads/T1", "chat_id": "spaces/G"}, "spaces/G"),
+            ({"message_id": "spaces/G/messages/m1", "thread_id": "spaces/G/threads/T1"}, ""),
+            ({"message_id": "spaces/G/messages/m1", "thread_id": "spaces/G/threads/T1", "chat_id": 7}, ""),
+        ):
+            with self.subTest(reply=reply), \
+                    patch.object(session_kv_server, "_run_alert_send", return_value=MagicMock(stdout=json.dumps(reply))):
+                thread = session_kv_server._post_initial_alert("google_chat", "an alert")
+            self.assertEqual(thread, "spaces/G/threads/T1")
+            self.assertEqual(session_kv_server._alert_chat(thread), chat)
+        self.assertEqual(session_kv_server._alert_chat("spaces/G/threads/T1"), "")
+        self.assertEqual(session_kv_server._alert_chat(None), "")
+
     def test_initial_alert_send_runs_under_a_timeout(self):
         """#2460: the send was untimed, so a hung `hermes send` logged nothing."""
         res = MagicMock(stdout=json.dumps({"message_id": "m1"}))
@@ -17320,6 +17344,831 @@ class TestCleanMergesRoute(unittest.TestCase):
         resp = self.client.get("/v1/post-merge/clean-merges")
         self.assertEqual(resp.status_code, 503, resp.text)
         self.assertIn("human_edited", resp.json()["detail"])
+
+
+class TestUnfiledTriageAutoRetry(unittest.TestCase):
+    def _start(self, session_id="k8s-evt-deadbeef", notice=None, attempt=0):
+        return session_kv_server._TriageStart(
+            session_id,
+            {"kind": "k8s-event", "cluster": "demo", "namespace": "default", "name": "api-0", "reason": "BackOff"},
+            42,
+            notice,
+            time.monotonic(),
+            attempt,
+        )
+
+    def test_no_retry_when_card_exists_or_board_unreadable(self):
+        for card_val in ("t_abc123", session_kv_server.BOARD_UNREADABLE):
+            with self.subTest(card_val=card_val), patch.object(
+                session_kv_server, "_card_for_alert_session", return_value=card_val
+            ), patch.object(session_kv_server, "_triage_start_pool") as pool_fn:
+                session_kv_server._check_unfiled_triage(self._start())
+                pool_fn.assert_not_called()
+
+    def test_requeues_headless_unfiled_session_up_to_limit(self):
+        pool = MagicMock()
+        with patch.object(session_kv_server, "_card_for_alert_session", return_value=None), patch.object(
+            session_kv_server, "_triage_start_pool", return_value=pool
+        ), patch.object(session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2):
+            session_kv_server._check_unfiled_triage(self._start(attempt=0))
+        pool.submit.assert_called_once()
+        fn, retry_start = pool.submit.call_args.args
+        self.assertIs(fn, session_kv_server._run_triage_start)
+        self.assertEqual(retry_start.session_id, "k8s-evt-deadbeef")
+        self.assertEqual(retry_start.unfiled_attempt, 1)
+
+    def test_exhausted_retries_abort_and_release_reservation(self):
+        with patch.object(session_kv_server, "_card_for_alert_session", return_value=None), patch.object(
+            session_kv_server, "_triage_start_pool"
+        ) as pool_fn, patch.object(
+            session_kv_server, "mark_triage_state"
+        ) as mark_state, patch.object(
+            session_kv_server, "mark_triage_not_started"
+        ) as mark_not_started, patch.object(
+            session_kv_server, "_release_triage_pull_request"
+        ) as release_pr, patch.object(
+            session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2
+        ):
+            session_kv_server._check_unfiled_triage(self._start(attempt=2))
+        pool_fn.assert_not_called()
+        mark_state.assert_called_once_with(42, session_kv_server.TRIAGE_STATE_ABORTED)
+        mark_not_started.assert_called_once_with(42)
+        release_pr.assert_called_once_with("k8s-evt-deadbeef")
+
+    def test_no_retry_when_chat_thread_already_has_report(self):
+        notice = session_kv_server._TriageNotice("slack", "1700000000.000100", "")
+        with patch.object(session_kv_server, "_card_for_alert_session", return_value=None), patch.object(
+            session_kv_server, "_thread_chat_id", return_value="C12345"
+        ), patch.object(
+            session_kv_server, "_thread_has_report", return_value=True
+        ) as has_report, patch.object(session_kv_server, "_triage_start_pool") as pool_fn:
+            session_kv_server._check_unfiled_triage(self._start(notice=notice))
+        has_report.assert_called_once_with("C12345", "1700000000.000100")
+        pool_fn.assert_not_called()
+
+    def test_schedule_arms_singleton_thread_and_respects_disabled_guards(self):
+        start = self._start()
+        fake_thread = MagicMock()
+        fake_thread.is_alive.return_value = True
+        with patch.object(session_kv_server, "_unfiled_triage_heap", []), patch.object(
+            session_kv_server, "_unfiled_triage_thread", None
+        ), patch.object(session_kv_server.threading, "Thread", return_value=fake_thread) as thread_cls:
+            with patch.object(session_kv_server, "UNFILED_TRIAGE_RETRY_SECONDS", 0), patch.object(
+                session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2
+            ):
+                session_kv_server._schedule_unfiled_triage_check(start)
+            with patch.object(session_kv_server, "UNFILED_TRIAGE_RETRY_SECONDS", 300), patch.object(
+                session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 0
+            ):
+                session_kv_server._schedule_unfiled_triage_check(start)
+            thread_cls.assert_not_called()
+
+            with patch.object(session_kv_server, "UNFILED_TRIAGE_RETRY_SECONDS", 300), patch.object(
+                session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2
+            ):
+                session_kv_server._schedule_unfiled_triage_check(start)
+                session_kv_server._schedule_unfiled_triage_check(self._start(session_id="k8s-evt-cafebabe"))
+            thread_cls.assert_called_once_with(
+                target=session_kv_server._unfiled_triage_loop,
+                name=session_kv_server.UNFILED_TRIAGE_THREAD_NAME,
+                daemon=True,
+            )
+            fake_thread.start.assert_called_once()
+            self.assertEqual(len(session_kv_server._unfiled_triage_heap), 2)
+
+    def test_attempt_triage_start_preserves_pr_decision_across_retries_and_arms_check(self):
+        start0 = self._start(attempt=0)
+        with patch.object(
+            session_kv_server, "_triage_pull_request_decision", return_value=(False, "limit reached")
+        ) as decide, patch.object(
+            session_kv_server, "_create_gateway_session", return_value=STARTED
+        ), patch.object(
+            session_kv_server, "_start_agent_turn", return_value=STARTED
+        ), patch.object(
+            session_kv_server, "_post_triage_pull_request_note"
+        ) as post_note, patch.object(
+            session_kv_server, "_schedule_unfiled_triage_check"
+        ) as arm_check, patch.object(session_kv_server, "mark_dispatched"), patch.object(
+            session_kv_server, "mark_triage_state"
+        ):
+            session_kv_server._attempt_triage_start(start0)
+        decide.assert_called_once()
+        post_note.assert_called_once()
+        armed_start = arm_check.call_args.args[0]
+        self.assertIs(armed_start.open_pull_request, False)
+
+        start1 = armed_start._replace(unfiled_attempt=1)
+        with patch.object(session_kv_server, "_triage_pull_request_decision") as decide_retry, patch.object(
+            session_kv_server, "_build_agent_query", return_value="q"
+        ) as build_q, patch.object(
+            session_kv_server, "_create_gateway_session", return_value=STARTED
+        ), patch.object(
+            session_kv_server, "_start_agent_turn", return_value=session_kv_server._GatewayAttempt(session_kv_server.START_UNKNOWN)
+        ), patch.object(
+            session_kv_server, "_post_triage_pull_request_note"
+        ) as post_note_retry, patch.object(
+            session_kv_server, "_schedule_unfiled_triage_check"
+        ) as arm_check_retry, patch.object(session_kv_server, "mark_dispatched"), patch.object(
+            session_kv_server, "mark_triage_state"
+        ):
+            session_kv_server._attempt_triage_start(start1)
+        decide_retry.assert_not_called()
+        post_note_retry.assert_not_called()
+        self.assertIs(build_q.call_args.kwargs["open_pull_request"], False)
+        arm_check_retry.assert_called_once_with(start1)
+
+
+class TestTriageGate(unittest.TestCase):
+    """`POST /v1/triage-gate` and its row routes (#6572).
+
+    The gate runs the inject path's gates, posts the alert of an admitted event
+    and answers; it starts no triage. Each test uses a workload of its own, so
+    the fold anchors one leaves do not reach the next.
+    """
+
+    ANSWER_KEYS = {"decision", "reason", "duplicate_of", "pull_request", "ledger_row_id", "session_id"}
+    ALERT_KEYS = {"status", "gateway_held", "thread_id"}
+    HEADERS = {"X-Watcher-Features": "policy-filtered,submit-triage"}
+
+    def setUp(self):
+        from fastapi.testclient import TestClient
+        os.environ["SESSION_KV_API_KEY"] = API_KEY
+        self.addCleanup(os.environ.pop, "SESSION_KV_API_KEY", None)
+        self.client = TestClient(session_kv_server.app, headers=AUTH_HEADERS)
+        self.pool = park_triage_starts()
+        self.posts = []
+        self.thread = "spaces/G/threads/T1"
+        self.routed = {"google_chat"}
+
+        def post(platform, message, session_id, **kwargs):
+            self.posts.append((platform, message, session_id, kwargs))
+            return self.thread
+
+        self.watchdogs = []
+        for target, kwargs in (
+            ("enabled_chat_platforms", {"return_value": ["google_chat"]}),
+            ("_post_initial_alert", {"side_effect": post}),
+            ("_register_session_routing", {}),
+            ("_record_alert_title", {}),
+            ("_open_fix_pull_request", {"return_value": None}),
+            # The module's database is shared, and other suites spend the day's
+            # budgets; a test of the ceiling patches this itself.
+            ("_claim_alert_quota", {"return_value": (True, 0)}),
+            ("_schedule_triage_watchdog", {"side_effect": lambda *a: self.watchdogs.append(a)}),
+            ("_lookup_session_routing", {"return_value": ("google_chat", "spaces/G", "spaces/G/threads/T1")}),
+        ):
+            p = patch.object(session_kv_server, target, **kwargs)
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.object(chat_notify, "routes", side_effect=lambda platform: platform in self.routed)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _event(self, name=None, **extra):
+        payload = {
+            "kind": "k8s-event", "reason": "ProgressDeadlineExceeded", "namespace": "prod",
+            "kind_of_object": "Deployment", "name": name or f"api-{uuid.uuid4().hex[:8]}",
+            "uid": uuid.uuid4().hex, "message": "rollout stalled", "type": "Warning", "cluster": "c1",
+        }
+        payload.update(extra)
+        return payload
+
+    def _drift(self, **extra):
+        payload = {
+            "kind": "gitops-drift", "cluster": "c1", "insert_id": uuid.uuid4().hex,
+            "resource": {"resource": "deployments", "namespace": "prod", "name": "checkout"},
+            "principal": "someone@example.com", "method": "update",
+        }
+        payload.update(extra)
+        return payload
+
+    def _gate(self, payload, session_id=None, headers=None):
+        return self.client.post(
+            "/v1/triage-gate",
+            json={"session_id": session_id or f"k8s-evt-{uuid.uuid4().hex[:8]}", "message": json.dumps(payload)},
+            headers=self.HEADERS if headers is None else headers,
+        )
+
+    def _row(self, row_id):
+        with closing_db() as conn:
+            return conn.execute(
+                "SELECT triage_route, triage_state, triage_task_id, fold_key, notified FROM intercepted_events WHERE id = ?",
+                (int(row_id),),
+            ).fetchone()
+
+    # -- the answers ---------------------------------------------------------
+
+    def test_an_admitted_event_is_allowed_with_its_alert_posted_and_no_triage_started(self):
+        resp = self._gate(self._event())
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["decision"], "allow")
+        self.assertEqual(body["alert"], {"status": "posted", "gateway_held": True, "thread_id": self.thread})
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.pool.starts, [])
+        self.assertEqual(self.watchdogs, [])
+        route, state, task_id, fold_key, notified = self._row(body["ledger_row_id"])
+        self.assertEqual((route, state, task_id, notified), ("watcher", "gate-allowed", "", 1))
+        self.assertTrue(fold_key)
+
+    def test_a_gateway_held_thread_is_answered_with_its_platform_and_chat(self):
+        """#10587: a thread delivery names platform, chat and thread, so the
+        answer carries the chat the gateway named for the alert's thread."""
+        self.thread = session_kv_server._AlertThread("spaces/G/threads/T1", "spaces/G")
+        payload = self._event()
+        body = self._gate(payload).json()
+        self.assertEqual(body["alert"], {
+            "status": "posted", "gateway_held": True, "thread_id": "spaces/G/threads/T1",
+            "platform": "google_chat", "chat_id": "spaces/G",
+        })
+        # A retry replays the same answer, chat included.
+        self.assertEqual(self._gate(payload, session_id="k8s-evt-other").json(), body)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_a_thread_whose_chat_was_not_named_is_answered_without_platform_or_chat(self):
+        """An older gateway names no chat: the answer stays the three keys."""
+        for thread in ("spaces/G/threads/T1", session_kv_server._AlertThread("spaces/G/threads/T1", "")):
+            self.thread = thread
+            body = self._gate(self._event()).json()
+            self.assertEqual(body["alert"], {"status": "posted", "gateway_held": True, "thread_id": "spaces/G/threads/T1"})
+
+    def test_platform_and_chat_are_answered_only_for_a_held_thread_with_all_three(self):
+        outcome = session_kv_server._AlertOutcome
+        full = {"status": "posted", "gateway_held": True, "thread_id": "T1", "platform": "slack", "chat_id": "C1"}
+        self.assertEqual(session_kv_server._gate_alert_answer(outcome("posted", "slack", "T1", True, None, "C1")), full)
+        self.assertEqual(
+            session_kv_server._gate_alert_answer(outcome("posted", "google_chat", "T1", True, None, "C1")),
+            {**full, "platform": "google_chat"},
+        )
+        for status, platform, thread, held, chat in (
+            ("posted", "slack", "T1", False, "C1"),  # posted outside the gateway: nothing records the thread
+            ("posted", "", "T1", True, "C1"),
+            ("posted", "slack", "", True, "C1"),
+            ("posted", "slack", "T1", True, ""),
+            ("posted", "teams", "T1", True, "C1"),  # the gateway records no Teams thread and refuses a delivery there
+            ("sent_without_thread", "slack", "", False, "C1"),
+            ("kept_for_digest", "slack", "", False, "C1"),
+            ("failed", "slack", "", False, "C1"),
+            ("headless", "", "", False, "C1"),
+            ("queued", "", "", False, "C1"),
+        ):
+            with self.subTest(status=status, platform=platform, thread=thread, held=held, chat=chat):
+                answer = session_kv_server._gate_alert_answer(outcome(status, platform, thread, held, None, chat))
+                self.assertEqual(answer, {"status": status, "gateway_held": held, "thread_id": thread})
+
+    def test_the_answer_carries_nothing_the_task_is_built_from(self):
+        body = self._gate(self._event()).json()
+        self.assertEqual(set(body), self.ANSWER_KEYS | {"alert"})
+        self.assertEqual(set(body["alert"]), self.ALERT_KEYS)
+        refused = self._gate(self._event(type="Normal")).json()
+        self.assertEqual(set(refused), self.ANSWER_KEYS)
+
+    def test_the_routed_send_is_bounded_by_the_budget(self):
+        self._gate(self._event())
+        wait = self.posts[0][3]["wait_seconds"]
+        self.assertLessEqual(wait, session_kv_server.TRIAGE_GATE_BUDGET_S)
+        self.assertGreaterEqual(wait, session_kv_server.TRIAGE_GATE_MIN_SEND_S)
+
+    def test_an_info_event_is_filtered(self):
+        body = self._gate(self._event(type="Normal", reason="BackOff")).json()
+        self.assertEqual((body["decision"], body["reason"]), ("filtered", "info"))
+        self.assertEqual(self.posts, [])
+
+    def test_an_event_over_the_daily_limit_is_suppressed(self):
+        with patch.object(session_kv_server, "_claim_alert_quota", return_value=(False, 4)):
+            body = self._gate(self._event()).json()
+        self.assertEqual((body["decision"], body["reason"]), ("suppressed", "daily_limit"))
+        self.assertEqual(self.posts, [])
+
+    def test_a_second_event_on_a_started_workload_is_folded(self):
+        name = f"api-{uuid.uuid4().hex[:8]}"
+        first = self._gate(self._event(name=name)).json()
+        self.client.post(f"/v1/triage-gate/{first['ledger_row_id']}/started", json={"task_id": "run-1"})
+        second = self._gate(self._event(name=name)).json()
+        self.assertEqual((second["decision"], second["reason"]), ("folded", "workload_fold"))
+        self.assertEqual(second["duplicate_of"], first["ledger_row_id"])
+        self.assertEqual(len(self.posts), 1)
+
+    def test_an_event_held_for_an_open_fix_is_folded_with_the_pull_request(self):
+        anchor = self._gate(self._event()).json()["ledger_row_id"]
+        fix = session_kv_server.FixPullRequest(int(anchor), "k8s-evt-fix", "https://example.invalid/pull/9")
+        with patch.object(session_kv_server, "_open_fix_pull_request", return_value=fix), \
+                patch.object(session_kv_server, "_remind_fix_pull_request"):
+            body = self._gate(self._event()).json()
+        self.assertEqual((body["decision"], body["reason"]), ("folded", "open_fix_pull_request"))
+        self.assertEqual(body["pull_request"], "https://example.invalid/pull/9")
+
+    def test_a_drift_record_is_allowed_and_suppressed_like_an_event(self):
+        body = self._gate(self._drift()).json()
+        self.assertEqual(body["decision"], "allow")
+        self.assertEqual(body["alert"]["status"], "posted")
+        with patch.object(session_kv_server, "_claim_alert_quota", return_value=(False, 2)):
+            body = self._gate(self._drift()).json()
+        self.assertEqual(body["decision"], "suppressed")
+        self.assertEqual(self.pool.starts, [])
+
+    # -- where the alert went --------------------------------------------------
+
+    def test_a_send_without_a_thread_is_allowed_without_one(self):
+        self.thread = session_kv_server.ALERT_SENT_WITHOUT_THREAD
+        body = self._gate(self._event()).json()
+        self.assertEqual(body["alert"], {"status": "sent_without_thread", "gateway_held": False, "thread_id": ""})
+
+    def test_a_kept_alert_is_allowed_as_kept(self):
+        self.thread = session_kv_server.ALERT_KEPT_FOR_DIGEST
+        body = self._gate(self._event()).json()
+        self.assertEqual(body["decision"], "allow")
+        self.assertEqual(body["alert"]["status"], "kept_for_digest")
+
+    def test_a_failed_post_is_allowed_as_failed(self):
+        self.thread = None
+        body = self._gate(self._event()).json()
+        self.assertEqual(body["decision"], "allow")
+        self.assertEqual(body["alert"], {"status": "failed", "gateway_held": False, "thread_id": ""})
+        self.assertEqual(self._row(body["ledger_row_id"])[4], 0)
+
+    def test_a_headless_install_is_allowed_as_headless(self):
+        with patch.object(session_kv_server, "_chat_platforms_disabled", return_value=True):
+            body = self._gate(self._event()).json()
+        self.assertEqual(body["alert"], {"status": "headless", "gateway_held": False, "thread_id": ""})
+        self.assertEqual(self.posts, [])
+
+    def test_an_unrouted_platform_is_queued_and_posted_after_the_answer(self):
+        self.routed = set()
+        body = self._gate(self._event()).json()
+        self.assertEqual(body["alert"], {"status": "queued", "gateway_held": False, "thread_id": ""})
+        # TestClient runs the background post after the answer: one post, unbounded.
+        self.assertEqual(len(self.posts), 1)
+        self.assertNotIn("wait_seconds", self.posts[0][3])
+        self.assertEqual(self.pool.starts, [])
+
+    def test_a_failed_routed_walk_queues_the_platforms_it_left_out(self):
+        with patch.object(session_kv_server, "enabled_chat_platforms", return_value=["google_chat", "slack"]):
+            replies = iter([None, "1700000000.000100"])
+            self.thread = None
+            with patch.object(session_kv_server, "_post_initial_alert", side_effect=lambda p, m, s, **k: (self.posts.append((p, k)), next(replies))[1]):
+                body = self._gate(self._event()).json()
+        self.assertEqual(body["alert"]["status"], "queued")
+        self.assertEqual([p for p, _ in self.posts], ["google_chat", "slack"])
+        self.assertIn("wait_seconds", self.posts[0][1])
+        self.assertNotIn("wait_seconds", self.posts[1][1])
+
+    # -- a retry ---------------------------------------------------------------
+
+    def test_a_retry_of_an_allowed_event_replays_the_answer(self):
+        payload = self._event()
+        first = self._gate(payload).json()
+        second = self._gate(payload, session_id="k8s-evt-other").json()
+        self.assertEqual(first, second)
+        self.assertEqual(len(self.posts), 1)
+        with closing_db() as conn:
+            rows = conn.execute(
+                "SELECT COUNT(*) FROM intercepted_events WHERE workload = ?", (payload["name"],)
+            ).fetchone()[0]
+        self.assertEqual(rows, 1)
+
+    def test_a_retry_of_a_drift_record_replays_on_its_insert_id(self):
+        payload = self._drift()
+        first = self._gate(payload).json()
+        self.assertEqual(self._gate(payload).json(), first)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_a_budget_overrun_queues_the_post_rather_than_answer_503(self):
+        with patch.object(session_kv_server, "TRIAGE_GATE_BUDGET_S", 0.0):
+            resp = self._gate(self._event(name="budget-svc"))
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual((body["decision"], body["alert"]["status"]), ("allow", "queued"))
+        # Posted after the answer, unbounded, once.
+        self.assertEqual(len(self.posts), 1)
+        self.assertNotIn("wait_seconds", self.posts[0][3])
+        self.assertTrue(self._row(body["ledger_row_id"])[3])
+
+    def test_a_pod_that_does_not_fold_is_still_replayed(self):
+        payload = self._event(kind_of_object="Pod", name="web-0")
+        first = self._gate(payload).json()
+        self.assertEqual(self._gate(payload).json(), first)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_the_replay_survives_the_startup_clear_of_fold_keys(self):
+        payload = self._event()
+        first = self._gate(payload).json()
+        with closing_db() as conn:
+            with conn:
+                conn.execute("UPDATE intercepted_events SET fold_key = '' WHERE id = ?", (int(first["ledger_row_id"]),))
+        self.assertEqual(self._gate(payload).json(), first)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_another_severity_on_the_same_workload_is_a_new_decision(self):
+        name = f"api-{uuid.uuid4().hex[:8]}"
+        first = self._gate(self._event(name=name)).json()
+        second = self._gate(self._event(name=name, reason="OOMKilled")).json()
+        if session_kv_server.get_severity_details("Warning", "OOMKilled")[1] == session_kv_server.get_severity_details("Warning", "ProgressDeadlineExceeded")[1]:
+            self.skipTest("both reasons grade alike here")
+        self.assertNotEqual(second.get("ledger_row_id"), first["ledger_row_id"])
+
+    def _pending_row(self, payload):
+        session_id = f"k8s-evt-{uuid.uuid4().hex[:8]}"
+        admission = session_kv_server._GateAdmission(session_kv_server._gate_fingerprint(payload), payload)
+        return session_kv_server.record_intercepted_event(
+            cluster="c1", namespace="prod", workload=payload["name"], object_uid=payload["uid"],
+            object_kind="Deployment", reason=payload["reason"], message="m", severity="Warning",
+            occurrences=1, notified=True, session_id=session_id, fold_key=payload["name"],
+            gate=admission.columns(("the alert", None, "title", "")),
+        )
+
+    def test_a_retry_while_the_call_is_still_posting_is_told_to_come_back(self):
+        payload = self._event()
+        self._pending_row(payload)
+        resp = self._gate(payload)
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["detail"], {"reason": "deciding"})
+        self.assertEqual(resp.headers["Retry-After"], str(session_kv_server.TRIAGE_GATE_DECIDING_RETRY_AFTER_S))
+        self.assertEqual(self.posts, [])
+
+    def test_a_row_whose_call_died_before_answering_is_posted_once_at_expiry(self):
+        row = self._pending_row(self._event())
+        self._age(row, 16)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual([m for _p, m, _s, _k in self.posts], ["the alert"])
+        self.assertEqual(len(self.pool.starts), 1)
+        self.assertEqual(len(self.watchdogs), 1)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual(len(self.posts), 1)
+
+    def test_an_answered_row_is_not_posted_again_at_expiry(self):
+        row = self._gate(self._event()).json()["ledger_row_id"]
+        self._age(row, 16)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(len(self.pool.starts), 1)
+
+    def test_a_failed_release_still_ends_in_a_triage(self):
+        payload = self._event(name="stuck-svc")
+        with patch.object(session_kv_server, "_gate_post_alert", side_effect=RuntimeError("boom")), \
+                patch.object(session_kv_server, "abandon_gate_row"):
+            resp = self._gate(payload)
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["detail"], {"reason": "failed"})
+        with closing_db() as conn:
+            row = conn.execute("SELECT MAX(id) FROM intercepted_events WHERE workload = 'stuck-svc'").fetchone()[0]
+            record = json.loads(conn.execute("SELECT gate_record FROM intercepted_events WHERE id = ?", (row,)).fetchone()[0])
+        # The row stays allowed, with no answer and its alert: a retry is told
+        # to come back rather than folded, and the sweep posts and starts it.
+        route, state, _, fold_key, _ = self._row(row)
+        self.assertEqual((route, state, fold_key), ("watcher", session_kv_server.TRIAGE_STATE_GATE_ALLOWED, "stuck-svc"))
+        self.assertIsNone(record["answer"])
+        self.assertTrue(record["alert"][0])
+        retry = self._gate(payload)
+        self.assertEqual((retry.status_code, retry.json()["detail"]), (503, {"reason": "deciding"}))
+        self._age(row, 16)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual(len(self.pool.starts), 1)
+
+    def test_the_failure_path_releases_and_aborts_the_row_in_one_write(self):
+        # Two writes could leave the row aborted with its anchor kept, folding
+        # every retry into a triage nobody starts; one write changes both or neither.
+        with patch.object(session_kv_server, "_gate_post_alert", side_effect=RuntimeError("boom")), \
+                patch.object(session_kv_server, "mark_triage_not_started") as released, \
+                patch.object(session_kv_server, "mark_triage_state") as stated:
+            resp = self._gate(self._event(name="one-write-svc"))
+        self.assertEqual(resp.status_code, 503)
+        released.assert_not_called()
+        stated.assert_not_called()
+        with closing_db() as conn:
+            row = conn.execute("SELECT MAX(id) FROM intercepted_events WHERE workload = 'one-write-svc'").fetchone()[0]
+        route, state, _, fold_key, _ = self._row(row)
+        self.assertEqual((state, fold_key), (session_kv_server.TRIAGE_STATE_ABORTED, ""))
+
+    def test_a_field_the_fingerprint_reads_that_is_not_text_is_refused(self):
+        # A 400, the answer for a request the gate does not serve, not a 500
+        # from the fingerprint, and no row.
+        cases = [("event", self._event(name="typed-svc"), field, ["not", "text"]) for field in
+                 ("cluster", "namespace", "name", "kind_of_object", "kindOfObject", "type", "reason", "uid")]
+        cases += [("event", self._event(name="typed-svc"), "count", value) for value in ("abc", ["4"], 1.5, True)]
+        cases += [("drift", self._drift(), field, ["not", "text"]) for field in ("cluster", "insert_id")]
+        for label, payload, field, value in cases:
+            with self.subTest(kind=label, field=field, value=value):
+                resp = self._gate({**payload, field: value})
+                self.assertEqual(resp.status_code, 400, resp.text)
+                self.assertIn(field, resp.json()["detail"])
+        with closing_db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM intercepted_events WHERE workload = 'typed-svc'").fetchone()[0], 0)
+
+    def test_a_row_whose_every_later_write_fails_is_still_one_the_gate_finds(self):
+        # Contention from the row's insert on: every later write of the call
+        # fails, the release included. The row must still be one the replay and
+        # the sweep find, not an anchor with no gate state that folds the retry.
+        real_connect = sqlite3.connect
+        inserted = []
+
+        def connect(*args, **kwargs):
+            if inserted:
+                raise sqlite3.OperationalError("database is locked")
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(
+                lambda q: inserted.append(q) if q.lstrip().upper().startswith("INSERT INTO INTERCEPTED_EVENTS") else None
+            )
+            return conn
+
+        payload = self._event(name="locked-svc")
+        with patch.object(session_kv_server.sqlite3, "connect", side_effect=connect):
+            resp = self._gate(payload)
+        self.assertEqual(resp.status_code, 503)
+        with closing_db() as conn:
+            row = conn.execute("SELECT MAX(id) FROM intercepted_events WHERE workload = 'locked-svc'").fetchone()[0]
+        route, state, _, fold_key, _ = self._row(row)
+        self.assertEqual((route, state), ("watcher", session_kv_server.TRIAGE_STATE_GATE_ALLOWED), (route, state, fold_key))
+        retry = self._gate(payload)
+        self.assertEqual((retry.status_code, retry.json().get("detail")), (503, {"reason": "deciding"}), retry.text)
+        self._age(row, 16)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual(len(self.pool.starts), 1)
+
+    def test_an_inject_with_a_count_the_ledger_cannot_read_still_posts_its_alert(self):
+        # The ledger write is best-effort: a count it can't store loses the row,
+        # not the alert, as on main.
+        with patch.object(session_kv_server, "trigger_agent_troubleshooter") as triage:
+            resp = self.client.post(
+                f"/sessions/k8s-evt-{uuid.uuid4().hex[:8]}/inject",
+                json={"message": json.dumps(self._event(name="bad-count-svc", count="abc"))},
+            )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["status"], "injected")
+        triage.assert_called_once()
+
+    def test_an_admitted_row_is_written_allowed_in_its_one_insert(self):
+        # No write between the row and its gate state: the row's first write
+        # already carries the route, state, fingerprint and pending record.
+        statements = []
+        real_connect = sqlite3.connect
+
+        def connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(statements.append)
+            return conn
+
+        payload = self._event(name="one-insert-svc")
+        with patch.object(session_kv_server, "_gate_post_alert", side_effect=RuntimeError("boom")), \
+                patch.object(session_kv_server.sqlite3, "connect", side_effect=connect):
+            self._gate(payload)
+        inserts = [q for q in statements if q.lstrip().upper().startswith("INSERT INTO INTERCEPTED_EVENTS")]
+        self.assertEqual(len(inserts), 1, inserts)
+        self.assertIn("triage_state", inserts[0])
+        self.assertIn(session_kv_server.TRIAGE_STATE_GATE_ALLOWED, inserts[0])
+        updates = [q for q in statements if q.lstrip().upper().startswith("UPDATE INTERCEPTED_EVENTS") and "gate_fingerprint" in q]
+        self.assertEqual(updates, [])
+
+    def test_the_inject_routes_row_is_written_as_before(self):
+        # The gate's columns ride only on the gate's own rows: /inject's INSERT
+        # names main's fifteen columns, and its row keeps the gate columns'
+        # defaults, for an event and for a drift record.
+        before_columns = (
+            "INSERT INTO intercepted_events (cluster, namespace, workload, object_uid, object_kind, reason, message, "
+            "severity, occurrences, notified, session_id, duplicate_of, fold_key, workload_key, pull_request) VALUES ("
+        )
+        real_connect = sqlite3.connect
+        for label, payload in (("event", self._event(name="inject-as-before")), ("drift", self._drift(insert_id="inject-as-before"))):
+            statements = []
+
+            def connect(*args, **kwargs):
+                conn = real_connect(*args, **kwargs)
+                conn.set_trace_callback(statements.append)
+                return conn
+
+            with self.subTest(path=label), \
+                    patch.object(session_kv_server, "trigger_agent_troubleshooter"), \
+                    patch.object(session_kv_server.sqlite3, "connect", side_effect=connect):
+                resp = self.client.post(f"/sessions/k8s-evt-{uuid.uuid4().hex[:8]}/inject", json={"message": json.dumps(payload)})
+                self.assertEqual(resp.status_code, 200)
+                inserts = [q for q in statements if q.lstrip().upper().startswith("INSERT INTO INTERCEPTED_EVENTS")]
+                self.assertEqual(len(inserts), 1, inserts)
+                self.assertTrue(inserts[0].startswith(before_columns), inserts[0])
+                with closing_db() as conn:
+                    gate_columns = conn.execute(
+                        "SELECT triage_route, triage_state, gate_fingerprint, gate_record, notified FROM intercepted_events "
+                        "WHERE id = (SELECT MAX(id) FROM intercepted_events)"
+                    ).fetchone()
+                self.assertEqual(gate_columns, ("", "", "", "", 1))
+
+    def test_a_legacy_hand_off_that_raises_releases_the_row(self):
+        payload = self._event(name="legacy-raise-svc")
+        row = self._gate(payload).json()["ledger_row_id"]
+        with patch.object(session_kv_server, "_arm_card_watchdog", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                self.client.post(f"/v1/triage-gate/{row}/legacy")
+        route, state, _, fold_key, _ = self._row(row)
+        self.assertEqual((route, state, fold_key), ("legacy", session_kv_server.TRIAGE_STATE_ABORTED, ""))
+        self.assertEqual(self.pool.starts, [])
+        # The next event is admitted, not folded into the triage that never started.
+        retry = self._gate(payload).json()
+        self.assertEqual(retry["decision"], "allow")
+        self.assertNotEqual(retry["ledger_row_id"], row)
+
+    def test_a_routed_send_without_a_thread_is_recorded_beside_an_unrouted_platform(self):
+        # The walk stops on it, so no later walk records it as unconfirmed.
+        with patch.object(session_kv_server, "enabled_chat_platforms", return_value=["google_chat", "slack"]):
+            self.thread = session_kv_server.ALERT_SENT_WITHOUT_THREAD
+            body = self._gate(self._event()).json()
+        self.assertEqual(body["alert"]["status"], session_kv_server.ALERT_STATUS_SENT_WITHOUT_THREAD)
+        self.assertEqual([p for p, *_ in self.posts], ["google_chat"])
+        with closing_db() as conn:
+            notified, error = conn.execute(
+                "SELECT notified, delivery_error FROM intercepted_events WHERE id = ?", (int(body["ledger_row_id"]),)
+            ).fetchone()
+        self.assertEqual(notified, 0)
+        self.assertTrue(error)
+
+    def test_routed_platforms_the_budget_left_untried_are_queued(self):
+        self.routed = {"google_chat", "slack"}
+        replies = iter([None, "1700000000.000100"])
+
+        def post(platform, message, session_id, **kwargs):
+            self.posts.append((platform, kwargs))
+            if len(self.posts) == 1:
+                time.sleep(1.6)  # the first send spends the budget past the floor
+            return next(replies)
+
+        with patch.object(session_kv_server, "enabled_chat_platforms", return_value=["google_chat", "slack"]), \
+                patch.object(session_kv_server, "TRIAGE_GATE_BUDGET_S", 3.5), \
+                patch.object(session_kv_server, "_post_initial_alert", side_effect=post):
+            body = self._gate(self._event()).json()
+        self.assertEqual(body["alert"]["status"], "queued")
+        self.assertEqual([p for p, _ in self.posts], ["google_chat", "slack"])
+        self.assertIn("wait_seconds", self.posts[0][1])
+        self.assertNotIn("wait_seconds", self.posts[1][1])
+
+    def test_a_post_that_raises_answers_503_and_releases_the_row(self):
+        with patch.object(session_kv_server, "_post_alert_for_row", side_effect=RuntimeError("boom")):
+            resp = self._gate(self._event(name="raise-svc"))
+        self.assertEqual(resp.status_code, 503)
+        retry = self._gate(self._event(name="raise-svc")).json()
+        self.assertEqual(retry["decision"], "allow")
+
+    def test_a_raise_after_the_post_gives_two_alerts_and_one_triage(self):
+        """The answer's write fails after the alert went out: 503, the row aborted, the retry a new row."""
+        payload = self._event(name="late-raise-svc")
+        with patch.object(session_kv_server, "_record_gate_allow", side_effect=RuntimeError("db")):
+            resp = self._gate(payload)
+        self.assertEqual((resp.status_code, resp.json()["detail"]), (503, {"reason": "failed"}))
+        self.assertEqual(len(self.posts), 1)
+        with closing_db() as conn:
+            first = conn.execute("SELECT MAX(id) FROM intercepted_events WHERE workload = 'late-raise-svc'").fetchone()[0]
+        self.assertEqual(self._row(first)[:2], ("watcher", session_kv_server.TRIAGE_STATE_ABORTED))
+        retry = self._gate(payload).json()
+        self.assertEqual(retry["decision"], "allow")
+        self.assertNotEqual(retry["ledger_row_id"], str(first))
+        self.assertEqual(len(self.posts), 2)
+        # The aborted row is not swept, so the retry's row is the one triage.
+        self._age(first, 16)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual(self.pool.starts, [])
+
+    def test_a_gate_that_raises_answers_503(self):
+        with patch.object(session_kv_server, "record_intercepted_event", side_effect=RuntimeError("db")):
+            resp = self._gate(self._event())
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(self.posts, [])
+
+    def test_a_queued_post_is_never_a_503(self):
+        self.routed = set()
+        with patch.object(session_kv_server, "TRIAGE_GATE_BUDGET_S", 0.0):
+            resp = self._gate(self._event())
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["alert"]["status"], "queued")
+
+    # -- what the gate refuses ---------------------------------------------------
+
+    def test_a_request_without_the_feature_is_refused(self):
+        self.assertEqual(self._gate(self._event(), headers={}).status_code, 400)
+        self.assertEqual(self._gate(self._event(), headers={"X-Watcher-Features": "policy-filtered"}).status_code, 400)
+
+    def test_kinds_the_gate_does_not_serve_are_refused(self):
+        for kind in ("k8s-event-followup", "controller-stall", "controller-stall-update", "", None):
+            payload = self._event(kind=kind)
+            self.assertEqual(self._gate(payload).status_code, 400, kind)
+        self.assertEqual(self.posts, [])
+
+    def test_a_request_without_a_session_is_refused(self):
+        resp = self.client.post("/v1/triage-gate", json={"message": json.dumps(self._event())}, headers=self.HEADERS)
+        self.assertEqual(resp.status_code, 400)
+
+    # -- /started and /legacy -----------------------------------------------------
+
+    def test_started_records_the_task_once(self):
+        row = self._gate(self._event()).json()["ledger_row_id"]
+        resp = self.client.post(f"/v1/triage-gate/{row}/started", json={"task_id": "run-7"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._row(row)[:3], ("watcher", "started", "run-7"))
+        self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/started", json={"task_id": "run-8"}).status_code, 409)
+        self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/legacy").status_code, 409)
+        self.assertEqual(self.client.post("/v1/triage-gate/987654321/started", json={"task_id": "x"}).status_code, 404)
+        self.assertEqual(self.pool.starts, [])
+
+    def test_legacy_starts_the_triage_once_without_posting_again(self):
+        row = self._gate(self._event()).json()["ledger_row_id"]
+        posts = len(self.posts)
+        resp = self.client.post(f"/v1/triage-gate/{row}/legacy")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(self.pool.starts), 1)
+        self.assertEqual(len(self.posts), posts)
+        self.assertEqual(len(self.watchdogs), 1)
+        self.assertEqual(self._row(row)[0], "legacy")
+        start = self.pool.starts[0][1][0]
+        self.assertEqual(start.notice, session_kv_server._TriageNotice("google_chat", self.thread, ""))
+        self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/legacy").status_code, 409)
+        self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/started", json={"task_id": "x"}).status_code, 409)
+        self.assertEqual(len(self.pool.starts), 1)
+        self.assertEqual(self.client.post("/v1/triage-gate/987654321/legacy").status_code, 404)
+
+    def test_a_row_handed_to_legacy_is_no_longer_replayed(self):
+        payload = self._event()
+        row = self._gate(payload).json()["ledger_row_id"]
+        self.client.post(f"/v1/triage-gate/{row}/legacy")
+        self.assertEqual(self._gate(payload).json()["decision"], "folded")
+
+    # -- the expiry ---------------------------------------------------------------
+
+    def test_an_expired_row_is_started_here_once(self):
+        row = int(self._gate(self._event()).json()["ledger_row_id"])
+        session_kv_server._expire_gate_row(row)
+        session_kv_server._expire_gate_row(row)
+        self.assertEqual(len(self.pool.starts), 1)
+        self.assertEqual(self._row(row)[0], "legacy")
+
+    def test_the_expiry_leaves_a_started_row_alone(self):
+        row = self._gate(self._event()).json()["ledger_row_id"]
+        self.client.post(f"/v1/triage-gate/{row}/started", json={"task_id": "run-1"})
+        session_kv_server._expire_gate_row(int(row))
+        self.assertEqual(self.pool.starts, [])
+
+    def _age(self, row, minutes):
+        with closing_db() as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE intercepted_events SET created_at = datetime('now', ?) WHERE id = ?",
+                    (f"-{minutes} minutes", int(row)),
+                )
+
+    def test_the_sweep_hands_on_a_row_past_its_expiry_and_leaves_a_fresh_one(self):
+        old = self._gate(self._event()).json()["ledger_row_id"]
+        fresh = self._gate(self._event()).json()["ledger_row_id"]
+        self._age(old, 16)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual(self._row(old)[0], "legacy")
+        self.assertEqual(self._row(fresh)[:2], ("watcher", "gate-allowed"))
+        self.assertEqual(len(self.pool.starts), 1)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual(len(self.pool.starts), 1)
+
+    def test_the_sweep_leaves_a_started_row_alone_however_old(self):
+        row = self._gate(self._event()).json()["ledger_row_id"]
+        self.client.post(f"/v1/triage-gate/{row}/started", json={"task_id": "run-1"})
+        self._age(row, 60)
+        session_kv_server._expire_waiting_gate_rows()
+        self.assertEqual(self.pool.starts, [])
+
+    # -- skew ---------------------------------------------------------------------
+
+    def test_healthz_advertises_the_gate(self):
+        self.assertIn("triage-gate", self.client.get("/healthz").json()["features"])
+
+    def test_inject_still_starts_the_triage_whatever_the_watcher_claims(self):
+        for features in ("", "policy-filtered,submit-triage"):
+            self.pool.starts.clear()
+            resp = self.client.post(
+                f"/sessions/k8s-evt-{uuid.uuid4().hex[:8]}/inject",
+                json={"message": json.dumps(self._event())},
+                headers={"X-Watcher-Features": features},
+            )
+            self.assertEqual(resp.json()["status"], "injected", features)
+            self.assertEqual(len(self.pool.starts), 1, features)
+
+
+class TestTheGatesBoundedSend(unittest.TestCase):
+    """`_run_alert_send` with the gate's deadline: one try, killed at the deadline."""
+
+    def test_a_routed_send_with_a_deadline_is_not_retried(self):
+        unavailable = subprocess.CalledProcessError(chat_notify.NOTIFY_ROUTE_UNAVAILABLE, ["a2a"])
+        with patch.object(chat_notify, "routes", return_value=True), \
+                patch.object(session_kv_server.subprocess, "run", side_effect=unavailable) as run, \
+                patch.object(session_kv_server.time, "sleep") as sleep:
+            with self.assertRaises(subprocess.CalledProcessError):
+                session_kv_server._run_alert_send("google_chat", "m", "s", wait_seconds=5.0)
+        self.assertEqual(run.call_count, 1)
+        sleep.assert_not_called()
+        self.assertEqual(run.call_args.kwargs["timeout"], 5.0)
+        self.assertIn("--timeout", run.call_args.args[0])
+
+
+class TestTheModuleRunsWhole(unittest.TestCase):
+    """A direct `python3 test_session_kv_server.py` run reaches every test class."""
+
+    def test_the_main_block_is_the_last_statement(self) -> None:
+        import ast
+        tree = ast.parse(Path(__file__).read_text())
+        mains = [i for i, node in enumerate(tree.body) if isinstance(node, ast.If) and "__main__" in ast.unparse(node.test)]
+        self.assertEqual([len(tree.body) - 1], mains, "a class below the __main__ block never runs when the file is run directly")
 
 
 if __name__ == "__main__":

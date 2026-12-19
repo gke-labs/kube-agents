@@ -10,7 +10,7 @@ import { Tabs, TabItem } from "@astrojs/starlight/components";
 The web console is a browser workspace for reviewing incident triage and talking to the agent inside your cluster. Use it on evaluation clusters, workshops, or environments where Slack or Google Chat is not set up yet. It is off by default and reached over `kubectl port-forward`, unless the install [opens it to its ingress gateway](#open-it-to-an-ingress-gateway).
 
 :::note
-The web console is the supported web interface; the A2A console that earlier releases served is removed. See [User interfaces](/kube-agents/reference/user-interfaces/) for a comparison of the browser pages.
+The web console is the supported web interface; the A2A console that earlier releases served is removed. See [User interfaces](/reference/user-interfaces/) for a comparison of the browser pages.
 :::
 
 ## Examples in action
@@ -31,7 +31,7 @@ Each snippet below runs through a diagnosis, pre-fix state, pull request merge, 
       playsinline
       preload="metadata"
       style="width: 100%; border-radius: 8px; border: 1px solid var(--sl-color-hairline);"
-      src="/kube-agents/web-console-demo-reliability.mp4"
+      src="/web-console-demo-reliability.mp4"
     ></video>
   </TabItem>
   <TabItem label="Capacity">
@@ -47,7 +47,7 @@ Each snippet below runs through a diagnosis, pre-fix state, pull request merge, 
       playsinline
       preload="metadata"
       style="width: 100%; border-radius: 8px; border: 1px solid var(--sl-color-hairline);"
-      src="/kube-agents/web-console-demo-capacity.mp4"
+      src="/web-console-demo-capacity.mp4"
     ></video>
   </TabItem>
   <TabItem label="Security">
@@ -63,7 +63,7 @@ Each snippet below runs through a diagnosis, pre-fix state, pull request merge, 
       playsinline
       preload="metadata"
       style="width: 100%; border-radius: 8px; border: 1px solid var(--sl-color-hairline);"
-      src="/kube-agents/web-console-demo-security.mp4"
+      src="/web-console-demo-security.mp4"
     ></video>
   </TabItem>
   <TabItem label="Upgrades">
@@ -78,7 +78,7 @@ Each snippet below runs through a diagnosis, pre-fix state, pull request merge, 
       playsinline
       preload="metadata"
       style="width: 100%; border-radius: 8px; border: 1px solid var(--sl-color-hairline);"
-      src="/kube-agents/web-console-demo-upgrades.mp4"
+      src="/web-console-demo-upgrades.mp4"
     ></video>
   </TabItem>
   <TabItem label="Cost">
@@ -93,7 +93,7 @@ Each snippet below runs through a diagnosis, pre-fix state, pull request merge, 
       playsinline
       preload="metadata"
       style="width: 100%; border-radius: 8px; border: 1px solid var(--sl-color-hairline);"
-      src="/kube-agents/web-console-demo-cost.mp4"
+      src="/web-console-demo-cost.mp4"
     ></video>
   </TabItem>
   <TabItem label="Rollback">
@@ -108,7 +108,7 @@ Each snippet below runs through a diagnosis, pre-fix state, pull request merge, 
       playsinline
       preload="metadata"
       style="width: 100%; border-radius: 8px; border: 1px solid var(--sl-color-hairline);"
-      src="/kube-agents/web-console-demo-rollback.mp4"
+      src="/web-console-demo-rollback.mp4"
     ></video>
   </TabItem>
 </Tabs>
@@ -149,7 +149,7 @@ For desktop alerts while the tab is in the background, select **Turn on notifica
 
 Start a thread under **Threads** to ask the Planning Agent questions across your clusters, inspect unhealthy workloads, or trace configuration drift. While a turn runs, the thread streams each reasoning excerpt and tool call live. When the turn finishes, those steps fold into a **Worked for N s · M steps** summary above the reply.
 
-If the Planning Agent delegates work to specialist kanban cards, the console waits up to 15 minutes for those cards to complete and returns the combined report. You can run turns in several threads at once, and local slash commands (`/feedback`, `/feedback summary`, `/help`) still respond while a thread turn is busy. `/feedback summary` prints the install's [usage summary](/kube-agents/concepts/chatops/#feedback-summary), the block the same command posts in chat, without the gateway's task roll-up. It needs the `PlatformAgent` read that `webConsole.environment.enabled` grants; without it the command prints a notice that the summary is unavailable. If you reload the page mid-turn, the console finishes reading the stream in the background so the reply is waiting when you return.
+If the Planning Agent delegates work to specialist kanban cards, the console waits up to 15 minutes for those cards to complete and returns the combined report. You can run turns in several threads at once, and local slash commands (`/feedback`, `/feedback summary`, `/help`) still respond while a thread turn is busy. `/feedback summary` prints the install's [usage summary](/concepts/chatops/#feedback-summary), the block the same command posts in chat, without the gateway's task roll-up. It needs the `PlatformAgent` read that `webConsole.environment.enabled` grants; without it the command prints a notice that the summary is unavailable. If you reload the page mid-turn, the console finishes reading the stream in the background so the reply is waiting when you return.
 
 ![Web console conversation thread and skill catalog drawer](../../../assets/web-console/web-console-chat-skills.png)
 
@@ -169,7 +169,7 @@ Beside the model selector, the banner shows token and cost totals since install,
 
 That status reading needs the console's `PlatformAgent` read, which `webConsole.environment.enabled` (the default) grants. Without it, or while the status carries no totals yet, the banner shows the counters summed across reachable LiteLLM replicas since each last restarted, and the note says that instead. Treat the cost figure as LiteLLM's price-table estimate rather than your cloud bill.
 
-**About this agent** splits that spend by caller class under **Model spend by caller class**: one row for each class that made a call, as [caller authentication](/kube-agents/concepts/inference-gateway/#caller-authentication) defines them. When there are more classes than the pane lists, the smallest are summed in an **Other classes** row. The `keyless` row holds calls that sent no key or a placeholder: callers that are given no key, and keyed callers until the gateway serves their key ([which key each caller sends](/kube-agents/concepts/inference-gateway/#which-key-each-caller-sends)). Calls LiteLLM recorded with no class, such as those made with the master key, are in a **No caller class** row.
+**About this agent** splits that spend by caller class under **Model spend by caller class**: one row for each class that made a call, as [caller authentication](/concepts/inference-gateway/#caller-authentication) defines them. When there are more classes than the pane lists, the smallest are summed in an **Other classes** row. The `keyless` row holds calls that sent no key or a placeholder: callers that are given no key, and keyed callers until the gateway serves their key ([which key each caller sends](/concepts/inference-gateway/#which-key-each-caller-sends)). Calls LiteLLM recorded with no class, such as those made with the master key, are in a **No caller class** row.
 
 The rows always come from the LiteLLM counters since each replica last restarted, so they add up to the live LiteLLM figure and not to a banner total that counts since install.
 
@@ -197,7 +197,7 @@ When a newer release is available, opening the release badge shows copyable `upg
 
 Select **Feedback** or **Bugs** to draft a bug report, feature request, question, or usage report for `gke-labs/kube-agents`. You can attach anonymized environment counts (versions, rollout dates, and counts of nodes, namespaces, workloads, and pods) with no cluster, project, or workload names.
 
-The attachment also carries the usage, tools and performance sections of the block the chat's [`/feedback summary`](/kube-agents/concepts/chatops/#feedback-summary) prints, read from the `PlatformAgent` status. Those sections hold usage counters, proposal origins, stockout proposal outcomes when present, the top tools by tool name, token and spend totals since install, and the agent's and a person's last-active times. Enabled chat interfaces are listed with the versions. Use **Polish title**, **Polish details**, or the full-draft polish button (`Polish everything with <model>`) to tighten your draft through the inference gateway. Bug reports, feature requests, and questions can open a pre-filled GitHub issue; usage reports export as Markdown or email only.
+The attachment also carries the usage, tools and performance sections of the block the chat's [`/feedback summary`](/concepts/chatops/#feedback-summary) prints, read from the `PlatformAgent` status. Those sections hold usage counters, proposal origins, stockout proposal outcomes when present, the top tools by tool name, token and spend totals since install, and the agent's and a person's last-active times. Enabled chat interfaces are listed with the versions. Use **Polish title**, **Polish details**, or the full-draft polish button (`Polish everything with <model>`) to tighten your draft through the inference gateway. Bug reports, feature requests, and questions can open a pre-filled GitHub issue; usage reports export as Markdown or email only.
 
 ## Open it to an ingress gateway
 
@@ -209,7 +209,7 @@ The console has no login of its own. With `webConsole.gateway` set, everyone you
 - The ingress gateway runs as pods in the cluster, and those pods carry the label `kubeagents.x-k8s.io/console-ingress: "true"`. No other pod may carry it. Whoever can create a pod with the label in a namespace you name reaches the console as the ingress gateway does.
 - The ingress gateway serves each listed host over HTTPS on port 443, sends `X-Forwarded-Proto: https`, and passes the `Host` and `Origin` headers on unchanged.
 
-The setting is a chart value, off by default, and the installer has no flag for it. On an `install.sh` install, set it in `TF_VAR_extra_helm_values` in `install.env`, the way [Operator settings](/kube-agents/install/quickstart-gke/#operator-settings) shows for another value. On a hand-driven Terraform apply, set it in `extra_helm_values`; on a Helm install, in your values file:
+The setting is a chart value, off by default, and the installer has no flag for it. On an `install.sh` install, set it in `TF_VAR_extra_helm_values` in `install.env`, the way [Operator settings](/install/quickstart-gke/#operator-settings) shows for another value. On a hand-driven Terraform apply, set it in `extra_helm_values`; on a Helm install, in your values file:
 
 ```yaml
 webConsole:
@@ -304,6 +304,6 @@ On Kubernetes 1.30 and later, with `admissionPolicy.enabled` (the default), an a
 
 Because `kubectl port-forward` carries no end-user identity, the console has no login screen and runs every browser turn as the console itself. Port-forward access is governed by Kubernetes RBAC: opening the port-forward requires `pods/portforward` on the install namespace, which the built-in `edit` and `admin` roles grant alongside `pods/exec`. With `webConsole.gateway` set, your ingress gateway also decides who gets in, and every person it admits uses the same console.
 
-Anyone who can open the console can read `# alerts`, `# scheduled`, and threads started in the console, including replies posted to an incident thread from Slack or Google Chat. Conversations started directly in Slack, Google Chat, or the A2A bridge (`a2a-ctx-*`) are listed by title only in the left rail and cannot be opened.
+Anyone who can open the console can read `# alerts`, `# scheduled`, and threads started in the console, including replies posted to an incident thread from Slack or Google Chat. Conversations started directly in Slack, Google Chat, Microsoft Teams, or the A2A bridge (`a2a-ctx-*`) are listed by title only in the left rail and cannot be opened.
 
 **About this agent** shows the agent's Kubernetes service account alongside the Google Cloud service account and host-project roles passed into `webConsole.agentIdentity` at install time. It also renders the **Scoped Projects & Clusters** section from `/api/scope`, showing each project's discovery source, reconcile outcome, and onboarding remediation hints. The console does not read Cloud IAM policy bindings directly; host-project roles granted or removed later appear in the identity card only after the next install or upgrade updates the values.

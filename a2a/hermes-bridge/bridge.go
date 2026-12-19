@@ -482,6 +482,12 @@ type taskRun struct {
 	// start, so it says nothing of an earlier turn's card; never by the cli
 	// one or on any other chat turn, whose cardsFiled nothing clears.
 	cardsCarried atomic.Bool
+	// cardsAnswered says the last card wait (waitForKanbanCards) settled
+	// the cards it saw, every one completed with a result
+	// (cardsReportPosted), and answered with their reports alone, joined
+	// (answerIsTheReports). Reset at the start of every wait.
+	// publishHandoff reads it for a delegated child (HandoffCardsReported).
+	cardsAnswered atomic.Bool
 }
 
 // Bridge is one running instance. Two connections by design: the lib client
@@ -2280,6 +2286,13 @@ func cardsMark(run *taskRun, state lib.TaskState) (lib.Part, bool) {
 // Best-effort, like every artifact but the result, and on the result's
 // window, not the terminal's, so a stalled bus can't spend the terminal's
 // publish budget here.
+//
+// A session's delegated child (via.waitCards) whose last wait answered with
+// its settled cards' reports alone (cardsAnswered) publishes
+// lib.HandoffCardsReported instead, on the same recorded routes but the
+// console's: the kanban
+// notifier posts those reports into the conversation too, so the gateway
+// leaves the child's answer to them and hands it to the wake alone (#10338).
 func (b *Bridge) publishHandoff(ctx context.Context, run *taskRun, state lib.TaskState) {
 	a := run.act.Load()
 	if state != lib.StateCompleted {
@@ -2288,16 +2301,20 @@ func (b *Bridge) publishHandoff(ctx context.Context, run *taskRun, state lib.Tas
 	filed := a != nil && a.cardsFiled.Load()
 	carried, routed := run.cardsCarried.Load(), run.routeRecorded.Load()
 	publish := a != nil && (filed || carried) && routed
+	// Not on the console, whose relay posts no deliverable to drop.
+	reported := a != nil && !publish && routed && run.cardsAnswered.Load() && isDelegatedChild(run.origin) && !isConsoleOrigin(run.origin)
 	// Once per completed task, booleans and ids only: which condition kept a
 	// turn that filed a card from saying so, when the gateway reads it as an
 	// answer (#8908).
 	b.cfg.Logger.Info("completed task's hand-off decision", "task", run.origin.TaskID,
 		"conversation", routeConversationOf(run.origin), "cardsFiled", filed, "cardsCarried", carried,
-		"routeRecorded", routed, "published", publish)
-	if !publish {
-		return
+		"routeRecorded", routed, "published", publish, "cardsReported", reported)
+	switch {
+	case publish:
+		b.publishArtifactPartsCtx(ctx, run, lib.ArtifactHandoff, lib.Part{Kind: "text", Text: lib.HandoffCards})
+	case reported:
+		b.publishArtifactPartsCtx(ctx, run, lib.ArtifactHandoff, lib.Part{Kind: "text", Text: lib.HandoffCardsReported})
 	}
-	b.publishArtifactPartsCtx(ctx, run, lib.ArtifactHandoff, lib.Part{Kind: "text", Text: lib.HandoffCards})
 }
 
 // publishUsageLocked publishes one finished turn's cost as a part on the

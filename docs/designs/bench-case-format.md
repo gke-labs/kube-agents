@@ -120,6 +120,22 @@ One field is not a parameter: `intent=confirm` submits the ask as a structured c
 refuses any other; a directive without it sends a typed message. The door takes the confirm only
 where the gateway runs with `A2A_INJECT_CONFIRM=true` (an eval install) and answers 400 otherwise,
 which is infrastructure, since the agent never saw the ask.
+Another field, `then=confirm-offer`, grades a confirm offer (#4429): the ask goes as a typed message, never
+confirmed, and once its turn has completed the harness reads the conversation's live offer id off the door's
+read route (the probe's `offerId`, which the gateway records when the reply's last line is
+`[confirm: <summary>]`). It then sends a confirm naming that id (`"intent":"confirm"` with `"offerId"`) on the
+same conversation, to the same profile with the same parameters, and the confirm's turn is the deliverable.
+Between the two turns the harness writes `harness_offer_recorded`: `completed` with the offer id, or `error`
+when the read route showed no offer within 30 s of the first turn's end (or that turn did not complete), in
+which case no confirm goes. The confirm is a structured confirm, so like `intent=confirm` it needs
+`A2A_INJECT_CONFIRM=true`, and a door that refuses it is infrastructure. A case that uses the field must
+grade that entry, and the lint (scripts/validate_bench_cases.py) holds it to this: a `tool_called` check
+whose `tool_names` is `[harness_offer_recorded]` alone, with `require_success: true` and the default scope,
+as an entry's own check or under `all`, `sequence` or `parallel`. Under `none` or `any`, beside another
+tool name, or in the `workers` scope, a run with no offer could pass. The lint also refuses a `then` other
+than `confirm-offer`, and `then` beside `intent=confirm`.
+The offer id on the door comes with #10451's gateway: against an older one the read route shows no
+offer, so the entry is `error` and no confirm goes.
 A case with the directive can be side B of a permit pair: a second case puts the same ask and
 checks to the platform agent, `hack/eval/permit-pairs.txt` names the two, and the lint holds them
 equal ([permit-pairs.md](permit-pairs.md)).

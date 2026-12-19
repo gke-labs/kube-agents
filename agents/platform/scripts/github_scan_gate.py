@@ -1077,9 +1077,10 @@ def _issue_card(payload: dict, now: datetime | None = None) -> Card:
     """The card that hands one issue to the Platform Agent.
 
     The body carries the issue number and nothing else the worker could act on
-    directly. It re-runs ``poll`` itself in Step 1 — re-reading GitHub is
-    cheaper than trusting a card that may have been sitting on the board while
-    somebody closed the issue.
+    directly. The worker claims that issue and no other (#10030): ``claim``
+    reads it first and refuses one somebody closed, claimed or labelled out
+    while the card sat on the board, and the worker then ends the card rather
+    than polling for another issue, which is the watcher's job.
 
     ``now`` is injected so the bucketing below is testable.
     """
@@ -1104,12 +1105,14 @@ def _issue_card(payload: dict, now: datetime | None = None) -> Card:
         title=f"Triage and resolve {repo}#{number}: {title}"[:200],
         body=(
             f"An unaddressed open issue is waiting on `{repo}`.\n\n"
-            "Run the **github-issue-resolver** skill and follow its procedure from "
-            f"Step 1 for issue **#{number}** — poll, claim, investigate, then call "
-            "`resolver.py transition` with your report. Its safety red lines, scope "
-            "constraints, and turn completion checklist apply in full.\n\n"
-            "Re-run the poll rather than trusting this card: it was filed by the "
-            "`github-repo-watcher` cron job and the issue may have moved since."
+            "Run the **github-issue-resolver** skill for this card's issue, "
+            f"**{repo}#{number}**, and no other: start at Step 2 and claim it with "
+            f"`resolver.py claim --repo {repo} --issue {number}`, then investigate and call "
+            "`resolver.py transition` with your report. Don't run `poll`. Its safety "
+            "red lines, scope constraints, and turn completion checklist apply in full.\n\n"
+            "If the claim answers `NOT_FREE`, the issue moved since the "
+            "`github-repo-watcher` cron job filed this card: end the card with one line "
+            "giving the claim's reason, and don't look for another issue."
         ),
         # Scoped to the repository as well as the number, because a deployment
         # can be repointed at a different repo and #12 is not #12 everywhere.
@@ -1119,16 +1122,14 @@ def _issue_card(payload: dict, now: datetime | None = None) -> Card:
         # state, so a *finished* card answers its key forever, and nothing here
         # archives cards. A worker that ends its turn before the skill's Step 2
         # therefore latches the key permanently — and the skill has an ordinary
-        # path that does exactly that: Step 1 says to alert the room and
-        # terminate on an `ERROR` status. The issue keeps no `status:` label, so
+        # path that does exactly that: the skill says to alert the room and
+        # block on an `ERROR` status. The issue keeps no `status:` label, so
         # `handle_poll` keeps returning it; because it returns exactly one
         # issue per tick — the highest-priority unaddressed one among the
         # repositories that run searched, which for a walking poll may be part
-        # of the list, so the worker's own plain poll may answer with a
-        # different, higher-priority issue — every other issue those runs
-        # search goes unseen too, and `file_card` cannot tell a create from a
-        # dedupe hit, so
-        # every subsequent tick looks like a clean run. The old `*/30` prompt
+        # of the list — every other issue those runs search goes unseen too,
+        # and `file_card` cannot tell a create from a dedupe hit, so every
+        # subsequent tick looks like a clean run. The old `*/30` prompt
         # job had no cross-tick state to wedge; the key is what introduced it.
         #
         # The durable claim is the `status:in-progress` label on GitHub, which
@@ -1136,8 +1137,8 @@ def _issue_card(payload: dict, now: datetime | None = None) -> Card:
         # The key only has to cover the window between filing and `claim`, so an
         # hour of it is enough. Buckets are wall-clock aligned, so a card filed
         # at 10:59 is retried at 11:00 rather than an hour later; that costs one
-        # redundant card, and the body above already tells the worker to re-poll
-        # rather than trust the card, so the second worker finds the issue
+        # redundant card, and the worker's claim reads the issue and refuses
+        # one already claimed or closed, so the second worker finds the issue
         # claimed or gone and stops.
         idempotency_key=f"issue-resolve-{_slug(repo)}-{number}-{bucket}",
         origin=CARD_ORIGIN_ISSUE,
