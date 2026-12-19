@@ -9,7 +9,7 @@ from typing import Any, ClassVar
 
 import pytest
 
-from kube_agents_bench import harness, session_cap
+from kube_agents_bench import board_seed, harness, session_cap
 from kube_agents_bench import inject_transport as inject
 
 DIRECTIVE = session_cap.DIRECTIVE
@@ -612,6 +612,11 @@ def test_every_case_directive_is_one_the_harness_knows():
 
     for task in sorted(pathlib.Path(__file__).resolve().parents[1].glob("tasks/*/task.yaml")):
         prompt = str((yaml.safe_load(task.read_text(encoding="utf-8")) or {}).get("prompt") or "")
+        # run() takes a seed directive off before any other reader sees the
+        # prompt (board_seed.parse), so the line after it is what is checked.
+        seed = board_seed.parse(prompt)
+        if seed is not None:
+            prompt = seed.prompt
         assert harness._unknown_directive(prompt) == "", task
 
 

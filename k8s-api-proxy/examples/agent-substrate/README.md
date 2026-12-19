@@ -10,7 +10,9 @@ match the token Substrate documents. The flags are described in the
 [module README](../../README.md), and the [egress gateway example](../egress-gateway/) covers the
 deployment questions that are the same for any gateway: the serving certificate, why the
 NetworkPolicy is not the boundary, and what the partition and the shared capacity do and do not
-isolate. The Service name here differs from that example's.
+isolate. The Service name here differs from that example's. What the proxy holds an actor to,
+beside what it holds a pod to, is in the module README's
+[caller contract](../../README.md#what-the-proxy-holds-each-caller-to).
 
 [`proxy.yaml`](proxy.yaml) holds the Kubernetes objects. The rule that makes the gateway inject
 the token is given twice, once per project: [`egress-policy-rules.yaml`](egress-policy-rules.yaml)
@@ -83,6 +85,32 @@ No `--jwt-username-claim` is set, so the username is the `sub`. For an AX task t
 `actor/<atespace>/<task>`: AX names a task's actor after the task ([AX networking][ax-networking]).
 The audit record carries the username, the UID and the partition.
 
+## Limits for one actor
+
+Every actor's request reaches the proxy from the egress gateway, so the source address says
+nothing about who sent it. The proxy's per-caller limits do not read it: they count under the
+username the token gave the caller, here the `sub`, `actor/<atespace>/<name>`. `proxy.yaml` sets
+both, per replica:
+
+- `--max-in-flight-per-caller=8`: the requests one actor may have in flight. The replica forwards
+  24 at once for all callers (`--max-in-flight`, not set in the example), so one actor holds at
+  most a third of them.
+- `--max-long-running-per-caller=8`: the watches and pod `log` reads one actor may have open,
+  followed or not. The shared cap does not count these. The flag also counts `exec`, `attach`,
+  `portforward` and `proxy`, which this example's mode refuses before anything is counted.
+
+An actor at a limit is answered `429`, and other actors are served meanwhile, those of the same
+atespace included. `kubectl` retries the answer, which is enough for a request in flight; a ninth
+watch fails unless one of the actor's streams closes within those retries. The
+[module README](../../README.md) has the answer, its audit reasons and what a low in-flight limit
+costs a cold `kubectl`.
+
+The count is per actor name. The UID is not part of it, so an actor recreated under one name
+shares the count with requests its predecessor still has open. Nothing here limits an atespace:
+three actors at the in-flight limit fill the shared cap whichever atespaces they are in, and the
+partition separates cached responses, not capacity. Size the limit and `--max-in-flight` for the
+number of actors you expect to be busy at once.
+
 ## The egress rule
 
 [`egress-policy-rules.yaml`](egress-policy-rules.yaml) is the rule in the form Substrate's guide
@@ -97,6 +125,14 @@ each entry of `spec.egress` is a Substrate `EgressRule`, that a header can take 
 that a task binds one `Gateway` through `spec.gateway` ([AX manifests][ax-gateway]); for the fields
 under `actorJwt` it points to Substrate's guide, which is where the ones here come from.
 
+The rule injects a token; the proxy admits it only for an actor of a listed atespace. The
+`Gateway`'s `metadata.atespace` must therefore be one of `--jwt-allowed-partitions`: AX's guide
+says the bound `Gateway` must exist in the task's atespace ([binding a gateway][ax-binding]), so a
+task that binds this one is an actor of that atespace, and the proxy answers an actor of an
+unlisted one `401`. The example uses `team-a`: it is the `Gateway`'s atespace in `ax-gateway.yaml`
+and one of the two listed in `proxy.yaml`. Substrate's form of the rule carries no atespace or
+namespace; there it is the atespace of the actor whose policy holds the rule that must be listed.
+
 The Service listens on port 443, the port an `https` rule matches when it lists none. The hostname
 is the Service's `.svc.cluster.local` name, the form AX's guide uses for a service inside the
 cluster. Use that one name in the rule, in the kubeconfig and in the proxy's certificate.
@@ -106,7 +142,7 @@ cluster. Use that one name in the rule, in the kubeconfig and in the proxy's cer
 `token: placeholder` gives `kubectl` an `Authorization` header for the gateway to replace: the
 gateway discards the value the actor sent. `certificate-authority` is the egress trust bundle,
 because the actor's TLS connection ends at the gateway ([egress trust bundle][egress-trust]); the
-path in the file is where AX's sandbox contract mounts it.
+path in the file is where an AX sandbox has it ([outbound TLS and credentials][ax-sandbox]).
 
 A request to a host no rule allows is refused by the gateway and never reaches the proxy. The
 placeholder reaches the proxy only when a rule allows the proxy's host without the
@@ -125,7 +161,8 @@ fails the request itself, so the proxy never sees it.
 - the NetworkPolicy's selectors, when the egress gateway does not run in `ate-system` with the
   pod label `app: atenet-egress`;
 - the `shared-readonly` namespace and the RoleBinding in it, to grant what actors may read;
-- the `atespace` in `ax-gateway.yaml`.
+- the `atespace` in `ax-gateway.yaml`, with the atespace of the tasks that bind the `Gateway`. It
+  must be one of the atespaces in `--jwt-allowed-partitions`.
 
 The two projected volumes need Kubernetes features that are off by default before 1.37
 ([feature gates](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/)):
@@ -156,18 +193,18 @@ has to be published on a host with a publicly trusted certificate and Substrate'
 that host ([reaching the issuer][actor-jwts-issuer]); `--jwt-issuer` is then that URL and
 `--jwt-ca-file` is deleted.
 
-### Certificate binding
+### Certificate binding, and authority for one task
 
-A token the gateway bound to a client certificate carries `cnf`, and
-Substrate's guide says the upstream must compare it with the certificate on its connection. The
-proxy's `jwt` mode does not read `cnf`: it admits the token as a bearer token. A bound token that
-is stolen is therefore usable from any connection the NetworkPolicy admits, for the rest of its
-lifetime.
+A token the gateway bound to a client certificate carries `cnf`, and Substrate's guide says the
+upstream must compare it with the certificate on its connection. The proxy's `jwt` mode does not
+read `cnf`: it admits the token as a bearer token. A bound token that is stolen is therefore usable
+from any connection the NetworkPolicy admits, for the rest of its lifetime.
 
-### Authority for one task
+The token's claims name the actor, not a piece of work the actor was given, so the proxy can admit
+an actor but cannot limit a request to a task.
 
-The token names the actor, not a piece of work the actor was given,
-so the proxy can admit an actor but cannot limit a request to a task.
+The module README lists these beside what the proxy does not hold a pod to:
+[What the proxy holds each caller to](../../README.md#what-the-proxy-holds-each-caller-to).
 
 ### Revocation and a recreated actor
 
@@ -180,7 +217,8 @@ can inject a token with the old actor's UID ([known limitations][actor-jwts-limi
 This example has been exercised only by the tests in this repository
 ([`pkg/proxyserver/agent_substrate_test.go`](../../pkg/proxyserver/agent_substrate_test.go)), which build the binary's handler from the arguments
 in `proxy.yaml` and send it tokens made to the description in Substrate's guide, signed by a
-stand-in issuer. It has not been run against a Substrate or AX installation.
+stand-in issuer; [`agent_substrate_limits_test.go`](../../pkg/proxyserver/agent_substrate_limits_test.go)
+beside it holds one actor at its limit while others are served. It has not been run against a Substrate or AX installation.
 
 ## Sources
 
@@ -190,8 +228,10 @@ stand-in issuer. It has not been run against a Substrate or AX installation.
   gateway does when it cannot inject, origins signed by a private CA.
 - Agent Substrate, [egress trust bundle][egress-trust]: the CA an actor trusts for connections
   through the gateway.
-- AX, [writing manifests][ax-gateway]: the `Gateway`, `spec.egress`, `actorJwt`, the trust
-  bundle's path, hostnames inside the cluster.
+- AX, [writing manifests][ax-gateway]: the `Gateway`, `metadata.atespace`, `spec.egress`,
+  `actorJwt`, that a bound `Gateway` is in the task's atespace, hostnames inside the cluster.
+- AX, [inside the sandbox][ax-sandbox]: the trust bundle's path, in the table "Outbound TLS and
+  credentials".
 - AX, [networking][ax-networking]: a task's actor is named after the task.
 - Agent Substrate, [ate-controller.yaml][ate-controller]: the selector the issuer's trust bundle
   is mounted with.
@@ -205,5 +245,7 @@ stand-in issuer. It has not been run against a Substrate or AX installation.
 [egress-injection-ca]: https://github.com/agent-substrate/substrate/blob/v1.1.0/docs/guides/egress-credential-injection.md#origins-signed-by-a-private-ca
 [egress-trust]: https://github.com/agent-substrate/substrate/blob/v1.1.0/docs/guides/egress-trust-bundle.md
 [ax-gateway]: https://github.com/google/ax/blob/v0.4.0/docs/manifests.md#gateway
+[ax-binding]: https://github.com/google/ax/blob/v0.4.0/docs/manifests.md#binding-a-gateway
+[ax-sandbox]: https://github.com/google/ax/blob/v0.4.0/docs/sandbox.md#outbound-tls-and-credentials
 [ax-networking]: https://github.com/google/ax/blob/v0.4.0/docs/networking.md
 [ate-controller]: https://github.com/agent-substrate/substrate/blob/v1.1.0/manifests/ate-install/ate-controller.yaml

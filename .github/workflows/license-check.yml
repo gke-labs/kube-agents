@@ -91,6 +91,15 @@ jobs:
           done
           exit $status
 
+      # deploy/github-token-minter has no Go source, so `./...` there names no
+      # package and the step above checks nothing for it. Its modules are the
+      # ones the GitHub token minter image links: the command of upstream's
+      # module, built under that go.mod (deploy/github-token-minter/Dockerfile).
+      - name: Check the modules of the GitHub token minter image
+        env:
+          GO_LICENSES_BIN: ${{ runner.temp }}/go-licenses
+        run: hack/licenses/notices.sh check deploy/github-token-minter github.com/abcxyz/github-token-minter/cmd/minty
+
       # The module and package of each binary in RELEASE_BINARY_SPECS
       # (scripts/release/build_release_binaries.sh); tests/test_license_notices.py
       # holds the two lists equal.

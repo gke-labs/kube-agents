@@ -1107,6 +1107,30 @@ class DeliveryRegistersFindingsTest(unittest.TestCase):
             ],
         )
 
+    def _two_prods(self, eu_scanned):
+        # Two clusters named prod in one project are one batch in the queue (#5083).
+        clusters = [
+            {"project": "acme", "location": "europe-west1", "cluster": "prod", "scanned_in_full": eu_scanned},
+            {"project": "acme", "location": "us-central1", "cluster": "prod", "scanned_in_full": True},
+        ]
+        self._write(items={**EXTRACTED, inventory_findings.ITEMS_CLUSTERS: clusters})
+        self._run()
+        return self.sent[1][:2]
+
+    def test_a_name_in_two_locations_is_not_marked_complete_while_one_was_not_scanned(self):
+        self.assertEqual(self._two_prods(False), (["api", "web"], None))
+
+    def test_a_name_in_two_locations_is_marked_complete_once_both_were_scanned(self):
+        self.assertEqual(
+            self._two_prods(True), (["api", "web"], {"project": "acme", "cluster": "prod", "complete": True})
+        )
+
+    def test_a_malformed_cluster_list_registers_nothing(self):
+        self._write(items={**EXTRACTED, inventory_findings.ITEMS_CLUSTERS: [{"project": "acme"}]})
+        self._run()
+        self.assertEqual(self.sent, [])
+        self.assertFalse((self.d / bootstrap_delivery.FINDINGS_REGISTERED_MARKER).exists())
+
     def test_registration_records_that_the_fleet_was_checked(self):
         self._write()
         self._run()
@@ -3932,18 +3956,29 @@ class FirstRunAuditsTest(unittest.TestCase):
             else:
                 conn.execute("INSERT INTO executions VALUES (?, ?, ?)", (audit, status, stamp(claimed_at)))
 
-    def _relay(self, audit: str, posted_at: float, run: str = "r1") -> None:
-        """The chat relay's record that it posted ``audit``'s report at ``posted_at``, as session-kv writes it.
+    RELAY_TABLE = ("CREATE TABLE IF NOT EXISTS audit_report_runs (profile TEXT NOT NULL, job_id TEXT NOT NULL, "
+                   "run TEXT NOT NULL, posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, report_run TEXT, "
+                   "report_posted_at TIMESTAMP, PRIMARY KEY (profile, job_id))")
 
+    def _relay(self, audit: str, posted_at: float, run: str = "r1", report: bool = True, legacy: bool = False) -> None:
+        """The chat relay's record that it posted for ``audit`` at ``posted_at``, as session-kv writes it.
+
+        A report post when ``report``, else a failure notice, which leaves the last report post's columns.
+        ``legacy`` leaves the report columns NULL, as on a row from before them.
         ``run`` is the stamp of the report record it marked posted (``_stamp``), or a placeholder: the
         note does not read it.
         """
+        at = datetime.fromtimestamp(posted_at, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         with sqlite3.connect(self.relay_db) as conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS audit_report_runs (profile TEXT NOT NULL, job_id TEXT NOT NULL, "
-                         "run TEXT NOT NULL, posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
-                         "PRIMARY KEY (profile, job_id))")
-            conn.execute("INSERT OR REPLACE INTO audit_report_runs VALUES ('platform', ?, ?, ?)",
-                         (audit, run, datetime.fromtimestamp(posted_at, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")))
+            conn.execute(self.RELAY_TABLE)
+            conn.execute("INSERT INTO audit_report_runs (profile, job_id, run, posted_at, report_run) "
+                         "VALUES ('platform', ?, ?, ?, ?) "
+                         "ON CONFLICT (profile, job_id) DO UPDATE SET run = excluded.run, posted_at = excluded.posted_at, "
+                         "report_run = COALESCE(audit_report_runs.report_run, excluded.report_run)",
+                         (audit, run, at, None if legacy else ""))
+            if report:
+                conn.execute("UPDATE audit_report_runs SET report_run = ?, report_posted_at = ? "
+                             "WHERE profile = 'platform' AND job_id = ?", (run, at, audit))
 
     @staticmethod
     def _stamp(at: float) -> str:
@@ -4080,7 +4115,7 @@ class FirstRunAuditsTest(unittest.TestCase):
         self._filed(now - 7200)
         self._run("compliance-audit", now - 3000, bootstrap_delivery.DELIVERY_FAILED)
         self._run("compliance-audit", now - 1000, bootstrap_delivery.DELIVERY_FAILED, status="failed")
-        self._relay("compliance-audit", now - 940)
+        self._relay("compliance-audit", now - 940, report=False)
         self._skipped(oobe.SKIP_NOT_NEW)
         note = self._note()
         self.assertEqual(self._lost(note), " `compliance-audit`")
@@ -4089,19 +4124,90 @@ class FirstRunAuditsTest(unittest.TestCase):
     def test_a_consumed_failure_notice_settles_no_earlier_run(self):
         # Oldest first: a lost summary, a delivered run that posted nothing (a silence marker the scheduler
         # let through) after its `start` wrote the record, a crash before `start` whose notice posted. The
-        # notice replaced the relay's one row for the job with the record's stamp and its own time, which
-        # says nothing about the run between, so the lost summary is named. The same row is left when the
-        # delivered run did post; naming it then costs one question, not a report.
+        # relay has no report post for the job, so the lost summary is named.
         now = time.time()
         self._filed(now - 7200)
         self._run("compliance-audit", now - 3000, bootstrap_delivery.DELIVERY_FAILED)
         self._run("compliance-audit", now - 2000, "delivered")
         self._run("compliance-audit", now - 1000, bootstrap_delivery.DELIVERY_FAILED, status="failed")
-        self._relay("compliance-audit", now - 940, run=self._stamp(now - 1990))
+        self._relay("compliance-audit", now - 940, run=self._stamp(now - 1990), report=False)
         self._skipped(oobe.SKIP_NOT_NEW)
         note = self._note()
         self.assertEqual(self._lost(note), " `compliance-audit`")
         self.assertNotIn("failure notices", note)
+
+    def test_a_failure_notice_after_a_report_post_leaves_the_earlier_runs_settled(self):
+        # As above, but the delivered run posted its report: the crash's notice leaves that post on record,
+        # so the summary before it is not named, and neither is the notice.
+        now = time.time()
+        self._filed(now - 7200)
+        self._run("compliance-audit", now - 3000, bootstrap_delivery.DELIVERY_FAILED)
+        self._run("compliance-audit", now - 2000, "delivered")
+        self._relay("compliance-audit", now - 1930, run=self._stamp(now - 1990))
+        self._run("compliance-audit", now - 1000, bootstrap_delivery.DELIVERY_FAILED, status="failed")
+        self._relay("compliance-audit", now - 940, run=self._stamp(now - 1990), report=False)
+        self._skipped(oobe.SKIP_NOT_NEW)
+        note = self._note()
+        self.assertNotIn("not posted to the chat", note)
+
+    def test_a_row_from_before_the_report_columns_settles_a_run_that_did_not_crash_by_its_last_post(self):
+        # Its post may be the delivered run's report, so the summary lost ahead of it is not named.
+        now = time.time()
+        self._filed(now - 7200)
+        self._run("compliance-audit", now - 3000, bootstrap_delivery.DELIVERY_FAILED)
+        self._run("compliance-audit", now - 2000, "delivered")
+        self._relay("compliance-audit", now - 1930, report=False, legacy=True)
+        self._skipped(oobe.SKIP_NOT_NEW)
+        self.assertNotIn("not posted to the chat", self._note())
+
+    def test_a_notice_on_a_row_from_before_the_report_columns_does_not_hide_a_lost_summary(self):
+        # The notice replaced the row's last post, so that post is no longer one that may be a report.
+        now = time.time()
+        self._filed(now - 7200)
+        self._run("compliance-audit", now - 3000, bootstrap_delivery.DELIVERY_FAILED)
+        self._relay("compliance-audit", now - 4000, report=False, legacy=True)
+        self._relay("compliance-audit", now - 20, report=False)
+        self._skipped(oobe.SKIP_NOT_NEW)
+        self.assertEqual(self._lost(self._note()), " `compliance-audit`")
+
+    def test_a_notice_from_a_crash_still_delivering_does_not_hide_a_lost_summary(self):
+        # The crash still reads `running`, so nothing in the walk takes its notice; the row has no report post.
+        now = time.time()
+        self._filed(now - 7200)
+        self._run("compliance-audit", now - 3000, bootstrap_delivery.DELIVERY_FAILED)
+        self._relay("compliance-audit", now - 20, report=False)
+        self._skipped(oobe.SKIP_NOT_NEW)
+        self.assertEqual(self._lost(self._note()), " `compliance-audit`")
+
+    def test_a_failure_notice_after_a_report_post_still_names_an_unposted_crash_before_it(self):
+        # One notice settles only the newest crash it follows; an older crash whose notice was lost is named.
+        # A guard: the reader before the report columns read this row the same way.
+        now = time.time()
+        self._filed(now - 7200)
+        self._run("compliance-audit", now - 3000, "delivered")
+        self._relay("compliance-audit", now - 2930)
+        self._run("compliance-audit", now - 2000, bootstrap_delivery.DELIVERY_FAILED, status="failed")
+        self._run("compliance-audit", now - 1000, bootstrap_delivery.DELIVERY_FAILED, status="failed")
+        self._relay("compliance-audit", now - 940, report=False)
+        self._skipped(oobe.SKIP_NOT_NEW)
+        note = self._note()
+        self.assertTrue(note.endswith(
+            "These failed, and their failure notices were not posted to the chat: `compliance-audit`."))
+        self.assertNotIn("summaries were not posted", note)
+
+    def test_a_report_post_from_a_run_still_delivering_settles_the_earlier_loss(self):
+        # The newest run's row still reads `running` while the relay posts its report; the ended run before
+        # it crashed, and the relay's newest post is that report, not the crash's notice.
+        state = self._finished_chain(bootstrap_delivery.DELIVERY_FAILED)
+        self._run("compliance-audit", time.time() - 90, "delivered", status="failed")
+        cron = self.d / oobe.PROFILES_DIR / oobe.PLATFORM_PROFILE / oobe.CRON_DIR
+        with sqlite3.connect(cron / oobe.EXECUTIONS_DB) as conn:
+            conn.execute("INSERT INTO executions VALUES ('compliance-audit', 'running', ?, NULL, NULL)",
+                         (datetime.fromtimestamp(time.time() - 30, timezone.utc).isoformat(),))
+        self._relay("compliance-audit", time.time() - 5)
+        lost = self._lost(self._note(state))
+        self.assertNotIn("`compliance-audit`", lost)
+        self.assertIn("`stockout-prevention`", lost)
 
     def test_without_a_relay_record_a_crashed_run_whose_notice_was_delivered_does_not_hide_an_earlier_lost_summary(self):
         # No session_kv.db to ask: the crashed run's delivered failure notice stands, and the earlier run's
@@ -4285,8 +4391,7 @@ class FirstRunAuditsTest(unittest.TestCase):
         self._run(audit, now - age, bootstrap_delivery.DELIVERY_FAILED)
         # The relay's database exists, with no row for the audit: nothing was posted.
         with sqlite3.connect(self.relay_db) as conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS audit_report_runs (profile TEXT NOT NULL, job_id TEXT NOT NULL, "
-                         "run TEXT NOT NULL, posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (profile, job_id))")
+            conn.execute(self.RELAY_TABLE)
         return now - age
 
     def test_a_lost_summary_waits_while_no_home_channel_is_projected(self):
@@ -4337,6 +4442,15 @@ class FirstRunAuditsTest(unittest.TestCase):
         self._relay("fleet-wide-cost-analysis", claimed + 300)
         self.assertEqual(self._resend("C0123"), [])
 
+    def test_a_lost_answer_whose_report_posted_after_a_later_crash_is_not_re_sent(self):
+        # The relay posted the re-send after a later run crashed; the crash does not take that post as its
+        # notice, so the next tick does not ask again (which would post a "did not finish" notice).
+        claimed = self._lost_first_run(age=900)
+        self._run("fleet-wide-cost-analysis", claimed + 600, bootstrap_delivery.DELIVERY_FAILED, status="failed")
+        self.assertEqual(len(self._resend("C0123", [urllib.error.URLError("timed out")])), 1)
+        self._relay("fleet-wide-cost-analysis", claimed + 660)
+        self.assertEqual(self._resend("C0123"), [])
+
     def test_a_relay_that_keeps_refusing_is_asked_at_most_the_cap(self):
         self._lost_first_run()
         def refused():
@@ -4360,9 +4474,8 @@ class FirstRunAuditsTest(unittest.TestCase):
         self.assertLessEqual(bootstrap_delivery.RESEND_WINDOW_SECONDS, 2 * 60 * 60 - 10 * 60)
 
     def test_an_answered_re_send_is_settled_when_a_later_run_of_the_audit_failed(self):
-        # A relay row settles the earlier run in _lost_audits only until a later run fails: the row then
-        # reads as that run's notice, and the earlier run is judged by its outcome again. Asking the relay
-        # again would post a "did not finish" notice. The answer settles it instead.
+        # The re-send's report post settles the earlier run whatever a later failed run does, and the
+        # answer settles it too. Asking the relay again would post a "did not finish" notice.
         claimed = self._lost_first_run(age=900)
         self._run("fleet-wide-cost-analysis", claimed + 600, bootstrap_delivery.DELIVERY_FAILED, status="failed")
         self.assertEqual(len(self._resend("C0123")), 1)
@@ -4491,8 +4604,8 @@ class FirstRunAuditsTest(unittest.TestCase):
     def test_the_relay_record_it_reads_is_the_one_session_kv_writes(self):
         server = (Path(__file__).resolve().parents[2] / "platform" / "scripts" / "session_kv_server.py").read_text()
         table = server[server.index("CREATE TABLE IF NOT EXISTS audit_report_runs"):]
-        table = table[:table.index(")")]
-        for column in ("profile", "job_id", "posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP"):
+        table = " ".join(table[:table.index(")")].split())
+        for column in ("profile", "job_id", "posted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP", "report_posted_at"):
             self.assertIn(column, table)
         self.assertIn(f'os.getenv("{bootstrap_delivery.SESSION_KV_DB_ENV}", '
                       f'"{bootstrap_delivery.DEFAULT_SESSION_KV_DB_PATH}")', server)

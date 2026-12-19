@@ -333,7 +333,7 @@ const (
 	// a2aConsoleReadSubjects is the gateway's console read route (#9208):
 	// asks the web console publishes and the gateway answers on
 	// a2aConsoleReplySubjects, the reply namespace the ask names.
-	a2aConsoleReadSubjects = "a2a.console.read.>"
+	a2aConsoleReadSubjects  = "a2a.console.read.>"
 	a2aConsoleReplySubjects = "a2a.console.reply.>"
 	// a2aConsoleSubjects covers both: an ask carries a person's login
 	// token, and an answer that person's conversations, so no principal
@@ -1321,13 +1321,14 @@ func curatorIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 // again under a better name. A static password is what keeps them two
 // principals.
 //
-// Not an absolute about tokens -- an absolute about THIS callout. It keys its
-// map on the ServiceAccount alone (a2a/authcallout/service.go) and derives
-// Narrowing from the pod, so neither field distinguishes two containers that
-// share one. A map keyed on (ServiceAccount, audience) would, since a container
-// cannot read a volume projected into its neighbour; that is the shape to reach
-// for if the bridge ever needs a token before it leaves the pod, and it is
-// unbuilt because the bridge is the only workload that would use it.
+// Not an absolute about tokens -- an absolute about the bus audience. The
+// callout derives Narrowing from the pod, and a token for A2ABusTokenAudience
+// is the pod's, so neither distinguishes two containers that share one. The
+// callout's map is keyed on (ServiceAccount, audience), and an extra audience
+// mounted into one container alone would, since the token then resolves to an
+// entry of its own and no neighbour mounts its volume; that is the shape to reach for if the
+// bridge ever needs a token before it leaves the pod. Nothing renders one for
+// the bridge.
 //
 // Narrower than `worker` on the axis a subject grant can narrow, and NOT on the
 // other one. Publishing task events is scoped to the one addressee the bridge

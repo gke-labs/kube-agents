@@ -1,2 +1,0 @@
-change: "a corrected A2A bus hop image reaches a walk step whose image never pulled, and an ignored hop list is reported"
-meets: "Installs that set a2aBus.hopImages, usually mirrored ones. When a walk step's image never pulled on any server, a corrected entry for that step's version (a new tag, digest or mirror) is now rendered; delete the stuck pod once the StatefulSet names it. A hop list that doesn't read or names other versions now sends an A2ABusHopImagesIgnored Warning event, and A2ABusServerVersion says why while the walk steps."

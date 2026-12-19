@@ -48,8 +48,9 @@ is a byte-identical copy: the assets of the same path under
 `agents/platform/skills/version-control/scripts/vcs.py`. The same test checks
 both. `vcs.py` imports its client from the `a2a-worker` image
 (`a2a/Dockerfile.worker`), which also carries a git that holds no credential;
-the profile namespace's NetworkPolicy bounds the worker's egress. The skills run their scripts by skill-relative paths
-(`scripts/...`), from the skill's directory. A skill names its `references/`
+the profile namespace's NetworkPolicy bounds the worker's egress. `gke-workload-security` runs its script by the path
+the rendering writes it to (`/var/lib/agent-persona/skills/...`, #10225); `gke-stall-detection` and
+`workload-triage-scan` still run theirs by skill-relative paths (`scripts/...`) from the skill's directory (#10414). A skill names its `references/`
 and `assets/` files, and another skill's, for `load_skill_resource` with the
 skill's name, since a profile worker reads a relative path against its own
 directory, not the skill's; `persona_file_refs_test.go` in

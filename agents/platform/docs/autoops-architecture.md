@@ -189,14 +189,14 @@ same session instead of starting a new one.
 This is what makes follow-up work: an engineer replies _"apply Option B"_ hours later, and the agent still
 knows what Option B was. Four paths write it: the cron report relay, in-process; `send_notification`, when
 the session row names a thread, whether or not the report was posted into it; the kanban notifier, when it delivers a card whose result carries
-a fix a reply could authorise into one; and the hermes-bridge, for each scheduled report the A2A gateway posts
-into a home-channel thread, asked over the bus (`chat.incident`). Only the kanban notifier is on the event-triage path, and it is the only one
+a fix a reply could authorise into one; and the hermes-bridge, for each report the A2A gateway posts
+into a home-channel thread (a scheduled report, the report of an alert route's run, a thread delivery's result), asked over the bus (`chat.incident`). Only the kanban notifier is on the event-triage path, and it is the only one
 that gates on the report's shape rather than on where the write came from — the notifier cannot tell an
 event-triage card from an ordinary one by the time it runs, so the artifact is the test.
 
 The remote writers go through `POST /v1/incidents`, which is `INSERT OR IGNORE` by default: later chatter in the
-thread cannot overwrite the decision record. The hermes-bridge sends `replace: true` with `source: a2a-schedule`, because a schedule posts
-every report of its UTC day into one thread and a reply there is answered with the newest; a replaced row's age
+thread cannot overwrite the decision record. The hermes-bridge sends `replace: true` with the source of the report's kind: `a2a-schedule` for a scheduled report, because a schedule posts
+every report of its UTC day into one thread and a reply there is answered with the newest; `a2a-alert` for the report of an alert route's run; and a thread delivery's own source (`a2a-trigger` when it names none). A replaced row's age
 restarts. A replace updates only a row the same source wrote, so a report another writer stored in that thread
 (the relay, the notifier, a triage card, every row from before the `source` column) stays first-write-wins, and
 replace without a source is refused. The relay writes in-process (`_store_incident_report`) and

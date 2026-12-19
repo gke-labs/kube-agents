@@ -62,6 +62,7 @@ func renderedFixtureAuthUsers(t *testing.T) []string {
 // so it is pinned against the names the gap was reported with. A fixture that
 // lost a static user would shrink the set the refusal tests iterate, silently.
 func TestTheRenderedStaticUsersIncludeEveryPrincipalWithAnAppInbox(t *testing.T) {
+	t.Parallel()
 	got := renderedFixtureAuthUsers(t)
 	for _, want := range []string{"gateway", "web", "bridge", "seed"} {
 		if !slices.Contains(got, want) {
@@ -89,6 +90,7 @@ func reservedPodTokens(names []string) map[string]Attested {
 // narrowed pod with an ordinary name is admitted, so the refusal is the name
 // and not the harness.
 func TestANarrowedPodNamedAfterAStaticPrincipalIsRefusedAtConnect(t *testing.T) {
+	t.Parallel()
 	names := renderedFixtureAuthUsers(t)
 	h := startHarness(t, sessionMap, reservedPodTokens(names))
 
@@ -145,6 +147,7 @@ func authorizeToken(svc *Service, token string) (string, error) {
 // in-process because the client sees only "Authorization Violation"; the
 // reason exists in the callout's log and nowhere else.
 func TestTheRefusalNamesTheStaticPrincipal(t *testing.T) {
+	t.Parallel()
 	names := renderedFixtureAuthUsers(t)
 	svc := newReservedTestService(t, sessionMap, reservedPodTokens(names), names)
 
@@ -173,6 +176,7 @@ func TestTheRefusalNamesTheStaticPrincipal(t *testing.T) {
 // own ServiceAccount, mapped to user `gateway` in this fixture, still
 // authorizes. The check is on the derived pod name, not on any user.
 func TestTheReservedSetDoesNotRefuseAMappedPrincipal(t *testing.T) {
+	t.Parallel()
 	names := renderedFixtureAuthUsers(t)
 	svc := newReservedTestService(t, sessionMap, reservedPodTokens(names), names)
 	user, err := authorizeToken(svc, gatewayToken)
@@ -185,6 +189,7 @@ func TestTheReservedSetDoesNotRefuseAMappedPrincipal(t *testing.T) {
 }
 
 func TestParseReservedPrincipals(t *testing.T) {
+	t.Parallel()
 	got, err := ParseReservedPrincipals("callout,gateway, bridge ,seed")
 	if err != nil {
 		t.Fatalf("a well-formed list was refused: %v", err)
@@ -217,6 +222,7 @@ func TestParseReservedPrincipals(t *testing.T) {
 // NewService refuses to build a callout that reserves nothing, so a caller
 // that skips the parser cannot get one either.
 func TestNewServiceRefusesAnEmptyReservedSet(t *testing.T) {
+	t.Parallel()
 	issuerKP, _ := nkeys.CreateAccount()
 	issuerSeed, _ := issuerKP.Seed()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -278,6 +284,7 @@ func renderedFixtureMapUsers(t *testing.T) []string {
 // static list is: a fixture that lost a user would shrink what the refusal
 // tests iterate, silently.
 func TestTheRenderedMapUsersIncludeEveryPrincipalWithAnInbox(t *testing.T) {
+	t.Parallel()
 	got := renderedFixtureMapUsers(t)
 	for _, want := range []string{"verifier", "agent", "provision"} {
 		if !slices.Contains(got, want) {
@@ -289,6 +296,7 @@ func TestTheRenderedMapUsersIncludeEveryPrincipalWithAnInbox(t *testing.T) {
 // One refusal per rendered map user, with the reason the log line carries,
 // against a callout serving the rendered map itself.
 func TestTheRefusalNamesTheIdentityMapUser(t *testing.T) {
+	t.Parallel()
 	static := renderedFixtureAuthUsers(t)
 	users := renderedFixtureMapUsers(t)
 	svc := newReservedTestService(t, renderedFixtureMap(t), reservedPodTokens(users), static)
@@ -334,6 +342,7 @@ func TestTheRefusalNamesTheIdentityMapUser(t *testing.T) {
 // map: every map user's name is refused at connect, and an ordinary name is
 // admitted in the same harness.
 func TestANarrowedPodNamedAfterAnIdentityMapUserIsRefusedAtConnect(t *testing.T) {
+	t.Parallel()
 	users := renderedFixtureMapUsers(t)
 	h := startHarness(t, renderedFixtureMap(t), reservedPodTokens(users))
 
@@ -377,6 +386,7 @@ func mapWithNewcomer(version string) string {
 // principal already holds keep its inbox until their GrantTTL expiry (the
 // accepted window documented in reserved.go). The static names hold across both.
 func TestAMapReloadMovesTheReservedUsers(t *testing.T) {
+	t.Parallel()
 	static := renderedFixtureAuthUsers(t)
 	tokens := reservedPodTokens(append([]string{reloadNewcomer}, static...))
 	svc := newReservedTestService(t, sessionMap, tokens, static)
@@ -421,6 +431,7 @@ func TestAMapReloadMovesTheReservedUsers(t *testing.T) {
 // Its users are still reserved: servesUser scans the entries rather than
 // reporting none, so a map installed some other way cannot fail open.
 func TestAMapWithoutTheCachedSetStillReservesItsUsers(t *testing.T) {
+	t.Parallel()
 	m := &IdentityMap{Version: "hand-built", Identities: []Identity{{User: "verifier"}}}
 	if !m.servesUser("verifier") {
 		t.Fatal("a hand-built map does not serve its own user; the map-user refusal would fail open")

@@ -380,10 +380,14 @@ func TestAFanOutChildsQuestionIsItsResult(t *testing.T) {
 		!strings.Contains(got, wakeBatchQuestionGuide) {
 		t.Fatalf("wake text = %s", got)
 	}
+	relayed := relayedCount(t, r, conv, f.kids[0].ID)
 	if err := asker.PublishStatus(ctx, lib.StateCanceled, true); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "the asking child's terminal", loggedContaining(r, "task terminal", " task="+f.kids[0].ID))
+	// The record the terminal's batch wrote, so the checks below run after
+	// anything the terminal could have written (#9988).
+	rec := waitForRelayed(t, r, conv, f.kids[0].ID, relayed, "the asking child's terminal on the record")
 	for _, p := range r.adapter.postTexts() {
 		if strings.Contains(p, "which namespace?") || strings.Contains(p, "canceled") {
 			t.Fatalf("the room was posted %q", p)
@@ -396,7 +400,6 @@ func TestAFanOutChildsQuestionIsItsResult(t *testing.T) {
 	if loggedContaining(r, reasonWakeNotStarted)() || loggedContaining(r, "no wake:")() {
 		t.Fatalf("the asking child's terminal tried to wake again:\n%s", r.logs.String())
 	}
-	rec, _ := r.g.reg.Get(ctx, conv)
 	for _, k := range childrenOf(rec, f.origin.TaskID) {
 		if k.ChainEnd != nil {
 			t.Fatalf("child %s carries a chain end %+v", k.ID, k.ChainEnd)
@@ -1251,8 +1254,14 @@ func TestAFanOutsWakeClearsTheResultsFromTheRecord(t *testing.T) {
 	f := fanOut(t, r, spawn, conv, platformTask("one"), platformTask("two"))
 	completeTask(t, r.execFor(t, f.envs[0], targetPlatform), "one done")
 	childEndedLogged(t, r, f.kids[0].ID)
-	rec, _ := r.g.reg.Get(ctx, conv)
-	if ref, _ := rec.TaskRefFor(f.kids[0].ID); ref.BatchEnd == nil || ref.BatchEnd.Text != "one done" {
+	// The relay logs a child's end while it applies the batch and writes
+	// the record after the batch (#9971), so the record is read once the
+	// write has landed, not on the log line.
+	rec := waitForRecord(t, r, conv, "the first child's end on the record", func(rec *SessionRecord) bool {
+		ref, _ := rec.TaskRefFor(f.kids[0].ID)
+		return ref.BatchEnd != nil
+	})
+	if ref, _ := rec.TaskRefFor(f.kids[0].ID); ref.BatchEnd.Text != "one done" {
 		t.Fatalf("first child's end before the wake = %+v, want its result kept", ref.BatchEnd)
 	}
 	publishFinal(t, r, f.envs[1], targetPlatform, lib.StateFailed, "reason: quota - exceeded")

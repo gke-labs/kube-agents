@@ -13,12 +13,17 @@ import (
 
 const (
 	// deliverySpanName is the dispatcher's hop of a profile task: the first
-	// delivery of its submission, from the take to the offer, the hold, or a
-	// queued or refused answer, and a later delivery only when it ends the
-	// task (endOnSpan). It continues the gateway's submit span.
+	// delivery of its submission, from the take until its handling returns (a
+	// queued or refused answer, or, when it hands the task off or adopts it,
+	// the task's settlement or the dispatcher's stop), and a later delivery
+	// only when it ends the task (endOnSpan). It continues the gateway's
+	// submit span.
 	deliverySpanName = "a2a.dispatch.delivery"
 	// taskSpanName is a held task's run, from its worker's confirm to its
-	// end, under the delivery that handed it off.
+	// end: under the first delivery's span when that delivery handed it off or
+	// adopted it, under the gateway's submit span when a later delivery did,
+	// or a root of its own when the envelope had no traceparent
+	// (recordTaskSpan).
 	taskSpanName = "a2a.dispatch.task"
 )
 
@@ -67,8 +72,11 @@ func endOnSpan(ctx context.Context, hk holdKey, end string) {
 }
 
 // recordTaskSpan records a held task's run once it is settled: from start
-// (its worker's confirm; now when the record has none) to now, under the
-// delivery that handed it off, with its end.
+// (its worker's confirm; now when the record has none) to now, with its end,
+// under spanParent. That is the first delivery's span when the first delivery
+// handed the task off or adopted it; a later delivery starts none, so it is
+// then the gateway's submit span, or nothing (a root, joined by its task key)
+// when the envelope had no traceparent.
 func (d *Dispatcher) recordTaskSpan(h *holding, start time.Time, end string) {
 	now := d.now()
 	if start.IsZero() || start.After(now) {
