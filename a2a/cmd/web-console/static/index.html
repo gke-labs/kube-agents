@@ -7471,22 +7471,86 @@
         }
       }
 
+      // CHAT_PLATFORMS names each chat backend the gateway's chats op lists,
+      // and what that platform calls a channel.
+      const CHAT_PLATFORMS = {
+        slack: ["Slack", "channel"],
+        gchat: ["Google Chat", "space"],
+        discord: ["Discord", "channel"],
+        teams: ["Teams", "channel"],
+      };
+
+      // chatRowLabel is a chat row's label. With the console door on, a row
+      // is the gateway's chat metadata: a channel's title when it has one,
+      // else its platform and kind ("Slack channel"); a platform's direct
+      // conversations are one row, "N direct conversations, latest at
+      // 09:00", the time left out when the gateway has none. A row from the
+      // agent API door is its title.
+      function chatRowLabel(s) {
+        if (!s.chat_kind) return s.title || "Chat session";
+        if (s.title) return s.title;
+        const [platform, channel] = CHAT_PLATFORMS[s.source] || [
+          s.source || "Chat",
+          "channel",
+        ];
+        if (s.chat_kind !== "dm") return `${platform} ${channel}`;
+        const n = s.chat_count || 0;
+        if (!n) return `${platform} direct conversation`;
+        const count = `${n} direct conversation${n === 1 ? "" : "s"}`;
+        if (typeof s.last_active !== "number") return `${platform}: ${count}`;
+        const at = new Date(s.last_active * 1000).toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+        });
+        return `${platform}: ${count}, latest at ${at}`;
+      }
+
+      // renderChatList draws the Chat section: one row per chat session or
+      // conversation, none of them links (no transcript of a chat session
+      // or conversation opens here). more adds a line saying older ones
+      // aren't listed.
+      function renderChatList(chats, more) {
+        $("chat-section").hidden = chats.length === 0;
+        $("chat-list").innerHTML =
+          chats
+            .map(
+              (s) => `
+        <div class="rail-item static" title="${escapeHtml(s.source || "")}">
+          <span class="rail-label">${escapeHtml(chatRowLabel(s))}</span>
+          <span class="rail-time">${escapeHtml(s.chat_kind === "dm" ? "" : relativeTime(s.last_active))}</span>
+        </div>`,
+            )
+            .join("") +
+          (more && chats.length
+            ? `<div class="rail-item static rail-note">Older chat conversations aren't listed.</div>`
+            : "");
+      }
+
       // Slack and Google Chat sessions, by title only. The server refuses
       // their transcripts, so the rows are not links.
       // With the console door on, the list is the person's console
-      // conversations, merged into the thread list; no chat sessions come
-      // back. A page without the ingress login gets one line saying so.
+      // conversations, merged into the thread list, and the install's chat
+      // conversations (#10221), metadata only, in the Chat section as rows
+      // that don't open. A failed list leaves the section empty. A page
+      // without the ingress login gets one line saying so.
       async function fetchChatList() {
         let data;
         try {
           const resp = await fetch("/api/sessions/recent");
           if (gatewayDoor()) {
             data = await readBody(resp);
-            $("chat-section").hidden = true;
             $("threads-login-note").hidden = !(
               resp.status === 403 && data.error === "history_needs_login"
             );
-            if (resp.ok) mergeRecentConversations(data.sessions);
+            if (!resp.ok) {
+              renderChatList([], false);
+              return;
+            }
+            mergeRecentConversations(data.sessions);
+            renderChatList(
+              (data.sessions || []).filter((s) => s && s.kind === "chat"),
+              !!data.chats_more,
+            );
             return;
           }
           if (!resp.ok) return;
@@ -7494,17 +7558,10 @@
         } catch (e) {
           return;
         }
-        const chats = (data.sessions || []).filter((s) => s.kind === "chat");
-        $("chat-section").hidden = chats.length === 0;
-        $("chat-list").innerHTML = chats
-          .map(
-            (s) => `
-        <div class="rail-item static" title="${escapeHtml(s.source || "")}">
-          <span class="rail-label">${escapeHtml(s.title || "Chat session")}</span>
-          <span class="rail-time">${escapeHtml(relativeTime(s.last_active))}</span>
-        </div>`,
-          )
-          .join("");
+        renderChatList(
+          (data.sessions || []).filter((s) => s.kind === "chat"),
+          false,
+        );
       }
 
       function setText(id, text, title) {

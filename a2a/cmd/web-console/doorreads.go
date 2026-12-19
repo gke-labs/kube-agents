@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
@@ -233,24 +236,76 @@ func (s *server) doorChannelPosts(w http.ResponseWriter, r *http.Request, name, 
 	writeJSON(w, http.StatusOK, map[string]any{"channel": name, "posts": posts, "more": answer.More})
 }
 
+// doorChatsReadTimeout bounds the chats read the recent list makes beside
+// its conversations read. It is shorter than a turn's reads: a gateway
+// older than the op drops the ask, and the rail's console conversations
+// wait on it. A var so tests can shorten it.
+var doorChatsReadTimeout = 3 * time.Second
+
+// doorChatRow is one row of the route's chats op as a recent-list row the
+// page reads (#10221): kind chat, the op's opaque id, the backend as its
+// source, its last activity (none for a zero time), and the chat kind and
+// direct-conversation count the page builds its label from. A channel row
+// carries the op's title, which is empty while channel titles are off;
+// the page names an untitled row by its platform and kind. No route opens
+// a chat row: the id is the op's, which no read takes.
+func doorChatRow(c lib.ConsoleChat) recentSession {
+	row := recentSession{ID: c.ID, Title: c.Title, Source: c.Backend, Kind: kindChat, ChatKind: c.Kind, ChatCount: c.Count}
+	if !c.LastActivity.IsZero() {
+		at := float64(c.LastActivity.UnixNano()) / 1e9
+		row.LastActive = &at
+	}
+	return row
+}
+
+// doorChats reads the install's chat conversations from the route's chats
+// op as recent-list rows, at most lib.ConsoleReadListMax of them (the op
+// pages without a cursor; more says some weren't listed). A failed read,
+// a refusal included, is logged and lists no chat rows: the rail still
+// shows the asker's console conversations.
+func (s *server) doorChats(ctx context.Context, token string) (rows []recentSession, more bool) {
+	answer, err := s.door.read(ctx, lib.ConsoleReadChats, lib.ConsoleReadAsk{Token: token, Limit: lib.ConsoleReadListMax}, doorChatsReadTimeout)
+	if err != nil {
+		log.Printf(logPrefix+"recent list: chat conversations not listed: %v", err)
+		return nil, false
+	}
+	rows = make([]recentSession, 0, len(answer.Chats))
+	for _, c := range answer.Chats {
+		if c.ID == "" {
+			continue
+		}
+		rows = append(rows, doorChatRow(c))
+	}
+	return rows, answer.More
+}
+
 // doorRecentSessions is handleRecentSessions with the door on: the asker's
-// own console conversations from the route's conversations op, newest
-// first (at most lib.ConsoleReadListMax), as this console's session ids.
-// Conversations of another console client, whose keys aren't 32 hex, are
-// left out, and so are chat sessions, which the agent API door alone lists
-// (#10221). The page names a thread from its own record or its first ask.
+// own console conversations from the route's conversations op (at most
+// lib.ConsoleReadListMax), as this console's session ids, and the
+// install's chat conversations from its chats op (doorChats), newest
+// first. Conversations of another console client, whose keys aren't 32
+// hex, are left out. The page names a thread from its own record or its
+// first ask, and lists chat rows apart, as rows that don't open.
 func (s *server) doorRecentSessions(w http.ResponseWriter, r *http.Request) {
 	token := s.loginToken(r)
 	if token == "" {
 		writeError(w, http.StatusForbidden, "history_needs_login", doorNeedsLoginDetail)
 		return
 	}
+	var chats []recentSession
+	var chatsMore bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		chats, chatsMore = s.doorChats(r.Context(), token)
+	}()
 	answer, err := s.door.read(r.Context(), lib.ConsoleReadConversations, lib.ConsoleReadAsk{Token: token}, 0)
+	<-done
 	if err != nil {
 		writeDoorReadError(w, err)
 		return
 	}
-	sessions := make([]recentSession, 0, len(answer.Conversations))
+	sessions := make([]recentSession, 0, len(answer.Conversations)+len(chats))
 	for _, c := range answer.Conversations {
 		sid := sessionIDPrefix + strings.TrimPrefix(c.Key, "console:")
 		if !strings.HasPrefix(c.Key, "console:") || !sessionIDPattern.MatchString(sid) {
@@ -260,5 +315,19 @@ func (s *server) doorRecentSessions(w http.ResponseWriter, r *http.Request) {
 		turns := c.Turns
 		sessions = append(sessions, recentSession{ID: sid, Kind: kindConsole, Console: true, LastActive: &at, MessageCount: &turns})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+	sessions = append(sessions, chats...)
+	// Newest first; a row without a time (a direct-conversation row whose
+	// records carry none) goes last.
+	sort.SliceStable(sessions, func(i, j int) bool {
+		a, b := sessions[i].LastActive, sessions[j].LastActive
+		if a == nil || b == nil {
+			return a != nil && b == nil
+		}
+		return *a > *b
+	})
+	out := map[string]any{"sessions": sessions}
+	if chatsMore {
+		out["chats_more"] = true
+	}
+	writeJSON(w, http.StatusOK, out)
 }

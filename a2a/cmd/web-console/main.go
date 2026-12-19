@@ -781,6 +781,12 @@ type recentSession struct {
 	// Report, on a channel post with the console door on, is the run's
 	// report, shown in place of a transcript.
 	Report *doorReport `json:"report,omitempty"`
+	// ChatKind and ChatCount, on a chat row with the console door on, are
+	// the gateway's chat kind (dm or group) and, on a platform's one
+	// direct-conversation row, how many direct conversations it stands for
+	// (#10221).
+	ChatKind  string `json:"chat_kind,omitempty"`
+	ChatCount int    `json:"chat_count,omitempty"`
 }
 
 func (s *server) handleRecentSessions(w http.ResponseWriter, r *http.Request) {
