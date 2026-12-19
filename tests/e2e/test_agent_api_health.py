@@ -65,6 +65,7 @@ def _rpc(url: str, token, method: str, params: dict, timeout: float) -> dict:
             transport = f"HTTP {exc.code}"
         else:
             failure = f"the MCP server answered {method} with HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:500]}"
+        exc.close()
     except (socket.timeout, TimeoutError) as exc:
         # The request may have reached the server and the turn may be
         # running: a retry would send a second turn.

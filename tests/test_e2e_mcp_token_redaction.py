@@ -12,9 +12,25 @@ import socket
 import sys
 import threading
 import traceback
+import types
 import unittest
 
-import pytest
+# CI runs tests/ with unittest, on a runner without pytest; the e2e module
+# imports it for pytest.fail. A stand-in with the same raise shape lets this
+# test run there too, rather than being skipped.
+try:
+    import pytest
+except ImportError:  # pragma: no cover - depends on the runner
+    class _Failed(Exception):
+        pass
+
+    def _fail(msg: str = "", pytrace: bool = True):
+        raise _Failed(msg)
+
+    _fail.Exception = _Failed
+    pytest = types.ModuleType("pytest")
+    pytest.fail = _fail
+    sys.modules["pytest"] = pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "e2e"))
 import test_agent_api_health as health  # noqa: E402
