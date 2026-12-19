@@ -152,10 +152,11 @@ type deltaEvent struct {
 // has gone (its request context ended, or a write failed) it drops every
 // later event, so the relay can keep reading Hermes' stream to its end.
 type sseWriter struct {
-	w    http.ResponseWriter
-	rc   *http.ResponseController
-	page context.Context
-	gone bool
+	w        http.ResponseWriter
+	rc       *http.ResponseController
+	page     context.Context
+	gone     bool
+	onStatus func(string)
 }
 
 func (e *sseWriter) write(frame string) {
@@ -173,6 +174,11 @@ func (e *sseWriter) write(frame string) {
 }
 
 func (e *sseWriter) send(name string, v any) {
+	if name == eventStatus && e.onStatus != nil {
+		if ev, ok := v.(statusEvent); ok {
+			e.onStatus(ev.Text)
+		}
+	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		return
@@ -207,7 +213,12 @@ func (s *server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	out := &sseWriter{w: w, rc: http.NewResponseController(w), page: r.Context()}
+	out := &sseWriter{
+		w:        w,
+		rc:       http.NewResponseController(w),
+		page:     r.Context(),
+		onStatus: func(text string) { s.updateTurnStatus(sid, text) },
+	}
 	// Set a per-response write deadline covering streamCeiling + streamWriteGrace.
 	_ = out.rc.SetWriteDeadline(time.Now().Add(s.streamCeiling + streamWriteGrace))
 	out.send(eventStatus, statusEvent{Text: statusSending})
