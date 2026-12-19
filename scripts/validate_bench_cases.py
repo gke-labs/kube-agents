@@ -2082,9 +2082,33 @@ def _profile_directive(spec: dict[str, Any], problems: list[str]) -> None:
         problems.append(f"prompt: {hook.PROFILE_DIRECTIVE} ...] must open the prompt, or it reaches the agent as text")
         return
     try:
-        hook.parse(prompt)
+        ask = hook.parse(prompt)
     except ValueError as exc:
         problems.append(f"prompt: {exc}")
+        return
+    if ask is not None and ask.confirm_offer and not _grades_the_offer(spec.get("verification_spec"), hook.OFFER_ENTRY):
+        # Without it a reply that made no offer is graded on the opening turn
+        # alone, so an agent that published at once, unasked, could pass.
+        problems.append(
+            f"verification_spec: a {hook.THEN_FIELD}={hook.THEN_CONFIRM_OFFER} case needs a tool_called check "
+            f"on {hook.OFFER_ENTRY} with require_success: true, or a reply that made no offer can pass"
+        )
+
+
+def _grades_the_offer(node: Any, entry: str) -> bool:
+    """Whether a tool_called check on ``entry`` with ``require_success: true``
+    is anywhere in ``node``."""
+    if isinstance(node, list):
+        return any(_grades_the_offer(item, entry) for item in node)
+    if not isinstance(node, dict):
+        return False
+    if (
+        node.get("type") == "tool_called"
+        and entry in (node.get("tool_names") or [])
+        and node.get("require_success") is True
+    ):
+        return True
+    return any(_grades_the_offer(value, entry) for value in node.values())
 
 
 def _fleet_prompt_placeholders(spec: dict[str, Any], problems: list[str], parked: bool) -> None:

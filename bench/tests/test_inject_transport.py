@@ -6313,7 +6313,7 @@ def test_then_confirm_offer_reads_no_offer_after_an_opening_it_cannot_confirm(
     )
 
     class NoRead:
-        def live_offer(self) -> str:
+        def live_offer(self) -> Any:
             raise AssertionError("the offer was read")
 
     fold = inject.Fold("task-1")
@@ -6324,6 +6324,85 @@ def test_then_confirm_offer_reads_no_offer_after_an_opening_it_cannot_confirm(
     assert (got.metadata.get(pushed_report.INFRA_FAILURE_KEY) is not None) == infrastructure
     if not infrastructure:
         assert [e["status"] for e in got.trajectory if e["name"] == profile_hook.OFFER_ENTRY] == ["error"]
+
+
+class _OfferReads:
+    """A task whose live-offer reads answer in turn from ``probes``, the last
+    one repeating."""
+
+    def __init__(self, probes: list[Any]) -> None:
+        self.probes = probes
+        self.reads = 0
+
+    def live_offer(self) -> Any:
+        probe = self.probes[min(self.reads, len(self.probes) - 1)]
+        self.reads += 1
+        return probe
+
+
+def _offer_exchange() -> Any:
+    fold = inject.Fold("task-1")
+    fold.mark_terminal(inject.STATE_COMPLETED, inject.TERMINAL_SOURCE_EXECUTOR, "")
+    return inject.Exchange(fold, inject.OUTCOME_TERMINAL, "c", "task-1", None)
+
+
+def _confirm_turn() -> Any:
+    from devops_bench.agents import AgentResult
+
+    return AgentResult(
+        output="opened the pull request", trajectory=[], tokens={}, errors=[],
+        metadata={"final_message": "opened the pull request", "task_id": "task-2", "run_id": "r", "case_id": "c",
+                  "repetition": "1"},
+    )
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        pytest.param(None, id="an answer with no probe"),
+        pytest.param(inject.Probe.from_body({"probe": {"error": "record read failed"}}), id="a probe that could not look"),
+    ],
+)
+def test_then_confirm_offer_is_infrastructure_when_the_read_route_cannot_look(
+    monkeypatch: pytest.MonkeyPatch, probe: Any
+) -> None:
+    """A read that saw nothing doesn't say the reply made no offer: the run is
+    infrastructure, not the agent's failure, and no confirm goes."""
+    monkeypatch.setattr(harness, "_inject_door_access", lambda: ("http://x", "t", lambda *a, **k: None))
+    monkeypatch.setattr(
+        harness.KubeAgentsHarness, "_send_follow_up_turn", lambda self, *a, **k: pytest.fail("a confirm was sent")
+    )
+    target = profile_hook.parse("[bench:profile name=cluster then=confirm-offer project=p1] fix it")
+    got = harness.KubeAgentsHarness()._confirm_live_offer(
+        _offer_opening(), _offer_exchange(), _OfferReads([probe]), target, read_seconds=0.0, poll_seconds=0.0
+    )
+    assert got.metadata.get(pushed_report.INFRA_FAILURE_KEY) is not None
+    assert not [e for e in got.trajectory if e.get("name") == profile_hook.OFFER_ENTRY]
+
+
+def test_then_confirm_offer_waits_for_an_offer_and_grades_the_confirms_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The read route is read until it shows an offer, which here is the third
+    read, and the run is graded on the confirm's turn, not the opening's."""
+    monkeypatch.setattr(harness, "_inject_door_access", lambda: ("http://x", "t", lambda *a, **k: None))
+    sent: list[Any] = []
+
+    def follow_up(self: Any, opening: Any, conversation: str, *args: Any, **kwargs: Any) -> Any:
+        sent.append(kwargs["confirm_offer"])
+        return _confirm_turn(), None
+
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_send_follow_up_turn", follow_up)
+    none = inject.Probe.from_body({"probe": {}})
+    offer = inject.Probe.from_body({"probe": {inject.PROBE_OFFER_ID_KEY: "ab" * 16}})
+    reads = _OfferReads([none, none, offer])
+    target = profile_hook.parse("[bench:profile name=cluster then=confirm-offer project=p1] fix it")
+    got = harness.KubeAgentsHarness()._confirm_live_offer(
+        _offer_opening(), _offer_exchange(), reads, target, read_seconds=30.0, poll_seconds=0.0
+    )
+    assert reads.reads == 3
+    assert sent == [(target, "ab" * 16)]
+    assert got.output == "opened the pull request"
+    assert got.metadata["offer_confirm"]["opening_final_message"] == "here is the patch"
+    assert [e["status"] for e in got.trajectory if e.get("name") == profile_hook.OFFER_ENTRY] == ["completed"]
 
 
 def test_an_offer_id_goes_only_with_the_confirm_intent() -> None:

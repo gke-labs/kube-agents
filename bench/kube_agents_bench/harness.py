@@ -6928,7 +6928,8 @@ class KubeAgentsHarness(AgentHarness):
         ended other than ``completed``. A completed opening the harness read
         only off the stream, or at its budget, is infrastructure, as a reply
         after a pushed report is: the confirm can't be sent on a record the
-        relay still holds. So is a read the door never answered.
+        relay still holds. So is a read the door never answered, and a last
+        read that carried no probe or whose probe could not look.
         """
         conversation = exchange.conversation
         opening_task = str(opening.metadata.get("task_id") or "")
@@ -6959,12 +6960,22 @@ class KubeAgentsHarness(AgentHarness):
         deadline = time.monotonic() + read_seconds
         while True:
             try:
-                offer_id = _transport_retrying(task.live_offer, what="the live offer read", respawn=respawn)
+                probe = _transport_retrying(task.live_offer, what="the live offer read", respawn=respawn)
             except inject.InjectUnavailable as exc:
                 return _infra_failure(f"the live offer on {conversation} could not be read: {exc}")
+            # A read that carried no probe, or whose probe could not look,
+            # saw nothing: it doesn't say the reply made no offer.
+            looked = probe is not None and probe.could_look
+            offer_id = probe.offer_id if looked and probe is not None else ""
             if offer_id or time.monotonic() >= deadline:
                 break
             time.sleep(poll_seconds)
+        if not looked:
+            why = "its answer carried no probe" if probe is None else f"its probe could not look: {probe.error}"
+            return _infra_failure(
+                f"{profile_hook.PROFILE_DIRECTIVE} {profile_hook.THEN_FIELD}={profile_hook.THEN_CONFIRM_OFFER}: "
+                f"the read route could not show the live offer on {conversation} ({why}), so no confirm was sent"
+            )
         if not offer_id:
             return _no_offer(
                 f"{profile_hook.PROFILE_DIRECTIVE} {profile_hook.THEN_FIELD}={profile_hook.THEN_CONFIRM_OFFER}: "

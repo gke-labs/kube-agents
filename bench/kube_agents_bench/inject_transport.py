@@ -2053,16 +2053,17 @@ class InjectTask:
             )
         return probe
 
-    def live_offer(self) -> str:
-        """One probed read of the conversation, and the live confirm offer it
-        reports (:attr:`Probe.offer_id`): ``""`` for none, or a door that
-        predates the field.
+    def live_offer(self) -> Probe | None:
+        """One probed read of the conversation. Its :attr:`Probe.offer_id` is
+        the live confirm offer: ``""`` for none, or a door that predates the
+        field. ``None`` when the answer carried no probe; a probe whose
+        :attr:`Probe.could_look` is false saw nothing either, so neither says
+        there is no offer.
 
         Raises:
             InjectUnavailable: The gateway could not be reached.
         """
-        probe = Probe.from_body(self._poll("", 0, 0))
-        return probe.offer_id if probe is not None else ""
+        return Probe.from_body(self._poll("", 0, 0))
 
     def submit(self) -> str:
         """POST the prompt and return the task id the gateway started.
