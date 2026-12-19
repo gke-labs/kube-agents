@@ -7517,7 +7517,7 @@
               (s) => `
         <div class="rail-item static" title="${escapeHtml(s.source || "")}">
           <span class="rail-label">${escapeHtml(chatRowLabel(s))}</span>
-          <span class="rail-time">${escapeHtml(s.chat_kind === "dm" ? "" : relativeTime(s.last_active))}</span>
+          <span class="rail-time">${escapeHtml(relativeTime(s.last_active))}</span>
         </div>`,
             )
             .join("") +

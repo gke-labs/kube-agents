@@ -493,6 +493,7 @@ const fetch = async (url) => { fetched.push(url); return answer; };
     { id: "web-console-0123456789abcdef0123456789abcdef", kind: "console", console: true, last_active: at },
     { id: "c-1", kind: "chat", source: "slack", chat_kind: "group", last_active: at },
     { id: "d-1", kind: "chat", source: "slack", chat_kind: "dm", chat_count: 2 },
+    { id: "d-2", kind: "chat", source: "gchat", chat_kind: "dm", chat_count: 4, last_active: Date.now() / 1000 - 5 * 86400 },
   ] } };
   await fetchChatList();
   const html = $("chat-list").innerHTML;
@@ -502,6 +503,9 @@ const fetch = async (url) => { fetched.push(url); return answer; };
     /<a\b|onclick|data-id|href|c-1|d-1/.test(html),
     html.includes("Slack channel"), html.includes("Slack: 2 direct conversations"),
     html.includes("2 min ago"), html.includes("Older chat conversations"),
+    // A direct row shows how old its latest hour is, so one five days
+    // old doesn't read as today.
+    html.includes("5 d ago"),
   ];
   answer = { ok: false, status: 503, body: { error: "gateway_unavailable" } };
   merged = null;
@@ -509,7 +513,7 @@ const fetch = async (url) => { fetched.push(url); return answer; };
   out.push(merged === null, $("chat-section").hidden, $("chat-list").innerHTML === "", fetched.every((u) => u === "/api/sessions/recent"));
   console.log(JSON.stringify(out));
 })();`
-	want := `[3,false,2,false,true,true,true,true,true,true,true,true]`
+	want := `[4,false,3,false,true,true,true,true,true,true,true,true,true]`
 	if got := runPageJS(t, script); got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
