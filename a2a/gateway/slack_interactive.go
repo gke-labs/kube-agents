@@ -585,6 +585,7 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 		Click:        true,
 	}
 	if gatewayOwned {
+		turn.GatewayPressOn = p.Message.TS
 		// The gateway's to answer (#8959), by the button's mark or by the
 		// adapter's record of the message (so a press whose mark was
 		// stripped is the gateway's too): the presser's message alone. No
@@ -592,7 +593,6 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 		// verdict, so the message is never drawn answered here. The action
 		// id and value are the payload's, so this is never authority: the
 		// gateway decides who may answer, and edits the message itself.
-		turn.GatewayPress = true
 		return turn, true
 	}
 	q := slackQuestion{channel: p.Channel.ID, thread: thread, ts: p.Message.TS, text: p.Message.Text,
@@ -610,6 +610,12 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 		author: p.User.ID, text: text, click: true, label: action.Text.Text, question: q})
 	s.mu.Unlock()
 	turn.Clicked = p.Message.TS
+	// The mark of a card held to its thread's newest report rides at the end
+	// of the choice's action id (slackChatNewestOnlySuffix). It is the
+	// payload's, so it is never authority: the gateway holds the click to
+	// the stricter rule, or to the rule of each click when the mark is
+	// absent (routeTurn).
+	turn.NewestOnly = strings.HasSuffix(action.ActionID, slackChatNewestOnlySuffix)
 	return turn, true
 }
 

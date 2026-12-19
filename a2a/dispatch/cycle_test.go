@@ -63,6 +63,7 @@ func chainPools(t *testing.T, b *bus, spawn map[string]child, work time.Duration
 // the other profile, the third waits in the queue. The children still run,
 // one at a time through the reserved slot, and every chain completes.
 func TestChildrenRunThroughTheChildReserve(t *testing.T) {
+	t.Parallel()
 	var pods []string
 	for _, p := range []string{"px", "py"} {
 		for i := 0; i < 4; i++ {
@@ -94,6 +95,7 @@ func TestChildrenRunThroughTheChildReserve(t *testing.T) {
 // names the stalled queue first, then the parents' and the child's deadlines
 // fail them, which frees the slots, and every task ends.
 func TestACrossChainCycleSurfaces(t *testing.T) {
+	t.Parallel()
 	var pods []string
 	for _, p := range []string{"px", "py"} {
 		for i := 0; i < 4; i++ {

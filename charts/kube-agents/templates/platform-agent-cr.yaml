@@ -30,10 +30,10 @@ metadata:
   {{- $_ := set $annotations $litellmPolicyKey "false" }}
   {{- end }}
   {{- $collectorNamespaceKey := "kubeagents.x-k8s.io/otlp-collector-namespace" }}
-  {{- with .Values.telemetry.collectorNamespace }}
+  {{- with (.Values.telemetry | default dict).collectorNamespace }}
   {{- with get $annotations $collectorNamespaceKey }}
-  {{- if ne (toString .) $.Values.telemetry.collectorNamespace }}
-  {{- fail (printf "platformAgent.annotations[%q]=%q contradicts telemetry.collectorNamespace=%q. Set telemetry.collectorNamespace alone; the chart stamps the annotation from it." $collectorNamespaceKey (toString .) $.Values.telemetry.collectorNamespace) }}
+  {{- if ne (toString .) ($.Values.telemetry | default dict).collectorNamespace }}
+  {{- fail (printf "platformAgent.annotations[%q]=%q contradicts telemetry.collectorNamespace=%q. Set telemetry.collectorNamespace alone; the chart stamps the annotation from it." $collectorNamespaceKey (toString .) ($.Values.telemetry | default dict).collectorNamespace) }}
   {{- end }}
   {{- end }}
   {{- $_ := set $annotations $collectorNamespaceKey . }}
@@ -1053,6 +1053,12 @@ spec:
     {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.security.disallowSecretsRead" "path" (list "security") "field" "disallowSecretsRead") }}
     disallowSecretsRead: {{ .Values.platformAgent.security.disallowSecretsRead }}
     {{- end }}
+    {{- /* The per-tier identity switch (#9522): rendered only when Enabled, so a
+    default render carries no field. */}}
+    {{- if eq (.Values.platformAgent.security.tierIdentity | default "Disabled" | toString) "Enabled" }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.security.tierIdentity" "path" (list "security") "field" "tierIdentity") }}
+    tierIdentity: Enabled
+    {{- end }}
   {{- /*
     Rendered whenever the install carries the value, empty lists included, and never
     through compactFields or `with`, which would drop an emptied block: the reconcile
@@ -1103,9 +1109,9 @@ spec:
     a decision the chart made.
   */}}
   {{- $peopleSeenOff := eq (toString (.Values.platformAgent.telemetry | default dict).peopleSeen) "false" }}
-  {{- if or .Values.telemetry.otlpEndpoint $peopleSeenOff }}
+  {{- if or (.Values.telemetry | default dict).otlpEndpoint $peopleSeenOff }}
   telemetry:
-    {{- with .Values.telemetry.otlpEndpoint }}
+    {{- with (.Values.telemetry | default dict).otlpEndpoint }}
     otlpEndpoint: {{ . | quote }}
     {{- end }}
     {{- if $peopleSeenOff }}
@@ -1152,6 +1158,33 @@ spec:
   {{- end }}
   {{- if hasKey . "destinations" }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.destinations" "path" (list "schedules") "field" "destinations") }}
+  {{- end }}
+  {{- if hasKey . "unattendedWrites" }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.unattendedWrites" "path" (list "schedules") "field" "unattendedWrites") }}
+  {{- /*
+  repositories of an entry is newer than the list. A CRD that has the list
+  and not the key would prune it and leave the entry with no repository,
+  with nothing to say so. The shared guard reads no key of a list item, so
+  this one reads the installed CRD itself. `lookup` sees nothing under
+  `helm template`.
+  */}}
+  {{- $withRepositories := false }}
+  {{- range .unattendedWrites }}
+  {{- if and (kindIs "map" .) (hasKey . "repositories") }}
+  {{- $withRepositories = true }}
+  {{- end }}
+  {{- end }}
+  {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
+  {{- if and $withRepositories $crd }}
+  {{- range $crd.spec.versions }}
+  {{- if and .storage (not (hasKey (dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "schedules" "properties" "unattendedWrites" "items" "properties" (dict) .) "repositories")) }}
+  {{- fail "platformAgent.schedules.unattendedWrites[].repositories needs a PlatformAgent CRD that has the field, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/)" }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
+  {{- if hasKey . "hermesCron" }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.hermesCron" "path" (list "schedules") "field" "hermesCron") }}
   {{- end }}
   schedules:
     {{- toYaml . | nindent 4 }}

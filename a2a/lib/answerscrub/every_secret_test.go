@@ -183,6 +183,7 @@ func compact(t *testing.T, s string) string {
 // A Secret printed after a long log, past the shape scan's first part of the
 // text, is still read.
 func TestASecretAfterALongLogIsRead(t *testing.T) {
+	largeInput(t)
 	one := secretJSON(t, "Opaque", map[string]string{"password": synthEveryC})
 	stdout := strings.Repeat("a log line with nothing in it\n", (toolResultScanCap/30)+1000) + one
 	var s Seen
@@ -196,6 +197,7 @@ func TestASecretAfterALongLogIsRead(t *testing.T) {
 // budget the text's shape rules read it with: a credential line after a
 // large value is still caught.
 func TestEmbeddedValuesLeaveTheTextsScanBudget(t *testing.T) {
+	largeInput(t)
 	big, err := json.Marshal(map[string]any{"kind": "ConfigMap", "data": map[string]string{"blob": strings.Repeat("x ", toolResultScanCap/3)}})
 	if err != nil {
 		t.Fatal(err)
@@ -233,6 +235,7 @@ func TestOtherObjectsAfterALineAreNotReadAsSecrets(t *testing.T) {
 // Reading objects after other lines stays linear: many lines that open a
 // brace and decode to nothing, then a long one that never closes.
 func TestEmbeddedObjectsAreReadInLinearTime(t *testing.T) {
+	largeInput(t)
 	var bad strings.Builder
 	bad.WriteString("Secret listing\n")
 	for i := 0; i < 20000; i++ {
@@ -254,8 +257,8 @@ func TestEmbeddedObjectsAreReadInLinearTime(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			// The whole path runs too; a quadratic read fails the package's
-			// timeout. No wall-clock bound here: under -race on a loaded CI
-			// runner these take longer than any bound that would catch a
+			// timeout. No wall-clock bound here: on a loaded CI runner
+			// these can take longer than any bound that would catch a
 			// regression, and the byte count below is the deterministic check.
 			var s Seen
 			s.CollectToolResult(stdoutResult(t, text))

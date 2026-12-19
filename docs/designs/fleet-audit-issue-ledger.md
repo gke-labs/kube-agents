@@ -621,7 +621,8 @@ that names a repository not in `managed_repos` is ignored. So an install that ma
 repository (Terraform, applications) still sends the ledger issue and every fix to its GitOps
 repository, and a context repository is never the target. With several managed repositories and no
 `role: gitops`, the run takes the no-forge path with the reason and the fix (give one repository
-that role, or pass `--repo` for one run): the findings go to chat and the report store, and the
+that role, or pass `--repo` for one run; the upgrade retrospective gets only the first, because
+its SOP passes no `--repo`): the findings go to chat and the report store, and the
 harness never chooses among the repositories, nor may the agent.
 
 Before it publishes, `start` lists one open issue in the resolved repository through the broker and
@@ -1587,7 +1588,7 @@ applies correctly most of the time is a rule the harness should be applying.
 
 So `finish` computes it and returns `silent_ok` on both branches. It is `true` only when the run
 moved nothing an operator needs to hear about — nothing new, nothing resolved, nothing retired
-unread (§2), no new or changed coverage gap, no change in the set of noted objects (a scheduled
+unread (§2), no new or changed coverage gap, no change in the set of noted objects and set-aside keys (a scheduled
 run whose set differs from the last scheduled run's carries `noted_changed: true` and speaks; an
 unchanged noted object does not wake the channel), no
 held close, no remediation PR opened or closed, and, on a run that passed `--manifest-file`, no
@@ -1634,7 +1635,7 @@ it withheld, the held ids and the ids under _Not re-checked this run_, or for a 
 the body untouched, the ids that body still lists; with the ledger in the report store, the same ids
 as with a ledger, and no value when it held a ledger it could not read; with no forge, its findings,
 the held ids and the not-re-checked ids, which are the ids it stores as `current_ids`), its gaps (`scheduled_coverage_gaps`, §7.4), and the ids of its
-noted objects (`scheduled_noted_ids`). A scheduled run writes its own
+noted objects and its set-aside keys (`scheduled_noted_ids`). A scheduled run writes its own
 values there, and an on-demand run copies them from the record before it. A scheduled run whose
 published ids differ from `scheduled_published_ids` is not silent, also when its delta against
 the last run is zero: a finding that an on-demand run saw first, new or resolved, still reaches

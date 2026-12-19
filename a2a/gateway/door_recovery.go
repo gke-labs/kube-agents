@@ -63,7 +63,7 @@ func (d *A2ADoor) recoverTask(ctx context.Context, taskID, caller string) bool {
 	}
 	key, err := locate(ctx, taskID)
 	if err != nil {
-		d.log.Warn("the A2A door could not look up a task it doesn't hold", "taskId", taskID, "err", err)
+		d.log.Warn("the A2A door could not look up a task it doesn't hold", lib.LogKeyTask, taskID, "err", err)
 		return false
 	}
 	contextID, own := strings.CutPrefix(key, a2aConversationKey(caller, ""))
@@ -72,7 +72,7 @@ func (d *A2ADoor) recoverTask(ctx context.Context, taskID, caller string) bool {
 	}
 	st, err := probe(ctx, key, taskID)
 	if err != nil {
-		d.log.Warn("the A2A door could not read a task it doesn't hold", "taskId", taskID, "err", err)
+		d.log.Warn("the A2A door could not read a task it doesn't hold", lib.LogKeyTask, taskID, "err", err)
 		return false
 	}
 	// A task the gateway canceled ends canceled, whatever its executor

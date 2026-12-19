@@ -42,6 +42,7 @@ func drainOncall(ti *testInstall, ending bool) {
 // once: canceled tier-ended, the worker told to abandon it, the submission
 // tombstoned, and no breaker opened, since no worker was lost.
 func TestEndingADrainingTierEndsItsHeldTasks(t *testing.T) {
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	b, w, ti, d := tierEndInstall(t)
 	start := time.Now()
 	drainOncall(ti, true)
@@ -68,6 +69,7 @@ func TestEndingADrainingTierEndsItsHeldTasks(t *testing.T) {
 
 // A drain that is not being ended leaves the held task running to its end.
 func TestADrainNotEndedLeavesItsHeldTasksRunning(t *testing.T) {
+	t.Parallel()
 	b, _, ti, _ := tierEndInstall(t)
 	drainOncall(ti, false)
 	time.Sleep(time.Second) // several refreshes

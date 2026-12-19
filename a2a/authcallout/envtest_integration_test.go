@@ -326,6 +326,7 @@ func (h *liveHarness) editMap(t *testing.T, fn func(*IdentityMap)) {
 
 // DoD, with a token the cluster actually minted and actually validated.
 func TestLiveARealServiceAccountTokenGetsItsMappedGrants(t *testing.T) {
+	t.Parallel()
 	h := startLiveHarness(t)
 	nc, violations := h.connect(t, "provision", h.mintToken(t, provisionSAName, busAudience))
 
@@ -351,6 +352,7 @@ func TestLiveARealServiceAccountTokenGetsItsMappedGrants(t *testing.T) {
 // though the content is not: a field this package expects and the operator
 // stops rendering still fails, in the contract test next door.
 func TestLiveTwoServiceAccountsGetDifferentGrants(t *testing.T) {
+	t.Parallel()
 	h := startLiveHarness(t)
 
 	// The second identity: the same grants plus the heartbeat subject, keyed
@@ -403,6 +405,7 @@ func TestLiveTwoServiceAccountsGetDifferentGrants(t *testing.T) {
 // whoever it belongs to. This is the single assertion that says otherwise, and
 // until it ran against a real issuer it was circular.
 func TestLiveATokenForAnotherAudienceIsRefused(t *testing.T) {
+	t.Parallel()
 	h := startLiveHarness(t)
 
 	cases := []struct {
@@ -462,6 +465,7 @@ func TestLiveATokenForAnotherAudienceIsRefused(t *testing.T) {
 // A real, valid, correctly-audienced token for a ServiceAccount this deployment
 // has no entry for. The cluster vouches for it and the bus still refuses it.
 func TestLiveAnUnmappedServiceAccountIsRefused(t *testing.T) {
+	t.Parallel()
 	h := startLiveHarness(t)
 	token := h.mintToken(t, strangerSAName, busAudience)
 
@@ -477,6 +481,7 @@ func TestLiveAnUnmappedServiceAccountIsRefused(t *testing.T) {
 
 // The map version, read off the running callout rather than off the render.
 func TestLiveTheServedMapVersionIsObservable(t *testing.T) {
+	t.Parallel()
 	h := startLiveHarness(t)
 
 	resp, err := http.Get(h.status.URL + StatusPath)
@@ -523,6 +528,7 @@ func TestLiveTheServedMapVersionIsObservable(t *testing.T) {
 // clientset could not serve: a map edited in the API server reaches the callout,
 // and the grants a new connection receives change with it.
 func TestLiveAMapEditReachesTheCalloutAndChangesNewGrants(t *testing.T) {
+	t.Parallel()
 	h := startLiveHarness(t)
 	before := h.store.Version()
 
@@ -562,6 +568,7 @@ func TestLiveAMapEditReachesTheCalloutAndChangesNewGrants(t *testing.T) {
 // Measured against a real nats-server rather than a stub, because the claim is
 // about what the connection does, not about a boolean.
 func TestLiveReadinessFailsWhenTheCalloutIsDetachedFromTheBus(t *testing.T) {
+	t.Parallel()
 	h := startLiveHarness(t)
 
 	// Precondition, and the control: the same probe with the same map says

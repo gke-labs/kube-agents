@@ -26,12 +26,14 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -49,6 +51,7 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/busmigrate"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/controller"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/cronmigrate"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/kvcompact"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/memlimit"
 	agentwebhook "github.com/gke-labs/kube-agents/k8s-operator/internal/webhook"
@@ -113,6 +116,18 @@ func main() {
 			os.Exit(code)
 		case "bus-hash":
 			os.Exit(busmigrate.HashMain(os.Args[2:], os.Stderr))
+		case "cap-raise":
+			// The cap bucket's age raise (#8958), a one-shot Job.
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			code := busmigrate.CapRaiseMain(ctx, os.Args[2:], os.Stderr)
+			stop()
+			os.Exit(code)
+		case cronmigrate.Subcommand:
+			// The one-time import of hand-made Hermes cron jobs (#5624).
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			code := cronmigrate.Main(ctx, os.Args[2:], os.Stderr)
+			stop()
+			os.Exit(code)
 		case "kv-compact":
 			// The session-state compact's Job (#7600), on the same binary.
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -308,8 +323,23 @@ func main() {
 	// version guard compares it with OPERATOR_IMAGE when that is set
 	// (controller.SetRunningOperatorImage): an env var left behind by an
 	// image bump would otherwise derive the gateway and broker of an older
-	// release. Unread (off the cluster, or the GET failed), the guard refuses.
-	if runningImage := discoverOwnImage(mgr.GetAPIReader()); runningImage != "" {
+	// release. Unread (off the cluster, or the GET refused as Forbidden or
+	// NotFound), the guard refuses; a GET that keeps failing any other way
+	// through the startup wait exits the operator below.
+	runningImage, runningImageID, err := discoverOwnImage(mgr.GetAPIReader())
+	if err != nil {
+		// Read once, at start, for the operator's whole life: carrying on
+		// would render the shell staging scripts (and refuse run claims)
+		// until someone restarted it. Exiting hands the retry to the
+		// kubelet's restart backoff instead (#9370 review).
+		setupLog.Error(err, "Could not read the operator's own pod for the whole startup wait; exiting so the kubelet restarts the operator", "waited", ownDigestWait.String())
+		os.Exit(1)
+	}
+	// The stager's image: this one, by the digest the pod runs, so the copier
+	// staged pods run is this operator's (controller.SetStagerImage). Without
+	// a digest the render keeps the shell staging scripts.
+	controller.SetStagerImage(controller.StagerImageRef(runningImage, runningImageID))
+	if runningImage != "" {
 		controller.SetRunningOperatorImage(runningImage)
 		if os.Getenv(operatorImageEnv) == "" && os.Getenv(platformAgentImageEnv) == "" {
 			setupLog.Info("Auto-discovered operator container image from pod spec", "image", runningImage)
@@ -552,22 +582,84 @@ func main() {
 
 // discoverOwnImage is the image of this pod's manager container (or its only
 // container), read through the API from the pod named by HOSTNAME in the
-// service account's namespace, or "" when any of that can't be read.
-func discoverOwnImage(reader client.Reader) string {
+// service account's namespace. Off a cluster (no HOSTNAME or no service
+// account namespace) it is "" with no error; a pod read that still fails
+// when waitForOwnDigest's bound runs out is an error.
+func discoverOwnImage(reader client.Reader) (image, imageID string, err error) {
 	podName := os.Getenv(ownPodNameEnv)
-	nsBytes, err := os.ReadFile(serviceAccountNamespaceFile)
-	if err != nil || podName == "" {
-		return ""
+	nsBytes, readErr := os.ReadFile(serviceAccountNamespaceFile)
+	if readErr != nil || podName == "" {
+		return "", "", nil
 	}
-	var pod corev1.Pod
-	if err := reader.Get(context.Background(), types.NamespacedName{Namespace: strings.TrimSpace(string(nsBytes)), Name: podName}, &pod); err != nil {
-		setupLog.Info("Could not read the operator's own pod; the run claims switch stays refused", "error", err.Error())
-		return ""
+	key := types.NamespacedName{Namespace: strings.TrimSpace(string(nsBytes)), Name: podName}
+	read := func() (string, string, error) {
+		var pod corev1.Pod
+		if err := reader.Get(context.Background(), key, &pod); err != nil {
+			return "", "", err
+		}
+		image, imageID := ownContainerImage(&pod)
+		return image, imageID, nil
 	}
+	return waitForOwnDigest(read, ownDigestWait, time.Second)
+}
+
+// ownDigestWait bounds how long startup waits for the kubelet to report the
+// running digest. Under the liveness probe's window, so a slow report delays
+// the manager rather than restarting it.
+const ownDigestWait = 30 * time.Second
+
+// waitForOwnDigest reads the operator's own image and, while the read fails,
+// or its spec image carries no digest and the status has not reported one
+// yet, reads it again every interval until wait has passed. A read still
+// failing then is returned as the error: the caller exits rather than run
+// for its whole life on a startup read the API happened to fail. A read the
+// API answers Forbidden (RBAC without get on pods) or NotFound (HOSTNAME is
+// not the pod's name) won't come right on a restart, so it is not retried
+// and not an error: the operator runs as before this wait existed, with the
+// shell staging scripts and run claims refused, and says so. The kubelet writes a container's
+// imageID to the API after the container starts, so a first read can race
+// it; without the wait, a restart that lost the race would render the shell
+// staging scripts for that operator's whole life, and every staged pod would
+// roll each time a restart won or lost it (#9327).
+func waitForOwnDigest(read func() (string, string, error), wait, interval time.Duration) (image, imageID string, err error) {
+	deadline := time.Now().Add(wait)
+	for {
+		img, id, err := read()
+		switch {
+		case apierrors.IsForbidden(err) || apierrors.IsNotFound(err):
+			setupLog.Error(err, "Could not read the operator's own pod, and a restart won't change that: staging keeps the shell scripts, so an image without /bin/sh fails to stage, and the run claims switch stays refused. Give the operator's ServiceAccount get on its own pod (and check HOSTNAME is the pod's name), then restart it")
+			return "", "", nil
+		case err != nil && !time.Now().Before(deadline):
+			return "", "", err
+		case err != nil:
+			setupLog.Info("Could not read the operator's own pod; reading it again", "error", err.Error())
+		case img == "" || controller.StagerImageRef(img, id) != "":
+			return img, id, nil
+		case !time.Now().Before(deadline):
+			setupLog.Error(nil, "The operator's pod reports no image digest; staging keeps the shell scripts, so an image without /bin/sh cannot be staged until the operator restarts", "image", img, "waited", wait.String())
+			return img, id, nil
+		}
+		time.Sleep(interval)
+	}
+}
+
+// ownContainerImage is the manager container's spec image and the imageID
+// its status reports ("" until the kubelet has pulled it).
+func ownContainerImage(pod *corev1.Pod) (image, imageID string) {
+	var name string
 	for _, c := range pod.Spec.Containers {
 		if (c.Name == managerContainerName || len(pod.Spec.Containers) == 1) && c.Image != "" {
-			return c.Image
+			name, image = c.Name, c.Image
+			break
 		}
 	}
-	return ""
+	if image == "" {
+		return "", ""
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == name {
+			imageID = cs.ImageID
+		}
+	}
+	return image, imageID
 }

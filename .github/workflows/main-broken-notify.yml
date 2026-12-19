@@ -36,9 +36,9 @@ name: Notify on Broken Main
 # `Conformance` joined on 2026-12-08, after its `Security invariants` job went
 # red on main with no `ci:main-broken` issue filed (gke-labs/kube-agents#8676).
 # It has no `paths:` filter and reruns the whole suite on every push, so its
-# green is a statement about the tree. It joins ahead of becoming a required
-# context, as the agent-image Python sweep below did: a broken security
-# invariant on main is a break in the tree whether or not the queue gates on it.
+# green is a statement about the tree. It joined ahead of becoming a required
+# context, which its job did on 2026-12-15: a broken security invariant on
+# main is a break in the tree whether or not the queue gates on it.
 # Its `pip install` line (PyYAML and cryptography from a hashed lock)
 # carries the PyPI-outage risk accepted for
 # `Run Bench Harness Tests` below.
@@ -56,19 +56,12 @@ name: Notify on Broken Main
 # so a resolver outage during a push run would file an issue naming an
 # innocent commit; since the required join needs that job, the same outage
 # also holds the merge queue until a re-run. Accepted: the alternative is not
-# watching the suite that took thirteen hours to notice. `Run Python Unit Tests on the agent image's
-# Python` runs the same sweep again on `.agent-python-version`, the interpreter
-# inside the platform agent image, where the required job runs it on
-# `.python-version`. An issue from it is wanted, not tolerated: a suite that
-# passes on CI's Python and not on the one the agent executes is a break in
-# the tree, the job is unrequired only until it has earned the status, and this
-# watch is the one thing that reports its red on main. `Validate Repo
+# watching the suite that took thirteen hours to notice. `Validate Repo
 # Structure` has two required jobs -- `validate`, and `prompt-assets`, which
 # reports the `Agent instructions cite assets that exist` context -- and one
-# that is not, `terraform-floor`. Its red on main is wanted for the same
-# reason as the agent-image sweep's: a root that no longer initialises, or a
-# composition that no longer plans, on the Terraform floor the installer
-# promises is a break in the tree.
+# that is not, `terraform-floor`. Its red on main is wanted anyway: a root
+# that no longer initialises, or a composition that no longer plans, on the
+# Terraform floor the installer promises is a break in the tree.
 #
 # `Prettier Check` is required and deliberately absent. It scopes itself to the
 # files the push changed, so its green says those files are formatted and
@@ -203,7 +196,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version-file: ".python-version"
 
       # The run id and nothing else. The script reads the conclusion, the
       # commit and the history back from the API rather than trusting the

@@ -30,6 +30,7 @@ import pathlib
 import re
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 import pool_pressure  # the holder map's keys, pinned against health's
@@ -336,6 +337,21 @@ class RepKinds(unittest.TestCase):
             if line.startswith("FIXTURE_DRIFT_LABEL = ")
         )
         self.assertEqual(health.FIXTURE_DRIFT_MARKER, f"({label}:")
+
+    def test_the_fixture_age_marker_is_the_bench_modules(self):
+        module = SCORER.parent / "fixture_age.py"
+        label = next(
+            line.split("=", 1)[1].strip().strip('"')
+            for line in module.read_text(encoding="utf-8").splitlines()
+            if line.startswith("FIXTURE_AGE_LABEL = ")
+        )
+        self.assertEqual(health.FIXTURE_AGE_MARKER, f"({label}:")
+
+    def test_reps_under_an_age_gate_are_neither_graded_nor_storms(self):
+        aged = {"result": "infra", "reason": "KUBE_AGENTS_INFRA_FAILURE: the record holds no scored run, so there is nothing to grade (fixture-age:idle-nodepool: available from day 7 (the seeded fleet on kube-agents-evals-7 is 3 day(s) old))"}
+        self.assertEqual(health.rep_kind(aged), "fixture")
+        r = health.Run({"build_id": "1", "pr": 1, "result": "SUCCESS", "tasks": [{"name": "x", "result": "infra", "reps": [dict(aged, n=i + 1) for i in range(3)]}]})
+        self.assertEqual((r.storm_reps, r.total_reps), (0, 3))
 
     def test_drifted_fixture_reps_are_neither_graded_nor_storms(self):
         drifted = {"result": "infra", "reason": "KUBE_AGENTS_INFRA_FAILURE: the record holds no scored run, so there is nothing to grade (fixture-drift:crashloop-workload: pod crashloop status.containerStatuses[*].lastState.terminated.reason any_eq OOMKilled: observed none)"}
@@ -3261,6 +3277,17 @@ class FixtureDrift(unittest.TestCase):
         # An unset channel on the same op is the stack's to restore: the re-apply advice.
         unset = self.judge(with_lines([['cluster currentMasterVersion not_ahead_of_channel: observed "1.34.12-gke.1011000"; release channel unset']]))["advice"]
         self.assertIn("re-applied", unset)
+        # Offered by no route, the pin step can clear it: the re-apply advice, with
+        # its condition. The line carries the reason a real scan appends.
+        no_route_line = 'cluster currentMasterVersion offered_off_channel: observed "1.35.8-gke.1975000", offered by no route at the location'
+        for line in (no_route_line, no_route_line + " (why: the case reads a master its channel dropped)"):
+            with self.subTest(line=line):
+                no_route = self.judge(with_lines([[line]]))["advice"]
+                self.assertIn("re-applied", no_route)
+                self.assertIn(health.ADVICE_FIXTURE_NO_ROUTE_APPENDED.format(roles=DRIFT_ROLE), no_route, "the re-apply clears it only when a patch to step to exists")
+                self.assertIn("validMasterVersions lists a newer patch", no_route, "the pin draws its step from the list GKE accepts for a master")
+                self.assertIn("no upper limit when REGULAR lists no patch of that minor", no_route)
+        self.assertNotIn("offered by no route", self.judge(with_lines([[DRIFT_DETAIL]]))["advice"])
 
     def test_the_same_role_on_the_same_project_two_scans_running_degrades(self):
         result = self.judge(scan(drifted={project(1): [DRIFT_ROLE]}, previous={project(1): [DRIFT_ROLE]}))
@@ -3508,6 +3535,20 @@ class PoolDrift(unittest.TestCase):
         self.assertNotIn("not your change", result["advice"])
         # The repair still travels with the incident: the pool is drifted.
         self.assertEqual(result["incident"]["repairs"][project(1)], {SILENT_FINDING: FINDING_REPAIR.format(project=project(1))})
+
+    def test_a_drift_ingress_finding_that_reds_the_nightly_says_so(self):
+        """A missing drift topic passes a lease but reds a nightly drift case
+        (lapis2002's review of #8859); a missing sink reds neither."""
+        topic, sink = "drift-ingress/topic/missing", "drift-ingress/sink/missing"
+        with mock.patch.dict(FINDING_CHECK, {topic: "drift_audit_ingress", sink: "drift_audit_ingress"}):
+            result = self.judge(pool_scan(drifted={project(i): [topic] for i in (1, 2, 3)}))
+            self.assertTrue(result["advice"].startswith(f"No run reds from {topic}"), result["advice"])
+            self.assertTrue(
+                result["advice"].endswith(f" A nightly drift case on a project with {topic} does red: it publishes to the drift topic and reads its subscription itself."),
+                result["advice"],
+            )
+            result = self.judge(pool_scan(drifted={project(i): [sink] for i in (1, 2, 3)}))
+            self.assertNotIn("nightly drift case", result["advice"])
 
     def test_a_finding_that_reds_runs_beside_one_that_does_not_keeps_the_403_advice_on_its_own_projects(self):
         drifted = {project(1): [FINDING, SILENT_FINDING], project(2): [FINDING], project(3): [FINDING]}
@@ -3887,6 +3928,116 @@ class StoredIdsNoteTest(unittest.TestCase):
         source = (pathlib.Path(__file__).resolve().parents[1] / "bench" / "kube_agents_bench" / "verifiers.py").read_text(encoding="utf-8")
         self.assertIn('" (its finding ids: ', source)
         self.assertIn('" (its document holds no finding)"', source)
+
+
+class StormFromHarnessTextTest(unittest.TestCase):
+    """#9554: in a graded reason, the report and ledger verifiers' expectation lists and the check names are not read for storm wording."""
+
+    P = "VerificationCorrectness=0.0 (floor 1.0) -- "
+    GITOPS = P + "triage-names-the-drifted-key: required phrases absent from the report: ['rate-limit-per-minute']"
+    LEASE = (
+        P + "the-ledger-names-the-storm: required phrases absent from no finding of check "
+        "'apiserver-429-rate-limit' in evals-36-infra#12: ['rate-limit-per-minute']"
+    )
+
+    def kind(self, reason):
+        return health.rep_kind({"result": "fail", "reason": reason})
+
+    def test_a_miss_on_a_case_that_expects_rate_limit_wording_is_a_fail(self):
+        for reason in (self.GITOPS, self.LEASE, self.P + "c: required phrases absent from the body of evals#1: ['http 429']"):
+            self.assertEqual(self.kind(reason), "fail", reason)
+
+    def test_an_echo_of_the_agents_own_reply_is_still_read(self):
+        """What the gateway would post is the agent's output, even when it holds a label-like phrase."""
+        for echo in (
+            "reply-gate: the gateway would post the reply: 'Model call failed: HTTP 429 RESOURCE_EXHAUSTED'",
+            "r: the gateway would post the reply: \"x (required phrases absent from the report: ['x']) HTTP 429\"",
+            "r: the gateway would post the reply: 'a; required phrases absent from the report: [\"rate limit hit\"]'",
+        ):
+            self.assertEqual(self.kind(self.P + echo), "storm", echo)
+
+    def test_an_expectation_a_trim_cut_off_is_dropped_to_the_end(self):
+        for cut in (128, len(self.GITOPS) - 3, len(self.LEASE) - 3):
+            reason = (self.GITOPS if cut < len(self.GITOPS) else self.LEASE)[:cut]
+            self.assertEqual(self.kind(reason), "fail", reason)
+
+    def test_a_list_element_with_an_apostrophe_is_read_as_python_writes_it(self):
+        mixed = self.P + "triage: required phrases absent from the report: [\"the agent's key\", 'rate-limit-per-minute']"
+        self.assertEqual(self.kind(mixed), "fail")
+
+    def test_prose_apostrophes_do_not_hide_unquoted_storm_wording(self):
+        prose = self.P + "a: the agent's reply was empty; b: the model call answered HTTP 429; c: it didn't name the key"
+        self.assertEqual(self.kind(prose), "storm")
+
+    def test_a_dropped_list_does_not_take_the_next_clause_with_it(self):
+        nested = self.P + "a: required phrases absent from the report: [\"result of check 'xx'\"]; b: HTTP 429 RESOURCE_EXHAUSTED"
+        self.assertEqual(self.kind(nested), "storm")
+
+    def test_a_check_name_is_what_the_case_wrote(self):
+        self.assertEqual(self.kind(self.P + "reply-names-the-rate-limit: required phrases absent from the report: ['x']"), "fail")
+
+    def test_a_known_label_whose_list_does_not_parse_stays_visible_and_is_counted(self):
+        for broken in ("[rate-limit]", "[{[]}]"):
+            before = health.EXPECTATION_PARSE_FAILURES["count"]
+            reason = self.P + "t: required phrases absent from the report: " + broken
+            self.assertEqual(self.kind(reason), "storm" if "rate" in broken else "fail", reason)
+            self.assertEqual(health.EXPECTATION_PARSE_FAILURES["count"], before + 1)
+
+    def test_a_prose_apostrophe_does_not_open_a_literal(self):
+        """A ledger surface's possessive, and an earlier clause's `agent's`, are prose."""
+        for reason in (
+            self.P + "l: required phrases absent from the 3 finding id(s) in evals#1's audit block: ['apiserver-429-rate-limit.seeded-a']",
+            self.P + "a: the agent's reply was empty; triage: required phrases absent from the report: ['rate-limit-per-minute']",
+        ):
+            self.assertEqual(self.kind(reason), "fail", reason)
+
+    def test_a_token_after_a_verifiers_own_join_is_not_a_check_name(self):
+        """Only a lowercase case-entry name is dropped; harness wording that looks like `TOKEN: ` stays."""
+        self.assertEqual(self.kind(self.P + "reply-gate: reply failed check; RESOURCE_EXHAUSTED: model quota exceeded"), "storm")
+
+    def test_a_check_name_a_trim_cut_before_its_colon_is_dropped(self):
+        whole = self.P + "c1: required phrases absent from the report: ['0123456789']; apiserver-429-rate-limit: required phrases absent from the report: ['x']"
+        self.assertEqual(self.kind(whole), "fail")
+        for cut in (128, 129, 130):
+            self.assertEqual(self.kind(whole[:cut]), "fail", whole[:cut][-30:])
+
+    def test_an_ungraded_reason_is_read_whole(self):
+        harness = "the agent's model call hit 'rate limit' (HTTP 429) before it answered"
+        self.assertEqual(self.kind(harness), "storm")
+
+
+
+class CaseSpanTest(unittest.TestCase):
+    """The adjudicator reads the case spans the collector recorded, as the run page does (#9885)."""
+
+    GRADED = "VerificationCorrectness=0.5 (floor 1.0) -- "
+
+    def test_a_marked_storm_worded_expectation_is_a_fail_and_the_agents_storm_still_a_storm(self):
+        case = f"{self.GRADED}cap: required phrases absent from the report: ['http 429 seen']"
+        spans = [[len(self.GRADED), len(self.GRADED) + 3], [len(case) - len("['http 429 seen']"), len(case)]]
+        self.assertEqual(health.rep_kind({"result": "fail", "reason": case, "case_spans": spans}), "fail")
+        agent = f"{self.GRADED}reply: the gateway would post the reply: 'http 429'"
+        self.assertEqual(health.rep_kind({"result": "fail", "reason": agent, "case_spans": [[len(self.GRADED), len(self.GRADED) + 5]]}), "storm")
+
+    def test_only_the_spans_keep_a_marked_storm_phrase_out_of_the_storm_read(self):
+        # Wording no label parsing knows: only the span hides the case's phrase, so a
+        # health that ignored the spans would read a storm where the run page reads a fail.
+        reason = f"{self.GRADED}cap: the reply did not name the expected cause: 'http 429 from the node pool'"
+        start = reason.index("'http")
+        rep = {"result": "fail", "reason": reason, "case_spans": [[start, len(reason)]]}
+        self.assertEqual(health.rep_kind(rep), "fail")
+        self.assertEqual(classify.rep_kind(rep), "fail")
+        self.assertEqual(health.rep_kind({"result": "fail", "reason": reason}), "storm", "without the span it is the storm wording it reads as")
+
+    def test_a_trimmed_fixture_keeps_the_spans_inside_its_cut(self):
+        reason = "x" * 120 + "['rate-limit']"
+        rep = health._trimmed_rep({"result": "fail", "reason": reason, "case_spans": [[0, 3], [120, len(reason)], [200, 210]]})
+        self.assertEqual(rep["reason"], reason[: health.TRIM_REASON_CHARS])
+        self.assertEqual(rep["case_spans"], [[0, 3], [120, health.TRIM_REASON_CHARS]])
+        self.assertNotIn("case_spans", health._trimmed_rep({"result": "fail", "reason": "plain"}))
+        for junk in (["x"], [[1]], [[1, 2, 3]], [None], 5, "ab", None):
+            self.assertNotIn("case_spans", health._trimmed_rep({"result": "fail", "reason": "plain text", "case_spans": junk}), junk)
+            self.assertEqual(health.rep_kind({"result": "fail", "reason": "plain text", "case_spans": junk}), "fail", junk)
 
 
 if __name__ == "__main__":

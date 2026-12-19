@@ -422,19 +422,15 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		// The clicker's user name travels beside the email, for the line a
 		// refused answer tells them alone (InboundMessage.Viewer), as a
 		// Stop press's does (gchat_stop.go).
-		viewer := click.User.Name
-		if !strings.HasPrefix(viewer, gchatUsersToken) {
-			viewer = ""
-		}
 		return InboundMessage{
-			Conversation: bound,
-			Kind:         kind,
-			AuthorID:     click.User.Email,
-			MessageID:    id,
-			Text:         reply,
-			Click:        true,
-			GatewayPress: true,
-			Viewer:       viewer,
+			Conversation:   bound,
+			Kind:           kind,
+			AuthorID:       click.User.Email,
+			MessageID:      id,
+			Text:           reply,
+			Click:          true,
+			GatewayPressOn: ev.Message.Name,
+			Viewer:         gatewayPressViewer(click.User.Name),
 		}, ""
 	}
 	if ux.answered[ev.Message.Name] {
@@ -482,7 +478,23 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		Text:         reply,
 		Click:        true,
 		Clicked:      ev.Message.Name,
+		// The mark of a card held to its thread's newest report is one of
+		// the clicked button's parameters (gchatChatParamNewestOnly), in
+		// either wire layout. The parameters are the event's, so this is
+		// never authority: the gateway holds the click to the stricter rule,
+		// or to the rule of each click when the mark is absent (routeTurn).
+		NewestOnly: click.Parameters[gchatChatParamNewestOnly] == gchatChatParamNewestOnlyValue,
 	}, ""
+}
+
+// gatewayPressViewer is a gateway-owned press's clicker as Chat addresses a
+// private message (InboundMessage.Viewer), as the Stop press reads it: a
+// name that is not a user's is no viewer.
+func gatewayPressViewer(name string) string {
+	if !strings.HasPrefix(name, gchatUsersToken) {
+		return ""
+	}
+	return name
 }
 
 // clickConversationLocked is the conversation a click on ev's message binds

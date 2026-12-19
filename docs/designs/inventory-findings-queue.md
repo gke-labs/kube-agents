@@ -756,6 +756,12 @@ gets the same treatment, for two reasons that are not stylistic:
 | `POST /v1/findings/{id}/verified`                | the daily job                     | the three-outcome result of §7.4, with what was observed                               |
 | `GET`/`PUT /v1/findings/publication/{publisher}` | any publisher                     | read and write that publisher's row in `queue_publications` (§3.1)                     |
 
+A caller can hold the three endpoints that name an id to one source with `?source=<source>`. A row
+of another source is then answered as a row that is not there. A decision reaches the rows of that
+source alone, and its answer names no row of another source
+([the state homes design](platform-as-profile-state-homes.md#questions), question 5). A call that
+names no source is not held.
+
 **What `/ranked` means by "open", and what order it returns.** Open is `queued`, `surfaced`, and
 `accepted`; a `snoozed` row rejoins them when the nudge's next run expires its lapsed `snoozed_until`
 (§3.2), which is a stored transition rather than a predicate the query evaluates — otherwise the

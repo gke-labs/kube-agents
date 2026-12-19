@@ -26,6 +26,7 @@ import (
 const fixturePath = "testdata/rendered-identity-map.json"
 
 func TestTheOperatorsRenderedMapParses(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(fixturePath)
 	if err != nil {
 		t.Fatalf("reading the operator's rendered map: %v", err)
@@ -56,13 +57,15 @@ func TestTheOperatorsRenderedMapParses(t *testing.T) {
 	// retired), and the capability verifier Deployment. Each has a rendered
 	// workload that mounts an a2a-bus token.
 	//
-	// The Hermes bridge sidecar is deliberately NOT here and cannot be. The
-	// callout keys on the username TokenReview returns, which names a
-	// ServiceAccount; the sidecar shares the agent pod's ServiceAccount, so a
-	// token would resolve it to the `agent` entry below and hand each of them
-	// the union of the two grant sets — `worker` reborn under a new name. The
-	// bridge stays a static principal for that reason, and the static-residue
-	// check below is what holds it there.
+	// The Hermes bridge sidecar is deliberately NOT here. The callout keys on
+	// the ServiceAccount TokenReview returns and the token's audience; the
+	// sidecar shares the agent pod's ServiceAccount, so a token for the bus
+	// audience would resolve it to the `agent` entry below and hand each of
+	// them the union of the two grant sets — `worker` reborn under a new
+	// name. A principal of its own would need an audience projected into the
+	// sidecar alone, which nothing renders for it. The bridge stays a static
+	// principal for that reason, and the static-residue check below is what
+	// holds it there.
 	//
 	// `verifier` is the one entry here whose grants include a read that no
 	// other principal on the bus holds, so its arrival or departure from this
@@ -78,16 +81,16 @@ func TestTheOperatorsRenderedMapParses(t *testing.T) {
 	//
 	// `kv-compact`, the hourly session-state compact Job: the one principal
 	// holding a purge, on that one bucket.
-	// `session-revocations` is the credential broker's one bus identity,
+	// `broker` is the credential broker's one bus identity,
 	// keyed on the broker's ServiceAccount: its revocation process
 	// subscribes to session turn ends, and the schedule relay publishes on
 	// credential.schedule.ask.* and reads credential.schedule.reply.>
-	// (TestOnlyTheGatewayReachesTheSessionRevocationsPrincipal,
+	// (TestOnlyTheGatewayReachesTheBrokerPrincipal,
 	// TestTheBrokerAsksTheGatewayOnTheScheduleSubjectAlone).
 	// `web-console` is the web console server's (#9208), keyed on the console
 	// pod's ServiceAccount, in CONSOLE: a console turn, a read request to the
 	// gateway and its own inbox, and no read of the bus.
-	want := map[string]bool{"provision": true, "kv-compact": true, "session": true, "agent": true, "verifier": true, "dispatcher": true, "gateway": true, "session-revocations": true, "web-console": true}
+	want := map[string]bool{"provision": true, "kv-compact": true, "session": true, "agent": true, "verifier": true, "dispatcher": true, "gateway": true, "broker": true, "web-console": true}
 	for _, id := range m.Identities {
 		if !want[id.User] {
 			t.Errorf("the operator renders a principal this package did not expect: %q", id.User)
@@ -115,6 +118,7 @@ func TestTheOperatorsRenderedMapParses(t *testing.T) {
 // actually looks up — the TokenReview username — and must carry the inbox grant
 // its client will set a prefix for.
 func TestEveryRenderedPrincipalIsUsable(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(fixturePath)
 	if err != nil {
 		t.Fatalf("reading the operator's rendered map: %v", err)
@@ -125,7 +129,7 @@ func TestEveryRenderedPrincipalIsUsable(t *testing.T) {
 	}
 
 	for _, id := range m.Identities {
-		found, ok := m.Lookup(id.ServiceAccount)
+		found, ok := m.Lookup(id.ServiceAccount, "")
 		if !ok {
 			t.Errorf("%q does not resolve by its own ServiceAccount %q", id.User, id.ServiceAccount)
 			continue
@@ -166,7 +170,7 @@ func TestEveryRenderedPrincipalIsUsable(t *testing.T) {
 			continue
 		}
 
-		if id.User == "session-revocations" {
+		if id.User == "broker" {
 			// The broker's one identity holds no inbox: the revocation
 			// process reads the turn-end subject, and the schedule relay
 			// asks on lib.ScheduleAskWildcard and reads the gateway's answer
@@ -190,6 +194,7 @@ func TestEveryRenderedPrincipalIsUsable(t *testing.T) {
 // implement is refused wholesale at parse — correct, and it takes the whole bus
 // dark to new connections, so it is worth failing in CI instead.
 func TestEveryRenderedNarrowingIsOneThisCalloutImplements(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(fixturePath)
 	if err != nil {
 		t.Fatalf("reading the operator's rendered map: %v", err)
@@ -228,6 +233,7 @@ func contains(list []string, want string) bool {
 // callout grants carry deny lists at all; an entry that lost it would mint a
 // gateway able to create over, or delete, the relay it binds.
 func TestTheGatewaysTokenEntryKeepsItsDurableDeny(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(fixturePath)
 	if err != nil {
 		t.Fatal(err)

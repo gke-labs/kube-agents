@@ -18,6 +18,11 @@
 //
 // The Hermes bridge and the worker adapter both lay out their answers with
 // it, so a chat user reads the same structure from either executor.
+//
+// The package also holds the card of an alert run's triage report
+// (FromTriage, triage.go): a port of the Python side that lays out a
+// built-in alert's triage, with bounds on what becomes a button
+// (docs/designs/alert-route-chat-cards.md). No executor calls FromTriage.
 package chatanswer
 
 import (
@@ -125,7 +130,16 @@ func answerChat(answer string) (chatmsg.Message, bool) {
 	// characters go first (chatmsg.ButtonText), so the label shows what a
 	// click sends and the command check reads that.
 	step = strings.Join(strings.Fields(chatmsg.ButtonText(step)), " ")
-	if step != "" && !chattext.IsCommand(step) {
+	switch {
+	case step == "" || chattext.IsCommand(step):
+	case chattext.IsOptionReply(step):
+		// A step that reads as a fixed option reply is no button either: a
+		// click on it would arrive as a click on an incident option, which
+		// the gateway reads against the report of the clicked message, and
+		// an answer is no report. It is said in words, as a step too long
+		// for a button is: typed, it is a reply to this answer.
+		refused = step
+	default:
 		msg.Choices = []chatmsg.Choice{{Text: step, Next: true}}
 	}
 	if refused = strings.Join(strings.Fields(chatmsg.ButtonText(refused)), " "); refused != "" && !chattext.IsCommand(refused) {
@@ -155,7 +169,10 @@ func offerChat(msg chatmsg.Message, rest string) (chatmsg.Message, bool) {
 	}
 	for _, option := range offer.options {
 		text := clipRunes(strings.Join(strings.Fields(chatmsg.ButtonText(option.label)), " "), buttonTextMax)
-		if text == "" || chattext.IsCommand(text) {
+		// A label that reads as a fixed option reply is no button, for the
+		// reason answerChat gives for such a step, so the offer keeps the
+		// plain layout, as for a command.
+		if text == "" || chattext.IsCommand(text) || chattext.IsOptionReply(text) {
 			return chatmsg.Message{}, false
 		}
 		msg.Choices = append(msg.Choices, chatmsg.Choice{Text: text, Primary: option.primary})

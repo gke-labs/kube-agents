@@ -297,6 +297,7 @@ func TestSeenSecrets_ACutSecretWithAnOwnerReferenceIsRead(t *testing.T) {
 // A Secret list larger than the shape rules' scan cap is parsed whole, so
 // a value past the cap is tracked.
 func TestSeenSecrets_ASecretListOverTheScanCapIsReadWhole(t *testing.T) {
+	largeInput(t)
 	const value = "synthetic-past-cap-0013"
 	filler := strings.Repeat("A", toolResultScanCap+1024)
 	list, err := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "List", "items": []any{
@@ -695,6 +696,7 @@ func TestSeenSecrets_AnEnvValueWithATrailingEscapedBreakIsStillPaired(t *testing
 // whose other keys sort between name and value is still paired, and a long
 // one-line result is scanned in linear time.
 func TestSeenSecrets_JSONPairingKeepsKeyOrderAndScalesLinearly(t *testing.T) {
+	largeInput(t)
 	var s Seen
 	s.CollectToolResult(terminalResult(t, `{"env":[{"name":"DB_PASSWORD","value":"`+synthSecretPlain+`","type":"literal"}],"note":"a\nb"}`))
 	if !s.Has(synthSecretPlain) {
@@ -708,7 +710,7 @@ func TestSeenSecrets_JSONPairingKeepsKeyOrderAndScalesLinearly(t *testing.T) {
 	start := time.Now()
 	var big Seen
 	big.CollectToolResult(terminalResult(t, string(b)+"\nnote: done"))
-	// Linear is a second or two even under -race; the quadratic scan this
+	// Linear is a second or two; the quadratic scan this
 	// guards against took 7s on a quarter of this input without -race.
 	if d := time.Since(start); d > 30*time.Second {
 		t.Errorf("a %d-byte one-line result took %v", len(b), d)

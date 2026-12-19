@@ -462,6 +462,54 @@ func TestCardsSettleTheAsk(t *testing.T) {
 
 func ptr(s string) *string { return &s }
 
+// The terminal's cards mark goes out only where the cards settle the ask
+// (cardsSettleTheAsk). A session's delegated child that waits on its cards
+// clears cardsFiled when a turn starts, so on its terminal a card an earlier
+// turn left running shows only as cardsCarried (#9132). On Google Chat, where
+// no card post carries the settle (nor on Teams or the console, nor on Slack
+// with the flag off), such a child must get no mark, or the ask stays marked
+// with nothing to clear it (#9156). The Slack row, with the flag on, is the
+// control: the same run there keeps its ask.
+func TestCardsMarkOnlyWhereTheCardsSettleTheAsk(t *testing.T) {
+	const via = `"via": {"taskId": "task-parent", "session": "session-abc", "waitCards": true}`
+	for _, tc := range []struct {
+		name, conversation, flag string
+		wantMark                 bool
+	}{
+		{"slack, flag on", "slack:C1/1.2", "1", true},
+		{"slack, flag off", "slack:C1/1.2", "false", false},
+		{"google chat, flag on", "gchat:spaces/A/threads/B", "1", false},
+		{"teams, flag on", "teams:19:chan@thread.tacv2;messageid=1", "1", false},
+		{"console, flag on", "console:task-parent", "1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(slackUXEnv, tc.flag)
+			origin := slackOrigin(t, "which clusters have pods restarting right now?")
+			origin.Authority = json.RawMessage(fmt.Sprintf(`{"audience": {"conversation": %q}, %s}`, tc.conversation, via))
+			if !isDelegatedChild(origin) {
+				t.Fatal("the fixture is not a delegated child; its via no longer reads as the gateway's")
+			}
+			run := &taskRun{origin: origin}
+			run.routeRecorded.Store(true)
+			run.cardsCarried.Store(true)
+			run.act.Store(newActivityState(false))
+			part, ok := cardsMark(run, lib.StateCompleted)
+			if ok != tc.wantMark {
+				t.Fatalf("cardsMark = %s, %v; want a mark: %v", part.Data, ok, tc.wantMark)
+			}
+			if ok {
+				var chat map[string]any
+				if err := json.Unmarshal(part.Data, &chat); err != nil {
+					t.Fatalf("mark part: %v", err)
+				}
+				if m, _ := chat["mark"].(map[string]any); m["ask"] != askFleet {
+					t.Errorf("mark part = %v, want ask %q", chat, askFleet)
+				}
+			}
+		})
+	}
+}
+
 // A turn that files a card ends at its acknowledgement unless it came from
 // the console, MCP or the A2A door, or is a delegated child (#8909): neither a chat turn whose route the store
 // refused nor a turn with no chat conversation (the eval inject lane) holds

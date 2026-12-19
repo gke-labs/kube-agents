@@ -45,7 +45,8 @@ a **harness**, with the model chosen through LiteLLM (`harness.model`). Models g
 LiteLLM only (#2922).
 
 **Harness-agnostic.** Nothing may require one harness's specific functionality. Claude Code
-is the design center. Antigravity is the alternative and has to keep working.
+is the design center. Antigravity is experimental and internal only, off unless its
+existing gates are set.
 
 ### Persona format
 
@@ -65,8 +66,8 @@ mcp.yaml                MCP servers the persona needs, by reference to brokered 
 A thin **adapter** per harness runs at task start, in the worker, and writes that harness's
 own configuration into a **per-task configuration directory outside the task's workspace**, so
 the agent, which can write its working directory, can't change the configuration it runs
-under. Claude Code and Antigravity get the first
-two adapters. An adapter only maps: anything a harness can't express is dropped with a
+under. Antigravity, which is experimental and internal only, has no
+adapter. An adapter only maps: anything a harness can't express is dropped with a
 warning, never a hard failure, so no persona can depend on one harness's feature. Task
 parameters (for example the target cluster) reach the agent as a preamble the dispatcher
 renders into the first message, so the persona stays static and harness-neutral.
@@ -89,7 +90,7 @@ changes nothing that outlives the task.
 built on the standard harness. But tools baked into a harness image have to be rebuilt for
 every harness. So `AgentProfile` has a **`tools`** list of OCI images (shipped in #3694; the
 field's doc comment is authoritative): each is mounted read-only at `/opt/tools/<name>` with
-its `bin/` on `PATH` in list order, so one tools image serves every harness, and
+its `bin/` at the end of `PATH` in list order, so one tools image serves every harness, and
 `harness.image` stays the escape hatch. Where image volumes aren't available (Autopilot, or
 Kubernetes below 1.35), tools are staged by an init container. The requirement this spec adds
 for warm pools: the staged copy is read-only to the worker and re-staged whenever the
