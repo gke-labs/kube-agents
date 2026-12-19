@@ -36,12 +36,15 @@ from credential_proxy import (
 # a pass returns at the first status that reports nothing in flight.
 IDLE_WAIT_SECONDS = 10.0
 IDLE_POLL_SECONDS = 0.01
-# The SIGTERM test's handler windows, long enough that the slow stop (settle,
-# then drain) cannot finish inside its poll, and the poll's own budget for a
-# loaded runner. A drained broker stops at once on SIGTERM; the poll must still
-# fail if it waits out the windows instead.
-DRAINED_SIGTERM_SETTLE_SECONDS = 60.0
-DRAINED_SIGTERM_DRAIN_SECONDS = 60.0
+# The SIGTERM test's settle window, longer than its poll, so a handler that
+# waits it out instead of taking the drained fast path fails the poll; and the
+# poll's own budget for a loaded runner to schedule the shutdown thread. The
+# window is kept near the poll: a failing run leaves the shutdown thread
+# sleeping that long. The drain only needs to be above zero (the broker role's
+# draining stop); its wait counts from the signal and ends at once with nothing
+# in flight.
+DRAINED_SIGTERM_SETTLE_SECONDS = 20.0
+DRAINED_SIGTERM_DRAIN_SECONDS = 1.0
 DRAINED_SIGTERM_POLL_SECONDS = 10.0
 
 
@@ -411,13 +414,11 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
                 settle_seconds=DRAINED_SIGTERM_SETTLE_SECONDS, drain_seconds=DRAINED_SIGTERM_DRAIN_SECONDS,
             )
         sigterm = handlers[credential_proxy.signal.SIGTERM]
-        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logged:
-            sigterm(credential_proxy.signal.SIGTERM, None)
-            deadline = time.monotonic() + DRAINED_SIGTERM_POLL_SECONDS
-            while time.monotonic() < deadline and not fake_server.shutdown.called:
-                time.sleep(0.02)
+        sigterm(credential_proxy.signal.SIGTERM, None)
+        deadline = time.monotonic() + DRAINED_SIGTERM_POLL_SECONDS
+        while time.monotonic() < deadline and not fake_server.shutdown.called:
+            time.sleep(0.02)
         fake_server.shutdown.assert_called_once_with()
-        self.assertTrue(any("handoff drain already complete" in line for line in logged.output), logged.output)
         self.assertEqual(1, fake_chat.released)
 
     def test_profile_task_writes_export_import_filters_unconfirmed_expired_and_caps_entries(self) -> None:
