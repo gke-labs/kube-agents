@@ -1,0 +1,199 @@
+{
+  "comment": "managed_repos lists that hold an element the operator's entry parser refuses, or padding or spacing it must keep, beside an entry for github https://github.com/test-org/ctx, which the spec declares with role context on a github.com install. stored is the list as the reconcile reads it, after is what the removal writes back, removed holds the positions the removed entries had in stored, and keysAfter is what the credential broker's write gate reads from after. Read by k8s-operator/internal/controller/platformagent_managed_repos_declared_test.go against managedReposWithoutDeclaredContext and by agents/platform/scripts/test_gitops_workspace.py against _parse_repos_json and _repository_keys: the broker reads the declared repository as managed in stored, and no longer in after.",
+  "declared": {
+    "type": "github",
+    "url": "https://github.com/test-org/ctx"
+  },
+  "declaredKey": "github:github.com/test-org/ctx",
+  "cases": [
+    {
+      "name": "an element that is a string",
+      "stored": "[\"legacy-note\",{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[\"legacy-note\"]",
+      "removed": [1],
+      "keysAfter": []
+    },
+    {
+      "name": "an element that is a number",
+      "stored": "[5,{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[5]",
+      "removed": [1],
+      "keysAfter": []
+    },
+    {
+      "name": "an element that is a list",
+      "stored": "[[\"https://github.com/test-org/ctx\"],{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[[\"https://github.com/test-org/ctx\"]]",
+      "removed": [1],
+      "keysAfter": []
+    },
+    {
+      "name": "an element that is true",
+      "stored": "[true,{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[true]",
+      "removed": [1],
+      "keysAfter": []
+    },
+    {
+      "name": "an element that is null",
+      "stored": "[null,{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[null]",
+      "removed": [1],
+      "keysAfter": []
+    },
+    {
+      "name": "an entry whose type is a number",
+      "stored": "[{\"type\":5,\"url\":\"https://github.com/test-org/ctx\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[{\"type\":5,\"url\":\"https://github.com/test-org/ctx\"}]",
+      "removed": [1],
+      "keysAfter": ["5:github.com/test-org/ctx"]
+    },
+    {
+      "name": "an entry whose type is a list",
+      "stored": "[{\"type\":[\"github\"],\"url\":\"https://github.com/test-org/ctx\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[{\"type\":[\"github\"],\"url\":\"https://github.com/test-org/ctx\"}]",
+      "removed": [1],
+      "keysAfter": ["['github']:github.com/test-org/ctx"]
+    },
+    {
+      "name": "an entry whose type is an object",
+      "stored": "[{\"type\":{\"name\":\"github\"},\"url\":\"https://github.com/test-org/ctx\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[{\"type\":{\"name\":\"github\"},\"url\":\"https://github.com/test-org/ctx\"}]",
+      "removed": [1],
+      "keysAfter": ["{'name': 'github'}:github.com/test-org/ctx"]
+    },
+    {
+      "name": "an entry whose type is true",
+      "stored": "[{\"type\":true,\"url\":\"https://github.com/test-org/ctx\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[{\"type\":true,\"url\":\"https://github.com/test-org/ctx\"}]",
+      "removed": [1],
+      "keysAfter": ["True:github.com/test-org/ctx"]
+    },
+    {
+      "name": "an entry whose type is null",
+      "stored": "[{\"type\":null,\"url\":\"https://github.com/test-org/ctx\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[{\"type\":null,\"url\":\"https://github.com/test-org/ctx\"}]",
+      "removed": [1],
+      "keysAfter": ["None:github.com/test-org/ctx"]
+    },
+    {
+      "name": "an entry whose url is a number",
+      "stored": "[{\"type\":\"github\",\"url\":5},{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[{\"type\":\"github\",\"url\":5}]",
+      "removed": [1],
+      "keysAfter": []
+    },
+    {
+      "name": "an entry whose url is a list",
+      "stored": "[{\"type\":\"github\",\"url\":[\"https://github.com/test-org/ctx\"]},{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[{\"type\":\"github\",\"url\":[\"https://github.com/test-org/ctx\"]}]",
+      "removed": [1],
+      "keysAfter": []
+    },
+    {
+      "name": "an entry whose url is an object",
+      "stored": "[{\"type\":\"github\",\"url\":{\"href\":\"https://github.com/test-org/ctx\"}},{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[{\"type\":\"github\",\"url\":{\"href\":\"https://github.com/test-org/ctx\"}}]",
+      "removed": [1],
+      "keysAfter": []
+    },
+    {
+      "name": "an entry whose url is true",
+      "stored": "[{\"type\":\"github\",\"url\":true},{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[{\"type\":\"github\",\"url\":true}]",
+      "removed": [1],
+      "keysAfter": []
+    },
+    {
+      "name": "an entry whose url is null",
+      "stored": "[{\"type\":\"github\",\"url\":null},{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[{\"type\":\"github\",\"url\":null}]",
+      "removed": [1],
+      "keysAfter": []
+    },
+    {
+      "name": "the declared entry first, then an element that is not an entry",
+      "stored": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"},\"legacy-note\"]",
+      "after": "[\"legacy-note\"]",
+      "removed": [0],
+      "keysAfter": []
+    },
+    {
+      "name": "the positions count every element, an entry or not",
+      "stored": "[\"legacy-note\",{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"},7,{\"type\":\"github\",\"url\":\"https://github.com/Test-Org/Ctx.git\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"},[],{\"type\":\"github\",\"url\":\"test-org/ctx\"}]",
+      "after": "[\"legacy-note\",7,{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"},[]]",
+      "removed": [1, 3, 6],
+      "keysAfter": ["github:github.com/test-org/apps"]
+    },
+    {
+      "name": "only elements that are not entries stay",
+      "stored": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"},null,{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[null]",
+      "removed": [0, 2],
+      "keysAfter": []
+    },
+    {
+      "name": "the elements that stay are kept byte for byte",
+      "stored": "[ {\"type\": \"github\",  \"url\": \"https://github.com/test-org/apps?a=1&b=<2>\", \"note\": \"\\u00e9 \u00e9 \u2028\"} ,\n 1.0e+2 , \"a<b>&c\" , {\"type\": 5, \"url\" : [ 1 , 2 ]},\t{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"} ]",
+      "after": "[{\"type\": \"github\",  \"url\": \"https://github.com/test-org/apps?a=1&b=<2>\", \"note\": \"\\u00e9 \u00e9 \u2028\"},1.0e+2,\"a<b>&c\",{\"type\": 5, \"url\" : [ 1 , 2 ]}]",
+      "removed": [4],
+      "keysAfter": ["github:github.com/test-org/apps"]
+    },
+    {
+      "name": "a list of entries only keeps each entry byte for byte",
+      "stored": "[{\"type\": \"github\", \"url\": \"https://github.com/test-org/apps?a=1&b=2\"}, {\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[{\"type\": \"github\", \"url\": \"https://github.com/test-org/apps?a=1&b=2\"}]",
+      "removed": [1],
+      "keysAfter": ["github:github.com/test-org/apps"]
+    },
+    {
+      "name": "a type that is a number, then the type again as a string",
+      "stored": "[{\"type\":5,\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "after": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "removed": [0],
+      "keysAfter": ["github:github.com/test-org/apps"]
+    },
+    {
+      "name": "a URL key in capitals that holds a number, beside the url",
+      "stored": "[{\"URL\":5,\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "after": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "removed": [0],
+      "keysAfter": ["github:github.com/test-org/apps"]
+    },
+    {
+      "name": "a URL key in capitals for another repository, after the url",
+      "stored": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\",\"URL\":\"https://github.com/test-org/other\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "after": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "removed": [0],
+      "keysAfter": ["github:github.com/test-org/apps"]
+    },
+    {
+      "name": "a separator control after the type and the url, which the broker strips",
+      "stored": "[{\"type\":\"github\\u001f\",\"url\":\"https://github.com/test-org/ctx\\u001c\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "after": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "removed": [0],
+      "keysAfter": ["github:github.com/test-org/apps"]
+    },
+    {
+      "name": "separator controls around the list, which the broker strips",
+      "stored": "\u001c[{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]\u001f",
+      "after": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "removed": [0],
+      "keysAfter": ["github:github.com/test-org/apps"]
+    },
+    {
+      "name": "a form feed before the list, which both sides strip",
+      "stored": "\f[\"legacy-note\",{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]",
+      "after": "[\"legacy-note\"]",
+      "removed": [1],
+      "keysAfter": []
+    },
+    {
+      "name": "a no-break space around a list of entries only",
+      "stored": "\u00a0[{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"},{\"type\":\"github\",\"url\":\"https://github.com/test-org/ctx\"}]\u00a0",
+      "after": "[{\"type\":\"github\",\"url\":\"https://github.com/test-org/apps\"}]",
+      "removed": [1],
+      "keysAfter": ["github:github.com/test-org/apps"]
+    }
+  ]
+}

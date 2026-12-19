@@ -18,6 +18,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -139,6 +141,9 @@ func TestManagedReposWithoutDeclaredContext(t *testing.T) {
 			stored: `[{"type":"github","url":"https://github.com/test-org/a","note":"kept"}, {"type":"github","url":"https://github.com/test-org/infra"}, {"type":"github","url":""}, {"type":"github","url":"https://github.com/test-org/b"}]`,
 			want:   `[{"type":"github","url":"https://github.com/test-org/a","note":"kept"},{"type":"github","url":""},{"type":"github","url":"https://github.com/test-org/b"}]`,
 		},
+		// The broker reads no entry here, and the operator's own parser, which
+		// the minter policy sync reads, reads the declared repository.
+		{name: "keys in another letter case", stored: `[{"Type":"github","URL":"https://github.com/test-org/infra"}]`, want: `[]`},
 		{name: "a list that does not parse", stored: `[{"type":"github","url":"https://github.com/test-org/infra"}`},
 		{name: "a value that is not a list", stored: `null`},
 		{name: "an empty value", stored: ``},
@@ -751,5 +756,114 @@ func TestTheRemovalReadsEachForgeAsTheBrokerDoes(t *testing.T) {
 				t.Errorf("got %s with positions %v, expected the list as stored", got, removed)
 			}
 		})
+	}
+}
+
+// The removal reads the list element by element, as the credential broker's
+// _parse_repos_json does: an element that is not an entry stays as it is
+// written and does not hold the removal of a declared-context entry beside
+// it. agents/platform/scripts/test_gitops_workspace.py reads the same file
+// and holds that the broker no longer reads the declared repository as
+// managed in what this writes.
+func TestTheRemovalReadsAListElementByElement(t *testing.T) {
+	if !declaredContextLeavesManagedRepos {
+		t.Skip("a repository declared context stays in managed_repos")
+	}
+	raw, err := os.ReadFile("testdata/managed_repos_mixed_lists.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var table struct {
+		Declared agentv1alpha1.ManagedRepoEntry `json:"declared"`
+		Cases    []struct {
+			Name    string `json:"name"`
+			Stored  string `json:"stored"`
+			After   string `json:"after"`
+			Removed []int  `json:"removed"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &table); err != nil {
+		t.Fatal(err)
+	}
+	if len(table.Cases) == 0 {
+		t.Fatal("no cases in testdata/managed_repos_mixed_lists.json")
+	}
+	declared, err := json.Marshal([]agentv1alpha1.ManagedRepoEntry{table.Declared})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := map[string]string{"context_repos": string(declared)}
+	for _, c := range table.Cases {
+		t.Run(c.Name, func(t *testing.T) {
+			got, removed := managedReposWithoutDeclaredContext(c.Stored, seed)
+			if got != c.After || !slices.Equal(removed, c.Removed) {
+				t.Fatalf("got %q, removed %v; expected %q, removed %v", got, removed, c.After, c.Removed)
+			}
+			// What it wrote holds nothing more to remove, and is not rewritten.
+			if again, removed := managedReposWithoutDeclaredContext(got, seed); again != got || len(removed) != 0 {
+				t.Errorf("a second removal over %q gave %q, removed %v", got, again, removed)
+			}
+		})
+	}
+}
+
+// A reconcile over a list that holds an element that is not an entry removes
+// the declared-context entry, and its Event names the position the entry had
+// in the ConfigMap, counting every element. The add path and the
+// ManagedRepositoriesNotDeclared condition still leave such a list alone:
+// CorruptManagedRepos reports it.
+func TestAReconcileRemovesADeclaredContextEntryFromAMixedList(t *testing.T) {
+	if !declaredContextLeavesManagedRepos {
+		t.Skip("a repository declared context stays in managed_repos")
+	}
+	const (
+		stored = `["legacy-note", {"type":"github","url":"https://github.com/test-org/apps?a=1&b=2"}, {"type":"github","url":"https://github.com/test-org/ctx"}]`
+		want   = `["legacy-note",{"type":"github","url":"https://github.com/test-org/apps?a=1&b=2"}]`
+	)
+	scheme := setupScheme()
+	agent := declaredReposAgent("mixed",
+		declaredRepo("infra", agentv1alpha1.RepositoryRoleGitOps),
+		declaredRepo("ctx", agentv1alpha1.RepositoryRoleContext))
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "mixed-gitops-state", Namespace: agent.Namespace},
+		Data:       map[string]string{"managed_repos": stored},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, cm).Build()
+	recorder := record.NewFakeRecorder(4)
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: recorder}
+	pass := func() []string {
+		t.Helper()
+		if err := r.reconcileGitopsStateConfigMap(context.Background(), agent); err != nil {
+			t.Fatalf("reconcileGitopsStateConfigMap() = %v", err)
+		}
+		if err := cl.Get(context.Background(), client.ObjectKeyFromObject(cm), cm); err != nil {
+			t.Fatal(err)
+		}
+		var events []string
+		for len(recorder.Events) > 0 {
+			events = append(events, <-recorder.Events)
+		}
+		return events
+	}
+
+	events := pass()
+	if got := cm.Data["managed_repos"]; got != want {
+		t.Errorf("managed_repos = %s, expected %s", got, want)
+	}
+	if len(events) != 1 || !strings.Contains(events[0], "Removed 1 repository from the pull-request list (managed_repos[2]) because") {
+		t.Errorf("events = %q, expected one event naming managed_repos[2]", events)
+	}
+	// The gitops repository is not added to a list the add path cannot parse.
+	if strings.Contains(cm.Data["managed_repos"], "test-org/infra") {
+		t.Errorf("managed_repos = %s; the add path wrote into a list it does not parse", cm.Data["managed_repos"])
+	}
+	version := cm.ResourceVersion
+	if events := pass(); len(events) != 0 || cm.ResourceVersion != version {
+		t.Errorf("a second pass emitted %q and wrote resourceVersion %s after %s", events, cm.ResourceVersion, version)
+	}
+	for _, list := range []string{stored, want} {
+		if msg, known := managedReposNotDeclaredMessage(agent, cm.Name, list); known || msg != "" {
+			t.Errorf("managedReposNotDeclaredMessage(%s) = %q, %v; expected the condition left as it stands", list, msg, known)
+		}
 	}
 }
