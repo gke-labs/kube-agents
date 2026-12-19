@@ -1418,16 +1418,145 @@ class RecordsTest(unittest.TestCase):
             self.assertEqual(caught.exception.code, 2)
         self.assertEqual(calls, [])
 
-    def test_collect_seal_refuses_a_record_file_already_there(self):
+    def test_collect_seal_run_again_replaces_the_file_and_prints_the_new_collection(self):
+        # Last seal wins: a re-run collects again, removes what is at the
+        # path unread and prints its own record, stamped with its own
+        # collection. The earlier file's content appears nowhere.
         calls, patch = self.fake_collector(self.child_manifest())
-        planted = self.dir / "planted.json"
-        planted.write_text("x")
+        rec = self.dir / "rec.json"
+        earlier = audit_report.empty_record(AUDIT)
+        earlier.update(collected_by="record --collect", collected_at="2020-01-01T00:00:00Z")
+        earlier["skipped"].append({"cluster": "acme-prod/us-east1/prod-a", "reason": "earlier-file-marker"})
+        rec.write_text(json.dumps(earlier))
         with patch:
-            rc, out, err = self.collect_seal(planted)
+            rc, out, err = self.collect_seal(rec)
+        self.assertEqual(rc, 0, err)
+        record, reason = audit_report.parse_record(out, AUDIT)
+        self.assertEqual(reason, "")
+        self.assertNotEqual(record["collected_at"], "2020-01-01T00:00:00Z")
+        self.assertNotIn("earlier-file-marker", out + rec.read_text())
+        self.assertEqual(json.loads(rec.read_text()), record | {})
+        # And again: each run prints the record it collected.
+        with patch, mock.patch.object(audit_report, "datetime", wraps=audit_report.datetime) as clock:
+            clock.now.return_value = audit_report.datetime(2031, 1, 1, tzinfo=audit_report.timezone.utc)
+            rc, again, err = self.collect_seal(rec)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(audit_report.parse_record(again, AUDIT)[0]["collected_at"], "2031-01-01T00:00:00Z")
+        self.assertEqual(len(calls), 2)
+
+    def test_collect_seal_removes_a_symlink_at_the_path_and_leaves_its_target(self):
+        calls, patch = self.fake_collector(self.child_manifest())
+        target, link = self.dir / "elsewhere.json", self.dir / "rec.json"
+        target.write_text("untouched")
+        link.symlink_to(target)
+        with patch:
+            rc, out, err = self.collect_seal(link)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(target.read_text(), "untouched")
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(audit_report.parse_record(out, AUDIT)[0], json.loads(link.read_text()))
+
+    def test_collect_seal_that_loses_the_race_to_recreate_refuses_and_prints_nothing(self):
+        calls, patch = self.fake_collector(self.child_manifest())
+        rec = self.dir / "rec.json"
+        rec.write_text("x")
+        real_open = os.open
+        opens = []
+
+        def racing_open(path, flags, *rest, **kw):
+            if str(path) == str(rec) and flags & os.O_EXCL:
+                opens.append(path)
+                Path(path).write_text("appeared")
+                raise FileExistsError(path)
+            return real_open(path, flags, *rest, **kw)
+
+        with patch, mock.patch.object(audit_report.os, "open", side_effect=racing_open):
+            rc, out, err = self.collect_seal(rec)
         self.assertNotEqual(rc, 0)
         self.assertEqual(out, "")
-        self.assertIn("already exists", err)
-        self.assertEqual(planted.read_text(), "x")
+        self.assertIn("appeared again", err)
+        self.assertEqual(len(opens), 1)
+        self.assertEqual(rec.read_text(), "appeared")
+
+    def test_collect_seal_refuses_a_path_it_cannot_remove(self):
+        calls, patch = self.fake_collector(self.child_manifest())
+        rec = self.dir / "rec.json"
+        rec.mkdir()
+        with patch:
+            rc, out, err = self.collect_seal(rec)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("could not be replaced", err)
+        self.assertTrue(rec.is_dir())
+
+    # The item route's seal (allowlist entry a1): `record --audit <id>
+    # --file /tmp/fleet-audit-record.json --seal` over a record built item by
+    # item. It keeps direct submissions and onboarding's first inventory
+    # producing records, and what it seals is the child's word, never a
+    # collection.
+
+    def item_sealed(self, name, tag, audit=AUDIT):
+        rec = self.dir / f"item-{tag}.json"
+        self.assertEqual(self.record(rec, "scope", scope(name))[0], 0)
+        self.assertEqual(self.record(rec, "finding", finding(name))[0], 0)
+        return rec, self.run_cmd(["record", "--audit", audit, "--file", str(rec), "--seal"])
+
+    def test_the_item_seal_is_checked_against_the_records_own_audit(self):
+        rec, (rc, out, err) = self.item_sealed("acme-prod/us-east1/prod-a", "wrong-id", audit="ai-security-audit")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("not 'ai-security-audit'", err)
+
+    def test_the_item_seals_record_is_never_collected_or_corroborated(self):
+        a = "acme-prod/us-east1/prod-a"
+        rec, (rc, out, err) = self.item_sealed(a, "plain")
+        self.assertEqual(rc, 0, err)
+        record, _ = audit_report.parse_record(out, AUDIT)
+        self.assertFalse(audit_report.RECORD_PROVENANCE_KEYS & set(record))
+        saved = self.dir / "item-saved.txt"
+        saved.write_text(out)
+        rc, doc, mout, err = self.assemble_with_manifest([(a, saved)])
+        self.assertEqual(rc, 0, err)
+        (entry,) = json.loads(mout.read_text())["clusters"]
+        self.assertEqual(entry["outcome"], audit_report.ASSEMBLED_MANIFEST_UNCOLLECTED)
+        self.assertNotIn("commands", entry)
+        self.assertNotIn("candidates", entry)
+        document = json.loads(doc.read_text())
+        self.assertNotIn(audit_report.derive_finding_id(document["findings"][0]), audit_report._flagged_identities(json.loads(mout.read_text())))
+
+    def test_no_stamp_or_corroboration_gets_through_the_item_seal(self):
+        # Mutations: each tries to have the item route's seal carry a
+        # collection stamp or rc-0 reads; none does.
+        a = "acme-prod/us-east1/prod-a"
+        # A stamp written into the working file, then the item seal: refused.
+        rec = self.dir / "mut.json"
+        self.assertEqual(self.record(rec, "scope", scope(a))[0], 0)
+        body = json.loads(rec.read_text())
+        body.update(collected_by="record --collect", collected_at="2030-01-01T00:00:00Z")
+        rec.write_text(json.dumps(body))
+        rc, out, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(rec), "--seal"])
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("collection stamp", err)
+        # A stamp inside the scope item, and rc 0 on its reads: what seals is
+        # still the child's word, and assemble vouches for none of it.
+        for tag, item in (
+            ("stamp-in-item", scope(a) | {"collected_by": "record --collect", "collected_at": "2030-01-01T00:00:00Z"}),
+            ("rc-0", scope(a) | {"checks_run": [c | {"rc": 0} for c in scope(a)["checks_run"]]}),
+        ):
+            with self.subTest(tag):
+                rec = self.dir / f"{tag}.json"
+                self.assertEqual(self.record(rec, "scope", item)[0], 0)
+                rc, out, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(rec), "--seal"])
+                self.assertEqual(rc, 0, err)
+                self.assertFalse(audit_report.RECORD_PROVENANCE_KEYS & set(audit_report.parse_record(out, AUDIT)[0]))
+                saved = self.dir / f"{tag}.txt"
+                saved.write_text(out)
+                rc, _, mout, err = self.assemble_with_manifest([(a, saved)], self.dir / f"{tag}-manifest.json")
+                self.assertEqual(rc, 0, err)
+                (entry,) = json.loads(mout.read_text())["clusters"]
+                self.assertEqual(entry["outcome"], audit_report.ASSEMBLED_MANIFEST_UNCOLLECTED)
+                self.assertNotIn("commands", entry)
 
     def test_the_collect_argv_is_one_the_real_collector_takes(self):
         import collect

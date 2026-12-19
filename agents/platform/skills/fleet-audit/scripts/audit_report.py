@@ -24733,8 +24733,13 @@ def _seal_from_manifest(args: argparse.Namespace, audit_id: str, manifest: dict,
         record[RECORD_COLLECTED_AT_KEY] = collected_at
     line = seal_record(record)
     body = json.dumps(record, indent=2) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    if collected_at is not None:
+        _replace_collected_record_file(args.file, flags, body)
+        sys.stdout.write(line + "\n")
+        return
     try:
-        fd = os.open(args.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        fd = os.open(args.file, flags, 0o600)
     except FileExistsError as exc:
         # The same command run again (a model re-running it to see its
         # output) finds the file it wrote, holding the record this call drafts
@@ -24748,6 +24753,27 @@ def _seal_from_manifest(args: argparse.Namespace, audit_id: str, manifest: dict,
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(body)
     sys.stdout.write(line + "\n")
+
+
+def _replace_collected_record_file(path: str, flags: int, body: str) -> None:
+    """Create `path` holding `body` for `record --collect --seal`, replacing
+    what an earlier seal left there: last seal wins. A re-run collects again,
+    so its stamp is new and its record never the one on disk; that file is
+    removed unread (unlink removes a symlink itself, never its target) and
+    the path created again exclusively. Something that appears at the path
+    between the two is refused, with nothing printed; there is no retry."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise ValidationError(f"--file: {path} could not be replaced ({exc.strerror}); no record is sealed") from exc
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError as exc:
+        raise ValidationError(f"--file: {path} appeared again while this seal replaced it; no record is sealed") from exc
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(body)
 
 
 COLLECTOR_SCRIPT = "collect.py"
