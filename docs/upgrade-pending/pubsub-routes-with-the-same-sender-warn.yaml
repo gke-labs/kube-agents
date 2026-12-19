@@ -1,0 +1,2 @@
+change: "Pub/Sub platform plugin routes that name the same `sender` get a warning at startup"
+meets: "Installs that enable the Pub/Sub platform plugin and have two or more routes with the same `sender`. Each such route runs as before, and the gateway logs one warning for that sender at each start, which names the routes. A sender is one system that sends alerts, and a later release gives the runs of one sender one rate limit, which these routes then share. If the alerts of the routes come from different systems, give each route a `sender` of its own."

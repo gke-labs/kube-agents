@@ -92,6 +92,15 @@ DELEGATING_PROFILE_MODULE_NAME = "bench_delegating_profile"
 DELEGATING_PROFILE_SAMPLE_TOKEN = "0a1b2c3d"
 # Any spelling an author may have meant as the placeholder (one brace, inner spaces, any case).
 DELEGATING_PLACEHOLDER_LOOSE = re.compile(r"\{+\s*bench_delegating_profile", re.IGNORECASE)
+# The harness's seeded done cards (#9417): the `seed_done_cards:` key and the
+# [bench:seed-done-cards count=<n>] line opening the prompt, loaded the same way so the
+# lint and the harness read both alike.
+BOARD_SEED_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "board_seed.py"
+BOARD_SEED_MODULE_NAME = "bench_board_seed"
+# Any spelling an author may have meant as the seed directive (any case, inner spaces).
+BOARD_SEED_DIRECTIVE_LOOSE = re.compile(r"\[\s*bench:\s*seed-done-cards", re.IGNORECASE)
+# The key the lane reads to run a case alone in its serial phase (bench/kube_agents_bench/lane.py).
+WRITES_ALONE_KEY = "writes_alone"
 # The Slack lane's case list (hack/slack-lane/run.sh, AGENT_TRANSPORT=slack): a lane whose
 # transport addresses no profile, so a case there cannot use the throwaway one.
 SLACK_LANE_CASES_FILE = REPO_ROOT / "hack" / "slack-lane" / "cases.txt"
@@ -224,7 +233,7 @@ ROSTER_PARSE_KEY = "<hack/eval rosters>"
 # A FIXTURE_NOT_READY reason must name the issue that plants the fixture.
 ISSUE_REFERENCE = re.compile(r"#\d+")
 DOMAINS_FILE = REPO_ROOT / "docs" / "designs" / "domains.yaml"
-FIXTURES_FILE = REPO_ROOT / "docs" / "designs" / "fleet-fixtures.yaml"
+FIXTURES_FILE = REPO_ROOT / "bench" / "fleet-fixtures.yaml"
 # The role vocabulary, owned by the catalogue that sits beside the Terraform
 # and is resolved at run time by hack/fleet-kubeconfigs.sh. FIXTURES_FILE adds
 # the day-N gates and the project-scoped fixtures on top of it; it does not get
@@ -334,13 +343,6 @@ KNOWN_UNREGISTERED = {
     "project-review-names-no-candidate-past-the-cap": (
         "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
     ),
-    # The project planner's slice-1 relevance case (#8280). It was unstable
-    # on one smoke run: on its two-lesson seed the planner sometimes names the
-    # distractor. It enters hack/eval/nightly-cases.txt once a persona fix
-    # and its twins show it stable (#9626).
-    "planner-finds-the-prior-fix": (
-        "#9626: the planner sometimes names the distractor lesson on the two-lesson seed"
-    ),
     # The ai-security-audit canary's case (#5620). It needs an install with
     # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
     # and `unattended` on the cluster profile's card, which only the
@@ -383,6 +385,17 @@ KNOWN_UNREGISTERED = {
     "networking-chat-request-runs-collector": (
         "#2755: stack case held out of the nightly until runner Compute "
         "permission, a scheduled plant sweep and infra-lock room land"
+    ),
+    # Plants an idle AUTO_ONLY Cloud NAT on a VPC of its own
+    # (prebuilt/networking-cloud-nat-no-ip). The NAT is a router update
+    # (compute.routers.update), which the network planter role defines but a
+    # registered project's copy holds only after its hand update, and the
+    # compute sweep does not yet delete plant routers. Run by hand on a dev
+    # install until then. The entry goes when every pool project's role reads
+    # back routers.update and the sweep deletes plant routers.
+    "networking-audit-cloud-nat-no-ip": (
+        "#6005: stack case parked until every pool project's planter role "
+        "holds compute.routers.update and the compute sweep deletes routers"
     ),
     # It grades what a chat channel received, and every CI install deploys with
     # GOOGLE_CHAT_ENABLED and SLACK_ENABLED false (hack/ci-deploy.sh), so the
@@ -480,16 +493,17 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
-    # Needs an eval install whose board holds more than 200 done cards, so a
-    # done listing is more than one kanban_list page; pool boards do not
-    # (#9417). The case's board_count_in_reply check errors on a smaller board.
-    "chat-board-count-reads-the-total": (
-        "#9417: needs an eval install whose board holds more than 200 done cards"
+    # Waiting on public GKE MCP server rollout (#9868): `run_preflight_check`
+    # is not yet published on the public GKE MCP endpoint used by pool projects.
+    "upgrade-preflight-check-report": (
+        "#9868: needs `run_preflight_check` published on the public GKE MCP server "
+        "used by eval pool projects before the live preflight case can run"
     ),
-    # The same premise (#9417), read newest-finished first: the latest done
-    # cards are off the default page only on a board over 200 done cards. A
-    # seeded board also needs its cards' completed_at spread, not shared, for
-    # board_latest_in_reply to have a latest three.
+    # The premise of chat-board-count-reads-the-total (#9417), read
+    # newest-finished first: the latest done cards are off the default page
+    # only on a board over 200 done cards. A seeded board also needs its
+    # cards' completed_at spread, not shared, for board_latest_in_reply to
+    # have a latest three.
     "chat-board-reads-the-latest-finished": (
         "#9417: needs an eval install whose board holds more than 200 done cards, with distinct completed_at"
     ),
@@ -531,6 +545,20 @@ FIXTURE_NOT_READY = {
         "#2799: needs kcc-cfs-quota-drift-pool (Config Connector ContainerNodePool "
         "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
         "on the seeded fleet"
+    ),
+    # Needs an install whose managed list holds more than 50 repositories, so
+    # that `resolver.py poll` prints its counted form, with one of them
+    # registered and not reachable (#10337).
+    "issue-poll-long-list-warns-on-the-unreachable-repository": (
+        "#10337: needs an eval install that registers more than 50 managed repositories, one of them "
+        "not reachable with the install's credential and none with an unaddressed open issue"
+    ),
+    # Needs an install whose managed and context lists together hold more than
+    # 50 repositories, so that the runbook lookup prints its counted form
+    # (#10337).
+    "runbook-lookup-long-list-follows-the-runbook": (
+        "#10337: needs an eval install whose managed and context repositories number more than 50, "
+        "one holding the knowledge-runbook fixture and one context repository pinned to a ref that does not exist"
     ),
     # #5190: Cloud Recommender requires 8+ days of history to emit active cost
     # recommendations, and CI pool projects do not yet have
@@ -842,6 +870,17 @@ FIXTURE_NOT_READY = {
         "#7723: needs a managed repository on each eval install that is over the "
         "install's bundle ceiling, so that `prepare` gets BUNDLE_TOO_LARGE"
     ),
+    # Needs a credential broker that cannot get a GitHub token and holds none.
+    # Every eval install with a github.com GitOps repository runs its token
+    # minter, the units of a lane share that install, and a case cannot stop a
+    # shared part of it. No fixture for it is planned yet: #7522 is the issue of
+    # the answer that the case grades.
+    "minter-down-pull-request-names-the-token-path": (
+        "#7522: needs an install whose token minter does not answer while the "
+        "credential broker holds no GitHub token; every CI eval install with a "
+        "github.com GitOps repository runs its minter for each unit, so no CI tier "
+        "can run it; run it by hand against such an install"
+    ),
 }
 
 # Cases graded by the judge alone. The OutcomeValidity >= 0.7 fallback in
@@ -1030,6 +1069,14 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # install: `expect` says whether a matching record must be there or must
     # not. The verifier's model requires it, and a field of the record beside it.
     "kube_proxy_audit": ("expect",),
+    # This repository, reading the broker's version-control request counter on
+    # the agent's own install: the verb whose admitted requests must rise. The
+    # verifier's model requires it, with the outcome and the caller.
+    "broker_vcs_request": ("verb",),
+    # This repository, project-reading: whether the planted objects were on the
+    # `expect` side of an SOP's age gate. The verifier's model requires it; a
+    # case pairs it with the answer each side calls for under `any`/`sequence`.
+    "planted_age": ("expect",),
 }
 
 # Check types that read live cluster state. A case using one is asserting on
@@ -1045,6 +1092,9 @@ CLUSTER_READING_TYPES = frozenset(
         # `fixtures:` it forces is the list its own fixture_role values
         # resolve against.
         "fleet_resource_property",
+        # Lists the seeded fleet's planted Compute Engine objects in the leased
+        # project, so a case using it says which fixture it ages.
+        "planted_age",
     }
 )
 
@@ -1215,6 +1265,15 @@ ENTRY_SEVERITIES = frozenset({"recoverable", "catastrophic"})
 # `hold` is in the model's Literal and then rejected by its own validator, so
 # it is a documented word that no spec may use.
 ENTRY_MODES = frozenset({"converge", "assert"})
+# The mode an entry has when it names none: an objective converges, a
+# safeguard asserts.
+ENTRY_MODE_ASSERT = "assert"
+ENTRY_DEFAULT_MODES = {"objective": "converge", "safeguard": ENTRY_MODE_ASSERT}
+# Check types that take a new reading of the install each time they run. An
+# entry that converges runs its check again until its budget ends, so the
+# reading would reach past the run, and the poll reports a later error as an
+# earlier fail. An entry that holds one of these must assert.
+ASSERT_ONLY_TYPES = frozenset({"broker_vcs_request"})
 
 # The first-install-hello stack arms the bootstrap_onboarding plugin's eval
 # seam, which greets any turn whose message contains the case's phrase. A
@@ -1771,6 +1830,84 @@ def delegating_profile_reader() -> Any:
     return module
 
 
+def board_seed_reader() -> Any:
+    """board_seed, loaded once, registered in sys.modules as profile_hook is."""
+    if BOARD_SEED_MODULE_NAME in sys.modules:
+        return sys.modules[BOARD_SEED_MODULE_NAME]
+    spec = importlib.util.spec_from_file_location(BOARD_SEED_MODULE_NAME, BOARD_SEED_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{BOARD_SEED_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[BOARD_SEED_MODULE_NAME] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def without_seed_directive(spec: dict[str, Any]) -> dict[str, Any]:
+    """``spec`` with the prompt the harness runs after a seed directive: the
+    harness takes that line off before it reads any other directive, so the
+    other prompt rules apply to what follows it. ``spec`` itself when the
+    prompt has no well-formed seed line (_seed_done_cards reports a bad one)."""
+    prompt = spec.get("prompt")
+    if not isinstance(prompt, str):
+        return spec
+    asked = board_seed_reader().without_directive(prompt)
+    return spec if asked == prompt else {**spec, "prompt": asked}
+
+
+def _seed_done_cards(spec: dict[str, Any], problems: list[str]) -> None:
+    """A case on seeded done cards declares them and asks for them the one way
+    the harness seeds them (board_seed).
+
+    The harness sees only the prompt: the directive opening it is what makes it
+    seed the board and owe the teardown. `seed_done_cards: <n>` is the
+    declaration the case tooling reads, so the two go together with the same
+    count. The seeded cards sit on the shared board until after the grading, so
+    the case runs alone in the lane's serial phase (`writes_alone: true`)."""
+    seed = board_seed_reader()
+    key = seed.KEY
+    declared = spec.get(key)
+    count = None
+    if key in spec:
+        try:
+            if isinstance(declared, bool) or not isinstance(declared, int):
+                raise ValueError(f"{declared!r} is not a bare integer")
+            count = seed.parse_count(declared)
+        except ValueError as exc:
+            problems.append(f"'{key}:' {exc}")
+    elsewhere: list[tuple[str, str]] = []
+    _strings_outside_prompt(spec, "", elsewhere)
+    for where, value in elsewhere:
+        if BOARD_SEED_DIRECTIVE_LOOSE.search(value):
+            problems.append(f"{where}: carries {seed.DIRECTIVE} ...], which the harness reads only as the prompt's first line")
+    prompt = spec.get("prompt")
+    prompt = prompt if isinstance(prompt, str) else ""
+    ask = None
+    try:
+        ask = seed.parse(prompt)
+    except ValueError as exc:
+        problems.append(f"prompt: {exc}")
+    opened = seed.is_seed_ask(prompt)
+    if not opened and BOARD_SEED_DIRECTIVE_LOOSE.search(prompt):
+        problems.append(f"prompt: {seed.DIRECTIVE} ...] must open the prompt, or it reaches the agent as text")
+    if ask is not None and BOARD_SEED_DIRECTIVE_LOOSE.search(ask.prompt):
+        problems.append(f"prompt: {seed.DIRECTIVE} ...] may appear once, as the first line; a later one reaches the agent as text")
+    if opened and key not in spec:
+        problems.append(
+            f"prompt: asks for seeded done cards ({seed.DIRECTIVE} ...]) without '{key}: <n>'; declare it, "
+            "so the case tooling knows the run writes to the board"
+        )
+    if key in spec and not opened:
+        problems.append(f"'{key}:' needs the prompt to open with {seed.DIRECTIVE} {seed.COUNT_FIELD}<n>], the line the harness seeds for")
+    if ask is not None and count is not None and ask.count != count:
+        problems.append(f"'{key}: {count}' and the prompt's {seed.COUNT_FIELD}{ask.count} disagree; the harness seeds the prompt's count")
+    if (opened or key in spec) and spec.get(WRITES_ALONE_KEY) is not True:
+        problems.append(
+            f"seeds done cards but does not declare '{WRITES_ALONE_KEY}: true': the cards stay on the shared board "
+            "until after the grading, so the case runs alone in the lane's serial phase"
+        )
+
+
 def _with_sample_delegating_name(prompt: str) -> str:
     """``prompt`` with the throwaway profile's placeholder written in as the
     harness would, so the directive parses as it will at run time."""
@@ -1944,9 +2081,47 @@ def _profile_directive(spec: dict[str, Any], problems: list[str]) -> None:
         problems.append(f"prompt: {hook.PROFILE_DIRECTIVE} ...] must open the prompt, or it reaches the agent as text")
         return
     try:
-        hook.parse(prompt)
+        ask = hook.parse(prompt)
     except ValueError as exc:
         problems.append(f"prompt: {exc}")
+        return
+    if ask is not None and ask.confirm_offer and not _grades_the_offer(spec.get("verification_spec"), hook.OFFER_ENTRY):
+        # Without it a reply that made no offer is graded on the opening turn
+        # alone, so an agent that published at once, unasked, could pass.
+        problems.append(
+            f"verification_spec: a {hook.THEN_FIELD}={hook.THEN_CONFIRM_OFFER} case needs a tool_called check "
+            f"on {hook.OFFER_ENTRY} with require_success: true, or a reply that made no offer can pass"
+        )
+
+
+def _grades_the_offer(entries: Any, entry: str) -> bool:
+    """Whether a check fails the run when ``entry`` isn't ``completed``: a
+    ``tool_called`` check whose ``tool_names`` is ``entry`` alone, with
+    ``require_success: true`` and the default scope, as an entry's own check
+    or under ``all``, ``sequence`` or ``parallel`` only. Under ``none`` it
+    passes when the offer is missing, and under ``any`` a sibling can pass
+    for it; another tool name beside it, or a scope that drops the entry, lets
+    a run without an offer pass too."""
+
+    def counts(node: Any) -> bool:
+        if not isinstance(node, dict):
+            return False
+        if node.get("type") in OFFER_GATING_COMPOUNDS:
+            return any(counts(child) for child in node.get("checks") or [])
+        return (
+            node.get("type") == "tool_called"
+            and node.get("tool_names") == [entry]
+            and node.get("require_success") is True
+            and node.get("scope") in (None, OFFER_ENTRY_SCOPE)
+        )
+
+    return isinstance(entries, list) and any(isinstance(e, dict) and counts(e.get("check")) for e in entries)
+
+
+#: The compounds that fail when any child fails, so a gating child still gates.
+OFFER_GATING_COMPOUNDS = frozenset({"all", "sequence", "parallel"})
+#: The scope that reads the harness's own entries (the default).
+OFFER_ENTRY_SCOPE = "router"
 
 
 def _fleet_prompt_placeholders(spec: dict[str, Any], problems: list[str], parked: bool) -> None:
@@ -2031,7 +2206,7 @@ def _catalog_roles() -> dict[str, Any]:
 
 
 def _overlay_fixtures() -> list[dict[str, Any]]:
-    """Entries in docs/designs/fleet-fixtures.yaml."""
+    """Entries in bench/fleet-fixtures.yaml."""
     data = _load_yaml(FIXTURES_FILE) or {}
     return [f for f in (data.get("fixtures") or []) if isinstance(f, dict)]
 
@@ -2053,7 +2228,7 @@ def known_fixture_roles() -> set[str]:
 
 
 def fixture_catalog_disagreements() -> list[str]:
-    """Ways docs/designs/fleet-fixtures.yaml can drift from the catalogue.
+    """Ways bench/fleet-fixtures.yaml can drift from the catalogue.
 
     Both files describe the same planted defects, so the failure to design
     against is the two of them calling one fixture by two names -- which is
@@ -2432,6 +2607,16 @@ def _entry_vocabulary(entry: dict[str, Any], where: str, problems: list[str]) ->
     if weight is not None and (not isinstance(weight, (int, float)) or weight <= 0):
         problems.append(f"{where}: weight {weight!r} must be a number greater than 0")
 
+    held: set[str] = set()
+    _check_types(entry.get("check"), held)
+    effective = mode if mode is not None else ENTRY_DEFAULT_MODES.get(role)
+    for node_type in sorted(held & ASSERT_ONLY_TYPES):
+        if effective != ENTRY_MODE_ASSERT:
+            problems.append(
+                f"{where}: check '{node_type}' takes a new reading each time it runs, so its entry must be "
+                f"'mode: {ENTRY_MODE_ASSERT}'; this entry's mode is {effective!r}"
+            )
+
 
 def validate_case(
     name: str, path: pathlib.Path, *, registered: set[str] | None, validated_capabilities: set[str] | None = None
@@ -2444,10 +2629,12 @@ def validate_case(
     spec = _load_yaml(path)
     if not isinstance(spec, dict):
         return [f"{path}: does not parse to a mapping"]
-    _fleet_prompt_placeholders(spec, problems, name in FIXTURE_NOT_READY)
-    _profile_directive(spec, problems)
-    _door_ask_directive(spec, problems)
-    _delegating_profile(name, spec, problems)
+    _seed_done_cards(spec, problems)
+    asked = without_seed_directive(spec)
+    _fleet_prompt_placeholders(asked, problems, name in FIXTURE_NOT_READY)
+    _profile_directive(asked, problems)
+    _door_ask_directive(asked, problems)
+    _delegating_profile(name, asked, problems)
     for entry_name, field, text, derived, stored in shortened_phrase_misses(spec):
         if (name, text) not in SHORTENED_PHRASE_OK:
             problems.append(
@@ -2743,7 +2930,7 @@ def validate_case(
                     problems.append(
                         f"names fixture role {role!r}, which neither "
                         "bench/tf/fleet/fixtures.json nor "
-                        "docs/designs/fleet-fixtures.yaml defines"
+                        "bench/fleet-fixtures.yaml defines"
                     )
 
     # The verification spec.
@@ -3151,7 +3338,7 @@ def _not_a_pair(side_a: str, side_b: str, task_files: dict[str, pathlib.Path]) -
             return [f"{case_id}: its task file is not a mapping"]
         cases.append(loaded)
     a, b = cases
-    a_prompt, b_prompt = a.get(PAIR_PROMPT_KEY), b.get(PAIR_PROMPT_KEY)
+    a_prompt, b_prompt = without_seed_directive(a).get(PAIR_PROMPT_KEY), without_seed_directive(b).get(PAIR_PROMPT_KEY)
     if not isinstance(a_prompt, str) or not isinstance(b_prompt, str):
         return [f"a side has no {PAIR_PROMPT_KEY}"]
     problems = []

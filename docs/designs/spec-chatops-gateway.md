@@ -193,7 +193,7 @@ by construction. Three interceptors run on each turn, ahead of the routing above
   ("🛑 canceled") whatever the task ended with; nor does its executor's terminal mark
   draw. The stop's own reply is the only output, with one exception: a task started
   with no rolling line at all (`TaskRef.Lineless`: its backend shows task status
-  itself, so a delegated child has none) has no line to close, so its terminal posts
+  itself, so every task there but a session turn and its single profile child has none) has no line to close, so its terminal posts
   its one "🛑 canceled", unless the stop answered for itself. A program's observer hears the
   chain end canceled and is handed no deliverable, and a console's terminal frame says
   canceled with no answer text.
@@ -287,7 +287,7 @@ not the whole output story: the gateway authors a small set of posts of its own.
 placeholder that opens a task ("submitted…", which becomes the rolling line the relay
 edits, posted and edited with `OutMessage.Stop` while the task runs so that a backend that
 draws a Stop control draws it there, which Google Chat does, below; none on a backend that shows a task's status itself, `StatusShower`, which is Slack with
-Agent Sessions, where a submission that never reached the bus is posted instead, except for a single child a session turn delegates to an AgentProfile, which keeps its line there too and closes it to the bare mark (#6532): that status never carries a profile worker's progress), the status card, the steer acknowledgement, the release line for a task that
+Agent Sessions, where a submission that never reached the bus is posted instead, except for a single child a session turn delegates to an AgentProfile, which keeps its line there too and closes it to the bare mark (#6532): that status never carries a profile worker's progress; and except for a top-level turn on the conversation's own session pod, neither a child nor a wake, which keeps its line there and closes it to the bare mark too, whether it answers or delegates (`sessionTurnKeepsLine`): the session posts nothing until its turn ends, and an opening turn that read before delegating left the thread with only Working… for most of a minute. That line shows the turn's state alone under every display mode (`fixedStatusLine`, recorded at start as `TaskRef.SessionLine`), since the session's progress is its model's prose. A turn that fails, is rejected or is canceled other than by its requester's stop still posts its end notice, which notifies where an edit doesn't, and its line closes to the end's glyph alone (`❌`, `🚫`, `🛑`) rather than a header repeating it; the requester's stop closes it to `🛑 **canceled**` with no post, as before. A submission that never reached the bus posts its notice beside the line closed to `❌` the same way, and a heal that finds the turn ended or never started posts its status card or never-started notice beside the line closed to the glyph (`⚠️` for one that never started). The first-event grace's notice posts too, and the line, while it still reads submitted, is edited to `⚠️`), the status card, the steer acknowledgement, the release line for a task that
 produced no first event inside the grace (its id and the grace; Session lifecycle
 below), the notice the reap scan posts once when that grace passes with no turn to
 carry the release line, and failure notices (a submission or steer that never reached the bus). All
@@ -643,7 +643,8 @@ parent's history entry and closes on the parent's own terminal, not the child's.
 line (`delegated to platform`, or `delegated N tasks to …`), isn't posted when every child it minted has its own line: that line
 already names the delegation, and the post led the room's reply ahead of an answer whose opening the person had fixed (#8908). A
 child with no line keeps the post, as the room's only sign of the delegation: on a `StatusShower` backend that is every child but a single
-profile child, and anywhere a child whose placeholder post failed. From the mint on,
+profile child, and anywhere a child whose placeholder post failed. On a `StatusShower` backend the session turn's own line closes to
+the bare mark on the turn's terminal either way, so a turn that delegated to platform there reads `✅` and then the hand-off post. From the mint on,
 the child is the conversation's active task: a follow-up steers it, `stop` cancels it, a status ask
 reports it. A heal releases the child from the conversation's active-task slot, and retires its
 route the same way a terminal would, in its two ordinary cases only: the child's terminal is on the
@@ -784,7 +785,7 @@ child's result is already posted, so it tells the session to reply with what it 
 repeat it. Behind the inject door the transcript carries the posted result too, but the caller reads the wake's reply as the
 answer, so it asks for the whole answer without saying the result went unseen; behind the A2A door, which sees only the wake's
 reply, it asks for the whole answer. The door guides open by saying that when the question fixed how the answer starts or the form of its lines, the reply starts with exactly that, filled in from what came back, quoting the report where that form does (#8908); the chat guide does not, since the child's result is already the first thing posted there. Each says to state plainly when the child failed or reports more work still
-running. A session's single child on platform holds its turn open while its cards run, as a console turn does, and ends with their answer folded in (#8909), so its wake hands the session the cards' answer and not an acknowledgement. The gateway marks that child `via.waitCards`; a batch's children carry no mark, since they share the conversation's executor session, which runs one turn at a time. When the child still handed its work to kanban cards (a wait that ended before the cards settled: a follow-up, a shutdown, the deadline, or a board the bridge could not read), a line after the header says a Cluster Agent card's report posts into the conversation on its own (#3258). Two signals count: the terminal's chat mark with `ask` set and no `settle` (Slack with `KAGE_SLACK_UX` on), and the `handoff` artifact (spec-a2a-payloads), which the bridge's API executor publishes on any recorded route, Google Chat and Slack with the flag off included. Since #6861 a session wake may delegate again, within the depth bound. The gateway grants it only when the wake is in a session's chain and not below a schedule, its depth is under `A2A_DELEGATION_DEPTH_MAX`, and no Cluster Agent card report is still to come. The grant is `delegate: true` on the wake's `via`, which only the gateway can publish. A pod spawned for a granted wake gets the delegate tool, and a pod that serves every turn keeps it for that task. A granted wake delegates only to an agent profile: a delegation to `platform` from a wake is refused (`delegation.target`), its delegate-targets list leaves `platform` out, and a change the person still needs is theirs to ask for on their own turn. The granted wake's guide says not to delegate again for anything the result says is still running or will follow, only for a different read, and to name any change still needed rather than ask for it. Every other wake runs without the tool: a pod spawned for one gets `A2A_DELEGATE_TOOL=off` from the spawner, and a pod that serves every turn turns it off for any task whose `via` lacks the grant. Its guide says it can't delegate on this turn, and the gateway refuses a delegation from it anyway (`delegation.wake`). A wake that could delegate on any interim answer such as "still checking, the results will post here" asked again, and each ask woke another pod until the depth bound refused, with nothing answered (#2819). A wake's delegations are held to the depth and width bounds like any turn's. A message the person sends while the wake runs steers the wake like any other running turn. A question sent after the wake answers is a new human turn and has the tool.
+running. A session's single child on platform holds its turn open while its cards run, as a console turn does, and ends with their answer folded in (#8909), so its wake hands the session the cards' answer and not an acknowledgement. When that answer is literally the cards' reports, joined (one card's report, or several cards' when no synthesis replaced them), and every card completed with a result, which the kanban notifier also posts into the conversation card by card, the bridge says so with the `handoff` artifact's `cards-reported` part on a recorded route, and the relay does not post the child's answer: the notifier's posts are the room's one copy, whichever arrives first, and the wake still reads the answer, with no cards-pending line. An answer with other text (a synthesis of several cards, or the turn's own text), one with a card that ended any other way (archived, canceled, blocked or failed, whose line the notifier does not post or can hold for a wake), or a child with no such part, posts as before. The gateway marks that child `via.waitCards`; a batch's children carry no mark, since they share the conversation's executor session, which runs one turn at a time. When the child still handed its work to kanban cards (a wait that ended before the cards settled: a follow-up, a shutdown, the deadline, or a board the bridge could not read), a line after the header says a Cluster Agent card's report posts into the conversation on its own (#3258). Two signals count: the terminal's chat mark with `ask` set and no `settle` (Slack with `KAGE_SLACK_UX` on), and the `handoff` artifact (spec-a2a-payloads), which the bridge's API executor publishes on any recorded route, Google Chat and Slack with the flag off included. Since #6861 a session wake may delegate again, within the depth bound. The gateway grants it only when the wake is in a session's chain and not below a schedule, its depth is under `A2A_DELEGATION_DEPTH_MAX`, and no Cluster Agent card report is still to come. The grant is `delegate: true` on the wake's `via`, which only the gateway can publish. A pod spawned for a granted wake gets the delegate tool, and a pod that serves every turn keeps it for that task. A granted wake delegates only to an agent profile: a delegation to `platform` from a wake is refused (`delegation.target`), its delegate-targets list leaves `platform` out, and a change the person still needs is theirs to ask for on their own turn. The granted wake's guide says not to delegate again for anything the result says is still running or will follow, only for a different read, and to name any change still needed rather than ask for it. Every other wake runs without the tool: a pod spawned for one gets `A2A_DELEGATE_TOOL=off` from the spawner, and a pod that serves every turn turns it off for any task whose `via` lacks the grant. Its guide says it can't delegate on this turn, and the gateway refuses a delegation from it anyway (`delegation.wake`). A wake that could delegate on any interim answer such as "still checking, the results will post here" asked again, and each ask woke another pod until the depth bound refused, with nothing answered (#2819). A wake's delegations are held to the depth and width bounds like any turn's. A message the person sends while the wake runs steers the wake like any other running turn. A question sent after the wake answers is a new human turn and has the tool.
 
 **To a program behind a door, the chain is one task.** A caller through the A2A door (or the
 inject door) submitted one task, so the gateway tells the adapter's task observers about the chain
@@ -862,7 +863,10 @@ the image pull; every later turn pays the harness start as before. On the sessio
 leader gateway keeps `A2A_WARM_SESSIONS` warm pods (`spec.harness.tuning.warmSessions`, default 1,
 0 off; the operator renders the variable only where the install resolves to the session route,
 so on platform no warm pod runs), at most
-the cap less one and fewer while live sessions fill the cap (`a2a/gateway/warm_pool.go`). A warm
+the cap less one and fewer while live sessions fill the cap (`a2a/gateway/warm_pool.go`). It
+sizes the pool in a pass every 30 seconds and in one queued as soon as a turn claims a warm pod,
+so the replacement starts then; claims that land while a pass runs queue one more pass, not one
+each, and a claim's pass holds the same cap, count and lease checks as the timer's. A warm
 pod is the session pod `Spawn` builds, created through the same CREATE-only path and admission
 policy, with no task or conversation annotation and an `a2a.kubeagents.dev/warm` mark. It has a
 freshly minted name, never one `TASKS` holds anything for (a minted name can repeat an earlier
@@ -1202,7 +1206,8 @@ ever sees a task with no pod, so its submission ages out with the stream's reten
 named here rather than papered over. A human who waits rather than writes is told too: the reap scan
 posts one line once the grace has passed with nothing on the stream, naming the task and
 saying the next message starts a new task (a delegated child's line that carries the waiting
-notice above is closed in place instead). It marks the active-task record before it
+notice above is closed in place instead; a session turn's line on a `StatusShower` backend that
+still reads submitted is edited to `⚠️` beside the post). It marks the active-task record before it
 posts, so the line goes out at most once per task, across gateway restarts, and it
 releases nothing; the release stays with the next turn, which reads the stream again
 first. The line is for a placeholder somebody may still be watching, so it has a ceiling:
@@ -1634,11 +1639,13 @@ not be silent about it.
   terminal cannot come. Everything else is a refusal, carried as a code the caller branches on
   rather than as prose it would have to match: `unverified-author` (the door's principal map does
   not carry the author, so the gateway dropped the message), `publish-failed`, `no-task` (a steer,
-  a status answer or a stop) and `no-answer` (the bound expired with the gateway visibly doing
+  a status answer, a stop or a refused option click) and `no-answer` (the bound expired with the gateway visibly doing
   nothing, or the door's own retention scrolled past the answer: more tasks than it keeps started
   on the conversation, or the conversation itself was evicted and minted again under the wait). A repeat of the same backend message id is answered with the same refusal, and the
   reply the conversation received is in the same payload. All four are infrastructure to the
-  harness: in none of them did an agent see the prompt.
+  harness: in none of them did an agent see the prompt. The exception is a `no-task` that a
+  directive of the harness requests: the `stop` of a stopped ask, and an option click that the
+  gateway refuses while a task runs. The harness grades that answer.
 
   A refusal is read off the end of the turn rather than guessed from the transcript. The gateway
   tells the adapter when an inbound turn finishes and when it drops a message
@@ -1757,9 +1764,31 @@ not be silent about it.
   beside the inject notify route, for an armed door alone. No other door or route can produce
   a planted report.
 
-A turn through the door carries no click mark and names no clicked message. A proposal for a
-turn that the door delivers as a click on a planted report is
-[`inject-door-click.md`](inject-door-click.md).
+The body of `POST /inject` may also carry `clicked`: the `messageId` of a report that the plant
+route planted on the same conversation. The door then delivers the turn as a click on that
+report: with the click mark, with `clicked` as the id of the clicked message, with the root of
+that planted report as the turn's `replyTo`, and with the text as it came. The door reads the
+root from its own record of its plants. The record is in memory, it ends with the door's copy of
+the conversation, and the door does not rebuild it after a restart of the gateway. From there the
+gateway treats the turn as it treats a click of a chat adapter ("Proactive posts"). The door
+refuses each of these with a 400 and its reason, before the turn reaches the gateway. The limits
+of the other fields answer first, as before: a text past the door's bound keeps its 413.
+
+- A `clicked` that names no report that the plant route planted on this conversation: an id that
+  the door does not hold, a message of another conversation, a post of a turn, and a post of the
+  notify route. The door keeps its record with its copy of the conversation. So it also refuses
+  a click on a plant after a restart of the gateway, and after it evicts the conversation. A
+  retry of a click after a restart is refused in the same way: this refusal comes before the
+  dedupe on the message id.
+- A `clicked` that is not well formed: the bounds of `messageId` apply.
+- `clicked` with `replyTo`, with `intent`, or with `profile` or `parameters`.
+- `clicked` with a text that is not a fixed option reply (`apply` or `apply Option <letter>`).
+
+A plant can be clicked more than one time. The door does not refuse a click on a plant that the
+plant route no longer keeps. On the platform route its turn carries no report; on the session
+route the gateway opens no turn for it, as for an option click in a chat thread with no kept
+report, and says so in the conversation ("Proactive posts"). A turn without `clicked` carries no
+click mark and names no clicked message. [`inject-door-click.md`](inject-door-click.md) has the design.
 
 All five adapter operations are implemented rather than a subset the session manager has to
 special-case. The session key is `inject:<key>`, `Kind` is `dm`, `Roster` is the requester alone
@@ -2438,7 +2467,7 @@ conversation, `lib.ThreadKeyedConversation`: a Slack, Google Chat or Teams threa
 `lib.threadKeyedPrefixes` lists, which a backend whose keys are threads joins; never a whole space or
 a thread-less DM) names no task and is kept under the key alone. Per conversation key its last eight
 reports in order (`pushedReportsPerConversation`), each with the text (cut to 64 KiB,
-`lib.PushedReportTextCap`, with a note) and, for a console report, the root of the task it reported on, over at most 1024
+`lib.PushedReportTextCap`, with a note), for a console report the root of the task it reported on, and for the post of an alert route's run the incident source of that run (`a2a-alert`, `lib.IncidentSourceAlert`; each other report has none), over at most 1024
 conversations (`pushedReportsConversationsMax`) and 32 MiB of text in all
 (`pushedReportsBytesMax`); past either bound the conversation least recently posted a report to is
 forgotten whole from memory (its stored row still serves it, below), so the cache holds at most 32 MiB or one conversation (the per-conversation bounds
@@ -2490,21 +2519,24 @@ bus (the session at work there answers it; a report kept since that task opened 
 either), so the next opening turn there is not under a report it was not about (the executor's
 session keeps what that turn was shown, and the next turn is as likely to be about the next report,
 or the alert the thread hangs under, as about this one; the bridge's own lookup serves it, as it did
-before); a turn naming none anywhere else carries nothing. A thread on its own session pod is the exception: every opening typed turn there carries the thread's newest report within 14 days, neither a turn nor a steer forgets it, and the pod frames a report it was already shown only once; a click there carries the report kept as its message and forgets nothing; with none kept, a click on an incident option opens no turn there, as above, and any other click carries none, as on the platform route. The gateway reads its memory alone for a click on either route, since a stored report names no message. The turn's submission gets it as a
+before); a turn naming none anywhere else carries nothing. A thread on its own session pod is the exception: every opening typed turn there carries the thread's newest report within 14 days, neither a turn nor a steer forgets it, and the pod frames a report it was already shown only once; a click there carries the report kept as its message and forgets nothing; with none kept, a click on an incident option opens no turn there, as above, and any other click carries none, as on the platform route. The gateway reads its memory alone for the report of a click in a chat thread on either route: a stored report is never the report that a click carries. A stored report names the message of its post, and the gateway reads that name for one check alone, the check of a click on a choice that carries the `newestOnly` mark (`chatmsg.Choice.NewestOnly`: the mark of a card held to its thread's newest report, which the gateway alone sets, and which the Slack and Google Chat adapters read back from the clicked button). A click with the mark whose reply is a fixed option reply opens its turn only when the clicked message is the post of the thread's newest report. The gateway reads its memory first: the report kept as the clicked message is the newest when no report was kept for the thread after it. The check goes by the thread's stored address, as the row does, so a report kept under another conversation key of the same thread counts too (a Google Chat thread of a home that is a DM space is kept under the space form of its key and clicked under the DM form); the report that the turn of the click carries is still read under the click's own key. With no report kept as the clicked message it reads the thread's stored row: a row that names the clicked message makes the click the newest report's, and a row that names another message makes it an older one's. One case overrules a row that names the clicked message: this gateway process kept a report for the thread that was posted after the row (a report whose row write failed). The gateway notes the posting time of the newest report that it kept for each thread, no forget drops that note, and a row posted before that time makes the click an older one's; a restart loses the note. With a newer report in the thread the gateway answers `⚠️ not started: the card you clicked is from an earlier report and a newer report is in this thread; use the buttons of the newest report, or say what to apply in your own words`; with no report to tie the click to (none kept as the clicked message, and no stored row within 14 days, a row that names no message, a failed read, or a gateway with no bucket) it answers `⚠️ not started: the card you clicked can no longer be acted on; say what to apply in your own words`. Either way no turn runs, nothing is queued, no session slot is taken, and the adapter hears that the click does not go on, so the message of a direct click keeps its buttons. This check comes ahead of the two refusals of an option click above, on either route. The retry of such a click from the session cap's line is refused with the same words in the two forms of a retry's refusal: on its queued notice, behind `🚦 **not started** — `, and, when the edit of the notice fails, in a post behind `🚦 not started: `; the message of that click lost its buttons when the click took its place in the line. A click that passes the check, and each click with no mark, follows the rules above unchanged. A click through the inject door names a root: the door sets the root of the clicked planted report as the turn's `replyTo`, and the turn carries the report kept on that root ("The inject backend"). The turn's submission gets it as a
 `pushedReport` part (`spec-a2a-payloads.md`), which the hermes-bridge frames ahead of the words on
 the platform route, the install's default, and the a2a-worker frames the same way on the session
 route (`lib.FrameReport`). Memory is the first read; each report is also
 stored in the gateway's `session-state` bucket under `report.<sha256 of chat id and thread id>`
 (`lib.ReportRecord`, at the addresses `lib.ReportAddresses` gives, which are the hermes-bridge's
 incident addresses): a thread's newest report at the thread's address, a console report at
-`(key, key#root)`. A read memory has nothing for falls back to the bucket, so a reply after a restart
+`(key, key#root)`. The row holds the incident source that the report was kept with
+(`incident_source`, beside `source`, which names the writer of the row), and the part of a turn
+carries it (`incidentSource`, `spec-a2a-payloads.md`), also for a report read back from the bucket. A read memory has nothing for falls back to the bucket, so a reply after a restart
 or a failover still carries its report, and the first opening turn in a thread after one carries the
 thread's newest report once (memory's note of what it forgot does not survive the process). Writes
 are fenced by the gateway term as session records are and replace only the relay's own rows; the
 active gateway prunes rows past 14 days (session-kv's incident retention) and the oldest past
 4096 rows or 32 MiB. A report the inject door's plant route planted stays in its own in-memory cache
 and is never stored: it is an eval's test plant, and must not outlive the run. A bucket error leaves
-the turn on memory alone, and a reply memory and the bucket miss falls back to the executor's own
+the turn on memory alone, but for the check of a click with the `newestOnly` mark, which a failed
+read refuses (above), and a reply memory and the bucket miss falls back to the executor's own
 lookup (`a2a/docs/hermes-bridge.md`).
 
 A notify is not a task. It mints no capability, starts no executor, opens no session and
@@ -3070,6 +3102,8 @@ the gateway's own checks decide: who may answer, a prompt still open, a reply it
 A message's choices are all the gateway's or none (`chatmsg.GatewayOwned`), so a mixed one
 isn't drawn. Only the gateway's own messages set it: `Validate` refuses it on a carried message. A gateway-owned press also names the message it was made on (`InboundMessage.GatewayPressOn`), and Google Chat's names its clicker (`Viewer`) for a private notice.
 
+**A choice held to its thread's newest report.** A choice marked `newestOnly` (`chatmsg.Choice.NewestOnly`) is a choice of a card whose click, when its reply is a fixed option reply, acts only while the report posted as the card's message is the newest report of its thread: the card of an alert run. A click on a marked choice with another reply is not held. The mark is a field of the message, so each render draws it again, the render of an edit too. Slack's action id ends in the mark, `kage.choice.<n>.newest`, and keeps the choice prefix, so the adapter reads the button as each other choice; Google Chat's button carries the parameter `newest=1`. The click reader of each of the two adapters gives the mark to the gateway on the turn (`InboundMessage.NewestOnly`), beside the id of the clicked message, and the rule for such a click is under "Proactive posts". Teams draws no mark, and a gateway-owned press does not read it. The mark rides in the button, so any click can carry it or leave it out, and it is never authority: with the mark a click is held to the stricter rule, and without it the click follows the rule of each click. Only the gateway sets it: `Validate` refuses it on a carried message. No post sets it today.
+
 **A press of a confirm card (scheduling section 6).** A message reading `Confirm proposal <id>` or `Cancel proposal <id>` (the card's buttons' replies), or the short typed form a text-only card asks for, is the gateway's and never a turn. It is answered after the sender is verified and before the session record is read: a press neither starts a session nor writes one, so a press on a card after `/new` does not bring back the record `/new` removed, and a conversation with a turn waiting at the session cap still has its press answered once. The stored proposal decides whether it counts: only its requester's press, on its own card, before it lapses. A stop withdraws the stopper's own open proposal, and `/new` withdraws every open proposal in the conversation.
 
 **Every armed backend in one gateway process.** Config lists the armed backends
@@ -3195,7 +3229,7 @@ the label check included; anything else shows as written. Every field goes out a
 (`blocksMention`, the notify route's check), which the renderer no longer writes. The blocks go on
 the wire as the renderer wrote them, not through slack-go's types.
 With Agent Sessions wired (every Slack adapter the gateway builds) there is no live message in a
-Slack thread, since the adapter is a `StatusShower` for any conversation with a thread, except a single child a session turn delegates to an AgentProfile, which keeps its line (#6532); where a backend keeps one, the live message shows
+Slack thread, since the adapter is a `StatusShower` for any conversation with a thread, except a single child a session turn delegates to an AgentProfile, which keeps its line (#6532), and a top-level turn on the thread's own session pod, which keeps a line that shows its state alone, with no progress chat message (`fixedStatusLine`); on any other line a backend keeps, the live message shows
 the newest progress chat message under every display mode, and keeps it when the task ends, its text turning to the terminal line; a progress artifact without one turns
 the message back to text. A layout the backend refuses is not offered again until the progress
 chat message changes, and the Slack adapter's text `Edit` sends the blocks and side bar cleared,
@@ -3280,7 +3314,7 @@ operator can turn it into an eval case: a 👎 one the answer should fail, a �
 Planning Agent answers itself, it is the completed result of the task whose end is the chain's
 (`observedAs`), never a hand-off line (`handOffEnd`), the same message the `DeliverableObserver`
 is handed. When a task of the chain hands the ask to kanban cards (its terminal mark keeps the
-ask's kind, `cardsPending`, or it published `handoff`; a delegated child's counts), the chain's
+ask's kind, `cardsPending`, or it published `handoff` with `cards`; a delegated child's counts), the chain's
 root records it (`CardsAnswer`) and no relay answer in the chain is marked, the acknowledgement
 and a wake's reply included. The answer is then the card report the kanban notifier flags with
 `answer_to` on its conversation notify: the report of the card whose settle finished the ask's
@@ -3325,7 +3359,7 @@ it, and the adapter reads nothing of the thread; a draft whose ask was no longer
 in its `prompt` rather than shipping an empty one. The answer is the rated message's text, which for a text answer longer than one chunk is
 its last chunk. Send writes the note into the kept 👎 and posts "Thanks. I kept this answer for
 your team to review." to the rater alone, followed by a link to the project's feedback form
-(`https://gke-labs.github.io/kube-agents/feedback`, nothing pre-filled) and a warning that it opens
+(`https://kubeagents.dev/feedback`, nothing pre-filled) and a warning that it opens
 a public issue, so the install's details stay out of it (`chat.postEphemeral`, in the thread); with no 👎 kept (its
 write failed, or a 👍 replaced it) it keeps nothing and posts nothing. Cancel keeps the 👎 without a note. A note and
 a re-rating merge under the record's revision (`mergeFeedback`), so neither loses the other's part,
@@ -3545,7 +3579,7 @@ as on Slack, under the ids of Teams's reactions reference (`teamsMarkReaction`);
 id or an ask with no message id calls nothing, and with the marks turned off
 (`A2A_TEAMS_MESSAGE_MARKS=false` on the operator, carried to the gateway; on otherwise) nothing is
 added or taken off, so a mark drawn before the switch went off stays on its message. A turn that files cards keeps its mark past the
-acknowledgement on Slack only (`cardsMark`), so on Teams the kind comes off at the acknowledgement,
+acknowledgement on Slack only, with `KAGE_SLACK_UX` on (`cardsMark`), so on Teams the kind comes off at the acknowledgement,
 is drawn again by the mark the cards' plan notify carries (`notifyMarker`), and comes off when the
 cards settle it. Teams answers a repeated add or
 remove without an error, and a failed call is logged while the mark state still advances
@@ -3778,7 +3812,7 @@ task runs is not steered into it: the console's human and its MCP server publish
 author, so the gateway refuses every steer into a change-requested task and tells the tab to stop
 it and confirm again. The adapter posts the gateway's
 own notices back as `{"messageId","text","edit"}` on
-`chat.console.<token>.out`. A profile task's status line also names its task and profile
+`chat.console.<token>.out`. A turn frame may also name `replySubject`, `a2a.console.reply.<32 lowercase hex>` and nothing else (#9346). Once the gateway admits the turn (after the conversation's owner check, so on an owned conversation only the owner's turns count), the adapter publishes every frame of that conversation to it as well as to `.out`, until the next admitted turn names another or none (a stop or a status ask included), or two hours pass; a session-cap retry leaves it unless the retry claims the conversation. A refused frame's notice goes to `.out` and to that frame's own reply subject, never to the current one, so an owner's stream carries no one else's refusals. An unowned conversation is the shared read-tier principal's, whose output any console reader already sees on `.out`; a reply subject there is a mirror that hides nothing, and it is how a turn with no login token (a port-forward) gets its answer. Anything other than that shape is ignored and logged. The mapping is the leader's, in memory: a restart or a lease handover drops it. The web console, whose bus identity can't read `.out`, names a random one on every frame and reads anything it missed through the read route; only it subscribes to `a2a.console.reply.>`. A chain's one terminal frame (`kind: result`) also names the inbound frame whose turn started it (`inReplyTo`, the root's recorded `messageId`, never caller text), so a client takes the one result that answers its own frame whatever the chain's shape: a delegation, a wake carrying the answer, or cards. An older gateway leaves it off. A profile task's status line also names its task and profile
 (`taskId`, `addressee`), since a console client can't see the profile's submission on
 `a2a.submit`. A top-level profile task's line also names the inbound frame whose turn started it
 (`inReplyTo`), and a client takes only the line that answers its own frame as its turn's task. A
@@ -3809,7 +3843,9 @@ single platform child (its authority's `via.waitCards`; #8909), only
 (`waitsForCardsInTurn`), the bridge's `api` executor instead
 holds the turn open in `waitForKanbanCards`, streams specialist card progress and synthesis steps in
 turn, folds settled card results directly into the task's `result` artifact, and clears `cardsFiled`
-so no `handoff` or `"cardsPending": true` is emitted once the cards settle in turn. Without
+so no `handoff` with `cards` and no `"cardsPending": true` is emitted once the cards settle in turn
+(a delegated child on a recorded route other than the console's, the inject door's included, may
+publish `handoff` with `cards-reported` instead, which is not a cards-pending signal). Without
 `"cardsPending": true`, no unsettled handoff remains and the client need not wait. Its text is the
 deliverable for a completed task and the gateway's notice
 otherwise. A chain that ends at a child with no wake (the session could not take one) ends failed,

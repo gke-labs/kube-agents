@@ -86,6 +86,11 @@ spec:
             # alone does not narrow them (README.md, "What an admitted actor can do").
             - --jwt-allowed-partitions=team-a,team-b
             - --partition-by-caller=partition
+            # What one actor, by its token's sub, may hold of a replica at once. Every actor
+            # arrives from the egress gateway's address, so the proxy counts by the name it
+            # authenticated (README.md, "Limits for one actor").
+            - --max-in-flight-per-caller=8
+            - --max-long-running-per-caller=8
             # Upstream: this cluster's API server, as the ServiceAccount above.
             - --upstream-url=https://kubernetes.default.svc
             - --upstream-token-file=/var/run/secrets/k8s-api-proxy/upstream/token

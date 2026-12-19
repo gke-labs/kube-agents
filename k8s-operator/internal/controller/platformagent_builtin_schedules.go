@@ -60,6 +60,14 @@ type builtinSchedule struct {
 	// Canary marks a shadow row: delivery is forced to local and the dry-run parameter is set,
 	// whatever Spec says.
 	Canary bool
+	// ReplacesHermes marks a live row that replaces the Hermes cron job of its name: it delivers
+	// what that job delivers, to the same place (a chat post where the job posts). Set it only
+	// then, together with the gate row's liveSince (hermesCronLiveRowProblems requires both): a
+	// row that stores its report without posting never stands in for a job that posts, whatever
+	// its write authority. False by default, so a row that forgets it leaves the Hermes job
+	// running, a visible double run, never a job standing down for a row that doesn't deliver
+	// (hermesCronReplacingRow).
+	ReplacesHermes bool
 	// RunNowOnly marks a row that runs only when the operator sets its run-now annotation, such
 	// as onboarding. spec.schedule is required, so it renders suspended on a nominal schedule;
 	// the schedule reconciler handles run-now before it skips a suspended slot
@@ -71,6 +79,11 @@ type builtinSchedule struct {
 	// builtinStoredReportAnnotation on it, and the gateway records a completed run that stored
 	// none as failed (#7966).
 	StoredReport bool
+	// WriteCeiling is the write families an entry of
+	// spec.schedules.unattendedWrites can give the row: the operator cuts an
+	// entry to it (platformagent_unattended_writes.go). Empty, as on every row
+	// shipped so far, gives none.
+	WriteCeiling []agentv1alpha1.AgentScheduleWriteFamily
 	// SARoleWatchGate marks the sa-role-watch row, whose script the credential broker grants
 	// reads to: it renders only where saRoleWatchVerdict says so (the release namespace, a
 	// helpers profile that still passes the chart's admission policy pins, checked on every
@@ -248,6 +261,7 @@ var builtinSchedulesConditionReasons = []string{
 	builtinSchedulesReasonOverrideRefused,
 	builtinSchedulesReasonOverrideUnknown,
 	builtinSchedulesReasonDestinationNotHonoured,
+	builtinSchedulesReasonUnattendedWriteNotHonoured,
 }
 
 // builtinScheduleRows is the reconciler's table: BuiltinSchedules when a test sets it, the
@@ -264,8 +278,9 @@ func (r *PlatformAgentReconciler) builtinScheduleRows(agent *agentv1alpha1.Platf
 }
 
 // shippedBuiltinRows is every row the table holds, whether or not the schedule reconciler is
-// on: BuiltinSchedules' when a test sets it, the shipped table's otherwise. An override or a
-// destination naming one names something, even while nothing renders it.
+// on: BuiltinSchedules' when a test sets it, the shipped table's otherwise. An override, a
+// destination or an unattended write entry naming one names something, even while nothing
+// renders it.
 func (r *PlatformAgentReconciler) shippedBuiltinRows(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 	if r.BuiltinSchedules != nil {
 		return r.BuiltinSchedules(agent)
@@ -462,16 +477,24 @@ const builtinSchedulesTerminatingRequeue = time.Minute
 // operator rendered whose row is gone (or every row, with schedules off) is deleted. Nothing
 // else is touched. It reads and writes no schedule when the CRD is missing or the role can't read
 // schedules (schedulesUnreadable): the condition then carries only what the PlatformAgent's own
-// spec shows, an override naming nothing and a destination not honoured. It returns the BuiltinSchedules condition to write (nil: none), and how
-// soon to look again (zero: no need).
+// spec shows, an override naming nothing, a destination not honoured and an unattended write
+// entry not honoured. Each row's spec.writes is what spec.schedules.unattendedWrites gives it at
+// this pass (unattendedWritesOfThisPass). It returns the BuiltinSchedules condition to write (nil: none),
+// and how soon to look again (zero: no need).
 func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (condition *metav1.Condition, requeue time.Duration, err error) {
 	shippedRows := r.shippedBuiltinRows(agent)
 	shipped := builtinScheduleNames(shippedRows)
 	// What the destinations table leaves out, by the PlatformAgent's own spec: reported in
 	// every state, as an override naming nothing is.
 	_, destinations := scheduleDestinations(agent, shippedRows)
+	// What spec.schedules.unattendedWrites gives each row at this pass, and what it leaves out.
+	// The operator's record of the list is kept at each pass, also with schedules unreadable.
+	writes, unattended, requeue, err := r.unattendedWritesOfThisPass(ctx, agent, shippedRows)
+	if err != nil {
+		return nil, 0, err
+	}
 	if r.schedulesUnreadable {
-		return builtinSchedulesCondition(agent, nil, nil, nil, shipped, destinations), 0, nil
+		return unattended.onto(agent, builtinSchedulesCondition(agent, nil, nil, nil, shipped, destinations)), requeue, nil
 	}
 	log := logf.FromContext(ctx)
 	var replaced, forbidden []string
@@ -492,8 +515,9 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 		}
 	}
 	gated, withheld := r.withheldSARoleWatchRows(ctx, agent, r.builtinScheduleRows(agent))
-	// A withheld sa-role-watch row is deleted first, before any other read or write here
-	// can fail the pass and leave it in place.
+	// A withheld sa-role-watch row is deleted first, before any schedule read or write here
+	// can fail the pass and leave it in place (withdrawSARoleWatchRow, at the top of
+	// Reconcile, has already tried).
 	conflicted, err := r.deleteWithheldSARoleWatchRows(ctx, agent, gated, refused)
 	if err != nil {
 		return nil, 0, err
@@ -506,6 +530,7 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 	if err != nil {
 		return nil, 0, err
 	}
+	rows = rowsWithUnattendedWrites(rows, writes)
 	want := map[string]builtinSchedule{}
 	for _, row := range rows {
 		want[row.Name] = row
@@ -578,7 +603,7 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 			}
 		}
 	}
-	return builtinSchedulesConditionWithheld(agent, rows, replaced, forbidden, shipped, destinations, withheld), requeue, nil
+	return unattended.onto(agent, builtinSchedulesConditionWithheld(agent, rows, replaced, forbidden, shipped, destinations, withheld)), requeue, nil
 }
 
 // deleteWithheldSARoleWatchRows deletes the operator's own schedule for each SARoleWatchGate
@@ -666,7 +691,9 @@ func (r *PlatformAgentReconciler) updateBuiltinSchedule(ctx context.Context, age
 // nil otherwise. The reason is the most serious that holds: a refused write, a squatter
 // replaced, a pinned row withheld, an override refused, an override naming nothing, a
 // destination not honoured. The message lists all of them. shipped is
-// builtinOverrideProblems's, and destinations is scheduleDestinations'.
+// builtinOverrideProblems's, and destinations is scheduleDestinations'. The caller adds what
+// spec.schedules.unattendedWrites leaves out (unattendedWriteProblems.onto), the least
+// serious reason.
 func builtinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, replaced, forbidden, shipped []string, destinations scheduleDestinationProblems) *metav1.Condition {
 	return builtinSchedulesConditionWithheld(agent, rows, replaced, forbidden, shipped, destinations, nil)
 }

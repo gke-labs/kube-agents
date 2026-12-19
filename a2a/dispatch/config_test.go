@@ -23,6 +23,7 @@ import (
 )
 
 func TestProcessConfigDefaultsAreValid(t *testing.T) {
+	t.Parallel()
 	if err := DefaultConfig().Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -46,6 +47,7 @@ func rawConfig(t *testing.T, cfg lib.DispatchConfig) []byte {
 // grace under two renewals, or a lease under three, is refused and the last
 // good config keeps serving.
 func TestConfigStoreRefusesUnsafeIntervalsAndKeepsTheLastGood(t *testing.T) {
+	t.Parallel()
 	s := NewConfigStore(quietLog())
 	if s.Ready() || len(s.Config().Profiles) != 0 {
 		t.Fatal("a new store serves a config")
@@ -270,6 +272,7 @@ func TestPodPoolReadsAPodsUIDFromTheWatchedPod(t *testing.T) {
 // accepts) and the lifetime cap must not be negative; zero is the callout's
 // default, and no key at all is valid.
 func TestConfigValidateChecksTheTaskSigningSettings(t *testing.T) {
+	t.Parallel()
 	cluster, err := nkeys.CreateCluster()
 	if err != nil {
 		t.Fatal(err)
@@ -314,6 +317,7 @@ func TestConfigValidateChecksTheTaskSigningSettings(t *testing.T) {
 // everything else, and serves; and a config from an operator that writes no
 // pinned key loads with Pinned false.
 func TestTheConfigStoreLoadsAProfileFieldItDoesNotKnowAndOneThatIsMissing(t *testing.T) {
+	t.Parallel()
 	s := NewConfigStore(quietLog())
 	cfg := testDispatchConfig(6, testProfile("tse", 2))
 	cfg.Version = "v1"

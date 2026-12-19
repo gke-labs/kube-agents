@@ -5,11 +5,11 @@ description: Deploy the kube-agents operator and Helm chart through Flux or Argo
 
 Enterprise GKE teams often provision Google Cloud IAM in a dedicated Terraform pipeline and deploy Kubernetes workloads through Flux or Argo CD. This guide deploys the official [`kube-agents` Helm chart](https://github.com/gke-labs/kube-agents/tree/main/charts/kube-agents) and operator onto an existing GKE cluster without running `install.sh`.
 
-This path installs the full operator, inference gateway, A2A stack, and `PlatformAgent` custom resource from the published OCI chart. If you instead want to copy the raw `agents/platform/` workspace files into your own Hermes runtime without the operator or chart, see [Manual install](/kube-agents/install/manual/).
+This path installs the full operator, inference gateway, A2A stack, and `PlatformAgent` custom resource from the published OCI chart. If you instead want to copy the raw `agents/platform/` workspace files into your own Hermes runtime without the operator or chart, see [Manual install](/install/manual/).
 
 ## Cluster and project prerequisites
 
-Your target GKE cluster must meet the [Cluster requirements](/kube-agents/install/prerequisites/#cluster-requirements): GKE 1.29 or newer, Workload Identity (`<PROJECT_ID>.svc.id.goog`) with `GKE_METADATA` on every node pool, NetworkPolicy enforcement via Dataplane V2 or Calico, and [cert-manager](/kube-agents/install/prerequisites/#cert-manager-on-the-target-cluster) v1.13.0+ for the operator's admission webhook certificates.
+Your target GKE cluster must meet the [Cluster requirements](/install/prerequisites/#cluster-requirements): GKE 1.29 or newer, Workload Identity (`<PROJECT_ID>.svc.id.goog`) with `GKE_METADATA` on every node pool, NetworkPolicy enforcement via Dataplane V2 or Calico, and [cert-manager](/install/prerequisites/#cert-manager-on-the-target-cluster) v1.13.0+ for the operator's admission webhook certificates.
 
 The chart runs model-executing workloads (`<agent>-shell`, `AgentProfile` workers, and A2A session pods) under the `gvisor` RuntimeClass by default on GKE Autopilot or a GKE Standard sandboxed node pool, while `<agent>-gateway` stays on the standard runtime. To run those workloads on the standard container runtime instead, set `platformAgent.harness.experimental.shellSandbox.runtimeClassName: ""` in your Helm values. Deploy into the `kubeagents-system` namespace so the release matches the default Terraform Workload Identity bindings and the image's baked fallback gateway address.
 
@@ -71,7 +71,7 @@ Do not commit `values-0.yaml` directly to Git. Terraform renders `platformAgent.
 
 ### Option B: Compose `terraform/modules/` directly
 
-If your organization maintains its own Terraform root module, call the versioned modules under [`terraform/modules/`](https://github.com/gke-labs/kube-agents/tree/main/terraform/modules) directly, pinned to a release tag ([Pinning Terraform module versions in GitOps](/kube-agents/deploy/release-versioning/#pinning-terraform-module-versions-in-gitops)):
+If your organization maintains its own Terraform root module, call the versioned modules under [`terraform/modules/`](https://github.com/gke-labs/kube-agents/tree/main/terraform/modules) directly, pinned to a release tag ([Pinning Terraform module versions in GitOps](/deploy/release-versioning/#pinning-terraform-module-versions-in-gitops)):
 
 ```hcl
 module "platform_agent_iam" {
@@ -94,7 +94,7 @@ module "litellm_vertex_iam" {
 }
 ```
 
-Add [`terraform/modules/drift-pubsub`](https://github.com/gke-labs/kube-agents/tree/main/terraform/modules/drift-pubsub) when you enable `platformAgent.harness.driftDetector.enabled: true` in the chart, [`terraform/modules/github-minter`](https://github.com/gke-labs/kube-agents/tree/main/terraform/modules/github-minter) for the GitHub App token minter, and [`terraform/modules/chat-pubsub`](https://github.com/gke-labs/kube-agents/tree/main/terraform/modules/chat-pubsub) for Google Chat ingress. See [Security & IAM](/kube-agents/reference/security-and-iam/#gcp-iam-permission-sets) for the default read-only role list.
+Add [`terraform/modules/drift-pubsub`](https://github.com/gke-labs/kube-agents/tree/main/terraform/modules/drift-pubsub) when you enable `platformAgent.harness.driftDetector.enabled: true` in the chart, [`terraform/modules/github-minter`](https://github.com/gke-labs/kube-agents/tree/main/terraform/modules/github-minter) for the GitHub App token minter, and [`terraform/modules/chat-pubsub`](https://github.com/gke-labs/kube-agents/tree/main/terraform/modules/chat-pubsub) for Google Chat ingress. See [Security & IAM](/reference/security-and-iam/#gcp-iam-permission-sets) for the default read-only role list.
 
 ## External Secrets for GitOps
 
@@ -102,7 +102,7 @@ In a GitOps workflow, keep credentials out of Git by setting `platformAgent.cred
 
 When `platformAgent.credentials.create` is `false`, the chart uses Helm's `lookup` function to copy `SANDBOX_SSH_PUBLIC_KEY` from `platform-agent-secrets` into `platform-agent-shell-authorized-keys`. Offline template renderers such as Argo CD disable `lookup`, so the chart omits `platform-agent-shell-authorized-keys` unless you provision it through your secret manager. For the same reason, set `litellm.masterKey.generate: false` so offline renders do not rotate `litellm-master-key` on every sync.
 
-See [Deploying kube-agents via Argo CD without Helm lookup](/kube-agents/deploy/gitops-argocd/#deploying-kube-agents-via-argo-cd-without-helm-lookup) for the required and optional Secret key table, `ExternalSecret` manifests, and the [sandbox SSH keypair rotation procedure](/kube-agents/deploy/gitops-argocd/#rotating-the-sandbox-ssh-keypair).
+See [Deploying kube-agents via Argo CD without Helm lookup](/deploy/gitops-argocd/#deploying-kube-agents-via-argo-cd-without-helm-lookup) for the required and optional Secret key table, `ExternalSecret` manifests, and the [sandbox SSH keypair rotation procedure](/deploy/gitops-argocd/#rotating-the-sandbox-ssh-keypair).
 
 ## Minimal Helm chart values
 
@@ -281,9 +281,9 @@ spec:
       - ServerSideApply=true
 ```
 
-With the preview `platformAgent.security.tierIdentity: Enabled`, the built-in `Tier` resources carry read rules, and the `kube-agents-tier-permissions` admission policy checks every write or delete of them. The identity that applies the chart (the Argo CD application controller, or Config Sync's reconciler) then needs `escalate` on clusterroles. An offline render can't look up the installed `Tier` CRD, so apply `crds/` before turning the switch on.
+With the [preview](/reference/preview-features/) `platformAgent.security.tierIdentity: Enabled`, the built-in `Tier` resources carry read rules, and the `kube-agents-tier-permissions` admission policy checks every write or delete of them. The identity that applies the chart (the Argo CD application controller, or Config Sync's reconciler) then needs `escalate` on clusterroles. An offline render can't look up the installed `Tier` CRD, so apply `crds/` before turning the switch on.
 
-For standing up Argo CD itself on GKE with Workload Identity and Config Connector, see [GitOps with ArgoCD](/kube-agents/deploy/gitops-argocd/).
+For standing up Argo CD itself on GKE with Workload Identity and Config Connector, see [GitOps with ArgoCD](/deploy/gitops-argocd/).
 
 ## Verify the deployment
 
@@ -294,4 +294,4 @@ kubectl wait platformagent/platform-agent -n kubeagents-system --for=condition=R
 kubectl get pods -n kubeagents-system
 ```
 
-Follow [Verify the A2A stack](/kube-agents/install/quickstart-gke/#verify-the-a2a-stack) to inspect the message bus and gateway conditions, then send your first query with [First prompts](/kube-agents/install/first-prompts/).
+Follow [Verify the A2A stack](/install/quickstart-gke/#verify-the-a2a-stack) to inspect the message bus and gateway conditions, then send your first query with [First prompts](/install/first-prompts/).
