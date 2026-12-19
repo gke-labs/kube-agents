@@ -105,7 +105,7 @@ func ownedBuiltin(agent *agentv1alpha1.PlatformAgent, name, profile string, susp
 }
 
 func liveRow(name string) builtinSchedule {
-	return builtinSchedule{Name: name, Spec: agentv1alpha1.AgentScheduleSpec{ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "fleet-audit"}, Schedule: "0 6 * * *"}}
+	return builtinSchedule{Name: name, ReplacesHermes: true, Spec: agentv1alpha1.AgentScheduleSpec{ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "fleet-audit"}, Schedule: "0 6 * * *"}}
 }
 
 func TestHermesCronYieldAndDecide(t *testing.T) {
@@ -230,10 +230,10 @@ func TestReconcileHermesCron(t *testing.T) {
 	}
 
 	// Unset: lastImage only, no condition, no list.
-	if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
-	if got := live(); got.Status.HermesCron == nil || got.Status.HermesCron.LastImage != "img:1" || apimeta.FindStatusCondition(got.Status.Conditions, hermesCronConditionType) != nil {
+	if got := live(); got.Status.HermesCron == nil || got.Status.HermesCron.LastImage != hermesCronTestImage() || apimeta.FindStatusCondition(got.Status.Conditions, hermesCronConditionType) != nil {
 		t.Fatalf("unset: status %+v", got.Status.HermesCron)
 	}
 	if _, ok := yieldFile(); ok {
@@ -252,7 +252,7 @@ func TestReconcileHermesCron(t *testing.T) {
 
 	// Off: takes effect, yields both.
 	setSpec(hermesCronOff)
-	if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
 	c := apimeta.FindStatusCondition(live().Status.Conditions, hermesCronConditionType)
@@ -272,7 +272,7 @@ func TestReconcileHermesCron(t *testing.T) {
 	if err := cl.Update(ctx, sw); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
 	c = apimeta.FindStatusCondition(live().Status.Conditions, hermesCronConditionType)
@@ -293,7 +293,7 @@ func TestReconcileHermesCron(t *testing.T) {
 
 	// On: the condition and the list go, history kept.
 	setSpec("Enabled")
-	if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
 	got := live()
@@ -336,12 +336,35 @@ func TestReconcileHermesCronEdges(t *testing.T) {
 				return c.List(ctx, l, o...)
 			}}).Build()
 		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4), BuiltinSchedules: rows, schedulesUnreadable: true}
-		if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+		if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 			t.Fatal(err)
 		}
 		c := apimeta.FindStatusCondition(agent.Status.Conditions, hermesCronConditionType)
 		if lists != 0 || c == nil || c.Reason != reasonHermesCronInstallNotReady || hermesCronInEffect(agent) {
 			t.Fatalf("lists %d, condition %+v", lists, c)
+		}
+	})
+
+	t.Run("yield write fails while the agent image is overridden", func(t *testing.T) {
+		agent := newAgent()
+		agent.Status.HermesCron = &agentv1alpha1.HermesCronStatus{OffSinceGeneration: 2}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, ownedBuiltin(agent, "compliance-audit", "fleet-audit", false)).
+			WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+			WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, o client.Object, p client.Patch, opts ...client.PatchOption) error {
+				if _, ok := o.(*corev1.ConfigMap); ok {
+					return apierrors.NewServiceUnavailable("down")
+				}
+				return c.Patch(ctx, o, p, opts...)
+			}}).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4), BuiltinSchedules: rows}
+		if err := r.reconcileHermesCron(ctx, agent, "registry.example/custom/platform-agent:mine"); err != nil {
+			t.Fatal(err)
+		}
+		// The override stays the reason, the failed write is added, and no
+		// empty "should yield" list is printed.
+		c := apimeta.FindStatusCondition(agent.Status.Conditions, hermesCronConditionType)
+		if c == nil || c.Reason != reasonHermesCronImagesOverridden || !strings.Contains(c.Message, "can't be emptied") || strings.Contains(c.Message, "yield exactly: ") {
+			t.Fatalf("condition %+v", c)
 		}
 	})
 
@@ -358,7 +381,7 @@ func TestReconcileHermesCronEdges(t *testing.T) {
 				return c.Patch(ctx, o, p, opts...)
 			}}).Build()
 		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: rec, BuiltinSchedules: rows}
-		if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+		if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 			t.Fatal(err)
 		}
 		c := apimeta.FindStatusCondition(agent.Status.Conditions, hermesCronConditionType)
@@ -386,7 +409,7 @@ func TestReconcileHermesCronEdges(t *testing.T) {
 				return c.Patch(ctx, o, p, opts...)
 			}}).Build()
 		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4), BuiltinSchedules: rows}
-		if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+		if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 			t.Fatal(err)
 		}
 		if hermesCronInEffect(agent) || hermesCronEnv(agent) != nil {
@@ -405,7 +428,7 @@ func TestReconcileHermesCronEdges(t *testing.T) {
 			}}).Build()
 		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4), BuiltinSchedules: rows}
 		for range 3 {
-			if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+			if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -491,7 +514,7 @@ func TestAnOlderCRDPrunesHermesCronEnvtest(t *testing.T) {
 	}
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4),
 		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return nil }}
-	if err := r.reconcileHermesCron(ctx, stored, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, stored, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
 	if apimeta.FindStatusCondition(stored.Status.Conditions, hermesCronConditionType) != nil || hermesCronInEffect(stored) || hermesCronEnv(stored) != nil {
@@ -512,7 +535,7 @@ func TestAnOlderCRDPrunesHermesCronEnvtest(t *testing.T) {
 	if statusWrites != 1 {
 		t.Fatalf("the first pass sent %d status writes, want 1", statusWrites)
 	}
-	if err := r.reconcileHermesCron(ctx, first, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, first, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
 	if statusWrites != 1 {
@@ -520,16 +543,11 @@ func TestAnOlderCRDPrunesHermesCronEnvtest(t *testing.T) {
 	}
 }
 
-// No built-in row replaces a Hermes cron job yet in a way a rollback could
-// double-run. A rollback to a release whose image gives `enabled` back to the
-// image (cron_jobs_sync.py merge_job, profile_scaffold.py merge_cron_store)
-// re-enables the job beside a row that release also renders, so until the
-// image honours the yield mark (#5625 piece 2, which relaxes this to a row live
-// since that release), a non-canary row may not take a Hermes job's name.
-func TestNoBuiltinRowTakesAHermesJobNameYet(t *testing.T) {
-	for _, row := range builtinSchedules(&agentv1alpha1.PlatformAgent{}) {
-		if !row.Canary && slices.Contains(hermesCronShippedRoster, row.Name) {
-			t.Errorf("built-in row %s is not a canary and has the name of a Hermes cron job: a rollback would run both; it needs the yield mark of #5625 piece 2 first", row.Name)
-		}
+// Every live built-in row that takes a Hermes cron job's name meets
+// hermesCronLiveRowProblems: a replaced gate row naming the release it went
+// live in, at or after the release whose image honours the yield mark.
+func TestEveryLiveReplacementCarriesItsRelease(t *testing.T) {
+	if problems := hermesCronLiveRowProblems(builtinSchedules(&agentv1alpha1.PlatformAgent{})); len(problems) > 0 {
+		t.Errorf("built-in rows a rollback would run beside their Hermes cron job:\n%s", strings.Join(problems, "\n"))
 	}
 }
