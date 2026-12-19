@@ -30,6 +30,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -232,8 +233,11 @@ func (c *GateClient) Gate(ctx context.Context, sessionID string, payload any) (A
 		if _, err := ParseRowID(ans.LedgerRowID); err != nil {
 			return Answer{}, fmt.Errorf("triage gate: allow with %w", err)
 		}
-		if ans.SessionID != sessionID {
-			return Answer{}, fmt.Errorf("triage gate: allow for session %q, asked for %q", ans.SessionID, sessionID)
+		// A replayed allow (an event with the fingerprint of a row still
+		// pending) carries that row's session, not the one asked: the run is
+		// keyed to it, so the replay is the same run at the gateway.
+		if ans.SessionID == "" {
+			return Answer{}, errors.New("triage gate: allow with no session")
 		}
 	}
 	return ans, nil

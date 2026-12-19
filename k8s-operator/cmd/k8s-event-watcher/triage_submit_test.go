@@ -359,3 +359,32 @@ func TestThePromptIsTheEventsFactsAlone(t *testing.T) {
 		t.Errorf("message escaped its fence:\n%s", q)
 	}
 }
+
+func TestAReplayedAllowAfterDecidingRunsUnderThePendingRowsSession(t *testing.T) {
+	calls := 0
+	store := &gateStore{features: []string{triagesubmit.GateFeature}}
+	store.gate = func() (int, string) {
+		calls++
+		if calls == 1 {
+			return 503, `{"detail":{"reason":"deciding"}}`
+		}
+		// The first call's row, under the first call's session.
+		return 200, `{"decision":"allow","ledger_row_id":"5","session_id":"k8s-evt-b","alert":{"status":"posted"}}`
+	}
+	bus := &replyBus{reply: `{"taskId":"t-5"}`}
+	d := newGateDispatcher(t, store, bus, "")
+	ev := crashEvent("u1")
+	d.Dispatch(context.Background(), ev)
+	ev.LastSeen = ev.LastSeen.Add(time.Second)
+	d.Dispatch(context.Background(), ev) // a second session, k8s-evt-c
+	if bus.n() != 1 {
+		t.Fatalf("%d submits, calls %v", bus.n(), store.calls)
+	}
+	var sub struct {
+		IdempotencyKey string `json:"idempotencyKey"`
+	}
+	_ = json.Unmarshal([]byte(bus.sent[0]), &sub)
+	if sub.IdempotencyKey != "event-watcher/k8s-event/k8s-evt-b" {
+		t.Errorf("key %q, want the pending row's session", sub.IdempotencyKey)
+	}
+}
