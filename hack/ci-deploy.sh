@@ -3974,7 +3974,7 @@ for ((attempt = 1; attempt <= CONNECTIVITY_ATTEMPTS; attempt++)); do
   CONNECTIVITY_TUNNEL=$((CONNECTIVITY_TUNNEL + 1))
   echo "--- port-forward attempt ${attempt}/${CONNECTIVITY_ATTEMPTS} ---" >>"${CONNECTIVITY_PF_LOG}"
   PF_LOG_FROM=$(wc -l <"${CONNECTIVITY_PF_LOG}")
-  env NAMESPACE="${NAMESPACE}" "${SCRIPT_DIR}/gateway-port-forward.sh" "${CONNECTIVITY_INJECT_PORT}" "${CONNECTIVITY_LOCAL_PORT}" >>"${CONNECTIVITY_PF_LOG}" 2>&1 &
+  env NAMESPACE="${NAMESPACE}" CR_NAME="${PLATFORM_AGENT_CR_NAME}" "${SCRIPT_DIR}/gateway-port-forward.sh" "${CONNECTIVITY_INJECT_PORT}" "${CONNECTIVITY_LOCAL_PORT}" >>"${CONNECTIVITY_PF_LOG}" 2>&1 &
   PF_PID=$!
 
   echo "Waiting for the inject door's port-forward on port ${CONNECTIVITY_LOCAL_PORT} (attempt ${attempt}/${CONNECTIVITY_ATTEMPTS})..."

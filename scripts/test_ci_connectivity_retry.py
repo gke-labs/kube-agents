@@ -77,6 +77,7 @@ exit "${KUBECTL_EXIT:-0}"
 # section's own TCP probe sees this attempt's tunnel and nothing earlier.
 GPF_STUB = """#!/usr/bin/env bash
 echo "$@" >> "${STUB_LOG}/gpf.args"
+echo "namespace=${NAMESPACE:-} cr=${CR_NAME:-}" >> "${STUB_LOG}/gpf.env"
 if [ -n "${GPF_IPV6_ONLY:-}" ]; then
   echo "Forwarding from [::1]:$2 -> $1"
   exec sleep 60
@@ -384,6 +385,12 @@ class ConnectivityRetryTest(unittest.TestCase):
         self.assertIn("--- port-forward attempt 5/5 ---", result.stdout)
         # Five fresh tunnels were attempted.
         self.assertEqual(tunnels(tmp), 5)
+
+    def test_the_tunnel_targets_the_deploys_own_platform_agent(self):
+        """The helper gets the deploy's namespace and PlatformAgent name, not its own default."""
+        result, tmp = run_check(succeed_on=1)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((tmp / "gpf.env").read_text().splitlines(), ["namespace=test-ns cr=platform-agent"])
 
     def test_the_ping_carries_a_deadline_and_the_token_by_environment(self):
         """Without a deadline a half-dead tunnel hangs the job, not fails it;

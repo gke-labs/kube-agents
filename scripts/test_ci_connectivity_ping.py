@@ -138,6 +138,12 @@ class ConnectivityPingTest(unittest.TestCase):
         ok, msg = run(d)
         self.assertFalse(ok)
         self.assertIn("reply posted: False", msg)
+        # A failed task can still post: the answer alone doesn't pass it.
+        d = self.door(ACCEPTED, [{"entries": [TASK, ANSWER, {"kind": "terminal", "taskId": "task-1", "state": "failed", "reason": "model-error"}]}])
+        ok, msg = run(d)
+        self.assertFalse(ok)
+        self.assertIn("ended failed", msg)
+        self.assertIn("reply posted: True", msg)
 
     def test_another_tasks_terminal_is_not_this_ones(self):
         d = self.door(ACCEPTED, [{"entries": [{"kind": "post", "text": "x"}, {"kind": "terminal", "taskId": "task-0", "state": "completed"}]}])
