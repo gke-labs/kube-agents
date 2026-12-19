@@ -1219,3 +1219,15 @@ func TestNoShippedBuiltinRendersWithoutTheFleetAuditProfile(t *testing.T) {
 		}
 	}
 }
+
+// Every fleet-audit canary says what each cluster task's text is, so the fleet-audit persona,
+// which adds the item route's record steps only to a request that doesn't
+// (TestTheFleetAuditPersonaGivesChildrenTheRecordStepsOnlyWhenTheRequestDoesNot in
+// a2a/lib/persona/coreagent), sends a canary's child one route, never two.
+func TestEveryFleetAuditCanaryGivesEachClusterTasksText(t *testing.T) {
+	for _, row := range builtinSchedules(builtinTestAgent()) {
+		if !strings.Contains(row.Spec.Prompt, "cluster task's text: ") {
+			t.Errorf("%s's prompt doesn't say what each cluster task's text is, so the persona would add its own record steps", row.Name)
+		}
+	}
+}
