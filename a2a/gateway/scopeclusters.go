@@ -262,12 +262,13 @@ func validClusterTarget(t clusterTarget) bool {
 	return lib.ValidSubjectToken(t.Project) && lib.ValidSubjectToken(t.Location) && lib.ValidSubjectToken(t.Cluster)
 }
 
-// scopeClustersParts is the scopeClusters part for a delegating profile
-// parent (profileTargetsParts), or none when it can't be built, logged.
-func (g *Gateway) scopeClustersParts(parent TaskRef, taskID string) []lib.Part {
-	part, err := lib.ScopeClustersPart(g.profileScopeClusters(parent, taskID))
+// scopeClustersParts is the scopeClusters part carrying page, a delegating
+// profile parent's (profileTargetsPartsWithPage), or none when it can't be
+// built, logged.
+func (g *Gateway) scopeClustersParts(page lib.ScopeClusters, taskID, correlationID string) []lib.Part {
+	part, err := lib.ScopeClustersPart(page)
 	if err != nil {
-		g.log.Warn("scope clusters not attached to a profile task", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", err)
+		g.log.Warn("scope clusters not attached to a profile task", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 		return nil
 	}
 	return []lib.Part{part}
