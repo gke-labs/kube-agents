@@ -710,7 +710,7 @@ func (st scheduledStore) do(f func(ctx context.Context, kv jetstream.KeyValue) e
 			}
 		}
 		if st.g.scheduledKVHook != nil {
-			st.g.scheduledKVHook(st.bucket)
+			st.g.scheduledKVHook(st.ctx, st.bucket)
 		}
 		ctx, cancel := context.WithTimeout(st.ctx, scheduledKVTimeout)
 		var kv jetstream.KeyValue

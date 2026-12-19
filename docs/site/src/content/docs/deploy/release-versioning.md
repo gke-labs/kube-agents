@@ -10,7 +10,7 @@ sidebar:
 Every release is cut from one commit: the installer scripts (`install.sh`, `uninstall.sh`, `upgrade.sh`), the Helm chart and the container images of a release all come from it, and the release has passed an install and end-to-end run on a live GKE cluster before its tag is published. An emergency release can skip that live run, never the build checks: its images must already exist for the commit, and a version tag that already points elsewhere aborts it. The maintainers' procedure is [`scripts/release/README.md`](https://github.com/gke-labs/kube-agents/tree/main/scripts/release).
 
 Moving an install back to the previous GA release is its own page,
-[Rolling back a release](/kube-agents/deploy/rollback/): the two `upgrade.sh` commands run from the
+[Rolling back a release](/deploy/rollback/): the two `upgrade.sh` commands run from the
 older release's checkout, and what they leave as it is.
 
 ## What a version number means
@@ -41,7 +41,7 @@ labelled `duplicate`, `invalid` or `wontfix`, are left out.
 
 No workflow applies these labels, so today every pull request appears under "Other Changes". The
 titles follow Conventional Commits, and a `!` before the colon marks a breaking change. The Upgrade
-page lists [the breaking changes in recent releases](/kube-agents/install/upgrade/#breaking-changes-in-recent-releases).
+page lists [the breaking changes in recent releases](/install/upgrade/#breaking-changes-in-recent-releases).
 
 Before it exists, the next release from `main` is whatever has merged since the most recent
 release cut from `main`:
@@ -74,7 +74,7 @@ for the chart, `image_registry` for the Terraform composition. The repository ho
 versions only: run `install.sh` from a release checkout or bundle, and with the chart or the
 composition set the image tag to the release version. It does not carry the third-party images, so
 leave their prefix unset.
-[Point the install at it](/kube-agents/deploy/docker-images/#2-point-the-install-at-it) describes
+[Point the install at it](/deploy/docker-images/#2-point-the-install-at-it) describes
 the three settings; that page's first step, mirroring the images, does not apply here.
 
 ## Offline distribution bundles and SBOMs
@@ -94,7 +94,7 @@ Each GA release attaches the following distribution artifacts to the GitHub Rele
 
 - `kube-agents-<VERSION>.openvex.json`: an [OpenVEX](https://openvex.dev/) v0.2.0 document with the maintainers' assessments of Critical vulnerabilities with no upstream fix in the release's container images, each image named by its digest. Attached only when at least one assessment applies to the release; the release notes say so when none does.
 - `kube-agents-<VERSION>.openvex.json.bundle`: Keyless Cosign signature bundle of the OpenVEX document, signed via GitHub Actions OIDC. Attached with the document.
-- `validated-capabilities.json`: the [validated capabilities](/kube-agents/reference/validated-capabilities/) list most recently published before the release was cut, graded on an earlier release. A patch on an older release line, whose version is below the graded release's, carries none, and so do releases from before the list.
+- `validated-capabilities.json`: the [validated capabilities](/reference/validated-capabilities/) list most recently published before the release was cut, graded on an earlier release. A patch on an older release line, whose version is below the graded release's, carries none, and so do releases from before the list.
 - `checksums.txt`: SHA256 cryptographic checksums covering all distribution tarballs, zips, charts, binary archives, SBOM JSON files, the OpenVEX document and the validated capabilities list.
 - `checksums.txt.bundle`: Keyless Cosign signature bundle attesting to the provenance and authenticity of `checksums.txt` signed via GitHub Actions OIDC.
 
@@ -191,7 +191,7 @@ The statements name each image as it is published, in every registry the release
 
 ### Terraform providers on a restricted network
 
-The bundle carries the Terraform modules and the kube-agents chart, which `terraform/examples/full-install` reads from local paths. Three things still come from the internet during `terraform init` and `terraform apply`: the providers, from `registry.terraform.io`; the cert-manager chart, from `https://charts.jetstack.io`; and the container images. Point the images at your registry as [Private / custom registry](/kube-agents/deploy/docker-images/#private--custom-registry) describes. For cert-manager, either allow that one host or set `enable_cert_manager = false` and install cert-manager from your mirror before the apply, since the operator's webhooks need it serving; the [full-install README](https://github.com/gke-labs/kube-agents/tree/main/terraform/examples/full-install#installing-from-a-mirrored-registry) has the details.
+The bundle carries the Terraform modules and the kube-agents chart, which `terraform/examples/full-install` reads from local paths. Three things still come from the internet during `terraform init` and `terraform apply`: the providers, from `registry.terraform.io`; the cert-manager chart, from `https://charts.jetstack.io`; and the container images. Point the images at your registry as [Private / custom registry](/deploy/docker-images/#private--custom-registry) describes. For cert-manager, either allow that one host or set `enable_cert_manager = false` and install cert-manager from your mirror before the apply, since the operator's webhooks need it serving; the [full-install README](https://github.com/gke-labs/kube-agents/tree/main/terraform/examples/full-install#installing-from-a-mirrored-registry) has the details.
 
 For the providers, build a mirror on a connected machine, from the same release's `terraform/examples/full-install`, with the same Terraform you will run the install with:
 
@@ -215,7 +215,7 @@ provider_installation {
 }
 ```
 
-To serve the mirror over HTTPS, use `network_mirror { url = "https://mirror.example.com/providers/" }` in place of `filesystem_mirror`. HashiCorp's [provider installation](https://developer.hashicorp.com/terraform/cli/config/config-file#provider-installation) reference has both forms. The Terraform version the configurations need is on [Prerequisites](/kube-agents/install/prerequisites/).
+To serve the mirror over HTTPS, use `network_mirror { url = "https://mirror.example.com/providers/" }` in place of `filesystem_mirror`. HashiCorp's [provider installation](https://developer.hashicorp.com/terraform/cli/config/config-file#provider-installation) reference has both forms. The Terraform version the configurations need is on [Prerequisites](/install/prerequisites/).
 
 ## Helm chart versioning
 

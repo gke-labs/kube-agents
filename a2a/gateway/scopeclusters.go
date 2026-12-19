@@ -36,8 +36,9 @@ import (
 // page is that cluster when it is in scope and nothing otherwise, with no map
 // read, marked ParentScoped. A parent the delegation refuses outright, or an
 // install whose scope file can't be read (every target refused), gets an
-// empty page with a known count of zero.
-func (g *Gateway) profileScopeClusters(parent TaskRef) lib.ScopeClusters {
+// empty page with a known count of zero. taskID is the task of the
+// submission, for the log line: a parent ref of a turn holds no id.
+func (g *Gateway) profileScopeClusters(parent TaskRef, taskID string) lib.ScopeClusters {
 	out := lib.ScopeClusters{Clusters: []lib.ScopeCluster{}}
 	if parent.Requester == nil || parent.Depth >= g.cfg.DelegationDepthMax {
 		return out
@@ -53,7 +54,7 @@ func (g *Gateway) profileScopeClusters(parent TaskRef) lib.ScopeClusters {
 	}
 	doc, lerr := g.loadResolvedScope()
 	if lerr != nil {
-		g.log.Warn("resolved scope unreadable; the scope clusters page lists none", "err", lerr)
+		g.log.Warn("resolved scope unreadable; the scope clusters page lists none", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", lerr)
 	}
 	return g.buildScopeClustersFor(decl, doc, capability.Scope(parent.Scope), time.Now())
 }

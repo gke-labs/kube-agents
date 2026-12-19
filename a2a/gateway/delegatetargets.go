@@ -348,7 +348,7 @@ func (g *Gateway) profileTargetsPartsWithPage(rec *SessionRecord, parent TaskRef
 		g.log.Warn("delegate targets not attached to a profile task; its delegate tool falls back to platform", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", err)
 		return nil, nil
 	}
-	page := g.profileScopeClusters(parent)
+	page := g.profileScopeClusters(parent, taskID)
 	clusters := g.scopeClustersParts(page, taskID, parent.CorrelationID)
 	if len(clusters) == 0 {
 		return []lib.Part{part}, nil
