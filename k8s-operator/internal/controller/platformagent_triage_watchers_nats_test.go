@@ -295,7 +295,8 @@ func TestTheWatchersSubmitAcrossAccountsOnTheShippedServer(t *testing.T) {
 
 	browserSeen := make(chan string, 64)
 	browser := connect("trigger-browser", "t")
-	if _, err := browser.Subscribe("a2a.>", func(m *nats.Msg) { browserSeen <- m.Subject }); err != nil {
+	browserSub, err := browser.Subscribe("a2a.>", func(m *nats.Msg) { browserSeen <- m.Subject })
+	if err != nil {
 		t.Fatal(err)
 	}
 	flush(browser)
@@ -371,6 +372,13 @@ func TestTheWatchersSubmitAcrossAccountsOnTheShippedServer(t *testing.T) {
 		t.Fatalf("web's grants received %s", subj)
 	case <-time.After(300 * time.Millisecond):
 	}
+	// Unsubscribed and flushed, not only closed: a close reaches the server
+	// asynchronously, and a subscription it still holds would take the
+	// publishes below and suppress their no-responders status.
+	if err := browserSub.Unsubscribe(); err != nil {
+		t.Fatal(err)
+	}
+	flush(browser)
 	browser.Close()
 
 	// No other trigger subject crosses, either way.
