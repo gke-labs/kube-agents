@@ -196,6 +196,66 @@ class AnswerTest(unittest.TestCase):
         self.assertNotIn("choices", chat)
 
 
+class ConfirmMarkerTest(unittest.TestCase):
+    """A final ``[confirm: <summary>]`` line is the gateway's offer marker (#4429): the layout
+    leaves it out and makes no choice of it, and the answer's text keeps it."""
+
+    MARKER = "[confirm: upgrade seeded-c to 1.33.4]"
+
+    def test_left_out_of_the_layout(self):
+        chat = cm.answer_message(f"seeded-c is behind. It runs 1.32.9.\n\n{self.MARKER}")
+        self.assertEqual(chat, cm.answer_message("seeded-c is behind. It runs 1.32.9."))
+        self.assertEqual((chat["headline"], chat["detail"]), ("seeded-c is behind.", "It runs 1.32.9."))
+        self.assertNotIn("choices", chat)
+
+    def test_the_text_keeps_it(self):
+        answer = f"Up.\n\n{self.MARKER}"
+        self.assertEqual(cm._moments.visible_text(answer), answer)
+
+    def test_a_step_line_above_it_stays_the_step(self):
+        chat = cm.answer_message(f"Up.\n\n[next: check seeded-b]\n{self.MARKER}")
+        self.assertEqual(chat, {"schema": cm.SCHEMA, "headline": "Up.", "choices": [{"text": "check seeded-b", "next": True}]})
+
+    def test_anywhere_else_it_is_prose(self):
+        for answer, detail in (
+            (f"Up.\n\n{self.MARKER}\n\nSay the word.", f"{self.MARKER}\n\nSay the word."),
+            (f"Up. Below.\n\n```\n{self.MARKER}", f"Below.\n\n```\n{self.MARKER}"),
+            (f"Up.\n\n{self.MARKER}\n[next: check seeded-b]", self.MARKER),
+        ):
+            with self.subTest(answer=answer):
+                self.assertEqual(cm.answer_message(answer)["detail"], detail)
+
+    def test_only_a_marker_is_no_offer_and_shows(self):
+        self.assertEqual(cm.answer_message(self.MARKER)["headline"], self.MARKER)
+
+    def test_offer_marker_is_the_gateways_rule(self):
+        om = cm._moments.offer_marker
+        long = "x" * cm._moments.OFFER_SUMMARY_MAX
+        self.assertEqual(om("Up.\n\n[confirm: a]"), ("a", "Up.", True))
+        self.assertEqual(om("\r\nUp.\n[confirm:  a b ]\r\n\n"), ("a b", "Up.", True))
+        self.assertEqual(om(f"Up.\n[confirm: {long}]"), (long, "Up.", True))
+        self.assertEqual(om("Up.\n[next: a]\n[confirm: b]"), ("b", "Up.\n[next: a]", True))
+        for text in (f"Up.\n[confirm: {long}x]", "Up.\n[confirm: ]", "Up.\n[confirm: a [b]]",
+                     "Up.\n[confirm: a\u200eb]", "Up.\n[confirm: a\x7fb]", "Up.\n[confirm: a\ud800b]",
+                     "Up.\n[confirm: a]\x1f", "Up.\n[confirm: a]\n[confirm: b]", "Up.\n[confirm: a]\nMore.",
+                     "Up.\n```\n[confirm: a]", "[confirm: a]", "[CONFIRM: a]", ""):
+            with self.subTest(text=text):
+                self.assertEqual(om(text), ("", text, False))
+
+    def test_visible_text_sets_the_offer_aside(self):
+        vt = cm._moments.visible_text
+        for text, shown in (
+            ("Up.\n[next: a]\n[confirm: b]", "Up.\n\n[confirm: b]"),
+            ("Up.\n\n[next: a]\n\n  [confirm: b]  \n\n", "Up.\n\n[confirm: b]"),
+            ("Up.\n[confirm: b]", "Up.\n[confirm: b]"),
+            ("[next: a]\n[confirm: b]", "[confirm: b]"),
+            ("Up.\n[next: a]\n[confirm: [b]]", "Up.\n[next: a]\n[confirm: [b]]"),
+            ("Up.\n[confirm: b]\n[next: a]", "Up.\n[confirm: b]"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(vt(text), shown)
+
+
 class NextStepTest(unittest.TestCase):
     def test_mock_07(self):
         """The declared step is the one choice, not primary, and its line is not in the detail."""

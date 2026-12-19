@@ -489,12 +489,18 @@ def answer_message(markdown: str) -> dict | None:
     with its line; a command word is not, since saying it would invite the typed
     command its button was refused to prevent.
 
+    A confirm marker the gateway takes as an offer, ``[confirm: <summary>]``, comes
+    off first (``slack_moments.offer_marker``): the gateway draws its Confirm control,
+    so the layout shows no line and makes no choice of it, and a step line just above
+    it is still the answer's step. A marker the gateway refuses stays, as prose.
+
     A step that reads as a fixed option reply (:data:`FIXED_OPTION_REPLY`) is no
     button either, as in the Go port (``a2a/lib/chatanswer``): a click on it would
     arrive as a click on an incident option, and an answer is no triage of an
     alert, so it has no such option. It is said in words, as a step too long for a
     button is. An offer with such a label keeps the plain layout, as for a command.
     """
+    markdown = _moments.offer_marker(markdown)[1]
     step = _moments.next_step(markdown)[1]
     refused = _moments.refused_step(markdown)
     markdown = _moments.visible_text(markdown)

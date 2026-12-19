@@ -310,6 +310,38 @@ func TestAnAgyStepLineSplitAcrossDeltasStaysOffProgress(t *testing.T) {
 	}
 }
 
+// A step line above a confirm marker comes off progress with the marker set
+// aside, and the marker reaches progress as text, however the deltas split
+// it: a whole step line held, then the marker; or the marker split inside
+// itself, which keeps the step line held until it closes (#4429).
+func TestAnAgyConfirmMarkerAfterAStepLineReachesProgressWithoutTheStep(t *testing.T) {
+	answer := "Up.\n[next: check]\n[confirm: do it]"
+	for name, deltas := range map[string][]string{
+		"the marker in its own delta":  {"Up.\n", "[next: check]\n", "[confirm: do it]"},
+		"the marker split inside":      {"Up.\n", "[next: check]\n", "[confirm: ", "do it]"},
+		"the marker split at its open": {"Up.\n", "[next: check]\n[con", "firm: do it]"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var steps []map[string]any
+			for _, d := range deltas {
+				steps = append(steps, agyDelta(1, d))
+			}
+			slug := strings.ReplaceAll(name, " ", "-")
+			out, _, task := runAgyTask(t, "chat-agy-confirm-"+slug, "task-agy-confirm-"+slug, agyLines(t, answer, steps...))
+			if out.err != nil || out.res.State != lib.StateCompleted {
+				t.Fatalf("state=%q err=%v", out.res.State, out.err)
+			}
+			got := artifactText(task, lib.ArtifactProgress)
+			if !strings.Contains(got, "Up.") || !strings.Contains(got, "[confirm: do it]") {
+				t.Errorf("progress %q, want the prose and the marker as text", got)
+			}
+			if strings.Contains(got, "[next:") || strings.Contains(got, "check") {
+				t.Errorf("progress %q carries the step line", got)
+			}
+		})
+	}
+}
+
 // A held tail that is no step line isn't lost: it goes out at the turn's
 // next tool call, at its result, or when the stream ends with no result. A
 // whole step line that more prose follows is no step, and stays as text.

@@ -43,6 +43,7 @@ into the headline and the attachment that carries the bar when it is posted.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Collection, Iterator, Sequence
 
 import slack_presenter as _presenter
@@ -323,6 +324,18 @@ NOT_PROSE = re.compile(r"^\s*[>|]")
 #: refuses); two steps on one line do not. Each label character opens one alternative only, so
 #: a long blank run cannot backtrack; the label's own blanks are collapsed afterwards.
 NEXT_STEP_LINE = re.compile(r"\[next:((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]", re.IGNORECASE)
+#: The confirm marker's line (:func:`offer_marker`), matched with case as the gateway's is.
+CONFIRM_MARKER_OPEN = "[confirm:"
+CONFIRM_MARKER_CLOSE = "]"
+#: Lines opening or closing a fenced block for the confirm marker's rule, as the gateway reads one.
+OFFER_FENCES = ("```", "~~~")
+#: What goes between the text and a confirm marker put back after it (:func:`visible_text`).
+OFFER_LINE_BREAK = "\n\n"
+#: The gateway's bound on an offer's summary, in characters (confirmOfferSummaryMax).
+OFFER_SUMMARY_MAX = 200
+#: Go's unicode.IsSpace, which strings.TrimSpace trims: narrower than str.strip(), which also
+#: trims the separators U+001C-U+001F.
+GO_SPACE = "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 #: What a declared step's label cannot hold: a Slack link or mention, which a button shows as
 #: typed, and the brackets of a second step.
 NEXT_STEP_REFUSED = re.compile(r"[<>|\[\]]")
@@ -1016,15 +1029,106 @@ def _step_shaped(line: str) -> bool:
     return NEXT_STEP_LINE.fullmatch(line.strip()) is not None
 
 
+def _go_trim(text: str) -> str:
+    """``text`` trimmed as Go's ``strings.TrimSpace`` trims it."""
+    return text.strip(GO_SPACE)
+
+
+def _offer_marker_line(text: str) -> tuple[list[str], int, str] | None:
+    """``(lines, index of the marker line, summary)`` for the offer ``text`` carries
+    (:func:`offer_marker`), or None."""
+    lines = (text or "").split("\n")
+    at, last, fenced, summary = -1, -1, False, ""
+    for i, line in enumerate(lines):
+        t = _go_trim(line)
+        if t.startswith(OFFER_FENCES):
+            fenced = not fenced
+            last = i
+            continue
+        if t:
+            last = i
+        if fenced or not (t.startswith(CONFIRM_MARKER_OPEN) and t.endswith(CONFIRM_MARKER_CLOSE)):
+            continue
+        if at >= 0:
+            return None
+        at = i
+        summary = _go_trim(t.removeprefix(CONFIRM_MARKER_OPEN).removesuffix(CONFIRM_MARKER_CLOSE))
+    if at < 0 or at != last or fenced or not _offer_summary_well_formed(summary):
+        return None
+    if not _go_trim("\n".join(lines[:at] + lines[at + 1:])):
+        return None
+    return lines, at, summary
+
+
+def _offer_summary_well_formed(summary: str) -> bool:
+    """The gateway's check on an offer's summary: not empty, at most :data:`OFFER_SUMMARY_MAX`
+    characters, valid UTF-8 (no lone surrogate), and no control character, format character
+    (a bidi override among them) or bracket."""
+    if not summary or len(summary) > OFFER_SUMMARY_MAX:
+        return False
+    try:
+        summary.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return not any(
+        ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or unicodedata.category(c) == "Cf" or c in "[]" for c in summary
+    )
+
+
+def offer_marker(text: str) -> tuple[str, str, bool]:
+    """``(summary, rest, True)`` for the one offer a reply carries, or ``("", text, False)``.
+
+    The gateway's rule (``parseConfirmMarker`` in ``a2a/gateway``; the Go port is
+    ``chatanswer.OfferMarker``): the reply's last line that isn't blank, outside any fenced
+    block, reading ``[confirm: <summary>]`` once trimmed as Go's ``strings.TrimSpace`` trims
+    (:data:`GO_SPACE`). ``rest`` is the reply with that line taken out. No offer when there is
+    no marker line, more than one outside a fence, one that isn't last, one whose summary is
+    empty, longer than :data:`OFFER_SUMMARY_MAX`, or holds a control or format character or a
+    bracket, or when nothing but the marker is left to post. A layout hides only a marker this
+    accepts: a refused one is no offer, and its line is prose.
+    """
+    found = _offer_marker_line(text)
+    if found is None:
+        return "", text, False
+    lines, at, summary = found
+    rest = "\n".join(lines[:at] + lines[at + 1:]).lstrip("\r\n").rstrip(" \t\r\n")
+    return summary, rest, True
+
+
+def _offer_split(text: str) -> tuple[str, str] | None:
+    """``(text above the marker line, trailing space trimmed; the marker line, trimmed)`` for a
+    reply with an offer (:func:`offer_marker`), or None."""
+    found = _offer_marker_line(text)
+    if found is None:
+        return None
+    lines, at, _summary = found
+    return "\n".join(lines[:at]).rstrip(GO_SPACE), _go_trim(lines[at])
+
+
 def visible_text(text: str) -> str:
     """``text`` as a person sees it: every step-shaped line at its end taken off.
 
     The ``[next: ...]`` line is plumbing between the agent and the presenters,
     which draw it as a button where one can render; no surface shows the line
     as text, a refused or second one included (a chat layout says a refused
-    step in words instead, ``refused_step``). Returns the text as written when
-    it ends on no such line.
+    step in words instead, ``refused_step``). A confirm marker the gateway takes
+    as an offer (:func:`offer_marker`) is set aside first and put back last, where
+    the gateway reads it, so the step lines just above it come off too; when
+    nothing else is left the result is the marker alone. Returns the text as written when
+    it ends on no step line.
     """
+    split = _offer_split(text)
+    if split is not None:
+        head, line = split
+        shown = _stepless_text(head)
+        if shown == head:
+            return text
+        return f"{shown}{OFFER_LINE_BREAK}{line}" if shown else line
+    return _stepless_text(text)
+
+
+def _stepless_text(text: str) -> str:
+    """:func:`visible_text` without the confirm marker's handling."""
     # One pass from the end: blank lines and step lines come off until anything else.
     lines = (text or "").rstrip().split("\n")
     end, took = len(lines), False
@@ -1038,7 +1142,9 @@ def next_step(text: str) -> tuple[str, str]:
     """``(text, label)``: the one next step an answer declares, split off, or ``(text, "")``.
 
     The agent declares it on the answer's last line, a line of its own reading
-    ``[next: <label>]``, the words a user would type to ask for it. The label is
+    ``[next: <label>]``, the words a user would type to ask for it, or on the line
+    just above a final ``[confirm: ...]`` marker: a layout takes the marker off first
+    (:func:`offer_marker`), and this reads what is left. The label is
     one line of 1 to ``BUTTON_TEXT_MAX`` characters once its markup is made plain
     as an option's label is (``slack_presenter._plain``: paired emphasis and code
     marks go, a lone ``*`` in a glob stays), holding a letter or digit and no link
