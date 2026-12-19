@@ -570,8 +570,8 @@ one, and a wake inherits its child's) - `FromEnv` refuses a configured value und
 rather than read it as "off", which is the worker's own `A2A_DELEGATE_TOOL` switch, a different
 knob. Width, the number of children one request may ask for, is bounded by
 `A2A_DELEGATION_WIDTH_MAX`, 10 by default and at most 10: `FromEnv` refuses anything wider at
-boot, naming the variable. Every reader holds a batch to `lib.DelegateBatchMax` (16) whatever the
-setting. A batch wider than the setting is refused whole,
+boot, naming the variable. A batch reader takes up to `lib.DelegateBatchReadMax` (32) whatever the
+setting, past `lib.DelegateBatchMax` (16), the most any gateway may offer. A batch wider than the setting is refused whole,
 with a notice naming the cap, so the session can split it or choose (`delegation.width`). An absent `AllowedUsers`, or one that renders as `[""]`, admits every authenticated user, the
 same as today's ingress door; a list present but blank once its entries are trimmed and split
 admits nobody, the rule #2207 already holds for the Chat ingress list. The A2A door (backend
@@ -2167,7 +2167,8 @@ core NATS request on `chat.notify.gchat` carrying `{"text", "thread"?, "wait_ms"
 under `chat.notify.reply.agent.`; the gateway posts the text into the home space
 (`googleChat.homeChannel`, carried as `A2A_GCHAT_HOME_CHANNEL`, else the learned space), as a new thread or as a reply
 on a thread of that space, and answers with `message_id` (the field `hermes send --json`
-prints) and `thread_id`, the thread it landed in, or an `error` naming why nothing was
+prints), `thread_id`, the thread it landed in, and `chat_id`, the space it posted into
+(the one its thread record keeps; on a home post alone), or an `error` naming why nothing was
 posted. A home request on a gateway that has no home channel is refused that way and kept
 (`a2a/gateway/notify_refused.go`): the text goes into the session-state bucket under the
 gateway's `refused.<backend>.` keys, at most fifty per backend, each pruned past thirty days
