@@ -26,22 +26,22 @@ The list lives on the documentation site: [First prompts](https://kubeagents.dev
 
 ## ⚡ Try it now
 
-The fastest, zero-friction way to install `kube-agents` in **Google Cloud Shell** or your terminal:
+The fastest, zero-friction way to install the latest release of `kube-agents` in **Google Cloud Shell** or your terminal:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash
+curl -fsSL https://kubeagents.dev/install.sh | bash
 ```
 
-_Substitute `<RELEASE_VERSION>` with the desired version tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases) (for example, `0.4.0`; a GitLab install needs `0.9.0` or later, a Bitbucket install `0.29.0` or later)._
+_Set `KUBE_AGENTS_VERSION` before `bash` to install a specific tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases) (for example, `curl -fsSL https://kubeagents.dev/install.sh | KUBE_AGENTS_VERSION=0.61.0 bash`; a GitLab install needs `0.9.0` or later, a Bitbucket install `0.29.0` or later)._
 
 This interactive installer (recommended for initial setup) guides you through GCP authentication, project selection, GKE cluster setup (Autopilot or Standard), chat integrations (Google Chat & Slack), and LLM model provider credentials. Sensible defaults are detected from your `gcloud` context, requiring minimal input. Microsoft Teams is turned on after the install: see [Microsoft Teams app setup](https://kubeagents.dev/install/teams-app/).
 
 ### 🤖 AI Agent & Automation Usage
 
-For automated environments, CI/CD pipelines, and AI Agents where no interactive TTY is available, invoke the release installer with `--non-interactive` and CLI flags:
+For automated environments, CI/CD pipelines, and AI Agents where no interactive TTY is available, invoke the installer with `--non-interactive` and CLI flags (set `KUBE_AGENTS_VERSION=<RELEASE_VERSION>` before `bash` to pin a release):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash -s -- \
+curl -fsSL https://kubeagents.dev/install.sh | bash -s -- \
   --non-interactive \
   --gcp-project-id="my-gcp-project" \
   --gke-cluster-name="platform-agent-host" \

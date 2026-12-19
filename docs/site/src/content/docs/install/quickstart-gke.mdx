@@ -25,18 +25,26 @@ Install kube-agents in read-only mode on GKE in one guided command (`install.sh`
   or an AI coding assistant without cloning the repository first.
 </Aside>
 
-Run the release-pinned installer (substituting `<RELEASE_VERSION>` with the desired release tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases), for example `0.19.0`; a GitLab install needs `0.9.0` or later, a Bitbucket install `0.29.0` or later):
+Run the installer for the latest published release:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash
+curl -fsSL https://kubeagents.dev/install.sh | bash
 ```
 
-The interactive installer detects your active `gcloud` context and walks you through project selection, existing vs. new cluster choice, chat integrations, and model provider credentials. When running the release-pinned installer, the baked release version is used automatically.
-
-For headless environments, CI/CD pipelines, or automated setups without a TTY, pass `--non-interactive` and flags:
+To pin a release tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases), set `KUBE_AGENTS_VERSION` before `bash`. The bootstrapper downloads and runs that revision's `install.sh` directly. Release tags have no `v` prefix (for example, `0.61.0`; a GitLab install needs `0.9.0` or later, and a Bitbucket install needs `0.29.0` or later):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash -s -- \
+curl -fsSL https://kubeagents.dev/install.sh | KUBE_AGENTS_VERSION=<RELEASE_VERSION> bash
+```
+
+You can also pass a 40-character commit SHA for a non-release commit, provided you [build and push its images](/deploy/docker-images/#local-builds) and pass `bash -s -- --registry-prefix=<REGISTRY>` (GHCR carries release images, not `main` commits).
+
+The interactive installer detects your active `gcloud` context and walks you through project selection, existing vs. new cluster choice, chat integrations, and model provider credentials.
+
+For headless environments, CI/CD pipelines, or automated setups without a TTY, pass `--non-interactive` and flags (set `KUBE_AGENTS_VERSION=<RELEASE_VERSION>` before `bash` to pin a release):
+
+```bash
+curl -fsSL https://kubeagents.dev/install.sh | bash -s -- \
   --non-interactive \
   --gcp-project-id="my-gcp-project" \
   --gke-cluster-name="platform-agent-host" \
