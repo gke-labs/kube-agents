@@ -1485,6 +1485,16 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	var heldChat chatmsg.Reading
 	switch s.Status.State {
 	case lib.StateCompleted:
+		var answerChat chatmsg.Reading
+		if result != "" && !isConsoleConversation(rec.Key) {
+			answerChat = g.resultChat(rec, taskID, rs, replayedResult)
+		}
+		// A top-level task's reply that offers a change leaves the offer on
+		// the record and posts without its marker line (takeOffer), to the
+		// room and to a program alike.
+		if result != "" && !muted {
+			result = g.takeOffer(rec, ref, taskID, result)
+		}
 		// Whole, to the adapter whose caller is a program, before the chunked
 		// posts below (DeliverableObserver). A non-text result hands over
 		// nothing: the notice that replaces it is not the deliverable.
@@ -1494,11 +1504,9 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		// A chat message needs its text fallback, so a non-text result
 		// posts the notice alone.
 		answer := OutMessage{Text: result}
-		var answerChat chatmsg.Reading
 		if result == "" {
 			answer.Text = completedNonTextResult
 		} else if !isConsoleConversation(rec.Key) {
-			answerChat = g.resultChat(rec, taskID, rs, replayedResult)
 			answer.Chat = layoutOf(answerChat)
 			// The chain's final answer, and only that, can be rated: not a
 			// turn that handed the ask to cards, whose result is the hand-off
