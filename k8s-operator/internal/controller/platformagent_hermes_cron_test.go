@@ -345,6 +345,29 @@ func TestReconcileHermesCronEdges(t *testing.T) {
 		}
 	})
 
+	t.Run("yield write fails while the agent image is overridden", func(t *testing.T) {
+		agent := newAgent()
+		agent.Status.HermesCron = &agentv1alpha1.HermesCronStatus{OffSinceGeneration: 2}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, ownedBuiltin(agent, "compliance-audit", "fleet-audit", false)).
+			WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+			WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, o client.Object, p client.Patch, opts ...client.PatchOption) error {
+				if _, ok := o.(*corev1.ConfigMap); ok {
+					return apierrors.NewServiceUnavailable("down")
+				}
+				return c.Patch(ctx, o, p, opts...)
+			}}).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4), BuiltinSchedules: rows}
+		if err := r.reconcileHermesCron(ctx, agent, "registry.example/custom/platform-agent:mine"); err != nil {
+			t.Fatal(err)
+		}
+		// The override stays the reason, the failed write is added, and no
+		// empty "should yield" list is printed.
+		c := apimeta.FindStatusCondition(agent.Status.Conditions, hermesCronConditionType)
+		if c == nil || c.Reason != reasonHermesCronImagesOverridden || !strings.Contains(c.Message, "can't be emptied") || strings.Contains(c.Message, "yield exactly: ") {
+			t.Fatalf("condition %+v", c)
+		}
+	})
+
 	t.Run("yield write fails while in effect", func(t *testing.T) {
 		agent := newAgent()
 		agent.Status.HermesCron = &agentv1alpha1.HermesCronStatus{OffSinceGeneration: 2}

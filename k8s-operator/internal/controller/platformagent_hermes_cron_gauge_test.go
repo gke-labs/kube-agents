@@ -840,3 +840,30 @@ func TestAGaugeBodyPastItsCapReadsAsMissing(t *testing.T) {
 		t.Fatalf("a body exactly at the cap: %+v, %v", g, err)
 	}
 }
+
+// Where the cap is wired: a body one byte past it reads as missing, one at it
+// reads, through readHermesCronGauge against a real listener.
+func TestReadHermesCronGaugeHoldsItsCap(t *testing.T) {
+	pad := func(n int) string {
+		head := "# padding\n"
+		return head + strings.Repeat("#", n-len(head)-len(gaugeExposition)-1) + "\n" + gaugeExposition
+	}
+	for _, tc := range []struct {
+		name string
+		size int
+		ok   bool
+	}{
+		{"at the cap", hermesCronGaugeMaxBytes, true},
+		{"one byte past it", hermesCronGaugeMaxBytes + 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := pad(tc.size)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) }))
+			t.Cleanup(srv.Close)
+			got, err := readHermesCronGauge(context.Background(), srv.Client(), srv.URL+"/metrics")
+			if tc.ok != (err == nil && got != nil && got.Counted) {
+				t.Fatalf("%d bytes: gauge %+v, err %v", len(body), got, err)
+			}
+		})
+	}
+}

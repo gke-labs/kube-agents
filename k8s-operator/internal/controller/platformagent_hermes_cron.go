@@ -103,8 +103,9 @@ type hermesCronGate struct {
 // hermesCronGates names every job in the image's two Hermes cron rosters
 // (agents/platform/cron/jobs.json and agents/chat/defaults/cron/jobs.json),
 // held equal to them by TestHermesCronGatesCoverTheRosters. A replaced job's
-// gate is met once builtinSchedules carries a live (non-canary) row of its
-// name; a retired job's once it leaves the roster.
+// gate is met once builtinSchedules carries a row of its name that replaces it
+// (hermesCronReplacingRow: live, not a canary, and ReplacesHermes); a retired
+// job's once it leaves the roster.
 var hermesCronGates = map[string]hermesCronGate{
 	// The fleet audits (#5620).
 	"compliance-audit":            {replaced: true},
@@ -301,7 +302,7 @@ func hermesCronLiveRowProblems(rows []builtinSchedule) []string {
 			continue
 		}
 		gate := hermesCronGates[row.Name]
-		if !row.ReplacesHermes {
+		if !hermesCronReplacingRow(row) {
 			// A live row beside the job it doesn't replace (a store-only A/B
 			// row) is fine; a liveSince for it says it does, and it doesn't.
 			if gate.liveSince != "" {
@@ -334,9 +335,9 @@ func hermesCronSetting(agent *agentv1alpha1.PlatformAgent) string {
 }
 
 // hermesCronUnmetInRelease lists the release's unmet gates: each roster job
-// with no live built-in row of its name, or still rostered though it retires,
-// and the migration when this release lacks it. The live rows are rows'
-// non-canary names.
+// with no built-in row of its name that replaces it (hermesCronReplacingRow),
+// or still rostered though it retires, and the migration when this release
+// lacks it.
 func hermesCronUnmetInRelease(rows []builtinSchedule, roster []string) []string {
 	live := map[string]bool{}
 	for _, row := range rows {
@@ -547,13 +548,14 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		v := decideHermesCron(st.OffSinceGeneration > 0, unmet, installMissing, yielding, lost)
 		if v.inEffect && !imageVerified {
 			// In effect, then an override: the agent image may not skip the
-			// list at all, so a yielded job would run on Hermes and as its
-			// schedule. Empty the list: every job runs on Hermes once (a job
-			// a mark holds off is lifted by a readable empty list), never
-			// twice, and the switch stays on, degraded, until the image is
-			// the operator's again.
+			// list at all. Empty the list, so no job runs nowhere: every job
+			// runs on Hermes cron (a job a mark holds off is lifted by a
+			// readable empty list), and each that yielded also runs as its
+			// built-in AgentSchedule, which nothing suspends. That double run
+			// is the visible way to fail. The switch stays on, degraded,
+			// until the image is the operator's again.
 			v.status, v.reason, v.yield = metav1.ConditionFalse, reasonHermesCronImagesOverridden, nil
-			v.message = imageWhy + ", so no job yields: every job runs on Hermes cron until the agent image is the one this operator ships"
+			v.message = imageWhy + ", so no job yields: every job runs on Hermes cron, and each that yielded also runs as its built-in AgentSchedule, until the agent image is the one this operator ships"
 		}
 		if v.inEffect && st.OffSinceGeneration == 0 {
 			st.OffSinceGeneration = agent.Generation
@@ -603,10 +605,21 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		}
 		// In effect: the list the agent mounts may be stale, so a job whose
 		// replacement was lost may still yield and run nowhere. Say so,
-		// loudly, naming the jobs the list should hold.
-		msg := fmt.Sprintf("the yield list can't be updated (%v); the agent may still skip a job whose built-in AgentSchedule was lost; it should yield exactly: %s", err, namedList(yield))
+		// loudly, naming the jobs the list should hold. An overridden image
+		// stays the reason, with the failed write added: fixing the image
+		// comes first.
+		should := "no job"
+		if len(yield) > 0 {
+			should = namedList(yield)
+		}
+		reason := reasonHermesCronYieldNotApplied
+		msg := fmt.Sprintf("the yield list can't be updated (%v); the agent may still skip a job whose built-in AgentSchedule was lost; it should yield exactly: %s", err, should)
+		if prior := apimeta.FindStatusCondition(agent.Status.Conditions, hermesCronConditionType); prior != nil && prior.Reason == reasonHermesCronImagesOverridden {
+			reason = reasonHermesCronImagesOverridden
+			msg = prior.Message + fmt.Sprintf("; and the yield list can't be emptied (%v), so the agent may still skip what it last listed", err)
+		}
 		apimeta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
-			Type: hermesCronConditionType, Status: metav1.ConditionFalse, Reason: reasonHermesCronYieldNotApplied,
+			Type: hermesCronConditionType, Status: metav1.ConditionFalse, Reason: reason,
 			Message: truncateForCondition(msg, hermesCronMessageMaxChars), ObservedGeneration: agent.Generation,
 		})
 	}
