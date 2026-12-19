@@ -17,7 +17,9 @@ from the parsed YAML:
 - the step after is the same action with the same inputs on the same gate, with
   no `continue-on-error`, so a second failure fails the job;
 - the toolcache restore before the setup and the save after it run only on the
-  pool and use one key, and the save runs only on a push to main.
+  pool and use one key, and the save runs only on a push to main: a pull
+  request's run (code nobody has reviewed yet) never writes the cache that later
+  jobs execute Python from.
 
 The synthetic cases hold each way the shape can break, so a walk that matches
 nothing cannot pass.
@@ -77,8 +79,10 @@ def _problems(doc: dict) -> list:
         restore, save = restores[0], saves[0]
         if restore.get("if") != _POOL:
             problems.append(f"the toolcache restore runs on {restore.get('if')!r}, not only on the pool")
-        if _POOL not in str(save.get("if", "")) or "refs/heads/main" not in str(save.get("if", "")):
-            problems.append("the toolcache save is not gated on the pool and a push to main")
+        gate = str(save.get("if", ""))
+        for part in (_POOL, "github.event_name == 'push'", "github.ref == 'refs/heads/main'"):
+            if part not in gate:
+                problems.append(f"the toolcache save's gate lacks {part!r}: a pull request's or the merge queue's run could write the Python later jobs run")
         if restore.get("with") != save.get("with"):
             problems.append("the toolcache restore and save differ in path or key")
     return problems
@@ -113,7 +117,15 @@ class PythonToolcacheRetryTest(unittest.TestCase):
         def restore_everywhere(doc):
             next(s for s in _steps(doc) if str(s.get("uses", "")).startswith("actions/cache/restore@")).pop("if")
 
+        def save_gate_without(part):
+            def f(doc):
+                save = next(s for s in _steps(doc) if str(s.get("uses", "")).startswith("actions/cache/save@"))
+                save["if"] = str(save["if"]).replace(part, "true")
+            return f
+
         breaks = {
+            "a save on any event": save_gate_without("github.event_name == 'push'"),
+            "a save from any ref": save_gate_without("github.ref == 'refs/heads/main'"),
             "no second try": drop("Set up Python, second try"),
             "no pause": drop("Wait before retrying the Python download"),
             "continue-on-error on every runner": set_on_first("continue-on-error", True),
