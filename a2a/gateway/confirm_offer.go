@@ -177,14 +177,17 @@ func (g *Gateway) offerExpiry(created time.Time) time.Time {
 // returns the reply to post: with the marker line out when it made an
 // offer, as it was otherwise. Only a top-level task's own reply makes one,
 // on a conversation a person reads: not a delegated child's or a wake's,
-// not a reply laid out as a chat message (the layout, not the text, is
-// what is shown), not the console's (it renders replies off TASKS, so
-// there is no post to take the line out of), and not a schedule's or a
-// trigger's run. A newer offer replaces the conversation's older one, and
+// not the console's (it renders replies off TASKS, so there is no post to
+// take the line out of), and not a schedule's or a trigger's run. A reply
+// laid out as a chat message makes one too, read off its text by the same
+// rules as a plain reply: every executor lays out its answers
+// (a2a/lib/chatanswer), and one whose layout reads the marker as plumbing
+// shows nothing of it. A layout from an executor that doesn't still shows
+// the line, as the text did before offers existed. A newer offer replaces the conversation's older one, and
 // a newer such reply with no offer clears it: the conversation has moved
 // on, and what was offered before it is no longer the agent's last word.
-func (g *Gateway) takeOffer(rec *SessionRecord, ref TaskRef, taskID, result string, laidOut bool) string {
-	if ref.ID == "" || ref.Role != "" || ref.ParentTaskID != "" || laidOut ||
+func (g *Gateway) takeOffer(rec *SessionRecord, ref TaskRef, taskID, result string) string {
+	if ref.ID == "" || ref.Role != "" || ref.ParentTaskID != "" ||
 		isConsoleConversation(rec.Key) || deliversRunReport(rec, ref) {
 		return result
 	}

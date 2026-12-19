@@ -1476,7 +1476,7 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		// the record and posts without its marker line (takeOffer), to the
 		// room and to a program alike.
 		if result != "" && !muted {
-			result = g.takeOffer(rec, ref, taskID, result, layoutOf(answerChat) != nil)
+			result = g.takeOffer(rec, ref, taskID, result)
 		}
 		// Whole, to the adapter whose caller is a program, before the chunked
 		// posts below (DeliverableObserver). A non-text result hands over
