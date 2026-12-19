@@ -86,9 +86,12 @@ EXPECTED_REFERENCES = {
 _REFERENCED = {name for _, _, name in EXPECTED_REFERENCES}
 
 # The files that may hold the literal kanban-triage: the notifier, which
-# writes it, and the two Python copies of the apply sources.
+# writes it, the two Python copies of the apply sources, and the card relay,
+# which names it on the card's post (`a2a notify --report --source`) and
+# writes no row.
 KANBAN_TRIAGE_FILES = {
     "deploy/docker/patches/kanban_notifier.py",
+    "deploy/docker/patches/kanban_chat_notify.py",
     "agents/platform/scripts/session_kv_server.py",
     "agents/platform/plugins/incident_context/__init__.py",
 }
