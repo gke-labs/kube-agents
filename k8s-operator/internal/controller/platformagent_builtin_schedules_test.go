@@ -922,10 +922,93 @@ func TestTheRetrospectiveCanaryPromptNamesTheSlicesNextStepLine(t *testing.T) {
 // The drift canary's prompt names the two collector modes the split runs on, and a collector
 // path the worker image carries.
 func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {
-	for _, part := range []string{"--cluster-record", "--vote-records", "=<that child's file>", "FLEET_DRIFT_RECORD", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/fleet_drift.py"} {
+	for _, part := range []string{"--cluster-record", "--vote-records", "=<that child's saved path>", "Saved verbatim to", "Never copy a child's quoted text", "FLEET_DRIFT_RECORD", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/fleet_drift.py"} {
 		if !strings.Contains(fleetDriftCanaryPrompt, part) {
 			t.Errorf("the drift canary's prompt doesn't name %q", part)
 		}
+	}
+	// A cluster with no saved file is named with an empty one, so the vote reports it rather
+	// than the parent dropping it, and the vote runs once over what the children returned.
+	for _, part := range []string{"each child's report has a line `Saved verbatim to <path>`", "name an empty file for it", "Run that vote once", "never edit a record file or run the vote again"} {
+		if !strings.Contains(fleetDriftCanaryPrompt, part) {
+			t.Errorf("the drift canary's prompt doesn't say %q", part)
+		}
+	}
+	// The parent never writes a child's result into a file itself (#8365 saves it).
+	if strings.Contains(fleetDriftCanaryPrompt, "write each child's result text") {
+		t.Error("the drift canary's prompt still tells the parent to write each child's result into a file")
+	}
+	assertTheRecordRoute(t, "drift", fleetDriftCanaryPrompt, "fleet-consistency-drift", "--manifest-file <that manifest>", "--manifest-file <that manifest>")
+}
+
+// The parent builds its document on the record route (#9572): one assemble from the source
+// its prompt names, a fill per finding, and finish --assembled, on one absolute findings path,
+// after the vote or merge that writes the manifest, and never by composing the document itself.
+func assertTheRecordRoute(t *testing.T, label, prompt, audit, source, finishFlag string) {
+	t.Helper()
+	path := "/tmp/findings-" + audit + ".json"
+	for _, part := range []string{
+		path,
+		"`assemble --audit " + audit + " --out <that path> " + source + "` once",
+		"`--listing-unavailable <project id>` for each project the delegate tool names among the projects whose clusters are listed elsewhere",
+		"`fill --audit " + audit + " --findings-file <that path> --finding <id>",
+		"once for each finding it lists",
+		"`finish --audit " + audit + " --findings-file <that path> --assembled " + finishFlag + " --store-only`",
+		"Never write the document by hand",
+	} {
+		if !strings.Contains(prompt, part) {
+			t.Errorf("the %s canary's prompt doesn't say %q", label, part)
+		}
+	}
+	for _, stale := range []string{"Compose the findings document", "findings.json"} {
+		if strings.Contains(prompt, stale) {
+			t.Errorf("the %s canary's prompt still says %q", label, stale)
+		}
+	}
+	if a, f := strings.Index(prompt, "`assemble "), strings.Index(prompt, "`finish "); a < 0 || f < a {
+		t.Errorf("the %s canary's prompt doesn't put assemble before finish", label)
+	}
+}
+
+// The retrospective assembles from the merge's manifest, after the merge.
+func TestTheRetrospectiveCanaryAssemblesFromTheMergesManifest(t *testing.T) {
+	assertTheRecordRoute(t, "retrospective", upgradeRetroCanaryPrompt, "upgrade-retrospective", "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>")
+	if m, a := strings.Index(upgradeRetroCanaryPrompt, "--merge-reviews"), strings.Index(upgradeRetroCanaryPrompt, "`assemble "); m < 0 || a < m {
+		t.Error("the retrospective canary's prompt doesn't put assemble after the merge")
+	}
+}
+
+// The collector canaries' children collect their own cluster and return a sealed record built
+// from the collector's manifest, so neither prompt carries the check roster; the parent merges
+// the records by saved path, each bound to its delegated cluster, and finishes with the waiver,
+// since it holds no collector manifest of its own.
+// The seal a cluster child runs, placeholders filled, is the command the worker's verbatim
+// allowlist qualifies (a2a/worker-adapter verbatimresult_test.go, auditSealCmd). Changing one
+// without the other takes the record off the verbatim route.
+func TestTheChildsSealCommandIsTheOneTheWorkerReturnsVerbatim(t *testing.T) {
+	const auditSealCmd = "python3 /opt/kube-agents/scripts/fleet-audit/audit_report.py record --audit compliance-audit --file /tmp/fleet-audit-record.json --from-manifest /tmp/fleet-audit-manifest.json --cluster p1/us-central1/c1 --seal"
+	filled := strings.NewReplacer("<project>", "p1", "<location>", "us-central1", "<cluster>", "c1").Replace(collectorChildSealCommand("compliance-audit"))
+	if filled != auditSealCmd {
+		t.Errorf("the child's seal command = %q, want the worker test's %q", filled, auditSealCmd)
+	}
+}
+
+func TestTheCollectorCanariesRunTheRecordRoute(t *testing.T) {
+	for audit, prompt := range map[string]string{"compliance-audit": complianceAuditCanaryPrompt, "ai-security-audit": aiSecurityAuditCanaryPrompt} {
+		for _, part := range []string{
+			"/opt/kube-agents/scripts/fleet-audit/collect.py " + audit + " --project <project> --cluster <location>/<cluster> --scope-projects <project> --out /tmp/fleet-audit-manifest.json`",
+			"then, as its own command, exactly `python3 /opt/kube-agents/scripts/fleet-audit/audit_report.py record --audit " + audit + " --file /tmp/fleet-audit-record.json --from-manifest /tmp/fleet-audit-manifest.json --cluster <project>/<location>/<cluster> --seal`",
+			"the worker returns the record that command prints, so never copy it into your reply",
+			"each child's report has a line `Saved verbatim to <path>`",
+			"Never copy a child's quoted text",
+			"gets its pair with nothing after the `=`",
+			"never edit a saved file or run `assemble` again",
+		} {
+			if !strings.Contains(prompt, part) {
+				t.Errorf("the %s canary's prompt doesn't say %q", audit, part)
+			}
+		}
+		assertTheRecordRoute(t, audit, prompt, audit, "--record-file <project>/<location>/<cluster>=<that child's saved path> ...", collectorRecordWaiver)
 	}
 }
 

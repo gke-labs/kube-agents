@@ -25729,7 +25729,7 @@ class TestManualRemediationRoutes(unittest.TestCase):
         return finding
 
     def disclose(self, finding, manifest, skip=frozenset()):
-        return audit_report.disclose_manual_remediation_routes([finding], manifest, skip)
+        return audit_report.disclose_manual_remediation_routes([finding], manifest, skip, getattr(self, "locations", None))
 
     def note(self, finding):
         return finding["remediation"]["note"]
@@ -25743,6 +25743,59 @@ class TestManualRemediationRoutes(unittest.TestCase):
             self.WORKER_NOTE + "\n\n_(Declared in this repository at `apps/web/a.yaml`. "
             "Make the change in the repository, not on the live object.)_",
         )
+
+    # The records route's second source (#10462): `assemble --workspace`'s locations.
+
+    def assembled(self, finding, location):
+        """`finding` as an assembled document carries it, taken off by `finish`."""
+        finding[audit_report.LOCATION_KEY] = location
+        taken = audit_report.take_assembled_locations([finding], assembled=True)
+        self.assertNotIn(audit_report.LOCATION_KEY, finding)
+        self.locations = taken
+        return taken
+
+    def test_the_logging_pass_hands_its_locations_to_the_notes(self):
+        finding = self.manual()
+        taken = self.assembled(finding, {"declaration": {"path": "clusters/c1/web/a.yaml", "directory": "clusters/c1/web"}})
+        with patch.object(audit_report, "log") as logged:
+            audit_report.disclose_manual_routes_and_log([finding], None, set(), locations=taken)
+        self.assertIn("_(Declared in this repository at `clusters/c1/web/a.yaml`.", self.note(finding))
+        logged.assert_called_once_with("a: its manual remediation now names where the fix belongs, from the collector.")
+        # Without them, nothing: the pass reads no state a previous command left.
+        other = self.manual()
+        audit_report.disclose_manual_routes_and_log([other], None, set())
+        self.assertEqual(self.note(other), self.WORKER_NOTE)
+
+    def test_an_assembled_location_names_the_file_with_no_manifest(self):
+        finding = self.manual()
+        self.assembled(finding, {"declaration": {"path": "clusters/c1/web/a.yaml", "directory": "clusters/c1/web"}})
+        self.assertEqual(self.disclose(finding, None), ["a"])
+        self.assertIn("_(Declared in this repository at `clusters/c1/web/a.yaml`.", self.note(finding))
+
+    def test_an_assembled_namespace_directory_names_where_a_new_object_belongs(self):
+        finding = self.manual()
+        self.assembled(finding, {"namespace_directory": {"path": "clusters/c1/web", "source": "sibling"}})
+        self.assertEqual(self.disclose(finding, None), ["a"])
+        self.assertIn("_(A new object for this namespace belongs under `clusters/c1/web`.)_", self.note(finding))
+
+    def test_a_manifest_candidate_wins_over_an_assembled_location(self):
+        finding = self.manual()
+        self.assembled(finding, {"declaration": {"path": "clusters/c1/web/from-clone.yaml", "directory": "clusters/c1/web"}})
+        manifest = self.manifest(declaration={"path": "apps/web/a.yaml", "directory": "apps/web"})
+        self.disclose(finding, manifest)
+        self.assertIn("`apps/web/a.yaml`", self.note(finding))
+        self.assertNotIn("from-clone.yaml", self.note(finding))
+        # Also where the candidate resolved nothing: that is the collector's answer.
+        finding = self.manual()
+        self.assembled(finding, {"declaration": {"path": "clusters/c1/web/from-clone.yaml", "directory": "clusters/c1/web"}})
+        self.assertEqual(self.disclose(finding, self.manifest()), [])
+        self.assertEqual(self.note(finding), self.WORKER_NOTE)
+
+    def test_a_location_on_a_document_not_assembled_is_dropped_unread(self):
+        finding = self.manual()
+        finding[audit_report.LOCATION_KEY] = {"declaration": {"path": "clusters/c1/web/a.yaml", "directory": "clusters/c1/web"}}
+        self.assertEqual(audit_report.take_assembled_locations([finding], assembled=False), {})
+        self.assertNotIn(audit_report.LOCATION_KEY, finding)
 
     def test_a_chart_rendered_object_names_the_release_file_and_says_a_patch_can_be_reverted(self):
         finding = self.manual()
@@ -37734,6 +37787,21 @@ class TestShadowRun(BaseTestCase):
         self.assertFalse((self.reports_dir / AUDIT).exists())
         self.assertFalse(self.shadow_store().exists())
 
+    def test_a_run_whose_cluster_listing_was_unavailable_stores_the_named_gap(self):
+        # #9649: the delegate tool's page was unknown or truncated, so the parent
+        # delegated nothing and its document scope is project entries alone. The
+        # stored report names the gap rather than a generic limitation. A code-path
+        # risk the record route closes, not a failure seen on a run.
+        self.start(audit_report.STORE_ONLY_FLAG)
+        path = audit_report.findings_path_for(AUDIT)
+        self.assertEqual(self.run_main(["assemble", "--audit", AUDIT, "--out", path, "--listing-unavailable", "acme-prod"]), 0, self.err)
+        code = self.run_main(["finish", "--audit", AUDIT, "--findings-file", path, "--assembled", "--scheduled",
+                              "--no-collector-manifest", "no cluster was listed to collect", audit_report.STORE_ONLY_FLAG])
+        self.assertEqual(code, 0, self.err)
+        stored = (self.shadow_store() / "latest.json").read_text()
+        self.assertIn(audit_report.CLUSTER_LISTING_UNAVAILABLE, stored)
+        self.assertIn("project/acme-prod", stored)
+
     def test_a_dry_run_preview_passes_in_a_shadow_task(self):
         self.start(audit_report.STORE_ONLY_FLAG)
         path = audit_report.findings_path_for(AUDIT)
@@ -41321,6 +41389,33 @@ class TestPrecheck(BaseTestCase):
         self.assertEqual(self.precheck(self.manifest_file("day2"), start=False), 0, self.err)
         self.assertEqual(self.stdout_json()[audit_report.PRECHECK_KEY], "unchanged")
         self.assertFalse(self.in_flight_note().exists())
+
+    def test_a_close_that_published_discards_this_runs_workspace_checkout(self):
+        """A collector-manifest route never calls `assemble`, so the close removes the clone."""
+        self.finish(make_doc(findings=[]), self.manifest_file("day1"))
+        self.claim_for_real()
+        self.start()
+        run_id = audit_report.this_run_id(AUDIT)
+        with patch.object(audit_report, "discard_run_workspace") as discard:
+            self.assertEqual(self.precheck(self.manifest_file("day2"), start=False), 0, self.err)
+        self.assertEqual(self.stdout_json()[audit_report.PRECHECK_KEY], "unchanged")
+        discard.assert_called_once_with(AUDIT, run_id, "precheck")
+
+    def test_a_close_that_dies_discards_nothing(self):
+        """The SOP goes on to its own `finish`, which still needs the clone."""
+        self.finish(make_doc(findings=[]), self.manifest_file("day1"))
+        self.claim_for_real()
+        self.start()
+        with patch.object(audit_report, "_finish", side_effect=RuntimeError("the adapter went away")), \
+                patch.object(audit_report, "discard_run_workspace") as discard:
+            self.assertEqual(self.precheck(self.manifest_file("day2"), start=False), 1)
+        discard.assert_not_called()
+
+    def test_a_finish_that_stored_discards_this_runs_workspace_checkout(self):
+        with patch.object(audit_report, "this_run_id", return_value="task-7"), \
+                patch.object(audit_report, "discard_run_workspace") as discard:
+            self.finish(make_doc(findings=[]), self.manifest_file("day1"))
+        discard.assert_called_once_with(AUDIT, "task-7", "finish")
 
     def test_a_close_that_dies_puts_the_draft_back_keeps_the_note_and_exits_1(self):
         """The SOP continues past an exit 1, so the run is still in flight."""
