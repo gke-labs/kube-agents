@@ -588,7 +588,47 @@ func truncateInlineText(s string, maxLen int) string {
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return strings.TrimSpace(s[:cut]) + ellipsisText
+	// If cutting mid-word/extension (e.g. ".jso" of ".json"), prefer the nearest prior
+	// whitespace boundary when it is close enough to keep most of the text.
+	if cut < len(s) && !unicode.IsSpace(rune(s[cut])) && cut >= 16 {
+		if sp := strings.LastIndexByte(s[:cut], ' '); sp > 0 && cut-sp <= 16 && sp >= cut/2 {
+			cut = sp
+		}
+	}
+	prefix := strings.TrimSpace(s[:cut])
+	prefix = trimUnbalancedBold(prefix)
+	return prefix + ellipsisText
+}
+
+// trimUnbalancedBold removes a trailing unpaired "**" (or stray trailing "*") left after
+// truncating bold markdown so callers never render dangling bold markers.
+func trimUnbalancedBold(s string) string {
+	s = strings.TrimRight(s, " \t")
+	if strings.Count(s, "**")%2 == 1 {
+		if idx := strings.LastIndex(s, "**"); idx >= 0 {
+			s = strings.TrimRight(s[:idx]+s[idx+2:], " \t")
+		}
+	}
+	if strings.HasSuffix(s, "*") && !strings.HasSuffix(s, "**") && strings.Count(s, "*")%2 == 1 {
+		s = strings.TrimRight(s[:len(s)-1], " \t")
+	}
+	return s
+}
+
+// stripOuterBold strips leading/trailing bold markers from a step title before the caller
+// wraps it in "**...**", preventing nested "****Title** ...**" glitches.
+func stripOuterBold(s string) string {
+	s = strings.TrimSpace(s)
+	for strings.Contains(s, "****") {
+		s = strings.ReplaceAll(s, "****", "**")
+	}
+	for strings.HasPrefix(s, "**") && strings.HasSuffix(s, "**") && len(s) > 4 {
+		s = strings.TrimSpace(s[2 : len(s)-2])
+	}
+	if strings.HasPrefix(s, "**") {
+		s = strings.TrimSpace(strings.ReplaceAll(s, "**", ""))
+	}
+	return s
 }
 
 func canonicalStepAgent(agent, convAlias string) string {
@@ -780,7 +820,7 @@ func FormatStepDetailMarkdown(d StepDetail) string {
 func FormatStepDetailMarkdownWithOptions(d StepDetail, includeHeader bool) string {
 	var sb strings.Builder
 	if includeHeader {
-		fmt.Fprintf(&sb, "**%s**\n\n", humanizeStepTitle(d))
+		fmt.Fprintf(&sb, "**%s**\n\n", stripOuterBold(humanizeStepTitle(d)))
 	}
 
 	fmt.Fprintf(&sb, "- **Agent**: %s\n", formatAgentBadge(d.Agent))

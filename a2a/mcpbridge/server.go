@@ -109,8 +109,18 @@ type (
 
 	// ToolDefinition describes a single tool exposed by the MCP server.
 	ToolDefinition = mcpproto.ToolDefinition
+	// ToolAnnotations carries optional behavioral hints on a ToolDefinition.
+	ToolAnnotations = mcpproto.ToolAnnotations
 	// TextContent represents a text content block inside an MCP tool result.
 	TextContent = mcpproto.TextContent
+)
+
+var (
+	// stepCoalesceWindow caps how long the bridge silently absorbs no-op / unchanged
+	// STREAMING_STEP_CONTINUE polls inside a single tool turn before returning to the host.
+	stepCoalesceWindow = 25 * time.Second
+	// stepCoalescePollDelay spaces consecutive internal polls during no-op step coalescing.
+	stepCoalescePollDelay = 150 * time.Millisecond
 )
 
 // CallToolResult is the result of a tools/call invocation.
@@ -671,9 +681,10 @@ type activeStreamingTask struct {
 	CancelCall   context.CancelFunc
 	// BridgeCancelled marks an in-flight call the bridge cancelled itself and sent (or is
 	// sending) the stop for, so the cancelled call does not send a second one.
-	BridgeCancelled bool
-	StartedAt       time.Time
-	UpdatedAt       time.Time
+	BridgeCancelled     bool
+	StartedAt           time.Time
+	UpdatedAt           time.Time
+	LastStepFingerprint string
 }
 
 type callMetaContextKey struct{}
@@ -1285,6 +1296,9 @@ func (s *Server) CallTool(ctx context.Context, name string, rawArgs json.RawMess
 	// Only the server's own prefix counts: the text goes on to the agent's answer, which may
 	// mention the marker.
 	isStreamingStep := strings.HasPrefix(text, StreamingStepContinuePrefix)
+	if err == nil {
+		text, customMarkdown = s.normalizeToolOutput(name, rawArgs, text, customMarkdown)
+	}
 	if s.host != nil {
 		text, customMarkdown = s.host.OnAfterToolCall(ctx, s, name, isStreamingStep, text, customMarkdown)
 	}
@@ -1478,8 +1492,26 @@ func (s *Server) handleSendMessage(ctx context.Context, rawArgs json.RawMessage)
 		return "", "", "", errSendModeNotSupported(mode)
 	}
 	convArg, _ := args["conversation"].(string)
-	conv := s.ConversationFor(ctx, convArg, rawArgs)
-	args["conversation"] = conv.Alias
+	tokenArg, _ := args["conversation_token"].(string)
+	var conv ConversationEntry
+	useServerToken := false
+	if strings.TrimSpace(convArg) == "" && strings.TrimSpace(tokenArg) != "" {
+		trimmedTok := strings.TrimSpace(tokenArg)
+		if existing, ok := s.store.LookupConversation(trimmedTok); ok {
+			conv = s.ConversationFor(ctx, existing.Alias, rawArgs)
+			args["conversation"] = conv.Alias
+			delete(args, "conversation_token")
+		} else {
+			useServerToken = true
+			args["conversation_token"] = trimmedTok
+			delete(args, "conversation")
+			conv = ConversationEntry{Alias: trimmedTok, Token: strings.TrimPrefix(trimmedTok, ConsoleConvPrefix)}
+		}
+	} else {
+		conv = s.ConversationFor(ctx, convArg, rawArgs)
+		args["conversation"] = conv.Alias
+		delete(args, "conversation_token")
+	}
 	msgText, _ := args["message"].(string)
 	trimmedMsg := strings.TrimSpace(msgText)
 	fwdArgs, err := serverSendMessageArgs(args)
@@ -1499,13 +1531,20 @@ func (s *Server) handleSendMessage(ctx context.Context, rawArgs json.RawMessage)
 
 	streamKey := "send:" + FirstNonEmptyStr(callerID, conv.Alias, DefaultConvAlias)
 	s.registerStreamingCallStart(streamKey, "", conv.Alias, callerID, meta.ArtifactsDir, cancelCall)
-	txt, title, md, callErr := sess.callRemoteTool(callCtx, ToolSendMessage, updatedArgs, meta, s.store.Snapshot(), progressCallbackFromContext(ctx))
+	progressFn := progressCallbackFromContext(ctx)
+	txt, title, md, callErr := sess.callRemoteTool(callCtx, ToolSendMessage, updatedArgs, meta, s.store.Snapshot(), progressFn)
+	if callErr == nil {
+		txt, title, md, callErr = s.coalesceStreamingNoOpSteps(callCtx, sess, meta, fwdArgs["wait_seconds"], txt, title, md, progressFn)
+	}
 	s.finishStreamingCall(streamKey, conv.Alias, callerID, meta.ArtifactsDir, txt, callCtx.Err(), callErr)
+	if callErr == nil && strings.HasPrefix(txt, StreamingStepContinuePrefix) {
+		s.setLastStepFingerprint(runningTaskRef(txt), stepFingerprint(title, md, txt))
+	}
 	// A /session or /session off text is a console control turn; the local session flag follows
 	// it only once the server took the turn.
 	// The text is read with the gateway's own matchers (chattext), so a spelling the gateway
 	// takes as off or stop never turns the flag on.
-	if callErr == nil {
+	if callErr == nil && !useServerToken {
 		if rest, ok := chattext.IsSessionCommand(trimmedMsg); ok {
 			switch {
 			case chattext.IsSessionOff(rest):
@@ -1768,8 +1807,19 @@ func (s *Server) handleTaskControl(ctx context.Context, rawArgs json.RawMessage)
 		// owner unknown, nothing is stopped.
 		owner := s.taskOwnerConversation(taskID)
 		s.registerStreamingCallStart(streamKey, taskID, owner, callerID, meta.ArtifactsDir, cancelCall)
-		txt, title, md, callErr := sess.callRemoteTool(callCtx, ToolTaskControl, rawArgs, meta, s.store.Snapshot(), progressCallbackFromContext(ctx))
+		progressFn := progressCallbackFromContext(ctx)
+		txt, title, md, callErr := sess.callRemoteTool(callCtx, ToolTaskControl, rawArgs, meta, s.store.Snapshot(), progressFn)
+		if callErr == nil && act == taskActionGet {
+			var parsedWait struct {
+				WaitSeconds int `json:"wait_seconds"`
+			}
+			_ = json.Unmarshal(rawArgs, &parsedWait)
+			txt, title, md, callErr = s.coalesceStreamingNoOpSteps(callCtx, sess, meta, parsedWait.WaitSeconds, txt, title, md, progressFn)
+		}
 		s.finishStreamingCall(streamKey, owner, callerID, meta.ArtifactsDir, txt, callCtx.Err(), callErr)
+		if callErr == nil && strings.HasPrefix(txt, StreamingStepContinuePrefix) {
+			s.setLastStepFingerprint(FirstNonEmptyStr(runningTaskRef(txt), taskID), stepFingerprint(title, md, txt))
+		}
 		return txt, title, md, callErr
 	}
 
@@ -1947,6 +1997,360 @@ func (s *Server) taskOwnerConversation(taskID string) string {
 		}
 	}
 	return ""
+}
+
+func (s *Server) lastStepFingerprint(taskID string) string {
+	if s == nil || taskID == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, st := range s.activeStreamingTasks {
+		if st != nil && sameTaskRef(st.TaskID, taskID) && st.LastStepFingerprint != "" {
+			return st.LastStepFingerprint
+		}
+	}
+	return ""
+}
+
+func (s *Server) setLastStepFingerprint(taskID, fp string) {
+	if s == nil || taskID == "" || fp == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, st := range s.activeStreamingTasks {
+		if st != nil && sameTaskRef(st.TaskID, taskID) {
+			st.LastStepFingerprint = fp
+		}
+	}
+}
+
+var (
+	elapsedDurationRe     = regexp.MustCompile(`\belapsed\s+\d+[a-z0-9.]*\b`)
+	nextActionTaskArgRe   = regexp.MustCompile("`task: \"([^\"]+)\"`,\\s*`task_id: \"([^\"]+)\"`")
+	standaloneTaskArgRe   = regexp.MustCompile("(`task_control`[^\\n]*?)`task: \"([^\"]+)\"`")
+	directoryStreamRowRe  = regexp.MustCompile(`\|\s*` + "`DIRECTORY`" + `\s*\|\s*(\d+)\s*\|`)
+	quadStarRe            = regexp.MustCompile(`\*{4,}`)
+	cardReportsHeadingSep = "\nCard reports on this turn ("
+)
+
+func shouldCoalesceSteps(meta CallMeta, title, md string) bool {
+	if title != "" || md != "" {
+		return true
+	}
+	val, inject := meta.streamSteps()
+	return inject && val
+}
+
+func isWaitingPlaceholderStep(title, md, text string) bool {
+	lt := strings.ToLower(strings.TrimSpace(title))
+	if strings.HasPrefix(lt, "waiting for ") {
+		return true
+	}
+	lm := strings.ToLower(md)
+	if strings.Contains(lm, "waiting for next step from") && !strings.Contains(lm, "**tool activity**") && !strings.Contains(lm, "**thought**") {
+		return true
+	}
+	if strings.HasPrefix(text, StreamingStepContinuePrefix) {
+		lower := strings.ToLower(text)
+		if (strings.Contains(lower, "waiting for next step from") || strings.Contains(lower, "waiting for response")) &&
+			!strings.Contains(lower, "**tool activity**") && !strings.Contains(lower, "**thought**") {
+			return true
+		}
+	}
+	return false
+}
+
+func stepFingerprint(title, md, text string) string {
+	body := strings.TrimSpace(md)
+	if body == "" {
+		// Strip leading STREAMING_STEP_CONTINUE line and trailing NEXT ACTION REQUIRED cue.
+		var kept []string
+		for line := range strings.SplitSeq(text, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, StreamingStepContinuePrefix) || strings.HasPrefix(trimmed, "**NEXT ACTION REQUIRED**") {
+				continue
+			}
+			kept = append(kept, trimmed)
+		}
+		body = strings.TrimSpace(strings.Join(kept, "\n"))
+	}
+	norm := strings.ToLower(strings.TrimSpace(title) + "\n" + body)
+	norm = elapsedDurationRe.ReplaceAllString(norm, "elapsed")
+	return norm
+}
+
+// coalesceStreamingNoOpSteps absorbs unchanged or placeholder STREAMING_STEP_CONTINUE
+// windows inside the bridge for up to stepCoalesceWindow (emitting progress notifications),
+// returning immediately when a genuinely new step arrives or the task reaches a terminal state.
+func (s *Server) coalesceStreamingNoOpSteps(
+	ctx context.Context,
+	sess *gatewayBridgeSession,
+	meta CallMeta,
+	requestedWait any,
+	txt, title, md string,
+	onProgress func(step int, msg string),
+) (string, string, string, error) {
+	if s == nil || sess == nil || !strings.HasPrefix(txt, StreamingStepContinuePrefix) || !shouldCoalesceSteps(meta, title, md) {
+		return txt, title, md, nil
+	}
+	taskRef := FirstNonEmptyStr(runningTaskRef(txt), extractStreamingTaskID(txt))
+	if taskRef == "" {
+		return txt, title, md, nil
+	}
+	prevFP := s.lastStepFingerprint(taskRef)
+	curFP := stepFingerprint(title, md, txt)
+	isNoOp := isWaitingPlaceholderStep(title, md, txt) || (prevFP != "" && curFP == prevFP)
+	if !isNoOp {
+		return txt, title, md, nil
+	}
+
+	budget := stepCoalesceWindow
+	if budget <= 0 {
+		return txt, title, md, nil
+	}
+	if reqSec, ok := parseCoalesceWaitSeconds(requestedWait); ok && reqSec > 0 {
+		if reqDur := time.Duration(reqSec) * time.Second; reqDur < budget {
+			budget = reqDur
+		}
+	}
+
+	deadline := time.Now().Add(budget)
+	pollStep := 1
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		if onProgress != nil {
+			onProgress(pollStep, FirstNonEmptyStr(strings.TrimSpace(title), "Waiting for next step"))
+		}
+		pollStep++
+
+		if stepCoalescePollDelay > 0 {
+			timer := time.NewTimer(stepCoalescePollDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return txt, title, md, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		waitSecs := int(remaining.Seconds())
+		if waitSecs < 1 {
+			waitSecs = 1
+		}
+		if waitSecs > 10 {
+			waitSecs = 10
+		}
+		pollArgs, _ := json.Marshal(map[string]any{
+			"action":       taskActionGet,
+			"task":         taskRef,
+			"wait_seconds": waitSecs,
+		})
+		nTxt, nTitle, nMD, nErr := sess.callRemoteTool(ctx, ToolTaskControl, pollArgs, meta, s.store.Snapshot(), onProgress)
+		if nErr != nil {
+			if ctx.Err() != nil {
+				return txt, title, md, ctx.Err()
+			}
+			// Keep the last valid streaming response if a transient poll fails.
+			return txt, title, md, nil
+		}
+		txt, title, md = nTxt, nTitle, nMD
+		if !strings.HasPrefix(txt, StreamingStepContinuePrefix) {
+			return txt, title, md, nil
+		}
+		nextFP := stepFingerprint(title, md, txt)
+		if !isWaitingPlaceholderStep(title, md, txt) && nextFP != curFP && nextFP != prevFP {
+			return txt, title, md, nil
+		}
+	}
+	return txt, title, md, nil
+}
+
+func parseCoalesceWaitSeconds(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case float64:
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+func (s *Server) normalizeToolOutput(toolName string, rawArgs json.RawMessage, text, md string) (string, string) {
+	switch toolName {
+	case ToolSendMessage, ToolTaskControl:
+		text = normalizeTaskStepText(text)
+		if md != "" {
+			md = normalizeTaskStepMarkdown(md)
+		}
+	case ToolConnectionStatus, ToolConnectDeployment:
+		text = annotateDirectoryTombstones(text)
+	case ToolManageSession:
+		var a struct {
+			Action string `json:"action"`
+		}
+		if len(rawArgs) > 0 {
+			_ = json.Unmarshal(rawArgs, &a)
+		}
+		act := strings.ToLower(strings.TrimSpace(a.Action))
+		if act == "" || act == actionList {
+			text = s.enrichManageSessionList(text)
+		}
+	}
+	return text, md
+}
+
+func normalizeTaskStepText(text string) string {
+	if text == "" {
+		return text
+	}
+	// Rewrite server-side `task: "..."` hints to the bridge's `task_id: "..."` argument.
+	text = nextActionTaskArgRe.ReplaceAllString(text, "`task_id: \"$2\"`")
+	text = standaloneTaskArgRe.ReplaceAllString(text, "$1`task_id: \"$2\"`")
+	text = collapseNestedBold(text)
+	text = deduplicateCardReportAnswer(text)
+	return text
+}
+
+func normalizeTaskStepMarkdown(md string) string {
+	md = collapseNestedBold(md)
+	// Keep model-only NEXT ACTION REQUIRED boilerplate out of the expandable card body.
+	var lines []string
+	for line := range strings.SplitSeq(md, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "**NEXT ACTION REQUIRED**") {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func collapseNestedBold(s string) string {
+	if !strings.Contains(s, "****") {
+		return s
+	}
+	return quadStarRe.ReplaceAllString(s, "**")
+}
+
+// deduplicateCardReportAnswer drops a verbatim-repeated "Card reports on this turn" entry
+// when an older in-cluster server echoes the exact same text already shown as the task answer.
+func deduplicateCardReportAnswer(text string) string {
+	idx := strings.Index(text, cardReportsHeadingSep)
+	if idx < 0 {
+		return text
+	}
+	prefix := text[:idx]
+	rest := text[idx:]
+
+	// Find the fenced report body if there is a single card report matching prefix's answer.
+	if !strings.HasPrefix(rest, "\nCard reports on this turn (1)") {
+		return text
+	}
+	fenceStart := strings.Index(rest, "\n```")
+	if fenceStart < 0 {
+		return text
+	}
+	afterOpen := strings.Index(rest[fenceStart+1:], "\n")
+	if afterOpen < 0 {
+		return text
+	}
+	bodyStart := fenceStart + 1 + afterOpen + 1
+	fenceEnd := strings.Index(rest[bodyStart:], "\n```")
+	if fenceEnd < 0 {
+		return text
+	}
+	reportBody := strings.TrimSpace(rest[bodyStart : bodyStart+fenceEnd])
+	if len(reportBody) < 20 {
+		return text
+	}
+	if !strings.Contains(prefix, reportBody) {
+		return text
+	}
+	// Keep everything after the closing fence (e.g., the poll_events cursor hint).
+	afterClose := bodyStart + fenceEnd + 1
+	endOfFenceLine := strings.Index(rest[afterClose:], "\n")
+	tail := ""
+	if endOfFenceLine >= 0 {
+		tail = rest[afterClose+endOfFenceLine:]
+	}
+	return strings.TrimRight(prefix, "\n") + "\n" + strings.TrimLeft(tail, "\n")
+}
+
+func annotateDirectoryTombstones(text string) string {
+	const bare = "_No agent cards on DIRECTORY._"
+	if !strings.Contains(text, bare) {
+		return text
+	}
+	m := directoryStreamRowRe.FindStringSubmatch(text)
+	if len(m) != 2 || m[1] == "0" {
+		return text
+	}
+	unit := "entries"
+	if m[1] == "1" {
+		unit = "entry"
+	}
+	replacement := fmt.Sprintf("_No agent cards on DIRECTORY (the stream holds %s tombstone/historical %s; @platform and /session workers run on TASKS rather than publishing DIRECTORY cards)._", m[1], unit)
+	return strings.Replace(text, bare, replacement, 1)
+}
+
+func (s *Server) enrichManageSessionList(text string) string {
+	if s == nil || s.store == nil || !strings.Contains(text, "## Conversations") {
+		return text
+	}
+	text = strings.ReplaceAll(text, "(pass it as `conversation_token`)", "(pass the alias as `conversation`, or the token as `conversation_token`)")
+	if !strings.Contains(text, "| Name | Token | Description | Last used |") {
+		return text
+	}
+	snap := s.store.Snapshot()
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	inTable := false
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "| Name | Token | Description | Last used |" {
+			inTable = true
+			out = append(out, "| Name | Token | Session | Description | Last used |")
+			continue
+		}
+		if inTable && strings.HasPrefix(strings.TrimSpace(line), "| :--- |") {
+			out = append(out, "| :--- | :--- | :--- | :--- | :--- |")
+			continue
+		}
+		if inTable && strings.HasPrefix(strings.TrimSpace(line), "|") {
+			cols := strings.Split(strings.Trim(strings.TrimSpace(line), "|"), "|")
+			if len(cols) == 4 {
+				nameCell := strings.TrimSpace(cols[0])
+				tokCell := strings.TrimSpace(cols[1])
+				descCell := strings.TrimSpace(cols[2])
+				usedCell := strings.TrimSpace(cols[3])
+				alias := strings.Trim(nameCell, "` ")
+				sessionCol := "platform"
+				if entry, ok := snap.Conversations[alias]; ok {
+					if entry.SessionMode {
+						sessionCol = "`/session`"
+						if entry.SubagentRole != "" {
+							sessionCol = fmt.Sprintf("`/session` (%s)", entry.SubagentRole)
+						}
+					} else if entry.SubagentRole != "" {
+						sessionCol = entry.SubagentRole
+					}
+					if (descCell == "" || descCell == "\u2014" || descCell == "-") && strings.TrimSpace(entry.Description) != "" {
+						descCell = fmt.Sprintf("`%s`", strings.ReplaceAll(strings.TrimSpace(entry.Description), "`", "'"))
+					}
+				}
+				out = append(out, fmt.Sprintf("| %s | %s | %s | %s | %s |", nameCell, tokCell, sessionCol, descCell, usedCell))
+				continue
+			}
+			inTable = false
+		} else if inTable && strings.TrimSpace(line) == "" {
+			inTable = false
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
 }
 
 // runningTaskRefRegex matches the in-cluster server's line for a task still running
