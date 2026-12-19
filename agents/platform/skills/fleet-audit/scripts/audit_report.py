@@ -1024,8 +1024,20 @@ WORKLOAD_OBJECT_CHECKS: dict[str, frozenset[str]] = {
 # Folded as the id folds the kind (`_object_kind_segment`): lower case, every
 # separator one `-`. The namespace spellings are the join's own
 # (`NAMESPACE_KIND_SPELLINGS`), and the cluster and node pool take their plurals.
+# The Config Connector spellings of the cluster and the node pool, singular and
+# plural (`containerclusters`, the resource name), folded: the one set both
+# rules below refuse.
+KCC_RESPELLED_KINDS: dict[str, frozenset[str]] = {
+    want: frozenset(f for k in kinds for f in (k.lower(), f"{k.lower()}s"))
+    for want, kinds in _KCC_OBJECT_KINDS.items()
+}
 NOT_A_WORKLOAD_KINDS = frozenset(
-    {*NAMESPACE_KIND_SPELLINGS, "serviceaccount", "serviceaccounts", "sa", "cluster", "clusters", "nodepool", "nodepools"}
+    {
+        *NAMESPACE_KIND_SPELLINGS,
+        "serviceaccount", "serviceaccounts", "sa",
+        "cluster", "clusters", "nodepool", "nodepools",
+        *(kind for kinds in KCC_RESPELLED_KINDS.values() for kind in kinds),
+    }
 )
 
 
@@ -1042,7 +1054,7 @@ def object_respelling_error(audit_id: str, check: str, obj: str) -> str | None:
     folded = _id_segment(obj)
     name = folded[len(kind) + 1:] if folded.startswith(kind + "-") else ""
     want = CLUSTER_OBJECT_CHECKS.get(audit_id, {}).get(check)
-    if want is not None and kind in {k.lower() for k in _KCC_OBJECT_KINDS[want]}:
+    if want is not None and kind in KCC_RESPELLED_KINDS[want]:
         return (
             f"{obj!r} names the {want.lower()} by its Config Connector kind; "
             f"{check!r} names it {want}/{name or '<name>'}, as the collector does. The object "
@@ -1057,25 +1069,7 @@ def object_respelling_error(audit_id: str, check: str, obj: str) -> str | None:
             "Report the workload, once per workload"
         )
     return None
-    # The id lowercases and squeezes the kind (`_id_segment`), so the match does too:
-    # `containercluster/x` derives the same second id as `ContainerCluster/x`.
-    folded = kind.strip().lower()
-    want = CLUSTER_OBJECT_CHECKS.get(audit_id, {}).get(check)
-    if want is not None and folded in {k.lower() for k in _KCC_OBJECT_KINDS[want]}:
-        return (
-            f"{obj!r} names the {want.lower()} by its Config Connector kind; "
-            f"{check!r} names it {want}/{name}, as the collector does. The object "
-            "is part of the finding's id, so the other spelling files this finding "
-            "as a new one and the one it replaces as resolved"
-        )
-    if check in WORKLOAD_OBJECT_CHECKS.get(audit_id, frozenset()) and folded in {k.lower() for k in NOT_A_WORKLOAD_KINDS}:
-        return (
-            f"{obj!r} is not a workload; {check!r} judges each workload "
-            "(Deployment, StatefulSet, DaemonSet, CronJob, an unowned Pod, or the "
-            "controller that owns one) and names it, as the collector does. "
-            "Report the workload, once per workload"
-        )
-    return None
+
 
 _YAML_SUFFIXES = ("*.yaml", "*.yml")
 # The same two, as `str.endswith` wants them for a path the broker reports.
