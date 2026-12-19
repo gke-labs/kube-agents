@@ -827,3 +827,16 @@ func TestAWriteWithoutRemainingKeepsItsPruneRecord(t *testing.T) {
 		t.Fatal("a write that stored remaining kept the record")
 	}
 }
+
+// A body past the size cap reads as missing, not as an exposition that ended
+// there: a sample cut at the cap would still parse with a shorter count.
+func TestAGaugeBodyPastItsCapReadsAsMissing(t *testing.T) {
+	body := gaugeExposition + "kubeagents_hermes_cron_jobs{state=\"running\"} 50\n"
+	cut := strings.LastIndex(body, "50") + 1 // the cap lands inside "50"
+	if _, err := parseHermesCronGauge(&hermesCronCappedReader{r: strings.NewReader(body), left: int64(cut)}); err == nil {
+		t.Fatal("a body cut at the cap parsed")
+	}
+	if g, err := parseHermesCronGauge(&hermesCronCappedReader{r: strings.NewReader(gaugeExposition), left: int64(len(gaugeExposition))}); err != nil || !g.Counted || g.Running != 5 {
+		t.Fatalf("a body exactly at the cap: %+v, %v", g, err)
+	}
+}

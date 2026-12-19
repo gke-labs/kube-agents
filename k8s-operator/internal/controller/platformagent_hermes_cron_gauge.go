@@ -19,6 +19,7 @@ package controller
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -43,8 +44,12 @@ const (
 	hermesCronGaugeMetric = "kubeagents_hermes_cron_jobs"
 	// hermesCronGaugeMaxAge is how long one reading stands for a CR.
 	hermesCronGaugeMaxAge = time.Minute
-	// hermesCronGaugeMaxBytes bounds the body read.
+	// hermesCronGaugeMaxBytes bounds the body read; a longer body reads as
+	// missing (hermesCronCappedReader).
 	hermesCronGaugeMaxBytes = 8 << 20
+	// hermesCronGaugeLineBufferBytes is the line buffer: the gauge's lines are
+	// far shorter, and a longer line (another family's) is skipped.
+	hermesCronGaugeLineBufferBytes = 64 << 10
 )
 
 // hermesCronGaugeLine is one sample of the gauge, as the plugin renders it.
@@ -162,13 +167,41 @@ func readHermesCronGauge(ctx context.Context, httpClient *http.Client, url strin
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
-	return parseHermesCronGauge(io.LimitReader(resp.Body, hermesCronGaugeMaxBytes))
+	return parseHermesCronGauge(&hermesCronCappedReader{r: resp.Body, left: hermesCronGaugeMaxBytes})
+}
+
+// errHermesCronGaugeTooLarge is a body past hermesCronGaugeMaxBytes: read as
+// missing, never as an exposition that ended at the cap (a sample cut there
+// would still parse, with a shorter count).
+var errHermesCronGaugeTooLarge = errors.New("the exposition is over its size cap")
+
+// hermesCronCappedReader reads at most left bytes and fails, rather than
+// ending, when the body has more.
+type hermesCronCappedReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (c *hermesCronCappedReader) Read(p []byte) (int, error) {
+	if c.left <= 0 {
+		var one [1]byte
+		if n, _ := c.r.Read(one[:]); n > 0 {
+			return 0, errHermesCronGaugeTooLarge
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > c.left {
+		p = p[:c.left]
+	}
+	n, err := c.r.Read(p)
+	c.left -= int64(n)
+	return n, err
 }
 
 // parseHermesCronGauge reads the gauge's samples from an exposition. A body
 // without the family is an image that doesn't serve it: an error, so missing.
 func parseHermesCronGauge(body io.Reader) (*hermesCronGauge, error) {
-	reader := bufio.NewReaderSize(body, 64<<10)
+	reader := bufio.NewReaderSize(body, hermesCronGaugeLineBufferBytes)
 	seen := map[string]int64{}
 	for {
 		raw, err := reader.ReadSlice('\n')
