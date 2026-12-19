@@ -570,8 +570,9 @@ func (r *AgentScheduleReconciler) forgetNamespace(namespace string) {
 // accept sets the Accepted condition: the schedule parses and its name is
 // valid; for a built-in, its profile exists, allows the unattended tier, and
 // lists the schedule's script if it names one; for a user schedule,
-// userScheduleProblem's checks (a creator, the limits, the profile exists,
-// no tier check). The gateway checks the tier again at every submission, and the
+// userScheduleProblem's checks (a creator or the migration's marks, the
+// limits, the profile exists; a tier only for a migrated one, whose profile
+// must allow unattended). The gateway checks the tier again at every submission, and the
 // dispatcher the script, since a profile can change after this ran.
 func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alpha1.AgentSchedule, pass *schedulePass) (cron.Schedule, *agentv1alpha1.PlatformAgent, bool, error) {
 	cond := metav1.Condition{Type: agentv1alpha1.AgentScheduleConditionAccepted, ObservedGeneration: sched.Generation}
@@ -1414,9 +1415,10 @@ var (
 // ProfileNotFound with no profile, CreatorPolicyMissing without the creator
 // admission policy in place, NeedsAdoption with a creator not written under
 // it (its provenance), UserLimitExceeded past the cap, and otherwise
-// admitted, which still reads UserSchedulesDeferred: the run's tier
-// is its creator's, resolved by the gateway when it fires, so no tier is
-// checked here, and the operator doesn't submit user schedules yet (the
+// admitted, which still reads UserSchedulesDeferred: a schedule with a
+// creator runs at the creator's tier, resolved by the gateway when it fires,
+// so no tier is checked here for it (a migrated one runs at its profile's
+// unattended tier, which its profile must allow), and the operator doesn't submit user schedules yet (the
 // gateway takes them since #5624's fire path). The checks before the cap make the schedule fully
 // admissible, so the cap compares it only with schedules as admissible.
 func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched *agentv1alpha1.AgentSchedule,
