@@ -17463,6 +17463,32 @@ class TestUnfiledTriageAutoRetry(unittest.TestCase):
         arm_check_retry.assert_called_once_with(start1)
 
 
+class TestGatewayChatUrl(unittest.TestCase):
+    """The URL `_start_agent_turn` posts a session's chat turn to."""
+
+    def _chat_url(self, session_id):
+        resp = MagicMock(status=200)
+        resp.__enter__.return_value = resp
+        with patch("urllib.request.OpenerDirector.open", return_value=resp) as opened:
+            session_kv_server._start_agent_turn("http://gw", session_id, "q", {})
+        return opened.call_args[0][0].full_url
+
+    def test_the_chat_url_for_a_store_shaped_session_id_is_unchanged(self):
+        import urllib.parse
+        for session_id in (f"k8s-evt-{uuid.uuid4().hex[:8]}", "shared.session_1-a"):
+            with self.subTest(session_id=session_id):
+                self.assertEqual(urllib.parse.quote(session_id, safe=""), session_id)
+                self.assertEqual(self._chat_url(session_id), f"http://gw/api/sessions/{session_id}/chat")
+
+    def test_the_chat_url_quotes_reserved_characters_in_the_session_id(self):
+        for session_id, segment in (
+            ("a/b", "a%2Fb"), ("../x", "..%2Fx"), ("a%2Fb", "a%252Fb"),
+            ("a?b=1", "a%3Fb%3D1"), ("a#b", "a%23b"),
+        ):
+            with self.subTest(session_id=session_id):
+                self.assertEqual(self._chat_url(session_id), f"http://gw/api/sessions/{segment}/chat")
+
+
 class TestTriageGate(unittest.TestCase):
     """`POST /v1/triage-gate` and its row routes (#6572).
 

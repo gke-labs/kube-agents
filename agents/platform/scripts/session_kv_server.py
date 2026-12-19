@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -5526,10 +5527,14 @@ def _stall_agent_query(payload: Dict[str, Any]) -> str:
 
 
 def _start_agent_turn(api_url: str, session_id: str, query: str, headers: Dict[str, str]) -> _GatewayAttempt:
-    """Post the agent query request to execute the diagnostic reasoning loop."""
+    """Post the agent query request to execute the diagnostic reasoning loop.
+
+    The session id is quoted as one path segment; an id of the shape the store
+    issues has no character the quoting changes.
+    """
     try:
         req = urllib.request.Request(
-            f"{api_url}/api/sessions/{session_id}/chat",
+            f"{api_url}/api/sessions/{urllib.parse.quote(session_id, safe='')}/chat",
             data=json.dumps({"message": query}).encode("utf-8"),
             headers=headers,
             method="POST"
