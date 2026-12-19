@@ -842,8 +842,7 @@ func (h *driftInjectHandler) Handle(ctx context.Context, event DriftEvent) {
 
 	// A live record takes the store's gate when the submit path is on; a
 	// digest record keeps its own route below either way.
-	if !event.Digest && h.gateActive() {
-		h.handleGate(ctx, event)
+	if !event.Digest && h.gateActive() && h.handleGate(ctx, event) {
 		return
 	}
 

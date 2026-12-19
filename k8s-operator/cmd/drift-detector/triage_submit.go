@@ -19,6 +19,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -77,17 +79,20 @@ func watchdog(getenv func(string) string) time.Duration {
 }
 
 // gateActive reports whether live records take the gate: the switch is on and
-// the store listed triage-gate when the detector started (VerifyKindSupported
-// reads /healthz once; the store and the detector share a pod, so a store
-// rolled back is a detector restarted).
+// the store listed triage-gate when /healthz was last read (at start, by
+// VerifyKindSupported, and again when the gate route goes missing: the store
+// script rolls from the shared volume independently of this binary).
 func (h *driftInjectHandler) gateActive() bool {
 	return h.triage != nil && h.inject.Supports(triagesubmit.GateFeature)
 }
 
 // handleGate gates one live record and, on an allow, starts its run. A retry
 // re-sends the same payload, so the same insert_id and cluster, which the store
-// replays against the first call's row.
-func (h *driftInjectHandler) handleGate(ctx context.Context, event DriftEvent) {
+// replays against the first call's row. It reports false, having handled
+// nothing, when the store no longer serves the gate (a store rolled back
+// under a running detector): /healthz is read again and the record takes
+// /inject.
+func (h *driftInjectHandler) handleGate(ctx context.Context, event DriftEvent) bool {
 	record := event.Record
 	payload := payloadForEvent(event)
 	gateCtx, cancel := context.WithTimeout(ctx, perRecordGateBudget)
@@ -112,9 +117,18 @@ func (h *driftInjectHandler) handleGate(ctx context.Context, event DriftEvent) {
 			break
 		}
 	}
+	var ge *triagesubmit.GateError
+	if errors.As(err, &ge) && (ge.Status == http.StatusNotFound || ge.Status == http.StatusMethodNotAllowed) {
+		log.Printf("%s: the store answered %d for the triage gate; reading /healthz again and sending insert_id=%s by /inject",
+			commandName, ge.Status, record.InsertID)
+		if verr := h.inject.VerifyKindSupported(ctx, injectKindDrift); verr != nil {
+			log.Printf("%s: /healthz re-read failed, the gate stays off until it succeeds: %v", commandName, verr)
+			h.inject.features = slices.DeleteFunc(slices.Clone(h.inject.features), func(f string) bool { return f == triagesubmit.GateFeature })
+		}
+		return false
+	}
 	if err != nil {
 		h.counts.Failed++
-		var ge *triagesubmit.GateError
 		switch {
 		case errors.As(err, &ge) && ge.Permanent():
 			log.Printf("%s: TRIAGE GATE REFUSED insert_id=%s cluster=%s resource=%s; the record was acked: %v",
@@ -126,20 +140,20 @@ func (h *driftInjectHandler) handleGate(ctx context.Context, event DriftEvent) {
 			log.Printf("%s: TRIAGE GATE FAILED for insert_id=%s cluster=%s resource=%s; the record was acked and will not be redelivered: %v",
 				commandName, record.InsertID, record.Cluster, record.Resource, err)
 		}
-		return
+		return true
 	}
 	switch ans.Decision {
 	case triagesubmit.DecisionSuppressed:
 		h.counts.Suppressed++
 		log.Printf("%s: gate suppressed insert_id=%s (the daemon's alert ceiling for this signal is spent); nobody was told",
 			commandName, record.InsertID)
-		return
 	case triagesubmit.DecisionAllow:
 		h.counts.Injected++
 		h.submit(ctx, record.InsertID, payload, ans)
 	default:
 		h.counts.Injected++
 	}
+	return true
 }
 
 // retryableGateFailure is retryableInjectFailure for the gate: a 5xx that is

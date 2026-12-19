@@ -276,3 +276,23 @@ func TestDriftPromptIsTheChangesFactsAlone(t *testing.T) {
 		t.Errorf("a quoted field escaped its fence:\n%s", sub.Prompt)
 	}
 }
+
+func TestAStoreRolledBackUnderTheDetectorSendsByInject(t *testing.T) {
+	daemon := &gateDaemon{features: []string{triagesubmit.GateFeature}, gate: func(int) (int, string) { return 404, `{"detail":"Not Found"}` }}
+	bus := &driftBus{reply: `{"taskId":"t"}`}
+	h := gateHandler(t, daemon, driftSubmitEnv, bus)
+	daemon.mu.Lock()
+	daemon.features = []string{"drift-backlog"} // the older store's /healthz
+	daemon.mu.Unlock()
+	h.Handle(context.Background(), driftEvent("insert-1"))
+	h.Handle(context.Background(), driftEvent("insert-2"))
+	if got := daemon.count(isGateCall); got != 1 {
+		t.Errorf("gate calls %d, want the one that found the route gone", got)
+	}
+	if got := daemon.count(isInjectCall); got != 2 {
+		t.Errorf("injects %d, want both records", got)
+	}
+	if h.counts.Injected != 2 || h.counts.Failed != 0 || len(bus.sent) != 0 {
+		t.Errorf("counts %+v, submits %d", h.counts, len(bus.sent))
+	}
+}
