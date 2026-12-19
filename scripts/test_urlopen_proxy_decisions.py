@@ -122,7 +122,7 @@ DECISIONS = (
     Decision(SCRIPTS + "credential_proxy.py", "<module>._TEAMS_OPENER", BUILD_OPENER, TAKES, KEEP, "the Microsoft identity and Bot Framework hosts", PUBLIC_HOST),
     Decision(SCRIPTS + "credential_proxy_client.py", "<module>._BROKER_OPENER", BUILD_OPENER, REFUSES, REFUSE, BROKER, BROKER_BEARER),
     Decision(SCRIPTS + "dial_state.py", "<module>._BROKER_OPENER", BUILD_OPENER, REFUSES, REFUSE, BROKER, "an in-cluster http call with the broker token"),
-    Decision(SCRIPTS + "feedback_broker.py", "_fetch", URLOPEN, TAKES, KEEP, "api.github.com, github.io and docs.google.com", PUBLIC_HOST),
+    Decision(SCRIPTS + "feedback_broker.py", "_fetch", URLOPEN, TAKES, KEEP, "api.github.com, kubeagents.dev and docs.google.com", PUBLIC_HOST),
     Decision(SCRIPTS + "findings_listener.py", "forward_to_session_kv", BUILD_OPENER, REFUSES, REFUSE, SESSION_KV, LOOPBACK_BEARER),
     Decision(SCRIPTS + "findings_nudge.py", "<module>._SESSION_KV_OPENER", BUILD_OPENER, REFUSES, REFUSE, SESSION_KV, LOOPBACK_BEARER),
     Decision(SCRIPTS + "github_token_refresh.py", "<module>.metadata_open", BUILD_OPENER, REFUSES, REFUSE, METADATA, "a link-local address must never go through a proxy"),
