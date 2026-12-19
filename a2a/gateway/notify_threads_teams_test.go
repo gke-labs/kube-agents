@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"log/slog"
 	"strings"
@@ -225,8 +224,8 @@ func TestATeamsThreadDeliveryIsRefusedUnlessEveryCheckHolds(t *testing.T) {
 // it opened no thread, so nothing is recorded and nothing is warned of
 // (a debug line says so).
 func TestATeamsChatHomePostRecordsNothing(t *testing.T) {
-	var logs bytes.Buffer
-	r := startRigWithLogger(t, func(c *Config) { c.TriggerThreadSources = []string{"schedule"} }, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	logs := &syncBuffer{}
+	r := startRigWithLogger(t, func(c *Config) { c.TriggerThreadSources = []string{"schedule"} }, slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	n := teamsHomeRoute(t, r.g, teamsChatHomeID, &fakeNotifyPoster{landsIn: teamsChatHomeID})
 	var told []string
 	recorder := n.threadRecorder
