@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	appsv1 "k8s.io/api/apps/v1"
@@ -132,7 +134,7 @@ func TestTheGateReadsARealServerAtItsVersion(t *testing.T) {
 		clustered := 0
 		leaders := 0
 		for _, s := range servers {
-			if s.NumRoutes() >= len(servers)-1 {
+			if realBusPeerCount(s) >= len(servers)-1 {
 				peered++
 			}
 			if s.JetStreamIsClustered() {
@@ -147,7 +149,7 @@ func TestTheGateReadsARealServerAtItsVersion(t *testing.T) {
 		}
 		if time.Now().After(formDeadline) {
 			for _, s := range servers {
-				t.Logf("%s: routes %d, meta leader %v, clustered %v\n%s", s.Name(), s.NumRoutes(), s.JetStreamIsLeader(), s.JetStreamIsClustered(), s.LogTail())
+				t.Logf("%s: peers %d (routes %d), meta leader %v, clustered %v\n%s", s.Name(), realBusPeerCount(s), s.NumRoutes(), s.JetStreamIsLeader(), s.JetStreamIsClustered(), s.LogTail())
 			}
 			t.Fatalf("the three servers did not form a JetStream cluster with one meta leader within %s (peered=%d, clustered=%d, leaders=%d)", a2aClusterFormDeadline, peered, clustered, leaders)
 		}
@@ -176,7 +178,7 @@ func TestTheGateReadsARealServerAtItsVersion(t *testing.T) {
 		}
 		if createCtx.Err() != nil {
 			for _, s := range servers {
-				t.Logf("%s: routes %d, meta leader %v, clustered %v\n%s", s.Name(), s.NumRoutes(), s.JetStreamIsLeader(), s.JetStreamIsClustered(), s.LogTail())
+				t.Logf("%s: peers %d (routes %d), meta leader %v, clustered %v\n%s", s.Name(), realBusPeerCount(s), s.NumRoutes(), s.JetStreamIsLeader(), s.JetStreamIsClustered(), s.LogTail())
 			}
 			t.Fatalf("creating an R3 stream on the three servers: %v", err)
 		}
@@ -267,4 +269,86 @@ type cancelOnClose struct {
 func (c cancelOnClose) Close() error {
 	defer c.cancel()
 	return c.body.Close()
+}
+
+type routezReader interface {
+	Routez() (*natsserver.Routez, error)
+}
+
+// realBusPeerCount returns the number of distinct peer server names reported
+// by s's /routez, or 0 if /routez cannot be read yet. NumRoutes counts pooled
+// route connections rather than distinct peers.
+func realBusPeerCount(s routezReader) int {
+	rz, err := s.Routez()
+	if err != nil || rz == nil {
+		return 0
+	}
+	seen := make(map[string]struct{}, len(rz.Routes))
+	for _, r := range rz.Routes {
+		if r.RemoteName != "" {
+			seen[r.RemoteName] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+type fakeRoutezReader struct {
+	rz  *natsserver.Routez
+	err error
+}
+
+func (f fakeRoutezReader) Routez() (*natsserver.Routez, error) {
+	return f.rz, f.err
+}
+
+func TestRealBusPeerCount(t *testing.T) {
+	cases := []struct {
+		name string
+		src  routezReader
+		want int
+	}{
+		{
+			name: "pooled connections to one peer count as one peer",
+			src: fakeRoutezReader{rz: &natsserver.Routez{
+				NumRoutes: 3,
+				Routes: []*natsserver.RouteInfo{
+					{RemoteName: "test-agent-a2a-nats-1"},
+					{RemoteName: "test-agent-a2a-nats-1"},
+					{RemoteName: "test-agent-a2a-nats-1"},
+				},
+			}},
+			want: 1,
+		},
+		{
+			name: "distinct peers with pooled routes and unnamed entry",
+			src: fakeRoutezReader{rz: &natsserver.Routez{
+				NumRoutes: 5,
+				Routes: []*natsserver.RouteInfo{
+					{RemoteName: "test-agent-a2a-nats-1"},
+					{RemoteName: "test-agent-a2a-nats-1"},
+					{RemoteName: "test-agent-a2a-nats-2"},
+					{RemoteName: "test-agent-a2a-nats-2"},
+					{RemoteName: ""},
+				},
+			}},
+			want: 2,
+		},
+		{
+			name: "routez error returns zero so caller retries",
+			src:  fakeRoutezReader{err: errors.New("connection refused")},
+			want: 0,
+		},
+		{
+			name: "nil routez returns zero",
+			src:  fakeRoutezReader{},
+			want: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := realBusPeerCount(tc.src); got != tc.want {
+				t.Fatalf("realBusPeerCount() = %d, want %d", got, tc.want)
+			}
+		})
+	}
 }
