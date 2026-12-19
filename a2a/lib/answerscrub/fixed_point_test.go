@@ -208,7 +208,7 @@ func TestTheBracketStepSettlesInLinearTime(t *testing.T) {
 // more pair a run had hidden. The step stops at the bound, having masked no
 // less than any round before it, and the result is one the chain still
 // changes. A caller that needs a settled text checks for that and refuses
-// it (a2a/cmd/answerscrub-settle exits 3, so the record is not sealed).
+// it.
 func TestATextPastTheRoundBoundIsLeftUnsettled(t *testing.T) {
 	keys := []string{"token", "secret", "auth", "password", "api_key"}
 	var b strings.Builder
@@ -223,6 +223,27 @@ func TestATextPastTheRoundBoundIsLeftUnsettled(t *testing.T) {
 	for i := range markerBracketRounds + 4 {
 		if strings.Contains(e, "Zq"+strconv.Itoa(10+i)+"aB7x") && i < markerBracketRounds {
 			t.Errorf("a value a round within the bound reads stayed visible: Zq%daB7x in %q", 10+i, e)
+		}
+	}
+}
+
+// On a text the chain has already settled, and on ScrubInline's output with
+// no marker glued to a run, the exported step changes nothing: what the
+// executors rely on when they call it after their last scrub.
+func TestTheBracketStepLeavesASettledTextAlone(t *testing.T) {
+	for _, x := range fixedPointCorpus(24, 2000) {
+		settled := gatewayScrub(x)
+		if got := ScrubMarkerBracketRuns(settled); got != settled {
+			t.Fatalf("the step changed a settled text:\n in %q\nout %q", settled, got)
+		}
+	}
+	for _, x := range []string{"the pod was ready", "token=quietpasture77", "a=b, c=d", `{"name":"prod"}`} {
+		in := ScrubKeySeparatorForms(ScrubInline(x))
+		if strings.Contains(in, Redacted+"]") {
+			continue
+		}
+		if got := ScrubMarkerBracketRuns(in); got != in {
+			t.Errorf("the step changed %q to %q", in, got)
 		}
 	}
 }
