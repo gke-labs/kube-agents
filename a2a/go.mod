@@ -30,7 +30,7 @@ require (
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/text v0.45.0
-	google.golang.org/adk/v2 v2.9.0
+	google.golang.org/adk/v2 v2.9.2
 	google.golang.org/genai v1.82.0
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4
