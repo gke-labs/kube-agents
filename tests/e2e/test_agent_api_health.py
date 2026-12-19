@@ -52,23 +52,34 @@ def _rpc(url: str, token, method: str, params: dict, timeout: float) -> dict:
         headers={"Authorization": f"Bearer {token.value}", "Content-Type": "application/json", "Accept": "application/json"},
         method="POST",
     )
+    # Every failure is raised or failed after the try, never inside an except
+    # block or "from exc": the request's header bytes (the bearer token) sit in
+    # urllib's and http.client's frame locals, and a chained exception would
+    # carry those frames into a --showlocals traceback.
+    raw, transport, failure = None, None, None
     try:
         with _OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         if exc.code in _TRANSPORT_STATUSES:
-            raise _Transport(f"HTTP {exc.code}") from exc
-        pytest.fail(f"the MCP server answered {method} with HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:500]}")
+            transport = f"HTTP {exc.code}"
+        else:
+            failure = f"the MCP server answered {method} with HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:500]}"
     except (socket.timeout, TimeoutError) as exc:
         # The request may have reached the server and the turn may be
         # running: a retry would send a second turn.
-        pytest.fail(f"no answer to {method} within {timeout}s ({type(exc).__name__}); not retried, the turn may still be running")
+        failure = f"no answer to {method} within {timeout}s ({type(exc).__name__}); not retried, the turn may still be running"
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, (socket.timeout, TimeoutError)):
-            pytest.fail(f"no answer to {method} within {timeout}s; not retried, the turn may still be running")
-        raise _Transport(f"{type(exc).__name__}: {exc.reason}") from exc
+            failure = f"no answer to {method} within {timeout}s; not retried, the turn may still be running"
+        else:
+            transport = f"{type(exc).__name__}: {exc.reason}"
     except ConnectionError as exc:
-        raise _Transport(f"{type(exc).__name__}: {exc}") from exc
+        transport = f"{type(exc).__name__}: {exc}"
+    if transport is not None:
+        raise _Transport(transport)
+    if failure is not None:
+        pytest.fail(failure)
     reply = json.loads(raw)
     if "error" in reply:
         pytest.fail(f"the MCP server refused {method}: {json.dumps(reply['error'])[:500]}")
@@ -105,7 +116,8 @@ def test_platform_agent_api_health_ping(mcp_server) -> None:
             break
         except _Transport as exc:
             last = str(exc)
-            if attempt == _TRANSPORT_ATTEMPTS:
-                pytest.fail(f"send_message failed on the transport twice; last: {last}")
+    else:
+        # Failed outside the except block, so no transport frame is chained.
+        pytest.fail(f"send_message failed on the transport twice; last: {last}")
     answer, why = completed_answer(text)
     assert answer, f"{why}: {text[:800]}"
