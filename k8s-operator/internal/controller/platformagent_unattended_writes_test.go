@@ -79,6 +79,19 @@ func unattendedEntry(name string, families ...agentv1alpha1.AgentScheduleWriteFa
 	return agentv1alpha1.AgentScheduleUnattendedWrite{Name: name, Families: families, SetBy: unattendedTestAccount}
 }
 
+// unattendedRepository is one repository item of an entry.
+func unattendedRepository(forge, host, path string) agentv1alpha1.AgentScheduleUnattendedRepository {
+	return agentv1alpha1.AgentScheduleUnattendedRepository{Forge: forge, Host: host, Path: path}
+}
+
+// unattendedEntryWithRepositories is unattendedEntry(name, the proposal
+// family) with repositories as its list.
+func unattendedEntryWithRepositories(name string, repositories ...agentv1alpha1.AgentScheduleUnattendedRepository) agentv1alpha1.AgentScheduleUnattendedWrite {
+	entry := unattendedEntry(name, agentv1alpha1.AgentScheduleWriteFamilyProposal)
+	entry.Repositories = repositories
+	return entry
+}
+
 func unattendedTestAgent(entries ...agentv1alpha1.AgentScheduleUnattendedWrite) *agentv1alpha1.PlatformAgent {
 	agent := builtinTestAgent()
 	agent.Spec.Schedules = &agentv1alpha1.PlatformAgentSchedulesSpec{UnattendedWrites: entries}
@@ -831,7 +844,8 @@ func policyVariable(t *testing.T, policy admissionregistrationv1.ValidatingAdmis
 // a new key fails here until the policy's `unchecked` variable compares it.
 // A new key also needs a look at the operator's digest of an entry
 // (unattendedWriteDigest): two entries that the policy takes as equal have
-// one digest.
+// one digest. The policy compares repositories as one list, so a key of a
+// repository item is no key of this list.
 func TestThePolicyComparesEachKeyOfAnEntry(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join(envtestCRDDir, platformAgentCRDFile))
 	if err != nil {
@@ -842,8 +856,8 @@ func TestThePolicyComparesEachKeyOfAnEntry(t *testing.T) {
 	for i, spec := range crdSpecSchemas(t, parseCRD(t, raw)) {
 		item := spec["properties"].(map[string]any)["schedules"].(map[string]any)["properties"].(map[string]any)[unattendedListField].(map[string]any)["items"].(map[string]any)
 		keys := slices.Sorted(maps.Keys(item["properties"].(map[string]any)))
-		if !slices.Equal(keys, []string{"families", "name", "setBy"}) {
-			t.Errorf("version %d: an entry has the keys %v, want [families name setBy]: a new key needs a comparison in the policy's unchecked variable, a look at the operator's digest of an entry, and then this list", i, keys)
+		if !slices.Equal(keys, []string{"families", "name", "repositories", "setBy"}) {
+			t.Errorf("version %d: an entry has the keys %v, want [families name repositories setBy]: a new key needs a comparison in the policy's unchecked variable, a look at the operator's digest of an entry, and then this list", i, keys)
 		}
 		for _, key := range keys {
 			if !strings.Contains(unchecked, "o."+key) || !strings.Contains(unchecked, "e."+key) {

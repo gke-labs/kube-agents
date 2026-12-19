@@ -617,8 +617,8 @@ def report_message(
 
 
 def _pr_layout(url: str) -> tuple[str, str, str, str, str]:
-    """:data:`slack_moments.MR_LAYOUT` for a GitLab merge request url, else ``PR_LAYOUT``, as :func:`slack_moments.pr_opened` picks."""
-    return _moments.MR_LAYOUT if _moments.MR_URL.match(url) else _moments.PR_LAYOUT
+    """The layout :func:`slack_moments.pr_opened` picks for ``url`` (:func:`slack_moments.pr_layout`)."""
+    return _moments.pr_layout(url)
 
 
 def _evidence(url: str, number: str, line: str) -> str:

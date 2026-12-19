@@ -3,9 +3,9 @@ title: Using kube-agents over MCP
 description: Connect Claude Code, the Antigravity CLI or the Antigravity editor to an install through the MCP server and the kube-agents-mcp bridge, including reaching a private cluster, then send a first message and fix the common connection errors.
 ---
 
-This guide connects an MCP host on your workstation to a kube-agents install, so the agent in your terminal or editor can ask the install questions, hand it work and read the answers. It covers [Claude Code](#claude-code), the [Antigravity CLI](#antigravity-cli) and the [Antigravity editor](#antigravity-editor); any MCP host that starts local servers over standard input and output works the same way. It replaces [Using kube-agents from Antigravity](/kube-agents/install/antigravity-mcp/), which now points here.
+This guide connects an MCP host on your workstation to a kube-agents install, so the agent in your terminal or editor can ask the install questions, hand it work and read the answers. It covers [Claude Code](#claude-code), the [Antigravity CLI](#antigravity-cli) and the [Antigravity editor](#antigravity-editor); any MCP host that starts local servers over standard input and output works the same way. It replaces [Using kube-agents from Antigravity](/install/antigravity-mcp/), which now points here.
 
-The path has two pieces. The [MCP server](/kube-agents/reference/a2a-mcp/) runs in the cluster beside the A2A gateway. The `kube-agents-mcp` bridge runs on your workstation as a local MCP server that your host starts. The bridge finds the install through your kubeconfig, reads the server's token and reaches it over a port-forward of its own, so the only host setting it needs is the path to the binary. Everything up to [Configure your MCP host](#configure-your-mcp-host) is the same for every host.
+The path has two pieces. The [MCP server](/reference/a2a-mcp/) runs in the cluster beside the A2A gateway. The `kube-agents-mcp` bridge runs on your workstation as a local MCP server that your host starts. The bridge finds the install through your kubeconfig, reads the server's token and reaches it over a port-forward of its own, so the only host setting it needs is the path to the binary. Everything up to [Configure your MCP host](#configure-your-mcp-host) is the same for every host.
 
 ## Before you start
 
@@ -17,7 +17,7 @@ You need three things:
 
 ## Check the MCP server
 
-The operator renders the MCP server by default beside every `PlatformAgent` it manages (`operator.mcpServer.enabled: true` in the chart; `A2A_MCP_DOOR=false` on the operator or `operator.mcpServer.enabled: false` turns it off). On an install running a release before [the default changed](/kube-agents/install/upgrade/), enable it by setting `TF_VAR_extra_helm_values='{operator={mcpServer={enabled=true}}}'` in `install.env` and running `./upgrade.sh`. If the line already sets other values, add `mcpServer={enabled=true}` inside its `operator` object, since `install.env` holds one such line. On a hand-run `helm upgrade`, pass `--reset-then-reuse-values` or `--set operator.mcpServer.enabled=true`, since `--reuse-values` keeps an earlier release's `enabled: false` default.
+The operator renders the MCP server by default beside every `PlatformAgent` it manages (`operator.mcpServer.enabled: true` in the chart; `A2A_MCP_DOOR=false` on the operator or `operator.mcpServer.enabled: false` turns it off). On an install running a release before [the default changed](/install/upgrade/), enable it by setting `TF_VAR_extra_helm_values='{operator={mcpServer={enabled=true}}}'` in `install.env` and running `./upgrade.sh`. If the line already sets other values, add `mcpServer={enabled=true}` inside its `operator` object, since `install.env` holds one such line. On a hand-run `helm upgrade`, pass `--reset-then-reuse-values` or `--set operator.mcpServer.enabled=true`, since `--reuse-values` keeps an earlier release's `enabled: false` default.
 
 Once the operator has reconciled, the install's namespace holds five objects named after the `PlatformAgent` (`platform-agent` on a default install). They are the server's Deployment, Service and ServiceAccount, its token Secret, and a NetworkPolicy that denies it all in-cluster ingress; a port-forward is not affected:
 
@@ -27,7 +27,7 @@ kubectl -n kubeagents-system get secret platform-agent-a2a-mcp-token
 kubectl -n kubeagents-system get networkpolicy platform-agent-a2a-mcp-netpol
 ```
 
-If they do not appear, read the `A2AMCPServer` condition on the `PlatformAgent` ([status conditions](/kube-agents/operator/platformagent-crd/#status)). It is set when a ServiceAccount or Secret of those names already exists and the `PlatformAgent` does not own it.
+If they do not appear, read the `A2AMCPServer` condition on the `PlatformAgent` ([status conditions](/operator/platformagent-crd/#status)). It is set when a ServiceAccount or Secret of those names already exists and the `PlatformAgent` does not own it.
 
 ## Grant your account access
 
@@ -265,7 +265,7 @@ Ask your host's agent to use the `kube-agents` tools, or name a tool directly. T
 
 **`connection_status`** connects if needed and returns a table titled **kube-agents A2A bus status**. It names the install and its cluster and the bus endpoint and identity, then lists any problems. It also shows the size of the four message streams, whether the gateway and the Platform Agent are consuming, and the agents registered on the directory. A healthy install shows no **Problems** section.
 
-**`send_message`** sends one message to the install through the A2A gateway's console door, so the install answers it or files kanban cards as for any chat message. Try the install check from [First prompts](/kube-agents/install/first-prompts/):
+**`send_message`** sends one message to the install through the A2A gateway's console door, so the install answers it or files kanban cards as for any chat message. Try the install check from [First prompts](/install/first-prompts/):
 
 ```text
 Use the kube-agents send_message tool to ask: Which GKE clusters do you manage, and can you reach each one?
@@ -279,7 +279,7 @@ To send the turn straight to an AgentProfile instead, name it in `addressee` and
 
 **`task_control`** follows that task. `get` with `task_id` reads its state and answer, and `wait_timeout_seconds` waits for it to finish. `stop` stops a conversation's running task: pass `conversation`, or a `task_id` the bridge started in this session and is still running. A stop ends the turn; a card the turn already filed can still finish. If the host cancels a running `send_message` call, the bridge sends the stop for you.
 
-The other tools are `read_topics` (the install's standing topics and agent cards) and `manage_session` (named conversations and `/session` workers). There is also `discover_deployments`, which rescans your kubeconfig, and `connect_deployment`, which connects to a named install. `inspect_pr` fetches a pull request the agent filed and writes its diff to local files. The [MCP server reference](/kube-agents/reference/a2a-mcp/#the-tools) describes what each one does in the cluster.
+The other tools are `read_topics` (the install's standing topics and agent cards) and `manage_session` (named conversations and `/session` workers). There is also `discover_deployments`, which rescans your kubeconfig, and `connect_deployment`, which connects to a named install. `inspect_pr` fetches a pull request the agent filed and writes its diff to local files. The [MCP server reference](/reference/a2a-mcp/#the-tools) describes what each one does in the cluster.
 
 A question the install hands to a card, which is common for anything that reads a cluster, can come back first as a short acknowledgement such as "checking namespaces on the host cluster." The card's report arrives after `send_message` has returned. The answer ends with the `conversation_token` and `since` cursor to read it with: call `poll_events` with those two, and it returns the reports posted since that cursor. Set `wait_seconds` (60 at most) to have it wait for a report when none has arrived yet, and pass the cursor it returns on the next call. A `status` message on the same conversation lists the cards and whether each is done, but not what they found.
 
@@ -309,7 +309,7 @@ Without the `sleep`, a call against a real cluster fails with `context canceled`
 
 ### Connected to the install, but the server is missing
 
-`fetching MCP token Secret <namespace>/<name>-a2a-mcp-token: ... not found` means the MCP server is turned off on that install (`operator.mcpServer.enabled: false`, an install on a release before [the default changed](/kube-agents/install/upgrade/), or a hand-run `helm upgrade --reuse-values` from one), or the operator has not rendered it yet. `... forbidden` means your account lacks `get` on the Secret. The bridge connects to any install it finds, including ones without the server, so with several installs make sure the one it picked runs the server.
+`fetching MCP token Secret <namespace>/<name>-a2a-mcp-token: ... not found` means the MCP server is turned off on that install (`operator.mcpServer.enabled: false`, an install on a release before [the default changed](/install/upgrade/), or a hand-run `helm upgrade --reuse-values` from one), or the operator has not rendered it yet. `... forbidden` means your account lacks `get` on the Secret. The bridge connects to any install it finds, including ones without the server, so with several installs make sure the one it picked runs the server.
 
 ### Port-forward errors
 

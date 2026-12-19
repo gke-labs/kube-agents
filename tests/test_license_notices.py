@@ -71,7 +71,7 @@ _BUILT = re.compile(r"go build\b[^\n]*?\s(\.?/?cmd/[^\s;]+)")
 _CHECKED = re.compile(r"go-licenses check((?:\s+\./cmd(?:/\S+)?)+)")
 _SAVED = re.compile(r"go-licenses save((?:\s+\./cmd(?:/\S+)?)+)")
 #: The docs page each image's licenses README points at for its OS packages.
-_SOURCE_PAGE = "https://gke-labs.github.io/kube-agents/reference/third-party-software/"
+_SOURCE_PAGE = "https://kubeagents.dev/reference/third-party-software/"
 _LICENSES_COPY = re.compile(r"COPY --from=\w+ /out/licenses/ /usr/share/licenses/kube-agents/")
 #: A Go build stage, with or without FROM's flags (`--platform=$BUILDPLATFORM`).
 _GO_BUILDER = re.compile(r"^FROM\s+(?:--\S+\s+)*\$\{GOLANG_IMAGE\}", re.MULTILINE)

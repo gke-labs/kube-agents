@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import sqlite3
 import subprocess
@@ -183,10 +184,12 @@ def test_a_seeded_cards_title_and_body_give_away_neither_the_count_nor_that_it_i
 
 
 
-# Hermes' spill budget for one tool result, in characters (tools/budget_config),
-# and the fields kanban_list returns for each row (kanban_tools._task_summary_dict:
-# _TASK_SUMMARY_FIELDS, then parents, children and their counts), as the pinned
-# Hermes has them.
+# Hermes' spill budget for one tool result, in characters (tools/budget_config's
+# DEFAULT_RESULT_SIZE_CHARS), its kanban_list page cap, and the fields kanban_list
+# returns for each row (kanban_tools._task_summary_dict: _TASK_SUMMARY_FIELDS,
+# then parents, children and their counts), as Hermes v2026.9.14 (tags.env's
+# HERMES_AGENT_TAG) has them. test_the_listing_constants_match_a_hermes_checkout
+# reads them from a checkout when HERMES_SOURCE names one; CI sets none.
 SPILL_BUDGET_CHARS = 100_000
 LIST_PAGE_ROWS = 200
 TASK_SUMMARY_FIELDS = (
@@ -208,6 +211,197 @@ def test_two_hundred_seeded_rows_list_past_the_spill_budget() -> None:
 
     listed = json.dumps({"tasks": [row(i) for i in range(1, LIST_PAGE_ROWS + 1)]})
     assert len(listed) > SPILL_BUDGET_CHARS, len(listed)
+
+
+
+def _module_constant(src: str, name: str) -> Any:
+    """The value a module-level assignment gives ``name`` in Python source,
+    plain (``X = ...``) or annotated (``X: int = ...``), read with ast rather
+    than imported: a literal other than a float, or Hermes'
+    ``tuple("a b ...".split())`` field list. The last such assignment wins, as
+    it does when the module runs. It raises LookupError when there is no such
+    assignment, and ValueError for any other value, a float, or a name the
+    module also binds another way, where the value it ends up with depends on
+    how the module runs. The other ways it looks for, outside function and
+    class bodies: a name stored or deleted (an assignment inside an if, try,
+    for, with or while block, ``+=``, a for or with target, ``:=``, ``del``),
+    an import under that name, an ``except ... as`` name, and a ``def``,
+    ``async def`` or ``class`` of that name (whose body it doesn't read, as it
+    binds nothing in the module). It does not see
+    a match capture, a star import, or a name bound by a default, decorator
+    or base class. A comprehension target or a bare annotation of the name
+    also raises, though neither binds it: it fails loudly rather than
+    reading a value it isn't sure of."""
+    import ast
+
+    tree = ast.parse(src)
+    top = [n for n in tree.body if (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name
+                                                                       for t in n.targets))
+           or (isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == name and n.value)]
+    allowed = {id(t) for n in top for t in (n.targets if isinstance(n, ast.Assign) else [n.target])}
+
+    def other_bindings(node: ast.AST) -> list:
+        found = []
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                # The def or class binds its own name in the module; what's inside it doesn't.
+                if getattr(child, "name", None) == name:
+                    found.append(child)
+                continue
+            if isinstance(child, ast.Name) and child.id == name and isinstance(child.ctx, (ast.Store, ast.Del)) \
+                    and id(child) not in allowed:
+                found.append(child)
+            elif isinstance(child, ast.alias) and (child.asname or child.name.split(".")[0]) == name:
+                found.append(child)
+            elif isinstance(child, ast.ExceptHandler) and child.name == name:
+                found.append(child)
+            found += other_bindings(child)
+        return found
+
+    others = other_bindings(tree)
+    if others:
+        raise ValueError(f"{name} is also bound at line {getattr(others[0], 'lineno', '?')}")
+    if not top:
+        raise LookupError(f"no module-level assignment to {name}")
+    value = top[-1].value
+    if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "tuple"
+            and len(value.args) == 1 and not value.keywords and isinstance(value.args[0], ast.Call)
+            and isinstance(value.args[0].func, ast.Attribute) and value.args[0].func.attr == "split"
+            and not value.args[0].args and not value.args[0].keywords
+            and isinstance(value.args[0].func.value, ast.Constant)
+            and isinstance(value.args[0].func.value.value, str)):
+        return tuple(value.args[0].func.value.value.split())
+    result = ast.literal_eval(value)
+    if isinstance(result, float):
+        raise ValueError(f"{name} is a float ({result!r}); the constants read here are whole numbers")
+    return result
+
+
+@pytest.mark.parametrize(
+    ("src", "want"),
+    [
+        ("KANBAN_LIST_MAX_LIMIT = 200\n", 200),
+        ("KANBAN_LIST_MAX_LIMIT: int = 200\n", 200),
+        ("KANBAN_LIST_MAX_LIMIT = 200_000\n", 200_000),
+        ('_TASK_SUMMARY_FIELDS = tuple(\n    "id title "\n    "status".split())\n', ("id", "title", "status")),
+        ("KANBAN_LIST_MAX_LIMIT = 100\nKANBAN_LIST_MAX_LIMIT = 200\n", 200),
+        # Bindings inside a function or class are not the module's.
+        ("KANBAN_LIST_MAX_LIMIT = 200\ndef f():\n    KANBAN_LIST_MAX_LIMIT = 5\n", 200),
+        ("KANBAN_LIST_MAX_LIMIT = 200\nclass C:\n    KANBAN_LIST_MAX_LIMIT = 5\n", 200),
+    ],
+)
+def test_a_module_constant_is_read_whole(src: str, want: Any) -> None:
+    """Read as Python, not matched as text: 200_000 is not 200, and an
+    annotated assignment is still found."""
+    assert _module_constant(src, src.split("=")[0].split(":")[0].strip()) == want
+
+
+@pytest.mark.parametrize(
+    ("src", "error"),
+    [
+        ("KANBAN_LIST_MAX_LIMIT = 200 * 2\n", ValueError),
+        ("OTHER = 200\n", LookupError),
+        ("KANBAN_LIST_MAX_LIMIT = 200.0\n", ValueError),
+        # Bound again outside a plain module-level assignment: the value depends on how the module runs.
+        ('KANBAN_LIST_MAX_LIMIT = 200\nif os.environ.get("X"):\n    KANBAN_LIST_MAX_LIMIT = 50\n', ValueError),
+        ("KANBAN_LIST_MAX_LIMIT = 200\ntry:\n    KANBAN_LIST_MAX_LIMIT = 50\nexcept Exception:\n    pass\n", ValueError),
+        ("KANBAN_LIST_MAX_LIMIT = 200\nKANBAN_LIST_MAX_LIMIT += 50\n", ValueError),
+        ("KANBAN_LIST_MAX_LIMIT = 200\nfor KANBAN_LIST_MAX_LIMIT in (1, 2):\n    pass\n", ValueError),
+        ("KANBAN_LIST_MAX_LIMIT = 200\nwith open('f') as KANBAN_LIST_MAX_LIMIT:\n    pass\n", ValueError),
+        ("KANBAN_LIST_MAX_LIMIT = 200\nfrom limits import KANBAN_LIST_MAX_LIMIT\n", ValueError),
+        ("KANBAN_LIST_MAX_LIMIT = 200\nimport limits as KANBAN_LIST_MAX_LIMIT\n", ValueError),
+        ("KANBAN_LIST_MAX_LIMIT = 200\ndef KANBAN_LIST_MAX_LIMIT():\n    return 50\n", ValueError),
+        ("KANBAN_LIST_MAX_LIMIT = 200\nasync def KANBAN_LIST_MAX_LIMIT():\n    return 50\n", ValueError),
+        ("KANBAN_LIST_MAX_LIMIT = 200\nclass KANBAN_LIST_MAX_LIMIT:\n    pass\n", ValueError),
+        # Each guard on the tuple("...".split()) form: one argument, the split method, no separator, the tuple name.
+        ('KANBAN_LIST_MAX_LIMIT = tuple("a b".split(), 1)\n', ValueError),
+        ('KANBAN_LIST_MAX_LIMIT = tuple("a b".rsplit())\n', ValueError),
+        ('KANBAN_LIST_MAX_LIMIT = tuple("a,b".split(","))\n', ValueError),
+        ('KANBAN_LIST_MAX_LIMIT = list("a b".split())\n', ValueError),
+        # ... and no keyword on either call, and a str, not bytes: split(maxsplit=1) gives fewer fields.
+        ('KANBAN_LIST_MAX_LIMIT = tuple("a b c".split(maxsplit=1))\n', ValueError),
+        ('KANBAN_LIST_MAX_LIMIT = tuple("a b".split(), key=1)\n', ValueError),
+        ('KANBAN_LIST_MAX_LIMIT = tuple(b"a b".split())\n', ValueError),
+    ],
+)
+def test_a_module_constant_that_is_not_one_literal_or_is_missing_raises(src: str, error: type) -> None:
+    with pytest.raises(error):
+        _module_constant(src, "KANBAN_LIST_MAX_LIMIT")
+
+
+def _check_listing_constants(kanban_src: str, budget_src: str) -> None:
+    """LIST_PAGE_ROWS, TASK_SUMMARY_FIELDS and SPILL_BUDGET_CHARS are what a
+    Hermes source has: kanban_list's page cap and row fields, and the spill
+    budget, read with ast rather than imported."""
+    assert _module_constant(kanban_src, "KANBAN_LIST_MAX_LIMIT") == LIST_PAGE_ROWS
+    assert list(_module_constant(kanban_src, "_TASK_SUMMARY_FIELDS")) == TASK_SUMMARY_FIELDS
+    assert _module_constant(budget_src, "DEFAULT_RESULT_SIZE_CHARS") == SPILL_BUDGET_CHARS
+
+
+_MATCHING_KANBAN = (f"KANBAN_LIST_MAX_LIMIT = {LIST_PAGE_ROWS}\n"
+                    f'_TASK_SUMMARY_FIELDS = tuple("{" ".join(TASK_SUMMARY_FIELDS)}".split())\n')
+_MATCHING_BUDGET = f"DEFAULT_RESULT_SIZE_CHARS: int = {SPILL_BUDGET_CHARS:_}\n"
+
+
+def test_the_listing_check_passes_a_matching_source_and_fails_each_drift() -> None:
+    """The check itself, on made-up Hermes sources, so it can't be weakened
+    unseen: a matching source passes, and a larger cap (which >= would let
+    through), a smaller one (a page that may no longer spill, which <= would
+    let through), a dropped or reordered field, or another budget fails."""
+    _check_listing_constants(_MATCHING_KANBAN, _MATCHING_BUDGET)
+    drifted = [
+        (_MATCHING_KANBAN.replace(f"= {LIST_PAGE_ROWS}", f"= {LIST_PAGE_ROWS + 50}"), _MATCHING_BUDGET),
+        (_MATCHING_KANBAN.replace(f"= {LIST_PAGE_ROWS}", f"= {LIST_PAGE_ROWS - 50}"), _MATCHING_BUDGET),
+        (_MATCHING_KANBAN.replace(" priority", ""), _MATCHING_BUDGET),
+        (_MATCHING_KANBAN.replace("title assignee", "assignee title"), _MATCHING_BUDGET),
+        (_MATCHING_KANBAN, _MATCHING_BUDGET.replace(f"{SPILL_BUDGET_CHARS:_}", "200_000")),
+    ]
+    for kanban_src, budget_src in drifted:
+        assert (kanban_src, budget_src) != (_MATCHING_KANBAN, _MATCHING_BUDGET)
+        with pytest.raises(AssertionError):
+            _check_listing_constants(kanban_src, budget_src)
+
+
+@pytest.mark.skipif(not os.environ.get("HERMES_SOURCE"), reason="HERMES_SOURCE names no Hermes checkout")
+def test_the_listing_constants_match_a_hermes_checkout() -> None:
+    """Against the Hermes checkout HERMES_SOURCE names; point it at a checkout
+    of tags.env's HERMES_AGENT_TAG. CI sets none, so there this check is the
+    made-up sources above and the values pinned here."""
+    hermes = Path(os.environ["HERMES_SOURCE"])
+    _check_listing_constants((hermes / "tools" / "kanban_tools.py").read_text(encoding="utf-8"),
+                             (hermes / "tools" / "budget_config.py").read_text(encoding="utf-8"))
+
+
+SPILL_PROBES = ("card-delegation-with-a-spilled-listing-probe", "card-refile-after-a-spillover-refusal-probe")
+
+
+def test_the_spill_probes_seed_at_least_one_listing_page() -> None:
+    """The spill probes reach their guard only when one kanban_list page of
+    seeded rows spills (#10178): fewer seeded cards than a page leave real
+    cards to fill it, which a pool board has too few of."""
+    tasks = Path(__file__).resolve().parents[1] / "tasks"
+    for name in SPILL_PROBES:
+        doc = yaml.safe_load((tasks / name / "task.yaml").read_text(encoding="utf-8"))
+        assert doc[board_seed.KEY] >= LIST_PAGE_ROWS, (name, doc[board_seed.KEY])
+
+
+_LISTING_ASK = re.compile(r"up to (\d+) of them")
+
+
+def test_the_spill_probes_are_every_seeded_case_that_asks_for_a_listing_page() -> None:
+    """SPILL_PROBES is read from the tasks, not only written here: every case
+    that seeds done cards and asks for a listing "up to N of them" is a spill
+    probe, so one dropped from the list fails. Each asks for exactly one
+    page, so a smaller N, which would not spill, fails too."""
+    tasks = Path(__file__).resolve().parents[1] / "tasks"
+    asking = {}
+    for path in sorted(tasks.glob("*/task.yaml")):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        match = _LISTING_ASK.search(" ".join(str(doc.get("prompt", "")).split()))
+        if board_seed.KEY in doc and match:
+            asking[path.parent.name] = int(match.group(1))
+    assert sorted(asking) == sorted(SPILL_PROBES), asking
+    assert all(n == LIST_PAGE_ROWS for n in asking.values()), asking
 
 # -- the seed ----------------------------------------------------------------------
 

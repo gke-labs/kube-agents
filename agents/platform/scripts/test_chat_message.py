@@ -454,6 +454,16 @@ class PrOpenedTest(unittest.TestCase):
         ])
         self.assertTrue(cm.pr_text(mr, "infra", "12", "x").startswith("I opened merge request !12 in infra."))
 
+    def test_a_bitbucket_cloud_pull_request_links_its_diff(self):
+        pr = "https://bitbucket.org/acme/infra/pull-requests/12"
+        chat = cm.pr_message(pr, "infra", "12", f"Opened {pr} for review.")
+        self.assertEqual(chat["headline"], "I opened PR #12 in infra. It's yours to review.")
+        self.assertEqual(chat["note"], "Opened PR #12 for review.")
+        self.assertEqual(chat["links"], [
+            {"text": "Open PR ↗", "url": pr, "primary": True},
+            {"text": "Files changed ↗", "url": pr + "/diff"},
+        ])
+
     def test_a_pull_request_keeps_its_layout(self):
         pr = "https://github.com/acme/fleet-config/pull/412"
         chat = cm.pr_message(pr, "fleet-config", "412", f"Opened {pr} for review.")
