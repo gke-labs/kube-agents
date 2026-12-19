@@ -128,9 +128,13 @@ func TestTheGateReadsARealServerAtItsVersion(t *testing.T) {
 	// CreateStream's own timeout.
 	formDeadline := time.Now().Add(a2aClusterFormDeadline)
 	for {
+		peered := 0
 		clustered := 0
 		leaders := 0
 		for _, s := range servers {
+			if s.NumRoutes() >= len(servers)-1 {
+				peered++
+			}
 			if s.JetStreamIsClustered() {
 				clustered++
 			}
@@ -138,14 +142,14 @@ func TestTheGateReadsARealServerAtItsVersion(t *testing.T) {
 				leaders++
 			}
 		}
-		if clustered == len(servers) && leaders == 1 {
+		if peered == len(servers) && clustered == len(servers) && leaders == 1 {
 			break
 		}
 		if time.Now().After(formDeadline) {
 			for _, s := range servers {
 				t.Logf("%s: routes %d, meta leader %v, clustered %v\n%s", s.Name(), s.NumRoutes(), s.JetStreamIsLeader(), s.JetStreamIsClustered(), s.LogTail())
 			}
-			t.Fatalf("the three servers did not form a JetStream cluster with one meta leader within %s (clustered=%d, leaders=%d)", a2aClusterFormDeadline, clustered, leaders)
+			t.Fatalf("the three servers did not form a JetStream cluster with one meta leader within %s (peered=%d, clustered=%d, leaders=%d)", a2aClusterFormDeadline, peered, clustered, leaders)
 		}
 		time.Sleep(realBusPollInterval)
 	}
