@@ -685,3 +685,52 @@ func TestTheWithdrawalDeletesOnlyTheScheduleItRead(t *testing.T) {
 		t.Fatalf("renderer delete preconditions %v, want the UID read", renderer)
 	}
 }
+
+// The renderer deletes a withheld row once, with its UID precondition. Its own delete of an
+// owned row that left the table must not send a second one: without the precondition that
+// would remove a schedule replaced since the read, and a refused delete would be named twice.
+func TestTheRendererDeletesAWithheldRowOnceWithItsPrecondition(t *testing.T) {
+	gr := schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}
+	for name, answer := range map[string]func(string) error{
+		"refused":    func(n string) error { return apierrors.NewForbidden(gr, n, errors.New("no delete")) },
+		"conflicted": func(n string) error { return apierrors.NewConflict(gr, n, errors.New("UID precondition failed")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			agent := brokerPodAgent()
+			var deletes, unguarded int
+			deleteOnce := func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() != saRoleWatchCanaryName {
+					return c.Delete(ctx, obj, opts...)
+				}
+				deletes++
+				var del client.DeleteOptions
+				del.ApplyOptions(opts)
+				if del.Preconditions == nil || del.Preconditions.UID == nil {
+					unguarded++
+				}
+				return answer(obj.GetName())
+			}
+			withHelpersImageRepositories(t)
+			scheme := setupScheme()
+			cl := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(agent, shellSandboxKeysSecret(agent), ownedSARoleWatchSchedule(t, agent), failingHelpersProfile(agent.Namespace)).
+				WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+				WithInterceptorFuncs(interceptor.Funcs{Delete: deleteOnce}).Build()
+			r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(512),
+				BuiltinSchedules: builtinSchedules, OperatorNamespace: agent.Namespace}
+			cond, _, err := r.reconcileBuiltinSchedules(context.Background(), agent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if deletes != 1 || unguarded != 0 {
+				t.Fatalf("%d deletes of %s, %d without a UID precondition; want one, guarded", deletes, saRoleWatchCanaryName, unguarded)
+			}
+			if name == "refused" {
+				entry := builtinRefusedWritePrefix("delete", saRoleWatchCanaryName)
+				if cond == nil || strings.Count(cond.Message, entry) != 1 {
+					t.Fatalf("condition %+v, want the refused delete named once", cond)
+				}
+			}
+		})
+	}
+}

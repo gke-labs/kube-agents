@@ -518,7 +518,7 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 	// A withheld sa-role-watch row is deleted first, before any schedule read or write here
 	// can fail the pass and leave it in place (withdrawSARoleWatchRow, at the top of
 	// Reconcile, has already tried).
-	conflicted, err := r.deleteWithheldSARoleWatchRows(ctx, agent, gated, refused)
+	withdrawn, conflicted, err := r.deleteWithheldSARoleWatchRows(ctx, agent, gated, refused)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -578,8 +578,10 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 					return nil, 0, err
 				}
 			}
-		case owned && sched.DeletionTimestamp == nil:
-			// Rendered by the operator, and no longer in the table.
+		case owned && sched.DeletionTimestamp == nil && !withdrawn[sched.Name]:
+			// Rendered by the operator, and no longer in the table. A withheld row is
+			// deleteWithheldSARoleWatchRows' alone: it already tried, with a UID precondition,
+			// and a second delete here would send one without it and repeat a refusal.
 			if err := r.Delete(ctx, sched); err != nil && !apierrors.IsNotFound(err) {
 				if refused("delete", sched.Name, err) {
 					continue
@@ -610,18 +612,21 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 // row of the table that kept doesn't hold, ahead of every other read and write the renderer
 // makes. A delete refused with a 403 goes to refused and the pass goes on; one that fails its
 // UID precondition (the schedule was replaced since the read) is reported as conflicted, for
-// a requeue soon; any other failure is returned.
-func (r *PlatformAgentReconciler) deleteWithheldSARoleWatchRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, kept []builtinSchedule, refused func(verb, name string, err error) bool) (conflicted bool, err error) {
+// a requeue soon; any other failure is returned. withdrawn names every such row, whatever
+// became of its delete, so the renderer's own retired-row delete leaves it alone.
+func (r *PlatformAgentReconciler) deleteWithheldSARoleWatchRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, kept []builtinSchedule, refused func(verb, name string, err error) bool) (withdrawn map[string]bool, conflicted bool, err error) {
+	withdrawn = map[string]bool{}
 	for _, row := range r.builtinScheduleRows(agent) {
 		if !row.SARoleWatchGate || slices.ContainsFunc(kept, func(k builtinSchedule) bool { return k.Name == row.Name }) {
 			continue
 		}
+		withdrawn[row.Name] = true
 		var sched agentv1alpha1.AgentSchedule
 		if err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: row.Name}, &sched); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}
-			return conflicted, fmt.Errorf("read the withheld built-in schedule %s: %w", row.Name, err)
+			return withdrawn, conflicted, fmt.Errorf("read the withheld built-in schedule %s: %w", row.Name, err)
 		}
 		if !ownedBuiltinSchedule(&sched, agent) || sched.DeletionTimestamp != nil {
 			continue
@@ -635,11 +640,11 @@ func (r *PlatformAgentReconciler) deleteWithheldSARoleWatchRows(ctx context.Cont
 				conflicted = true
 				continue
 			}
-			return conflicted, fmt.Errorf("delete the withheld built-in schedule %s: %w", row.Name, err)
+			return withdrawn, conflicted, fmt.Errorf("delete the withheld built-in schedule %s: %w", row.Name, err)
 		}
 		logf.FromContext(ctx).Info("deleted a built-in schedule that is withheld this pass", "schedule", row.Name)
 	}
-	return conflicted, nil
+	return withdrawn, conflicted, nil
 }
 
 // builtinRefusedWritePrefix opens the condition's entry for a write refused with a 403:
