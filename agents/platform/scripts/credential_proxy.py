@@ -9,6 +9,7 @@ import cluster_metadata_scope
 import config_connector_metadata
 import container_metadata
 import instance_metadata
+import monitoring_exclusion
 import codecs
 import collections
 import contextlib
@@ -3585,8 +3586,16 @@ PROFILE_API_RELAY_TASK_PROJECT_NUMBER = (
     " project by its ID, so a profile caller on this task gets no such read"
 )
 PROFILE_API_RELAY_UNFILTERED = (
-    "this install excludes clusters, and the broker has no filter for a Monitoring or Trace read"
-    " that leaves an excluded cluster out, so a profile caller gets no such read"
+    "this install excludes clusters, and the broker has no filter for this Monitoring or Trace read"
+    " that leaves an excluded cluster out, so a profile caller gets no such read; a timeSeries read"
+    " anchored to the task's cluster is admitted"
+)
+# A profile caller's timeSeries read while the install excludes a cluster, in a
+# form monitoring_exclusion doesn't admit (#10271).
+RULE_PROFILE_MONITORING_UNANCHORED = "caller.profile-monitoring-unanchored"
+PROFILE_API_RELAY_UNANCHORED = (
+    "this install excludes clusters, so a profile caller's timeSeries read must be anchored to the"
+    " task's cluster"
 )
 # Query keys that can name a project other than the one in the path, or charge
 # another project: the fields that the path binds (`name`, `parent`, and the
@@ -3688,9 +3697,13 @@ def profile_api_relay_refusal(
     for the keys that the relay strips), and each key, decoded once, has the
     form of PROFILE_API_RELAY_QUERY_KEY_FORM; the read names its project by ID; the
     project is the task's project; the task's target is not excluded or held,
-    as on the exec route; and a Monitoring or Trace read, for which the broker
-    has no filter that leaves an excluded cluster out, is refused while the
-    install excludes one.
+    as on the exec route; and while the install excludes a cluster, a
+    timeSeries read is admitted only in the anchored form of
+    monitoring_exclusion (its answer is filtered too, profile_answer_refusal),
+    metricDescriptors, which carry no series, are admitted (their answer cut
+    to Google's own metrics), and each other
+    Monitoring or Trace read, for which the broker has no filter that leaves
+    an excluded cluster out, is refused.
 
     The hold is on the project that the read names. A Monitoring read on the
     scoping project of a metrics scope can also return the series of the
@@ -3723,10 +3736,51 @@ def profile_api_relay_refusal(
     try:
         exclusions.check(target.project, target.location, target.cluster)
         if rule_id != api_policy.LOGGING_ENTRIES_LIST_RULE and exclusions.log_exclusion_clause() is not None:
-            return scope_exclude.RULE_EXCLUDED_CLUSTER, PROFILE_API_RELAY_UNFILTERED
+            if rule_id == monitoring_exclusion.TIMESERIES_RULE:
+                try:
+                    monitoring_exclusion.rebuilt_query(query, target.project, target.location, target.cluster)
+                except monitoring_exclusion.Unanchored as exc:
+                    return RULE_PROFILE_MONITORING_UNANCHORED, f"{PROFILE_API_RELAY_UNANCHORED}: {exc}"
+            elif rule_id != monitoring_exclusion.METRIC_DESCRIPTORS_RULE:
+                return scope_exclude.RULE_EXCLUDED_CLUSTER, PROFILE_API_RELAY_UNFILTERED
     except scope_exclude.ExcludedCluster as exc:
         return exc.rule, str(exc)
     return None
+
+
+def profile_answer_refusal(
+    principal: Any, rule_id: str, exclusions: "scope_exclude.Exclusions",
+) -> tuple["ClusterTarget | None", tuple[str, str] | None]:
+    """At answer time, for a profile caller's relay read other than Logging:
+    the target whose series the answer is cut to, and why the answer is
+    refused instead, if it is.
+
+    The target is not None only for a timeSeries or metricDescriptors read
+    while the install excludes a cluster: monitoring_exclusion.filtered_answer
+    then passes only that target's series, and filtered_descriptors only the
+    descriptors of Google's own metrics. The scope and hold files are read again here, so an
+    edit that lands during the read is held to: an excluded or held target, or
+    a file the broker can't read, refuses the answer, and so does an exclusion
+    that appeared during a Monitoring or Trace read this module has no filter
+    for. Each other role, and the Logging read (whose body carried the
+    clause), gets (None, None).
+    """
+    if getattr(principal, "role", "") != CALLER_ROLE_PROFILE or rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE:
+        return None, None
+    target = getattr(principal, "task_target", None)
+    if not isinstance(target, ClusterTarget):
+        return None, None
+    try:
+        exclusions.check(target.project, target.location, target.cluster)
+        if exclusions.log_exclusion_clause() is None:
+            return None, None
+    except scope_exclude.ExcludedCluster as exc:
+        return None, (exc.rule, str(exc))
+    if rule_id == monitoring_exclusion.TIMESERIES_RULE:
+        return target, None
+    if rule_id == monitoring_exclusion.METRIC_DESCRIPTORS_RULE:
+        return target, None
+    return None, (scope_exclude.RULE_EXCLUDED_CLUSTER, PROFILE_API_RELAY_UNFILTERED)
 
 
 def withheld_log_namespaces(workload: str, environ: Mapping[str, str]) -> frozenset[str] | None:
@@ -24941,6 +24995,34 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return
+        # While the install excludes a cluster, a profile caller's timeSeries
+        # read is forwarded as the query monitoring_exclusion rebuilt, never
+        # the caller's bytes (#10271).
+        anchored_query: str | None = None
+        if getattr(principal, "role", "") == CALLER_ROLE_PROFILE and decision.rule_id == monitoring_exclusion.TIMESERIES_RULE:
+            target_now = principal.task_target
+            try:
+                if self.exclusions.log_exclusion_clause() is not None:
+                    anchored_query = monitoring_exclusion.rebuilt_query(
+                        parts.query, target_now.project, target_now.location, target_now.cluster,
+                    )
+            except (scope_exclude.ExcludedCluster, monitoring_exclusion.Unanchored) as exc:
+                refused_rule = exc.rule if isinstance(exc, scope_exclude.ExcludedCluster) else RULE_PROFILE_MONITORING_UNANCHORED
+                LOGGER.warning(
+                    API_RELAY_PROFILE_REFUSED_LOG, request_id, refused_rule,
+                    extra=audit(AUDIT_STATUS_BLOCKED, rule=refused_rule),
+                )
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": API_RELAY_REFUSED_STATUS,
+                        "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                        "rule": refused_rule,
+                        "message": str(exc) if isinstance(exc, scope_exclude.ExcludedCluster)
+                        else f"{PROFILE_API_RELAY_UNANCHORED}: {exc}",
+                    },
+                )
+                return
         if resource:
             # Before the upstream call, so each verdict of this request follows a
             # line that names what the body reads: a read that fails after the
@@ -24982,7 +25064,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         authorization = self._relay_authorization("api", request_id, audit)
         if authorization is None:
             return
-        query = strip_credential_query_keys(parts.query)
+        query = anchored_query if anchored_query is not None else strip_credential_query_keys(parts.query)
         enforced_fields = api_policy.upstream_fields(decision.rule_id)
         if enforced_fields is not None:
             query = with_enforced_fields_query(query, enforced_fields)
@@ -25126,6 +25208,58 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 except scope_exclude.ExcludedCluster as exc:
                     self._refuse_excluded_cluster(exc, request_id, audit, lambda _status: None)
                     return
+        # A profile caller's answer is held to the scope and hold files as they
+        # are now, and while the install excludes a cluster a timeSeries answer
+        # keeps only the series of the task's target (profile_answer_refusal,
+        # monitoring_exclusion.filtered_answer, #10271).
+        filter_target, answer_refusal = profile_answer_refusal(principal, decision.rule_id, self.exclusions)
+        if (answer_refusal is None and filter_target is not None and anchored_query is None
+                and decision.rule_id == monitoring_exclusion.TIMESERIES_RULE):
+            # An exclusion that appeared during the read: the query went up
+            # unanchored, so its series can't be attributed by the answer alone.
+            answer_refusal = (RULE_PROFILE_MONITORING_UNANCHORED, PROFILE_API_RELAY_UNANCHORED)
+        if answer_refusal is not None:
+            refused_rule, refused_message = answer_refusal
+            LOGGER.warning(
+                API_RELAY_PROFILE_REFUSED_LOG, request_id, refused_rule,
+                extra=audit(AUDIT_STATUS_BLOCKED, rule=refused_rule, duration_ms=duration_ms),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": API_RELAY_REFUSED_STATUS,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                    "rule": refused_rule,
+                    "message": refused_message,
+                },
+            )
+            return
+        if filter_target is not None and HTTPStatus.OK <= upstream.status < HTTPStatus.MULTIPLE_CHOICES:
+            filtered = (
+                monitoring_exclusion.filtered_descriptors(upstream.body)
+                if decision.rule_id == monitoring_exclusion.METRIC_DESCRIPTORS_RULE
+                else monitoring_exclusion.filtered_answer(
+                    upstream.body, filter_target.project, filter_target.location, filter_target.cluster,
+                )
+            )
+            if filtered is None:
+                LOGGER.warning(
+                    "api response unprojectable request_id=%s host=%s rule=%s status=%d",
+                    request_id,
+                    host,
+                    decision.rule_id,
+                    upstream.status,
+                    extra=audit(AUDIT_STATUS_FAILED, duration_ms=duration_ms),
+                )
+                self._json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {
+                        "error": "the upstream answer was not the shape this route relays",
+                        "code": API_RELAY_UPSTREAM_UNEXPECTED_CODE,
+                    },
+                )
+                return
+            upstream = replace(upstream, body=filtered)
         # For a caller of REDACTED_OUTPUT_ROLES the answer goes through
         # `redact_reply_body`, as the MCP relay's reply does; each other role
         # gets the bytes as they came. After the projection and the listing
