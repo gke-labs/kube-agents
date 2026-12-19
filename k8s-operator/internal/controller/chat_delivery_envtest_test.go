@@ -131,17 +131,7 @@ func TestChatDeliveryEndToEndEnvtest(t *testing.T) {
 		}
 		return meta.FindStatusCondition(pa.Status.Conditions, chatDeliveryConditionType)
 	}
-	events := func() []string {
-		var out []string
-		for {
-			select {
-			case e := <-recorder.Events:
-				out = append(out, e)
-			default:
-				return out
-			}
-		}
-	}
+	events := func() []string { return drainEvents(recorder) }
 	counted := func(delivery, reason string) float64 {
 		return testutil.ToFloat64(agentScheduleDeliveriesTotal.WithLabelValues(sched.Name, delivery, reason))
 	}

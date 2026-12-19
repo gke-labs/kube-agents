@@ -38,6 +38,7 @@ func TestRecordDeliveryKeepsDeliveryFailing(t *testing.T) {
 		{name: "silent and unknown between failures", before: []string{silent, unknown, failed}, now: failed, want: true, wantWhy: "platform_unavailable"},
 		{name: "first failure", before: []string{posted, failed}, now: failed, want: false},
 		{name: "a post clears it", before: []string{failed, failed}, was: true, now: posted, want: false},
+		{name: "a new failure refreshes its reason", before: []string{failed, failed}, was: true, now: failed, want: true, wantWhy: "platform_unavailable"},
 		{name: "a silent run keeps it", before: []string{failed, failed}, was: true, now: silent, want: true},
 		{name: "an unknown post keeps it", before: []string{failed}, was: true, now: unknown, want: true},
 		{name: "kept after the failures age out", before: []string{silent, silent, silent, silent, silent, silent, silent, silent, silent}, was: true, now: silent, want: true},

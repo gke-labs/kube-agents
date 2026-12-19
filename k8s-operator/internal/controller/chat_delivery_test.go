@@ -205,17 +205,7 @@ func (h *chatDeliveryHarness) setStatus(name string, failing bool, deliveries ..
 	}
 }
 
-func (h *chatDeliveryHarness) events() []string {
-	var out []string
-	for {
-		select {
-		case e := <-h.recorder.Events:
-			out = append(out, e)
-		default:
-			return out
-		}
-	}
-}
+func (h *chatDeliveryHarness) events() []string { return drainEvents(h.recorder) }
 
 // A poll writes the condition from the namespace's schedules, warns once when
 // it turns False, and says so once when it recovers.
@@ -486,5 +476,36 @@ func TestChatDeliveryPollerRemovesTheConditionWithoutTheScheduleReconciler(t *te
 	h.p.pollOnce(ctx)
 	if c := h.condition(); c != nil {
 		t.Fatalf("a condition was left with no AgentSchedule reconciler: %+v", c)
+	}
+}
+
+// Leaving False for True while another schedule's posts are unconfirmed is no
+// recovery: the Normal Event says what the condition says (ReportsUnconfirmed),
+// not that reports are reaching chat again.
+func TestChatDeliveryLeavingFalseForUnconfirmedIsNotCalledARecovery(t *testing.T) {
+	h := newChatDeliveryHarness(t,
+		chatSchedule("ns", "audit", "", failed, failed),
+		chatSchedule("ns", "stuck", "", unknown, unknown, unknown, unknown, unknown))
+	ctx := context.Background()
+	h.p.pollOnce(ctx)
+	if c := h.condition(); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("want False first, got %+v", c)
+	}
+	h.events()
+	var s agentv1alpha1.AgentSchedule
+	if err := h.cl.Get(ctx, client.ObjectKey{Namespace: "ns", Name: "audit"}, &s); err != nil {
+		t.Fatal(err)
+	}
+	s.Spec.Suspend = true
+	if err := h.cl.Update(ctx, &s); err != nil {
+		t.Fatal(err)
+	}
+	h.p.pollOnce(ctx)
+	if c := h.condition(); c == nil || c.Status != metav1.ConditionTrue || c.Reason != chatDeliveryReasonUnconfirmed {
+		t.Fatalf("want True ReportsUnconfirmed, got %+v", c)
+	}
+	ev := h.events()
+	if len(ev) != 1 || !strings.HasPrefix(ev[0], corev1.EventTypeNormal+" "+chatDeliveryReasonUnconfirmed) {
+		t.Fatalf("want one Normal ReportsUnconfirmed, got %v", ev)
 	}
 }

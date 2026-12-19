@@ -322,6 +322,10 @@ func (p *ChatDeliveryPoller) pollAgent(ctx context.Context, agent *agentv1alpha1
 			}
 		case want.Status == metav1.ConditionFalse && !wasFalse:
 			p.r.Recorder.Event(agent, corev1.EventTypeWarning, chatDeliveryReasonNotDelivered, want.Message)
+		case want.Status == metav1.ConditionTrue && wasFalse && want.Reason == chatDeliveryReasonUnconfirmed:
+			// No schedule is failing, but none is confirmed either: say that,
+			// not that reports are reaching chat again.
+			p.r.Recorder.Event(agent, corev1.EventTypeNormal, chatDeliveryReasonUnconfirmed, want.Message)
 		case want.Status == metav1.ConditionTrue && wasFalse:
 			p.r.Recorder.Event(agent, corev1.EventTypeNormal, chatDeliveryReasonDelivered, "Scheduled reports are reaching chat again.")
 		}
