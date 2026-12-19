@@ -10,8 +10,9 @@ the cluster profile as delegated tasks. The operator points the fleet-audit buil
 profile by name (platformagent_builtin_schedules.go) and renders them wherever a profile of that
 name exists, so each run gets whatever the profile then holds: a profile edited to take a cluster
 pin, a write tier, tools, scripts, repository reads, bus topics, a ServiceAccount of its own, or
-another image would carry the built-ins' unattended runs to something else. Helm, not the operator, applies the chart's profiles, so no identity check could tell the
-chart's write from anyone else's. This is a content pin instead.
+another image would carry the built-ins' unattended runs to something else. Helm, not the
+operator, applies the chart's profiles, so no identity check could tell the chart's write from
+anyone else's. This is a content pin instead.
 
 WHAT IT CHECKS, for a CREATE or UPDATE of an AgentProfile named `fleet-audit` in this release's
 namespace, by anyone:

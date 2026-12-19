@@ -1767,6 +1767,11 @@ as the helpers one does. It renders whether or not `profiles.fleetAudit.enabled`
 and the profile doesn't depend on it: where admission policies are off, the
 profile renders unpinned. An update that leaves `spec` as it was on a profile
 being deleted passes.
+Like the other admission policies, it checks writes only: a profile edited by
+hand before the policy shipped keeps its edits until it is written again. Helm
+updates the profile before the policy, so an upgrade that changes the profile's
+image registry or repository can be refused by the policy still in place; the
+helpers policy has the same limit.
 
 Another, `kube-agents-unattended-writes`, is generated from
 `k8s-operator/config/admission/unattended-writes-policy.yaml`. It refuses a

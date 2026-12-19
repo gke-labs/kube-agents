@@ -203,6 +203,12 @@ class TheFleetAuditShapePolicy(unittest.TestCase):
         self.assertEqual(["!has(object.spec.allowedTiers) || object.spec.allowedTiers.all(t, t in ['read', 'unattended'])"], tiers)
 
     def test_the_image_check_refuses_another_repository(self) -> None:
+        # The rendered policy's own suffix pattern, so the cases below test the
+        # template, not only this file's copy of it (CEL's matches() is RE2,
+        # which this pattern reads the same in Python).
+        policy = named(self.docs(), "ValidatingAdmissionPolicy", POLICY)[0]
+        rendered = next(v["expression"] for v in policy["spec"]["variables"] if v["name"] == "imageSuffix")
+        self.assertEqual("'^" + IMAGE_SUFFIX.pattern.removesuffix("\\Z") + "$'", rendered.strip())
         digest = "@sha256:" + "0" * 64
         for image in (DEFAULT_WORKER + ":1", DEFAULT_WORKER + digest, DEFAULT_WORKER + ":1" + digest):
             self.assertTrue(in_repository(image, DEFAULT_WORKER), image)
