@@ -20,7 +20,7 @@ The API accepts only `core-agent` and, so that existing objects still validate, 
 
 ## Each turn
 
-The harness starts as a fresh process for each turn and ends with it, and a shell command left running in the background is stopped when the turn ends. The worker keeps the conversation's history, so the next turn of the same conversation resumes from it for as long as the pod runs. A message sent to a running turn waits, and is delivered as the next turn once that one ends. The model's text reaches the task's progress as it arrives, without a trailing `[next: …]` step line. A final `[confirm: …]` line, which offers a change, stays in the progress as text.
+The harness starts as a fresh process for each turn and ends with it, and a shell command left running in the background is stopped when the turn ends. The worker keeps the conversation's history, so the next turn of the same conversation resumes from it for as long as the pod runs. A message sent to a running turn waits, and is delivered as the next turn once that one ends. The model's text reaches the task's progress as it arrives, without a trailing `[next: …]` step line or `[confirm: …]` line. A `[confirm: …]` line offers a change, and only the final reply carries it.
 
 ## Tools
 

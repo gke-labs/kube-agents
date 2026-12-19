@@ -69,8 +69,13 @@ class BridgeCasesTest(unittest.TestCase):
         for case in cases["answer_chat"]:
             with self.subTest(answer=case["in"][:40]):
                 self.assertEqual(cm.answer_message(case["in"]), case["chat"])
+        for case in cases["posted_offer"]:
+            with self.subTest(posted=case["in"][:40]):
+                self.assertEqual(cm._moments.posted_offer(case["in"]),
+                                 (case["summary"], case["posted"], case["rest"], case["ok"]))
         self.assertGreater(len(cases["split_answer"]), 0)
         self.assertGreater(len(cases["answer_chat"]), 0)
+        self.assertGreater(len(cases["posted_offer"]), 0)
 
 
 class CommandWordTest(unittest.TestCase):
@@ -220,10 +225,19 @@ class ConfirmMarkerTest(unittest.TestCase):
         for answer, detail in (
             (f"Up.\n\n{self.MARKER}\n\nSay the word.", f"{self.MARKER}\n\nSay the word."),
             (f"Up. Below.\n\n```\n{self.MARKER}", f"Below.\n\n```\n{self.MARKER}"),
-            (f"Up.\n\n{self.MARKER}\n[next: check seeded-b]", self.MARKER),
+            (f"Up.\n\n{self.MARKER}\n[next: check seeded-b]\nMore.", f"{self.MARKER}\n[next: check seeded-b]\nMore."),
         ):
             with self.subTest(answer=answer):
                 self.assertEqual(cm.answer_message(answer)["detail"], detail)
+
+    def test_a_step_line_below_it_comes_off_the_posted_text_so_the_gateway_takes_it(self):
+        # The posted text drops the trailing step line and ends on the marker, which the gateway
+        # takes: the layout leaves it out and the step is the choice (#4429).
+        answer = f"Up.\n\n{self.MARKER}\n[next: check seeded-b]"
+        self.assertEqual(cm._moments.posted_offer(answer),
+                         ("upgrade seeded-c to 1.33.4", f"Up.\n\n{self.MARKER}", "Up.", True))
+        self.assertEqual(cm.answer_message(answer),
+                         {"schema": cm.SCHEMA, "headline": "Up.", "choices": [{"text": "check seeded-b", "next": True}]})
 
     def test_only_a_marker_is_no_offer_and_shows(self):
         self.assertEqual(cm.answer_message(self.MARKER)["headline"], self.MARKER)

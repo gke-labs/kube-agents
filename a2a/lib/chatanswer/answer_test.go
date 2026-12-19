@@ -37,6 +37,13 @@ type chatCases struct {
 		In   string          `json:"in"`
 		Chat json.RawMessage `json:"chat"`
 	} `json:"answer_chat"`
+	PostedOffer []struct {
+		In      string `json:"in"`
+		Posted  string `json:"posted"`
+		Summary string `json:"summary"`
+		Rest    string `json:"rest"`
+		OK      bool   `json:"ok"`
+	} `json:"posted_offer"`
 }
 
 func loadChatCases(t *testing.T) chatCases {
@@ -49,7 +56,7 @@ func loadChatCases(t *testing.T) chatCases {
 	if err := json.Unmarshal(raw, &cases); err != nil {
 		t.Fatal(err)
 	}
-	if len(cases.SplitAnswer) == 0 || len(cases.Plain) == 0 || len(cases.AskKind) == 0 || len(cases.AnswerChat) == 0 {
+	if len(cases.SplitAnswer) == 0 || len(cases.Plain) == 0 || len(cases.AskKind) == 0 || len(cases.AnswerChat) == 0 || len(cases.PostedOffer) == 0 {
 		t.Fatal("testdata/chat_cases.json has an empty section")
 	}
 	return cases
@@ -589,41 +596,146 @@ func TestWithNoteKeepsTheOfferLast(t *testing.T) {
 		"Up.\n\n[confirm: b]":            "Up.\n\n(note)\n\n[confirm: b]",
 		"Up.\n\n[next: a]\n[confirm: b]": "Up.\n\n(note)\n\n[next: a]\n\n[confirm: b]",
 		"Up.\n\n[confirm: [b]]":          "Up.\n\n[confirm: [b]]\n\n(note)",
+		"Up.\n\n[confirm: b]\n[next: a]": "Up.\n\n(note)\n\n[confirm: b]\n[next: a]",
 	} {
 		got := WithNote(in, note)
 		if got != want {
 			t.Errorf("WithNote(%q) = %q, want %q", in, got, want)
 		}
-		if _, _, ok := OfferMarker(in); ok {
-			if _, rest, ok := OfferMarker(got); !ok || !strings.Contains(rest, "(note)") {
+		if _, _, _, ok := PostedOffer(in); ok {
+			if _, _, rest, ok := PostedOffer(got); !ok || !strings.Contains(rest, "(note)") {
 				t.Errorf("WithNote(%q) = %q lost the offer", in, got)
 			}
 		}
 	}
 }
 
-// A streamed piece that may still become a confirm marker keeps the step
-// lines above it held, so a marker that ends the answer takes them off with
-// it and progress never shows them; with no step line above, it goes out as
-// text, as a whole marker does.
-func TestHeldStepTailHoldsStepLinesAboveAnOpenMarker(t *testing.T) {
+// PostedOffer is the shared finder: the posted text, VisibleOr's, and the
+// offer the gateway reads off it, as the Python presenter has it.
+func TestPostedOfferMatchesThePresenter(t *testing.T) {
+	t.Parallel()
+	for _, c := range loadChatCases(t).PostedOffer {
+		summary, posted, rest, ok := PostedOffer(c.In)
+		if summary != c.Summary || posted != c.Posted || rest != c.Rest || ok != c.OK {
+			t.Errorf("PostedOffer(%q) = %q, %q, %q, %v; want %q, %q, %q, %v", c.In, summary, posted, rest, ok, c.Summary, c.Posted, c.Rest, c.OK)
+		}
+	}
+}
+
+// The layout and the gateway can't disagree: for every shared answer, the
+// layout leaves the marker out exactly when the gateway will record an offer
+// from the posted text, and the posted text is a fixed point, so the gateway
+// reading it with OfferMarker gets PostedOffer's answer.
+func TestTheLayoutHidesTheMarkerIffTheGatewayTakesIt(t *testing.T) {
+	t.Parallel()
+	cases := loadChatCases(t)
+	ins := make([]string, 0, len(cases.AnswerChat)+len(cases.PostedOffer))
+	for _, c := range cases.AnswerChat {
+		ins = append(ins, c.In)
+	}
+	for _, c := range cases.PostedOffer {
+		ins = append(ins, c.In)
+	}
+	for _, in := range ins {
+		_, posted, _, ok := PostedOffer(in)
+		if again := visibleOr(posted); again != posted {
+			t.Errorf("visibleOr isn't a fixed point on %q: %q then %q", in, posted, again)
+		}
+		if _, _, gw := OfferMarker(posted); gw != ok {
+			t.Errorf("OfferMarker(posted %q) = %v, PostedOffer = %v", posted, gw, ok)
+		}
+		msg, laid := answerChat(in)
+		if !laid {
+			continue
+		}
+		raw, _ := json.Marshal(msg)
+		shown := strings.Contains(string(raw), "[confirm:")
+		if ok && shown {
+			t.Errorf("answerChat(%q) shows the marker the gateway takes: %s", in, raw)
+		}
+	}
+}
+
+// OfferMarker is the gateway's parseConfirmMarker: this is its own table,
+// TestConfirmOffer_TheMarkerParseIsStrict in a2a/gateway, so the gateway
+// can call OfferMarker in its place with no change.
+func TestOfferMarkerIsTheGatewaysParse(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, text, summary, rest string
+		ok                        bool
+	}{
+		{"marker last", "Do it.\n[confirm: raise replicas]", "raise replicas", "Do it.", true},
+		{"marker last, padded", "Do it.\n  [confirm: raise replicas]  \n", "raise replicas", "Do it.", true},
+		{"marker not last", "  [confirm: raise replicas]  \nDo it.", "", "", false},
+		{"marker echoed mid-reply", "The child said:\n[confirm: delete prod]\nI'll wait.", "", "", false},
+		{"marker in a fence", "Example:\n```\n[confirm: raise replicas]\n```", "", "", false},
+		{"marker in a tilde fence", "Example:\n~~~\n[confirm: raise replicas]\n~~~", "", "", false},
+		{"marker after a closed fence", "```\nkubectl get pods\n```\n[confirm: raise replicas]", "raise replicas", "```\nkubectl get pods\n```", true},
+		{"marker in an unclosed fence", "```\n[confirm: raise replicas]", "", "", false},
+		{"a quoted marker in a fence, then the real one", "Earlier:\n```\n[confirm: delete prod]\n```\n[confirm: raise replicas]", "raise replicas", "Earlier:\n```\n[confirm: delete prod]\n```", true},
+		{"next", "Do it.\n[next: raise replicas]", "", "", false},
+		{"inline", "Do it [confirm: raise replicas] now", "", "", false},
+		{"two markers", "Do it.\n[confirm: a]\n[confirm: b]", "", "", false},
+		{"empty", "Do it.\n[confirm:   ]", "", "", false},
+		{"too long", "Do it.\n[confirm: " + strings.Repeat("x", offerSummaryMax+1) + "]", "", "", false},
+		{"control", "Do it.\n[confirm: a\x07b]", "", "", false},
+		{"bidi override", "Do it.\n[confirm: a\u202eb]", "", "", false},
+		{"bracket", "Do it.\n[confirm: a] [b]", "", "", false},
+		{"marker only", "[confirm: raise replicas]", "", "", false},
+		{"capitalised", "Do it.\n[Confirm: raise replicas]", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			summary, rest, ok := OfferMarker(tc.text)
+			if ok != tc.ok || summary != tc.summary || (ok && rest != tc.rest) || (!ok && rest != tc.text) {
+				t.Fatalf("OfferMarker(%q) = %q, %q, %v; want %q, %q, %v", tc.text, summary, rest, ok, tc.summary, tc.rest, tc.ok)
+			}
+		})
+	}
+}
+
+// A streamed piece whose last line is or may still become a confirm marker
+// is held, with the step lines above it, until the next piece or the flush;
+// progress never shows the marker (ProgressText).
+func TestHeldStepTailHoldsAMarkerLine(t *testing.T) {
 	t.Parallel()
 	for in, want := range map[string][2]string{
 		"Up.\n[next: a]\n[confirm: ":       {"Up.\n", "[next: a]\n[confirm: "},
 		"Up.\n[next: a]\n[conf":            {"Up.\n", "[next: a]\n[conf"},
 		"Up.\n[next: a]\n\n  [confirm: do": {"Up.\n", "[next: a]\n\n  [confirm: do"},
-		"Up.\n[next: a]\n[confirm: do it]": {"Up.\n[next: a]\n[confirm: do it]", ""},
-		"Up.\n[confirm: ":                  {"Up.\n[confirm: ", ""},
-		"Up.\n[next: a]\n[CONFIRM: ":       {"Up.\n[next: a]\n[CONFIRM: ", ""},
-		"Up.\n[next: a]\n[confirm: a] b":   {"Up.\n[next: a]\n[confirm: a] b", ""},
+		"Up.\n[next: a]\n[confirm: do it]": {"Up.\n", "[next: a]\n[confirm: do it]"},
+		"Up.\n[confirm: do it]\n\n":        {"Up.\n", "[confirm: do it]\n\n"},
+		"Up.\n[confirm: ":                  {"Up.\n", "[confirm: "},
+		"Up.\n[confirm: a] b":              {"Up.\n", "[confirm: a] b"},
+		"Up.\n[confirm: a]\n[next: b]":     {"Up.\n", "[confirm: a]\n[next: b]"},
+		"Up.\n[CONFIRM: ":                  {"Up.\n[CONFIRM: ", ""},
+		"Up.\n[confirm: a]\nMore.":         {"Up.\n[confirm: a]\nMore.", ""},
 	} {
 		head, tail := HeldStepTail(in)
 		if head != want[0] || tail != want[1] {
 			t.Errorf("HeldStepTail(%q) = %q, %q; want %q, %q", in, head, tail, want[0], want[1])
 		}
 	}
-	// The released piece shows the marker, not the step line above it.
-	if got := VisibleText("[next: a]\n[confirm: do it]"); got != "[confirm: do it]" {
-		t.Errorf("VisibleText of a released step and marker = %q; want the marker alone", got)
+}
+
+// Progress never shows a marker at a piece's end, nor the step lines around
+// it; a marker line that more prose follows is prose, and stays.
+func TestProgressTextNeverShowsAMarker(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]string{
+		"Up.\n[confirm: do it]":                   "Up.",
+		"Up.\n[next: a]\n[confirm: do it]\n":      "Up.",
+		"Up.\n[confirm: do it]\n[next: a]":        "Up.",
+		"[next: a]\n[confirm: do it]":             "",
+		"[confirm: do it]":                        "",
+		"Up.\n[confirm: [x]]":                     "Up.",
+		"Up.\n[confirm: do it]\nMore.":            "Up.\n[confirm: do it]\nMore.",
+		"Up.\n[next: a]\n[confirm: do it]\nMore.": "Up.\n[next: a]\n[confirm: do it]\nMore.",
+		"Up.\n[next: a]":                          "Up.",
+		"Up.\n":                                   "Up.\n",
+	} {
+		if got := ProgressText(in); got != want {
+			t.Errorf("ProgressText(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

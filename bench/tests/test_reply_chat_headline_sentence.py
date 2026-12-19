@@ -121,6 +121,12 @@ def test_a_confirm_marker_is_read_off_as_the_chat_message_does():
     sentence = "seeded-c runs one minor version behind the stable channel."
     res = _run(f"{sentence}\n[confirm: upgrade seeded-c to 1.33.4]", laid_out=sentence)
     assert res.success, res.reason
+    # A step line after the marker comes off the posted text, so the gateway still takes it.
+    res = _run(f"{sentence}\n[confirm: upgrade seeded-c to 1.33.4]\n[next: check seeded-b]", laid_out=sentence)
+    assert res.success, res.reason
+    res = _run("seeded-c is behind\n[confirm: upgrade seeded-c to 1.33.4]\n[next: check seeded-b]",
+               laid_out="seeded-c is behind")
+    assert res.status != "error", res.reason
 
 
 def test_a_headline_the_recorded_text_does_not_give_is_an_error_not_a_grade():

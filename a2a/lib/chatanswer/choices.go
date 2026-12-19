@@ -696,42 +696,117 @@ func answerChoices(rest string) (answerOffer, bool) {
 
 // visibleText is slack_moments.visible_text: answer with every step-shaped
 // line at its end taken off, since the "[next: ...]" line is plumbing no
-// surface shows as text; the answer as written when it ends on none. A
-// confirm marker the gateway takes (OfferMarker) stays last, with the step
-// lines above it taken off; when nothing else is left it is the marker alone.
+// surface shows as text; the answer as written when it ends on none. When
+// what is left ends on a confirm marker the gateway takes (OfferMarker),
+// the step lines above the marker come off too and the marker stays last,
+// where the gateway reads it; with nothing else left it is the marker alone.
 func visibleText(answer string) string {
-	// A confirm marker the gateway takes is set aside, so step lines above
-	// it come off, and put back last, where the gateway reads it.
-	if head, line, ok := offerSplit(answer); ok {
-		shown := steplessText(head)
-		switch {
-		case shown == head:
-			return answer
-		case shown == "":
-			// Nothing but step lines above it: the marker alone, which a
-			// streamed piece ending on it still shows (visibleOr keeps
-			// a whole answer as written).
-			return line
-		}
-		return shown + offerLineBreak + line
+	shown := steplessText(answer)
+	head, line, ok := offerSplit(shown)
+	if !ok {
+		return shown
 	}
-	return steplessText(answer)
+	switch above := steplessText(head); above {
+	case head:
+		return shown
+	case "":
+		return line
+	default:
+		return above + offerLineBreak + line
+	}
 }
 
-// steplessText is visibleText without the confirm marker's handling.
+// steplessText is slack_moments._stepless_text: answer with the blank and
+// step lines at its end taken off, or as written when it ends on none. A
+// blank line is one strings.TrimSpace empties, as the gateway reads one, so
+// the U+001C-U+001F separators pyStrip trims are text here and can't be
+// trimmed off a line to leave a marker the gateway would take.
 func steplessText(answer string) string {
 	// One pass from the end: blank lines and step lines come off until
 	// anything else.
-	lines := strings.Split(strings.TrimRightFunc(answer, isPySpace), "\n")
+	lines := strings.Split(strings.TrimRightFunc(answer, unicode.IsSpace), "\n")
 	end, took := len(lines), false
-	for end > 0 && (pyStrip(lines[end-1]) == "" || stepShaped(lines[end-1])) {
-		took = took || pyStrip(lines[end-1]) != ""
+	for end > 0 && (strings.TrimSpace(lines[end-1]) == "" || stepShaped(lines[end-1])) {
+		took = took || strings.TrimSpace(lines[end-1]) != ""
 		end--
 	}
 	if !took {
 		return answer
 	}
-	return strings.TrimRightFunc(strings.Join(lines[:end], "\n"), isPySpace)
+	return strings.TrimRightFunc(strings.Join(lines[:end], "\n"), unicode.IsSpace)
+}
+
+// PostedOffer is the one confirm marker finder the layout and the gateway
+// share (slack_moments.posted_offer): the offer the gateway records from the
+// answer as a backend posts it. posted is that text, visibleOr's, and the
+// offer is OfferMarker's reading of it, the gateway's own rule
+// (parseConfirmMarker): summary and rest, the posted text without the marker
+// line, when ok. The layout leaves a marker out exactly when this takes it,
+// so a reader never sees a raw marker beside a Confirm control, nor loses
+// one the gateway won't draw. visibleOr is idempotent, so the gateway,
+// reading the posted text, can call OfferMarker on it, or this, alike.
+func PostedOffer(answer string) (summary, posted, rest string, ok bool) {
+	posted = visibleOr(answer)
+	summary, rest, ok = OfferMarker(posted)
+	return summary, posted, rest, ok
+}
+
+// postedMarkerAt is the answer's lines and the index of the line that
+// holds the marker PostedOffer takes: the last line that is neither blank
+// nor a step line, which the posted text ends on. It is -1 when there is no
+// offer.
+func postedMarkerAt(answer string) ([]string, int) {
+	if _, _, _, ok := PostedOffer(answer); !ok {
+		return nil, -1
+	}
+	lines := strings.Split(answer, "\n")
+	for at := len(lines) - 1; at >= 0; at-- {
+		if strings.TrimSpace(lines[at]) == "" || stepShaped(lines[at]) {
+			continue
+		}
+		if markerShaped(lines[at]) {
+			return lines, at
+		}
+		break
+	}
+	return nil, -1
+}
+
+// withoutPostedOffer is slack_moments.without_posted_offer: answer without
+// the line holding the marker PostedOffer takes, its step lines above and
+// below kept, so the layout reads the step and the prose as if the marker
+// were never there; the answer as written when there is no offer.
+func withoutPostedOffer(answer string) string {
+	lines, at := postedMarkerAt(answer)
+	if at < 0 {
+		return answer
+	}
+	return strings.Join(append(lines[:at:at], lines[at+1:]...), "\n")
+}
+
+// markerShaped is whether line, trimmed as the gateway trims it, opens and
+// closes as a confirm marker, whether or not the gateway takes it.
+func markerShaped(line string) bool {
+	t := strings.TrimSpace(line)
+	return strings.HasPrefix(t, confirmMarkerOpen) && strings.HasSuffix(t, confirmMarkerClose)
+}
+
+// progressText is a streamed piece as progress shows it: without the step
+// lines at its end and without a marker-shaped line it ends on, nor the
+// step lines above that. Progress is the one live status line, so it never
+// shows the marker, which only the result needs: the result goes through
+// PostedOffer, and the gateway draws the offer from it.
+func progressText(piece string) string {
+	shown := steplessText(piece)
+	lines := strings.Split(shown, "\n")
+	at := len(lines) - 1
+	for at >= 0 && strings.TrimSpace(lines[at]) == "" {
+		at--
+	}
+	if at < 0 || !markerShaped(lines[at]) {
+		return shown
+	}
+	return steplessText(strings.TrimRightFunc(strings.Join(lines[:at], "\n"), unicode.IsSpace))
 }
 
 // OfferMarker is the gateway's confirm marker rule (parseConfirmMarker in
@@ -824,9 +899,10 @@ const stepLineOpen = "[next:"
 // in deltas can split a step line across two of them, and each piece stripped
 // on its own (visibleText) would let both halves through; and a whole one is
 // the answer's step only if nothing follows it, which the next piece decides.
-// Step lines are held too above a last line that may still become a confirm
-// marker (a prefix of "[confirm:", or a line opening with it whose brackets
-// are still open), since a marker ending the answer takes them off with it.
+// A last line that is or may still become a confirm marker (a prefix of
+// "[confirm:", a line opening with it, or a whole marker-shaped line with
+// blank lines after it) is held the same way, since progress never shows a
+// marker and only the next piece tells whether it ends the answer.
 // The cut moves back over any step lines directly above that line
 // (stepLinesAbove), and the tail never grows past heldStepTailMax: an open
 // line longer than that isn't held at all. The caller holds tail and puts it
@@ -837,7 +913,7 @@ func heldStepTail(text string) (string, string) {
 	// can end on as well; an open one is open only while its line is.
 	body := strings.TrimRightFunc(text, isPySpace)
 	cut := strings.LastIndexByte(body, '\n') + 1
-	if len(text)-cut <= heldStepTailMax && body[cut:] != "" && stepShaped(body[cut:]) {
+	if len(text)-cut <= heldStepTailMax && body[cut:] != "" && (stepShaped(body[cut:]) || markerShaped(body[cut:])) {
 		cut = stepLinesAbove(text, cut)
 		return text[:cut], text[cut:]
 	}
@@ -853,21 +929,20 @@ func heldStepTail(text string) (string, string) {
 		cut = stepLinesAbove(text, cut)
 		return text[:cut], text[cut:]
 	}
-	// A line that may still become a confirm marker keeps the step lines
-	// above it held: if it ends the answer as one, they come off with it set
-	// aside (visibleText), and if it doesn't, they're prose. Without step
-	// lines above, it goes out as text, as a whole marker does.
+	// A line that is or may still become a confirm marker is held too, with
+	// the step lines above it: progress never shows a marker (progressText),
+	// and if the line ends up as prose, the next piece releases it whole.
 	if open := strings.TrimLeftFunc(text[cut:], isPySpace); strings.HasPrefix(confirmMarkerOpen, open) ||
-		(strings.HasPrefix(open, confirmMarkerOpen) && bracketsOpen(open)) {
-		if above := stepLinesAbove(text, cut); above < cut {
-			return text[:above], text[above:]
-		}
+		strings.HasPrefix(open, confirmMarkerOpen) {
+		cut = stepLinesAbove(text, cut)
+		return text[:cut], text[cut:]
 	}
 	return text, ""
 }
 
 // stepLinesAbove moves cut, the start of a held line, back over any whole
-// step lines and blank lines directly above it, so they're held with it.
+// step lines, marker-shaped lines and blank lines directly above it, so
+// they're held with it.
 // Left in the head, a step line at its end comes off when the head is
 // published (visibleText), and it's lost from progress if the held line
 // then turns out not to end the answer. Blank lines move with it only when
@@ -882,7 +957,7 @@ func stepLinesAbove(text string, cut int) int {
 		}
 		line := text[start : at-1]
 		switch {
-		case stepShaped(line):
+		case stepShaped(line) || markerShaped(line):
 			cut = start
 		case strings.TrimFunc(line, isPySpace) != "":
 			return cut
@@ -920,14 +995,14 @@ func stepShaped(line string) bool {
 }
 
 // withNote is answer with note added above any step lines at its end, so
-// the step line stays last, where every reader looks for it, and above a
-// confirm marker the gateway takes (OfferMarker), which has to be the very
-// last line.
+// the step line stays last, where every reader looks for it, and above the
+// confirm marker PostedOffer takes, which the posted text has to end on.
 func withNote(answer, note string) string {
-	if head, line, ok := offerSplit(answer); ok {
-		return withNote(head, note) + offerLineBreak + line
+	if lines, at := postedMarkerAt(answer); at >= 0 {
+		head := strings.TrimRightFunc(strings.Join(lines[:at], "\n"), unicode.IsSpace)
+		return withNote(head, note) + offerLineBreak + strings.TrimLeftFunc(strings.Join(lines[at:], "\n"), unicode.IsSpace)
 	}
-	shown := visibleText(answer)
+	shown := steplessText(answer)
 	if shown == answer {
 		return answer + note
 	}
@@ -935,17 +1010,20 @@ func withNote(answer, note string) string {
 }
 
 // visibleOr is visibleText, or answer as written when nothing else is left,
-// so an answer that is only a step line still publishes text.
+// so an answer that is only a step line still publishes text. An answer
+// whose only text is a marker the gateway takes and step lines posts
+// without its trailing step lines: the marker alone would be no offer.
 func visibleOr(answer string) string {
-	// An answer of step lines and a marker the gateway takes keeps them all:
-	// the marker alone would be no offer, and the step lost with it.
-	if head, _, ok := offerSplit(answer); ok && steplessText(head) == "" {
+	shown := visibleText(answer)
+	if shown == "" {
 		return answer
 	}
-	if shown := visibleText(answer); shown != "" {
-		return shown
+	if stepless := steplessText(answer); stepless != shown {
+		if _, line, ok := offerSplit(stepless); ok && shown == line {
+			return stepless
+		}
 	}
-	return answer
+	return shown
 }
 
 // nextStep is slack_moments.next_step: the one next step an answer declares

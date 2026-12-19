@@ -494,19 +494,30 @@ class SendTest(unittest.TestCase):
         )
         self.assertNotIn("[next:", json.dumps(post["blocks"]))
 
-    def test_a_step_above_a_confirm_marker_is_the_button_and_the_marker_stays_in_the_text(self):
+    def test_a_confirm_marker_is_no_offer_here_and_leaves_both_blocks_and_text(self):
+        # This path posts straight to Slack: nothing draws a Confirm control, so the marker is in
+        # neither the blocks nor the text, and a step line beside it is still the button.
         marker = "[confirm: scale the pool to 6 nodes]"
-        answer = f"{ANSWER}\n\n[next: check seeded-b]\n{marker}"
-        adapter = _Adapter()
-        self.send(adapter, answer)
-        post = adapter.log[0][1]
-        self.assertEqual(post["text"], f"mrkdwn({ANSWER}\n\n{marker})", "the marker stays last; no step line")
-        _headline, fold, actions = post["blocks"]
-        self.assertEqual(fold["child_blocks"], _render_blocks(REST, adapter.format_message))
-        (button,) = actions["elements"]
-        self.assertEqual(button["value"], "check seeded-b")
-        self.assertNotIn("[next:", json.dumps(post["blocks"]))
-        self.assertNotIn("[confirm:", json.dumps(post["blocks"]))
+        for answer in (f"{ANSWER}\n\n[next: check seeded-b]\n{marker}", f"{ANSWER}\n\n{marker}\n[next: check seeded-b]"):
+            with self.subTest(answer=answer):
+                adapter = _Adapter()
+                self.send(adapter, answer)
+                post = adapter.log[0][1]
+                self.assertEqual(post["text"], f"mrkdwn({ANSWER})")
+                _headline, fold, actions = post["blocks"]
+                self.assertEqual(fold["child_blocks"], _render_blocks(REST, adapter.format_message))
+                (button,) = actions["elements"]
+                self.assertEqual(button["value"], "check seeded-b")
+                self.assertNotIn("[next:", json.dumps(post["blocks"]))
+                self.assertNotIn("[confirm:", json.dumps(post["blocks"]))
+
+    def test_without_rich_blocks_the_marker_leaves_the_text_too(self):
+        adapter = _Adapter(extra={})
+        wrapped = runtime.adapter_for(
+            adapter, "slack", SimpleNamespace(kind="completed"), SimpleNamespace(), {"chat_id": CHANNEL}
+        )
+        asyncio.run(wrapped.send(CHANNEL, f"{ANSWER}\n\n[confirm: scale the pool]\n[next: check it]", metadata=METADATA))
+        self.assertEqual(adapter.log, [("send", CHANNEL, ANSWER, METADATA)])
 
     def test_a_declared_step_on_an_answer_the_fold_refuses_draws_it_whole(self):
         # One sentence and a step: nothing follows the lead to fold, so upstream's rendering, then the button.

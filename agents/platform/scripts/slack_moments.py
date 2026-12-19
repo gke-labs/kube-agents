@@ -1111,40 +1111,103 @@ def visible_text(text: str) -> str:
     The ``[next: ...]`` line is plumbing between the agent and the presenters,
     which draw it as a button where one can render; no surface shows the line
     as text, a refused or second one included (a chat layout says a refused
-    step in words instead, ``refused_step``). A confirm marker the gateway takes
-    as an offer (:func:`offer_marker`) is set aside first and put back last, where
-    the gateway reads it, so the step lines just above it come off too; when
-    nothing else is left the result is the marker alone. Returns the text as written when
-    it ends on no step line.
+    step in words instead, ``refused_step``). When what is left ends on a confirm
+    marker the gateway takes (:func:`offer_marker`), the step lines above the marker
+    come off too and the marker stays last, where the gateway reads it; with nothing
+    else left the result is the marker alone. Returns the text as written when it
+    ends on no step line. The Go port is ``chatanswer.visibleText``.
     """
-    split = _offer_split(text)
-    if split is not None:
-        head, line = split
-        shown = _stepless_text(head)
-        if shown == head:
-            return text
-        return f"{shown}{OFFER_LINE_BREAK}{line}" if shown else line
-    return _stepless_text(text)
+    shown = _stepless_text(text)
+    split = _offer_split(shown)
+    if split is None:
+        return shown
+    head, line = split
+    above = _stepless_text(head)
+    if above == head:
+        return shown
+    return f"{above}{OFFER_LINE_BREAK}{line}" if above else line
 
 
 def _stepless_text(text: str) -> str:
-    """:func:`visible_text` without the confirm marker's handling."""
+    """``text`` with the blank and step lines at its end taken off, or as written when it ends on
+    none. A blank line is one Go's ``strings.TrimSpace`` empties (:data:`GO_SPACE`), as the
+    gateway reads one, so the separators U+001C-U+001F are text here and can't be trimmed off a
+    line to leave a marker the gateway would take."""
     # One pass from the end: blank lines and step lines come off until anything else.
-    lines = (text or "").rstrip().split("\n")
+    lines = (text or "").rstrip(GO_SPACE).split("\n")
     end, took = len(lines), False
-    while end and (not lines[end - 1].strip() or _step_shaped(lines[end - 1])):
-        took = took or bool(lines[end - 1].strip())
+    while end and (not _go_trim(lines[end - 1]) or _step_shaped(lines[end - 1])):
+        took = took or bool(_go_trim(lines[end - 1]))
         end -= 1
-    return "\n".join(lines[:end]).rstrip() if took else text
+    return "\n".join(lines[:end]).rstrip(GO_SPACE) if took else text
+
+
+def posted_text(text: str) -> str:
+    """``text`` as a backend posts it (``chatanswer.VisibleOr``): :func:`visible_text`, or the text
+    as written when nothing else is left. An answer whose only text is a marker the gateway takes
+    and step lines posts without its trailing step lines: the marker alone would be no offer."""
+    shown = visible_text(text)
+    if not shown:
+        return text
+    stepless = _stepless_text(text)
+    if stepless != shown:
+        split = _offer_split(stepless)
+        if split is not None and shown == split[1]:
+            return stepless
+    return shown
+
+
+def posted_offer(text: str) -> tuple[str, str, str, bool]:
+    """``(summary, posted, rest, ok)``: the one confirm marker finder the layout and the gateway share.
+
+    ``posted`` is the answer as a backend posts it (:func:`posted_text`), and the offer is
+    :func:`offer_marker`'s reading of it, the gateway's own rule: ``summary`` and ``rest``, the
+    posted text without the marker line, when ``ok``. A layout leaves a marker out exactly when
+    this takes it, so a reader never sees a raw marker beside a Confirm control, nor loses one the
+    gateway won't draw. The Go port is ``chatanswer.PostedOffer``.
+    """
+    posted = posted_text(text)
+    summary, rest, ok = offer_marker(posted)
+    return summary, posted, rest, ok
+
+
+def _posted_marker_at(text: str) -> tuple[list[str], int] | None:
+    """``(lines, index)`` of the line holding the marker :func:`posted_offer` takes: the last line
+    that is neither blank nor a step line. None when there is no offer."""
+    if not posted_offer(text)[3]:
+        return None
+    lines = (text or "").split("\n")
+    for at in range(len(lines) - 1, -1, -1):
+        if not _go_trim(lines[at]) or _step_shaped(lines[at]):
+            continue
+        return (lines, at) if _marker_shaped(lines[at]) else None
+    return None
+
+
+def without_posted_offer(text: str) -> str:
+    """``text`` without the line holding the marker :func:`posted_offer` takes, the step lines
+    above and below it kept, so a layout reads the step and the prose as if the marker were never
+    there; ``text`` as written when there is no offer."""
+    found = _posted_marker_at(text)
+    if found is None:
+        return text
+    lines, at = found
+    return "\n".join(lines[:at] + lines[at + 1:])
+
+
+def _marker_shaped(line: str) -> bool:
+    """Whether ``line``, trimmed as the gateway trims it, opens and closes as a confirm marker."""
+    t = _go_trim(line)
+    return t.startswith(CONFIRM_MARKER_OPEN) and t.endswith(CONFIRM_MARKER_CLOSE)
 
 
 def next_step(text: str) -> tuple[str, str]:
     """``(text, label)``: the one next step an answer declares, split off, or ``(text, "")``.
 
     The agent declares it on the answer's last line, a line of its own reading
-    ``[next: <label>]``, the words a user would type to ask for it, or on the line
-    just above a final ``[confirm: ...]`` marker: a layout takes the marker off first
-    (:func:`offer_marker`), and this reads what is left. The label is
+    ``[next: <label>]``, the words a user would type to ask for it. A layout takes the
+    confirm marker the gateway will take off first (:func:`without_posted_offer`), so a
+    step line just above or below that marker is still the answer's step. The label is
     one line of 1 to ``BUTTON_TEXT_MAX`` characters once its markup is made plain
     as an option's label is (``slack_presenter._plain``: paired emphasis and code
     marks go, a lone ``*`` in a glob stays), holding a letter or digit and no link

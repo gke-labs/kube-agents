@@ -2391,22 +2391,23 @@ func (a *adapter) publishArtifactChunk(ctx context.Context, name string, part li
 }
 
 // publishProgress publishes a piece of the model's prose as progress,
-// scrubbed and without a step line at its end (chatanswer.VisibleText), as
-// the result's text is: the step line is the result's button, and a reader
-// of progress takes its last line.
+// scrubbed and without a step line or a confirm marker at its end
+// (chatanswer.ProgressText): the step line is the result's button, the
+// marker the gateway's Confirm control, and a reader of progress takes its
+// last line.
 func (a *adapter) publishProgress(ctx context.Context, piece string) {
 	if piece == "" {
 		return
 	}
-	if text := chatanswer.VisibleText(a.scrub(piece)); text != "" {
+	if text := chatanswer.ProgressText(a.scrub(piece)); text != "" {
 		a.publishArtifactChunks(ctx, lib.ArtifactProgress, progressParts(text, a.askKind), false)
 	}
 }
 
 // flushProgressTail publishes a held progress tail on its own, at the turn's
-// next tool call or result, or when the stream ends: a step line held whole
-// comes off there (chatanswer.VisibleText), since nothing followed it, and
-// any other line goes out as it was written.
+// next tool call or result, or when the stream ends: a step line or a
+// marker held whole comes off there (chatanswer.ProgressText), since nothing
+// followed it, and any other line goes out as it was written.
 func (a *adapter) flushProgressTail(ctx context.Context) {
 	tail := a.progressTail
 	a.progressTail = ""

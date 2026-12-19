@@ -342,8 +342,10 @@ class _AnswerFolder:
                     logger.warning("slack_ux_answer: could not post the answer folded, posting it whole: %s", exc)
             if posted is not None:
                 return posted
-            # Whatever posts it, the declared step's line is plumbing no one reads as text.
-            content = _moments.visible_text(content) or content
+            # Whatever posts it, the declared step's line is plumbing no one reads as text, and so
+            # is a confirm marker: this posts straight to Slack, where no gateway takes the offer.
+            unmarked = _moments.without_posted_offer(content)
+            content = _moments.visible_text(unmarked) or unmarked
         return await self._adapter.send(chat_id, content, metadata=metadata, **kwargs)
 
     async def _post(self, content: str, metadata: Any) -> Any:
@@ -359,13 +361,14 @@ class _AnswerFolder:
         in_thread = bool(adapter._resolve_thread_ts(None, metadata))
         # The declared next step is a button in a thread, where a click answers. Its line, and any
         # step-shaped line the parser refuses, is never shown as text: it is taken off before the
-        # closing question is found, so the question still posts unfolded. A confirm marker the
-        # gateway takes as an offer comes off first, so a step line just above it is still the
-        # step; the layout leaves it out, and the posted text keeps it last, where it is read.
-        unmarked = _moments.offer_marker(content)[1]
+        # closing question is found, so the question still posts unfolded. This path posts
+        # straight to Slack: no gateway reads a confirm marker here or draws its Confirm control,
+        # so a marker is no offer and plumbing nothing acts on. It comes off first, from the
+        # blocks and the text alike (slack_moments.without_posted_offer, the gateway's finder),
+        # so a step line just above or below it is still the step.
+        unmarked = _moments.without_posted_offer(content)
         _shown, step = _moments.next_step(unmarked)
         shown_answer = _moments.visible_text(unmarked)
-        posted_text = _moments.visible_text(content)
         step_blocks = choice_blocks([(step, False)]) if step and in_thread else []
         parts = split(shown_answer)
         layout, offered, drawn = None, None, "folded"
@@ -416,7 +419,7 @@ class _AnswerFolder:
                 kwargs[REPLY_BROADCAST] = True
         response = await adapter._client_for(channel, metadata).chat_postMessage(
             channel=channel,
-            text=mrkdwn_fn(posted_text) if callable(mrkdwn_fn) else posted_text,
+            text=mrkdwn_fn(shown_answer) if callable(mrkdwn_fn) else shown_answer,
             blocks=adapter._append_feedback_block(layout),
             **kwargs,
         )

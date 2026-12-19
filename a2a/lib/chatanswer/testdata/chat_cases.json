@@ -1634,10 +1634,43 @@
       "chat": {
         "schema": "kube-agents.chat/v1",
         "headline": "seeded-c is behind.",
-        "detail": "[confirm: upgrade seeded-c to 1.33.4]",
         "choices": [
           {
             "text": "check seeded-b",
+            "next": true
+          }
+        ]
+      }
+    },
+    {
+      "in": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]\n\n[next: check seeded-b]\n",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind.",
+        "choices": [
+          {
+            "text": "check seeded-b",
+            "next": true
+          }
+        ]
+      }
+    },
+    {
+      "in": "seeded-c is behind.\n\n[next: check seeded-a]\n[confirm: upgrade seeded-c to 1.33.4]\n[next: check seeded-b]",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind."
+      }
+    },
+    {
+      "in": "seeded-c is behind. It runs 1.32.9.\n\n[confirm: upgrade seeded-c to 1.33.4]\n[next: upgrade `seeded-c`]",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind.",
+        "detail": "It runs 1.32.9.",
+        "choices": [
+          {
+            "text": "upgrade seeded-c",
             "next": true
           }
         ]
@@ -1649,6 +1682,14 @@
         "schema": "kube-agents.chat/v1",
         "headline": "seeded-c is behind.",
         "detail": "[confirm: upgrade seeded-c to 1.33.4]\n\nSay the word."
+      }
+    },
+    {
+      "in": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]\n[next: check seeded-b]\nSay the word.",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind.",
+        "detail": "[confirm: upgrade seeded-c to 1.33.4]\n[next: check seeded-b]\nSay the word."
       }
     },
     {
@@ -1756,6 +1797,34 @@
       }
     },
     {
+      "in": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]\u001f\n[next: check seeded-b]",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind.",
+        "detail": "[confirm: upgrade seeded-c to 1.33.4]",
+        "choices": [
+          {
+            "text": "check seeded-b",
+            "next": true
+          }
+        ]
+      }
+    },
+    {
+      "in": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]\n\u001f\n[next: check seeded-b]",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind.",
+        "detail": "[confirm: upgrade seeded-c to 1.33.4]",
+        "choices": [
+          {
+            "text": "check seeded-b",
+            "next": true
+          }
+        ]
+      }
+    },
+    {
       "in": "seeded-c is behind.\n\n\u001f[confirm: upgrade seeded-c to 1.33.4]",
       "chat": {
         "schema": "kube-agents.chat/v1",
@@ -1779,12 +1848,118 @@
       }
     },
     {
+      "in": "[confirm: upgrade seeded-c to 1.33.4]\n[next: check seeded-b]",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "[confirm: upgrade seeded-c to 1.33.4]",
+        "choices": [
+          {
+            "text": "check seeded-b",
+            "next": true
+          }
+        ]
+      }
+    },
+    {
       "in": "[next: upgrade plan for seeded-c]\n[confirm: upgrade seeded-c to 1.33.4]",
       "chat": null
     },
     {
       "in": "",
       "chat": null
+    }
+  ],
+  "posted_offer": [
+    {
+      "in": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]",
+      "posted": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]",
+      "summary": "upgrade seeded-c to 1.33.4",
+      "rest": "seeded-c is behind.",
+      "ok": true
+    },
+    {
+      "in": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]\n[next: check seeded-b]",
+      "posted": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]",
+      "summary": "upgrade seeded-c to 1.33.4",
+      "rest": "seeded-c is behind.",
+      "ok": true
+    },
+    {
+      "in": "seeded-c is behind.\n\n[next: check seeded-b]\n[confirm: upgrade seeded-c to 1.33.4]",
+      "posted": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]",
+      "summary": "upgrade seeded-c to 1.33.4",
+      "rest": "seeded-c is behind.",
+      "ok": true
+    },
+    {
+      "in": "seeded-c is behind.\n\n[next: check seeded-a]\n[confirm: upgrade seeded-c to 1.33.4]\n[next: check seeded-b]",
+      "posted": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]",
+      "summary": "upgrade seeded-c to 1.33.4",
+      "rest": "seeded-c is behind.",
+      "ok": true
+    },
+    {
+      "in": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]\n[next: check seeded-b]\nSay the word.",
+      "posted": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]\n[next: check seeded-b]\nSay the word.",
+      "summary": "",
+      "rest": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]\n[next: check seeded-b]\nSay the word.",
+      "ok": false
+    },
+    {
+      "in": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]\u001f\n[next: check seeded-b]",
+      "posted": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]\u001f",
+      "summary": "",
+      "rest": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]\u001f",
+      "ok": false
+    },
+    {
+      "in": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]\n\u001f\n[next: check seeded-b]",
+      "posted": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]\n\u001f",
+      "summary": "",
+      "rest": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]\n\u001f",
+      "ok": false
+    },
+    {
+      "in": "seeded-c is behind.\n\n[confirm: rotate [redacted]]\n[next: check seeded-b]",
+      "posted": "seeded-c is behind.\n\n[confirm: rotate [redacted]]",
+      "summary": "",
+      "rest": "seeded-c is behind.\n\n[confirm: rotate [redacted]]",
+      "ok": false
+    },
+    {
+      "in": "[next: check seeded-b]\n[confirm: upgrade seeded-c to 1.33.4]",
+      "posted": "[next: check seeded-b]\n[confirm: upgrade seeded-c to 1.33.4]",
+      "summary": "upgrade seeded-c to 1.33.4",
+      "rest": "[next: check seeded-b]",
+      "ok": true
+    },
+    {
+      "in": "[next: check seeded-a]\n[confirm: upgrade seeded-c to 1.33.4]\n[next: check seeded-b]",
+      "posted": "[next: check seeded-a]\n[confirm: upgrade seeded-c to 1.33.4]",
+      "summary": "upgrade seeded-c to 1.33.4",
+      "rest": "[next: check seeded-a]",
+      "ok": true
+    },
+    {
+      "in": "[confirm: upgrade seeded-c to 1.33.4]\n[next: check seeded-b]",
+      "posted": "[confirm: upgrade seeded-c to 1.33.4]",
+      "summary": "",
+      "rest": "[confirm: upgrade seeded-c to 1.33.4]",
+      "ok": false
+    },
+    {
+      "in": "seeded-c is behind.\n\n[next: check seeded-b]",
+      "posted": "seeded-c is behind.",
+      "summary": "",
+      "rest": "seeded-c is behind.",
+      "ok": false
+    },
+    {
+      "in": "",
+      "posted": "",
+      "summary": "",
+      "rest": "",
+      "ok": false
     }
   ]
 }
