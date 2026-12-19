@@ -9051,6 +9051,44 @@ def _refuse_unshaped_session_id(session_id: str) -> None:
         )
 
 
+# The largest event payload the gate takes, in UTF-8 bytes of its JSON as the
+# row's gate record keeps it. The record also keeps the alert built from the
+# payload, which repeats its message, so a record stays within about twice this.
+# The store's chat-report bound, named here so the two can part later.
+GATE_MESSAGE_MAX_BYTES = CHAT_REPORT_MAX_BYTES
+# The deepest nesting of objects and lists the gate takes in an event's payload,
+# the payload itself counting as one. The watchers send at most four (a drift
+# record's owners, each owner's paths; an event's context labels are three), so
+# this leaves headroom, and stays far below the depth at which the record the
+# gate stores could not be read back when the row is handed on.
+GATE_PAYLOAD_MAX_DEPTH = 64
+
+
+def _gate_payload_depth(payload: Any) -> int:
+    """The deepest nesting of objects and lists in ``payload``, walked without recursion.
+
+    The payload itself counts as one; a scalar counts as none.
+    """
+    deepest = 0
+    stack = [(payload, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if isinstance(value, dict):
+            children = value.values()
+        elif isinstance(value, list):
+            children = value
+        else:
+            continue
+        deepest = max(deepest, depth)
+        stack.extend((child, depth + 1) for child in children)
+    return deepest
+
+
+def _gate_message_bytes(payload: Dict[str, Any]) -> int:
+    """UTF-8 bytes of the payload's JSON, as the gate's record keeps it."""
+    return len(json.dumps(payload).encode("utf-8"))
+
+
 def _parse_inject_body(request_data: Dict[str, Any]) -> Dict[str, Any]:
     """The inner payload of an inject body (`{"message": "<json>"}`), as `inject_message` reads it."""
     raw_message = request_data.get("message", "")
@@ -9443,6 +9481,10 @@ def triage_gate(
         raise HTTPException(status_code=400, detail="session_id is required")
     _refuse_unshaped_session_id(session_id)
     payload = _parse_inject_body(request_data)
+    if _gate_payload_depth(payload) > GATE_PAYLOAD_MAX_DEPTH:
+        raise HTTPException(status_code=400, detail=f"the event is nested deeper than {GATE_PAYLOAD_MAX_DEPTH}")
+    if _gate_message_bytes(payload) > GATE_MESSAGE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail=f"the event is over {GATE_MESSAGE_MAX_BYTES} bytes")
     kind = payload.get("kind")
     if kind not in (INJECT_KIND_EVENT, INJECT_KIND_DRIFT):
         raise HTTPException(status_code=400, detail=f"kind {kind!r} is not one the gate serves")

@@ -17670,6 +17670,73 @@ class TestTriageGate(unittest.TestCase):
         self.assertLessEqual(wait, session_kv_server.TRIAGE_GATE_BUDGET_S)
         self.assertGreaterEqual(wait, session_kv_server.TRIAGE_GATE_MIN_SEND_S)
 
+    def test_an_event_over_the_byte_cap_is_refused(self):
+        cap = session_kv_server.GATE_MESSAGE_MAX_BYTES
+        self.assertEqual(cap, session_kv_server.CHAT_REPORT_MAX_BYTES)
+        for unit in ("x", "é"):  # é is stored as six bytes (\u00e9)
+            with self.subTest(unit=unit):
+                base = self._event(message="")
+                room = cap - session_kv_server._gate_message_bytes(base)
+                width = len(json.dumps(unit)) - 2
+                fill = unit * (room // width) + "x" * (room % width)
+                at = self._event(name=base["name"], message=fill)
+                self.assertEqual(session_kv_server._gate_message_bytes(at), cap)
+                resp = self._gate(at)
+                self.assertEqual(resp.status_code, 200)
+                # The record keeps the payload and the alert that repeats its
+                # message: within about twice the cap.
+                with closing_db() as conn:
+                    record = conn.execute(
+                        "SELECT gate_record FROM intercepted_events WHERE id = ?", (int(resp.json()["ledger_row_id"]),)
+                    ).fetchone()[0]
+                self.assertLessEqual(len(record.encode("utf-8")), 2 * cap + 4096)
+                over = self._event(message=fill + "x")
+                resp = self._gate(over)
+                self.assertEqual(resp.status_code, 413)
+        # Measured as the record keeps it, not as sent: the same event at the cap,
+        # sent indented (more bytes on the wire), is still taken.
+        resp = self.client.post(
+            "/v1/triage-gate",
+            json={"session_id": f"k8s-evt-{uuid.uuid4().hex[:8]}", "message": json.dumps(at, indent=4)},
+            headers=self.HEADERS,
+        )
+        self.assertGreater(len(json.dumps(at, indent=4)), cap)
+        self.assertNotEqual(resp.status_code, 413)
+
+    @staticmethod
+    def _nested(depth):
+        """A value that brings a payload field to ``depth`` (the payload is one)."""
+        value = "leaf"
+        for level in range(depth - 1):
+            value = [value] if level % 2 else {"k": value}
+        return value
+
+    def test_an_event_nested_deeper_than_the_cap_is_refused(self):
+        cap = session_kv_server.GATE_PAYLOAD_MAX_DEPTH
+        at = self._event(extra=self._nested(cap))
+        self.assertEqual(session_kv_server._gate_payload_depth(at), cap)
+        self.assertEqual(self._gate(at).status_code, 200)
+        over = self._event(extra=self._nested(cap + 1))
+        self.assertEqual(session_kv_server._gate_payload_depth(over), cap + 1)
+        self.assertEqual(self._gate(over).status_code, 400)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_a_record_stored_at_the_depth_cap_is_handed_on_through_legacy(self):
+        """What the cap closes: a record the gate stored is read back when the row
+        is handed on, and its triage starts."""
+        payload = self._event(extra=self._nested(session_kv_server.GATE_PAYLOAD_MAX_DEPTH))
+        row = self._gate(payload).json()["ledger_row_id"]
+        self.assertEqual(self.client.post(f"/v1/triage-gate/{row}/legacy").status_code, 200)
+        self.assertEqual(len(self.pool.starts), 1)
+        self.assertEqual(self.pool.starts[0][1][0].payload["extra"], payload["extra"])
+
+    def test_the_watchers_payloads_are_well_inside_the_depth_cap(self):
+        event = self._event(context={"controller_ref": "ReplicaSet/api", "labels": {"app": "api"}})
+        drift = self._drift(owners=[{"manager": "kubectl", "paths": ["spec.replicas"]}])
+        self.assertEqual(session_kv_server._gate_payload_depth(event), 3)
+        self.assertEqual(session_kv_server._gate_payload_depth(drift), 4)
+        self.assertEqual(session_kv_server._gate_payload_depth("x"), 0)
+
     def test_a_route_not_there_within_the_bound_is_queued_and_posted_unbounded(self):
         """#10571: a bounded send that finds the gateway's route unavailable (a
         rollout) posted nothing; the gate queues it, and the unbounded walk posts

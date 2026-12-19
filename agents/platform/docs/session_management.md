@@ -238,6 +238,9 @@ A `session_id` here, and in the inject route's path, must be letters, digits, `.
 start with a letter or digit (`INJECT_SESSION_ID_RE`), and be at most 200 characters
 (`TRIAGE_GATE_SESSION_ID_MAX_CHARS`); any other id
 is answered `400`.
+It answers `413` for an event whose payload, as the row stores it, is over
+`GATE_MESSAGE_MAX_BYTES` (1 MiB) of UTF-8, and `400` for a payload nested deeper than
+`GATE_PAYLOAD_MAX_DEPTH` (64) objects and lists; the watchers send at most four.
 
 It runs the inject path's gates in the same order and writes the same ledger row. Then it posts the
 alert of an admitted event, and starts no triage. A `200` is a decision: `decision` (`allow`,
