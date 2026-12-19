@@ -167,9 +167,12 @@ func (e *GateError) Error() string {
 	return fmt.Sprintf("triage gate: status %d: %s", e.Status, e.Body)
 }
 
-// Permanent reports a request the store will refuse again as it stands (400):
-// the same event re-asked next sweep gets the same answer.
-func (e *GateError) Permanent() bool { return e.Status == http.StatusBadRequest }
+// Permanent reports a request the store will refuse again as it stands: a 400
+// (an input it rejects) or a 413 (a payload over its size bound). The same
+// event re-asked next sweep gets the same answer.
+func (e *GateError) Permanent() bool {
+	return e.Status == http.StatusBadRequest || e.Status == http.StatusRequestEntityTooLarge
+}
 
 // CountsAgainstStore reports whether the failure feeds a watcher's breaker: a
 // 429 or a 5xx that is not "still deciding". A 400 or a 401 says nothing

@@ -731,7 +731,7 @@ The prompt is built from this binary's payload alone.
 
 The gate call has a 10-second bound of its own rather than `perRecordInjectBudget`, because the
 store may spend 8 seconds posting the alert. A `5xx` or a transport fault is retried once with the
-same payload, so the store matches the retry to the first call's row by `insert_id`. A `400` and
+same payload, so the store matches the retry to the first call's row by `insert_id`. A `400`, a `413` and
 "still deciding" are not retried: a row the store has already admitted is started by its own
 15-minute expiry. The submission runs off the batch's goroutine and spends none of its join budget.
 A `404` or `405` from the route on the first attempt may mean the store was rolled back under a running

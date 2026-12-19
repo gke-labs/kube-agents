@@ -229,6 +229,7 @@ func TestGateAnswersAndErrors(t *testing.T) {
 		{name: "allow with no session", store: &fakeStore{gateReply: `{"decision":"allow","ledger_row_id":"1"}`}, other: true},
 		{name: "allow with no row", store: &fakeStore{gateReply: `{"decision":"allow","session_id":"evt-abc123"}`}, other: true},
 		{name: "bad request", store: &fakeStore{status: 400, gateReply: `{"detail":"count"}`}, permanent: true},
+		{name: "payload too large", store: &fakeStore{status: 413, gateReply: `{"detail":"too large"}`}, permanent: true},
 		{name: "deciding", store: &fakeStore{status: 503, gateReply: `{"detail":{"reason":"deciding"}}`, header: http.Header{"Retry-After": {"30"}}}, deciding: true},
 		{name: "failed", store: &fakeStore{status: 503, gateReply: `{"detail":{"reason":"failed"}}`}, counts: true},
 		{name: "rate limited", store: &fakeStore{status: 429}, counts: true},
