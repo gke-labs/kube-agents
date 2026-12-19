@@ -4285,6 +4285,7 @@ def _inject_infrastructure(
     timeout: float,
     timed_out: bool,
     stop_pending: bool,
+    stopped_in_chain: bool = False,
 ) -> AgentResult | None:
     """The infrastructure result for an exchange nothing graded can come
     from, or ``None`` for one whose answer is graded. Run after
@@ -4382,12 +4383,16 @@ def _inject_infrastructure(
         )
 
     infrastructure = exchange.fold.infrastructure_terminal
-    if infrastructure and not timed_out:
+    stopped_in_queue = stopped_in_chain and exchange.fold.reason_token == inject.REASON_CANCELED_BEFORE_START
+    if infrastructure and not timed_out and not stopped_in_queue:
         # The executor's own failure around the task, not the persona's:
         # the terminal's reason names the bridge or the worker adapter
         # breaking, or the executor refusing the submission. A canceled
         # terminal after this harness's own cancel is excluded -- that is
-        # the graded timeout, whatever the bridge's reason says.
+        # the graded timeout, whatever the bridge's reason says. So is a
+        # task the bridge dropped from its queue after the door took this
+        # harness's stop for the chain: the stop ended it, and the stop
+        # hook grades what the stop left.
         return _infra_failure(
             f"task {exchange.task_id} ended {exchange.fold.terminal}: {infrastructure} "
             f"(reason: {exchange.fold.terminal_reason or 'none given'})"
@@ -7621,7 +7626,9 @@ class KubeAgentsHarness(AgentHarness):
 
         timed_out, stop_pending = _bound_stray(task, exchange)
 
-        infrastructure = _inject_infrastructure(task, exchange, timeout, timed_out, stop_pending)
+        infrastructure = _inject_infrastructure(
+            task, exchange, timeout, timed_out, stop_pending, stopped_in_chain=bool(chain_sent and chain_sent[0][0])
+        )
         if infrastructure is not None:
             # The planted-report run cleans up by the conversation's session,
             # which a fresh infrastructure result would otherwise drop.

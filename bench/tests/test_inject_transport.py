@@ -5616,12 +5616,15 @@ CHAIN_CONTEXT = "a2a-ctx-chain"
 def run_chain_stopped_ask(
     stub: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, *, route: str, reads: list[Any],
     finish_after: float | None = None, poll_cap: float = 0.05, door_takes_stop: bool = True,
+    stop_reason: str = "", results: list[Any] | None = None,
 ) -> tuple[list[Any], list[bool], list[str]]:
     """Run STOPPED_ASK against a task that runs until a stop cancels it (or,
     ``finish_after`` seconds in, completes), on a door that reports ``route``. ``reads`` are the board reads in order (the
     last repeats); once they run out on a door that sends no stop mid-chain,
     the task completes. Returns what the stop seam was handed, per stop sent
-    whether the opening task was still running, and the sessions read."""
+    whether the opening task was still running, and the sessions read. A stop
+    that lands on a running task cancels it with ``stop_reason``; ``results``
+    takes the run's result."""
     stub.entries = running_transcript(stub.task_id)
     if finish_after is not None:
         done = completed_transcript(stub.task_id, "filed a card")
@@ -5642,6 +5645,12 @@ def run_chain_stopped_ask(
         if got is FINISH:
             stub.entries = completed_transcript(stub.task_id, "opened the pull request")
             return None
+        if got is DROPPED:
+            stub.entries = stub.entries + [
+                entry(len(stub.entries) + 1, inject.ENTRY_TERMINAL, taskId=stub.task_id, state="canceled",
+                      source=inject.TERMINAL_SOURCE_EXECUTOR, reason=QUEUE_CANCEL_REASON),
+            ]
+            return None
         return got
 
     def submit(self: Any) -> str:
@@ -5655,7 +5664,7 @@ def run_chain_stopped_ask(
             if running:
                 stub.entries = stub.entries + [
                     entry(len(stub.entries) + 1, inject.ENTRY_TERMINAL, taskId=stub.task_id, state="canceled",
-                          source=inject.TERMINAL_SOURCE_EXECUTOR),
+                          source=inject.TERMINAL_SOURCE_EXECUTOR, reason=stop_reason),
                 ]
         return real_submit(self)
 
@@ -5667,12 +5676,18 @@ def run_chain_stopped_ask(
         answers.append(send_stop())
 
     monkeypatch.setattr(KubeAgentsHarness, "_stop_after_first_card", seam)
-    KubeAgentsHarness().run(STOPPED_ASK)
+    result = KubeAgentsHarness().run(STOPPED_ASK)
+    if results is not None:
+        results.append(result)
     return answers, running_at_stop, sessions
 
 
 # A board read that ends the opening task instead of answering.
 FINISH = object()
+# A board read during which the bridge drops the opening task from its queue.
+DROPPED = object()
+# The reason line the bridge writes for a task it drops from its queue.
+QUEUE_CANCEL_REASON = f"reason: {inject.REASON_CANCELED_BEFORE_START}"
 
 
 def _board(card_ids: list[str], *, found: bool = True) -> Any:
@@ -5693,6 +5708,35 @@ def test_on_the_session_door_the_stop_goes_while_the_chain_runs_once_a_card_show
     assert [s["text"] for s in stub_gateway.submissions].count(stop_hook.STOP_WORD) == 1
     assert answers[0][0] is True
     assert len(sessions) == 2 and set(sessions) == {harness.board.api_session_id(CHAIN_CONTEXT)}
+
+
+def test_a_chain_stop_that_drops_a_queued_task_is_left_to_the_stop_hook_to_grade(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bridge answers the stop for a task still in its queue with
+    canceled-before-start. After this harness's own stop that is the stop's
+    doing, and the hook that reads the board still decides the run."""
+    results: list[Any] = []
+    answers, running_at_stop, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board(["t_1"])],
+        stop_reason=QUEUE_CANCEL_REASON, results=results,
+    )
+
+    assert running_at_stop == [True]
+    assert answers == [(True, answers[0][1])]
+    assert not any(harness.INFRA_FAILURE_MARKER in e for e in results[0].errors)
+
+
+def test_a_queued_task_dropped_with_no_chain_stop_sent_stays_infrastructure(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results: list[Any] = []
+    answers, running_at_stop, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board([]), DROPPED], results=results,
+    )
+
+    assert running_at_stop == [] and answers == []
+    assert any(harness.INFRA_FAILURE_MARKER in e for e in results[0].errors)
 
 
 @pytest.mark.parametrize("unseen", [None, _board([], found=False), _board([])])
