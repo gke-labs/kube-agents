@@ -5476,8 +5476,10 @@ _UPGRADE_READINESS_WATCH_PROJECT_QUERY_RE = re.compile(
     + UPGRADE_READINESS_WATCH_PROJECT_RE.pattern
     + ")"
 )
-# A GKE location (a zone or a region), as a listed cluster's must be to be read.
-UPGRADE_READINESS_WATCH_LOCATION_RE = re.compile(r"[a-z]+-[a-z]+[0-9]+(?:-[a-z])?")
+# A GKE location (a region, or a zone: the region and a suffix of letters and
+# digits, `-a` or an AI zone's `-ai1a`), as a listed cluster's must be to be
+# read. No second `-` after the suffix, so it can't spell a flag.
+UPGRADE_READINESS_WATCH_LOCATION_RE = re.compile(r"[a-z]+-[a-z]+[0-9]+(?:-[a-z][a-z0-9]*)?")
 # The resolved scope the scope publisher writes: a ConfigMap named for the
 # PlatformAgent, and its one key.
 UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_SUFFIX = "-resolved-scope"
@@ -5659,7 +5661,7 @@ def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any]) -> tuple
             # Built for another declaration, as the gateway's and the fleet
             # scope's readers check it: its rows stand (as the watch keeps
             # them), and the answer says they may be out of date.
-            if scope_file and document.get("memberHash") != upgrade_readiness_watch_member_hash(scope_file):
+            if scope_file and document.get("memberHash") != declaration.member_hash:
                 members_gap = members_gap or UPGRADE_READINESS_WATCH_MEMBERS_STALE
             for row in rows:
                 project = row.get("id") if isinstance(row, dict) else None
@@ -5684,19 +5686,6 @@ def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any]) -> tuple
     return projects, not_checked, members_gap
 
 
-def upgrade_readiness_watch_member_hash(scope_file: str) -> str:
-    """The memberHash the scope publisher writes for the mounted scope.json (scope_policy.member_hash).
-
-    scope_policy's, not the publisher's: the publisher imports the reconcile,
-    which the credential-proxy image does not ship.
-    """
-    try:
-        declared = json.loads(Path(scope_file).read_bytes())
-    except (OSError, ValueError) as exc:
-        raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED) from exc
-    return scope_policy.member_hash(declared if isinstance(declared, dict) else {})
-
-
 def read_one_platform_agent(ns: str, read: Callable[..., Any]) -> dict:
     """The install's PlatformAgent in ``ns`` (one per cluster; the first listed)."""
     listed = read(["kubectl", "get", "platformagents.kubeagents.x-k8s.io", "-n", ns, "-o", "json"])
@@ -5719,9 +5708,13 @@ def upgrade_readiness_watch_answer(route: str, project: str | None, ns: str, rea
         if project not in projects:
             raise UpgradeReadinessWatchProjectRefused(project)
         listed = read(["gcloud", "container", "clusters", "list", f"--project={project}", "--format=json"])
+        # A list that isn't one (no output, an object) is a failed read, never a
+        # project with no clusters: gcloud prints [] for that.
+        if not isinstance(listed, list):
+            raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
         clusters = [
             sa_role_watch_cut(cluster, UPGRADE_READINESS_WATCH_CLUSTER_FIELDS)
-            for cluster in (listed if isinstance(listed, list) else [])
+            for cluster in listed
             if isinstance(cluster, dict)
         ]
         locations: dict[str, Any] = {}

@@ -421,6 +421,27 @@ class TheProjects(unittest.TestCase):
             body = self.projects(resolved_scope=resolved(["mem-a"], state="partial"))
             self.assertEqual(cp.UPGRADE_READINESS_WATCH_MEMBERS_NOT_OK, body["membersNotRead"])
 
+    def test_scope_json_is_read_once_per_call(self):
+        # The exclusions and the stale check come from one read of scope.json, so a
+        # mount updated between them can't split the answer across revisions.
+        declared = {"folders": ["123"], "projects": ["dec-a"]}
+        reads = []
+        real = Path.read_bytes
+
+        def counting(path):
+            if path.name == "scope.json":
+                reads.append(str(path))
+            return real(path)
+
+        with scope_file(declared), mock.patch.object(Path, "read_bytes", counting):
+            body = self.projects(resolved_scope=resolved(["mem-a"], declared=declared))
+        self.assertEqual(1, len(reads), reads)
+        self.assertIsNone(body["membersNotRead"])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scope.json"
+            path.write_text(json.dumps(declared), encoding="utf-8")
+            self.assertEqual(scope_publisher.member_hash(declared), cp.scope_policy.load_declaration(str(path)).member_hash)
+
     def test_no_resolved_scope_where_the_scope_names_more_than_projects_says_so(self):
         for key, value in (("folders", ["123"]), ("organizations", ["456"])):
             with self.subTest(source=key), scope_file({key: value, "projects": ["dec-a"]}):
@@ -512,6 +533,26 @@ class TheVersions(unittest.TestCase):
                     self.assertEqual(403, status)
                     self.assertEqual(cp.RULE_UPGRADE_READINESS_WATCH_PROJECT, body["rule"])
         self.assertEqual([], [argv for argv, _ in executor.calls if argv[0] == "gcloud"])
+
+    def test_a_cluster_list_that_is_no_list_is_a_failed_read(self):
+        listing = ("gcloud", "container", "clusters", "list", f"--project={MANAGEMENT}", "--format=json")
+        for answer in (None, {}, {"clusters": []}, "x"):
+            with self.subTest(answer=answer):
+                rows = table()
+                rows[listing] = answer
+                executor = FakeExecutor(rows)
+                status, body = serve(tick(), "GET", versions(MANAGEMENT), executor)
+                self.assertEqual((502, {"error": cp.SA_ROLE_WATCH_READ_FAILED}), (status, body))
+                self.assertEqual([], [argv for argv, _ in executor.calls if argv[2] == "get-server-config"])
+        # An empty list is a project with no clusters, and reads as one.
+        status, body = serve(tick(), "GET", versions(MANAGEMENT), FakeExecutor(table(clusters={MANAGEMENT: []})))
+        self.assertEqual((200, [], {}), (status, body["clusters"], body["locations"]))
+
+    def test_an_ai_zone_is_read(self):
+        executor = FakeExecutor(table(clusters={MANAGEMENT: [cluster("tpu-1", "us-central1-ai1a")]}))
+        status, body = serve(tick(), "GET", versions(MANAGEMENT), executor)
+        self.assertEqual(200, status, body)
+        self.assertEqual(SERVER_CONFIG, body["locations"]["us-central1-ai1a"])
 
     def test_a_member_project_is_read(self):
         executor = FakeExecutor(table(resolved_scope=resolved(["mem-a"]), clusters={MANAGEMENT: [], "mem-a": [cluster("m1", "europe-west1")]}))
@@ -614,6 +655,7 @@ class TheReader(unittest.TestCase):
         ["gcloud", "container", "clusters", "list", "--project=example.com:proj", "--format=json"],
         ["gcloud", "container", "get-server-config", "--location=us-east4", "--project=mgmt-proj", "--format=json"],
         ["gcloud", "container", "get-server-config", "--location=us-east4-a", "--project=mgmt-proj", "--format=json"],
+        ["gcloud", "container", "get-server-config", "--location=us-central1-ai1a", "--project=mgmt-proj", "--format=json"],
     )
 
     def test_the_reader_runs_the_pinned_argvs(self):
@@ -646,6 +688,8 @@ class TheReader(unittest.TestCase):
             ["gcloud", "container", "clusters", "describe", "c1", "--project=mgmt-proj", "--format=json"],
             ["gcloud", "container", "clusters", "get-credentials", "c1", "--project=mgmt-proj", "--format=json"],
             ["gcloud", "container", "get-server-config", "--location=US-EAST4", "--project=mgmt-proj", "--format=json"],
+            ["gcloud", "container", "get-server-config", "--location=us-east4-a-b", "--project=mgmt-proj", "--format=json"],
+            ["gcloud", "container", "get-server-config", "--location=us-east4--project=x", "--project=mgmt-proj", "--format=json"],
             ["gcloud", "container", "get-server-config", "--project=mgmt-proj", "--location=us-east4", "--format=json"],
             ["gcloud", "projects", "get-iam-policy", "mgmt-proj", "--format=json"],
         ):
@@ -729,10 +773,8 @@ class TheHandler(unittest.TestCase):
         self.assertEqual([(503, {"error": cp.SA_ROLE_WATCH_NO_NAMESPACE})], replies)
 
     def test_do_get_dispatches_the_prefix(self):
-        handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
-        called = []
-        handler._handle_upgrade_readiness_watch = lambda: called.append("ur")
-        handler._handle_sa_role_watch = lambda: called.append("sa")
+        # A source check: do_GET hands the prefix to the watch's handler, which the
+        # tests above drive directly.
         source = Path(cp.__file__).read_text(encoding="utf-8")
         self.assertIn(
             "        if self.path.startswith(UPGRADE_READINESS_WATCH_PREFIX):\n            self._handle_upgrade_readiness_watch()\n            return\n",

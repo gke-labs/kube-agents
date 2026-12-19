@@ -183,6 +183,10 @@ class Declaration(NamedTuple):
     metrics_scopes: frozenset[str]
     projects: frozenset[str] = frozenset()
     exclude_projects: tuple[str, ...] = ()
+    # The resolved scope's memberHash for this declaration (member_hash), from
+    # the same parse, so a reader compares a document against the revision it
+    # filtered with.
+    member_hash: str = ""
 
 
 def _string_set(document: dict[str, Any], key: str, label: str | None = None) -> frozenset[str]:
@@ -279,6 +283,7 @@ def load_declaration(path: str) -> Declaration:
         metrics_scopes=_string_set(document, DECLARATION_METRICS_SCOPES),
         projects=_string_set(document, DECLARATION_PROJECTS),
         exclude_projects=_exclude_projects(document),
+        member_hash=member_hash(document),
     )
 
 
