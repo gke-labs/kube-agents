@@ -15,6 +15,7 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -73,8 +74,15 @@ const (
 	managedRepoRemovedManyFmt = "Removed %d repositories from the pull-request list (%s) because spec.integration.repositories declares them read-only (role: context). " +
 		"An entry added to the list by hand for such a repository is removed again each time. " +
 		"To allow pull requests there, set the repository's role to managed in spec.integration.repositories."
-	// emptyRepoList is what a list holds once its last entry is removed.
-	emptyRepoList = "[]"
+	// repoListStart, repoListSeparator and repoListEnd write a list from its
+	// elements.
+	repoListStart     = "["
+	repoListSeparator = ","
+	repoListEnd       = "]"
+	// repoEntryTypeField and repoEntryURLField are the keys of an entry, as
+	// ManagedRepoEntry's JSON tags and the broker's parser name them.
+	repoEntryTypeField = "type"
+	repoEntryURLField  = "url"
 )
 
 // sameRepoToTheBroker reports whether a stored entry and a declared one name
@@ -107,14 +115,65 @@ func namesAnyRepo(stored agentv1alpha1.ManagedRepoEntry, declared []agentv1alpha
 	return false
 }
 
+// repoElementReadings is the entry one element of a stored list is to each of
+// its two readers, with the type and the url trimmed as that reader trims
+// them. The operator's own parser (parseManagedRepoEntriesAt, which the add
+// path and the minter policy sync read) matches a key in any letter case.
+// The broker's _parse_repos_json reads the keys `type` and `url` exactly, and
+// the last one where a key is written twice. A reader that finds no type or
+// no url has no entry, and an element neither reads is not an entry.
+//
+// The broker turns a type or a url that is not a string into text
+// (`str(5)`, `str(["..."])`). That text is a type no forge has, or a url that
+// names no repository: a number, `True`, `None`, or text in `[...]` or
+// `{...}`, whose last path segment holds the closing bracket. So such an
+// element grants no write, and has no reading here.
+func repoElementReadings(item []byte) []agentv1alpha1.ManagedRepoEntry {
+	var readings []agentv1alpha1.ManagedRepoEntry
+	var entry agentv1alpha1.ManagedRepoEntry
+	if err := json.Unmarshal(item, &entry); err == nil {
+		if kind, url := strings.TrimSpace(entry.Type), strings.TrimSpace(entry.URL); kind != "" && url != "" {
+			readings = append(readings, agentv1alpha1.ManagedRepoEntry{Type: kind, URL: url})
+		}
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(item, &fields); err != nil {
+		return readings
+	}
+	var kind, url string
+	for field, into := range map[string]*string{repoEntryTypeField: &kind, repoEntryURLField: &url} {
+		value, written := fields[field]
+		if !written {
+			return readings
+		}
+		// JSON's null leaves the string empty, and the broker's "None" is no
+		// forge and no repository.
+		if err := json.Unmarshal(value, into); err != nil {
+			return readings
+		}
+	}
+	if kind, url = brokerTrimSpace(kind), brokerTrimSpace(url); kind != "" && url != "" {
+		readings = append(readings, agentv1alpha1.ManagedRepoEntry{Type: kind, URL: url})
+	}
+	return readings
+}
+
 // managedReposWithoutDeclaredContext is the stored managed_repos value with
 // every entry removed whose repository the seed (the data of
 // buildGitopsStateConfigMap) declares with role context, and the positions
-// the removed entries had in the stored list. The entries that stay keep their content and their order;
-// encoding/json only compacts their whitespace. An entry the seed also
-// declares as gitops or managed stays, so two declarations of one repository
-// never add and remove it in turn. A list that does not parse, on either
-// side, is left as it is, as the add path leaves it.
+// the removed entries had in the stored list, counting every element. An
+// entry the seed also declares as gitops or managed stays, so two
+// declarations of one repository never add and remove it in turn.
+//
+// The stored list is read element by element, as the credential broker's
+// _parse_repos_json reads it (agents/platform/scripts/gitops_workspace.py):
+// an element that is not an entry does not hold the removal of an entry
+// beside it, and an element is removed when either of its readers
+// (repoElementReadings) reads it as such a repository. The elements that
+// stay keep their order and are written back byte for byte; only the
+// whitespace around the list and between its elements goes. A stored value
+// that is not a JSON list, and a seed list that does not parse, leave the
+// value as it is.
 func managedReposWithoutDeclaredContext(stored string, seed map[string]string) (string, []int) {
 	if !declaredContextLeavesManagedRepos || strings.TrimSpace(stored) == "" {
 		return stored, nil
@@ -127,42 +186,38 @@ func managedReposWithoutDeclaredContext(stored string, seed map[string]string) (
 	if err != nil {
 		return stored, nil
 	}
-	if _, err := parseManagedRepoEntries(stored); err != nil {
-		return stored, nil
-	}
+	// Trimmed as the broker trims it, which is more than
+	// parseManagedRepoEntriesAt trims: a value the broker reads as a list is
+	// not refused here for its padding. A value that is not a list fails
+	// here, or, as JSON's null, has no element to remove.
 	var raw []json.RawMessage
-	if err := json.Unmarshal([]byte(stored), &raw); err != nil {
+	if err := json.Unmarshal([]byte(brokerTrimSpace(stored)), &raw); err != nil {
 		return stored, nil
 	}
 	githubHost := seed[gitopsStateGitHubHostKey]
 	var removed []int
-	kept := make([]json.RawMessage, 0, len(raw))
+	kept := make([][]byte, 0, len(raw))
 	for position, item := range raw {
-		var entry agentv1alpha1.ManagedRepoEntry
-		// An element that is not an entry is kept: the operator does not
-		// rewrite what it does not understand.
-		if err := json.Unmarshal(item, &entry); err == nil {
-			trimmed := agentv1alpha1.ManagedRepoEntry{Type: strings.TrimSpace(entry.Type), URL: strings.TrimSpace(entry.URL)}
-			if trimmed.Type != "" && trimmed.URL != "" &&
-				namesAnyRepo(trimmed, declaredContext, githubHost) && !namesAnyRepo(trimmed, declaredManaged, githubHost) {
-				removed = append(removed, position)
-				continue
+		declaredContextOnly := false
+		for _, entry := range repoElementReadings(item) {
+			if namesAnyRepo(entry, declaredContext, githubHost) && !namesAnyRepo(entry, declaredManaged, githubHost) {
+				declaredContextOnly = true
 			}
 		}
+		if declaredContextOnly {
+			removed = append(removed, position)
+			continue
+		}
+		// An element that is not an entry is kept: the operator does not
+		// rewrite what it does not understand.
 		kept = append(kept, item)
 	}
 	if len(removed) == 0 {
 		return stored, nil
 	}
-	out := emptyRepoList
-	if len(kept) > 0 {
-		encoded, err := json.Marshal(kept)
-		if err != nil {
-			return stored, nil
-		}
-		out = string(encoded)
-	}
-	return out, removed
+	// Joined, not marshalled: json.Marshal would respell an element, escaping
+	// `&`, `<` and `>` and dropping its whitespace.
+	return repoListStart + string(bytes.Join(kept, []byte(repoListSeparator))) + repoListEnd, removed
 }
 
 // managedReposPruned is what the reconcile writes for managed_repos and what
