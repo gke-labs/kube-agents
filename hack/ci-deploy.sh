@@ -3978,7 +3978,7 @@ for ((attempt = 1; attempt <= CONNECTIVITY_ATTEMPTS; attempt++)); do
     # listener (or "localhost" resolving to another address) would get the
     # token, so the address is explicit everywhere.
     if kill -0 "${PF_PID}" 2>/dev/null \
-      && tail -n +"$((PF_LOG_FROM + 1))" "${CONNECTIVITY_PF_LOG}" | grep -qF "Forwarding from 127.0.0.1:${CONNECTIVITY_LOCAL_PORT} " \
+      && grep -qF "Forwarding from 127.0.0.1:${CONNECTIVITY_LOCAL_PORT} " <<<"$(tail -n +"$((PF_LOG_FROM + 1))" "${CONNECTIVITY_PF_LOG}")" \
       && nc -z 127.0.0.1 "${CONNECTIVITY_LOCAL_PORT}" 2>/dev/null; then
       PF_UP="true"
       break
