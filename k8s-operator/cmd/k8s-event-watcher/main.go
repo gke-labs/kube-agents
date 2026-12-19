@@ -1328,14 +1328,15 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 			d.gateFailed(ev, sid, err)
 			return
 		}
-		// A replayed allow names the pending row's session, which is the
-		// incident's from here on: its follow-ups go where its alert went.
-		if ans.Decision == triagesubmit.DecisionAllow && ans.SessionID != sid && opened {
-			d.dedup.BindSession(ev.Key, ev.Message, ans.SessionID)
-			sid = ans.SessionID
-			// opened stays true: this is the incident's one triage, and the
-			// gate call that left the row pending rolled its entry back
-			// without counting it.
+		if ans.Decision == triagesubmit.DecisionAllow {
+			// A replayed allow names the pending row's session, which is the
+			// incident's from here on: its follow-ups go where its alert went.
+			if ans.SessionID != sid {
+				d.dedup.BindSession(ev.Key, ev.Message, ans.SessionID)
+				sid = ans.SessionID
+			}
+			// triageSessions counts each row once (countsTriage).
+			opened = d.triage.countsTriage(ans)
 		}
 		// The gate's folded, filtered and suppressed are /inject's statuses
 		// and take their branches below; an allow takes the delivered tail,

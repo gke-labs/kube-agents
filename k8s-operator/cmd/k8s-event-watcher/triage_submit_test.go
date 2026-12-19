@@ -404,4 +404,34 @@ func TestSharedModeKeepsInject(t *testing.T) {
 	if store.count(isGate) != 0 || store.count(isInject) != 2 || bus.n() != 0 {
 		t.Errorf("calls %v, %d submits; shared mode must keep /inject", store.calls, bus.n())
 	}
+	if n := store.count(func(p string) bool { return p == "/healthz" }); n != 0 {
+		t.Errorf("shared mode asked /healthz %d times; it never takes the gate", n)
+	}
+}
+
+func TestASiblingPodsReplayIsNotCountedTwice(t *testing.T) {
+	// Two pods of one workload: the store's replay fingerprint names the
+	// workload, so the second pod's gate call gets the first pod's pending row.
+	store := &gateStore{features: []string{triagesubmit.GateFeature}}
+	store.gate = func() (int, string) {
+		return 200, `{"decision":"allow","ledger_row_id":"5","session_id":"k8s-evt-b","alert":{"status":"posted"}}`
+	}
+	bus := &replyBus{reply: `{"taskId":"t-5"}`}
+	d := newGateDispatcher(t, store, bus, "")
+	first, second := crashEvent("u1"), crashEvent("u2")
+	d.Dispatch(context.Background(), first)
+	d.Dispatch(context.Background(), second)
+	if got := testutil.ToFloat64(d.metrics.triageSessions.WithLabelValues(first.Cluster, first.Project, first.Location)); got != 1 {
+		t.Errorf("triage sessions %v for one ledger row, want 1", got)
+	}
+}
+
+func TestRowSetDropsTheOldestPastItsCap(t *testing.T) {
+	r := newRowSet(2)
+	if !r.first(1) || !r.first(2) || r.first(1) {
+		t.Fatal("first sightings")
+	}
+	if !r.first(3) || !r.first(1) {
+		t.Error("row 1 should have been dropped when row 3 arrived")
+	}
 }

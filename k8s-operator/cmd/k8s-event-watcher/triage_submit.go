@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/triagesubmit"
@@ -51,6 +52,55 @@ type triageRoute struct {
 	// start runs a flow; nil is a goroutine. Tests run it inline.
 	start func(func())
 	now   func() time.Time
+	// counted holds the ledger rows this process has counted a triage for.
+	counted *rowSet
+}
+
+// countedRowsCap bounds the rows a route remembers counting. A row stays
+// replayable for at most the store's 15-minute gate expiry, far fewer
+// allows than this on any install.
+const countedRowsCap = 4096
+
+// rowSet is a bounded set of ledger rows, oldest dropped first.
+type rowSet struct {
+	mu    sync.Mutex
+	seen  map[int64]struct{}
+	order []int64
+	cap   int
+}
+
+func newRowSet(capacity int) *rowSet {
+	return &rowSet{seen: map[int64]struct{}{}, cap: capacity}
+}
+
+// first adds row and reports whether it was not already there.
+func (r *rowSet) first(row int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.seen[row]; ok {
+		return false
+	}
+	if len(r.order) >= r.cap {
+		delete(r.seen, r.order[0])
+		r.order = r.order[1:]
+	}
+	r.seen[row] = struct{}{}
+	r.order = append(r.order, row)
+	return true
+}
+
+// countsTriage reports whether an allow is a triage this process has not
+// counted yet. The store replays a pending row's allow to any gate call with
+// the same fingerprint, which names the workload rather than the pod, so a
+// replay can be another pod's row this process already counted, or a row
+// whose own gate call rolled back uncounted. Counting by row tells them
+// apart. An allow without a readable row (Gate refuses one) counts.
+func (t *triageRoute) countsTriage(ans triagesubmit.Answer) bool {
+	row, err := triagesubmit.ParseRowID(ans.LedgerRowID)
+	if err != nil {
+		return true
+	}
+	return t.counted.first(row)
 }
 
 // newTriageRoute reads the submit path's environment. A nil route and nil
@@ -67,6 +117,7 @@ func newTriageRoute(getenv func(string) string, inj *injector) (*triageRoute, er
 		flow:     triagesubmit.NewFlow(cfg, gate, triageBusName),
 		features: inj.Features,
 		prompt:   eventPrompt,
+		counted:  newRowSet(countedRowsCap),
 	}, nil
 }
 

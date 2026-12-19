@@ -140,7 +140,7 @@ func (h *driftInjectHandler) handleGate(ctx context.Context, event DriftEvent) b
 // so the daemon is verified for the drift kind, and the store no longer lists
 // the gate. A failed read leaves what was last verified in place, so later
 // records keep the gate and fail closed rather than go to an unverified
-// daemon. Only a first attempt's 404 falls back: after a 5xx the store may
+// daemon. Only a first attempt's 404 or 405 falls back: after a 5xx the store may
 // have admitted the row, and /inject would alert for it a second time.
 func (h *driftInjectHandler) gateGone(ctx context.Context) bool {
 	if err := h.inject.VerifyKindSupported(ctx, injectKindDrift); err != nil {
