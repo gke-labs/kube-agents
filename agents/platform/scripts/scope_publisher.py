@@ -132,8 +132,8 @@ CLUSTERS_DATA_KEY = "scope-clusters.json.gz"
 # it, so 700 KiB of gzip is conservative on purpose: room for the object's metadata and a
 # margin under the limit. Measured on synthetic listings: about 22 bytes of gzip per cluster
 # at one cluster per project, about 13 at three, so about 30,000 or 55,000 clusters (#9662).
-# Each entry's `complete: true` (#10388) adds 16 bytes uncompressed, and about 0.1 byte of gzip
-# a project, measured the same way; the budget stands. Don't raise it to 1 MiB.
+# Each entry's `complete: true` (#10388) adds 16 bytes uncompressed, and well under a byte of
+# gzip a project, since it repeats on every entry; the budget stands. Don't raise it to 1 MiB.
 LISTING_BUDGET = 700 * 1024
 # The most uncompressed JSON a listing may carry: the A2A gateway inflates no more than this
 # (scopeClustersMaxBytes in a2a/gateway/resolved_scope.go), so a listing past it would read

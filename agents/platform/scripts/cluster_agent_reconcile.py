@@ -790,14 +790,16 @@ def _list_project(project: str, timeout: float = LIST_TIMEOUT_SECONDS) -> tuple[
     an empty list and is indistinguishable from "this project has no clusters".
 
     (None, outcome) means the list could not be read; ([], "ok") means the project
-    genuinely has no clusters. A read answers a `ClusterListing`, whose `missing_locations`
-    names the locations gcloud's stderr said did not respond on an exit 0 (#10388): the
-    clusters it lists are real, and a cluster in a silent location is simply not on it. The caller degrades identically either way — PRUNE
+    genuinely has no clusters. The caller degrades identically either way — PRUNE
     reads this list only as proof that a cluster exists, and deletes only on a
     NotFound from the cluster's own lookup (`_read_get` through the relay,
     `_cluster_exists` on the gcloud fallback), so a bad list can never delete anything — but
     the outcome is what tells the bootstrap gate, and the snapshot,
     which projects the roster it is about to read actually covers.
+
+    A read answers a `ClusterListing`, whose `missing_locations` names the locations
+    gcloud's stderr said did not respond on an exit 0 (#10388): the clusters it lists are
+    real, and a cluster in a silent location is simply not on it.
     """
     try:
         r = _run(

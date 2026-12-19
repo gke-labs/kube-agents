@@ -404,7 +404,7 @@ A failed source carries its members' rows forward with their outcome and `confir
 fields the gateway does not read carry the rest of what the reconcile's own snapshot carries: the
 number-to-ID memo and the members counted against the cap that have no row. A third field,
 `clusters` (added 11/11, #5621), keeps what each member's probe listed,
-`{"<project>": {"at": <when>, "clusters": [[location, name], ...]}}`. Its readers are the agent's
+`{"<project>": {"at": <when>, "clusters": [[location, name], ...], "complete": <bool>, "missingLocations"?: [location, ...]}}`. Its readers are the agent's
 helper scripts (`fleet_scope_targets.list_scope_clusters`;
 [`scheduling-on-profiles.md`](scheduling-on-profiles.md), section 8) and the A2A gateway's
 `scopeClusters` page for a delegating profile task
