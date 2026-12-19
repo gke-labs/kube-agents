@@ -290,10 +290,18 @@ var (
 		Name: "kubeagents_schedule_skips_total",
 		Help: "Scheduled slots that did not run, by reason.",
 	}, []string{"schedule", "reason"})
+	// agentScheduleDeliveriesTotal counts each run's report delivery once,
+	// when the gateway's answer is final (recordDelivery), by delivery and,
+	// beside post_failed and post_unknown, the gateway's reason token. It is
+	// the alerting hook beside the ChatDeliveryHealthy condition (#5622).
+	agentScheduleDeliveriesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "kubeagents_schedule_deliveries_total",
+		Help: "Scheduled runs' report deliveries once final, by delivery (posted, post_failed, post_unknown, silent, local, stored_no_home, no_delivery) and, for post_failed and post_unknown, the gateway's reason token.",
+	}, []string{"schedule", "delivery", "reason"})
 )
 
 func init() {
-	metrics.Registry.MustRegister(agentScheduleRunsTotal, agentScheduleSkipsTotal)
+	metrics.Registry.MustRegister(agentScheduleRunsTotal, agentScheduleSkipsTotal, agentScheduleDeliveriesTotal)
 }
 
 // schedulePass is one Reconcile's state: the metrics it counted, which go
@@ -747,7 +755,7 @@ func (r *AgentScheduleReconciler) fire(ctx context.Context, sched *agentv1alpha1
 	// delivered? Asked before the run in flight is tracked, so a run that
 	// ends on this pass, whose answer was just read, isn't asked again until
 	// the next one.
-	r.trackDeliveries(ctx, sched, now)
+	r.trackDeliveries(ctx, sched, now, pass)
 	// 1b. A run in flight: did it end, or vanish, or outlive its deadline?
 	if st.ActiveTaskID != "" {
 		r.trackActive(ctx, sched, now, pass)
@@ -898,7 +906,7 @@ func (r *AgentScheduleReconciler) trackActive(ctx context.Context, sched *agentv
 	case state.Found && state.Terminal:
 		taskID := st.ActiveTaskID
 		r.settle(pass, sched, state.Outcome, state.Reason, state.CompletedAt)
-		recordDelivery(st, taskID, state.Delivery, state.DeliveryReason)
+		countDelivery(pass, sched, recordDelivery(st, taskID, state.Delivery, state.DeliveryReason))
 	case !state.Found:
 		r.settle(pass, sched, agentv1alpha1.AgentScheduleOutcomeLost, "", now)
 	case st.ActiveTaskStartedAt != nil && now.Sub(st.ActiveTaskStartedAt.UTC()) > deadline+agentScheduleLostGrace:
@@ -922,7 +930,7 @@ func awaitingDelivery(run agentv1alpha1.AgentScheduleRun, active string, now tim
 // trackDeliveries asks the gateway, for each recent run still awaiting it, how
 // its report was delivered, and records a final answer. A run settles when it
 // ends, so this never holds up the next slot.
-func (r *AgentScheduleReconciler) trackDeliveries(ctx context.Context, sched *agentv1alpha1.AgentSchedule, now time.Time) {
+func (r *AgentScheduleReconciler) trackDeliveries(ctx context.Context, sched *agentv1alpha1.AgentSchedule, now time.Time, pass *schedulePass) {
 	st := &sched.Status
 	for i := range st.RecentRuns {
 		if !awaitingDelivery(st.RecentRuns[i], st.ActiveTaskID, now) {
@@ -933,25 +941,36 @@ func (r *AgentScheduleReconciler) trackDeliveries(ctx context.Context, sched *ag
 			logf.FromContext(ctx).Error(err, "reading a scheduled run's delivery", "schedule", sched.Name, "task", st.RecentRuns[i].TaskID)
 			return
 		}
-		recordDelivery(st, st.RecentRuns[i].TaskID, state.Delivery, state.DeliveryReason)
+		countDelivery(pass, sched, recordDelivery(st, st.RecentRuns[i].TaskID, state.Delivery, state.DeliveryReason))
 	}
+}
+
+// countDelivery counts a delivery recordDelivery just made final, through the
+// pass, so it goes out only once the status write that records it succeeds.
+func countDelivery(pass *schedulePass, sched *agentv1alpha1.AgentSchedule, run *agentv1alpha1.AgentScheduleRun) {
+	if run == nil {
+		return
+	}
+	pass.count(agentScheduleDeliveriesTotal.WithLabelValues(sched.Name, run.Delivery, run.DeliveryReason))
 }
 
 // recordDelivery stores delivery on taskID's run when it is final and one the
 // status's enum admits, once, counting post_failed and post_unknown. posting, empty or an
 // unknown spelling leaves the run as it was. reason is stored beside a
 // post_failed or post_unknown alone, when it has the CRD's shape
-// (knownDeliveryReason).
-func recordDelivery(st *agentv1alpha1.AgentScheduleStatus, taskID, delivery, reason string) {
+// (knownDeliveryReason). It returns the run it made final, or nil.
+func recordDelivery(st *agentv1alpha1.AgentScheduleStatus, taskID, delivery, reason string) *agentv1alpha1.AgentScheduleRun {
 	switch delivery {
 	case agentv1alpha1.AgentScheduleReportNone, agentv1alpha1.AgentScheduleReportLocal, agentv1alpha1.AgentScheduleReportSilent,
 		agentv1alpha1.AgentScheduleReportStoredNoHome, agentv1alpha1.AgentScheduleReportPosted, agentv1alpha1.AgentScheduleReportPostFailed,
 		agentv1alpha1.AgentScheduleReportPostUnknown:
 	default:
-		return
+		return nil
 	}
+	var made *agentv1alpha1.AgentScheduleRun
 	for i := range st.RecentRuns {
 		if st.RecentRuns[i].TaskID == taskID && st.RecentRuns[i].Delivery == "" {
+			made = &st.RecentRuns[i]
 			st.RecentRuns[i].Delivery = delivery
 			switch delivery {
 			case agentv1alpha1.AgentScheduleReportPostFailed:
@@ -961,6 +980,39 @@ func recordDelivery(st *agentv1alpha1.AgentScheduleStatus, taskID, delivery, rea
 				st.PostUnknown++
 				st.RecentRuns[i].DeliveryReason = knownDeliveryReason(reason)
 			}
+		}
+	}
+	if made != nil {
+		trackDeliveryFailing(st, made)
+	}
+	return made
+}
+
+// trackDeliveryFailing updates DeliveryFailing for a run whose delivery just
+// became final: a post clears it; a failed post sets it once the newest
+// chatDeliveryFailureStreak pieces of evidence (posted or
+// post_failed, newest first) are all failures, and refreshes its reason.
+// Every other delivery is no evidence and leaves it as it was, so it
+// outlives the runs RecentRuns keeps.
+func trackDeliveryFailing(st *agentv1alpha1.AgentScheduleStatus, run *agentv1alpha1.AgentScheduleRun) {
+	switch run.Delivery {
+	case agentv1alpha1.AgentScheduleReportPosted:
+		st.DeliveryFailing, st.DeliveryFailingReason = false, ""
+	case agentv1alpha1.AgentScheduleReportPostFailed:
+		if !st.DeliveryFailing {
+			streak := 0
+			for _, r := range st.RecentRuns { // newest first
+				if r.Delivery == agentv1alpha1.AgentScheduleReportPosted {
+					break
+				}
+				if r.Delivery == agentv1alpha1.AgentScheduleReportPostFailed {
+					streak++
+				}
+			}
+			st.DeliveryFailing = streak >= chatDeliveryFailureStreak
+		}
+		if st.DeliveryFailing {
+			st.DeliveryFailingReason = run.DeliveryReason
 		}
 	}
 }
