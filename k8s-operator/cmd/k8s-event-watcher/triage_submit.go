@@ -87,6 +87,15 @@ func (t *triageRoute) active(ctx context.Context) (features []string, ok bool) {
 	return features, true
 }
 
+// activeFor is active for a dispatch that opened its own session; a shared
+// session (opened false) never takes the gate, and asks nothing.
+func (t *triageRoute) activeFor(ctx context.Context, opened bool) ([]string, bool) {
+	if !opened {
+		return nil, false
+	}
+	return t.active(ctx)
+}
+
 // gateFailed handles a gate call that did not decide. A 400 is permanent: the
 // store refuses the event as it stands and the same sighting would be refused
 // again, so the dedup entry stays. "Still deciding" is an earlier call for the

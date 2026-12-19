@@ -27,6 +27,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/triagesubmit"
 )
 
@@ -386,6 +388,9 @@ func TestAReplayedAllowAfterDecidingRunsUnderThePendingRowsSession(t *testing.T)
 	_ = json.Unmarshal([]byte(bus.sent[0]), &sub)
 	if sub.IdempotencyKey != "event-watcher/k8s-event/k8s-evt-b" {
 		t.Errorf("key %q, want the pending row's session", sub.IdempotencyKey)
+	}
+	if got := testutil.ToFloat64(d.metrics.triageSessions.WithLabelValues(ev.Cluster, ev.Project, ev.Location)); got != 1 {
+		t.Errorf("triage sessions %v, want the incident counted once", got)
 	}
 }
 

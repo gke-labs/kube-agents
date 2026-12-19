@@ -17,6 +17,7 @@ package triagesubmit
 import (
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -30,12 +31,29 @@ import (
 const StoreWatchdog = time.Hour
 
 // The prompt's quoting: a fence of four backticks, which a run of three in
-// the quoted text cannot close, and any run of four in it broken up.
+// the quoted text cannot close, and every run of four or more in it broken
+// into runs of three.
 const (
-	quoteFence       = "````"
-	quoteFenceBroken = "``` `"
-	quoteTruncated   = " [truncated]"
+	quoteFence     = "````"
+	quoteTruncated = " [truncated]"
 )
+
+var backtickRun = regexp.MustCompile("`{4,}")
+
+// breakFences splits a run of four or more backticks into runs of at most
+// three, separated by spaces.
+func breakFences(s string) string {
+	return backtickRun.ReplaceAllStringFunc(s, func(run string) string {
+		var b strings.Builder
+		for i := 0; i < len(run); i += 3 {
+			if i > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(run[i:min(i+3, len(run))])
+		}
+		return b.String()
+	})
+}
 
 // The triage profile's parameters.
 const (
@@ -80,7 +98,7 @@ func Quote(b *strings.Builder, s string, max int) {
 		s = strings.ToValidUTF8(s[:max], "") + quoteTruncated
 	}
 	b.WriteString(quoteFence + "\n")
-	b.WriteString(strings.ReplaceAll(s, quoteFence, quoteFenceBroken))
+	b.WriteString(breakFences(s))
 	b.WriteString("\n" + quoteFence + "\n")
 }
 

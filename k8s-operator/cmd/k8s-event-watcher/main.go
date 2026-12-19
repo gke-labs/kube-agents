@@ -1322,7 +1322,7 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 	// Per-incident only: a shared session would give every incident one
 	// idempotency key, and the gateway would answer each later alert with the
 	// first alert's run.
-	if features, ok := d.triage.active(ctx); ok && opened {
+	if features, ok := d.triage.activeFor(ctx, opened); ok {
 		ans, err := d.triage.gate.Gate(ctx, sid, payload)
 		if err != nil {
 			d.gateFailed(ev, sid, err)
@@ -1333,9 +1333,9 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 		if ans.Decision == triagesubmit.DecisionAllow && ans.SessionID != sid && opened {
 			d.dedup.BindSession(ev.Key, ev.Message, ans.SessionID)
 			sid = ans.SessionID
-			// The pending row's triage is already counted; this session
-			// started none.
-			opened = false
+			// opened stays true: this is the incident's one triage, and the
+			// gate call that left the row pending rolled its entry back
+			// without counting it.
 		}
 		// The gate's folded, filtered and suppressed are /inject's statuses
 		// and take their branches below; an allow takes the delivered tail,
@@ -1626,7 +1626,11 @@ func realMain(argv []string) error {
 		}
 		inj.triage = triage
 		if triage != nil {
-			log.Printf("k8s-event-watcher: triage submit on; used while the store lists %s", triagesubmit.GateFeature)
+			if f.mode == "per-incident" {
+				log.Printf("k8s-event-watcher: triage submit on; used while the store lists %s", triagesubmit.GateFeature)
+			} else {
+				log.Printf("k8s-event-watcher: triage submit on but unused: --mode=%s keeps /inject", f.mode)
+			}
 		}
 	}
 
