@@ -324,6 +324,52 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
         manifest = json.loads(out.stdout)
         self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [("acme/us-central1/c0", "collected")])
 
+    def test_the_waste_merge_runs_from_the_image_layout(self):
+        """A parent's merge of a child's waste record, from the flat directory,
+        with no gcloud: the record made by the repository's own collector (the
+        same file, so the same revision), carrying its project's reads."""
+        scripts = REPO_ROOT / "agents/platform/skills/fleet-audit/scripts"
+        sys.path.insert(0, str(scripts))
+        try:
+            import fleet_waste  # noqa: PLC0415
+        finally:
+            sys.path.pop(0)
+        listing = json.dumps([{"name": "c0", "location": "us-central1", "status": "RUNNING", "autopilot": {"enabled": False}}])
+
+        def run(argv, **kwargs):
+            if argv[:4] == ["gcloud", "container", "clusters", "list"]:
+                return fleet_waste.Run(argv, 0, listing, "", 0.0)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                return fleet_waste.Run(argv, 0, json.dumps({"metadata": {}, "items": []}), "", 0.0)
+            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"]) or argv[:3] == ["gcloud", "recommender", "recommendations"]:
+                return fleet_waste.Run(argv, 0, "[]", "", 0.0)
+            return fleet_waste.Run(argv, 0, "", "", 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kubeconfigs = Path(tmp) / "kubeconfigs"
+            kubeconfigs.mkdir()
+            original = fleet_waste.KUBECONFIG_DIR
+            fleet_waste.KUBECONFIG_DIR = kubeconfigs
+            try:
+                body = fleet_waste.cluster_record("acme", "us-central1", "c0", run=run, project_reads=True)
+            finally:
+                fleet_waste.KUBECONFIG_DIR = original
+            d = scripts_dir(tmp)
+            for src in SOURCES:
+                shutil.copy(REPO_ROOT / src, d / Path(src).name)
+            records = Path(tmp) / "results.txt"
+            records.write_text("the child said:\n" + fleet_waste.seal_record(body) + "\n")
+            env = {"PATH": "/nonexistent", "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
+            out = subprocess.run(
+                [sys.executable, "fleet_waste.py", "--merge-records", f"acme/us-central1/c0={records}", "--scope-projects", "acme"],
+                cwd=d, env=env, check=True, capture_output=True, text=True,
+            )
+        manifest = json.loads(out.stdout)
+        self.assertEqual(
+            [(e["name"], e["outcome"]) for e in manifest["clusters"]],
+            [("acme/us-central1/c0", "collected"), ("project/acme", "collected")],
+        )
+
     def test_a_dry_run_finish_completes_from_one_directory(self):
         # A real finish on the --dry-run path, which reaches the lazy imports
         # an import or --help never does: a document from the platform tests'
