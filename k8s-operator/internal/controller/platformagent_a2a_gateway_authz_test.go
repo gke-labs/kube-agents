@@ -371,6 +371,27 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 	_, err = events.Get(ctx, eventKey)
 	allowed("DIRECT.GET KV_EVENT_REPORTS (read back)", err)
 
+	// Per-user and shared conversational memory notes (a2a/usermemory):
+	// bound, read (absent), created, updated by revision, purged (ForgetAll /
+	// last-note Forget), and re-created after purge.
+	userMem, err := js.KeyValue(ctx, a2aUserMemoryBucket)
+	allowed("STREAM.INFO KV_user-memory (bind)", err)
+	const userMemKey = "u.alice_0123456789ab"
+	_, err = userMem.Get(ctx, userMemKey)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		err = nil
+	}
+	allowed("DIRECT.GET KV_user-memory (read absent key)", err)
+	urev, err := userMem.Create(ctx, userMemKey, []byte(`{"version":1,"notes":[{"id":"n-1","scope":"personal","text":"pref"}]}`))
+	allowed("$KV.user-memory create", err)
+	urev, err = userMem.Update(ctx, userMemKey, []byte(`{"version":1,"notes":[{"id":"n-1","scope":"personal","text":"pref2"}]}`), urev)
+	allowed("$KV.user-memory update by revision", err)
+	_, err = userMem.Get(ctx, userMemKey)
+	allowed("DIRECT.GET KV_user-memory (read back)", err)
+	allowed("$KV.user-memory purge by revision (Forget / ForgetAll)", userMem.Purge(ctx, userMemKey, jetstream.LastRevision(urev)))
+	_, err = userMem.Create(ctx, userMemKey, []byte(`{"version":1,"notes":[{"id":"n-2","scope":"personal","text":"after-purge"}]}`))
+	allowed("$KV.user-memory create after purge", err)
+
 	// The console's report channels: a headers-only watch over each report
 	// bucket's keys, run to its end-of-records marker and stopped.
 	for _, bucket := range []string{a2aScheduledReportsBucket, a2aEventReportsBucket} {
