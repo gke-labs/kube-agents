@@ -1319,6 +1319,11 @@ def note_suppressed_completion(
 #: and from nowhere off the pod.
 SESSION_KV_URL = "http://127.0.0.1:8699"
 
+#: The source the notifier names its ``incidents`` rows with (POST
+#: /v1/incidents ``source``). An ``apply`` acts only on rows whose source is on
+#: session_kv_server.INCIDENT_APPLY_SOURCES, and this is the one on it today.
+INCIDENT_SOURCE = "kanban-triage"
+
 #: Matches the two other callers of this server. The notifier polls every five
 #: seconds and this call happens after the report has already been sent, so a
 #: slow server must cost the tick a moment, not the next delivery.
@@ -1417,7 +1422,12 @@ def _post_incident(chat_id: str, thread_id: str, report: str) -> None:
     request = urllib.request.Request(
         f"{SESSION_KV_URL}/v1/incidents",
         data=json.dumps(
-            {"chat_id": chat_id, "thread_id": thread_id, "report": report}
+            {
+                "chat_id": chat_id,
+                "thread_id": thread_id,
+                "report": report,
+                "source": INCIDENT_SOURCE,
+            }
         ).encode(),
         headers=headers,
         method="POST",

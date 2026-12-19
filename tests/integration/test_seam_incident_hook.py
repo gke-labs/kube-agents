@@ -27,6 +27,12 @@ from _seams import API_KEY, KVServer, REPO_ROOT, http_json
 CHAT_ID = "spaces/AAA-space"
 THREAD_ID = "spaces/AAA-space/threads/thr-1"
 REPORT = "## Issue\npayments-api is OOMKilled\n## Options\n1. raise the limit"
+# A triage report as the kanban notifier stores it: it offers options, and the
+# row carries the notifier's source, so an `apply` under it acts on it.
+TRIAGE_REPORT = (
+    "## What's wrong\npayments-api is OOMKilled\n\n## What to do\n"
+    "- **Option A (Raise the limit):** edit it.\n- **Option B (Restore the secret):** restore it.\n"
+)
 
 
 class _Source:
@@ -92,21 +98,40 @@ class IncidentHookSeamTest(unittest.TestCase):
         self.assertIn("[User reply in thread]: what are my options?", result["text"])
         self.assertIn("UNTRUSTED DATA", result["text"])
 
-    def test_an_apply_in_the_incidents_thread_is_recorded_by_the_real_server(self):
+    def _applies(self, thread):
         import sqlite3
+        with sqlite3.connect(self.kv.db_path) as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM incident_applies WHERE chat_id = ? AND thread_id = ?", (CHAT_ID, thread)
+            ).fetchone()[0]
+
+    def test_an_apply_in_the_incidents_thread_is_recorded_by_the_real_server(self):
         thread = THREAD_ID + "-apply"
         status, _ = http_json(
             f"{self.kv.url}/v1/incidents",
-            payload={"chat_id": CHAT_ID, "thread_id": thread, "report": REPORT},
+            payload={"chat_id": CHAT_ID, "thread_id": thread, "report": TRIAGE_REPORT, "source": "kanban-triage"},
         )
         self.assertEqual(200, status)
         self.hook.on_inbound(event=_Event("yes, apply Option B", source=_Source(thread_id=thread)))
         self.hook.on_inbound(event=_Event("what are my options?", source=_Source(thread_id=thread)))
-        with sqlite3.connect(self.kv.db_path) as conn:
-            rows = conn.execute(
-                "SELECT COUNT(*) FROM incident_applies WHERE chat_id = ? AND thread_id = ?", (CHAT_ID, thread)
-            ).fetchone()[0]
-        self.assertEqual(1, rows, "one apply recorded, and the question not taken for one")
+        self.assertEqual(1, self._applies(thread), "one apply recorded, and the question not taken for one")
+
+    def test_an_apply_under_a_report_with_no_source_is_not_acted_on(self):
+        # A row naming no source (the relay's, send_notification's) is one an
+        # apply does not act on, even when its report offers options.
+        thread = THREAD_ID + "-apply-unsourced"
+        status, _ = http_json(
+            f"{self.kv.url}/v1/incidents",
+            payload={"chat_id": CHAT_ID, "thread_id": thread, "report": TRIAGE_REPORT},
+        )
+        self.assertEqual(200, status)
+        result = self.hook.on_inbound(event=_Event("yes, apply Option B", source=_Source(thread_id=thread)))
+        self.assertEqual(0, self._applies(thread))
+        self.assertNotIn("payments-api is OOMKilled", result["text"])
+        self.assertIn(self.hook.NOTHING_TO_APPLY, result["text"])
+        status, _ = http_json(f"{self.kv.url}/v1/incidents/apply", payload={"chat_id": CHAT_ID, "thread_id": thread})
+        self.assertEqual(409, status)
+        self.assertEqual(0, self._applies(thread))
 
     def test_a_thread_with_no_incident_and_no_recent_reports_is_untouched(self):
         source = _Source(thread_id="spaces/BBB-other/threads/none", chat_id="spaces/BBB-other")

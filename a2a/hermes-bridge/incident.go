@@ -183,7 +183,8 @@ func incidentThread(key string) (incidentAddress, bool) {
 // into the conversation), else the one stored in session-kv for the
 // conversation. The prompt is unchanged when the submission carries no
 // report and the bridge has no route store, the conversation names no
-// thread, no report is stored, or the lookup fails. A failed lookup is logged and
+// thread, no report is stored, or the lookup fails; an `apply` under a report
+// that offers nothing to apply gets no report (incidentReplyFor). A failed lookup is logged and
 // the turn goes on without the report, as the hook's does: a reply the
 // agent has to find its way back from beats one it never answers.
 func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *lib.Envelope, parts []lib.Part, prompt string) string {
@@ -202,10 +203,7 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		b.cfg.Logger.Info("pushed report attached from the gateway's relay",
 			"task", env.TaskID, "session", sessionID, "conversation", key, "reportTask", report.TaskID, "bytes", len(report.Text),
 			incidentSourceLogKey, report.IncidentSource)
-		if lib.IsIncidentApply(prompt, report.Text) {
-			b.recordIncidentApply(ctx, env, sessionID, key)
-		}
-		return incidentReply(report.Text, prompt)
+		return b.incidentReplyFor(ctx, env, sessionID, key, report.IncidentSource, report.Text, prompt)
 	}
 	if b.cfg.RouteURL == "" || strings.TrimSpace(b.cfg.RouteKey) == "" {
 		return prompt
@@ -223,12 +221,27 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		b.cfg.Logger.Info("pushed report attached to the reply under it",
 			"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID,
 			"bytes", len(incident.report), incidentSourceLogKey, incident.source)
-		if lib.IsIncidentApply(prompt, incident.report) {
-			b.recordIncidentApply(ctx, env, sessionID, key)
-		}
-		return incidentReply(incident.report, prompt)
+		return b.incidentReplyFor(ctx, env, sessionID, key, incident.source, incident.report, prompt)
 	}
 	return prompt
+}
+
+// incidentReplyFor is prompt with report, stored or relayed under source,
+// attached. An `apply` (lib.IsIncidentApply) acts only on a report that
+// offers a fix (lib.IncidentOffersFix): under one it is recorded and the
+// report attached; under any other nothing is recorded and the prompt
+// carries lib.IncidentReportNothingToApply in place of the report. Any
+// other reply gets the report.
+func (b *Bridge) incidentReplyFor(ctx context.Context, env *lib.Envelope, sessionID, key, source, report, prompt string) string {
+	if lib.IsIncidentApply(prompt, report) {
+		if !lib.IncidentOffersFix(source, report) {
+			b.cfg.Logger.Info("apply not acted on: the report in its thread offers nothing to apply",
+				"task", env.TaskID, "session", sessionID, "conversation", key, incidentSourceLogKey, source)
+			return lib.IncidentApplyRefusedReply(prompt)
+		}
+		b.recordIncidentApply(ctx, env, sessionID, key)
+	}
+	return incidentReply(report, prompt)
 }
 
 // relayedReport is the report the gateway put on the submission, when it

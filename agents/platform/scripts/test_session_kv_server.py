@@ -3086,8 +3086,11 @@ class TestWorkloadIncidentFold(unittest.TestCase):
                 "INSERT OR REPLACE INTO session_metadata (session_id, metadata) VALUES (?, ?)",
                 (session, json.dumps({"platform": "slack", "chat_id": "C1", "thread_id": thread_id})),
             )
+            # The kanban notifier's row for a triage report that offers options:
+            # an `apply` acts on no other.
             conn.execute(
-                "INSERT OR IGNORE INTO incidents (chat_id, thread_id, report) VALUES ('C1', ?, 'report')", (thread_id,)
+                "INSERT OR IGNORE INTO incidents (chat_id, thread_id, report, source) VALUES ('C1', ?, ?, ?)",
+                (thread_id, APPLY_OFFERS_REPORT, "kanban-triage"),
             )
         body = {"chat_id": "C1", "thread_id": thread_id}
         if card:
@@ -17159,6 +17162,105 @@ def closing_state(path):
 
     conn = sqlite3.connect(path, isolation_level=None)
     return closing(conn)
+
+
+# A triage report as the kanban notifier stores it, offering options.
+APPLY_OFFERS_REPORT = (
+    "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n"
+    "- **Option A (Raise the limit):** edit it.\n"
+    "- **Option B (Restore the secret):** restore it.\n"
+    "- **To authorize:** reply 'apply' to open a pull request.\n"
+)
+
+
+class TestIncidentApplyActsOnlyOnReportsThatOfferAFix(unittest.TestCase):
+    """POST /v1/incidents/apply records an apply only under a report that offers a fix.
+
+    The report's source has to be on INCIDENT_APPLY_SOURCES and the report has
+    to offer options; any other row answers 409 and records nothing.
+    """
+
+    THREAD = "1700.apply"
+
+    def setUp(self):
+        import sqlite3
+        from fastapi.testclient import TestClient
+
+        os.environ["SESSION_KV_API_KEY"] = API_KEY
+        self.addCleanup(os.environ.pop, "SESSION_KV_API_KEY", None)
+        self.client = TestClient(session_kv_server.app, headers=AUTH_HEADERS)
+        with sqlite3.connect(temp_db_path) as conn, conn:
+            conn.execute("DELETE FROM incidents WHERE chat_id = 'CAPPLY'")
+            conn.execute("DELETE FROM incident_applies WHERE chat_id = 'CAPPLY'")
+
+    def _store(self, report, source=None):
+        body = {"chat_id": "CAPPLY", "thread_id": self.THREAD, "report": report}
+        if source is not None:
+            body["source"] = source
+        self.assertEqual(self.client.post("/v1/incidents", json=body).status_code, 200)
+
+    def _apply(self):
+        return self.client.post("/v1/incidents/apply", json={"chat_id": "CAPPLY", "thread_id": self.THREAD})
+
+    def _applies(self):
+        import sqlite3
+        with sqlite3.connect(temp_db_path) as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM incident_applies WHERE chat_id = 'CAPPLY' AND thread_id = ?", (self.THREAD,)
+            ).fetchone()[0]
+
+    def test_a_kanban_triage_report_offering_options_is_recorded(self):
+        self._store(APPLY_OFFERS_REPORT, "kanban-triage")
+        response = self._apply()
+        self.assertEqual((response.status_code, response.json()), (200, {"status": "recorded"}))
+        self.assertEqual(self._applies(), 1)
+
+    def test_a_kanban_triage_report_offering_no_options_is_refused(self):
+        self._store("## What's wrong\nNothing broke.\n\n## What to do\n- Nothing.\n", "kanban-triage")
+        response = self._apply()
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["detail"], "report has nothing to apply")
+        self.assertEqual(self._applies(), 0)
+
+    def test_a_report_from_any_other_source_is_refused_whatever_it_offers(self):
+        # '' is the cron relay's in-process row and send_notification's; the
+        # a2a-* sources are the A2A gateway's posted reports.
+        for source in ("", "a2a-schedule", "a2a-alert", "a2a-trigger"):
+            with self.subTest(source=source):
+                self.setUp()
+                self._store(APPLY_OFFERS_REPORT, source)
+                self.assertEqual(self._apply().status_code, 409)
+                self.assertEqual(self._applies(), 0)
+
+    def test_a_relayed_cron_report_is_refused(self):
+        session_kv_server._store_incident_report("CAPPLY", self.THREAD, APPLY_OFFERS_REPORT)
+        self.assertEqual(self._apply().status_code, 409)
+        self.assertEqual(self._applies(), 0)
+
+    def test_a_scheduled_runs_failure_notice_is_refused(self):
+        self._store("Scheduled report nightly-audit did not finish: the run timed out after 600s.\n", "a2a-schedule")
+        self.assertEqual(self._apply().status_code, 409)
+        self.assertEqual(self._applies(), 0)
+
+    def test_no_report_is_still_404(self):
+        self.assertEqual(self._apply().status_code, 404)
+        self.assertEqual(self._applies(), 0)
+
+    def test_the_shared_table_of_reports(self):
+        # kanban_notifier.actionable_report's table: this copy answers as it does.
+        table = json.loads(
+            (Path(__file__).resolve().parents[1] / "plugins" / "incident_context" / "testdata" / "actionable_reports.json")
+            .read_text(encoding="utf-8")
+        )
+        self.assertTrue(table["cases"])
+        for case in table["cases"]:
+            with self.subTest(case["name"]):
+                self.assertEqual(session_kv_server._report_offers_options(case["report"]), case["actionable"])
+                self.assertEqual(session_kv_server.incident_offers_fix("kanban-triage", case["report"]), case["actionable"])
+                self.assertFalse(session_kv_server.incident_offers_fix("", case["report"]))
+
+    def test_the_apply_sources_are_the_notifiers_today(self):
+        self.assertEqual(session_kv_server.INCIDENT_APPLY_SOURCES, frozenset({"kanban-triage"}))
 
 
 class TestIncidentAppliesMigration(unittest.TestCase):

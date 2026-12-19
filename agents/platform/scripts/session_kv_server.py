@@ -10795,6 +10795,43 @@ def list_sessions(limit: int = 100) -> Dict[str, Any]:
 # A writer's name on the incidents it stores (POST /v1/incidents `source`).
 _INCIDENT_SOURCE_RE = re.compile(r"[a-z0-9-]{1,32}")
 
+# The incident sources whose reports an `apply` acts on (POST
+# /v1/incidents/apply): the kanban notifier's rows (kanban_notifier.INCIDENT_SOURCE).
+# A source is added here, in incident_context.APPLY_SOURCES and in the A2A
+# gateway's incidentApplySources (a2a/lib/incidentoffers.go) together;
+# TestIncidentApplySourcesMatchThePythonCopies holds the three in step.
+INCIDENT_APPLY_SOURCES = frozenset({"kanban-triage"})
+
+# kanban_notifier.actionable_report's patterns, copied because the notifier is
+# a gateway patch this server cannot import. The table both are tested on is
+# agents/platform/plugins/incident_context/testdata/actionable_reports.json.
+_APPLY_WHAT_TO_DO_RE = re.compile(r"^ {0,3}#{1,6} +what to do\b", re.IGNORECASE | re.MULTILINE)
+_APPLY_OPTION_RE = re.compile(r"\bOption [A-Z]\b")
+_APPLY_AUTHORIZE_RE = re.compile(r"(?<![0-9A-Za-z])To authorize[*_]*:")
+
+
+def _report_offers_options(report: object) -> bool:
+    """Whether *report* offers options (kanban_notifier.actionable_report).
+
+    A ``What to do`` heading and, after it, a lettered option or the
+    ``To authorize:`` call to action.
+    """
+    body = str(report or "").strip()
+    heading = _APPLY_WHAT_TO_DO_RE.search(body)
+    if not heading:
+        return False
+    return bool(
+        _APPLY_OPTION_RE.search(body, heading.end()) or _APPLY_AUTHORIZE_RE.search(body, heading.end())
+    )
+
+
+def incident_offers_fix(source: str, report: object) -> bool:
+    """Whether an `apply` acts on *report*, stored under *source*.
+
+    The source is on INCIDENT_APPLY_SOURCES and the report offers options.
+    """
+    return source in INCIDENT_APPLY_SOURCES and _report_offers_options(report)
+
 
 @app.post("/v1/incidents", dependencies=[Depends(verify_api_key)])
 def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
@@ -10855,7 +10892,10 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
     """Records a human's `apply` in an incident's thread (INCIDENT_APPLY_CARD_WINDOW_S).
 
     404 when the thread has no incident: an `apply` anywhere else asks for
-    nothing the recurrence hold could count.
+    nothing the recurrence hold could count. 409, and nothing recorded, when
+    the thread's report offers nothing to apply (incident_offers_fix): an
+    `apply` acts only on a report whose source is on INCIDENT_APPLY_SOURCES
+    and that offers options.
     """
     chat_id, thread_id = body.get("chat_id"), body.get("thread_id")
     if not (chat_id and thread_id):
@@ -10867,10 +10907,11 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
         raise HTTPException(status_code=400, detail="card_chat_id and card_thread_id go together")
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
         with conn:
-            if not conn.execute(
-                "SELECT 1 FROM incidents WHERE chat_id = ? AND thread_id = ?", (chat_id, thread_id)
-            ).fetchone():
+            row = conn.execute(INCIDENT_REPORT_SOURCE_QUERY, (chat_id, thread_id)).fetchone()
+            if not row:
                 raise HTTPException(status_code=404, detail="no incident for thread")
+            if not incident_offers_fix(row[1], row[0]):
+                raise HTTPException(status_code=409, detail="report has nothing to apply")
             conn.execute(
                 "INSERT INTO incident_applies (chat_id, thread_id, applied_at, card_chat_id, card_thread_id) "
                 "VALUES (?, ?, ?, ?, ?)",
