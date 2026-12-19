@@ -4293,6 +4293,9 @@ def _inject_infrastructure(
     task the deadline read could not classify, one no executor took, one
     queued or parked for the whole budget, a terminal the gateway or the
     supervisor declared, or an executor's own failure around the task.
+    ``stopped_in_chain`` says the door took this harness's stop while the
+    session's chain ran; a task the bridge then dropped from its queue is
+    the stop's result, not infrastructure.
     """
     if exchange.outcome == inject.OUTCOME_UNCLASSIFIED:
         # The read at the deadline could not say -- the gateway could not
@@ -7158,7 +7161,9 @@ class KubeAgentsHarness(AgentHarness):
         and classified as any other); a failed
         terminal carrying one of the executors' own reasons (bridge-shutdown,
         spawn-failed and the rest of :data:`inject.INFRASTRUCTURE_REASONS`),
-        a rejected one, or a canceled-before-start; and a deadline the read
+        a rejected one, or a canceled-before-start (except one that follows
+        this harness's own stop for a session chain, which the stop hook
+        grades); and a deadline the read
         cannot classify. Graded, in front of the judge with the terminal on
         ``errors``: a task an executor took and ended ``failed`` or
         ``canceled`` for any other reason, a task still ``working`` at the

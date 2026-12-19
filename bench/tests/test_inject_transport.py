@@ -5616,7 +5616,7 @@ CHAIN_CONTEXT = "a2a-ctx-chain"
 def run_chain_stopped_ask(
     stub: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, *, route: str, reads: list[Any],
     finish_after: float | None = None, poll_cap: float = 0.05, door_takes_stop: bool = True,
-    stop_reason: str = "", results: list[Any] | None = None,
+    stop_reason: str = "", results: list[Any] | None = None, finish_dropped: bool = False,
 ) -> tuple[list[Any], list[bool], list[str]]:
     """Run STOPPED_ASK against a task that runs until a stop cancels it (or,
     ``finish_after`` seconds in, completes), on a door that reports ``route``. ``reads`` are the board reads in order (the
@@ -5624,10 +5624,16 @@ def run_chain_stopped_ask(
     the task completes. Returns what the stop seam was handed, per stop sent
     whether the opening task was still running, and the sessions read. A stop
     that lands on a running task cancels it with ``stop_reason``; ``results``
-    takes the run's result."""
+    takes the run's result. ``finish_dropped`` makes ``finish_after`` end the
+    task as one the bridge dropped from its queue."""
     stub.entries = running_transcript(stub.task_id)
     if finish_after is not None:
         done = completed_transcript(stub.task_id, "filed a card")
+        if finish_dropped:
+            done = stub.entries + [
+                entry(len(stub.entries) + 1, inject.ENTRY_TERMINAL, taskId=stub.task_id, state="canceled",
+                      source=inject.TERMINAL_SOURCE_EXECUTOR, reason=QUEUE_CANCEL_REASON),
+            ]
         timer = threading.Timer(finish_after, lambda: setattr(stub, "entries", done))
         timer.daemon = True
         timer.start()
@@ -5688,6 +5694,8 @@ FINISH = object()
 DROPPED = object()
 # The reason line the bridge writes for a task it drops from its queue.
 QUEUE_CANCEL_REASON = f"reason: {inject.REASON_CANCELED_BEFORE_START}"
+# A reason line for an executor that broke around the task.
+BROKEN_EXECUTOR_REASON = "reason: bridge-shutdown"
 
 
 def _board(card_ids: list[str], *, found: bool = True) -> Any:
@@ -5736,6 +5744,35 @@ def test_a_queued_task_dropped_with_no_chain_stop_sent_stays_infrastructure(
     )
 
     assert running_at_stop == [] and answers == []
+    assert any(harness.INFRA_FAILURE_MARKER in e for e in results[0].errors)
+
+
+def test_a_chain_stop_does_not_excuse_an_executor_that_broke(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the queue drop is the stop's result: any other infrastructure
+    reason after the stop is still infrastructure."""
+    results: list[Any] = []
+    answers, running_at_stop, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board(["t_1"])],
+        stop_reason=BROKEN_EXECUTOR_REASON, results=results,
+    )
+
+    assert running_at_stop == [True] and answers == []
+    assert any(harness.INFRA_FAILURE_MARKER in e for e in results[0].errors)
+
+
+def test_a_chain_stop_the_door_did_not_take_does_not_excuse_a_queue_drop(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results: list[Any] = []
+    answers, _, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board(["t_1"])], finish_after=0.5,
+        finish_dropped=True, door_takes_stop=False, results=results,
+    )
+
+    assert [s["text"] for s in stub_gateway.submissions].count(stop_hook.STOP_WORD) == 1
+    assert answers == []
     assert any(harness.INFRA_FAILURE_MARKER in e for e in results[0].errors)
 
 

@@ -595,7 +595,9 @@ PERSONA_REASONS = frozenset(
 # The two canceled terminals. After this transport's own cancel the executor
 # answers canceled-by-request, which is the graded timeout; a task the bridge
 # cancelled out of its queue before ever spawning answers
-# canceled-before-start, which is infrastructure -- nothing ran.
+# canceled-before-start, which is infrastructure -- nothing ran -- unless
+# the harness's own stop for a session chain dropped it (the harness's
+# ``_inject_infrastructure`` leaves that one to the stop hook).
 REASON_CANCELED_BEFORE_START = "canceled-before-start"
 REASON_CANCELED_BY_REQUEST = "canceled-by-request"
 
@@ -1430,7 +1432,8 @@ class Fold:
         canceled-before-start says the bridge dropped a queued task that
         never ran. None is an answer. Every other failed or canceled
         terminal, including one with a reason this side does not know, is
-        graded.
+        graded. The harness overrides one case: a canceled-before-start
+        after its own stop for a session chain goes to the stop hook.
         """
         if not self.final or self.gateway_declared:
             return ""
