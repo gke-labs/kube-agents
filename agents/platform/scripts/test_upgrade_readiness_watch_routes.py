@@ -830,7 +830,7 @@ class AProjectWithItsApiDisabled(unittest.TestCase):
         self.assertEqual(tuple(fur.API_DISABLED_MARKERS), cp.UPGRADE_READINESS_WATCH_API_DISABLED_MARKERS)
         self.assertEqual(fur.REFUSED_PROJECT_NUMBER_RE.pattern, cp.UPGRADE_READINESS_WATCH_REFUSED_NUMBER_RE.pattern)
         self.assertEqual(fur.REFUSED_PROJECT_ID_PATTERN, cp.UPGRADE_READINESS_WATCH_REFUSED_ID_PATTERN)
-        self.assertEqual(scope_publisher.ROW_NUMBER, cp.UPGRADE_READINESS_WATCH_ROW_NUMBER_KEY)
+        self.assertEqual(scope_publisher.DOC_NUMBERS, cp.UPGRADE_READINESS_WATCH_DOC_NUMBERS_KEY)
 
     def test_a_refusal_naming_the_project_by_id_is_no_clusters(self):
         status, body, executor = self.versions(self.BY_ID)
@@ -838,13 +838,46 @@ class AProjectWithItsApiDisabled(unittest.TestCase):
         self.assertEqual([], [argv for argv, _ in executor.calls if argv[2] == "get-server-config"])
         self.assertNotIn("PERMISSION_DENIED", json.dumps(body), "the refusal's text is never answered")
 
-    def member_scope(self, number="123456789012", project="member-proj", extra=()):
-        rows = [{"id": project, "number": number}] + list(extra)
-        return {"data": {"resolved-scope.json": json.dumps({"v": 1, "state": "ok", "projects": rows, "excludedProjects": []})}}
+    def member_scope(self, number="123456789012", project="member-proj", numbers=None):
+        # The publisher's shape: rows carry no number; the document's numbers map
+        # gives number -> project id.
+        rows = [{"id": project, "via": ["metricsScopes/scope-project"], "outcome": "ok"}]
+        document = {"v": 1, "state": "ok", "projects": rows, "excludedProjects": [],
+                    "numbers": {number: project} if numbers is None else numbers}
+        return {"data": {"resolved-scope.json": json.dumps(document)}}
 
     def test_a_refusal_naming_a_members_resolved_number_is_no_clusters(self):
         status, body, _ = self.versions(self.by_number("123456789012"), resolved_scope=self.member_scope(), project="member-proj")
         self.assertEqual((200, True), (status, body.get("apiDisabled")))
+
+    def test_the_number_comes_from_a_document_the_publisher_built(self):
+        # The scope publisher's own build of a member reached by number (a metrics
+        # scope naming 123456789012, which resolves to foo-project): the route reads
+        # its number from that document as written, not from a hand-built shape.
+        import test_scope_publisher as tsp
+
+        broker = tsp.FakeBroker(assets={}, scopes={"scope-project": ["123456789012"]}, names={"123456789012": "foo-project"})
+        with mock.patch.object(tsp.rec, "COMMAND_RUNNER", broker):
+            document = scope_publisher.build_document(tsp._scope(metricsScopes=["scope-project"]), tsp.MANAGEMENT, None)
+        self.assertEqual({"123456789012": "foo-project"}, document.get(scope_publisher.DOC_NUMBERS), "setup: the publisher records the number")
+        self.assertNotIn(scope_publisher.ROW_NUMBER, document["projects"][0], "setup: the publisher's rows carry no number")
+        scope = {"data": {"resolved-scope.json": json.dumps(document)}}
+        status, body, _ = self.versions(self.by_number("123456789012"), resolved_scope=scope, project="foo-project")
+        self.assertEqual((200, True), (status, body.get("apiDisabled")))
+
+    def test_a_project_the_numbers_map_gives_two_numbers_is_not_matched(self):
+        scope = self.member_scope(numbers={"123456789012": "member-proj", "210987654321": "member-proj"})
+        for number in ("123456789012", "210987654321"):
+            with self.subTest(number=number):
+                status, _, _ = self.versions(self.by_number(number), resolved_scope=scope, project="member-proj")
+                self.assertEqual(502, status)
+
+    def test_the_numbers_map_inverts_to_one_number_per_project(self):
+        self.assertEqual({"a-proj": "1"}, cp.upgrade_readiness_watch_numbers({"1": "a-proj", "2": "b-proj", "3": "b-proj"}))
+        self.assertEqual({}, cp.upgrade_readiness_watch_numbers({"12x": "a-proj", "4": "", "5": 7}))
+        for raw in (None, [], "numbers"):
+            with self.subTest(raw=raw):
+                self.assertEqual({}, cp.upgrade_readiness_watch_numbers(raw))
 
     def test_a_number_the_scope_gives_the_management_project_is_not_used(self):
         # The publisher writes no row for the management project, so a number there
@@ -854,7 +887,7 @@ class AProjectWithItsApiDisabled(unittest.TestCase):
         self.assertEqual(502, status)
 
     def test_every_other_failure_stays_unread(self):
-        document = {"v": 1, "state": "ok", "projects": [{"id": MANAGEMENT, "number": "123456789012"}], "excludedProjects": []}
+        document = {"v": 1, "state": "ok", "projects": [{"id": MANAGEMENT}], "excludedProjects": [], "numbers": {"123456789012": MANAGEMENT}}
         scope = {"data": {"resolved-scope.json": json.dumps(document)}}
         for name, refusal, resolved_scope in (
             ("a number the broker doesn't hold", self.by_number("123456789012"), None),

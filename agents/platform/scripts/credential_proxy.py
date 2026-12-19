@@ -5670,13 +5670,10 @@ def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any], numbers:
             # them), and the answer says they may be out of date.
             if scope_file and document.get("memberHash") != declaration.member_hash:
                 members_gap = members_gap or UPGRADE_READINESS_WATCH_MEMBERS_STALE
+            if numbers is not None:
+                numbers.update(upgrade_readiness_watch_numbers(document.get(UPGRADE_READINESS_WATCH_DOC_NUMBERS_KEY)))
             for row in rows:
                 project = row.get("id") if isinstance(row, dict) else None
-                # The resolved scope's number for a member, when it holds one: what
-                # matches a disabled-API refusal that names the project by number.
-                number = row.get(UPGRADE_READINESS_WATCH_ROW_NUMBER_KEY) if isinstance(row, dict) else None
-                if numbers is not None and isinstance(project, str) and isinstance(number, str) and number.isascii() and number.isdigit():
-                    numbers[project] = number
                 if not isinstance(project, str) or not project:
                     members_gap = members_gap or UPGRADE_READINESS_WATCH_MEMBERS_ROW_WITHOUT_ID
                 elif project not in resolved_out:
@@ -5685,9 +5682,9 @@ def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any], numbers:
             members_gap = UPGRADE_READINESS_WATCH_MEMBERS_UNREADABLE
     wanted = {management} | {p for p in (declared | members) if not policy._excluded_by(p, excludes)}
     if numbers is not None:
-        # Numbers come from the member rows alone, and serve member projects alone:
-        # the publisher writes no row for the management project or a declared one,
-        # so a number for either is not one it vouches for.
+        # Numbers serve member projects alone: the publisher resolves a member's
+        # number with the member, and writes no row for the management project or
+        # a declared one, so a number its map gives either is not one it vouches for.
         for project in [p for p in numbers if p == management or p in declared or p not in members]:
             del numbers[project]
     projects, not_checked = [], []
@@ -5723,8 +5720,21 @@ class UpgradeReadinessWatchProjectRefused(Exception):
 UPGRADE_READINESS_WATCH_API_DISABLED_MARKERS = ("SERVICE_DISABLED", "accessNotConfigured", "has not been used in project")
 UPGRADE_READINESS_WATCH_REFUSED_NUMBER_RE = re.compile(r"\bprojects?[ /](\d+)\b")
 UPGRADE_READINESS_WATCH_REFUSED_ID_PATTERN = r"\b(?i:projects?)[ /]['\"\[]?{project}(?![\w-])"
-# The resolved scope row's project number (scope_publisher.ROW_NUMBER).
-UPGRADE_READINESS_WATCH_ROW_NUMBER_KEY = "number"
+# The resolved scope's map of project number to project id (scope_publisher.DOC_NUMBERS).
+# Its project rows carry no number.
+UPGRADE_READINESS_WATCH_DOC_NUMBERS_KEY = "numbers"
+
+
+def upgrade_readiness_watch_numbers(raw: Any) -> dict[str, str]:
+    """The resolved scope's numbers map (number -> project id), inverted to
+    project id -> number. A project the map gives more than one number is left
+    out, as is any entry that isn't a digit-only number to a non-empty id: a
+    refusal can match only the one number the scope holds for its project."""
+    seen: dict[str, set[str]] = {}
+    for number, project in (raw.items() if isinstance(raw, dict) else ()):
+        if isinstance(number, str) and number.isascii() and number.isdigit() and isinstance(project, str) and project:
+            seen.setdefault(project, set()).add(number)
+    return {project: next(iter(found)) for project, found in seen.items() if len(found) == 1}
 
 
 def upgrade_readiness_watch_api_disabled(project: str, refusal: str, number: str | None) -> bool:
