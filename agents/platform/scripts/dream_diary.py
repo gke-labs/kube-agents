@@ -2,8 +2,8 @@
 
 Shared by the Hermes sweep (github_scan_gate.sweep_memory_dream) and its
 helpers row (memory_dream_row.py), so the diary a row prints is the one the
-sweep would have posted for the same report (test_dream_diary pins that both
-use this module).
+sweep would have posted for the same report (test_memory_dream_row pins that
+both use this module).
 """
 
 from __future__ import annotations

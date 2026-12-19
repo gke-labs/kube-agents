@@ -10,12 +10,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import dream_diary  # noqa: E402
 import memory_dream_row as row  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -284,10 +285,10 @@ class MainTest(unittest.TestCase):
         self.assertEqual((code, out), (0, "[SILENT]\n"))
         self.assertEqual([w[0] for w in client.writes], ["ring", "state", "latest"])
 
-    def test_a_live_run_is_refused_without_reading_or_writing(self):
+    def test_a_live_run_without_the_bus_settings_does_nothing(self):
         store = FakeStore()
         code, out, _ = self._run({}, repos=lambda: self.fail("read the repos"), store=store)
-        self.assertEqual((code, out), (1, ""))
+        self.assertEqual((code, out), (0, "[SILENT]\n"))
         self.assertEqual(store.saved, [])
 
     def test_an_unavailable_list_says_so_and_writes_no_state(self):
@@ -307,3 +308,87 @@ class MainTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+FINDINGS = {"revision": "r1", "silent": True, "obsolete": [{"id": "DEC-1"}], "conflicts": [],
+            "supersession_issues": [], "graduated_decisions": [], "demoted_drifted": []}
+QUIET = {"revision": "r1", "silent": True, "obsolete": [], "conflicts": [],
+         "supersession_issues": [], "graduated_decisions": [], "demoted_drifted": []}
+
+
+def curator(report=None, code=0, stderr=""):
+    """A stand-in for `curator dream` that records each call."""
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, code, stdout=json.dumps(report) if report is not None else "", stderr=stderr)
+    run.calls = calls
+    return run
+
+
+class LiveRunTest(unittest.TestCase):
+    """The live row: the curator's dream, the sweep's diary, and the cursor."""
+
+    def _run(self, runner, store=None, repos=lambda: ["acme/a"], when=NOW):
+        store = store if store is not None else FakeStore()
+        out = io.StringIO()
+        env = {"NATS_URL": "tls://bus:4222"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(row, "_log"), \
+                mock.patch.object(row.os.path, "exists", side_effect=lambda p: p == row.CURATOR):
+            code = row.main(store_factory=lambda: store, repos_source=repos, clock=lambda: when, out=out, runner=runner)
+        return code, out.getvalue(), store
+
+    def test_findings_print_the_sweeps_diary_and_commit_its_hash(self):
+        self.assertTrue(dream_diary._dream_report_has_findings(FINDINGS), "the fixture holds findings")
+        run = curator(FINDINGS)
+        code, out, store = self._run(run)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, dream_diary._format_dream_diary("acme/a", FINDINGS) + "\n")
+        self.assertEqual(run.calls, [[row.CURATOR, "dream", "--repo-id", "acme/a", "--nats-only"]])
+        entry = store.saved[0]["repos"]["acme/a"]
+        self.assertEqual(entry["last_report_hash"], dream_diary._dream_report_hash("acme/a", FINDINGS))
+        self.assertEqual(entry["last_revision"], "r1")
+
+    def test_an_unchanged_report_prints_silent_on_the_next_run(self):
+        _, _, first = self._run(curator(FINDINGS))
+        later = NOW + timedelta(days=30)
+        run = curator(FINDINGS)
+        code, out, store = self._run(run, store=FakeStore(first.saved[0]), when=later)
+        self.assertEqual(len(run.calls), 1, "the repository was due and dreamed again")
+        self.assertEqual((code, out), (0, "[SILENT]\n"))
+        self.assertEqual(store.saved[0]["repos"]["acme/a"]["last_dream_at"], int(later.timestamp()), "the cursor moves")
+
+    def test_no_findings_print_silent(self):
+        code, out, store = self._run(curator(QUIET))
+        self.assertEqual((code, out), (0, "[SILENT]\n"))
+        self.assertEqual(store.saved[0]["repos"]["acme/a"]["last_report_hash"], "")
+
+    def test_a_failed_dream_leaves_the_cursor(self):
+        before = {"v": 1, "repos": {"acme/a": {"last_dream_at": int(NOW.timestamp()) - 3 * 86400}}}
+        code, out, store = self._run(curator(code=1, stderr="boom"), store=FakeStore(before))
+        self.assertEqual((code, out), (0, "[SILENT]\n"))
+        self.assertEqual(store.saved[0]["repos"]["acme/a"], before["repos"]["acme/a"])
+
+    def test_no_responders_backs_off_for_an_hour(self):
+        code, out, store = self._run(curator(code=2, stderr="no responders"))
+        self.assertEqual((code, out), (0, "[SILENT]\n"))
+        state = store.saved[0]
+        self.assertEqual(state["no_responders_at"], int(NOW.timestamp()))
+        self.assertNotIn("acme/a", state["repos"])
+        run = curator(FINDINGS)
+        self._run(run, store=FakeStore(state), when=NOW + timedelta(minutes=30))
+        self.assertEqual(run.calls, [], "no curator call inside the backoff")
+
+    def test_an_empty_list_keeps_a_state_that_held_repositories(self):
+        before = {"v": 1, "repos": {"acme/a": {"last_dream_at": 1}}, "selected": []}
+        run = curator(FINDINGS)
+        code, out, store = self._run(run, store=FakeStore(before), repos=lambda: [])
+        self.assertEqual((code, out), (0, "[SILENT]\n"))
+        self.assertEqual(store.saved[0], before)
+        self.assertEqual(run.calls, [])
+
+    def test_the_hermes_sweep_formats_the_diary_with_the_same_module(self):
+        import github_scan_gate
+        for name in ("_format_dream_diary", "_dream_report_has_findings", "_dream_report_hash"):
+            self.assertIs(getattr(github_scan_gate, name), getattr(dream_diary, name), name)
