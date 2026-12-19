@@ -1430,7 +1430,9 @@ def default_monitoring_session() -> SessionFn:
     broker's relay (`credential_proxy_client.ApiSession`): the broker checks it
     against its table of permitted reads, attaches its own credential, and
     hands back the upstream response. `CREDENTIAL_PROXY_URL` is what marks that
-    pod. Anywhere else (an unsandboxed install, a workstation) the pod's own
+    pod. A profile worker has that variable too: its read goes through the
+    relay with the task credential, and the broker's profile check decides it.
+    Anywhere else (an unsandboxed install, a workstation) the pod's own
     ADC is the credential, imported lazily because `google.auth` is not a
     test-time dependency.
 

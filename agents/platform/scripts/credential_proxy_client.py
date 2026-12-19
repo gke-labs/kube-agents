@@ -3171,11 +3171,11 @@ class ApiSession:
     host in that domain. `.get(url, params=, timeout=)` is what a
     `requests.Session` offers, so code written against one runs against this
     unchanged. `requests` is imported here and not at module scope: it is in
-    the sandbox image, where this class runs, and nowhere else this module is
-    imported needs it. `http` is injectable for tests and for a caller that
-    already holds a configured session; the session built here takes no
-    proxy from the environment, and a `requests` session, built here or
-    passed, follows no redirect (`max_redirects = 0`).
+    the sandbox image and in the worker image, where this class runs, and
+    nowhere else this module is imported needs it. `http` is injectable for
+    tests and for a caller that already holds a configured session; the
+    session built here takes no proxy from the environment, and a `requests`
+    session, built here or passed, follows no redirect (`max_redirects = 0`).
     """
 
     def __init__(

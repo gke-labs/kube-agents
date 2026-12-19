@@ -7448,10 +7448,11 @@ def _heavy_list_step(
 def default_monitoring_session():
     """Return a session for Cloud Monitoring timeSeries.list reads.
 
-    In the shell sandbox (`CREDENTIAL_PROXY_URL` set), reads go through the
-    credential broker's Cloud API relay (`gcp.api.monitoring.timeseries-list`).
-    Outside the sandbox, use ADC lazily so `google.auth` is not a test-time
-    dependency.
+    In the shell sandbox and on a profile worker (`CREDENTIAL_PROXY_URL` set),
+    reads go through the credential broker's Cloud API relay
+    (`gcp.api.monitoring.timeseries-list`), on a profile worker with the task
+    credential. Anywhere else, use ADC lazily so `google.auth` is not a
+    test-time dependency.
     """
     if os.environ.get(CREDENTIAL_PROXY_URL_ENV):
         return credential_proxy_client.ApiSession()
