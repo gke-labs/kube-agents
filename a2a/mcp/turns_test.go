@@ -3769,10 +3769,11 @@ func (c *consumerCreates) count(t *testing.T, id string) int {
 	return n
 }
 
-// The gateway's refusal texts (gateway.consoleQueueFullNotice, formatted,
+// The gateway's refusal texts (gateway.consoleQueueFullNotice, formatted with
+// consoleQueueCap 8,
 // and gateway.consoleOwnerNotice).
 const (
-	gatewayQueueFullNotice = "⚠️ 16 messages are already waiting in this conversation, so new ones are dropped until it catches up"
+	gatewayQueueFullNotice = "⚠️ 8 messages are already waiting in this conversation, so new ones are dropped until it catches up"
 	gatewayOwnerNotice     = "⚠️ this conversation belongs to someone else, so this message was not sent; start a new conversation"
 )
 
@@ -3793,16 +3794,15 @@ func TestARefusedTurnIsAnsweredWithItsNotice(t *testing.T) {
 						{MessageID: "c-2", Kind: frameKindNotice, InReplyTo: id},
 					}
 				}})
-				start := time.Now()
 				res := callTool(t, s, ToolSendMessage, map[string]any{"text": "how are the pods", "conversation": "ops"})
 				if res.IsError {
 					t.Fatalf("result = %+v", res)
 				}
 				mustContain(t, res.Content[0].Text, why)
+				// A turn that waited out submissionWait would answer "did not
+				// answer" instead of the refusal: no wall-clock bound needed,
+				// so the test stays parallel.
 				mustNotContain(t, res.Content[0].Text, "did not answer")
-				if elapsed := time.Since(start); elapsed >= submissionWait {
-					t.Errorf("the refusal took %s; it must not wait out the turn's %s", elapsed, submissionWait)
-				}
 				if n.Load() != 0 {
 					t.Error("the fake gateway opened a task for a refused turn")
 				}
