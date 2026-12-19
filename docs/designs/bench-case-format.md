@@ -770,8 +770,9 @@ first, and the switch off or set indirectly is an error, not a fail. It then joi
 `intercepted_events` rows for the pods in its `namespace` (by pod UID), and passes when at least
 `min_alerts` (default 1) pods have an admitted alert and every one of those rows reads route `watcher`
 with a task id, the start the watcher reported to the triage gate; a row with no route (the store
-started it from `/inject`) or `legacy` (handed back) fails, and a store without the route columns is
-an error.
+started it from `/inject`) or `legacy` (handed back) fails, and so does a row still on route `watcher`
+that the watcher handed back while its alert's post runs (the `handed_back` flag in `gate_record`,
+the only part of that column the read takes). A store without the route columns is an error.
 
 Two limits are worth knowing before choosing one. `tool_called` defaults to
 `scope: router`, the delegating turn's calls only — the harness appends the delegated

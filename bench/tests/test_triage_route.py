@@ -52,12 +52,14 @@ def _local_shell(command: str, timeout: float) -> str:
     ).stdout
 
 
-def _store(path: Path, *, routes: bool = True) -> Path:
+def _store(path: Path, *, routes: bool = True, gate_record: bool = False) -> Path:
     route_cols = (
         ", triage_route TEXT NOT NULL DEFAULT '', triage_task_id TEXT NOT NULL DEFAULT ''"
         if routes
         else ""
     )
+    if gate_record:
+        route_cols += ", gate_record TEXT NOT NULL DEFAULT ''"
     with sqlite3.connect(path) as conn:
         conn.execute(
             "CREATE TABLE intercepted_events (id INTEGER PRIMARY KEY, namespace TEXT, workload TEXT, "
@@ -122,6 +124,65 @@ def test_a_watcher_route_without_a_task_id_fails(kv: Path) -> None:
     # Gate-allowed, start not reported yet; the verifier converges, so a late /started still passes.
     _row(kv, "uid-1", "watcher", "")
     assert _grade(kv)[0] == "fail"
+
+
+@pytest.fixture
+def gated_kv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = _store(tmp_path / "session_kv.db", gate_record=True)
+    monkeypatch.setattr(triage_route, "SESSION_KV_DB", str(path))
+    return path
+
+
+def _gate_record(path: Path, record: str) -> None:
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE intercepted_events SET gate_record = ?", (record,))
+
+
+def test_a_row_handed_back_while_its_post_runs_fails_as_handed_back(
+    gated_kv: Path,
+) -> None:
+    # The store keeps a handed-back row on route watcher, with no task id, until
+    # its queued post ends (#10634): it is not a watcher-route run.
+    _row(gated_kv, "uid-1", "watcher", "")
+    _gate_record(
+        gated_kv, '{"handed_back": true, "notice": ["slack", "1700.1", "SECRET-TEXT"]}'
+    )
+    status, reason, raw = _grade(gated_kv)
+    assert status == "fail"
+    assert "handed back" in reason
+    assert raw["other_routes"][0]["handed_back"] is True
+    # Only the flag leaves the pod, never the rest of the record.
+    read = read_routes(_local_shell, NAMESPACE, sorted(PODS), 30)
+    assert read is not None and "SECRET-TEXT" not in str(read)
+
+
+def test_a_handed_back_row_the_store_has_started_fails_as_legacy(
+    gated_kv: Path,
+) -> None:
+    # The flag is never cleared: once the post ends the row reads legacy.
+    _row(gated_kv, "uid-1", "legacy", "")
+    _gate_record(gated_kv, '{"handed_back": true}')
+    status, reason, _ = _grade(gated_kv)
+    assert status == "fail"
+    assert reason.count("legacy") and "handed back:" not in reason
+
+
+def test_a_handed_back_flag_fails_even_beside_a_task_id(gated_kv: Path) -> None:
+    _row(gated_kv, "uid-1", "watcher", "task-7")
+    _gate_record(gated_kv, '{"handed_back": true}')
+    assert _grade(gated_kv)[0] == "fail"
+
+
+@pytest.mark.parametrize(
+    "record",
+    ["", "{}", '{"handed_back": false}', '{"handed_back": "yes"}', "not json", "[1]"],
+)
+def test_a_watcher_start_without_the_flag_passes_on_a_gated_store(
+    gated_kv: Path, record: str
+) -> None:
+    _row(gated_kv, "uid-1", "watcher", "task-7")
+    _gate_record(gated_kv, record)
+    assert _grade(gated_kv)[0] == "pass"
 
 
 def test_one_old_route_beside_a_watcher_start_fails(kv: Path) -> None:

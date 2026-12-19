@@ -65,6 +65,11 @@ SWITCH_ON = "true"
 # session_kv_server.py: TRIAGE_ROUTE_WATCHER, TRIAGE_ROUTE_LEGACY.
 ROUTE_WATCHER = "watcher"
 ROUTE_LEGACY = "legacy"
+# The gate_record flag the store sets on a row the watcher handed back with
+# /legacy while its queued alert post still runs: the row keeps route watcher
+# and no task id until the store starts it, then moves to legacy; the flag is
+# never cleared (#10634).
+HANDED_BACK = "handed_back"
 ROUTE_READ = "__TRIAGE_ROUTE_READ__"
 # What read_switch returns for a switch set through valueFrom or envFrom.
 SWITCH_INDIRECT = "indirect"
@@ -76,6 +81,7 @@ _READ_SCRIPT = """
 import json, os, sqlite3, sys
 kv_db, sentinel, namespace = sys.argv[1:4]
 uids = sys.argv[4:]
+HANDED_BACK = "handed_back"
 kv_db = os.environ.get("SESSION_KV_DB_PATH") or kv_db
 COLUMNS = ("id", "object_uid", "workload", "reason", "notified", "delivery_error", "session_id",
            "triage_route", "triage_task_id", "created_at")
@@ -90,12 +96,24 @@ try:
     missing = [c for c in COLUMNS if c not in have]
     if missing:
         raise LookupError(kv_db + " intercepted_events lacks " + ", ".join(missing) + " (a store without the triage gate)")
+    # gate_record is read for its handed_back flag alone; nothing else in it leaves the pod.
+    gated = "gate_record" in have
+    select = COLUMNS + (("gate_record",) if gated else ())
     if uids:
         for row in kv.execute(
-                "SELECT " + ", ".join(COLUMNS) + " FROM intercepted_events"
+                "SELECT " + ", ".join(select) + " FROM intercepted_events"
                 " WHERE namespace = ? AND object_uid IN (%s) ORDER BY id" % ",".join("?" for _ in uids),
                 [namespace] + uids):
-            out["rows"].append(dict(zip(COLUMNS, row)))
+            rec = dict(zip(COLUMNS, row))
+            handed_back = False
+            if gated and row[-1]:
+                try:
+                    record = json.loads(row[-1])
+                    handed_back = isinstance(record, dict) and record.get(HANDED_BACK) is True
+                except ValueError:
+                    pass
+            rec[HANDED_BACK] = handed_back
+            out["rows"].append(rec)
 except (OSError, LookupError, sqlite3.Error) as exc:
     out["error"] = str(exc)
 print(sentinel + json.dumps(out))
@@ -159,8 +177,13 @@ def read_routes(
 
 
 def started_by_watcher(row: dict[str, Any]) -> bool:
-    """Whether the store recorded the watcher's own start for the row: its route and a task id."""
-    return row.get("triage_route") == ROUTE_WATCHER and bool(row.get("triage_task_id"))
+    """Whether the store recorded the watcher's own start for the row: its route and a task id,
+    and not a row the watcher handed back."""
+    return (
+        row.get("triage_route") == ROUTE_WATCHER
+        and bool(row.get("triage_task_id"))
+        and not row.get(HANDED_BACK)
+    )
 
 
 def verdict(
@@ -184,6 +207,7 @@ def verdict(
                 "id": r.get("id"),
                 "route": r.get("triage_route") or "",
                 "task_id": r.get("triage_task_id") or "",
+                "handed_back": bool(r.get(HANDED_BACK)),
             }
             for r in other
         ],
@@ -238,6 +262,13 @@ def verdict(
 def describe_route(row: dict[str, Any]) -> str:
     """What a row that the watcher did not start says about why, in a fail's words."""
     route = row.get("triage_route") or ""
+    # The flag stays set after the store starts the row (route legacy); on
+    # route watcher it means the start still waits on the alert's post.
+    if row.get(HANDED_BACK) and route == ROUTE_WATCHER:
+        return (
+            "handed back: the watcher returned it with /legacy and the store starts its own triage once "
+            "the alert's queued post ends; not a watcher-route run"
+        )
     if route == ROUTE_LEGACY:
         return (
             "legacy: the watcher handed it back with /legacy (the gateway refused or never answered, or the "
