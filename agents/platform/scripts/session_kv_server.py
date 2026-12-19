@@ -5535,7 +5535,7 @@ def _start_agent_turn(api_url: str, session_id: str, query: str, headers: Dict[s
     """Post the agent query request to execute the diagnostic reasoning loop.
 
     The session id is one path segment, percent-encoded; an id that cannot be
-    one (`_path_safe_session_id`) is refused before any request is made.
+    one (`_path_safe_session_id`) is refused before the turn's request is made.
     """
     if not _path_safe_session_id(session_id):
         logger.error(f"Gateway API chat execution refused: session id {session_id!r} is not one path segment")
@@ -8989,14 +8989,18 @@ TRIAGE_TASK_ID_MAX_CHARS = 200
 # only of dots matches it and is refused besides (`_path_safe_session_id`): the
 # id is a path segment when the triage turn starts (`_start_agent_turn`).
 TRIAGE_GATE_SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
-# The most the gate stores of an event's payload, in UTF-8 bytes of the JSON it
-# keeps in the row's gate record. The store's chat-report bound, named here so
-# the two can part later.
+# The largest event payload the gate takes, in UTF-8 bytes of its JSON as the
+# row's gate record keeps it. The record also keeps the alert built from the
+# payload, which repeats its message, so a record stays within about twice this.
+# The store's chat-report bound, named here so the two can part later.
 GATE_MESSAGE_MAX_BYTES = CHAT_REPORT_MAX_BYTES
 
 
 def _gate_message_bytes(payload: Dict[str, Any]) -> int:
-    """UTF-8 bytes of the payload as the gate stores it in the row's gate record."""
+    """UTF-8 bytes of the payload's JSON, as the gate's record keeps it.
+
+    Raises RecursionError for a payload nested past what `json.dumps` can walk.
+    """
     return len(json.dumps(payload).encode("utf-8"))
 
 
@@ -9366,7 +9370,11 @@ def triage_gate(
     if not TRIAGE_GATE_SESSION_ID_RE.fullmatch(session_id) or not _path_safe_session_id(session_id):
         raise HTTPException(status_code=400, detail="session_id is not a watcher session id")
     payload = _parse_inject_body(request_data)
-    if _gate_message_bytes(payload) > GATE_MESSAGE_MAX_BYTES:
+    try:
+        size = _gate_message_bytes(payload)
+    except RecursionError:
+        raise HTTPException(status_code=400, detail="the event is nested too deeply")
+    if size > GATE_MESSAGE_MAX_BYTES:
         raise HTTPException(status_code=413, detail=f"the event is over {GATE_MESSAGE_MAX_BYTES} bytes")
     kind = payload.get("kind")
     if kind not in (INJECT_KIND_EVENT, INJECT_KIND_DRIFT):

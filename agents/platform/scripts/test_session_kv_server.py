@@ -17610,10 +17610,33 @@ class TestTriageGate(unittest.TestCase):
                 fill = unit * (room // width) + "x" * (room % width)
                 at = self._event(name=base["name"], message=fill)
                 self.assertEqual(session_kv_server._gate_message_bytes(at), cap)
-                self.assertEqual(self._gate(at).status_code, 200)
+                resp = self._gate(at)
+                self.assertEqual(resp.status_code, 200)
+                # The record keeps the payload and the alert that repeats its
+                # message: within about twice the cap.
+                with closing_db() as conn:
+                    record = conn.execute(
+                        "SELECT gate_record FROM intercepted_events WHERE id = ?", (int(resp.json()["ledger_row_id"]),)
+                    ).fetchone()[0]
+                self.assertLessEqual(len(record.encode("utf-8")), 2 * cap + 4096)
                 over = self._event(message=fill + "x")
                 resp = self._gate(over)
                 self.assertEqual(resp.status_code, 413)
+        # Measured as the record keeps it, not as sent: the same event at the cap,
+        # sent indented (more bytes on the wire), is still taken.
+        resp = self.client.post(
+            "/v1/triage-gate",
+            json={"session_id": f"k8s-evt-{uuid.uuid4().hex[:8]}", "message": json.dumps(at, indent=4)},
+            headers=self.HEADERS,
+        )
+        self.assertGreater(len(json.dumps(at, indent=4)), cap)
+        self.assertNotEqual(resp.status_code, 413)
+
+    def test_an_event_nested_past_what_can_be_measured_is_refused(self):
+        with patch.object(session_kv_server, "_gate_message_bytes", side_effect=RecursionError):
+            resp = self._gate(self._event())
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(self.posts, [])
 
     def test_an_info_event_is_filtered(self):
         body = self._gate(self._event(type="Normal", reason="BackOff")).json()
