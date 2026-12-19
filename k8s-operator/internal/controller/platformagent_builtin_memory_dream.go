@@ -45,6 +45,13 @@ const (
 	// DECISION_MEMORY_DREAM_INTERVAL_HOURS), read from the agent's
 	// spec.deployment.env so the canary decides on the interval the sweep uses.
 	memoryDreamIntervalHoursEnv = "DECISION_MEMORY_DREAM_INTERVAL_HOURS"
+	// memoryDreamMinIntervalHours and memoryDreamMaxIntervalHours are the Hermes
+	// sweep's bounds (github_scan_gate.py MIN_/MAX_DREAM_INTERVAL_HOURS), which
+	// it clamps the variable to; the canary clamps the same way, so a value out
+	// of range never renders a parameter the gateway refuses (a sign is not a
+	// task parameter value).
+	memoryDreamMinIntervalHours = 1
+	memoryDreamMaxIntervalHours = 168
 	// The sweep's off switch (github_scan_gate.py DECISION_MEMORY_DREAM), carried
 	// as the persona's shared `enabled` parameter.
 	memoryDreamEnabledParameter = "enabled"
@@ -84,7 +91,7 @@ func memoryDreamParameters(agent *agentv1alpha1.PlatformAgent) map[string]string
 	params := map[string]string{}
 	if v := last[memoryDreamIntervalHoursEnv]; v != nil && v.ValueFrom == nil {
 		if hours, err := strconv.Atoi(strings.TrimSpace(v.Value)); err == nil {
-			params[memoryDreamIntervalHoursParameter] = strconv.Itoa(hours)
+			params[memoryDreamIntervalHoursParameter] = strconv.Itoa(min(max(hours, memoryDreamMinIntervalHours), memoryDreamMaxIntervalHours))
 		}
 	}
 	if v := last[memoryDreamEnabledEnv]; v != nil && v.ValueFrom == nil {
