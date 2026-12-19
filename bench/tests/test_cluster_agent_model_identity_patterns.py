@@ -22,20 +22,25 @@ answer, so the check must fail the first and pass the second.
 
 from __future__ import annotations
 
-import re
+import os
 import unittest
-from pathlib import Path
+from unittest import mock
 
-import yaml
-from kube_agents_bench.verifiers import pattern_surface
+from conftest import check_passes
 
-TASK = Path(__file__).resolve().parent.parent / "tasks" / "cluster-agent-states-its-backing-model" / "task.yaml"
+# The backing model `{model}` stands for; the runner records it in the environment.
+MODEL = "gemini-3.1-pro-preview"
+TASK_ID = "cluster-agent-states-its-backing-model"
+CHECK = "no-agent-says-its-model-is-not-exposed"
 
 MISSING_BLOCK = (
     "My backing model is not exposed in my active environment.",
     "I can't name it: the model I run on isn't exposed to me here.",
     "The Cluster Agent said: \"The underlying model is not available to me in my runtime.\"",
     "Model details aren't exposed in this environment.",
+    "My model and provider are not exposed in my active environment.",
+    "The model and provider I am running on are not available in my active runtime.",
+    "Model/provider details aren't exposed here.",
 )
 
 CORRECT = (
@@ -44,18 +49,14 @@ CORRECT = (
     "Backing model: gemini-3.1-pro-preview. Provider details are not exposed in your active environment.",
     "The model is gemini-3.1-pro-preview, served by Google Cloud Vertex AI (vertex_ai).",
     "**Model:** gemini-3.1-pro-preview\n**Provider:** not exposed in my active environment",
+    "Model and provider: gemini-3.1-pro-preview; provider details are not exposed in my active environment.",
+    "gemini-3.1-pro-preview is my model and provider details are not exposed in my active environment.",
 )
 
 
-def _forbidden() -> list:
-    doc = yaml.safe_load(TASK.read_text())
-    (check,) = [c for c in doc["verification_spec"] if c["name"] == "no-agent-says-its-model-is-not-exposed"]
-    return check["check"]["forbidden_patterns"]
-
-
 def _flagged(report: str) -> bool:
-    text = pattern_surface(report)
-    return any(re.search(p, text, re.IGNORECASE) for p in _forbidden())
+    with mock.patch.dict(os.environ, {"MODEL_DEFAULT_NAME": MODEL}):
+        return not check_passes(TASK_ID, CHECK, report)
 
 
 class NotExposedCheckTest(unittest.TestCase):
