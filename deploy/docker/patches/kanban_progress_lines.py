@@ -922,8 +922,11 @@ def _with_answer(
     # The report post is marked as one on every platform, so the gateway can
     # tell it from the progress notes that share its thread and its task.
     metadata = {**(metadata or {}), notify.REPORT_METADATA_KEY: True}
-    if completed:
-        metadata = {**metadata, notify.COMPLETED_REPORT_METADATA_KEY: True}
+    # A kanban_chat_notify without the key is skipped: the report then
+    # carries no completed mark, and the stand-in names no source for it.
+    completed_key = getattr(notify, "COMPLETED_REPORT_METADATA_KEY", None)
+    if completed and completed_key:
+        metadata = {**metadata, completed_key: True}
     if quiet is None:
         return metadata
     if answer_to:

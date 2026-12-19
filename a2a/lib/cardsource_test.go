@@ -131,3 +131,37 @@ func TestAReaderFromBeforeTheFieldsReadsACardReportWithNoSource(t *testing.T) {
 		t.Errorf("the request as an older gateway decodes it = %+v %v", oldReq, err)
 	}
 }
+
+// The current reader takes a part carrying cardSource as a newer gateway
+// writes it: kanban-triage is read as the card source, and a value off the
+// list (a source a later gateway lists), or one beside an incidentSource, is
+// read as none, never as an error that drops the report.
+// Catches: a reader that refuses the part (the turn would lose its report).
+func TestTheCurrentReaderTakesAPartCarryingACardSource(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		data string
+		want PushedReport
+	}{
+		"listed": {`{"pushedReport":{"text":"report","cardSource":"kanban-triage"}}`,
+			PushedReport{Text: "report", CardSource: IncidentSourceKanbanTriage}},
+		"off the list": {`{"pushedReport":{"taskId":"task-root","text":"report","cardSource":"kanban-later"}}`,
+			PushedReport{TaskID: "task-root", Text: "report"}},
+		"not a source's shape": {`{"pushedReport":{"text":"report","cardSource":"Kanban Triage/../x"}}`,
+			PushedReport{Text: "report"}},
+		"beside an incident source": {`{"pushedReport":{"text":"report","incidentSource":"a2a-alert","cardSource":"kanban-triage"}}`,
+			PushedReport{Text: "report", IncidentSource: IncidentSourceAlert}},
+	} {
+		got, found, err := PushedReportOf([]Part{{Kind: "data", Data: json.RawMessage(tc.data)}})
+		if err != nil || !found || got != tc.want {
+			t.Errorf("%s: PushedReportOf = %+v %v %v, want %+v", name, got, found, err, tc.want)
+		}
+		var raw map[string]PushedReport
+		if err := json.Unmarshal([]byte(tc.data), &raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := validatePushedReport(raw["pushedReport"]); err != nil {
+			t.Errorf("%s: validatePushedReport = %v, want the part taken", name, err)
+		}
+	}
+}

@@ -1197,6 +1197,17 @@ class ChatNotifyAnswerTest(SlackQuietTerminalTest):
         self.assertIs(adapter.metadata[-1].get("kage_report"), True)
         self.assertNotIn("kage_completed_report", adapter.metadata[-1])
 
+    async def test_a_chat_notify_without_the_completed_key_marks_the_report_alone(self):
+        # A kanban_chat_notify from before the key: the report is still marked
+        # as the report and posts, with no completed mark.
+        del sys.modules["gateway.kanban_chat_notify"].COMPLETED_REPORT_METADATA_KEY
+        adapter = _ChatNotifyStandIn()
+        await self._run(adapter, SLACK_SUB, "completed", "Both pods are up. Seeded-a runs two.")
+        self.assertEqual(adapter.sent[-1][1], "Both pods are up. Seeded-a runs two.")
+        self.assertIs(adapter.metadata[-1].get("kage_report"), True)
+        self.assertNotIn("kage_completed_report", adapter.metadata[-1])
+        self.assertNotIn(None, adapter.metadata[-1])
+
     async def test_a_give_up_on_a_conversation_posts_its_line_rather_than_holding_it(self):
         # The wake's reply goes nowhere on a conversation card, so a give-up held for it
         # would never be told: it posts as its own line.

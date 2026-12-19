@@ -2459,9 +2459,13 @@ none of this happens.
 The gateway keeps each report the route posts into a conversation for the reply under it: a post
 the kanban notifier marks as a card's report (`report`, `a2a notify --report`, set by
 `kanban_progress_lines._with_answer` on the settled card's report post alone, never on a progress
-note, heartbeat, queued or plan line; a completed card's report that offers options, the one
-`kanban_notifier.store_incident_report` stores an `incidents` row for, also carries
-`a2a notify --source kanban-triage`, sent by `kanban_chat_notify.ChatNotifyAdapter.send` and by no other caller), and a scheduled run's report the gateway posted into the home channel itself (`postHomeReport`), kept under the thread it landed in; a console post also names the task it reports on (`reply_to`). The notifier
+note, heartbeat, queued or plan line; a completed card's report whose posted text passes
+`kanban_notifier.actionable_report` also carries `a2a notify --source kanban-triage`, sent by
+`kanban_chat_notify.ChatNotifyAdapter.send` and by no other caller. The notifier stores a
+`kanban-triage` row from the same card's result (`kanban_notifier.store_incident_report`) when the
+subscription has a threaded address and the write succeeds. The two can differ at the edges, an
+option past the clip limit or a failed store, and either difference leaves an `apply` under the
+report refused or acting on the report the person read), and a scheduled run's report the gateway posted into the home channel itself (`postHomeReport`), kept under the thread it landed in; a console post also names the task it reports on (`reply_to`). The notifier
 puts `reply_to` on every post into a console thread, and a console card's rolling lines are
 unkeyed posts of their own (the stand-in cannot edit), so `reply_to` and `update` alone cannot tell
 a report from a note; the mark can. A console conversation holds many chains, so its reports are

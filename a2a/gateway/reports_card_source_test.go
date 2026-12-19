@@ -263,3 +263,24 @@ func TestACardReportsSourceReachesTheReplyUnderIt(t *testing.T) {
 		t.Fatalf("pushedReport part = %+v found=%v err=%v, want %+v", got, found, err, wantCardReport(origin.TaskID))
 	}
 }
+
+// A later report in the thread with no source becomes the thread's newest,
+// so a typed reply carries it and its source reads none; a click on the
+// card's own post still carries the card's report and kanban-triage.
+// Catches: a source that sticks to the thread past the card's report.
+func TestALaterUnsourcedReportReplacesTheCardsForATypedReply(t *testing.T) {
+	t.Parallel()
+	const thread = "slack:C8/2200.12"
+	g := &Gateway{reports: pushedReports{durable: &fakeReports{}}}
+	conv := gatewayConversations{g: g}
+	conv.KeepReport(thread, "", "m-card", cardReport, lib.IncidentSourceKanbanTriage)
+	conv.KeepReport(thread, "", "m-later", "a scheduled report", "")
+	rec := &SessionRecord{Key: thread}
+	if got, _, ok := g.relayedReport(rec, "", true, "m-card"); !ok || got != wantCardReport("") || got.Source() != lib.IncidentSourceKanbanTriage {
+		t.Fatalf("a click on the card's post: %+v %v, want %+v", got, ok, wantCardReport(""))
+	}
+	got, _, ok := g.relayedReport(rec, "", false, "")
+	if !ok || got != (lib.PushedReport{Text: "a scheduled report"}) || got.Source() != "" {
+		t.Fatalf("the typed reply: %+v %v, want the later report with no source", got, ok)
+	}
+}

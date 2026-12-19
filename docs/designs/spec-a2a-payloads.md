@@ -1208,8 +1208,9 @@ can differ: a reply of an alert run in a thread recorded with no source, and a t
 alert run, are stored under another source and relayed with `a2a-alert`. So an absent field does
 not say that the report is no alert run's. `cardSource` is the source the kanban notifier's card relay
 named for a card's report (`a2a notify --report --source`, `lib.PushedReport.CardSource`): `kanban-triage`
-(`lib.IncidentSourceKanbanTriage`), the one value on `lib.CardReportSources`, on a completed card's report that
-offers options, the report the notifier stores an `incidents` row for under that source. The gateway keeps it
+(`lib.IncidentSourceKanbanTriage`), the one value on `lib.CardReportSources`, on a completed card's report whose
+posted text passes `kanban_notifier.actionable_report` (the notifier stores a `kanban-triage` row from the same
+result when it has a threaded address and the write succeeds; `spec-chatops-gateway.md`, "Proactive posts"). The gateway keeps it
 with the report, in memory and on the stored row (`card_source`), on a console report and a thread's alike, and
 keeps any other value the request names as no source. It is absent on each other report, beside an
 `incidentSource`, from a gateway or a notifier from before the field, and on a row stored before it; a

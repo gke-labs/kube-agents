@@ -90,10 +90,16 @@ alert). :meth:`ChatNotifyAdapter.send` forwards both as ``a2a notify
 does not read them posts the text. A failure wake's reply with a Try again
 offer (``slack_ux_failure.chat_for``) is laid out the same way. The settled
 card's report post also carries ``REPORT_METADATA_KEY`` (``--report``), the
-mark the gateway keeps a post by for the reply under it; a completed card's
-report that offers options, the one the notifier stores an ``incidents`` row
-for, also carries ``--source kanban-triage`` (:func:`stored_card_report`), the
-source the gateway keeps that report with and relays on the reply under it.
+mark the gateway keeps a post by for the reply under it. A completed card's
+report whose posted text passes ``kanban_notifier.actionable_report`` also
+carries ``--source kanban-triage`` (:func:`stored_card_report`), the source the
+gateway keeps that report with and relays on the reply under it. The notifier
+stores a ``kanban-triage`` row from the same card's result
+(``kanban_notifier.store_incident_report``) when the subscription has a
+threaded address and the write succeeds. The two can differ at the edges: an
+option past the clip limit, which the result has and the posted text does
+not, or a failed store. Either way an ``apply`` under the report is refused,
+or acts on the report the person read.
 :func:`conversation_ask` reads back the kind of ask the hermes-bridge recorded
 on the conversation's route, which the plan's ``mark`` keeps while its cards run.
 """
@@ -1071,14 +1077,16 @@ class ChatNotifyAdapter(BasePlatformAdapter):
 
 
 def stored_card_report(metadata: Optional[Dict[str, Any]], text: str) -> bool:
-    """Whether the report post ``text`` is one ``kanban_notifier.store_incident_report`` stores a row for.
+    """Whether the report post ``text`` goes out with ``--source kanban-triage``.
 
-    That function stores a completed card's report when
-    ``kanban_notifier.actionable_report`` finds an option in it, so this asks
-    the same two things of the post: ``COMPLETED_REPORT_METADATA_KEY`` set, and
-    the posted text actionable. The post carries the report as the row does,
-    under the card's status line. False when the notifier module is absent or
-    raises: the report is then sent with no source.
+    True for a completed card's report (``COMPLETED_REPORT_METADATA_KEY``)
+    whose posted text passes ``kanban_notifier.actionable_report``.
+    ``kanban_notifier.store_incident_report`` asks the same of the card's
+    result before it stores a ``kanban-triage`` row, and stores it only for a
+    threaded address and a write that succeeds; the two can differ on an
+    option past the clip limit or a failed store (see the module docstring).
+    False when the notifier module is absent or raises: the report is then
+    sent with no source.
     """
     if (metadata or {}).get(COMPLETED_REPORT_METADATA_KEY) is not True:
         return False

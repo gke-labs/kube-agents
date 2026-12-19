@@ -784,30 +784,58 @@ _NOTIFY_ARGV_RE = re.compile(r"""["']notify["']|a2a notify""")
 _SOURCE_FLAG_RE = re.compile(r"""["']--source["']|\bSOURCE_FLAG\b""")
 #: The one sender of `a2a notify --source`: the kanban notifier's card relay.
 CARD_RELAY = REPO_ROOT / "deploy" / "docker" / "patches" / "kanban_chat_notify.py"
+#: Where the agent images' scripts, skills and persona documents come from.
+SCANNED_ROOTS = (REPO_ROOT / "agents", REPO_ROOT / "deploy" / "docker",
+                 REPO_ROOT / "a2a" / "persona", REPO_ROOT / "agentplugins")
 
 
 def _is_test(path: Path) -> bool:
     return path.name.startswith("test_") or path.stem.endswith("_test") or "tests" in path.parts
 
 
-def _function_calls(tree: ast.Module) -> dict:
-    """Each module-level function's name -> the bare names it calls, and the chat_notify attributes it reads."""
+def _module_graph(directory: Path) -> dict:
+    """``(module, function)`` -> ``(node, callees)`` for every module-level function in ``directory``.
+
+    A callee is ``(module, name)``: a bare call in the same module, a name
+    imported with ``from <module> import``, or ``<module>.<name>`` on a module
+    imported by name, for a module of this directory. A read of any attribute
+    of ``chat_notify`` counts as a call into it.
+    """
+    local = {path.stem for path in directory.glob("*.py")}
     graph = {}
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            calls = {c.func.id for c in ast.walk(node) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
-            notify = {a.attr for a in ast.walk(node)
-                      if isinstance(a, ast.Attribute) and isinstance(a.value, ast.Name) and a.value.id == "chat_notify"}
-            graph[node.name] = (node, calls, notify)
+    for path in sorted(directory.glob("*.py")):
+        if _is_test(path):
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        modules, names = {}, {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in local:
+                        modules[alias.asname or alias.name] = alias.name
+            elif isinstance(node, ast.ImportFrom) and node.module in local and not node.level:
+                for alias in node.names:
+                    names[alias.asname or alias.name] = (node.module, alias.name)
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            callees = set()
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id in modules:
+                    callees.add((modules[sub.value.id], sub.attr))
+                elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                    callees.add(names.get(sub.func.id, (path.stem, sub.func.id)))
+            graph[(path.stem, node.name)] = (node, callees)
     return graph
 
 
-def _reaches_chat_notify(graph: dict, name: str, seen: set) -> bool:
-    if name in seen or name not in graph:
+def _reaches_chat_notify(graph: dict, key: tuple, seen: set) -> bool:
+    if key[0] == "chat_notify":
+        return True
+    if key in seen or key not in graph:
         return False
-    seen.add(name)
-    _, calls, notify = graph[name]
-    return bool(notify) or any(_reaches_chat_notify(graph, callee, seen) for callee in calls)
+    seen.add(key)
+    return any(_reaches_chat_notify(graph, callee, seen) for callee in graph[key][1])
 
 
 class CardSourceCallersTest(unittest.TestCase):
@@ -821,13 +849,19 @@ class CardSourceCallersTest(unittest.TestCase):
     """
 
     def test_only_the_card_relay_passes_source(self):
+        # Scripts by file (an argv builder and the flag anywhere in it); a
+        # skill or persona document by line, since one names many commands.
         senders = []
-        for root in (REPO_ROOT / "agents", REPO_ROOT / "deploy" / "docker"):
+        for root in SCANNED_ROOTS:
             for path in sorted(root.rglob("*")):
-                if path.suffix not in (".py", ".sh") or not path.is_file() or _is_test(path.relative_to(REPO_ROOT)):
+                if path.suffix not in (".py", ".sh", ".md") or not path.is_file() or _is_test(path.relative_to(REPO_ROOT)):
                     continue
                 text = path.read_text(encoding="utf-8", errors="replace")
-                if _NOTIFY_ARGV_RE.search(text) and _SOURCE_FLAG_RE.search(text):
+                if path.suffix == ".md":
+                    hit = any("a2a notify" in line and "--source" in line for line in text.splitlines())
+                else:
+                    hit = bool(_NOTIFY_ARGV_RE.search(text) and _SOURCE_FLAG_RE.search(text))
+                if hit:
                     senders.append(path.relative_to(REPO_ROOT).as_posix())
         self.assertEqual(senders, [CARD_RELAY.relative_to(REPO_ROOT).as_posix()])
 
@@ -889,28 +923,35 @@ class CardSourceCallersTest(unittest.TestCase):
 
     def test_no_mcp_tool_reaching_chat_notify_grows_a_parameter(self):
         # Every @mcp.tool in this directory whose body reaches chat_notify,
-        # directly or through a module function, with its parameters as they
-        # stand. A tool parameter is model input, so a new one, or a new tool
-        # here, is a path from the model to the post's flags that this pin
-        # makes someone look at.
+        # directly, through a function of its own module, or through another
+        # module of this directory (chat_message, chat_platforms, ...), with
+        # its parameters as they stand. A tool parameter is model input, so a
+        # new one, or a new tool here, is a path from the model to the post's
+        # flags that this pin makes someone look at.
+        graph = _module_graph(Path(__file__).resolve().parent)
         reached = {}
-        for path in sorted(Path(__file__).resolve().parent.glob("*.py")):
-            if _is_test(path):
+        for key, (node, _) in graph.items():
+            if not any(ast.unparse(d).startswith("mcp.tool") for d in node.decorator_list):
                 continue
-            text = path.read_text(encoding="utf-8")
-            if "mcp.tool" not in text:
-                continue
-            graph = _function_calls(ast.parse(text))
-            for name, (node, _, _) in graph.items():
-                if not any(ast.unparse(d).startswith("mcp.tool") for d in node.decorator_list):
-                    continue
-                if _reaches_chat_notify(graph, name, set()):
-                    args = node.args
-                    reached[f"{path.name}:{name}"] = [a.arg for a in args.posonlyargs + args.args + args.kwonlyargs]
-                    self.assertIsNone(args.vararg, name)
-                    self.assertIsNone(args.kwarg, name)
+            if _reaches_chat_notify(graph, key, set()):
+                args = node.args
+                reached[f"{key[0]}.py:{key[1]}"] = [a.arg for a in args.posonlyargs + args.args + args.kwonlyargs]
+                self.assertIsNone(args.vararg, key)
+                self.assertIsNone(args.kwarg, key)
         self.assertEqual(reached, {"platform_mcp_server.py:send_notification": ["message", "session_id"]})
 
+    def test_the_walk_follows_a_call_through_another_module(self):
+        # The walk above reaches chat_notify through a helper module, as a
+        # tool calling chat_message.<f> that calls chat_notify would.
+        graph = _module_graph(Path(__file__).resolve().parent)
+        via = [key for key, (_, callees) in graph.items()
+               if key[0] not in ("chat_notify",) and any(c[0] == "chat_notify" for c in callees)]
+        self.assertTrue(via, "no module function here calls chat_notify")
+        tool = ast.parse("def tool(x):\n    return helper_mod.f(x)\n").body[0]
+        fake = dict(graph)
+        fake[("helper_mod", "f")] = (None, {via[0]})
+        fake[("server", "tool")] = (tool, {("helper_mod", "f")})
+        self.assertTrue(_reaches_chat_notify(fake, ("server", "tool"), set()))
 
 if __name__ == "__main__":
     unittest.main()
