@@ -244,7 +244,10 @@ answer carries nothing the task is built from: no prompt, profile, parameters or
 The alert's `status`:
 
 - `posted`: the alert reached a thread. `gateway_held` is true when the gateway's chat route posted
-  it and recorded the thread, so the watcher may deliver the result there.
+  it and recorded the thread, so the watcher may deliver the result there. The alert then also
+  carries `platform` and `chat_id`, the chat the gateway named for that thread and keeps on its
+  record, so a delivery into the thread names all three. Both are left out together when the
+  gateway named no chat (an older gateway), and whenever `gateway_held` is false.
 - `queued`: the alert goes to a platform the gateway does not route. `hermes send` there can take
   minutes, so the post runs after the answer, as the inject path's does. A post that later fails is
   this store's to log.
