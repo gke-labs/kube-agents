@@ -311,6 +311,16 @@ def test_a_run_that_does_not_end_fails_the_apply():
     assert json.loads(fake.files[STATE])["task_id"] == "t-slow"
 
 
+def test_a_run_that_does_not_start_fails_the_apply_with_start_timeout():
+    fake = FakeKubectl()
+    _fired(fake)
+    fake.script = []
+    with pytest.raises(SystemExit, match="did not start within 60s"):
+        run_now.wait(fake, NAME, STATE, 60, 660)
+    # No task was ever seen or recorded.
+    assert "task_id" not in json.loads(fake.files[STATE])
+
+
 def test_a_delivery_the_gateway_never_reports_is_recorded_empty(no_waiting):
     fake = FakeKubectl()
     _fired(fake)

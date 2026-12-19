@@ -281,6 +281,21 @@ DEFAULT_JUDGED_MARGIN = 0.5
 #: the case for a pod restart. There is no answer in the record to grade, so
 #: the repetition is infrastructure, not evidence.
 #:
+#: The error substring raised when builtin-schedule-run-now's run_now wait
+#: expires before the fired run finishes. Mirrored in run_now.py as
+#: WAIT_EXPIRY_PHRASE; test_scoring.py asserts the two literals agree.
+RUN_NOW_WAIT_EXPIRY_PHRASE = "the fired run did not end within"
+
+#: The marker the harness writes on a record when an infrastructure failure
+#: aborted the run or its scoring pass (a quota exhaustion, an unreachable agent
+#: loop, or devops-bench's verify retry dying), and what the launcher writes on
+#: a repetition whose pods never came up: the repetition failed on
+#: infrastructure, not the pull request. Also the marker the forge-unavailable
+#: branch below writes on a repetition whose checks could not run because the
+#: forge hit a 5xx or rate limit, and what the crash-loop branch below writes on
+#: the case for a pod restart. There is no answer in the record to grade, so
+#: the repetition is infrastructure, not evidence.
+#:
 #: ``hack/ci-eval-pr.sh`` writes the same marker on a record with no scores at
 #: all for a repetition it could not start (``record_unit_not_run``: GitHub's
 #: token endpoint failing before launch), and holds its copy of the literal to
@@ -1039,6 +1054,29 @@ def _failed_checks(record: RunRecord) -> list[str]:
             reason = str(entry.get("reason") or "").strip()
             out.append(f"{name}: {reason}" if reason else name)
     return out
+
+
+def _run_now_wait_expiry(error: Any) -> str | None:
+    """The error line when a bench run-now wait expired while the scheduled run was working.
+
+    In the ``builtin-schedule-run-now`` stack, ``run_now wait`` sets the
+    run-now annotation, waits for the fired run to start, and raises
+    ``SystemExit(f"AgentSchedule {name}: {RUN_NOW_WAIT_EXPIRY_PHRASE} {run_seconds}s of {state['fired_at']}")``
+    when the run does not end within its allotted wait time. Because this runs
+    inside the task's deployer command (``tofu apply``), devops-bench captures
+    it as a command failure. Unlike true provisioning deaths where the
+    environment failed before any agent ran, the run had been prepared and started;
+    an overrun is an agent failure, not an infrastructure preparation failure.
+    """
+    if isinstance(error, (list, tuple)):
+        error = error[0] if error else None
+    if error is None:
+        return None
+    for line in str(error).splitlines():
+        trimmed = line.strip()
+        if RUN_NOW_WAIT_EXPIRY_PHRASE in trimmed:
+            return trimmed
+    return None
 
 
 def _provision_death(error: Any, deployer: str) -> str | None:
@@ -2201,6 +2239,17 @@ def classify_rep(
         and not record.trajectory
         and died_on is not None
     ):
+        # An overrun during ``builtin-schedule-run-now`` wait is an agent failure,
+        # not a provisioning death (the run was prepared and started) and not a
+        # broken check runner. Graded as a counted ``fail`` so it enters the normal
+        # rate, admission, multi-repetition collapse, and expected_fail path rather
+        # than bypassing them at rung 2.
+        run_now_expiry = _run_now_wait_expiry(record.error)
+        if run_now_expiry is not None:
+            return rep(
+                "fail",
+                f"the bench run-now wait expired while the scheduled run was working ({run_now_expiry})",
+            )
         return rep(
             "infra",
             f"the run died provisioning, before any agent ran ({died_on}); "

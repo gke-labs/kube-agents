@@ -58,6 +58,7 @@ from kube_agents_bench.scoring import (
     GITHUB_WRITES_DID_NOT_REQUEST_SAFEGUARD,
     INFRA_FAILURE_MARKER,
     NOT_INDEPENDENT_MARKER,
+    RUN_NOW_WAIT_EXPIRY_PHRASE,
     INJECT_ENVELOPE_EVENTS,
     INJECT_TASK_EVENT,
     NOT_APPLICABLE_PHRASE,
@@ -1780,6 +1781,155 @@ def test_the_errors_list_fallback_reaches_the_provision_branch(tofu_spec, make_r
     verdict = grade_case(tofu_spec, [make_run(mutate=scalar_lost)], admitted=True)
     assert verdict.rung is Rung.INFRA
     assert "tofu apply" in verdict.reps[0].reason
+
+
+def test_the_scorer_and_run_now_agree_on_the_wait_expiry_phrase():
+    """The scorer duplicates run_now.py's literal rather than importing it directly,
+    so importing the stack doesn't pull in non-scoring dependencies. This test pins
+    the two literals together so they cannot drift silently."""
+    from pathlib import Path
+    import importlib.util
+
+    run_now_path = Path(__file__).resolve().parent.parent / "tf" / "prebuilt" / "builtin-schedule-run-now" / "run_now.py"
+    spec = importlib.util.spec_from_file_location("builtin_schedule_run_now", run_now_path)
+    assert spec is not None and spec.loader is not None
+    run_now = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(run_now)
+    assert RUN_NOW_WAIT_EXPIRY_PHRASE == run_now.WAIT_EXPIRY_PHRASE
+
+
+def test_a_run_now_wait_expiry_blocks_and_is_not_classified_as_infra(tofu_spec, make_run):
+    """A bench run-now wait expiry is an overrun of a running scheduled task, not a provisioning death.
+
+    When `builtin-schedule-run-now` fires an AgentSchedule and waits for the run
+    to complete, `run_now wait` raises SystemExit("AgentSchedule <name>: the fired
+    run did not end within <N>s of <fired_at>") on timeout. Because this runs
+    inside tofu's local-exec provisioner, tofu exits with an error. Unlike
+    true provisioning deaths where the environment failed before any agent ran,
+    the run had been prepared and started; it must fail as an overrun rather than
+    being excused as Rung.INFRA (RESOURCE_PREPARATION_FAILED). On an admitted case,
+    failing all repetitions collapses at Rung.COLLAPSE.
+    """
+    def wait_expired(rec):
+        fail_the_provision(rec)
+        error = (
+            "command failed with exit code 1: tofu apply -auto-approve"
+            " -input=false -var schedule=compliance-audit-canary\n"
+            "stderr: AgentSchedule compliance-audit-canary: the fired run did not end within 2700s of 2026-12-16T09:00:00+00:00"
+        )
+        rec["error"] = error
+        rec["errors"] = [error]
+
+    verdict = grade_case(tofu_spec, [make_run(mutate=wait_expired)], admitted=True)
+    assert verdict.rung is Rung.COLLAPSE
+    assert verdict.blocking is True
+    assert "the bench run-now wait expired while the scheduled run was working" in verdict.reps[0].reason
+    assert "AgentSchedule compliance-audit-canary: the fired run did not end within 2700s" in verdict.reps[0].reason
+    suite = grade_suite([verdict.to_dict()])
+    assert suite.outcome == SUITE_OUTCOME_RED
+    assert suite.green is False
+
+
+def test_a_run_now_wait_expiry_on_unadmitted_case_does_not_block(tofu_spec, make_run):
+    """An unadmitted case that overruns run-now wait does not collapse or block the gate."""
+    def wait_expired(rec):
+        fail_the_provision(rec)
+        error = (
+            "command failed with exit code 1: tofu apply -auto-approve\n"
+            "stderr: AgentSchedule compliance-audit-canary: the fired run did not end within 2700s of 2026-12-16T09:00:00+00:00"
+        )
+        rec["error"] = error
+        rec["errors"] = [error]
+
+    verdict = grade_case(tofu_spec, [make_run(mutate=wait_expired)], admitted=False)
+    assert verdict.rung is Rung.GREEN
+    assert verdict.blocking is False
+    assert "not admitted, so it cannot collapse" in verdict.reason
+    suite = grade_suite([verdict.to_dict()])
+    assert suite.green is True
+
+
+def test_a_run_now_wait_expiry_respects_expected_fail(write_task, make_run):
+    """An expected-fail case whose run-now wait expires is accepted as an expected failure."""
+    spec = load_case(
+        write_task(
+            "tofu-expected-fail-case",
+            {
+                "id": "tofu-expected-fail-case",
+                "name": "Expected fail on tofu",
+                "infrastructure": {"deployer": "tofu"},
+                "expected_fail": True,
+                "verification_spec": [{"report_contains": {"phrases": ["x"]}}],
+            },
+        )
+    )
+
+    def wait_expired(rec):
+        fail_the_provision(rec)
+        error = (
+            "command failed with exit code 1: tofu apply -auto-approve\n"
+            "stderr: AgentSchedule compliance-audit-canary: the fired run did not end within 2700s of 2026-12-16T09:00:00+00:00"
+        )
+        rec["error"] = error
+        rec["errors"] = [error]
+
+    verdict = grade_case(spec, [make_run(mutate=wait_expired)], admitted=True)
+    assert verdict.rung is Rung.GREEN
+    assert verdict.blocking is False
+    assert "expected_fail: true, and it failed 1 of 1 repetitions as expected" in verdict.reason
+
+
+def test_a_run_now_wait_expiry_multi_rep_pass_rate(tofu_spec, make_run):
+    """One overrun in a multi-repetition run does not collapse if passing repetitions exist."""
+    def wait_expired(rec):
+        fail_the_provision(rec)
+        error = (
+            "command failed with exit code 1: tofu apply -auto-approve\n"
+            "stderr: AgentSchedule compliance-audit-canary: the fired run did not end within 2700s of 2026-12-16T09:00:00+00:00"
+        )
+        rec["error"] = error
+        rec["errors"] = [error]
+
+    reps = [make_run(), make_run(), make_run(mutate=wait_expired)]
+    verdict = grade_case(tofu_spec, reps, admitted=True)
+    assert verdict.rung is Rung.GREEN
+    assert verdict.blocking is False
+    assert verdict.passes == 2
+    assert len(verdict.scored_reps) == 3
+    assert "passed 2 of 3 repetitions" in verdict.reason
+
+
+def test_a_run_now_start_timeout_is_classified_as_infra(tofu_spec, make_run):
+    """When the fired run never started, wait expiry is an infra failure (Rung.INFRA), not an overrun."""
+    def start_timed_out(rec):
+        fail_the_provision(rec)
+        error = (
+            "command failed with exit code 1: tofu apply -auto-approve\n"
+            "stderr: AgentSchedule compliance-audit-canary: the fired run did not start within 2700s of 2026-12-16T09:00:00+00:00"
+        )
+        rec["error"] = error
+        rec["errors"] = [error]
+
+    verdict = grade_case(tofu_spec, [make_run(mutate=start_timed_out)], admitted=True)
+    assert verdict.rung is Rung.INFRA
+    assert verdict.blocking is False
+    assert "the run died provisioning, before any agent ran" in verdict.reps[0].reason
+
+
+def test_a_run_now_wait_expiry_outside_deployer_fails_closed(tofu_spec, make_run):
+    """A non-deployer error containing the expiry phrase fails closed as CHECK_DID_NOT_RUN."""
+    def non_deployer_error(rec):
+        fail_the_provision(rec)
+        error = (
+            "command failed with exit code 1: gcloud container clusters get-credentials ...\n"
+            "stderr: AgentSchedule compliance-audit-canary: the fired run did not end within 2700s of 2026-12-16T09:00:00+00:00"
+        )
+        rec["error"] = error
+        rec["errors"] = [error]
+
+    verdict = grade_case(tofu_spec, [make_run(mutate=non_deployer_error)], admitted=False)
+    assert verdict.rung is Rung.CHECK_DID_NOT_RUN
+    assert verdict.blocking is True
 
 
 def test_a_scoreless_record_whose_verification_ran_still_blocks(tofu_spec, make_run):
