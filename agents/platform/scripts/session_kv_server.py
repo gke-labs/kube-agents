@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -5525,11 +5526,23 @@ def _stall_agent_query(payload: Dict[str, Any]) -> str:
     )
 
 
+def _path_safe_session_id(session_id: str) -> bool:
+    """False for an id that cannot be one path segment: empty, or dots alone."""
+    return bool(session_id) and session_id.strip(".") != ""
+
+
 def _start_agent_turn(api_url: str, session_id: str, query: str, headers: Dict[str, str]) -> _GatewayAttempt:
-    """Post the agent query request to execute the diagnostic reasoning loop."""
+    """Post the agent query request to execute the diagnostic reasoning loop.
+
+    The session id is one path segment, percent-encoded; an id that cannot be
+    one (`_path_safe_session_id`) is refused before any request is made.
+    """
+    if not _path_safe_session_id(session_id):
+        logger.error(f"Gateway API chat execution refused: session id {session_id!r} is not one path segment")
+        return _GatewayAttempt(START_FATAL, "session-id")
     try:
         req = urllib.request.Request(
-            f"{api_url}/api/sessions/{session_id}/chat",
+            f"{api_url}/api/sessions/{urllib.parse.quote(session_id, safe='')}/chat",
             data=json.dumps({"message": query}).encode("utf-8"),
             headers=headers,
             method="POST"
@@ -8971,7 +8984,20 @@ TRIAGE_GATE_EXPIRY_SECONDS = 15 * SECONDS_PER_MINUTE
 TRIAGE_GATE_SWEEP_SECONDS = 30
 # A task id is the gateway's run id; this bounds what is stored for it.
 TRIAGE_TASK_ID_MAX_CHARS = 200
-TRIAGE_GATE_SESSION_ID_MAX_CHARS = 200
+# The session ids the gate takes: the event watcher's own rule for the ids the
+# daemon issues (k8s-event-watcher, sessionIDPattern), fullmatched. An id made
+# only of dots matches it and is refused besides (`_path_safe_session_id`): the
+# id is a path segment when the triage turn starts (`_start_agent_turn`).
+TRIAGE_GATE_SESSION_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+# The most the gate stores of an event's payload, in UTF-8 bytes of the JSON it
+# keeps in the row's gate record. The store's chat-report bound, named here so
+# the two can part later.
+GATE_MESSAGE_MAX_BYTES = CHAT_REPORT_MAX_BYTES
+
+
+def _gate_message_bytes(payload: Dict[str, Any]) -> int:
+    """UTF-8 bytes of the payload as the gate stores it in the row's gate record."""
+    return len(json.dumps(payload).encode("utf-8"))
 
 
 def _parse_inject_body(request_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -9335,9 +9361,13 @@ def triage_gate(
     if WATCHER_FEATURE_SUBMIT_TRIAGE not in features:
         raise HTTPException(status_code=400, detail=f"X-Watcher-Features must list {WATCHER_FEATURE_SUBMIT_TRIAGE}")
     session_id = request_data.get("session_id")
-    if not isinstance(session_id, str) or not session_id or len(session_id) > TRIAGE_GATE_SESSION_ID_MAX_CHARS:
+    if not isinstance(session_id, str) or not session_id:
         raise HTTPException(status_code=400, detail="session_id is required")
+    if not TRIAGE_GATE_SESSION_ID_RE.fullmatch(session_id) or not _path_safe_session_id(session_id):
+        raise HTTPException(status_code=400, detail="session_id is not a watcher session id")
     payload = _parse_inject_body(request_data)
+    if _gate_message_bytes(payload) > GATE_MESSAGE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail=f"the event is over {GATE_MESSAGE_MAX_BYTES} bytes")
     kind = payload.get("kind")
     if kind not in (INJECT_KIND_EVENT, INJECT_KIND_DRIFT):
         raise HTTPException(status_code=400, detail=f"kind {kind!r} is not one the gate serves")

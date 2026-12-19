@@ -17188,6 +17188,26 @@ class TestIncidentAppliesMigration(unittest.TestCase):
             )
 
 
+class TestAgentTurnSessionId(unittest.TestCase):
+    """`_start_agent_turn` puts the session id in its URL as one path segment."""
+
+    def test_a_dots_only_or_empty_id_is_refused_before_any_request(self):
+        with patch.object(session_kv_server._GATEWAY_OPENER, "open") as opened:
+            for session_id in ("", ".", ".."):
+                with self.subTest(session_id=session_id):
+                    got = session_kv_server._start_agent_turn("http://agent", session_id, "q", {})
+                    self.assertEqual((got.outcome, got.detail), (session_kv_server.START_FATAL, "session-id"))
+        opened.assert_not_called()
+
+    def test_the_id_is_percent_encoded_as_one_segment(self):
+        for session_id, segment in (("k8s-evt-0011aabb", "k8s-evt-0011aabb"), ("op.ns-1_a.b", "op.ns-1_a.b"),
+                                    ("a/../b?c#d", "a%2F..%2Fb%3Fc%23d")):
+            with self.subTest(session_id=session_id), \
+                    patch.object(session_kv_server._GATEWAY_OPENER, "open", side_effect=OSError("stop")) as opened:
+                session_kv_server._start_agent_turn("http://agent", session_id, "q", {})
+            self.assertEqual(opened.call_args.args[0].full_url, f"http://agent/api/sessions/{segment}/chat")
+
+
 class TestKeptRefusals(unittest.TestCase):
     """`a2a notify` exit 5: the gateway kept a home post for its digest. The
     re-senders treat it as handled, so the keep is not filled with retries."""
@@ -17568,6 +17588,32 @@ class TestTriageGate(unittest.TestCase):
         wait = self.posts[0][3]["wait_seconds"]
         self.assertLessEqual(wait, session_kv_server.TRIAGE_GATE_BUDGET_S)
         self.assertGreaterEqual(wait, session_kv_server.TRIAGE_GATE_MIN_SEND_S)
+
+    def test_a_session_id_outside_the_watchers_shape_is_refused(self):
+        for session_id in (".", "..", "...", "a/b", "../x", "x?y", "x y", "k8s-evt-%2e", "é", "x" * 129):
+            with self.subTest(session_id=session_id):
+                resp = self._gate(self._event(), session_id=session_id)
+                self.assertEqual(resp.status_code, 400)
+        self.assertEqual(self.posts, [])
+        # One with dots that is still a watcher id passes.
+        self.assertEqual(self._gate(self._event(), session_id="op.ns-1_a.b").status_code, 200)
+        self.assertEqual(self._gate(self._event(), session_id="x" * 128).status_code, 200)
+
+    def test_an_event_over_the_byte_cap_is_refused(self):
+        cap = session_kv_server.GATE_MESSAGE_MAX_BYTES
+        self.assertEqual(cap, session_kv_server.CHAT_REPORT_MAX_BYTES)
+        for unit in ("x", "é"):  # é is stored as six bytes (\u00e9)
+            with self.subTest(unit=unit):
+                base = self._event(message="")
+                room = cap - session_kv_server._gate_message_bytes(base)
+                width = len(json.dumps(unit)) - 2
+                fill = unit * (room // width) + "x" * (room % width)
+                at = self._event(name=base["name"], message=fill)
+                self.assertEqual(session_kv_server._gate_message_bytes(at), cap)
+                self.assertEqual(self._gate(at).status_code, 200)
+                over = self._event(message=fill + "x")
+                resp = self._gate(over)
+                self.assertEqual(resp.status_code, 413)
 
     def test_an_info_event_is_filtered(self):
         body = self._gate(self._event(type="Normal", reason="BackOff")).json()

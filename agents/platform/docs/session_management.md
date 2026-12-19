@@ -234,6 +234,11 @@ The request is the inject body with `session_id` beside it, and `X-Watcher-Featu
 `submit-triage`. The bearer is the same `SESSION_KV_API_KEY`, so the route gives a caller nothing
 the inject did not. It serves `k8s-event` and `gitops-drift` and answers `400` for every other kind,
 and for a payload field its replay fingerprint reads (`TRIAGE_GATE_TEXT_FIELDS`) that is not a string.
+It also answers `400` for a `session_id` outside the shape of the ids the watcher's daemon issues
+(letters, digits, dot, underscore and hyphen, 1 to 128 of them, `TRIAGE_GATE_SESSION_ID_RE`) or made
+of dots alone, and `413` for an event whose payload, as the row stores it, is over
+`GATE_MESSAGE_MAX_BYTES` (1 MiB) of UTF-8. The triage turn's start refuses a session id that can't be
+one path segment, and percent-encodes the rest.
 
 It runs the inject path's gates in the same order and writes the same ledger row. Then it posts the
 alert of an admitted event, and starts no triage. A `200` is a decision: `decision` (`allow`,
