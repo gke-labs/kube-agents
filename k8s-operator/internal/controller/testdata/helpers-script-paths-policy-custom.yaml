@@ -26,7 +26,8 @@ spec:
   variables:
     - name: pinned
       expression: >-
-        {'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py'}
+        {'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py',
+         'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}
     - name: harnessRepository
       expression: "\"example.com/team/worker\""
     - name: personaRepository
@@ -43,7 +44,7 @@ spec:
     - expression: >-
         !has(object.spec.scripts) ||
         object.spec.scripts.all(s, !(s.name in variables.pinned) || s.path == variables.pinned[s.name])
-      message: "the helpers AgentProfile's sa-role-watch script must have the path the worker image puts it at"
+      message: "each of the helpers AgentProfile's pinned scripts (sa-role-watch, upgrade-readiness-watch) must have its reserved path in the worker image"
       reason: Forbidden
     - expression: "has(object.spec.scriptsOnly) && object.spec.scriptsOnly == true"
       message: "the helpers AgentProfile must keep spec.scriptsOnly true"

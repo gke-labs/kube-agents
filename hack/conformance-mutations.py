@@ -1657,7 +1657,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-credential-any-route",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
+        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
          "        if False:\n"),
         "test_A3_a_report_credential_reaches_the_audit_report_routes_alone",
         "let a report credential reach every route, since a fleet audit only "
@@ -1711,6 +1711,104 @@ MUTATIONS: list[Mutation] = [
         "hand the script the whole policy, since it filters by account itself "
         "-- until every member and condition title of the project reaches a "
         "task that only needed the install's own accounts",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-switch-always-rendered",
+        "charts/kube-agents/templates/platform-agent-cr.yaml",
+        ('    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n    {{- end }}\n',
+         '    {{- end }}\n    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n'),
+        "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
+        "set the watch's switch on every install, since the gate checks the "
+        "claim anyway -- until an install with no admission pin lets a "
+        "repointed helpers entry carry the version reads",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-path-unpinned",
+        "charts/kube-agents/templates/helpers-script-paths-admission-policy.yaml",
+        ("         'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}\n",
+         "        }\n"),
+        "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
+        "leave the watch's entry unpinned until the image ships the script -- "
+        "until a helpers entry by that name points at any file and still "
+        "reaches the broker's version reads",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-switch-ignored",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not upgrade_readiness_watch_routes_on():\n        return False\n",
+         "    if False:\n        return False\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "serve the reads whatever the switch says, since the claim is checked "
+        "anyway -- until an install with no admission pin on the helpers "
+        "profile lets a repointed entry carry the grant",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-any-script",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if origin != REPORT_TRIGGER_ORIGIN or getattr(trigger, "script", "") != UPGRADE_READINESS_WATCH_SCRIPT:\n',
+         '    if origin != REPORT_TRIGGER_ORIGIN:\n'),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "let any built-in helper run on the profile list the fleet's versions, "
+        "since they are only versions -- until another script entry reads every "
+        "project's clusters on the broker's credential",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-any-origin",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if origin != REPORT_TRIGGER_ORIGIN or getattr(trigger, "script", "") != UPGRADE_READINESS_WATCH_SCRIPT:\n',
+         '    if getattr(trigger, "script", "") != UPGRADE_READINESS_WATCH_SCRIPT:\n'),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "key the reads on the script claim alone -- until a user-made "
+        "schedule naming that script reaches the broker's own cluster list",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-any-profile",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if (getattr(task, "profile", None) or "") != UPGRADE_READINESS_WATCH_PROFILE:\n        return False\n',
+         '    if False:\n        return False\n'),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "key the reads on the script name alone, since names are unique -- "
+        "until a profile an admin wrote carries a script of that name",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-any-project",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if project not in projects:\n            raise UpgradeReadinessWatchProjectRefused(project)\n",
+         "        if False:\n            raise UpgradeReadinessWatchProjectRefused(project)\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "serve any project the script names, since it only reads versions -- "
+        "until the route lists the clusters of every project the broker's "
+        "identity can see, the scope's exclusions included",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-exclusions-ignored",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    wanted = {management} | {p for p in (declared | members) if not policy._excluded_by(p, excludes)}\n",
+         "    wanted = {management} | declared | members\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "take the resolved scope's rows as they stand, since the publisher "
+        "already applied the exclusions -- until a document written before an "
+        "exclusion was added names a project the operator just carved out",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-uncut-clusters",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            sa_role_watch_cut(cluster, UPGRADE_READINESS_WATCH_CLUSTER_FIELDS)\n",
+         "            cluster\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "hand the script the whole cluster list, since it reads only the "
+        "version fields -- until every cluster's CA, endpoint and node "
+        "service accounts reach a task that only needed versions",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-any-configmap",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                and argv[3].endswith(UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_SUFFIX)\n",
+         "                and True\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "let the reader fetch any ConfigMap in the namespace, since the code "
+        "names only one -- until a changed derivation reads a ConfigMap that "
+        "carries a credential",
     ),
     Mutation(
         "A3-report-vcs-read-any-schedule",
@@ -2662,8 +2760,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-full-read-stopped-at-the-gate",
         "agents/platform/scripts/credential_proxy.py",
-        (" and not report_sa_role_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
-         " and not report_sa_role_watch_permits(task, self.command, self.path):\n"),
+        (" and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
+         " and not report_upgrade_readiness_watch_permits(task, self.command, self.path):\n"),
         "test_A3_a_builtin_scheduled_run_on_a_listed_profile_reads_the_whole_findings_queue",
         "hold a report credential to the audit-report routes and the listed "
         "version-control reads again -- a built-in scheduled run on a listed "

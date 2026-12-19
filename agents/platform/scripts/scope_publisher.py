@@ -299,23 +299,8 @@ _scope_argument_wait = _ScopeArgumentWait()
 
 
 def member_hash(declared: dict) -> str:
-    """The hash of a rendered `scope.json`'s membership fields.
-
-    The canonical object holds the five member lists and `exclude.projects`, each sorted
-    with duplicates removed (a missing or malformed list is `[]`), and `maxProjects` as the
-    reconcile reads it (100 when absent). Keys are sorted, separators carry no spaces, and
-    the bytes are UTF-8. `exclude.clusters` is left out on purpose: the gateway applies it
-    from `scope.json` directly, so an edit to it does not make the document stale.
-    """
-    def strings(value) -> list[str]:
-        return sorted({v for v in value if isinstance(v, str)}) if isinstance(value, list) else []
-
-    exclude = declared.get(EXCLUDE_KEY) if isinstance(declared.get(EXCLUDE_KEY), dict) else {}
-    canonical = {key: strings(declared.get(key)) for key in MEMBER_HASH_LIST_KEYS}
-    canonical[EXCLUDE_KEY] = {EXCLUDE_PROJECTS_KEY: strings(exclude.get(EXCLUDE_PROJECTS_KEY))}
-    canonical[rec.SCOPE_MAX_PROJECTS_KEY] = rec._cap_of(declared)
-    body = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return MEMBER_HASH_PREFIX + hashlib.sha256(body.encode("utf-8")).hexdigest()
+    """The hash of a rendered `scope.json`'s membership fields (scope_policy.member_hash)."""
+    return scope_policy.member_hash(declared)
 
 
 def broker_run(argv: list[str], *, check: bool, timeout: float) -> subprocess.CompletedProcess:
