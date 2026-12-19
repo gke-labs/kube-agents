@@ -18034,10 +18034,25 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(self.posts, [])
         self.assertEqual(self.pool.starts, [])
 
+    def test_the_inject_route_refuses_a_session_id_outside_the_accepted_characters(self):
+        over_length = "k" * (session_kv_server.TRIAGE_GATE_SESSION_ID_MAX_CHARS + 1)
+        body = {"message": json.dumps(self._event())}
+        for segment in ("%2E%2E", "k8s-evt-1%3Fx%3D1", "k8s-evt-1%23x", ".hidden", over_length):
+            with self.subTest(segment=segment[:40]), \
+                    patch.object(session_kv_server, "_dispatch_inject") as dispatch, \
+                    patch.object(session_kv_server, "_stamp_watcher_session_origin") as stamp:
+                resp = self.client.post(f"/sessions/{segment}/inject", json=body)
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn("session_id", resp.json()["detail"])
+                dispatch.assert_not_called()
+                stamp.assert_not_called()
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.pool.starts, [])
+
     def test_a_watcher_shaped_session_id_is_accepted(self):
         for session_id in (f"k8s-evt-{uuid.uuid4().hex[:8]}", "shared.session_1-a"):
             with self.subTest(session_id=session_id):
-                self.assertTrue(session_kv_server.TRIAGE_GATE_SESSION_ID_RE.fullmatch(session_id))
+                self.assertTrue(session_kv_server.INJECT_SESSION_ID_RE.fullmatch(session_id))
                 resp = self._gate(self._event(), session_id=session_id)
                 self.assertEqual(resp.status_code, 200)
                 self.assertEqual(resp.json()["session_id"], session_id)

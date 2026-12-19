@@ -8977,10 +8977,20 @@ TRIAGE_GATE_SWEEP_SECONDS = 30
 # A task id is the gateway's run id; this bounds what is stored for it.
 TRIAGE_TASK_ID_MAX_CHARS = 200
 TRIAGE_GATE_SESSION_ID_MAX_CHARS = 200
-# The shape of a session id the gate accepts: what `create_session` issues
-# (`k8s-evt-<hex>`) and what the event watcher sends (its `sessionIDPattern`:
-# letters, digits, dot, underscore and hyphen), starting with a letter or digit.
-TRIAGE_GATE_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# The shape of a session id the gate and the inject route accept: what
+# `create_session` issues (`k8s-evt-<hex>`) and what the event watcher sends
+# (its `sessionIDPattern`: letters, digits, dot, underscore and hyphen),
+# starting with a letter or digit.
+INJECT_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _refuse_unshaped_session_id(session_id: str) -> None:
+    """Refuse, with a 400, a session id outside `INJECT_SESSION_ID_RE` or over the length bound."""
+    if len(session_id) > TRIAGE_GATE_SESSION_ID_MAX_CHARS or not INJECT_SESSION_ID_RE.fullmatch(session_id):
+        raise HTTPException(
+            status_code=400,
+            detail="session_id must be letters, digits, '.', '_' or '-', starting with a letter or digit",
+        )
 
 
 def _parse_inject_body(request_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -9346,11 +9356,7 @@ def triage_gate(
     session_id = request_data.get("session_id")
     if not isinstance(session_id, str) or not session_id or len(session_id) > TRIAGE_GATE_SESSION_ID_MAX_CHARS:
         raise HTTPException(status_code=400, detail="session_id is required")
-    if not TRIAGE_GATE_SESSION_ID_RE.fullmatch(session_id):
-        raise HTTPException(
-            status_code=400,
-            detail="session_id must be letters, digits, '.', '_' or '-', starting with a letter or digit",
-        )
+    _refuse_unshaped_session_id(session_id)
     payload = _parse_inject_body(request_data)
     kind = payload.get("kind")
     if kind not in (INJECT_KIND_EVENT, INJECT_KIND_DRIFT):
@@ -9475,6 +9481,7 @@ def inject_message(
     would render a drifted ConfigMap as a Pod alert that names an object nobody
     touched.
     """
+    _refuse_unshaped_session_id(session_id)
     raw_message = request_data.get("message", "")
     if not raw_message:
         raise HTTPException(status_code=400, detail="message field is required")
