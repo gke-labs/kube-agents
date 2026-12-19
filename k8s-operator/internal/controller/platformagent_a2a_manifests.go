@@ -7413,11 +7413,14 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 			Verbs:         []string{"get"},
 		})
 	}
+	// Per-room /room storage (a2a/gateway/room_pvc.go, ensureRoomPVC) only
+	// calls Create on persistentvolumeclaims and handles AlreadyExists, so
+	// create is the only verb the gateway Role needs.
 	if strings.TrimSpace(os.Getenv(a2aRoomPVCSizeEnvVar)) != "" {
 		role.Rules = append(role.Rules, rbacv1.PolicyRule{
 			APIGroups: []string{""},
 			Resources: []string{"persistentvolumeclaims"},
-			Verbs:     []string{"create", "get", "list"},
+			Verbs:     []string{"create"},
 		})
 	}
 	return role

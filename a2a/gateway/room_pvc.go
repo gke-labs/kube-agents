@@ -15,39 +15,38 @@ import (
 )
 
 const (
-	roomMountPath    = "/room"
-	roomVolumeName   = "room"
-	envRoomDir       = "A2A_ROOM_DIR"
-	roomPVCPrefix    = "room-"
-	roomPVCHashBytes = 6
-	roomPVCLabelKey  = "kubeagents.x-k8s.io/room-pvc"
-	gchatThreadInfix = "/threads/"
-	teamsMsgInfix    = ";messageid="
+	roomMountPath     = "/room"
+	roomVolumeName    = "room"
+	envRoomDir        = "A2A_ROOM_DIR"
+	roomPVCPrefix     = "room-"
+	roomPVCHashBytes  = 6
+	roomPVCLabelKey   = "kubeagents.x-k8s.io/room-pvc"
+	roomPVCLabelValue = "true"
+	threadSeparator   = "/"
+	gchatThreadInfix  = "/threads/"
+	teamsMsgInfix     = ";messageid="
 )
 
 // roomKeyForConversation maps a thread-level conversation key (e.g.
 // "slack:C01OPS001/1700000000.000100") to its room key ("slack:C01OPS001") so
 // every thread in the same room shares one PersistentVolumeClaim.
 func roomKeyForConversation(conv string) string {
+	for _, prefix := range []string{slackDMPrefix, slackKeyPrefix} {
+		if strings.HasPrefix(conv, prefix) {
+			rest := strings.TrimPrefix(conv, prefix)
+			if ch, _, ok := strings.Cut(rest, threadSeparator); ok {
+				return prefix + ch
+			}
+			return conv
+		}
+	}
 	switch {
-	case strings.HasPrefix(conv, slackDMPrefix):
-		rest := strings.TrimPrefix(conv, slackDMPrefix)
-		if ch, _, ok := strings.Cut(rest, "/"); ok {
-			return slackDMPrefix + ch
-		}
-		return conv
-	case strings.HasPrefix(conv, "slack:"):
-		rest := strings.TrimPrefix(conv, "slack:")
-		if ch, _, ok := strings.Cut(rest, "/"); ok {
-			return "slack:" + ch
-		}
-		return conv
-	case strings.HasPrefix(conv, "gchat:"):
+	case strings.HasPrefix(conv, gchatKeyPrefix):
 		if space, _, ok := strings.Cut(conv, gchatThreadInfix); ok {
 			return space
 		}
 		return conv
-	case strings.HasPrefix(conv, "teams:"):
+	case strings.HasPrefix(conv, teamsKeyPrefix):
 		if base, _, ok := strings.Cut(conv, teamsMsgInfix); ok {
 			return base
 		}
@@ -82,7 +81,7 @@ func (s *podSpawner) ensureRoomPVC(ctx context.Context, roomKey string) (string,
 			OwnerReferences: owners,
 			Labels: map[string]string{
 				labelPartOf:     partOfValue,
-				roomPVCLabelKey: "true",
+				roomPVCLabelKey: roomPVCLabelValue,
 			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{

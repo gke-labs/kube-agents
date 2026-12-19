@@ -245,7 +245,7 @@ What they do **not** cover, stated plainly because a backstop misread as complet
 
 ### The admission policy on the A2A gateway's pods
 
-The A2A gateway creates session pods (one per delegated task, or one per conversation on the session route), so its Role allows `create` on pods in its namespace; when `A2A_ROOM_PVC_SIZE` is set, its Role also allows `create`, `get`, and `list` on `persistentvolumeclaims` in its namespace for per-room `/room` storage. RBAC cannot limit what such a pod runs as. A third `ValidatingAdmissionPolicy`, `kube-agents-a2a-gateway-pod`, holds every pod the gateway's ServiceAccount creates to the session pod shape:
+The A2A gateway creates session pods (one per delegated task, or one per conversation on the session route), so its Role allows `create` on pods in its namespace. When `A2A_ROOM_PVC_SIZE` is set, its Role also allows `create` on `persistentvolumeclaims` in its namespace for per-room `/room` storage. RBAC cannot limit what such a pod runs as. A third `ValidatingAdmissionPolicy`, `kube-agents-a2a-gateway-pod`, holds every pod the gateway's ServiceAccount creates to the session pod shape:
 
 - It runs as the session ServiceAccount, `<name>-a2a-session`, which holds no RBAC.
 - `automountServiceAccountToken` is `false`, and its projected tokens are only for the bus and the credential broker's session audience.

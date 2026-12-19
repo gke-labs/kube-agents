@@ -40,7 +40,7 @@ func TestRoomPVCEnvAndRoleComeFromOperatorEnvironment(t *testing.T) {
 func hasPVCRule(rules []rbacv1.PolicyRule) bool {
 	for _, r := range rules {
 		if slices.Contains(r.Resources, "persistentvolumeclaims") &&
-			slices.Contains(r.Verbs, "create") {
+			slices.Equal(r.Verbs, []string{"create"}) {
 			return true
 		}
 	}

@@ -19,8 +19,8 @@ func TestRoomKeyForConversation(t *testing.T) {
 	}{
 		{"slack:C01OPS001/1700000000.000100", "slack:C01OPS001"},
 		{"slack:C01OPS001/1700000000.000200", "slack:C01OPS001"},
-		{"slack:dm:D01JUSTIN/1700000000.000100", "slack:dm:D01JUSTIN"},
-		{"slack:dm:D01JUSTIN", "slack:dm:D01JUSTIN"},
+		{"slack:dm/D01JUSTIN/1700000000.000100", "slack:dm/D01JUSTIN"},
+		{"slack:dm/D01JUSTIN", "slack:dm/D01JUSTIN"},
 		{"gchat:spaces/AAA/threads/BBB", "gchat:spaces/AAA"},
 		{"teams:19:abc@thread.tacv2;messageid=123", "teams:19:abc@thread.tacv2"},
 		{"discord:g1/c1", "discord:g1/c1"},
