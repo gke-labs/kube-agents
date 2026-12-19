@@ -3023,10 +3023,13 @@ profiles:
   # script, run by a built-in schedule: feedback-prompt, by the
   # feedback-prompt-canary built-in (13:00 UTC daily, a shadow run that posts
   # nothing), and memory-dream, by the memory-dream-canary built-in (hourly, a
-  # shadow run that runs no curator command). It also holds sa-role-watch (no
-  # schedule runs it yet), and the kube-agents-helpers-script-paths admission
-  # policy pins that entry, scriptsOnly, an empty spec.tools and its harness and
-  # persona image repositories. It always sets scriptsOnly (not a value), so the
+  # shadow run that runs no curator command), and upgrade-readiness-watch, by the
+  # upgrade-readiness-watch-canary built-in (10:40 UTC daily, a shadow run that
+  # reads the fleet's versions only, doesn't grade readiness, and posts
+  # nothing). It also holds sa-role-watch (no schedule runs it yet), and the
+  # kube-agents-helpers-script-paths admission policy pins the sa-role-watch and
+  # upgrade-readiness-watch entries, scriptsOnly, an empty spec.tools and its
+  # harness and persona image repositories. It always sets scriptsOnly (not a value), so the
   # gateway refuses a prompt task on it.
   # Enabling it needs this chart's AgentProfile CRD: apply crds/ first, since
   # helm upgrade doesn't. Off until the first helper schedule runs on it.

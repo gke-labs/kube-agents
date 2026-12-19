@@ -19,8 +19,7 @@ else's. This is a content pin instead.
 
 WHAT IT CHECKS, for a CREATE or UPDATE of an AgentProfile named `helpers` by anyone:
   1. every spec.scripts entry whose name is a key of `pinned` has exactly that key's path,
-     which is where a2a/Dockerfile.worker puts the script (upgrade-readiness-watch's path is
-     reserved ahead of the image copying the script there, so no entry can take it elsewhere);
+     which is where a2a/Dockerfile.worker puts the script;
   2. spec.scriptsOnly is true;
   3. spec.tools is absent or empty: each tools image's bin/ goes on the worker's PATH ahead of
      the image's own, which the script's run gets, so a tool could stand in for a command;

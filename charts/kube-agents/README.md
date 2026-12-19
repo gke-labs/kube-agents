@@ -2085,9 +2085,13 @@ feedback request that records its decision in the report store and posts
 nothing. The second is `memory-dream`, run hourly by the `memory-dream-canary`
 built-in, a shadow run of the decision-memory dream pass that records which
 managed repository a live run would dream for, and runs no curator command.
+The third is `upgrade-readiness-watch`, run by the
+`upgrade-readiness-watch-canary` built-in at 10:40 UTC daily, a shadow run that
+reads the fleet's GKE versions through the broker, keeps its ledger in the
+report store, and posts nothing; it doesn't grade per-cluster readiness yet.
 `sa-role-watch` is at the path the worker image puts that script (the
-`kube-agents-helpers-script-paths` admission policy pins it); no schedule runs
-it yet. Its persona is the `persona-helpers`
+`kube-agents-helpers-script-paths` admission policy pins it and
+`upgrade-readiness-watch`); no schedule runs it yet. Its persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,

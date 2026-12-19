@@ -1,0 +1,2 @@
+change: "the helpers AgentProfile lists the upgrade-readiness-watch script, and an upgrade-readiness-watch-canary built-in schedule runs it daily beside the unchanged Hermes job"
+meets: "Only an install with profiles.helpers on. The canary runs at 10:40 UTC, reads the fleet's GKE versions through the broker, keeps its ledger in its own report-store stream, and delivers locally, so it posts nothing. It doesn't grade per-cluster readiness yet, and each of its lines says so. The Hermes upgrade-readiness-watch job is unchanged and still posts its reports."
