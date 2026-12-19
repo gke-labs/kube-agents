@@ -498,6 +498,40 @@ def test_a_refused_read_or_write_fails_the_plant_and_the_destroy(verb):
     assert _stack(host).teardown() is False
 
 
+def test_a_failed_credentials_fetch_is_tried_again_and_leaves_no_directory():
+    host = FakeHost(configmap=_list(OWN_ENTRY, TARGET_ENTRY), fail={"gcloud"})
+    stack = _stack(host)
+    with pytest.raises(RuntimeError, match="cannot fetch credentials"):
+        stack.managed_repos()
+    failed = Path(host.calls[0][1].removeprefix("KUBECONFIG=")).parent
+    assert not failed.exists() and stack._kubeconfig_dir is None
+    # The next call asks gcloud again; it does not hand kubectl the file the failed fetch never wrote.
+    with pytest.raises(RuntimeError, match="cannot fetch credentials"):
+        stack.managed_repos()
+    assert [call[0] for call in host.calls] == ["env", "env"]
+    host.fail.clear()
+    assert stack.teardown() is True
+    assert host.entries() == [OWN_ENTRY] and [call[0] for call in host.calls][:3] == ["env", "env", "env"]
+    assert "env" not in [call[0] for call in host.calls][3:]
+    stack.close()
+
+
+def test_a_teardown_whose_first_removal_cannot_fetch_credentials_fetches_them_for_the_second():
+    class FailsOnce(FakeHost):
+        def __call__(self, argv, stdin):
+            answer = super().__call__(argv, stdin)
+            if argv[0] == "env":
+                self.fail.discard("gcloud")
+            return answer
+
+    host = FailsOnce(configmap=_list(OWN_ENTRY, TARGET_ENTRY), namespace=dict(OURS), fail={"gcloud"})
+    stack = _stack(host)
+    # The registration's removal fails on the fetch; the workload's fetches again and deletes the namespace.
+    assert stack.teardown() is False
+    assert host.namespace is None and [call[0] for call in host.calls][:2] == ["env", "env"]
+    stack.close()
+
+
 def test_main_refuses_any_other_word():
     assert plant.main(["plant.py"]) == 2
     assert plant.main(["plant.py", "apply"]) == 2

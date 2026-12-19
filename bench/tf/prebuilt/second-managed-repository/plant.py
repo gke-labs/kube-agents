@@ -293,8 +293,11 @@ class Stack:
         if self._kubeconfig_dir is None:
             # A directory, not a file: get-credentials refuses to load an
             # existing empty file and writes a dated backup beside it.
-            self._kubeconfig_dir = tempfile.mkdtemp(prefix=KUBECONFIG_DIR_PREFIX)
-            kubeconfig = str(Path(self._kubeconfig_dir) / KUBECONFIG_FILE)
+            # Kept only once gcloud has written into it: a later call after a
+            # failed fetch asks gcloud again, not kubectl for a file that is
+            # not there.
+            kubeconfig_dir = tempfile.mkdtemp(prefix=KUBECONFIG_DIR_PREFIX)
+            kubeconfig = str(Path(kubeconfig_dir) / KUBECONFIG_FILE)
             # gcloud writes to the file KUBECONFIG names; `env` scopes it to
             # this one call, so the runner's own kubeconfig is not touched.
             code, _, err = self.run([
@@ -303,7 +306,9 @@ class Stack:
                 "--location", self.settings.cluster_location, "--project", self.settings.project, "--quiet",
             ], None)
             if code != 0:
+                shutil.rmtree(kubeconfig_dir, ignore_errors=True)
                 raise RuntimeError(f"cannot fetch credentials for {self.settings.cluster} in {self.settings.project}: {err.strip()}")
+            self._kubeconfig_dir = kubeconfig_dir
         kubeconfig = str(Path(self._kubeconfig_dir) / KUBECONFIG_FILE)
         return self.run(["kubectl", "--kubeconfig", kubeconfig, *args], stdin)
 
