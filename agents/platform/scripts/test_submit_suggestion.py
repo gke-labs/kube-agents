@@ -2426,6 +2426,16 @@ class PrepareForAWorkloadOfAnotherManagedRepositoryTest(unittest.TestCase):
         self.assertEqual([], self.kubectl_calls)
         self.assertEqual([], self.broker.calls)
 
+    def test_an_empty_workload_is_refused_as_a_malformed_one_and_prepares_nothing(self):
+        # `--workload "$WORKLOAD"` with the variable unset: the flag was given, so the check is not skipped.
+        for argv in (["--workload", ""], ["--workload="], ["--workload", " "]):
+            with self.subTest(argv=argv):
+                with self.assertRaises(ValueError) as caught:
+                    self.run_subject("prepare", "--branch", "platform-agent/add-pdb", "--repo", "gitlab.com/acme/infra", *argv)
+                self.assertIn("<Kind>/<namespace>/<name>", str(caught.exception))
+        self.assertEqual([], self.kubectl_calls)
+        self.assertEqual([], self.broker.calls)
+
     def test_the_read_runs_kubectl_with_a_bound(self):
         with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "{}", "")) as run:
             self.real_run_kubectl(["kubectl", "get", "x"])

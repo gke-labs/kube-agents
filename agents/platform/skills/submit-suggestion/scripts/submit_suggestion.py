@@ -251,7 +251,9 @@ def refuse_another_managed_repository(repo: str, args) -> None:
     `--workload`.
     """
     workload = getattr(args, "workload", None)
-    if not workload:
+    # None is the flag left out. An empty value is a flag that was given, most
+    # often from an unset variable, and is refused as any other malformed one.
+    if workload is None:
         return
     source = workload_source(workload, args.kubeconfig, args.context)
     if not source:
