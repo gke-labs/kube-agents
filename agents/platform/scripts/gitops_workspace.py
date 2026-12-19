@@ -1506,14 +1506,37 @@ def get_managed_repo_keys() -> list[str]:
     return _repository_keys(get_managed_repo_entries(), MANAGED_REPOS_KEY)
 
 
-#: What `managed_repo_key` writes before a `host/path` name to read its host:
-#: `repo_ref` reads a host only after a scheme, or when the host is one it
-#: knows, and a self-managed instance's host is neither.
-HOST_PATH_NAME_SCHEME = "https://"
+#: The scheme of the URL `managed_repo_key` rewrites a spelling to before it
+#: keys it.
+CLONE_SPELLING_SCHEME = "https://"
 
-#: The marks of a spelling that already states its host: a URL's scheme, an
-#: scp-style remote's `user@host:path`.
-SPELLINGS_THAT_STATE_A_HOST = (repo_ref.SCHEME_SEPARATOR, "@", ":")
+
+def _clone_spelling_as_registered(repo: object) -> str | None:
+    """`https://<host>/<path>` for a clone spelling that names a host, else None.
+
+    The host and the path are the ones the broker's registry resolves a
+    request by (`providers.registry.resolve`): `repo_ref.parse`'s, so a port,
+    a user, a query and a fragment of a URL are in neither, an scp remote is
+    `[user@]host:path`, and a trailing `.git` is dropped. A schemeless
+    `host/path` on a host `repo_ref` does not know, which is the list's own
+    name of a repository on a self-managed host (`get_managed_repos`), has
+    its first segment as the host, as the registry lifts it. An alias of
+    GitHub's host (`repo_ref.GITHUB_HOSTS`) is github.com. A registration is
+    read more strictly than this (`extract_github_slug`,
+    `github_enterprise_ref`); the rewrite is what lets a clone spelling of
+    the same repository meet those rules.
+    """
+    ref = repo_ref.try_parse(repo)
+    if ref is None:
+        return None
+    host, segments = ref.host, ref.segments
+    if not host and len(segments) > MIN_REPOSITORY_DEPTH:
+        host, segments = segments[0].lower(), segments[1:]
+    if not host:
+        return None
+    if host in repo_ref.GITHUB_HOSTS:
+        host = repo_ref.GITHUB_CANONICAL_HOST
+    return f"{CLONE_SPELLING_SCHEME}{host}{repo_ref.PATH_SEPARATOR}{repo_ref.PATH_SEPARATOR.join(segments)}"
 
 
 def managed_repo_key(repo: str, entries: list[dict[str, str]] | None = None) -> str | None:
@@ -1531,23 +1554,15 @@ def managed_repo_key(repo: str, entries: list[dict[str, str]] | None = None) -> 
         entries = get_managed_repo_entries()
     managed = _repository_keys(entries, MANAGED_REPOS_KEY)
     kinds = dict.fromkeys(str(entry.get("type") or "") for entry in entries)
+    # The spelling as written, which is how a bare GitHub `owner/name` keys,
+    # and as the URL a registration of the same repository would be.
+    spellings = [repo]
+    rewritten = _clone_spelling_as_registered(repo)
+    if rewritten is not None:
+        spellings.append(rewritten)
     # `_repository_keys` warns about an entry it skips. Here the entry is the
     # caller's spelling tried as a type, not a registration, so a skip is
     # only "not this type" and the warning would name a registration fault.
-    # The list's own name of a repository on a self-managed host is
-    # `host/path` (`get_managed_repos`), which names a host only when read as
-    # a URL, so a spelling with no scheme is tried as one too.
-    spellings = [repo]
-    if isinstance(repo, str) and repo and not any(mark in repo for mark in SPELLINGS_THAT_STATE_A_HOST):
-        spellings.append(HOST_PATH_NAME_SCHEME + repo)
-    # A clone URL may name GitHub by an alias of its host (`www.github.com`,
-    # `ssh.github.com` for SSH over port 443), which a registration may not
-    # (`extract_github_slug`). It is the same repository, so the spelling is
-    # tried on the canonical host too, as `gitops_preflight._normalised` does.
-    for spelling in list(spellings):
-        ref = repo_ref.try_parse(spelling)
-        if ref is not None and ref.host in repo_ref.GITHUB_HOSTS and ref.host != repo_ref.GITHUB_CANONICAL_HOST:
-            spellings.append(f"{HOST_PATH_NAME_SCHEME}{repo_ref.GITHUB_CANONICAL_HOST}{repo_ref.PATH_SEPARATOR}{ref.path}")
     was_disabled, LOGGER.disabled = LOGGER.disabled, True
     try:
         for kind in kinds:

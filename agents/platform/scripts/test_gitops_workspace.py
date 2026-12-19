@@ -1320,6 +1320,56 @@ class TestManagedRepoKey(unittest.TestCase):
                 with self.subTest(spelling=spelling):
                     self.assertIsNone(gitops_workspace.managed_repo_key(spelling, entries))
 
+    # Every way to write one repository, per forge: the answer is the broker's own reading
+    # (`providers.registry.resolve`, then `repo_ref.parse`): a port, a user, a query and a
+    # fragment of a URL are not part of the name, an scp remote is `[user@]host:path`,
+    # host and path compare without case.
+    SPELLINGS_OF_ONE_REPOSITORY = (
+        "https://{host}/{path}", "https://{host}/{path}.git", "https://{host}/{path}/", "http://{host}/{path}",
+        "https://{host}:443/{path}", "https://{host}:8443/{path}",
+        "ssh://git@{host}/{path}.git", "ssh://git@{host}:22/{path}.git", "ssh://git@{host}:2222/{path}.git",
+        "ssh://{host}/{path}", "git@{host}:{path}.git", "{host}:{path}.git",
+        "{host}/{path}", "{host}/{path}.git", "{host}/{path}/", " {host}/{path}",
+        "https://{HOST}/{path}", "https://{host}/{PATH}", "{HOST}/{path}",
+        "https://user:word@{host}/{path}.git", "https://{host}/{path}?ref=main", "https://{host}/{path}#readme",
+    )
+    # What the broker does not read as that repository: a schemeless name with a query (no
+    # safe segment), `host:8443/path` with no scheme (an scp remote of the path `8443/...`),
+    # a host with a trailing dot (another host to the forge table), a longer path.
+    SPELLINGS_OF_SOMETHING_ELSE = (
+        "{host}/{path}?ref=main", "{host}:8443/{path}", "https://{host}./{path}", "https://{host}/{path}/tree/main",
+        "https://{host}/{path}-two", "https://other.example.com/{path}", "",
+    )
+    FORGES = (
+        # type, host, path, the install's GitHub host, another entry of the list
+        ("github", "github.com", "acme/fleet", None, {"type": "gitlab", "url": "https://gitlab.com/acme/grp/infra"}),
+        ("github", "ghe.example.com", "acme/fleet", "ghe.example.com", {"type": "github", "url": "https://ghe.example.com/acme/apps"}),
+        ("gitlab", "gitlab.com", "acme/grp/infra", None, {"type": "github", "url": "https://github.com/acme/fleet"}),
+        ("gitlab", "gitlab.example.com", "grp/apps", None, {"type": "gitlab", "url": "https://gitlab.example.com/grp/sub/infra"}),
+        ("gitea", "git.example.com", "acme/fleet", None, {"type": "github", "url": "https://github.com/acme/fleet"}),
+        ("bitbucket", "bitbucket.org", "acme/fleet", None, {"type": "bitbucket", "url": "https://bitbucket.org/acme/apps"}),
+        ("bitbucket-datacenter", "bitbucket.example.com", "proj/fleet", None, {"type": "gitea", "url": "https://git.example.com/acme/fleet"}),
+    )
+
+    def test_every_spelling_of_a_repository_has_its_key_on_every_forge(self):
+        for kind, host, path, github_host, other in self.FORGES:
+            entries = [other, {"type": kind, "url": f"https://{host}/{path}"}]
+            fields = {"host": host, "path": path, "HOST": host.upper(), "PATH": path.upper()}
+            with patch.object(gitops_workspace, "github_host", return_value=github_host or "github.com"):
+                for form in self.SPELLINGS_OF_ONE_REPOSITORY:
+                    with self.subTest(kind=kind, host=host, form=form):
+                        self.assertEqual(f"{kind}:{host}/{path}", gitops_workspace.managed_repo_key(form.format(**fields), entries))
+                for form in self.SPELLINGS_OF_SOMETHING_ELSE:
+                    with self.subTest(kind=kind, host=host, form=form):
+                        self.assertIsNone(gitops_workspace.managed_repo_key(form.format(**fields), entries))
+
+    def test_a_bare_path_is_a_github_com_repository_and_no_other(self):
+        for kind, host, path, github_host, other in self.FORGES:
+            entries = [{"type": kind, "url": f"https://{host}/{path}"}]
+            with self.subTest(kind=kind, host=host), patch.object(gitops_workspace, "github_host", return_value=github_host or "github.com"):
+                expected = f"{kind}:{host}/{path}" if host == "github.com" else None
+                self.assertEqual(expected, gitops_workspace.managed_repo_key(path, entries))
+
     def test_a_repository_the_list_does_not_hold_has_none(self):
         for spelling in ("acme/other", "https://github.com/elsewhere/fleet", "gitlab.com/acme/fleet", "", "nonsense"):
             with self.subTest(spelling=spelling):

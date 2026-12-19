@@ -2333,6 +2333,21 @@ class PrepareForAWorkloadOfAnotherManagedRepositoryTest(unittest.TestCase):
                 self.assertIn("is delivered from acme/target ", str(caught.exception))
                 self.assertEqual([], self.broker.calls)
 
+    def test_a_source_with_a_port_on_a_github_enterprise_host_is_refused_too(self):
+        self.ENTRIES = [
+            {"type": "github", "url": "https://ghe.example.com/acme/target"},
+            {"type": "github", "url": "https://ghe.example.com/acme/infra"},
+        ]
+        self.NAMES = ["ghe.example.com/acme/target", "ghe.example.com/acme/infra"]
+        with mock.patch.object(gitops_workspace, "github_host", return_value="ghe.example.com"):
+            for source in ("ssh://git@ghe.example.com:22/acme/target.git", "https://ghe.example.com:443/acme/target"):
+                with self.subTest(source=source):
+                    self.kubectl_answer = self.live_object({"repo": source})
+                    with self.assertRaises(vcs_client.VcsError) as caught:
+                        self.prepare_for("ghe.example.com/acme/infra")
+                    self.assertEqual("NOT_THE_SOURCE_REPOSITORY", caught.exception.code)
+                    self.assertEqual([], self.broker.calls)
+
     def test_the_refusal_stands_in_either_direction(self):
         self.kubectl_answer = self.live_object({"repo": "https://gitlab.com/acme/infra.git"})
         with self.assertRaises(vcs_client.VcsError) as caught:
