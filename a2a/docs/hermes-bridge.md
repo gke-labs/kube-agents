@@ -576,7 +576,7 @@ writes it as `source` on the log line of the attach; it changes nothing that the
 prompt as typed; a steer queued during the task is not looked up, since its session has read the
 report, and a later message on the conversation is a new task and is.
 
-When the opening reply under an alert's report is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
+When the opening reply under the kanban notifier's report of a triage card is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
 `_is_apply`, typed `apply`, `apply Option B` or `apply B: <option text>`, plus an option led by its label,
 `<label> — apply Option B` whose label is the title of the option it names, or `<label> — apply` whose label is the
 report's single proposed fix, both read from the report's "What to do" bullets as the buttons are made; a title the
@@ -595,7 +595,10 @@ report's `IncidentSource`, is on the apply list (`lib.IncidentApplySources`, tod
 `To authorize:` call to action (`lib.ActionableReport`, the kanban notifier's `actionable_report`). Under any other
 report, the gateway's own posted reports included, the `apply` is not recorded and the report is not attached: the
 turn gets the user's words under the line `lib.IncidentReportNothingToApply`. Any other reply gets the report as
-before. session-kv holds `POST /v1/incidents/apply` to the same rule, answering 409.
+before. session-kv holds `POST /v1/incidents/apply` to the same rule, answering 409. The gateway relays a kanban
+card's report with no incident source, so an `apply` under a relayed report that is not on the list is decided by
+the row stored for the conversation, looked up as for an unrelayed reply: when that row offers a fix the `apply` is
+recorded and the turn gets the stored row's report, never the relayed one; otherwise it is refused as above.
 
 Hermes can also run a wake turn in the session that filed a card: a synthetic message saying how the card ended, with the worker's result. On a conversation with no notify route, Slack included, a finished card (or one sent for review) wakes the session. On Google Chat only a card that failed, timed out or blocked does, because #2734 posts the finished card's report itself. The wake turn's reply isn't delivered anywhere, since the bridge only reads answers to its own task turns, but it stays in the session's history for the next turn. The wake turn can't file a card: in an `a2a-ctx-*` session, or one descended from it such as its compressed continuation, `kanban_create` refuses on a wake turn and says to wait for the person to ask (#2610, `deploy/docker/patches/kanban_wake_guard.py`). So does `kanban_unblock`: a blocked card's question is for the person, and their reply, a turn of its own, can unblock it.
 

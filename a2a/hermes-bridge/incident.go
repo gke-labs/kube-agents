@@ -203,10 +203,30 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		b.cfg.Logger.Info("pushed report attached from the gateway's relay",
 			"task", env.TaskID, "session", sessionID, "conversation", key, "reportTask", report.TaskID, "bytes", len(report.Text),
 			incidentSourceLogKey, report.IncidentSource)
+		if lib.IsIncidentApply(prompt, report.Text) && !lib.IncidentOffersFix(report.IncidentSource, report.Text) {
+			// The gateway relays a kanban card's report with no source of
+			// its own, so an apply under it is decided by the row stored for
+			// the conversation (the kanban notifier's): acted on, with that
+			// row's report, when the row offers a fix; refused otherwise.
+			if incident, ok := b.lookupIncident(ctx, env, sessionID, addrs); ok &&
+				lib.IsIncidentApply(prompt, incident.report) && lib.IncidentOffersFix(incident.source, incident.report) {
+				return b.incidentReplyFor(ctx, env, sessionID, key, incident.source, incident.report, prompt)
+			}
+		}
 		return b.incidentReplyFor(ctx, env, sessionID, key, report.IncidentSource, report.Text, prompt)
 	}
+	if incident, ok := b.lookupIncident(ctx, env, sessionID, addrs); ok {
+		return b.incidentReplyFor(ctx, env, sessionID, key, incident.source, incident.report, prompt)
+	}
+	return prompt
+}
+
+// lookupIncident is the first report stored at addrs, in order, when the
+// bridge has a route store and one is found. A failed lookup is logged and
+// reads as none.
+func (b *Bridge) lookupIncident(ctx context.Context, env *lib.Envelope, sessionID string, addrs []incidentAddress) (storedIncident, bool) {
 	if b.cfg.RouteURL == "" || strings.TrimSpace(b.cfg.RouteKey) == "" {
-		return prompt
+		return storedIncident{}, false
 	}
 	for _, addr := range addrs {
 		incident, err := b.getIncident(ctx, addr)
@@ -216,14 +236,14 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		if err != nil {
 			b.cfg.Logger.Warn("pushed report not attached; the turn runs without it",
 				"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID, "err", err)
-			return prompt
+			return storedIncident{}, false
 		}
 		b.cfg.Logger.Info("pushed report attached to the reply under it",
 			"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID,
 			"bytes", len(incident.report), incidentSourceLogKey, incident.source)
-		return b.incidentReplyFor(ctx, env, sessionID, key, incident.source, incident.report, prompt)
+		return incident, true
 	}
-	return prompt
+	return storedIncident{}, false
 }
 
 // incidentReplyFor is prompt with report, stored or relayed under source,
