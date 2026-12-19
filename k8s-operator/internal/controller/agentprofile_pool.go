@@ -124,7 +124,7 @@ const (
 	profileWorkerBrokerTokenExpiry = 3600
 
 	// profileWorkerImagePath is the worker image's PATH, which the tools'
-	// bin directories go in front of.
+	// bin directories go behind.
 	// /opt/credential-proxy/bin comes first (gcloud shim), followed by
 	// /usr/local/bin/kubectl (a2a/Dockerfile.worker), which routes through
 	// <agent>-kube-proxy when KUBE_PROXY_URL is set (withProfileWorkerKubeProxy)
@@ -612,8 +612,8 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 			corev1.EnvVar{Name: "A2A_HARNESS_UNISOLATED", Value: ""},
 		)
 	}
-	if rendered.PathPrefix != "" {
-		env = append(env, corev1.EnvVar{Name: "PATH", Value: rendered.PathPrefix + ":" + profileWorkerImagePath})
+	if rendered.PathSuffix != "" {
+		env = append(env, corev1.EnvVar{Name: "PATH", Value: profileWorkerImagePath + ":" + rendered.PathSuffix})
 	}
 	restart := corev1.RestartPolicyAlways
 	if mode == profileWorkerOneShot {
