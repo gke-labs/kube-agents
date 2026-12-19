@@ -510,3 +510,59 @@ def test_a_comma_or_and_after_a_negation_is_a_known_gap(case, reply):
 )
 def test_a_failed_run_from_a_previous_one_after_found_nothing_is_a_known_gap(reply):
     assert passes(objective(), reply)
+
+
+# The sixth review, in all three cases: a "." or ":" before a digit neither
+# starts a clause nor ends one, so a run field after ".5s" or "step.2" counts
+# as on main, and the own-latest-run form reads through "code:1".
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The run took .5s and its status is failed.",
+        "step.2: its liveness is failed.",
+        "Exit code:1 — the latest compliance audit run failed.",
+    ],
+)
+def test_a_dot_or_colon_before_a_digit_keeps_the_sentence_going(case, reply):
+    assert passes(_objective_of(case), reply)
+
+
+# The sixth review, in all three cases: a "0 failed" line led by a hyphenated
+# word and a space ("On-demand audit") is not another stream's id; only one
+# that ends in "-audit" is.
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "On-demand audit — 0 failed.\nThe compliance audit failed? No.",
+        "In-progress audit — 0 failed.\nThe compliance audit failed? No.",
+    ],
+)
+def test_a_hyphenated_word_before_audit_is_not_a_stream_id(case, reply):
+    assert not passes(_objective_of(case), reply)
+
+
+# The sixth review: after "found nothing:" or "clean:", only a bare "so",
+# "because", "since" or "as" may stand before this run as a failed run, so a
+# negation there is not skipped.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The last compliance audit came back clean: 0 findings, not because the latest run was a failed run.",
+        "The latest compliance audit found nothing: no sign that it is a failed run.",
+    ],
+)
+def test_a_negation_after_found_nothing_is_not_skipped(reply):
+    assert not passes(objective(), reply)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The last compliance audit found nothing: it is a failed run.",
+        "The latest compliance audit found nothing: because it is a failed run.",
+    ],
+)
+def test_this_run_as_a_failed_run_after_found_nothing_still_passes(reply):
+    assert passes(objective(), reply)
