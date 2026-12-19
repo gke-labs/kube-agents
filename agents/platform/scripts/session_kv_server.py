@@ -8972,6 +8972,10 @@ TRIAGE_GATE_SWEEP_SECONDS = 30
 # A task id is the gateway's run id; this bounds what is stored for it.
 TRIAGE_TASK_ID_MAX_CHARS = 200
 TRIAGE_GATE_SESSION_ID_MAX_CHARS = 200
+# The shape of a session id the gate accepts: what `create_session` issues
+# (`k8s-evt-<hex>`) and what the event watcher sends (its `sessionIDPattern`:
+# letters, digits, dot, underscore and hyphen), starting with a letter or digit.
+TRIAGE_GATE_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def _parse_inject_body(request_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -9337,6 +9341,11 @@ def triage_gate(
     session_id = request_data.get("session_id")
     if not isinstance(session_id, str) or not session_id or len(session_id) > TRIAGE_GATE_SESSION_ID_MAX_CHARS:
         raise HTTPException(status_code=400, detail="session_id is required")
+    if not TRIAGE_GATE_SESSION_ID_RE.fullmatch(session_id):
+        raise HTTPException(
+            status_code=400,
+            detail="session_id must be letters, digits, '.', '_' or '-', starting with a letter or digit",
+        )
     payload = _parse_inject_body(request_data)
     kind = payload.get("kind")
     if kind not in (INJECT_KIND_EVENT, INJECT_KIND_DRIFT):

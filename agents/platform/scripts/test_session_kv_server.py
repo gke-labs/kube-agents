@@ -17993,6 +17993,29 @@ class TestTriageGate(unittest.TestCase):
         resp = self.client.post("/v1/triage-gate", json={"message": json.dumps(self._event())}, headers=self.HEADERS)
         self.assertEqual(resp.status_code, 400)
 
+    def test_a_session_id_outside_the_accepted_characters_is_refused_and_nothing_is_queued(self):
+        over_length = "k" * (session_kv_server.TRIAGE_GATE_SESSION_ID_MAX_CHARS + 1)
+        for session_id in ("k8s-evt-1/chat", "..", "k8s-evt-1%2Fchat", "k8s-evt-1?x=1", "k8s-evt-1#x", over_length):
+            with self.subTest(session_id=session_id[:40]), \
+                    patch.object(session_kv_server, "_dispatch_inject") as dispatch, \
+                    patch.object(session_kv_server, "_inject_drift") as drift:
+                for payload in (self._event(), self._drift()):
+                    resp = self._gate(payload, session_id=session_id)
+                    self.assertEqual(resp.status_code, 400)
+                    self.assertIn("session_id", resp.json()["detail"])
+                dispatch.assert_not_called()
+                drift.assert_not_called()
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.pool.starts, [])
+
+    def test_a_watcher_shaped_session_id_is_accepted(self):
+        for session_id in (f"k8s-evt-{uuid.uuid4().hex[:8]}", "shared.session_1-a"):
+            with self.subTest(session_id=session_id):
+                self.assertTrue(session_kv_server.TRIAGE_GATE_SESSION_ID_RE.fullmatch(session_id))
+                resp = self._gate(self._event(), session_id=session_id)
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.json()["session_id"], session_id)
+
     # -- /started and /legacy -----------------------------------------------------
 
     def test_started_records_the_task_once(self):
