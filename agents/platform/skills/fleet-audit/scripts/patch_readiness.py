@@ -379,6 +379,9 @@ NOT_APPLICABLE_IN_FLIGHT_REASON = "an upgrade is in flight (the cluster or a nod
 UNEVALUATED_VERSION_NOT_JUDGED = "master-behind or pool-skew was not judged on this cluster this run (no baseline, or a version that did not parse), so whether an upgrade is due is unknown"
 UNEVALUATED_REPORT_ERROR_FORMAT = "the reporter could not read the cluster: {message}"
 UNEVALUATED_BUDGET_SPENT = "the collector's readiness budget ({budget}s across the fleet) was spent before this cluster's reporter run could start"
+# The same in a cluster child (`cluster_record`), whose one budget is its own
+# deadline (`kcc_health.RUN_DEADLINE_S` from its start), not the sweep's.
+UNEVALUATED_CHILD_BUDGET_SPENT = "the cluster child's budget ({budget}s from its start) was spent before this cluster's reporter run could start"
 UNEVALUATED_TIMED_OUT = "the readiness reporter ran past its budget ({seconds}s) for this cluster and was stopped"
 UNEVALUATED_REPORT_MALFORMED = "the readiness reporter's report was not in the shape this check reads ({error})"
 # The crash fallback's reason: a cluster the 3.11 phase never reached has no
@@ -564,6 +567,7 @@ SYSTEM_CRD_UNEVALUATED_BASELINE = (
 SYSTEM_CRD_UNEVALUATED_BUDGET = (
     "the collector's system-CRD webhook budget ({budget}s across the fleet) was spent before this cluster could be read"
 )
+SYSTEM_CRD_UNEVALUATED_CHILD_BUDGET = "the cluster child's budget ({budget}s from its start) was spent before this cluster could be read"
 SYSTEM_CRD_UNEVALUATED_CLUSTER_TIMEOUT = (
     "the cluster's system-CRD webhook read exceeded its {timeout}s per-cluster cap"
 )
@@ -1970,7 +1974,16 @@ def _reporter_argv(project: str, spec: str, report: str, state_dir: str) -> list
     ]
 
 
-def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, deadline: float | None = None, now: datetime | None = None) -> None:
+def collect_upgrade_blocked(
+    project: str,
+    entries: list[dict],
+    *,
+    run: RunFn,
+    deadline: float | None = None,
+    now: datetime | None = None,
+    stamp: bool = True,
+    budget_reason: str | None = None,
+) -> list[str]:
     """§3.11 over one project's collected entries, in place.
 
     Run by `collect_fleet` as the second phase, after every project's ten
@@ -2002,7 +2015,11 @@ def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, de
     instant plus the project's place in the 3.11 queue, in seconds, so that
     next week's order among the projects served this run follows this run's
     order rather than the listing; a direct caller that passes none gets
-    the clock.
+    the clock. Returns the `<location>/<name>` of each cluster a reporter
+    run was started for. A cluster child passes `stamp=False`: it writes no
+    `last-run.json`, and the parent's merge stamps from what it returns
+    (`cluster_record`, `merge_records`), and `budget_reason`, the reason a
+    spent `deadline` gives, naming its own budget rather than the fleet's.
     """
     collected = [e for e in entries if e.get("outcome") == OUTCOME_COLLECTED]
     behind: list[dict] = []
@@ -2036,11 +2053,12 @@ def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, de
             entry.setdefault("checks_not_applicable", []).append({"check": UPGRADE_BLOCKED_CHECK, "reason": NOT_APPLICABLE_NO_TARGET_REASON})
         else:
             behind.append(entry)
+    started: list[str] = []
     if not behind:
-        return
+        return started
     scratch = _scratch_dir()
     state_dir = _state_dir(project)
-    stamp = (now or datetime.now(timezone.utc)).strftime(LAST_RUN_STAMP_FORMAT)
+    stamp_text = (now or datetime.now(timezone.utc)).strftime(LAST_RUN_STAMP_FORMAT)
     try:
         os.makedirs(scratch, exist_ok=True)
     except OSError as exc:
@@ -2051,7 +2069,7 @@ def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, de
         log(f"{project}: cannot prepare {scratch} ({exc}); upgrade-blocked unavailable there")
         for entry in behind:
             _unevaluated(entry, UNEVALUATED_SCRATCH_FORMAT.format(path=scratch, error=str(exc)[:UNEVALUATED_REPORT_MESSAGE_CHARS]), ran=False)
-        return
+        return started
     # One reporter run per behind cluster, with `--cluster` naming it: the
     # reporter reads nothing else in the project, and the recorded command on
     # the entry is the invocation that graded it (and stays short however many
@@ -2082,7 +2100,7 @@ def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, de
                 # Skipped before anything is touched: last week's report stays
                 # at the path the ledger's open finding and the SOP point at.
                 log(f"{project}/{entry['_bare_name']}: readiness budget spent before the reporter could run; upgrade-blocked unevaluated there")
-                _unevaluated(entry, UNEVALUATED_BUDGET_SPENT.format(budget=READINESS_FLEET_BUDGET_S), ran=False)
+                _unevaluated(entry, budget_reason or UNEVALUATED_BUDGET_SPENT.format(budget=READINESS_FLEET_BUDGET_S), ran=False)
                 continue
         try:
             # A per-run file a crashed collector left behind would otherwise
@@ -2107,8 +2125,9 @@ def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, de
         # Stamped when the reporter was started, graded or not: a run that
         # fails every week still yields its turn. A cluster the budget skipped
         # keeps its stamp and leads next week.
-        last_run[spec] = stamp
+        last_run[spec] = stamp_text
         stamped = True
+        started.append(spec)
         try:
             _join_readiness(project, [entry], recorded, result, pending, output, timeout)
         except Exception as exc:  # noqa: BLE001 -- a malformed report must not cost the project its ten metadata checks or 3.12
@@ -2129,8 +2148,9 @@ def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, de
             # outcome discards it, so no later run finds it.
             with contextlib.suppress(OSError):
                 os.unlink(pending)
-    if stamped:
+    if stamped and stamp:
         _write_last_run(state_dir, project, last_run)
+    return started
 
 
 def _join_readiness(project: str, behind: list[dict], argv: list[str], result: Run, report: str, output: str, timeout: int) -> None:
@@ -2730,9 +2750,11 @@ def collect_system_crd_webhooks(
     *,
     run: RunFn,
     deadline: float | None = None,
+    budget_reason: str | None = None,
 ) -> None:
     """§3.13 (`upgrade-system-crd-webhook-block`) over one project's collected
-    entries, in place.
+    entries, in place. `budget_reason` is the reason a spent `deadline` gives
+    (a cluster child's names its own budget); the sweep's names the fleet's.
 
     Applies to every collected cluster running or targeting GKE >= 1.35; clusters
     running below 1.35 with no target >= 1.35 are declared `checks_not_applicable`.
@@ -2783,7 +2805,7 @@ def collect_system_crd_webhooks(
             _unevaluated_check(
                 entry,
                 SYSTEM_CRD_WEBHOOK_CHECK,
-                SYSTEM_CRD_UNEVALUATED_BUDGET.format(budget=SYSTEM_CRD_WEBHOOK_FLEET_BUDGET_S),
+                budget_reason or SYSTEM_CRD_UNEVALUATED_BUDGET.format(budget=SYSTEM_CRD_WEBHOOK_FLEET_BUDGET_S),
             )
             continue
         bare_name = str(entry.get("_bare_name") or "")
@@ -2813,7 +2835,7 @@ def collect_system_crd_webhooks(
             remaining = int(effective_deadline - now_mono)
             if remaining <= 0:
                 if deadline is not None and now_mono >= deadline:
-                    msg = SYSTEM_CRD_UNEVALUATED_BUDGET.format(budget=SYSTEM_CRD_WEBHOOK_FLEET_BUDGET_S)
+                    msg = budget_reason or SYSTEM_CRD_UNEVALUATED_BUDGET.format(budget=SYSTEM_CRD_WEBHOOK_FLEET_BUDGET_S)
                 else:
                     msg = SYSTEM_CRD_UNEVALUATED_CLUSTER_TIMEOUT.format(timeout=SYSTEM_CRD_WEBHOOK_TIMEOUT_S)
                 return Run(argv, TIMEOUT_RC, "", msg, 0.0)
@@ -2869,12 +2891,14 @@ def collect_system_crd_webhooks(
             )
 
 
-def collect_project(project: str, *, run: RunFn, now: datetime) -> list[dict]:
+def collect_project(project: str, *, run: RunFn, now: datetime, only: tuple[str, str] | None = None) -> list[dict]:
     """The ten metadata checks over one project: `clusters list`, one
     `get-server-config` per location, and the per-cluster reads. 3.11 is not
     here; `collect_fleet` runs it as a second phase once every project's
     metadata is in, so a reporter can never hold a worker a project is
-    waiting for."""
+    waiting for. `only`, a `(location, name)`, is a cluster child's
+    (`cluster_record`): the listing is narrowed to that one cluster before
+    anything else is read, so the location, region and MIG reads are its own."""
     argv = ["gcloud", "container", "clusters", "list", "--project", project, "--format", "json"]
     parsed, result = run_and_gate(argv, run=run)
     if parsed is None:
@@ -2891,6 +2915,8 @@ def collect_project(project: str, *, run: RunFn, now: datetime) -> list[dict]:
         # document has to account for, and §6 turns that into a coverage gap.
         return [_gate_failed_project(project, f"clusters list rc={result.rc}: {_stderr_excerpt(result)}")]
     parsed = declared_scope.drop_excluded(project, parsed)
+    if only is not None:
+        parsed = [c for c in parsed if isinstance(c, dict) and ((c.get("location") or c.get("zone") or ""), c.get("name")) == only]
     # rc 0 and a warning that some zones did not answer: the clusters that came
     # back are collected, and the project also gets its `gate-failed` row, the
     # only thing that stops the missing ones reading as absent.
@@ -3072,6 +3098,28 @@ def collect_project(project: str, *, run: RunFn, now: datetime) -> list[dict]:
     return entries + shortfall
 
 
+def _upgrade_blocked_crashed(project: str, entries: list[dict], exc: BaseException) -> None:
+    """3.11 raised for `project`: every collected cluster it had not yet
+    disposed of is unevaluated, once. A declaration or a grade the crash left
+    behind stands, and no cluster is left without the check in any field."""
+    log(f"{project}: upgrade-blocked crashed ({exc!r}); unevaluated on the clusters it had not reached")
+    for entry in entries:
+        if entry.get("outcome") == OUTCOME_COLLECTED and not _has_disposition(entry):
+            _unevaluated(entry, UNEVALUATED_PHASE_CRASHED.format(error=type(exc).__name__), ran=False)
+
+
+def _system_crd_webhooks_crashed(project: str, entries: list[dict], exc: BaseException) -> None:
+    """3.13 raised for `project`: as `_upgrade_blocked_crashed`, for its check."""
+    log(f"{project}: {SYSTEM_CRD_WEBHOOK_CHECK} crashed ({exc!r}); unevaluated on the clusters it had not reached")
+    for entry in entries:
+        if entry.get("outcome") == OUTCOME_COLLECTED and not _has_check_disposition(entry, SYSTEM_CRD_WEBHOOK_CHECK):
+            _unevaluated_check(
+                entry,
+                SYSTEM_CRD_WEBHOOK_CHECK,
+                SYSTEM_CRD_UNEVALUATED_PHASE_CRASHED.format(error=type(exc).__name__),
+            )
+
+
 def collect_fleet(project: str | None = None, *, run: RunFn = default_run, max_workers: int | None = None, now: datetime | None = None) -> dict:
     max_workers = max_workers or broker_admission.sweep_width()
     now = now or datetime.now(timezone.utc)
@@ -3124,13 +3172,7 @@ def collect_fleet(project: str | None = None, *, run: RunFn = default_run, max_w
             try:
                 future.result()
             except Exception as exc:  # noqa: BLE001 -- 3.11 must not cost a project its other ten checks
-                log(f"{projects[index]}: upgrade-blocked crashed ({exc!r}); unevaluated on the clusters it had not reached")
-                # Every collected cluster 3.11 had not yet disposed of, once:
-                # a declaration or a grade the crash left behind stands, and
-                # no cluster is left without the check in any field.
-                for entry in results[index]:
-                    if entry.get("outcome") == OUTCOME_COLLECTED and not _has_disposition(entry):
-                        _unevaluated(entry, UNEVALUATED_PHASE_CRASHED.format(error=type(exc).__name__), ran=False)
+                _upgrade_blocked_crashed(projects[index], results[index], exc)
         # Phase 3: 3.13 (`upgrade-system-crd-webhook-block`) over every project's
         # collected clusters running or targeting GKE >= 1.35, reusing Phase 2's
         # least-recently-served project order so a tight budget rotates across weeks.
@@ -3143,14 +3185,7 @@ def collect_fleet(project: str | None = None, *, run: RunFn = default_run, max_w
             try:
                 future.result()
             except Exception as exc:  # noqa: BLE001 -- 3.13 must not cost a project its other twelve checks
-                log(f"{projects[index]}: {SYSTEM_CRD_WEBHOOK_CHECK} crashed ({exc!r}); unevaluated on the clusters it had not reached")
-                for entry in results[index]:
-                    if entry.get("outcome") == OUTCOME_COLLECTED and not _has_check_disposition(entry, SYSTEM_CRD_WEBHOOK_CHECK):
-                        _unevaluated_check(
-                            entry,
-                            SYSTEM_CRD_WEBHOOK_CHECK,
-                            SYSTEM_CRD_UNEVALUATED_PHASE_CRASHED.format(error=type(exc).__name__),
-                        )
+                _system_crd_webhooks_crashed(projects[index], results[index], exc)
 
     entries = [entry for group in results for entry in group]
     enrich_entries_with_diagnosis_insights(entries, run=run, deadline=deadline, max_workers=max_workers)
@@ -3243,13 +3278,741 @@ def candidate_summary(manifest: dict) -> list[str]:
     ]
 
 
+
+# --------------------------------------------------------------------------- #
+# Profile work: a cluster child's record, the parent's merge and the served
+# order (#10293)
+# --------------------------------------------------------------------------- #
+#
+# On the fleet-audit profile no task reads the whole fleet. Each `cluster`
+# child runs the sweep's own per-cluster steps for its one cluster, in the
+# sweep's order (`cluster_record`): `collect_project` narrowed to it, 3.11's
+# one reporter run, 3.13, the DiagnosisInsight enrichment and the Config
+# Connector read. It prints one sealed record (`--cluster-record`) on this
+# script's own stdout: the entry the sweep would hold for the cluster before
+# its two fleet passes, and the private fields those passes read. The parent
+# (`--merge-records`) reads nothing from the fleet and prints the sweep's
+# manifest, so `audit_report.py precheck` and `finish --manifest-file` read it
+# unchanged. It makes neither of the sweep's fleet-wide claims, 3.3's spread
+# and 3.10's incumbent topic, until it has the fleet's cluster set as an input
+# of its own (#10284): 3.3 is unevaluated on every row and no hint is added.
+# fleet_drift.py's and fleet_stockout.py's splits are the pattern.
+#
+# The served order is the parent's. A child writes no stamp, and its record
+# carries none: only `reporter_started`, whether 3.11 started a reporter run
+# for its cluster. The child points the reporter at its own scratch state
+# directory, and whatever `last-run.json` it leaves there is ignored. Before
+# it delegates, the parent asks `--delegation-order` for its targets oldest
+# stamp first, from the `last-run.json` files `start` restored from the
+# carry; after the merge it writes each started cluster's stamp back into
+# them (`merge_records`), which is what the next carry saves.
+
+CLUSTER_RECORD_KIND = "fleet-patch-cluster-record"
+CLUSTER_RECORD_VERSION = 1
+# The line a record is printed on starts with this, so a parent finds it in a
+# child's result whatever prose surrounds it.
+CLUSTER_RECORD_PREFIX = "FLEET_PATCH_RECORD "
+# The longest record line a child prints and a parent reads. The gateway cuts
+# a child's whole result at 64 KiB, and the record shares that result with the
+# child's own prose and the worker's framing, so the line is held to 60 KiB to
+# leave room for them (fleet_stockout.RECORD_MAX_CHARS).
+RECORD_MAX_CHARS = 60 * 1024
+RECORD_TOO_LARGE_ERROR = "record too large"
+# `<project>/<location>/<cluster>`, each segment a DNS-1123 label, as
+# fleet_drift.RECORD_TARGET holds it.
+_RECORD_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+RECORD_TARGET = re.compile(rf"\A(?:[a-z0-9.-]+:)?{_RECORD_LABEL}/{_RECORD_LABEL}/{_RECORD_LABEL}\Z")
+# The keys a record holds, besides its digest.
+RECORD_KEYS = frozenset({
+    "kind", "version", "checks_revision", "target", "project", "error", "entry", "private",
+    "reporter_started", "excerpts_dropped", "config_connector_read",
+})
+# The inputs of the sweep's two fleet passes, as a collected entry's
+# underscored fields hold them (`collect_project`). The merge does not run
+# those passes yet (#10284), but a record still carries them, validated, for
+# the merge that will once it has the fleet's cluster set.
+RECORD_PRIVATE_KEYS = ("master_version", "status", "notification_topic", "bare_name")
+RECORD_OUTCOMES = frozenset({OUTCOME_COLLECTED, OUTCOME_OUT_OF_SCOPE})
+RECORD_COMMAND_KEYS = frozenset({"check", "command", "rc", "duration_s", "output_sha256"})
+RECORD_CANDIDATE_KEYS = frozenset({
+    "check", "namespace", "object", "severity", "excerpt", "impact", "impact_authoritative", "needs_triage", CORROBORATION_KEY,
+})
+RECORD_KCC_FIELDS = (kcc_health.UNREADY_FIELD, kcc_health.UNREAD_FIELD, kcc_health.KINDS_READ_FIELD)
+RECORD_ENTRY_KEYS = frozenset({
+    "name", "project", "location", "autopilot", "outcome", "commands", "candidates", "checks_not_applicable",
+    "checks_unevaluated", DIAGNOSIS_INSIGHT_NOTES_KEY, kcc_health.CLUSTER_STATUS_FIELD, kcc_health.ADDON_FIELD, *RECORD_KCC_FIELDS,
+})
+RECORD_NOT_COLLECTED_ENTRY_KEYS = frozenset({"name", "project", "location", "autopilot", "outcome", "error"})
+# One record's private fields reach other clusters' rows (3.3's laggard,
+# 3.10's fleet topic), so each is held to the shape `collect_project` writes
+# it in, not only to its type. The statuses a collected cluster can carry:
+# GKE's enum less the ones `out_of_scope_reason` rules out.
+RECORD_PRIVATE_STATUSES = frozenset({"", "STATUS_UNSPECIFIED", "RUNNING", "RECONCILING", "DEGRADED"})
+# `notification_topic` is `notificationConfig.pubsub.topic` as GKE returns it:
+# `projects/<project>/topics/<topic>`, the project as RECORD_TARGET holds one,
+# the topic id as Pub/Sub's naming rules allow it (a letter, then 2 to 254 of
+# letters, digits and `-_.~+%`).
+RECORD_TOPIC = re.compile(rf"\Aprojects/(?:[a-z0-9.-]+:)?{_RECORD_LABEL}/topics/[A-Za-z][A-Za-z0-9\-_.~+%]{{2,254}}\Z")
+RECORD_KCC_REASONS = (kcc_health.READ_BY_FLAG, kcc_health.READ_IN_FLIGHT)
+
+
+def _canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def record_digest(body: dict) -> str:
+    """sha256 of a record's canonical JSON, its digest left out."""
+    return hashlib.sha256(_canonical({k: v for k, v in body.items() if k != "digest"}).encode()).hexdigest()
+
+
+def seal_record(body: dict) -> str:
+    """The record's line: the prefix, then its canonical JSON with its digest."""
+    sealed = dict(body)
+    sealed["digest"] = record_digest(body)
+    return CLUSTER_RECORD_PREFIX + _canonical(sealed)
+
+
+def record_lines(text: str) -> list[str]:
+    """Each record's JSON in a child's result, found by its prefix."""
+    out = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(CLUSTER_RECORD_PREFIX):
+            out.append(stripped[len(CLUSTER_RECORD_PREFIX):])
+    return out
+
+
+def _empty_record(project: str, target: str) -> dict:
+    return {
+        "kind": CLUSTER_RECORD_KIND,
+        "version": CLUSTER_RECORD_VERSION,
+        "checks_revision": CHECKS_REVISION,
+        "target": target,
+        "project": project,
+        "error": None,
+        "entry": None,
+        "private": None,
+        "reporter_started": False,
+        "excerpts_dropped": False,
+        "config_connector_read": False,
+    }
+
+
+def _strs(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(s, str) for s in value)
+
+
+def _dicts(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(d, dict) for d in value)
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+# The type of each Config Connector field a record's entry carries.
+_RECORD_KCC_VALUES = {
+    kcc_health.UNREADY_FIELD: _dicts,
+    kcc_health.UNREAD_FIELD: lambda v: isinstance(v, str),
+    kcc_health.KINDS_READ_FIELD: _strs,
+}
+
+
+class _NotFinite(ValueError):
+    pass
+
+
+def _refuse_constant(name: str) -> float:
+    raise _NotFinite(name)
+
+
+def parse_record(text: str) -> tuple[dict | None, str, str]:
+    """A record line's body, the target it claims, and why it was refused.
+
+    The body is None when the record is refused; the claimed target is "" when
+    even that can't be read. Nothing in a refused record is merged."""
+    if len(text) > RECORD_MAX_CHARS:
+        return None, "", "the record is longer than a child's result can carry"
+    try:
+        # NaN and Infinity are not JSON, and no collector writes them.
+        body = json.loads(text, parse_constant=_refuse_constant)
+    except _NotFinite:
+        return None, "", "the record holds a number that is not finite"
+    except (ValueError, RecursionError):
+        return None, "", "the record is not JSON"
+    if not isinstance(body, dict):
+        return None, "", "the record is not a JSON object"
+    target = body.get("target")
+    claimed = target if isinstance(target, str) and RECORD_TARGET.match(target) else ""
+    if body.get("kind") != CLUSTER_RECORD_KIND or body.get("version") != CLUSTER_RECORD_VERSION:
+        return None, claimed, "the record is not a version-1 fleet-patch cluster record"
+    if set(body) != RECORD_KEYS | {"digest"}:
+        return None, claimed, "the record's keys are not a cluster record's"
+    if body.get("digest") != record_digest(body):
+        return None, claimed, "the record failed its digest check (changed or cut short on the way)"
+    if body["checks_revision"] != CHECKS_REVISION:
+        return None, claimed, f"the record was collected by collector revision {str(body['checks_revision'])[:REVISION_DIGEST_CHARS]}, not this one"
+    problem = _record_shape_problem(body, claimed)
+    if problem:
+        return None, claimed, problem
+    return body, claimed, ""
+
+
+def _entry_problem(entry: object, claimed: str, project: str, location: str) -> str:
+    """Why a record's entry is not one `collect_project` and the per-cluster
+    steps after it would write for `claimed`, or ""."""
+    if not isinstance(entry, dict):
+        return "the record's entry is not an object"
+    if (entry.get("name"), entry.get("project"), entry.get("location")) != (claimed, project, location):
+        return "the record's entry is not its target"
+    for key in ("autopilot", kcc_health.ADDON_FIELD):
+        if key in entry and not isinstance(entry[key], bool):
+            return f"the record's entry has a {key} that is not true or false"
+    outcome = entry.get("outcome")
+    if outcome not in RECORD_OUTCOMES:
+        return "the record's entry has an outcome the collector doesn't give"
+    if outcome != OUTCOME_COLLECTED:
+        if set(entry) - RECORD_NOT_COLLECTED_ENTRY_KEYS or not isinstance(entry.get("error"), str):
+            return "the record's uncollected entry is not the shape the collector gives one"
+        return ""
+    if set(entry) - RECORD_ENTRY_KEYS:
+        return "the record's entry carries fields an entry doesn't"
+    candidates, commands = entry.get("candidates"), entry.get("commands")
+    if not _dicts(candidates) or not _dicts(commands):
+        return "the record's entry has candidates or commands that are not lists of objects"
+    for c in candidates:
+        if c.get("check") not in IMPACT or set(c) - RECORD_CANDIDATE_KEYS:
+            return "the record's entry has a candidate for no check of this audit"
+        if not all(isinstance(c.get(k), str) for k in ("namespace", "object", "severity", "excerpt")):
+            return "the record's entry has a candidate whose fields are not text"
+        if "impact" in c and not isinstance(c["impact"], str):
+            return "the record's entry has a candidate whose fields are not text"
+        if c.get("needs_triage") is not None and not isinstance(c["needs_triage"], str):
+            return "the record's entry has a candidate whose triage is not text"
+        if "impact_authoritative" in c and not isinstance(c["impact_authoritative"], bool):
+            return "the record's entry has a candidate whose impact mark is not true or false"
+        if CORROBORATION_KEY in c and not isinstance(c[CORROBORATION_KEY], (dict, list)):
+            return "the record's entry has a candidate whose corroboration is not the collector's shape"
+    for cmd in commands:
+        if set(cmd) - RECORD_COMMAND_KEYS or not (isinstance(cmd.get("check"), str) and isinstance(cmd.get("command"), str) and _is_int(cmd.get("rc"))):
+            return "the record's entry has a command that is not the collector's shape"
+    for key in ("checks_not_applicable", "checks_unevaluated"):
+        if key in entry and not (_dicts(entry[key]) and all(isinstance(d.get("check"), str) and isinstance(d.get("reason"), str) for d in entry[key])):
+            return f"the record's entry has a {key} that is not a list of checks with reasons"
+    for key in (DIAGNOSIS_INSIGHT_NOTES_KEY, kcc_health.CLUSTER_STATUS_FIELD):
+        if key in entry and not isinstance(entry[key], str):
+            return f"the record's entry has {key} that is not text"
+    if not all(_RECORD_KCC_VALUES[k](entry[k]) for k in RECORD_KCC_FIELDS if k in entry):
+        return "the record's Config Connector read holds a value of the wrong type"
+    return ""
+
+
+def _private_problem(private: object, collected: bool, name: str) -> str:
+    """Why a record's private fields can't go back on its entry, or "". Only
+    a collected entry carries them, as only a collected entry is in the
+    sweep's fleet passes."""
+    if not collected:
+        return "" if private is None else "the record's private fields are not the collector's shape"
+    if not isinstance(private, dict) or set(private) != set(RECORD_PRIVATE_KEYS):
+        return "the record's private fields are not the collector's shape"
+    if not all(isinstance(private[key], str) for key in RECORD_PRIVATE_KEYS):
+        return "the record's private fields are not text"
+    if private["bare_name"] != name:
+        return "the record's private fields are not its cluster's"
+    version = private["master_version"]
+    if version and (parse_version(version) is None or not VERSION_RE.fullmatch(version)):
+        return "the record's master version is not a GKE version"
+    if private["status"] not in RECORD_PRIVATE_STATUSES:
+        return "the record's status is not one a collected cluster has"
+    topic = private["notification_topic"]
+    if topic and not RECORD_TOPIC.match(topic):
+        return "the record's notification topic is not a Pub/Sub topic path"
+    return ""
+
+
+def _private_disagreement(private: dict, entry: dict) -> str:
+    """Why a collected record's private fields contradict its own entry, or "".
+    `collect_project` writes both from one listing, so where the entry holds
+    the same fact they agree exactly: the status it keeps for the Config
+    Connector read, `fleet-spread` in `commands` exactly when the master
+    version parses, and no `no-notifications` finding on a cluster that
+    publishes upgrade notifications to a topic."""
+    disagree = "the record's private fields disagree with its entry"
+    if entry.get(kcc_health.CLUSTER_STATUS_FIELD, "") != private["status"]:
+        return disagree
+    if any(c.get("check") == "fleet-spread" for c in entry["commands"]) != bool(private["master_version"]):
+        return disagree
+    if private["notification_topic"] and any(c.get("check") == "no-notifications" for c in entry["candidates"]):
+        return disagree
+    return ""
+
+
+def _record_shape_problem(body: dict, claimed: str) -> str:
+    """Why a record whose digest holds can't be merged, or "".
+
+    A digest proves only that the record arrived as some writer sealed it;
+    these hold what a record may say about its cluster."""
+    if not claimed:
+        return "the record names no cluster"
+    project, location, name = claimed.split(QUALIFIED_TARGET_SEPARATOR)
+    if body["project"] != project:
+        return "the record's project is not its target's"
+    if body["error"] is not None and not isinstance(body["error"], str):
+        return "the record's error is not text"
+    for key in ("reporter_started", "excerpts_dropped"):
+        if not isinstance(body[key], bool):
+            return f"the record's {key} is not true or false"
+    entry = body["entry"]
+    if entry is None:
+        if not body["error"]:
+            return "the record holds no cluster and says no reason"
+    elif problem := _entry_problem(entry, claimed, project, location):
+        return problem
+    collected = isinstance(entry, dict) and entry.get("outcome") == OUTCOME_COLLECTED
+    if problem := _private_problem(body["private"], collected, name):
+        return problem
+    if collected and (problem := _private_disagreement(body["private"], entry)):
+        return problem
+    if body["reporter_started"] and not collected:
+        return "the record says a reporter started for a cluster it did not collect"
+    read = body["config_connector_read"]
+    if not (read is False or (isinstance(read, str) and read in RECORD_KCC_REASONS)):
+        return "the record's Config Connector read reason is not one the collector gives"
+    return ""
+
+
+def _gate_failed_cluster(target: str, error: str) -> dict:
+    project, location, _ = target.split(QUALIFIED_TARGET_SEPARATOR)
+    return {"name": target, "project": project, "location": location, "outcome": OUTCOME_GATE_FAILED, "error": error[:ERROR_EXCERPT_CHARS]}
+
+
+
+# The underscored fields the per-cluster steps read and the sweep's
+# `attach_fleet_spread` drops; a child drops them once its own steps are done.
+_PER_CLUSTER_PRIVATE_FIELDS = ("_in_flight", "_channel", "_target_version", "_dns_endpoint")
+
+
+def _private_fields(entry: dict) -> dict | None:
+    """The inputs of the two fleet passes, taken off a collected entry, or
+    None for an entry the passes do not read. The entry is left as the sweep
+    prints it once the passes have run: no underscored field."""
+    if entry.get("outcome") != OUTCOME_COLLECTED:
+        return None
+    private = {key: str(entry.pop(f"_{key}", "") or "") for key in RECORD_PRIVATE_KEYS}
+    # A master version that isn't a GKE version is one the fleet passes skip,
+    # and `collect_project` leaves `fleet-spread` out of `commands` for it, so
+    # the record carries none (the merge would refuse it): the merge then
+    # reads the cluster as the sweep does, collected with its version checks
+    # out of `commands`.
+    version = private["master_version"]
+    if parse_version(version) is None or not VERSION_RE.fullmatch(version):
+        private["master_version"] = ""
+    for key in _PER_CLUSTER_PRIVATE_FIELDS:
+        entry.pop(key, None)
+    return private
+
+
+def cluster_record(
+    project: str,
+    location: str,
+    cluster: str,
+    *,
+    run: RunFn = default_run,
+    now: datetime | None = None,
+    config_connector: str | bool = False,
+    started: float | None = None,
+) -> dict:
+    """One cluster's record, for the parent's merge (unsealed: `seal_record`).
+
+    The sweep's own steps for this cluster alone, in the sweep's order:
+    `collect_project` narrowed to it, 3.11's one reporter run (`stamp=False`:
+    the child writes no `last-run.json`), 3.13, the DiagnosisInsight
+    enrichment for its location, and, when `config_connector` is
+    `kcc_health.read_reason`'s answer, the Config Connector read `main` makes
+    after a sweep. Every step ends inside the child's own budget, measured
+    from `started` (`kcc_health.run_deadline`), not the sweep's fleet budgets:
+    one cluster has one reporter run, of at most `READINESS_TIMEOUT_S`. A
+    cluster the listing does not return, or a project whose listing fails, is
+    a record with no entry and the reason."""
+    started = time.monotonic() if started is None else started
+    now = now or datetime.now(timezone.utc)
+    deadline = kcc_health.run_deadline(started)
+    target = target_name(project, location, cluster)
+    body = _empty_record(project, target)
+    body["config_connector_read"] = config_connector
+    refused = declared_scope.override_error(project)
+    if refused:
+        body["error"] = refused[:ERROR_EXCERPT_CHARS]
+        return body
+    try:
+        entries = collect_project(project, run=run, now=now, only=(location, cluster))
+    except Exception as exc:  # noqa: BLE001 -- see crashed_entries
+        entries = crashed_entries(project, exc)
+    mine = [e for e in entries if e.get("name") == target]
+    if not mine:
+        # The project's own row, when its listing failed or came back short;
+        # a zone that did not answer is another cluster's loss when this one
+        # came back, and then this branch is not taken.
+        lost = next((e for e in entries if e.get("outcome") == OUTCOME_GATE_FAILED), None)
+        body["error"] = (lost["error"] if lost else f"`clusters list --project {project}` did not return {location}/{cluster}")[:ERROR_EXCERPT_CHARS]
+        return body
+    entry = mine[0]
+    try:
+        body["reporter_started"] = bool(
+            collect_upgrade_blocked(
+                project, [entry], run=run, deadline=deadline, now=now, stamp=False,
+                budget_reason=UNEVALUATED_CHILD_BUDGET_SPENT.format(budget=kcc_health.RUN_DEADLINE_S),
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 -- 3.11 must not cost the cluster its other checks
+        _upgrade_blocked_crashed(project, [entry], exc)
+    try:
+        collect_system_crd_webhooks(
+            project, [entry], run=run, deadline=deadline,
+            budget_reason=SYSTEM_CRD_UNEVALUATED_CHILD_BUDGET.format(budget=kcc_health.RUN_DEADLINE_S),
+        )
+    except Exception as exc:  # noqa: BLE001 -- 3.13 must not cost the cluster its other checks
+        _system_crd_webhooks_crashed(project, [entry], exc)
+    enrich_entries_with_diagnosis_insights([entry], run=run, deadline=deadline, max_workers=1)
+    if config_connector:
+        kcc_health.annotate_manifest({"clusters": [entry]}, deadline=deadline, mapper=map, kinds=kcc_health.CONTAINER_KINDS)
+    body["private"] = _private_fields(entry)
+    body["entry"] = entry
+    return body
+
+
+def _fitted_record(body: dict) -> tuple[dict, str]:
+    """A record over RECORD_MAX_CHARS cut to fit, and its line. The
+    candidates' `excerpt` text goes first, marked `excerpts_dropped`: the
+    manifest digest does not read it (manifest_delta.VOLATILE_CANDIDATE_KEYS),
+    and the merge restores nothing. Then the cluster's entry, as
+    RECORD_TOO_LARGE_ERROR, which the merge reports as the cluster's gap."""
+    fits = []
+    entry = body["entry"]
+    if isinstance(entry, dict) and entry.get("candidates"):
+        cut_entry = {**entry, "candidates": [{**c, "excerpt": ""} for c in entry["candidates"]]}
+        fits.append({**body, "entry": cut_entry, "excerpts_dropped": True})
+    fits.append({**body, "entry": None, "private": None, "reporter_started": False, "excerpts_dropped": False, "error": RECORD_TOO_LARGE_ERROR})
+    for candidate in fits:
+        line = seal_record(candidate)
+        if len(line) <= RECORD_MAX_CHARS:
+            return candidate, line
+    return fits[-1], seal_record(fits[-1])
+
+
+def _print_cluster_record(args: argparse.Namespace) -> int:
+    """`--cluster-record`: one cluster's record, printed by the process that
+    read it, so no file a model writes stands between the read and the line."""
+    started = time.monotonic()
+    # default_run read here, not bound at definition, so a test's patch holds.
+    body = cluster_record(
+        args.project, args.location, args.cluster, run=default_run,
+        config_connector=kcc_health.read_reason(args.config_connector, AUDIT_ID), started=started,
+    )
+    line = seal_record(body)
+    if len(line) > RECORD_MAX_CHARS:
+        log(
+            f"WARNING: {body['target']}: the record is {len(line)} characters, over the {RECORD_MAX_CHARS} a "
+            f"child's result carries; printing one cut to fit (excerpts first, then the entry)"
+        )
+        body, line = _fitted_record(body)
+    print(line)
+    if body["error"]:
+        log(f"WARNING: {body['error']}")
+        return 1
+    return 0
+
+
+
+# Without --scope-projects the merge does not know the run's projects: it read
+# only the ones its records name, as a sweep run with --project does, and the
+# run's own row says so (fleet_stockout.NO_DECLARED_SCOPE_ERROR's rule).
+NO_DECLARED_SCOPE_ERROR = (
+    "no declared scope (--scope-projects): the merge read only the projects its cluster records name, "
+    "so a project with no delegated cluster was not enumerated"
+)
+
+
+def _target_sort_key(target: str) -> tuple[str, ...]:
+    return tuple(target.split(QUALIFIED_TARGET_SEPARATOR))
+
+
+def _merge_scope(project: str | None) -> tuple[str | None, str | None, frozenset[str] | None]:
+    """`(error, partial, projects)` for a merge, as `discover_fleet` answers
+    them for a sweep, reading nothing: `--project`'s note or refusal, the
+    declared scope's unread note or empty error, else NO_DECLARED_SCOPE_ERROR;
+    and the projects the run reads, None when its records name them."""
+    if project:
+        refused = declared_scope.override_error(project)
+        if refused:
+            return refused, None, frozenset()
+        return None, SCOPED_RUN_NOTE.format(project=project), frozenset({project})
+    if declared_scope.declared:
+        if not declared_scope.projects:
+            return declared_scope.empty_error(), None, frozenset()
+        return None, declared_scope.note(), frozenset(declared_scope.projects)
+    return None, NO_DECLARED_SCOPE_ERROR, None
+
+
+def _read_results(results: list[tuple[str, str]]) -> tuple[dict[str, dict], dict[str, str], list[str]]:
+    """The records that count, by target; why each other target's did not;
+    and every target, in the order the parent gave them. A child's result
+    counts only when it holds exactly one record, readable and naming the
+    cluster the child was delegated."""
+    good: dict[str, dict] = {}
+    refused: dict[str, str] = {}
+    seen: dict[str, None] = {}
+    for target, text in results:
+        if target in seen:
+            refused[target] = "the parent holds two results for this cluster"
+            continue
+        seen[target] = None
+        lines = record_lines(text)
+        if not lines:
+            refused[target] = "the child's result carried no record"
+            continue
+        if len(lines) > 1:
+            refused[target] = f"the child's result carried {len(lines)} records, not one"
+            continue
+        try:
+            body, claimed, reason = parse_record(lines[0])
+        except RecursionError:
+            body, claimed, reason = None, "", "the record nests deeper than the merge reads"
+        if body is None:
+            refused[target] = reason
+        elif claimed != target:
+            refused[target] = "the child's record names another cluster than the one it was delegated"
+        else:
+            good[target] = body
+    for target in refused:
+        good.pop(target, None)
+    return good, refused, list(seen)
+
+
+def _write_back_stamps(good: dict[str, dict], targets: list[str], run_start: datetime) -> None:
+    """Stamp each cluster whose good record says 3.11 started a reporter run
+    for it: `run_start` plus its place in the delegation order, in seconds,
+    as the sweep stamps `now + rank`. The order is recomputed here, by
+    `delegation_order` over every target the parent delegated and the same
+    scratch, before anything is written, so the stamps do not depend on the
+    argv's order. A cluster whose child did not return, was refused, or
+    started no reporter keeps its stamp and goes first next run; a project
+    with nothing to stamp, or not in this run, is not written. Each project's
+    file is written whole and moved into place (`_write_last_run`)."""
+    stamps: dict[str, dict[str, str]] = {}
+    for rank, target in enumerate(delegation_order(targets)):
+        body = good.get(target)
+        if body is None or body["reporter_started"] is not True:
+            continue
+        project, location, name = target.split(QUALIFIED_TARGET_SEPARATOR)
+        if project not in stamps:
+            stamps[project] = _read_last_run(_state_dir(project), project)
+        stamps[project][CLUSTER_SPEC_FORMAT.format(location=location, name=name)] = (run_start + timedelta(seconds=rank)).strftime(LAST_RUN_STAMP_FORMAT)
+    for project, project_stamps in stamps.items():
+        _write_last_run(_state_dir(project), project, project_stamps)
+
+
+# Until the merge has the fleet's cluster set as an input of its own, its
+# targets are the parent's scope page, which can be stale or silently short
+# (#10284): it cannot confirm it holds every cluster, so it makes neither of
+# the sweep's fleet-wide claims. 3.3 is marked unevaluated on every collected
+# row, with this reason, and `finish` then requires the document to name it in
+# `limitations` and refuses it in `checks_run`.
+MERGE_FLEET_SPREAD_UNEVALUATED_REASON = (
+    "the merge can't confirm it holds every cluster of the fleet (#10284), so the fleet's version spread isn't judged"
+)
+
+
+def _unjudge_fleet_spread(entry: dict) -> None:
+    """3.3 on a merged row: not run, so out of `commands` (the record carries
+    the sweep's `clusters list` evidence for it), no candidate, and in
+    `checks_unevaluated` with MERGE_FLEET_SPREAD_UNEVALUATED_REASON."""
+    entry["commands"] = [c for c in entry["commands"] if c.get("check") != "fleet-spread"]
+    entry["candidates"] = [c for c in entry["candidates"] if c.get("check") != "fleet-spread"]
+    entry.setdefault("checks_unevaluated", []).append({"check": "fleet-spread", "reason": MERGE_FLEET_SPREAD_UNEVALUATED_REASON})
+
+
+def merge_records(results: list[tuple[str, str]], *, project: str | None = None, run_start: datetime | None = None) -> dict:
+    """The manifest a parent writes from its children's records.
+
+    `results` pairs each cluster the parent delegated with that child's result
+    text. It reads nothing from the fleet. Anything but one good record for a
+    cluster (no record, a refused or cut one, a record for another cluster,
+    two records, a second result for the same cluster, one over the size a
+    result carries, a record that holds no cluster) makes that cluster a
+    `gate-failed` row and touches no other cluster's own checks. The two
+    fleet passes `collect_fleet` runs after its sweep are not run: 3.3 is
+    unevaluated on every collected row (`_unjudge_fleet_spread`) and no 3.10
+    topic hint is added, since the merge cannot confirm it holds every
+    cluster of the fleet (#10284). The clusters are ordered by
+    project, location and name, so two merges of the same records are the
+    same in any order; the scope row is the sweep's (`_merge_scope`).
+
+    It then writes the served order back into this scratch's `last-run.json`
+    files, from `run_start` (the parent's own start; the merge's when none
+    is given): `_write_back_stamps`. Only a merge writes stamps, so a run
+    whose merge never ran leaves every cluster its old one."""
+    run_start = run_start or datetime.now(timezone.utc)
+    started_at = time.strftime(TIMESTAMP_FORMAT, time.gmtime())
+    error, partial, projects = _merge_scope(project)
+    if projects is not None:
+        # The sweep reads no project outside --project or the declared scope,
+        # so a record for one is neither merged nor stamped, and leaves no row.
+        outside = [t for t, _ in results if t.split(QUALIFIED_TARGET_SEPARATOR)[0] not in projects]
+        if outside and not error:
+            log(f"WARNING: not merged, outside this run's projects: {', '.join(sorted(dict.fromkeys(outside)))}")
+        results = [(t, text) for t, text in results if t.split(QUALIFIED_TARGET_SEPARATOR)[0] in projects]
+    if declared_scope.excluded_clusters:
+        # --scope-exclude-clusters: the sweep drops these from its listing
+        # before reading anything (`declared_scope.drop_excluded`), so they
+        # have no row; the merge leaves out their targets and records alike,
+        # and stamps nothing for them.
+        excluded = [t for t, _ in results if tuple(t.split(QUALIFIED_TARGET_SEPARATOR)) in declared_scope.excluded_clusters]
+        if excluded:
+            log(f"not merged, excluded by --scope-exclude-clusters: {', '.join(sorted(dict.fromkeys(excluded)))}")
+        results = [(t, text) for t, text in results if tuple(t.split(QUALIFIED_TARGET_SEPARATOR)) not in declared_scope.excluded_clusters]
+    good, refused, targets = _read_results(results)
+    entries: list[dict] = []
+    for target in sorted(targets, key=_target_sort_key):
+        body = good.get(target)
+        if body is None:
+            entries.append(_gate_failed_cluster(target, refused[target]))
+        elif body["entry"] is None:
+            entries.append(_gate_failed_cluster(target, body["error"]))
+        else:
+            entry = json.loads(json.dumps(body["entry"]))
+            if entry.get("outcome") == OUTCOME_COLLECTED:
+                _unjudge_fleet_spread(entry)
+            entries.append(entry)
+    # No 3.10 hint either: the incumbent topic is a claim about the rest of
+    # the fleet, which the merge cannot confirm it holds, and no hint is no
+    # claim (§3.10's naming rule stands, as on a fleet nobody has enrolled).
+    if partial:
+        entries.append(
+            {
+                "name": UNENUMERATED_PROJECTS_TARGET,
+                "project": "",
+                "location": GLOBAL_LOCATION,
+                "outcome": OUTCOME_GATE_FAILED,
+                "error": partial[:ERROR_EXCERPT_CHARS],
+            }
+        )
+    manifest: dict = {
+        "version": MANIFEST_VERSION,
+        "checks_revision": CHECKS_REVISION,
+        "audit": AUDIT_ID,
+        "started_at": started_at,
+        "finished_at": time.strftime(TIMESTAMP_FORMAT, time.gmtime()),
+        "clusters": entries,
+    }
+    collected = [e for e in entries if e.get("outcome") == OUTCOME_COLLECTED]
+    failed = [e for e in entries if e.get("outcome") == OUTCOME_GATE_FAILED and e["name"] != UNENUMERATED_PROJECTS_TARGET]
+    if error:
+        manifest["error"] = error
+    elif failed and not collected:
+        manifest["error"] = (
+            f"no cluster could be read: {len(failed)} of {len(targets)} delegated cluster(s) had no usable record; "
+            f"{failed[0]['name']}: {failed[0]['error']}"
+        )[:ERROR_EXCERPT_CHARS]
+    # Why the run read Config Connector, as the sweep's one `read_reason`: a
+    # child that did not read makes it a run that did not, so the stamp never
+    # claims a read some cluster lacks; children that read for different
+    # reasons give the first in order.
+    reads = [body["config_connector_read"] for body in good.values()]
+    manifest[kcc_health.READ_STAMP_FIELD] = False if not reads or not all(reads) else sorted(set(reads))[0]
+    if not error:
+        _write_back_stamps(good, targets, run_start)
+    return manifest
+
+
+
+def delegation_order(targets: list[str]) -> list[str]:
+    """`targets` (`<project>/<location>/<name>`) least recently served first,
+    from each project's `last-run.json` in this run's scratch (`start` restored
+    them from the carry). This is a per-cluster order, not the sweep's
+    two-level one (projects by `_last_turn`, then clusters within each): the
+    key is the cluster's own stamp first, "" when it has none, so a cluster
+    never served goes first; its project's newest stamp (`_last_turn`) only
+    breaks a tie between equal stamps, the less recently served project
+    first; then the names. The parent delegates in this order, and the merge
+    recomputes it before it stamps, so the stamps never depend on any argv's
+    order."""
+    stamps: dict[str, dict[str, str]] = {}
+    turns: dict[str, str] = {}
+
+    def key(target: str) -> tuple[str, str, str, str]:
+        project, location, name = target.split(QUALIFIED_TARGET_SEPARATOR)
+        if project not in stamps:
+            stamps[project] = _read_last_run(_state_dir(project), project, log_errors=False)
+            turns[project] = max(stamps[project].values(), default="")
+        spec = CLUSTER_SPEC_FORMAT.format(location=location, name=name)
+        return (stamps[project].get(spec, ""), turns[project], project, spec)
+
+    return sorted(dict.fromkeys(targets), key=key)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--project", help="single project to audit (on an install with a declared scope, one the fleet_scope tool lists, passed with its collector_args); omit to sweep --scope-projects when given, else run §1's project discovery")
     fleet_scope_args.add_scope_arguments(parser)
     kcc_health.add_flag(parser)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cluster-record", action="store_true", help="profile work: read the one cluster --project, --location and --cluster name and print its record for the parent's merge, instead of a manifest")
+    mode.add_argument("--merge-records", nargs="+", metavar="PROJECT/LOCATION/CLUSTER=FILE", help="profile work: read nothing from the fleet; merge the children's results, each a cluster the parent delegated and the file holding that child's result, print the manifest, and stamp each cluster whose child started a reporter run in this scratch's last-run.json")
+    mode.add_argument("--delegation-order", nargs="+", metavar="PROJECT/LOCATION/CLUSTER", help="profile work: print these clusters least recently served first, one a line, from this scratch's last-run.json files: the order the parent delegates them in")
+    parser.add_argument("--location", help="with --cluster-record: the cluster's location")
+    parser.add_argument("--cluster", help="with --cluster-record: the cluster's name")
+    parser.add_argument("--run-start", help="with --merge-records: the parent's start, YYYY-MM-DDTHH:MM:SSZ in UTC, that the stamps it writes count from; default the merge's own start")
     args = parser.parse_args(argv)
+    if args.cluster_record and not (args.project and args.location and args.cluster):
+        parser.error("--cluster-record needs --project, --location and --cluster")
+    if (args.location or args.cluster) and not args.cluster_record:
+        parser.error("--location and --cluster go with --cluster-record")
+    if args.run_start is not None and not args.merge_records:
+        parser.error("--run-start goes with --merge-records")
+    run_start = None
+    if args.run_start is not None:
+        try:
+            run_start = datetime.strptime(args.run_start, TIMESTAMP_FORMAT).replace(tzinfo=timezone.utc)
+        except ValueError:
+            parser.error(f"--run-start takes YYYY-MM-DDTHH:MM:SSZ in UTC, not {args.run_start!r}")
+    if (args.merge_records or args.delegation_order) and args.config_connector:
+        parser.error(f"{kcc_health.FLAG} goes with the sweep or --cluster-record: each child makes its own cluster's read")
+    if args.delegation_order and args.project:
+        parser.error("--delegation-order reads no project: its targets name their clusters")
+    for target in args.delegation_order or ():
+        if not RECORD_TARGET.match(target):
+            parser.error(f"--delegation-order takes PROJECT/LOCATION/CLUSTER, not {target!r}")
+    merge_pairs = []
+    for pair in args.merge_records or ():
+        target, sep, path = pair.partition("=")
+        if not sep or not path or not RECORD_TARGET.match(target):
+            parser.error(f"--merge-records takes PROJECT/LOCATION/CLUSTER=FILE, not {pair!r}")
+        merge_pairs.append((target, path))
     declared_scope.set(args.scope_projects, args.scope_unread, args.scope_exclude_clusters)
+    if args.cluster_record:
+        return _print_cluster_record(args)
+    if args.delegation_order:
+        for target in delegation_order(args.delegation_order):
+            print(target)
+        return 0
+    if args.merge_records:
+        results = []
+        for target, path in merge_pairs:
+            try:
+                text = Path(path).read_text(errors="replace")
+            except OSError as exc:
+                log(f"WARNING: {path}: {exc}")
+                text = ""
+            results.append((target, text))
+        manifest = merge_records(results, project=args.project, run_start=run_start)
+        print(json.dumps(manifest, indent=2))
+        if manifest.get("error"):
+            log(f"WARNING: {manifest['error']}")
+            return 1
+        for line in candidate_summary(manifest):
+            log(line)
+        return 0
     # The Config Connector reads below end inside a budget measured from here.
     started = time.monotonic()
     manifest = collect_fleet(args.project)
