@@ -1569,6 +1569,100 @@
           }
         ]
       }
+    },
+    {
+      "in": "seeded-c is behind its channel default. It runs 1.32.9 while stable is 1.33.4.\n\n[confirm: upgrade seeded-c to 1.33.4]",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind its channel default.",
+        "detail": "It runs 1.32.9 while stable is 1.33.4."
+      }
+    },
+    {
+      "in": "seeded-c is behind.\n\n[next: upgrade plan for seeded-c]\n[confirm: upgrade seeded-c to 1.33.4]",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind.",
+        "choices": [
+          {
+            "text": "upgrade plan for seeded-c",
+            "next": true
+          }
+        ]
+      }
+    },
+    {
+      "in": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]\n[next: check seeded-b]",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind.",
+        "detail": "[confirm: upgrade seeded-c to 1.33.4]",
+        "choices": [
+          {
+            "text": "check seeded-b",
+            "next": true
+          }
+        ]
+      }
+    },
+    {
+      "in": "seeded-c is behind.\n\n[confirm: upgrade seeded-c to 1.33.4]\n\nSay the word.",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind.",
+        "detail": "[confirm: upgrade seeded-c to 1.33.4]\n\nSay the word."
+      }
+    },
+    {
+      "in": "seeded-c is behind. The change is below.\n\n```\n[confirm: upgrade seeded-c to 1.33.4]",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind.",
+        "detail": "The change is below.\n\n```\n[confirm: upgrade seeded-c to 1.33.4]"
+      }
+    },
+    {
+      "in": "seeded-c is behind. The change is below.\n\n```\n[confirm: upgrade seeded-c to 1.33.4]\n```",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind.",
+        "detail": "The change is below.\n\n```\n[confirm: upgrade seeded-c to 1.33.4]\n```"
+      }
+    },
+    {
+      "in": "seeded-c is behind.\r\n\r\n  [confirm: upgrade seeded-c to 1.33.4]  \r\n\r\n",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind."
+      }
+    },
+    {
+      "in": "seeded-c is behind.\n\n[CONFIRM: upgrade seeded-c to 1.33.4]",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind.",
+        "detail": "[CONFIRM: upgrade seeded-c to 1.33.4]"
+      }
+    },
+    {
+      "in": "Two ways.\n\n1. **Raise it**\n2. **Roll back**\n\nWhich do you want?\n\n[confirm: raise the limit to 512Mi]",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "Two ways.",
+        "detail": "Which do you want?",
+        "choices": [
+          {
+            "text": "Raise it"
+          },
+          {
+            "text": "Roll back"
+          }
+        ]
+      }
+    },
+    {
+      "in": "[confirm: upgrade seeded-c to 1.33.4]",
+      "chat": null
     }
   ]
 }

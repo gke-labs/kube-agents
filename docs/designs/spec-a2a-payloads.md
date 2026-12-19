@@ -1304,7 +1304,7 @@ terminal keeps its default. A session's delegated child waits on its cards in th
 once that wait settles them nothing is left running and its terminal keeps the default too. The worker adapter lays out a completed turn's `result` the
 same way (`a2a/lib/chatanswer`, `publishResult`), from the scrubbed answer, with the step line
 left out of its text; a script run's output carries none, since it is tool output and not a model
-answer. It puts the prompt's `mark.ask` on each `progress` heartbeat as the bridge does and sends
+answer. A final `[confirm: <summary>]` line, the gateway's offer marker (its last line that isn't blank, outside any fenced block), is plumbing too: both layouts leave it out of `headline`, `detail` and `fold` and make no choice of it, since the gateway draws the offer's Confirm control, while the text keeps it for the gateway to read (`slack_moments.without_offer`, #4429). It puts the prompt's `mark.ask` on each `progress` heartbeat as the bridge does and sends
 no mark-only terminal. The kanban notifier, in the Hermes gateway process where the
 board is, sends a card's work through `a2a notify --chat-file <object> --update <key>`
 with these keys: `plan-<first card>-<serial>` for a plan, `question-<card>-<blocked event>`

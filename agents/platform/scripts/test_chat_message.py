@@ -196,6 +196,39 @@ class AnswerTest(unittest.TestCase):
         self.assertNotIn("choices", chat)
 
 
+class ConfirmMarkerTest(unittest.TestCase):
+    """A final ``[confirm: <summary>]`` line is the gateway's offer marker (#4429): the layout
+    leaves it out and makes no choice of it, and the answer's text keeps it."""
+
+    MARKER = "[confirm: upgrade seeded-c to 1.33.4]"
+
+    def test_left_out_of_the_layout(self):
+        chat = cm.answer_message(f"seeded-c is behind. It runs 1.32.9.\n\n{self.MARKER}")
+        self.assertEqual(chat, cm.answer_message("seeded-c is behind. It runs 1.32.9."))
+        self.assertEqual((chat["headline"], chat["detail"]), ("seeded-c is behind.", "It runs 1.32.9."))
+        self.assertNotIn("choices", chat)
+
+    def test_the_text_keeps_it(self):
+        answer = f"Up.\n\n{self.MARKER}"
+        self.assertEqual(cm._moments.visible_text(answer), answer)
+
+    def test_a_step_line_above_it_stays_the_step(self):
+        chat = cm.answer_message(f"Up.\n\n[next: check seeded-b]\n{self.MARKER}")
+        self.assertEqual(chat, {"schema": cm.SCHEMA, "headline": "Up.", "choices": [{"text": "check seeded-b", "next": True}]})
+
+    def test_anywhere_else_it_is_prose(self):
+        for answer, detail in (
+            (f"Up.\n\n{self.MARKER}\n\nSay the word.", f"{self.MARKER}\n\nSay the word."),
+            (f"Up. Below.\n\n```\n{self.MARKER}", f"Below.\n\n```\n{self.MARKER}"),
+            (f"Up.\n\n{self.MARKER}\n[next: check seeded-b]", self.MARKER),
+        ):
+            with self.subTest(answer=answer):
+                self.assertEqual(cm.answer_message(answer)["detail"], detail)
+
+    def test_only_a_marker_posts_as_text(self):
+        self.assertIsNone(cm.answer_message(self.MARKER))
+
+
 class NextStepTest(unittest.TestCase):
     def test_mock_07(self):
         """The declared step is the one choice, not primary, and its line is not in the detail."""

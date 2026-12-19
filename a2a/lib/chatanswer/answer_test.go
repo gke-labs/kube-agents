@@ -473,3 +473,81 @@ func TestAStepThatReadsAsAFixedOptionReplyIsNoButton(t *testing.T) {
 		t.Fatalf("the control offer = %+v, %v; want two choices", msg.Choices, ok)
 	}
 }
+
+// A final "[confirm: <summary>]" line is the gateway's offer marker: the
+// layout leaves it out of the headline and the detail and makes no choice of
+// it, while the answer's text keeps it for the gateway to read. A "[confirm:"
+// line anywhere else is prose (#4429).
+func TestAnswerChatLeavesTheConfirmMarkerOut(t *testing.T) {
+	marker := "[confirm: upgrade seeded-c to 1.33.4]"
+	answer := "seeded-c is behind. It runs 1.32.9.\n\n" + marker
+	msg, ok := answerChat(answer)
+	if !ok || msg.Headline != "seeded-c is behind." || msg.Detail != "It runs 1.32.9." || len(msg.Choices) != 0 || msg.Fold != nil {
+		t.Fatalf("answerChat(%q) = %+v, %v; want the marker out of the layout", answer, msg, ok)
+	}
+	// The headline reads the same as the answer without the marker.
+	plain, _ := answerChat("seeded-c is behind. It runs 1.32.9.")
+	if msg.Headline != plain.Headline || msg.Detail != plain.Detail {
+		t.Errorf("with the marker %+v, without %+v; want the same layout", msg, plain)
+	}
+	// The text is unchanged: only the layout drops the line.
+	for name, got := range map[string]string{"VisibleText": VisibleText(answer), "VisibleOr": VisibleOr(answer)} {
+		if got != answer {
+			t.Errorf("%s(%q) = %q; want the answer as written", name, answer, got)
+		}
+	}
+	// Spaces and a CR around it, and blank lines after it, don't hide it.
+	if msg, ok := answerChat("Up.\r\n\r\n  " + marker + "  \r\n\r\n"); !ok || msg.Headline != "Up." || msg.Detail != "" {
+		t.Errorf("a spaced marker: %+v, %v; want a headline alone", msg, ok)
+	}
+	// A step line just above it is still the answer's step.
+	msg, ok = answerChat("Up.\n\n[next: check seeded-b]\n" + marker)
+	if !ok || msg.Headline != "Up." || msg.Detail != "" || len(msg.Choices) != 1 || msg.Choices[0].Text != "check seeded-b" || !msg.Choices[0].Next {
+		t.Errorf("a step line then the marker: %+v, %v; want the step as the one choice", msg, ok)
+	}
+	// Not the last line, inside a fence, or another case: prose, kept.
+	for in, detail := range map[string]string{
+		"Up.\n\n" + marker + "\n\nSay the word.":        marker + "\n\nSay the word.",
+		"Up. Below.\n\n```\n" + marker:                  "Below.\n\n```\n" + marker,
+		"Up. Below.\n\n```\n" + marker + "\n```":        "Below.\n\n```\n" + marker + "\n```",
+		"Up. Below.\n\n~~~\n" + marker:                  "Below.\n\n~~~\n" + marker,
+		"Up.\n\n[CONFIRM: upgrade seeded-c]":            "[CONFIRM: upgrade seeded-c]",
+		"Up.\n\n" + marker + "\n[next: check seeded-b]": marker,
+		"Up. [confirm: inline]":                         "[confirm: inline]",
+	} {
+		msg, ok := answerChat(in)
+		if !ok || msg.Detail != detail {
+			t.Errorf("answerChat(%q) detail = %q, %v; want %q", in, msg.Detail, ok, detail)
+		}
+	}
+	// A closed fence above it doesn't hold it.
+	if msg, ok := answerChat("Up. Run:\n\n```\nkubectl get pods\n```\n\n" + marker); !ok || strings.Contains(msg.Detail, "[confirm:") {
+		t.Errorf("a marker after a closed fence: %+v, %v; want it out", msg, ok)
+	}
+	// A reply that is only the marker has nothing to lay out: it posts as
+	// text, as written.
+	if msg, ok := answerChat(marker); ok {
+		t.Errorf("answerChat(%q) = %+v; want no chat message", marker, msg)
+	}
+	if got := VisibleOr(marker); got != marker {
+		t.Errorf("VisibleOr(%q) = %q; want it as written", marker, got)
+	}
+}
+
+func TestWithoutOffer(t *testing.T) {
+	for in, want := range map[string]string{
+		"Up.\n\n[confirm: a]":          "Up.",
+		"Up.\n[confirm: a]\n\n":        "Up.",
+		"Up.\n[confirm: a] b":          "Up.\n[confirm: a] b",
+		"Up.\n[confirm: a]\nMore.":     "Up.\n[confirm: a]\nMore.",
+		"```\n[confirm: a]":            "```\n[confirm: a]",
+		"```\nx\n```\n[confirm: a]":    "```\nx\n```",
+		"[confirm: a]":                 "",
+		"":                             "",
+		"Up.\n[next: a]\n[confirm: b]": "Up.\n[next: a]",
+	} {
+		if got := withoutOffer(in); got != want {
+			t.Errorf("withoutOffer(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

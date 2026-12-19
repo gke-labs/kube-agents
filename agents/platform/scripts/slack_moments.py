@@ -1016,6 +1016,39 @@ def _step_shaped(line: str) -> bool:
     return NEXT_STEP_LINE.fullmatch(line.strip()) is not None
 
 
+#: The confirm marker's line (:func:`without_offer`), matched with case as the gateway's is.
+CONFIRM_MARKER_OPEN = "[confirm:"
+CONFIRM_MARKER_CLOSE = "]"
+
+
+def without_offer(text: str) -> str:
+    """``text`` without the confirm marker that ends it, or ``text`` as written.
+
+    The marker is the gateway's (``parseConfirmMarker`` in ``a2a/gateway``): the last
+    line that isn't blank, outside any fenced block, reading ``[confirm: <summary>]``
+    once trimmed. The gateway draws the offer's Confirm control itself, so a layout
+    neither shows the line nor makes a choice of it; only the layout drops it, and the
+    answer's text keeps it, since the gateway reads the offer there. A ``[confirm:``
+    line anywhere else is prose.
+    """
+    lines = (text or "").split("\n")
+    at = len(lines) - 1
+    while at >= 0 and not lines[at].strip():
+        at -= 1
+    if at < 0:
+        return text
+    last = lines[at].strip()
+    if not (last.startswith(CONFIRM_MARKER_OPEN) and last.endswith(CONFIRM_MARKER_CLOSE)):
+        return text
+    fenced = False
+    for line in lines[:at]:
+        if line.strip().startswith(("```", "~~~")):
+            fenced = not fenced
+    if fenced:
+        return text
+    return "\n".join(lines[:at]).rstrip()
+
+
 def visible_text(text: str) -> str:
     """``text`` as a person sees it: every step-shaped line at its end taken off.
 

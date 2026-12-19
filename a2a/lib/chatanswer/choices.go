@@ -698,6 +698,46 @@ func visibleText(answer string) string {
 	return strings.TrimRightFunc(strings.Join(lines[:end], "\n"), isPySpace)
 }
 
+// withoutOffer is slack_moments.without_offer: answer without the confirm
+// marker that ends it, the gateway's notion of one (parseConfirmMarker in
+// a2a/gateway): its last line that isn't blank, outside any fenced block,
+// reading "[confirm: <summary>]" once trimmed. The gateway draws the offer's
+// Confirm control itself, so the layout neither shows the line nor makes a
+// choice of it; only the layout drops it, and the answer's text keeps it,
+// since the gateway reads the offer there. A "[confirm:" line anywhere else
+// is prose, and the answer comes back as written.
+func withoutOffer(answer string) string {
+	lines := strings.Split(answer, "\n")
+	at := len(lines) - 1
+	for at >= 0 && pyStrip(lines[at]) == "" {
+		at--
+	}
+	if at < 0 {
+		return answer
+	}
+	last := pyStrip(lines[at])
+	if !strings.HasPrefix(last, confirmMarkerOpen) || !strings.HasSuffix(last, confirmMarkerClose) {
+		return answer
+	}
+	fenced := false
+	for _, line := range lines[:at] {
+		if t := pyStrip(line); strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+			fenced = !fenced
+		}
+	}
+	if fenced {
+		return answer
+	}
+	return strings.TrimRightFunc(strings.Join(lines[:at], "\n"), isPySpace)
+}
+
+// confirmMarkerOpen and confirmMarkerClose bound the confirm marker's line,
+// matched with case as the gateway's are.
+const (
+	confirmMarkerOpen  = "[confirm:"
+	confirmMarkerClose = "]"
+)
+
 // stepLineOpen is how a step line opens, matched without regard to case as
 // nextStepLine is.
 const stepLineOpen = "[next:"
