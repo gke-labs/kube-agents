@@ -5475,9 +5475,7 @@ class KubeAgentsHarness(AgentHarness):
                 result.errors.append(confirm_step["result"])
             return result
 
-        author = (
-            follow_up.author if follow_up is not None and follow_up.author else ""
-        ) or os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
+        author = os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
         message_id = inject.message_id(run_id, case_id, repetition)
         identity: dict[str, Any] = {"run_id": run_id, "case_id": case_id, "repetition": repetition, "message_id": message_id}
         first = inject.InjectTask(
@@ -5683,9 +5681,7 @@ class KubeAgentsHarness(AgentHarness):
         assert ask is not None
         agent_service = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME)
         service = os.environ.get("AGENT_INJECT_SERVICE") or (agent_service + _INJECT_SERVICE_SUFFIX)
-        author = (
-            follow_up.author if follow_up is not None and follow_up.author else ""
-        ) or os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
+        author = os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
         token = os.environ.get("AGENT_INJECT_TOKEN", "").strip()
         if not token:
             return _infra_failure("AGENT_INJECT_TOKEN is unset and the inject door authenticates every request")
@@ -5940,9 +5936,7 @@ class KubeAgentsHarness(AgentHarness):
         directive = burst_reads.DIRECTIVE
         agent_service = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME)
         service = os.environ.get("AGENT_INJECT_SERVICE") or (agent_service + _INJECT_SERVICE_SUFFIX)
-        author = (
-            follow_up.author if follow_up is not None and follow_up.author else ""
-        ) or os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
+        author = os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
         token = os.environ.get("AGENT_INJECT_TOKEN", "").strip()
         if not token:
             return _infra_failure("AGENT_INJECT_TOKEN is unset and the inject door authenticates every request")
