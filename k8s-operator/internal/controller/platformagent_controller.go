@@ -580,6 +580,65 @@ const (
 	// policy, so the repositories it does not hold yet get none
 	// (planMinterPolicySync) and cannot be minted for.
 	conditionReasonMinterPolicyOverLimit = "MinterPolicyOverLimit"
+	// reasonMinterPolicyListRefused: the repository lists, with the declared
+	// repositories added, need more minter policies than the minter policy
+	// ConfigMap can hold. The reconcile does not render the spec
+	// (minterListVerdict).
+	reasonMinterPolicyListRefused = "MinterPolicyListRefused"
+	// minterListRefusedFmt is the refusal of a spec that adds repositories, for
+	// the admission webhook and the reconcile both: how many GitHub
+	// repositories the lists would hold with the spec merged in, how many of
+	// them the lists hold already, the two sizes against their limits, how
+	// many repositories fit, and the two remedies. Counts and sizes only, as
+	// minterPolicyOverLimitMessage: a repository value can carry a credential.
+	minterListRefusedFmt = "the token minter cannot hold a policy for each GitHub repository the repository lists would hold with this spec merged in: " +
+		"%d repositories, %d of them in the lists already; ConfigMap %s would hold %d bytes of data (limit %d) and %d bytes of annotations (limit %d); " +
+		"about %d repositories fit. Shorten spec.integration.repositories, or remove entries from the repository lists in ConfigMap %s"
+	// minterListRefusedParkedSuffix is what the reconcile adds to
+	// minterListRefusedFmt: what it did with the refused spec.
+	minterListRefusedParkedSuffix = ". This spec is not rendered: no declared repository is added to the repository lists or the minter policies, " +
+		"and the workloads keep the last rendered spec until the lists fit. Still applied from it: spec.hold, the schedule-runners list and the network guardrails"
+	// minterListStoredRefusedFmt is the reconcile's refusal of lists that are
+	// already stored past the limit with no minter policy the operator wrote
+	// for any of their repositories: lists written while the minter policy
+	// ConfigMap was absent or had no base template, so their size could not be
+	// judged. The same counts as minterListRefusedFmt.
+	minterListStoredRefusedFmt = "the repository lists in ConfigMap %s hold %d GitHub repositories and the operator has written a token minter policy for none of them: " +
+		"ConfigMap %s would hold %d bytes of data (limit %d) and %d bytes of annotations (limit %d); about %d repositories fit. " +
+		"Remove entries from the lists, and from spec.integration.repositories so they are not added again"
+	// minterListStoredRefusedParkedSuffix is what the reconcile adds to
+	// minterListStoredRefusedFmt. It gives no cause: the lists may have been
+	// written before the minter policy ConfigMap could be sized, or the
+	// policies removed by hand, and nothing stored says which.
+	minterListStoredRefusedParkedSuffix = ". No minter policy is written, " +
+		"and the workloads keep the last rendered spec until the lists fit. Still applied from the spec: spec.hold, the schedule-runners list and the network guardrails"
+	// minterListUnparseableFmt is the error of a pass whose spec adds GitHub
+	// repositories to the repository lists while a stored list does not parse, so the token
+	// minter's size cannot be judged (minterListVerdict): the ConfigMap and
+	// the list. The list's value is not quoted: it can carry a credential.
+	minterListUnparseableFmt = "the repository lists cannot be checked against the token minter's size: %s in ConfigMap %s does not parse as a JSON list. " +
+		"This spec adds GitHub repositories to the lists and is not rendered until the list is repaired"
+	// minterListOrgUnresolvedFmt is the error of a pass whose spec adds
+	// GitHub repositories to the repository lists while the GitHub
+	// organisation the minter is scoped to cannot be read from the spec, so
+	// the token minter's size cannot be judged (minterListVerdict): why it
+	// cannot be read, as minterPrimaryOrg words it.
+	minterListOrgUnresolvedFmt = "the repository lists cannot be checked against the token minter's size: %s. " +
+		"This spec adds GitHub repositories to the lists and is not rendered until spec.integration is corrected"
+	// minterListHoldGitProblemsFmt puts what ValidateGit refuses in front
+	// of a hold's message on the status: the problems, then the hold.
+	minterListHoldGitProblemsFmt = "Invalid git integration (%s); %s"
+	// minterPruneHeldParkedFmt is what the reconcile adds to a refusal when
+	// the parked pass could not prune (pruneStoredMinterPolicies): the
+	// ConfigMap and the lists or entries that hold it, named as
+	// minterHeldMessage names them.
+	minterPruneHeldParkedFmt = ". No minter policy is pruned while parked, so a repository removed from the lists keeps its policy: " +
+		"these in ConfigMap %s cannot be read (%s)"
+	// minterPruneAnyOrg stands in for the organisation where the parked
+	// prune reads a GitHub entry that names none (a bare repository name):
+	// the full sync reads it under the spec's organisation, which a refused
+	// pass does not read, and the policy key is the name under any.
+	minterPruneAnyOrg = "any-organisation"
 	// minterPolicyNearLimitConditionType is present while the minter policy
 	// ConfigMap, with every active repository's policy, is past
 	// minterPolicyNearLimitPercent of a size limit, and absent otherwise.
@@ -590,7 +649,9 @@ const (
 	// refuses a managed_repos value longer than this before parsing it.
 	agentRepoRefMaxLength = 256
 	// minterHeldEntriesShown caps how many held entries the condition names.
-	minterHeldEntriesShown     = 3
+	minterHeldEntriesShown = 3
+	// minterHeldMoreFmt counts the held entries past minterHeldEntriesShown.
+	minterHeldMoreFmt          = " and %d more"
 	gitopsStateConfigMapSuffix = "-gitops-state"
 	managedReposConfigMapKey   = "managed_repos"
 
@@ -1522,6 +1583,82 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return ctrl.Result{}, guardrailErr
 		}
 		return ctrl.Result{}, nil
+	}
+
+	// 2z'. Refuse a repository declaration the token minter cannot hold
+	// (minterListVerdict), before this step renders anything: not the
+	// repository lists, not a minter policy, not a workload. The webhook
+	// refuses the same spec at admission where it is on, but the chart ships
+	// it off and it admits on a read error, so this is the check that holds.
+	// What already runs keeps running as it was last rendered. A read error
+	// here returns the error: the pass is retried, nothing is rendered and
+	// nothing is parked on it. A stored list that does not parse, or an
+	// organisation that does not resolve, under a spec that adds GitHub
+	// repositories to the lists returns an error too, and nothing is merged
+	// or rendered, but that one is reported on the status
+	// (minterListHoldError).
+	//
+	// A refused pass writes nothing that is read from the refused spec. It
+	// still prunes the minter policies of repositories that have left the
+	// stored lists (pruneStoredMinterPolicies), which reads the stored state
+	// alone, so an administrator's removal is a revocation while parked too.
+	minterRefusal, minterRefusalStored, err := minterListVerdict(ctx, r.Client, instance, true)
+	if err != nil {
+		// A hold is an input an administrator has to repair, so it is
+		// reported on the status, with what ValidateGit refuses in front
+		// where there is any: the field path of the entry is what says where
+		// to look. The reason is an existing one: InvalidGitRepoURL, which a
+		// refused entry already has, and CorruptManagedRepos, which until
+		// now was for managed_repos alone and here also names a
+		// context_repos or project_repos that does not parse. The error is
+		// still returned, and nothing is merged or rendered. A read error
+		// stays bare: it is retried and nothing is reported for it.
+		//
+		// The status quotes the refused value, as the InvalidGitRepoURL
+		// status always has. The log line does not: it names the fields, as
+		// the warning above does, because a clone URL can carry a token and
+		// this is logged on every retry. The hold's own text, which is also
+		// the returned error, quotes no value.
+		var hold *minterListHoldError
+		if goerrors.As(err, &hold) {
+			message := hold.Error()
+			fields := ""
+			if instance.Spec.Integration != nil {
+				if gitErr := instance.Spec.Integration.ValidateGit(); gitErr != nil {
+					message = fmt.Sprintf(minterListHoldGitProblemsFmt, gitProblemList(gitErr), message)
+					fields = gitProblemFields(&instance.Spec.Integration.IntegrationSpec)
+				}
+			}
+			log.Info(hold.Error(), "fields", fields)
+			guardrailErr := r.reconcileAgentNetworkGuardrails(ctx, instance)
+			if statusErr := r.updateStatusDegraded(ctx, instance, hold.reason, message, brokerNotReconciled); statusErr != nil {
+				return ctrl.Result{}, statusErr
+			}
+			if guardrailErr != nil {
+				return ctrl.Result{}, guardrailErr
+			}
+		}
+		return ctrl.Result{}, err
+	}
+	if minterRefusal != "" {
+		if minterRefusalStored {
+			minterRefusal += minterListStoredRefusedParkedSuffix
+		} else {
+			minterRefusal += minterListRefusedParkedSuffix
+		}
+		log.Info(minterRefusal)
+		guardrailErr := r.reconcileAgentNetworkGuardrails(ctx, instance)
+		pruneHeld, syncErr := r.pruneStoredMinterPolicies(ctx, instance)
+		if len(pruneHeld) > 0 {
+			minterRefusal += fmt.Sprintf(minterPruneHeldParkedFmt, instance.Name+gitopsStateConfigMapSuffix, minterHeldShown(pruneHeld))
+		}
+		if statusErr := r.updateStatusDegraded(ctx, instance, reasonMinterPolicyListRefused, minterRefusal, brokerNotReconciled); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		if guardrailErr != nil {
+			return ctrl.Result{}, guardrailErr
+		}
+		return ctrl.Result{}, syncErr
 	}
 
 	// 3. Reconcile Service Account (with Workload Identity annotation): the
@@ -2751,70 +2888,14 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 	}
 
 	// For each list the CR seeds, ensure its repositories are recorded without
-	// overwriting other dynamically added repositories. A list that cannot be
-	// parsed, on either side, is left as it is: the ConfigMap is
-	// administrator-writable, and rewriting a value the operator does not
-	// understand would lose it.
+	// overwriting other dynamically added repositories (mergeSeededRepoLists).
 	updated := false
-	gitops := seededGitOpsEntry(agent)
-	for _, key := range []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateProjectReposKey} {
-		seeded := cm.Data[key]
-		if seeded == "" {
-			continue
-		}
+	for key, merged := range mergeSeededRepoLists(logger, agent, cm.Data, found.Data, found.Name) {
 		if found.Data == nil {
 			found.Data = map[string]string{}
 		}
-		existing := strings.TrimSpace(found.Data[key])
-		if existing == "" {
-			found.Data[key] = seeded
-			updated = true
-			continue
-		}
-		specEntries, err := parseManagedRepoEntries(seeded)
-		if err != nil {
-			logger.Error(err, "skipping gitops state reconcile due to unparseable spec repository JSON", "list", key)
-			continue
-		}
-		existingEntries, err := parseManagedRepoEntries(existing)
-		if err != nil {
-			logger.Error(err, "skipping gitops state reconcile due to unparseable existing list in ConfigMap",
-				"configMap", found.Name, "list", key)
-			continue
-		}
-		// A GitOps repository the list lacks goes first rather than last. The
-		// entries carry no role, and the agent's token refresh mints for the
-		// first managed entry when no repository is named, so appending would
-		// leave whichever repository was first before -- the previous GitOps
-		// repository, typically -- the one the token is scoped to. An entry
-		// already in the list is never moved.
-		var front, missing []agentv1alpha1.ManagedRepoEntry
-		for _, se := range specEntries {
-			present := false
-			for _, ee := range existingEntries {
-				if sameManagedRepo(ee, se) {
-					present = true
-					break
-				}
-			}
-			if !present {
-				if key == gitopsStateManagedReposKey && gitops != nil && sameManagedRepo(se, *gitops) {
-					front = append(front, se)
-				} else {
-					missing = append(missing, se)
-				}
-				existingEntries = append(existingEntries, se)
-			}
-		}
-		if len(front)+len(missing) > 0 {
-			merged, err := mergeRepoEntries(existing, front, missing)
-			if err != nil {
-				logger.Error(err, "skipping gitops state reconcile; could not append to the list", "list", key)
-				continue
-			}
-			found.Data[key] = merged
-			updated = true
-		}
+		found.Data[key] = merged
+		updated = true
 	}
 	// The GitHub host key is the operator's alone: written from the
 	// declaration, and removed when the declaration names github.com. A
@@ -2871,6 +2952,178 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 	}
 
 	return r.syncGithubTokenMinterConfigMap(ctx, agent, found.Data[gitopsStateManagedReposKey], found.Data[gitopsStateContextReposKey], found.Data[gitopsStateProjectReposKey])
+}
+
+// pruneStoredMinterPolicies is the minter step of a pass that refuses the
+// spec (minterListVerdict): it removes the operator's minter policies for
+// repositories that no stored list names any more, and does nothing else.
+//
+// It reads nothing from agent's spec, which the pass has refused. The full
+// sync takes the organisation and the GitHub host from the spec, so run under
+// a refused spec that changes either it would prune every working policy, or
+// write policies for the refused organisation. Here the host is the one the
+// gitops-state ConfigMap records, every organisation counts, and nothing is
+// added or rewritten: a policy goes only when no GitHub entry in any stored
+// list has its repository's name. That keeps a repository an administrator
+// removes from the lists a revocation while the spec stands refused. A move
+// from managed_repos to a read-only list is not applied until the spec is
+// accepted.
+//
+// A GitHub entry that names no organisation (a bare repository name) keeps
+// the policy of that name. The full sync reads it under the spec's
+// organisation, and its policy key is the name whichever organisation that
+// is, so each list is read a second time under a stand-in organisation
+// (minterPruneAnyOrg) for those entries alone.
+//
+// As in the full sync, a list that does not parse or an entry that cannot be
+// read under any organisation holds every prune; held names them (a list by
+// its key, an entry by list and index) for the parked status message. Without
+// the gitops-state ConfigMap, on an install that has never reconciled, there
+// is nothing to prune.
+func (r *PlatformAgentReconciler) pruneStoredMinterPolicies(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (held []string, err error) {
+	logger := logf.FromContext(ctx)
+	state := &corev1.ConfigMap{}
+	if err := r.Get(ctx, client.ObjectKey{Name: agent.Name + gitopsStateConfigMapSuffix, Namespace: agent.Namespace}, state); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	minterCM := &corev1.ConfigMap{}
+	if err := r.Get(ctx, client.ObjectKey{Name: minterConfigMapName, Namespace: agent.Namespace}, minterCM); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	tracked := parseManagedKeysAnnotation(minterCM.Annotations[AnnotationManagedMinterKeys])
+	if len(tracked) == 0 {
+		return nil, nil
+	}
+	githubHost := state.Data[gitopsStateGitHubHostKey]
+	if githubHost == "" {
+		githubHost = agentv1alpha1.DefaultGitHubHost
+	}
+	var listed []string
+	for _, key := range []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateProjectReposKey} {
+		bare, _, err := minterBareRepos(logr.Discard(), state.Data[key], "", githubHost, key)
+		if err != nil {
+			held = append(held, key)
+			continue
+		}
+		// The entries that name no organisation, and what no organisation
+		// makes readable.
+		bareNamed, unreadable, _ := minterBareRepos(logr.Discard(), state.Data[key], minterPruneAnyOrg, githubHost, key)
+		held = append(held, unreadable...)
+		listed = append(append(listed, bare...), bareNamed...)
+	}
+	if len(held) > 0 {
+		logger.Info("keeping every tracked minter policy under a refused spec: stored repository lists or entries cannot be read", "held", held)
+		return held, nil
+	}
+	pruned := false
+	for key := range tracked {
+		if key == minterBaseTemplateKey {
+			continue
+		}
+		name := strings.TrimSuffix(key, minterPolicyKeySuffix)
+		if slices.ContainsFunc(listed, func(repo string) bool { return strings.EqualFold(repo, name) }) {
+			continue
+		}
+		delete(minterCM.Data, key)
+		delete(tracked, key)
+		pruned = true
+	}
+	if !pruned {
+		return nil, nil
+	}
+	minterCM.Annotations[AnnotationManagedMinterKeys] = serializeManagedKeysAnnotation(tracked)
+	return nil, r.Update(ctx, minterCM)
+}
+
+// mergeSeededRepoLists works out what reconcileGitopsStateConfigMap writes to
+// the repository lists: for each list the CR seeds (seed, the data of
+// buildGitopsStateConfigMap), the stored value with the declared repositories
+// it lacks added. It returns only the lists that change, and modifies nothing.
+// A list that cannot be parsed, on either side, is left as it is: the
+// ConfigMap is administrator-writable, and rewriting a value the operator
+// does not understand would lose it.
+func mergeSeededRepoLists(logger logr.Logger, agent *agentv1alpha1.PlatformAgent, seed, stored map[string]string, configMapName string) map[string]string {
+	changed := map[string]string{}
+	gitops := seededGitOpsEntry(agent)
+	for _, key := range []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateProjectReposKey} {
+		seeded := seed[key]
+		if seeded == "" {
+			continue
+		}
+		existing := strings.TrimSpace(stored[key])
+		if existing == "" {
+			changed[key] = seeded
+			continue
+		}
+		specEntries, err := parseManagedRepoEntries(seeded)
+		if err != nil {
+			logger.Error(err, "skipping gitops state reconcile due to unparseable spec repository JSON", "list", key)
+			continue
+		}
+		existingEntries, err := parseManagedRepoEntries(existing)
+		if err != nil {
+			logger.Error(err, "skipping gitops state reconcile due to unparseable existing list in ConfigMap",
+				"configMap", configMapName, "list", key)
+			continue
+		}
+		// A GitOps repository the list lacks goes first rather than last. The
+		// entries carry no role, and the agent's token refresh mints for the
+		// first managed entry when no repository is named, so appending would
+		// leave whichever repository was first before -- the previous GitOps
+		// repository, typically -- the one the token is scoped to. An entry
+		// already in the list is never moved.
+		// Both lookups stand for sameManagedRepo(stored, declared) over every
+		// stored entry, which parses both sides: at 2,000 entries that took a
+		// reconcile, and the admission webhook's call, from milliseconds to
+		// tens of seconds. An entry spelt exactly as seeded, which is every
+		// entry of a list the operator wrote, is found in exact. Any other is
+		// found by what it resolves to, in resolved, which is built at the
+		// first declared repository with no exact match.
+		exact := make(map[agentv1alpha1.ManagedRepoEntry]struct{}, len(existingEntries))
+		for _, ee := range existingEntries {
+			exact[agentv1alpha1.ManagedRepoEntry{Type: ee.Type, URL: ee.URL}] = struct{}{}
+		}
+		var resolved map[managedRepoIdentity]struct{}
+		var front, missing []agentv1alpha1.ManagedRepoEntry
+		for _, se := range specEntries {
+			_, present := exact[agentv1alpha1.ManagedRepoEntry{Type: se.Type, URL: se.URL}]
+			if !present {
+				if resolved == nil {
+					resolved = make(map[managedRepoIdentity]struct{}, len(existingEntries))
+					for _, ee := range existingEntries {
+						if id, ok := storedRepoIdentity(ee); ok {
+							resolved[id] = struct{}{}
+						}
+					}
+				}
+				if id, ok := seededRepoIdentity(se); ok {
+					_, present = resolved[id]
+				}
+			}
+			if !present {
+				if key == gitopsStateManagedReposKey && gitops != nil && sameManagedRepo(se, *gitops) {
+					front = append(front, se)
+				} else {
+					missing = append(missing, se)
+				}
+				// The added entry is a stored one to the declared repositories
+				// after it.
+				exact[agentv1alpha1.ManagedRepoEntry{Type: se.Type, URL: se.URL}] = struct{}{}
+				if id, ok := storedRepoIdentity(se); ok {
+					resolved[id] = struct{}{}
+				}
+			}
+		}
+		if len(front)+len(missing) > 0 {
+			merged, err := mergeRepoEntries(existing, front, missing)
+			if err != nil {
+				logger.Error(err, "skipping gitops state reconcile; could not append to the list", "list", key)
+				continue
+			}
+			changed[key] = merged
+		}
+	}
+	return changed
 }
 
 // twoGitOpsLogged holds the PlatformAgents, as namespace/name, for which
@@ -3020,20 +3273,43 @@ func sameManagedRepo(existing, seeded agentv1alpha1.ManagedRepoEntry) bool {
 	if existing.URL == seeded.URL {
 		return true
 	}
+	stored, ok := storedRepoIdentity(existing)
+	if !ok {
+		return false
+	}
+	declared, ok := seededRepoIdentity(seeded)
+	return ok && stored == declared
+}
+
+// managedRepoIdentity is what sameManagedRepo compares once the spellings
+// differ: the entry's type as written, the host the entry is resolved on, and
+// the host and path it resolves to there. A stored entry and a seeded one
+// name one repository when their identities are equal, so
+// mergeSeededRepoLists looks a declared repository up among the stored
+// entries without comparing it with each.
+type managedRepoIdentity struct {
+	entryType, resolvedOn, host, path string
+}
+
+// storedRepoIdentity is the identity of an entry as it is stored in a
+// repository list, and false for an entry the agent skips or the provider
+// cannot resolve: such an entry is the same repository as a seeded one only
+// when the two are spelt alike.
+func storedRepoIdentity(existing agentv1alpha1.ManagedRepoEntry) (managedRepoIdentity, bool) {
 	// repo_ref.py reads a host after a remote's first `@` where git and this
 	// parser read it after the last, so the agent skips an entry with two.
 	if strings.Count(existing.URL, "@") > 1 {
-		return false
+		return managedRepoIdentity{}, false
 	}
 	// The agent refuses a value over its bound before it reads the syntax;
 	// this parser's bound is MaxGitRepoURLLength, so userinfo can push an
 	// entry past the agent's and still resolve here.
 	if utf8.RuneCountInString(strings.TrimSpace(existing.URL)) > agentRepoRefMaxLength {
-		return false
+		return managedRepoIdentity{}, false
 	}
-	provider, err := agentv1alpha1.LookupGitProvider(seeded.Type)
+	provider, err := agentv1alpha1.LookupGitProvider(existing.Type)
 	if err != nil {
-		return false
+		return managedRepoIdentity{}, false
 	}
 	// The provider lifts every spelling of its host out of a schemeless path,
 	// dropping a `user@` before it; the agent lifts only the canonical one,
@@ -3041,42 +3317,57 @@ func sameManagedRepo(existing, seeded agentv1alpha1.ManagedRepoEntry) bool {
 	// mistyped) is one it skips, like any other host.
 	if url := strings.TrimLeft(strings.TrimSpace(existing.URL), "/"); !strings.Contains(url, "://") {
 		if first, _, _ := strings.Cut(url, "/"); strings.Contains(first, "@") && !strings.Contains(first, ":") {
-			return false
+			return managedRepoIdentity{}, false
 		}
-	}
-	host := provider.DefaultHost
-	if provider.SelfManaged {
-		seededParsed, err := provider.ParseRepoRef(seeded.URL)
-		if err != nil || seededParsed.Host == "" {
-			return false
-		}
-		host = seededParsed.Host
 	}
 	parsed, err := provider.ParseRepoRef(existing.URL)
 	if err != nil {
-		return false
+		return managedRepoIdentity{}, false
 	}
+	// The entry is resolved on the host it names, and is the seeded
+	// repository only where that is the host the seeded one is resolved on.
 	// A bare owner/name names no host. The agent reads it for GitHub only on
 	// github.com; on a GitHub Enterprise Server install it skips it.
-	if parsed.Host == "" && (provider.Name != agentv1alpha1.GitProviderGitHub || host != provider.DefaultHost) {
-		return false
+	host := parsed.Host
+	if host == "" {
+		if provider.Name != agentv1alpha1.GitProviderGitHub {
+			return managedRepoIdentity{}, false
+		}
+		host = provider.DefaultHost
 	}
-	if parsed.Host != "" && parsed.Host != host {
-		return false
-	}
-	existingRef, err := provider.Resolve(host, existing.URL, "")
+	ref, err := provider.Resolve(host, existing.URL, "")
 	if err != nil {
-		return false
-	}
-	seededRef, err := provider.Resolve(host, seeded.URL, "")
-	if err != nil {
-		return false
+		return managedRepoIdentity{}, false
 	}
 	// The path compares exactly. GitHub folds case, but the agent's readers of
 	// managed_repos do not: the `--repo` allowlists and the token scope match
 	// the spelling, so an entry in another case is not the declared one to
 	// them, and counting it present would refuse `--repo` spelt as declared.
-	return existingRef.Host == seededRef.Host && existingRef.Path == seededRef.Path
+	return managedRepoIdentity{entryType: existing.Type, resolvedOn: host, host: ref.Host, path: ref.Path}, true
+}
+
+// seededRepoIdentity is the identity of an entry the operator seeds from the
+// declaration: resolved on its provider's default host, or, for a provider
+// with self-managed instances, on the host the entry names. It is false for
+// an entry that does not resolve there.
+func seededRepoIdentity(seeded agentv1alpha1.ManagedRepoEntry) (managedRepoIdentity, bool) {
+	provider, err := agentv1alpha1.LookupGitProvider(seeded.Type)
+	if err != nil {
+		return managedRepoIdentity{}, false
+	}
+	host := provider.DefaultHost
+	if provider.SelfManaged {
+		parsed, err := provider.ParseRepoRef(seeded.URL)
+		if err != nil || parsed.Host == "" {
+			return managedRepoIdentity{}, false
+		}
+		host = parsed.Host
+	}
+	ref, err := provider.Resolve(host, seeded.URL, "")
+	if err != nil {
+		return managedRepoIdentity{}, false
+	}
+	return managedRepoIdentity{entryType: seeded.Type, resolvedOn: host, host: ref.Host, path: ref.Path}, true
 }
 
 func parseManagedKeysAnnotation(ann string) map[string]struct{} {
@@ -3423,11 +3714,17 @@ func (r *PlatformAgentReconciler) minterHeldEntries(ctx context.Context, agent *
 // administrator-written URLs that can carry a credential, and the Degraded
 // message is readable by anyone who can read the PlatformAgent.
 func minterHeldMessage(cmName string, held []string) string {
+	return fmt.Sprintf("GitHub repository entries in ConfigMap %s cannot be read (%s); no minter policy is pruned, so a repository removed from the lists keeps its write policy, until they are corrected or removed", cmName, minterHeldShown(held))
+}
+
+// minterHeldShown lists at most minterHeldEntriesShown of held and counts
+// the rest.
+func minterHeldShown(held []string) string {
 	shown := strings.Join(held[:min(len(held), minterHeldEntriesShown)], hostPathDroppedEntrySeparator)
 	if extra := len(held) - minterHeldEntriesShown; extra > 0 {
-		shown += fmt.Sprintf(" and %d more", extra)
+		shown += fmt.Sprintf(minterHeldMoreFmt, extra)
 	}
-	return fmt.Sprintf("GitHub repository entries in ConfigMap %s cannot be read (%s); no minter policy is pruned, so a repository removed from the lists keeps its write policy, until they are corrected or removed", cmName, shown)
+	return shown
 }
 
 // minterPolicyPlanForStatus is the plan the next minter policy sync makes,
@@ -3603,10 +3900,261 @@ type minterPolicyPlan struct {
 	// withheld is how many of them get no policy, because adding theirs would
 	// take the object past a limit. Zero while everything fits.
 	withheld int
+	// written is how many of them have a policy the operator wrote: a key it
+	// tracks in the managed-keys annotation. A key that is only present, such
+	// as the primary repository's policy the chart and the kustomize template
+	// create beside default.yaml, is not one.
+	written int
 	// rewritesHeld is set when even the held policies, rewritten from the
 	// base template, would not fit: they keep their current content, and
 	// only prunes are written.
 	rewritesHeld bool
+	// expected is each active repository's policy by key, and unreadable the
+	// entries that hold pruning, for minterPolicyCapacity.
+	expected   map[string]string
+	unreadable []string
+	// unparseableList is set, on a plan returned with ok false, to the key
+	// of the repository list that does not parse, where that is why the sync
+	// does not run.
+	unparseableList string
+	// orgUnresolved is set, on a plan returned with ok false, to why the
+	// GitHub organisation could not be read from the spec (minterPrimaryOrg),
+	// where that is why the sync does not run.
+	orgUnresolved string
+}
+
+// overLimit is whether the plan leaves a repository without its policy, or a
+// held policy without its rewrite.
+func (p minterPolicyPlan) overLimit() bool {
+	return p.withheld > 0 || p.rewritesHeld
+}
+
+// minterPolicyCapacity is how many of the plan's repositories, taken in key
+// order, minterCM can hold a policy for within the API server's limits. It
+// measures the same object the sync would write (applyMinterPolicies), so the
+// base template, the keys the operator does not own and the managed-keys
+// annotation all count. Policies differ in size with the repository's name
+// and role, so for another choice of repositories the number is approximate.
+//
+// While an unreadable entry holds the prune (plan.unreadable), the sync keeps
+// every key the operator tracks. The plan's own keys past the first n are
+// taken out of each probe all the same, or the probe would measure the first
+// n beside every policy already held, and report fewer than the ConfigMap
+// holds. A tracked key the plan does not name stays, as the sync keeps it.
+func minterPolicyCapacity(minterCM *corev1.ConfigMap, plan minterPolicyPlan) int {
+	keys := make([]string, 0, len(plan.expected))
+	for key := range plan.expected {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	fits := func(n int) bool {
+		subset := make(map[string]string, n)
+		for _, key := range keys[:n] {
+			subset[key] = plan.expected[key]
+		}
+		candidate := minterCM.DeepCopy()
+		if candidate.Data == nil {
+			candidate.Data = map[string]string{}
+		}
+		if len(plan.unreadable) > 0 {
+			tracked := parseManagedKeysAnnotation(candidate.Annotations[AnnotationManagedMinterKeys])
+			dropped := false
+			for _, key := range keys[n:] {
+				if _, ok := tracked[key]; ok {
+					delete(candidate.Data, key)
+					delete(tracked, key)
+					dropped = true
+				}
+			}
+			if dropped {
+				candidate.Annotations[AnnotationManagedMinterKeys] = serializeManagedKeysAnnotation(tracked)
+			}
+		}
+		applyMinterPolicies(logr.Discard(), candidate, subset, plan.unreadable)
+		return minterConfigMapFits(candidate)
+	}
+	// The first count that does not fit; one less is the capacity.
+	return max(sort.Search(len(keys)+1, func(n int) bool { return !fits(n) })-1, 0)
+}
+
+// MinterListRefusal is why agent's declared repositories are refused for the
+// token minter at admission, or "" when they are not: the part of
+// minterListVerdict that judges what the spec adds. An edit that adds nothing
+// to the repository lists is never refused here, so a list can always be
+// shortened.
+func MinterListRefusal(ctx context.Context, reader client.Reader, agent *agentv1alpha1.PlatformAgent) (string, error) {
+	msg, _, err := minterListVerdict(ctx, reader, agent, false)
+	return msg, err
+}
+
+// minterListVerdict is the one rule the admission webhook and the reconcile
+// share for the token minter's size: msg is why agent's repository
+// declaration is refused, or "" when it is not.
+//
+// The operator adds each declared repository to the gitops-state lists and
+// writes one minter policy per same-organisation GitHub repository in them.
+// A declaration whose additions would take the minter policy ConfigMap past
+// the API server's limits is refused whole, so an install is never left with
+// repositories the agent is told about and cannot mint a token for.
+//
+// It refuses what this spec adds. A spec that adds nothing to the lists is
+// not refused for it, so an install whose lists are already past the limit
+// (an upgrade from a hand-raised CRD, or lists edited in the ConfigMap) keeps
+// reconciling as before, under MinterPolicyOverLimit; and an addition that
+// leaves the minter policy ConfigMap no larger than the stored lists already
+// make it (another forge's repositories) is not the minter's to refuse.
+//
+// One case is refused without an addition, and only where storedToo is set,
+// which the reconcile does and the webhook does not: the lists are past the
+// limit and the operator has written a policy for none of their repositories
+// (minterPolicyPlan.written: a policy the chart or the kustomize template
+// created for the primary repository is not one). stored
+// is true for it. That is a list written while its size could not be judged:
+// the minter policy ConfigMap arrived after the first reconcile, or had no
+// base template yet. No policy was ever written for it, so withholding as
+// before would leave an install that mints for nothing. An install that was
+// past the limit before this check existed holds the policies it had, and is
+// never refused this way.
+//
+// A declaration with no GitHub repository adds no minter policy: a
+// stored-token forge has none. The webhook reads nothing for it and never
+// refuses it. The reconcile still makes the stored-list check, so emptying
+// spec.integration.repositories does not release lists refused that way.
+// Without a minter policy ConfigMap, or a base template in it, the size
+// cannot be judged and nothing is refused.
+//
+// A stored list that does not parse (broken JSON, or anything that is not a
+// JSON array, null included: no reader in this package takes null for an
+// empty list) leaves nothing to size either, and neither does a spec the
+// GitHub organisation cannot be read from (minterPrimaryOrg: a refused entry
+// the organisation is read from), which the sync skips before it parses
+// anything. Where the merge would add a GitHub repository to a list all the
+// same (mergeAddsAGitHubRepository), that is an error (minterListHoldError):
+// the reconcile reports it on the status, returns it and retries, so nothing
+// is merged that could not be judged, and the webhook admits with a warning. Merging would put the lists past the
+// limit unseen, and once the list was repaired the additions would already be
+// stored, where they are not refused.
+func minterListVerdict(ctx context.Context, reader client.Reader, agent *agentv1alpha1.PlatformAgent, storedToo bool) (msg string, stored bool, err error) {
+	seed := buildGitopsStateConfigMap(agent)
+	if !storedToo && !seedsAGitHubRepository(seed.Data) {
+		return "", false, nil
+	}
+	minterCM := &corev1.ConfigMap{}
+	if err := reader.Get(ctx, client.ObjectKey{Name: minterConfigMapName, Namespace: agent.Namespace}, minterCM); err != nil {
+		return "", false, client.IgnoreNotFound(err)
+	}
+	state := &corev1.ConfigMap{}
+	if err := reader.Get(ctx, client.ObjectKey{Name: seed.Name, Namespace: agent.Namespace}, state); err != nil && !errors.IsNotFound(err) {
+		return "", false, err
+	}
+	changed := mergeSeededRepoLists(logr.Discard(), agent, seed.Data, state.Data, seed.Name)
+	list := func(key string) string {
+		if merged, ok := changed[key]; ok {
+			return merged
+		}
+		return state.Data[key]
+	}
+	plan, ok := planMinterPolicySync(logr.Discard(), agent, minterCM, list(gitopsStateManagedReposKey), list(gitopsStateContextReposKey), list(gitopsStateProjectReposKey))
+	if !ok && mergeAddsAGitHubRepository(changed, state.Data) {
+		if plan.unparseableList != "" {
+			return "", false, &minterListHoldError{reason: conditionReasonCorruptManagedRepos,
+				message: fmt.Sprintf(minterListUnparseableFmt, plan.unparseableList, seed.Name)}
+		}
+		if plan.orgUnresolved != "" {
+			return "", false, &minterListHoldError{reason: conditionReasonInvalidGitRepoURL,
+				message: fmt.Sprintf(minterListOrgUnresolvedFmt, plan.orgUnresolved)}
+		}
+	}
+	if !ok || !plan.overLimit() {
+		return "", false, nil
+	}
+	// With nothing to merge, plan is the plan of the stored lists already,
+	// and the spec adds nothing to refuse.
+	if len(changed) > 0 {
+		before, beforeOK := planMinterPolicySync(logr.Discard(), agent, minterCM, state.Data[gitopsStateManagedReposKey], state.Data[gitopsStateContextReposKey], state.Data[gitopsStateProjectReposKey])
+		// What the spec adds makes the minter policy ConfigMap larger than the
+		// stored lists already make it.
+		if !(beforeOK && before.overLimit() && plan.dataBytes <= before.dataBytes && plan.annotationBytes <= before.annotationBytes) {
+			inLists := 0
+			if beforeOK {
+				inLists = before.repositories
+			}
+			return fmt.Sprintf(minterListRefusedFmt, plan.repositories, inLists, minterConfigMapName,
+				plan.dataBytes, corev1.MaxSecretSize, plan.annotationBytes, apivalidation.TotalAnnotationSizeLimitB,
+				minterPolicyCapacity(minterCM, plan), seed.Name), false, nil
+		}
+	}
+	if storedToo && plan.repositories > 0 && plan.written == 0 {
+		return fmt.Sprintf(minterListStoredRefusedFmt, seed.Name, plan.repositories, minterConfigMapName,
+			plan.dataBytes, corev1.MaxSecretSize, plan.annotationBytes, apivalidation.TotalAnnotationSizeLimitB,
+			minterPolicyCapacity(minterCM, plan)), true, nil
+	}
+	return "", false, nil
+}
+
+// minterListHoldError is minterListVerdict's error for a spec that cannot be
+// sized because of an input an administrator has to repair: a stored list
+// that does not parse, or a GitHub organisation that cannot be read from the
+// spec. reason is the existing status reason it is reported under:
+// InvalidGitRepoURL for the organisation, and CorruptManagedRepos for the
+// list, which is a new use of that reason where the list is context_repos or
+// project_repos. message quotes no repository value. The reconcile
+// reports it on the status and returns it; the webhook admits on it with a
+// warning. A read error is never one.
+type minterListHoldError struct {
+	reason  string
+	message string
+}
+
+func (e *minterListHoldError) Error() string { return e.message }
+
+// mergeAddsAGitHubRepository is whether changed (the lists
+// mergeSeededRepoLists would write) holds a GitHub entry that stored does
+// not: an addition the token minter would owe a policy. The merge only
+// appends, so a list adds one where it holds more GitHub entries than it did.
+// A changed list that does not parse counts.
+func mergeAddsAGitHubRepository(changed, stored map[string]string) bool {
+	gitHubEntries := func(list string) (int, error) {
+		entries, err := parseManagedRepoEntries(list)
+		n := 0
+		for _, e := range entries {
+			if e.Type == agentv1alpha1.GitProviderGitHub {
+				n++
+			}
+		}
+		return n, err
+	}
+	for key, merged := range changed {
+		after, err := gitHubEntries(merged)
+		if err != nil {
+			return true
+		}
+		// stored[key] parses, or the merge would have left the list alone.
+		if before, _ := gitHubEntries(stored[key]); after > before {
+			return true
+		}
+	}
+	return false
+}
+
+// seedsAGitHubRepository is whether any repository list of seed (the data of
+// buildGitopsStateConfigMap) holds a GitHub entry: the only kind the token
+// minter holds a policy for. A list that does not parse counts, so the caller
+// goes on to the check that reports it.
+func seedsAGitHubRepository(seed map[string]string) bool {
+	for _, key := range []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateProjectReposKey} {
+		if seed[key] == "" {
+			continue
+		}
+		entries, err := parseManagedRepoEntries(seed[key])
+		if err != nil {
+			return true
+		}
+		if slices.ContainsFunc(entries, func(e agentv1alpha1.ManagedRepoEntry) bool { return e.Type == agentv1alpha1.GitProviderGitHub }) {
+			return true
+		}
+	}
+	return false
 }
 
 // minterConfigMapDataBytes is the size the API server holds a ConfigMap's
@@ -3679,7 +4227,7 @@ func planMinterPolicySync(logger logr.Logger, agent *agentv1alpha1.PlatformAgent
 	primaryOrg, skip := minterPrimaryOrg(agent)
 	if skip != "" {
 		logger.Info("skipping minter policy sync: " + skip)
-		return minterPolicyPlan{}, false
+		return minterPolicyPlan{orgUnresolved: skip}, false
 	}
 
 	// Every list is parsed before anything is computed from any: an
@@ -3690,17 +4238,17 @@ func planMinterPolicySync(logger logr.Logger, agent *agentv1alpha1.PlatformAgent
 	allBareRepos, unreadableManaged, err := minterBareRepos(logger, managedReposStr, primaryOrg, githubHost, gitopsStateManagedReposKey)
 	if err != nil {
 		logger.Error(err, "skipping minter policy sync due to unparseable repository list in ConfigMap", "list", gitopsStateManagedReposKey)
-		return minterPolicyPlan{}, false
+		return minterPolicyPlan{unparseableList: gitopsStateManagedReposKey}, false
 	}
 	contextCandidates, unreadableContext, err := minterBareRepos(logger, contextReposStr, primaryOrg, githubHost, gitopsStateContextReposKey)
 	if err != nil {
 		logger.Error(err, "skipping minter policy sync due to unparseable repository list in ConfigMap", "list", gitopsStateContextReposKey)
-		return minterPolicyPlan{}, false
+		return minterPolicyPlan{unparseableList: gitopsStateContextReposKey}, false
 	}
 	projectCandidates, unreadableProject, err := minterBareRepos(logger, projectReposStr, primaryOrg, githubHost, gitopsStateProjectReposKey)
 	if err != nil {
 		logger.Error(err, "skipping minter policy sync due to unparseable repository list in ConfigMap", "list", gitopsStateProjectReposKey)
-		return minterPolicyPlan{}, false
+		return minterPolicyPlan{unparseableList: gitopsStateProjectReposKey}, false
 	}
 	unreadable := slices.Concat(unreadableManaged, unreadableContext, unreadableProject)
 	// A project repository is never managed, whatever else lists it, in any
@@ -3737,12 +4285,22 @@ func planMinterPolicySync(logger logr.Logger, agent *agentv1alpha1.PlatformAgent
 		expected[bareRepo+minterPolicyKeySuffix] = readContent
 	}
 
+	written := 0
+	for key := range expected {
+		_, tracked := operatorManagedKeys[key]
+		if _, exists := minterCM.Data[key]; exists && tracked {
+			written++
+		}
+	}
 	full := minterCM.DeepCopy()
 	fullUpdated := applyMinterPolicies(logger, full, expected, unreadable)
 	plan := minterPolicyPlan{
 		dataBytes:       minterConfigMapDataBytes(full),
 		annotationBytes: minterConfigMapAnnotationBytes(full),
 		repositories:    len(expected),
+		written:         written,
+		expected:        expected,
+		unreadable:      unreadable,
 	}
 	if minterConfigMapFits(full) {
 		plan.object, plan.updated = full, fullUpdated
@@ -6317,7 +6875,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		degradedStatus = metav1.ConditionTrue
 		degradedReason = conditionReasonMinterPruningHeld
 		degradedMsg = minterHeldMessage(agent.Name+gitopsStateConfigMapSuffix, minterHeld)
-	} else if minterPlanOK && (minterPlan.withheld > 0 || minterPlan.rewritesHeld) {
+	} else if minterPlanOK && minterPlan.overLimit() {
 		// Degraded only, as the held minter entry above: every repository
 		// that has a policy still mints, and the ones withheld cannot, which
 		// is lost function, so it ranks with the held entries, below them.
