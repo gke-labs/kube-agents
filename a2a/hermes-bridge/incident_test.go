@@ -645,11 +645,11 @@ func TestAPI_AReplyThatIsNotAnApplyIsNotRecorded(t *testing.T) {
 }
 
 // An apply under a report the gateway relayed is acted on only when the
-// relayed report's own source is on the apply list and it offers a fix.
-// The gateway relays a kanban card's report with no source, and its text is
-// not the row the notifier stored (the post adds the status line's
-// separator and, past the limit, a clipped tail), so any other relayed
-// report is refused whatever is stored: nothing is recorded, the store is
+// relayed report's own source (PushedReport.Source()) is on the apply list
+// and it offers a fix. Its text is not the row the notifier stored (the
+// post adds the status line's separator and, past the limit, a clipped
+// tail), so any other relayed report is refused whatever is stored: a card
+// relayed by an older gateway with no source included. Nothing is recorded, the store is
 // not read, the relayed text is not attached, and the turn gets the user's
 // words under lib.IncidentReportNothingToApply.
 func TestAPI_AnApplyUnderARelayedReportNotOnTheApplyListIsRefused(t *testing.T) {
@@ -698,6 +698,48 @@ func TestAPI_AnApplyUnderARelayedReportNotOnTheApplyListIsRefused(t *testing.T) 
 			want := lib.IncidentApplyRefusedReply("yes, apply Option B")
 			if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != want {
 				t.Fatalf("prompt = %+v, want %q", calls, want)
+			}
+		})
+	}
+}
+
+// A card's report the gateway relays with its card source (#10651,
+// PushedReport.CardSource) is acted on when it offers a fix: the relayed text
+// is attached, the apply is recorded once at the home thread, and the store
+// is not read for the report. A card report with the source but no option
+// is still refused.
+func TestAPI_AnApplyUnderARelayedCardReportWithItsCardSourceIsActedOn(t *testing.T) {
+	for name, text := range map[string]string{"offers a fix": relayedCardReport, "no options": "Nightly report: all clear.\n"} {
+		t.Run(name, func(t *testing.T) {
+			_, url := startServer(t)
+			store := newIncidentStore(t, nil)
+			stub := newAPIStub(t, nil)
+			startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+			c := gatewayClient(t, url)
+			relayed, err := lib.PushedReportPart(lib.PushedReport{TaskID: "task-card", Text: text, CardSource: lib.IncidentSourceKanbanTriage})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			submitParts(t, c, "task-rcs", "ctx-rcs", "slack:C0HOME/1712.0001", "yes, apply Option B", relayed)
+			if task := waitTerminal(t, c, "task-rcs"); task.State != lib.StateCompleted {
+				t.Fatalf("state = %s, want completed", task.State)
+			}
+			calls := stub.seen()
+			if name == "no options" {
+				if got := store.applied(); len(got) != 0 {
+					t.Fatalf("applies = %+v, want none", got)
+				}
+				if want := lib.IncidentApplyRefusedReply("yes, apply Option B"); len(calls) != 1 || calls[0].prompt != want {
+					t.Fatalf("prompt = %+v, want %q", calls, want)
+				}
+				return
+			}
+			if got := store.applied(); len(got) != 1 || got[0]["chat_id"] != "C0HOME" || got[0]["thread_id"] != "1712.0001" {
+				t.Fatalf("applies = %+v, want one at the home thread", got)
+			}
+			if len(calls) != 1 || calls[0].prompt != incidentReply(relayedCardReport, "yes, apply Option B") {
+				t.Fatalf("prompt = %+v, want the relayed card report framed ahead of the reply", calls)
 			}
 		})
 	}
