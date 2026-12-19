@@ -802,7 +802,7 @@ door — the harness's `AGENT_TRANSPORT=inject`, which `hack/ci-eval-pr.sh` expo
 ([`docs/designs/eval-next-transport.md`](designs/eval-next-transport.md), "The inject door on every lane"). The
 roster above is still the roster there: nothing in the two roster files changes, and every case
 not named in the lane's exclusion list (below) runs and can red the job. Three things differ from
-a run over the agent API (a developer's, outside CI), and they are kept apart on purpose.
+a run over the agent API (`AGENT_TRANSPORT=api`, outside CI), and they are kept apart on purpose.
 
 Every lane's deploy installs the web console and gates it once, at the end of its A2A gates: its
 read routes answer and a chat turn through it gets a reply.
