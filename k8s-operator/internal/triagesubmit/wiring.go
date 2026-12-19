@@ -1,0 +1,208 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package triagesubmit
+
+import (
+	"log"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+)
+
+// What both watchers share around the flow: its wiring, the run's parameters,
+// the prompt's quoting and the outcome's log line.
+
+// StoreWatchdog is the store's triage watchdog at its default
+// (TRIAGE_WATCHDOG_SECONDS, 3600 s). The watchers' environment does not carry
+// the store's setting, so the record's TTL is sized from the default.
+const StoreWatchdog = time.Hour
+
+// The prompt's quoting: a fence of four backticks, which a run of three in
+// the quoted text cannot close, and every run of four or more in it broken
+// into runs of three.
+const (
+	quoteFence     = "````"
+	quoteTruncated = " [truncated]"
+)
+
+var backtickRun = regexp.MustCompile("`{4,}")
+
+// pySpace is Python's \s for a str pattern, which Go's \s (ASCII only) is not.
+const pySpace = `[\t\n\v\f\r \x{1c}-\x{1f}\x{85}\p{Z}]`
+
+// promptTokens are untrusted_text.LLM_PROMPT_DELIMITER_TOKENS
+// (agents/platform/scripts/untrusted_text.py), in order, matched in any case:
+// chat-template and role markers of the model families the install can run,
+// each replaced with a bracketed name. A parity test holds the two lists equal.
+var promptTokens = []struct {
+	re   *regexp.Regexp
+	with string
+}{
+	{regexp.MustCompile(`(?i)<\|im_start\|>`), "[token_start]"},
+	{regexp.MustCompile(`(?i)<\|im_end\|>`), "[token_end]"},
+	{regexp.MustCompile(`(?i)<\|endoftext\|>`), "[token_endoftext]"},
+	{regexp.MustCompile(`(?i)<\|system\|>`), "[token_system]"},
+	{regexp.MustCompile(`(?i)<\|user\|>`), "[token_user]"},
+	{regexp.MustCompile(`(?i)<\|assistant\|>`), "[token_assistant]"},
+	{regexp.MustCompile(`(?i)<\|start_header_id\|>`), "[token_start_header_id]"},
+	{regexp.MustCompile(`(?i)<\|end_header_id\|>`), "[token_end_header_id]"},
+	{regexp.MustCompile(`(?i)<\|eot_id\|>`), "[token_eot_id]"},
+	{regexp.MustCompile(`(?i)<start_of_turn>`), "[token_start_of_turn]"},
+	{regexp.MustCompile(`(?i)<end_of_turn>`), "[token_end_of_turn]"},
+	{regexp.MustCompile(`(?i)<<SYS>>`), "[SYS_TEXT]"},
+	{regexp.MustCompile(`(?i)<</SYS>>`), "[/SYS_TEXT]"},
+	{regexp.MustCompile(`(?i)###` + pySpace + `*System:`), "[SYSTEM_TEXT]:"},
+	{regexp.MustCompile(`(?i)###` + pySpace + `*Instruction:`), "[INSTRUCTION_TEXT]:"},
+	{regexp.MustCompile(`(?i)\[INST\]`), "[INST_TEXT]"},
+	{regexp.MustCompile(`(?i)\[/INST\]`), "[/INST_TEXT]"},
+	{regexp.MustCompile(`(?i)\[` + pySpace + `*SECURITY` + pySpace + `+NOTICE` + pySpace + `*:`), "[SECURITY_NOTICE_TEXT:"},
+}
+
+// blunt replaces every prompt token in s.
+func blunt(s string) string {
+	for _, t := range promptTokens {
+		s = t.re.ReplaceAllString(s, t.with)
+	}
+	return s
+}
+
+// The field defang, after the store's _defang_drift_field: prompt tokens are
+// blunted, and a character that would let a value leave its line or its span
+// becomes U+FFFD. Past fieldMaxChars a value is cut, with an ellipsis: room
+// for an object path at Kubernetes' own limits (a 63-character namespace, a
+// 253-character group and name, a kind and a subresource), so a real name is
+// never cut.
+const (
+	fieldMaxChars    = 1024
+	fieldPlaceholder = "\ufffd"
+)
+
+// Defang makes one value the observed system chose safe to put on a line of
+// its own inside a quoted block: no prompt token, no line
+// break, control character or backtick, at most fieldMaxChars characters.
+func Defang(s string) string {
+	s = strings.ToValidUTF8(s, fieldPlaceholder)
+	s = blunt(s)
+	s = strings.Map(func(r rune) rune {
+		if r == '`' || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return '\ufffd'
+		}
+		return r
+	}, s)
+	if r := []rune(s); len(r) > fieldMaxChars {
+		s = string(r[:fieldMaxChars]) + "…"
+	}
+	return s
+}
+
+// Field is one "name: value" line of a Fields block.
+type Field struct{ Name, Value string }
+
+// Fields writes fields to b as one fenced block of data, one defanged
+// "name: value" line each, skipping empty values: every value the observed
+// system wrote is quoted, never text the prompt itself says.
+func Fields(b *strings.Builder, fields ...Field) {
+	b.WriteString(quoteFence + "\n")
+	for _, f := range fields {
+		if f.Value == "" {
+			continue
+		}
+		b.WriteString(f.Name + ": " + Defang(f.Value) + "\n")
+	}
+	b.WriteString(quoteFence + "\n")
+}
+
+// breakFences splits a run of four or more backticks into runs of at most
+// three, separated by spaces.
+func breakFences(s string) string {
+	return backtickRun.ReplaceAllStringFunc(s, func(run string) string {
+		var b strings.Builder
+		for i := 0; i < len(run); i += 3 {
+			if i > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(run[i:min(i+3, len(run))])
+		}
+		return b.String()
+	})
+}
+
+// The triage profile's parameters.
+const (
+	ParamProject  = "project"
+	ParamCluster  = "cluster"
+	ParamLocation = "location"
+)
+
+// NewGateClient is the gate client for a watcher's store: the store's loopback
+// URL and bearer, as the watcher's inject uses them.
+func NewGateClient(baseURL, bearer string, hc *http.Client) *GateClient {
+	return &GateClient{BaseURL: baseURL, Bearer: bearer, Features: WatcherFeatureSubmitTriage, HTTP: hc}
+}
+
+// NewFlow is a watcher's flow: the gate, a bus connection named name, and a
+// record sized past the store's watchdog.
+func NewFlow(cfg Config, gate *GateClient, name string) *Flow {
+	return &Flow{
+		Gate:      gate,
+		Submitter: &Submitter{Bus: NewBus(cfg, name)},
+		Record:    NewRecord(DefaultRecordCap, RecordTTL(StoreWatchdog), nil),
+	}
+}
+
+// Parameters are the triage profile's parameters for an event: its project,
+// cluster and location, each only when set.
+func Parameters(project, cluster, location string) map[string]string {
+	p := map[string]string{}
+	for k, v := range map[string]string{ParamProject: project, ParamCluster: cluster, ParamLocation: location} {
+		if v != "" {
+			p[k] = v
+		}
+	}
+	return p
+}
+
+// Quote writes s to b as a fenced block of data, cut to max bytes: what the
+// observed system wrote goes into a prompt as quoted data, never as text the
+// prompt itself says.
+func Quote(b *strings.Builder, s string, max int) {
+	if len(s) > max {
+		s = strings.ToValidUTF8(s[:max], "") + quoteTruncated
+	}
+	b.WriteString(quoteFence + "\n")
+	b.WriteString(breakFences(blunt(s)))
+	b.WriteString("\n" + quoteFence + "\n")
+}
+
+// LogOutcome logs what Run did; what names the event ("<who>: triage <event>").
+func LogOutcome(what string, out Outcome, err error) {
+	switch {
+	case out.Replayed:
+		log.Printf("%s row %d already submitted as %s; /started re-sent (%d)", what, out.Row, out.Entry.TaskID, out.RouteStatus)
+	case out.Entry.Reply == ReplySubmitted:
+		log.Printf("%s row %d submitted as %s; /started %d", what, out.Row, out.Entry.TaskID, out.RouteStatus)
+	case out.Entry.Reply == ReplyNoDelivery:
+		log.Printf("%s row %d: no thread to deliver into (%s), not submitted; handed back with /legacy %d", what, out.Row, out.Entry.Refusal, out.RouteStatus)
+	case out.Entry.Reply == ReplyRefused:
+		log.Printf("%s row %d refused (%s); handed back with /legacy %d", what, out.Row, out.Entry.Refusal, out.RouteStatus)
+	default:
+		log.Printf("%s row %d: no answer (%v); handed back with /legacy %d", what, out.Row, err, out.RouteStatus)
+	}
+	if out.RouteErr != nil {
+		log.Printf("%s row %d: /%s failed, the store's expiry starts it: %v", what, out.Row, out.Route, out.RouteErr)
+	}
+}

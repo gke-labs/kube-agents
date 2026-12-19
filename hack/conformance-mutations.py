@@ -2369,6 +2369,15 @@ MUTATIONS: list[Mutation] = [
         "_R_. too, where the curator's grant reaches them",
     ),
     Mutation(
+        "A3-app-exports-a-service-through-an-agent-helper",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ('fmt.Fprintf(&b, "      { stream: %q, accounts: [ TRUSTED ] }\\n", subject)\n\t}\n\treturn b.String()\n}\n\nfunc triageWatchersTrustedImportLines(',
+         'fmt.Fprintf(&b, "      { service: %q, accounts: [ TRUSTED ] }\\n", subject)\n\t}\n\treturn b.String()\n}\n\nfunc triageWatchersTrustedImportLines('),
+        "test_A3_app_exports_one_service_the_project_query",
+        "export the watchers' submit subjects from APP as services, from a helper "
+        "that takes the agent -- the row must read those helpers too",
+    ),
+    Mutation(
         "A3-curator-publishes-a-chat-subject",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         ("publish = append(publish, a2aMemoryReplySubjects, a2aServiceReplySubjects)",
@@ -5198,6 +5207,19 @@ Mutation(
         "project agent-api-auth's bus audience on the Hermes container's token "
         "to reuse a volume -- the model's container then authenticates as "
         "agent-api-auth's own bus principal",
+    ),
+    Mutation(
+        "C1-agent-api-auth-bus-token-mounted-in-platform-agent",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-triage-watchers.yaml",
+        ('              name: agent-credential-proxy-token\n              readOnly: true\n',
+         '              name: agent-credential-proxy-token\n              readOnly: true\n'
+         '            - mountPath: /var/run/secrets/a2a-bus-agent-api-auth\n'
+         '              name: a2a-bus-agent-api-auth-token\n'
+         '              readOnly: true\n'),
+        "test_C1_the_agent_api_auth_bus_token_stays_out_of_the_agent_container",
+        "mount the watchers' bus token beside the chat token in platform-agent so "
+        "a skill can submit a triage run itself -- the model's container then "
+        "authenticates as triage-watchers",
     ),
     Mutation(
         "C1-rendered-role-grants-token-create",

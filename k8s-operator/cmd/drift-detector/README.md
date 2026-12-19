@@ -32,7 +32,7 @@ emitted whether or not a daemon is configured and whether or not the inject land
 Two things about that are worth knowing before relying on it. A record whose inject fails is
 **acked anyway and never redelivered** — the handler signature returns nothing, so there is no way
 to tell the subscriber to nack, and the `INJECT FAILED` log line naming the `insert_id` (`BACKLOG POST FAILED` for a
-backlog record) is the only remaining trace of the change. And because Pub/Sub delivers at least once while the subscriber acks
+backlog record, `TRIAGE GATE FAILED` or `TRIAGE GATE REFUSED` on [the triage gate](#the-triage-gate)) is the only remaining trace of the change. And because Pub/Sub delivers at least once while the subscriber acks
 after the handler returns, redelivery is ordinary rather than exceptional: the detector remembers
 the last few thousand `insertId`s it has injected and suppresses a repeat before opening a second
 session, so one redelivered batch does not page a human twice for one change. That set is in memory
@@ -707,8 +707,9 @@ what the producer can do, here the producer has to know what the daemon can.
 
 It fails closed. An unreachable daemon, a non-200, a body that will not parse, and a reply carrying
 no `inject_kinds` at all are all refusals, because treating any of them as permission is the
-behaviour the check exists to prevent. A startup check rather than a per-record one because the
-answer cannot change under a running process, and a refusal rather than a fall back to log-only
+behaviour the check exists to prevent. A startup check rather than a per-record one because a
+daemon that serves the drift kind keeps serving it (the triage gate's own feature is re-read on a
+missing route, see [The triage gate](#the-triage-gate)), and a refusal rather than a fall back to log-only
 because an operator who set `--daemon-url` asked for escalation and the two modes are
 indistinguishable in every later line but the backlog marker. The error names dropping the flag as the way to get the
 degraded mode deliberately.
@@ -716,6 +717,34 @@ degraded mode deliberately.
 The same reply's `features` is read too, and does not gate the start: without `drift-backlog` on it,
 backlog records are sent as cards ([The backlog](#the-backlog)), and without `drift-own-release`
 beside it no write is marked as the install's own ([The install's own release](#the-installs-own-release)).
+
+## The triage gate
+
+With `TRIAGE_SUBMIT=true` and `triage-gate` on the store's `features`, a live record goes to the
+store's `POST /v1/triage-gate` instead of the inject
+([session_management.md](../../../agents/platform/docs/session_management.md#the-triage-gate-post-v1triage-gate)).
+Backlog records keep their own route. On an `allow`, the detector submits the record's triage run
+itself, as the `drift-detector` source, on the A2A gateway's trigger ingress. Then it tells the
+store the task id, or hands the row back to the store's own triage start when the gateway refuses
+or never answers. It submits only into the alert's thread, or keeps the result local on a
+headless install; an alert with no thread the gateway holds is handed back unsubmitted, since the
+gateway posts an event trigger's run only into a thread (`deliversRunReport` in
+`a2a/gateway/scheduled_reports.go`).
+The prompt is built from this binary's payload alone, and every value in it the change's author
+chose is quoted as data. The one-line fields (object, verb, method, time, audit entry, reconciler)
+share one fenced block, each with line breaks, control characters and backticks replaced and cut at
+1,024 characters; the field managers, principal and user agent each have a fence of their own. Every
+value has the shared prompt-token list (`untrusted_text.py`) blunted.
+
+The gate call has a 10-second bound of its own rather than `perRecordInjectBudget`, because the
+store may spend 8 seconds posting the alert. A `5xx` or a transport fault is retried once with the
+same payload, so the store matches the retry to the first call's row by `insert_id`. A `400`, a `413` and
+"still deciding" are not retried: a row the store has already admitted is started by its own
+15-minute expiry. The submission runs off the batch's goroutine and spends none of its join budget.
+A `404` or `405` from the route on the first attempt may mean the store was rolled back under a running
+detector. `/healthz` is read again, and the record is sent by the inject only if that read succeeds
+and no longer lists `triage-gate`. A failed read, or a `404` after a `5xx` the store may already
+have admitted, counts the record failed rather than risk a second alert or an unverified daemon.
 
 ## The backlog
 
@@ -930,7 +959,7 @@ batch survives several slow records, and derived rather than independent so a SI
 exhausted batch still cuts it short.
 
 That bounds the blast radius rather than removing it. Six consecutive unresponsive records still
-exhaust a thirty-second budget between them, and what the operator sees when they do is a batch of
+exhaust a thirty-second budget between them (three on the triage gate, whose bound is ten seconds), and what the operator sees when they do is a batch of
 `failed` **lookups** — every later record's `GET` returning a deadline error — which reads
 identically to a slow control plane and is not. Those lookups fail at once on the spent context, so
 they neither bench their clusters nor clear a slow cluster's strike, and `benched=` stays out of `failed=`. Check the inject tally on the shutdown line before

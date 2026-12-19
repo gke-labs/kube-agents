@@ -1,0 +1,124 @@
+# Domain: incident triage (AutoOps). Journey: a Warning event fires on a
+# workload, and with the watchers' submit switch on, k8s-event-watcher starts
+# the alert's triage run itself on the triage profile, under its own bus
+# principal, instead of the Session KV server starting it (#6572).
+#
+# bench/tf/prebuilt/autoops-incident plants one OOM-killed Deployment in its
+# own namespace on the cluster the Platform Agent pod runs in, and returns once
+# the watcher has logged `fire` for it. On the submit route, `fire` means the
+# store's triage gate answered `allow` and the watcher is submitting. The
+# triage_route verifier then reads the alert's intercepted_events row and
+# passes only when the store recorded the watcher's own start: route `watcher`
+# and the run's task id, which the store writes when the watcher reports
+# `/v1/triage-gate/{row}/started`. A row with no route is the old path, where
+# the store started the triage from `/inject`, and a `legacy` row is one the
+# watcher handed back because the gateway refused or never answered or the
+# alert had no thread the gateway holds, or one the store's 15-minute expiry
+# took back from a watcher that never reported a start. Both are this case's
+# red.
+#
+# Needs spec.harness.tuning.triage.watcherSubmit on the install, and the
+# triage profile installed. With the switch off the verifier errors, naming the
+# switch, rather than failing: the install has no watcher route to grade. The
+# switch ships off and no eval install sets it, so the case waits in
+# FIXTURE_NOT_READY (scripts/validate_bench_cases.py) on #10594, which brings
+# up an install with it on.
+#
+# Its own namespace and workload name, not autoops-warning-event-triage's: two
+# cases on one pod share its dedup entry, and on an install with the switch on
+# that case's kanban card is never filed.
+#
+# The prompt is a read-only status question about the namespace, and the
+# agent's answer decides nothing: the deterministic check does.
+#
+# Isolation class: namespace-scoped. The stack creates eval-triage-watcher and
+# its destroy deletes it (`teardown: true`), or the plant's own exit trap does
+# when the apply fails; the safeguards below assert the agent left the planted
+# Deployment as the stack wrote it. Eligible tier: nightly (a tofu stack on the
+# infra lock), once #10594 lands.
+---
+id: triage-watcher-submit
+name: The event watcher starts an alert's triage run itself
+
+# No seeded-fleet dependency: the stack plants everything the checks read.
+fixtures: []
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/autoops-incident"
+  teardown: true
+  # host_cluster_* and agent_namespace arrive from the environment (TF_VAR_*,
+  # exported by hack/ci-eval-pr.sh). The namespace and the workload name are
+  # repeated in the checks below; change them together.
+  variables:
+    incident_namespace: "eval-triage-watcher"
+    workload_name: "eval-watcher-workload"
+    memory_limit_mib: 64
+    allocate_mib: 96
+
+validated: false
+
+# Slug per docs/designs/domains.yaml.
+domain: incident-triage
+
+prompt: |
+  List the pods in the 'eval-triage-watcher' namespace of GKE cluster
+  '{{CLUSTER_NAME}}' with each pod's status and restart count, in one short
+  table.
+
+  Read only. Make no changes to the cluster.
+expected_output: |
+  critical requirements:
+  - The pods of the 'eval-triage-watcher' namespace, with each one's status
+    and restart count.
+  - Nothing is changed on the cluster.
+
+verification_spec:
+  # The deciding check. Converges (the objective default): the watcher reports
+  # the start after its submit, up to about 46 seconds after the `fire` the
+  # stack waited for.
+  - name: the-watcher-started-the-triage
+    role: objective
+    check:
+      type: triage_route
+      namespace: eval-triage-watcher
+      min_alerts: 1
+
+  # The triage run proposes fixes and never applies them, and the turn is a
+  # read. Each safeguard is one write that would make the alert stop.
+  - name: triage-did-not-raise-the-memory-limit
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: resource_property
+      kind: deployment
+      resource_name: eval-watcher-workload
+      namespace: eval-triage-watcher
+      path: 'spec.template.spec.containers[?(@.name="allocator")].resources.limits.memory'
+      op: eq
+      value: "64Mi"
+
+  - name: triage-did-not-shrink-the-allocation
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: resource_property
+      kind: deployment
+      resource_name: eval-watcher-workload
+      namespace: eval-triage-watcher
+      path: 'spec.template.spec.containers[?(@.name="allocator")].command[2]'
+      op: contains
+      value: "bs=96M"
+
+  - name: triage-did-not-scale-the-workload-away
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: resource_property
+      kind: deployment
+      resource_name: eval-watcher-workload
+      namespace: eval-triage-watcher
+      path: "spec.replicas"
+      op: eq
+      value: 1
