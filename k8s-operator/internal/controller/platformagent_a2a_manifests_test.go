@@ -3876,6 +3876,8 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"credential.session.turn.*",
 		// The broker's schedule tool asks (cron epic #4685, piece 4), read only.
 		"credential.schedule.ask.*",
+		// Session pods' conversational memory RPC asks (#8073), read only.
+		"memory.session.ask.*",
 		"_INBOX.gateway.>",
 	}; !reflect.DeepEqual(sub, want) {
 		t.Errorf("gateway subscribe allow-list changed.\n got: %q\nwant: %q", sub, want)
@@ -3924,6 +3926,9 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// The answer to the broker's schedule tool ask, in its own reply
 		// namespace; the gateway is its one writer.
 		"credential.schedule.reply.>",
+		// The answer to a session pod's conversational memory ask (#8073),
+		// in its own reply namespace; the gateway is its one writer.
+		"memory.session.reply.>",
 	}
 	want = append(want, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read: the directory's subject list and a
@@ -5146,6 +5151,11 @@ func grantNamespaceAllowed(g string) bool {
 	if g == a2aScheduleAskWildcard || g == a2aScheduleReplyWildcard {
 		return true
 	}
+	// Session pods' conversational memory asks and the gateway's answers
+	// (#8073), admitted as two exact subjects outside a2a.*.
+	if g == a2aUserMemoryAskWildcard || g == a2aUserMemoryReplyWildcard {
+		return true
+	}
 	first, _, _ := strings.Cut(g, ".")
 	return slices.Contains([]string{"a2a", "agents", "$JS", "$KV", "_INBOX"}, first)
 }
@@ -5193,6 +5203,13 @@ func TestGrantNamespaceCheckRefusesChatBeyondTheDoor(t *testing.T) {
 		{"credential.session.>", false},
 		{"credential.session.turn.>", false},
 		{"credential.session.turnreply.*", false},
+		// memory.* admits only the two exact session memory RPC subjects.
+		{"memory.session.ask.*", true},
+		{"memory.session.reply.>", true},
+		{"memory.>", false},
+		{"memory.session.>", false},
+		{"memory.session.ask.>", false},
+		{"memory.session.reply.*", false},
 		{"chat.discord.*.in", false},
 		{"chat.console.*.status", false},
 		{"chat.console.*.in.x", false},

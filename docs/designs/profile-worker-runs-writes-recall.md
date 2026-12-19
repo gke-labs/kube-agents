@@ -198,9 +198,11 @@ it names the way to each bank.
   (`a2a/memory/curator.go:3030-3045`). On a Hindsight-backed install the operator gives the
   gateway the address of Hindsight and an egress rule to it, for the per-user memory of the
   session route (`k8s-operator/internal/controller/platformagent_a2a_manifests.go:8168-8183`,
-  `platformagent_a2a_gateway_egress.go:93-99`). In `a2a/`, `a2a/gateway/config.go` parses
-  `HINDSIGHT_API_URL` for operator compatibility while only the curator dials Hindsight yet, so on
-  this path the build adds a Hindsight read to the gateway. It adds no route and no grant. Hindsight has no per-caller auth
+  `platformagent_a2a_gateway_egress.go:93-99`). In `a2a/`, `a2a/gateway/usermemory_recall.go` wires
+  `usermemory.NewHindsightStore` against `kube-agents-memory` for session conversational memory when
+  `A2A_MEMORY_MODE=hindsight` and `HINDSIGHT_API_URL` is set, while profile workers do not yet read
+  `kube-agents-memory`; on this path build item 3 reuses the gateway's existing Hindsight egress for
+  profile shared recall. It adds no route and no grant. Hindsight has no per-caller auth
   (`a2a/memory/types.go:41-42`), so the split between the `scope:shared` entries and the
   `user:<id>` entries of that bank then rests on the tag filter of the gateway alone. The
   answer: "`scope:shared` comes through the gateway's existing memory egress, with no new route
@@ -330,9 +332,9 @@ Not checked:
   prompts tell the first and the provider does the second; the repository has no record of
   either.
 - The four other routes that the comment of the platform config counts; it does not list them.
-- If code of the gateway reads Hindsight today. The operator gives it the address and the egress
-  rule; a search of the Go code under `a2a/` for the name of that address finds it in the curator
-  alone.
+- Whether the gateway reads `kube-agents-memory` for profile workers today. The gateway dials
+  Hindsight on `kube-agents-memory` for session conversational memory (`a2a/gateway/usermemory_recall.go`
+  and `a2a/usermemory/hindsight.go`), not yet for profile workers' shared/decision recall.
 - The curator answers a shared query from local record files when it has no Hindsight
   (`a2a/memory/curator.go:3083`). The proposal does not use that: row 6 attaches nothing with no
   Hindsight-backed memory.

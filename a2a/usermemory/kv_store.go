@@ -368,7 +368,14 @@ func hasNoteID(notes []Note, id string) bool {
 // Forget removes personal notes matching queryOrID by exact ID (preferred when
 // an exact ID matches) or case-insensitive substring match against note text.
 func (s *KVStore) Forget(ctx context.Context, scope Scope, queryOrID string) (int, error) {
-	key, err := personalKey(scope)
+	return s.ForgetScoped(ctx, scope, NoteScopePersonal, queryOrID)
+}
+
+// ForgetScoped removes notes in target (defaulting empty to NoteScopePersonal)
+// matching queryOrID by exact ID (preferred when an exact ID matches) or
+// case-insensitive substring match against note text.
+func (s *KVStore) ForgetScoped(ctx context.Context, scope Scope, target NoteScope, queryOrID string) (int, error) {
+	key, err := resolveTargetKey(scope, target)
 	if err != nil {
 		return 0, err
 	}
@@ -468,7 +475,13 @@ func (s *KVStore) ForgetAll(ctx context.Context, scope Scope) error {
 
 // List returns all personal notes stored for scope.
 func (s *KVStore) List(ctx context.Context, scope Scope) ([]Note, error) {
-	key, err := personalKey(scope)
+	return s.ListScoped(ctx, scope, NoteScopePersonal)
+}
+
+// ListScoped returns all notes stored in target (defaulting empty to
+// NoteScopePersonal) for scope.
+func (s *KVStore) ListScoped(ctx context.Context, scope Scope, target NoteScope) ([]Note, error) {
+	key, err := resolveTargetKey(scope, target)
 	if err != nil {
 		return nil, err
 	}
@@ -481,6 +494,23 @@ func (s *KVStore) List(ctx context.Context, scope Scope) ([]Note, error) {
 		return nil, err
 	}
 	return slices.Clone(rec.Notes), nil
+}
+
+func resolveTargetKey(scope Scope, target NoteScope) (string, error) {
+	if target == "" {
+		target = NoteScopePersonal
+	}
+	switch target {
+	case NoteScopePersonal:
+		return personalKey(scope)
+	case NoteScopeShared:
+		if !canWriteShared(scope) {
+			return "", ErrSharedUnavailable
+		}
+		return sharedKey, nil
+	default:
+		return "", fmt.Errorf("%w: %q", ErrInvalidScope, target)
+	}
 }
 
 func readRecord(ctx context.Context, kv jetstream.KeyValue, key string) (kvRecord, uint64, error) {

@@ -1231,6 +1231,20 @@ Layout:
   the gateway posted in that thread, so within a served channel the gateway's word is taken.
   Core NATS.
 
+- **The session user-memory route.** Conversational memory tool calls (`remember`,
+  `list_memories`, `forget`, `forget_all`) from a session pod to the elected gateway
+  (`a2a/lib/usermemory_rpc.go`, `a2a/gateway/usermemory_rpc.go`). Outside `a2a.*`, mirroring the
+  session turn-credential route: each session pod's derived `authcallout` grants
+  (`a2a/authcallout/session.go`) allow publish on exact `memory.session.ask.<pod>` and subscribe
+  on `memory.session.reply.<pod>.>`, while the gateway holds subscribe on `memory.session.ask.*`
+  and publish on `memory.session.reply.>` (`platformagent_a2a_identities.go`). `APP` exports
+  `memory.session.ask.*` to `TRUSTED` and `TRUSTED` exports `memory.session.reply.>` to `APP`
+  (`platformagent_a2a_manifests.go`). No other principal holds either subject, so session pods
+  never reach the `user-memory` KV bucket or Hindsight directly and cannot subscribe to another
+  pod's private memory replies; the gateway reads `<pod>` from the bus subject and derives the
+  speaker's identity from the active human turn's session record rather than from the payload.
+  Core NATS.
+
 - **Bucket access is subject access.** KV and the Object Store ride internal subjects -
   `$KV.{bucket}.>`, `$O.{bucket}.C.>` / `$O.{bucket}.M.>`, plus the `$JS.API` surface for
   their streams - and the deny-by-default map grants them explicitly per role: the

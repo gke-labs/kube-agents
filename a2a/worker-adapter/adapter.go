@@ -67,11 +67,14 @@ const (
 
 	// userMemoryIgnoredWarn and userMemoryAttachedLog log pre-turn memory
 	// framing outcomes without ever logging note text or user identifiers.
-	userMemoryIgnoredWarn = "userMemory part ignored; the turn runs without recalled memory"
-	userMemoryAttachedLog = "user memory attached from gateway recall"
-	userMemoryLogState    = "state"
-	userMemoryLogEntries  = "entries"
-	userMemoryLogErr      = "err"
+	userMemoryIgnoredWarn        = "userMemory part ignored; the turn runs without recalled memory"
+	userMemoryAttachedLog        = "user memory attached from gateway recall"
+	userMemoryEnabledIgnoredWarn = "userMemoryEnabled part ignored; conversational memory tools stay off"
+	userMemorySocketFailedWarn   = "user memory socket setup failed; the turn runs without memory tools"
+	userMemoryGrantFailedReason  = "reason: usermemory-grant-failed - "
+	userMemoryLogState           = "state"
+	userMemoryLogEntries         = "entries"
+	userMemoryLogErr             = "err"
 )
 
 var (
@@ -218,6 +221,15 @@ type Config struct {
 	// DelegateInstructions are the system-prompt lines that tell the model of
 	// the delegate tool, added only on a turn that gets DelegateMCP.
 	DelegateInstructions []string
+	// UserMemoryMCP is the conversational memory MCP server for a core-agent
+	// session pod: attached ONLY on a turn whose gateway submission carries
+	// lib.UserMemoryEnabledPart (never when A2A_MEMORY_MODE=off, on wakes,
+	// children, or profile workers). Nil for any other harness or profile pod.
+	UserMemoryMCP *persona.MCPServer
+	// UserMemoryInstructions are the system-prompt lines that tell the model
+	// of the conversational memory tools, added only on turns that get
+	// UserMemoryMCP.
+	UserMemoryInstructions []string
 	// HarnessCommand is the full argv of the harness. Tests point it at a
 	// stub; the pod's is the harness binary and its flags (cmd/worker-adapter).
 	HarnessCommand []string
@@ -325,6 +337,11 @@ type Config struct {
 	// the adapter on (the `worker-adapter mcp` subcommand dials it). Empty
 	// disables the listener, and the harness has no way to delegate.
 	DelegateSocket string
+
+	// UserMemorySocket is the unix socket the conversational memory MCP
+	// subcommand (`worker-adapter memory-mcp`) dials on turns where the
+	// gateway advertises lib.UserMemoryEnabledPart. Empty disables it.
+	UserMemorySocket string
 
 	// DelegationResultDir is where a dispatched task's delegated results
 	// are also written as files when its wait settles (#8359): one per
@@ -558,12 +575,15 @@ type adapter struct {
 	// credFetcher fetches a due turn's credential (turnCredentialFetcherFor);
 	// nil is the bus's.
 	credFetcher turnCredentialFetcher
-	log         *slog.Logger
-	c           *lib.Client
-	nc          *nats.Conn
-	js          jetstream.JetStream
-	from        lib.Party
-	exec        *lib.TaskExecution
+	// memCaller handles attested-pod conversational memory RPCs
+	// (userMemoryCallerFor); nil uses the bus.
+	memCaller userMemoryCaller
+	log       *slog.Logger
+	c         *lib.Client
+	nc        *nats.Conn
+	js        jetstream.JetStream
+	from      lib.Party
+	exec      *lib.TaskExecution
 	// Identifiers bound from the originating message (assertions 14/15);
 	// the TaskExecution carries them too, but hand-built artifact and
 	// status payloads need them directly.
@@ -1178,16 +1198,54 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		env = withoutDelegateTaskDirEnv(env)
 	}
 
+	// Conversational memory tools are armed per turn ONLY when the gateway
+	// submission carries a valid userMemoryEnabled part (never when
+	// A2A_MEMORY_MODE=off, on wakes, children, or profile workers). Socket
+	// setup fails open so a local socket error never blocks a turn or
+	// advertises a broken tool.
+	memCfg, memFound, memErr := lib.ExtractUserMemoryEnabled(origin.Payload)
+	if memErr != nil {
+		log.Warn(userMemoryEnabledIgnoredWarn, userMemoryLogErr, memErr)
+	}
+	memEnabled := memFound && memErr == nil && !cfg.ProfileExecutor && cfg.UserMemorySocket != "" && cfg.UserMemoryMCP != nil
+	memState := ""
+	memSocket := ""
+	stopMem := func() {}
+	if memEnabled {
+		memState = memCfg.State
+		memSocket = cfg.UserMemorySocket
+		if cfg.SessionReuse {
+			memSocket, err = taskUserMemorySocket(cfg.UserMemorySocket)
+			if err != nil {
+				log.Warn(userMemorySocketFailedWarn, userMemoryLogErr, err)
+				memEnabled = false
+				memSocket = ""
+			}
+		}
+	}
+	if memEnabled {
+		stopMem, err = startUserMemoryListener(ctx, memSocket, a.taskID, a.userMemoryCallerFor(), log)
+		if err != nil {
+			log.Warn(userMemorySocketFailedWarn, userMemoryLogErr, err)
+			memEnabled = false
+			memSocket = ""
+			stopMem = func() {}
+		}
+	}
+	defer stopMem()
+
 	// A harness that takes its MCP servers in-process gets this turn's in its
 	// envelope, built from source here each turn so nothing an earlier turn
 	// added carries over: the persona's, then, on a turn that may delegate,
 	// the delegate server at this turn's socket with its targets, with its
 	// gate rule and the instruction that names the tool, all three together
-	// (a wake, or a pod with the tool off, gets none). The turn's driver
-	// stays local: a reused pod's next turn, or a wake, starts again from the
-	// pod's.
+	// (a wake, or a pod with the tool off, gets none), and on a turn with
+	// conversational memory enabled, the memory server with its gate rules and
+	// instruction. The turn's driver stays local: a reused pod's next turn, or
+	// a wake, starts again from the pod's.
 	ds := turnDelegateServer(cfg.DelegateMCP, delegate, socket, taskDir, origin)
-	drv = turnDriver(drv, cfg.PersonaMCP, ds)
+	ms := turnUserMemoryServer(cfg.UserMemoryMCP, memEnabled, memSocket, memState)
+	drv = turnDriver(drv, cfg.PersonaMCP, ds, ms)
 	if ds != nil {
 		if drv, err = withDelegateGrant(drv, ds); err != nil {
 			state := lib.StateFailed
@@ -1195,6 +1253,14 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 			return broken(Result{State: state}, ferr)
 		}
 		drv = withTurnInstructions(drv, cfg.DelegateInstructions)
+	}
+	if ms != nil {
+		if drv, err = withMCPGrant(drv, ms); err != nil {
+			state := lib.StateFailed
+			ferr := a.finalize(state, userMemoryGrantFailedReason+err.Error(), "")
+			return broken(Result{State: state}, ferr)
+		}
+		drv = withTurnInstructions(drv, cfg.UserMemoryInstructions)
 	}
 
 	if delegate {

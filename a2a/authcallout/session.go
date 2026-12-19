@@ -50,6 +50,9 @@ const (
 	// bound-object claim, never by the client.
 	extraPodName = "authentication.kubernetes.io/pod-name"
 	extraPodUID  = "authentication.kubernetes.io/pod-uid"
+
+	// subjectSubtreeWildcard closes a per-pod reply namespace (<prefix><pod>.>).
+	subjectSubtreeWildcard = ".>"
 )
 
 // sessionGrants is what one session incarnation may do on the bus, derived
@@ -153,7 +156,13 @@ func sessionGrants(pod string) (Grants, error) {
 	// pod's own reply namespace. Both are outside a2a.*, beyond every a2a.>
 	// grant (web and console hold one), as credential.session.turnend is.
 	g.Publish = append(g.Publish, lib.SessionTurnCredentialAskSubject(pod))
-	g.Subscribe = append(g.Subscribe, lib.SessionTurnCredentialReplyPrefix+pod+".>")
+	g.Subscribe = append(g.Subscribe, lib.SessionTurnCredentialReplyPrefix+pod+subjectSubtreeWildcard)
+
+	// The user-memory RPC path (#8073): identical attested-pod ask-and-answer
+	// shape outside a2a.*, so a session pod asks only in its own attested name
+	// and reads only its own replies without holding any KV or Hindsight grant.
+	g.Publish = append(g.Publish, lib.UserMemoryAskSubject(pod))
+	g.Subscribe = append(g.Subscribe, lib.UserMemoryReplyPrefix+pod+subjectSubtreeWildcard)
 
 	g.Publish = append(g.Publish, inbox)
 	return g, nil

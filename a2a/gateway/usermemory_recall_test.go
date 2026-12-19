@@ -397,11 +397,19 @@ func (f *fakeUserMemoryStore) Forget(context.Context, usermemory.Scope, string) 
 	return 0, errors.New("not implemented")
 }
 
+func (f *fakeUserMemoryStore) ForgetScoped(context.Context, usermemory.Scope, usermemory.NoteScope, string) (int, error) {
+	return 0, errors.New("not implemented")
+}
+
 func (f *fakeUserMemoryStore) ForgetAll(context.Context, usermemory.Scope) error {
 	return errors.New("not implemented")
 }
 
 func (f *fakeUserMemoryStore) List(context.Context, usermemory.Scope) ([]usermemory.Note, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (f *fakeUserMemoryStore) ListScoped(context.Context, usermemory.Scope, usermemory.NoteScope) ([]usermemory.Note, error) {
 	return nil, errors.New("not implemented")
 }
 
@@ -914,17 +922,17 @@ func TestUserMemoryRecall_EncodedSizeDropLoop(t *testing.T) {
 	}
 }
 
-func TestUserMemoryRecall_HindsightModeLogsPendingAndDoesNoRecall(t *testing.T) {
+func TestUserMemoryRecall_HindsightModeMissingURLLogsAndDoesNoRecall(t *testing.T) {
 	t.Parallel()
 	r, _, _ := startMemorySessionRig(t, false, func(c *Config) {
 		c.MemoryMode = MemoryModeHindsight
-		c.HindsightAPIURL = "http://hindsight-api.kubeagents-system.svc.cluster.local:8888"
+		c.HindsightAPIURL = ""
 	})
-	if !strings.Contains(r.logs.String(), userMemoryLogHindsightPending) {
-		t.Fatalf("expected hindsight pending log at boot, got:\n%s", r.logs.String())
+	if !strings.Contains(r.logs.String(), userMemoryLogHindsightMissingURL) {
+		t.Fatalf("expected hindsight missing-url log at boot, got:\n%s", r.logs.String())
 	}
 	if r.g.userMemoryStore != nil {
-		t.Fatal("hindsight mode should not wire a KV store")
+		t.Fatal("hindsight mode without URL should leave userMemoryStore nil")
 	}
 
 	r.adapter.inbox <- InboundMessage{
@@ -936,7 +944,7 @@ func TestUserMemoryRecall_HindsightModeLogsPendingAndDoesNoRecall(t *testing.T) 
 	}
 	env := waitForSessionSubmission(t, r, "discord:dm-hindsight")
 	if mem, found, err := lib.ExtractUserMemory(env.Payload); err != nil || found || mem != nil {
-		t.Fatalf("hindsight mode attached userMemory: %+v found=%v err=%v", mem, found, err)
+		t.Fatalf("hindsight mode without URL attached userMemory: %+v found=%v err=%v", mem, found, err)
 	}
 }
 

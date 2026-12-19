@@ -135,6 +135,12 @@ const (
 		"Delegate when the ask needs the fleet, a cluster or privileges you do not have; answer yourself when you can. " +
 		"When the person wants a change made, applied or opened as a pull request, and `platform` is listed, hand the whole ask to `platform` in the turn it arrives, with the reads it depends on, unless they named another agent: one handoff is the shorter path, and `platform` makes those reads itself. " +
 		"A fix you are only asked to propose is not a change: write it in your reply."
+	// userMemoryPrompt tells a session pod's model about the conversational
+	// memory MCP tools, added only on turns where the gateway advertised
+	// lib.UserMemoryEnabledPart (Config.UserMemoryInstructions).
+	userMemoryPrompt = "You have conversational memory tools (`remember`, `list_memories`, `forget`, `forget_all`) to save and manage brief user preferences or personal facts across conversations. " +
+		"When a person explicitly asks you to remember a preference or personal fact, call `remember` and confirm briefly only after it succeeds; never save operational runbooks or team procedures to conversational memory (those belong with `platform`). " +
+		"When asked to view or forget saved notes, call `list_memories`, `forget`, or `forget_all`."
 )
 
 // warmReadyPoll paces warmReady's asks of the status endpoint, and bounds
@@ -158,6 +164,13 @@ func main() {
 func serveMCP(ctx context.Context, in io.Reader, out io.Writer, log *slog.Logger) error {
 	return workeradapter.ServeDelegateMCPWith(ctx, in, out, workeradapter.DelegateSocketPath(),
 		workeradapter.DelegateTargetsFromEnv(log), workeradapter.ScopeClustersFromEnv(log), log)
+}
+
+// serveUserMemoryMCP is `worker-adapter memory-mcp`: the conversational memory
+// MCP server over in and out, talking to the adapter on the turn's Unix socket.
+func serveUserMemoryMCP(ctx context.Context, in io.Reader, out io.Writer, log *slog.Logger) error {
+	return workeradapter.ServeUserMemoryMCP(ctx, in, out, workeradapter.UserMemorySocketPath(),
+		workeradapter.UserMemoryStateFromEnv(), log)
 }
 
 func run() int {
@@ -208,6 +221,16 @@ func run() int {
 	if len(os.Args) > 1 && os.Args[1] == workeradapter.DelegateMCPCommand {
 		if err := serveMCP(context.Background(), os.Stdin, os.Stdout, log); err != nil && !errors.Is(err, io.EOF) {
 			fmt.Fprintln(os.Stderr, "mcp:", err)
+			return 1
+		}
+		return 0
+	}
+	// `worker-adapter memory-mcp` forwards the session's conversational memory
+	// tool calls (remember, forget, forget_all, list_memories) to this adapter
+	// over a per-turn unix socket (worker-adapter/usermemory_mcp.go).
+	if len(os.Args) > 1 && os.Args[1] == workeradapter.UserMemoryMCPCommand {
+		if err := serveUserMemoryMCP(context.Background(), os.Stdin, os.Stdout, log); err != nil && !errors.Is(err, io.EOF) {
+			fmt.Fprintln(os.Stderr, "memory-mcp:", err)
 			return 1
 		}
 		return 0
@@ -429,6 +452,9 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	if cfg.DelegateSocket != "" {
 		cfg.DelegateMCP = sessionDelegateMCP(cfg.Driver, cfg.DelegateSocket)
 	}
+	// Profile workers never receive conversational user-memory tools.
+	cfg.UserMemorySocket = ""
+	cfg.UserMemoryMCP, cfg.UserMemoryInstructions = nil, nil
 	// The profile worker writes its own task token and active-skill file.
 	cfg.TurnCredentialFile = ""
 	cfg.ActiveSkillFile = ""
@@ -564,6 +590,11 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 	if delegateToolEnabled() {
 		delegateSocket = workeradapter.DelegateSocketPath()
 	}
+	profileExecutor := os.Getenv(lib.EnvProfileExecutor) == "true"
+	userMemorySocket := ""
+	if !profileWorker && !profileExecutor {
+		userMemorySocket = workeradapter.UserMemorySocketPath()
+	}
 	return workeradapter.Config{
 		NATSURL:      natsURL,
 		NATSUser:     os.Getenv("NATS_USER"),
@@ -575,15 +606,18 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 		Session:      os.Getenv("A2A_SESSION"),
 		Primer:       readPrimer(start),
 		// Literal "true" only, like EnvClusterView.
-		ProfileExecutor: os.Getenv(lib.EnvProfileExecutor) == "true",
+		ProfileExecutor: profileExecutor,
 		Namespace:       namespace,
 		Scope:           scope,
 		DelegateSocket:  delegateSocket,
 		// A harness that takes its MCP servers in the stdin envelope
 		// (core-agent) gets the delegate server, its grant and its
 		// instruction there, per turn, rather than in argv.
-		DelegateMCP:          sessionDelegateMCP(driver, delegateSocket),
-		DelegateInstructions: sessionDelegateInstructions(driver, delegateSocket),
+		DelegateMCP:            sessionDelegateMCP(driver, delegateSocket),
+		DelegateInstructions:   sessionDelegateInstructions(driver, delegateSocket),
+		UserMemorySocket:       userMemorySocket,
+		UserMemoryMCP:          sessionUserMemoryMCP(driver, userMemorySocket),
+		UserMemoryInstructions: sessionUserMemoryInstructions(driver, userMemorySocket),
 		// Unset means required: a submission with no capability is
 		// refused. "false" is the mixed-version window only — a gateway
 		// that predates the mint. It does not switch enforcement off; a
@@ -1089,4 +1123,29 @@ func sessionDelegateInstructions(driver workeradapter.Driver, socket string) []s
 		return nil
 	}
 	return []string{delegatePrompt}
+}
+
+// sessionUserMemoryMCP is a session pod's conversational memory server for a
+// core-agent harness. The adapter attaches it per turn only when the gateway
+// submission carries lib.UserMemoryEnabledPart.
+func sessionUserMemoryMCP(driver workeradapter.Driver, socket string) *persona.MCPServer {
+	if driver == nil || driver.Harness() != persona.CoreAgent || socket == "" {
+		return nil
+	}
+	return &persona.MCPServer{
+		Name:    workeradapter.UserMemoryMCPServer,
+		Command: selfPath(),
+		Args:    []string{workeradapter.UserMemoryMCPCommand},
+		Env:     map[string]string{workeradapter.EnvUserMemorySocket: socket},
+		Tools:   workeradapter.UserMemoryTools(),
+	}
+}
+
+// sessionUserMemoryInstructions is the system-prompt line for conversational
+// memory tools, added on exactly the turns that attach sessionUserMemoryMCP.
+func sessionUserMemoryInstructions(driver workeradapter.Driver, socket string) []string {
+	if sessionUserMemoryMCP(driver, socket) == nil {
+		return nil
+	}
+	return []string{userMemoryPrompt}
 }

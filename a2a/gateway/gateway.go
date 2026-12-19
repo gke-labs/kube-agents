@@ -605,8 +605,8 @@ type Gateway struct {
 	// consoleReplies takes an admitted console turn's reply subject
 	// (SetConsoleReplySink); nil sends console output to .out alone.
 	consoleReplies ConsoleReplySink
-	log             *slog.Logger
-	spawner         spawner // nil until SpawnSessions arms (W4)
+	log            *slog.Logger
+	spawner        spawner // nil until SpawnSessions arms (W4)
 	// usage reads what "/feedback summary" prints (feedback_summary.go);
 	// nil where the gateway has no cluster credentials, and the command then
 	// answers that the summary is unavailable.
@@ -1213,8 +1213,8 @@ func New(o Options) (*Gateway, error) {
 		return nil, fmt.Errorf("A2A_SESSION_CLUSTER_VIEW=true requires A2A_CREDENTIAL_PROXY_URL: a session pod with the view and no broker address would have wrappers that dial nothing")
 	}
 	g.userMemoryStore = newUserMemoryStore(o.Config, o.Client)
-	if o.Config.MemoryMode == MemoryModeHindsight {
-		log.Info(userMemoryLogHindsightPending)
+	if o.Config.MemoryMode == MemoryModeHindsight && g.userMemoryStore == nil {
+		log.Warn(userMemoryLogHindsightMissingURL)
 	}
 	g.metrics = o.Metrics
 	if g.metrics == nil {
@@ -1469,6 +1469,9 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	// Session pods' asks for the credential their turn's submission could
 	// not carry (#7878), answered by the elected gateway alone.
 	g.startSessionCredentialAsks(ctx)
+	// Session pods' conversational memory RPC asks (#8073), answered by the
+	// elected gateway alone.
+	g.startUserMemoryAsks(ctx)
 	// The web console's read asks (#9208), behind A2A_CONSOLE_READ.
 	if g.cfg.ConsoleRead {
 		g.startConsoleReads(ctx)
@@ -4984,10 +4987,14 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		}
 	}
 	// A human turn on the conversation's own session pod carries the
-	// gateway-classified conversational memory notes permitted for its scope
-	// (usermemory_recall.go). Wakes, delegated children, profile tasks, and
-	// A2A_MEMORY_MODE=off do no recall; store timeouts or errors fail open.
+	// userMemoryEnabled capability marker and the gateway-classified
+	// conversational memory notes permitted for its scope (usermemory_recall.go).
+	// Wakes, delegated children, profile tasks, and A2A_MEMORY_MODE=off carry
+	// neither; store timeouts or errors fail open on recall.
 	if ownSession && ts.Route == nil && ts.Role == "" {
+		if part, ok := g.userMemoryEnabledPart(rec, ts, ownSession); ok {
+			extra = append(extra, part)
+		}
 		if part, ok := g.userMemoryRecallPart(ctx, rec, ts, ownSession, taskID, correlationID); ok {
 			extra = append(extra, part)
 		}
@@ -5088,6 +5095,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		// terminal publishes (publishSessionTurnEnd).
 		SessionCredential:    sessionCredential,
 		SessionCredentialDue: credentialDue,
+		InjectEvalAttributed: ownSession && ts.Route == nil && ts.Role == "" && g.injectEvalMemoryAllowed(ts),
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID

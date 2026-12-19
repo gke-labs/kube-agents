@@ -86,10 +86,19 @@ type Store interface {
 	// or case-insensitive substring match, returning the count removed.
 	// Refuses any non-personal scope.
 	Forget(ctx context.Context, scope Scope, queryOrID string) (int, error)
+	// ForgetScoped removes notes in target (NoteScopePersonal or
+	// NoteScopeShared; empty defaults to NoteScopePersonal) matching queryOrID
+	// by exact ID or case-insensitive substring match, returning the count
+	// removed. Personal refuses non-personal scopes; shared requires a scope
+	// permitted to touch shared memory.
+	ForgetScoped(ctx context.Context, scope Scope, target NoteScope, queryOrID string) (int, error)
 	// ForgetAll purges the user's entire personal memory entry for scope.
-	// Refuses any non-personal scope.
+	// Refuses any non-personal scope and never touches shared notes.
 	ForgetAll(ctx context.Context, scope Scope) error
 	// List returns all personal notes stored for scope. Refuses any
 	// non-personal scope.
 	List(ctx context.Context, scope Scope) ([]Note, error)
+	// ListScoped returns all notes stored in target (NoteScopePersonal or
+	// NoteScopeShared; empty defaults to NoteScopePersonal) for scope.
+	ListScoped(ctx context.Context, scope Scope, target NoteScope) ([]Note, error)
 }

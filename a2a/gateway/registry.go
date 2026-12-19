@@ -582,6 +582,11 @@ type TaskRef struct {
 	// older gateway drops it when it rewrites the record, and the pod's ask
 	// is then refused: the turn runs without a credential, as before.
 	SessionCredentialDue bool `json:"sessionCredentialDue,omitempty"`
+	// InjectEvalAttributed marks a human session turn admitted through an
+	// armed eval-only inject door with a verified eval: principal from
+	// A2A_INJECT_PRINCIPAL_MAP so in-turn user-memory RPCs classify its scope
+	// identically to pre-turn recall without storing plaintext principals.
+	InjectEvalAttributed bool `json:"injectEvalAttributed,omitempty"`
 	// InteractiveBelow marks a task minted below a turn whose grant carries
 	// the interactive claim, and InteractiveOwner is that turn's requester:
 	// the one person who may steer it (steerTask). Both are copied down the

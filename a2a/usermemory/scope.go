@@ -39,6 +39,13 @@ const (
 	// end a sanitized id: what keeps two identities whose readable halves
 	// collide apart (sanitize_user_id).
 	userDigestLen = 12
+
+	// injectConversationPrefix, injectBackendName, and injectVerifierName
+	// identify a turn arriving through the eval-only inject door, the sole
+	// door AllowInjectEvalAttribution may exempt from sharedCredential.
+	injectConversationPrefix = "inject:"
+	injectBackendName        = "inject"
+	injectVerifierName       = "inject-bearer"
 )
 
 // sharedConversationPrefixes, sharedBackends and sharedVerifiers name the
@@ -144,6 +151,12 @@ type Turn struct {
 	// AuthorsOverflow marks a turn whose steer authors outgrew the record,
 	// so the full set isn't known.
 	AuthorsOverflow bool
+	// AllowInjectEvalAttribution opts an eval-only inject door turn into
+	// per-user personal attribution when the gateway's inject door is armed
+	// and the caller resolved through A2A_INJECT_PRINCIPAL_MAP to an eval:
+	// identity. Must stay false on every customer door; even when true,
+	// console:, a2a, and any non-inject signal still fail closed.
+	AllowInjectEvalAttribution bool
 }
 
 // Scope is the classifier's answer for one turn.
@@ -203,6 +216,20 @@ func Classify(t Turn) Scope {
 // Personal reports whether the scope reads and writes a person's memory.
 func (s Scope) Personal() bool { return s.State == StateAttributed && s.UserTag != "" }
 
+// Shared reports whether the scope may read and write shared conversational
+// memory. Wakes, profile children, and unknown or malformed attributed scopes
+// return false.
+func (s Scope) Shared() bool {
+	switch s.State {
+	case StateAttributed:
+		return s.UserTag != ""
+	case StateSharedSpace, StateUnattributable, StateUnattended:
+		return true
+	default:
+		return false
+	}
+}
+
 // RecallTags is what a recall for this scope may match (any of them, with
 // untagged memories excluded): the person's tag and the shared tag when
 // attributed, the shared tag in the other states a person or schedule can
@@ -223,12 +250,20 @@ func (s Scope) RecallTags() []string {
 
 func sharedCredential(t Turn) bool {
 	conv := strings.TrimSpace(t.Conversation)
+	backend := strings.TrimSpace(t.Backend)
+	verifiedBy := strings.TrimSpace(t.VerifiedBy)
+	if t.AllowInjectEvalAttribution &&
+		strings.HasPrefix(conv, injectConversationPrefix) &&
+		backend == injectBackendName &&
+		verifiedBy == injectVerifierName {
+		return false
+	}
 	for _, p := range sharedConversationPrefixes {
 		if strings.HasPrefix(conv, p) {
 			return true
 		}
 	}
-	return sharedBackends[strings.TrimSpace(t.Backend)] || sharedVerifiers[strings.TrimSpace(t.VerifiedBy)]
+	return sharedBackends[backend] || sharedVerifiers[verifiedBy]
 }
 
 // UserTag is a person's scope tag for an identity, "" for none.

@@ -142,5 +142,81 @@ func TestRecallTagsNeverReachAPersonOutsideAttributed(t *testing.T) {
 		if got := tc.scope.RecallTags(); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s RecallTags = %v, want %v", tc.scope.State, got, tc.want)
 		}
+		wantShared := len(tc.want) > 0
+		if got := tc.scope.Shared(); got != wantShared {
+			t.Errorf("%s Shared() = %v, want %v", tc.scope.State, got, wantShared)
+		}
+	}
+}
+
+func TestClassifyInjectEvalAttribution(t *testing.T) {
+	evalATag := UserTag("hmac:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	evalBTag := UserTag("hmac:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	if evalATag == evalBTag {
+		t.Fatal("distinct eval principals produced colliding user tags")
+	}
+
+	injectTurn := func(principal string, allow bool) Turn {
+		req := Author{Backend: "inject", Subject: principal}
+		return Turn{
+			Kind:                       TurnHuman,
+			Principal:                  principal,
+			Backend:                    "inject",
+			VerifiedBy:                 "inject-bearer",
+			Conversation:               "inject:eval-conv-1",
+			AudienceKind:               "dm",
+			Requester:                  req,
+			SteerAuthors:               []Author{req},
+			AllowInjectEvalAttribution: allow,
+		}
+	}
+
+	// Default (AllowInjectEvalAttribution == false) MUST stay fail-closed (#8087).
+	if got := Classify(injectTurn("hmac:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false)); got.State != StateUnattributable || got.Reason != ReasonSharedCredential {
+		t.Fatalf("inject with opt-in off = %+v, want unattributable/shared-credential", got)
+	}
+
+	// With opt-in enabled on a verified inject DM, distinct eval principals get
+	// distinct attributed UserTags.
+	gotA := Classify(injectTurn("hmac:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true))
+	gotB := Classify(injectTurn("hmac:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", true))
+	if !gotA.Personal() || gotA.UserTag != evalATag {
+		t.Fatalf("eval-a = %+v, want attributed tag %q", gotA, evalATag)
+	}
+	if !gotB.Personal() || gotB.UserTag != evalBTag {
+		t.Fatalf("eval-b = %+v, want attributed tag %q", gotB, evalBTag)
+	}
+
+	// Even with AllowInjectEvalAttribution == true, non-inject shared doors,
+	// mixed signals, group conversations, missing/default principals, and
+	// multi-author turns MUST still fail closed.
+	failClosed := []struct {
+		name   string
+		edit   func(*Turn)
+		state  State
+		reason Reason
+	}{
+		{"console door", func(t *Turn) { t.Backend, t.VerifiedBy, t.Conversation = "console", "nats-grant", "console:c1" }, StateUnattributable, ReasonSharedCredential},
+		{"a2a static bearer", func(t *Turn) { t.Backend, t.VerifiedBy, t.Conversation = "a2a", "a2a-bearer", "a2a:ext:c1" }, StateUnattributable, ReasonSharedCredential},
+		{"console conversation with inject backend", func(t *Turn) { t.Conversation = "console:c1" }, StateUnattributable, ReasonSharedCredential},
+		{"wrong verifier on inject", func(t *Turn) { t.VerifiedBy = "a2a-bearer" }, StateUnattributable, ReasonSharedCredential},
+		{"group audience", func(t *Turn) { t.AudienceKind = "group" }, StateSharedSpace, ReasonGroup},
+		{"blank principal", func(t *Turn) { t.Principal = "" }, StateUnattributable, ReasonNoIdentity},
+		{"default principal", func(t *Turn) { t.Principal = "default" }, StateUnattributable, ReasonNoIdentity},
+		{"multi-author steer", func(t *Turn) {
+			t.SteerAuthors = append(t.SteerAuthors, Author{Backend: "inject", Subject: "hmac:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"})
+		}, StateUnattributable, ReasonMultipleAuthors},
+		{"wake", func(t *Turn) { t.Kind = TurnWake }, StateWake, ReasonNoPerson},
+		{"profile child", func(t *Turn) { t.Kind = TurnChild }, StateProfileChild, ReasonNoPerson},
+	}
+	for _, tc := range failClosed {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := injectTurn("hmac:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true)
+			tc.edit(&turn)
+			got := Classify(turn)
+			if got.State != tc.state || got.Reason != tc.reason || got.Personal() {
+				t.Fatalf("Classify = %+v, want state %s reason %q (non-personal)", got, tc.state, tc.reason)
+			}
+		})
 	}
 }

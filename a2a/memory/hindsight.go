@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -38,6 +39,26 @@ const (
 // defaultRecallTypes are the memory types a recall searches when the query
 // names none: the decision bank's verbatim units.
 var defaultRecallTypes = []string{"world", "experience"}
+
+// HindsightStatusError records a non-2xx HTTP status from Hindsight so callers
+// can distinguish 404 (unprovisioned bank or already-deleted document) from
+// transport or server failures while preserving the standard error message.
+type HindsightStatusError struct {
+	Method     string
+	Path       string
+	StatusCode int
+	Body       string
+}
+
+func (e *HindsightStatusError) Error() string {
+	return fmt.Sprintf("hindsight %s %s returned %d: %s", e.Method, e.Path, e.StatusCode, e.Body)
+}
+
+// IsHindsightNotFound reports whether err represents an HTTP 404 from Hindsight.
+func IsHindsightNotFound(err error) bool {
+	var se *HindsightStatusError
+	return errors.As(err, &se) && se.StatusCode == http.StatusNotFound
+}
 
 // HindsightClient manages the kube-agents-decisions bank over Hindsight's REST API.
 type HindsightClient struct {
@@ -155,7 +176,12 @@ func (h *HindsightClient) doBankJSON(ctx context.Context, bankID, method, path s
 		return fmt.Errorf("read hindsight response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("hindsight %s %s returned %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(rawResp)))
+		return &HindsightStatusError{
+			Method:     method,
+			Path:       path,
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(rawResp)),
+		}
 	}
 	if respBody != nil && len(rawResp) > 0 {
 		if err := json.Unmarshal(rawResp, respBody); err != nil {
@@ -192,6 +218,47 @@ func (h *HindsightClient) EnsureBankID(ctx context.Context, bankID string) error
 		"retain_default_strategy": RecordStrategy,
 		"enable_observations":     false,
 		"reflect_mission":         bankReflectMission,
+	}
+	return h.doBankJSON(ctx, bankID, http.MethodPatch, "/config", map[string]any{
+		"updates": updates,
+	}, nil)
+}
+
+// EnsureBankConfig idempotently provisions bankID with mission, retain
+// strategies, and default retain strategy without altering existing banks that
+// already carry every required strategy and default.
+func (h *HindsightClient) EnsureBankConfig(ctx context.Context, bankID, mission string, strategies map[string]any, defaultStrategy string) error {
+	if strings.TrimSpace(bankID) == "" {
+		return errors.New("ensure bank config: no bank named")
+	}
+	var existing struct {
+		Config struct {
+			RetainStrategies      map[string]any `json:"retain_strategies"`
+			RetainDefaultStrategy string         `json:"retain_default_strategy"`
+		} `json:"config"`
+	}
+	if err := h.doBankJSON(ctx, bankID, http.MethodGet, "/config", nil, &existing); err == nil {
+		hasAll := existing.Config.RetainDefaultStrategy == defaultStrategy
+		if hasAll {
+			for k := range strategies {
+				if _, ok := existing.Config.RetainStrategies[k]; !ok {
+					hasAll = false
+					break
+				}
+			}
+		}
+		if hasAll {
+			return nil
+		}
+	}
+	if err := h.doBankJSON(ctx, bankID, http.MethodPut, "", map[string]any{
+		"mission": mission,
+	}, nil); err != nil {
+		return err
+	}
+	updates := map[string]any{
+		"retain_strategies":       strategies,
+		"retain_default_strategy": defaultStrategy,
 	}
 	return h.doBankJSON(ctx, bankID, http.MethodPatch, "/config", map[string]any{
 		"updates": updates,
