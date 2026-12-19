@@ -506,8 +506,10 @@ class ApplyOnlyUnderAReportThatOffersAFixTest(unittest.TestCase):
         self.assertEqual(result["text"], f"{ic.NOTHING_TO_APPLY}\n\n[User reply in thread]: {text}")
 
     def test_a_bare_apply_under_a_relayed_cron_report_is_refused(self):
-        # '' is the cron relay's row, and send_notification's.
-        self.assert_refused(*self.reply("apply", self.OFFERS, "", platform="slack"))
+        # cron-relay is the cron relay's row; '' is send_notification's.
+        for source in ("cron-relay", ""):
+            with self.subTest(source=source):
+                self.assert_refused(*self.reply("apply", self.OFFERS, source, platform="slack"))
 
     def test_an_apply_under_another_writers_report_is_refused(self):
         for source in ("a2a-schedule", "a2a-alert", "a2a-trigger"):

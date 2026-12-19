@@ -55,7 +55,7 @@ EXPECTED_WRITERS = {
     # POSTs the notification's report with {chat_id, thread_id, report} alone,
     # so its rows are ''.
     ("agents/platform/scripts/platform_mcp_server.py", "send_notification"),
-    # The cron relay's in-process write, naming no source, so ''.
+    # The cron relay's in-process write, under INCIDENT_RELAY_SOURCE (cron-relay).
     ("agents/platform/scripts/session_kv_server.py", "_store_incident_report"),
     # The store route itself (POST /v1/incidents).
     ("agents/platform/scripts/session_kv_server.py", "store_incident"),
@@ -211,13 +211,14 @@ class IncidentWritersTest(unittest.TestCase):
         spec.loader.exec_module(notifier)
         self.assertEqual(session_kv_server.INCIDENT_APPLY_SOURCES, frozenset({notifier.INCIDENT_SOURCE}))
 
-    def test_the_relays_rows_carry_no_source(self):
+    def test_the_relays_rows_are_named_cron_relay(self):
         session_kv_server.init_db()
         session_kv_server._store_incident_report("CWRITERS", "1700.relay", "a relayed report")
         with closing(sqlite3.connect(session_kv_server.SESSION_KV_DB_PATH)) as conn:
             row = conn.execute(session_kv_server.INCIDENT_REPORT_SOURCE_QUERY, ("CWRITERS", "1700.relay")).fetchone()
-        self.assertEqual(row, ("a relayed report", ""))
-        self.assertNotIn("", session_kv_server.INCIDENT_APPLY_SOURCES)
+        self.assertEqual(row, ("a relayed report", "cron-relay"))
+        self.assertEqual(session_kv_server.INCIDENT_RELAY_SOURCE, "cron-relay")
+        self.assertNotIn("cron-relay", session_kv_server.INCIDENT_APPLY_SOURCES)
 
 
 if __name__ == "__main__":

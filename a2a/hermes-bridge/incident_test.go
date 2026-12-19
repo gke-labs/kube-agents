@@ -736,7 +736,8 @@ func TestAPI_AQuestionUnderARelayedReportStillCarriesIt(t *testing.T) {
 func TestAPI_AnApplyUnderAStoredReportThatOffersNoFixIsNotActedOn(t *testing.T) {
 	const noOptions = "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n- Wait for the rollout.\n"
 	cases := map[string]struct{ source, report string }{
-		"the relay's row":            {"", incidentApplyReport},
+		"send_notification's row":    {"", incidentApplyReport},
+		"the cron relay's row":       {"cron-relay", incidentApplyReport},
 		"a scheduled report's row":   {lib.IncidentSourceSchedule, incidentApplyReport},
 		"an alert run's row":         {lib.IncidentSourceAlert, incidentApplyReport},
 		"a notifier row with no fix": {lib.IncidentSourceKanbanTriage, noOptions},

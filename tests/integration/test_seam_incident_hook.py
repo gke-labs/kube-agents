@@ -117,7 +117,7 @@ class IncidentHookSeamTest(unittest.TestCase):
         self.assertEqual(1, self._applies(thread), "one apply recorded, and the question not taken for one")
 
     def test_an_apply_under_a_report_with_no_source_is_not_acted_on(self):
-        # A row naming no source (the relay's, send_notification's) is one an
+        # A row naming no source (send_notification's) is one an
         # apply does not act on, even when its report offers options.
         thread = THREAD_ID + "-apply-unsourced"
         status, _ = http_json(

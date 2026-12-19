@@ -17223,9 +17223,9 @@ class TestIncidentApplyActsOnlyOnReportsThatOfferAFix(unittest.TestCase):
         self.assertEqual(self._applies(), 0)
 
     def test_a_report_from_any_other_source_is_refused_whatever_it_offers(self):
-        # '' is the cron relay's in-process row and send_notification's; the
+        # cron-relay is the cron relay's in-process row, '' send_notification's; the
         # a2a-* sources are the A2A gateway's posted reports.
-        for source in ("", "a2a-schedule", "a2a-alert", "a2a-trigger"):
+        for source in ("", "cron-relay", "a2a-schedule", "a2a-alert", "a2a-trigger"):
             with self.subTest(source=source):
                 self.setUp()
                 self._store(APPLY_OFFERS_REPORT, source)
@@ -17274,6 +17274,14 @@ class TestIncidentApplyActsOnlyOnReportsThatOfferAFix(unittest.TestCase):
         self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "kanban-triage"))
         self.assertEqual(self._apply().status_code, 200)
         self.assertEqual(self._applies(), 1)
+
+    def test_the_notifiers_write_keeps_the_cron_relays_row(self):
+        session_kv_server._store_incident_report("CAPPLY", self.THREAD, "a relayed cron report")
+        self.assertEqual(self._row(), ("a relayed cron report", "cron-relay"))
+        self._store(APPLY_OFFERS_REPORT, "kanban-triage")
+        self.assertEqual(self._row(), ("a relayed cron report", "cron-relay"))
+        self.assertEqual(self._apply().status_code, 409)
+        self.assertEqual(self._applies(), 0)
 
     def test_the_notifiers_write_keeps_a_row_another_writer_named(self):
         self._store("a scheduled report", "a2a-schedule")
