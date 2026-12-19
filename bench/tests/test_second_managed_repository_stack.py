@@ -556,6 +556,29 @@ def test_a_refused_read_or_write_fails_the_plant_and_the_destroy(verb):
     assert _stack(host).teardown() is False
 
 
+@pytest.mark.parametrize(
+    "raised",
+    [SystemExit(128 + signal.SIGTERM), KeyboardInterrupt(), FileNotFoundError(2, "No such file or directory", "env")],
+    ids=["sigterm", "interrupt", "missing-binary"],
+)
+def test_an_interrupted_credentials_fetch_leaves_no_directory_and_raises_as_it_was(raised):
+    seen = []
+
+    def run(argv, stdin):
+        directory = Path(argv[1].removeprefix("KUBECONFIG=")).parent
+        # As gcloud had begun to write when the call was cut short.
+        (directory / "config").write_text("apiVersion: v1\n")
+        seen.append(directory)
+        raise raised
+
+    stack = plant.Stack(_settings(), run=run, sleep=FakeClock().sleep, now=FakeClock().now)
+    with pytest.raises(type(raised)) as caught:
+        stack.kubectl("get", "configmap")
+    assert caught.value is raised
+    assert len(seen) == 1 and not seen[0].exists() and stack._kubeconfig_dir is None
+    stack.close()
+
+
 def test_a_failed_credentials_fetch_is_tried_again_and_leaves_no_directory():
     host = FakeHost(configmap=_list(OWN_ENTRY, TARGET_ENTRY), fail={"gcloud"})
     stack = _stack(host)

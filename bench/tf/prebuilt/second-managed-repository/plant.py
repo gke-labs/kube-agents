@@ -309,11 +309,17 @@ class Stack:
             kubeconfig = str(Path(kubeconfig_dir) / KUBECONFIG_FILE)
             # gcloud writes to the file KUBECONFIG names; `env` scopes it to
             # this one call, so the runner's own kubeconfig is not touched.
-            code, _, err = self.run([
-                "env", f"KUBECONFIG={kubeconfig}",
-                "gcloud", "container", "clusters", "get-credentials", self.settings.cluster,
-                "--location", self.settings.cluster_location, "--project", self.settings.project, "--quiet",
-            ], None)
+            try:
+                code, _, err = self.run([
+                    "env", f"KUBECONFIG={kubeconfig}",
+                    "gcloud", "container", "clusters", "get-credentials", self.settings.cluster,
+                    "--location", self.settings.cluster_location, "--project", self.settings.project, "--quiet",
+                ], None)
+            except BaseException:
+                # An interrupt, a SIGTERM or a missing binary: `close` knows
+                # no directory yet, so it goes here.
+                shutil.rmtree(kubeconfig_dir, ignore_errors=True)
+                raise
             if code != 0:
                 shutil.rmtree(kubeconfig_dir, ignore_errors=True)
                 raise RuntimeError(f"cannot fetch credentials for {self.settings.cluster} in {self.settings.project}: {err.strip()}")
