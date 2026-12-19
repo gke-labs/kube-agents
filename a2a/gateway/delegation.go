@@ -1103,10 +1103,11 @@ const wakeAskLabel = "You were asked:"
 // wakeAskCap bounds the request copy on a history entry (TaskRef.Request), in
 // bytes, marker included. Smaller than lib.DelegateTextCap on purpose: every
 // human turn stores one, the record holds up to taskHistoryCap entries, and
-// 16 KiB each would put a full history near the KV's message-size ceiling,
-// where 1 KiB keeps it at 50 KiB. A question longer than that is rare, and
-// the wake needs the question, not every word of it.
-const wakeAskCap = 1024
+// 16 KiB each would put a full history near the KV's 1 MiB message-size
+// ceiling, where 4000 bytes keeps 50 entries at 200 KB (~195 KiB). Matches
+// feedbackAskMax and preserves long asks with trailing output-format
+// instructions across delegation wakes.
+const wakeAskCap = 4000
 
 // wakeAskTruncatedNote follows the "…" truncateRunes leaves on an ask cut at
 // wakeAskCap.

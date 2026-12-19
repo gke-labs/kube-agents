@@ -2519,6 +2519,31 @@ func TestTheWakesAskStaysWithinItsCapAfterRunsAreBroken(t *testing.T) {
 	}
 }
 
+// TestTheWakeKeepsLongAskTrailingInstructions: prompts longer than 1 KiB
+// frequently place output-format instructions at the end; wakeAskCap must keep
+// them intact through capAsk and wakeText instead of truncating the tail.
+func TestTheWakeKeepsLongAskTrailingInstructions(t *testing.T) {
+	trailing := "Answer with one line starting VERDICT: READY or VERDICT: BLOCKED."
+	ask := strings.Repeat("Check upgrade readiness across the fleet. ", 32) + "\n" + trailing
+	if len(ask) <= 1024 || len(ask) > wakeAskCap {
+		t.Fatalf("fixture assumption broken: len(ask) = %d, want in (1024, %d]", len(ask), wakeAskCap)
+	}
+	if capped := capAsk(ask); capped != ask {
+		t.Fatalf("capAsk truncated a %d-byte ask: len=%d suffix=%q", len(ask), len(capped), capped[max(0, len(capped)-80):])
+	}
+	text := wakeText(lib.StateCompleted, "task-1", ask, nil, "cluster-a uses legacy dataplane", "", wakeSawResult, false, false)
+	got, _, ok := splitWakeAsk(text)
+	if !ok {
+		t.Fatalf("no ask block in %q", text)
+	}
+	if got != ask {
+		t.Fatalf("wakeText altered a %d-byte ask: got len=%d suffix=%q", len(ask), len(got), got[max(0, len(got)-80):])
+	}
+	if !strings.HasSuffix(got, trailing) || strings.HasSuffix(got, wakeAskTruncatedNote) {
+		t.Fatalf("trailing format instruction was lost: suffix=%q", got[max(0, len(got)-80):])
+	}
+}
+
 // TestAConsoleWakeCarriesTheResultAfterRenderStateIsLost: the console never
 // posts a deliverable, but a child's result also feeds its wake. With the
 // child's result relayed before a restart and its terminal after it, the
