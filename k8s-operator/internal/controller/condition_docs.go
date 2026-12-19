@@ -121,7 +121,7 @@ var platformAgentConditionDocs = []conditionDoc{
 	},
 	{
 		Type:    platformAgentConditionProvenancePolicy,
-		Written: "Always, on every reconcile",
+		Written: "On every reconcile of the namespace's active PlatformAgent; a parked one keeps what it had",
 		Meaning: "Whether the AgentSchedule provenance admission policy (`kube-agents-agentschedule-provenance`) and its binding are in the cluster as shipped, so only the operator can mark a schedule as migrated from Hermes cron. `True`, `ProvenancePolicyInPlace`: it holds. `False`, `ProvenancePolicyMissing`: it or its binding is gone, can't be read, or differs from what ships (the message says how); while it's `False`, migrated schedules aren't admitted (they read `ProvenancePolicyMissing`), and a run due meanwhile isn't submitted. It's read fresh on each reconcile and never carried over from the last one.",
 	},
 	{
@@ -158,6 +158,11 @@ var platformAgentConditionDocs = []conditionDoc{
 		Type:    slackConnectedConditionType,
 		Written: "While Slack is enabled on the A2A gateway and any scraped gateway pod exports `kubeagents_a2a_gateway_slack_connected` (first poll 30 seconds after operator leader election, then every five minutes); removed when Slack is disabled or after two consecutive polls with no pod exporting the gauge",
 		Meaning: "`True`, `SocketModeConnected`: the A2A gateway's Slack Socket Mode connection is up (maximum reading across reporting replicas is `1`; set on the first poll reading `1`). `False`, `ConnectionFailed`: two consecutive polls read `0` across reporting replicas (Slack `auth.test` or Socket Mode is failing); projects onto `Degraded=True` (`Reason: SlackConnectionFailed`) without changing `Ready` or `phase` so an external Slack outage does not take down the console, A2A doors, or gateway PodDisruptionBudget.",
+	},
+	{
+		Type:    chatDeliveryConditionType,
+		Written: "While any AgentSchedule in the agent's namespace posts to chat (`spec.delivery.mode` `chat`, the default), from the operator leader's chat delivery poll (first poll 30 seconds after leader election, then every five minutes); removed when none does, and while no AgentSchedule reconciler runs (schedules off, or AgentSchedules or AgentProfiles unreadable)",
+		Meaning: "Whether scheduled reports reach chat, read from each schedule's `status.recentRuns[].delivery`, which the A2A gateway reports once final. `False`, `ReportsNotDelivered`: a schedule's last two posts both failed (`post_failed`), with no post between them. It stays `False` until that schedule's next post goes through, even when the failures age out of the ten runs a schedule keeps: the AgentSchedule controller keeps that in the schedule's `status.deliveryFailing` and `status.deliveryFailingReason`. Silent, kept-local, stored-for-want-of-a-home-channel and `post_unknown` runs are no evidence either way, and only a schedule the AgentSchedule controller has accepted and isn't suspended counts. A parked second PlatformAgent is never written. The message names up to five schedules and the gateway's reason tokens, never a chat platform's error text, and the operator records a `Warning` Event when the condition turns `False`, and a `Normal` one when it leaves `False`: `ReportsDelivered` on a recovery, `ReportsUnconfirmed` when no schedule is failing but none is confirmed, and `NoChatSchedules` when it is removed because no running schedule posts to chat any more. `True`, `ReportsUnconfirmed`: none is failing, but a schedule's last five posts all have no known outcome (`post_unknown`). `True`, `ReportsDelivered`: otherwise. `kubeagents_schedule_deliveries_total` counts each delivery for alerting. It replaces the Hermes `chat-delivery-watch` job for schedules on profiles; that job keeps watching Hermes-scheduled reports until it retires.",
 	},
 	{
 		Type:    busProvisionedConditionType,

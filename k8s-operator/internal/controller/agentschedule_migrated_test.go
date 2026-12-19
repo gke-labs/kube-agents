@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"strings"
 	"testing"
 	"time"
@@ -308,6 +309,76 @@ func TestTheCapCountsAdmittedMigratedSchedules(t *testing.T) {
 	f.at(t, hourAt(2, 0))
 	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserLimitExceeded {
 		t.Fatalf("m30 with 32 ahead: Accepted = %+v, want %s", cond, agentScheduleReasonUserLimitExceeded)
+	}
+}
+
+// A user schedule whose place under the cap counted migrated schedules by the
+// provenance policy is retried, since nothing watches the policy and the
+// neighbours' own move to ProvenancePolicyMissing is a status write the
+// sibling watch doesn't follow. Kept out by 32 admitted migrated schedules, it
+// is retried; once the policy goes, the retry admits it, and it is still
+// retried, since the policy coming back would push it out again. One whose
+// neighbours are all stamped never reads the policy and isn't retried.
+func TestAScheduleCappedByMigratedNeighboursIsRetried(t *testing.T) {
+	retried := func(t *testing.T, res ctrl.Result, what string, want bool) {
+		t.Helper()
+		if got := res.RequeueAfter > 0 && res.RequeueAfter <= creatorPolicyRetry; got != want {
+			t.Fatalf("%s: RequeueAfter = %s, want retried = %t", what, res.RequeueAfter, want)
+		}
+	}
+	t.Run("migrated neighbours", func(t *testing.T) {
+		f, mk := capFixture(t)
+		for i := range 32 {
+			mk(fmt.Sprintf("m%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), migratedMut)
+		}
+		res := f.at(t, hourAt(1, 45))
+		if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserLimitExceeded {
+			t.Fatalf("with 32 migrated ahead: Accepted = %+v, want %s", cond, agentScheduleReasonUserLimitExceeded)
+		}
+		retried(t, res, "kept out by migrated neighbours", true)
+
+		deleteProvenanceBinding(t, f)
+		res = f.at(t, hourAt(1, 47))
+		if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+			t.Fatalf("policy gone: Accepted = %+v, want admitted", cond)
+		}
+		retried(t, res, "admitted while the migrated neighbours don't count", true)
+	})
+	t.Run("stamped neighbours only", func(t *testing.T) {
+		f, mk := capFixture(t)
+		for i := range 31 {
+			mk(fmt.Sprintf("u%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), nil)
+		}
+		res := f.at(t, hourAt(1, 45))
+		if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
+			t.Fatalf("Accepted = %+v, want admitted", cond)
+		}
+		retried(t, res, "no migrated neighbour", false)
+	})
+}
+
+// The same from the other side: a migrated schedule kept out by stamped
+// neighbours counted under the creator policy, which it doesn't need itself,
+// is retried, so it is admitted within the retry once that policy goes.
+func TestAMigratedScheduleCappedByStampedNeighboursIsRetried(t *testing.T) {
+	f, mk := capFixture(t)
+	for i := range 32 {
+		mk(fmt.Sprintf("u%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), nil)
+	}
+	mk("m-new", "kubeagents-system", scheduleCreated.Add(2*time.Hour), migratedMut)
+	f.key.Name = "m-new"
+	res := f.at(t, hourAt(1, 45))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonUserLimitExceeded {
+		t.Fatalf("with 32 stamped ahead: Accepted = %+v, want %s", cond, agentScheduleReasonUserLimitExceeded)
+	}
+	if res.RequeueAfter <= 0 || res.RequeueAfter > creatorPolicyRetry {
+		t.Fatalf("kept out by stamped neighbours: RequeueAfter = %s, want within %s", res.RequeueAfter, creatorPolicyRetry)
+	}
+	f.r.CreatorPolicySignalled = func() bool { return false }
+	f.at(t, hourAt(1, 47))
+	// Admitted, a migrated schedule is accepted and fires (acceptMigrated).
+	if cond := acceptedOf(t, f); cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != agentScheduleReasonValid {
+		t.Fatalf("creator policy gone: Accepted = %+v, want True/%s (admitted)", cond, agentScheduleReasonValid)
 	}
 }
 

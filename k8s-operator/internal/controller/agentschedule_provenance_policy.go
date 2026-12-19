@@ -10,6 +10,7 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -281,7 +282,10 @@ func provenancePolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissio
 
 func provenancePolicyReadFailure(kind string, err error) (provenancePolicyInForce, string, error) {
 	switch {
-	case apierrors.IsNotFound(err):
+	case apierrors.IsNotFound(err), apimeta.IsNoMatchError(err):
+		// An API server that doesn't serve the kind (Kubernetes 1.29, where
+		// the chart installs no policy) has no such object: missing, not a
+		// read to retry with backoff forever.
 		return provenancePolicyInForce{}, fmt.Sprintf("the %s %s is not in the cluster", kind, agentScheduleProvenancePolicyName), nil
 	case apierrors.IsForbidden(err):
 		return provenancePolicyInForce{}, fmt.Sprintf("the operator can't read the %s %s (its role lacks the get grant)", kind, agentScheduleProvenancePolicyName), nil

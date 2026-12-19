@@ -4,11 +4,12 @@
 // origin: user AgentSchedule that names no creator and carries the
 // migration's marks. It runs at its profile's unattended tier, as the job ran
 // on Hermes cron, while the provenance admission policy keeps the marks to
-// the operator. A job that was paused, or whose schedule was read in another
-// time zone, is created suspended and runs only once a person adopts it,
-// whatever its spec.suspend later says (the reconciler keys on the
-// annotations recording either). A person may
-// adopt one through the schedule tool's confirm to run it at their own tier.
+// the operator. A job that was paused, whose schedule was read in another
+// time zone, or whose delivery target can't be carried over, is created
+// suspended and runs only once a person adopts it, whatever its spec.suspend
+// later says (the reconciler keys on the annotations recording each). A
+// person may adopt one through the schedule tool's confirm to run it at
+// their own tier.
 //
 // A jobs.json is on the agent's own volume, which the agent can write, so
 // every field is untrusted input: nothing here runs it, a schedule is created
@@ -330,9 +331,10 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 
 	var notes []string
 	// A job is created suspended, and the reconciler admits it only once
-	// adopted, if it was paused, or if its schedule was read in another time
-	// zone: a schedule is read in UTC, so it would fire at another hour, and
-	// only adopting it can change its schedule.
+	// adopted, if it was paused, if its delivery target can't be carried
+	// over, or if its schedule was read in another time zone: a schedule is
+	// read in UTC, so it would fire at another hour, and only adopting it can
+	// change its schedule.
 	suspend := false
 	annotations := map[string]string{JobIDAnnotation: id}
 	if name := strings.TrimSpace(j.Name); name != "" {

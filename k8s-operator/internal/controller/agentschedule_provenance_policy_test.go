@@ -8,6 +8,7 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -172,5 +173,17 @@ func TestProvenancePolicyInPlaceReadsTheCluster(t *testing.T) {
 	}})
 	if _, _, err := provenancePolicyInPlace(ctx, broken, self, "kubeagents-system"); err == nil {
 		t.Fatal("a read error came back as an answer")
+	}
+}
+
+// An API server that doesn't serve ValidatingAdmissionPolicy (Kubernetes
+// 1.29, where the chart installs none) reads as the policy missing, not as a
+// read failure: a marked schedule then records ProvenancePolicyMissing
+// instead of failing its reconcile with backoff forever.
+func TestAnUnservedPolicyKindReadsAsMissing(t *testing.T) {
+	noKind := &apimeta.NoKindMatchError{GroupKind: admissionregistrationv1.SchemeGroupVersion.WithKind("ValidatingAdmissionPolicy").GroupKind(), SearchedVersions: []string{"v1"}}
+	p, why, err := provenancePolicyReadFailure("ValidatingAdmissionPolicy", noKind)
+	if err != nil || p.uid != "" || !strings.Contains(why, "not in the cluster") {
+		t.Fatalf("got (%+v, %q, %v), want missing with no error", p, why, err)
 	}
 }
