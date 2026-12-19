@@ -970,8 +970,9 @@ var gluedKeys = []string{"password", "passwd", "passphrase", "apikey", "secret",
 // short, is not taken, so the next pair, or another quoted value, stays for
 // the rules to read; nor is a quoted value, whose opening and closing quotes
 // a forward read can't tell apart, or a value on another line. The token
-// also ends at a joiner (a comma, a semicolon or an ampersand), so a pair
-// joined on after it stays for the rules; it has no other length bound, so
+// also ends at a joiner (a comma, a semicolon or an ampersand) that a key
+// and its separator follow, so a pair joined on after it stays for the
+// rules, while a value holding a joiner is still taken whole; it has no other length bound, so
 // a long word (a URL, a path) after a glued key is masked whole. It reads
 // only the run's last bytes and the token, so each run costs time linear in
 // what it reads.
@@ -993,7 +994,12 @@ func gluedKeyValueEnd(out string, bracket, end int) int {
 	}
 	j := skipBlanks(out, i+n)
 	v := j
-	for v < len(out) && !strings.ContainsRune(" \t\r\n\"'`:=\\,;&", rune(out[v])) {
+	for v < len(out) && !strings.ContainsRune(" \t\r\n\"'`:=\\", rune(out[v])) {
+		// A joiner ends the value only where a key and its separator follow
+		// it, so a value that holds a joiner is still taken whole.
+		if strings.ContainsRune(",;&", rune(out[v])) && keyAndSeparatorAt(out, v+1) {
+			break
+		}
 		v++
 	}
 	// A token cut short by a quote or a backslash may be part of another
@@ -1002,6 +1008,20 @@ func gluedKeyValueEnd(out string, bracket, end int) int {
 		return end
 	}
 	return v
+}
+
+// keyAndSeparatorAt says whether a key word (a letter or underscore, then
+// letters, digits, underscores, dots or hyphens) and a separator, after
+// blanks, start at s[i:].
+func keyAndSeparatorAt(s string, i int) bool {
+	j := i
+	if j >= len(s) || !(s[j] == '_' || (s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z')) {
+		return false
+	}
+	for j < len(s) && (s[j] == '_' || s[j] == '.' || s[j] == '-' || (s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= '0' && s[j] <= '9')) {
+		j++
+	}
+	return separatorLen(s[skipBlanks(s, j):]) > 0
 }
 
 func skipBlanks(s string, i int) int {

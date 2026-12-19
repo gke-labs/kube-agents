@@ -25,6 +25,7 @@ func TestGluedRunsAfterAMarker(t *testing.T) {
 		{"case 14: a value followed by a pair joined with a comma", "x: [redacted]]Ab12Cd34Eftoken: Hc6Yt1Wq9Ze3,user=bob", []string{"Hc6Yt1Wq9Ze3"}, []string{"user=bob"}},
 		{"case 15: a value followed by a pair joined with a semicolon", "x: [redacted]]Ab12Cd34Eftoken: Hc6Yt1Wq9Ze3;user=bob", []string{"Hc6Yt1Wq9Ze3"}, []string{"user=bob"}},
 		{"case 16: a value followed by a pair joined with an ampersand", "x: [redacted]]Ab12Cd34Eftoken=Hc6Yt1Wq9Ze3&user=bob", []string{"Hc6Yt1Wq9Ze3"}, []string{"user=bob"}},
+		{"case 17: a value that holds joiners is taken whole", "x: [redacted]]Ab12Cd34Eftoken: Ab1Xq7,cD2Wr8;eF3Ys9&gH4Zt0 rest", []string{"Ab1Xq7", "cD2Wr8", "eF3Ys9", "gH4Zt0"}, []string{" rest"}},
 		{"case 4: a quoted key after a glued key is not taken as its value", `password: [redacted]]ZqRBI1oOZS7xtoken: "password": "Zq9Xw8Vu7Ts6Rq5P"`, []string{"Zq9Xw8Vu7Ts6Rq5P", "ZqRBI1oOZS7x"}, []string{`"password"`}},
 		{"case 5: the next pair after a glued key keeps its key", "x: [redacted]]Ab12Cd34Eftoken: secret= Zq9Xw8Vu7Ts6Rq5P", []string{"Zq9Xw8Vu7Ts6Rq5P"}, []string{"secret"}},
 		{"case 6: only one token after a glued key", "x: [redacted]]Ab12Cd34Eftoken= Hc6Yt1Wq9Ze3 see the doc for details", []string{"Hc6Yt1Wq9Ze3"}, []string{"see the doc for details"}},
