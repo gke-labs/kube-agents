@@ -102,7 +102,7 @@ func TestTheTeamBindingCRDRules(t *testing.T) {
 		{"a user with a letter that is not ASCII", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "zo\u00eb@example.com" }},
 		{"one member on each backend of the list", func(b *agentv1alpha1.TeamBinding) {
 			b.Spec.Members = nil
-			for _, backend := range []string{"gchat", "slack", "discord", "a2a-google", "a2a-entra"} {
+			for _, backend := range []string{"gchat", "slack", "teams", "discord", "a2a-google", "a2a-entra"} {
 				b.Spec.Members = append(b.Spec.Members, agentv1alpha1.TeamBindingMember{Backend: backend, User: "ana"})
 			}
 		}},
@@ -261,7 +261,7 @@ func TestTheTeamBindingCRDRules(t *testing.T) {
 	}
 	// Backends the enum does not list, and a listed one in another letter
 	// case. A backend below that is added to the enum makes its case fail.
-	for _, backend := range []string{"a2a", "console", "teams", "inject", "trigger", "Slack"} {
+	for _, backend := range []string{"a2a", "console", "Teams", "inject", "trigger", "Slack"} {
 		refused = append(refused, struct {
 			name         string
 			change       func(*agentv1alpha1.TeamBinding)
