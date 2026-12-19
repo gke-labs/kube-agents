@@ -17478,6 +17478,32 @@ class TestUnfiledTriageAutoRetry(unittest.TestCase):
         arm_check_retry.assert_called_once_with(start1)
 
 
+class TestGatewayChatUrl(unittest.TestCase):
+    """The URL `_start_agent_turn` posts a session's chat turn to."""
+
+    def _chat_url(self, session_id):
+        resp = MagicMock(status=200)
+        resp.__enter__.return_value = resp
+        with patch("urllib.request.OpenerDirector.open", return_value=resp) as opened:
+            session_kv_server._start_agent_turn("http://gw", session_id, "q", {})
+        return opened.call_args[0][0].full_url
+
+    def test_the_chat_url_for_a_store_shaped_session_id_is_unchanged(self):
+        import urllib.parse
+        for session_id in (f"k8s-evt-{uuid.uuid4().hex[:8]}", "shared.session_1-a"):
+            with self.subTest(session_id=session_id):
+                self.assertEqual(urllib.parse.quote(session_id, safe=""), session_id)
+                self.assertEqual(self._chat_url(session_id), f"http://gw/api/sessions/{session_id}/chat")
+
+    def test_the_chat_url_quotes_reserved_characters_in_the_session_id(self):
+        for session_id, segment in (
+            ("a/b", "a%2Fb"), ("../x", "..%2Fx"), ("a%2Fb", "a%252Fb"),
+            ("a?b=1", "a%3Fb%3D1"), ("a#b", "a%23b"),
+        ):
+            with self.subTest(session_id=session_id):
+                self.assertEqual(self._chat_url(session_id), f"http://gw/api/sessions/{segment}/chat")
+
+
 class TestTriageGate(unittest.TestCase):
     """`POST /v1/triage-gate` and its row routes (#6572).
 
@@ -18052,6 +18078,55 @@ class TestTriageGate(unittest.TestCase):
     def test_a_request_without_a_session_is_refused(self):
         resp = self.client.post("/v1/triage-gate", json={"message": json.dumps(self._event())}, headers=self.HEADERS)
         self.assertEqual(resp.status_code, 400)
+
+    def test_a_session_id_outside_the_accepted_characters_is_refused_and_nothing_is_queued(self):
+        over_length = "k" * (session_kv_server.TRIAGE_GATE_SESSION_ID_MAX_CHARS + 1)
+        for session_id in ("k8s-evt-1/chat", "..", "k8s-evt-1%2Fchat", "k8s-evt-1?x=1", "k8s-evt-1#x", over_length):
+            with self.subTest(session_id=session_id[:40]), \
+                    patch.object(session_kv_server, "_dispatch_inject") as dispatch, \
+                    patch.object(session_kv_server, "_inject_drift") as drift:
+                for payload in (self._event(), self._drift()):
+                    resp = self._gate(payload, session_id=session_id)
+                    self.assertEqual(resp.status_code, 400)
+                    self.assertIn("session_id", resp.json()["detail"])
+                dispatch.assert_not_called()
+                drift.assert_not_called()
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.pool.starts, [])
+
+    def test_the_inject_route_refuses_a_session_id_outside_the_accepted_characters(self):
+        over_length = "k" * (session_kv_server.TRIAGE_GATE_SESSION_ID_MAX_CHARS + 1)
+        body = {"message": json.dumps(self._event())}
+        for segment in ("%2E%2E", "k8s-evt-1%3Fx%3D1", "k8s-evt-1%23x", ".hidden", "_ops", "-ops", over_length):
+            with self.subTest(segment=segment[:40]), \
+                    patch.object(session_kv_server, "_dispatch_inject") as dispatch, \
+                    patch.object(session_kv_server, "_stamp_watcher_session_origin") as stamp:
+                resp = self.client.post(f"/sessions/{segment}/inject", json=body)
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn("session_id", resp.json()["detail"])
+                dispatch.assert_not_called()
+                stamp.assert_not_called()
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.pool.starts, [])
+
+    def test_an_over_length_session_id_is_refused_with_the_length_bound_named(self):
+        # An id of accepted characters refused for its length is told the bound, not only the characters.
+        limit = session_kv_server.TRIAGE_GATE_SESSION_ID_MAX_CHARS
+        over_length = "k" * (limit + 1)
+        gate = self._gate(self._event(), session_id=over_length)
+        inject = self.client.post(f"/sessions/{over_length}/inject", json={"message": json.dumps(self._event())})
+        for resp in (gate, inject):
+            self.assertEqual(resp.status_code, 400)
+            self.assertIn(f"at most {limit} characters", resp.json()["detail"])
+        self.assertEqual(self.posts, [])
+
+    def test_a_watcher_shaped_session_id_is_accepted(self):
+        for session_id in (f"k8s-evt-{uuid.uuid4().hex[:8]}", "shared.session_1-a"):
+            with self.subTest(session_id=session_id):
+                self.assertTrue(session_kv_server.INJECT_SESSION_ID_RE.fullmatch(session_id))
+                resp = self._gate(self._event(), session_id=session_id)
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.json()["session_id"], session_id)
 
     # -- /started and /legacy -----------------------------------------------------
 

@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -5571,10 +5572,14 @@ def _stall_agent_query(payload: Dict[str, Any]) -> str:
 
 
 def _start_agent_turn(api_url: str, session_id: str, query: str, headers: Dict[str, str]) -> _GatewayAttempt:
-    """Post the agent query request to execute the diagnostic reasoning loop."""
+    """Post the agent query request to execute the diagnostic reasoning loop.
+
+    The session id is quoted as one path segment; an id of the shape the store
+    issues has no character the quoting changes.
+    """
     try:
         req = urllib.request.Request(
-            f"{api_url}/api/sessions/{session_id}/chat",
+            f"{api_url}/api/sessions/{urllib.parse.quote(session_id, safe='')}/chat",
             data=json.dumps({"message": query}).encode("utf-8"),
             headers=headers,
             method="POST"
@@ -9021,6 +9026,24 @@ TRIAGE_GATE_SWEEP_SECONDS = 30
 # A task id is the gateway's run id; this bounds what is stored for it.
 TRIAGE_TASK_ID_MAX_CHARS = 200
 TRIAGE_GATE_SESSION_ID_MAX_CHARS = 200
+# The shape of a session id the gate and the inject route accept: what
+# `create_session` issues (`k8s-evt-<hex>`) and what the event watcher sends,
+# including an operator-set shared-mode id (its `sessionIDPattern`, which
+# matches this one): letters, digits, dot, underscore and hyphen, starting
+# with a letter or digit.
+INJECT_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _refuse_unshaped_session_id(session_id: str) -> None:
+    """Refuse, with a 400, a session id outside `INJECT_SESSION_ID_RE` or over the length bound."""
+    if len(session_id) > TRIAGE_GATE_SESSION_ID_MAX_CHARS or not INJECT_SESSION_ID_RE.fullmatch(session_id):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "session_id must be letters, digits, '.', '_' or '-', "
+                f"starting with a letter or digit, and at most {TRIAGE_GATE_SESSION_ID_MAX_CHARS} characters"
+            ),
+        )
 
 
 def _parse_inject_body(request_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -9592,8 +9615,9 @@ def triage_gate(
     if WATCHER_FEATURE_SUBMIT_TRIAGE not in features:
         raise HTTPException(status_code=400, detail=f"X-Watcher-Features must list {WATCHER_FEATURE_SUBMIT_TRIAGE}")
     session_id = request_data.get("session_id")
-    if not isinstance(session_id, str) or not session_id or len(session_id) > TRIAGE_GATE_SESSION_ID_MAX_CHARS:
+    if not isinstance(session_id, str) or not session_id:
         raise HTTPException(status_code=400, detail="session_id is required")
+    _refuse_unshaped_session_id(session_id)
     payload = _parse_inject_body(request_data)
     kind = payload.get("kind")
     if kind not in (INJECT_KIND_EVENT, INJECT_KIND_DRIFT):
@@ -9720,6 +9744,7 @@ def inject_message(
     would render a drifted ConfigMap as a Pod alert that names an object nobody
     touched.
     """
+    _refuse_unshaped_session_id(session_id)
     raw_message = request_data.get("message", "")
     if not raw_message:
         raise HTTPException(status_code=400, detail="message field is required")
