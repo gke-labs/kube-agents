@@ -330,7 +330,11 @@ RUN cd /opt/kube-agents/scripts/fleet-audit \
 # Run as a script task it prints [SILENT] when it has nothing to say, and
 # KA_PARAM_DRY_RUN makes a run change nothing. tests/test_worker_findings_nudge_script.py holds this list to
 # the script's import closure; the RUN fails the build if one no longer
-# imports from here alone.
+# imports from here alone. The image's copy names its interpreter by absolute
+# path, as the helpers' sa_role_watch.py does below: the worker execs the entry
+# with its own PATH, which a profile's spec.tools puts tools images' bin/
+# directories ahead of, so `env python3` would run the first python3 there
+# (#9877). The source keeps its env line for the platform agent's Hermes job.
 RUN mkdir -p /opt/kube-agents/scripts/findings-nudge
 COPY --chmod=0755 agents/platform/scripts/findings_nudge.py /opt/kube-agents/scripts/findings-nudge/
 COPY --chmod=0644 agents/platform/scripts/findings_nudge_card.py \
@@ -343,7 +347,9 @@ COPY --chmod=0644 agents/platform/scripts/findings_nudge_card.py \
      agents/platform/scripts/slack_status.py \
      /opt/kube-agents/scripts/findings-nudge/
 RUN cd /opt/kube-agents/scripts/findings-nudge \
-    && test -x findings_nudge.py \
+    && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' findings_nudge.py \
+    && test "$(head -n 1 findings_nudge.py)" = '#!/usr/bin/python3 -sE' \
+    && test "$(stat -c '%U %a' findings_nudge.py)" = 'root 755' \
     && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path[:0] = ['.']; import findings_nudge" \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/findings-nudge && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path[:0] = [\".\"]; import findings_nudge"'
 # A helper script's client for its delegate socket
