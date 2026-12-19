@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 
@@ -90,7 +91,11 @@ func memoryDreamParameters(agent *agentv1alpha1.PlatformAgent) map[string]string
 	}
 	params := map[string]string{}
 	if v := last[memoryDreamIntervalHoursEnv]; v != nil && v.ValueFrom == nil {
-		if hours, err := strconv.Atoi(strings.TrimSpace(v.Value)); err == nil {
+		// Atoi saturates a whole number outside the int range and reports
+		// ErrRange; the sweep's Python int reads it whole and clamps it, so the
+		// saturated value, clamped, is the sweep's answer too.
+		hours, err := strconv.Atoi(strings.TrimSpace(v.Value))
+		if err == nil || errors.Is(err, strconv.ErrRange) {
 			params[memoryDreamIntervalHoursParameter] = strconv.Itoa(min(max(hours, memoryDreamMinIntervalHours), memoryDreamMaxIntervalHours))
 		}
 	}

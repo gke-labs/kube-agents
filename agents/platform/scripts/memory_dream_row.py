@@ -71,6 +71,11 @@ MAX_INTERVAL_HOURS = 168
 HERMES_REPOS_PER_TICK = 1
 HERMES_TICKS_PER_RUN = 6
 MAX_REPOS_PER_RUN = HERMES_REPOS_PER_TICK * HERMES_TICKS_PER_RUN
+# A run starts a little before or after the hour each time (scheduling, image pull, container
+# start), and the due rule compares exact seconds, so without slack a repository due on the hour
+# would slip a whole run. The sweep's own slack is its 10-minute tick; the row allows the same.
+HERMES_TICK_SECONDS = 600
+DUE_GRACE_SECONDS = HERMES_TICK_SECONDS
 
 SILENT = "[SILENT]"
 LOG_PREFIX = "memory_dream_row"
@@ -122,7 +127,7 @@ def decide(previous: dict | None, repos: list[str], now: float, interval: int) -
         if isinstance(last, (int, float)) and not isinstance(last, bool) and math.isfinite(last):
             kept[repo] = {STATE_LAST_DREAM_AT: int(last)}
             # A time ahead of now (clock skew) is not yet due, as the sweep reads it.
-            if now - last >= interval:
+            if now - last >= interval - DUE_GRACE_SECONDS:
                 due.append((1, float(last), index, repo))
         else:
             due.append((0, 0.0, index, repo))

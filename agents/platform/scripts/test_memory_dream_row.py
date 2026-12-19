@@ -41,6 +41,19 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(chosen, ["acme/b", "acme/a"], "oldest first; one inside the interval waits")
         self.assertEqual(state["repos"]["acme/c"]["last_dream_at"], int(now - 60), "an unchosen one keeps its time")
 
+    def test_a_run_that_starts_a_little_early_still_takes_a_repository_due_this_hour(self):
+        # The hourly pod reaches its clock a few seconds either side of the hour; the due rule
+        # allows one sweep tick of slack, so a repository due on the hour doesn't slip a run.
+        now = NOW.timestamp()
+        for early in (1, 30, row.DUE_GRACE_SECONDS):
+            with self.subTest(early=early):
+                previous = {"v": 1, "repos": {"acme/a": {"last_dream_at": now - DAY + early}}}
+                chosen, _ = row.decide(previous, ["acme/a"], now, DAY)
+                self.assertEqual(chosen, ["acme/a"])
+        previous = {"v": 1, "repos": {"acme/a": {"last_dream_at": now - DAY + row.DUE_GRACE_SECONDS + 1}}}
+        self.assertEqual(row.decide(previous, ["acme/a"], now, DAY)[0], [], "more than a tick early waits")
+        self.assertEqual(row.DUE_GRACE_SECONDS, 600, "the sweep's 10-minute tick")
+
     def test_nothing_is_due_inside_the_interval(self):
         now = NOW.timestamp()
         previous = {"v": 1, "repos": {"acme/a": {"last_dream_at": now - 60}}}
