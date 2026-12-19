@@ -968,7 +968,8 @@ func slackWithNote(blocks []map[string]any, note map[string]any) []map[string]an
 // DM (slack:dm/<channel>) draws none, errNoConfirmControl: the control
 // would post at the top level, and a press there binds to the thread the
 // control roots (slackClickConversation), a conversation with no offer,
-// so every press would be refused.
+// so every press would be refused. The gateway then shows the summary as a
+// line saying it can't be confirmed here (postOfferControl).
 func (s *SlackAdapter) PostConfirm(conversation string, c ConfirmControl) (string, error) {
 	channel, threadTS, ok := slackChannelThread(conversation)
 	if !ok {

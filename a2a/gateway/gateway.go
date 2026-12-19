@@ -592,8 +592,8 @@ type Gateway struct {
 	// consoleReplies takes an admitted console turn's reply subject
 	// (SetConsoleReplySink); nil sends console output to .out alone.
 	consoleReplies ConsoleReplySink
-	log             *slog.Logger
-	spawner         spawner // nil until SpawnSessions arms (W4)
+	log            *slog.Logger
+	spawner        spawner // nil until SpawnSessions arms (W4)
 	// usage reads what "/feedback summary" prints (feedback_summary.go);
 	// nil where the gateway has no cluster credentials, and the command then
 	// answers that the summary is unavailable.
@@ -2069,7 +2069,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// switch reads it as in flight.
 	g.expireCardStop(ctx, rec, authority)
 
-	// A typed "confirm" on Discord, which draws no Confirm control, is the
+	// A typed "confirm" on Discord, which draws no Confirm button, is the
 	// confirm of the conversation's live offer, read before any other text
 	// rule (confirm_control.go); admitConfirm below holds it to the offer.
 	typedConfirm(rec, &msg, backend, time.Now().UTC())
@@ -3090,7 +3090,7 @@ func (g *Gateway) baseConversationState() ConversationState {
 // so neither can drift from the other.
 func (g *Gateway) probeRecord(ctx context.Context, rec *SessionRecord, taskID string, state ConversationState) (ConversationState, error) {
 	state.ContextID = rec.ContextID
-	if rec.Offer.live(time.Now()) {
+	if rec.Offer.live(time.Now()) && rec.Offer.SummaryPosted {
 		state.OfferID = rec.Offer.ID
 	}
 	active := rec.ActiveTask

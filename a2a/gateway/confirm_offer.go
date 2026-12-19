@@ -8,8 +8,9 @@ package gateway
 // `[confirm: <one-line summary>]` leaves an offer on the conversation's
 // record (ConfirmOffer), with an id the gateway minted, and the marker line
 // is taken out of the posted reply. A confirm is admitted only when it names
-// that offer by id, the offer is unused and unexpired, and the presser is a
-// requester of the thread (mayConfirm); the offer is spent, and the record
+// that offer by id, its whole summary has been posted in the conversation
+// (ConfirmOffer.SummaryPosted), the offer is unused and unexpired, and the
+// presser is a requester of the thread (mayConfirm); the offer is spent, and the record
 // written, before the confirm's turn is submitted, so a second press of the
 // same offer confirms nothing.
 //
@@ -20,7 +21,8 @@ package gateway
 // own final reply does.
 //
 // Slack, Google Chat and Teams draw a Confirm control under the reply that
-// made the offer, and Discord reads a typed "confirm" (confirm_control.go);
+// made the offer, and Discord posts the summary and reads a typed "confirm"
+// (confirm_control.go);
 // no persona writes the marker yet, so nothing a person uses changes. The
 // console's confirm frame (chat.console.<token>.confirm) keeps its path and
 // is not held to an offer (#8812 removes it); the inject door's confirm names its
@@ -88,11 +90,20 @@ type ConfirmOffer struct {
 	Expires    time.Time       `json:"expires"`
 	Used       bool            `json:"used,omitempty"`
 	UsedBy     string          `json:"usedBy,omitempty"`
-	// ControlMessageID is the message the backend drew the offer's Confirm
-	// control on (postOfferControl), edited when the offer is spent or
-	// replaced so the control stops inviting presses (closeOfferControl);
-	// empty where the backend draws none (Discord types its confirm).
+	// ControlMessageID is the message the backend posted the offer's
+	// summary on (postOfferControl), with its Confirm control where it
+	// draws one, edited when the offer is spent or replaced so it stops
+	// inviting presses (closeOfferControl); empty where nothing was posted
+	// or nothing is edited (the inject door).
 	ControlMessageID string `json:"controlMessageId,omitempty"`
+	// SummaryPosted is set once the offer's whole summary has been posted
+	// in its conversation, with the line saying how to confirm it there
+	// (postOfferControl). The summary is model text nothing checks against
+	// the change, the marker line is taken out of the reply and a button's
+	// label is cut, so until it is set no confirm of the offer is admitted
+	// (confirmRefusal), on any backend or door. A record written before the
+	// field existed decodes without it, and its offer can't be confirmed.
+	SummaryPosted bool `json:"summaryPosted,omitempty"`
 }
 
 // live reports whether the offer can still be confirmed at now: unused and
@@ -250,8 +261,8 @@ func mayConfirm(offer *ConfirmOffer, author TaskRequester) bool {
 
 // confirmRefusal says why msg, a confirm from presser, may not spend rec's
 // offer at now, and "" when it may: the record holds an offer, the press
-// names it, it is unused and unexpired, and the presser may confirm
-// (mayConfirm). The reason is for the log alone; the presser is told
+// names it, its summary was posted in the conversation (SummaryPosted), it
+// is unused and unexpired, and the presser may confirm (mayConfirm). The reason is for the log alone; the presser is told
 // noticeConfirmRefused whichever it is.
 func confirmRefusal(rec *SessionRecord, msg InboundMessage, presser TaskRequester, now time.Time) string {
 	offer := rec.Offer
@@ -262,6 +273,8 @@ func confirmRefusal(rec *SessionRecord, msg InboundMessage, presser TaskRequeste
 		return "no offer on this conversation"
 	case offer.ID != msg.OfferID:
 		return "not this conversation's offer"
+	case !offer.SummaryPosted:
+		return "the offer's summary was never posted here"
 	case offer.Used:
 		return "offer already used"
 	case !now.Before(offer.Expires):
@@ -274,7 +287,8 @@ func confirmRefusal(rec *SessionRecord, msg InboundMessage, presser TaskRequeste
 
 // admitConfirm holds a confirm (IntentConfirm, from any backend but the
 // console's frame) to its offer, and reports whether its turn may go on: the
-// press names rec's offer, which is unused and unexpired, and the presser is
+// press names rec's offer, whose whole summary was posted in the
+// conversation, which is unused and unexpired, and the presser is
 // one of the people who asked for the turn that made it (confirmRefusal).
 // It only checks: admitted, the turn carries the offer's id
 // (InboundMessage.confirmOffer) and asks for the offer's summary, whatever

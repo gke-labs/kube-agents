@@ -4,12 +4,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/bwmarrin/discordgo"
 )
 
 // fakeConfirm is one Confirm control the fake drew (PostConfirm).
@@ -20,14 +25,24 @@ type fakeConfirm struct {
 }
 
 // PostConfirm draws c when the fake is set to draw Confirm controls
-// (drawsConfirm), as a message of its own with an id of its own; otherwise
-// it draws none, as Discord's adapter has no PostConfirm.
+// (drawsConfirm), as a message of its own with an id of its own; otherwise,
+// on a discord: conversation, it posts the summary as Discord's adapter does
+// (confirmTypedText), and anywhere else it draws none. With failConfirm set
+// the post fails.
 func (a *fakeAdapter) PostConfirm(conversation string, c ConfirmControl) (string, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	if a.failConfirm {
+		a.mu.Unlock()
+		return "", errors.New("fake confirm post failure")
+	}
 	if !a.drawsConfirm {
+		a.mu.Unlock()
+		if backendPrefix(conversation) == discordBackend {
+			return a.Post(conversation, confirmTypedText(c.Summary))
+		}
 		return "", errNoConfirmControl
 	}
+	defer a.mu.Unlock()
 	a.nextID++
 	id := fmt.Sprintf("confirm-%d", a.nextID)
 	a.confirms = append(a.confirms, fakeConfirm{conversation, id, c})
@@ -722,4 +737,245 @@ func TestConfirmControl_TeamsClosingEditRemovesTheButton(t *testing.T) {
 	if !shown {
 		t.Errorf("the closed line shows no summary: %q", texts)
 	}
+}
+
+// wholeSummary is hostileSummary, far past confirmLabelMax, with a markdown
+// link, a Discord spoiler and a heading mark added: what an injected
+// summary might use to hide part of itself or point elsewhere. A summary
+// the marker gives never holds a bracket (offerSummaryWellFormed), but a
+// backend's summary message escapes one all the same.
+const wholeSummary = hostileSummary + " [see](https://evil.example/y) ||hidden part|| # then the real change"
+
+// assertSummaryShownWhole fails unless shown carries lead and the whole of
+// wholeSummary as confirmSummaryText escapes it, its last words included,
+// and nothing hostileSummary would ping, format or link with, nor a
+// bracket or a spoiler bar.
+func assertSummaryShownWhole(t *testing.T, what, shown, lead string) {
+	t.Helper()
+	if utf8.RuneCountInString(wholeSummary) <= confirmLabelMax {
+		t.Fatal("the summary fits a label; the test is moot")
+	}
+	if want := lead + confirmSummaryText(wholeSummary); !strings.Contains(shown, want) {
+		t.Errorf("%s %q does not show %q whole", what, shown, want)
+	}
+	if !strings.Contains(shown, "then the real change") {
+		t.Errorf("%s %q lost the summary's end", what, shown)
+	}
+	assertConfirmEscaped(t, what, shown, 0)
+	for _, bad := range []string{"[", "]", "|"} {
+		if strings.Contains(shown, bad) {
+			t.Errorf("%s %q holds %q", what, shown, bad)
+		}
+	}
+}
+
+// discordRoundTrip answers every Discord API call as a posted message with
+// id 777, and records each request's path and JSON body.
+type discordRoundTrip struct {
+	mu     sync.Mutex
+	paths  []string
+	bodies []map[string]any
+}
+
+func (d *discordRoundTrip) RoundTrip(req *http.Request) (*http.Response, error) {
+	var body map[string]any
+	if req.Body != nil {
+		_ = json.NewDecoder(req.Body).Decode(&body)
+	}
+	d.mu.Lock()
+	d.paths = append(d.paths, req.URL.Path)
+	d.bodies = append(d.bodies, body)
+	d.mu.Unlock()
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
+		Body: io.NopCloser(strings.NewReader(`{"id":"777","channel_id":"C9"}`)), Request: req}, nil
+}
+
+// On every backend the summary message shows the summary whole, past the
+// label's cut, and inert, with the line that says how to confirm it
+// there: press Confirm on Slack, Google Chat and Teams, type "confirm" on
+// Discord, name the offer's id on the inject door; and where no summary
+// message is posted, that the offer can't be confirmed here.
+func TestConfirmControl_TheWholeSummaryIsShownInertOnEachBackend(t *testing.T) {
+	c := ConfirmControl{Offer: "abc123", Summary: wholeSummary}
+
+	t.Run("slack", func(t *testing.T) {
+		api := &fakeSlackAPI{}
+		if _, err := newTestSlackAdapter(api).PostConfirm("slack:C1/40.0", c); err != nil {
+			t.Fatal(err)
+		}
+		api.mu.Lock()
+		posted := api.posted[0]
+		api.mu.Unlock()
+		assertSummaryShownWhole(t, "notification text", posted.text, confirmControlLead)
+		raw, _ := json.Marshal(slackConfirmBlocks(c))
+		var blocks []struct {
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		}
+		if err := json.Unmarshal(raw, &blocks); err != nil || len(blocks) == 0 {
+			t.Fatalf("blocks %s (%v)", raw, err)
+		}
+		assertSummaryShownWhole(t, "section", blocks[0].Text.Text, confirmControlLead)
+	})
+
+	t.Run("gchat", func(t *testing.T) {
+		f := newFakeChatRelay(t)
+		f.responses["spaces.messages/create"] = map[string]any{"name": "spaces/S1/messages/C1"}
+		if _, err := newTestGchatAdapterWithRelay(t, f).PostConfirm("gchat:spaces/S1/threads/T1", c); err != nil {
+			t.Fatal(err)
+		}
+		text, label, _, _, _ := confirmButton(t, f.call(0))
+		assertSummaryShownWhole(t, "text", text, confirmControlLead)
+		assertConfirmEscaped(t, "label", label, confirmLabelMax)
+	})
+
+	t.Run("teams", func(t *testing.T) {
+		relay := newFakeTeamsRelay(t, nil)
+		a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+		if _, err := a.PostConfirm("teams:"+testTeamsChannel, c); err != nil {
+			t.Fatal(err)
+		}
+		relay.mu.Lock()
+		texts := jsonStrings(relay.apiCall[0]["payload"])
+		relay.mu.Unlock()
+		// The card's body shows the summary whole; the activity's preview
+		// line, which notifications show, may be cut, and is escaped too.
+		shown := ""
+		for _, text := range texts {
+			if strings.Contains(text, "then more") {
+				assertConfirmEscaped(t, "card text", text, 0)
+				if len(text) > len(shown) {
+					shown = text
+				}
+			}
+		}
+		assertSummaryShownWhole(t, "card body", shown, confirmControlLead)
+	})
+
+	t.Run("discord", func(t *testing.T) {
+		s, err := discordgo.New("Bot test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt := &discordRoundTrip{}
+		s.Client = &http.Client{Transport: rt}
+		id, err := (&DiscordAdapter{s: s}).PostConfirm("discord:g1/C9", c)
+		if err != nil || id != "777" {
+			t.Fatalf("post: %q %v", id, err)
+		}
+		rt.mu.Lock()
+		defer rt.mu.Unlock()
+		if len(rt.paths) != 1 || !strings.Contains(rt.paths[0], "/channels/C9/messages") {
+			t.Fatalf("calls %v, want one post in the channel", rt.paths)
+		}
+		content, _ := rt.bodies[0]["content"].(string)
+		assertSummaryShownWhole(t, "message", content, confirmTypedLead)
+	})
+
+	t.Run("inject", func(t *testing.T) {
+		a, err := NewInjectAdapter("127.0.0.1:0", injectTestToken, injectTestGrace, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.PostConfirm("inject:c1", c); err != nil {
+			t.Fatal(err)
+		}
+		a.mu.Lock()
+		entries := append([]InjectEntry(nil), a.conversations["inject:c1"].entries...)
+		a.mu.Unlock()
+		if len(entries) != 1 || entries[0].Kind != InjectEntryOffer || entries[0].OfferID != "abc123" {
+			t.Fatalf("entries %+v, want the one offer entry naming the offer", entries)
+		}
+		assertSummaryShownWhole(t, "offer entry", entries[0].Text, confirmInjectLead)
+	})
+
+	t.Run("not confirmable here", func(t *testing.T) {
+		assertSummaryShownWhole(t, "line", confirmNotHereText(wholeSummary), confirmNotHereLead)
+	})
+}
+
+// offerReply is a reply that offers wholeSummary's well-formed part, past
+// the label's cut.
+const offerReply = "Here is the change.\n\n[confirm: " + hostileSummary + "]"
+
+// A failed summary post leaves the offer unconfirmable, on every backend
+// that draws a control: a press of it is refused and starts nothing. So
+// does Discord's typed confirm of an offer whose summary did not post.
+func TestConfirmControl_AFailedSummaryPostLeavesTheOfferUnconfirmable(t *testing.T) {
+	t.Parallel()
+	for _, b := range confirmBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			t.Parallel()
+			r := controlRig(t, b)
+			r.adapter.mu.Lock()
+			r.adapter.failConfirm = true
+			r.adapter.mu.Unlock()
+			offer := askAndComplete(t, r, b, 1, offerReply).Offer
+			if offer == nil {
+				t.Fatal("no offer")
+			}
+			rec := waitForRecord(t, r, b.conv, "the offer", func(rec *SessionRecord) bool { return rec.Offer != nil })
+			if rec.Offer.SummaryPosted || rec.Offer.ControlMessageID != "" {
+				t.Fatalf("offer %+v marked posted after a failed post", rec.Offer)
+			}
+			refusedPress(t, r, b, b.requester, b.msgID(10), offer.ID, 1, 1)
+		})
+	}
+	t.Run("discord", func(t *testing.T) {
+		t.Parallel()
+		r := startRig(t)
+		r.adapter.mu.Lock()
+		r.adapter.failConfirm = true
+		r.adapter.mu.Unlock()
+		conv := "discord:typed-confirm/failed"
+		if rec := offerFrom(t, r, conv, "m-1", offerReply, 1); rec.Offer == nil || rec.Offer.SummaryPosted {
+			t.Fatalf("offer %+v, want one not marked posted", rec.Offer)
+		}
+		refusedConfirm(t, r, InboundMessage{Conversation: conv, Kind: "dm", AuthorID: "1001", MessageID: "m-2", Text: "confirm"}, 1, 1)
+	})
+}
+
+// A backend that posts no summary message and has no typed confirm (a
+// thread-less Slack DM, Teams with cards off) is shown the summary whole as
+// a line saying it can't be confirmed here, and a confirm naming the offer
+// is refused.
+func TestConfirmControl_ABackendWithNoControlShowsTheSummaryAndRefusesTheConfirm(t *testing.T) {
+	t.Parallel()
+	for _, b := range []confirmBackend{confirmBackends()[0], confirmBackends()[2]} {
+		t.Run(b.name, func(t *testing.T) {
+			t.Parallel()
+			r := startRigOnBackend(t, b.backend, nil, b.cfg(t))
+			offer := askAndComplete(t, r, b, 1, offerReply).Offer
+			if offer == nil {
+				t.Fatal("no offer")
+			}
+			waitFor(t, "the summary shown", postedContaining(r, confirmNotHereText(hostileSummary)))
+			rec := waitForRecord(t, r, b.conv, "the offer", func(rec *SessionRecord) bool { return rec.Offer != nil })
+			if rec.Offer.SummaryPosted {
+				t.Fatalf("offer %+v marked confirmable where it can't be", rec.Offer)
+			}
+			refusedPress(t, r, b, b.requester, b.msgID(10), offer.ID, 1, 1)
+		})
+	}
+}
+
+// On Discord the reply that offers posts the summary message, its how-to
+// line saying to type "confirm", before the typed confirm is admitted.
+func TestConfirmControl_DiscordPostsTheSummaryBeforeATypedConfirm(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	conv := "discord:typed-confirm/shown"
+	rec := offerFrom(t, r, conv, "m-1", offerReply, 1)
+	if rec.Offer == nil || !rec.Offer.SummaryPosted || rec.Offer.ControlMessageID == "" {
+		t.Fatalf("offer %+v, want it marked posted with its message", rec.Offer)
+	}
+	waitFor(t, "the summary message", postedContaining(r, confirmTypedText(hostileSummary)))
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "dm", AuthorID: "1001", MessageID: "m-2", Text: "confirm"}
+	confirmed := nextTask(t, r, "platform", 2)
+	waitForRecord(t, r, conv, "the confirmed entry", func(rec *SessionRecord) bool {
+		ref, ok := rec.TaskRefFor(confirmed.TaskID)
+		return ok && ref.ChangeRequested
+	})
+	waitFor(t, "the summary message closed", func() bool { return r.adapter.editedTo(rec.Offer.ControlMessageID, confirmClosedConfirmed) })
 }

@@ -891,9 +891,11 @@ type ConversationState struct {
 	// can find that state without a turn.
 	ContextID string
 	// OfferID is the id of the conversation's live confirm offer
-	// (SessionRecord.Offer): "" when there is none, or the newest has been
-	// used or has expired. Only the inject door's read route carries it,
-	// for an eval's confirm to name (injectRequest.OfferID).
+	// (SessionRecord.Offer): "" when there is none, the newest has been
+	// used or has expired, or its summary was never posted
+	// (ConfirmOffer.SummaryPosted), so no confirm of it would be
+	// admitted. Only the inject door's read route carries it, for an eval's
+	// confirm to name (injectRequest.OfferID).
 	OfferID string
 	// TaskID is the task this read describes: the one the caller named,
 	// else the record's active task. Active is whether the record holds
