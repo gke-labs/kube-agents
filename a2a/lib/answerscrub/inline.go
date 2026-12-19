@@ -875,14 +875,16 @@ func scrubMarkerTails(s string) string {
 // Where a token-shaped run of letters and digits is glued onto that "]",
 // the marker takes the "]" and the run, and any further "]" and run glued
 // on after it. Then it settles the text: with a run gone, ScrubInline can
-// read words or punctuation the run had hidden, and one scrub pass can
-// leave a value a second pass takes, so it runs ScrubInline and the step
-// again until neither changes anything, at most markerBracketRounds times.
-// A caller that passes Scrub's output gets ScrubInline, with no seen set,
-// on the later rounds; the seen values are masked by then.
-// Its output is then a fixed point of ScrubInline followed by this step,
-// the gateway's pass over a child's result (#9807), so a record sealed over
-// an executor's output survives that pass (#9847).
+// read words or punctuation the run had hidden, the separator step can read
+// a pair it moved, and one scrub pass can leave a value a second pass takes,
+// so it runs ScrubInline, ScrubKeySeparatorForms and the step again until
+// nothing changes, at most markerBracketRounds times. A caller that passes
+// Scrub's output gets ScrubInline, with no seen set, on the later rounds;
+// the seen values are masked by then.
+// Its output is then a fixed point of the whole chain after a last scrub
+// (ScrubInline, ScrubKeySeparatorForms, this step), which both executors and
+// the gateway's pass over a child's result (#9807) run, so a record sealed
+// over an executor's output survives that pass (#9847).
 //
 // It is a step for a text that is not scrubbed again: a caller that scrubs
 // a text, changes it and scrubs it again calls the step after its last
@@ -891,7 +893,7 @@ func scrubMarkerTails(s string) string {
 func ScrubMarkerBracketRuns(out string) string {
 	out = scrubMarkerBracketRunsOnce(out)
 	for range markerBracketRounds {
-		next := scrubMarkerBracketRunsOnce(ScrubInline(out))
+		next := scrubMarkerBracketRunsOnce(ScrubKeySeparatorForms(ScrubInline(out)))
 		if next == out {
 			break
 		}

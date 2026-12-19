@@ -48,6 +48,12 @@ func fixedPointCorpus(seed uint64, n int) []string {
 		func() string { return "--" + key() + "=" + tok() },
 		func() string { return tok() + "]" + tok() },
 		func() string { return punct() + marker() + punct() + tok() + punct() },
+		// The two separator forms the separator step reads, alone and next to
+		// a marker with a run glued onto its "]".
+		func() string { return "`" + key() + "`: " + tok() },
+		func() string { return key() + pick(" -> ", " => ", " → ") + tok() },
+		func() string { return "`" + key() + "`: " + marker() + "]" + tok() },
+		func() string { return key() + pick(" -> ", " => ") + punct() + marker() + "]" + tok() },
 	}
 	seps := []string{" ", " ", "\n", ", ", "&", "\t", ""}
 	out := make([]string, 0, n)
@@ -62,18 +68,24 @@ func fixedPointCorpus(seed uint64, n int) []string {
 	return out
 }
 
-// gatewayScrub is the gateway's pass over a child's result (#9807).
-func gatewayScrub(s string) string { return ScrubMarkerBracketRuns(ScrubInline(s)) }
+// gatewayScrub is the gateway's pass over a child's result (#9807): the
+// whole chain after a last scrub.
+func gatewayScrub(s string) string {
+	return ScrubMarkerBracketRuns(ScrubKeySeparatorForms(ScrubInline(s)))
+}
 
-// executorScrub is what an executor publishes, with no seen values.
-func executorScrub(s string) string { return ScrubMarkerBracketRuns(Scrub(s, nil)) }
+// executorScrub is what an executor publishes, with no seen values: the
+// same chain after Scrub.
+func executorScrub(s string) string {
+	return ScrubMarkerBracketRuns(ScrubKeySeparatorForms(Scrub(s, nil)))
+}
 
 // bracketStepRounds counts the rounds ScrubMarkerBracketRuns takes to settle
 // out, up to limit.
 func bracketStepRounds(out string, limit int) int {
 	out = scrubMarkerBracketRunsOnce(out)
 	for n := 1; n <= limit; n++ {
-		next := scrubMarkerBracketRunsOnce(ScrubInline(out))
+		next := scrubMarkerBracketRunsOnce(ScrubKeySeparatorForms(ScrubInline(out)))
 		if next == out {
 			return n
 		}
@@ -101,7 +113,7 @@ func TestTheBracketStepSettles(t *testing.T) {
 		if twice := gatewayScrub(once); twice != once {
 			t.Errorf("text %d: the gateway's pass is not a fixed point:\n  once %q\n twice %q", i, once, twice)
 		}
-		for _, in := range []string{Scrub(x, nil), ScrubInline(x)} {
+		for _, in := range []string{ScrubKeySeparatorForms(Scrub(x, nil)), ScrubKeySeparatorForms(ScrubInline(x))} {
 			n := bracketStepRounds(in, markerBracketRounds)
 			if n > 1 {
 				settledLate++
@@ -129,13 +141,18 @@ func TestTheBracketStepSettlesEachCase(t *testing.T) {
 		{"case 2", `{"token":"][redacted]]Gvepd09LpM"}`},
 		{"case 3", "JVvzBBEAiq4BsyPHJIA]6ICbH53pVbGP54HGO&Authorization: Bearer SiMvGhdlMM0&Authorization: Bearer UAfAY7lNiYQdU7Xu0eVDcF, "},
 		{"case 4", "Authorization:  [redacted]]a4CcnIERkJkt1Yv4F\tuBGEh92PqkIQd1CiQd1EYkJRo96q]2tgTdU0GclKm6VRwDhNXVnIIP qZeSW1Jj8kyjYeL8YGm9]Eoby5w8ILgg, "},
+		// The run the bracket step takes hides a pair in one of the separator
+		// forms, which only the separator step reads.
+		{"case 5", "session: [redacted]]k3Tq9ZwLm2Xp`auth`: Rv8nW2cYq5Ld7HsJ0aPe"},
+		{"case 6", "Authorization: Basic `[redacted]]Pq4Lx9Vt2KmZ8bNc`secret`: Hc6Yt1Wq9Ze3Lm5Rk"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := executorScrub(c.in)
 			if g := gatewayScrub(e); g != e {
 				t.Errorf("the gateway's pass changed the executor's output:\n executor %q\n  gateway %q", e, g)
 			}
-			if strings.Contains(e, "Q7kd93jdk2") || strings.Contains(e, "UAfAY7lNiYQdU7Xu0eVDcF") || strings.Contains(e, "Gvepd09LpM") {
+			if strings.Contains(e, "Q7kd93jdk2") || strings.Contains(e, "UAfAY7lNiYQdU7Xu0eVDcF") || strings.Contains(e, "Gvepd09LpM") ||
+				strings.Contains(e, "Rv8nW2cYq5Ld7HsJ0aPe") || strings.Contains(e, "Hc6Yt1Wq9Ze3Lm5Rk") {
 				t.Errorf("a token survived: %q", e)
 			}
 		})
