@@ -220,7 +220,9 @@ def merge_job(image_job: dict, runtime_job: dict, profile: str | None = None) ->
 
     The Hermes cron off-switch's mark is the other exception, and it can only
     hold a job off: a job carrying it that the operator's list still marks
-    keeps ``enabled: false`` whatever the image ships (YIELD_MARK_FIELD).
+    keeps ``enabled: false`` whatever the image ships (YIELD_MARK_FIELD), and
+    the enabled the mark replaced (YIELD_MARK_PRIOR_FIELD) becomes the image's,
+    so the lift gives back today's value.
     ``profile`` is the store's profile, whose ids the list applies there (None,
     the front door's store, takes the top-level ids alone).
     """
@@ -231,6 +233,10 @@ def merge_job(image_job: dict, runtime_job: dict, profile: str | None = None) ->
     if runtime_job.get(YIELD_MARK_FIELD) == YIELD_MARK_VALUE and yield_mark_holds(
         str(runtime_job.get("id", "")), profile
     ):
+        # What this would write without the mark: the image's value. The lift
+        # gives back the prior, so it follows the image while the job stays
+        # marked rather than keeping the value it had at first mark (#10537).
+        merged[YIELD_MARK_PRIOR_FIELD] = bool(image_job.get("enabled", True))
         merged["enabled"] = False
     return merged
 

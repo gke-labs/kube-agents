@@ -97,7 +97,9 @@ def remark(jobs: list, mark_ids: frozenset | None, phase: str = PHASE_ALL) -> tu
     """Mark the jobs ``mark_ids`` names and unmark every other; None unmarks all.
 
     Changes ``jobs`` in place and returns the ids marked and unmarked. Marking
-    records the job's ``enabled`` beside the mark (YIELD_MARK_PRIOR_FIELD), once;
+    records the job's ``enabled`` beside the mark (YIELD_MARK_PRIOR_FIELD), once
+    (for a shipped job the cron syncs, which run first, refresh it on every
+    start while the mark holds, to the value they'd write without it);
     unmarking gives it back, so a job something else had turned off stays off
     and one the image doesn't ship isn't left off for good. The cron sync that
     runs next then gives a shipped job the image's value, as on any start.

@@ -436,6 +436,12 @@ def read_json(path: Path) -> object | None:
 # job off; clearing it returns the job to the image's value.
 YIELD_MARK_FIELD = "disabled_by"
 YIELD_MARK_VALUE = "kube-agents-hermes-cron"
+# Beside the mark: the job's enabled before the mark set it false, which the
+# lift gives back (MARK_PRIOR_FIELD in cron_off_gate.py). While a shipped job
+# stays marked, each sync refreshes it to the enabled it would write without
+# the mark, so a lift gives back today's value, not the one at first mark
+# (#10537).
+YIELD_MARK_PRIOR_FIELD = "enabled_before_yield_mark"
 
 # Where deploy/docker/Dockerfile installs the off-switch's gate, whose reader is
 # the one way the operator's yield list is read; the variable is for tests.
@@ -618,6 +624,9 @@ def merge_cron_store(
         # volume contributes only the keys the image is silent about.
         refreshed = {**job, **{k: v for k, v in existing.items() if k not in job}}
         if _yield_marked(existing, profile):
+            # What this merge would write without the mark: the image's value
+            # (suspend_cron_jobs, which runs next, applies the suspensions).
+            refreshed[YIELD_MARK_PRIOR_FIELD] = bool(job.get("enabled", True))
             refreshed["enabled"] = False
         out.append(refreshed)
 
@@ -773,7 +782,8 @@ def suspend_cron_jobs(
     own) are left alone, as is every key but `enabled`. A job carrying the
     Hermes cron off-switch's mark (YIELD_MARK_FIELD) that the operator's list
     still marks for this store (`profile`, as merge_cron_store takes it) stays
-    off.
+    off, and the enabled the mark replaced (YIELD_MARK_PRIOR_FIELD) is set to
+    what this computes, so the lift gives back today's value.
     """
     if setting is None or not isinstance(store, dict) or not isinstance(image, dict):
         return store
@@ -794,7 +804,13 @@ def suspend_cron_jobs(
         else:
             suspended = overrides.get(job_id, setting[CRON_SUSPEND_ALL_KEY])
             enabled = bool(image_job.get("enabled", True)) and not suspended
-        out.append({**job, "enabled": enabled and not _yield_marked(job, profile)})
+        if _yield_marked(job, profile):
+            # Held off by the mark: refresh what it replaced to what this
+            # would write without it, the image's value with the setting
+            # applied, so the lift gives back today's value (#10537).
+            out.append({**job, YIELD_MARK_PRIOR_FIELD: enabled, "enabled": False})
+        else:
+            out.append({**job, "enabled": enabled})
     return {**store, "jobs": out}
 
 
