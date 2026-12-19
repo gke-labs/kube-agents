@@ -17259,6 +17259,38 @@ class TestIncidentApplyActsOnlyOnReportsThatOfferAFix(unittest.TestCase):
                 self.assertEqual(session_kv_server.incident_offers_fix("kanban-triage", case["report"]), case["actionable"])
                 self.assertFalse(session_kv_server.incident_offers_fix("", case["report"]))
 
+    def _row(self):
+        import sqlite3
+        with sqlite3.connect(temp_db_path) as conn:
+            return conn.execute(
+                session_kv_server.INCIDENT_REPORT_SOURCE_QUERY, ("CAPPLY", self.THREAD)
+            ).fetchone()
+
+    def test_the_notifiers_write_takes_over_a_row_with_no_source(self):
+        # A row from before the notifier named its rows, or a send_notification
+        # post that landed first.
+        self._store("an earlier post with no source")
+        self._store(APPLY_OFFERS_REPORT, "kanban-triage")
+        self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "kanban-triage"))
+        self.assertEqual(self._apply().status_code, 200)
+        self.assertEqual(self._applies(), 1)
+
+    def test_the_notifiers_write_keeps_a_row_another_writer_named(self):
+        self._store("a scheduled report", "a2a-schedule")
+        self._store(APPLY_OFFERS_REPORT, "kanban-triage")
+        self.assertEqual(self._row(), ("a scheduled report", "a2a-schedule"))
+        self.assertEqual(self._apply().status_code, 409)
+
+    def test_a_write_with_no_source_keeps_the_notifiers_row(self):
+        self._store(APPLY_OFFERS_REPORT, "kanban-triage")
+        self._store("a later post with no source")
+        self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "kanban-triage"))
+
+    def test_the_notifiers_second_write_keeps_its_first(self):
+        self._store(APPLY_OFFERS_REPORT, "kanban-triage")
+        self._store("## What to do\n- **Option A (Other):** other.\n", "kanban-triage")
+        self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "kanban-triage"))
+
     def test_the_apply_sources_are_the_notifiers_today(self):
         self.assertEqual(session_kv_server.INCIDENT_APPLY_SOURCES, frozenset({"kanban-triage"}))
 

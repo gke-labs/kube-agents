@@ -10851,6 +10851,15 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
     route's run under ``a2a-alert``; a thread delivery's result under its own
     source. Replace without a source is refused, so it can never reach the ''
     rows.
+
+    One exception to first-write-wins: a write under a source on
+    INCIDENT_APPLY_SOURCES (the kanban notifier's ``kanban-triage``) takes
+    over a row whose source is '' (a row from before the notifier named its
+    rows, or a ``send_notification`` post that landed first), replacing its
+    report and source and restarting its ``created_at``, so an `apply` under
+    the notifier's report is acted on. A row with any other source stays as
+    it was, and the answer is ``stored`` either way, as for any write
+    without ``replace``.
     """
     chat_id, thread_id, report = body.get("chat_id"), body.get("thread_id"), body.get("report")
     if not (chat_id and thread_id and report):
@@ -10873,6 +10882,16 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
                     (chat_id, thread_id, report, source),
                 )
                 stored = cur.rowcount > 0
+            elif source in INCIDENT_APPLY_SOURCES:
+                # An apply source's write also takes over a row that names no
+                # source; a row any other writer named stays as it was.
+                conn.execute(
+                    "INSERT INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(chat_id, thread_id) DO UPDATE SET report = excluded.report, "
+                    "source = excluded.source, created_at = CURRENT_TIMESTAMP WHERE incidents.source = ''",
+                    (chat_id, thread_id, report, source),
+                )
+                stored = True
             else:
                 # keep the FIRST report per thread (the one carrying the options)
                 conn.execute(
