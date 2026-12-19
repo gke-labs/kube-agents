@@ -294,9 +294,11 @@ _API_DISABLED_MARKERS = ("SERVICE_DISABLED", "accessNotConfigured", "API has not
 ZONE_TIMEOUT_MARKER = "did not respond"
 # A GKE location in that warning, and nothing else: a region, `<area>-<direction><n>`
 # (us-central1, europe-west1, northamerica-northeast1, me-central2), or one of its zones, the
-# region and `-<letter>` (us-central1-b). A token of any other shape after the marker, a path or
-# a word, is not read as a location.
-_LOCATION_IN_WARNING = re.compile(r"(?<![\w./-])[a-z]+-[a-z]+[0-9]+(?:-[a-z])?(?![\w/-])")
+# region and `-<letter>` (us-central1-b), each with the optional `u-` prefix of a sovereign or
+# universe location (api_policy.GKE_LOCATION). A token of any other shape after the marker, a
+# path, a word or the first label of a dotted hostname (container-v1.googleapis.com), is not
+# read as a location; a sentence-ending period still ends one.
+_LOCATION_IN_WARNING = re.compile(r"(?<![\w./-])(?:u-)?[a-z]+-[a-z]+[0-9]+(?:-[a-z])?(?![\w/-]|\.\w)")
 
 
 class ClusterListing(tuple):

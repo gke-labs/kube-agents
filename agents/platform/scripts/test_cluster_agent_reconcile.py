@@ -470,6 +470,22 @@ class IncompleteListingTest(unittest.TestCase):
         stderr = f"WARNING: The following zones did not respond: {', '.join(names)}. List results may be incomplete.\n"
         self.assertEqual(tuple(sorted(names)), self._listed(stderr).missing_locations)
 
+    def test_the_location_shape_takes_universe_locations(self):
+        # A sovereign or universe install's locations carry a `u-` prefix (api_policy.GKE_LOCATION).
+        names = ("u-region-north1", "u-region-north1-a", "us-central1-b")
+        stderr = f"WARNING: The following zones did not respond: {', '.join(names)}. List results may be incomplete.\n"
+        self.assertEqual(tuple(sorted(names)), self._listed(stderr).missing_locations)
+        only = "WARNING: The following zones did not respond: u-region-north1-a. List results may be incomplete.\n"
+        self.assertEqual(("u-region-north1-a",), self._listed(only).missing_locations)
+
+    def test_a_dotted_hostname_after_the_marker_is_not_a_location(self):
+        for stderr in ("WARNING: The endpoint did not respond: container-v1.googleapis.com\n",
+                       "WARNING: Backend did not respond at us-central1.googleapis.com\n"):
+            with self.subTest(stderr=stderr):
+                self.assertEqual((), self._listed(stderr).missing_locations)
+        # A sentence-ending period still ends a location.
+        self.assertEqual(("us-central1-b",), self._listed(self.ONE_ZONE).missing_locations)
+
     def test_an_unrelated_warning_or_none_is_a_complete_listing(self):
         for stderr in ("", None, "WARNING: Accessing a Kubernetes Engine cluster requires the kubernetes "
                        "commandline client [kubectl].\n"):
