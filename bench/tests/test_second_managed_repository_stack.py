@@ -532,6 +532,33 @@ def test_a_teardown_whose_first_removal_cannot_fetch_credentials_fetches_them_fo
     stack.close()
 
 
+GITLAB_ENTRY = {"type": "gitlab", "url": "https://gitlab.com/acme/platform/infra"}
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"target_owner": "org/sub"}, {"target_name": "bad repo"}, {"target_owner": "gitlab.com/acme"}],
+)
+def test_a_target_that_is_not_a_github_owner_and_name_is_refused_before_any_read_or_write(overrides):
+    # Its slug is None, as an entry's on another forge is: every such entry would name the target.
+    host, clock = FakeHost(configmap=_list(GITLAB_ENTRY, OWN_ENTRY), namespace=dict(OURS)), FakeClock()
+    stack = _stack(host, _settings(**overrides), clock)
+    with pytest.raises(RuntimeError, match="is not a GitHub owner/name repository"):
+        stack.plant()
+    assert stack.teardown() is False
+    assert host.calls == [] and clock.sleeps == []
+    assert host.entries() == [GITLAB_ENTRY, OWN_ENTRY] and host.namespace == OURS
+
+
+def test_an_entry_on_another_forge_never_names_the_target():
+    host = FakeHost(configmap=_list(GITLAB_ENTRY))
+    stack = _stack(host)
+    assert not stack.names_target(GITLAB_ENTRY) and not stack.names_target({"type": "gitlab"}) and not stack.names_target("text")
+    # The install's own repository is on another forge: it is the other repository, and the plant goes ahead.
+    stack.plant()
+    assert host.entries() == [GITLAB_ENTRY, TARGET_ENTRY]
+
+
 def test_main_refuses_any_other_word():
     assert plant.main(["plant.py"]) == 2
     assert plant.main(["plant.py", "apply"]) == 2

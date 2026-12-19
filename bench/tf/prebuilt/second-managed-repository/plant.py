@@ -285,6 +285,10 @@ class Stack:
         missing = [name for name in REQUIRED_SETTINGS if not getattr(self.settings, name)]
         if missing:
             raise RuntimeError(f"missing settings: {', '.join(missing)}")
+        # `names_target` compares slugs, and an entry on another forge has
+        # none: a target with none either would equal every such entry.
+        if github_slug(self.settings.target_url) is None:
+            raise RuntimeError(f"{self.settings.target_url} is not a GitHub owner/name repository; set the target's owner and name to one segment each")
 
     # -- the agent host --------------------------------------------------------
 
