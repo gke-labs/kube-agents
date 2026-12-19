@@ -161,6 +161,8 @@ const (
 	// slackChannelTypeChannel is a public channel's channel_type; a home
 	// channel is never a DM.
 	slackChannelTypeChannel = "channel"
+	// slackChannelTypePrivate is a private channel's channel_type.
+	slackChannelTypePrivate = "group"
 )
 
 // Slack token prefixes, checked at construction so a swapped pair fails at
@@ -533,7 +535,8 @@ func (s *SlackAdapter) expireMark(key string) {
 // ShowsTaskStatus is the StatusShower answer: with Agent Sessions wired the
 // thread's Working… status, the ask's reaction and the plan rows are the
 // task's status, so the relay posts no rolling line, except for a child
-// delegated to an AgentProfile (childKeepsLine, #6532). An adapter built
+// delegated to an AgentProfile (childKeepsLine, #6532) and a turn on the
+// thread's own session pod (sessionTurnKeepsLine). An adapter built
 // without them (a test that fakes no sessions API) keeps the line, and so
 // does a conversation with no thread (a legacy top-level DM key), which
 // gets no Agent Session.
@@ -1831,5 +1834,11 @@ func (s *SlackAdapter) inboundEvent(ctx context.Context, m *slackevents.MessageE
 		// plain text they no longer recognize. Carries the same deliberate
 		// effect on normalize and the affordance matchers as the DM path.
 		Text: slackUnescaper.Replace(text),
+		// A public or private channel; a group DM (mpim) is not one. Only a
+		// public channel is open.
+		Channel: m.ChannelType == slackChannelTypeChannel || m.ChannelType == slackChannelTypePrivate,
+		Open:    m.ChannelType == slackChannelTypeChannel,
+		GroupDM: m.ChannelType == slackChannelTypeMpIM,
+		SentAt:  slackTSPrecise(m.TimeStamp),
 	}, true
 }

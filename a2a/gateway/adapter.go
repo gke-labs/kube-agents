@@ -28,6 +28,34 @@ type InboundMessage struct {
 	Conversation string
 	// Kind is "dm" or "group".
 	Kind string
+	// Channel marks a message in a channel or space a member joins as a
+	// room rather than a direct conversation, as the adapter read it from
+	// the platform: a Slack public or private channel, a Google Chat space
+	// (spaceType SPACE), a Teams channel, a Discord guild channel. False
+	// for a DM, a group DM (Slack mpim, Google Chat GROUP_CHAT, a Teams
+	// group chat), and wherever an adapter can't tell, so such a
+	// conversation is never titled (SessionRecord.Title).
+	Channel bool
+	// Open, beside Channel, says the platform positively marks the channel
+	// open: a Slack public channel (channel_type channel, or what
+	// conversations.info says on the message shortcut), a Google Chat space
+	// discoverable to the org-default audience (gchatOpenSpace). False for a
+	// private channel, on Teams
+	// and Discord, which give nothing to build it on, and wherever the event
+	// doesn't say. Read by chatTitled.
+	Open bool
+	// GroupDM marks a message the adapter read as a group direct
+	// conversation from the platform's own word: a Slack mpim, a Google
+	// Chat GROUP_CHAT, a Teams groupChat. With Kind "dm" it is what the
+	// console read route's chats op counts as direct (consoleChatDirect);
+	// a conversation with neither, nor Channel, is unplaced and not listed.
+	GroupDM bool
+	// SentAt is when the platform says the message was sent (a Slack
+	// message's ts, a Google Chat message's createTime), or zero where the
+	// adapter has none. A placing turn's state time (SessionRecord.OpenAt)
+	// is taken from it, so a turn delivered late can't reopen a channel a
+	// newer turn saw made private.
+	SentAt time.Time
 	// AuthorID is the sender id in the backend's own identity vocabulary.
 	AuthorID string
 	// ConsolePerson is the subject of the ingress login token a console
@@ -138,6 +166,18 @@ type InboundMessage struct {
 	// posted as that message and no other, whatever the thread's newest is
 	// (relayedReport). Empty on every message that is not a choice click.
 	Clicked string
+	// NewestOnly, beside Click and Clicked, says that the clicked button
+	// carried the mark of a card held to its thread's newest report
+	// (chatmsg.Choice.NewestOnly), as the adapter read it from the click:
+	// Slack from the button's action id, Google Chat from the button's
+	// parameters. An option click with it starts its turn only while the
+	// report posted as the clicked message is the newest of the thread
+	// (routeTurn, heldClickRefusal). The mark is the click's own word, so it
+	// is never authority: forged, it only holds the click to the stricter
+	// rule, and left out, the click takes the rule of a click with no mark.
+	// False on a typed message, on a gateway-owned press, and on every
+	// backend but Slack and Google Chat.
+	NewestOnly bool
 	// Answer marks a typed message that answers a question the conversation
 	// has open (one the adapter laid out with choices). Like a click, it
 	// continues that ask's work rather than starting an ask of its own, so
@@ -299,9 +339,10 @@ type MarkObserver interface {
 // who answered, or titling the thread -- must not act for a sender the
 // gateway drops, and only the gateway holds the principal map. A verified
 // click on an incident option that the gateway refuses (a task is running,
-// a turn waits at the session cap, the cap refuses the click's own turn, or
+// a turn waits at the session cap, the cap refuses the click's own turn,
 // its turn would run on a session pod with no report kept for the clicked
-// message)
+// message, or the click carries the mark of a card held to its thread's
+// newest report and the clicked message is not the post of that report)
 // is reported as dropped too: no turn
 // runs, so the clicked message must keep its buttons. Called once per
 // message, and again for each retry of a turn from the session cap's line,
@@ -337,7 +378,8 @@ type ShortcutVerifiedObserver interface {
 // gateway posts no placeholder for a task, so the relay has no line to edit
 // and every line edit is skipped, except for a session turn's child
 // delegated to an AgentProfile, whose progress nothing else shows
-// (childKeepsLine, #6532); the notices that stand on their own (the
+// (childKeepsLine, #6532), and a turn on the conversation's own session
+// pod, which posts nothing else until it ends (sessionTurnKeepsLine); the notices that stand on their own (the
 // queue notice, a publish failure, a failed or canceled task) still post.
 // Asked per conversation, so a wrapper (the mux, the side door) answers for
 // the backend that owns it.

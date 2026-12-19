@@ -552,10 +552,14 @@ Eleven KV buckets ride the same JetStream deployment:
 - `runtime-state` - which agents are alive, what is in flight. Runtime state does not
   belong in git, and this is where it goes instead.
 - `session-state` - the gateway's session registry (session key, `contextId`, current
-  pod, roster, and the active task's bounded ask echo - user content, deliberately; the
-  gateway design owns the content-vs-identifier rule), and under `refused.<backend>.` the
+  pod, roster, the active task's bounded ask echo and room for a chat conversation's title,
+  a prefix of its first ask kept for the record's life, which no turn stores while channel
+  titles are off - user content, deliberately; the gateway design owns the
+  content-vs-identifier rule), and under `refused.<backend>.` the
   home posts the chat.notify route refused for want of a home channel (agent output, bounded
-  in count and age; the gateway design's "Proactive posts"). The gateway's user is the only
+  in count and age; the gateway design's "Proactive posts"), and under
+  `console.chats-direct.<platform>.<hour>` the console's hourly direct-chat aggregate (a count
+  and an hour, at most two hours kept per platform after a successful prune; the console access design). The gateway's user is the only
   writer by grant, and since the 8/31 narrowing the only reader too, the hourly compact's
   `kv-compact` principal below aside: no other user holds `$KV.session-state.>` on either side, and the web user's consumer-create route
   INTO the bucket - a push consumer bound to `KV_session-state` - is closed by the
@@ -1189,7 +1193,8 @@ Layout:
   answers to CONSOLE, where only the web console reads them: no principal names another's
   inbox. The callout now mints into `CONSOLE` for non-narrowed entries. Every principal that
   reads `a2a.>` is denied `a2a.console.>`, because an ask carries the asking person's login
-  token and an answer that person's conversations.
+  token and an answer that person's conversations or the install-wide metadata of its chat
+  conversations.
 
 - **The notify route.** The agent's proactive posts to the chat home channel, and a
   kanban card's report back to the gateway conversation it was filed in

@@ -488,8 +488,10 @@ class TheProposal(unittest.TestCase):
                 self.make(title=f"a{char}b")
         # A noncharacter YAML prints raw, as PyYAML and the curator both read
         # it, is written as itself and read back.
+        import yaml
         out = self.make(title="probe \ufdd0 first")
         self.assertIn("\ufdd0", out["file"])
+        self.assertEqual(yaml.safe_load(out["file"].split("---\n")[1])["title"], "probe \ufdd0 first")
         with self.assertRaisesRegex(ps.Refused, "LES-YYYY-NNN"):
             self.make(record_id="LES-2026-\u0660\u0661\u0662")
         with self.assertRaisesRegex(ps.Refused, "one token"):

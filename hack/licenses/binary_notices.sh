@@ -18,7 +18,8 @@
 # It writes <out-dir>/third_party/<module>/ (the license of each module, with
 # the other license and notice files beside it; third_party/go/ is the Go
 # standard library and runtime) and <out-dir>/README, and stops unless each
-# module of the binary has a directory there. The license of the program
+# module of the binary has a file in its directory there that is not in the
+# directory of another module of the binary. The license of the program
 # itself is also under third_party/, at its module path.
 #
 # With --source it also writes <out-dir>/source/<name>-<version>.zip: the zip
@@ -46,6 +47,9 @@
 # stage that compiled the binary gives that cache as the proxy, and then no
 # source comes from the network.
 set -eu
+# cd prints the directory it reached when CDPATH finds it, which would land in
+# the output of $(cd ... && ...) below; a relative path is then read wrong.
+unset CDPATH
 
 # The lines of `go version -m` by their first field: the package of the
 # binary, its module, a module it links, the module that replaces the one on
@@ -203,9 +207,19 @@ NOTICES_FOR="$NOTICES_FOR_TOOL" "$here/notices.sh" save "$module_dir" "$out" "$p
 while IFS="$tab" read -r path version _; do
   # A file at or below the directory: go-licenses names the directory of a
   # license for the packages that share it, which can be below the module
-  # path. A directory with no file has no license.
+  # path. A directory with no file has no license. A file below the directory
+  # of another module of the binary (example.org/parent/child for
+  # example.org/parent) is that module's license, not this one's.
   saved=""
-  if [ -d "$out/$THIRD_PARTY_DIR/$path" ]; then saved=$(find "$out/$THIRD_PARTY_DIR/$path" -type f); fi
+  if [ -d "$out/$THIRD_PARTY_DIR/$path" ]; then
+    set --
+    for nested in $(awk -F '\t' -v parent="$path/" 'index($1, parent) == 1 { print $1 }' "$tmp/$MODULES_FILE"); do
+      set -- "$@" -path "./$nested" -prune -o
+    done
+    # From inside the directory, so only module paths, which hold no glob
+    # characters, reach the -path patterns.
+    saved=$(cd "$out/$THIRD_PARTY_DIR" && find "./$path" "$@" -type f -print)
+  fi
   [ -n "$saved" ] || fail "no license was saved for $path@$version"
 done < "$tmp/$MODULES_FILE"
 

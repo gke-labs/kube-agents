@@ -265,14 +265,22 @@ func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID s
 
 // keepOptIn re-creates what startFresh's delete took with the record and the
 // next message's mint would not put back: a "/session" opt-in where the default
-// route is not the session route, and a console conversation's owner (#9208),
-// whatever the route. The fresh record carries those and a new context, and
-// nothing else; without an owner kept, the next verified turn on the key, by
-// anyone, would own it. A record a racing message minted first is left as it
-// is.
+// route is not the session route, a console conversation's owner (#9208),
+// whatever the route, and, with channel titles on (channelTitles), a channel
+// thread's word that its channel is private (privateChannelWitness): only
+// titles read that word. The fresh record carries those, the conversation's
+// kind and where its adapter placed it (Channel, Open, OpenAt, GroupDM), its
+// creation and activity times (CreatedAt, PrevActivity, LastActivity
+// touched now), and a new context,
+// and nothing else: not its title, which the next qualifying ask sets again.
+// Without an owner kept, the next verified turn on the key, by anyone, would
+// own it; without the private word kept, an older thread of the channel that
+// saw it open would be its newest witness again and list its title. A record
+// kept for the private word alone is routed as the next message's mint would
+// route it. A record a racing message minted first is left as it is.
 func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
 	keepRoute := old.SessionRouted && !(g.spawner != nil && g.cfg.DefaultAddressee == RouteSession)
-	if !keepRoute && old.Owner == nil {
+	if !keepRoute && old.Owner == nil && !(g.channelTitles && privateChannelWitness(old)) {
 		return
 	}
 	rec := &SessionRecord{
@@ -280,9 +288,16 @@ func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
 		ContextID:    "ctx-" + randHex(contextIDHexWidth),
 		Addressee:    g.cfg.DefaultAddressee,
 		Kind:         old.Kind,
-		LastActivity: time.Now().UTC(),
+		Channel:      old.Channel,
+		Open:         old.Open,
+		OpenAt:       old.OpenAt,
+		GroupDM:      old.GroupDM,
+		LastActivity: old.LastActivity,
+		PrevActivity: old.PrevActivity,
+		CreatedAt:    old.CreatedAt,
 		Owner:        old.Owner,
 	}
+	rec.touch(time.Now())
 	switch {
 	case keepRoute:
 		rec.Addressee, rec.SessionRouted, rec.Profile = old.Addressee, true, old.Profile
@@ -294,8 +309,18 @@ func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
 		rec.SessionRouted, rec.Profile = true, sessionProfile
 	}
 	if err := g.reg.Create(ctx, rec); err != nil {
-		g.log.Warn("fresh conversation: session route opt-in or owner not kept", "conversation", old.Key, "err", err)
+		g.log.Warn("fresh conversation: session route opt-in, owner or private channel mark not kept", "conversation", old.Key, "err", err)
 	}
+}
+
+// privateChannelWitness reports whether rec is a channel thread's record
+// whose last placing turn saw its channel private (chatChannelStates reads
+// it): dropping it could leave an older thread that saw the channel open as
+// the channel's newest witness. A record saying open needs no keeping, as
+// dropping an open word can only close a channel, nor does one whose key
+// names no channel the gateway reads (chatChannelOf).
+func privateChannelWitness(rec *SessionRecord) bool {
+	return rec.Channel && !rec.Open && chatChannelOf(rec.Key) != ""
 }
 
 // noticeFreshConversation answers "/new" (alias "/reset") on the session
@@ -386,7 +411,8 @@ var errTermBusGaveUp = errors.New("the bus didn't answer")
 var ErrTermBusLost = fmt.Errorf("%w: its connection to the bus was down mid-term", ErrLeadershipLost)
 
 // noticeBusUnreachable says a task's publish failed: on its rolling line, or
-// posted when the backend keeps none (StatusShower).
+// posted when the backend keeps none (StatusShower) or the line is a session
+// turn's there (sessionTurnKeepsLine).
 const noticeBusUnreachable = "❌ could not reach the bus; try again"
 
 // turnTimeout bounds one handler turn — an inbound message or a relay
@@ -492,6 +518,11 @@ func SupervisorAgreement(cfg *Config) lib.AgreementPolicy {
 
 // Gateway wires the adapter, the session manager, and the bus client.
 type Gateway struct {
+	// channelTitles is whether this gateway titles channel conversations
+	// and lists their titles in the console chats op: channelTitlesDefault
+	// (off) in production. A test turns it on before Run to exercise the
+	// title machinery.
+	channelTitles bool
 	// profiles is the AgentProfiles this gateway can address, kept from
 	// their cards on DIRECTORY (startProfileDirectory).
 	profiles *profileDirectory
@@ -667,6 +698,11 @@ type Gateway struct {
 	warmMu       sync.Mutex
 	warmClaiming map[string]bool
 	warmDeleting map[string]bool
+	// warmKick queues one pass of the pool when a turn claims a warm pod
+	// (kickWarmPool), so the replacement starts then rather than on the
+	// next tick. It holds one, so a burst of claims is one pass.
+	warmKickOnce sync.Once
+	warmKick     chan struct{}
 	// warmMint, when set, mints the warm pool's pod names in place of
 	// mintSessionName: a test hook, so a name TASKS holds can be minted on
 	// purpose.
@@ -1049,6 +1085,7 @@ func New(o Options) (*Gateway, error) {
 		return nil, err
 	}
 	g := &Gateway{
+		channelTitles:    channelTitlesDefault,
 		turnBudget:       turnTimeout,
 		cfg:              o.Config,
 		client:           o.Client,
@@ -1685,7 +1722,9 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	// A verified click on an incident option runs no turn when it finds a
 	// task running (routeTurn refuses it), when its turn would run on a
 	// session pod with no report kept for the clicked message (routeTurn
-	// refuses that too), or when the session cap refuses
+	// refuses that too), when it carries the mark of a card held to its
+	// thread's newest report and the clicked message is not that report's
+	// post (routeTurn, heldClickRefusal), or when the session cap refuses
 	// its turn, and then the adapter must hear that it does not go on, as
 	// for a dropped one, so the clicked message is not rewritten as answered
 	// and keeps its buttons. Only routeTurn knows, under the session lock
@@ -2003,8 +2042,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		}
 		g.takeConsoleReply(rec, msg, !hadOwner && rec.Owner != nil)
 	}
-	rec.LastActivity = time.Now().UTC()
+	rec.touch(time.Now())
 	rec.LastUserMessage = rec.LastActivity
+	noteChannel(rec, msg)
 
 	rosterIDs, rosterComplete, err := g.adapter.Roster(msg.Conversation)
 	if err != nil {
@@ -2166,19 +2206,42 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	answersFresh := msg.Intent == "" && rec.FreshPrompt != nil && rec.SessionRouted &&
 		(active == nil || active.Detached) && freshAnswer(msg.Text) != 0
 	dropPress := msg.GatewayPressOn != "" && !answersFresh
+	// An option click that carries the mark of a card held to its thread's
+	// newest report (InboundMessage.NewestOnly) is refused when a newer
+	// report is in the thread, or when the gateway can tie the click to no
+	// report (heldClickRefusal): no turn runs and nothing is queued. The
+	// message of a direct click keeps its buttons; a retry from the session
+	// cap's line lost its buttons when the click took its place in the line.
+	// It is decided ahead of the two refusals below, on either route: the
+	// no-report refusal does not say that a newer report is in the thread,
+	// and "click the option again" is no answer to a click on an older card.
+	// A click with no mark is not read here at all.
+	heldNotice := ""
+	if !dropPress && !g.leftCapLine(rec.Key, msg) {
+		heldNotice = g.heldClickRefusal(rec, msg)
+	}
+	heldClick := heldNotice != ""
 	// An option click whose turn would run on a session pod with no report
 	// kept for the clicked message is refused as well (unreportedOptionClick):
 	// no turn runs, nothing is queued, and the clicked message keeps its
 	// buttons. It is decided ahead of the running-task refusal, whose "click
 	// the option again" such a click cannot follow, and ahead of the session
 	// cap, so the click takes no slot and no place in the line.
-	unreportedClick := !dropPress && !g.leftCapLine(rec.Key, msg) && g.unreportedOptionClick(rec, msg)
-	refusedClick := !dropPress && !unreportedClick && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
+	unreportedClick := !dropPress && !heldClick && !g.leftCapLine(rec.Key, msg) && g.unreportedOptionClick(rec, msg)
+	refusedClick := !dropPress && !heldClick && !unreportedClick && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
 		((active != nil && !active.Detached) || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
-	parked := !dropPress && !unreportedClick && !refusedClick && g.routeParked(rec, msg, backend, stopping)
+	parked := !dropPress && !heldClick && !unreportedClick && !refusedClick && g.routeParked(rec, msg, backend, stopping)
 	switch {
 	case dropPress:
 		g.log.Info("dropping a press on a gateway prompt it can't answer", "conversation", msg.Conversation, "backend", backend)
+	case heldClick:
+		g.log.Info("option click refused: its card is not the post of the thread's newest report", "conversation", msg.Conversation)
+		// A retry from the session cap's line has its queued notice, which
+		// carries the refusal (capRetryDone): one line for the click, not
+		// two.
+		if !g.noteHeldRetry(rec.Key, msg, heldNotice) {
+			g.post(rec.Key, noticeTurnNotStarted+heldNotice)
+		}
 	case unreportedClick:
 		g.log.Info("option click refused: no report is kept for its message on the session route", "conversation", msg.Conversation)
 		// A retry from the session cap's line has its queued notice, which
@@ -2649,7 +2712,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 			"conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "state", task.State, "grace", g.relayLagGrace())
 		g.relayUnrelayedDelegation(ctx, rec, active.TaskID, addressee, task, terminalSubject)
 		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-			g.log.Error("healed record write failed", "conversation", rec.Key, "err", err)
+			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		}
 		return
 	case err == nil && task.Final:
@@ -2798,7 +2861,17 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 			if healedTask != nil {
 				state = healedTask.State
 			}
-			g.editLine(rec.Key, active.StatusMsgID, withLineNote(terminalLine(state, ""), active.LineNote), "")
+			// The bare mark for a completed task on a backend that shows task
+			// status itself, as the relay closes the line there; a session
+			// turn's line there (fixedStatusLine) closes to the glyph alone,
+			// beside the card or notice posted above, and to the reap's
+			// lineNotStartedMark for a task that never started.
+			fixed := g.fixedStatusLine(rec, active.TaskID)
+			line := lineEndText(state, "", g.showsTaskStatus(rec.Key), fixed)
+			if fixed && healedSource == TerminalNeverStarted {
+				line = lineNotStartedMark
+			}
+			g.editLine(rec.Key, active.StatusMsgID, withLineNote(line, active.LineNote), "")
 		}
 		g.releaseEndedTask(ctx, rec, active)
 		// The same rule as relayTerminal's, for the same terminal reaching
@@ -2808,7 +2881,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// healed thread went quiet the moment its lost answer was posted.
 		if healedSource == TerminalFromExecutor {
 			now := time.Now().UTC()
-			rec.LastActivity = now
+			rec.touch(now)
 			rec.LastTaskActivity = now
 		}
 		// A child's terminal found on the stream wakes the session as the
@@ -2847,7 +2920,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// follows a wedge — would otherwise announce a release it never
 		// wrote and announce it again on the next turn.
 		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-			g.log.Error("healed record write failed", "conversation", rec.Key, "err", err)
+			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		}
 	}
 }
@@ -4324,6 +4397,35 @@ func (g *Gateway) unreportedOptionClick(rec *SessionRecord, msg InboundMessage) 
 	return !kept
 }
 
+// heldClickRefusal is the fixed line that refuses msg, or "" when msg goes
+// on. It reads only an option click that carries the mark of a card held to
+// its thread's newest report (InboundMessage.NewestOnly, which the adapter
+// read from the clicked button); every other message, each click with no
+// mark among them, gets "" with no store read. For a marked click the
+// gateway asks where the report posted as the clicked message stands among
+// the reports of the conversation (clickedStanding: memory first, then the
+// thread's stored row):
+//
+//   - it is the newest: "" (the click goes on to the rule of each click);
+//   - a newer report is in the thread: noticeOptionClickNewerReport;
+//   - the click is tied to no report: noticeOptionClickCardUntied.
+//
+// The report that the turn of a click carries is not chosen here
+// (relayedReport).
+func (g *Gateway) heldClickRefusal(rec *SessionRecord, msg InboundMessage) string {
+	if !msg.NewestOnly || !isOptionClick(msg) {
+		return ""
+	}
+	switch g.reports.clickedStanding(rec.Key, msg.Clicked) {
+	case standingNewest:
+		return ""
+	case standingOlder:
+		return noticeOptionClickNewerReport
+	default:
+		return noticeOptionClickCardUntied
+	}
+}
+
 // opensOnSessionRoute reports whether a plain turn that opens on rec runs on
 // a session pod: rec is on the session-pod route, or it is a fixed-route
 // record on an install whose default route is the session route, which
@@ -4401,6 +4503,7 @@ func (g *Gateway) mintSession(ctx context.Context, msg InboundMessage) (*Session
 		Kind:         msg.Kind,
 		LastActivity: time.Now().UTC(),
 	}
+	rec.CreatedAt = rec.LastActivity
 	// The W4 switch: with spawning armed and the route set to "session",
 	// the conversation gets its own executor. The bus session name is
 	// minted per incarnation (spawn time), not here — reaping and
@@ -4605,6 +4708,18 @@ func childKeepsLine(rec *SessionRecord, ts taskStart) bool {
 	return ok && parent.Tier == ""
 }
 
+// sessionTurnKeepsLine reports whether a task keeps its rolling line on a
+// backend that shows task status itself (StatusShower): a top-level turn on
+// the conversation's own session pod (ownSession), neither a child nor a
+// wake (#10339). The backend's own status is all such a turn shows, and the
+// session posts nothing until its turn ends: an opening turn that reads
+// before it delegates left the room with no reply for most of a minute. A
+// turn to the platform agent keeps the platform's own status, and a wake is
+// left lineless: it follows a child whose line the room has just watched.
+func sessionTurnKeepsLine(ts taskStart, ownSession bool) bool {
+	return ownSession && ts.Role == "" && ts.Route == nil
+}
+
 // startTask opens a turn for a human message, and returns its task id once
 // the submission is on the bus, "" otherwise (startTaskWith).
 func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg InboundMessage, backend, principal string, authority Authority, route *profileRoute) string {
@@ -4625,6 +4740,14 @@ func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		// A structured confirm action only: free text never sets it.
 		ChangeRequested: msg.Intent == IntentConfirm,
 	})
+	// A channel chat conversation takes its title from the first ask that
+	// started a task, once the submission is on the bus: a turn refused on
+	// the way (by the router, a tier, the cap or a failed mint) titles
+	// nothing. A click's text is a button's, and a message action's is
+	// someone else's message quoted, not an ask.
+	if taskID != "" && !msg.Click && !msg.Shortcut {
+		titleChatConversation(rec, backend, msg.Text, g.channelTitles)
+	}
 	return taskID
 }
 
@@ -4867,14 +4990,14 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {
-		g.log.Error("message payload build failed", "err", err)
+		g.log.Error("message payload build failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 		return "", false
 	}
 	env, err := lib.NewMessageEnvelope(gatewayParty, taskID, rec.ContextID, correlationID, payload,
 		lib.WithTo(lib.Party{Session: addressee}),
 		lib.WithAuthority(ts.Authority.Render(capRef)))
 	if err != nil {
-		g.log.Error("envelope build failed", "err", err)
+		g.log.Error("envelope build failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 		return "", false
 	}
 
@@ -4895,15 +5018,18 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// Placeholder first, so the rolling line exists before the first event
 	// can arrive (the demo posts one while the pod cold-starts; same idea).
 	// None on a backend that shows the task's status itself (StatusShower),
-	// except for a task delegated to a profile (childKeepsLine).
-	statusMsgID, lineless := "", g.showsTaskStatus(rec.Key) && !childKeepsLine(rec, ts)
+	// except for a task delegated to a profile (childKeepsLine) and a turn
+	// on the conversation's own session pod (sessionTurnKeepsLine).
+	showsStatus := g.showsTaskStatus(rec.Key)
+	sessionLine := showsStatus && sessionTurnKeepsLine(ts, ownSession)
+	statusMsgID, lineless := "", showsStatus && !childKeepsLine(rec, ts) && !sessionLine
 	// A trigger's conversation has no chat backend: no placeholder there
 	// (unpostableTrigger), for a child or a wake started on its record.
 	if !lineless && !g.unpostableTrigger(rec.Key) {
 		var err error
 		statusMsgID, err = g.adapter.PostMessage(rec.Key, OutMessage{Text: withLineNote("⏳ submitted…", ts.LineNote), Stop: taskID, Profile: lineProfile(ts.Route), InReplyTo: topInReplyTo(ts), ParentTaskID: lineParent(ts)})
 		if err != nil {
-			g.log.Error("placeholder post failed", "conversation", rec.Key, "err", err)
+			g.log.Error("placeholder post failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 		}
 	}
 
@@ -4968,6 +5094,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	}
 	ref.BatchIndex, ref.Target, ref.BatchRound = ts.BatchIndex, ts.Target, ts.BatchRound
 	ref.Lineless = lineless
+	ref.SessionLine = sessionLine
 	if ts.Role == "" {
 		ref.Request = capAsk(strings.TrimSpace(ts.Text))
 		// The message the chain's mark is drawn on (mark.go).
@@ -5020,7 +5147,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		g.log.Error("task index write failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	}
 	if err := g.reg.Put(ctx, rec); err != nil {
-		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
+		g.log.Error("session record write failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	} else if isDoorSession(rec.Key) {
 		// The door task entry, once the record lists the task: written
 		// before, a term-start sweep reading between the two would take it
@@ -5057,9 +5184,19 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	}
 	if err != nil {
 		g.log.Error("task publish failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
-		if statusMsgID != "" {
+		switch {
+		case sessionLine:
+			// A session turn's line on a backend that shows task status
+			// itself closes to the glyph, and the notice posts on its own,
+			// so it notifies, as the turn's other ends do there; it posts
+			// whether or not the line was.
+			if statusMsgID != "" {
+				g.editLine(rec.Key, statusMsgID, terminalGlyph(lib.StateFailed), "")
+			}
+			g.post(rec.Key, noticeBusUnreachable)
+		case statusMsgID != "":
 			_ = g.adapter.Edit(rec.Key, statusMsgID, noticeBusUnreachable)
-		} else if lineless {
+		case lineless:
 			// No line to put it on, and nothing else would say the ask
 			// went nowhere.
 			g.post(rec.Key, noticeBusUnreachable)
@@ -5141,7 +5278,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			return taskID, true
 		}
 		if err := g.reg.Put(ctx, rec); err != nil {
-			g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
+			g.log.Error("session record write failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 		}
 	}
 	return taskID, true
@@ -5315,7 +5452,7 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	}
 	payload, err := messagePayload(agentText(msg), active.TaskID, rec.ContextID)
 	if err != nil {
-		g.log.Error("steer payload build failed", "err", err)
+		g.log.Error("steer payload build failed", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	// One task, one capability: the steer rides the reference minted at
@@ -5325,7 +5462,7 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		lib.WithTo(lib.Party{Session: rec.Addressee}),
 		lib.WithAuthority(authority.Render(active.Capability)))
 	if err != nil {
-		g.log.Error("steer envelope build failed", "err", err)
+		g.log.Error("steer envelope build failed", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	if err := g.client.Publish(ctx, lib.TaskInSubject(rec.Addressee, active.TaskID), env); err != nil {
@@ -5403,7 +5540,7 @@ func (g *Gateway) cancelTaskVoiced(ctx context.Context, rec *SessionRecord, auth
 		lib.WithTo(lib.Party{Session: rec.Addressee}),
 		lib.WithAuthority(authority.Render(active.Capability)))
 	if err != nil {
-		g.log.Error("cancel envelope build failed", "err", err)
+		g.log.Error("cancel envelope build failed", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return false
 	}
 	if err := g.client.Publish(ctx, lib.TaskInSubject(rec.Addressee, active.TaskID), env); err != nil {
