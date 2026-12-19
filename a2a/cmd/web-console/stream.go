@@ -62,6 +62,9 @@ const (
 
 	stepKindTool     = "tool"
 	stepKindThinking = "thinking"
+	// stepKindNote is a row that is not a step: the console door's count of
+	// the steps it did not show.
+	stepKindNote     = "note"
 	stepStateRunning = "running"
 	stepStateDone    = "done"
 	stepStateFailed  = "failed"
@@ -142,6 +145,9 @@ type stepEvent struct {
 	State  string `json:"state"`
 	Tool   string `json:"tool,omitempty"`
 	Skill  string `json:"skill,omitempty"`
+	// Door marks a row the console door built from a gateway step frame;
+	// under the door the page shows only these.
+	Door bool `json:"door,omitempty"`
 }
 
 type deltaEvent struct {
@@ -189,6 +195,10 @@ func (s *server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	}
 	// Released when Hermes' stream ends, which may be after the browser left.
 	defer s.release(sid)
+	if s.door != nil && !agentSession {
+		s.doorTurnStream(w, r, sid, msg)
+		return
+	}
 
 	created := false
 	beforeID, exists := s.latestMessageID(r.Context(), sid)
