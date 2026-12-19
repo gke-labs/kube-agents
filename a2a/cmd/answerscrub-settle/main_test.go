@@ -3,14 +3,16 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"math/rand/v2"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 )
 
 // The command settles what it reads and writes only that: a text the chain
@@ -65,33 +67,42 @@ func TestTheCommandRefusesAnInputOverItsCap(t *testing.T) {
 }
 
 // The command is pure: it imports only what reads standard input and writes
-// standard output, and the scrub. A package that reads a file, the
-// environment or the network would have to be added here.
+// standard output, and the scrub, and of package os it uses Stdin, Stdout,
+// Stderr and Exit alone, whatever name it imports it under. A read of a file,
+// the environment or the network would have to change this test.
 func TestTheCommandReadsOnlyStandardInput(t *testing.T) {
-	f, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, parser.ImportsOnly)
+	f, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var got []string
+	osName := ""
 	for _, imp := range f.Imports {
 		path, _ := strconv.Unquote(imp.Path.Value)
 		got = append(got, path)
+		if path == "os" {
+			osName = "os"
+			if imp.Name != nil {
+				osName = imp.Name.Name
+			}
+		}
 	}
 	slices.Sort(got)
 	want := []string{"fmt", "github.com/gke-labs/kube-agents/a2a/lib/answerscrub", "io", "os"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("imports %v, want exactly %v", got, want)
 	}
-	raw, err := os.ReadFile("main.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body := string(raw)
-	for _, call := range []string{"os.Open", "os.ReadFile", "os.Getenv", "os.LookupEnv", "os.Environ", "os.Create", "os.WriteFile"} {
-		if strings.Contains(body, call) {
-			t.Errorf("main.go calls %s", call)
+	allowed := map[string]bool{"Stdin": true, "Stdout": true, "Stderr": true, "Exit": true}
+	ast.Inspect(f, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
 		}
-	}
+		if id, ok := sel.X.(*ast.Ident); ok && id.Name == osName && !allowed[sel.Sel.Name] {
+			t.Errorf("main.go uses %s.%s", osName, sel.Sel.Name)
+		}
+		return true
+	})
 }
 
 // A seal-shaped corpus: findings-record lines whose string fields carry
@@ -155,8 +166,16 @@ func TestTheCommandSettlesSealShapedRecords(t *testing.T) {
 		if out.String() != line {
 			changed++
 		}
-		if chain(out.String()) != out.String() {
-			t.Errorf("record %d: the chain changes the command's output", i)
+		for name, other := range map[string]func(string) string{
+			"the chain": chain,
+			"an executor's": func(x string) string {
+				return answerscrub.ScrubMarkerBracketRuns(answerscrub.ScrubKeySeparatorForms(answerscrub.Scrub(x, nil)))
+			},
+			"the bracket step after ScrubInline alone": func(x string) string { return answerscrub.ScrubMarkerBracketRuns(answerscrub.ScrubInline(x)) },
+		} {
+			if other(out.String()) != out.String() {
+				t.Errorf("record %d: %s changes the command's output", i, name)
+			}
 		}
 		if !json.Valid([]byte(strings.TrimPrefix(out.String(), "FLEET_AUDIT_RECORD "))) {
 			notJSON++

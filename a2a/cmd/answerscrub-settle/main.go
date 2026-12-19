@@ -11,7 +11,7 @@
 // (TestTheCommandReadsOnlyStandardInput pins its imports).
 //
 // Exit status: 0 with the settled text on standard output; 2 when the input
-// is over maxInputBytes or can't be read; 3 when the chain didn't settle
+// is over maxInputBytes or can't be read, or the output can't be written; 3 when the chain didn't settle
 // within its bound, so the text is not one a seal may cover.
 package main
 
