@@ -231,7 +231,7 @@ instead of `/sessions/{id}/inject`. The event watcher and the drift detector use
 `spec.harness.tuning.triage.watcherSubmit`) and `/healthz` lists `triage-gate` under `features`;
 otherwise they keep the inject, whose answer and triage start are unchanged. The event watcher reads
 `/healthz` before each gate call. The drift detector reads it at start, and again if the route
-answers `404`, when it sends that record by the inject.
+answers `404`; it sends that record by the inject only when the fresh read no longer lists the gate.
 
 The request is the inject body with `session_id` beside it, and `X-Watcher-Features` has to list
 `submit-triage`. The bearer is the same `SESSION_KV_API_KEY`, so the route gives a caller nothing

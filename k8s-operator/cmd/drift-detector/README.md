@@ -732,8 +732,10 @@ store may spend 8 seconds posting the alert. A `5xx` or a transport fault is ret
 same payload, so the store matches the retry to the first call's row by `insert_id`. A `400` and
 "still deciding" are not retried: a row the store has already admitted is started by its own
 15-minute expiry. The submission runs off the batch's goroutine and spends none of its join budget.
-A `404` from the route means the store was rolled back under a running detector: `/healthz` is read
-again and the record is sent by the inject.
+A `404` from the route on the first attempt may mean the store was rolled back under a running
+detector. `/healthz` is read again, and the record is sent by the inject only if that read succeeds
+and no longer lists `triage-gate`. A failed read, or a `404` after a `5xx` the store may already
+have admitted, counts the record failed rather than risk a second alert or an unverified daemon.
 
 ## The backlog
 

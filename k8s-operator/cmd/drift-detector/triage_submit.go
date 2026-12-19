@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -100,7 +99,9 @@ func (h *driftInjectHandler) handleGate(ctx context.Context, event DriftEvent) b
 
 	var ans triagesubmit.Answer
 	var err error
+	attempts := 0
 	for attempt := 0; attempt <= injectRetries; attempt++ {
+		attempts++
 		if attempt > 0 && !sleepCtx(gateCtx, injectRetryDelay) {
 			err = fmt.Errorf("%w (retrying after: %v)", gateCtx.Err(), err)
 			break
@@ -118,13 +119,9 @@ func (h *driftInjectHandler) handleGate(ctx context.Context, event DriftEvent) b
 		}
 	}
 	var ge *triagesubmit.GateError
-	if errors.As(err, &ge) && (ge.Status == http.StatusNotFound || ge.Status == http.StatusMethodNotAllowed) {
-		log.Printf("%s: the store answered %d for the triage gate; reading /healthz again and sending insert_id=%s by /inject",
-			commandName, ge.Status, record.InsertID)
-		if verr := h.inject.VerifyKindSupported(ctx, injectKindDrift); verr != nil {
-			log.Printf("%s: /healthz re-read failed, the gate stays off until it succeeds: %v", commandName, verr)
-			h.inject.features = slices.DeleteFunc(slices.Clone(h.inject.features), func(f string) bool { return f == triagesubmit.GateFeature })
-		}
+	if attempts == 1 && errors.As(err, &ge) && (ge.Status == http.StatusNotFound || ge.Status == http.StatusMethodNotAllowed) && h.gateGone(ctx) {
+		log.Printf("%s: the store answered %d for the triage gate and no longer lists %s; sending insert_id=%s by /inject",
+			commandName, ge.Status, triagesubmit.GateFeature, record.InsertID)
 		return false
 	}
 	if err != nil {
@@ -154,6 +151,21 @@ func (h *driftInjectHandler) handleGate(ctx context.Context, event DriftEvent) b
 		h.counts.Injected++
 	}
 	return true
+}
+
+// gateGone re-reads /healthz after the gate route answered 404 or 405, and
+// reports whether the record may take /inject: only when the read succeeds,
+// so the daemon is verified for the drift kind, and the store no longer lists
+// the gate. A failed read leaves what was last verified in place, so later
+// records keep the gate and fail closed rather than go to an unverified
+// daemon. Only a first attempt's 404 falls back: after a 5xx the store may
+// have admitted the row, and /inject would alert for it a second time.
+func (h *driftInjectHandler) gateGone(ctx context.Context) bool {
+	if err := h.inject.VerifyKindSupported(ctx, injectKindDrift); err != nil {
+		log.Printf("%s: /healthz re-read after a missing triage gate failed: %v", commandName, err)
+		return false
+	}
+	return !h.inject.Supports(triagesubmit.GateFeature)
 }
 
 // retryableGateFailure is retryableInjectFailure for the gate: a 5xx that is

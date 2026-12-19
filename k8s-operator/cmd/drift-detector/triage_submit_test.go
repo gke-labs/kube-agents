@@ -31,12 +31,13 @@ import (
 // gateDaemon is a session store serving /healthz, /sessions, /inject and the
 // gate routes. gate answers the n-th gate call (from 1).
 type gateDaemon struct {
-	mu       sync.Mutex
-	features []string
-	gate     func(n int) (int, string)
-	calls    []string
-	gateMsgs []string
-	sessions int
+	mu          sync.Mutex
+	features    []string
+	healthzFail bool
+	gate        func(n int) (int, string)
+	calls       []string
+	gateMsgs    []string
+	sessions    int
 }
 
 func (d *gateDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -45,6 +46,8 @@ func (d *gateDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	d.calls = append(d.calls, r.URL.Path)
 	switch {
+	case r.URL.Path == healthzPath && d.healthzFail:
+		w.WriteHeader(http.StatusServiceUnavailable)
 	case r.URL.Path == healthzPath:
 		feats, _ := json.Marshal(d.features)
 		_, _ = fmt.Fprintf(w, `{"status":"ok","inject_kinds":["k8s-event",%q],"features":%s}`, injectKindDrift, feats)
@@ -294,5 +297,40 @@ func TestAStoreRolledBackUnderTheDetectorSendsByInject(t *testing.T) {
 	}
 	if h.counts.Injected != 2 || h.counts.Failed != 0 || len(bus.sent) != 0 {
 		t.Errorf("counts %+v, submits %d", h.counts, len(bus.sent))
+	}
+}
+
+func TestAMissingGateFallsBackOnlyWhenVerified(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		// gate answers the n-th gate call; after the first, the daemon's
+		// /healthz is what set leaves it at.
+		gate func(n int) (int, string)
+		set  func(d *gateDaemon)
+	}{
+		{"healthz still lists the gate", func(int) (int, string) { return 404, `{}` }, func(*gateDaemon) {}},
+		{"healthz re-read fails", func(int) (int, string) { return 404, `{}` }, func(d *gateDaemon) { d.healthzFail = true }},
+		{"404 after a 5xx the store may have admitted", func(n int) (int, string) {
+			if n == 1 {
+				return 503, `{"detail":{"reason":"failed"}}`
+			}
+			return 404, `{}`
+		}, func(d *gateDaemon) { d.features = []string{"drift-backlog"} }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			daemon := &gateDaemon{features: []string{triagesubmit.GateFeature}, gate: c.gate}
+			bus := &driftBus{}
+			h := gateHandler(t, daemon, driftSubmitEnv, bus)
+			daemon.mu.Lock()
+			c.set(daemon)
+			daemon.mu.Unlock()
+			h.Handle(context.Background(), driftEvent("insert-1"))
+			if daemon.count(isInjectCall) != 0 || h.counts.Failed != 1 {
+				t.Errorf("injects %d, counts %+v; want a failed record and no /inject", daemon.count(isInjectCall), h.counts)
+			}
+			if !h.gateActive() {
+				t.Errorf("the gate went off without a verified /healthz that drops it")
+			}
+		})
 	}
 }
