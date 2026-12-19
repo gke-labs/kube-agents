@@ -583,9 +583,9 @@ _INCIDENT_BRANCH_UNSAFE_RE = re.compile(r"[^a-z0-9-]+")
 # exact words, and no other report template uses them, so a report that keeps
 # them is read the same way by all three and one that drops them by none.
 TRIAGE_OPEN_PR_MARKER = "is being opened automatically"
-# What an event payload's missing fields read as. `_triage_task_body` and
-# `_build_agent_query` inline the same values; the pull-request card names
-# them so the three cards for one incident describe it the same way.
+# What an event payload's missing fields read as. `_event_prompt_fields` applies
+# them for every event prompt and card, so the three cards for one incident
+# describe it the same way.
 TRIAGE_DEFAULT_REASON = "Unknown"
 TRIAGE_DEFAULT_NAMESPACE = "default"
 TRIAGE_DEFAULT_KIND = "Pod"
@@ -9901,9 +9901,6 @@ def _dispatch_inject(
     return {"status": "injected", "features": INJECT_RESPONSE_FEATURES}
 
 
-_ALERT_LINE_BREAKS_RE = re.compile(r"\s*[\r\n]+\s*")
-
-
 def _event_alert_fields(
     severity_emoji: str, severity_label: str, clean_reason: str, namespace: str, clean_name: str, clean_msg: str,
     event_cluster: str, event_reason: str, message: str,
@@ -9923,7 +9920,8 @@ def _event_alert_fields(
     clean_reason = _defang_event_field(clean_reason)
     namespace = _defang_event_field(namespace)
     clean_name = _defang_event_field(clean_name)
-    clean_msg = _defang_event_field(_ALERT_LINE_BREAKS_RE.sub(" / ", clean_msg), EVENT_MESSAGE_MAX_CHARS)
+    clean_msg = _defang_event_field(
+        " / ".join(line.strip() for line in clean_msg.splitlines() if line.strip()), EVENT_MESSAGE_MAX_CHARS)
     alert_msg = (
         f"{severity_emoji} **{severity_label}:** {clean_reason} `{namespace}/{clean_name}` — {clean_msg}\n"
         f"🌱 _Digging down to the root cause..._"
@@ -10040,7 +10038,9 @@ def _followup_message(session_id: str, payload: Dict[str, Any], now: Optional[da
     namespace = _defang_event_field(payload.get("namespace") or "")
     name = _defang_event_field(payload.get("name") or "")
     cluster = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "")
-    reason = _defang_event_field(payload.get("reason") or "warning")
+    # Labelled before the defang, as the alert's reason is: the label spaces out
+    # CamelCase, which could otherwise spell a prompt token the defang let by.
+    reason = _defang_event_field(clean_reason_label(str(payload.get("reason") or "warning")))
     subject = f"`{namespace}/{name}`" if namespace and name else (f"`{name}`" if name else "the object")
     where = f" on `{cluster}`" if cluster else ""
     since = _hhmm_utc(payload.get("last_seen"))
@@ -10058,7 +10058,7 @@ def _followup_message(session_id: str, payload: Dict[str, Any], now: Optional[da
     first_text = f" (first at {first}{seen})" if first else ""
     head = f"{FOLLOWUP_EMOJI} **Quiet since {since}:**" if since else f"{FOLLOWUP_EMOJI} **Quiet:**"
     return (
-        f"{head} no new `{clean_reason_label(reason)}` events from {subject}{where}{quiet_for}{first_text}. "
+        f"{head} no new `{reason}` events from {subject}{where}{quiet_for}{first_text}. "
         "Read off events alone: the object was not re-read, so a recovered pod and a deleted one look the same. "
         "The triage above says what was true when it was written."
     )

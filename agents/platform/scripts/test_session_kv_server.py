@@ -4766,6 +4766,12 @@ class TestEventTriagePromptsDefangTheEventsFields(unittest.TestCase):
     def test_a_multi_line_message_stays_readable_in_the_alert(self):
         alert = self._alert(clean_msg="Liveness probe failed:\n  connection refused\r\nretrying")
         self.assertIn("\u2014 Liveness probe failed: / connection refused / retrying\n", alert)
+        self.assertIn("\u2014 Liveness probe failed\n", self._alert(clean_msg="\nLiveness probe failed\n"))
+
+    def test_a_long_whitespace_run_is_handled_in_linear_time(self):
+        started = time.monotonic()
+        self._alert(clean_msg=" " * 200_000 + "x")
+        self.assertLess(time.monotonic() - started, 2.0)
 
     def test_the_fix_reminder_defangs_the_workload_and_reason(self):
         with patch.object(session_kv_server, "_lookup_session_routing", return_value=("slack", "C1", "t1")), \
