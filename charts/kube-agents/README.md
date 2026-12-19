@@ -1728,6 +1728,26 @@ the `Tier` CRD and hold without it. With the preview
 `escalate` on clusterroles to install, roll back or uninstall it, or to upgrade
 it with changed rules.
 
+Another, `kube-agents-helpers-script-paths`, is written in the chart itself
+(`templates/helpers-script-paths-admission-policy.yaml`), since what it pins
+comes from the chart's values; it has no copy under `k8s-operator/config`. On a
+create or update of an `AgentProfile` named `helpers`, it refuses a
+`spec.scripts` entry named `sa-role-watch` whose path isn't the one the worker
+image puts that script at, a `spec.scriptsOnly` that isn't `true`, any
+`spec.tools` entry (a tools image's `bin/` goes ahead on the script's `PATH`), and a
+`spec.harness.image` or `spec.persona.image` outside the repository the chart
+renders for the profile (`profiles.helpers.harness.image.repository` and
+`profiles.helpers.persona.image.repository`, through `global.imageRegistry`).
+Any tag, digest, or both after the repository passes, so an upgrade or a
+rollback is admitted. The credential broker gives a run of that script reads no
+other task gets, so what runs under the name can't be changed. It checks the
+content, not who writes it, since Helm applies the chart's profiles. Other
+entries and other profiles pass, and so does a `helpers` profile in another
+namespace (the broker serves only its own release's profiles). An update that
+leaves `spec` as it was on a profile being deleted passes too, so the
+operator's finalizer removal completes the delete of a profile that no longer
+matches.
+
 Another, `kube-agents-unattended-writes`, is generated from
 `k8s-operator/config/admission/unattended-writes-policy.yaml`. It refuses a
 create or update of a `PlatformAgent` that adds or changes an entry of
@@ -1773,7 +1793,9 @@ operator only, so the second release's operator's RBAC writes go unchecked. The
 first release's `kube-agents-unattended-writes-record` also names the first
 release's operator only: it refuses a change of `status.unattendedWrites` by the
 second release's operator, which then uses no entry of
-`spec.schedules.unattendedWrites`.
+`spec.schedules.unattendedWrites`. The second release ships no
+`kube-agents-helpers-script-paths`, so its broker does not serve the
+sa-role-watch routes.
 
 ### Quota preflight
 
@@ -2059,7 +2081,9 @@ Its allowlist is the chart's, not a value: each entry is a ported Hermes job's
 script, which a built-in schedule runs. The first is `feedback-prompt`, run by
 the `feedback-prompt-canary` built-in at 13:00 UTC daily, a shadow run of the
 feedback request that records its decision in the report store and posts
-nothing. Its persona is the `persona-helpers`
+nothing. `sa-role-watch` is at the path the worker image puts that script (the
+`kube-agents-helpers-script-paths` admission policy pins it); no schedule runs
+it yet. Its persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,

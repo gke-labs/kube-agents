@@ -458,3 +458,43 @@ func TestTheConsoleScopeKeysChangeNoAdmission(t *testing.T) {
 		t.Fatalf("a retiring-only project: %v, want refused as unconfirmed", err)
 	}
 }
+
+// TestResolvedClustersOfReadsAnEntryWithTheCompletenessKeysUnchanged: the
+// publisher writes `complete`, and `missingLocations` beside `complete: false`,
+// on each clusters entry (#10388). A gateway from before that release decodes
+// the entry with plain json.Unmarshal, which skips the unknown keys, so it reads
+// the same `at` and clusters it read without them: the readers-first proof for
+// an older gateway under a newer publisher.
+func TestResolvedClustersOfReadsAnEntryWithTheCompletenessKeysUnchanged(t *testing.T) {
+	t.Parallel()
+	const at = "2026-12-18T10:00:00Z"
+	read := func(clusters string) map[string]resolvedClusters {
+		t.Helper()
+		doc := &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, Clusters: json.RawMessage(clusters)}
+		got, ok := resolvedClustersOf(doc)
+		if !ok {
+			t.Fatalf("resolvedClustersOf(%s) read no map", clusters)
+		}
+		return got
+	}
+	without := read(`{
+		"team-a": {"at": "` + at + `", "clusters": [["us-central1-a", "prod"]]},
+		"team-b": {"at": "` + at + `", "clusters": []}
+	}`)
+	with := read(`{
+		"team-a": {"at": "` + at + `", "clusters": [["us-central1-a", "prod"]], "complete": false, "missingLocations": ["us-central1-b", "us-east1"]},
+		"team-b": {"at": "` + at + `", "clusters": [], "complete": true}
+	}`)
+	if len(with) != 2 || len(without) != 2 {
+		t.Fatalf("entries read: %d with the keys, %d without; want 2 and 2", len(with), len(without))
+	}
+	for project, want := range without {
+		got, ok := with[project]
+		if !ok || got.At != want.At || fmt.Sprint(got.Clusters) != fmt.Sprint(want.Clusters) || len(got.Clusters) != len(want.Clusters) {
+			t.Errorf("%s with the completeness keys = %+v (present %v), want %+v", project, got, ok, want)
+		}
+	}
+	if fmt.Sprint(with["team-a"].Clusters) != "[[us-central1-a prod]]" || with["team-a"].At != at {
+		t.Errorf("team-a = %+v, want at %s and one cluster us-central1-a/prod", with["team-a"], at)
+	}
+}

@@ -404,7 +404,7 @@ A failed source carries its members' rows forward with their outcome and `confir
 fields the gateway does not read carry the rest of what the reconcile's own snapshot carries: the
 number-to-ID memo and the members counted against the cap that have no row. A third field,
 `clusters` (added 11/11, #5621), keeps what each member's probe listed,
-`{"<project>": {"at": <when>, "clusters": [[location, name], ...]}}`. Its readers are the agent's
+`{"<project>": {"at": <when>, "clusters": [[location, name], ...], "complete": <bool>, "missingLocations"?: [location, ...]}}`. Its readers are the agent's
 helper scripts (`fleet_scope_targets.list_scope_clusters`;
 [`scheduling-on-profiles.md`](scheduling-on-profiles.md), section 8) and the A2A gateway's
 `scopeClusters` page for a delegating profile task
@@ -412,8 +412,16 @@ helper scripts (`fleet_scope_targets.list_scope_clusters`;
 map is absent. The gateway admits targets on the rows alone, never on this map. It also covers
 the management project and the explicit projects the reconcile keeps (not excluded, not over the
 cap): the publisher lists those after every member probe, for the map alone, and they still get
-no row. A probe that fails keeps the previous entry, `at` included, and never writes an empty list
-for a project it could not read. The `projects` rows don't change with it. The map counts toward the 900 KiB budget, but it is
+no row. Since #10388 each entry also says whether its listing was complete:
+`"complete": true`, or `"complete": false` with `"missingLocations"`, the sorted locations a
+`clusters list` that exited 0 said did not respond; the clusters it did list are published all
+the same. The publisher lists through `rec._list_project`, gcloud through the broker's
+`/v1/exec`, and reads that from gcloud's "did not respond" warning on stderr. The reconcile,
+which lists through the broker's GKE relay first, reads the relay's `missingZones` too, and logs
+the silent locations it creates nothing for. An entry with no
+`complete`, as a publisher from before #10388 wrote it, is not known complete, and readers that
+predate the field ignore it. A probe that fails keeps the previous entry, `at` and completeness
+included, and never writes an empty list for a project it could not read. The `projects` rows don't change with it. The map counts toward the 900 KiB budget, but it is
 dropped before any row (after the display-only `retiring` list, below): a document whose rows fit is published without it rather than as `too-large`, marked `clustersOmitted` with
 the number of projects whose listings went (#9649). The operator reads only whether the map is present and that mark, for its
 `ScopeClustersListed` condition (`False`/`TooLarge` on a drop); the gateway logs the drop too. Since #9662 the publisher also writes the map
