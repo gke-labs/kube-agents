@@ -41,7 +41,7 @@ from typing import Any
 import yaml
 from devops_bench.tasks.schema import Task as DevopsBenchTask
 
-from kube_agents_bench import board_seed, burst_reads, delegating_profile, idle_reply, inject_transport, option_click, planted_report, pushed_report, scope_exclude, scope_hold, session_cap, session_tools, stop_hook, worker_trajectory
+from kube_agents_bench import board_seed, burst_reads, delegating_profile, idle_reply, inject_transport, option_click, planted_report, profile_hook, pushed_report, scope_exclude, scope_hold, session_cap, session_tools, stop_hook, templated_reply, worker_trajectory
 from kube_agents_bench.lane import REQUESTED_KEY as _REQUESTED_KEY
 from kube_agents_bench.lane import LaneSafeguardsError as _LaneSafeguardsError
 from kube_agents_bench.lane import declared_pull_requests as _lane_declared_pull_requests
@@ -157,7 +157,7 @@ TRACE_GRADABLE_CHECK_TYPES = frozenset({"tool_called"})
 WORKER_BLIND_CHECK_TYPES = frozenset({"worker_commands", "worker_agents", "worker_budget", "report_times_in_window"})
 TRANSPORT_BLIND_CHECK_TYPES = TRACE_GRADABLE_CHECK_TYPES | WORKER_BLIND_CHECK_TYPES
 # Entries the harness writes on the trajectory itself (``stop_hook.py``,
-# ``pushed_report.py``, ``planted_report.py``, ``option_click.py``, ``idle_reply.py``, ``worker_trajectory.py``, ``burst_reads.py``), not calls read off the door's trace, so a lossy
+# ``pushed_report.py``, ``planted_report.py``, ``option_click.py``, ``idle_reply.py``, ``templated_reply.py``, ``worker_trajectory.py``, ``burst_reads.py``), not calls read off the door's trace, so a lossy
 # trace says nothing about them: a ``tool_called`` leaf naming only these is
 # graded on every record.
 HARNESS_WRITTEN_ENTRIES = frozenset(
@@ -169,6 +169,7 @@ HARNESS_WRITTEN_ENTRIES = frozenset(
         pushed_report.CONFIRM_ENTRY,
         idle_reply.WAIT_ENTRY,
         idle_reply.HOP_ENTRY,
+        templated_reply.ENTRY,
         session_cap.QUEUED_ENTRY,
         burst_reads.ENTRY,
         planted_report.PLANTED_ENTRY,
@@ -213,6 +214,15 @@ ARGUMENTS_MIXED = "mixed"
 # The keys a check subtree nests children under: compound nodes carry
 # ``checks``; a single wrapped child would be ``check``.
 _CHECK_CHILD_KEYS = ("checks", "check")
+# The compound type that passes only when every child passes: the one compound
+# a required check may sit under and still fail the entry when it fails.
+_CONJUNCTION_COMPOUND_TYPE = "all"
+# A check's type key, a verification_spec entry's check key, and
+# ``tool_called``'s success key.
+_CHECK_TYPE_KEY = "type"
+_ENTRY_CHECK_KEY = "check"
+_TOOL_CALLED_REQUIRE_SUCCESS_KEY = "require_success"
+_TOOL_CALLED_TYPE = "tool_called"
 
 
 class CaseSpecError(ValueError):
@@ -659,6 +669,63 @@ def _coerce_bool(value: Any, *, field: str, path: Path) -> bool:
     )
 
 
+def _requires_entry_success(node: Any, entry: str) -> bool:
+    """Whether ``node`` fails whenever ``entry`` is absent or in ``error``.
+
+    True for a ``tool_called`` leaf whose ``tool_names`` is exactly
+    ``[entry]``, with ``require_success: true`` and a scope that reads the
+    router's trajectory (where the harness writes ``entry``), and for an
+    ``all`` compound with such a child. A ``none`` or ``any`` compound, or a
+    leaf that also counts another tool's call, can pass without ``entry``
+    succeeding, so it does not count.
+    """
+    if not isinstance(node, dict):
+        return False
+    kind = node.get(_CHECK_TYPE_KEY)
+    if kind == _TOOL_CALLED_TYPE:
+        return (
+            node.get(_TOOL_CALLED_NAMES_KEY) == [entry]
+            and node.get(_TOOL_CALLED_REQUIRE_SUCCESS_KEY) is True
+            and node.get(_TOOL_CALLED_SCOPE_KEY) in (None, _TOOL_CALLED_ROUTER_SCOPE, _TOOL_CALLED_ALL_SCOPE)
+        )
+    if kind != _CONJUNCTION_COMPOUND_TYPE:
+        return False
+    children = [child for key in _CHECK_CHILD_KEYS for child in _as_list(node.get(key))]
+    return any(_requires_entry_success(child, entry) for child in children)
+
+
+def _as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def _checks_entry_success(spec: Any, entry: str) -> bool:
+    """Whether some entry of ``spec`` (a verification_spec list) fails the run
+    whenever ``entry`` is absent or in ``error``: its check is, or holds
+    through ``all`` compounds only, a ``tool_called`` leaf naming ``entry``
+    alone with ``require_success: true`` (:func:`_requires_entry_success`)."""
+    if not isinstance(spec, list):
+        return False
+    return any(isinstance(item, dict) and _requires_entry_success(item.get(_ENTRY_CHECK_KEY), entry) for item in spec)
+
+
+# The task keys a prompt is read from, in order.
+_PROMPT_KEYS = ("prompt", "goal", "input")
+
+
+def _as_run(prompt: str) -> str:
+    """``prompt`` as the harness reads its directives: after a seed line
+    (``board_seed.without_directive``) and a profile directive
+    (``profile_hook.parse``), each when well formed."""
+    prompt = board_seed.without_directive(prompt)
+    try:
+        target = profile_hook.parse(prompt)
+    except ValueError:
+        return prompt
+    return prompt if target is None else target.prompt
+
+
 def load_case(task_yaml: str | Path) -> CaseSpec:
     """Parse one ``task.yaml`` into a :class:`CaseSpec`.
 
@@ -718,6 +785,16 @@ def load_case(task_yaml: str | Path) -> CaseSpec:
         )
 
     spec = doc.get("verification_spec")
+    prompt_text = next((doc.get(key) for key in _PROMPT_KEYS if isinstance(doc.get(key), str)), "")
+    if templated_reply.is_templated_reply(_as_run(prompt_text)) and not _checks_entry_success(spec, templated_reply.ENTRY):
+        # Without it a run whose opening gave nothing to reply with would be
+        # graded on the opening's answer: the entry's error is what fails it.
+        raise CaseSpecError(
+            f"{path}: a {templated_reply.DIRECTIVE} case must grade `{templated_reply.ENTRY}` with a "
+            f"tool_called check naming it alone (`tool_names: [{templated_reply.ENTRY}]`), carrying "
+            "`require_success: true`, in the router's scope, and not under a `none` or `any` compound, "
+            "so a run that sent no reply fails"
+        )
     # An empty list is not a declaration. `verification_spec: []` produces no
     # checks, so treating it as "declares a spec" would trip rung 2 on every
     # run of a task that deliberately has none yet.
