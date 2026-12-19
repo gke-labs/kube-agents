@@ -78,7 +78,9 @@ says: a check that could not run is not a pass. With
 neither, every check runs and counts, as on the nightly. The re-record
 enforces eight after its deploy and runs check_iam, report-only, before it
 claims: a grant is reach during the run, the live tampering this never
-defended against, not state on the answer path. REPLAY_PRECLAIM_CHECKS in
+defended against, not state on the answer path. The nightly still counts the
+IAM check, as before: the split changed only the re-record, so that a reach
+finding does not cost it a claim. REPLAY_PRECLAIM_CHECKS in
 hack/ci-env.sh says why for each
 (hack/replay-proxy/README.md, "Re-recording after main's prompts move").
 
