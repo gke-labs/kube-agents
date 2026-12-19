@@ -1038,6 +1038,79 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         # not a refusal written through _json.
         self.assertEqual(1, len(self.upstream_requests))
 
+    # -- a body and its Content-Length ---------------------------------------
+
+    def _post_and_end(self, sent, announced, path=GKE, token="chat-token", headers=None):
+        """POST the bytes `sent` under a Content-Length of `announced`, then end the send side.
+
+        Returns (status, reply headers, reply body), as `_request` does.
+        """
+        lines = [
+            f"POST {path} HTTP/1.1", "Host: broker", f"Authorization: Bearer {token}",
+            "Content-Type: application/json", f"Content-Length: {announced}",
+        ]
+        lines.extend(f"{name}: {value}" for name, value in (headers or {}).items())
+        with socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10) as sock:
+            sock.sendall("\r\n".join(lines).encode("ascii") + b"\r\n\r\n" + sent)
+            sock.shutdown(socket.SHUT_WR)
+            response = http.client.HTTPResponse(sock)
+            response.begin()
+            return response.status, dict(response.getheaders()), response.read()
+
+    def test_a_body_shorter_than_its_content_length_is_400_and_is_not_parsed(self):
+        whole = json.dumps(tools_call("get_cluster")).encode()
+        for name, sent in (
+            ("bytes that are no message", b'{"jsonrpc": '),
+            ("a complete message", whole),
+        ):
+            with self.subTest(name):
+                with (
+                    mock.patch.object(mcp_policy, "parse", wraps=mcp_policy.parse) as parse,
+                    self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs,
+                ):
+                    status, _, body = self._post_and_end(sent, len(sent) + 100)
+                parse.assert_not_called()
+                self.assertEqual(400, status, body)
+                self.assertEqual({"error": "the request body did not arrive"}, json.loads(body))
+                self.assertEqual([], self.upstream_requests)
+                started, verdict = self._audits(logs)
+                self.assertEqual(("started", "rejected"), (started["status"], verdict["status"]))
+                self.assertEqual(started["request_id"], verdict["request_id"])
+                self.assertNotIn("rule", verdict)
+                self.assertTrue(
+                    any(f"mcp rejected request_id={started['request_id']} reason=body" in line for line in logs.output),
+                    logs.output,
+                )
+                self.assertFalse(any("mcp blocked" in line for line in logs.output), logs.output)
+
+    def test_a_body_of_its_whole_content_length_is_served_as_before(self):
+        whole = json.dumps(tools_call("get_cluster")).encode()
+        with (
+            mock.patch.object(mcp_policy, "parse", wraps=mcp_policy.parse) as parse,
+            self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs,
+        ):
+            status, _, body = self._post_and_end(whole, len(whole))
+        parse.assert_called_once_with(whole)
+        self.assertEqual(200, status, body)
+        self.assertEqual(self.reply["body"], body)
+        self.assertEqual([whole], [json.dumps(json.loads(request[3])).encode() for request in self.upstream_requests])
+        self.assertEqual(["started", "completed"], [audit["status"] for audit in self._audits(logs)])
+
+    def test_the_record_of_a_short_body_carries_the_task_keys_of_the_credential(self):
+        CredentialProxyHandler.profile_gate = _ClaimsGate()
+        sent = json.dumps(tools_call("search_documents")).encode()
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, _, _ = self._post_and_end(sent, len(sent) + 1, path=self.DK, token="profile-token", headers=self.TASK)
+        self.assertEqual(400, status)
+        self.assertEqual([], self.upstream_requests)
+        started, verdict = self._audits(logs)
+        self.assertEqual(("started", "rejected"), (started["status"], verdict["status"]))
+        for audit in (started, verdict):
+            self.assertEqual(
+                {"task": "task-1", "jti": "jti-stand-in", "profile": "auditor", "tier": "read"}, self._task_keys(audit)
+            )
+            self.assertEqual(("mcp", "developer_knowledge"), (audit["tool"], audit["subcommand"]))
+
     # -- the audit record (#6674) ------------------------------------------
 
     @staticmethod
