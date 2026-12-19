@@ -36,6 +36,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "persona" / "skills" / "project-review" / "scripts" / "planner_state.py"
 PLAN_ROWS = HERE.parents[2] / "tests" / "data" / "plan_records.json"
+RECORD_SET_ROWS = HERE.parents[2] / "tests" / "data" / "project_record_set.json"
 
 _spec = importlib.util.spec_from_file_location("planner_state_plans", SCRIPT)
 ps = importlib.util.module_from_spec(_spec)
@@ -70,6 +71,12 @@ def plan_text(phases=None, status="active", plan_id="PLN-2026-014", intent="Stop
 def lesson_text(ref="acme/gitops#301", status="active", lesson_id="LES-2026-020", text="checkout-api crash-looped again."):
     return (f"---\ntype: lesson\nid: {lesson_id}\ntitle: t\nstatus: {status}\ndate: '2026-12-10'\n"
             f"scope:\n  resources:\n  - Deployment/shop/checkout-api\nsources:\n- type: issue\n  ref: {ref}\n---\n\n{text}\n")
+
+
+def active_lesson(lesson_id="LES-2026-020", status="active", extra=""):
+    """A lesson the curator indexes as a project record: typed source, scope, and evidence when active."""
+    return lesson_text(status=status, lesson_id=lesson_id).replace(
+        "\nsources:\n", f"\nevidence:\n  pull_request: acme/gitops#350\n{extra}sources:\n", 1)
 
 
 class Repo:
@@ -245,11 +252,12 @@ class TheOpenPhaseAndItsGate(PlanCase):
         self.repo.commit({PLAN_PATH: plan_text(phases)}, NOW - timedelta(days=7))
         self.assertEqual(self.one(forge=FakeForge({(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310): "merged"}))["gate"], "met")
 
-    def test_record_active_and_quiet_for_are_unknown_and_read_nothing(self):
+    def test_record_active_and_quiet_for_are_unknown_and_read_no_records_or_history(self):
+        # record-active waits for a curator-side listing (#10456): even an active lesson in the repository is not read.
         phases = [("staging", True, ["  - kind: pr-merged\n    ref: acme/gitops#310\n",
                                       "  - kind: record-active\n    ref: LES-2026-020\n",
                                       "  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n"])]
-        self.repo.commit({PLAN_PATH: plan_text(phases), "knowledge/lesson/LES-2026-020.md": lesson_text()}, NOW - timedelta(days=30))
+        self.repo.commit({PLAN_PATH: plan_text(phases), "knowledge/lesson/LES-2026-020.md": active_lesson()}, NOW - timedelta(days=30))
         reads = []
 
         class Spy(ps.Git):
@@ -261,7 +269,8 @@ class TheOpenPhaseAndItsGate(PlanCase):
         result = ps.plan_results(self.repo.root, MANAGED, forge, git_for=Spy)["PLN-2026-014"]
         self.assertEqual((result["gate"], result["met"], result["unknown"]), ("unknown", 1, ["LES-2026-020", "acme/gitops#301"]))
         self.assertEqual(forge.calls, [(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310)])
-        self.assertFalse([a for a in reads if a[0] == "log" or any("lesson" in str(x) for x in a)], reads)
+        self.assertFalse([a for a in reads if a[0] == "log"], reads)
+        self.assertFalse([a for a in reads if any("lesson" in str(x) for x in a)], reads)
 
     def test_not_met_outranks_unknown(self):
         phases = [("staging", True, ["  - kind: pr-merged\n    ref: acme/gitops#310\n",
@@ -309,7 +318,7 @@ class TheOpenPhaseAndItsGate(PlanCase):
             "knowledge/plan/PLN-2026-004.md": plan_text(bad_gate, plan_id="PLN-2026-004"),
             "knowledge/plan/PLN-2026-005.md": plan_text(plan_id="PLN-2026-005"),
             "knowledge/plan/PLN-2026-005-copy.md": plan_text(plan_id="PLN-2026-005"),
-            "knowledge/plan/PLN-2026-006.md": plan_text(plan_id="PLN-2026-006").replace("type: plan", "type: lesson"),
+            "knowledge/plan/PLN-2026-006.md": lesson_text(lesson_id="LES-2026-006"),  # a lesson in the record form: no plan
             "knowledge/plan/README.md": plan_text(plan_id="PLN-2026-007"),
             "knowledge/plan/PLN-2026-008.md": "no frontmatter\n",
             "knowledge/plans/PLN-2026-009.md": plan_text(plan_id="PLN-2026-009"),
@@ -331,34 +340,156 @@ class TheOpenPhaseAndItsGate(PlanCase):
                 self.repo.commit({PLAN_PATH: text}, NOW - timedelta(days=8))
                 self.assertEqual(bool(self.results()), found)
 
-    def test_top_level_keys_match_as_the_curator_matches_them(self):
-        # Pinned against ParseRecord: a top-level key matches its field case-folded, and of two
-        # spellings the last in byte order wins; a phase's own keys are matched exactly.
-        for edit, found in (
-            (lambda t: t.replace("status: active", "Status: done"), False),
-            (lambda t: t.replace("status: active", "STATUS: done\nStatus: active"), True),
-            (lambda t: t.replace("status: active", "Status: done\nstatus: active"), True),
-            (lambda t: t.replace("status: active", "status: done\nStatus: active"), False),
-            (lambda t: t.replace("status: active", "\u017ftatus: done"), False),
-            (lambda t: t.replace("status: active", "\ufb06atus: done"), True),
-            (lambda t: t.replace("status: active", "\ufb05atus: done"), True),
-            (lambda t: t.replace("id: PLN", "\u0130d: PLN"), False),  # Go 1.27 folds neither dotted nor dotless i
-            (lambda t: t.replace("id: PLN", "\u0131d: PLN"), False),
-            (lambda t: t.replace("type: plan", "Type: plan").replace("id: PLN", "ID: PLN"), True),
-            (lambda t: t.replace("type: plan", "TYPE: lesson\ntype: plan"), True),
-            (lambda t: t.replace("  approved: true", "  Approved: true", 1), False),
+    def test_a_key_in_another_case_is_outside_the_plan_form_and_left_out(self):
+        # ParseRecord matches a top-level key case-folded, last spelling in byte order winning, and a phase's own
+        # keys exactly. The plan form takes only the lower-case keys plan_proposal writes, so any other spelling
+        # is left out and counted, and the read is incomplete: the review isn't sure which spelling the curator kept.
+        for edit in (
+            lambda t: t.replace("status: active", "Status: done"),
+            lambda t: t.replace("status: active", "STATUS: done\nStatus: active"),
+            lambda t: t.replace("status: active", "Status: done\nstatus: active"),
+            lambda t: t.replace("status: active", "status: done\nStatus: active"),
+            lambda t: t.replace("status: active", "\u017ftatus: done"),
+            lambda t: t.replace("status: active", "\ufb06atus: done"),
+            lambda t: t.replace("status: active", "\ufb05atus: done"),
+            lambda t: t.replace("id: PLN", "\u0130d: PLN"),
+            lambda t: t.replace("id: PLN", "\u0131d: PLN"),
+            lambda t: t.replace("type: plan", "Type: plan").replace("id: PLN", "ID: PLN"),
+            lambda t: t.replace("type: plan", "TYPE: lesson\ntype: plan"),
+            lambda t: t.replace("  approved: true", "  Approved: true", 1),
         ):
             with self.subTest(text=edit("type: plan\nid: PLN status: active  approved: true")), \
                     tempfile.TemporaryDirectory() as tmp:
                 self.repo = Repo(Path(tmp))
                 self.repo.commit({PLAN_PATH: edit(plan_text())}, NOW - timedelta(days=8))
-                self.assertEqual(bool(self.results()), found)
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE)), ({}, False))
+                self.assertIn("outside the plan form", err.getvalue())
+
+
+class PlansReadThroughTheStrictForm(PlanCase):
+    """A plan file is read only in the plan grammar: plan_proposal's keys and phases block, plus the record grammar's
+    other keys and lower-case extra keys, which read the same in PyYAML and the curator's decode. Anything else is
+    left out and counted, so the read is incomplete and nothing in it is reported."""
+
+    def read(self, text, path=PLAN_PATH):
+        self.repo.commit({path: text}, NOW - timedelta(days=8))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out = ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE))
+        return out, err.getvalue()
+
+    def test_what_plan_proposal_writes_is_read(self):
+        phases = [{"name": "staging", "gate": [{"kind": "pr-merged", "ref": "acme/gitops#310"},
+                                              {"kind": "quiet-for", "days": 7, "cites": "acme/gitops#297"}]},
+                  {"name": "prod: the last one", "gate": [{"kind": "issue-closed", "ref": "acme/gitops#320"},
+                                                          {"kind": "record-active", "ref": "DEC-2026-001"}]}]
+        out = ps.plan_proposal(plan_id="PLN-2026-014", title="Roll it: \"carefully\" #1", intent="Café 2026-01-01 yes",
+                               sources=[{"type": "pr", "ref": "acme/gitops#297"}], phases=phases, managed=["acme/gitops"],
+                               project_repo="acme/records", branch="main", body="Body.\n", today="2026-12-14")
+        self.assertEqual(ps.frontmatter_outside_grammar(ps._frontmatter_head(out["file"]), plan=True), "")
+        (found, complete), _ = self.read(out["file"])
+        self.assertEqual((list(found), complete), (["PLN-2026-014"], True))
+        # Approving the next phase by hand, as the plan's flow does, stays inside the form.
+        (found, complete), _ = self.read(out["file"].replace("approved: false", "approved: true"))
+        self.assertEqual((found["PLN-2026-014"]["phase"], complete), (2, True))
+
+    def test_a_plan_outside_the_form_is_left_out_and_counted(self):
+        edits = {
+            "merge key": lambda t: t.replace("status: active", "status: active\n<<: {status: done}"),
+            "tag": lambda t: t.replace("status: active", "status: !!str active"),
+            "CR in a comment": lambda t: t.replace("status: active", "status: active # a\rstatus: done"),
+            "U+2028 in a comment": lambda t: t.replace("status: active", "status: active # a\u2028status: done"),
+            "NEL in a comment": lambda t: t.replace("status: active", "status: active # a\x85status: done"),
+            "a repeated key": lambda t: t.replace("status: active", "status: active\nstatus: done"),
+            "an unknown phase key": lambda t: t.replace("  approved: true", "  approved: true\n  owner: x", 1),
+            "phase keys out of order": lambda t: t.replace('- name: "staging"\n  approved: true', '- approved: true\n  name: "staging"', 1),
+            "an octal days": lambda t: t.replace("days: 7", "days: 017"),
+            "a float days": lambda t: t.replace("days: 7", "days: 7.0"),
+            "a gate item key twice": lambda t: t.replace("    ref: acme/gitops#310", "    ref: acme/gitops#310\n    ref: acme/gitops#311", 1),
+            "a gate flow list": lambda t: t.replace("  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n", "  gate: [{kind: pr-merged, ref: acme/gitops#311}]\n"),
+            "approved as yes": lambda t: t.replace("approved: true", "approved: yes", 1),
+            "a decision id": lambda t: t.replace("id: PLN-2026-014", "id: DEC-2026-014"),
+            "an unknown top-level key in another case": lambda t: t.replace("title:", "Note: x\ntitle:"),
+            "declares": lambda t: t.replace("status: active", "status: active\ndeclares: [x]"),
+        }
+        for name, edit in edits.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                self.repo = Repo(Path(tmp))
+                text = edit(plan_text())
+                self.assertNotEqual(text, plan_text(), name)
+                (found, complete), err = self.read(text)
+                self.assertEqual((found, complete), ({}, False))
+                self.assertIn("outside the plan form", err)
+
+    def test_a_twin_outside_the_form_reads_no_plans(self):
+        # The curator indexes the first file by path of two with one id; Go ignores the unknown key, so it keeps
+        # the twin, which the review can't read: reporting the other file's gate would be reporting the wrong plan.
+        twin = plan_text().replace("acme/gitops#310", "acme/gitops#999").replace("title:", "Note: x\ntitle:")
+        self.repo.commit({PLAN_PATH: plan_text(), "knowledge/plan/A-twin.md": twin}, NOW - timedelta(days=8))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE)), ({}, False))
+        self.assertIn("A-twin.md is unreadable or outside the plan form", err.getvalue())
+
+    def test_a_file_name_that_isnt_utf8_reads_no_plans(self):
+        # git's listing reads it with replacement, so it may collide with, or be, any file: here a twin the curator
+        # keeps under the raw name, beside a file whose name is the replacement spelling.
+        self.repo.commit({"knowledge/plan/a\ufffd.md": plan_text()}, NOW - timedelta(days=8))
+        raw = Path(os.fsdecode(bytes(self.repo.root / "knowledge/plan") + b"/a\xc0.md"))
+        raw.write_text(plan_text().replace("acme/gitops#310", "acme/gitops#999"), encoding="utf-8")
+        self.repo.git("add", "-A")
+        self.repo.git("commit", "-q", "-m", "raw", when=NOW - timedelta(days=7))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE)), ({}, False))
+        self.assertIn("no plan was read", err.getvalue())
+
+    def test_roots_intent_yaml_leaves_uncertain_read_no_plans(self):
+        # The curator's decode ignores the extra key and matches Paths in any case, so it reads docs/plan only.
+        for intent in ("paths: [docs]\nnote: x\n", "Paths: [docs]\n"):
+            with self.subTest(intent=intent), tempfile.TemporaryDirectory() as tmp:
+                self.repo = Repo(Path(tmp))
+                self.repo.commit({".kube-agents/intent.yaml": intent, PLAN_PATH: plan_text()}, NOW - timedelta(days=8))
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE)), ({}, False))
+                self.assertIn("roots intent.yaml leaves uncertain; no plan was read", err.getvalue())
+
+    def test_bytes_that_arent_utf8_are_left_out(self):
+        self.repo.commit({PLAN_PATH: plan_text()}, NOW - timedelta(days=8))
+        raw = plan_text().encode().replace(b"Roll the", b"Roll \xff the")
+        (self.repo.root / PLAN_PATH).write_bytes(raw)
+        self.repo.git("commit", "-q", "-am", "bytes", when=NOW - timedelta(days=7))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE)), ({}, False))
+
+    def test_a_skip_name_go_lowers_to_is_not_a_plan(self):
+        # strings.ToLower("İndex.md") is index.md, which the curator skips; Python's lower() isn't.
+        (found, complete), _ = self.read(plan_text(), path="knowledge/plan/\u0130ndex.md")
+        self.assertEqual((found, complete), ({}, True))
+
+    def test_a_plan_file_the_snapshot_doesnt_carry_holds_no_plan(self):
+        # The unpack keeps a .md directly in a plan folder only.
+        (found, complete), _ = self.read(plan_text(), path="knowledge/plan/sub/PLN-2026-014.md")
+        self.assertEqual((found, complete), ({}, True))
+
+    def test_a_tree_that_may_not_fit_one_snapshot_reads_no_plans(self):
+        self.repo.commit({PLAN_PATH: plan_text()}, NOW - timedelta(days=8))
+        for limit in (1, 2000):
+            with self.subTest(limit=limit), mock.patch.object(ps, "SNAPSHOT_BYTES_MAX", limit):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE)), ({}, False))
+                self.assertIn("may not fit one broker snapshot; no plan was read", err.getvalue())
 
 
 class WhatTheCloneHolds(PlanCase):
     """Nothing in the clone can stop the run, and nothing unread reads as met."""
 
-    def test_a_linked_plan_file_or_folder_is_not_read(self):
+    def test_a_linked_plan_file_or_folder_holds_no_plan_as_the_snapshot_drops_it(self):
         outside = Path(self._tmp.name) / "outside"
         outside.mkdir()
         (outside / "PLN-2026-014.md").write_text(plan_text(), encoding="utf-8")
@@ -373,9 +504,9 @@ class WhatTheCloneHolds(PlanCase):
                 err = io.StringIO()
                 with redirect_stderr(err):
                     self.assertEqual(self.results(), {})
-                self.assertIn("behind a link", err.getvalue())
+                self.assertNotIn("plan files or folders", err.getvalue())
 
-    def test_a_linked_or_oversized_intent_file_is_logged(self):
+    def test_a_linked_or_oversized_intent_file_reads_as_knowledge_as_the_snapshot_drops_it(self):
         for name, setup in (("link", lambda r: (r / ".kube-agents").mkdir() or (r / ".kube-agents" / "intent.yaml").symlink_to("../x")),
                             ("big", lambda r: (r / ".kube-agents").mkdir() or (r / ".kube-agents" / "intent.yaml").write_text(
                                 "paths:\n- knowledge\n" + "#" * 600))):
@@ -389,7 +520,8 @@ class WhatTheCloneHolds(PlanCase):
                 err = io.StringIO()
                 with mock.patch.object(ps, "RECORD_FILE_MAX_BYTES", 600 if name == "big" else ps.RECORD_FILE_MAX_BYTES), redirect_stderr(err):
                     self.assertEqual(list(self.results(forge=FakeForge(BOTH_DONE))), ["PLN-2026-014"])
-                self.assertIn("1 plan files or folders", err.getvalue())
+                self.assertNotIn("plan files or folders", err.getvalue())
+                self.assertEqual(ps.record_roots(ps.Git(self.repo.root)), (["knowledge"], False))
 
     def test_an_intent_file_that_doesnt_load_is_knowledge_and_uncertain(self):
         # The curator falls back to knowledge on a file it can't decode; one this loader can't read may be one it can.
@@ -399,8 +531,9 @@ class WhatTheCloneHolds(PlanCase):
         err = io.StringIO()
         with redirect_stderr(err):
             found, complete = ps.plan_read(self.repo.root, MANAGED, FakeForge(BOTH_DONE))
-        self.assertEqual((list(found), complete), (["PLN-2026-014"], False))
-        self.assertIn("1 plan files or folders", err.getvalue())
+        # The curator may read other folders entirely, so no plan is read.
+        self.assertEqual((found, complete), ({}, False))
+        self.assertIn("roots intent.yaml leaves uncertain; no plan was read", err.getvalue())
 
     def test_an_oversized_intent_file_is_never_read(self):
         self.repo.commit({".kube-agents/intent.yaml": "paths:\n- knowledge\n" + "#" * 600, PLAN_PATH: plan_text(PR_ONLY)},
@@ -452,7 +585,8 @@ class WhatTheCloneHolds(PlanCase):
         self.assertEqual(self.results(), {})
         self.assertFalse(marker.exists())
 
-    def test_a_plan_that_wont_load_is_skipped_and_logged(self):
+    def test_a_plan_that_wont_load_reads_no_plans_and_is_logged(self):
+        # It may be a twin of a plan read here that the curator keeps instead.
         for bad in (plan_text().replace("title: Roll the liveness fix to prod", "title: 'unterminated"),
                     plan_text().replace("title: Roll the liveness fix to prod", "title: " + "[" * 20000)):
             with self.subTest(bad=bad[:60]), tempfile.TemporaryDirectory() as tmp:
@@ -461,8 +595,8 @@ class WhatTheCloneHolds(PlanCase):
                                  NOW - timedelta(days=8))
                 err = io.StringIO()
                 with redirect_stderr(err):
-                    self.assertEqual(sorted(self.results()), ["PLN-2026-015"])
-                self.assertIn("1 plan files or folders", err.getvalue())
+                    self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge()), ({}, False))
+                self.assertIn("unreadable or outside the plan form; no plan was read", err.getvalue())
 
     def test_an_alias_bomb_is_refused_at_once(self):
         bomb = "a: &a [x, x, x, x, x, x, x, x, x]\n" + "".join(
@@ -479,14 +613,16 @@ class WhatTheCloneHolds(PlanCase):
         self.assertIsNone(ps.load_mapping("a: " + "x" * ps.FRONTMATTER_MAX_BYTES))
         self.assertEqual(ps.load_mapping("a: x"), {"a": "x"})
 
-    def test_plan_files_past_the_bounds_are_skipped_and_logged(self):
+    def test_plan_files_past_the_bounds_read_no_plans_and_are_logged(self):
+        # A file past the bound may be a twin the curator keeps; one over 4 MiB the snapshot drops, uncounted.
         self.repo.commit({"knowledge/plan/PLN-2026-001.md": plan_text(plan_id="PLN-2026-001"),
                           "knowledge/plan/PLN-2026-002.md": plan_text(plan_id="PLN-2026-002"),
                           "knowledge/plan/PLN-2026-003.md": plan_text(plan_id="PLN-2026-003") + "x" * 400}, NOW - timedelta(days=8))
         err = io.StringIO()
         with mock.patch.object(ps, "PLAN_FILES_MAX", 1), mock.patch.object(ps, "RECORD_FILE_MAX_BYTES", 700), redirect_stderr(err):
-            self.assertEqual(sorted(self.results()), ["PLN-2026-001"])
-        self.assertIn("2 plan files or folders past the bounds", err.getvalue())
+            self.assertEqual(self.results(), {})
+        self.assertIn("1 plan files or folders past the bound of 1 files", err.getvalue())
+        self.assertIn("no plan was read", err.getvalue())
 
     def test_a_listing_or_read_git_couldnt_make_is_logged(self):
         self.repo.commit({PLAN_PATH: plan_text()}, NOW - timedelta(days=8))
@@ -504,7 +640,7 @@ class WhatTheCloneHolds(PlanCase):
                 err = io.StringIO()
                 with redirect_stderr(err):
                     self.assertEqual(ps.plan_results(self.repo.root, MANAGED, FakeForge(), git_for=git), {})
-                self.assertIn("1 plan files or folders", err.getvalue())
+                self.assertIn("no plan was read", err.getvalue())
 
     def test_the_run_has_a_budget_of_git_reads(self):
         self.repo.commit({PLAN_PATH: plan_text()}, NOW - timedelta(days=8))
@@ -528,12 +664,12 @@ class WhatTheCloneHolds(PlanCase):
 
 
 class TheRunIsBounded(PlanCase):
-    def test_a_plan_file_past_the_size_bound_is_skipped(self):
+    def test_a_plan_file_the_snapshot_drops_for_size_is_skipped(self):
         self.repo.commit({PLAN_PATH: plan_text(PR_ONLY) + "x" * 2000}, NOW - timedelta(days=8))
         err = io.StringIO()
         with mock.patch.object(ps, "RECORD_FILE_MAX_BYTES", 1500), redirect_stderr(err):
             self.assertEqual(self.results(forge=FakeForge(BOTH_DONE)), {})
-        self.assertIn("1 plan files or folders", err.getvalue())
+        self.assertNotIn("plan files or folders", err.getvalue())
 
     def test_the_budget_running_out_mid_read_stops_the_reads_without_a_crash(self):
         self.repo.commit({"knowledge/plan/PLN-2026-001.md": plan_text(PR_ONLY, plan_id="PLN-2026-001"),
@@ -752,6 +888,7 @@ class TheValidatorAgrees(unittest.TestCase):
         tags = [re.fullmatch(r'[A-Z]\w* +[^`]+`json:"([a-z_]+)(?:,omitempty)?" yaml:"\1(?:,omitempty)?"`', field) for field in fields]
         self.assertTrue(all(tags), [field for field, tag in zip(fields, tags) if not tag])
         self.assertEqual(ps.RECORD_META_KEYS, tuple(tag.group(1) for tag in tags))
+        self.assertEqual(ps._FM_KNOWN, set(ps.RECORD_META_KEYS))
 
 
 def given(plans=None, **over):
@@ -835,9 +972,9 @@ class TheSaveRules(unittest.TestCase):
         report = ps.plans_report({}, {**MET, **other}, complete=False)
         self.assertEqual((report["changed"], report["lines"]), ([], []))
         # It saw one, now not met: that one is reported and saved as read; the unseen one is kept, never a line.
-        report = ps.plans_report(found(gate="not met", met=1), {**MET, **other}, complete=False)
+        report = ps.plans_report(found(gate="not-met", met=1), {**MET, **other}, complete=False)
         self.assertEqual(report["changed"], ["PLN-2026-014"])
-        self.assertEqual(report["plans"], {"PLN-2026-014": {"phase": 1, "gate": "not met"}, **other})
+        self.assertEqual(report["plans"], {"PLN-2026-014": {"phase": 1, "gate": "not-met"}, **other})
         self.assertEqual(len(report["lines"]), 1)
         self.assertNotIn("PLN-2026-015", report["lines"][0])
         # A complete read drops a plan it didn't see.
@@ -884,8 +1021,42 @@ class ThePlanDirectoriesAreTheCuratorsTable(unittest.TestCase):
                 self.assertEqual(ps.plan_folders(roots), row["dirs"])
 
 
+class AnIntentRootTheCuratorMaySpellOtherwise(unittest.TestCase):
+    """The review is sure of intent.yaml in one shape: a paths list of text, in the frontmatter grammar,
+    and comments. Anything else may read otherwise to the curator (a YAML 1.1 number, bool or null in Go's
+    spelling, a decode that fails and reads knowledge), so the roots are uncertain."""
+
+    def roots(self, intent):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp))
+            repo.commit({".kube-agents/intent.yaml": intent}, NOW - timedelta(days=8))
+            return ps.record_roots(ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60))
+
+    def test_a_number_bool_or_null_word_is_uncertain(self):
+        for entry in ("1", "0x10", "1e3", "017", ".5", "-1", "yes", "On", "true", "null", "~", ".inf", "2026-01-01"):
+            with self.subTest(entry=entry):
+                self.assertEqual(self.roots(f"paths:\n- {entry}\n- docs\n"), (["knowledge"], True))
+        self.assertEqual(self.roots("paths:\n-\n- docs\n"), (["knowledge"], True))
+
+    def test_an_intent_file_outside_the_one_shape_is_uncertain(self):
+        for text in ("paths: [knowledge]\n<<: {paths: [records]}\n", "paths: [docs]\nweight: .inf\n",
+                     "paths: [docs]\nnotes: {~: a}\n", "paths: !!seq [docs]\n", "paths: [docs]\nnote: caf\ufffd\n",
+                     "Paths: [docs]\n", "PATHS: none\npaths: [docs]\n", "paths: [docs]\nnote: a\n", "paths: docs\n",
+                     "paths: [docs]\npaths: [records]\n", "paths:\r\n- docs\r\n", "paths:\n  - [docs]\n"):
+            with self.subTest(text=text):
+                self.assertEqual(self.roots(text), (["knowledge"], True))
+
+    def test_the_one_shape_is_certain(self):
+        for text, roots in (("paths:\n- docs\n", ["docs"]), ("paths:\n  - docs\n  - records\n", ["docs", "records"]),
+                            ("paths: [docs, 'null']\n", ["docs", "null"]), ('paths: ["docs"]  # a ! and << in a comment\n', ["docs"]),
+                            ("# roots\npaths:\n- knowledge/decisions\n", ["knowledge/decisions"]), ("paths:\n- .kube-agents\n", [".kube-agents"]),
+                            ("paths:\n", ["knowledge"]), ("paths: []\n", ["knowledge"]), ("# nothing\n", ["knowledge"]), ("", ["knowledge"])):
+            with self.subTest(text=text):
+                self.assertEqual(self.roots(text), (roots, False))
+
+
 class AnIntentRootGitCantTakeIsLeftOut(unittest.TestCase):
-    def test_a_root_with_a_nul_or_a_lone_surrogate_is_left_out_and_the_rest_read(self):
+    def test_a_root_with_a_nul_or_a_lone_surrogate_makes_the_roots_knowledge_and_uncertain(self):
         for bad in ('"a\\0b"', '"x\\ud800"'):
             with self.subTest(root=bad), tempfile.TemporaryDirectory() as tmp:
                 repo = Repo(Path(tmp))
@@ -894,6 +1065,16 @@ class AnIntentRootGitCantTakeIsLeftOut(unittest.TestCase):
                 files, left_out = ps.plan_files(ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60))
                 self.assertEqual(files, [PLAN_PATH])
                 self.assertGreaterEqual(left_out, 1)
+
+    def test_a_path_no_argv_can_carry_reads_as_unreadable(self):
+        # intent.yaml's one shape refuses such a root before git is asked, so the guard is held here directly.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp))
+            repo.commit({PLAN_PATH: plan_text()}, NOW)
+            git = ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60)
+            for bad in ("a\0b", "x\ud800"):
+                with self.subTest(path=bad):
+                    self.assertIsNone(git.read(bad))
 
 
 class TheGitReadsAreNotRepeated(unittest.TestCase):
@@ -1045,6 +1226,20 @@ class TheCommandLine(PlanCase):
         self.assertNotIn("plans", store.saved[0])
         self.assertEqual(forge.calls, [])
 
+    def test_an_incomplete_read_keeps_the_plans_through_the_command_line(self):
+        # The run's completeness has to reach save and plans: a --repo that isn't a directory keeps the last plans.
+        tmp = Path(self._tmp.name)
+        gone = ["--repo", str(tmp / "no-clone")]
+        (tmp / "state.json").write_text(json.dumps(given(plans=MET)))
+        (tmp / "digest.md").write_text(digest())
+        store = FakeStore(given(plans=MET))
+        code, out = self.run_cmd("save", "--file", str(tmp / "state.json"), "--digest", str(tmp / "digest.md"), *gone, store=store)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(store.saved[0]["plans"], MET)
+        last = tmp / "last.json"
+        last.write_text(json.dumps({"v": 1, "plans": MET}))
+        self.assertEqual(self.run_cmd("plans", *gone, "--last", str(last)), (0, {"plans": MET, "changed": [], "lines": []}))
+
 
 class AnUnreadPlanIsNotReportedAgain(PlanCase):
     def test_a_run_that_cant_read_a_plan_keeps_it_and_the_next_full_run_reports_nothing(self):
@@ -1091,6 +1286,105 @@ class AnUnreadPlanIsNotReportedAgain(PlanCase):
         err = io.StringIO()
         with mock.patch.object(ps, "GIT_CALLS_MAX", 1), redirect_stderr(err):
             self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge(MERGED_310)), ({}, False))
+
+
+class TheRecordSetMatchesTheCuratorsIndex(unittest.TestCase):
+    """tests/data/project_record_set.json: Go's TestProjectRecordsMatchTheSharedRows runs the same rows
+    through the snapshot unpack and projectRecords."""
+
+    def test_each_row_indexes_the_same_ids_and_statuses(self):
+        cases = json.loads(RECORD_SET_ROWS.read_text(encoding="utf-8"))["cases"]
+        self.assertGreaterEqual(len(cases), 20)
+        for case in cases:
+            with self.subTest(case["name"]), tempfile.TemporaryDirectory() as tmp:
+                repo = Repo(Path(tmp) / "repo")
+                files = dict(case["files"])
+                if case.get("intent") is not None:
+                    files[".kube-agents/intent.yaml"] = case["intent"]
+                for rel, target in case.get("links", {}).items():
+                    path = repo.root / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(target, path)
+                repo.commit(files, NOW - timedelta(days=1))
+                got = ps.record_set(ps.Git(repo.root))
+                if case.get("unknown"):
+                    self.assertTrue(got.unknown)
+                    continue
+                self.assertFalse(got.unknown)
+                uncertain = set(case.get("uncertain", []))
+                self.assertEqual(got.uncertain, uncertain)
+                self.assertEqual({k: v for k, v in got.statuses.items() if k not in uncertain},
+                                 {k: v for k, v in case["indexed"].items() if k not in uncertain})
+
+    def test_frontmatter_that_isnt_utf8_is_never_met(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp) / "repo")
+            path = repo.root / "knowledge" / "decision" / "DEC-2026-001.md"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(active_lesson(lesson_id="DEC-2026-001").replace("type: lesson", "type: decision")
+                             .replace("title: t", "title: t\xff").encode("latin-1"))
+            repo.git("add", "-A")
+            repo.git("commit", "-q", "-m", "x", when=NOW)
+            self.assertEqual(ps.record_set(ps.Git(repo.root)).active("DEC-2026-001"), ps.GATE_UNKNOWN)
+
+    def test_a_tree_that_may_not_fit_one_snapshot_is_unknown(self):
+        # Past the broker's ceiling or the curator's read bound the curator narrows the snapshot or fails, so
+        # nothing is told. The bound that binds first is the answer: the tar as base64 text, in JSON.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp) / "repo")
+            repo.commit({"knowledge/lesson/LES-2026-020.md": active_lesson(), "images/a.png": "x" * 3000}, NOW)
+            git = ps.Git(repo.root)
+            tar, _ = ps.snapshot_measure(git._run("ls-tree", "-r", "-t", "-z", "--format=%(objectmode) %(objectsize) %(path)", git.rev))
+            body = -(-tar // 3) * 4 + ps._SNAPSHOT_JSON_BYTES  # the answer: base64 text in JSON
+            for limit, want in ((body, ps.GATE_MET), (body - 1, ps.GATE_UNKNOWN)):
+                with self.subTest(limit=limit), mock.patch.object(ps, "SNAPSHOT_BYTES_MAX", limit):
+                    self.assertEqual(ps.record_set(ps.Git(repo.root)).active("LES-2026-020"), want)
+
+    def test_the_snapshot_measure_is_the_brokers(self):
+        sys.path.insert(0, str(HERE.parents[1] / "platform" / "scripts"))
+        write_bytecode, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        try:
+            import vcs_broker  # noqa: PLC0415
+        finally:
+            sys.path.pop(0)
+            sys.dont_write_bytecode = write_bytecode
+        long = "d/" + "n" * 140
+        listing = "\0".join([
+            "040000 - knowledge", "040000 - " + long, "040000 - " + "e" * 100, "040000 - " + "f" * 99, "100644 3000 knowledge/a.md", "100755 0 run.sh",
+            f"100644 511 {long}/x.md", "120000 150 knowledge/link", "120000 9 short-link", "160000 - vendor/sub",
+            "100644 513 \u00fcnicode-" + "\u00e9" * 60 + ".md"])
+        # The tar pads to a 10240-byte record, which can hide a difference: a filler file swept across a
+        # whole record makes any difference of a block cross a record boundary somewhere.
+        for filler in range(0, 10240 + 1, 128):
+            with self.subTest(filler=filler):
+                both = f"{listing}\x00100644 {filler} filler\x00"
+                self.assertEqual(ps.snapshot_measure(both), (vcs_broker._tar_bytes(both), vcs_broker._unpacked_bytes(both)))
+
+    def test_records_the_proposal_template_writes_are_plain_and_read_as_written(self):
+        # unknown has to stay the exception: a record record-proposal renders, once merged active, is in the
+        # plain form, whatever its title holds.
+        titles = ["checkout-api: start-up probe before liveness", "Don't scale prod below 3 replicas!", "Use ! sparingly",
+                  "ratio << 1", 'Use `kubectl rollout` - not "edit"', "50% of nodes # drained", "Ünïcode tïtle ✓",
+                  "a: b: c", "- leading dash", "[bracketed] {braced}", "Retire LES-2026-001's advice"]
+        scopes = [{"resources": ["Deployment/shop/checkout-api"]}, {"paths": ["apps/checkout/**"]}, {"checks": ["probe-order"]}]
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp) / "repo")
+            files, ids = {}, []
+            for n, title in enumerate(titles):
+                for kind, prefix in (("lesson", "LES"), ("decision", "DEC")):
+                    record_id = f"{prefix}-2026-{100 + 2 * n + (kind == 'decision'):03d}"
+                    out = ps.proposal(kind=kind, record_id=record_id, title=title, sources=[{"type": "pr", "ref": "acme/infra#56"}],
+                                      managed=["acme/infra"], project_repo="acme/records", branch="main", body="Body.\n",
+                                      today="2026-12-07", scope=scopes[n % 3])
+                    text = out["file"].replace("status: proposed", "status: active")
+                    if kind == "lesson":
+                        text = text.replace("\nsources:\n", "\nevidence:\n  pull_request: acme/infra#56\nsources:\n", 1)
+                    files[out["path"]] = text
+                    ids.append(record_id)
+            repo.commit(files, NOW)
+            got = ps.record_set(ps.Git(repo.root))
+            self.assertEqual((got.unknown, got.uncertain), (False, set()))
+            self.assertEqual({record_id: got.active(record_id) for record_id in ids}, dict.fromkeys(ids, ps.GATE_MET))
 
 
 if __name__ == "__main__":
