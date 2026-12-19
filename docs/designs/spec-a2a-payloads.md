@@ -915,8 +915,9 @@ batch, on every end of a batch, and absent for a single delegation. A `tasks` li
 a single delegation, so its end has no `entry`. An end can arrive twice, so a parent waiting on a
 batch dedupes its ends on `round` and `entry` and counts them to the batch's size, and a single delegation's
 on `childTaskId`. `round` is the 1-based delegation round whose request minted the child, absent for round one,
-so an absent or `0` round reads as one. It is at most 16 (`lib.DelegateRoundsCeiling`), and a part whose
-`round` is negative, past that, or not a number isn't a child result, so a forged end can't put an arbitrary
+so an absent or `0` round reads as one. It is at most 64 (`lib.DelegateRoundsReadCeiling`), and `entry`
+at most 32 (`lib.DelegateBatchReadMax`); a part whose `round` is negative, past that, or not a number,
+or whose `entry` is past its bound, isn't a child result, so a forged end can't put an arbitrary
 round into a parent's dedupe. Nothing sends a round past one yet. An end can also be late or lost. A send that fails is recorded unsent and sent again when the
 gateway's heal next reads the conversation, which also finds a child whose terminal the relay
 missed. If its text passes the ask's retention (`A2A_ASK_TTL`) before that, the end is dropped, since nothing
@@ -951,7 +952,7 @@ The gateway mints nothing, records nothing and uses no round for it, so a parent
 count it either. `busy` is a JSON boolean, absent on every other refusal. The next round's children carry its
 number, their entries start again at 1, and the earlier rounds' children stay on the record for a stop to
 reach.
-`round` is a JSON number from 0 to 16 (`lib.DelegateRoundsCeiling`); a part whose `round` is another type or
+`round` is a JSON number from 0 to 64 (`lib.DelegateRoundsReadCeiling`); a part whose `round` is another type or
 out of that range isn't a refusal.
 
 This is the rule for a parent that waits by staying open: a profile task under the dispatcher. A
@@ -1002,12 +1003,15 @@ unchanged, and a worker that predates the part ignores it.
 - `widthMax` is how many children one `delegate` request from the turn may ask for, the gateway's
   `A2A_DELEGATION_WIDTH_MAX`, for a session turn and a profile task alike. The gateway sets it only when it is over one; absent means one, the
   single shape, so the tool offers `tasks` only when it is present. The gateway's default is 10, and
-  it accepts no wider setting. It is at most 16
-  (`lib.DelegateBatchMax`), the ceiling every reader holds a batch to; each entry's text has the
-  single shape's 16 KiB cap.
+  it accepts no wider setting. A gateway offers at most 16 (`lib.DelegateBatchMax`). A batch reader
+  takes up to 32 (`lib.DelegateBatchReadMax`), the ceiling it holds a batch to, so a release can offer
+  more once the release before it reads more; each entry's text has the single shape's 16 KiB cap.
+  The `scopeClusters` page's reader still stops at 16 (`lib.ScopeClustersPageMax`), so a release
+  that offers more widens that reader first.
 - `roundsMax` is how many `delegate` requests a profile task may make, the gateway's
   `A2A_DELEGATION_ROUNDS_MAX`. Only a profile task's list carries it, and only when it is over one;
-  absent means one. It is at most 16 (`lib.DelegateRoundsCeiling`). The gateway holds the setting to
+  absent means one. A gateway offers at most 16 (`lib.DelegateRoundsCeiling`), and a reader takes up
+  to 64 (`lib.DelegateRoundsReadCeiling`). The gateway holds the setting to
   one until a later change lifts it (the worker already takes later rounds), so no list carries it yet.
 - `scriptChildren` says the gateway takes a script child from this task (#8282). Only a script
   run's list carries it, set true. There each target lists `scripts`, the names from its card's
