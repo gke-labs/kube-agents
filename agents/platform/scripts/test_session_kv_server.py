@@ -17228,7 +17228,11 @@ class TestIncidentApplyActsOnlyOnReportsThatOfferAFix(unittest.TestCase):
         for source in ("", "cron-relay", "a2a-schedule", "a2a-alert", "a2a-trigger"):
             with self.subTest(source=source):
                 self.setUp()
-                self._store(APPLY_OFFERS_REPORT, source)
+                if source == "cron-relay":
+                    # Only the relay's in-process write names its rows this way.
+                    session_kv_server._store_incident_report("CAPPLY", self.THREAD, APPLY_OFFERS_REPORT)
+                else:
+                    self._store(APPLY_OFFERS_REPORT, source)
                 self.assertEqual(self._apply().status_code, 409)
                 self.assertEqual(self._applies(), 0)
 
@@ -17282,6 +17286,13 @@ class TestIncidentApplyActsOnlyOnReportsThatOfferAFix(unittest.TestCase):
         self.assertEqual(self._row(), ("a relayed cron report", "cron-relay"))
         self.assertEqual(self._apply().status_code, 409)
         self.assertEqual(self._applies(), 0)
+
+    def test_the_store_route_refuses_the_cron_relays_source(self):
+        session_kv_server._store_incident_report("CAPPLY", self.THREAD, "a relayed cron report")
+        for replace in (False, True):
+            body = {"chat_id": "CAPPLY", "thread_id": self.THREAD, "report": "another", "source": "cron-relay", "replace": replace}
+            self.assertEqual(self.client.post("/v1/incidents", json=body).status_code, 400)
+        self.assertEqual(self._row(), ("a relayed cron report", "cron-relay"))
 
     def test_the_notifiers_write_keeps_a_row_another_writer_named(self):
         self._store("a scheduled report", "a2a-schedule")

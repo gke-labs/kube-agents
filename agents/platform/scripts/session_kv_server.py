@@ -10879,6 +10879,9 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
         raise HTTPException(status_code=400, detail="source must be 1-32 of a-z, 0-9 and -")
     if replace and not source:
         raise HTTPException(status_code=400, detail="replace needs a source")
+    if source == INCIDENT_RELAY_SOURCE:
+        # The cron relay writes its rows in-process (_store_incident_report).
+        raise HTTPException(status_code=400, detail=f"source {INCIDENT_RELAY_SOURCE} is the cron relay's own")
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         with conn:
             if replace:
