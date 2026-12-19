@@ -1,4 +1,4 @@
-"""The findings listener: the broker's door to the findings routes of Session KV.
+"""The findings listener: the broker's door to the findings routes of Session KV, and to its events read.
 
 The state homes design (docs/designs/platform-as-profile-state-homes.md,
 question 2) gives the findings routes a second listener in ``agent-api-auth``
@@ -7,15 +7,21 @@ with no routes, one middleware that answers each request, and a caller check
 on the broker's projected ServiceAccount token. It serves nothing itself. A
 request that passes is forwarded to Session KV on the pod's loopback.
 
-Two limits hold a forward to the findings routes, each without the other:
+It admits two families of routes (``FAMILIES``), each forwarded with a key
+of its own: the ten findings routes, with the findings key, and the read of
+the events ledger that the weekday recap makes (``GET /v1/events``), with the
+events key. Two limits hold a forward, each without the other:
 
-- The allowlist here (``ROUTES``): the ten pairs of method and path under
-  ``/v1/findings``. Each other request is refused before any forward.
-- The key. The forward carries the findings key (findings_key.py), which
-  Session KV takes on the findings routes alone. The listener's start
+- The allowlist here: the ten pairs of method and path under
+  ``/v1/findings`` (``ROUTES``), and ``GET /v1/events`` with the query
+  parameters ``since``, ``since_id`` and ``limit`` and no other
+  (``EVENTS_ROUTES``). Each other request is refused before any forward.
+- The key. A forward carries its family's key and no other (findings_key.py):
+  Session KV takes the findings key on the findings routes alone, and the
+  events key on ``GET /v1/events`` alone. The listener's start
   (``findings_key.py`` as a program, from start-services.sh) gives this
-  process that key and takes the Session KV key out of its environment, and
-  no code here reads the Session KV key.
+  process the two keys and takes the Session KV key out of its environment,
+  and no code here reads the Session KV key.
 
 That start does not separate this process from the others of the container:
 each runs as one user. What it gives is that this code cannot send the
@@ -23,8 +29,9 @@ Session KV key, and its environment does not hold it.
 
 Nothing of the caller's request goes to Session KV but the method, the path
 and query that the allowlist admits, and the body. A 401 of Session KV means
-the two keys do not fit (the two containers can be of two releases): the
-listener answers 502 and does not try another key. Each other answer of
+the keys do not fit (the two containers can be of two releases): the
+listener answers 502 and does not try another key. A Session KV of a release
+without the events read answers it 404, which goes back as it is. Each other answer of
 Session KV goes back as it is. That includes a 503, which Session KV gives
 when its key is unset and when the findings queue is busy.
 
@@ -66,14 +73,18 @@ ALLOWED_SUBJECT_ENV = "FINDINGS_LISTENER_ALLOWED_SUBJECT"
 ALLOWED_POD_PREFIX_ENV = "FINDINGS_LISTENER_ALLOWED_POD_PREFIX"
 # The findings key, set by the listener's start (findings_key.LISTENER_KEY_ENV).
 LISTENER_KEY_ENV = "FINDINGS_LISTENER_API_KEY"
+# The events key, set by the same start (findings_key.LISTENER_EVENTS_KEY_ENV).
+LISTENER_EVENTS_KEY_ENV = "FINDINGS_LISTENER_EVENTS_API_KEY"
 # The port. start-services.sh runs this module as a script, which binds it.
 LISTEN_PORT = 8701
 LISTEN_HOST = "0.0.0.0"
 LISTEN_BACKLOG = 128
 # Session KV, on the pod's loopback. Fixed, never from the environment: a CR
-# that could move it would be sent the findings key.
+# that could move it would be sent the two keys.
 SESSION_KV_URL = "http://127.0.0.1:8699"
 FINDINGS_PREFIX = "/v1/findings"
+# The events read: one path, no segments below it.
+EVENTS_PREFIX = "/v1/events"
 # A finding id or a publisher name: the form of findings_queue.FINDING_ID_RE.
 # It has no "%" and no "/", so a segment that passes has one reading.
 SEGMENT_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?\Z")
@@ -106,7 +117,7 @@ REDIRECT_STATUS_MAX = 399
 
 @dataclasses.dataclass(frozen=True)
 class Route:
-    """One admitted pair of method and path below FINDINGS_PREFIX.
+    """One admitted pair of method and path below its family's prefix.
 
     A segment of `segments` is a literal, or None for one finding id or
     publisher name. `query` names the parameters the route takes.
@@ -131,20 +142,36 @@ ROUTES = (
     Route("GET", ("publication", None)),
     Route("PUT", ("publication", None), body=True),
 )
+# The events read of session_kv_server.py (list_events), and nothing else.
+EVENTS_ROUTES = (Route("GET", (), query=("since", "since_id", "limit")),)
 
 
-def _raw_segments(raw_path: bytes) -> list[str] | None:
-    """The raw path below FINDINGS_PREFIX as segments, or None off it."""
+@dataclasses.dataclass(frozen=True)
+class Family:
+    """A prefix of Session KV and the routes admitted below it. Each family has a key of its own (_family_key)."""
+
+    name: str
+    prefix: str
+    routes: tuple[Route, ...]
+
+
+FINDINGS = Family("findings", FINDINGS_PREFIX, ROUTES)
+EVENTS = Family("events", EVENTS_PREFIX, EVENTS_ROUTES)
+FAMILIES = (FINDINGS, EVENTS)
+
+
+def _raw_segments(raw_path: bytes, prefix: str) -> list[str] | None:
+    """The raw path below `prefix` as segments, or None off it."""
     try:
         path = raw_path.decode(ASCII)
     except UnicodeDecodeError:
         return None
     path = path.split("?", 1)[0]
-    if path == FINDINGS_PREFIX:
+    if path == prefix:
         return []
-    if not path.startswith(FINDINGS_PREFIX + "/"):
+    if not path.startswith(prefix + "/"):
         return None
-    segments = path[len(FINDINGS_PREFIX) + 1 :].split("/")
+    segments = path[len(prefix) + 1 :].split("/")
     if not all(SEGMENT_RE.match(segment) for segment in segments):
         return None
     return segments
@@ -156,16 +183,29 @@ def _fits(route: Route, segments: list[str]) -> bool:
     )
 
 
-def match_route(method: str, raw_path: bytes) -> tuple[Route, str]:
-    """The admitted route for a request and the path to forward, or Refused (404, 405)."""
-    segments = _raw_segments(raw_path)
-    fitting = [] if segments is None else [route for route in ROUTES if _fits(route, segments)]
+def match_route(method: str, raw_path: bytes) -> tuple[Route, str, Family]:
+    """The admitted route for a request, the path to forward and its family, or Refused (404, 405)."""
+    # The prefixes do not overlap, so a path is below one family's at most.
+    for family in FAMILIES:
+        segments = _raw_segments(raw_path, family.prefix)
+        if segments is not None:
+            break
+    fitting = [] if segments is None else [route for route in family.routes if _fits(route, segments)]
     if not fitting:
         raise store.Refused(404, "no such route")
     for route in fitting:
         if route.method == method:
-            return route, FINDINGS_PREFIX + "".join("/" + segment for segment in segments)
+            return route, family.prefix + "".join("/" + segment for segment in segments), family
     raise store.Refused(405, "method not allowed")
+
+
+def _family_key(family: Family) -> str:
+    """The key a forward of `family` carries: its own, never the other family's."""
+    if family is FINDINGS:
+        return os.environ.get(LISTENER_KEY_ENV, "").strip()
+    if family is EVENTS:
+        return os.environ.get(LISTENER_EVENTS_KEY_ENV, "").strip()
+    raise store.Refused(404, "no such route")
 
 
 def admitted_query(route: Route, raw_query: bytes) -> str:
@@ -191,9 +231,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def forward_to_session_kv(method: str, target: str, body: bytes, findings_api_key: str) -> tuple[int, bytes]:
+def forward_to_session_kv(method: str, target: str, body: bytes, family_api_key: str) -> tuple[int, bytes]:
     """Session KV's status and body for one forward. The headers are the listener's own."""
-    headers = {AUTHORIZATION_HEADER: f"Bearer {findings_api_key}", ACCEPT_HEADER: JSON_MEDIA_TYPE}
+    headers = {AUTHORIZATION_HEADER: f"Bearer {family_api_key}", ACCEPT_HEADER: JSON_MEDIA_TYPE}
     if body:
         headers[CONTENT_TYPE_HEADER] = JSON_MEDIA_TYPE
     request = urllib.request.Request(SESSION_KV_URL + target, data=body or None, method=method, headers=headers)
@@ -258,17 +298,17 @@ def create_app(
                 os.environ.get(ALLOWED_SUBJECT_ENV, "").strip(),
                 os.environ.get(ALLOWED_POD_PREFIX_ENV, "").strip(),
             )
-            route, path = match_route(request.method, raw_path)
+            route, path, family = match_route(request.method, raw_path)
             target = path + admitted_query(route, request.scope.get("query_string") or b"")
             body = await _read_body(request) if route.body else b""
-            findings_api_key = os.environ.get(LISTENER_KEY_ENV, "").strip()
-            if not findings_api_key:
-                raise store.Refused(503, "the listener has no findings key")
+            family_api_key = _family_key(family)
+            if not family_api_key:
+                raise store.Refused(503, f"the listener has no {family.name} key")
             status, answer = await run_in_threadpool(
-                request.app.state.forward, request.method, target, body, findings_api_key
+                request.app.state.forward, request.method, target, body, family_api_key
             )
             if status == SESSION_KV_KEY_REFUSED:
-                raise store.Refused(502, f"Session KV refused the findings key ({status})")
+                raise store.Refused(502, f"Session KV refused the {family.name} key ({status})")
             if REDIRECT_STATUS_MIN <= status <= REDIRECT_STATUS_MAX:
                 raise store.Refused(502, f"Session KV answered a redirect ({status})")
             if len(answer) > ANSWER_MAX_BYTES:

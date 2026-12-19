@@ -4380,7 +4380,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-key-is-the-session-kv-key",
         "agents/platform/scripts/findings_key.py",
-        ('return hmac.new(key.encode(TEXT_ENCODING), LABEL, hashlib.sha256).hexdigest()', 'return key'),
+        ('return hmac.new(key.encode(TEXT_ENCODING), label, hashlib.sha256).hexdigest()', 'return key'),
         "test_A3_no_findings_key_derives_from_an_empty_key",
         "make the findings key the session-KV key itself, which every route takes. "
         "NOISY by construction against the listener-start row, which holds that the findings key "
@@ -4398,11 +4398,55 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-listener-forwards-the-callers-path",
         "agents/platform/scripts/findings_listener.py",
-        ('            return route, FINDINGS_PREFIX + "".join("/" + segment for segment in segments)\n',
-         '            return route, raw_path.decode("ascii").split("?", 1)[0]\n'),
+        ('            return route, family.prefix + "".join("/" + segment for segment in segments), family\n',
+         '            return route, raw_path.decode("ascii").split("?", 1)[0], family\n'),
         "test_A3_the_findings_listener_forwards_the_findings_routes_alone",
         "forward the path as the caller wrote it, since its segments passed the check -- the path "
         "that goes to Session KV is then the caller's text and not one built from the findings prefix",
+    ),
+    Mutation(
+        "A3-events-read-takes-the-session-kv-key",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/events", dependencies=[Depends(verify_events_key)])',
+         '"/v1/events", dependencies=[Depends(verify_api_key)])'),
+        "test_A3_the_findings_key_opens_the_findings_routes_alone",
+        "put the events read under the session-KV check, which every caller on the pod already passes -- "
+        "the listener's events key then opens nothing, and the route takes the key that opens every route",
+    ),
+    Mutation(
+        "A3-events-check-takes-the-findings-key",
+        "agents/platform/scripts/session_kv_server.py",
+        ("    if not findings_key.matches_events(_presented_api_key(authorization, x_api_key), expected):\n",
+         "    if not findings_key.matches(_presented_api_key(authorization, x_api_key), expected):\n"),
+        "test_A3_the_findings_key_opens_the_findings_routes_alone",
+        "compare the findings key on the events read, one key for the listener -- the findings key "
+        "then reaches a route outside /v1/findings",
+    ),
+    Mutation(
+        "A3-events-key-is-the-findings-key",
+        "agents/platform/scripts/findings_key.py",
+        ('EVENTS_LABEL = b"kube-agents-events-key-v1"', 'EVENTS_LABEL = LABEL'),
+        "test_A3_no_findings_key_derives_from_an_empty_key",
+        "derive the events key under the findings label -- the two keys are then one, and each opens "
+        "the other's routes",
+    ),
+    Mutation(
+        "A3-findings-listener-forwards-the-events-read-with-the-findings-key",
+        "agents/platform/scripts/findings_listener.py",
+        ('    if family is EVENTS:\n        return os.environ.get(LISTENER_EVENTS_KEY_ENV, "").strip()\n',
+         '    if family is EVENTS:\n        return os.environ.get(LISTENER_KEY_ENV, "").strip()\n'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_alone",
+        "forward the events read with the findings key, the one key the listener had -- the findings key "
+        "is then sent to a route that is not a findings route",
+    ),
+    Mutation(
+        "A3-findings-listener-events-read-takes-another-parameter",
+        "agents/platform/scripts/findings_listener.py",
+        ('EVENTS_ROUTES = (Route("GET", (), query=("since", "since_id", "limit")),)',
+         'EVENTS_ROUTES = (Route("GET", (), query=("since", "since_id", "limit", "cluster")),)'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_alone",
+        "admit a cluster filter on the events read, which Session KV does not take -- the allowlist is "
+        "then wider than the route it fronts",
     ),
     Mutation(
         "A3-impersonation-flags",
@@ -8581,8 +8625,8 @@ Mutation(
     Mutation(
         "C1-findings-listener-reads-the-session-kv-key",
         "agents/platform/scripts/findings_listener.py",
-        ('findings_api_key = os.environ.get(LISTENER_KEY_ENV, "").strip()',
-         'findings_api_key = (os.environ.get(LISTENER_KEY_ENV, "") or os.environ.get("SESSION_KV_API_KEY", "")).strip()'),
+        ('        return os.environ.get(LISTENER_KEY_ENV, "").strip()\n',
+         '        return (os.environ.get(LISTENER_KEY_ENV, "") or os.environ.get("SESSION_KV_API_KEY", "")).strip()\n'),
         "test_C1_the_findings_listener_reads_only_reserved_env",
         "fall back to the Session KV key when the listener has no findings key -- the listener "
         "then forwards with the key that every route of Session KV takes",
@@ -8595,6 +8639,14 @@ Mutation(
         "test_C1_the_findings_listener_reads_only_reserved_env",
         "leave the pod-prefix name off the reserved list since nothing renders it -- "
         "spec.deployment.env can then name the pod-name prefix the listener accepts",
+    ),
+    Mutation(
+        "C1-findings-listener-events-key-unreserved",
+        "k8s-operator/internal/controller/findings_listener.go",
+        ("\tfindingsListenerKeyEnv,\n\tfindingsListenerEventsKeyEnv,\n", "\tfindingsListenerKeyEnv,\n"),
+        "test_C1_the_findings_listener_reads_only_reserved_env",
+        "leave the events key's name off the reserved list since the listener's start sets it -- "
+        "spec.deployment.env can then set the key the listener forwards the events read with",
     ),
     Mutation(
         "C1-findings-listener-session-kv-address-from-env",
@@ -8622,6 +8674,14 @@ Mutation(
         "test_C1_the_findings_listener_starts_without_the_session_kv_key",
         "copy the whole environment for the listener and add the findings key -- the listener's "
         "process then holds the Session KV key as well",
+    ),
+    Mutation(
+        "C1-findings-listener-environment-without-the-events-key",
+        "agents/platform/scripts/findings_key.py",
+        ("    child[LISTENER_EVENTS_KEY_ENV] = derive_events(session_kv_key)\n", ""),
+        "test_C1_the_findings_listener_starts_without_the_session_kv_key",
+        "leave the events key out of the listener's environment, the findings routes being all it "
+        "forwarded before -- the events read then has no key, or one the container set",
     ),
     Mutation(
         "C1-findings-listener-environment-for-an-empty-key",

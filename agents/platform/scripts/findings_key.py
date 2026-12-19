@@ -1,4 +1,4 @@
-"""The findings key: a second Session KV key that opens only the routes under ``/v1/findings``.
+"""The findings key, which opens only the routes under ``/v1/findings``, and the events key.
 
 The state homes design (docs/designs/platform-as-profile-state-homes.md,
 question 2) has a findings listener in ``agent-api-auth`` (findings_listener.py)
@@ -24,11 +24,18 @@ releases (the sidecar's image can be pinned apart from the agent's), so a
 changed label needs a step of its own: a listener whose key Session KV does
 not derive gets 401 for each forward.
 
+The events key is a second derived key of the same form, under a label of
+its own (:data:`EVENTS_LABEL`). Session KV takes it on ``GET /v1/events``
+alone (``session_kv_server.verify_events_key``), the read of the events
+ledger that the weekday recap makes through the listener, and takes neither
+key on the other's routes. The three rules above hold for it as they do for
+the findings key.
+
 Run as a program, this module is the listener's start
 (``python3 findings_key.py <command>``, from start-services.sh): it replaces
-itself with ``<command>`` in an environment that has the findings key and
-does not have the Session KV key (:func:`listener_environment`). With an
-empty Session KV key it starts nothing.
+itself with ``<command>`` in an environment that has the findings key and the
+events key and does not have the Session KV key (:func:`listener_environment`).
+With an empty Session KV key it starts nothing.
 """
 
 from __future__ import annotations
@@ -41,42 +48,65 @@ from collections.abc import Mapping
 
 #: The derivation's label. Changing it changes every findings key.
 LABEL = b"kube-agents-findings-key-v1"
+#: The events key's label. Changing it changes every events key, and no findings key.
+EVENTS_LABEL = b"kube-agents-events-key-v1"
 #: How a key becomes the bytes that are hashed and compared.
 TEXT_ENCODING = "utf-8"
 #: The variable that holds the Session KV key (session_kv_server.SESSION_KV_AUTH_ENV).
 SESSION_KV_AUTH_ENV = "SESSION_KV_API_KEY"
 #: The variable the listener reads the findings key from (findings_listener.py).
 LISTENER_KEY_ENV = "FINDINGS_LISTENER_API_KEY"
+#: The variable the listener reads the events key from (findings_listener.py).
+LISTENER_EVENTS_KEY_ENV = "FINDINGS_LISTENER_EVENTS_API_KEY"
 #: The start's exit codes: no command to run, and no Session KV key to derive from
 #: (FINDINGS_KEY_EXIT_NO_KEY in start-services.sh, which then starts nothing again).
 EXIT_USAGE = 2
 EXIT_NO_KEY = 78
 
 
-def derive(session_kv_key: str) -> str:
-    """The findings key for ``session_kv_key``, or ``""`` when that key is empty."""
+def _derive(session_kv_key: str, label: bytes) -> str:
     key = (session_kv_key or "").strip()
     if not key:
         return ""
-    return hmac.new(key.encode(TEXT_ENCODING), LABEL, hashlib.sha256).hexdigest()
+    return hmac.new(key.encode(TEXT_ENCODING), label, hashlib.sha256).hexdigest()
+
+
+def _matches(presented: str, derived_api_key: str) -> bool:
+    if not presented or not derived_api_key:
+        return False
+    # Compared as bytes: a non-ASCII ``str`` makes compare_digest raise.
+    return hmac.compare_digest(presented.encode(TEXT_ENCODING), derived_api_key.encode(TEXT_ENCODING))
+
+
+def derive(session_kv_key: str) -> str:
+    """The findings key for ``session_kv_key``, or ``""`` when that key is empty."""
+    return _derive(session_kv_key, LABEL)
 
 
 def matches(presented: str, session_kv_key: str) -> bool:
     """Whether ``presented`` is the findings key of ``session_kv_key``. Never true for an empty key."""
-    findings_api_key = derive(session_kv_key)
-    if not presented or not findings_api_key:
-        return False
-    # Compared as bytes: a non-ASCII ``str`` makes compare_digest raise.
-    return hmac.compare_digest(presented.encode(TEXT_ENCODING), findings_api_key.encode(TEXT_ENCODING))
+    return _matches(presented, derive(session_kv_key))
+
+
+def derive_events(session_kv_key: str) -> str:
+    """The events key for ``session_kv_key``, or ``""`` when that key is empty."""
+    return _derive(session_kv_key, EVENTS_LABEL)
+
+
+def matches_events(presented: str, session_kv_key: str) -> bool:
+    """Whether ``presented`` is the events key of ``session_kv_key``. Never true for an empty key."""
+    return _matches(presented, derive_events(session_kv_key))
 
 
 def listener_environment(environ: Mapping[str, str]) -> dict[str, str] | None:
-    """`environ` without the Session KV key and with the findings key, or None when that key is empty."""
-    findings_api_key = derive(environ.get(SESSION_KV_AUTH_ENV, ""))
+    """`environ` without the Session KV key and with the two derived keys, or None when that key is empty."""
+    session_kv_key = environ.get(SESSION_KV_AUTH_ENV, "")
+    findings_api_key = derive(session_kv_key)
     if not findings_api_key:
         return None
     child = {name: value for name, value in environ.items() if name != SESSION_KV_AUTH_ENV}
     child[LISTENER_KEY_ENV] = findings_api_key
+    child[LISTENER_EVENTS_KEY_ENV] = derive_events(session_kv_key)
     return child
 
 

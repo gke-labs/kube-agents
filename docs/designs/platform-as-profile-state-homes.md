@@ -81,9 +81,12 @@ only state route:
   write-permit design adds a named set of version-control verbs for a run that holds the permit.
 
 Session KV (`agents/platform/scripts/session_kv_server.py`) listens on loopback of the agent's pod.
-One bearer key admits each of its routes but `/healthz`. The ten routes under `/v1/findings` also
-admit a second key, which is derived from that key (`findings_key.py`) and admitted by no other
-route. No profile reaches the server, and this design does not change that.
+One bearer key admits each of its routes but `/healthz` and `GET /v1/events`. The ten routes under
+`/v1/findings` also admit a second key, which is derived from that key (`findings_key.py`) and
+admitted by no other route. `GET /v1/events`, a read of the events ledger of the last 72 hours at
+most, admits a third key, derived the same way under a label of its own, and no other key. The
+findings listener forwards the findings routes with the second key and that read with the third.
+No profile reaches the server, and this design does not change that.
 
 ## The direction that is already written
 
@@ -103,9 +106,10 @@ reopen it, or to fold it into #6669, when the platform duties move. This design 
 direction and names where it differs. By question 1, the work is folded into #6669, and #5895
 stays closed.
 
-This design answers O3 for the findings queue only. For the events ledger it proposes no route,
-so O3 stays open there: the daily recap opens the Session KV database file until question 7 has
-an answer.
+This design answers O3 for the findings queue only. For the events ledger it proposes no broker
+route, so O3 stays open there. Session KV has the read for the daily recap (`GET /v1/events`,
+through the findings listener), but no broker route fronts it yet, and the recap opens the Session
+KV database file until it moves.
 
 ## The options for a home
 
