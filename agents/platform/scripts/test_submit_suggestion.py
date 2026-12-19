@@ -2348,6 +2348,37 @@ class PrepareForAWorkloadOfAnotherManagedRepositoryTest(unittest.TestCase):
                     self.assertEqual("NOT_THE_SOURCE_REPOSITORY", caught.exception.code)
                     self.assertEqual([], self.broker.calls)
 
+    def test_a_bitbucket_data_center_clone_or_web_url_as_the_source_is_refused_too(self):
+        # The forge's own HTTPS clone URL carries `scm/`, and the page a person copies `projects/KEY/repos/`.
+        self.ENTRIES = [
+            {"type": "bitbucket-datacenter", "url": "https://bitbucket.example.com/proj/target"},
+            {"type": "bitbucket-datacenter", "url": "https://bitbucket.example.com/proj/infra"},
+        ]
+        self.NAMES = ["bitbucket.example.com/proj/target", "bitbucket.example.com/proj/infra"]
+        for source in (
+            "https://bitbucket.example.com/scm/proj/target.git",
+            "https://deploy:word@bitbucket.example.com/scm/PROJ/target.git",
+            "https://bitbucket.example.com/projects/PROJ/repos/target",
+            "https://bitbucket.example.com/projects/PROJ/repos/target/browse",
+            "ssh://git@bitbucket.example.com:7999/proj/target.git",
+        ):
+            with self.subTest(source=source):
+                self.kubectl_answer = self.live_object({"repo": source})
+                with self.assertRaises(vcs_client.VcsError) as caught:
+                    self.prepare_for("bitbucket.example.com/proj/infra")
+                self.assertEqual("NOT_THE_SOURCE_REPOSITORY", caught.exception.code)
+                self.assertIn("is delivered from bitbucket.example.com/proj/target ", str(caught.exception))
+                self.assertNotIn("word", str(caught.exception))
+                self.assertEqual([], self.broker.calls)
+        # What that forge refuses names no repository here either: a personal repository, a project page.
+        for source in (
+            "https://bitbucket.example.com/users/jo/repos/target", "https://bitbucket.example.com/scm/~jo/target.git",
+            "https://bitbucket.example.com/projects/PROJ", "https://bitbucket.example.com/scm/proj/target/extra",
+        ):
+            with self.subTest(source=source):
+                self.kubectl_answer = self.live_object({"repo": source})
+                self.assert_prepared("bitbucket.example.com/proj/infra", "--force")
+
     def test_a_user_and_a_token_in_the_annotation_are_printed_nowhere(self):
         token = "ghp_s3cr3tT0ken"
         for source in (

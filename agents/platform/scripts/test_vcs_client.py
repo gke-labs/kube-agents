@@ -663,6 +663,32 @@ class UnreachableManagedRepositoryTest(unittest.TestCase):
                 self.assertIsNot(refusal, stop)
                 self.assertTrue(str(stop).startswith("REPO_UNREACHABLE: ghe.example.com/acme/fleet: "), str(stop))
 
+    def test_a_bitbucket_data_center_clone_or_web_url_is_the_managed_repository(self):
+        # The forge's own HTTPS clone URL carries `scm/`, and the page a person copies `projects/KEY/repos/`.
+        entries = [{"type": "bitbucket-datacenter", "url": "https://bitbucket.example.com/proj/fleet"}]
+        for repository in (
+            "https://bitbucket.example.com/scm/proj/fleet.git", "https://deploy:word@bitbucket.example.com/scm/PROJ/fleet.git",
+            "https://bitbucket.example.com/projects/PROJ/repos/fleet", "https://bitbucket.example.com/projects/PROJ/repos/fleet/browse",
+            "bitbucket.example.com/scm/proj/fleet",
+        ):
+            with self.subTest(repository=repository):
+                refusal = vcs_client.VcsError("vcs clone failed", code="GIT_FAILED")
+                with mock.patch("gitops_workspace.mounted_repo_entries", return_value=entries):
+                    stop = vcs_client.unreachable_managed_repository(repository, refusal)
+                self.assertIsNot(refusal, stop)
+                self.assertTrue(str(stop).startswith("REPO_UNREACHABLE: bitbucket.example.com/proj/fleet: "), str(stop))
+                self.assertNotIn("word", str(stop))
+                self.assertTrue(str(stop).endswith(vcs_client.STOP), str(stop))
+        # What that forge refuses is no managed repository: the broker's own refusal stands.
+        for repository in (
+            "https://bitbucket.example.com/users/jo/repos/fleet", "https://bitbucket.example.com/scm/~jo/fleet.git",
+            "https://bitbucket.example.com/projects/PROJ", "https://bitbucket.example.com/scm/proj/fleet/extra",
+        ):
+            with self.subTest(repository=repository):
+                refusal = vcs_client.VcsError("vcs clone failed", code="GIT_FAILED")
+                with mock.patch("gitops_workspace.mounted_repo_entries", return_value=entries):
+                    self.assertIs(refusal, vcs_client.unreachable_managed_repository(repository, refusal))
+
     def test_the_stop_names_the_repository_as_the_list_does_and_never_as_typed(self):
         # A clone URL may carry a user and a token; the line goes to the card.
         token = "ghp_s3cr3tT0ken"

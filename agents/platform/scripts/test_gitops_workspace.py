@@ -2285,6 +2285,151 @@ class TestForgeNeutralNames(unittest.TestCase):
             self.assertEqual("pull request", gitops_workspace.proposal_noun("code.example/a/b"))
 
 
+class TestManagedRepoKeyAgreesWithTheBroker(unittest.TestCase):
+    """`managed_repo_key` and the broker name the same repository, for every forge the broker serves.
+
+    The broker's reading is its own code: `providers.Registry.resolve`, which
+    runs the forge's `parse`, then `credential_proxy._repository_key`. This
+    module cannot import either where it runs (the sandbox image ships no
+    `providers/`), so it reads a spelling by rules of its own, and this test
+    is what holds the two together. A spelling agrees when both name the
+    registered repository or neither does.
+    """
+
+    # One install per row: the forge's configuration as the registry takes it, and one
+    # registered repository. Every class in `providers.AVAILABLE` must have a row.
+    INSTALLS = (
+        # type, host, path, forge configuration besides provider and host
+        ("github", "github.com", "acme/fleet", {}),
+        ("github", "ghe.example.com", "acme/fleet", {}),
+        ("gitlab", "gitlab.com", "acme/grp/infra", {"token_path": "/nowhere/token", "allowed_paths": ()}),
+        ("gitlab", "gitlab.example.com", "grp/apps", {"token_path": "/nowhere/token", "allowed_paths": ()}),
+        ("gitea", "git.example.com", "acme/fleet", {"token_path": "/nowhere/token", "allowed_paths": ()}),
+        ("bitbucket", "bitbucket.org", "acme/fleet", {"token_path": "/nowhere/token", "allowed_paths": ()}),
+        ("bitbucket-datacenter", "bitbucket.example.com", "proj/fleet", {"token_path": "/nowhere/token", "allowed_paths": ()}),
+    )
+    # The URL layouts of Bitbucket Data Center, tried on every forge: the ones its `parse`
+    # reads down to `KEY/slug`, the ones it refuses, and ones that name another repository.
+    DATA_CENTER_LAYOUTS = (
+        "https://{host}/scm/{path}.git", "https://{host}/scm/{PATH}.git", "{host}/scm/{path}",
+        "ssh://git@{host}:7999/{path}.git", "ssh://git@{host}:7999/scm/{path}.git",
+        "https://{host}/projects/{key}/repos/{slug}", "https://{host}/projects/{KEY}/repos/{slug}/browse",
+        "https://{host}/projects/{key}/repos/{slug}/browse/README.md?at=main",
+        "https://{host}/projects/{key}/repos/{slug}/pull-requests/3",
+        "https://{host}/users/jo/repos/{slug}", "https://{host}/~jo/{slug}", "https://{host}/scm/~jo/{slug}.git", "~jo/{slug}",
+        "https://{host}/scm/{key}", "https://{host}/projects/{key}", "https://{host}/projects/{key}/repos",
+        "https://{host}/scm/{path}/extra", "https://{host}/projects/{key}/browse/{slug}", "https://{host}/scm/1bad/{slug}",
+        "https://{host}/projects/{key}/repos/other", "https://{host}/scm/other/{slug}.git",
+    )
+    # Hosts tried on every forge besides the ones the forge itself lists.
+    OTHER_HOSTS = ("www.github.com", "ssh.github.com", "www.gitlab.com", "www.bitbucket.org", "bitbucket.io")
+    ON_ANY_HOST = ("https://{alias}/{path}.git", "{alias}/{path}", "git@{alias}:{path}.git", "ssh://git@{alias}/{path}.git")
+    # With no host at all: the path alone, and Data Center's clone path alone.
+    BARE = ("{path}", "scm/{path}")
+
+    # Where the two differ on purpose. Each is asserted in its direction, so one that stops
+    # differing fails here and is taken off the list.
+    #
+    # ssh.github.com is the host of GitHub over SSH on port 443, which a Config Sync root may
+    # name and the workload guard reads from the annotation. The broker's github.com forge
+    # does not list it (`providers.github.forge.DOTCOM_HOSTS`), so the broker serves no clone
+    # from it; this module names the repository so the guard still refuses the switch.
+    SANDBOX_NAMES_IT = "this module names the repository and the broker does not"
+    # A path with no host. The broker gives it to the install's forge when the install has
+    # exactly one; the managed list does not say how many forges an install has, so this
+    # module reads one only as a github.com name (`test_a_bare_path_is_a_github_com_repository_and_no_other`).
+    BROKER_NAMES_IT = "the broker names the repository and this module does not"
+    DIFFERENCES = {
+        ("github", "github.com", "https://ssh.github.com/acme/fleet.git"): SANDBOX_NAMES_IT,
+        ("github", "github.com", "ssh.github.com/acme/fleet"): SANDBOX_NAMES_IT,
+        ("github", "github.com", "git@ssh.github.com:acme/fleet.git"): SANDBOX_NAMES_IT,
+        ("github", "github.com", "ssh://git@ssh.github.com/acme/fleet.git"): SANDBOX_NAMES_IT,
+        ("github", "ghe.example.com", "acme/fleet"): BROKER_NAMES_IT,
+        ("gitlab", "gitlab.com", "acme/grp/infra"): BROKER_NAMES_IT,
+        ("gitlab", "gitlab.example.com", "grp/apps"): BROKER_NAMES_IT,
+        ("gitea", "git.example.com", "acme/fleet"): BROKER_NAMES_IT,
+        ("bitbucket", "bitbucket.org", "acme/fleet"): BROKER_NAMES_IT,
+        ("bitbucket-datacenter", "bitbucket.example.com", "proj/fleet"): BROKER_NAMES_IT,
+        ("bitbucket-datacenter", "bitbucket.example.com", "scm/proj/fleet"): BROKER_NAMES_IT,
+    }
+
+    @staticmethod
+    def broker_key(registry, spelling):
+        """The broker's key of the repository `spelling` names, or None when it refuses it."""
+        import credential_proxy
+        from workspace_paths import WorkspaceError
+
+        try:
+            forge, repository = registry.resolve(spelling)
+        except WorkspaceError:
+            return None
+        return credential_proxy._repository_key(repository, forge)
+
+    def spellings(self, forge, host, path):
+        key, slug = path.split("/", 1)
+        fields = {
+            "host": host, "path": path, "HOST": host.upper(), "PATH": path.upper(),
+            "key": key, "KEY": key.upper(), "slug": slug,
+        }
+        # What the forge itself emits for the repository.
+        clone = forge.clone_url(path)
+        clone_path = clone.split("://", 1)[1].split("/", 1)[1]
+        spelled = [
+            clone, forge.file_url(path).format(ref="main", path="README.md"),
+            f"ssh://git@{host}/{clone_path}", f"git@{host}:{clone_path}",
+        ]
+        table = TestManagedRepoKey.SPELLINGS_OF_ONE_REPOSITORY + TestManagedRepoKey.SPELLINGS_OF_SOMETHING_ELSE
+        spelled += [form.format(**fields) for form in table + self.DATA_CENTER_LAYOUTS + self.BARE]
+        for alias in sorted({*forge.hosts, *self.OTHER_HOSTS, f"www.{host}"}):
+            spelled += [form.format(alias=alias, **fields) for form in self.ON_ANY_HOST]
+        return list(dict.fromkeys(spelled))
+
+    def test_every_forge_the_broker_serves_has_an_install_here(self):
+        import providers
+
+        self.assertEqual({cls.name for cls in providers.AVAILABLE}, {kind for kind, _host, _path, _extra in self.INSTALLS})
+
+    def test_a_spelling_names_the_registered_repository_here_exactly_when_it_does_at_the_broker(self):
+        import providers
+
+        differences = {}
+        for cls in providers.AVAILABLE:
+            for kind, host, path, extra in self.INSTALLS:
+                if kind != cls.name:
+                    continue
+                registry = providers.Registry({"forges": [{"provider": kind, "host": host, **extra}]})
+                forge = registry.forges[0]
+                self.assertIsInstance(forge, cls)
+                entries = [{"type": kind, "url": f"https://{host}/{path}"}]
+                install_host = host if kind == gitops_workspace.GITHUB_REPO_TYPE else "github.com"
+                with patch.object(gitops_workspace, "github_host", return_value=install_host):
+                    (registered,) = gitops_workspace._repository_keys(entries, gitops_workspace.MANAGED_REPOS_KEY)
+                    # Both sides key the registration itself alike, or nothing below means anything.
+                    self.assertEqual(registered, self.broker_key(registry, entries[0]["url"]))
+                    for spelling in self.spellings(forge, host, path):
+                        here = gitops_workspace.managed_repo_key(spelling, entries) == registered
+                        there = self.broker_key(registry, spelling) == registered
+                        if here != there:
+                            differences[(kind, host, spelling)] = self.SANDBOX_NAMES_IT if here else self.BROKER_NAMES_IT
+        self.assertEqual(self.DIFFERENCES, differences)
+
+    def test_what_each_forge_emits_for_a_repository_names_it(self):
+        # The clone URL a forge hands git, over HTTPS and over SSH, is that repository here: a
+        # Config Sync root holds one of them.
+        import providers
+
+        for kind, host, path, extra in self.INSTALLS:
+            forge = providers.Registry({"forges": [{"provider": kind, "host": host, **extra}]}).forges[0]
+            entries = [{"type": kind, "url": f"https://{host}/{path}"}]
+            clone = forge.clone_url(path)
+            clone_path = clone.split("://", 1)[1].split("/", 1)[1]
+            install_host = host if kind == gitops_workspace.GITHUB_REPO_TYPE else "github.com"
+            with patch.object(gitops_workspace, "github_host", return_value=install_host):
+                for spelling in (clone, f"ssh://git@{host}/{clone_path}", f"git@{host}:{clone_path}"):
+                    with self.subTest(kind=kind, spelling=spelling):
+                        self.assertEqual(f"{kind}:{host}/{path}", gitops_workspace.managed_repo_key(spelling, entries))
+
+
 class TestForgeTable(unittest.TestCase):
     """The sandbox-side table of forges, kept in step with the forge classes."""
 

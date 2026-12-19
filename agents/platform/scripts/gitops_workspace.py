@@ -183,6 +183,12 @@ GITHUB_REPO_TYPE = "github"
 #: The `type` of a self-managed Gitea forge's `managed_repos` entries.
 GITEA_REPO_TYPE = "gitea"
 
+#: The `type` of the entries of the three forges `managed_repo_key` reads a
+#: clone spelling for by a rule of their own.
+GITLAB_REPO_TYPE = "gitlab"
+BITBUCKET_REPO_TYPE = "bitbucket"
+BITBUCKET_DATACENTER_REPO_TYPE = "bitbucket-datacenter"
+
 #: What a forge with no noun of its own calls a change proposal, and what every
 #: name that is not a managed repository on another forge is spoken of as.
 DEFAULT_PROPOSAL_NOUN = "pull request"
@@ -1511,8 +1517,8 @@ def get_managed_repo_keys() -> list[str]:
 CLONE_SPELLING_SCHEME = "https://"
 
 
-def _clone_spelling_as_registered(repo: object) -> str | None:
-    """`https://<host>/<path>` for a clone spelling that names a host, else None.
+def _clone_host_and_segments(ref: repo_ref.RepoRef | None) -> tuple[str, tuple[str, ...]]:
+    """The host and the path segments of a clone spelling; no host when it names none.
 
     The host and the path are the ones the broker's registry resolves a
     request by (`providers.registry.resolve`): `repo_ref.parse`'s, so a port,
@@ -1521,22 +1527,96 @@ def _clone_spelling_as_registered(repo: object) -> str | None:
     `host/path` on a host `repo_ref` does not know, which is the list's own
     name of a repository on a self-managed host (`get_managed_repos`), has
     its first segment as the host, as the registry lifts it. An alias of
-    GitHub's host (`repo_ref.GITHUB_HOSTS`) is github.com. A registration is
-    read more strictly than this (`extract_github_slug`,
-    `github_enterprise_ref`); the rewrite is what lets a clone spelling of
-    the same repository meet those rules.
+    GitHub's host (`repo_ref.GITHUB_HOSTS`) is github.com.
     """
-    ref = repo_ref.try_parse(repo)
     if ref is None:
-        return None
+        return "", ()
     host, segments = ref.host, ref.segments
     if not host and len(segments) > MIN_REPOSITORY_DEPTH:
         host, segments = segments[0].lower(), segments[1:]
-    if not host:
-        return None
     if host in repo_ref.GITHUB_HOSTS:
         host = repo_ref.GITHUB_CANONICAL_HOST
+    return host, tuple(segments)
+
+
+def _registered_url(host: str, segments: tuple[str, ...]) -> str:
+    """`https://<host>/<path>`, the URL a registration of the repository would be.
+
+    A registration is read more strictly than a clone spelling
+    (`extract_github_slug`, `github_enterprise_ref`); this form is what lets
+    a clone spelling of the same repository meet those rules.
+    """
     return f"{CLONE_SPELLING_SCHEME}{host}{repo_ref.PATH_SEPARATOR}{repo_ref.PATH_SEPARATOR.join(segments)}"
+
+
+#: The hosts a forge type's broker forge answers for besides the one a
+#: registration names, as its `hosts` lists them (`providers.gitlab.forge`,
+#: `providers.bitbucket.forge`): alias, then the registration's host.
+FORGE_HOST_ALIASES = {
+    GITLAB_REPO_TYPE: {"www.gitlab.com": repo_ref.GITLAB_CANONICAL_HOST},
+    BITBUCKET_REPO_TYPE: {"www.bitbucket.org": repo_ref.BITBUCKET_CANONICAL_HOST},
+}
+
+#: A Bitbucket Data Center project key, and the path segments its clone and
+#: web URLs carry around `KEY/slug`, as
+#: `providers.bitbucket_datacenter.forge` reads them.
+DATACENTER_PROJECT_KEY_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+DATACENTER_SCM = "scm"
+DATACENTER_PROJECTS = "projects"
+DATACENTER_USERS = "users"
+DATACENTER_REPOS = "repos"
+DATACENTER_PERSONAL_MARK = "~"
+#: Segments in `scm/KEY/slug`, and the fewest in `projects/KEY/repos/slug`.
+DATACENTER_SCM_DEPTH = 3
+DATACENTER_PROJECTS_DEPTH = 4
+
+
+def _datacenter_segments(repo: object, segments: tuple[str, ...]) -> tuple[str, ...] | None:
+    """`(KEY, slug)` for a Bitbucket Data Center path, else None.
+
+    The reading of `BitbucketDataCenterForge.parse`: `scm/KEY/slug` is the
+    clone URL's path and `projects/KEY/repos/slug[/...]` the web page's, and
+    both name `KEY/slug`. A personal repository (`~user/...`, `users/...`),
+    any other path that leads with `scm` or `projects`, and a path that is
+    not a project key and one slug name nothing, as that `parse` refuses
+    them.
+    """
+    text = str(repo).strip()
+    if text.startswith(DATACENTER_PERSONAL_MARK) or repo_ref.PATH_SEPARATOR + DATACENTER_PERSONAL_MARK in text:
+        return None
+    lowered = [segment.lower() for segment in segments]
+    if lowered and lowered[0] == DATACENTER_USERS:
+        return None
+    if len(segments) == DATACENTER_SCM_DEPTH and lowered[0] == DATACENTER_SCM:
+        segments = segments[1:]
+    elif len(segments) >= DATACENTER_PROJECTS_DEPTH and lowered[0] == DATACENTER_PROJECTS and lowered[2] == DATACENTER_REPOS:
+        segments = (segments[1], segments[3])
+    elif lowered and lowered[0] in (DATACENTER_SCM, DATACENTER_PROJECTS):
+        return None
+    if len(segments) != MIN_REPOSITORY_DEPTH or not DATACENTER_PROJECT_KEY_RE.fullmatch(segments[0]):
+        return None
+    return tuple(segments)
+
+
+def _spellings_as_type(repo: object, kind: str) -> list[object]:
+    """The spellings of `repo` to key as an entry of type `kind`, in order.
+
+    The spelling as written, which is how a bare GitHub `owner/name` keys,
+    and as the URL a registration of the same repository would be
+    (`_registered_url`), on the host the type's forge keys an
+    alias under. A Bitbucket Data Center spelling is read by that forge's
+    path layout alone, so one it refuses has no spelling here.
+    """
+    ref = repo_ref.try_parse(repo)
+    host, segments = _clone_host_and_segments(ref)
+    if kind == BITBUCKET_DATACENTER_REPO_TYPE:
+        named = _datacenter_segments(repo, segments) if host else None
+        return [_registered_url(host, named)] if named else []
+    spellings = [repo]
+    if host:
+        host = FORGE_HOST_ALIASES.get(kind, {}).get(host, host)
+        spellings.append(_registered_url(host, segments))
+    return spellings
 
 
 def managed_repo_key(repo: str, entries: list[dict[str, str]] | None = None) -> str | None:
@@ -1554,12 +1634,6 @@ def managed_repo_key(repo: str, entries: list[dict[str, str]] | None = None) -> 
         entries = get_managed_repo_entries()
     managed = _repository_keys(entries, MANAGED_REPOS_KEY)
     kinds = dict.fromkeys(str(entry.get("type") or "") for entry in entries)
-    # The spelling as written, which is how a bare GitHub `owner/name` keys,
-    # and as the URL a registration of the same repository would be.
-    spellings = [repo]
-    rewritten = _clone_spelling_as_registered(repo)
-    if rewritten is not None:
-        spellings.append(rewritten)
     # `_repository_keys` warns about an entry it skips. Here the entry is the
     # caller's spelling tried as a type, not a registration, so a skip is
     # only "not this type" and the warning would name a registration fault.
@@ -1568,7 +1642,7 @@ def managed_repo_key(repo: str, entries: list[dict[str, str]] | None = None) -> 
         for kind in kinds:
             if not kind:
                 continue
-            candidates = [{"url": spelling, "type": kind} for spelling in spellings]
+            candidates = [{"url": spelling, "type": kind} for spelling in _spellings_as_type(repo, kind)]
             for key in _repository_keys(candidates, MANAGED_REPOS_KEY):
                 if key in managed:
                     return key
