@@ -363,7 +363,7 @@ func TestSlackNoteJoinsTheRatingAndThanksTheRaterAlone(t *testing.T) {
 		t.Errorf("notes = %v", rec.notes)
 	}
 	if len(api.ephemerals) != 1 || api.ephemerals[0] != "C1 U1 40.0 "+slackFeedbackThanks() ||
-		!strings.Contains(api.ephemerals[0], "<https://gke-labs.github.io/kube-agents/feedback>") ||
+		!strings.Contains(api.ephemerals[0], "<https://kubeagents.dev/feedback>") ||
 		!strings.Contains(api.ephemerals[0], "public issue") {
 		t.Errorf("ephemerals = %v, want the thanks in the thread, to the rater", api.ephemerals)
 	}
