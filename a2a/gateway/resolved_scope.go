@@ -102,10 +102,17 @@ type resolvedScope struct {
 // resolvedClusters is one member project's entry in the document's
 // `clusters` map: when its listing was read, and its clusters as
 // [location, name] pairs. A probe that fails keeps the previous entry, `at`
-// included; a project with no entry is one no probe has listed.
+// included; a project with no entry is one no probe has listed. Complete and
+// MissingLocations are the publisher's word on whether every location
+// answered (#10388): Complete is true only for a literal `complete: true`
+// with no `missingLocations`, so an entry from a publisher that doesn't
+// write them, or one that writes them malformed, is not complete.
+// MissingLocations is the list as written, when it is a list of strings.
 type resolvedClusters struct {
-	At       string     `json:"at"`
-	Clusters [][]string `json:"clusters"`
+	At               string     `json:"at"`
+	Clusters         [][]string `json:"clusters"`
+	Complete         bool       `json:"complete,omitempty"`
+	MissingLocations []string   `json:"missingLocations,omitempty"`
 }
 
 // resolvedClustersOf is doc's `clusters` map, or false when the document
@@ -136,11 +143,15 @@ func resolvedClustersOf(doc *resolvedScope) (map[string]resolvedClusters, bool) 
 
 // resolvedClustersEntry is one `clusters` entry, or false when it isn't
 // whole: an object whose `at` is a string in the publisher's time format and
-// whose `clusters` is a list of two-string lists.
+// whose `clusters` is a list of two-string lists. Its `complete` and
+// `missingLocations` never cost the entry: one absent or malformed reads as
+// not complete.
 func resolvedClustersEntry(raw json.RawMessage) (resolvedClusters, bool) {
 	var e struct {
-		At       json.RawMessage   `json:"at"`
-		Clusters []json.RawMessage `json:"clusters"`
+		At               json.RawMessage   `json:"at"`
+		Clusters         []json.RawMessage `json:"clusters"`
+		Complete         json.RawMessage   `json:"complete"`
+		MissingLocations json.RawMessage   `json:"missingLocations"`
 	}
 	if json.Unmarshal(raw, &e) != nil || e.Clusters == nil {
 		return resolvedClusters{}, false
@@ -165,6 +176,17 @@ func resolvedClustersEntry(raw json.RawMessage) (resolvedClusters, bool) {
 		}
 		out.Clusters = append(out.Clusters, []string{location, name})
 	}
+	if len(e.MissingLocations) > 0 {
+		var missing []string
+		if json.Unmarshal(e.MissingLocations, &missing) == nil && missing != nil {
+			out.MissingLocations = missing
+		}
+	}
+	// Strict by design: #10389's publisher omits missingLocations on a
+	// complete listing, and its _clean_clusters drops a complete and
+	// missingLocations pair that isn't well formed, so a true beside any
+	// missingLocations (an empty list or null included) is not complete.
+	out.Complete = string(e.Complete) == "true" && len(e.MissingLocations) == 0
 	return out, true
 }
 
