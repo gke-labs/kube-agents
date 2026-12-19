@@ -18,6 +18,7 @@ package webhook
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -124,8 +125,9 @@ func (e *admissionEnvtest) retry(step string, f func() error) {
 	}
 }
 
-// storeWithoutAdmission creates objs with the webhook registrations removed,
-// then puts them back and waits until probe is refused again.
+// storeWithoutAdmission creates objs with both validating and mutating webhook
+// registrations removed and cleared from the API server's caches, then puts
+// them back and waits until both webhooks are active again.
 func (e *admissionEnvtest) storeWithoutAdmission(probe *agentv1alpha1.PlatformAgent, refusal string, objs ...*agentv1alpha1.PlatformAgent) {
 	e.t.Helper()
 	var validating admissionregistrationv1.ValidatingWebhookConfigurationList
@@ -149,10 +151,23 @@ func (e *admissionEnvtest) storeWithoutAdmission(probe *agentv1alpha1.PlatformAg
 			e.t.Fatal(err)
 		}
 	}
+	// Wait until both webhook caches have evicted the deleted configurations
+	// before creating any real object.
+	e.retry("admission cleared", func() error {
+		p := probe.DeepCopy()
+		if err := e.client.Create(e.ctx, p, client.DryRunAll); err != nil {
+			return err
+		}
+		if p.Spec.Harness != nil && p.Spec.Harness.Memory != nil {
+			return fmt.Errorf("defaulter still active: harness.memory %+v", *p.Spec.Harness.Memory)
+		}
+		return nil
+	})
 	for _, o := range objs {
-		e.retry("store "+o.Name+" without admission", func() error { return e.client.Create(e.ctx, o) })
-		// The API server may still have run a cached registration: the stored
-		// object must not carry what the defaulter writes.
+		if err := e.client.Create(e.ctx, o); err != nil {
+			e.t.Fatalf("store %s without admission: %v", o.Name, err)
+		}
+		// The stored object must not carry what the defaulter writes.
 		got := &agentv1alpha1.PlatformAgent{}
 		if err := e.client.Get(e.ctx, client.ObjectKeyFromObject(o), got); err != nil {
 			e.t.Fatal(err)
@@ -173,17 +188,32 @@ func (e *admissionEnvtest) storeWithoutAdmission(probe *agentv1alpha1.PlatformAg
 			e.t.Fatal(err)
 		}
 	}
-	e.retry("admission back", func() error {
-		err := e.client.Create(e.ctx, probe.DeepCopy())
+	e.retry("validating admission back", func() error {
+		err := e.client.Create(e.ctx, probe.DeepCopy(), client.DryRunAll)
 		if err == nil {
-			_ = e.client.Delete(e.ctx, probe)
-			return context.DeadlineExceeded
+			return fmt.Errorf("probe create was admitted without refusal %q", refusal)
 		}
 		if !strings.Contains(err.Error(), refusal) {
 			return err
 		}
 		return nil
 	})
+	if len(objs) > 0 {
+		key := client.ObjectKeyFromObject(objs[0])
+		e.retry("mutating admission back", func() error {
+			got := &agentv1alpha1.PlatformAgent{}
+			if err := e.client.Get(e.ctx, key, got); err != nil {
+				return err
+			}
+			if err := e.client.Update(e.ctx, got, client.DryRunAll); err != nil {
+				return err
+			}
+			if got.Spec.Harness == nil || got.Spec.Harness.Memory == nil {
+				return fmt.Errorf("defaulter not active yet on update of %s", objs[0].Name)
+			}
+			return nil
+		})
+	}
 }
 
 func (e *admissionEnvtest) namespaces(names ...string) {

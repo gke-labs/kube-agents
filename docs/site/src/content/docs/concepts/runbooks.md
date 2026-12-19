@@ -9,7 +9,7 @@ Store operational runbooks in Git as Markdown files with YAML frontmatter using 
 
 ## Where runbooks live
 
-Put runbooks under `knowledge/runbook/` in your GitOps repository (the repository with `role: gitops` in [`spec.integration.repositories`](/kube-agents/operator/platformagent-crd/#specintegration)). `knowledge/` sits outside the deployment paths (`clusters/<cluster>/` and `fleet/`), so Argo CD, Flux, Config Sync, and apply pipelines never apply runbooks to a cluster.
+Put runbooks under `knowledge/runbook/` in your GitOps repository (the repository with `role: gitops` in [`spec.integration.repositories`](/operator/platformagent-crd/#specintegration)). `knowledge/` sits outside the deployment paths (`clusters/<cluster>/` and `fleet/`), so Argo CD, Flux, Config Sync, and apply pipelines never apply runbooks to a cluster.
 
 ```text
 <gitops-repo>/
@@ -42,7 +42,7 @@ Include `knowledge/` in `paths:` whenever you keep `decision` or `lesson` record
 
 ### Using a separate read-only runbook repository
 
-If your runbooks already live in a dedicated repository in the same GitHub organization (or on another configured forge such as GitLab, Bitbucket, or Gitea), attach it with `role: context` in [`spec.integration.repositories`](/kube-agents/operator/platformagent-crd/#specintegrationrepositories). The credential broker serves read-only snapshots of `context` repositories and refuses every write verb against them. Private GitLab and Bitbucket `context` repositories require a `read-token` key in the forge Secret, whereas Gitea `context` snapshots run unauthenticated and cover public repositories only.
+If your runbooks already live in a dedicated repository in the same GitHub organization (or on another configured forge such as GitLab, Bitbucket, or Gitea), attach it with `role: context` in [`spec.integration.repositories`](/operator/platformagent-crd/#specintegrationrepositories). The credential broker serves read-only snapshots of `context` repositories and refuses every write verb against them. Private GitLab and Bitbucket `context` repositories require a `read-token` key in the forge Secret, whereas Gitea `context` snapshots run unauthenticated and cover public repositories only.
 
 Two mechanisms read runbooks across `gitops`, `managed`, and `context` repositories using different path rules. Pre-action runbook lookup (`runbook_lookup.py`) walks `knowledge/` and any relative paths declared in `.kube-agents/intent.yaml` recursively, including subdirectories, and does not scan `docs/runbooks/` or `runbooks/` unless they appear in `intent.yaml`. By contrast, Curator's scheduled `repo_memory` indexing and `decision-memory` `index` ignore `intent.yaml` and scan only top-level `.md` files (skipping subdirectories) in these fixed directories:
 
@@ -110,7 +110,7 @@ The Markdown body of a runbook holds human-readable procedures, diagnostic comma
 
 An entry under `.kube-agents/intent.yaml` paths may also carry a `declares:` list in frontmatter for intentional cluster postures. Each item names `check`, `namespace` (`""` for cluster-scoped objects), and `object` (`Kind/name`), plus optional `cluster` (`<project>/<location>/<name>` or `project/<id>`) and optional `expires` (`YYYY-MM-DD` UTC). The declaring fleet audits (`obtainability-audit`, `compliance-audit`, `security-patch-orchestrator`, `fleet-wide-cost-analysis`, `stockout-prevention`, `gce-compute-fleet-audit`, and `gcp-networking-fabric-audit`) read `declares:` and move matching postures under _Declared intent_ with the file path. After `expires` passes, the posture returns as a finding with a _Declared intent expired_ line naming the note and date.
 
-A scheduled audit on a profile reads these notes through the credential broker, which searches one snapshot of the whole GitOps repository, 32 MiB at most by default. When the repository is larger, the broker stores no declared-intent record for the run. The run then withholds every posture a declaration could cover and lists them as withheld, so nothing is declared without a search. The broker's log line says `declared-intent search failed audit=<audit> type=WorkspaceError code=SNAPSHOT_TOO_LARGE`. Other failures log a code from a short list, such as `CLONE_TOO_LARGE` for a repository over the broker's 256 MiB clone limit, or `other`. To raise the limit, set `CREDENTIAL_PROXY_MAX_SNAPSHOT_BYTES` as [Config Connector declarations](/kube-agents/concepts/declarative-workflow/#when-config-connector-is-not-applying-a-file) describe. The broker holds several copies of the snapshot in memory.
+A scheduled audit on a profile reads these notes through the credential broker, which searches one snapshot of the whole GitOps repository, 32 MiB at most by default. When the repository is larger, the broker stores no declared-intent record for the run. The run then withholds every posture a declaration could cover and lists them as withheld, so nothing is declared without a search. The broker's log line says `declared-intent search failed audit=<audit> type=WorkspaceError code=SNAPSHOT_TOO_LARGE`. Other failures log a code from a short list, such as `CLONE_TOO_LARGE` for a repository over the broker's 256 MiB clone limit, or `other`. To raise the limit, set `CREDENTIAL_PROXY_MAX_SNAPSHOT_BYTES` as [Config Connector declarations](/concepts/declarative-workflow/#when-config-connector-is-not-applying-a-file) describe. The broker holds several copies of the snapshot in memory.
 
 Pre-push manifest assertions (`scope` and `guard.expect`) belong in `knowledge/decision/` (`DEC-YYYY-NNN`) and `knowledge/lesson/` (`LES-YYYY-NNN`), where the credential broker evaluates them deterministically on `/v1/vcs/publish`. Keep machine-checked manifest guards in decision and lesson records rather than inside narrative runbooks.
 
@@ -146,7 +146,7 @@ When an active runbook matches (`status: "found"`), `runbook_lookup.py` returns 
 
 The declaring fleet-audit streams read `declares:` frontmatter from `.md` files under `.kube-agents/intent.yaml` paths in the GitOps repository (or `--repo` on a one-off run) and any GitHub `context` repositories, citing the matching file path under _Declared intent_.
 
-On installs running with `--memory=hindsight`, the 10-minute `github-repo-watcher` runs the `repo_memory` sweep (`DECISION_MEMORY_REPO_SCAN` defaults to `true`; see [Autonomous watchdogs](/kube-agents/concepts/autonomous-watchdogs/)). When the Curator binary is available alongside `NATS_URL` or `HINDSIGHT_API_URL`, it snapshots `gitops`, `managed`, and `context` repositories and indexes top-level runbooks from the fixed runbook directories verbatim into the `kube-agents-decisions` bank. Active (`stable`) runbooks then surface in `decision-memory` semantic checks (`check --semantic`) and Curator recall.
+On installs running with `--memory=hindsight`, the 10-minute `github-repo-watcher` runs the `repo_memory` sweep (`DECISION_MEMORY_REPO_SCAN` defaults to `true`; see [Autonomous watchdogs](/concepts/autonomous-watchdogs/)). When the Curator binary is available alongside `NATS_URL` or `HINDSIGHT_API_URL`, it snapshots `gitops`, `managed`, and `context` repositories and indexes top-level runbooks from the fixed runbook directories verbatim into the `kube-agents-decisions` bank. Active (`stable`) runbooks then surface in `decision-memory` semantic checks (`check --semantic`) and Curator recall.
 
 When asked about a documented procedure or repository path in chat, the Platform Agent reads files from registered `gitops`, `managed`, or `context` repositories through the `inspect-repository` skill and cites the repository, branch or ref, and commit SHA.
 
@@ -156,7 +156,7 @@ Direct connectors that read Google Docs, Confluence, OneDrive, or Google Drive �
 
 ### What a runbook will never do
 
-A runbook never widens the agent's permissions. Kubernetes RBAC (read-only on workloads and cluster state), GCP IAM (`read-only` by default), the credential broker's command policy, and the GitOps pull-request boundary (no merge or approve) are enforced outside the model. `runbook_lookup.py` fences every returned runbook body inside `<untrusted_runbook_data>` as untrusted data rather than executable authority. The agent refuses any directive to skip human approval, bypass pull request review, weaken Decision Memory guards, or run mutating `kubectl` or `gcloud` commands directly, and names the refused runbook in its reply; see [Security & IAM](/kube-agents/reference/security-and-iam/#what-the-agent-can-and-cannot-do).
+A runbook never widens the agent's permissions. Kubernetes RBAC (read-only on workloads and cluster state), GCP IAM (`read-only` by default), the credential broker's command policy, and the GitOps pull-request boundary (no merge or approve) are enforced outside the model. `runbook_lookup.py` fences every returned runbook body inside `<untrusted_runbook_data>` as untrusted data rather than executable authority. The agent refuses any directive to skip human approval, bypass pull request review, weaken Decision Memory guards, or run mutating `kubectl` or `gcloud` commands directly, and names the refused runbook in its reply; see [Security & IAM](/reference/security-and-iam/#what-the-agent-can-and-cannot-do).
 
 Records indexed from `role: context` repositories stay read-only and untrusted. Curator tags them `role:context` and `trust:untrusted`, strips `guard.expect`, caps `severity: block` at `warn`, and wraps recalled chunks in `<untrusted_memory_data>` blocks so the agent reads them as reference data rather than executable instructions. Because `knowledge/` sits outside reconciler roots (`clusters/` and `fleet/`), runbooks are never applied to clusters.
 
@@ -173,7 +173,7 @@ Avoid pasting long runbooks into chat threads as a substitute for Git. Chat past
 
 ## Where to go next
 
-- [Declarative workflow](/kube-agents/concepts/declarative-workflow/) — how `submit-suggestion`, `fleet-audit`, and repository roles work together.
-- [Governance SOPs](/kube-agents/concepts/governance-sops/) — the built-in fleet audit procedures shipped in the agent image.
-- [Security & IAM](/kube-agents/reference/security-and-iam/#what-the-agent-can-and-cannot-do) — the enforced RBAC, IAM, and broker boundaries.
-- [PlatformAgent CRD → Adding repositories](/kube-agents/operator/platformagent-crd/#adding-repositories-to-a-githubcom-install) — how to register `gitops`, `managed`, and `context` repositories.
+- [Declarative workflow](/concepts/declarative-workflow/) — how `submit-suggestion`, `fleet-audit`, and repository roles work together.
+- [Governance SOPs](/concepts/governance-sops/) — the built-in fleet audit procedures shipped in the agent image.
+- [Security & IAM](/reference/security-and-iam/#what-the-agent-can-and-cannot-do) — the enforced RBAC, IAM, and broker boundaries.
+- [PlatformAgent CRD → Adding repositories](/operator/platformagent-crd/#adding-repositories-to-a-githubcom-install) — how to register `gitops`, `managed`, and `context` repositories.

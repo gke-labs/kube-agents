@@ -46,6 +46,13 @@ const (
 	kanbanStatusBlocked         = "blocked"
 	defaultResultChunkSize      = 256 << 10
 
+	// The two statuses of a card that completed (kanbanCompletedPosted).
+	kanbanStatusDone      = "done"
+	kanbanStatusCompleted = "completed"
+	// cardReportSeparator joins several cards' reports into one answer
+	// (synthesizeCardAnswer, answerIsTheReports).
+	cardReportSeparator = "\n\n"
+
 	// kanbanCardsPath is the session-kv endpoint the card wait polls
 	// (agents/platform/scripts/kanban_session_cards.py). The bridge used to
 	// run that query itself, as a Python script against kanban.db on the
@@ -848,6 +855,9 @@ func (b *Bridge) storeRestartTolerated(since *time.Time) bool {
 // deadline) leaves settled false, whatever cardsFiled reads. false for ok
 // means the task is final.
 func (b *Bridge) waitForKanbanCards(run *taskRun, taskCtx context.Context, act *activityState, sessionID string, turnStartUnix int64, turn int, ackText string) (text string, settled bool, ok bool) {
+	if run != nil {
+		run.cardsAnswered.Store(false)
+	}
 	var trackedIDs []string
 	turnFiledCards := act != nil && act.cardsFiled.Load()
 	b.beginKanbanWait(sessionID)
@@ -1053,6 +1063,7 @@ poll:
 								return "", false, false
 							}
 						}
+						run.cardsAnswered.Store(answerIsTheReports(ackText, parts) && cardsReportPosted(relevant))
 					} else if act != nil {
 						act.cardsFiled.Store(false)
 					}
@@ -1126,6 +1137,46 @@ poll:
 	return ackText, settled, true
 }
 
+// answerIsTheReports reports whether a card wait's answer is literally its
+// cards' reports, joined as synthesizeCardAnswer joins them: one card's, or
+// several cards' when the synthesis turn failed or was silent. Any other
+// answer is text the cards' posts into the conversation do not carry: a
+// synthesis, the turn's own text standing in for its cards or kept before
+// them, or a join the synthesis cap truncated.
+func answerIsTheReports(answer string, parts []string) bool {
+	return strings.TrimSpace(answer) == strings.TrimSpace(strings.Join(parts, cardReportSeparator))
+}
+
+// cardsReportPosted reports whether the kanban notifier posts every one of
+// these settled cards' reports into the conversation: each card completed
+// (done or completed) with a result, whose completed event the notifier
+// always posts. Any other end is not posted, or not reliably: archived and
+// canceled raise no posted event, and a blocked, crashed, timed-out or
+// given-up card's line can be held for its creator's wake, whose reply on a
+// conversation route reaches no thread. An archived card is left out though
+// it reads as succeeded: archiving raises no posted event of its own.
+func cardsReportPosted(cards []kanbanCardRow) bool {
+	if len(cards) == 0 {
+		return false
+	}
+	for _, c := range cards {
+		if !kanbanCompletedPosted(c.Status) || strings.TrimSpace(c.Result) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// kanbanCompletedPosted reports whether status is a completed card's, the
+// end the notifier posts as its report.
+func kanbanCompletedPosted(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case kanbanStatusDone, kanbanStatusCompleted:
+		return true
+	}
+	return false
+}
+
 // cardSynthesisRuns reports whether synthesizeCardAnswer will run a
 // synthesis turn for these cards, rather than answer with the turn's own
 // answer or a single card's.
@@ -1146,7 +1197,7 @@ func cardsCarriedOver(run *taskRun, turn int, trimmedAck string) bool {
 }
 
 func (b *Bridge) synthesizeCardAnswer(run *taskRun, taskCtx context.Context, sessionID string, turn int, ackText string, cards []kanbanCardRow, parts []string) string {
-	joined := strings.Join(parts, "\n\n")
+	joined := strings.Join(parts, cardReportSeparator)
 	trimmedAck := strings.TrimSpace(ackText)
 	carriedOver := cardsCarriedOver(run, turn, trimmedAck)
 

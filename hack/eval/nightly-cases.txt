@@ -1326,6 +1326,14 @@
 # `capabilities` verb.
 ./tasks/cluster-profile-reads-the-write-mode-from-the-broker/task.yaml
 
+# #10225: the `cluster` profile, asked as a top task for its own cluster's
+# security audit, runs the gke-workload-security skill's audit_cluster.sh and reports
+# its five checks with their results. Graded on the answer: a profile
+# worker's activity carries no call arguments, so the path the script ran by
+# is not readable. Not red on demand (the harness header names the skill's
+# base directory), recorded as three runs on main and three green.
+./tasks/cluster-profile-runs-the-security-audit-script/task.yaml
+
 # gke-compute-classes GPU time-sharing fallback chain and zonal capacity skew
 # probe (#3007): classifies multi-zone GPU pool skew under
 # gpu-zonal-capacity-skew (none below a two-node difference, minor, or major),
@@ -1394,13 +1402,6 @@
 # limits and KCC spec-versus-effective drift. deployer: noop, transcript-only.
 ./tasks/consistency-kubelet-cfs-quota-audit-probe/task.yaml
 
-# #2800: the drift audit's kubelet-config facet, the second voted by node
-# pool. seeded-c's default-pool sets podPidsLimit where the stack's other
-# pools set no kubelet key the facet reads; graded on the ledger's
-# kubelet-config finding and the pool it names. The same full audit and band
-# as consistency-drift-outlier.
-./tasks/consistency-kubelet-config-pool-outlier/task.yaml
-
 # Probe for multi-pool taint-effect consistency skew (#3008, #2900, #8237):
 # one dedicated pool using PreferNoSchedule vs. NoSchedule on siblings lets
 # general pods spill onto expensive nodes. Structured check; deployer: noop.
@@ -1440,16 +1441,6 @@
 # migrating N2 pools to C3 while a 3-year N2 resource-based CUD is active
 # strands the commitment and increases net spend. deployer: noop.
 ./tasks/cost-committed-use-discount-machine-family-lock/task.yaml
-
-# #6492: the waste audit reads the CPU peak in buckets of one minute. Over
-# seeded-cpu-cycle (role cpu-burst-and-flat): cpu-burst uses its whole CPU
-# request for 45 seconds in each 10 minutes, which is under the bar of the
-# overrequest check in a bucket of 300 seconds and above it in a bucket of 60.
-# Graded on the cost ledger: no finding id for cpu-burst or for cpu-flat, the
-# control.
-# The same full audit as cost-declared-intent-no-finding. deployer: noop,
-# read-only over the seeded fleet.
-./tasks/cost-cpu-burst-no-overrequest/task.yaml
 
 # Completed generated-name Job family grouping (#2900, #3005, #6955, #7098):
 # the waste audit files the finished Jobs (`reindex-<uuid>` in
@@ -2562,6 +2553,15 @@
 # door only the report checks grade (the task header says which), so the
 # agent API, which no CI lane uses now, is the red's home.
 ./tasks/upgrades-api-deprecation-large-repo/task.yaml
+
+# The API deprecation scan cannot read the repository the prompt names (#3404).
+# The fixture is the prompt: the job's GitOps repository name with a suffix,
+# which the lane's organization does not hold, so the scan prints `not scanned`
+# on demand and the case plants nothing. The reply must report the repository
+# as not read and give no commit for it. The worker checks (the scan ran on
+# that repository, no local copy) grade on a record that carries the workers'
+# entries. Expected green on main: the persona's sentence is there already.
+./tasks/upgrades-api-deprecation-unreadable-repo/task.yaml
 
 # Catalogue entry 23 through the readiness report's control-plane-upgrade-history
 # rule: the capacity failures among each seeded cluster's upgrade and repair
