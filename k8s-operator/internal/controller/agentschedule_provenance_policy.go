@@ -29,9 +29,12 @@ const (
 // The import's annotations for a job that waits for a person: one paused in
 // Hermes, one whose schedule was read in a time zone other than UTC (held
 // until spec.timeZone names that zone, #10035), and one whose delivery the CRD's chat and
-// local modes can't carry faithfully (its value is the original target). Neither runs until adopted
-// (migratedWaitsForAdoption), whatever its spec.suspend says; the provenance
-// policy lets only the operator set them, on create, and nobody change them.
+// local modes can't carry faithfully (its value is the original target). None
+// runs until adopted (migratedWaitsForAdoption), whatever its spec.suspend
+// says, except that the time-zone hold lifts with no adoption once
+// spec.timeZone matches its annotation and no other hold applies; the
+// provenance policy lets only the operator set them, on create, and nobody
+// change them.
 const (
 	MigratedPausedAnnotation   = "kubeagents.x-k8s.io/migrated-paused"
 	MigratedTimezoneAnnotation = "kubeagents.x-k8s.io/migrated-timezone"
@@ -187,7 +190,10 @@ func migratedSchedule(sched *agentv1alpha1.AgentSchedule) bool {
 }
 
 // migratedWaitsForAdoption is why migrated schedule sched runs only once a
-// person adopts it, or "". The import creates such a job suspended, but
+// person adopts it, or "". The time-zone hold is the exception: it lifts
+// with no adoption once spec.timeZone matches the migrated-timezone
+// annotation, which only the operator can set on a migrated schedule, and
+// then the deliver and paused holds still apply. The import creates such a job suspended, but
 // anyone who may write the schedule may change spec.suspend (the
 // provenance policy lets that through), and resuming a job its owner paused,
 // or one that would fire at another hour, must not run it at the profile's
@@ -199,8 +205,9 @@ func migratedWaitsForAdoption(sched *agentv1alpha1.AgentSchedule) string {
 		// Held until spec.timeZone reads the schedule in its Hermes time
 		// zone. The annotation can't change after create, so a release that
 		// predates spec.timeZone, or a rollback that prunes it, still holds
-		// the job rather than firing it in UTC; #5625's yield gate reads this
-		// same predicate, so the Hermes copy stands down only once it fires.
+		// the job rather than firing it in UTC; #5625's yield gate (not
+		// merged yet) is to read this same predicate, so the Hermes copy
+		// stands down only once it fires.
 		return MigratedNonUTCReason
 	case sched.Annotations[MigratedDeliverAnnotation] != "":
 		return MigratedDeliveryReason + " (it delivered to " + strconv.Quote(truncateForCondition(sched.Annotations[MigratedDeliverAnnotation], migratedDeliverShown)) + ")"

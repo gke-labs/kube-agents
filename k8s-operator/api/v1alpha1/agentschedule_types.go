@@ -200,7 +200,9 @@ type AgentScheduleSpec struct {
 	// was into it (02:30 on a day 02:00 becomes 03:00 fires at 03:30), as
 	// Hermes' scheduler did. A name the operator's time zone database
 	// doesn't hold reads Accepted=False UnknownTimeZone and never fires. A
-	// built-in schedule takes none.
+	// built-in schedule is read in UTC: one that names another zone, Local
+	// included, reads Accepted=False InvalidSchedule (UTC or an alias of it
+	// is accepted, and an unknown zone reads UnknownTimeZone).
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=64
 	// +kubebuilder:validation:Pattern=`^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$`
@@ -424,8 +426,9 @@ type AgentScheduleStatus struct {
 	// spec.schedule that differs moves the next slot to the new schedule's.
 	// +optional
 	Schedule string `json:"schedule,omitempty"`
-	// TimeZone is the spec.timeZone NextScheduleTime was computed in. A
-	// spec.timeZone that differs moves the next slot to the new zone's.
+	// TimeZone is the spec.timeZone NextScheduleTime was computed in, empty
+	// for UTC and its aliases. A spec.timeZone that differs moves the next
+	// slot to the new zone's.
 	// +optional
 	TimeZone string `json:"timeZone,omitempty"`
 	// PendingSlot is a claimed run not yet accepted by the gateway.

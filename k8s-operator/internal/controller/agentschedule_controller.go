@@ -397,10 +397,11 @@ func (r *AgentScheduleReconciler) now() time.Time {
 }
 
 // parseAgentSchedule reads a schedule as the CronJob controller does: five
-// standard fields, no seconds, in UTC.
+// standard fields, no seconds, in UTC. A zone comes from spec.timeZone
+// (parseAgentScheduleIn), never a prefix on the expression.
 func parseAgentSchedule(expr string) (cron.Schedule, error) {
 	if strings.Contains(expr, "TZ=") {
-		return nil, fmt.Errorf("a schedule is read in UTC and takes no time zone prefix")
+		return nil, fmt.Errorf("a schedule takes no time zone prefix: set spec.timeZone")
 	}
 	return cron.ParseStandard(expr)
 }
