@@ -167,6 +167,22 @@ func saRoleWatchPinFailures(profile *agentv1alpha1.AgentProfile, harnessRepo, pe
 // kube-agents-helpers-script-paths admission policy.
 const saRoleWatchNoPolicyLogMsg = saRoleWatchCanaryName + " withheld: no admission policy (" + helpersImageRepositoriesEnv + " unset)"
 
+// saRoleWatchNoPolicyNoted logs saRoleWatchNoPolicyLogMsg once per operator process, and
+// only where the profile is installed: where it isn't, the row wouldn't render anyway. A
+// read that fails says nothing, as the verdict says nothing without the repositories.
+func (r *PlatformAgentReconciler) saRoleWatchNoPolicyNoted(ctx context.Context, namespace, name string) {
+	if r.saRoleWatchNoPolicyLogged.Load() || r.agentProfilesUnreadable {
+		return
+	}
+	var profile agentv1alpha1.AgentProfile
+	if err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &profile); err != nil || profile.DeletionTimestamp != nil {
+		return
+	}
+	if r.saRoleWatchNoPolicyLogged.CompareAndSwap(false, true) {
+		logf.FromContext(ctx).Info(saRoleWatchNoPolicyLogMsg)
+	}
+}
+
 // saRoleWatchValueCap caps a value a namespace admin wrote in the condition message.
 const saRoleWatchValueCap = 200
 
@@ -206,10 +222,11 @@ func (r *PlatformAgentReconciler) withheldSARoleWatchRows(ctx context.Context, a
 //   - the profile reads. Any other read error, a 403 included, withholds it with the error;
 //   - the operator has the image repositories (helpersImageRepositoriesEnv). Unset, as on an
 //     install without the admission policy (where the broker serves no sa-role-watch
-//     routes either) or an operator ahead of its chart, withholds it with no condition and
-//     one log line per operator process (saRoleWatchNoPolicyLogMsg), checked before the
-//     profile is read so a read error there says nothing either; set to something the chart
-//     wouldn't write withholds it with the reason;
+//     routes either) or an operator ahead of its chart, withholds it with no condition, and
+//     with one log line per operator process where the profile is installed
+//     (saRoleWatchNoPolicyNoted). Checked before the profile is read for the verdict, so a
+//     read error there says nothing either; set to something the chart wouldn't write
+//     withholds it with the reason;
 //   - the PlatformAgent names a management project. sa_role_watch.py requires it and exits
 //     with an error without one, so a row without it would only fail every hour; withheld
 //     with the reason instead, so the condition says what to set;
@@ -222,16 +239,15 @@ func (r *PlatformAgentReconciler) saRoleWatchVerdict(ctx context.Context, agent 
 		return "", false
 	}
 	// No image repositories: an install without the admission policy (or an operator ahead of
-	// its chart), where the broker serves no sa-role-watch routes either. Logged once per
-	// operator process, with no condition, whatever a profile read would say.
+	// its chart), where the broker serves no sa-role-watch routes either. No condition,
+	// whatever a profile read would say; logged once per operator process where the profile
+	// is installed (saRoleWatchNoPolicyNoted).
 	harnessRepo, personaRepo, set, ok := helpersImageRepositories()
+	name := row.Spec.ProfileRef.Name
 	if !set {
-		if r.saRoleWatchNoPolicyLogged.CompareAndSwap(false, true) {
-			logf.FromContext(ctx).Info(saRoleWatchNoPolicyLogMsg)
-		}
+		r.saRoleWatchNoPolicyNoted(ctx, agent.Namespace, name)
 		return "", false
 	}
-	name := row.Spec.ProfileRef.Name
 	if r.agentProfilesUnreadable {
 		// No AgentProfile informer runs, and a cached read would start one that never
 		// syncs; installedProfileRows renders nothing on this role either.
