@@ -297,6 +297,31 @@ func scriptEnv(origin *lib.Envelope, getenv func(string) string) ([]string, erro
 	return env, nil
 }
 
+// scriptBusEnv is what a script whose entry opts in to the bus gets beside
+// the hand-off (#9951): the worker's own bus URL and CA file, its bus token's
+// path, and its pod name as the bus user, which the curator client puts in
+// its reply subject (the callout grants replies under the pod's own name).
+// Only on lib.ScriptBusProfile's lib.ScriptBusTier, where the callout grants
+// the curator's subjects; without the opt-in, on any other profile or tier,
+// or with any of the worker's own settings missing, nothing. A script runs
+// as the worker's user and can already read the token, so these only point
+// at it. An opted-in script should run the image's client by its absolute
+// path, /usr/local/bin/curator: a profile's tools images come first on PATH.
+func scriptBusEnv(sc lib.DispatchScript, cfg Config, tier string, getenv func(string) string) []string {
+	if !sc.Bus || cfg.Profile != lib.ScriptBusProfile || tier != lib.ScriptBusTier || cfg.NATSURL == "" || cfg.BusTokenFile == "" || !lib.ValidSubjectToken(cfg.PodName) {
+		return nil
+	}
+	env := []string{
+		"NATS_URL=" + cfg.NATSURL,
+		lib.EnvBusTokenFile + "=" + cfg.BusTokenFile,
+		lib.EnvBusUser + "=" + cfg.PodName,
+	}
+	if ca := getenv(lib.EnvNATSCAFile); ca != "" {
+		env = append(env, lib.EnvNATSCAFile+"="+ca)
+	}
+	return env
+}
+
 // cappedBuffer keeps the first max bytes written to it and notes whether
 // more came.
 type cappedBuffer struct {
