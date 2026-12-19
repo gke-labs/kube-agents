@@ -792,6 +792,15 @@ names for the tool, with its arguments re-keyed: a leaf naming Claude Code's `Ba
 and the reverse (`kube_agents_bench/session_tools.py` holds the pairs and keys). An argument with
 no counterpart, such as `Grep`'s `glob`, rules the other harness's call out. Hermes calls are read
 as named, because Hermes has a `read_file` of its own.
+A session turn that delegated loses its own calls from the trace, which is then the wake's. For
+every session turn the harness writes `harness_session_opening` from the session pod's capture of
+the opening turn (`bench/kube_agents_bench/session_trajectory.py`): `calls_before_delegate` (every
+call, on a turn that did not delegate), `reads_before_delegate` (the shell calls among them,
+`session_tools.SHELL_TOOL_NAMES`) and `delegated`, each read by a `tool_called` leaf's `arguments`
+pattern as its string (`"True"`). A capture no pod holds whole, or a door that reported neither the
+front door nor a session pod, writes the entry with its arguments withheld, so such a leaf errors.
+The adapter keeps no capture of a turn that made no call, so a turn on the pod the door named that
+minted no child and whose door trace is whole and empty counts zero calls instead.
 And `report_contains` defaults to `scope: final`, the answer the user receives. `full`
 also matches a phrase the agent merely quoted in progress chatter, which passes a
 required phrase that was never reported and false-fails a forbidden one that only appears
