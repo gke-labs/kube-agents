@@ -4,9 +4,10 @@ A prompt that starts with the directive
 
     [bench:profile name=<profile> <key>=<value> ...]
 
-is sent through the inject door to that profile, with the other fields as the
-task's parameters (a target's ``project``, ``location`` and ``cluster``, and
-any parameter the profile declares), rather than to the platform agent. The
+is sent through the inject door to that profile, with the other fields (all
+but ``intent`` and ``then``, below) as the task's parameters (a target's
+``project``, ``location`` and ``cluster``, and any parameter the profile
+declares), rather than to the platform agent. The
 gateway routes it down the one path every door takes for a profile turn: the
 profile is resolved (a generic profile yields to the one pinned to the
 target), and its card, tier, parameters and target scope are checked. A

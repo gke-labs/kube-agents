@@ -196,7 +196,8 @@ Environment:
     to the eval record, which stores the three beside the task id. Each
     status turn of the delegation wait carries its own id,
     ``<run>/<case>/<rep>/status-<n>``, so the dedupe does not fold it into
-    the opening task.
+    the opening task. So does the confirm a profile directive's
+    ``then=confirm-offer`` sends, ``<run>/<case>/<rep>/confirm-offer``.
 """
 
 from __future__ import annotations

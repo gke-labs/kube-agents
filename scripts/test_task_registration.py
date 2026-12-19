@@ -1402,6 +1402,24 @@ class TestTheRulesReject(unittest.TestCase):
         self.assertEqual(self._validate(prompt=prompt, verification_spec=graded), [])
         lax = self._entry(name="the-offer-was-recorded", check={**offer, "require_success": False}) + self.VALID["verification_spec"]
         self._only("needs a tool_called check", prompt=prompt, verification_spec=lax)
+        # Under all it still gates; under none or any, beside another tool
+        # name, or in a scope that drops the entry, a run without an offer
+        # could pass.
+        under_all = {"type": "all", "checks": [offer]}
+        self.assertEqual(
+            self._validate(prompt=prompt, verification_spec=self._entry(name="the-offer-was-recorded", check=under_all) + self.VALID["verification_spec"]),
+            [],
+        )
+        for why, check in (
+            ("under none", {"type": "none", "checks": [offer]}),
+            ("under any", {"type": "any", "checks": [offer, {**offer, "tool_names": ["kubectl"]}]}),
+            ("beside another tool", {**offer, "tool_names": ["harness_offer_recorded", "kubectl"]}),
+            ("workers scope", {**offer, "scope": "workers"}),
+        ):
+            with self.subTest(why=why):
+                spec = self._entry(name="the-offer-was-recorded", check=check) + self.VALID["verification_spec"]
+                problems = self._validate(prompt=prompt, verification_spec=spec)
+                self.assertTrue(any("needs a tool_called check" in p for p in problems), problems)
 
     def test_seeded_done_cards_are_declared_asked_for_and_run_alone(self):
         # #9417: the harness seeds the board only for the prompt's first line,
