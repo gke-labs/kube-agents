@@ -17,7 +17,8 @@ from the parsed YAML:
 - the step after is the same action with the same inputs on the same gate, with
   no `continue-on-error`, so a second failure fails the job;
 - the toolcache restore before the setup and the save after it run only on the
-  pool and use one key, and the save runs only on a push to main: a pull
+  pool and use one key, and the save's gate is a plain `&&` of the pool, a push
+and main (no `||`, no `!`), so it runs only on a push to main: a pull
   request's run (code nobody has reviewed yet) never writes the cache that later
   jobs execute Python from.
 
@@ -27,6 +28,7 @@ nothing cannot pass.
 
 import copy
 import pathlib
+import re
 import unittest
 
 import yaml
@@ -36,6 +38,20 @@ _WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "python-tests.yml"
 _JOB = "test-shard"
 _SETUP = "actions/setup-python@"
 _POOL = "runner.environment == 'self-hosted'"
+
+
+def _conjuncts(gate: str):
+    """The `&&`-joined clauses of an `if:`, or None if it has `||` or a `!` negation.
+
+    A clause found only as a substring could sit under `||` or `!` and gate
+    nothing, so the save's gate must be a plain conjunction of exact clauses.
+    """
+    gate = " ".join(gate.split())
+    if gate.startswith("${{") and gate.endswith("}}"):
+        gate = gate[3:-2]
+    if "||" in gate or re.search(r"!(?!=)", gate):
+        return None
+    return [c.strip() for c in gate.split("&&")]
 
 
 def _steps(doc: dict) -> list:
@@ -79,10 +95,13 @@ def _problems(doc: dict) -> list:
         restore, save = restores[0], saves[0]
         if restore.get("if") != _POOL:
             problems.append(f"the toolcache restore runs on {restore.get('if')!r}, not only on the pool")
-        gate = str(save.get("if", ""))
-        for part in (_POOL, "github.event_name == 'push'", "github.ref == 'refs/heads/main'"):
-            if part not in gate:
-                problems.append(f"the toolcache save's gate lacks {part!r}: a pull request's or the merge queue's run could write the Python later jobs run")
+        conjuncts = _conjuncts(str(save.get("if", "")))
+        if conjuncts is None:
+            problems.append("the toolcache save's gate uses || or a ! negation, so its clauses may not all hold")
+        else:
+            for part in (_POOL, "github.event_name == 'push'", "github.ref == 'refs/heads/main'"):
+                if part not in conjuncts:
+                    problems.append(f"the toolcache save's gate lacks the clause {part!r}: a pull request's or the merge queue's run could write the Python later jobs run")
         if restore.get("with") != save.get("with"):
             problems.append("the toolcache restore and save differ in path or key")
     return problems
@@ -117,15 +136,26 @@ class PythonToolcacheRetryTest(unittest.TestCase):
         def restore_everywhere(doc):
             next(s for s in _steps(doc) if str(s.get("uses", "")).startswith("actions/cache/restore@")).pop("if")
 
+        def save(doc):
+            return next(s for s in _steps(doc) if str(s.get("uses", "")).startswith("actions/cache/save@"))
+
         def save_gate_without(part):
             def f(doc):
-                save = next(s for s in _steps(doc) if str(s.get("uses", "")).startswith("actions/cache/save@"))
-                save["if"] = str(save["if"]).replace(part, "true")
+                save(doc)["if"] = str(save(doc)["if"]).replace(part, "true")
+            return f
+
+        def save_gate(wrap):
+            def f(doc):
+                save(doc)["if"] = wrap(" ".join(str(save(doc)["if"]).split()))
             return f
 
         breaks = {
             "a save on any event": save_gate_without("github.event_name == 'push'"),
             "a save from any ref": save_gate_without("github.ref == 'refs/heads/main'"),
+            "a save on every runner": save_gate_without(_POOL),
+            "a save gate under ||": save_gate(lambda g: f"true || ({g})"),
+            "a save gate with an || clause": save_gate(lambda g: g.replace(" && github.event_name", " || github.event_name")),
+            "a negated save gate": save_gate(lambda g: f"!({g})"),
             "no second try": drop("Set up Python, second try"),
             "no pause": drop("Wait before retrying the Python download"),
             "continue-on-error on every runner": set_on_first("continue-on-error", True),
