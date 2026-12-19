@@ -3034,6 +3034,9 @@ def _remind_fix_pull_request(session_id: str, workload: str, reason: str, url: s
     platform, chat_id, thread_id = _lookup_session_routing(session_id)
     if not (platform and thread_id) or not _claim_fix_pull_request_reminder(session_id):
         return
+    # The workload and reason are the Event's own data, and the reminder can
+    # reach a model when a member quotes it in a reply, so both are defanged.
+    workload, reason = _defang_event_field(workload), _defang_event_field(reason)
     message = f"`{workload}` is still failing ({reason}). The fix is waiting for review: {url}"
     if _send_to_chat(platform, message, chat_id, thread_id, timeout=FIX_PR_REMINDER_SEND_TIMEOUT_S) is None:
         logger.warning(f"Could not remind session {session_id}'s thread that {url} is waiting for review")
@@ -9898,6 +9901,9 @@ def _dispatch_inject(
     return {"status": "injected", "features": INJECT_RESPONSE_FEATURES}
 
 
+_ALERT_LINE_BREAKS_RE = re.compile(r"\s*[\r\n]+\s*")
+
+
 def _event_alert_fields(
     severity_emoji: str, severity_label: str, clean_reason: str, namespace: str, clean_name: str, clean_msg: str,
     event_cluster: str, event_reason: str, message: str,
@@ -9909,7 +9915,15 @@ def _event_alert_fields(
     label written `*Critical:*` therefore arrives italic, which is the opposite
     of the emphasis intended. `**Critical:**` is what becomes bold. (`_..._` is
     italic in both, so the second line needs no change.)
+
+    The Event's fields are defanged (`_defang_event_field`): the alert can reach
+    a model when a member quotes it in a reply. A line break in the message
+    becomes " / " first, so a multi-line kubelet message still reads as one line.
     """
+    clean_reason = _defang_event_field(clean_reason)
+    namespace = _defang_event_field(namespace)
+    clean_name = _defang_event_field(clean_name)
+    clean_msg = _defang_event_field(_ALERT_LINE_BREAKS_RE.sub(" / ", clean_msg), EVENT_MESSAGE_MAX_CHARS)
     alert_msg = (
         f"{severity_emoji} **{severity_label}:** {clean_reason} `{namespace}/{clean_name}` — {clean_msg}\n"
         f"🌱 _Digging down to the root cause..._"
