@@ -368,8 +368,13 @@ type ScheduledRun struct {
 	Schedule string `json:"schedule"`
 }
 
-// TriggerOriginBuiltin is the one trigger origin a credential may name, lib's.
-const TriggerOriginBuiltin = lib.TriggerOriginBuiltin
+// TriggerOriginBuiltin and TriggerOriginMigrated are the trigger origins a
+// credential may name, lib's. Only a builtin trigger makes a report credential
+// (ReportOnly) or carries PermitVCSUnattendedWrite.
+const (
+	TriggerOriginBuiltin  = lib.TriggerOriginBuiltin
+	TriggerOriginMigrated = lib.TriggerOriginMigrated
+)
 
 // ReportTier is the tier of a report credential (#5619, ReportOnly): an
 // AudienceCredentialProxy credential with no Target and a Trigger, what an
@@ -782,6 +787,12 @@ func (c Claims) validate() error {
 		if err := c.Trigger.validate(); err != nil {
 			return err
 		}
+		// A migrated schedule's trigger (#9880) is minted at the unattended
+		// tier only, as the capability grant that binds it is. Its shape (no
+		// stream, no script) is Trigger.validate's.
+		if c.Trigger.Origin == TriggerOriginMigrated && c.Tier != ReportTier {
+			return fmt.Errorf("a %q trigger is carried at tier %q only, not %q", TriggerOriginMigrated, ReportTier, c.Tier)
+		}
 	}
 	if err := c.validateRunClaims(); err != nil {
 		return err
@@ -842,10 +853,11 @@ func (c Claims) validateRepoRead() error {
 }
 
 // ReportOnly reports whether c is a report credential (#5619): a proxy
-// credential with no target, at ReportTier, that a trigger started. It
+// credential with no target, at ReportTier, that a builtin trigger started (a
+// migrated schedule's run, #9880, binds no report stream, so it is none). It
 // confines no cluster, and the broker holds it to the audit-report routes.
 func (c Claims) ReportOnly() bool {
-	return c.Audience == AudienceCredentialProxy && c.Target == nil && c.Tier == ReportTier && c.Trigger != nil && !c.RepoRead
+	return c.Audience == AudienceCredentialProxy && c.Target == nil && c.Tier == ReportTier && c.Trigger != nil && c.Trigger.Origin == TriggerOriginBuiltin && !c.RepoRead
 }
 
 // RepoReadOnly reports whether c is a repository-read credential (#8290): a
@@ -899,6 +911,9 @@ func (c Claims) validateRunClaims() error {
 		return fmt.Errorf("task credential is interactive and names a scheduled run")
 	case c.ScheduledRun != nil && c.Trigger != nil:
 		return fmt.Errorf("task credential names both a scheduled run and a trigger")
+	case c.Requester != nil && c.Trigger != nil && c.Trigger.Origin == TriggerOriginMigrated:
+		// A migrated schedule's run carries no run claims (#9880).
+		return fmt.Errorf("task credential names a requester beside a %q trigger", TriggerOriginMigrated)
 	case (c.Interactive || c.ScheduledRun != nil) && c.Tier == ReportTier:
 		return fmt.Errorf("task credential is interactive or names a scheduled run at tier %q", ReportTier)
 	}
