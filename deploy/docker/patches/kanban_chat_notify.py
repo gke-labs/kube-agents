@@ -90,7 +90,10 @@ alert). :meth:`ChatNotifyAdapter.send` forwards both as ``a2a notify
 does not read them posts the text. A failure wake's reply with a Try again
 offer (``slack_ux_failure.chat_for``) is laid out the same way. The settled
 card's report post also carries ``REPORT_METADATA_KEY`` (``--report``), the
-mark the gateway keeps a post by for the reply under it.
+mark the gateway keeps a post by for the reply under it; a completed card's
+report that offers options, the one the notifier stores an ``incidents`` row
+for, also carries ``--source kanban-triage`` (:func:`stored_card_report`), the
+source the gateway keeps that report with and relays on the reply under it.
 :func:`conversation_ask` reads back the kind of ask the hermes-bridge recorded
 on the conversation's route, which the plan's ``mark`` keeps while its cards run.
 """
@@ -258,11 +261,28 @@ ANSWER_METADATA_KEY = "kage_answer"
 #: under it (``a2a/gateway/reports.go``). ``--reply-to`` rides every post into
 #: a console thread, so it cannot tell a report from a note.
 REPORT_METADATA_KEY = "kage_report"
+#: Metadata key marking a report post as a completed card's: set by
+#: ``kanban_progress_lines._with_answer`` beside ``REPORT_METADATA_KEY`` when the
+#: event is ``completed`` (not a hard-wall block's reason, which is laid out as
+#: a report too). ``kanban_notifier.store_incident_report`` stores a row for a
+#: completed card's report alone, so only such a post can name the row's source.
+COMPLETED_REPORT_METADATA_KEY = "kage_completed_report"
+#: The incident source a completed card's actionable report is stored under
+#: (``kanban_notifier.store_incident_report``) and the value the card relay
+#: sends as ``a2a notify --source`` with ``--report``: the gateway's
+#: ``lib.IncidentSourceKanbanTriage`` (a2a/lib/cardsource.go), the one value it
+#: keeps a card's report with. A fixed value, never one read from the post or
+#: its metadata.
+CARD_REPORT_SOURCE = "kanban-triage"
 #: The ``a2a notify`` flags a conversation post and its answer ride on.
 CONVERSATION_FLAG = "--conversation"
 ANSWER_FLAG = "--answer-to"
 UPDATE_FLAG = "--update"
 REPORT_FLAG = "--report"
+#: Sent only by :meth:`ChatNotifyAdapter.send`, with ``REPORT_FLAG``, for a
+#: completed card's actionable report (:func:`stored_card_report`); no other
+#: ``a2a notify`` caller sends it.
+SOURCE_FLAG = "--source"
 CONVERSATION_ASK_KEY = "ask"
 # The chat message's file for `a2a notify --chat-file`: written mode 0600 by
 # tempfile, removed once the command returns.
@@ -992,10 +1012,18 @@ class ChatNotifyAdapter(BasePlatformAdapter):
         answer_to = str((metadata or {}).get(ANSWER_METADATA_KEY) or "").strip()
         if answer_to and CONVERSATION_FLAG in argv and UPDATE_FLAG not in argv:
             argv += [ANSWER_FLAG, answer_to]
+        # The chat message above was laid out from the text as written; what a person reads has no step line.
+        text = _visible(content)
         if (metadata or {}).get(REPORT_METADATA_KEY) and CONVERSATION_FLAG in argv:
             argv += [REPORT_FLAG]
-        # The chat message above was laid out from the text as written; what a person reads has no step line.
-        argv += ["--", _visible(content)]
+            # The source the notifier stores this report's row under, so the
+            # gateway keeps the report with it. A gateway from before the
+            # field drops it and an `a2a` from before the flag is not in the
+            # same image as this module; either way the report is kept with
+            # no source, as it is when this sends none.
+            if stored_card_report(metadata, text):
+                argv += [SOURCE_FLAG, CARD_REPORT_SOURCE]
+        argv += ["--", text]
         try:
             return await self._notify(argv, chat_id)
         finally:
@@ -1040,6 +1068,32 @@ class ChatNotifyAdapter(BasePlatformAdapter):
         if not isinstance(answer, dict):
             answer = {}
         return SendResult(success=True, message_id=answer.get("message_id") or None, raw_response=answer)
+
+
+def stored_card_report(metadata: Optional[Dict[str, Any]], text: str) -> bool:
+    """Whether the report post ``text`` is one ``kanban_notifier.store_incident_report`` stores a row for.
+
+    That function stores a completed card's report when
+    ``kanban_notifier.actionable_report`` finds an option in it, so this asks
+    the same two things of the post: ``COMPLETED_REPORT_METADATA_KEY`` set, and
+    the posted text actionable. The post carries the report as the row does,
+    under the card's status line. False when the notifier module is absent or
+    raises: the report is then sent with no source.
+    """
+    if (metadata or {}).get(COMPLETED_REPORT_METADATA_KEY) is not True:
+        return False
+    try:
+        from gateway import kanban_notifier
+    except ImportError:
+        try:  # Unit tests import the patch modules flat.
+            import kanban_notifier
+        except ImportError:
+            return False
+    try:
+        return bool(kanban_notifier.actionable_report(text))
+    except Exception as exc:  # noqa: BLE001 - the report still posts, with no source
+        logger.debug("chat.notify: reading the report for its source failed: %s", exc)
+        return False
 
 
 def _visible(content: str) -> str:

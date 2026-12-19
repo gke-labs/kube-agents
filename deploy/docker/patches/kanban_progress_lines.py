@@ -899,6 +899,7 @@ def _chat_notify() -> Any:
 
 def _with_answer(
     adapter: Any, quiet: Any, kind: str, message: str, metadata: Optional[dict], answer_to: str = "",
+    completed: bool = False,
 ) -> Optional[dict]:
     """``metadata`` with a completed card's report, or a hard-wall block's reason, marked as the report and, for a Slack card, laid out as an answer, for the chat.notify stand-in.
 
@@ -910,6 +911,10 @@ def _with_answer(
     key of the plan this report settles, when it does: the report is that ask's
     answer and is flagged for the gateway's rating controls
     (``kanban_chat_notify.ANSWER_METADATA_KEY``), laid out or not.
+    ``completed`` says the event is ``completed`` rather than a hard-wall
+    block laid out as a report, and marks the report
+    ``kanban_chat_notify.COMPLETED_REPORT_METADATA_KEY``, which the stand-in
+    reads before it names the report's source.
     """
     notify = _chat_notify()
     if kind != ANSWER_KIND or notify is None or not notify.chat_route(adapter):
@@ -917,6 +922,8 @@ def _with_answer(
     # The report post is marked as one on every platform, so the gateway can
     # tell it from the progress notes that share its thread and its task.
     metadata = {**(metadata or {}), notify.REPORT_METADATA_KEY: True}
+    if completed:
+        metadata = {**metadata, notify.COMPLETED_REPORT_METADATA_KEY: True}
     if quiet is None:
         return metadata
     if answer_to:
@@ -1147,7 +1154,8 @@ async def deliver(
         # this card's settle finished the ask's plan.
         answer_to = _answer_key(plan, sub) if laid_out == ANSWER_KIND else ""
         result = await adapter.send(
-            chat_id, message, metadata=_with_answer(adapter, quiet, laid_out, message, metadata, answer_to),
+            chat_id, message,
+            metadata=_with_answer(adapter, quiet, laid_out, message, metadata, answer_to, completed=kind == ANSWER_KIND),
         )
         # A failed post raises in the notifier, which rewinds its claim so the
         # next tick posts again, and that post settles. After the notifier's
