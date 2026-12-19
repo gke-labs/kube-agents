@@ -1,5 +1,5 @@
 9734794bca53e425a5e39e5ebee03e9de73168e842432507be966694dfbcee31  ./README.md
-445329de2cc6d6a0ef315a3f53adb58044adae19bd0eca1224dac0d33b0b0ba7  ./instructions.md
+9c9f816d6984764e22cc9162cd40dfcbd471e347a2223f69c0b67677c3695b96  ./instructions.md
 f54367e57dcf160497961eb2595ac4243af552f5e2446f4c150b8a092ceff634  ./mcp.yaml
 2ef945ed14c5b5287be9ed8a783460584d14c13ade4e6843f0254a3e1559602d  ./persona.yaml
 59c8d3f8f328afd5af95fd7706fd790062c0f5482bbddc15e379a28efe853f87  ./skills/gke-load-bearing-change/SKILL.md
@@ -21,7 +21,7 @@ c35c9f9f6718b9628a02ac8690d179a29ba1a61a1c65b1b7ccfa70e81e00b143  ./skills/pod-c
 c7f9396fef5a415aa345e4e164be8d7472124e32af34b44b4c7d6429a94880d8  ./skills/pod-pending-scheduling/SKILL.md
 3882edc0a51f2363da7dd95bf5514696bd0ebc21a28adc2dd1e5d13617cdc82f  ./skills/service-connectivity/SKILL.md
 d345e3517c4be66537cf773c2209490e5bcbd280b99dbc3cffef8bfb5a8f0d07  ./skills/version-control/SKILL.md
-98a9fff845b5885d3f600c9a7252695ac70600bdaee47b439a71fe1cf4bf47cb  ./skills/version-control/scripts/vcs.py
+772db736f38950b1eeb951ee00eb474b5293248d2fcd516c40b5433f12690703  ./skills/version-control/scripts/vcs.py
 c397f91e68d0ad01dda2722b0ea08daa2184cc79dfc8c52105c1408d2e58baf2  ./skills/workload-triage-scan/SKILL.md
 7df4645f87e111b88c9ae2054c552e6814951162a89a59226586a79f25a6dd9e  ./skills/workload-triage-scan/references/reporting.md
 e9ebd041c71dc7a1c225180b837cb3bcb9728e4752f6b1f4537f5c492917eccd  ./skills/workload-triage-scan/scripts/workload_triage.py

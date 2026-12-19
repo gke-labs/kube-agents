@@ -393,7 +393,7 @@ func (g *Gateway) healFanOut(ctx context.Context, rec *SessionRecord, active *Ac
 	}
 	if active.StatusMsgID != "" {
 		if probe, err := g.probeTask(ctx, stream, rec.AddresseeFor(parent.ID), parent.ID); err == nil && probe.final {
-			g.editLine(rec.Key, active.StatusMsgID, withLineNote(terminalLine(probe.state, ""), active.LineNote), "")
+			g.editLine(rec.Key, active.StatusMsgID, withLineNote(doneTerminalLine(probe.state, "", g.showsTaskStatus(rec.Key)), active.LineNote), "")
 			active.StatusMsgID = ""
 			changed = true
 		}

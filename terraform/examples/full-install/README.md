@@ -114,7 +114,7 @@ install without the interview.
   changes the env list that the chart renders replaces the `PlatformAgent`'s
   `spec.deployment.env`, and entries added to the CR by hand are lost. Set
   those through `platformAgent.deployment.env` in `extra_helm_values`. The
-  [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling)
+  [chatops page](https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling)
   gives the buckets, the defaults and a sizing method.
 - With `install_helm_releases = false`, neither chart is installed: the apply
   builds only the Google Cloud side, and
@@ -170,7 +170,7 @@ install without the interview.
   `_CLIENT_SECRET`) get their credentials. With `model_provider = "vertex_ai"`
   it carries a custom endpoint host under `VERTEXAI_API_BASE`, beside
   `vertex_project_id` and `vertex_location`:
-  [Vertex AI and Model Garden](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#vertex-ai-and-model-garden).
+  [Vertex AI and Model Garden](https://kubeagents.dev/concepts/inference-gateway/#vertex-ai-and-model-garden).
 - Optionally (`model_provider = "vertex_ai"`) the Vertex AI / Model Garden path:
   a second [`kube-agents-iam`](../../modules/kube-agents-iam) instantiation for
   the gateway's service account, `roles/aiplatform.user` on
