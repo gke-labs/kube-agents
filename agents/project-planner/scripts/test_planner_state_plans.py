@@ -875,6 +875,10 @@ class TheSaveRules(unittest.TestCase):
         ps.check_state(given())
 
 
+PLAN_PATH_DIFFERS = {"a list entry fails the whole file, which reads as knowledge",
+                     "a mapping entry fails the whole file, which reads as knowledge"}
+
+
 class ThePlanDirectoriesAreTheCuratorsTable(unittest.TestCase):
     """Every row of tests/data/plan_record_dirs.json, which the curator's planRecordDirs and
     decision_memory.py's _plan_record_dirs both run, read through a real clone's intent.yaml."""
@@ -890,8 +894,48 @@ class ThePlanDirectoriesAreTheCuratorsTable(unittest.TestCase):
                     files[".kube-agents/intent.yaml"] = row["intent"]
                 repo.commit(files, NOW - timedelta(days=8))
                 git = ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60)
-                roots, _ = ps.record_roots(git)
+                roots, _ = ps.record_set_roots(git)
                 self.assertEqual(ps.plan_folders(roots), row["dirs"])
+                # plans still reads intent.yaml through #9697's loader until #10408; these rows are where it differs.
+                live = ps.plan_folders(ps.record_roots(git)[0])
+                if row["name"] in PLAN_PATH_DIFFERS:
+                    self.assertNotEqual(live, row["dirs"])
+                else:
+                    self.assertEqual(live, row["dirs"])
+
+
+class AnIntentRootTheCuratorMaySpellOtherwise(unittest.TestCase):
+    """The review is sure of intent.yaml in one shape: a paths list of text, in the frontmatter grammar,
+    and comments. Anything else may read otherwise to the curator (a YAML 1.1 number, bool or null in Go's
+    spelling, a decode that fails and reads knowledge), so the roots are uncertain."""
+
+    def roots(self, intent):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp))
+            repo.commit({".kube-agents/intent.yaml": intent}, NOW - timedelta(days=8))
+            return ps.record_set_roots(ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60))
+
+    def test_a_number_bool_or_null_word_is_uncertain(self):
+        for entry in ("1", "0x10", "1e3", "017", ".5", "-1", "yes", "On", "true", "null", "~", ".inf", "2026-01-01"):
+            with self.subTest(entry=entry):
+                self.assertEqual(self.roots(f"paths:\n- {entry}\n- docs\n"), (["knowledge"], True))
+        self.assertEqual(self.roots("paths:\n-\n- docs\n"), (["knowledge"], True))
+
+    def test_an_intent_file_outside_the_one_shape_is_uncertain(self):
+        for text in ("paths: [knowledge]\n<<: {paths: [records]}\n", "paths: [docs]\nweight: .inf\n",
+                     "paths: [docs]\nnotes: {~: a}\n", "paths: !!seq [docs]\n", "paths: [docs]\nnote: caf\ufffd\n",
+                     "Paths: [docs]\n", "PATHS: none\npaths: [docs]\n", "paths: [docs]\nnote: a\n", "paths: docs\n",
+                     "paths: [docs]\npaths: [records]\n", "paths:\r\n- docs\r\n", "paths:\n  - [docs]\n"):
+            with self.subTest(text=text):
+                self.assertEqual(self.roots(text), (["knowledge"], True))
+
+    def test_the_one_shape_is_certain(self):
+        for text, roots in (("paths:\n- docs\n", ["docs"]), ("paths:\n  - docs\n  - records\n", ["docs", "records"]),
+                            ("paths: [docs, 'null']\n", ["docs", "null"]), ('paths: ["docs"]  # a ! and << in a comment\n', ["docs"]),
+                            ("# roots\npaths:\n- knowledge/decisions\n", ["knowledge/decisions"]), ("paths:\n- .kube-agents\n", [".kube-agents"]),
+                            ("paths:\n", ["knowledge"]), ("paths: []\n", ["knowledge"]), ("# nothing\n", ["knowledge"]), ("", ["knowledge"])):
+            with self.subTest(text=text):
+                self.assertEqual(self.roots(text), (roots, False))
 
 
 class AnIntentRootGitCantTakeIsLeftOut(unittest.TestCase):
@@ -906,7 +950,7 @@ class AnIntentRootGitCantTakeIsLeftOut(unittest.TestCase):
                 self.assertGreaterEqual(left_out, 1)
 
     def test_a_path_no_argv_can_carry_reads_as_unreadable(self):
-        # Git.read's own guard, held directly as well as through intent.yaml above.
+        # intent.yaml's one shape refuses such a root before git is asked, so the guard is held here directly.
         with tempfile.TemporaryDirectory() as tmp:
             repo = Repo(Path(tmp))
             repo.commit({PLAN_PATH: plan_text()}, NOW)
