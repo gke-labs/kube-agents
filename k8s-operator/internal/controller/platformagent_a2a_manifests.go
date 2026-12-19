@@ -4188,8 +4188,8 @@ func webConsoleBusPeer(agent *agentv1alpha1.PlatformAgent) (networkingv1.Network
 		return networkingv1.NetworkPolicyPeer{}, false
 	}
 	return networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
-		"app.kubernetes.io/name":     webConsolePodName,
-		"app.kubernetes.io/instance": in.Console.WebConsoleBus.Instance,
+		labelName:     webConsolePodName,
+		labelInstance: in.Console.WebConsoleBus.Instance,
 	}}}, true
 }
 

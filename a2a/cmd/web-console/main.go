@@ -1636,7 +1636,12 @@ func main() {
 		}
 		go s.identity.warm(context.Background())
 	}
-	if s.door, err = newConsoleDoorFromEnv(); err != nil {
+	// A door connection closed for good never reconnects, so every turn
+	// would fail until a restart: exit non-zero so the pod restarts with a
+	// fresh one, as the cap verifier does on the same close.
+	if s.door, err = newConsoleDoorFromEnv(func(err error) {
+		log.Fatalf(logPrefix+"console door: the bus connection closed for good and will not reconnect; exiting so the pod restarts: %v", err)
+	}); err != nil {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
 	}
 	defer s.door.close()
