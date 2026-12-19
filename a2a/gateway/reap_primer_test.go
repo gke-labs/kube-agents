@@ -262,11 +262,14 @@ func TestThePrimerCapsLongAsksSoOpeningAndNewestTurnsFit(t *testing.T) {
 	newTask := publish("d-long-new", newAnswer)
 
 	// Each ask is 2500+ bytes (fits within wakeAskCap, well past primerTaskAskCap)
-	// and uses 3-byte runes so the per-turn cut is also checked for UTF-8 safety.
-	openAsk := "opening fact heron-7: " + strings.Repeat("計", 840)
+	// and uses 3-byte runes aligned so byte primerTaskAskCap lands mid-rune.
+	openAsk := "opening fact: heron-7: " + strings.Repeat("計", 840)
 	newAsk := "newest question falcon-9: " + strings.Repeat("n", 2500)
 	if len(openAsk) <= 2500 || len(openAsk) > wakeAskCap || len(newAsk) <= 2500 || len(newAsk) > wakeAskCap {
 		t.Fatalf("fixture assumption broken: open=%d new=%d wakeAskCap=%d", len(openAsk), len(newAsk), wakeAskCap)
+	}
+	if utf8.RuneStart(openAsk[primerTaskAskCap]) {
+		t.Fatalf("fixture assumption broken: byte %d of openAsk lands on a rune boundary", primerTaskAskCap)
 	}
 
 	rec := &SessionRecord{
@@ -290,7 +293,7 @@ func TestThePrimerCapsLongAsksSoOpeningAndNewestTurnsFit(t *testing.T) {
 	if strings.Contains(primer, primerOmitted) {
 		t.Errorf("primer omitted a turn when two capped turns should fit:\n%.400s", primer)
 	}
-	for _, want := range []string{"opening fact heron-7:", "opening-answer:", "newest question falcon-9:", "newest-answer:"} {
+	for _, want := range []string{"opening fact: heron-7:", "opening-answer:", "newest question falcon-9:", "newest-answer:"} {
 		if !strings.Contains(primer, want) {
 			t.Errorf("primer lacks %q (len=%d)", want, len(primer))
 		}

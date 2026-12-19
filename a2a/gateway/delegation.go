@@ -1181,7 +1181,7 @@ func truncateJSONRunes(s string, maxJSONBytes int) string {
 // capAsk is text held to wakeAskCap JSON-encoded bytes (excluding surrounding
 // quotes), cut on a rune boundary and marked.
 func capAsk(text string) string {
-	if jsonStringLen(text) <= wakeAskCap {
+	if len(text) <= wakeAskCap && jsonStringLen(text) <= wakeAskCap {
 		return text
 	}
 	return truncateJSONRunes(text, wakeAskCap-len(wakeAskEllipsis)-len(wakeAskTruncatedNote)) + wakeAskTruncatedNote
