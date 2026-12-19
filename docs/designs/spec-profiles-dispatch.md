@@ -525,7 +525,7 @@ leave open:
   The script runs with no shell and a cleared environment. It gets the worker's `PATH`, `HOME` and three
   broker hand-off variables (`CREDENTIAL_PROXY_URL`, `CREDENTIAL_PROXY_TOKEN_FILE`,
   `CREDENTIAL_PROXY_TASK_TOKEN_FILE`), plus the task's parameters as `KA_PARAM_<NAME>`. On the
-  helpers profile only, a script whose entry sets `bus: true` (#9951) also gets the worker's own
+  helpers profile's unattended tier only, a script whose entry sets `bus: true` (#9951) also gets the worker's own
   `NATS_URL`, `NATS_CA_FILE` and bus token path (`A2A_BUS_TOKEN_FILE`), and the pod name as
   `A2A_BUS_USER`, so the curator client the worker image ships connects as the pod. The script runs as
   the worker's user and can already read that token file, so the variables only point at it; what the
