@@ -121,7 +121,7 @@ var platformAgentConditionDocs = []conditionDoc{
 	},
 	{
 		Type:    platformAgentConditionProvenancePolicy,
-		Written: "Always, on every reconcile",
+		Written: "On every reconcile of the namespace's active PlatformAgent; a parked one keeps what it had",
 		Meaning: "Whether the AgentSchedule provenance admission policy (`kube-agents-agentschedule-provenance`) and its binding are in the cluster as shipped, so only the operator can mark a schedule as migrated from Hermes cron. `True`, `ProvenancePolicyInPlace`: it holds. `False`, `ProvenancePolicyMissing`: it or its binding is gone, can't be read, or differs from what ships (the message says how); while it's `False`, migrated schedules aren't admitted (they read `ProvenancePolicyMissing`). It's read fresh on each reconcile and never carried over from the last one.",
 	},
 	{

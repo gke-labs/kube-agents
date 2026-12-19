@@ -324,6 +324,10 @@ type schedulePass struct {
 	// stored is the status as last read or written, so an unchanged status
 	// isn't written again.
 	stored agentv1alpha1.AgentScheduleStatus
+	// capReadProvenance is whether the user schedule cap's verdict read the
+	// provenance policy: a migrated schedule ahead counted only while it
+	// holds. Nothing watches the policy, so such a schedule is retried.
+	capReadProvenance bool
 }
 
 func (p *schedulePass) count(c prometheus.Counter) { p.metrics = append(p.metrics, c) }
@@ -516,9 +520,15 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// retried. So is an admitted migrated schedule, whose admission holds
 		// only while the provenance policy does: a policy deleted or
 		// loosened is seen within the retry, not at the next unrelated event.
+		// And so is any user schedule whose place under the cap counted a
+		// migrated schedule ahead by that policy: the neighbour's own move
+		// to ProvenancePolicyMissing is a status write, which the sibling
+		// watch doesn't follow, so without the retry a schedule kept out by
+		// neighbours that no longer count (or let in while they didn't)
+		// would keep its verdict until an unrelated event.
 		if c := meta.FindStatusCondition(sched.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted); c != nil &&
 			(c.Reason == agentScheduleReasonCreatorPolicyMissing || c.Reason == agentScheduleReasonProvenancePolicyMissing ||
-				(c.Reason == agentScheduleReasonUserDeferred && migratedSchedule(&sched))) {
+				(c.Reason == agentScheduleReasonUserDeferred && migratedSchedule(&sched)) || pass.capReadProvenance) {
 			return ctrl.Result{RequeueAfter: creatorPolicyRetry}, r.writeStatus(ctx, &sched, pass)
 		}
 		return ctrl.Result{}, r.writeStatus(ctx, &sched, pass)
@@ -614,7 +624,7 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 			cond.Reason = agentScheduleReasonBuiltinNotFromOperator
 			cond.Message = "labelled builtin, but not a built-in schedule this install's PlatformAgent renders, so it runs as nothing"
 		default:
-			reason, msg, err := r.userScheduleProblem(ctx, sched, agent, cronSched)
+			reason, msg, err := r.userScheduleProblem(ctx, sched, agent, cronSched, pass)
 			if err != nil {
 				return nil, nil, false, err
 			}
@@ -1410,7 +1420,7 @@ var (
 // gateway takes them since #5624's fire path). The checks before the cap make the schedule fully
 // admissible, so the cap compares it only with schedules as admissible.
 func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched *agentv1alpha1.AgentSchedule,
-	agent *agentv1alpha1.PlatformAgent, cronSched cron.Schedule) (string, string, error) {
+	agent *agentv1alpha1.PlatformAgent, cronSched cron.Schedule, pass *schedulePass) (string, string, error) {
 	self := r.operatorUsername
 	if r.OperatorUsername != nil {
 		self = r.OperatorUsername
@@ -1492,7 +1502,10 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 		creatorPolicy = func() (types.UID, error) { return policyUID, nil }
 		msg = userScheduleAdmittedMessage
 	}
-	over, err := r.beyondUserScheduleCap(ctx, sched, agent, creatorPolicy, provenancePolicy)
+	over, err := r.beyondUserScheduleCap(ctx, sched, agent, creatorPolicy, func() (provenancePolicyInForce, error) {
+		pass.capReadProvenance = true
+		return provenancePolicy()
+	})
 	if err != nil {
 		return "", "", err
 	}
