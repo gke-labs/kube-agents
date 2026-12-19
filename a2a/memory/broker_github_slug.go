@@ -143,7 +143,7 @@ func brokerRepoRef(raw string, port bool) (host, path string, ok bool) {
 // the broker keys, never more. tests/data/managed_repo_keys.json holds both
 // to the same rows.
 func brokerRepoKey(repoType, rawURL, installHost string) string {
-	if repoType == "" || pythonStrip(repoType) != repoType || !isASCII(repoType) ||
+	if repoType == "" || pythonStrip(repoType) != repoType || !isASCII(repoType) || strings.Contains(repoType, ":") ||
 		(repoType != githubRepoType && strings.EqualFold(repoType, githubRepoType)) {
 		return ""
 	}
