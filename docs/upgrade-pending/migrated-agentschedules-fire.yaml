@@ -1,0 +1,2 @@
+change: "an admitted migrated AgentSchedule now fires"
+meets: "Only installs with AgentSchedules the Hermes cron import made, which none has yet: nothing runs the import until a later release. Once it does, a migrated schedule admitted under the provenance policy reads Accepted=True (ScheduleValid) and runs at its profile's unattended tier, under the trigger origin migrated. It needs a gateway that takes that origin; an older one refuses each run, and the next slot tries again."
