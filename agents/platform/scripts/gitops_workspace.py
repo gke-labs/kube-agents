@@ -1984,6 +1984,33 @@ def get_gitops_repo(managed: list[str] | None = None) -> str | None:
     return None
 
 
+def report_publish_repository() -> str | None:
+    """The repository an install's report store key is made of; None for no_forge.
+
+    The broker's rule (credential_proxy.report_publish_repository_for): none
+    registered is no_forge, one is that one, several are the `gitops_repo`
+    key's repository when it names one of them, else no_forge. Raises
+    `RuntimeError` instead of answering no_forge when `managed_repos` holds a
+    value this image cannot use (`managed_repos_registered`), and when the
+    `gitops_repo` key cannot be read on an install with several, as the
+    broker's own read refuses then.
+    """
+    managed = get_managed_repos()
+    if not managed:
+        if managed_repos_registered():
+            raise RuntimeError(
+                "managed_repos in $GITOPS_STATE_CONFIGMAP holds a value this image cannot "
+                "use (it does not parse as a list of {type, url} entries, or names a forge "
+                "type this image does not serve), so the report store key is not known"
+            )
+        return None
+    if len(managed) == 1:
+        return managed[0]
+    if not gitops_repo_key_text():
+        return None
+    return get_gitops_repo(managed)
+
+
 def resolve_repo(workspace: str | Path | None = None) -> str:
     """Resolve the GitOps repository as `owner/name`.
 
