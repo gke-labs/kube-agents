@@ -17,6 +17,23 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
+const (
+	// readinessRetryInterval spaces the bucket-lookup retries in the post-bind
+	// retry tests: 30 retries * 100ms gives a 3s window after the relay binds.
+	readinessRetryInterval = 100 * time.Millisecond
+	// readinessPreBindExtraTicks extends the pre-bind sleep past the full retry
+	// budget so a gateway that started retrying before the relay bound would
+	// have exhausted every retry before TASKS is created.
+	readinessPreBindExtraTicks = 5
+	// readinessTasksMaxAge matches provision's TASKS stream retention.
+	readinessTasksMaxAge = 72 * time.Hour
+	// readinessBucketTTL is the non-zero retention required for the feedback
+	// and people buckets to enable their features.
+	readinessBucketTTL = time.Hour
+	// readinessTasksSubjectPattern is the subject filter for the TASKS stream.
+	readinessTasksSubjectPattern = "a2a.tasks.>"
+)
+
 // ReadyzPath answers the readiness it is given, both ways, with the reason
 // as the body, and only to GET.
 func TestReadyzAnswersTheReadinessWithItsReason(t *testing.T) {
@@ -126,6 +143,53 @@ func TestTheRelayWaitsForItsStream(t *testing.T) {
 	}
 }
 
+// readinessJetStream opens one JetStream handle for the test and closes its
+// NATS connection on cleanup, avoiding an extra dial inside the post-bind
+// retry window.
+func readinessJetStream(t *testing.T, url string) jetstream.JetStream {
+	t.Helper()
+	nc, err := connectTest(url)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(nc.Close)
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatalf("jetstream: %v", err)
+	}
+	return js
+}
+
+// provisionTasksStream creates only lib.TasksStream, the sole stream bindRelay
+// waits for, so post-bind retry tests do not spend their retry budget creating
+// unrelated streams and buckets.
+func provisionTasksStream(t *testing.T, js jetstream.JetStream) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), jetStreamOpTimeout)
+	defer cancel()
+	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		Name:      lib.TasksStream,
+		Subjects:  []string{readinessTasksSubjectPattern},
+		Retention: jetstream.LimitsPolicy,
+		MaxAge:    readinessTasksMaxAge,
+	}); err != nil {
+		t.Fatalf("create %s: %v", lib.TasksStream, err)
+	}
+}
+
+func createReadinessBucket(t *testing.T, js jetstream.JetStream, bucket string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), jetStreamOpTimeout)
+	defer cancel()
+	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:  bucket,
+		History: 1,
+		TTL:     readinessBucketTTL,
+	}); err != nil {
+		t.Fatalf("create %s: %v", bucket, err)
+	}
+}
+
 // The feedback bucket comes from the same provision Job as TASKS, so a
 // gateway that waited for TASKS longer than its feedback retries last must
 // still look for the bucket once the relay binds, not have given up while it
@@ -133,17 +197,18 @@ func TestTheRelayWaitsForItsStream(t *testing.T) {
 func TestFeedbackRetriesStartOnceTheRelayBinds(t *testing.T) {
 	t.Parallel()
 	g, url, ctx := newUnprovisionedGateway(t)
-	g.feedbackRetry = 10 * time.Millisecond // 30 retries: 300ms
+	js := readinessJetStream(t, url)
+	g.feedbackRetry = readinessRetryInterval // 30 retries: 3s
 	runGateway(t, ctx, g.Run)
 
 	// Longer than every retry put together, with no TASKS.
-	time.Sleep(time.Duration(feedbackRetries+20) * g.feedbackRetry)
-	provision(t, url)
+	time.Sleep(time.Duration(feedbackRetries+readinessPreBindExtraTicks) * g.feedbackRetry)
+	provisionTasksStream(t, js)
 	waitFor(t, "the relay to bind", func() bool { ready, _ := g.Readiness(); return ready })
 	if g.feedback.Load() != nil {
 		t.Fatal("feedback is on before its bucket exists")
 	}
-	withFeedbackBucket(t, time.Hour)(&Config{NATSURL: url})
+	createReadinessBucket(t, js, lib.FeedbackBucket)
 	waitFor(t, "answer feedback to turn on once its bucket exists", func() bool { return g.feedback.Load() != nil })
 }
 
@@ -152,16 +217,17 @@ func TestFeedbackRetriesStartOnceTheRelayBinds(t *testing.T) {
 func TestPeopleRetriesStartOnceTheRelayBinds(t *testing.T) {
 	t.Parallel()
 	g, url, ctx := newUnprovisionedGateway(t)
-	g.peopleRetry = 10 * time.Millisecond // 30 retries: 300ms
+	js := readinessJetStream(t, url)
+	g.peopleRetry = readinessRetryInterval // 30 retries: 3s
 	runGateway(t, ctx, g.Run)
 
-	time.Sleep(time.Duration(peopleRetries+20) * g.peopleRetry)
-	provision(t, url)
+	time.Sleep(time.Duration(peopleRetries+readinessPreBindExtraTicks) * g.peopleRetry)
+	provisionTasksStream(t, js)
 	waitFor(t, "the relay to bind", func() bool { ready, _ := g.Readiness(); return ready })
 	if g.people.Load() != nil {
 		t.Fatal("the people count is on before its bucket exists")
 	}
-	createPeopleBucket(t, url, jetstream.KeyValueConfig{History: 1, TTL: time.Hour})
+	createReadinessBucket(t, js, lib.PeopleBucket)
 	waitFor(t, "the people count to turn on once its bucket exists", func() bool { return g.people.Load() != nil })
 }
 
