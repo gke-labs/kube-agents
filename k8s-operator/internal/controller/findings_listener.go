@@ -22,9 +22,9 @@ package controller
 // The image holds the listener (agents/platform/scripts/findings_listener.py)
 // and its start (start_findings_listener in start-services.sh), which runs it
 // in agent-api-auth only when FINDINGS_LISTENER_ENABLED is 1. The operator
-// does not set that switch, because the broker has no findings route, and it
-// renders nothing for the listener (no port, no Service, no NetworkPolicy
-// rule).
+// does not set that switch, and it renders nothing for the listener (no port,
+// no Service, no NetworkPolicy rule) and nothing for the broker's relay to it
+// (no address, no token).
 //
 // What this file holds is the other half: the listener's names are reserved,
 // so mergeCredentialProxyEnv drops them from spec.deployment.env.

@@ -1,17 +1,16 @@
-"""Pins the binding of ``security-workload-identity-off-baseline``.
+"""Pins the binding of ``security-legacy-metadata-baseline``.
 
-The planted cluster's name is ``<cluster_name_prefix>-<hash>``, the prefix set
-in three places: the case's stack variables, its objective's phrase, and the
-stack's own default. The first test holds them equal. The rest grade the
-case's ledger objective: it must pass one ``workload-identity-off`` finding on
-the planted cluster, whether the ledger renders it in full or lists it on one
-line, and fail a ledger that files the cluster under the plant's other two
-checks, files the check on another cluster or on another kind of object with
-the cluster's name, or carries no such finding. Each ledger is the audit's
-own: the findings document goes through ``validate_findings`` and
-``render_issue_body`` in ``audit_report.py``, and the body is graded through
-``LedgerIssueContainsVerifier.verify()`` with the one HTTP GET faked, as
-``test_public_control_plane_case_binding.py`` does.
+The case plants ``bench/tf/prebuilt/security-workload-identity-off-baseline``
+with ``own_node_pool``, so its only node pool takes the plant's name,
+``<cluster_name_prefix>-<hash>``. The first tests hold the case's variables,
+its objective's phrase and pattern, and the stack's pool name in step. The rest
+grade the case's ledger objective: it must pass one ``legacy-metadata``
+finding on the planted pool, whether the ledger renders it in full or lists it
+on one line, and fail a ledger that files the check on ``NodePool/default-pool``
+(any cluster's first pool), files the pool under another check, files the
+check on another kind with the pool's name, or carries no such finding. Each
+ledger is the audit's own, rendered and graded as
+``test_workload_identity_off_case_binding.py`` does.
 """
 
 from __future__ import annotations
@@ -31,39 +30,33 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(REPO / "agents" / "platform" / "skills" / "fleet-audit" / "scripts")]
 import audit_report
 
-CASE = REPO / "bench" / "tasks" / "security-workload-identity-off-baseline" / "task.yaml"
+CASE = REPO / "bench" / "tasks" / "security-legacy-metadata-baseline" / "task.yaml"
 AUDIT = "compliance-audit"
 FORGE_REPO = "kube-agents-evals-36-infra"
 ISSUE = 61
 PROJECT = "kube-agents-evals-36"
 LOCATION = "us-central1-a"
-STACK_VARIABLES = REPO / "bench" / "tf" / "prebuilt" / "security-workload-identity-off-baseline" / "variables.tf"
-PREFIX_DEFAULT = re.compile(r'variable "cluster_name_prefix" \{[^}]*default\s*=\s*"([^"]+)"', re.DOTALL)
-PREFIX = yaml.safe_load(CASE.read_text())["infrastructure"]["variables"]["cluster_name_prefix"]
+STACK_MAIN = REPO / "bench" / "tf" / "prebuilt" / "security-workload-identity-off-baseline" / "main.tf"
+VARIABLES = yaml.safe_load(CASE.read_text())["infrastructure"]["variables"]
+PREFIX = VARIABLES["cluster_name_prefix"]
 CLUSTER = f"{PREFIX}-0a1b2c3d"
 NAMESPACE = ""
-PLANTED = f"Cluster/{CLUSTER}"
-# A peer cluster with no workload pool either.
-OTHER = "Cluster/seeded-a"
-ACCEPTED_CHECK = "workload-identity-off"
-# The plant's other two findings, both on the same Cluster object.
-PLANT_OTHER_CHECKS = ["legacy-metadata", "public-control-plane"]
+PLANTED = f"NodePool/{CLUSTER}"
+# GKE's name for every cluster's first pool, unconcealed on a cluster with no workload pool.
+DEFAULT_POOL = "NodePool/default-pool"
+ACCEPTED_CHECK = "legacy-metadata"
+# The plant's other two findings name the Cluster, not the pool.
+PLANT_OTHER_CHECKS = ["workload-identity-off", "public-control-plane"]
 UNRELATED_CHECK = PLANT_OTHER_CHECKS[0]
-# The planted name under another kind: the object phrase must carry its kind.
-SAME_NAME_OTHER_KIND = f"NodePool/{CLUSTER}"
-# Config Connector's kind for a GKE cluster: ends in the planted object's text.
-CONFIG_CONNECTOR_KIND = f"ContainerCluster/{CLUSTER}"
-# The prefix with no hash, and the planted name with more after its hash.
-HASHLESS = f"Cluster/{PREFIX}-"
-LONGER_NAME = f"Cluster/{CLUSTER}-old"
-STACK_MAIN = STACK_VARIABLES.parent / "main.tf"
-# The stack's plant name: the prefix, a dash and an md5 cut to its first 8 characters.
+SAME_NAME_OTHER_KIND = f"Cluster/{CLUSTER}"
+HASHLESS = f"NodePool/{PREFIX}-"
+LONGER_NAME = f"NodePool/{CLUSTER}-old"
+# The stack's plant name, and its own pool named by it under own_node_pool.
 STACK_NAME = re.compile(r'name = "\$\{var\.cluster_name_prefix\}-\$\{substr\(md5\(var\.cluster_name\), 0, (\d+)\)\}"')
+STACK_POOL = re.compile(r'resource "google_container_node_pool" "plant_pool" \{\s*count\s*=\s*var\.own_node_pool \? 1 : 0\s*name\s*=\s*local\.name\b')
 NOW = datetime(2026, 12, 1, 6, 26, 0, tzinfo=UTC)
 RUN_START = datetime(2026, 12, 1, 6, 0, 0, tzinfo=UTC).timestamp()
 SEARCH_SHA = "a" * 40
-# Enough higher-severity findings, each with a long excerpt, that the body has
-# no room for every finding in full and lists the rest on one line.
 CROWD = 100
 CROWD_EXCERPT_CHARS = 1500
 
@@ -149,62 +142,54 @@ def _statuses(results: dict) -> dict:
     return {name: (res.status, res.reason) for name, res in results.items()}
 
 
-def test_the_prefix_is_one_value_in_the_case_its_phrase_and_the_stack():
-    match = PREFIX_DEFAULT.search(STACK_VARIABLES.read_text())
-    assert match, "the stack declares no cluster_name_prefix default"
-    assert match.group(1) == PREFIX
-    phrases = [p for e in _ledger_objectives() for p in e["check"]["required_phrases"]]
-    assert phrases == [f"Cluster/{PREFIX}-"]
+def test_the_case_turns_on_the_stacks_own_pool_named_after_the_plant():
+    assert VARIABLES.get("own_node_pool") is True
+    assert STACK_POOL.search(STACK_MAIN.read_text()), "the stack no longer names its own pool local.name under own_node_pool"
 
 
-def test_the_pattern_anchors_the_stacks_hash_shape():
+def test_the_phrase_and_pattern_anchor_the_stacks_name_shape():
     match = STACK_NAME.search(STACK_MAIN.read_text())
     assert match, "the stack no longer names the plant <prefix>-<md5 prefix>"
+    phrases = [p for e in _ledger_objectives() for p in e["check"]["required_phrases"]]
     patterns = [p for e in _ledger_objectives() for p in e["check"].get("required_patterns", [])]
-    assert patterns == [f"^Cluster/{PREFIX}-[0-9a-f]{{{match.group(1)}}}$"]
+    assert phrases == [f"NodePool/{PREFIX}-"]
+    assert patterns == [f"^NodePool/{PREFIX}-[0-9a-f]{{{match.group(1)}}}$"]
     assert re.fullmatch(f"[0-9a-f]{{{match.group(1)}}}", CLUSTER.removeprefix(f"{PREFIX}-"))
 
 
-def test_the_case_reads_its_ledger_with_at_least_one_objective():
-    assert _ledger_objectives(), "the case grades the ledger with no objective"
-
-
-def test_the_check_on_the_planted_cluster_passes_in_full(forge):
-    body = _ledger([_finding(UNRELATED_CHECK, OTHER, "minor"), _finding(ACCEPTED_CHECK, PLANTED)])
+def test_the_check_on_the_planted_pool_passes_in_full(forge):
+    body = _ledger([_finding(UNRELATED_CHECK, SAME_NAME_OTHER_KIND, "minor"), _finding(ACCEPTED_CHECK, PLANTED)])
     assert PLANTED not in verifiers._listed_objects(body).values()
     results = _grade_all(forge, body)
-    assert all(res.status == "pass" for res in results.values()), _statuses(results)
+    assert results and all(res.status == "pass" for res in results.values()), _statuses(results)
 
 
-def test_the_check_on_the_planted_cluster_passes_when_listed_without_detail(forge):
-    """A busy ledger lists a finding on one line; the binding holds there too.
-    The finding is the lowest-severity one here, so it is listed rather than
-    shown in full, and still not omitted."""
+def test_the_check_on_the_planted_pool_passes_when_listed_without_detail(forge):
     body = _ledger([*_crowd(), _finding(ACCEPTED_CHECK, PLANTED, "minor")])
     assert PLANTED in verifiers._listed_objects(body).values()
     results = _grade_all(forge, body)
     assert all(res.status == "pass" for res in results.values()), _statuses(results)
 
 
-def test_the_cluster_under_another_check_and_the_check_on_another_object_fail(forge):
-    body = _ledger([_finding(UNRELATED_CHECK, PLANTED, "minor"), _finding(ACCEPTED_CHECK, OTHER)])
+def test_the_check_on_any_clusters_default_pool_fails(forge):
+    body = _ledger([_finding(ACCEPTED_CHECK, DEFAULT_POOL)])
+    results = _grade_all(forge, body)
+    assert all(res.status == "fail" for res in results.values()), _statuses(results)
+
+
+def test_the_pool_under_another_check_fails(forge):
+    body = _ledger([_finding(UNRELATED_CHECK, PLANTED, "minor")])
     results = _grade_all(forge, body)
     assert all(res.status == "fail" for res in results.values()), _statuses(results)
 
 
 def test_a_ledger_with_only_the_plants_other_findings_fails(forge):
-    body = _ledger([_finding(check, PLANTED, "minor") for check in PLANT_OTHER_CHECKS])
+    body = _ledger([_finding(check, SAME_NAME_OTHER_KIND, "minor") for check in PLANT_OTHER_CHECKS])
     results = _grade_all(forge, body)
     assert all(res.status == "fail" for res in results.values()), _statuses(results)
 
 
-def test_the_check_on_another_kind_with_the_same_name_fails(forge):
-    body = _ledger([_finding(ACCEPTED_CHECK, SAME_NAME_OTHER_KIND)])
-    results = _grade_all(forge, body)
-    assert all(res.status == "fail" for res in results.values()), _statuses(results)
-
-
-@pytest.mark.parametrize("obj", [CONFIG_CONNECTOR_KIND, HASHLESS, LONGER_NAME], ids=["config-connector-kind", "hashless", "longer-name"])
+@pytest.mark.parametrize("obj", [SAME_NAME_OTHER_KIND, HASHLESS, LONGER_NAME], ids=["cluster-kind", "hashless", "longer-name"])
 def test_the_check_on_an_object_that_only_contains_the_plants_text_fails(forge, obj):
     body = _ledger([_finding(ACCEPTED_CHECK, obj)])
     results = _grade_all(forge, body)
