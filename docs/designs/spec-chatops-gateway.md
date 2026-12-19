@@ -721,7 +721,7 @@ replay.
 
 **A fan-out's wake.** A batch of two or more wakes the session once, when the last of its children
 has ended, with every child's outcome. Each child's end is kept on its own history entry as it
-arrives (`BatchEnd`): its result, its reason, or its question, scrubbed with the gateway's scrub (the executors' two steps, `gatewayScrub`)
+arrives (`BatchEnd`): its result, its reason, or its question, scrubbed with the gateway's scrub (the executors' three steps, `gatewayScrub`)
 (#9807) and then cut to its share of the wake; the wake scrubs each entry again, for one an older
 gateway recorded.
 That text is content under the content rule, and the session record outlives the stream copy it was

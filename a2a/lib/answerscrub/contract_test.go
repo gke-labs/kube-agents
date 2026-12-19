@@ -135,16 +135,17 @@ func TestScrubInlineIsAFixedPointAndScrubAgreesWithIt(t *testing.T) {
 }
 
 // TestTheExecutorsOutputPassesTheGatewaysScrub: the executors publish
-// ScrubMarkerBracketRuns(Scrub(text, seen)), and the gateway scrubs what a
-// child publishes with the same two steps on its way to a parent (#9807).
+// ScrubMarkerBracketRuns(ScrubKeySeparatorForms(Scrub(text, seen))), and the
+// gateway scrubs what a child publishes with the same three steps on its way
+// to a parent (#9807).
 // Over the seeded corpus the gateway's pass leaves the executors' output as
 // it is. One class is a known exception, kept here as an expected failure so
 // the test says so the day it is fixed (#9847): a word right after a run the
 // bracket step took, which the gateway's second pass masks too (failing
 // closed, with a Warn at the gateway).
 func TestTheExecutorsOutputPassesTheGatewaysScrub(t *testing.T) {
-	gateway := func(s string) string { return ScrubMarkerBracketRuns(ScrubInline(s)) }
-	executor := func(s string) string { return ScrubMarkerBracketRuns(Scrub(s, nil)) }
+	gateway := func(s string) string { return ScrubMarkerBracketRuns(ScrubKeySeparatorForms(ScrubInline(s))) }
+	executor := func(s string) string { return ScrubMarkerBracketRuns(ScrubKeySeparatorForms(Scrub(s, nil))) }
 	for i, text := range contractCorpus(9807, 400) {
 		e := executor(text)
 		if g := gateway(e); g != e {

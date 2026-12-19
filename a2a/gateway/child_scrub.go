@@ -21,13 +21,13 @@ const (
 )
 
 // gatewayScrub is the gateway's pass over a child's words: the executors' own
-// two steps (answerscrub.Scrub with no seen values is ScrubInline, then
-// ScrubMarkerBracketRuns). A text an executor scrubbed mostly passes
-// unchanged; the bracket step's output is not always a fixed point of
-// ScrubInline, so a few such texts change again, failing closed, with a
-// Warn.
+// three steps (answerscrub.Scrub with no seen values is ScrubInline, then
+// ScrubKeySeparatorForms, then ScrubMarkerBracketRuns). A text an executor
+// scrubbed mostly passes unchanged; the bracket step's output is not always a
+// fixed point of ScrubInline, so a few such texts change again, failing
+// closed, with a Warn.
 func gatewayScrub(s string) string {
-	return answerscrub.ScrubMarkerBracketRuns(answerscrub.ScrubInline(s))
+	return answerscrub.ScrubMarkerBracketRuns(answerscrub.ScrubKeySeparatorForms(answerscrub.ScrubInline(s)))
 }
 
 // scrubWindow is text scrubbed over the part of it that can survive a cut to

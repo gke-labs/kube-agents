@@ -132,8 +132,9 @@ func TestAFragmentTheWindowsEdgeCutIsNeverRelayed(t *testing.T) {
 }
 
 func TestAnExecutorScrubbedTextPassesTheGatewayUnchanged(t *testing.T) {
-	// The executors publish ScrubMarkerBracketRuns(Scrub(text, seen)), and
-	// the gateway's pass is the same two steps, so a result the executor
+	// The executors publish
+	// ScrubMarkerBracketRuns(ScrubKeySeparatorForms(Scrub(text, seen))), and
+	// the gateway's pass is the same three steps, so a result the executor
 	// scrubbed is not changed again in transit: read over the shared
 	// fixture's texts, and over a bracket-glued spelling the second step
 	// exists for. (A word right after a run the bracket step took is the
@@ -160,7 +161,7 @@ func TestAnExecutorScrubbedTextPassesTheGatewayUnchanged(t *testing.T) {
 			Scope []string `json:"scope"`
 		}{ID: "bracket-glued-pair", Text: "token=abc&session=[REDACTED]a1B2c3D4e5"})
 	for _, c := range fixture.Cases {
-		executor := answerscrub.ScrubMarkerBracketRuns(answerscrub.Scrub(c.Text, nil))
+		executor := answerscrub.ScrubMarkerBracketRuns(answerscrub.ScrubKeySeparatorForms(answerscrub.Scrub(c.Text, nil)))
 		if out, scrubbed := childResultText(executor); scrubbed || out != executor {
 			t.Errorf("%s: the gateway changed an executor-scrubbed text:\n got %q\nwant %q", c.ID, out, executor)
 		}
@@ -168,6 +169,26 @@ func TestAnExecutorScrubbedTextPassesTheGatewayUnchanged(t *testing.T) {
 	}
 	if n == 0 {
 		t.Fatal("no fixture cases read")
+	}
+}
+
+// TestTheGatewaysScrubReadsTheSeparatorFormsTheExecutorsDo: a child text
+// that skipped its executor's scrub and spells a credential pair with an
+// arrow straight after the key, or backticks before its colon, is masked by
+// the gateway's scrub, as the executors' third step masks it.
+func TestTheGatewaysScrubReadsTheSeparatorFormsTheExecutorsDo(t *testing.T) {
+	const value = "SYNTHq7mX2vR9tL4wN8zB"
+	for _, text := range []string{
+		"the token-> " + value + " end",
+		"the token`: " + value + " end",
+		"password=> " + value,
+	} {
+		if got := gatewayScrub(text); strings.Contains(got, value) {
+			t.Errorf("%q: the gateway's scrub left the value: %q", text, got)
+		}
+		if out, scrubbed := childResultText(text); !scrubbed || strings.Contains(out, value) {
+			t.Errorf("%q: the child result route left the value (scrubbed %v): %q", text, scrubbed, out)
+		}
 	}
 }
 
