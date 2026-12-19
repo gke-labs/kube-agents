@@ -284,6 +284,25 @@ def _emit(line: dict[str, Any] | None) -> None:
         pass
 
 
+def _emit_cancelled(request_data: Any, start_time: Any, first_chunk_time: Any) -> None:
+    """The line for a stream the client left: built from a copy of the request,
+    and never raising, so the stream's own cancellation is what propagates."""
+    try:
+        fields = dict(request_data) if isinstance(request_data, dict) else {}
+        fields.setdefault("stream", True)
+        if first_chunk_time is not None and "completion_start_time" not in fields:
+            fields["completion_start_time"] = first_chunk_time
+        _emit(build_line(
+            "litellm call finished",
+            fields,
+            start_time=start_time,
+            end_time=dt.datetime.now(dt.timezone.utc),
+            status="cancelled",
+        ))
+    except Exception:  # noqa: BLE001 -- a log line never breaks inference
+        pass
+
+
 class CallLogger(CustomLogger):
     def log_pre_api_call(self, model, messages, kwargs):  # noqa: ARG002 -- messages are never read
         _emit(build_line("litellm call started", kwargs, upstream_time=dt.datetime.now(dt.timezone.utc)))
@@ -313,18 +332,7 @@ class CallLogger(CustomLogger):
                 yield item
             completed = True
         except (GeneratorExit, asyncio.CancelledError):
-            end_time = dt.datetime.now(dt.timezone.utc)
-            kwargs = dict(request_data) if isinstance(request_data, dict) else {}
-            kwargs.setdefault("stream", True)
-            if first_chunk_time is not None and "completion_start_time" not in kwargs:
-                kwargs["completion_start_time"] = first_chunk_time
-            _emit(build_line(
-                "litellm call finished",
-                kwargs,
-                start_time=start_time,
-                end_time=end_time,
-                status="cancelled",
-            ))
+            _emit_cancelled(request_data, start_time, first_chunk_time)
             raise
 
 

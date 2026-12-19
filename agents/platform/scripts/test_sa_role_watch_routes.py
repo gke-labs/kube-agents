@@ -237,6 +237,45 @@ class RoutesAndGate(unittest.TestCase):
                 self.assertFalse(admitted)
                 self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
 
+    FINDINGS_ROUTES = (
+        cp.FINDINGS_LIST_ROUTE,
+        cp.FINDINGS_RANKED_ROUTE,
+        cp.FINDINGS_ADDITIONS_ROUTE,
+        cp.FINDINGS_PUBLICATION_ROUTE + "/fleet-audit",
+    )
+
+    def test_the_findings_routes_and_these_are_apart(self):
+        # Neither prefix is under the other, and no path is a route of both.
+        self.assertFalse(cp.SA_ROLE_WATCH_PREFIX.startswith(cp.FINDINGS_PREFIX))
+        self.assertFalse(cp.FINDINGS_PREFIX.startswith(cp.SA_ROLE_WATCH_PREFIX.rstrip("/")))
+        for path in self.ROUTES + self.PATH_VARIANTS:
+            with self.subTest(sa_role_watch_path=path):
+                self.assertFalse(cp.is_findings_path(path))
+                self.assertFalse(cp.findings_read_permits("GET", path))
+        for path in self.FINDINGS_ROUTES:
+            with self.subTest(findings_path=path):
+                self.assertTrue(cp.findings_read_permits("GET", path))
+                self.assertFalse(path.startswith(cp.SA_ROLE_WATCH_PREFIX))
+                self.assertIsNone(cp.sa_role_watch_route(path))
+                self.assertFalse(cp.report_sa_role_watch_permits(tick(), "GET", path))
+
+    def test_the_sa_role_watch_claim_changes_nothing_on_a_findings_route(self):
+        # The findings read rule at the gate is the route alone, for any report
+        # credential; the script's claim neither opens nor closes it.
+        for path in self.FINDINGS_ROUTES:
+            for name, task in (
+                ("the script's report credential", tick()),
+                ("another script's report credential", tick(trigger=dict(script="stall-watch"))),
+                ("another profile's report credential", tick(profile="fleet-audit")),
+            ):
+                with self.subTest(path=path, task=name):
+                    admitted, replies = admit(task, "GET", path)
+                    self.assertTrue(admitted, replies)
+            with self.subTest(path=path, method="POST"):
+                admitted, replies = admit(tick(), "POST", path)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+
     def test_the_route_refuses_every_caller_but_the_scripts_report_credential(self):
         executor = FakeExecutor(FakeSandbox(agents=[agent_with_harness()]))
         for name, task in (
