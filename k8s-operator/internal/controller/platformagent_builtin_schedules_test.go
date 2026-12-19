@@ -836,15 +836,19 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 	// TestMemoryDreamCanaryRow, TestSARoleWatchCanaryRow and TestUpgradeReadinessWatchCanaryRow
 	// hold their shapes).
 	helpers := []string{feedbackPromptCanaryName, memoryDreamCanaryName, saRoleWatchCanaryName, upgradeReadinessWatchCanaryName}
-	shipped := func(name string) bool { return slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == name }) }
+	shipped := func(name string) bool {
+		return slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == name })
+	}
 	if len(rows) != len(want)+len(helpers) || !shipped(feedbackPromptCanaryName) || !shipped(memoryDreamCanaryName) ||
 		!shipped(saRoleWatchCanaryName) || !shipped(upgradeReadinessWatchCanaryName) {
 		t.Fatalf("shipped rows %v, want %d fleet-audit canaries and %v", builtinScheduleNames(rows), len(want), helpers)
 	}
 	for _, row := range rows {
-		// Only sa-role-watch runs a script the broker grants reads to.
-		if row.SARoleWatchGate != (row.Name == saRoleWatchCanaryName) {
-			t.Errorf("%s pinned %v", row.Name, row.SARoleWatchGate)
+		// Only the pinned rows (sa-role-watch, upgrade-readiness-watch) run a script the
+		// broker grants reads to.
+		_, pinned := helpersPinFor(row.Name)
+		if row.HelpersPinGate != pinned {
+			t.Errorf("%s pinned %v", row.Name, row.HelpersPinGate)
 		}
 		if slices.Contains(helpers, row.Name) {
 			continue

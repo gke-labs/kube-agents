@@ -71,6 +71,7 @@ func passingHelpersProfile(namespace string) *agentv1alpha1.AgentProfile {
 			Scripts: []agentv1alpha1.AgentProfileScript{
 				{Name: feedbackPromptScript, Path: "/opt/kube-agents/scripts/helpers/feedback_prompt_row.py"},
 				{Name: saRoleWatchScript, Path: saRoleWatchScriptPath},
+				{Name: upgradeReadinessWatchScript, Path: upgradeReadinessWatchScriptPath},
 			},
 		},
 	}
@@ -105,8 +106,8 @@ func renderedSARoleWatch(t *testing.T, c client.Client) *agentv1alpha1.AgentSche
 func TestSARoleWatchCanaryRow(t *testing.T) {
 	agent := saRoleWatchTestAgent()
 	row := saRoleWatchRow(agent)
-	if row.Name != "sa-role-watch-canary" || !row.Canary || !row.SARoleWatchGate || row.StoredReport || row.RunNowOnly {
-		t.Fatalf("row %s canary=%v saRoleWatchGate=%v storedReport=%v runNowOnly=%v, want sa-role-watch-canary, a gated canary", row.Name, row.Canary, row.SARoleWatchGate, row.StoredReport, row.RunNowOnly)
+	if row.Name != "sa-role-watch-canary" || !row.Canary || !row.HelpersPinGate || row.StoredReport || row.RunNowOnly {
+		t.Fatalf("row %s canary=%v saRoleWatchGate=%v storedReport=%v runNowOnly=%v, want sa-role-watch-canary, a gated canary", row.Name, row.Canary, row.HelpersPinGate, row.StoredReport, row.RunNowOnly)
 	}
 	if row.Spec.ProfileRef.Name != "helpers" || row.Spec.Script != "sa-role-watch" || row.Spec.Prompt != "" || row.Spec.Schedule != "25 * * * *" {
 		t.Fatalf("row spec %+v, want the helpers profile's sa-role-watch script at :25 with no prompt", row.Spec)

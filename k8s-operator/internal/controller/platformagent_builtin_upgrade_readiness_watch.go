@@ -38,16 +38,26 @@ const (
 	// The helpers profile's spec.scripts name for upgrade_readiness_watch.py,
 	// which the helpers script-paths admission policy pins.
 	upgradeReadinessWatchScript = "upgrade-readiness-watch"
+	// upgradeReadinessWatchScriptPath is where a2a/Dockerfile.worker puts the
+	// script, the path the chart's profile entry and its admission policy's
+	// `pinned` variable name (TestUpgradeReadinessWatchScriptIsTheProfilesEntry
+	// holds the three equal).
+	upgradeReadinessWatchScriptPath = "/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"
 )
 
 // upgradeReadinessWatchRow is the canary row. It carries no parameters of its
 // own: the canary's dry_run is set by the table, and the script writes nothing
-// but its own report-store stream in any case.
+// but its own report-store stream in any case. The broker grants the script's
+// task the upgrade-readiness routes on the script and profile names alone, so
+// the row is pinned as sa-role-watch-canary is (HelpersPinGate): it renders
+// only where the live helpers profile passes the admission policy's pins for
+// this script's entry, and is withdrawn otherwise.
 func upgradeReadinessWatchRow() builtinSchedule {
 	return builtinSchedule{
-		Name:         upgradeReadinessWatchCanaryName,
-		Canary:       true,
-		StoredReport: true,
+		Name:           upgradeReadinessWatchCanaryName,
+		Canary:         true,
+		StoredReport:   true,
+		HelpersPinGate: true,
 		Spec: agentv1alpha1.AgentScheduleSpec{
 			Schedule:   upgradeReadinessWatchCanarySchedule,
 			ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: helpersProfileName},

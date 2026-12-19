@@ -375,12 +375,12 @@ func TestSARoleWatchRendersOnlyInTheReleaseNamespace(t *testing.T) {
 	c2 := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(home, passingHelpersProfile(home.Namespace)).Build()
 	impostor := func(a *agentv1alpha1.PlatformAgent) []builtinSchedule {
 		row := builtinTestRow("other-canary", nil)
-		row.SARoleWatchGate = true
+		row.HelpersPinGate = true
 		row.Spec.ProfileRef.Name = helpersProfileName
 		return []builtinSchedule{row}
 	}
 	cond, _, err = saRoleWatchReconciler(c2, impostor).reconcileBuiltinSchedules(context.Background(), home)
-	if err != nil || cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, "not the sa-role-watch row") {
+	if err != nil || cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, "not a pinned helpers script row") {
 		t.Fatalf("err = %v, condition = %+v, want another gated row withheld with the reason", err, cond)
 	}
 	if scheduleIn(t, c2, home.Namespace, "other-canary") != nil {
@@ -508,11 +508,11 @@ func TestTheWithdrawalConditionGuardIsTheFailureItself(t *testing.T) {
 		{"another row withheld", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: "other-canary is not rendered: x"}, forbidden, true},
 		{"another reason naming the row", metav1.Condition{Reason: builtinSchedulesReasonOverrideUnknown, Message: "override(s) naming no built-in schedule: " + saRoleWatchCanaryName}, forbidden, true},
 		{"the renderer's 403, a 403 again", metav1.Condition{Reason: builtinSchedulesReasonForbidden, Message: renderer(saRoleWatchCanaryName)}, forbidden, false},
-		{"the step's own 403, a 403 again", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchWithdrawPrefix(saRoleWatchWithdrawDelete, forbidden) + "old text"}, forbidden, false},
-		{"the step's own 500, a 500 again", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchWithdrawPrefix(saRoleWatchWithdrawDelete, internal) + "old text"}, internal, false},
+		{"the step's own 403, a 403 again", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchWithdrawPrefix(saRoleWatchCanaryName, saRoleWatchWithdrawDelete, forbidden) + "old text"}, forbidden, false},
+		{"the step's own 500, a 500 again", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchWithdrawPrefix(saRoleWatchCanaryName, saRoleWatchWithdrawDelete, internal) + "old text"}, internal, false},
 		{"the renderer's 403, then a 500", metav1.Condition{Reason: builtinSchedulesReasonForbidden, Message: renderer(saRoleWatchCanaryName)}, internal, true},
-		{"the step's own 403, then a 500", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchWithdrawPrefix(saRoleWatchWithdrawDelete, forbidden) + "old text"}, internal, true},
-		{"the step's read failure, then a delete failure", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchWithdrawPrefix(saRoleWatchWithdrawRead, forbidden) + "old text"}, forbidden, true},
+		{"the step's own 403, then a 500", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchWithdrawPrefix(saRoleWatchCanaryName, saRoleWatchWithdrawDelete, forbidden) + "old text"}, internal, true},
+		{"the step's read failure, then a delete failure", metav1.Condition{Reason: builtinSchedulesReasonWithheld, Message: saRoleWatchWithdrawPrefix(saRoleWatchCanaryName, saRoleWatchWithdrawRead, forbidden) + "old text"}, forbidden, true},
 		{"an override named after the row", metav1.Condition{Reason: builtinSchedulesReasonForbidden, Message: renderer(saRoleWatchCanaryName + "-x")}, forbidden, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -534,7 +534,7 @@ func TestTheWithdrawalConditionGuardIsTheFailureItself(t *testing.T) {
 			if wrote := after != before; wrote != c.writes {
 				t.Fatalf("wrote %v, want %v (condition now %+v)", wrote, c.writes, cond)
 			}
-			if c.writes && (cond.Reason != builtinSchedulesReasonWithheld || !strings.HasPrefix(cond.Message, saRoleWatchWithdrawPrefix(saRoleWatchWithdrawDelete, c.deleteErr))) {
+			if c.writes && (cond.Reason != builtinSchedulesReasonWithheld || !strings.HasPrefix(cond.Message, saRoleWatchWithdrawPrefix(saRoleWatchCanaryName, saRoleWatchWithdrawDelete, c.deleteErr))) {
 				t.Fatalf("condition %+v, want this delete failure", cond)
 			}
 		})

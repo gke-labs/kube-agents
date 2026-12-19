@@ -84,12 +84,13 @@ type builtinSchedule struct {
 	// entry to it (platformagent_unattended_writes.go). Empty, as on every row
 	// shipped so far, gives none.
 	WriteCeiling []agentv1alpha1.AgentScheduleWriteFamily
-	// SARoleWatchGate marks the sa-role-watch row, whose script the credential broker grants
-	// reads to: it renders only where saRoleWatchVerdict says so (the release namespace, a
-	// helpers profile that still passes the chart's admission policy pins, checked on every
-	// pass), and is deleted otherwise. Only that row may set it: the verdict withholds any
-	// other row that does, rather than check it against sa-role-watch's pins.
-	SARoleWatchGate bool
+	// HelpersPinGate marks a helpers script row whose script the credential broker grants
+	// reads to (helpersPinnedRows: sa-role-watch's and upgrade-readiness-watch's): it renders
+	// only where saRoleWatchVerdict says so (the release namespace, a helpers profile that
+	// still passes the chart's admission policy pins for the row's script, checked on every
+	// pass), and is deleted otherwise. Only those rows may set it: the verdict withholds any
+	// other row that does, rather than check it against pins that are not its own.
+	HelpersPinGate bool
 	// Spec is what the schedule runs. Its Suspend is the default for a row no override names.
 	Spec agentv1alpha1.AgentScheduleSpec
 }
@@ -608,7 +609,7 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 	return unattended.onto(agent, builtinSchedulesConditionWithheld(agent, rows, replaced, forbidden, shipped, destinations, withheld)), requeue, nil
 }
 
-// deleteWithheldSARoleWatchRows deletes the operator's own schedule for each SARoleWatchGate
+// deleteWithheldSARoleWatchRows deletes the operator's own schedule for each HelpersPinGate
 // row of the table that kept doesn't hold, ahead of every other read and write the renderer
 // makes. A delete refused with a 403 goes to refused and the pass goes on; one that fails its
 // UID precondition (the schedule was replaced since the read) is reported as conflicted, for
@@ -617,7 +618,7 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 func (r *PlatformAgentReconciler) deleteWithheldSARoleWatchRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, kept []builtinSchedule, refused func(verb, name string, err error) bool) (withdrawn map[string]bool, conflicted bool, err error) {
 	withdrawn = map[string]bool{}
 	for _, row := range r.builtinScheduleRows(agent) {
-		if !row.SARoleWatchGate || slices.ContainsFunc(kept, func(k builtinSchedule) bool { return k.Name == row.Name }) {
+		if !row.HelpersPinGate || slices.ContainsFunc(kept, func(k builtinSchedule) bool { return k.Name == row.Name }) {
 			continue
 		}
 		withdrawn[row.Name] = true

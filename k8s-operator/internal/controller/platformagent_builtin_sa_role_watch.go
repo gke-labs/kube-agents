@@ -46,7 +46,7 @@ import (
 // kube-agents-helpers-script-paths admission policy pins the profile, but only on a create
 // or update: a profile written before the policy existed, or before Helm applied it in the
 // same release, is never checked (#9905). So the row renders only while the live helpers
-// profile matches the same pins (saRoleWatchPinFailures), read on every pass, and only in the
+// profile matches the same pins (helpersScriptPinFailures), read on every pass, and only in the
 // release's own namespace, the one the policy matches.
 const (
 	saRoleWatchCanaryName = "sa-role-watch" + builtinCanarySuffix
@@ -83,9 +83,9 @@ var helpersImageSuffix = regexp.MustCompile(`^(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127
 // nothing (silentWhenClean): the script prints [SILENT] then.
 func saRoleWatchRow(agent *agentv1alpha1.PlatformAgent) builtinSchedule {
 	return builtinSchedule{
-		Name:            saRoleWatchCanaryName,
-		Canary:          true,
-		SARoleWatchGate: true,
+		Name:           saRoleWatchCanaryName,
+		Canary:         true,
+		HelpersPinGate: true,
 		Spec: agentv1alpha1.AgentScheduleSpec{
 			Schedule:   saRoleWatchSchedule,
 			ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: helpersProfileName},
@@ -129,23 +129,50 @@ func helpersImageInRepository(image, repository string) bool {
 		helpersImageSuffix.MatchString(image[len(repository):])
 }
 
-// saRoleWatchPinFailures is each of the admission policy's pins the helpers profile fails,
-// named: the sa-role-watch entry's path, scriptsOnly, tools, and the persona and harness
-// images with the image seen. Empty when it passes every one.
-func saRoleWatchPinFailures(profile *agentv1alpha1.AgentProfile, harnessRepo, personaRepo string) []string {
+// helpersPinnedRow is a row that may set HelpersPinGate: its name, and its helpers script's
+// spec.scripts name and the path the admission policy pins it to.
+type helpersPinnedRow struct {
+	name, script, path string
+}
+
+// helpersPinnedRows is every row that may set HelpersPinGate, each a script the credential
+// broker grants reads to on the script and profile names alone: sa-role-watch
+// (report_sa_role_watch_permits) and upgrade-readiness-watch
+// (report_upgrade_readiness_watch_permits). Every one is judged by the same verdict against
+// the same image repositories; only the script entry differs. In the order the pass-start
+// withdrawal visits them.
+var helpersPinnedRows = []helpersPinnedRow{
+	{saRoleWatchCanaryName, saRoleWatchScript, saRoleWatchScriptPath},
+	{upgradeReadinessWatchCanaryName, upgradeReadinessWatchScript, upgradeReadinessWatchScriptPath},
+}
+
+// helpersPinFor is the pinned row named name, if there is one.
+func helpersPinFor(name string) (helpersPinnedRow, bool) {
+	for _, pin := range helpersPinnedRows {
+		if pin.name == name {
+			return pin, true
+		}
+	}
+	return helpersPinnedRow{}, false
+}
+
+// helpersScriptPinFailures is each of the admission policy's pins the helpers profile fails,
+// named: the entry script's path, scriptsOnly, tools, and the persona and harness images
+// with the image seen. Empty when it passes every one.
+func helpersScriptPinFailures(profile *agentv1alpha1.AgentProfile, script, path, harnessRepo, personaRepo string) []string {
 	var failed []string
 	found := false
 	for _, s := range profile.Spec.Scripts {
-		if s.Name != saRoleWatchScript {
+		if s.Name != script {
 			continue
 		}
 		found = true
-		if s.Path != saRoleWatchScriptPath {
-			failed = append(failed, fmt.Sprintf("path: its %s script's path is %q, not %q", saRoleWatchScript, truncateForCondition(s.Path, saRoleWatchValueCap), saRoleWatchScriptPath))
+		if s.Path != path {
+			failed = append(failed, fmt.Sprintf("path: its %s script's path is %q, not %q", script, truncateForCondition(s.Path, saRoleWatchValueCap), path))
 		}
 	}
 	if !found {
-		failed = append(failed, fmt.Sprintf("path: spec.scripts has no %s entry", saRoleWatchScript))
+		failed = append(failed, fmt.Sprintf("path: spec.scripts has no %s entry", script))
 	}
 	if !profile.Spec.ScriptsOnly {
 		failed = append(failed, "scriptsOnly: spec.scriptsOnly isn't true")
@@ -165,7 +192,7 @@ func saRoleWatchPinFailures(profile *agentv1alpha1.AgentProfile, harnessRepo, pe
 // saRoleWatchNoPolicyLogMsg is the line logged once per operator process while
 // helpersImageRepositoriesEnv is unset: the chart renders it only where it ships the
 // kube-agents-helpers-script-paths admission policy.
-const saRoleWatchNoPolicyLogMsg = saRoleWatchCanaryName + " withheld: no admission policy (" + helpersImageRepositoriesEnv + " unset)"
+const saRoleWatchNoPolicyLogMsg = saRoleWatchCanaryName + " and " + upgradeReadinessWatchCanaryName + " withheld: no admission policy (" + helpersImageRepositoriesEnv + " unset)"
 
 // saRoleWatchNoPolicyNoted logs saRoleWatchNoPolicyLogMsg once per operator process, and
 // only where the profile is installed: where it isn't, the row wouldn't render anyway. A
@@ -186,13 +213,13 @@ func (r *PlatformAgentReconciler) saRoleWatchNoPolicyNoted(ctx context.Context, 
 // saRoleWatchValueCap caps a value a namespace admin wrote in the condition message.
 const saRoleWatchValueCap = 200
 
-// withheldSARoleWatchRows is rows less each SARoleWatchGate row that may not render, and
+// withheldSARoleWatchRows is rows less each HelpersPinGate row that may not render, and
 // why, one entry per row withheld with a reason (a row withheld silently has none). It fails
 // closed: a row it withholds is not rendered, and one already rendered is deleted
 // (deleteWithheldSARoleWatchRows, and withdrawSARoleWatchRow at the top of every pass).
 func (r *PlatformAgentReconciler) withheldSARoleWatchRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule) (kept []builtinSchedule, withheld []string) {
 	for _, row := range rows {
-		if !row.SARoleWatchGate {
+		if !row.HelpersPinGate {
 			kept = append(kept, row)
 			continue
 		}
@@ -208,10 +235,12 @@ func (r *PlatformAgentReconciler) withheldSARoleWatchRows(ctx context.Context, a
 	return kept, withheld
 }
 
-// saRoleWatchVerdict decides whether the sa-role-watch row renders: render, or the reason
-// not to (empty to withhold it silently). It renders only when all hold:
-//   - the row is the sa-role-watch row. Another row that sets SARoleWatchGate is withheld,
-//     with the reason, rather than checked against pins that are not its own;
+// saRoleWatchVerdict decides whether a pinned row (helpersPinnedRows: sa-role-watch's or
+// upgrade-readiness-watch's) renders: render, or the reason not to (empty to withhold it
+// silently). It renders only when all hold:
+//   - the row is a pinned row, on its own script and the helpers profile. Another row that
+//     sets HelpersPinGate is withheld, with the reason, rather than checked against pins
+//     that are not its own;
 //   - the agent is in the release's own namespace (r.OperatorNamespace), the one namespace
 //     where the chart's admission policy holds a profile named helpers. Withheld silently
 //     anywhere else, and where the operator's namespace is unknown;
@@ -221,27 +250,30 @@ func (r *PlatformAgentReconciler) withheldSARoleWatchRows(ctx context.Context, a
 //     role that cannot read AgentProfiles withholds it silently too: no informer runs;
 //   - the profile reads. Any other read error, a 403 included, withholds it with the error;
 //   - the operator has the image repositories (helpersImageRepositoriesEnv). Unset, as on an
-//     install without the admission policy (where the broker serves no sa-role-watch
-//     routes either) or an operator ahead of its chart, withholds it with no condition, and
-//     with one log line per operator process where the profile is installed
-//     (saRoleWatchNoPolicyNoted). Checked before the profile is read for the verdict, so a
+//     install without the admission policy (where the broker serves no sa-role-watch or
+//     upgrade-readiness-watch routes either) or an operator ahead of its chart, withholds it
+//     with no condition, and with one log line per operator process where the profile is
+//     installed (saRoleWatchNoPolicyNoted). Checked before the profile is read for the verdict, so a
 //     read error there says nothing either; set to something the chart wouldn't write
 //     withholds it with the reason;
-//   - the PlatformAgent names a management project. sa_role_watch.py requires it and exits
-//     with an error without one, so a row without it would only fail every hour; withheld
-//     with the reason instead, so the condition says what to set;
-//   - the profile passes every pin (saRoleWatchPinFailures).
+//   - for the sa-role-watch row, the PlatformAgent names a management project.
+//     sa_role_watch.py requires it and exits with an error without one, so a row without it
+//     would only fail every hour; withheld with the reason instead, so the condition says
+//     what to set. upgrade_readiness_watch.py reads its projects from the broker and takes
+//     no parameter;
+//   - the profile passes every pin for the row's own script entry (helpersScriptPinFailures).
 func (r *PlatformAgentReconciler) saRoleWatchVerdict(ctx context.Context, agent *agentv1alpha1.PlatformAgent, row builtinSchedule) (reason string, render bool) {
-	if row.Name != saRoleWatchCanaryName || row.Spec.Script != saRoleWatchScript || row.Spec.ProfileRef.Name != helpersProfileName {
-		return "it sets the sa-role-watch gate but is not the sa-role-watch row", false
+	pin, pinned := helpersPinFor(row.Name)
+	if !pinned || row.Spec.Script != pin.script || row.Spec.ProfileRef.Name != helpersProfileName {
+		return "it sets the helpers pin gate but is not a pinned helpers script row", false
 	}
 	if r.OperatorNamespace == "" || agent.Namespace != r.OperatorNamespace {
 		return "", false
 	}
 	// No image repositories: an install without the admission policy (or an operator ahead of
-	// its chart), where the broker serves no sa-role-watch routes either. No condition,
-	// whatever a profile read would say; logged once per operator process where the profile
-	// is installed (saRoleWatchNoPolicyNoted).
+	// its chart), where the broker serves no sa-role-watch or upgrade-readiness-watch routes
+	// either. No condition, whatever a profile read would say; logged once per operator
+	// process where the profile is installed (saRoleWatchNoPolicyNoted).
 	harnessRepo, personaRepo, set, ok := helpersImageRepositories()
 	name := row.Spec.ProfileRef.Name
 	if !set {
@@ -266,10 +298,10 @@ func (r *PlatformAgentReconciler) saRoleWatchVerdict(ctx context.Context, agent 
 	if !ok {
 		return fmt.Sprintf("%s is not the {\"harness\": ..., \"persona\": ...} the chart writes, so there is nothing to check the %s profile's images against", helpersImageRepositoriesEnv, name), false
 	}
-	if row.Spec.Parameters[saRoleWatchManagementProjectParameter] == "" {
+	if row.Name == saRoleWatchCanaryName && row.Spec.Parameters[saRoleWatchManagementProjectParameter] == "" {
 		return "the PlatformAgent sets no management project (spec.harness.projectId), which the script requires", false
 	}
-	if failed := saRoleWatchPinFailures(&profile, harnessRepo, personaRepo); len(failed) > 0 {
+	if failed := helpersScriptPinFailures(&profile, pin.script, pin.path, harnessRepo, personaRepo); len(failed) > 0 {
 		return fmt.Sprintf("the %s AgentProfile fails the kube-agents-helpers-script-paths pins: %s", name, strings.Join(failed, "; ")), false
 	}
 	return "", true
@@ -282,31 +314,49 @@ func (r *PlatformAgentReconciler) saRoleWatchVerdict(ctx context.Context, agent 
 const saRoleWatchWithdrawRequeue = time.Minute
 
 // withdrawSARoleWatchRow runs first in every PlatformAgent pass, before any stage that can
-// fail or park it: it deletes the operator's own sa-role-watch-canary when the row may not
-// render (saRoleWatchVerdict), so a pass that stops early, before reconcileBuiltinSchedules,
-// never leaves a withheld row in place to fire. It touches no other schedule, and nothing
-// that isn't the operator's (ownedBuiltinSchedule). It never stops the pass: a failure is
-// logged, written to the BuiltinSchedules condition, and answered with a requeue (the
-// returned duration; zero when it finished).
+// fail or park it: it deletes the operator's own schedule for each pinned row
+// (helpersPinnedRows) that may not render (saRoleWatchVerdict), so a pass that stops early,
+// before reconcileBuiltinSchedules, never leaves a withheld row in place to fire. It touches
+// no other schedule, and nothing that isn't the operator's (ownedBuiltinSchedule). It never
+// stops the pass: a failure is logged, written to the BuiltinSchedules condition, and
+// answered with a requeue (the returned duration, the soonest any row asked for; zero when
+// every row finished). Only the pass's first failure writes the condition: two rows writing
+// over each other's would enqueue a pass every time, since every status write does.
 func (r *PlatformAgentReconciler) withdrawSARoleWatchRow(ctx context.Context, agent *agentv1alpha1.PlatformAgent) time.Duration {
 	if r.schedulesUnreadable {
 		// No AgentSchedule CRD, or a role that can't read schedules: there is no row to see.
 		return 0
 	}
+	var soonest time.Duration
+	reported := false
+	for _, pin := range helpersPinnedRows {
+		d, failed := r.withdrawHelpersPinnedRow(ctx, agent, pin.name, !reported)
+		reported = reported || failed
+		if d > 0 && (soonest == 0 || d < soonest) {
+			soonest = d
+		}
+	}
+	return soonest
+}
+
+// withdrawHelpersPinnedRow is withdrawSARoleWatchRow for the one pinned row named name.
+// failed reports a read or delete that failed; report says whether it may write the
+// condition for it.
+func (r *PlatformAgentReconciler) withdrawHelpersPinnedRow(ctx context.Context, agent *agentv1alpha1.PlatformAgent, name string, report bool) (requeue time.Duration, failed bool) {
 	log := logf.FromContext(ctx)
 	var sched agentv1alpha1.AgentSchedule
-	err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: saRoleWatchCanaryName}, &sched)
+	err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: name}, &sched)
 	switch {
 	case apierrors.IsNotFound(err):
-		return 0
+		return 0, false
 	case err != nil:
-		return r.saRoleWatchWithdrawFailed(ctx, agent, saRoleWatchWithdrawRead, "", err)
+		return r.saRoleWatchWithdrawFailed(ctx, agent, name, saRoleWatchWithdrawRead, "", err, report), true
 	case !ownedBuiltinSchedule(&sched, agent) || sched.DeletionTimestamp != nil:
-		return 0
+		return 0, false
 	}
 	var row *builtinSchedule
 	for _, candidate := range r.builtinScheduleRows(agent) {
-		if candidate.Name == saRoleWatchCanaryName {
+		if candidate.Name == name {
 			row = &candidate
 			break
 		}
@@ -315,7 +365,7 @@ func (r *PlatformAgentReconciler) withdrawSARoleWatchRow(ctx context.Context, ag
 	if row != nil {
 		why, render := r.saRoleWatchVerdict(ctx, agent, *row)
 		if render {
-			return 0
+			return 0, false
 		}
 		reason = why
 	}
@@ -325,31 +375,31 @@ func (r *PlatformAgentReconciler) withdrawSARoleWatchRow(ctx context.Context, ag
 		if apierrors.IsConflict(err) {
 			// Replaced since the read: not a failure to report. The next pass judges the
 			// schedule now under the name.
-			log.Info("the built-in sa-role-watch schedule was replaced since it was read; looking again soon", "schedule", saRoleWatchCanaryName)
-			return builtinSchedulesPendingRequeue
+			log.Info("a pinned built-in schedule was replaced since it was read; looking again soon", "schedule", name)
+			return builtinSchedulesPendingRequeue, false
 		}
 		if reason == "" {
 			reason = "it may not render here"
 		}
-		return r.saRoleWatchWithdrawFailed(ctx, agent, saRoleWatchWithdrawDelete, reason, err)
+		return r.saRoleWatchWithdrawFailed(ctx, agent, name, saRoleWatchWithdrawDelete, reason, err, report), true
 	}
-	log.Info("deleted the built-in sa-role-watch schedule, which may not render", "schedule", saRoleWatchCanaryName, "reason", reason)
-	return 0
+	log.Info("deleted a pinned built-in schedule, which may not render", "schedule", name, "reason", reason)
+	return 0, false
 }
 
-// saRoleWatchWithdrawFailed logs what withdrawSARoleWatchRow could not do, and asks for
-// another look. It writes the BuiltinSchedules condition at once, since the pass may stop
-// before the status write at its end, but only when the stored condition doesn't already
-// cover the row (saRoleWatchConditionCovers): the renderer reports the same refused delete
+// saRoleWatchWithdrawFailed logs what withdrawHelpersPinnedRow could not do for the row
+// name, and asks for another look. When report is set it writes the BuiltinSchedules
+// condition at once, since the pass may stop before the status write at its end, but only
+// when the stored condition doesn't already cover the row (saRoleWatchConditionCovers): the renderer reports the same refused delete
 // as WritesForbidden, and every status write enqueues another pass (the PlatformAgent watch
 // has no generation predicate), so writing over it would loop. A failed status write is
 // logged and goes no further.
-func (r *PlatformAgentReconciler) saRoleWatchWithdrawFailed(ctx context.Context, agent *agentv1alpha1.PlatformAgent, op, why string, err error) time.Duration {
-	message := saRoleWatchWithdrawPrefix(op, err) + fmt.Sprintf("%v", err)
+func (r *PlatformAgentReconciler) saRoleWatchWithdrawFailed(ctx context.Context, agent *agentv1alpha1.PlatformAgent, name, op, why string, err error, report bool) time.Duration {
+	message := saRoleWatchWithdrawPrefix(name, op, err) + fmt.Sprintf("%v", err)
 	if why != "" {
-		message = saRoleWatchWithdrawPrefix(op, err) + fmt.Sprintf("it is withheld (%s); %v", why, err)
+		message = saRoleWatchWithdrawPrefix(name, op, err) + fmt.Sprintf("it is withheld (%s); %v", why, err)
 	}
-	logf.FromContext(ctx).Info("could not withdraw the built-in sa-role-watch schedule; looking again", "message", message)
+	logf.FromContext(ctx).Info("could not withdraw a pinned built-in schedule; looking again", "schedule", name, "message", message)
 	want := &metav1.Condition{
 		Type:               builtinSchedulesConditionType,
 		Status:             metav1.ConditionFalse,
@@ -357,7 +407,7 @@ func (r *PlatformAgentReconciler) saRoleWatchWithdrawFailed(ctx context.Context,
 		Message:            message,
 		ObservedGeneration: agent.Generation,
 	}
-	if !saRoleWatchConditionCovers(agent, op, err) {
+	if report && !saRoleWatchConditionCovers(agent, name, op, err) {
 		setBuiltinSchedulesCondition(agent, want, metav1.Now())
 		if err := r.Status().Update(ctx, agent); err != nil {
 			logf.FromContext(ctx).Info("could not write the BuiltinSchedules condition", "err", err)
@@ -366,39 +416,40 @@ func (r *PlatformAgentReconciler) saRoleWatchWithdrawFailed(ctx context.Context,
 	return saRoleWatchWithdrawRequeue
 }
 
-// The operations withdrawSARoleWatchRow reports a failure of.
+// The operations withdrawHelpersPinnedRow reports a failure of.
 const (
 	saRoleWatchWithdrawRead   = "read"
 	saRoleWatchWithdrawDelete = "deleted"
 )
 
-// saRoleWatchWithdrawPrefix opens the step's own BuiltinWithheld message for a failed op:
+// saRoleWatchWithdrawPrefix opens the step's own BuiltinWithheld message for the row name's
+// failed op:
 // the row, the op, and the API status reason of err (Unknown for an error that carries
 // none). saRoleWatchWithdrawFailed writes it and saRoleWatchConditionCovers matches it, so
 // the two can't drift apart; the error text after it may change from pass to pass.
-func saRoleWatchWithdrawPrefix(op string, err error) string {
+func saRoleWatchWithdrawPrefix(name, op string, err error) string {
 	reason := string(apierrors.ReasonForError(err))
 	if reason == "" {
 		reason = string(metav1.StatusReasonUnknown)
 	}
-	return fmt.Sprintf("%s could not be %s (%s): ", saRoleWatchCanaryName, op, reason)
+	return fmt.Sprintf("%s could not be %s (%s): ", name, op, reason)
 }
 
 // saRoleWatchConditionCovers reports a stored BuiltinSchedules condition that is already
-// what this failure (op, err) would produce, its error text aside: the step's own
+// what this failure (the row name, op, err) would produce, its error text aside: the step's own
 // BuiltinWithheld for the same op and status reason, or, for a refused (403) delete, the
 // renderer's WritesForbidden entry for deleting this row. Anything else, a stale condition
 // about another failure included, is written over.
-func saRoleWatchConditionCovers(agent *agentv1alpha1.PlatformAgent, op string, err error) bool {
+func saRoleWatchConditionCovers(agent *agentv1alpha1.PlatformAgent, name, op string, err error) bool {
 	existing := meta.FindStatusCondition(agent.Status.Conditions, builtinSchedulesConditionType)
 	switch {
 	case existing == nil:
 		return false
 	case existing.Reason == builtinSchedulesReasonWithheld:
-		return strings.HasPrefix(existing.Message, saRoleWatchWithdrawPrefix(op, err))
+		return strings.HasPrefix(existing.Message, saRoleWatchWithdrawPrefix(name, op, err))
 	case existing.Reason == builtinSchedulesReasonForbidden:
 		return op == saRoleWatchWithdrawDelete && apierrors.IsForbidden(err) &&
-			strings.Contains(existing.Message, builtinRefusedWritePrefix("delete", saRoleWatchCanaryName))
+			strings.Contains(existing.Message, builtinRefusedWritePrefix("delete", name))
 	}
 	return false
 }

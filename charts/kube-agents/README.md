@@ -1798,7 +1798,8 @@ second release's operator, which then uses no entry of
 `spec.schedules.unattendedWrites`. The second release ships no
 `kube-agents-helpers-script-paths`, so its broker does not serve the
 sa-role-watch or upgrade-readiness watch routes, and its operator gets no
-`HELPERS_PROFILE_IMAGE_REPOSITORIES` and renders no `sa-role-watch-canary`.
+`HELPERS_PROFILE_IMAGE_REPOSITORIES` and renders no `sa-role-watch-canary` or
+`upgrade-readiness-watch-canary`.
 
 ### Quota preflight
 
@@ -2090,7 +2091,9 @@ managed repository a live run would dream for, and runs no curator command.
 The third is `upgrade-readiness-watch`, run by the
 `upgrade-readiness-watch-canary` built-in at 10:40 UTC daily, a shadow run that
 reads the fleet's GKE versions through the broker, keeps its ledger in the
-report store, and posts nothing; it doesn't grade per-cluster readiness yet.
+report store, and posts nothing; it doesn't grade per-cluster readiness yet. The
+operator renders it on the same terms as `sa-role-watch-canary`, below, without
+needing a management project.
 `sa-role-watch` is at the path the worker image puts that script (the
 `kube-agents-helpers-script-paths` admission policy pins its entry and
 `upgrade-readiness-watch`'s to those paths), run by the

@@ -3027,7 +3027,8 @@ profiles:
   # shadow run that runs no curator command), and upgrade-readiness-watch, by the
   # upgrade-readiness-watch-canary built-in (10:40 UTC daily, a shadow run that
   # reads the fleet's versions only, doesn't grade readiness, and posts
-  # nothing). It also holds sa-role-watch, run hourly by the sa-role-watch-canary
+  # nothing; rendered only where the policy below ships and the live profile
+  # passes its pins). It also holds sa-role-watch, run hourly by the sa-role-watch-canary
   # built-in (a shadow run that posts nothing) only where the policy below ships
   # and the live profile passes its pins. The kube-agents-helpers-script-paths
   # admission policy pins the sa-role-watch and upgrade-readiness-watch entries,
