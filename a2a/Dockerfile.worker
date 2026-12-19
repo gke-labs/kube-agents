@@ -43,6 +43,11 @@ RUN CGO_ENABLED=0 GOOS=linux \
 # turn. core-agent is the worker's harness: an unset A2A_HARNESS selects it.
 RUN CGO_ENABLED=0 GOOS=linux \
     go build -trimpath -ldflags="-w -s" -o /out/core-agent-harness ./cmd/core-agent-harness
+# The decision-memory curator's client, for the helpers profile's scripts
+# whose entries opt in to the bus (spec.scripts[].bus, #9951): the same
+# a2a/cmd/curator the tools image ships. The worker never runs it itself.
+RUN CGO_ENABLED=0 GOOS=linux \
+    go build -trimpath -ldflags="-w -s" -o /out/curator ./cmd/curator
 # The answer scrub's settle command, which a fleet-audit child's record seal
 # runs (audit_report.py, #9847): standard input to standard output, nothing
 # else read.
@@ -55,14 +60,14 @@ RUN CGO_ENABLED=0 GOOS=linux \
 COPY agents/cluster/skills/ /skills/
 RUN go run ./cmd/session-persona -skills /skills -persona persona/session/persona.md \
     -core-agent-out /out/core-agent-session
-# The license of each Go module in the three binaries, with the other license
+# The license of each Go module in the four binaries, with the other license
 # and notice files beside it, and this repository's LICENSE, for the image to
 # ship (hack/licenses/notices.sh). The
 # build fails if a dependency's license is not on hack/licenses/allowed-licenses.txt.
 COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
 COPY LICENSE /licenses/LICENSE
 RUN GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
-    /licenses/notices.sh save . /out/licenses ./cmd/worker-adapter ./cmd/core-agent-harness ./cmd/answerscrub-settle
+    /licenses/notices.sh save . /out/licenses ./cmd/worker-adapter ./cmd/core-agent-harness ./cmd/curator ./cmd/answerscrub-settle
 
 # --- runtime ---
 FROM ${DEBIAN_IMAGE}:${DEBIAN_VERSION}
@@ -417,6 +422,7 @@ ENV PATH="/opt/credential-proxy/bin:${PATH}"
 
 COPY --from=build /out/worker-adapter /usr/local/bin/worker-adapter
 COPY --from=build /out/core-agent-harness /usr/local/bin/core-agent-harness
+COPY --from=build /out/curator /usr/local/bin/curator
 COPY --from=build /out/answerscrub-settle /usr/local/bin/answerscrub-settle
 # Licenses for what the image ships: the Go binaries' (from the build stage,
 # whose README also points at the page listing the OS packages), then where
