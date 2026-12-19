@@ -234,17 +234,26 @@ The request is the inject body with `session_id` beside it, and `X-Watcher-Featu
 `submit-triage`. The bearer is the same `SESSION_KV_API_KEY`, so the route gives a caller nothing
 the inject did not. It serves `k8s-event` and `gitops-drift` and answers `400` for every other kind,
 and for a payload field its replay fingerprint reads (`TRIAGE_GATE_TEXT_FIELDS`) that is not a string.
+A `session_id` here, and in the inject route's path, must be letters, digits, `.`, `_` or `-`,
+start with a letter or digit (`INJECT_SESSION_ID_RE`), and be at most 200 characters
+(`TRIAGE_GATE_SESSION_ID_MAX_CHARS`); any other id
+is answered `400`.
 
 It runs the inject path's gates in the same order and writes the same ledger row. Then it posts the
 alert of an admitted event, and starts no triage. A `200` is a decision: `decision` (`allow`,
 `folded`, `filtered` or `suppressed`), `reason`, `duplicate_of`, `pull_request`, `ledger_row_id`
-and `session_id`. An `allow` adds `alert`, with its `status`, `gateway_held` and `thread_id`. The
+and `session_id`. An `allow` adds `alert`, with its `status`, `gateway_held` and `thread_id`, and on a
+gateway-held `posted` alert on Slack or Google Chat its `platform` and `chat_id`. The
 answer carries nothing the task is built from: no prompt, profile, parameters or key.
 
 The alert's `status`:
 
 - `posted`: the alert reached a thread. `gateway_held` is true when the gateway's chat route posted
-  it and recorded the thread, so the watcher may deliver the result there.
+  it. On Slack and Google Chat the gateway also records the thread, so the watcher may deliver the
+  result there. The alert then also carries `platform` and `chat_id`, the chat the gateway named
+  for that thread and keeps on its record, so a delivery into the thread names all three. Both are
+  left out together on Teams, where the gateway records no thread and takes no delivery into one,
+  when the gateway named no chat (an older gateway), and whenever `gateway_held` is false.
 - `queued`: the alert goes to a platform the gateway does not route. `hermes send` there can take
   minutes, so the post runs after the answer, as the inject path's does. A post that later fails is
   this store's to log.
@@ -252,7 +261,10 @@ The alert's `status`:
   them. None of these, nor `queued`, has a thread.
 
 A routed send is bounded by what is left of an 8-second budget, under the watcher's 10, and isn't
-retried. A send with no answer reads as `sent_without_thread`, since it may have landed. When the
+retried. A send with no answer reads as `sent_without_thread`, since it may have landed. A send
+that finds the gateway's route not there (a gateway rollout) posted nothing: that platform is left
+untried, and when no other platform takes the alert it is `queued`, and the post after the answer
+waits the route out as the inject path's does. When the
 gates before it leave too little of the budget, the post is queued instead. A gate that fails
 answers `503` with `{"detail": {"reason": "failed"}}` and releases the row's fold anchor, so the
 watcher's retry is gated again rather than folded.

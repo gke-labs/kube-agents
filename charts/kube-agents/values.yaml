@@ -36,8 +36,8 @@
 # Tier's spec.permissions, or deleting a Tier that has them, needs the escalate verb on
 # clusterroles.
 # And templates/helpers-script-paths-admission-policy.yaml, written in the chart: the helpers
-# AgentProfile must keep its sa-role-watch script entry at the path the worker image puts the
-# script at, spec.scriptsOnly true, no spec.tools, and its harness and persona images in the
+# AgentProfile must keep its sa-role-watch and upgrade-readiness-watch script entries at the
+# paths reserved for them in the worker image, spec.scriptsOnly true, no spec.tools, and its harness and persona images in the
 # repositories this chart renders for it from profiles.helpers and global.imageRegistry (any tag
 # or digest).
 # And templates/unattended-writes-admission-policy.yaml: a new or changed entry of the
@@ -3022,11 +3022,12 @@ profiles:
   # allowlist is the chart's, not a value: each entry is a ported Hermes job's
   # script, run by a built-in schedule: feedback-prompt, by the
   # feedback-prompt-canary built-in (13:00 UTC daily, a shadow run that posts
-  # nothing). It also holds sa-role-watch (no schedule runs it yet), and the
-  # kube-agents-helpers-script-paths admission policy pins that entry,
-  # scriptsOnly, an empty spec.tools and its harness and persona image
-  # repositories. It always sets scriptsOnly (not a value), so the gateway
-  # refuses a prompt task on it.
+  # nothing), and memory-dream, by the memory-dream-canary built-in (hourly, a
+  # shadow run that runs no curator command). It also holds sa-role-watch (no
+  # schedule runs it yet), and the kube-agents-helpers-script-paths admission
+  # policy pins that entry, scriptsOnly, an empty spec.tools and its harness and
+  # persona image repositories. It always sets scriptsOnly (not a value), so the
+  # gateway refuses a prompt task on it.
   # Enabling it needs this chart's AgentProfile CRD: apply crds/ first, since
   # helm upgrade doesn't. Off until the first helper schedule runs on it.
   helpers:
