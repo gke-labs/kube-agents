@@ -43,6 +43,7 @@ import chat_notify
 import clean_merges
 import dial_state
 import findings_key
+import untrusted_text
 from fix_recipes import registry as fix_recipes_registry
 import cron_schedule
 import findings_nudge_card
@@ -4114,6 +4115,59 @@ def _create_gateway_session(api_url: str, session_id: str, headers: Dict[str, st
         return _gateway_failure(exc, turn_sent=False)
 
 
+# The event triage prompts' defang (#10644). An event's object path, reason
+# and message are written by whoever wrote the Event, so each reaches the
+# prompts below as one line of data: invisible and control characters
+# stripped (untrusted_text.strip_unsafe), the shared prompt tokens blunted
+# (untrusted_text.LLM_PROMPT_DELIMITER_TOKENS), and a backtick, tab or line
+# break replaced with DRIFT_DEFANG_PLACEHOLDER, as _defang_drift_field does,
+# then cut. The field cap is room for a Kubernetes name (253 characters).
+EVENT_FIELD_MAX_CHARS = 256
+EVENT_MESSAGE_MAX_CHARS = 2048
+_EVENT_PROMPT_TOKENS = tuple(
+    (re.compile(pattern, re.IGNORECASE), replacement)
+    for pattern, replacement in untrusted_text.LLM_PROMPT_DELIMITER_TOKENS
+)
+_EVENT_UNSAFE_CHARS_RE = re.compile(r"[`\r\n\t]")
+
+
+def _defang_event_field(value: Any, max_chars: int = EVENT_FIELD_MAX_CHARS) -> str:
+    """One Event-supplied value made safe to put on a prompt line of its own."""
+    text = "" if value is None else str(value)
+    text = untrusted_text.strip_unsafe(text)
+    for pattern, replacement in _EVENT_PROMPT_TOKENS:
+        text = pattern.sub(replacement, text)
+    text = _EVENT_UNSAFE_CHARS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, text)
+    if len(text) > max_chars:
+        text = text[:max_chars] + "…"
+    return text
+
+
+class _EventPromptFields(NamedTuple):
+    """The Event's fields as the triage prompts quote them, each defanged."""
+
+    reason: str
+    namespace: str
+    kind: str
+    name: str
+    message: str
+
+    @property
+    def object_ref(self) -> str:
+        return f"{self.namespace}/{self.kind}/{self.name}"
+
+
+def _event_prompt_fields(payload: Dict[str, Any]) -> _EventPromptFields:
+    """The event payload's reason, object and message for a triage prompt."""
+    return _EventPromptFields(
+        reason=_defang_event_field(payload.get("reason") or TRIAGE_DEFAULT_REASON),
+        namespace=_defang_event_field(payload.get("namespace") or TRIAGE_DEFAULT_NAMESPACE),
+        kind=_defang_event_field(payload.get("kind_of_object") or payload.get("kindOfObject") or TRIAGE_DEFAULT_KIND),
+        name=_defang_event_field(payload.get("name") or ""),
+        message=_defang_event_field(payload.get("message") or "", EVENT_MESSAGE_MAX_CHARS),
+    )
+
+
 def _triage_task_body(payload: Dict[str, Any], open_pull_request: bool = False) -> str:
     """The kanban card body the front door files for the failing cluster's agent.
 
@@ -4220,11 +4274,8 @@ def _triage_task_body(payload: Dict[str, Any], open_pull_request: bool = False) 
     expression's literals as the template, and a conditional inside it would put
     both arms into one exemplar.
     """
-    event_reason = payload.get("reason") or "Unknown"
-    namespace = payload.get("namespace") or "default"
-    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or "Pod"
-    object_name = payload.get("name") or ""
-    message = payload.get("message") or ""
+    event = _event_prompt_fields(payload)
+    event_reason, message = event.reason, event.message
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "platform-agent-host")
     # The watcher stamps the cluster's own project on the event; with a scope declared
     # (docs/designs/multi-project-scope.md) that is not always the project this pod runs
@@ -4234,7 +4285,7 @@ def _triage_task_body(payload: Dict[str, Any], open_pull_request: bool = False) 
     workloads_project_query = f"?project={gcp_project}" if gcp_project else ""
     logs_project_query = f";project={gcp_project}" if gcp_project else ""
     last_seen = _hhmm_utc(payload.get("last_seen")) or "a few minutes ago"
-    object_ref = f"{namespace}/{object_kind}/{object_name}"
+    object_ref = event.object_ref
     single_authorize, single_authorize_note, lettered_authorize = _triage_authorize_clauses(open_pull_request)
     who_acts = _triage_who_acts(open_pull_request)
 
@@ -4705,10 +4756,8 @@ def _triage_pr_task_body(payload: Dict[str, Any], session_id: str) -> str:
     whole of the deduplication: ``submit-suggestion prepare`` hands back the open
     pull request for a branch that already has one.
     """
-    event_reason = payload.get("reason") or TRIAGE_DEFAULT_REASON
-    namespace = payload.get("namespace") or TRIAGE_DEFAULT_NAMESPACE
-    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or TRIAGE_DEFAULT_KIND
-    object_name = payload.get("name") or ""
+    event = _event_prompt_fields(payload)
+    event_reason, namespace, object_kind, object_name = event.reason, event.namespace, event.kind, event.name
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", TRIAGE_FALLBACK_CLUSTER)
     branch = _incident_branch(session_id, payload)
 
@@ -4794,10 +4843,8 @@ def _build_agent_query(payload: Dict[str, Any], session_id: str = "", open_pull_
     if _incident_triage_opens_pull_request() if open_pull_request is None else open_pull_request:
         return _build_agent_query_with_pull_request(payload, session_id)
 
-    event_reason = payload.get("reason") or "Unknown"
-    namespace = payload.get("namespace") or "default"
-    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or "Pod"
-    object_name = payload.get("name") or ""
+    event = _event_prompt_fields(payload)
+    event_reason, namespace, object_kind, object_name = event.reason, event.namespace, event.kind, event.name
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "platform-agent-host")
 
     return (
@@ -4841,10 +4888,8 @@ def _build_agent_query_with_pull_request(payload: Dict[str, Any], session_id: st
     alert's thread. The rules are the default's, with rules 2 and 3 rewritten
     for two cards: the second card is the only extra card this turn may file.
     """
-    event_reason = payload.get("reason") or TRIAGE_DEFAULT_REASON
-    namespace = payload.get("namespace") or TRIAGE_DEFAULT_NAMESPACE
-    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or TRIAGE_DEFAULT_KIND
-    object_name = payload.get("name") or ""
+    event = _event_prompt_fields(payload)
+    event_reason, namespace, object_kind, object_name = event.reason, event.namespace, event.kind, event.name
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", TRIAGE_FALLBACK_CLUSTER)
     incident = f"{namespace}/{object_kind}/{object_name} ({event_reason}) on {cluster_name}"
 

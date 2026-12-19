@@ -173,8 +173,10 @@ What the drift branch does differently:
   characters that end a span or start a line of their own, replace the chat-template control tokens
   `_CONTROL_TOKEN_RE` matches, and truncate, so a field stuffed with instructions cannot
   outweigh the prompt around it. Replacement is with U+FFFD rather than deletion, because the card
-  is evidence and a reader should see that the value was altered. The event path does not do this
-  and is unchanged; its fields come from the kubelet rather than from the caller being reported on.
+  is evidence and a reader should see that the value was altered. The event prompts do the same for
+  the event's object path, reason and message (`_defang_event_field`), with the shared
+  `untrusted_text` prompt-token list and a longer cap, since an Event's fields are written by
+  whoever wrote the Event.
 - **It writes its own chat line and its own kanban card,** through a second query builder
   (`_drift_agent_query`) and a second body (`_drift_task_body`). The question is different: an event
   says Kubernetes is unhappy and asks for a root cause; a drift record says someone changed a live
