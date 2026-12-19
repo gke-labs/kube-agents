@@ -3635,6 +3635,12 @@ ALERT_SENT_WITHOUT_THREAD = "\x00alert-sent-without-thread"
 # of a home channel and kept it for the digest it posts once one is set
 # (chat_notify.kept). Nothing posted now; the caller must not re-send.
 ALERT_KEPT_FOR_DIGEST = "\x00alert-kept-for-digest"
+# `_post_initial_alert`'s fifth outcome, on a bounded send alone (the triage
+# gate's): the gateway's chat route was not there (chat_notify.route_unavailable,
+# a gateway rollout or its bind retry). Nothing was posted, and the bound left no
+# time to wait the route out, so the caller counts the platform as untried and
+# the gate's unbounded walk posts it, retrying the route as `/inject` does.
+ALERT_ROUTE_UNAVAILABLE = "\x00alert-route-unavailable"
 # What became of a row's alert, as `_post_alert_for_row` reports it and the
 # triage gate answers it (`alert.status`).
 ALERT_STATUS_POSTED = "posted"
@@ -3670,8 +3676,10 @@ def _run_alert_send(
     ``wait_seconds`` is the triage gate's deadline for a routed send
     (`_gate_post_alert`): `a2a notify` waits that long for the gateway, the
     child is killed at it, and the route is not retried, since the retries are
-    longer than the gate's whole budget. A kill reads as sent, unconfirmed, as
-    any timed-out send does (`_post_initial_alert`).
+    longer than the gate's whole budget: `_post_initial_alert` answers
+    `ALERT_ROUTE_UNAVAILABLE` and the gate's unbounded walk retries it. A kill
+    reads as sent, unconfirmed, as any timed-out send does
+    (`_post_initial_alert`).
     """
     bounded = wait_seconds is not None and chat_notify.routes(active_platform)
     delays = chat_notify.NOTIFY_ROUTE_RETRY_DELAYS_SECONDS if chat_notify.routes(active_platform) and not bounded else ()
@@ -3733,6 +3741,12 @@ def _post_initial_alert(
         if chat_notify.kept(exc.returncode):
             logger.warning(f"Alert to '{active_platform}' was refused for want of a home channel and kept by the gateway for its digest")
             return ALERT_KEPT_FOR_DIGEST
+        if wait_seconds is not None and chat_notify.route_unavailable(exc.returncode):
+            logger.warning(
+                f"Alert to '{active_platform}': the gateway's route is not there within the gate's bound; "
+                "leaving it to the unbounded send"
+            )
+            return ALERT_ROUTE_UNAVAILABLE
         logger.error(f"Failed to post warning alert. Stdout: {exc.stdout}. Stderr: {exc.stderr}. Exc: {exc}")
     except subprocess.TimeoutExpired as exc:
         # Killed mid-send: the post may have landed before the hang, so like
@@ -5882,7 +5896,7 @@ def _post_alert_for_row(
             if deadline is not None:
                 wait_seconds = deadline - time.monotonic()
                 if wait_seconds < TRIAGE_GATE_MIN_SEND_S:
-                    untried = list(walk[index:])
+                    untried.extend(walk[index:])
                     break
             message = _alert_for(candidate, alert_msg, slack_alert_msg)
             thread_id = (
@@ -5904,6 +5918,14 @@ def _post_alert_for_row(
                 active_platform, thread_id = candidate, None
                 notice = _TriageNotice(candidate, "", _alert_for(candidate, alert_msg, slack_alert_msg))
                 break
+            if thread_id == ALERT_ROUTE_UNAVAILABLE:
+                # A bounded send found the gateway's route not there: nothing
+                # posted, and no time to wait it out. Untried, like a platform
+                # the budget never reached, so the gate's unbounded walk posts
+                # it; the next platform may still take it now.
+                untried.append(candidate)
+                thread_id = None
+                continue
             if thread_id:
                 active_platform = candidate
                 break
@@ -9098,7 +9120,8 @@ def _gate_post_alert(
     and the walk stops there, as the inject path's does. A walk that starts on
     a platform the gateway does not route is queued whole, since its sends can
     take minutes, and so is one the budget no longer has time for; so are the
-    platforms a failed routed walk left out.
+    platforms a failed routed walk left out, including one whose route was not
+    there (`ALERT_ROUTE_UNAVAILABLE`), which the queued walk waits out.
     """
     platforms = enabled_chat_platforms()
     if platforms == [DEFAULT_CHAT_PLATFORM] and _chat_platforms_disabled():

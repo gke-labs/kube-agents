@@ -252,7 +252,10 @@ The alert's `status`:
   them. None of these, nor `queued`, has a thread.
 
 A routed send is bounded by what is left of an 8-second budget, under the watcher's 10, and isn't
-retried. A send with no answer reads as `sent_without_thread`, since it may have landed. When the
+retried. A send with no answer reads as `sent_without_thread`, since it may have landed. A send
+that finds the gateway's route not there (a gateway rollout) posted nothing: that platform is left
+untried, and when no other platform takes the alert it is `queued`, and the post after the answer
+waits the route out as the inject path's does. When the
 gates before it leave too little of the budget, the post is queued instead. A gate that fails
 answers `503` with `{"detail": {"reason": "failed"}}` and releases the row's fold anchor, so the
 watcher's retry is gated again rather than folded.
