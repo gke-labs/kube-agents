@@ -1074,7 +1074,7 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
             "case trigger != nil:",
             "case !ok:",
             "case tier != string(capability.TierRead):",
-            "case cluster == nil:",
+            "case cluster == nil || !cluster.IsCluster():",
             "case !d.jobRunner(prof, tier):",
         ):
             with self.subTest(case=case):
@@ -1465,6 +1465,69 @@ class A3AProjectTaskReachesNoCluster(unittest.TestCase):
             "return changeRequested && cluster != nil && cluster.IsCluster() }",
             "carriesPermit no longer requires a cluster target, so a project task's credential "
             "can carry the write permit",
+        )
+
+    def test_A3_a_project_target_is_minted_only_for_a_builtin_schedule_run(self) -> None:
+        # P5 (#6667, row 4): Mint writes a project target only under a
+        # built-in schedule's trigger (validate already refuses one with a
+        # repository read).
+        code = self._code(h.text("a2a_taskcred_mint"), "Mint")
+        self.assertIn(
+            "if c.Target != nil && c.Target.IsProject() { if c.Trigger == nil || c.Trigger.Origin != TriggerOriginBuiltin || "
+            '!strings.HasPrefix(c.Trigger.Name, lib.TriggerSourceSchedule+"/") { return "", fmt.Errorf(',
+            code,
+            "Mint no longer refuses a project target outside a built-in schedule's own run",
+        )
+
+    def test_A3_the_dispatcher_admits_a_project_target_for_a_builtin_schedule_run_alone(self) -> None:
+        self.assertIn(
+            "if cluster != nil && cluster.IsProject() && (hk.kind != lib.SubmitKindTop || trigger == nil || "
+            'trigger.Origin != lib.TriggerOriginBuiltin || !strings.HasPrefix(trigger.Name, lib.TriggerSourceSchedule+"/")) { '
+            "return admitted{}, &refusal{ReasonVerifierRefused,",
+            " ".join(h.text("a2a_dispatch_admission").split()),
+            "admission no longer refuses a project target to anything but a built-in schedule's own top task",
+        )
+
+    def test_A3_the_gateway_refuses_every_child_of_a_project_task(self) -> None:
+        # Row 10's gateway half: profileParentRefusal, which the delegate list
+        # and the scopeClusters page also call, refuses a project parent, so
+        # its project scope's containment of its clusters admits no child.
+        self.assertIn(
+            "if capability.Scope(parent.Scope).IsProject() { return ruleDelegationProjectParent, noticeProjectParent }",
+            self._code(h.text("a2a_project_parent_gate"), "profileParentRefusal"),
+            "profileParentRefusal no longer refuses a project task's children",
+        )
+
+    def test_A3_only_the_trigger_ingress_marks_a_route_as_a_builtin_schedule_run(self) -> None:
+        # The flag resolveProfile reads is set in one place, from the
+        # trigger the run's grant binds: a turn, a delegation or any other
+        # route that set it would resolve a project target.
+        setters = []
+        for path in sorted((h.REPO_ROOT / "a2a" / "gateway").glob("*.go")):
+            if path.name.endswith("_test.go"):
+                continue
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if "BuiltinScheduleRun:" in line and not line.lstrip().startswith("//"):
+                    setters.append((path.name, " ".join(line.split())))
+        self.assertEqual(
+            setters,
+            [("trigger_ingress.go", "route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script, "
+              "routeAuthors{BuiltinScheduleRun: builtinScheduleRun(s.Trigger)})")],
+            "a route other than the trigger ingress marks itself a built-in schedule's run",
+        )
+
+    def test_A3_the_gateway_resolves_a_project_target_for_a_builtin_schedule_run_alone(self) -> None:
+        code = self._code(h.text("a2a_project_target_gate"), "resolveProfile")
+        self.assertIn(
+            "if !authors.BuiltinScheduleRun { return \"\", nil, refused(noticeProjectTargetSource, addressee) }",
+            code,
+            "resolveProfile no longer refuses a project target to every source but a built-in schedule's own run",
+        )
+        self.assertEqual(
+            self._code(h.text("a2a_project_target_source"), "builtinScheduleRun"),
+            "func builtinScheduleRun(t lib.TriggerClaim) bool { "
+            'return t.Origin == lib.TriggerOriginBuiltin && strings.HasPrefix(t.Name, lib.TriggerSourceSchedule+"/") }',
+            "builtinScheduleRun no longer means a builtin trigger whose source is a schedule",
         )
 
 

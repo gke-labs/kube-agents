@@ -34,6 +34,8 @@ const (
 	paramLocation     = "location"
 	paramCluster      = "cluster"
 	clusterTargetForm = "project/%s/location/%s/cluster/%s"
+	// projectTargetForm is a project target's scope (#6667, row 3).
+	projectTargetForm = "project/"
 	namespaceTarget   = "namespace/"
 )
 
@@ -204,6 +206,15 @@ func (d *Dispatcher) admit(ctx context.Context, log *slog.Logger, del lib.Delive
 	if err != nil {
 		return admitted{}, &refusal{ReasonVerifierRefused, "the authority block's trigger is not well-formed"}, nil
 	}
+	// A project target is a built-in schedule's own run's alone (#6667, row
+	// 4): the gateway resolves it for no other source, and taskcred.Mint
+	// refuses it under any other trigger. Refused here too, so a submission
+	// that reached the dispatcher anyway ends refused rather than failing at
+	// the mint.
+	if cluster != nil && cluster.IsProject() && (hk.kind != lib.SubmitKindTop || trigger == nil ||
+		trigger.Origin != lib.TriggerOriginBuiltin || !strings.HasPrefix(trigger.Name, lib.TriggerSourceSchedule+"/")) {
+		return admitted{}, &refusal{ReasonVerifierRefused, "a project target is for a built-in schedule's own run alone"}, nil
+	}
 	// So are the run claims (#4685, Track 7): each must equal the grant's,
 	// and only the ones the verifier says it compared reach the credential.
 	claims, err := capability.RunClaimsFromAuthority(env.Authority)
@@ -259,7 +270,9 @@ func (d *Dispatcher) admit(ctx context.Context, log *slog.Logger, del lib.Delive
 			return admitted{}, &refusal{ReasonScriptNotAllowed, fmt.Sprintf("profile %s allowlists no script %q", prof.Name, childScript)}, nil
 		case tier != string(capability.TierRead):
 			return admitted{}, &refusal{ReasonScriptNotAllowed, fmt.Sprintf("a child script runs only at tier read, not %s", tier)}, nil
-		case cluster == nil:
+		case cluster == nil || !cluster.IsCluster():
+			// A project target takes no child script: the design's rows give
+			// a script child a cluster (#8282) and a project task none.
 			return admitted{}, &refusal{ReasonScriptNotAllowed, fmt.Sprintf("child script %q names no cluster for its credential", sc.Name)}, nil
 		case !d.jobRunner(prof, tier):
 			return admitted{}, &refusal{ReasonScriptNotAllowed, fmt.Sprintf("script %q runs only in Job mode, which profile %s at tier %s doesn't have here", sc.Name, prof.Name, tier)}, nil
@@ -490,6 +503,14 @@ func taskTarget(env *lib.Envelope, prof lib.DispatchProfile, namespace string) (
 		return "", nil, false, fmt.Sprintf("profile %s takes a project target, so a task for it names no location or cluster", prof.Name)
 	}
 	switch {
+	case takesProjectTarget(prof) && projectRequired(prof) && hasProject:
+		// A project target (#6667, rows 3 and 4): the project alone. The
+		// gateway resolves it for a built-in schedule's own run only, and
+		// taskcred.Mint refuses it under any other trigger, so this mints
+		// nothing for another source whatever reached here.
+		// The value is one parameter token (lib.ValidateTaskParameters, on
+		// the way in): no "/", so the scope is project/<id> and no other.
+		return capability.Scope(projectTargetForm + project), &taskcred.Target{Project: project}, changeRequested, ""
 	case hasProject && hasLocation && hasCluster:
 		return capability.Scope(fmt.Sprintf(clusterTargetForm, project, location, clusterName)),
 			&taskcred.Target{Project: project, Location: location, Cluster: clusterName}, changeRequested, ""
@@ -572,6 +593,20 @@ func dispatchesProfile(snap lib.DispatchConfig, name string) bool {
 	for _, p := range snap.Profiles {
 		if p.Name == name {
 			return true
+		}
+	}
+	return false
+}
+
+// projectRequired reports whether prof declares project as required: the
+// project-shaped profile the gateway resolves a project target for (#6667,
+// row 4). The location and cluster refusal above reads a declared project,
+// required or not; the project target itself is minted only for a required
+// one, as the gateway's takesProjectTarget requires.
+func projectRequired(prof lib.DispatchProfile) bool {
+	for _, p := range prof.Parameters {
+		if p.Name == paramProject {
+			return p.Required
 		}
 	}
 	return false

@@ -43,6 +43,15 @@ func profileParentRefusal(parent TaskRef) (rule, notice string) {
 	if parent.Scope == "" {
 		return ruleDelegationParentScopeUnknown, noticeParentScopeUnknown
 	}
+	// A project task runs no child (#6667, docs/designs/profile-reads-with-no-cluster.md
+	// rows 3 and 10): its project scope path-contains every cluster of its
+	// project, so parentScopeHolds alone would admit them. Refused here, which
+	// the delegate list and the scopeClusters page also call, so a project
+	// task gets an empty list and an empty page. The dispatcher refuses the
+	// same child (profileParentRefusal in a2a/dispatch).
+	if capability.Scope(parent.Scope).IsProject() {
+		return ruleDelegationProjectParent, noticeProjectParent
+	}
 	return "", ""
 }
 

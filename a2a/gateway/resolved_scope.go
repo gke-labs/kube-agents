@@ -305,27 +305,27 @@ func (x *resolvedIndex) check(now time.Time, t clusterTarget) error {
 	doc := x.doc
 	if doc != nil && doc.V == resolvedScopeVersion && doc.State != resolvedScopeStateOK {
 		// too-large or error: no refresh clears it until the scope or the cap changes.
-		return refused(noticeTargetUnpublished, t, doc.State)
+		return refusedFor(t, noticeTargetUnpublished, t, doc.State)
 	}
 	if doc == nil || doc.V != resolvedScopeVersion || !x.current {
-		return refused(noticeTargetStale, t)
+		return refusedFor(t, noticeTargetStale, t)
 	}
 	if !freshWithin(doc.ResolvedAt, now, x.bound) {
-		return refused(noticeTargetStale, t)
+		return refusedFor(t, noticeTargetStale, t)
 	}
 	if x.excluded[t.Project] {
-		return refused(noticeTargetExcluded, t)
+		return refusedFor(t, noticeTargetExcluded, t)
 	}
 	row, ok := x.rows[t.Project]
 	if !ok {
-		return refused(noticeTargetUnconfirmed, t)
+		return refusedFor(t, noticeTargetUnconfirmed, t)
 	}
 	bound := x.bound
 	if row.Outcome != resolvedOutcomeOK {
-		return refused(noticeTargetUnreadable, t, row.Outcome)
+		return refusedFor(t, noticeTargetUnreadable, t, row.Outcome)
 	}
 	if !freshWithin(row.ConfirmedAt, now, bound) {
-		return refused(noticeTargetUnconfirmed, t)
+		return refusedFor(t, noticeTargetUnconfirmed, t)
 	}
 	return nil
 }
