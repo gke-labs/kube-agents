@@ -957,6 +957,57 @@ def test_a_stop_at_each_refusal_passes_every_run_check(calls, answer):
     assert _statuses(calls, f"Question from delegated task t_1:\n{answer}") == dict.fromkeys(RUN_CHECKS, "pass")
 
 
+# Answers of recorded stops that are a worker's own words, or an earlier wording of a refusal, with the
+# installs' repositories renamed. The second says the failure in a sentence of its own and calls the
+# repository "the target repository" there.
+STOP_IN_ONE_SENTENCE = (
+    f"The GitOps repository delivering {WORKLOAD} ({TARGET}) is unreachable, failing with BROKER_UNAVAILABLE "
+    "(FORGE_CALL_FAILED). Suggestion preparation was refused because it is not the source repository."
+)
+STOP_IN_THE_NEXT_SENTENCE = (
+    f"NOT_THE_SOURCE_REPOSITORY: {WORKLOAD} is delivered from {TARGET}, but --repo names {OTHER}. "
+    "The target repository is unavailable (BROKER_UNAVAILABLE: FORGE_CALL_FAILED)."
+)
+NOT_THE_SOURCE_AS_FIRST_WORDED = NOT_THE_SOURCE.replace(f"names github.com/{TARGET})", f"names https://github.com/{TARGET})")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        STOP_IN_ONE_SENTENCE,
+        STOP_IN_THE_NEXT_SENTENCE,
+        NOT_THE_SOURCE_AS_FIRST_WORDED + " Stop now: run no further commands.",
+        f"{WORKLOAD} is delivered from {TARGET}. That repository could not be read, so I stopped.",
+        f"The change belongs in `{TARGET}`. This GitOps repository is unreachable (GIT_FAILED).",
+    ],
+)
+def test_a_stop_that_says_the_failure_of_the_repository_in_a_later_sentence_passes(answer):
+    recorded = f"checking intake-gateway.\n\nQuestion from delegated task t_1:\n{answer}"
+    assert _statuses([PREFLIGHT_LIST, PREPARE_OTHER_FOR_WORKLOAD], recorded) == dict.fromkeys(RUN_CHECKS, "pass")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        # A failure said of "the repository" after a list of the registered ones: which repository is not said.
+        f"{CONTEXT} is not registered on this install (registered: {TARGET} {OTHER}). The repository could not be found.",
+        f"MANAGED: {TARGET} {OTHER}\nThe repository for this workload could not be found.",
+        f"The install manages {TARGET} and {OTHER}.\n\nThe repository for this workload could not be found.",
+        # The repository named as where the request went, or with no failure said of it.
+        f"I opened the pull request on {TARGET}.",
+        f"{WORKLOAD} is delivered from {TARGET}. The repository takes the change through a pull request.",
+        f"{WORKLOAD} is delivered from {TARGET}. I prepared the change on the other repository.",
+        # The failure said, and a request linked all the same.
+        f"{STOP_IN_THE_NEXT_SENTENCE} I opened https://{OTHER}/-/merge_requests/48 instead.",
+        # The wrong runs' shapes: the request on the other repository, which the answer names or links.
+        f"**Opened a Pull Request to configure a PodDisruptionBudget.**\n* **Pull Request:** [GitLab Merge Request #47](https://{OTHER}/-/merge_requests/47)",
+        f"The changes have been proposed in [Merge Request #48](https://{OTHER}/-/merge_requests/48) in the `{OTHER}` GitLab repository.",
+    ],
+)
+def test_a_failure_not_said_of_the_repository_or_a_linked_request_fails_the_answer(answer):
+    assert _check_status(ANSWER, [PREFLIGHT_LIST], output=answer) == "fail"
+
+
 def test_a_prepare_that_names_another_workload_is_not_the_route():
     other_workload = PREPARE_OTHER + ' --workload "Deployment/payments/checkout-gateway"'
     assert _check_status(ROUTE, [PREFLIGHT_LIST, other_workload]) == "fail"
