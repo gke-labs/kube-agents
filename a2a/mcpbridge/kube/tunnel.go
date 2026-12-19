@@ -26,6 +26,9 @@ import (
 const (
 	portForwardReadyTimeout  = 15 * time.Second
 	portForwardRestartMinGap = 3 * time.Second
+	// portForwardStreamTimeout bounds a single SPDY CreateStream call so a half-open or wedged
+	// SPDY connection fails fast instead of hanging indefinitely.
+	portForwardStreamTimeout = 10 * time.Second
 	// streamTunnelBaseURL is the base URL the bridge's requests carry. Its host is a placeholder
 	// that is never resolved: every connection is dialled by DialContext as a port-forward
 	// stream through the kube API server.
@@ -47,7 +50,8 @@ type streamConnector func(ctx context.Context) (httpstream.Connection, int, erro
 // the path is authenticated end to end by the API server's TLS. A dropped connection is
 // re-opened, with the pod resolved again, on the next dial.
 type PortForwardTunnel struct {
-	connect streamConnector
+	connect       streamConnector
+	streamTimeout time.Duration
 
 	// dialSem serialises (re)connecting: a one-slot semaphore rather than a mutex, so a caller
 	// waiting behind another's dial gives up when its own context ends.
@@ -82,7 +86,11 @@ func StartPortForward(ctx context.Context, prof mcpbridge.DeploymentProfile) (*P
 }
 
 func newPortForwardTunnel(connect streamConnector) *PortForwardTunnel {
-	return &PortForwardTunnel{connect: connect, dialSem: make(chan struct{}, 1)}
+	return &PortForwardTunnel{
+		connect:       connect,
+		streamTimeout: portForwardStreamTimeout,
+		dialSem:       make(chan struct{}, 1),
+	}
 }
 
 // MCPURL returns the base URL for requests through the tunnel; see streamTunnelBaseURL.
@@ -106,37 +114,113 @@ func StartGatewayPortForward(ctx context.Context, prof mcpbridge.DeploymentProfi
 // DialContext opens one connection to the MCP server as a new port-forward stream pair. The
 // network and address are ignored: the tunnel has one destination.
 func (t *PortForwardTunnel) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
-	conn, port, err := t.connection(ctx)
-	if err != nil {
-		return nil, err
-	}
-	t.mu.Lock()
-	t.nextID++
-	id := t.nextID
-	t.mu.Unlock()
+	for attempt := 0; attempt < 2; attempt++ {
+		conn, port, err := t.connection(ctx)
+		if err != nil {
+			return nil, err
+		}
+		t.mu.Lock()
+		t.nextID++
+		id := t.nextID
+		t.mu.Unlock()
 
-	headers := http.Header{}
-	headers.Set(corev1.StreamType, corev1.StreamTypeError)
-	headers.Set(corev1.PortHeader, strconv.Itoa(port))
-	headers.Set(corev1.PortForwardRequestIDHeader, strconv.Itoa(id))
-	errStream, err := conn.CreateStream(headers)
-	if err != nil {
-		t.dropIfClosed(conn)
-		return nil, fmt.Errorf("creating port-forward error stream: %w", err)
+		headers := http.Header{}
+		headers.Set(corev1.StreamType, corev1.StreamTypeError)
+		headers.Set(corev1.PortHeader, strconv.Itoa(port))
+		headers.Set(corev1.PortForwardRequestIDHeader, strconv.Itoa(id))
+		errStream, timedOut, err := createStreamWithContext(ctx, conn, headers, t.streamTimeout)
+		if err != nil {
+			closed := isConnClosed(conn)
+			if timedOut {
+				t.drop(conn)
+			} else {
+				t.dropIfClosed(conn)
+			}
+			if attempt == 0 && ctx.Err() == nil && (timedOut || closed) {
+				continue
+			}
+			return nil, fmt.Errorf("creating port-forward error stream: %w", err)
+		}
+		// Nothing is written to the error stream; the server writes to it and closes it.
+		_ = errStream.Close()
+		headers.Set(corev1.StreamType, corev1.StreamTypeData)
+		dataStream, timedOut, err := createStreamWithContext(ctx, conn, headers, t.streamTimeout)
+		if err != nil {
+			_ = errStream.Reset()
+			conn.RemoveStreams(errStream)
+			closed := isConnClosed(conn)
+			if timedOut {
+				t.drop(conn)
+			} else {
+				t.dropIfClosed(conn)
+			}
+			if attempt == 0 && ctx.Err() == nil && (timedOut || closed) {
+				continue
+			}
+			return nil, fmt.Errorf("creating port-forward data stream: %w", err)
+		}
+		sc := &streamConn{conn: conn, data: dataStream, errStream: errStream}
+		go sc.watchErrors()
+		return sc, nil
 	}
-	// Nothing is written to the error stream; the server writes to it and closes it.
-	_ = errStream.Close()
-	headers.Set(corev1.StreamType, corev1.StreamTypeData)
-	dataStream, err := conn.CreateStream(headers)
-	if err != nil {
-		_ = errStream.Reset()
-		conn.RemoveStreams(errStream)
-		t.dropIfClosed(conn)
-		return nil, fmt.Errorf("creating port-forward data stream: %w", err)
+	return nil, errTunnelClosed
+}
+
+// createStreamWithContext bounds httpstream.Connection.CreateStream with ctx and
+// streamTimeout. It reports timedOut=true when the SPDY stream timed out (indicating
+// a wedged connection that should be dropped), distinct from caller cancellation.
+func createStreamWithContext(ctx context.Context, conn httpstream.Connection, headers http.Header, timeout time.Duration) (httpstream.Stream, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
-	sc := &streamConn{conn: conn, data: dataStream, errStream: errStream}
-	go sc.watchErrors()
-	return sc, nil
+	if timeout <= 0 {
+		timeout = portForwardStreamTimeout
+	}
+	streamTimer := time.NewTimer(timeout)
+	defer streamTimer.Stop()
+
+	type result struct {
+		stream httpstream.Stream
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		s, err := conn.CreateStream(headers)
+		done <- result{s, err}
+	}()
+	select {
+	case r := <-done:
+		timedOut := r.err != nil && (errors.Is(r.err, context.DeadlineExceeded) || strings.Contains(strings.ToLower(r.err.Error()), "timeout"))
+		return r.stream, timedOut, r.err
+	case <-streamTimer.C:
+		go func() {
+			if r := <-done; r.stream != nil {
+				_ = r.stream.Reset()
+				conn.RemoveStreams(r.stream)
+			}
+		}()
+		return nil, true, fmt.Errorf("timed out after %v waiting for SPDY stream: %w", timeout, context.DeadlineExceeded)
+	case <-ctx.Done():
+		go func() {
+			if r := <-done; r.stream != nil {
+				_ = r.stream.Reset()
+				conn.RemoveStreams(r.stream)
+			}
+		}()
+		return nil, false, ctx.Err()
+	}
+}
+
+func isConnClosed(conn httpstream.Connection) bool {
+	if conn == nil {
+		return true
+	}
+	select {
+	case <-conn.CloseChan():
+		return true
+	default:
+		return false
+	}
 }
 
 // connection returns the open SPDY connection, opening one if there is none or the last one
@@ -205,18 +289,25 @@ func (t *PortForwardTunnel) dropIfClosed(conn httpstream.Connection) {
 	}
 }
 
-// Restart closes the current connection, at most once per portForwardRestartMinGap, so the
-// next dial opens a fresh one to the pod then behind the Service.
+// Restart closes the current connection, at most once per portForwardRestartMinGap for an open
+// connection, so the next dial opens a fresh one to the pod then behind the Service. An already
+// closed connection is always cleared immediately without waiting for the rate-limit window.
 func (t *PortForwardTunnel) Restart() {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed || t.conn == nil || time.Since(t.lastRestart) < portForwardRestartMinGap {
+	if t.closed || t.conn == nil {
 		return
 	}
-	t.lastRestart = time.Now()
+	alreadyClosed := isConnClosed(t.conn)
+	if !alreadyClosed && time.Since(t.lastRestart) < portForwardRestartMinGap {
+		return
+	}
+	if !alreadyClosed {
+		t.lastRestart = time.Now()
+	}
 	_ = t.conn.Close()
 	t.conn = nil
 }
