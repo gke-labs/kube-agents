@@ -248,7 +248,7 @@ class ConfirmMarkerTest(unittest.TestCase):
             ("Up.\n[next: a]\n[confirm: b]", "Up.\n\n[confirm: b]"),
             ("Up.\n\n[next: a]\n\n  [confirm: b]  \n\n", "Up.\n\n[confirm: b]"),
             ("Up.\n[confirm: b]", "Up.\n[confirm: b]"),
-            ("[next: a]\n[confirm: b]", ""),
+            ("[next: a]\n[confirm: b]", "[confirm: b]"),
             ("Up.\n[next: a]\n[confirm: [b]]", "Up.\n[next: a]\n[confirm: [b]]"),
             ("Up.\n[confirm: b]\n[next: a]", "Up.\n[confirm: b]"),
         ):

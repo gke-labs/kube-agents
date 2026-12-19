@@ -324,6 +324,18 @@ NOT_PROSE = re.compile(r"^\s*[>|]")
 #: refuses); two steps on one line do not. Each label character opens one alternative only, so
 #: a long blank run cannot backtrack; the label's own blanks are collapsed afterwards.
 NEXT_STEP_LINE = re.compile(r"\[next:((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]", re.IGNORECASE)
+#: The confirm marker's line (:func:`offer_marker`), matched with case as the gateway's is.
+CONFIRM_MARKER_OPEN = "[confirm:"
+CONFIRM_MARKER_CLOSE = "]"
+#: Lines opening or closing a fenced block for the confirm marker's rule, as the gateway reads one.
+OFFER_FENCES = ("```", "~~~")
+#: What goes between the text and a confirm marker put back after it (:func:`visible_text`).
+OFFER_LINE_BREAK = "\n\n"
+#: The gateway's bound on an offer's summary, in characters (confirmOfferSummaryMax).
+OFFER_SUMMARY_MAX = 200
+#: Go's unicode.IsSpace, which strings.TrimSpace trims: narrower than str.strip(), which also
+#: trims the separators U+001C-U+001F.
+GO_SPACE = "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 #: What a declared step's label cannot hold: a Slack link or mention, which a button shows as
 #: typed, and the brackets of a second step.
 NEXT_STEP_REFUSED = re.compile(r"[<>|\[\]]")
@@ -1017,16 +1029,6 @@ def _step_shaped(line: str) -> bool:
     return NEXT_STEP_LINE.fullmatch(line.strip()) is not None
 
 
-#: The confirm marker's line (:func:`offer_marker`), matched with case as the gateway's is.
-CONFIRM_MARKER_OPEN = "[confirm:"
-CONFIRM_MARKER_CLOSE = "]"
-#: The gateway's bound on an offer's summary, in characters (confirmOfferSummaryMax).
-OFFER_SUMMARY_MAX = 200
-#: Go's unicode.IsSpace, which strings.TrimSpace trims: narrower than str.strip(), which also
-#: trims the separators U+001C-U+001F.
-GO_SPACE = "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
-
-
 def _go_trim(text: str) -> str:
     """``text`` trimmed as Go's ``strings.TrimSpace`` trims it."""
     return text.strip(GO_SPACE)
@@ -1039,7 +1041,7 @@ def _offer_marker_line(text: str) -> tuple[list[str], int, str] | None:
     at, last, fenced, summary = -1, -1, False, ""
     for i, line in enumerate(lines):
         t = _go_trim(line)
-        if t.startswith(("```", "~~~")):
+        if t.startswith(OFFER_FENCES):
             fenced = not fenced
             last = i
             continue
@@ -1112,7 +1114,7 @@ def visible_text(text: str) -> str:
     step in words instead, ``refused_step``). A confirm marker the gateway takes
     as an offer (:func:`offer_marker`) is set aside first and put back last, where
     the gateway reads it, so the step lines just above it come off too; when
-    nothing else is left the result is empty. Returns the text as written when
+    nothing else is left the result is the marker alone. Returns the text as written when
     it ends on no step line.
     """
     split = _offer_split(text)
@@ -1121,7 +1123,7 @@ def visible_text(text: str) -> str:
         shown = _stepless_text(head)
         if shown == head:
             return text
-        return f"{shown}\n\n{line}" if shown else ""
+        return f"{shown}{OFFER_LINE_BREAK}{line}" if shown else line
     return _stepless_text(text)
 
 

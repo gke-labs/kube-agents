@@ -494,6 +494,20 @@ class SendTest(unittest.TestCase):
         )
         self.assertNotIn("[next:", json.dumps(post["blocks"]))
 
+    def test_a_step_above_a_confirm_marker_is_the_button_and_the_marker_stays_in_the_text(self):
+        marker = "[confirm: scale the pool to 6 nodes]"
+        answer = f"{ANSWER}\n\n[next: check seeded-b]\n{marker}"
+        adapter = _Adapter()
+        self.send(adapter, answer)
+        post = adapter.log[0][1]
+        self.assertEqual(post["text"], f"mrkdwn({ANSWER}\n\n{marker})", "the marker stays last; no step line")
+        _headline, fold, actions = post["blocks"]
+        self.assertEqual(fold["child_blocks"], _render_blocks(REST, adapter.format_message))
+        (button,) = actions["elements"]
+        self.assertEqual(button["value"], "check seeded-b")
+        self.assertNotIn("[next:", json.dumps(post["blocks"]))
+        self.assertNotIn("[confirm:", json.dumps(post["blocks"]))
+
     def test_a_declared_step_on_an_answer_the_fold_refuses_draws_it_whole(self):
         # One sentence and a step: nothing follows the lead to fold, so upstream's rendering, then the button.
         adapter = _Adapter()

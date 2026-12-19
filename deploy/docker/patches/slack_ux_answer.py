@@ -359,9 +359,13 @@ class _AnswerFolder:
         in_thread = bool(adapter._resolve_thread_ts(None, metadata))
         # The declared next step is a button in a thread, where a click answers. Its line, and any
         # step-shaped line the parser refuses, is never shown as text: it is taken off before the
-        # closing question is found, so the question still posts unfolded.
-        _shown, step = _moments.next_step(content)
-        shown_answer = _moments.visible_text(content)
+        # closing question is found, so the question still posts unfolded. A confirm marker the
+        # gateway takes as an offer comes off first, so a step line just above it is still the
+        # step; the layout leaves it out, and the posted text keeps it last, where it is read.
+        unmarked = _moments.offer_marker(content)[1]
+        _shown, step = _moments.next_step(unmarked)
+        shown_answer = _moments.visible_text(unmarked)
+        posted_text = _moments.visible_text(content)
         step_blocks = choice_blocks([(step, False)]) if step and in_thread else []
         parts = split(shown_answer)
         layout, offered, drawn = None, None, "folded"
@@ -412,7 +416,7 @@ class _AnswerFolder:
                 kwargs[REPLY_BROADCAST] = True
         response = await adapter._client_for(channel, metadata).chat_postMessage(
             channel=channel,
-            text=mrkdwn_fn(shown_answer) if callable(mrkdwn_fn) else shown_answer,
+            text=mrkdwn_fn(posted_text) if callable(mrkdwn_fn) else posted_text,
             blocks=adapter._append_feedback_block(layout),
             **kwargs,
         )

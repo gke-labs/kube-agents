@@ -111,6 +111,18 @@ def test_a_step_line_straight_under_the_answer_is_not_read_as_part_of_it():
     assert not res.success and res.status != "error", res.reason
 
 
+def test_a_confirm_marker_is_read_off_as_the_chat_message_does():
+    # The chat message is laid out without a marker the gateway takes (#4429); a first paragraph
+    # that runs into it still gives the same headline, so the check grades it, not errors.
+    answer = "seeded-c is behind\n[confirm: upgrade seeded-c to 1.33.4]"
+    res = _run(answer, laid_out="seeded-c is behind")
+    assert res.status != "error", res.reason
+    assert not res.success and "without a stop" in res.reason
+    sentence = "seeded-c runs one minor version behind the stable channel."
+    res = _run(f"{sentence}\n[confirm: upgrade seeded-c to 1.33.4]", laid_out=sentence)
+    assert res.success, res.reason
+
+
 def test_a_headline_the_recorded_text_does_not_give_is_an_error_not_a_grade():
     res = _run("A PodDisruptionBudget limits voluntary disruptions such as drains.", headline="Something else entirely.")
     assert not res.success and res.status == "error"

@@ -68,6 +68,20 @@ const (
 	shownSummary = "%s — %s"
 	// labelTrim is what a label sheds from its end ("Fix it:").
 	labelTrim = ":"
+	// confirmMarkerOpen and confirmMarkerClose bound the confirm marker's
+	// line, matched with case as the gateway's are (parseConfirmMarker);
+	// offerSummaryMax is the gateway's confirmOfferSummaryMax, in runes.
+	confirmMarkerOpen  = "[confirm:"
+	confirmMarkerClose = "]"
+	offerSummaryMax    = 200
+	// offerFenceBackticks and offerFenceTildes open or close a fenced block
+	// for the confirm marker's rule, as the gateway reads one: a line that
+	// opens with either, trimmed.
+	offerFenceBackticks = "```"
+	offerFenceTildes    = "~~~"
+	// offerLineBreak goes between the text and the confirm marker put back
+	// after it (visibleText, withNote).
+	offerLineBreak = "\n\n"
 )
 
 // wordCutHolds is WORD_CUT_HOLDS: a word cut never leaves the headline on one
@@ -684,7 +698,7 @@ func answerChoices(rest string) (answerOffer, bool) {
 // line at its end taken off, since the "[next: ...]" line is plumbing no
 // surface shows as text; the answer as written when it ends on none. A
 // confirm marker the gateway takes (OfferMarker) stays last, with the step
-// lines above it taken off; when nothing else is left the result is empty.
+// lines above it taken off; when nothing else is left it is the marker alone.
 func visibleText(answer string) string {
 	// A confirm marker the gateway takes is set aside, so step lines above
 	// it come off, and put back last, where the gateway reads it.
@@ -694,9 +708,12 @@ func visibleText(answer string) string {
 		case shown == head:
 			return answer
 		case shown == "":
-			return ""
+			// Nothing but step lines above it: the marker alone, which a
+			// streamed piece ending on it still shows (visibleOr keeps
+			// a whole answer as written).
+			return line
 		}
-		return shown + "\n\n" + line
+		return shown + offerLineBreak + line
 	}
 	return steplessText(answer)
 }
@@ -744,7 +761,7 @@ func offerMarkerLine(text string) (lines []string, at int, summary string, ok bo
 	at, last, fenced := -1, -1, false
 	for i, line := range lines {
 		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+		if strings.HasPrefix(t, offerFenceBackticks) || strings.HasPrefix(t, offerFenceTildes) {
 			fenced = !fenced
 			last = i
 			continue
@@ -796,15 +813,6 @@ func offerSplit(text string) (head, line string, ok bool) {
 	return strings.TrimRightFunc(strings.Join(lines[:at], "\n"), unicode.IsSpace), strings.TrimSpace(lines[at]), true
 }
 
-// confirmMarkerOpen and confirmMarkerClose bound the confirm marker's line,
-// matched with case as the gateway's are; offerSummaryMax is the gateway's
-// confirmOfferSummaryMax.
-const (
-	confirmMarkerOpen  = "[confirm:"
-	confirmMarkerClose = "]"
-	offerSummaryMax    = 200
-)
-
 // stepLineOpen is how a step line opens, matched without regard to case as
 // nextStepLine is.
 const stepLineOpen = "[next:"
@@ -816,6 +824,9 @@ const stepLineOpen = "[next:"
 // in deltas can split a step line across two of them, and each piece stripped
 // on its own (visibleText) would let both halves through; and a whole one is
 // the answer's step only if nothing follows it, which the next piece decides.
+// Step lines are held too above a last line that may still become a confirm
+// marker (a prefix of "[confirm:", or a line opening with it whose brackets
+// are still open), since a marker ending the answer takes them off with it.
 // The cut moves back over any step lines directly above that line
 // (stepLinesAbove), and the tail never grows past heldStepTailMax: an open
 // line longer than that isn't held at all. The caller holds tail and puts it
@@ -841,6 +852,16 @@ func heldStepTail(text string) (string, string) {
 	if strings.HasPrefix(stepLineOpen, last) || (strings.HasPrefix(last, stepLineOpen) && bracketsOpen(last)) {
 		cut = stepLinesAbove(text, cut)
 		return text[:cut], text[cut:]
+	}
+	// A line that may still become a confirm marker keeps the step lines
+	// above it held: if it ends the answer as one, they come off with it set
+	// aside (visibleText), and if it doesn't, they're prose. Without step
+	// lines above, it goes out as text, as a whole marker does.
+	if open := strings.TrimLeftFunc(text[cut:], isPySpace); strings.HasPrefix(confirmMarkerOpen, open) ||
+		(strings.HasPrefix(open, confirmMarkerOpen) && bracketsOpen(open)) {
+		if above := stepLinesAbove(text, cut); above < cut {
+			return text[:above], text[above:]
+		}
 	}
 	return text, ""
 }
@@ -904,7 +925,7 @@ func stepShaped(line string) bool {
 // last line.
 func withNote(answer, note string) string {
 	if head, line, ok := offerSplit(answer); ok {
-		return withNote(head, note) + "\n\n" + line
+		return withNote(head, note) + offerLineBreak + line
 	}
 	shown := visibleText(answer)
 	if shown == answer {
@@ -916,6 +937,11 @@ func withNote(answer, note string) string {
 // visibleOr is visibleText, or answer as written when nothing else is left,
 // so an answer that is only a step line still publishes text.
 func visibleOr(answer string) string {
+	// An answer of step lines and a marker the gateway takes keeps them all:
+	// the marker alone would be no offer, and the step lost with it.
+	if head, _, ok := offerSplit(answer); ok && steplessText(head) == "" {
+		return answer
+	}
 	if shown := visibleText(answer); shown != "" {
 		return shown
 	}

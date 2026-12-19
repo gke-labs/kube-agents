@@ -480,6 +480,7 @@ func TestAStepThatReadsAsAFixedOptionReplyIsNoButton(t *testing.T) {
 // and the lines that stay prose are the shared cases' (chat_cases.json,
 // TestAnswerChatMatchesThePresenter) (#4429).
 func TestAnswerChatLeavesTheConfirmMarkerOut(t *testing.T) {
+	t.Parallel()
 	marker := "[confirm: upgrade seeded-c to 1.33.4]"
 	answer := "seeded-c is behind. It runs 1.32.9.\n\n" + marker
 	msg, ok := answerChat(answer)
@@ -514,6 +515,7 @@ func TestAnswerChatLeavesTheConfirmMarkerOut(t *testing.T) {
 
 // OfferMarker is the gateway's parseConfirmMarker, refusals included.
 func TestOfferMarker(t *testing.T) {
+	t.Parallel()
 	long := strings.Repeat("x", offerSummaryMax)
 	for in, want := range map[string]struct {
 		summary, rest string
@@ -553,12 +555,13 @@ func TestOfferMarker(t *testing.T) {
 // it taken off as they are at the end of any answer; one it refuses is prose,
 // so a step line above it isn't the answer's last line and stays.
 func TestVisibleTextSetsTheOfferAside(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]string{
 		"Up.\n[next: a]\n[confirm: b]":             "Up.\n\n[confirm: b]",
 		"Up.\n\n[next: a]\n\n  [confirm: b]  \n\n": "Up.\n\n[confirm: b]",
 		"Up.\n[next: a]\n[next: c]\n[confirm: b]":  "Up.\n\n[confirm: b]",
 		"Up.\n[confirm: b]":                        "Up.\n[confirm: b]",
-		"[next: a]\n[confirm: b]":                  "",
+		"[next: a]\n[confirm: b]":                  "[confirm: b]",
 		"Up.\n[next: a]\n[confirm: [b]]":           "Up.\n[next: a]\n[confirm: [b]]",
 		"Up.\n[confirm: b]\n[next: a]":             "Up.\n[confirm: b]",
 	} {
@@ -566,7 +569,7 @@ func TestVisibleTextSetsTheOfferAside(t *testing.T) {
 		if got != want {
 			t.Errorf("visibleText(%q) = %q, want %q", in, got, want)
 		}
-		if _, _, ok := OfferMarker(in); ok && got != "" {
+		if _, rest, ok := OfferMarker(in); ok && steplessText(rest) != "" {
 			if summary, rest, ok := OfferMarker(got); !ok || strings.Contains(rest, "[next:") || summary != "b" {
 				t.Errorf("visibleText(%q) = %q: OfferMarker gives %q, %q, %v; want the offer kept and no step line", in, got, summary, rest, ok)
 			}
@@ -580,6 +583,7 @@ func TestVisibleTextSetsTheOfferAside(t *testing.T) {
 // A note goes above a marker the gateway takes, which has to stay last, and
 // above any step line there; after one it refuses, as after any prose.
 func TestWithNoteKeepsTheOfferLast(t *testing.T) {
+	t.Parallel()
 	note := "\n\n(note)"
 	for in, want := range map[string]string{
 		"Up.\n\n[confirm: b]":            "Up.\n\n(note)\n\n[confirm: b]",
@@ -595,5 +599,31 @@ func TestWithNoteKeepsTheOfferLast(t *testing.T) {
 				t.Errorf("WithNote(%q) = %q lost the offer", in, got)
 			}
 		}
+	}
+}
+
+// A streamed piece that may still become a confirm marker keeps the step
+// lines above it held, so a marker that ends the answer takes them off with
+// it and progress never shows them; with no step line above, it goes out as
+// text, as a whole marker does.
+func TestHeldStepTailHoldsStepLinesAboveAnOpenMarker(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string][2]string{
+		"Up.\n[next: a]\n[confirm: ":       {"Up.\n", "[next: a]\n[confirm: "},
+		"Up.\n[next: a]\n[conf":            {"Up.\n", "[next: a]\n[conf"},
+		"Up.\n[next: a]\n\n  [confirm: do": {"Up.\n", "[next: a]\n\n  [confirm: do"},
+		"Up.\n[next: a]\n[confirm: do it]": {"Up.\n[next: a]\n[confirm: do it]", ""},
+		"Up.\n[confirm: ":                  {"Up.\n[confirm: ", ""},
+		"Up.\n[next: a]\n[CONFIRM: ":       {"Up.\n[next: a]\n[CONFIRM: ", ""},
+		"Up.\n[next: a]\n[confirm: a] b":   {"Up.\n[next: a]\n[confirm: a] b", ""},
+	} {
+		head, tail := HeldStepTail(in)
+		if head != want[0] || tail != want[1] {
+			t.Errorf("HeldStepTail(%q) = %q, %q; want %q, %q", in, head, tail, want[0], want[1])
+		}
+	}
+	// The released piece shows the marker, not the step line above it.
+	if got := VisibleText("[next: a]\n[confirm: do it]"); got != "[confirm: do it]" {
+		t.Errorf("VisibleText of a released step and marker = %q; want the marker alone", got)
 	}
 }
