@@ -260,6 +260,13 @@ def refuse_another_managed_repository(repo: str, args) -> None:
         return
     try:
         entries = gitops_workspace.get_managed_repo_entries()
+    except Exception as err:  # noqa: BLE001 - as an unreadable workload: not checked, not refused
+        log(
+            f"The managed list could not be read ({' '.join(str(err).split())}), so whether --repo "
+            f"is the repository {workload} is delivered from was not checked."
+        )
+        return
+    try:
         source_key = gitops_workspace.managed_repo_key(source, entries)
         target_key = gitops_workspace.managed_repo_key(repo, entries)
         if not source_key or not target_key or source_key == target_key:
@@ -269,15 +276,20 @@ def refuse_another_managed_repository(repo: str, args) -> None:
             if gitops_workspace.managed_repo_key(name, entries) == source_key
         ]
     except Exception as err:  # noqa: BLE001 - as an unreadable workload: not checked, not refused
+        # The kind of error only: its text may quote the annotation's value,
+        # which may carry a user and a token.
         log(
-            f"The managed list could not be read ({' '.join(str(err).split())}), so whether --repo "
+            f"The repositories could not be compared ({type(err).__name__}), so whether --repo "
             f"is the repository {workload} is delivered from was not checked."
         )
         return
-    source_name = named[0] if named else source
+    # Never the annotation's value as written: a Config Sync root may carry a
+    # user and a token in its URL, and this line goes to the log and the card.
+    shown = gitops_workspace.repository_display_name(source)
+    source_name = named[0] if named else shown
     raise vcs_client.VcsError(
         f"{NOT_THE_SOURCE_REPOSITORY}: {workload} is delivered from {source_name} (its "
-        f"{SOURCE_ANNOTATION} annotation names {source}), and --repo names {repo}, another managed "
+        f"{SOURCE_ANNOTATION} annotation names {shown}), and --repo names {repo}, another managed "
         f"repository of this install. A change for it that merges in {repo} never reaches it, so "
         f"nothing was prepared. The change belongs in {source_name}: do not open it on {repo} or "
         f"on any other repository. {vcs_client.STOP}",

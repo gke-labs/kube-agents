@@ -1577,6 +1577,43 @@ def managed_repo_key(repo: str, entries: list[dict[str, str]] | None = None) -> 
     return None
 
 
+#: What separates a URL's user and password from its host.
+USERINFO_SEPARATOR = "@"
+
+
+def repository_display_name(repo: object) -> str:
+    """`host/path` for a repository as a caller spelled it, to print: never the raw string.
+
+    A URL may carry a user and a token before its host, and a query after its
+    path; neither is printed. The reading is `repo_ref`'s, as
+    `gitops_preflight._display_name` prints a registered URL. A string
+    `repo_ref` refuses is printed on one line, from after its scheme and its
+    last `@`, and without a query or a fragment.
+    """
+    ref = repo_ref.try_parse(repo)
+    if ref is not None:
+        return str(ref)
+    text = str(repo or "").split(repo_ref.SCHEME_SEPARATOR, 1)[-1].rsplit(USERINFO_SEPARATOR, 1)[-1]
+    return " ".join(re.split(r"[?#]", text, maxsplit=1)[0].split())
+
+
+def managed_repo_display_name(repo: object, entries: list[dict[str, str]] | None = None) -> str:
+    """The managed list's own name of the repository `repo` names, else `repository_display_name`.
+
+    For a message about a repository a caller spelled: the name the list
+    gives it is the one the verbs accept and the one a reader knows, and it
+    never holds what the caller's spelling carried besides the name.
+    """
+    if entries is None:
+        entries = get_managed_repo_entries()
+    key = managed_repo_key(repo, entries)
+    if key is not None:
+        for name in _forge_repo_names(entries, MANAGED_REPOS_KEY, mounted_repo_entries(CONTEXT_REPOS_KEY)):
+            if managed_repo_key(name, entries) == key:
+                return name
+    return repository_display_name(repo)
+
+
 def get_context_repo_keys() -> list[str]:
     """The `context_repos` entries of every forge, as `host/path` keys."""
     return _repository_keys(get_context_repo_entries(), CONTEXT_REPOS_KEY)

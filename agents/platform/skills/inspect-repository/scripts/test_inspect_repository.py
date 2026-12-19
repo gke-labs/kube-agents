@@ -145,6 +145,17 @@ class CloneOfAManagedRepositoryThatCannotBeReadTest(unittest.TestCase):
         self.assertIn("do not open it on another repository", answer["error"])
         self.assertTrue(answer["error"].endswith(vcs_client.STOP), answer)
 
+    def test_a_user_and_a_token_in_the_repository_argument_are_printed_nowhere(self):
+        token = "ghp_s3cr3tT0ken"
+        err = io.StringIO()
+        argv = ["inspect_repository.py", "clone", "--repo", f"https://deploy:{token}@github.com/{REPO}.git", "--into", str(self.tmp_path / "copy")]
+        with patch.object(inspect_repository.sys, "argv", argv), contextlib.redirect_stderr(err), contextlib.redirect_stdout(err):
+            code = inspect_repository.main()
+        self.assertEqual(1, code)
+        self.assertTrue(json.loads(err.getvalue())["error"].startswith(f"REPO_UNREACHABLE: {REPO}: "), err.getvalue())
+        self.assertNotIn(token, err.getvalue())
+        self.assertNotIn("deploy", err.getvalue())
+
     def test_a_repository_that_is_not_managed_fails_as_it_did(self):
         code, answer = self.run_main("kubernetes-sigs/kustomize")
         self.assertEqual((1, {"error": "vcs snapshot failed", "code": "GIT_FAILED"}), (code, answer))

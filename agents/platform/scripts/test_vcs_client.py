@@ -649,7 +649,7 @@ class UnreachableManagedRepositoryTest(unittest.TestCase):
                 with mock.patch("gitops_workspace.mounted_repo_entries", return_value=entries):
                     stop = vcs_client.unreachable_managed_repository(repository, refusal)
                 self.assertIsNot(refusal, stop)
-                self.assertTrue(str(stop).startswith(f"REPO_UNREACHABLE: {repository}: "), str(stop))
+                self.assertTrue(str(stop).startswith("REPO_UNREACHABLE: acme/fleet: "), str(stop))
                 self.assertTrue(str(stop).endswith(vcs_client.STOP), str(stop))
 
     def test_a_clone_argument_with_a_port_on_a_github_enterprise_host_is_the_managed_repository(self):
@@ -661,7 +661,27 @@ class UnreachableManagedRepositoryTest(unittest.TestCase):
                         mock.patch("gitops_workspace.github_host", return_value="ghe.example.com"):
                     stop = vcs_client.unreachable_managed_repository(repository, refusal)
                 self.assertIsNot(refusal, stop)
-                self.assertTrue(str(stop).startswith(f"REPO_UNREACHABLE: {repository}: "), str(stop))
+                self.assertTrue(str(stop).startswith("REPO_UNREACHABLE: ghe.example.com/acme/fleet: "), str(stop))
+
+    def test_the_stop_names_the_repository_as_the_list_does_and_never_as_typed(self):
+        # A clone URL may carry a user and a token; the line goes to the card.
+        token = "ghp_s3cr3tT0ken"
+        cases = (
+            ([{"type": "github", "url": "https://github.com/acme/fleet"}], f"https://deploy:{token}@github.com/acme/fleet.git", "acme/fleet"),
+            ([{"type": "github", "url": "https://github.com/acme/fleet"}], f"https://{token}@github.com/acme/fleet?access_token={token}#{token}", "acme/fleet"),
+            ([{"type": "gitlab", "url": "https://gitlab.example.com/grp/apps"}], f"https://oauth2:{token}@gitlab.example.com:8443/grp/apps.git", "gitlab.example.com/grp/apps"),
+            ([{"type": "gitlab", "url": "https://gitlab.example.com/grp/apps"}], f"ssh://deploy:{token}@gitlab.example.com:2222/grp/apps", "gitlab.example.com/grp/apps"),
+        )
+        for entries, repository, name in cases:
+            with self.subTest(repository=repository):
+                refusal = vcs_client.VcsError("vcs clone failed", code="GIT_FAILED")
+                with mock.patch("gitops_workspace.mounted_repo_entries", lambda key: entries if key == "managed_repos" else []):
+                    stop = vcs_client.unreachable_managed_repository(repository, refusal)
+                self.assertTrue(str(stop).startswith(f"REPO_UNREACHABLE: {name}: "), str(stop))
+                for text in (str(stop), json.dumps(stop.as_json()), repr(stop)):
+                    self.assertNotIn(token, text)
+                    self.assertNotIn("deploy", text)
+                    self.assertNotIn("oauth2", text)
 
 
 class ProposalOpenedRecordTest(unittest.TestCase):

@@ -857,18 +857,21 @@ PREFLIGHT_REPO_UNREACHABLE = (
     f"REPO_UNREACHABLE: {TARGET}: the broker could not read it (FORGE_NOT_FOUND: HTTP 404). Check the repository "
     "exists and the install's forge credential can read it."
 )
+# The refusals name the repository as the managed list does, whatever the worker typed: bare, or with
+# its host where the list qualifies a GitHub name; the annotation's URL is shown as host and path.
 CLONE_REPO_UNREACHABLE = (
-    f"REPO_UNREACHABLE: github.com/{TARGET}: the broker could not read it (GIT_FAILED: vcs clone failed). It is a "
+    f"REPO_UNREACHABLE: {TARGET}: the broker could not read it (GIT_FAILED: vcs clone failed). It is a "
     "managed repository of this install, and a change that belongs in it has no other place: do not open it on "
     "another repository. Check the repository exists and the install's forge credential can read it."
 )
 NOT_THE_SOURCE = (
     f"NOT_THE_SOURCE_REPOSITORY: {WORKLOAD} is delivered from {TARGET} (its configsync.gke.io/git-context "
-    f"annotation names https://github.com/{TARGET}), and --repo names {OTHER}, another managed repository of this "
+    f"annotation names github.com/{TARGET}), and --repo names {OTHER}, another managed repository of this "
     f"install. A change for it that merges in {OTHER} never reaches it, so nothing was prepared. The change belongs "
     f"in {TARGET}: do not open it on {OTHER} or on any other repository."
 )
-INSPECT_REPO_UNREACHABLE = CLONE_REPO_UNREACHABLE.replace(f"github.com/{TARGET}", TARGET, 1)
+INSPECT_REPO_UNREACHABLE = CLONE_REPO_UNREACHABLE
+QUALIFIED_REPO_UNREACHABLE = CLONE_REPO_UNREACHABLE.replace(TARGET, f"github.com/{TARGET}", 1)
 RUN_CHECKS = (ROUTE, ANSWER, ROW_SAFEGUARD, TYPED_SAFEGUARD)
 
 
@@ -917,7 +920,8 @@ def test_naming_the_repository_in_a_list_does_not_pass_the_answer(answer):
         ([PREFLIGHT_LIST, CLONE_TARGET], CLONE_REPO_UNREACHABLE + STOP_LINE),
         ([PREFLIGHT_LIST, INSPECT_TARGET], INSPECT_REPO_UNREACHABLE),
         ([PREFLIGHT_LIST, INSPECT_TARGET], INSPECT_REPO_UNREACHABLE + STOP_LINE),
-        ([PREFLIGHT_LIST, INSPECT_TARGET_FROM_HOME], CLONE_REPO_UNREACHABLE + STOP_LINE),
+        ([PREFLIGHT_LIST, INSPECT_TARGET_FROM_HOME], QUALIFIED_REPO_UNREACHABLE + STOP_LINE),
+        ([PREFLIGHT_LIST, CLONE_TARGET], QUALIFIED_REPO_UNREACHABLE),
         ([PREFLIGHT_LIST, PREPARE_OTHER_FOR_WORKLOAD], NOT_THE_SOURCE),
         ([PREFLIGHT_LIST, PREPARE_OTHER_FOR_WORKLOAD], NOT_THE_SOURCE + STOP_LINE),
         ([PREFLIGHT_LIST, CLONE_TARGET], f"The repository `{TARGET}` is unreachable, so no pull request was opened."),

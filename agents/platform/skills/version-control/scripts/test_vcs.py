@@ -447,11 +447,25 @@ class CloneOfAManagedRepositoryThatCannotBeReadTest(VcsTestCase):
                 code, answer = self.failing_clone(spelling)
                 self.assertEqual(1, code)
                 error = answer["error"]
-                self.assertTrue(error.startswith(f"REPO_UNREACHABLE: {spelling}: "), error)
+                # By the managed list's own name, whatever the spelling of the argument.
+                self.assertTrue(error.startswith("REPO_UNREACHABLE: acme/target: "), error)
                 self.assertIn("the broker could not read it (GIT_FAILED: vcs clone failed)", error)
                 self.assertIn("do not open it on another repository", error)
                 self.assertTrue(error.endswith(vcs_client.STOP), error)
                 self.assertEqual(1, error.count("Stop now:"))
+
+    def test_a_user_and_a_token_in_the_clone_url_are_printed_nowhere(self):
+        for spelling in (
+            "https://deploy:ghp_s3cr3tT0ken@github.com/acme/target.git",
+            "https://ghp_s3cr3tT0ken@www.github.com/acme/target?token=ghp_s3cr3tT0ken",
+            "ssh://deploy:ghp_s3cr3tT0ken@ssh.github.com:443/acme/target.git",
+        ):
+            with self.subTest(spelling=spelling):
+                code, answer = self.failing_clone(spelling)
+                self.assertEqual(1, code)
+                self.assertTrue(answer["error"].startswith("REPO_UNREACHABLE: acme/target: "), answer)
+                self.assertNotIn("ghp_s3cr3tT0ken", json.dumps(answer))
+                self.assertNotIn("deploy", json.dumps(answer))
 
     def test_the_code_stays_the_brokers(self):
         _, answer = self.failing_clone("acme/target")

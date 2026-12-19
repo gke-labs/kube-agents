@@ -224,12 +224,15 @@ def unreachable_managed_repository(repository: str, refusal: VcsError) -> VcsErr
     try:
         entries = gitops_workspace.mounted_repo_entries(gitops_workspace.MANAGED_REPOS_KEY)
         managed = gitops_workspace.managed_repo_key(repository, entries)
+        # The list's own name, never the argument as typed: a clone URL may
+        # carry a user and a token, and this line goes to the card.
+        name = gitops_workspace.managed_repo_display_name(repository, entries)
     except Exception:  # noqa: BLE001 - the refusal is the news; a failed lookup must not replace it
         return refusal
     if managed is None:
         return refusal
     return VcsError(
-        f"REPO_UNREACHABLE: {repository}: the broker could not read it ({refusal.code}: {refusal}). "
+        f"REPO_UNREACHABLE: {name}: the broker could not read it ({refusal.code}: {refusal}). "
         "It is a managed repository of this install, and a change that belongs in it has no "
         "other place: do not open it on another repository. Check the repository exists and "
         f"the install's forge credential can read it. {STOP}",

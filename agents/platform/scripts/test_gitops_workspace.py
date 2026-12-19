@@ -1363,6 +1363,34 @@ class TestManagedRepoKey(unittest.TestCase):
                     with self.subTest(kind=kind, host=host, form=form):
                         self.assertIsNone(gitops_workspace.managed_repo_key(form.format(**fields), entries))
 
+    def test_the_name_to_print_is_the_lists_own_and_never_the_spelling_as_typed(self):
+        token = "ghp_s3cr3tT0ken"
+        for kind, host, path, github_host, other in self.FORGES:
+            entries = [other, {"type": kind, "url": f"https://{host}/{path}"}]
+            fields = {"host": f"deploy:{token}@{host}", "path": path, "HOST": f"{token}@{host.upper()}", "PATH": path.upper()}
+            with patch.object(gitops_workspace, "github_host", return_value=github_host or "github.com"), \
+                    patch.object(gitops_workspace, "mounted_repo_entries", return_value=[]):
+                names = gitops_workspace._forge_repo_names(entries, gitops_workspace.MANAGED_REPOS_KEY)
+                for form in ("https://{host}/{path}.git", "ssh://{host}:2222/{path}", "https://{HOST}/{path}?token=" + token + "#" + token):
+                    with self.subTest(kind=kind, host=host, form=form):
+                        shown = gitops_workspace.managed_repo_display_name(form.format(**fields), entries)
+                        self.assertIn(shown, names)
+                        self.assertNotIn(token, shown)
+
+    def test_a_repository_the_list_does_not_hold_is_printed_as_host_and_path(self):
+        token = "ghp_s3cr3tT0ken"
+        for spelling, shown in (
+            (f"https://deploy:{token}@example.com:8443/acme/other.git?token={token}#{token}", "example.com/acme/other"),
+            (f"git@example.com:acme/other.git", "example.com/acme/other"),
+            (f"https://{token}@example.com/bad segment/x?token={token}", "example.com/bad segment/x"),
+            (f"{token}@example.com/a b", "example.com/a b"),
+            ("acme/other", "acme/other"),
+            ("", ""), (None, ""),
+        ):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(shown, gitops_workspace.repository_display_name(spelling))
+                self.assertEqual(shown, gitops_workspace.managed_repo_display_name(spelling, self.ENTRIES))
+
     def test_a_bare_path_is_a_github_com_repository_and_no_other(self):
         for kind, host, path, github_host, other in self.FORGES:
             entries = [{"type": kind, "url": f"https://{host}/{path}"}]

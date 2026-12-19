@@ -2348,6 +2348,49 @@ class PrepareForAWorkloadOfAnotherManagedRepositoryTest(unittest.TestCase):
                     self.assertEqual("NOT_THE_SOURCE_REPOSITORY", caught.exception.code)
                     self.assertEqual([], self.broker.calls)
 
+    def test_a_user_and_a_token_in_the_annotation_are_printed_nowhere(self):
+        token = "ghp_s3cr3tT0ken"
+        for source in (
+            f"https://deploy:{token}@github.com/acme/target.git",
+            f"https://{token}@www.github.com/acme/target?access_token={token}",
+            f"ssh://deploy:{token}@ssh.github.com:443/acme/target.git",
+        ):
+            with self.subTest(source=source):
+                self.kubectl_answer = self.live_object({"repo": source})
+                stdout, stderr = io.StringIO(), io.StringIO()
+                argv = [
+                    "submit_suggestion.py", "prepare", "--branch", "platform-agent/add-pdb",
+                    "--repo", "gitlab.com/acme/infra", "--workload", self.WORKLOAD,
+                ]
+                # Through main(), which prints the refusal and its JSON to the log.
+                with mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr), \
+                        mock.patch("sys.argv", argv), self.assertRaises(SystemExit) as exited:
+                    submit_suggestion.main()
+                self.assertEqual(1, exited.exception.code)
+                # The fixture collects log(); nothing else may print it either.
+                printed = "\n".join(self.logged) + stdout.getvalue() + stderr.getvalue()
+                self.logged.clear()
+                self.assertIn("NOT_THE_SOURCE_REPOSITORY: ", printed)
+                self.assertIn("is delivered from acme/target (its configsync.gke.io/git-context annotation names ", printed)
+                self.assertNotIn(token, printed)
+                self.assertNotIn("deploy", printed)
+                with self.assertRaises(vcs_client.VcsError) as caught:
+                    self.prepare_for("gitlab.com/acme/infra")
+                for text in (str(caught.exception), json.dumps(caught.exception.as_json())):
+                    self.assertNotIn(token, text)
+
+    def test_a_failed_comparison_does_not_print_the_annotation(self):
+        token = "ghp_s3cr3tT0ken"
+        source = f"https://deploy:{token}@github.com/acme/target.git"
+        self.kubectl_answer = self.live_object({"repo": source})
+        # An error whose text quotes what it was given, as `repo_ref.RepoRefError` does.
+        with mock.patch.object(
+            submit_suggestion.gitops_workspace, "managed_repo_key", side_effect=ValueError(f"unparseable: {source!r}")
+        ):
+            self.prepare_for("gitlab.com/acme/infra")
+        self.assertTrue(any(self.WORKLOAD in line and "was not checked" in line for line in self.logged), self.logged)
+        self.assertNotIn(token, "\n".join(self.logged))
+
     def test_the_refusal_stands_in_either_direction(self):
         self.kubectl_answer = self.live_object({"repo": "https://gitlab.com/acme/infra.git"})
         with self.assertRaises(vcs_client.VcsError) as caught:
