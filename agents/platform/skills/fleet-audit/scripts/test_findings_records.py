@@ -10,6 +10,9 @@ import argparse
 import contextlib
 import io
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,6 +25,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 import audit_report  # noqa: E402
 
 AUDIT = "compliance-audit"
+
+# The worker image's settle command isn't on a test machine: the tests seal
+# through a stand-in. `cat` leaves every text as it is, as the scrub leaves a
+# clean record; the settle tests below put other stand-ins, and the real
+# command where Go can build it, in its place.
+_SETTLE_COMMAND = audit_report.SETTLE_COMMAND
+
+
+def setUpModule():
+    audit_report.SETTLE_COMMAND = shutil.which("cat")
+
+
+def tearDownModule():
+    audit_report.SETTLE_COMMAND = _SETTLE_COMMAND
 
 
 def scope(name, checks=None):
@@ -531,3 +548,130 @@ class RecordsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SealSettleTest(unittest.TestCase):
+    """The seal covers the text the answer scrub leaves unchanged (#9847)."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.addCleanup(setattr, audit_report, "SETTLE_COMMAND", audit_report.SETTLE_COMMAND)
+
+    def stand_in(self, body):
+        path = self.dir / "settle"
+        path.write_text("#!" + sys.executable + "\nimport sys\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+        audit_report.SETTLE_COMMAND = str(path)
+
+    def record(self):
+        rec = audit_report.empty_record(AUDIT)
+        rec["clusters"] = [scope("acme/us-central1/c0")]
+        return rec
+
+    def parsed(self, line):
+        body, why = audit_report.parse_record("the child said:\n" + line, AUDIT)
+        self.assertIsNotNone(body, why)
+        return body
+
+    def test_a_record_the_scrub_leaves_alone_seals_as_it_is(self):
+        rec = self.record()
+        line = audit_report.seal_record(rec)
+        self.assertEqual(json.loads(line[len(audit_report.RECORD_PREFIX):])["clusters"], rec["clusters"])
+        self.parsed(line)
+
+    def test_the_seal_covers_the_settled_text(self):
+        # A stand-in that changes the text once and then leaves it alone, as
+        # the scrub settles: the seal covers its output.
+        self.stand_in('sys.stdout.write(sys.stdin.read().replace("acme-prod", "acme-test"))\n')
+        body = self.parsed(audit_report.seal_record(self.record()))
+        self.assertEqual(body["clusters"][0]["project"], "acme-test")
+
+    def test_a_record_that_does_not_settle_seals_its_cluster_as_skipped(self):
+        for name, body in {
+            # Each leaves the sealed line itself alone, so only the check it
+            # names can refuse the record.
+            "the command says it did not settle": "sys.stdout.write(sys.stdin.read())\nsys.exit(3)\n",
+            "the settled text is not JSON": (
+                "text = sys.stdin.read()\n"
+                f"sys.stdout.write(text if text.startswith({audit_report.RECORD_PREFIX!r}) else 'not json')\n"
+            ),
+            "the settled text is not a findings record": (
+                "text = sys.stdin.read()\n"
+                f"sys.stdout.write(text if text.startswith({audit_report.RECORD_PREFIX!r}) else "
+                "'{\"kind\":\"other\"}')\n"
+            ),
+        }.items():
+            with self.subTest(name):
+                self.stand_in(body)
+                rec = self.parsed(audit_report.seal_record(self.record()))
+                self.assertEqual(rec["clusters"], [])
+                self.assertEqual(
+                    rec["skipped"], [{"cluster": "acme/us-central1/c0", "reason": audit_report.SEAL_UNSETTLED_REASON}]
+                )
+
+    def test_with_no_settle_command_the_cluster_is_sealed_as_skipped(self):
+        # It ships in the same image as this script, so this shouldn't happen;
+        # if it does, the seal fails closed and says so.
+        audit_report.SETTLE_COMMAND = str(self.dir / "absent")
+        rec = self.parsed(audit_report.seal_record(self.record()))
+        self.assertEqual(rec["clusters"], [])
+        self.assertEqual(rec["skipped"][0]["reason"], audit_report.SEAL_UNSETTLED_REASON)
+
+    def test_a_sealed_line_that_a_second_pass_would_change_is_not_sealed(self):
+        # The first call settles the record; the check over the whole sealed
+        # line then sees a change, so the line is not used.
+        self.stand_in(
+            "import os\n"
+            "text = sys.stdin.read()\n"
+            f"marker = {str(self.dir / 'seen')!r}\n"
+            "if os.path.exists(marker):\n"
+            "    text = text.replace('kind', 'kinds')\n"
+            "open(marker, 'w').close()\n"
+            "sys.stdout.write(text)\n"
+        )
+        rec = self.parsed(audit_report.seal_record(self.record()))
+        self.assertEqual(rec["clusters"], [])
+
+    def test_the_skipped_reason_names_no_content(self):
+        self.assertNotIn("{", audit_report.SEAL_UNSETTLED_REASON)
+        self.assertLessEqual(len(audit_report.SEAL_UNSETTLED_REASON), audit_report.RECORD_REASON_CHARS)
+
+
+@unittest.skipUnless(shutil.which("go"), "Go builds the real settle command")
+class SealWithTheSettleCommandTest(unittest.TestCase):
+    """The real command: a value the scrub masks, in a field other than an
+    excerpt, seals to a line the scrub then leaves unchanged."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = Path(tempfile.mkdtemp())
+        repo = Path(__file__).resolve().parents[5]
+        cls.command = cls.dir / "answerscrub-settle"
+        built = subprocess.run(
+            ["go", "build", "-o", str(cls.command), "./cmd/answerscrub-settle"],
+            cwd=repo / "a2a", capture_output=True, text=True, check=False, env={**os.environ, "CGO_ENABLED": "0"},
+        )
+        if built.returncode != 0:
+            raise unittest.SkipTest("the settle command did not build: " + built.stderr[-300:])
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def setUp(self):
+        self.addCleanup(setattr, audit_report, "SETTLE_COMMAND", audit_report.SETTLE_COMMAND)
+        audit_report.SETTLE_COMMAND = str(self.command)
+
+    def test_a_record_with_a_masked_value_outside_its_excerpts_seals_stable(self):
+        rec = audit_report.empty_record(AUDIT)
+        entry = scope("acme/us-central1/c0")
+        entry["checks_run"][0]["command"] += " --token=Zq81mXv0Lw2Rt7Yp"
+        rec["clusters"] = [entry]
+        line = audit_report.seal_record(rec)
+        self.assertNotIn("Zq81mXv0Lw2Rt7Yp", line)
+        again = subprocess.run([str(self.command)], input=line.encode(), capture_output=True, check=True).stdout.decode()
+        self.assertEqual(again, line, "the scrub changes the sealed line")
+        body, why = audit_report.parse_record("the child said:\n" + line, AUDIT)
+        self.assertIsNotNone(body, why)
+        self.assertEqual([c["name"] for c in body["clusters"]], ["acme/us-central1/c0"])

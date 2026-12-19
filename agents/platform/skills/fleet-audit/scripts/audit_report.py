@@ -24317,10 +24317,72 @@ def add_record_item(record: dict, part: str, item: object) -> dict:
     return out
 
 
+# The answer scrub's settle command in the worker image (a2a/cmd/answerscrub-settle,
+# #9847). The executor's and the gateway's scrubs both run over a child's
+# result, so a record is sealed over the text they leave unchanged, or the
+# digest fails at the parent and the cluster reads as not inspected.
+SETTLE_COMMAND = "/usr/local/bin/answerscrub-settle"
+SETTLE_TIMEOUT_SECONDS = 30
+# The reason a cluster is sealed as skipped when its record can't be sealed
+# over the settled text. A fixed string: it names no content of the record.
+SEAL_UNSETTLED_REASON = "its findings record changes under the answer scrub, so it could not be sealed"
+
+
+def _settled(text: str) -> str | None:
+    """`text` as the answer scrub leaves it for good, or None when the settle
+    command is missing, fails or doesn't settle it: the caller then seals no
+    record of that text (fail closed)."""
+    try:
+        done = subprocess.run(  # noqa: S603 - a fixed absolute path, no shell
+            [SETTLE_COMMAND],
+            input=text.encode("utf-8"),
+            capture_output=True,
+            timeout=SETTLE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    try:
+        return done.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _settled_line(record: dict) -> str | None:
+    """The record sealed over the settled text, or None when it can't be: the
+    settled record must still be a findings record of the same audit, and the
+    sealed line, digest included, must come back from the scrub unchanged."""
+    settled = _settled(_record_canonical(record))
+    if settled is None:
+        return None
+    try:
+        body = json.loads(settled)
+    except (ValueError, RecursionError):
+        return None
+    if _record_shape_problem(body, record.get("audit")):
+        return None
+    line = RECORD_PREFIX + _record_canonical({**body, "digest": _record_digest(body)})
+    if _settled(line) != line:
+        return None
+    return line
+
+
 def seal_record(record: dict) -> str:
-    """The record as one line to print as the child's result."""
-    body = {**record, "digest": _record_digest(record)}
-    line = RECORD_PREFIX + _record_canonical(body)
+    """The record as one line to print as the child's result, sealed over the
+    text the answer scrub leaves unchanged (#9847). When it can't be, the line
+    carries the same cluster as skipped, with SEAL_UNSETTLED_REASON, so the
+    report shows the cluster as skipped and why."""
+    line = _settled_line(record)
+    if line is None:
+        skipped = empty_record(record["audit"])
+        skipped["skipped"] = [{"cluster": name, "reason": SEAL_UNSETTLED_REASON} for name in _record_clusters(record)]
+        # The skipped record holds only the audit id, the cluster names and the
+        # fixed reason. Sealed over the settled text where the command answers;
+        # where it doesn't (a missing command), sealed as it is: the parent's
+        # digest check still holds it, and the cluster shows as skipped and why.
+        line = _settled_line(skipped) or RECORD_PREFIX + _record_canonical({**skipped, "digest": _record_digest(skipped)})
     size = len(line.encode("utf-8"))
     if size > RECORD_MAX_BYTES:
         raise ValidationError(
