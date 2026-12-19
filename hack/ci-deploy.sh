@@ -3908,6 +3908,13 @@ readonly CONNECTIVITY_PF_LOG=/tmp/pf-inject.log
 readonly CONNECTIVITY_POLL_SECONDS=5
 # How long an attempt waits for its tunnel to come up.
 readonly CONNECTIVITY_PF_READY_SECONDS="${CONNECTIVITY_PF_READY_SECONDS:-30}"
+# Whether something accepts a TCP connection on 127.0.0.1:$1, through bash's
+# own /dev/tcp (as the web console gate does). Nothing in the job installs
+# `nc`, and a probe that needs it never passes: every attempt of #10263's
+# smoke run timed out with the port-forward printing "Forwarding from".
+tcp_port_open() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
 
 # On cold autoscaling pools the API-server tunnel behind `kubectl port-forward`
 # drops mid-request ("error: lost connection to pod" with the gateway pod
@@ -3979,7 +3986,7 @@ for ((attempt = 1; attempt <= CONNECTIVITY_ATTEMPTS; attempt++)); do
     # token, so the address is explicit everywhere.
     if kill -0 "${PF_PID}" 2>/dev/null \
       && grep -qF "Forwarding from 127.0.0.1:${CONNECTIVITY_LOCAL_PORT} " <<<"$(tail -n +"$((PF_LOG_FROM + 1))" "${CONNECTIVITY_PF_LOG}")" \
-      && nc -z 127.0.0.1 "${CONNECTIVITY_LOCAL_PORT}" 2>/dev/null; then
+      && tcp_port_open "${CONNECTIVITY_LOCAL_PORT}"; then
       PF_UP="true"
       break
     fi

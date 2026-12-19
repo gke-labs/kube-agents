@@ -9,14 +9,18 @@ retries with a FRESH tunnel per attempt, bounds the turn with a deadline, and
 only hard-fails after every attempt has spoken.
 
 Like scripts/test_ci_eval_trap.py, this lifts the real section out of the real
-file and runs it under bash with stubbed kubectl, nc, the port-forward helper
-and the ping, so it fails if the retry loop is removed, if the tunnel stops
-being respawned per attempt, or if the ping loses its deadline.
+file and runs it under bash with stubbed kubectl, the port-forward helper and
+the ping, so it fails if the retry loop is removed, if the tunnel stops being
+respawned per attempt, or if the ping loses its deadline. The helper stub
+opens a real listening socket on the test's own port, so the section's TCP
+probe is the production one; an `nc` on PATH that always fails proves the
+probe doesn't lean on a tool the CI image lacks.
 """
 
 import os
 import pathlib
 import re
+import socket
 import stat
 import subprocess
 import tempfile
@@ -67,22 +71,43 @@ esac
 exit "${KUBECTL_EXIT:-0}"
 """
 
-# The port-forward helper: logs its call, marks the tunnel up for the nc stub,
-# and holds like the real one until the section kills it.
+# The port-forward helper: logs its call and holds like the real one until the
+# section kills it. Brought up, it becomes a real listener on 127.0.0.1 at the
+# local port it was given ($2) and only then prints kubectl's line, so the
+# section's own TCP probe sees this attempt's tunnel and nothing earlier.
 GPF_STUB = """#!/usr/bin/env bash
 echo "$@" >> "${STUB_LOG}/gpf.args"
 if [ -n "${GPF_IPV6_ONLY:-}" ]; then
-  echo "Forwarding from [::1]:28099 -> 8099"
-  touch "${STUB_LOG}/pf-up"
+  echo "Forwarding from [::1]:$2 -> $1"
   exec sleep 60
 fi
 if [ -n "${GPF_DIES:-}" ]; then
-  echo "error: unable to listen on port 28099: address already in use"
+  echo "error: unable to listen on port $2: address already in use"
   exit 1
 fi
-echo "Forwarding from 127.0.0.1:28099 -> 8099"
-touch "${STUB_LOG}/pf-up"
-exec sleep 60
+if [ -n "${GPF_SILENT:-}" ]; then
+  exec sleep 60
+fi
+exec python3 "${STUB_LOG}/listener.py" "$2" "$1"
+"""
+# A tunnel stand-in: binds 127.0.0.1:PORT, says so the way kubectl does, then
+# accepts and drops connections until killed (or a minute passes, so a test
+# that dies early leaves no listener behind).
+LISTENER = """import socket, sys, time
+port, remote = int(sys.argv[1]), sys.argv[2]
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(16)
+s.settimeout(0.5)
+print(f"Forwarding from 127.0.0.1:{port} -> {remote}", flush=True)
+end = time.monotonic() + 60
+while time.monotonic() < end:
+    try:
+        conn, _ = s.accept()
+        conn.close()
+    except socket.timeout:
+        pass
 """
 # The ping: logs its arguments and whether the token came by environment,
 # then succeeds from attempt PING_SUCCEED_ON on, failing the way a dropped
@@ -101,20 +126,39 @@ print("inject failed: connection refused", file=sys.stderr)
 sys.exit(1)
 """
 
-# The section kills the tunnel as soon as the ping returns, so an nc that answers
-# at once lets the kill land before the kubectl stub has logged its call. Like
-# the real `nc -z`, this one reports the port open only once the tunnel is up:
-# the marker the kubectl stub leaves, taken so the next attempt waits for its own.
+# The CI image has no `nc` (#10263): the job's apt step adds jq, procps and
+# gettext-base only. An `nc` that logs its call and reports every port closed
+# fails any section whose probe still runs it.
 NC_STUB = """#!/usr/bin/env bash
-for _ in $(seq 1 50); do
-  if [ -e "${STUB_LOG}/pf-up" ]; then
-    rm -f "${STUB_LOG}/pf-up"
-    exit 0
-  fi
-  sleep 0.01
-done
+echo "$@" >> "${STUB_LOG}/nc.args"
 exit 1
 """
+LOCAL_PORT_LINE = "readonly CONNECTIVITY_LOCAL_PORT=28099"
+
+
+def no_nc_path(stubs: pathlib.Path) -> str:
+    """A PATH with the stubs and every tool on this one except nc and its kin,
+    linked into one directory, for a run on a host without netcat."""
+    farm = stubs.parent / "path-without-nc"
+    farm.mkdir()
+    for directory in os.environ["PATH"].split(os.pathsep):
+        if not directory or not os.path.isdir(directory):
+            continue
+        for entry in os.scandir(directory):
+            name = entry.name
+            if name in ("nc", "ncat", "netcat") or name.startswith(("nc.", "netcat.")):
+                continue
+            link = farm / name
+            if not link.exists() and os.access(entry.path, os.X_OK):
+                link.symlink_to(entry.path)
+    return f"{stubs}{os.pathsep}{farm}"
+
+
+def free_port() -> int:
+    """A port nothing on 127.0.0.1 is listening on, for this run's tunnel."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 def connectivity_section() -> str:
@@ -220,15 +264,30 @@ def gateway_retry_knobs() -> str:
     return "\n".join(knobs)
 
 
-def run_check(succeed_on: int, env_overrides: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess, pathlib.Path]:
-    """Run the lifted section with the ping succeeding on attempt N."""
+def run_check(
+    succeed_on: int,
+    env_overrides: dict[str, str] | None = None,
+    port: int | None = None,
+    with_nc: bool = True,
+) -> tuple[subprocess.CompletedProcess, pathlib.Path]:
+    """Run the lifted section with the ping succeeding on attempt N.
+
+    The section's fixed local port is swapped for `port` (a free one by
+    default) so parallel runs don't share a listener."""
+    port = free_port() if port is None else port
+    section = connectivity_section()
+    if section.count(LOCAL_PORT_LINE) != 1:  # pragma: no cover
+        raise AssertionError(f"{LOCAL_PORT_LINE!r} not found once in the section")
+    section = section.replace(LOCAL_PORT_LINE, f"readonly CONNECTIVITY_LOCAL_PORT={port}")
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="conncheck-"))
     stubs = tmp / "bin"
     stubs.mkdir()
     hack = tmp / "hack"
     hack.mkdir()
     write_stub(stubs, "kubectl", KUBECTL_STUB)
-    write_stub(stubs, "nc", NC_STUB)
+    if with_nc:
+        write_stub(stubs, "nc", NC_STUB)
+    (tmp / "listener.py").write_text(LISTENER, encoding="utf-8")
     write_stub(hack, "gateway-port-forward.sh", GPF_STUB)
     write_stub(hack, "ci-connectivity-ping.py", PING_STUB)
     script = "\n".join(
@@ -246,19 +305,19 @@ def run_check(succeed_on: int, env_overrides: dict[str, str] | None = None) -> t
             "deploy_exit() { dump_prow_artifacts_on_failure; }",
             gateway_retry_knobs(),
             gateway_replacement_helpers(),
-            connectivity_section(),
+            section,
             'echo "SECTION COMPLETED"',
         ]
     )
     env = dict(
         os.environ,
-        PATH=f"{stubs}:{os.environ['PATH']}",
+        PATH=f"{stubs}:{os.environ['PATH']}" if with_nc else no_nc_path(stubs),
         STUB_LOG=str(tmp),
         PING_SUCCEED_ON=str(succeed_on),
         **(env_overrides or {}),
     )
     result = subprocess.run(
-        ["bash", "-c", script], capture_output=True, text=True, check=False, env=env
+        ["bash", "-c", script], capture_output=True, text=True, check=False, env=env, timeout=300
     )
     return result, tmp
 
@@ -329,12 +388,13 @@ class ConnectivityRetryTest(unittest.TestCase):
     def test_the_ping_carries_a_deadline_and_the_token_by_environment(self):
         """Without a deadline a half-dead tunnel hangs the job, not fails it;
         the inject token goes by environment, never on the command line."""
-        _, tmp = run_check(succeed_on=1)
+        port = free_port()
+        _, tmp = run_check(succeed_on=1, port=port)
         ping_args = (tmp / "ping.args").read_text(encoding="utf-8")
         self.assertIn("--deadline", ping_args)
         self.assertIn("token-env=yes", ping_args)
         self.assertNotIn("test-key", ping_args.replace("token-env=yes", ""))
-        self.assertIn("--base http://127.0.0.1:28099", ping_args)
+        self.assertIn(f"--base http://127.0.0.1:{port} ", ping_args)
 
     def test_the_deadline_outlasts_the_agents_and_the_gateways_rate_limit_waits(self):
         """The ping is one real agent turn. On a 429 that names no reset window
@@ -398,6 +458,48 @@ class ConnectivityRetryTest(unittest.TestCase):
         self.assertIn("connectivity attempt 1/5 failed: the inject door's port-forward did not come up", result.stdout)
         self.assertFalse((tmp / "ping.args").exists(), "the ping ran without a tunnel")
 
+
+    def test_the_probe_needs_no_nc(self):
+        """#10263: the CI image has no `nc`, so a probe through it never saw
+        the tunnel and every attempt timed out with kubectl forwarding. With
+        the tunnel up the check passes whether nc is missing or always fails,
+        and never runs it."""
+        result, tmp = run_check(succeed_on=1, with_nc=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("✓ The agent answered a turn through the inject door", result.stdout)
+        self.assertEqual(tunnels(tmp), 1)
+
+        result, tmp = run_check(succeed_on=1)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((tmp / "nc.args").exists(), "the section ran nc")
+
+    def test_a_port_that_answers_before_the_tunnel_is_up_does_not_count(self):
+        """Another listener on the local port answers the probe, but this
+        attempt's helper hasn't said it is forwarding (or has died): that
+        listener would get the token, so no turn goes."""
+        with socket.socket() as foreign:
+            foreign.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            foreign.bind(("127.0.0.1", 0))
+            foreign.listen(16)
+            port = foreign.getsockname()[1]
+            for knob in ("GPF_SILENT", "GPF_DIES"):
+                with self.subTest(knob):
+                    result, tmp = run_check(
+                        succeed_on=1,
+                        port=port,
+                        env_overrides={knob: "1", "CONNECTIVITY_PF_READY_SECONDS": "2"},
+                    )
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("connectivity attempt 1/5 failed: the inject door's port-forward did not come up", result.stdout)
+                    self.assertFalse((tmp / "ping.args").exists(), "the ping went to a listener that isn't the tunnel")
+                    self.assertEqual(tunnels(tmp), 5)
+
+    def test_a_helper_that_dies_ends_the_wait(self):
+        """A dead helper won't come up: the attempt ends at once rather than
+        sitting out the whole wait."""
+        result, _ = run_check(succeed_on=1, env_overrides={"GPF_DIES": "1", "CONNECTIVITY_PF_READY_SECONDS": "60"})
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout.count("the inject door's port-forward did not come up"), 5)
 
     def test_a_tunnel_not_on_127_0_0_1_sends_no_turn(self):
         """The token goes only to this attempt's forward on 127.0.0.1: a helper
