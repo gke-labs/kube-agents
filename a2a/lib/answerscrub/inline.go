@@ -994,17 +994,29 @@ func gluedKeyValueEnd(out string, bracket, end int) int {
 	}
 	j := skipBlanks(out, i+n)
 	v := j
+	firstJoiner := -1
 	for v < len(out) && !strings.ContainsRune(" \t\r\n\"'`:=\\", rune(out[v])) {
 		// A joiner ends the value only where a key and its separator follow
 		// it, so a value that holds a joiner is still taken whole.
-		if strings.ContainsRune(",;&", rune(out[v])) && keyAndSeparatorAt(out, v+1) {
-			break
+		if strings.ContainsRune(",;&", rune(out[v])) {
+			if keyAndSeparatorAt(out, v+1) {
+				break
+			}
+			if firstJoiner < 0 {
+				firstJoiner = v
+			}
 		}
 		v++
 	}
 	// A token cut short by a quote or a backslash may be part of another
-	// quoted value, whose quotes only the rules can pair: it is left alone.
+	// quoted value, whose quotes only the rules can pair, and one a
+	// separator follows is a key: neither is taken. Where the read went past
+	// a joiner to get there, the value up to that joiner is still taken, so
+	// reading on never masks less than stopping at the joiner would.
 	if v == j || (v < len(out) && strings.ContainsRune("\"'`\\", rune(out[v]))) || separatorLen(out[skipBlanks(out, v):]) > 0 {
+		if firstJoiner > j {
+			return firstJoiner
+		}
 		return end
 	}
 	return v
