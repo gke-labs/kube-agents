@@ -18049,6 +18049,17 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(self.posts, [])
         self.assertEqual(self.pool.starts, [])
 
+    def test_an_over_length_session_id_is_refused_with_the_length_bound_named(self):
+        # An id of accepted characters refused for its length is told the bound, not only the characters.
+        limit = session_kv_server.TRIAGE_GATE_SESSION_ID_MAX_CHARS
+        over_length = "k" * (limit + 1)
+        gate = self._gate(self._event(), session_id=over_length)
+        inject = self.client.post(f"/sessions/{over_length}/inject", json={"message": json.dumps(self._event())})
+        for resp in (gate, inject):
+            self.assertEqual(resp.status_code, 400)
+            self.assertIn(f"at most {limit} characters", resp.json()["detail"])
+        self.assertEqual(self.posts, [])
+
     def test_a_watcher_shaped_session_id_is_accepted(self):
         for session_id in (f"k8s-evt-{uuid.uuid4().hex[:8]}", "shared.session_1-a"):
             with self.subTest(session_id=session_id):

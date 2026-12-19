@@ -8990,7 +8990,10 @@ def _refuse_unshaped_session_id(session_id: str) -> None:
     if len(session_id) > TRIAGE_GATE_SESSION_ID_MAX_CHARS or not INJECT_SESSION_ID_RE.fullmatch(session_id):
         raise HTTPException(
             status_code=400,
-            detail="session_id must be letters, digits, '.', '_' or '-', starting with a letter or digit",
+            detail=(
+                "session_id must be letters, digits, '.', '_' or '-', "
+                f"starting with a letter or digit, and at most {TRIAGE_GATE_SESSION_ID_MAX_CHARS} characters"
+            ),
         )
 
 
