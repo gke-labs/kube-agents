@@ -41,7 +41,7 @@ from typing import Any
 import yaml
 from devops_bench.tasks.schema import Task as DevopsBenchTask
 
-from kube_agents_bench import board_seed, burst_reads, delegating_profile, idle_reply, inject_transport, option_click, planted_report, profile_hook, pushed_report, scope_exclude, scope_hold, session_cap, session_tools, stop_hook, templated_reply, worker_trajectory
+from kube_agents_bench import board_seed, burst_reads, delegating_profile, idle_reply, inject_transport, option_click, planted_report, pushed_report, scope_exclude, scope_hold, session_cap, session_tools, stop_hook, templated_reply, worker_trajectory
 from kube_agents_bench.lane import REQUESTED_KEY as _REQUESTED_KEY
 from kube_agents_bench.lane import LaneSafeguardsError as _LaneSafeguardsError
 from kube_agents_bench.lane import declared_pull_requests as _lane_declared_pull_requests
@@ -221,6 +221,8 @@ _CONJUNCTION_COMPOUND_TYPE = "all"
 # ``tool_called``'s success key.
 _CHECK_TYPE_KEY = "type"
 _ENTRY_CHECK_KEY = "check"
+# The task keys a prompt is read from, in order.
+_PROMPT_KEYS = ("prompt", "goal", "input")
 _TOOL_CALLED_REQUIRE_SUCCESS_KEY = "require_success"
 _TOOL_CALLED_TYPE = "tool_called"
 
@@ -710,20 +712,12 @@ def _checks_entry_success(spec: Any, entry: str) -> bool:
     return any(isinstance(item, dict) and _requires_entry_success(item.get(_ENTRY_CHECK_KEY), entry) for item in spec)
 
 
-# The task keys a prompt is read from, in order.
-_PROMPT_KEYS = ("prompt", "goal", "input")
-
-
 def _as_run(prompt: str) -> str:
-    """``prompt`` as the harness reads its directives: after a seed line
-    (``board_seed.without_directive``) and a profile directive
-    (``profile_hook.parse``), each when well formed."""
-    prompt = board_seed.without_directive(prompt)
-    try:
-        target = profile_hook.parse(prompt)
-    except ValueError:
-        return prompt
-    return prompt if target is None else target.prompt
+    """``prompt`` as the harness reads a templated-reply directive: after a
+    leading seed line (``board_seed.without_directive``). A profile directive
+    needs no step here: ``profile_hook.parse`` refuses any directive after it,
+    so such a prompt never runs as a templated reply."""
+    return board_seed.without_directive(prompt)
 
 
 def load_case(task_yaml: str | Path) -> CaseSpec:
