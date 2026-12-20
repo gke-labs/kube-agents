@@ -9241,6 +9241,15 @@ Mutation(
         "principal's name and inbox prefix",
     ),
     Mutation(
+        "A3-revocation-fallback-keeps-the-old-user",
+        "a2a/sessionrevoke/server.go",
+        ('const BusUser = "broker"', 'const BusUser = "session-revocations"'),
+        "test_A3_the_broker_carries_its_identitys_user_and_the_exec_tier_does_not",
+        "leave the revocation process's fallback inbox owner on the user the "
+        "bus no longer issues, so a broker started without A2A_BUS_USER takes "
+        "an inbox prefix its grant does not cover",
+    ),
+    Mutation(
         "A3-session-writes-its-own-supervisor-subject",
         "a2a/authcallout/session.go",
         ('\t\tPublish: []string{\n\t\t\tlib.TaskEventsSubject(addressee, task),\n\t\t},',
