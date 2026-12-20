@@ -428,9 +428,14 @@ ROLE_CONTEXT = "context"
 ROLE_PROJECT = "project"
 ROLE_UNREGISTERED = "unregistered"
 
-# The roles that `_practice_rules` holds its `snapshot` read to. The
-# dispatcher holds the verbs that it serves to the managed list.
+# The roles that `_practice_rules` and `declared_intent_record` hold their
+# `snapshot` read to. The dispatcher holds the verbs that the first serves
+# to the managed list, and the second asks `_require_managed` first.
 MANAGED_READ_ROLES = frozenset({ROLE_MANAGED})
+
+# The codes of the two refusals that a held `snapshot` answers for the role
+# that it reads (`_repository_lists_unavailable`, `_repository_not_managed`).
+HELD_ROLE_REFUSAL_CODES = frozenset({"REPOSITORY_LISTS_UNAVAILABLE", "REPOSITORY_NOT_MANAGED"})
 
 # An empty `credential.helper` in the per-invocation config layer clears every
 # helper git read before it, the URL-scoped ones of the global file included.
@@ -2147,8 +2152,9 @@ class VcsBroker:
 
         With `held_to`, a set of repository roles, the role that is read here
         is held to that set (`_snapshot_git`). The dispatcher hands the roles
-        that it admits the caller for, and `_practice_rules` hands
-        `MANAGED_READ_ROLES`. A read outside the host table presents no
+        that it admits the caller for, and `_practice_rules` and
+        `declared_intent_record` hand `MANAGED_READ_ROLES`. A read outside
+        the host table presents no
         credential, as an unregistered repository does: a set that holds the
         unregistered role serves it, and each other set refuses it as a
         repository that is not managed.
@@ -2320,7 +2326,14 @@ class VcsBroker:
         # The role before any read: a repository the install does not manage
         # is refused here, not after a clone of it.
         self._require_managed(repository)
-        answer = self.snapshot({"repository": repository})
+        try:
+            answer = self.snapshot({"repository": repository}, held_to=MANAGED_READ_ROLES)
+        except WorkspaceError as exc:
+            if exc.fields.get("code") not in HELD_ROLE_REFUSAL_CODES:
+                raise
+            # The verb's refusal for the role: no answer, and the refusal
+            # below, which also holds an answer of another role.
+            answer = {}
         # Asked again of the answer: the role `snapshot` chose its credential by.
         if answer.get("role") != ROLE_MANAGED:
             raise WorkspaceError(

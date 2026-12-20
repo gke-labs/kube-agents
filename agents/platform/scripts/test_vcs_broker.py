@@ -6997,9 +6997,9 @@ class DeclaredIntentRecordTest(unittest.TestCase):
         seen = []
         original = broker.snapshot
 
-        def recording(payload):
+        def recording(payload, held_to=None):
             seen.append(payload.get("paths"))
-            return original(payload)
+            return original(payload, held_to=held_to)
 
         broker.snapshot = recording
         return seen
@@ -7134,6 +7134,38 @@ class DeclaredIntentRecordTest(unittest.TestCase):
                 self.managed_broker(role).declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
             self.assertEqual((403, "DECLARED_INTENT_NOT_MANAGED"), (caught.exception.status, caught.exception.fields.get("code")))
         self.assertEqual([], list(self.scratch.iterdir()))
+
+    def test_the_read_is_one_snapshot_held_to_the_managed_role(self):
+        # The set of the read holds only the managed role, and a managed
+        # repository gets its record.
+        broker = self.managed_broker()
+        with mock.patch.object(broker, "snapshot", wraps=broker.snapshot) as snap:
+            record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        snap.assert_called_once_with({"repository": self.REPOSITORY}, held_to=frozenset({"managed"}))
+        self.assertEqual([f"{self.REPOSITORY}@{self.tip}"], record["searched"])
+
+    def test_a_refusal_of_the_held_snapshot_for_the_role_is_the_refusal_of_an_unmanaged_repository(self):
+        # The two refusals that a held `snapshot` answers for the role that
+        # it reads become this function's own refusal, with its status, code
+        # and text. Another refusal of the verb passes as it is.
+        own = (
+            403,
+            "DECLARED_INTENT_NOT_MANAGED",
+            f"{self.REPOSITORY} is not a repository this install manages; its declared intent is not read",
+        )
+        for refusal, want in (
+            (vcs_broker._repository_not_managed(), own),
+            (vcs_broker._repository_lists_unavailable(), own),
+            (WorkspaceError("the clone failed", status=502, code="GIT_FAILED"), (502, "GIT_FAILED", "the clone failed")),
+        ):
+            with self.subTest(code=refusal.fields.get("code")):
+                broker = self.managed_broker()
+                with mock.patch.object(broker, "snapshot", side_effect=refusal):
+                    with self.assertRaises(WorkspaceError) as caught:
+                        broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+                exc = caught.exception
+                self.assertEqual(want, (exc.status, exc.fields.get("code"), str(exc)))
+                self.assertEqual([], list(self.scratch.iterdir()))
 
     def test_the_snapshots_ceilings_hold(self):
         broker = self.managed_broker()
