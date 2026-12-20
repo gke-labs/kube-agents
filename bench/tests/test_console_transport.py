@@ -350,7 +350,8 @@ class TestHarness:
         assert fake.posts == []
 
     @pytest.mark.parametrize("url,why", [("http://web-console.example.com:8080", "loopback"),
-                                         ("http://localhost:abc", "AGENT_CONSOLE_URL")])
+                                         ("http://localhost:abc", "AGENT_CONSOLE_URL"),
+                                         ("http://localhost:0", "port 0")])
     def test_a_bad_console_url_is_infrastructure(self, monkeypatch, url, why):
         monkeypatch.setenv("AGENT_CONSOLE_URL", url)
         result = harness._execute_console("hi")

@@ -4804,7 +4804,11 @@ def _execute_console(prompt: str) -> AgentResult:
         # A bad value is the lane's configuration, not the agent's failure.
         try:
             parsed = urllib.parse.urlsplit(url)
-            host, port = parsed.hostname, parsed.port or 80
+            host, port = parsed.hostname, parsed.port
+            if port == 0:
+                raise ValueError("port 0 names no listener")
+            if port is None:
+                port = 80
         except ValueError as exc:
             return _infra_failure(f"console: AGENT_CONSOLE_URL {url!r}: {exc}")
         if parsed.scheme != "http" or host not in ("localhost", "127.0.0.1", "::1"):
