@@ -1,0 +1,236 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The console transport (#10581), against a fake web console on loopback.
+
+The fake serves the four routes the transport reads, with the console's own
+request checks (the fixed marker header and a loopback Host on POSTs), so a
+transport that drops either is refused here as it would be by the console.
+"""
+from __future__ import annotations
+
+import http.server
+import json
+import re
+import threading
+from typing import Any
+
+import pytest
+
+from kube_agents_bench import console_transport as console
+from kube_agents_bench import harness
+
+
+class FakeConsole:
+    """A web console's HTTP door: door, one streamed turn, messages, transcript."""
+
+    def __init__(self) -> None:
+        self.door = console.DOOR_GATEWAY
+        self.events: list[tuple[str, Any]] = []
+        self.post_status = 200
+        self.post_error: dict[str, Any] | None = None
+        self.messages: list[dict[str, Any]] = []
+        self.transcript: list[dict[str, Any]] = []
+        self.posts: list[dict[str, Any]] = []
+        self.refused_posts = 0
+
+    def serve(self) -> tuple[http.server.ThreadingHTTPServer, int]:
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def _json(self, status: int, body: Any) -> None:
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self) -> None:
+                if self.path == "/api/status":
+                    self._json(200, {"door": fake.door} if fake.door else {})
+                elif re.fullmatch(r"/api/sessions/[^/]+/messages\?after=\d+", self.path):
+                    after = int(self.path.rsplit("=", 1)[1])
+                    self._json(200, {"messages": [m for m in fake.messages if m["id"] > after]})
+                elif re.fullmatch(r"/api/sessions/[^/]+/transcript", self.path):
+                    self._json(200, {"messages": fake.transcript})
+                else:
+                    self._json(404, {"error": "not_found", "detail": self.path})
+
+            def do_POST(self) -> None:
+                if (self.headers.get(console.CONSOLE_HEADER) != console.CONSOLE_HEADER_VALUE
+                        or not self.headers.get("Host", "").startswith("localhost:")):
+                    fake.refused_posts += 1
+                    self._json(403, {"error": "missing_console_header", "detail": "not from the page"})
+                    return
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fake.posts.append(body)
+                if fake.post_status != 200:
+                    self._json(fake.post_status, fake.post_error or {})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for name, data in fake.events:
+                    payload = data if isinstance(data, str) else json.dumps(data)
+                    self.wfile.write(f"event: {name}\ndata: {payload}\n\n".encode())
+                self.wfile.flush()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server, server.server_address[1]
+
+
+@pytest.fixture
+def fake():
+    f = FakeConsole()
+    server, port = f.serve()
+    f.port = port
+    yield f
+    server.shutdown()
+
+
+def _reply(text: str, reply_id: int = 10) -> tuple[str, dict[str, Any]]:
+    return (console.EVENT_REPLY, {"session_id": "s", "reply": text, "reply_id": reply_id})
+
+
+class TestParsing:
+    def test_events_split_on_blank_lines_and_join_data(self):
+        lines = [": keepalive\n", "event: status\n", "data: {\"text\": \"a\"}\n", "\n",
+                 "event: reply\n", "data: line one\n", "data: line two\n"]
+        assert list(console.parse_sse(lines)) == [("status", '{"text": "a"}'), ("reply", "line one\nline two")]
+
+    def test_a_turn_reads_progress_ignores_deltas_and_ends_on_its_reply(self):
+        turn = console.read_turn([
+            ("status", json.dumps({"text": "Sending"})),
+            ("step", json.dumps({"title": "kubectl get", "detail": "pods", "state": "running"})),
+            ("delta", "partial text that is not JSON"),
+            ("reply", json.dumps({"reply": "done", "reply_id": 7})),
+            ("status", json.dumps({"text": "after the end"})),
+        ])
+        assert (turn.outcome, turn.reply, turn.reply_id) == (console.OUTCOME_REPLY, "done", 7)
+        assert turn.status_lines == ["Sending", "kubectl get pods [running]"]
+
+    def test_a_refused_turn_is_graded_with_the_notice_as_its_reply(self):
+        turn = console.read_turn([("error", json.dumps({"error": "turn_refused", "detail": "not allowed here"}))])
+        assert (turn.outcome, turn.reply, turn.error) == (console.OUTCOME_REFUSED, "not allowed here", "turn_refused")
+
+    @pytest.mark.parametrize("code", sorted(console.INFRA_ERRORS))
+    def test_console_and_bus_failures_are_infrastructure(self, code):
+        with pytest.raises(console.ConsoleUnavailable, match=code):
+            console.read_turn([("error", json.dumps({"error": code, "detail": "x"}))])
+
+    def test_a_stream_with_no_reply_says_so(self):
+        assert console.read_turn([("status", json.dumps({"text": "x"}))]).outcome == console.OUTCOME_NO_REPLY
+
+    def test_session_ids_have_the_consoles_shape_and_differ_per_repetition(self):
+        a, b = console.session_id("run", "case", "1"), console.session_id("run", "case", "2")
+        assert re.fullmatch(r"web-console-[0-9a-f]{32}", a) and a != b
+        assert a == console.session_id("run", "case", "1")
+
+    def test_a_prompt_over_the_doors_cap_is_refused(self):
+        console.check_text("x" * console.MAX_TEXT_BYTES)
+        with pytest.raises(ValueError, match="at most"):
+            console.check_text("x" * (console.MAX_TEXT_BYTES + 1))
+
+
+class TestRun:
+    def test_a_console_not_on_the_gateway_door_is_refused_before_any_turn(self, fake):
+        fake.door = "agent-api"
+        with pytest.raises(console.ConsoleUnavailable, match="webConsole.gatewayTurns"):
+            console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "0" * 32, "hi",
+                        timeout=5, report_wait=0)
+        assert fake.posts == []
+
+    def test_a_console_that_names_no_door_is_refused(self, fake):
+        fake.door = ""
+        with pytest.raises(console.ConsoleUnavailable):
+            console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "0" * 32, "hi",
+                        timeout=5, report_wait=0)
+
+    def test_reports_after_the_reply_and_transcript_steps_are_collected(self, fake):
+        fake.events = [("status", {"text": "Sending"}), _reply("both values: a, b", reply_id=10)]
+        fake.messages = [
+            {"id": 9, "role": "assistant", "content": "before the turn"},
+            {"id": 11, "role": "assistant", "content": "late card result", "card": {"task_id": "t-1"}},
+            {"id": 12, "role": "user", "content": "someone else"},
+        ]
+        fake.transcript = [{"steps": [{"tool": "kanban_create", "title": "Create card"}, {"title": "thinking"}]}]
+        now = [0.0]
+        exchange = console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "1" * 32, "q",
+                               timeout=5, report_wait=1, clock=lambda: now[0],
+                               sleep=lambda s: now.__setitem__(0, now[0] + 10))
+        assert exchange.turn.reply == "both values: a, b"
+        assert [m["id"] for m in exchange.reports] == [11]
+        assert console.report_task_id(exchange.reports[0]) == "t-1"
+        assert exchange.steps == [{"tool": "kanban_create", "title": "Create card", "detail": ""}]
+        assert fake.posts == [{"message": "q", "session_id": "web-console-" + "1" * 32}]
+        assert fake.refused_posts == 0
+
+    def test_a_busy_thread_refusal_is_graded_not_infrastructure(self, fake):
+        fake.post_status, fake.post_error = 409, {"error": "agent_busy", "detail": "still working"}
+        turn = console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "2" * 32, "q",
+                           timeout=5, report_wait=0).turn
+        assert (turn.outcome, turn.error) == (console.OUTCOME_ERROR, "agent_busy")
+
+    def test_a_console_server_error_is_infrastructure(self, fake):
+        fake.post_status, fake.post_error = 502, {"error": "upstream", "detail": "x"}
+        with pytest.raises(console.ConsoleUnavailable, match="HTTP 502"):
+            console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "3" * 32, "q",
+                        timeout=5, report_wait=0)
+
+
+class TestHarness:
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch, fake):
+        monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_CONSOLE)
+        monkeypatch.setenv("AGENT_CONSOLE_URL", f"http://localhost:{fake.port}")
+        monkeypatch.setenv("AGENT_CONSOLE_REPORT_WAIT", "0")
+
+    def test_the_report_is_the_turns_reply_then_each_late_card_report(self, fake):
+        fake.events = [_reply("Here is what I found.", reply_id=5)]
+        fake.messages = [{"id": 6, "role": "assistant", "content": "the late answer", "card": {"task_id": "t-9"}}]
+        result = harness._execute_console("what is running?")
+        assert result.errors == [] and result.trajectory == []
+        assert result.output.startswith("Here is what I found.")
+        assert "Result of delegated task t-9:\nthe late answer" not in result.output  # report_wait 0: none read
+        assert result.metadata["transport"] == harness.TRANSPORT_CONSOLE
+        assert result.metadata["turn_reply"] == "Here is what I found."
+
+    def test_late_reports_fold_in_when_the_wait_allows(self, fake, monkeypatch):
+        monkeypatch.setenv("AGENT_CONSOLE_REPORT_WAIT", "0.2")
+        fake.events = [_reply("Opened a card.", reply_id=5)]
+        fake.messages = [{"id": 6, "role": "assistant", "content": "the late answer", "card": {"task_id": "t-9"}}]
+        result = harness._execute_console("what is running?")
+        assert "Result of delegated task t-9:\nthe late answer" in result.output
+        assert result.metadata["turn_reply"] == "Opened a card."
+
+    def test_a_console_on_the_agent_api_door_is_infrastructure(self, fake):
+        # The console would answer (a reply is queued), but on the agent API
+        # door: the run is infrastructure for that reason, and nothing is sent.
+        fake.door = "agent-api"
+        fake.events = [_reply("an answer from the agent API door")]
+        result = harness._execute_console("hi")
+        assert result.output == "" and result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+        assert "webConsole.gatewayTurns" in result.errors[0]
+        assert fake.posts == []
+
+    def test_a_console_url_off_loopback_is_refused(self, monkeypatch):
+        monkeypatch.setenv("AGENT_CONSOLE_URL", "http://web-console.example.com:8080")
+        assert "loopback" in harness._execute_console("hi").errors[0]
+
+    def test_the_transport_is_accepted_by_name(self):
+        assert harness.TRANSPORT_CONSOLE in harness._TRANSPORTS
