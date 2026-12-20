@@ -23,6 +23,7 @@ import http.server
 import json
 import re
 import threading
+import time
 from typing import Any
 
 import pytest
@@ -43,6 +44,10 @@ class FakeConsole:
         self.transcript: list[dict[str, Any]] = []
         self.posts: list[dict[str, Any]] = []
         self.refused_posts = 0
+        # Keepalive comments sent before the events, one per keepalive_gap
+        # seconds, as the console does while a turn's cards run.
+        self.keepalives = 0
+        self.keepalive_gap = 0.0
 
     def serve(self) -> tuple[http.server.ThreadingHTTPServer, int]:
         fake = self
@@ -84,6 +89,10 @@ class FakeConsole:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
+                for _ in range(fake.keepalives):
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    time.sleep(fake.keepalive_gap)
                 for name, data in fake.events:
                     payload = data if isinstance(data, str) else json.dumps(data)
                     self.wfile.write(f"event: {name}\ndata: {payload}\n\n".encode())
@@ -128,10 +137,18 @@ class TestParsing:
         turn = console.read_turn([("error", json.dumps({"error": "turn_refused", "detail": "not allowed here"}))])
         assert (turn.outcome, turn.reply, turn.error) == (console.OUTCOME_REFUSED, "not allowed here", "turn_refused")
 
-    @pytest.mark.parametrize("code", sorted(console.INFRA_ERRORS))
-    def test_console_and_bus_failures_are_infrastructure(self, code):
-        with pytest.raises(console.ConsoleUnavailable, match=code):
+    @pytest.mark.parametrize("code", ["gateway_not_answering", "bus_not_connected", "agent_error", "agent_busy",
+                                      "turn_timeout", "turn_interrupted", "session_not_found", ""])
+    def test_every_error_but_a_refusal_is_infrastructure(self, code):
+        with pytest.raises(console.ConsoleUnavailable, match=code or "no error code"):
             console.read_turn([("error", json.dumps({"error": code, "detail": "x"}))])
+
+    def test_a_reply_that_isnt_a_json_object_is_infrastructure(self):
+        with pytest.raises(console.ConsoleUnavailable, match="JSON object"):
+            console.read_turn([("reply", json.dumps(["not", "an", "object"]))])
+
+    def test_a_reply_id_that_isnt_a_number_reads_as_unknown(self):
+        assert console.read_turn([("reply", json.dumps({"reply": "x", "reply_id": "abc"}))]).reply_id == 0
 
     def test_a_stream_with_no_reply_says_so(self):
         assert console.read_turn([("status", json.dumps({"text": "x"}))]).outcome == console.OUTCOME_NO_REPLY
@@ -165,7 +182,7 @@ class TestRun:
         fake.events = [("status", {"text": "Sending"}), _reply("both values: a, b", reply_id=10)]
         fake.messages = [
             {"id": 9, "role": "assistant", "content": "before the turn"},
-            {"id": 11, "role": "assistant", "content": "late card result", "card": {"task_id": "t-1"}},
+            {"id": 11, "role": "assistant", "content": "late card result"},
             {"id": 12, "role": "user", "content": "someone else"},
         ]
         fake.transcript = [{"steps": [{"tool": "kanban_create", "title": "Create card"}, {"title": "thinking"}]}]
@@ -175,16 +192,44 @@ class TestRun:
                                sleep=lambda s: now.__setitem__(0, now[0] + 10))
         assert exchange.turn.reply == "both values: a, b"
         assert [m["id"] for m in exchange.reports] == [11]
-        assert console.report_task_id(exchange.reports[0]) == "t-1"
+        assert console.report_id(exchange.reports[0]) == "console-11"
         assert exchange.steps == [{"tool": "kanban_create", "title": "Create card", "detail": ""}]
         assert fake.posts == [{"message": "q", "session_id": "web-console-" + "1" * 32}]
         assert fake.refused_posts == 0
 
-    def test_a_busy_thread_refusal_is_graded_not_infrastructure(self, fake):
-        fake.post_status, fake.post_error = 409, {"error": "agent_busy", "detail": "still working"}
+    @pytest.mark.parametrize("status,code", [(409, "turn_in_progress"), (503, "agent_busy"),
+                                             (403, "host_not_allowed"), (400, "invalid_session_id")])
+    def test_a_refused_request_that_isnt_a_turn_refusal_is_infrastructure(self, fake, status, code):
+        fake.post_status, fake.post_error = status, {"error": code, "detail": "x"}
+        with pytest.raises(console.ConsoleUnavailable, match=f"HTTP {status}"):
+            console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "2" * 32, "q",
+                        timeout=5, report_wait=0)
+
+    def test_a_turn_refused_before_the_stream_is_graded(self, fake):
+        fake.post_status, fake.post_error = 403, {"error": "turn_refused", "detail": "not here"}
         turn = console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "2" * 32, "q",
                            timeout=5, report_wait=0).turn
-        assert (turn.outcome, turn.error) == (console.OUTCOME_ERROR, "agent_busy")
+        assert (turn.outcome, turn.reply) == (console.OUTCOME_REFUSED, "not here")
+
+    def test_with_no_reply_id_nothing_past_the_turn_is_read(self, fake):
+        # Reading from 0 would file the turn's own text under a delegated-task header.
+        fake.events = [(console.EVENT_REPLY, {"reply": "Final answer."})]
+        fake.messages = [{"id": 3, "role": "assistant", "content": "working note"},
+                         {"id": 4, "role": "assistant", "content": "Final answer."}]
+        exchange = console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "4" * 32, "q",
+                               timeout=5, report_wait=5)
+        assert exchange.turn.reply_id == 0 and exchange.reports == []
+
+    def test_the_timeout_bounds_the_whole_turn_despite_keepalives(self, fake):
+        # Each keepalive arrives well inside a socket timeout, and the reply
+        # only after 1.5 s of them, past the 0.6 s budget: the turn ends with
+        # no reply. No wall-clock bound is asserted (a loaded runner would
+        # stretch it); without the deadline the reply would be read.
+        fake.keepalives, fake.keepalive_gap = 6, 0.25
+        fake.events = [_reply("too late")]
+        turn = console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "5" * 32, "q",
+                           timeout=0.6, report_wait=0).turn
+        assert turn.outcome == console.OUTCOME_NO_REPLY
 
     def test_a_console_server_error_is_infrastructure(self, fake):
         fake.post_status, fake.post_error = 502, {"error": "upstream", "detail": "x"}
@@ -202,20 +247,20 @@ class TestHarness:
 
     def test_the_report_is_the_turns_reply_then_each_late_card_report(self, fake):
         fake.events = [_reply("Here is what I found.", reply_id=5)]
-        fake.messages = [{"id": 6, "role": "assistant", "content": "the late answer", "card": {"task_id": "t-9"}}]
+        fake.messages = [{"id": 6, "role": "assistant", "content": "the late answer"}]
         result = harness._execute_console("what is running?")
         assert result.errors == [] and result.trajectory == []
         assert result.output.startswith("Here is what I found.")
-        assert "Result of delegated task t-9:\nthe late answer" not in result.output  # report_wait 0: none read
+        assert "the late answer" not in result.output  # report_wait 0: none read
         assert result.metadata["transport"] == harness.TRANSPORT_CONSOLE
         assert result.metadata["turn_reply"] == "Here is what I found."
 
     def test_late_reports_fold_in_when_the_wait_allows(self, fake, monkeypatch):
         monkeypatch.setenv("AGENT_CONSOLE_REPORT_WAIT", "0.2")
         fake.events = [_reply("Opened a card.", reply_id=5)]
-        fake.messages = [{"id": 6, "role": "assistant", "content": "the late answer", "card": {"task_id": "t-9"}}]
+        fake.messages = [{"id": 6, "role": "assistant", "content": "the late answer"}]
         result = harness._execute_console("what is running?")
-        assert "Result of delegated task t-9:\nthe late answer" in result.output
+        assert "Result of delegated task console-6:\nthe late answer" in result.output
         assert result.metadata["turn_reply"] == "Opened a card."
 
     def test_a_console_on_the_agent_api_door_is_infrastructure(self, fake):
@@ -228,9 +273,37 @@ class TestHarness:
         assert "webConsole.gatewayTurns" in result.errors[0]
         assert fake.posts == []
 
-    def test_a_console_url_off_loopback_is_refused(self, monkeypatch):
-        monkeypatch.setenv("AGENT_CONSOLE_URL", "http://web-console.example.com:8080")
-        assert "loopback" in harness._execute_console("hi").errors[0]
+    @pytest.mark.parametrize("url,why", [("http://web-console.example.com:8080", "loopback"),
+                                         ("http://localhost:abc", "AGENT_CONSOLE_URL")])
+    def test_a_bad_console_url_is_infrastructure(self, monkeypatch, url, why):
+        monkeypatch.setenv("AGENT_CONSOLE_URL", url)
+        result = harness._execute_console("hi")
+        assert result.output == "" and result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+        assert why in result.errors[0]
+
+    def test_a_stale_forward_gets_one_fresh_forward_before_the_turn(self, fake, monkeypatch):
+        # The forwarded path: the first door read fails as a dead forward
+        # would, the harness forwards afresh once, and the turn then runs.
+        monkeypatch.delenv("AGENT_CONSOLE_URL")
+        monkeypatch.setenv("AGENT_CONSOLE_PORT", str(fake.port))
+        calls = []
+        monkeypatch.setattr(harness, "_ensure_port_forward", lambda port, **kw: calls.append(("ensure", port, kw["service"])))
+        monkeypatch.setattr(harness, "_reset_port_forward", lambda port, **kw: calls.append(("reset", port, kw["service"])))
+        reads = {"n": 0}
+        real_door = console.ConsoleClient.door
+
+        def flaky_door(client):
+            reads["n"] += 1
+            if reads["n"] == 1:
+                raise console.ConsoleUnavailable("connection refused")
+            return real_door(client)
+
+        monkeypatch.setattr(console.ConsoleClient, "door", flaky_door)
+        fake.events = [_reply("answered after a fresh forward", reply_id=5)]
+        result = harness._execute_console("hi")
+        assert result.errors == [] and result.output == "answered after a fresh forward"
+        assert calls == [("ensure", fake.port, harness._CONSOLE_DEFAULT_SERVICE),
+                         ("reset", fake.port, harness._CONSOLE_DEFAULT_SERVICE)]
 
     def test_the_transport_is_accepted_by_name(self):
         assert harness.TRANSPORT_CONSOLE in harness._TRANSPORTS

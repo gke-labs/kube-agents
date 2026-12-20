@@ -32,9 +32,11 @@ secret. The turn runs as the console's shared principal (``nats:console``) at
 ``read``, as any port-forwarded console user's does.
 
 This module is the door half: the HTTP calls (the status read that confirms
-the console sends turns to the gateway, the streamed turn, the message poll
-for card reports that outlive the turn, and the transcript read), the
-classification of how a turn ended, and one exchange. Environment, the
+the console sends turns to the gateway, the streamed turn, the poll for the
+agent's later messages on the session, which is how a card that outlives the
+turn's wait reports, and the transcript read), the classification of how a
+turn ended, and one exchange. Only a ``turn_refused`` is graded without a
+reply; every other error is infrastructure. Environment, the
 port-forward and the mapping onto ``AgentResult`` stay in
 :mod:`kube_agents_bench.harness`.
 
@@ -83,16 +85,18 @@ EVENT_STEP = "step"
 EVENT_REPLY = "reply"
 EVENT_ERROR = "error"
 
-# Error codes that say the console or the bus failed, not the agent: graded
-# runs never see these (#9983). ``turn_refused`` is not here: a refusal carries
-# the gateway's notice as the reply and may be a case's expected answer.
-INFRA_ERRORS = frozenset({"gateway_not_answering", "bus_not_connected"})
+# The one error a graded run can end on: the gateway refused the turn, and its
+# notice is the reply (#9983), which may be a case's expected answer. Every
+# other code the console sends is a fault of the console, the bus, Hermes or
+# the harness's own request (agent_error, agent_busy, turn_timeout,
+# turn_interrupted, session_not_found, gateway_not_answering,
+# bus_not_connected, host_not_allowed, missing_console_header, ...), so it is
+# infrastructure and never graded.
 REFUSED_ERROR = "turn_refused"
 
 # How a turn ended.
 OUTCOME_REPLY = "reply"
 OUTCOME_REFUSED = "refused"
-OUTCOME_ERROR = "error"
 OUTCOME_NO_REPLY = "no_reply"
 
 
@@ -158,8 +162,8 @@ class Turn:
 def read_turn(events: Iterable[tuple[str, str]]) -> Turn:
     """Fold a turn's events: progress lines, then one reply or one error.
 
-    A stream that ends with neither is ``no_reply``. An error whose code is a
-    console or bus failure raises :class:`ConsoleUnavailable`.
+    A stream that ends with neither is ``no_reply``. An error other than
+    ``turn_refused`` raises :class:`ConsoleUnavailable`: only a refusal is graded.
     """
     turn = Turn(outcome=OUTCOME_NO_REPLY)
     for name, data in events:
@@ -172,21 +176,21 @@ def read_turn(events: Iterable[tuple[str, str]]) -> Turn:
             body = json.loads(data) if data else {}
         except json.JSONDecodeError as exc:
             raise ConsoleUnavailable(f"console sent a {name} event that isn't JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise ConsoleUnavailable(f"console sent a {name} event that isn't a JSON object")
         if name == EVENT_REPLY:
             turn.outcome = OUTCOME_REPLY
             turn.reply = str(body.get("reply", ""))
-            turn.reply_id = int(body.get("reply_id") or 0)
+            try:
+                turn.reply_id = int(body.get("reply_id") or 0)
+            except (TypeError, ValueError):
+                turn.reply_id = 0
             return turn
-        if name == EVENT_ERROR:
-            code, detail = str(body.get("error", "")), str(body.get("detail", ""))
-            if code in INFRA_ERRORS:
-                raise ConsoleUnavailable(f"console turn failed: {code}: {detail}")
-            turn.error, turn.detail = code, detail
-            if code == REFUSED_ERROR:
-                turn.outcome, turn.reply = OUTCOME_REFUSED, detail
-            else:
-                turn.outcome = OUTCOME_ERROR
-            return turn
+        code, detail = str(body.get("error", "")), str(body.get("detail", ""))
+        if code != REFUSED_ERROR:
+            raise ConsoleUnavailable(f"console turn failed: {code or 'no error code'}: {detail}")
+        turn.outcome, turn.reply, turn.error, turn.detail = OUTCOME_REFUSED, detail, code, detail
+        return turn
     return turn
 
 
@@ -245,10 +249,18 @@ class ConsoleClient:
         """The door ``/api/status`` names, or "" from a console that names none."""
         return str(self._get_json("/api/status").get("door", ""))
 
-    def stream_turn(self, session: str, text: str, timeout: float) -> Turn:
-        """One turn on ``session`` through ``POST /api/chat/stream``."""
+    def stream_turn(self, session: str, text: str, timeout: float,
+                    clock: Callable[[], float] = time.monotonic) -> Turn:
+        """One turn on ``session`` through ``POST /api/chat/stream``, within ``timeout`` seconds in all.
+
+        The console relays keepalives while a turn's cards run, so a socket
+        timeout alone never ends a slow turn; the deadline is checked on every
+        line read, and a turn past it ends as ``no_reply``. A response other
+        than 200 is infrastructure unless it is a ``turn_refused``.
+        """
         payload = json.dumps({"message": text, "session_id": session})
-        conn = self._connection(timeout)
+        deadline = clock() + timeout
+        conn = self._connection(min(timeout, self.timeout) if timeout > 0 else self.timeout)
         try:
             conn.request("POST", "/api/chat/stream", body=payload, headers=self._headers(post=True))
             resp = conn.getresponse()
@@ -258,14 +270,17 @@ class ConsoleClient:
                     err = json.loads(body)
                 except json.JSONDecodeError:
                     err = {}
-                code = str(err.get("error", ""))
-                if code and code not in INFRA_ERRORS and resp.status < 500:
-                    # A refusal the agent's side made (a busy thread, a
-                    # refused turn): graded as how the turn ended.
+                if isinstance(err, dict) and err.get("error") == REFUSED_ERROR:
                     return read_turn([(EVENT_ERROR, json.dumps(err))])
                 raise ConsoleUnavailable(f"POST /api/chat/stream: HTTP {resp.status}: {body[:200]!r}")
-            lines = (raw.decode("utf-8", "replace") for raw in iter(resp.readline, b""))
-            return read_turn(parse_sse(lines))
+
+            def lines() -> Iterator[str]:
+                for raw in iter(resp.readline, b""):
+                    if clock() > deadline:
+                        return
+                    yield raw.decode("utf-8", "replace")
+
+            return read_turn(parse_sse(lines()))
         except OSError as exc:
             raise ConsoleUnavailable(f"POST /api/chat/stream: {exc}") from exc
         finally:
@@ -307,10 +322,10 @@ def run(
     The console must name the gateway door first: a console still on the agent
     API door would run the turn without the console-origin card wait, and a
     run graded there would say nothing about the console's gateway turns.
-    After a reply, assistant messages above the reply's ID are polled for up
-    to ``report_wait`` seconds; a card that outlives the turn's own wait
-    reports that way, as it does on the page. The transcript's tool steps are
-    read last.
+    After a reply, the agent's later messages on the session (above the
+    reply's ID) are polled for up to ``report_wait`` seconds: when a card
+    outlives the turn's own wait, its result comes back as a later assistant
+    message, as the page shows it. The transcript's tool steps are read last.
     """
     check_text(text)
     door = client.door()
@@ -320,7 +335,10 @@ def run(
             "the console transport needs webConsole.gatewayTurns on"
         )
     exchange = Exchange(session=session, turn=client.stream_turn(session, text, timeout))
-    if exchange.turn.outcome == OUTCOME_REPLY:
+    # Without the reply's own message ID there is no telling the reply from
+    # what came after it, so nothing is read past the turn: reading from 0
+    # would file the turn's own text under a delegated-task header.
+    if exchange.turn.outcome == OUTCOME_REPLY and exchange.turn.reply_id > 0:
         seen, deadline = exchange.turn.reply_id, clock() + report_wait
         while clock() < deadline:
             for message in client.messages(session, seen):
@@ -339,7 +357,8 @@ def run(
     return exchange
 
 
-def report_task_id(message: dict[str, Any]) -> str:
-    """The card a report belongs to, or a stand-in named by the message ID."""
-    card = message.get("card") or {}
-    return str(card.get("task_id") or f"console-{message.get('id', '')}")
+def report_id(message: dict[str, Any]) -> str:
+    """A later message's section ID. The console names no card on the agent's
+    own messages, so it is named by its message ID, as the Slack transport
+    names a post by its timestamp."""
+    return f"console-{message.get('id', '')}"

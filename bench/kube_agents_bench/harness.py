@@ -115,6 +115,15 @@ it reads):
         #9236). Recorded, never scored.
     PLATFORM_AGENT_TOKEN: Bearer token for the endpoint.
 
+    AGENT_CONSOLE_URL: (``AGENT_TRANSPORT=console``) ``http://localhost:<port>``
+        for a console already forwarded; unset, the harness forwards
+        ``AGENT_CONSOLE_SERVICE`` (default ``svc/kube-agents-web-console``) to
+        ``AGENT_CONSOLE_PORT`` (default 18080), refusing a listener there that
+        this process did not spawn.
+    AGENT_CONSOLE_TIMEOUT: (console) The whole turn's budget, checked on every
+        line of the stream (default 600 s); a turn past it is infrastructure.
+    AGENT_CONSOLE_REPORT_WAIT: (console) How long after the turn's reply to
+        keep reading the agent's later messages on the session (default 120 s).
     AGENT_TRANSPORT: ``inject`` (the default, below), ``api`` (everything above;
         an explicit, legacy choice, kept for the card-wake replay, the scale
         and sized-fleet tooling and the gitops pilot until they move to
@@ -125,7 +134,11 @@ it reads):
         ``[bench:reply-under-home-post: <marker>]`` replies under a post the agent
         made on its own instead, its wait for the post,
         ``BENCH_SLACK_HOME_POST_WAIT``, coming before that budget, and only this
-        transport takes it) or ``inject``, the transport every CI lane
+        transport takes it), ``console`` (one turn on the web console's own
+        HTTP door through a port-forward, the way a console user sends one, on
+        an install with ``webConsole.gatewayTurns`` on, graded on the
+        console-origin reply, :mod:`kube_agents_bench.console_transport`, #10581;
+        its variables are above) or ``inject``, the transport every CI lane
         grades through, which hands the prompt to the agent through the A2A gateway's inject backend
         instead -- ``POST /inject`` with the prompt, then the conversation's
         transcript folded until the task's terminal, the way the gateway
@@ -134,16 +147,6 @@ it reads):
         ``AgentResult``, same transcript stash for the verifiers. The inject
         path reads ``AGENT_NAMESPACE``, ``AGENT_CLUSTER_CONTEXT``, the
         delegation variables, and:
-    AGENT_TRANSPORT=console: one turn on the web console's own HTTP door
-        (:mod:`kube_agents_bench.console_transport`, #10581), the way a console
-        user sends one, on an install with ``webConsole.gatewayTurns`` on so
-        the console hands it to the gateway's console door. It reads:
-    AGENT_CONSOLE_URL: ``http://localhost:<port>`` for a console already
-        forwarded; unset, the harness forwards ``svc/kube-agents-web-console``
-        to ``AGENT_CONSOLE_PORT`` (default 18080).
-    AGENT_CONSOLE_TIMEOUT: The whole turn's budget (default 600 s).
-    AGENT_CONSOLE_REPORT_WAIT: How long after the turn's reply to keep reading
-        card reports that outlive it (default 120 s).
     AGENT_INJECT_SERVICE: The Service to port-forward to (default
         ``<AGENT_SERVICE_NAME>-a2a-inject``, which is what the operator
         renders under its eval flag).
@@ -325,11 +328,13 @@ _TRANSPORTS = frozenset({TRANSPORT_API, TRANSPORT_INJECT, TRANSPORT_SLACK, TRANS
 DEFAULT_TRANSPORT = TRANSPORT_INJECT
 # The Slack transport's whole-turn budget when AGENT_SLACK_TIMEOUT is unset.
 _SLACK_DEFAULT_TIMEOUT = "600"
-# The console transport's whole-turn budget, how long it then waits for card
-# reports that outlive the turn, and the local port it forwards the console to.
+# The console transport's whole-turn budget, how long it then waits for the
+# agent's later messages, the local port it forwards the console to, and the
+# console Service (the chart's <release>-web-console, release kube-agents).
 _CONSOLE_DEFAULT_TIMEOUT = "600"
 _CONSOLE_DEFAULT_REPORT_WAIT = "120"
 _CONSOLE_DEFAULT_PORT = "18080"
+_CONSOLE_DEFAULT_SERVICE = console.SERVICE
 
 # Board management tools that do not count as substantive worker action or final answer generation.
 _BOARD_NON_ACTION_TOOLS = frozenset({
@@ -445,6 +450,9 @@ _TOKEN_PORTS = (
     ("AGENT_LOCAL_PORT", SERVICE_API_PORT, "AGENT_URL"),
     ("AGENT_INJECT_LOCAL_PORT", _INJECT_DEFAULT_LOCAL_PORT, "AGENT_INJECT_URL"),
     ("AGENT_A2A_DOOR_LOCAL_PORT", _A2A_DOOR_DEFAULT_LOCAL_PORT, "AGENT_A2A_DOOR_URL"),
+    # The console carries no token, but a listener this run didn't spawn could
+    # forward to another install, and its answers would be graded as this one's.
+    ("AGENT_CONSOLE_PORT", int(_CONSOLE_DEFAULT_PORT), "AGENT_CONSOLE_URL"),
 )
 #: The longest a door ask waits between reads of its task.
 _A2A_DOOR_ASK_POLL_CEILING = 5.0
@@ -4763,17 +4771,22 @@ def _execute_console(prompt: str) -> AgentResult:
 
     The report is the turn's own reply, the answer a console user reads once
     the hermes-bridge's console-origin card wait and synthesis turn are done,
-    then each card report that arrived after it as a "Result of delegated
-    task" section (:func:`_fold_sections`), as the other transports build
-    theirs. No trajectory is recorded: the console's transcript carries only a
-    tool's name and an argument preview, kept in the metadata, so a case that
-    checks a worker's tool calls cannot pass here.
+    then each later assistant message on the session (a card that outlived the
+    turn's wait reports that way) as a "Result of delegated task console-<id>"
+    section (:func:`_fold_sections`), as the Slack transport names its later
+    posts. The turn's own reply is also kept alone as ``turn_reply``. No
+    trajectory is recorded: the console's transcript carries only a tool's name
+    and an argument preview, kept in the metadata, so a case that checks a
+    worker's tool calls cannot pass here.
 
-    A console that isn't sending turns to the gateway, a console or bus
-    failure, and a missing port-forward are infrastructure, never graded.
-    ``AGENT_CONSOLE_URL`` (``http://localhost:<port>``) names a console already
-    reachable; otherwise the console Service is port-forwarded to
-    ``AGENT_CONSOLE_PORT``.
+    Only a ``turn_refused`` ends a graded run without a reply. A console that
+    isn't sending turns to the gateway, every other console, bus, Hermes or
+    request error, a turn past ``AGENT_CONSOLE_TIMEOUT`` and a missing
+    port-forward are infrastructure, never graded. ``AGENT_CONSOLE_URL``
+    (``http://localhost:<port>``) names a console already reachable;
+    otherwise ``AGENT_CONSOLE_SERVICE`` is port-forwarded to
+    ``AGENT_CONSOLE_PORT``, refused if a listener this run didn't spawn holds
+    the port, and forwarded afresh once if the first read fails.
     """
     try:
         timeout = _numeric_env("AGENT_CONSOLE_TIMEOUT", _CONSOLE_DEFAULT_TIMEOUT, float)
@@ -4785,39 +4798,55 @@ def _execute_console(prompt: str) -> AgentResult:
     except ValueError as exc:
         return AgentResult.errored(str(exc))
     url = os.environ.get("AGENT_CONSOLE_URL", "").strip()
+    service = os.environ.get("AGENT_CONSOLE_SERVICE", "").strip() or _CONSOLE_DEFAULT_SERVICE
+    forwarded = not url
     if url:
-        parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme != "http" or not parsed.hostname or parsed.hostname not in ("localhost", "127.0.0.1"):
-            return AgentResult.errored("AGENT_CONSOLE_URL must be http://localhost:<port>: the console answers only on loopback")
-        host, port = parsed.hostname, parsed.port or 80
+        # A bad value is the lane's configuration, not the agent's failure.
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            host, port = parsed.hostname, parsed.port or 80
+        except ValueError as exc:
+            return _infra_failure(f"console: AGENT_CONSOLE_URL {url!r}: {exc}")
+        if parsed.scheme != "http" or host not in ("localhost", "127.0.0.1", "::1"):
+            return _infra_failure("console: AGENT_CONSOLE_URL must be http://localhost:<port>; the console answers only on loopback")
     else:
         try:
             port = _numeric_env("AGENT_CONSOLE_PORT", _CONSOLE_DEFAULT_PORT, int)
         except ValueError as exc:
-            return AgentResult.errored(str(exc))
+            return _infra_failure(f"console: {exc}")
         host = "127.0.0.1"
         try:
-            _ensure_port_forward(port, service=console.SERVICE, remote_port=console.SERVICE_PORT)
+            _ensure_port_forward(port, service=service, remote_port=console.SERVICE_PORT)
         except (RuntimeError, _ForeignListener) as exc:
-            return _infra_failure(f"console: port-forward to {console.SERVICE}: {exc}")
+            return _infra_failure(f"console: port-forward to {service}: {exc}")
     run_id, case_id, repetition = _inject_identity()
     session = console.session_id(run_id, case_id, repetition)
+    client = console.ConsoleClient(host, port)
+    if forwarded:
+        # A forward whose pod went away still listens locally: the door read is
+        # the first call, so a refused or dropped connection there gets one
+        # fresh forward before the run is called infrastructure. Nothing has
+        # been sent yet, so the retry can't double a turn.
+        try:
+            client.door()
+        except console.ConsoleUnavailable:
+            try:
+                _reset_port_forward(port, service=service, remote_port=console.SERVICE_PORT)
+            except (RuntimeError, _ForeignListener) as exc:
+                return _infra_failure(f"console: port-forward to {service}: {exc}")
     try:
-        exchange = console.run(console.ConsoleClient(host, port), session, prompt,
-                               timeout=timeout, report_wait=report_wait)
+        exchange = console.run(client, session, prompt, timeout=timeout, report_wait=report_wait)
     except console.ConsoleUnavailable as exc:
         return _infra_failure(f"console: {exc}")
     turn = exchange.turn
     if turn.outcome == console.OUTCOME_NO_REPLY:
-        return _infra_failure(f"console: the stream ended with no reply or error within {timeout:g}s")
+        return _infra_failure(f"console: no reply or refusal within {timeout:g}s")
     sections = [
-        _RESULT_SECTION.format(tid=console.report_task_id(m), text=str(m.get("content", "")).strip())
+        _RESULT_SECTION.format(tid=console.report_id(m), text=str(m.get("content", "")).strip())
         for m in exchange.reports
     ]
     report = _fold_sections(turn.reply, sections)
-    errors = [] if turn.outcome in (console.OUTCOME_REPLY, console.OUTCOME_REFUSED) else [
-        f"console: the turn ended with {turn.error or 'an error'}: {turn.detail}"
-    ]
+    errors: list[str] = []
     return AgentResult(
         output=report,
         trajectory=[],
@@ -4830,8 +4859,9 @@ def _execute_console(prompt: str) -> AgentResult:
             "outcome": turn.outcome,
             "console_session": session,
             "console_error": turn.error or None,
+            "console_reply_id": turn.reply_id or None,
             "console_progress_lines": len(turn.status_lines),
-            "console_reports": len(exchange.reports),
+            "console_later_messages": len(exchange.reports),
             "console_steps": exchange.steps,
         },
     )
