@@ -11,7 +11,7 @@ The Platform Agent (Hermes) Deployment exports OpenTelemetry traces and two sets
 
 ### Prometheus metrics
 
-Every producer below serves a Prometheus endpoint that GKE Managed Prometheus scrapes through a `PodMonitoring`. Where a row names a switch, the chart renders that `PodMonitoring` only when the switch says so.
+Every producer below serves a Prometheus endpoint that GKE Managed Prometheus scrapes through a `PodMonitoring`, except the A2A verifier, which nothing scrapes yet. Where a row names a switch, the chart renders that `PodMonitoring` only when the switch says so.
 
 #### Scrape ports and `PodMonitoring` toggles
 
@@ -202,11 +202,11 @@ A value outside those lists counts under `other`, and no label carries a task, a
 
 The capability verifier serves these on its status port's `/metrics` (the port of its `/readyz`), not through the collector. They describe the signed-since gate: above the gate's `cap` bucket sequence, the verifier refuses a capability entry with no signature ([the design](https://github.com/gke-labs/kube-agents/blob/main/docs/architecture/09-capability-envelope.md#entry-signatures)). No operator records a gate yet, so each reads 0.
 
-| Series                                                       | Labels | What it counts                                                                                                                                                                        |
-| ------------------------------------------------------------ | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `kubeagents_a2a_verifier_cap_gate_sequence`                  |        | The bucket sequence above which an unsigned entry is refused, and 0 when no gate holds: none read, dropped, or recorded for a bucket since recreated.                                 |
-| `kubeagents_a2a_verifier_cap_gate_changed_timestamp_seconds` |        | When the gate in force last changed (set, moved, dropped or voided), in Unix seconds, and 0 if never.                                                                                 |
-| `kubeagents_a2a_verifier_cap_gate_file_missing`              |        | 1 while the gate file, once read, is missing, empty or unreadable; the verifier keeps the gate it last read meanwhile, and logs `ALERT verifier_cap_gate_unreadable` on each re-read. |
+| Series                                                       | Labels | What it counts                                                                                                                                                                                                                                       |
+| ------------------------------------------------------------ | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kubeagents_a2a_verifier_cap_gate_sequence`                  |        | The bucket sequence above which an unsigned entry is refused, and 0 when no gate holds: none read, dropped, or recorded for a bucket since recreated.                                                                                                |
+| `kubeagents_a2a_verifier_cap_gate_changed_timestamp_seconds` |        | When the verifier last saw the gate in force change (set, moved, dropped or voided), in Unix seconds, and 0 if never. A void from a recreated bucket refuses nothing from the moment it happens, but reaches this series at the next 30-second read. |
+| `kubeagents_a2a_verifier_cap_gate_file_missing`              |        | 1 while the gate file, once read, is missing, empty, unreadable or not a valid record; the verifier keeps the gate it last read meanwhile, and logs `ALERT verifier_cap_gate_unreadable` on each re-read while that gate holds.                      |
 
 #### Profile dispatcher series
 

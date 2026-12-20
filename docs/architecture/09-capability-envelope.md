@@ -508,7 +508,8 @@ length-prefixed. The verifier cuts that exact suffix to recover the signed bytes
 re-marshal, and checks them against each listed key.
 
 - An entry with a valid signature from a listed key is accepted.
-- An entry with no signature is accepted, so entries an earlier gateway wrote stay valid.
+- An entry with no signature is accepted, unless it was written above the signed-since gate
+  (below), so entries an earlier gateway wrote stay valid.
 - An entry whose signature does not verify under a listed key, or that carries a `"sig"` member in
   any other place or spelling, is refused with "the entry's signature is not valid".
 
@@ -525,12 +526,14 @@ or a drop, `{"dropped": true, "reason": "..."}`.
 
 - With no file ever read, there is no gate, as before. A verifier started while the file is missing
   starts with none.
-- Once it has read a valid file, it keeps what it read when the file goes missing, empty or
-  unreadable, and alerts on each re-read (`ALERT verifier_cap_gate_unreadable`). Only a valid file
+- Once it has read a valid file, it keeps what it read when the file goes missing, empty,
+  unreadable or not a valid record. While the kept record holds a gate it alerts on each re-read
+  (`ALERT verifier_cap_gate_unreadable`), and warns otherwise. Only a valid file
   changes the gate. A drop is an explicit record, never a missing file.
 - A gate holds only while its `bucketCreated`, an RFC 3339 time, equals the created time the bucket's
   config check last read, to the second. A recreated bucket voids it at once.
-- A file present but never valid holds no gate either, and the verifier logs that once.
+- A file present but never valid holds no gate either, and the verifier logs that once per distinct
+  error.
 
 The verifier logs each change of the gate in force (set, moved, dropped with its reason, or voided)
 and serves it on its status port's `/metrics`: `kubeagents_a2a_verifier_cap_gate_sequence` (0 when

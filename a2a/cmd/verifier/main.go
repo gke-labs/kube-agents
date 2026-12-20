@@ -278,7 +278,7 @@ func bindStore(ctx context.Context, log *slog.Logger, js jetstream.JetStream, bu
 }
 
 // readyMux is the status server's routing, split out from the listener so the
-// two probes can be tested without a port.
+// two probes and the gate's /metrics can be tested without a port.
 //
 // Ready means connected to the bus AND bound to the bucket. Connected alone is
 // not enough: bindStore can be waiting with a live connection -- that is the

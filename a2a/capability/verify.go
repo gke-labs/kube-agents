@@ -68,8 +68,9 @@ type Resolver struct {
 	MaxDepth int
 
 	// Keys are the public keys an entry's signature is checked against
-	// (signing.go). An unsigned entry is accepted; a signed one is refused
-	// unless one of Keys made its signature over it at its key.
+	// (signing.go). An unsigned entry is accepted unless Gate refuses it
+	// above its sequence; a signed one is refused unless one of Keys made
+	// its signature over it at its key.
 	Keys *EntryKeys
 
 	// Gate is the signed-since gate (gate.go). Above its sequence an
