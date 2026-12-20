@@ -18,7 +18,7 @@
 # fixture (`NodePool/log-flood-pool` on 100 GB `pd-standard` with active
 # log-rotation stalls / `DiskPressure`). The pull request that plants the
 # fixture adds the role to bench/tf/fleet/fixtures.json and
-# docs/designs/fleet-fixtures.yaml; the follow-up that un-parks this case moves
+# bench/fleet-fixtures.yaml; the follow-up that un-parks this case moves
 # it to hack/eval/nightly-cases.txt. The code and skill changes ship with this
 # pull request, so this case carries no `expected_fail`.
 #

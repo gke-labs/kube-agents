@@ -30,6 +30,15 @@ opens a task, and the harness follows that task and the cards of its session
 as it follows a reply under a pushed report. The case grades what the turn
 did. A click that starts no task is infrastructure.
 
+An optional ``confirm:`` is one more message. The harness sends it on the
+same conversation after the agent's answer to the click, as a person answers
+a question of that answer. The answer of that last turn is then the
+deliverable, and the wait for the cards comes after it. The harness records
+``pushed_report.CONFIRM_ENTRY`` between the two turns. A click turn that did
+not complete gets no ``confirm``: the run is the click turn, with that entry
+in ``error`` and an error that says so. ``confirm:`` beside ``running:`` is
+an authoring error.
+
 A click while a task runs
 -------------------------
 
@@ -67,12 +76,16 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from kube_agents_bench import inject_transport, planted_report, pushed_report
 
+if TYPE_CHECKING:
+    from devops_bench.agents import AgentResult
+
 __all__ = [
     "DIRECTIVE",
+    "METADATA_KEY",
     "NO_TASK_ENTRY",
     "REFUSED_ENTRY",
     "REFUSED_NOTICE",
@@ -80,6 +93,7 @@ __all__ = [
     "Click",
     "ended_before_click",
     "is_option_click",
+    "merge",
     "no_task_entry",
     "parse",
     "planted_entry",
@@ -91,8 +105,10 @@ __all__ = [
 #: are its fields, each on one line. A blank line is skipped. Any other line
 #: is an authoring error.
 DIRECTIVE = "[bench:click-on-planted-report]"
-_FIELDS = ("report", "click", "running")
+_FIELDS = ("report", "click", "running", "confirm")
 _REQUIRED_FIELDS = ("report", "click")
+#: The key of the click turn's answer in the metadata of a run with ``confirm:``.
+METADATA_KEY = "option_click"
 #: The trajectory entries of a click while a task runs.
 REFUSED_ENTRY = "harness_option_click_refused"
 NO_TASK_ENTRY = "harness_option_click_no_task"
@@ -113,11 +129,13 @@ _SHOWN_KINDS = (inject_transport.ENTRY_POST, inject_transport.ENTRY_EDIT)
 
 @dataclass(frozen=True)
 class Click:
-    """The fields of an option-click prompt."""
+    """The fields of an option-click prompt. ``confirm`` is one more message,
+    sent after the agent's answer to the click; ``""`` sends none."""
 
     report: str
     click: str
     running: str = ""
+    confirm: str = ""
 
 
 def is_option_click(prompt: str) -> bool:
@@ -132,8 +150,9 @@ def parse(prompt: str) -> Click | None:
 
     Raises:
         ValueError: A field is missing, repeated or empty; a line is not a
-            field; or ``click`` is not a fixed option reply, which the door
-            refuses.
+            field; ``click`` is not a fixed option reply, which the door
+            refuses; or ``confirm`` stands beside ``running``, where the
+            gateway refuses the click and no answer waits for a message.
     """
     if not is_option_click(prompt):
         return None
@@ -166,7 +185,40 @@ def parse(prompt: str) -> Click | None:
             f"{DIRECTIVE}: click must be a fixed option reply, 'apply' or 'apply Option <letter>', "
             f"not {fields['click']!r}; the door refuses a click with another text"
         )
+    if "confirm" in fields and "running" in fields:
+        raise ValueError(
+            f"{DIRECTIVE}: confirm and running are both given; a click while a task runs is refused, "
+            "so it has no answer to confirm"
+        )
     return Click(**fields)
+
+
+def merge(
+    click: AgentResult,
+    confirm: AgentResult,
+    planted: dict[str, Any],
+    confirm_step: dict[str, Any],
+    *,
+    confirm_wait_covered_session: bool = False,
+) -> AgentResult:
+    """One result for the click turn and the ``confirm`` turn, graded on the
+    ``confirm`` turn's answer.
+
+    The trajectory is the plant's entry, the click turn's, ``confirm_step``
+    (``pushed_report.confirm_entry``), then the ``confirm`` turn's. The click
+    turn's answer is kept in metadata under :data:`METADATA_KEY`. Errors,
+    tokens and the no-worker-calls entries follow
+    :func:`pushed_report.fold_turns`.
+    """
+    merged = pushed_report.fold_turns(
+        click, confirm, [confirm_step], last_wait_covered_session=confirm_wait_covered_session
+    )
+    merged.trajectory.insert(0, planted)
+    merged.metadata[METADATA_KEY] = {
+        "click_final_message": str(click.metadata.get("final_message") or click.output),
+        "click_task_id": click.metadata.get("task_id"),
+    }
+    return merged
 
 
 def planted_message_id(entries: Any, root: str) -> str:

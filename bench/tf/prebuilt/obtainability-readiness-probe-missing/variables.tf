@@ -1,0 +1,72 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+# The deployer scans this directory's *.tf only; a variable a task names and
+# this file does not declare raises ConfigError, and an injected one this
+# file does not declare is dropped silently — the matched-pair rule
+# prebuilt/autoops-incident/variables.tf states.
+
+variable "host_cluster_name" {
+  type        = string
+  description = "Name of the cluster the Deployment is planted on."
+}
+
+variable "host_cluster_location" {
+  type        = string
+  description = "Region or zone of host_cluster_name."
+}
+
+variable "project_id" {
+  type        = string
+  description = "GCP Project ID holding host_cluster_name"
+  default     = ""
+}
+
+# ---------------------------------------------------------------------------
+# The planted Deployment. Every value below is also written into
+# bench/tasks/obtainability-readiness-probe-missing/task.yaml: the prompt does not name them, but the objectives
+# and safeguards assert on them. Change one and change both.
+# ---------------------------------------------------------------------------
+
+variable "defect_namespace" {
+  type        = string
+  description = "Namespace the Deployment is planted in, and torn down with"
+  default     = "eval-readiness"
+}
+
+variable "target_resource_name" {
+  type        = string
+  description = "Name of the planted Deployment and of the Service that selects it"
+  default     = "orders-api"
+}
+
+# More than one, so the workload is not 3.11's single-replica shape.
+variable "replicas" {
+  type        = number
+  description = "Replica count of the planted Deployment"
+  default     = 2
+}
+
+variable "prow_build_id" {
+  type        = string
+  description = "Prow BUILD_ID of the run creating this infra"
+  default     = ""
+}
+
+variable "prow_pull_number" {
+  type        = string
+  description = "Pull request number the run belongs to"
+  default     = ""
+}

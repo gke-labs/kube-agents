@@ -152,9 +152,11 @@ type notifyFeedbackTarget interface {
 // on for a console post, under the key alone (root "") for a post into a
 // chat thread, so a reply under it can carry the report to the executor.
 // message is the id of the post the report landed as, which a click on one
-// of that post's buttons names.
+// of that post's buttons names. incidentSource is the incident source of
+// the run that posted the report (lib.PushedReport.IncidentSource), "" for
+// each report that is not the post of an alert route's run.
 type notifyReportKeeper interface {
-	KeepReport(conversation, root, message, text string)
+	KeepReport(conversation, root, message, text, incidentSource string)
 }
 
 // notifyMemoryReportKeeper is the optional extension a notifyReportKeeper
@@ -552,7 +554,7 @@ func (n *Notifier) keepReport(conversation, root, message, text string) func() {
 		return store
 	}
 	if keeper, ok := n.conv.(notifyReportKeeper); ok {
-		keeper.KeepReport(conversation, root, message, text)
+		keeper.KeepReport(conversation, root, message, text, "")
 	}
 	return nil
 }
@@ -982,8 +984,12 @@ func (n *Notifier) post(job notifyJob) {
 		return
 	}
 	thread := job.req.Thread
+	// chat is the channel a home post landed in, named in the answer
+	// (lib.NotifyReply.ChatID); a conversation's answer names none.
+	chat := job.home
 	if job.req.Conversation != "" {
 		thread = job.req.Conversation
+		chat = ""
 	}
 	var first string
 	answered := false
@@ -1033,7 +1039,7 @@ func (n *Notifier) post(job notifyJob) {
 				// unrecorded. The write itself lands in the background.
 				n.threadRecorder(n.backend, job.home, thread)
 			}
-			n.reply(job, lib.NotifyReply{MessageID: first, ThreadID: thread})
+			n.reply(job, lib.NotifyReply{MessageID: first, ThreadID: thread, ChatID: chat})
 		}
 	}
 	n.log.Info("notify posted", "home", job.home, "thread", thread, "message", first)
@@ -1143,7 +1149,7 @@ func (n *Notifier) postConversation(job notifyJob) bool {
 			return false
 		}
 		n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: conversation})
-		n.log.Info("notify posted", "conversation", conversation, "message", message, "chat", true)
+		n.log.Info("notify posted", "conversation", conversation, "message", message, ratedAttr(m.Feedback), "chat", true)
 		return true
 	}
 	text := OutMessage{Text: truncateRunes(m.Text, n.pieceSize(conversation))}
@@ -1203,14 +1209,14 @@ func (n *Notifier) postRatedText(job notifyJob, m OutMessage) bool {
 			if err == nil {
 				rated = true
 			} else {
-				n.log.Warn("notify: the rated post failed; posting it without rating controls", "conversation", conversation, "err", err)
+				n.log.Warn("notify: the rated post failed; posting it without rating controls", "conversation", conversation, ratedAttr(m.Feedback), "err", err)
 				message, err = n.conv.Post(conversation, chunk)
 			}
 		} else {
 			message, err = n.conv.Post(conversation, chunk)
 		}
 		if err != nil {
-			n.log.Error("notify post failed", "conversation", conversation, "err", err)
+			n.log.Error("notify post failed", "conversation", conversation, ratedAttr(m.Feedback), "err", err)
 			if i == 0 {
 				n.reply(job, lib.NotifyReply{Error: "post failed: " + err.Error()})
 			}
@@ -1221,7 +1227,7 @@ func (n *Notifier) postRatedText(job notifyJob, m OutMessage) bool {
 			n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: conversation})
 		}
 	}
-	n.log.Info("notify posted", "conversation", conversation, "message", first, "rated", rated)
+	n.log.Info("notify posted", "conversation", conversation, "message", first, ratedAttr(m.Feedback), "rated", rated)
 	return true
 }
 
@@ -1274,7 +1280,7 @@ func (n *Notifier) postHome(job notifyJob) bool {
 		if !n.chatOutcome(home, err) {
 			return false
 		}
-		n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed})
+		n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed, ChatID: home})
 		n.log.Info("notify posted", "home", home, "thread", landed, "message", message, "chat", true)
 		return true
 	}
@@ -1299,7 +1305,7 @@ func (n *Notifier) postHome(job notifyJob) bool {
 				return true
 			}
 			if edited {
-				n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: thread})
+				n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: thread, ChatID: home})
 				n.log.Info("notify edited", "home", home, "thread", thread, "message", message, "update", key)
 				return true
 			}
@@ -1340,7 +1346,7 @@ func (n *Notifier) postHome(job notifyJob) bool {
 			n.updates.markRated(notifyHomeKeyPrefix+landed, key)
 		}
 	}
-	n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed})
+	n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed, ChatID: home})
 	n.log.Info("notify posted", "home", home, "thread", landed, "message", message, "update", key, "chat", m.Chat != nil)
 	return true
 }
@@ -1649,7 +1655,7 @@ func (n *Notifier) postBlocks(job notifyJob) {
 		n.reply(job, lib.NotifyReply{Error: "post failed: " + err.Error()})
 		return
 	}
-	n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed})
+	n.reply(job, lib.NotifyReply{MessageID: message, ThreadID: landed, ChatID: job.home})
 	n.log.Info("notify posted", "home", job.home, "thread", landed, "message", message, "blocks", true)
 }
 
@@ -1784,9 +1790,10 @@ func (c gatewayConversations) ReplyToRoot(ctx context.Context, conversation, tas
 
 // KeepReport keeps a report the route posted into a conversation as
 // message, under the root of the task it reported on, or under the
-// conversation alone when root is "" (notifyReportKeeper).
-func (c gatewayConversations) KeepReport(conversation, root, message, text string) {
-	c.g.reports.put(conversation, root, message, text)
+// conversation alone when root is "" (notifyReportKeeper), with the incident
+// source of the run that posted it.
+func (c gatewayConversations) KeepReport(conversation, root, message, text, incidentSource string) {
+	c.g.reports.putAs(conversation, root, message, text, incidentSource)
 }
 
 // KeepReportMemory records a report in memory at once and returns the

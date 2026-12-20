@@ -41,7 +41,7 @@ spec:
 
 ### Key Fields
 
-[AgentPlugin fields](/kube-agents/operator/agentplugin-fields/) lists every `spec` and `status` field with its type, default and constraints, generated from the Go API types. `agentRef` is required and names the one `PlatformAgent` the plugin reaches; a name that matches no `PlatformAgent` in the namespace leaves the plugin applied nowhere, reported as `AgentNotFound` below.
+[AgentPlugin fields](/operator/agentplugin-fields/) lists every `spec` and `status` field with its type, default and constraints, generated from the Go API types. `agentRef` is required and names the one `PlatformAgent` the plugin reaches; a name that matches no `PlatformAgent` in the namespace leaves the plugin applied nowhere, reported as `AgentNotFound` below.
 
 ## Architecture & How It Works
 
@@ -61,12 +61,12 @@ spec:
 
    A plugin with no `targetProfile` belongs to the default profile and takes the same route, through `profile-default.overlay.yaml`, merged into `$HERMES_HOME/config.yaml`; its `platforms` subtree additionally reaches the pod-wide managed scope. Spelling that out as `targetProfile: default` is rejected by a CEL rule: the default profile's home is the agent home root rather than a directory under `profiles/`, so targeting it by name would mount the plugin where nothing reads it. Mount and enablement are always written together — for any profile name, `cluster-<...>` included — so a plugin cannot be present but inert.
 
-   The operator renders an overlay rather than the whole profile config on purpose — see [how config reaches each profile](/kube-agents/operator/platformagent-crd/#how-config-reaches-each-profile), which is canonical on the delivery mechanism, its ordering constraint, and its merge semantics.
+   The operator renders an overlay rather than the whole profile config on purpose — see [how config reaches each profile](/operator/platformagent-crd/#how-config-reaches-each-profile), which is canonical on the delivery mechanism, its ordering constraint, and its merge semantics.
 
    A plugin targeting a profile is **not** enabled on the default profile. The operator cannot verify the profile exists, because profiles are scaffolded at pod startup rather than by the operator; a name matching no profile yields a plugin that never loads, and the entrypoint logs a warning naming the missing profile. A `cluster-<...>` name is reported as a note instead of a warning: those profiles appear when their cluster is onboarded, and that profile links and enables the plugin as it is scaffolded.
 
 5. **Config Subtree Allowlisting**:
-   `spec.config` overrides are restricted to the top-level subtrees `approvals`, `platforms`, and `platform_toolsets`. Any other key (such as `agent`, `leader_election`, or `logging`) is dropped and logged as an error by the operator. Within an allowlisted subtree, list values are unioned with the operator's own entries rather than replacing them. Allowlisting scopes which `spec.config` keys reach the profile; the [AgentPlugin trust boundary](/kube-agents/reference/security-and-iam/#change-control--safety) says what it does and does not prevent.
+   `spec.config` overrides are restricted to the top-level subtrees `approvals`, `platforms`, and `platform_toolsets`. Any other key (such as `agent`, `leader_election`, or `logging`) is dropped and logged as an error by the operator. Within an allowlisted subtree, list values are unioned with the operator's own entries rather than replacing them. Allowlisting scopes which `spec.config` keys reach the profile; the [AgentPlugin trust boundary](/reference/security-and-iam/#change-control--safety) says what it does and does not prevent.
 
 ## Shipped plugins
 
@@ -77,7 +77,7 @@ The plugins that ship in the repository live under [`agentplugins/`](https://git
 
 `install.sh --enable-pubsub-platform --enable-stockout-investigator` (`enable_pubsub_platform` and `enable_stockout_investigator` in `terraform.tfvars` on the Terraform + Helm method) has the chart render both resources and Terraform create the Pub/Sub topic, subscription and logging sink. Each plugin's README covers its standalone developer install.
 
-To give the agent the tools of a remote MCP server that kube-agents does not ship, see [Custom MCP server with an AgentPlugin](/kube-agents/operator/agentplugin-custom-mcp/).
+To give the agent the tools of a remote MCP server that kube-agents does not ship, see [Custom MCP server with an AgentPlugin](/operator/agentplugin-custom-mcp/).
 
 ## Requirements & Compatibility Gating
 
@@ -97,14 +97,14 @@ To give the agent the tools of a remote MCP server that kube-agents does not shi
 
 `status.phase` is `Ready` or `Degraded`, with the detail on the `Ready` condition:
 
-| `Reason`              | Meaning                                                                                                                                                                                                                                                                                         |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Applied`             | Mounted natively or staged via init container. Any config keys dropped by the allowlist are named in the message.                                                                                                                                                                               |
-| `AgentNotFound`       | `spec.agentRef` names no `PlatformAgent` in this namespace — usually a typo. The plugin is applied nowhere.                                                                                                                                                                                     |
-| `InvalidPluginName`   | `metadata.name` breaks the naming rule (only reachable for objects created before the rule existed).                                                                                                                                                                                            |
-| `DuplicatePluginName` | The name collides with a built-in Hermes plugin, or with another plugin, after separators are stripped.                                                                                                                                                                                         |
-| `ImagePullFailed`     | `spec.image` could not be pulled, or, where plugins are staged by init container, the operator's own image for the `kube-agents-stager` container. The agent pod is blocked from starting until this is fixed.                                                                                  |
-| `StagingFailed`       | The staging init container failed or crashed (for example, the image has no `/files` and nothing outside the system directories, or, with the shell fallback, lacks `/bin/sh`). The agent pod is blocked. A failed `kube-agents-stager` is reported on every plugin it holds, with its message. |
+| `Reason`              | Meaning                                                                                                                                                                                                                                                                                                                       |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Applied`             | Mounted natively or staged via init container. Any config keys dropped by the allowlist are named in the message.                                                                                                                                                                                                             |
+| `AgentNotFound`       | `spec.agentRef` names no `PlatformAgent` in this namespace — usually a typo. The plugin is applied nowhere.                                                                                                                                                                                                                   |
+| `InvalidPluginName`   | `metadata.name` breaks the naming rule (only reachable for objects created before the rule existed).                                                                                                                                                                                                                          |
+| `DuplicatePluginName` | The name collides with a built-in Hermes plugin, or with another plugin, after separators are stripped.                                                                                                                                                                                                                       |
+| `ImagePullFailed`     | `spec.image` could not be pulled, or, where plugins are staged by init container, the operator's own image for the `kube-agents-stager` container. The agent pod is blocked from starting until this is fixed.                                                                                                                |
+| `StagingFailed`       | The staging init container failed or crashed (for example, the image's `/files` is empty, or it has no `/files` and nothing outside the system directories, or, with the shell fallback, it lacks `/bin/sh`). The agent pod is blocked. A failed `kube-agents-stager` is reported on every plugin it holds, with its message. |
 
 `status.observedGeneration` records the `metadata.generation` the status was computed
 from, so a stale condition is distinguishable from a current one.

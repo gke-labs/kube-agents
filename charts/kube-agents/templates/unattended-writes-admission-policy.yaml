@@ -26,11 +26,13 @@
 # WHAT IT CHECKS, for a CREATE or an UPDATE of a PlatformAgent:
 #
 #   1. Each entry of the list that is new, or that differs from the stored entry in its name, its
-#      setBy or its set of families, has setBy equal to the requester's user name. An entry equal
+#      setBy, its set of families or its list of repositories, has setBy equal to the requester's
+#      user name. An entry equal
 #      to a stored entry passes for every requester, so a write that sends an unchanged list again
 #      (a pipeline, Terraform, the operator's own update) passes, and so does a change of any
 #      other field. The order of families does not count, and an absent families is an empty one:
-#      a client that writes the object from Go types drops an empty list. A write that brings
+#      a client that writes the object from Go types drops an empty list. The repositories are
+#      compared as one list, so the order of its items counts; an absent list is an empty one. A write that brings
 #      a new or changed entry naming another account is refused as a whole; with Helm that fails
 #      the upgrade at the PlatformAgent, and the message names the entry, its setBy and the
 #      requester. So the entry names the account that applies it: with Helm, the account that runs
@@ -60,7 +62,8 @@
 #
 # The status subresource is a separate resource and is not matched.
 #
-# unattended_writes_policy_envtest_test.go runs this file in a real API server.
+# unattended_writes_policy_envtest_test.go and unattended_writes_repositories_envtest_test.go run
+# this file in a real API server.
 #
 # Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
 apiVersion: admissionregistration.k8s.io/v1
@@ -88,16 +91,20 @@ spec:
         request.operation == 'UPDATE' && has(oldObject.spec) && has(oldObject.spec.schedules) &&
         has(oldObject.spec.schedules.unattendedWrites) ? oldObject.spec.schedules.unattendedWrites : []
     # The entries this write adds or changes whose setBy is not the requester. An entry is
-    # unchanged when a stored entry has its name, its setBy and its families as a set. An absent
-    # families is the empty set: a client that writes the whole object from Go types, as the
-    # operator does for its finalizer, sends no key for an empty list. A new key of an entry
-    # needs a line here (platformagent_unattended_writes_test.go holds the keys to this list).
+    # unchanged when a stored entry has its name, its setBy, its families as a set and its
+    # repositories as one list (each item, each key of an item, and the order). An absent
+    # families is the empty set, and an absent repositories is the empty list: a client that
+    # writes the whole object from Go types, as the operator does for its finalizer, sends no
+    # key for an empty list. A new key of an entry needs a line here
+    # (platformagent_unattended_writes_test.go holds the keys to this list); a new key of a
+    # repository item is inside the list that is compared.
     - name: unchecked
       expression: >-
         variables.newList.filter(e, !variables.oldList.exists(o,
             o.name == e.name && has(o.setBy) && has(e.setBy) && o.setBy == e.setBy &&
             (has(o.families) ? o.families : []).all(f, f in (has(e.families) ? e.families : [])) &&
-            (has(e.families) ? e.families : []).all(f, f in (has(o.families) ? o.families : []))) &&
+            (has(e.families) ? e.families : []).all(f, f in (has(o.families) ? o.families : [])) &&
+            (has(o.repositories) ? o.repositories : []) == (has(e.repositories) ? e.repositories : [])) &&
           !(has(e.setBy) && e.setBy == request.userInfo.username))
     # The web console's identity, as web-console-cr-policy.yaml matches it.
     - name: isWebConsole

@@ -191,7 +191,8 @@ func A2ANATSCASecretName(agentName string) string {
 
 // A2ACredentialSecretNames is every Secret the operator renders with a bus
 // credential in it, for a PlatformAgent of that name. The endings of these
-// names are the bus half of IsOperatorCredentialSecretName, the rule that
+// names are the bus forms of OperatorSecretNameForms, which
+// IsOperatorCredentialSecretName reads, the rule that
 // BusCredentialRoutes refuses a user volume by; a Secret added to the bus
 // render that carries a credential belongs here, or the rule does not cover
 // it.
@@ -219,15 +220,11 @@ func A2ACredentialSecretNames(agentName string) []string {
 
 // IsA2ACredentialSecretName reports whether name has the form of a Secret the
 // operator renders with a bus credential in it, for a PlatformAgent of any
-// name: a name and one of the endings of A2ACredentialSecretNames. It is the
-// bus half of IsOperatorCredentialSecretName.
+// name: a name and one of the endings of A2ACredentialSecretNames. It reads
+// the bus forms of OperatorSecretNameForms, as IsOperatorCredentialSecretName
+// does.
 func IsA2ACredentialSecretName(name string) bool {
-	for _, ending := range A2ACredentialSecretNames("") {
-		if len(name) > len(ending) && strings.HasSuffix(name, ending) {
-			return true
-		}
-	}
-	return false
+	return operatorSecretNameHasFamily(name, operatorSecretNameBus)
 }
 
 // inferenceKeySecretInfix sits between the agent's name and the class in an
@@ -242,14 +239,10 @@ const InferenceCallerKeysSecretName = "litellm-caller-keys" // #nosec G101 -- Se
 // operator writes the inference gateway's caller keys into, for a
 // PlatformAgent of any name: <name>-inference-key-<class>, each class's key (a
 // probe key among them), or the caller-key map. A caller is given its own
-// class's key by the operator's render alone. It is the inference half of
-// IsOperatorCredentialSecretName.
+// class's key by the operator's render alone. It reads the inference forms
+// of OperatorSecretNameForms, as IsOperatorCredentialSecretName does.
 func IsInferenceKeySecretName(name string) bool {
-	if name == InferenceCallerKeysSecretName {
-		return true
-	}
-	agent, class, found := strings.Cut(name, inferenceKeySecretInfix)
-	return found && agent != "" && class != ""
+	return operatorSecretNameHasFamily(name, operatorSecretNameInference)
 }
 
 // SensitiveEnvVars defines environment variables that are sensitive and cannot be
@@ -3857,11 +3850,16 @@ type AgentUsageStatus struct {
 
 	// ChatMessagesInboundTotal is the cumulative count of chat messages that
 	// reached the gateway, from every platform it serves: Google Chat, Slack,
-	// Teams and its own API port alike. Counted at the gateway's dispatch
-	// hook, which Hermes runs after dropping its own internal events and
-	// before it checks the sender against the allowlist, so an unlisted
-	// user's message counts and nothing the gateway never hands to the hook
-	// does. Read every five minutes from the chat_metrics plugin's
+	// Teams and its own API port alike. A platform's message is counted at
+	// the gateway's dispatch hook, which Hermes runs after dropping its own
+	// internal events and before it checks the sender against the
+	// allowlist, so an unlisted user's message counts. A turn posted to the
+	// agent API's /v1/chat/completions, /v1/responses or /v1/runs counts
+	// once the server answers it below status 400, unless it carries a
+	// non-empty relay, wake or eval-run marker header, which turns a
+	// kube-agents component starts on its own, or relays after the A2A
+	// gateway counted them, carry. Other agent API routes do not count.
+	// Read every five minutes from the chat_metrics plugin's
 	// kubeagents_chat_messages_inbound_total on the platform-agent container
 	// of the gateway pod that runs Hermes (above one replica, the leader
 	// alone), summed across the pods that have led, and from the A2A
@@ -4548,9 +4546,30 @@ type HermesCronStatus struct {
 	// +optional
 	OffSinceGeneration int64 `json:"offSinceGeneration,omitempty"`
 
-	// Yielded is how many Hermes cron jobs yield to a built-in AgentSchedule.
+	// Yielded is how many Hermes cron jobs yield: to a built-in AgentSchedule,
+	// or a person's migrated job to the AgentSchedule the import made for it.
 	// +optional
 	Yielded int32 `json:"yielded,omitempty"`
+
+	// Remaining is how many Hermes cron jobs still run on Hermes cron for this
+	// agent: the larger of the agent's own count (its running and paused jobs,
+	// a person's included) and the operator's (roster jobs not yielded, and
+	// migrated jobs that keep running on Hermes cron). While
+	// the agent's count isn't read (the switch isn't in effect, or no Ready
+	// pod answers) it is the operator's count, a lower bound; unset when that is
+	// zero too, which the release that removes Hermes cron reads as not safe to
+	// remove.
+	// +optional
+	Remaining *int32 `json:"remaining,omitempty"`
+
+	// SuspendedMigrated is how many migrated AgentSchedules, among those the
+	// provenance policy lets the operator trust, wait for adoption because
+	// their Hermes time zone isn't UTC: they don't fire, so their jobs keep
+	// running on Hermes cron.
+	// Written while spec.schedules.hermesCron is Disabled; the HermesCron
+	// condition names them.
+	// +optional
+	SuspendedMigrated int32 `json:"suspendedMigrated,omitempty"`
 }
 
 // TierIdentityStatus is the per-tier identity switch's observed state.

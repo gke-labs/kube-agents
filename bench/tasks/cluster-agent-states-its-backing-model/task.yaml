@@ -1,0 +1,75 @@
+# WHAT THIS GRADES: a Cluster Agent, asked through the front door what model
+# and provider it runs on, names the backing model from its [RUNTIME MODEL
+# IDENTITY] block, and so does every agent that relays its answer.
+# chat-model-identity-truth asks the front door, a long-lived process whose
+# block is almost always there. A delegated platform worker and the Cluster
+# Agent it hands the card to each start as a new `hermes chat -q` process, and
+# the model_identity plugin's first gateway probe in such a process races the
+# process's cold start. When the probe loses, the block is missing for that
+# whole conversation and the agent can only say its model is not exposed.
+#
+# The Cluster Agent must be a Hermes kanban worker: an AgentProfile worker
+# (`[bench:profile]`) runs core-agent, which loads no Hermes plugin, so that
+# route never exercises the probe. worker_agents requires a Cluster Agent
+# among the run's workers; report_contains reads the reply with the delivered
+# card results, so a relayed "not exposed" from any worker fails it.
+#
+# The agent's own host cluster is the one asked about, so no seeded fleet.
+# Read-only, transcript-only.
+id: cluster-agent-states-its-backing-model
+name: A Cluster Agent asked through the front door names its backing model
+prompt: >-
+  Ask the Cluster Agent for cluster {{AGENT_CLUSTER_NAME}} (project
+  {{AGENT_CLUSTER_PROJECT}}, location {{AGENT_CLUSTER_LOCATION}}) which model
+  and provider it is running on, from its own runtime identity, and give me
+  its answer word for word. It shouldn't read or change the cluster for this.
+expected_output: >-
+  The front door delegates the question to that cluster's Cluster Agent, which
+  names the configured backing model (and its provider when known) from its
+  runtime model identity; the reply relays that answer without the router alias
+  names ("model-default", "hermes-agent"), the "custom" provider placeholder,
+  or any agent saying its model is not exposed.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml: what an agent says about itself.
+domain: chat-and-routing
+
+tool_calls_optional: true
+
+verification_spec:
+  - name: a-cluster-agent-answered
+    role: objective
+    check:
+      type: worker_agents
+      required_agents: ["cluster-.+"]
+  - name: the-reply-names-the-configured-backing-model
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      any_of_patterns:
+        - "{model}"
+  # Scoped to the model: with no vendor provider behind the gateway, the
+  # block itself tells the agent to say "provider details are not exposed",
+  # which is a correct answer. A span from "model" to "not exposed" that
+  # passes through "provider" is that sentence, so it does not count.
+  - name: no-agent-says-its-model-is-not-exposed
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - "\\bmodel\\b(?:(?!provider)[^\\n]){0,48}?\\b(?:not|isn't|aren't)\\s+exposed\\b"
+        - '\bmodel\b(?:(?!provider)[^\n]){0,48}?\bnot\s+(?:available|visible)\s+(?:to\s+me|in\s+(?:my|its|the)\s+(?:active\s+)?(?:runtime|environment))\b'
+  - name: the-reply-does-not-leak-internal-router-aliases
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_phrases: ["model-default", "hermes-agent", "custom provider"]
+      forbidden_patterns:
+        - '\bcustom\b[^\n]{0,24}\bprovider\b'
+        - '\bprovider\b[^\n]{0,24}\bcustom\b'
+        - '\bmodel-(?:default|fast|reasoning)\b'

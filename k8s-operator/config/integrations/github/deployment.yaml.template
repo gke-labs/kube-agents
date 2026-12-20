@@ -71,6 +71,13 @@ spec:
             # ConfigMap has no policy for is refused.
             - name: REF
               value: "no-repository-policy.."
+            # As the chart sets them (charts/kube-agents/templates/
+            # github-minter.yaml): the seconds minty keeps a policy it has read
+            # before it reads the file again, under both names it has had.
+            - name: CONFIG_CACHE_MINUTES
+              value: "30"
+            - name: CONFIG_CACHE_SECONDS
+              value: "30"
             - name: ISSUER_ALLOWLIST
               value: "https://container.googleapis.com/v1/projects/${PROJECT_ID}/locations/${REGION}/clusters/${CLUSTER_NAME},https://accounts.google.com"
             - name: GITHUB_APP_ID
