@@ -595,8 +595,8 @@ type Gateway struct {
 	// consoleReplies takes an admitted console turn's reply subject
 	// (SetConsoleReplySink); nil sends console output to .out alone.
 	consoleReplies ConsoleReplySink
-	log             *slog.Logger
-	spawner         spawner // nil until SpawnSessions arms (W4)
+	log            *slog.Logger
+	spawner        spawner // nil until SpawnSessions arms (W4)
 	// usage reads what "/feedback summary" prints (feedback_summary.go);
 	// nil where the gateway has no cluster credentials, and the command then
 	// answers that the summary is unavailable.
@@ -842,6 +842,11 @@ type Gateway struct {
 	// pass runs (reportPruneLoop); zero is reportPruneFirstDelay, and below
 	// zero there is no early pass, only the interval's. Tests set it.
 	reportPruneFirst time.Duration
+	// roomStore overrides the JetStream KV store for per-room workspaces
+	// (room_workspace.go); nil uses kvRoomWorkspaceStore over g.client.
+	roomStore RoomWorkspaceStore
+	// roomNow overrides time.Now for room workspace TTL-refresh checks in tests.
+	roomNow func() time.Time
 }
 
 // Options are the injectable pieces; tests provide fakes.
@@ -1455,6 +1460,11 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	// Session pods' asks for the credential their turn's submission could
 	// not carry (#7878), answered by the elected gateway alone.
 	g.startSessionCredentialAsks(ctx)
+	// Session pods' asks to hydrate/flush their room's persistent workspace,
+	// answered by the elected gateway alone when opt-in room workspaces are on.
+	if g.cfg.RoomWorkspace {
+		g.startRoomWorkspaceAsks(ctx)
+	}
 	// The web console's read asks (#9208), behind A2A_CONSOLE_READ.
 	if g.cfg.ConsoleRead {
 		g.startConsoleReads(ctx)
@@ -4916,6 +4926,15 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	if credentialed && sessionCredential == nil && sessionTurnCredentialPod(rec, addressee) == "" {
 		extra = append(extra, lib.SessionTurnCredentialDuePart())
 		credentialDue = true
+	}
+	// When opt-in per-room workspaces are enabled and the turn runs on the
+	// conversation's own session pod on a qualifying multi-thread room
+	// surface, mark the submission so the worker hydrates /scratch/room before
+	// starting the harness and flushes changes after a clean exit.
+	if g.cfg.RoomWorkspace && ownSession && ts.Route == nil {
+		if _, ok := roomKeyForConversation(rec.Key); ok {
+			extra = append(extra, lib.RoomWorkspacePart())
+		}
 	}
 	// A profile task submitted on its own, neither a child nor a wake (no
 	// via), of a profile whose card says it delegates, carries the profiles

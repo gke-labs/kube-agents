@@ -1061,6 +1061,7 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		// The read of the conversation's record failed, so no record says the id.
 		"cardstop.go: cardStopTimedOut: card stop timeout: session record unavailable",
 		"feedback.go: ratedAsk: answer feedback: the session record could not be read; the rating is kept without its ask",
+		"room_workspace.go: verifyRoomWorkspaceCaller: room workspace ask refused: conversation could not be read",
 		"session_credential_fetch.go: handleSessionCredentialAsk: session credential ask refused: the conversation could not be read",
 		// The lookup of the task's conversation failed, so no record is read.
 		"relay.go: relayItemIn: task index lookup failed",

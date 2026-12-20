@@ -547,7 +547,7 @@ Job, which reaches the CR as `Degraded`/`A2AProvisionFailed`.
 
 W is TBD - see Open questions. It is not just a cost knob; see the audit section.
 
-Twelve KV buckets ride the same JetStream deployment:
+Thirteen KV buckets ride the same JetStream deployment:
 
 - `runtime-state` - which agents are alive, what is in flight. Runtime state does not
   belong in git, and this is where it goes instead.
@@ -706,6 +706,14 @@ Twelve KV buckets ride the same JetStream deployment:
   a known key directly, and session pods and profile workers hold no grant on it. No max age
   (notes persist until forgotten), a 64KiB value cap and a 64MiB bucket cap. Provision and seed
   hold CREATE and INFO on it for the info-then-add guard.
+- `ROOM_WORKSPACES` - opt-in per-room persistent workspace archives (`tar.gz`) shared across
+  threads of the same chat room (Slack channel/DM, Google Chat space/DM, or Microsoft Teams
+  channel/chat) when `A2A_ROOM_WORKSPACE=true`. Keyed by a deterministic hash of the normalized
+  room key. The gateway is its only reader and writer by grant, with STREAM.INFO and
+  DIRECT.GET on `KV_ROOM_WORKSPACES` and no consumer verb: session pods never touch the
+  bucket directly and instead ask the gateway over `workspace.session.ask.{pod}`. A 30-day
+  max age (`--ttl=720h`), a 768KiB value cap and a 1GiB bucket cap. Provision and seed hold
+  CREATE and INFO on it for the info-then-add guard.
 
 ## Accounts and connection-time authorization
 

@@ -1,5 +1,5 @@
 {
-  "version": "f221c98aca36ddc8",
+  "version": "8a0362f7c38b051a",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -34,6 +34,7 @@
           "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
           "$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
           "$JS.API.STREAM.CREATE.KV_user-memory",
+          "$JS.API.STREAM.CREATE.KV_ROOM_WORKSPACES",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.STREAM.INFO.DIRECTORY",
           "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -52,6 +53,7 @@
           "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
           "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
           "$JS.API.STREAM.INFO.KV_user-memory",
+          "$JS.API.STREAM.INFO.KV_ROOM_WORKSPACES",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
           "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
           "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -212,6 +214,7 @@
           "$KV.SCHEDULE_PROPOSALS.>",
           "$KV.EVENT_REPORTS.>",
           "$KV.user-memory.>",
+          "$KV.ROOM_WORKSPACES.>",
           "chat.console.*.out",
           "chat.notify.reply.agent.>",
           "$KV.cap.root.*",
@@ -221,6 +224,7 @@
           "credential.session.turnend",
           "credential.session.turnreply.>",
           "credential.schedule.reply.>",
+          "workspace.session.reply.>",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.CONSUMER.CREATE.TASKS.>",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -254,6 +258,8 @@
           "$JS.API.CONSUMER.DELETE.KV_EVENT_REPORTS.*",
           "$JS.API.STREAM.INFO.KV_user-memory",
           "$JS.API.DIRECT.GET.KV_user-memory.>",
+          "$JS.API.STREAM.INFO.KV_ROOM_WORKSPACES",
+          "$JS.API.DIRECT.GET.KV_ROOM_WORKSPACES.>",
           "$JS.API.STREAM.INFO.DIRECTORY",
           "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
           "$JS.ACK.TASKS.>",
@@ -284,6 +290,7 @@
           "chat.incident.reply.gateway.>",
           "credential.session.turn.*",
           "credential.schedule.ask.*",
+          "workspace.session.ask.*",
           "_INBOX.gateway.>"
         ],
         "denyPublish": [

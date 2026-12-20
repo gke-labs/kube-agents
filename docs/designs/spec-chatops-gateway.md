@@ -121,7 +121,9 @@ One user turn is one A2A task. On each inbound chat message the gateway:
    the grant, and the session pod is ALREADY on it. `sessionGrants` issues three consumers
    by exact name with the filter riding the CREATE subject, pinned to the pod's own `…in`
    and `…events`; there is no supervisor filter among them and no unscoped
-   `CONSUMER.CREATE`, and the pod's only subscribe grant is its inbox. Pinning and
+   `CONSUMER.CREATE`, and the pod's subscribe grants cover only its inbox and its own pod-scoped
+   reply namespaces (`a2a.cap.reply.<pod>.>`, `credential.session.turnreply.<pod>.>`,
+   `workspace.session.reply.<pod>.>`), with no task-subject or KV subscribe grants. Pinning and
    multi-filter are mutually exclusive by construction: the pin lives in the subject and
    the list does not. So a session pod can create neither a supervisor-filtered consumer nor a
    two-filter one, and cannot core-subscribe the subject either. `message/stream`'s "both
@@ -847,8 +849,9 @@ record left session-routed by a rollback can always re-home. It is a debugging a
 not the taught interface. The default flips when the delegation primitive lands: the session's request to
 the gateway to mint a child task to a named addressee, the gateway's allowlist check and
 mint, the relay of the child's events into the conversation, and the wake-up turn on the
-child's terminal. The session's bus grants do not change for it (its only subscribe grant is
-its inbox, and it publishes only on its own task); what is new is the request shape between
+child's terminal. The session's bus grants do not change for it (its subscribe grants stay limited
+to its inbox and its own pod-scoped reply namespaces, with no task-subject or KV subscribe grants,
+and it publishes only on its own task and pod-scoped ask subjects); what is new is the request shape between
 session and gateway and the gateway's record of which conversation a child belongs to. The
 request is the reserved `delegate` artifact on the session's own task; the gateway's record is the
 task history entry, which carries the turn's requester (backend and pseudonymized author id,
@@ -1093,7 +1096,7 @@ pod has no Workload Identity. **Amended 9/8:** it does now carry a ServiceAccoun
 bus credential of its own. The static `worker` password is gone from the pod entirely; in
 its place is a projected ServiceAccount token, audience-bound to the bus and bound by the
 kubelet to this pod, which the auth callout resolves into grants derived from the attested
-pod name - this incarnation's events (every task it serves), this session's three consumers, this session's inbox. The
+pod name - this incarnation's events (every task it serves), this session's three consumers, this session's inbox, and its own pod-scoped ask/reply pairs (`a2a.cap.verify.<pod>`/`a2a.cap.reply.<pod>.>`, `credential.session.turn.<pod>`/`credential.session.turnreply.<pod>.>`, and `workspace.session.ask.<pod>`/`workspace.session.reply.<pod>.>`), with no task-subject or KV subscribe grants. The
 harness can still read that credential, because it runs at the same UID in the same pod;
 what changed is that reading it buys the authority the harness already had (gke-labs#1270).
 The deployment spec owns the reasoning. Direct Vertex via WI

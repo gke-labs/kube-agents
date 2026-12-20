@@ -243,6 +243,7 @@ func run() int {
 	cfg.WriteRefusalDir = sessionWriteRefusalDir(cfg.Session, workdir)
 	cfg.TurnCredentialFile = sessionTurnCredentialFile(cfg.Session, os.Getenv)
 	cfg.ActiveSkillFile = sessionActiveSkillFile(cfg.TurnCredentialFile)
+	cfg.RoomWorkspaceDir = sessionRoomWorkspaceDir(cfg.Session, workdir, os.Getenv)
 
 	// SIGTERM is the eviction path: context cancellation tells the adapter
 	// to flush, publish terminal failed reason worker-evicted, and exit 143 -
@@ -429,9 +430,11 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	if cfg.DelegateSocket != "" {
 		cfg.DelegateMCP = sessionDelegateMCP(cfg.Driver, cfg.DelegateSocket)
 	}
-	// The profile worker writes its own task token and active-skill file.
+	// The profile worker writes its own task token and active-skill file, and
+	// does not hydrate a chat room workspace.
 	cfg.TurnCredentialFile = ""
 	cfg.ActiveSkillFile = ""
+	cfg.RoomWorkspaceDir = ""
 	return cfg
 }
 
@@ -697,6 +700,16 @@ func sessionTurnCredentialFile(session string, getenv func(string) string) strin
 // TurnCredentialFile (no cluster view or profile worker).
 func sessionActiveSkillFile(turnCredentialFile string) string {
 	return workeradapter.ActiveSkillPathForTokenFile(turnCredentialFile)
+}
+
+// sessionRoomWorkspaceDir is where a session pod hydrates per-room persistent
+// workspace files inside its scratch emptyDir (/scratch/room). A profile pod
+// gets none.
+func sessionRoomWorkspaceDir(session, workdir string, getenv func(string) string) string {
+	if session == "" || getenv(lib.EnvProfileWorker) == "true" {
+		return ""
+	}
+	return filepath.Join(workdir, lib.RoomWorkspaceDirRel)
 }
 
 // sessionToolLists is a session pod's tool allowlist and denylist, whether

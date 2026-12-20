@@ -336,6 +336,12 @@ func a2aProvisionLikeTheScript(t *testing.T, url, seedPassword string) {
 	}); err != nil {
 		t.Fatalf("provision bucket %s as seed: %v", a2aUserMemoryBucket, err)
 	}
+	// `nats kv add ROOM_WORKSPACES --max-value-size=786432 --ttl=720h`: per-room workspace archives.
+	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket: a2aRoomWorkspacesBucket, History: 1, Replicas: 1, Storage: jetstream.FileStorage, MaxBytes: a2aRoomWorkspacesMaxBytes, MaxValueSize: a2aRoomWorkspacesMaxValueSize, TTL: a2aRoomWorkspacesTTL,
+	}); err != nil {
+		t.Fatalf("provision bucket ROOM_WORKSPACES as seed: %v", err)
+	}
 }
 
 // TestBridgeJetStreamGrantOnARealServer is the refusal proof for the bridge's
