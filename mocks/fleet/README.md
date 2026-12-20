@@ -3,7 +3,8 @@
 `mocks/fleet` is a scale-test fixture: one process that stands in for a fleet of GKE clusters and
 the Google Cloud and GitHub APIs around them. It lets the kube-agents control plane run against
 thousands of synthetic clusters without a GKE cluster or a GitHub repository. An install never
-deploys it.
+deploys it. [`mock-fleet-scale-twin.md`](../../docs/designs/mock-fleet-scale-twin.md) has the design
+of the scale twin it is part of: the [mock LLM](../llm/README.md), the profiles and the runner.
 
 ## What it serves
 

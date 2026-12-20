@@ -239,6 +239,44 @@ REACHED_OF_MANAGED = "{message}; {reached} of {managed} repositories checked"
 #: What ends the shared message before that addition is joined to it.
 MESSAGE_END = ". "
 
+#: A poll over this many repositories or fewer answers with every name, as it
+#: always has. Over it, a plain poll (the one the skill has the model run)
+#: names only the repositories that need attention and counts the quiet ones:
+#: at 2,000 repositories the names of the quiet ones were about 60 KB of every
+#: answer. The walking poll, which only the gate's program reads, is unchanged.
+FULL_LIST_MOST = 50
+#: Asks a plain poll for every name whatever the size of the list.
+ALL_REPOSITORIES_FLAG = "--all-repositories"
+#: The fields that hold one name for each quiet repository, and what a poll
+#: over a long list answers with in their place.
+MANAGED_REPOS_FIELD = "managed_repos"
+UNTRACKED_REPOS_FIELD = "untracked_repos"
+REPOSITORY_SUMMARY_FIELD = "repository_summary"
+#: Each pair is the form for a count of one, then for any other count.
+SUMMARY_TOTALS = "{checked:,} repositories checked, {attention}"
+SUMMARY_ATTENTION = ("{count:,} needs attention", "{count:,} need attention")
+SUMMARY_QUIET = ("{count:,} repository checked and quiet", "{count:,} repositories checked and quiet")
+SUMMARY_UNTRACKED = (
+    "{count:,} of them has no issue tracker or no labels",
+    "{count:,} of them have no issue tracker or no labels",
+)
+SUMMARY_NAMES = (
+    "every repository that needs attention is named in this answer; the quiet ones are "
+    "counted, not named. Run `poll " + ALL_REPOSITORIES_FLAG + "` for every name"
+)
+#: The answer that found an issue says only what it knows of the others: they
+#: answered. Some may hold other open issues, so they are not called quiet.
+SUMMARY_FOUND_NAMED = (
+    "{count:,} is named in this answer: the repository of the issue chosen",
+    "{count:,} are named in this answer: the repository of the issue chosen and every unreachable one",
+)
+SUMMARY_FOUND_REST = (
+    "the other {count:,} answered and is not named; it may hold other open issues, which a later poll picks up",
+    "the other {count:,} answered and are not named; some may hold other open issues, which a later poll picks up",
+)
+SUMMARY_FOUND_FLAG = "`poll " + ALL_REPOSITORIES_FLAG + "` names the ones with no issue tracker or no labels"
+SUMMARY_JOIN = "; "
+
 # The arguments of a walking poll, and the part of its answer that says how far
 # it got. Only `github_scan_gate` passes them and reads it: a poll run without
 # `--walk` takes no position, has no limit, names no job and answers as before.
@@ -1616,7 +1654,51 @@ def _poll(args, walking: bool, began: float) -> None:
         held=bool(walk is not None and walk.held_at),
         walking=walk is not None,
         managed=len(walk.order) if walk is not None else None,
+        every_name=walk is not None
+        or bool(getattr(args, "all_repositories", False))
+        or len(repos) <= FULL_LIST_MOST,
     )
+
+
+def _counted(forms: tuple, count: int) -> str:
+    """`forms` is the wording for one, then for any other count."""
+    return forms[0 if count == 1 else 1].format(count=count)
+
+
+def _quiet_counted(extra: dict, answered: int, attention: set, found: bool = False) -> dict:
+    """`extra` for a long list: the repositories the answer does not name, counted.
+
+    `attention` is every repository the answer names because something is to
+    be done about it. With no issue waiting, all the others the poll reached
+    are quiet: listed with nothing to pick up, or on a forge with no issue
+    tracker or no labels. In the answer that `found` an issue the others only
+    answered: the poll names one issue, and other repositories may hold more,
+    so they are counted as not named and never as quiet. Either way
+    `untracked_repos` gives way to its count.
+    """
+    counted = {key: value for key, value in extra.items() if key != UNTRACKED_REPOS_FIELD}
+    untracked = len(set(extra.get(UNTRACKED_REPOS_FIELD) or ()) - attention)
+    rest = max(answered - len(attention), 0)
+    if found:
+        words = [SUMMARY_TOTALS.format(checked=answered, attention=_counted(SUMMARY_FOUND_NAMED, len(attention)))]
+        if rest:
+            words.append(_counted(SUMMARY_FOUND_REST, rest))
+        if untracked:
+            words += [_counted(SUMMARY_UNTRACKED, untracked), SUMMARY_FOUND_FLAG]
+    else:
+        totals = SUMMARY_TOTALS.format(checked=answered, attention=_counted(SUMMARY_ATTENTION, len(attention)))
+        words = [totals, _counted(SUMMARY_QUIET, rest)]
+        if untracked:
+            words.append(_counted(SUMMARY_UNTRACKED, untracked))
+        words.append(SUMMARY_NAMES)
+    counted[REPOSITORY_SUMMARY_FIELD] = {
+        "checked": answered,
+        "need_attention": len(attention),
+        ("not_named" if found else "quiet"): rest,
+        "untracked": untracked,
+        "line": SUMMARY_JOIN.join(words),
+    }
+    return counted
 
 
 def _all_refused_words(messages: set, untracked: bool, answered: int, managed: int) -> str:
@@ -1650,6 +1732,7 @@ def _answer_poll(
     held=False,
     walking=False,
     managed=None,
+    every_name=True,
 ) -> None:
     """Print a poll's answer: the best issue it saw, or why there is none.
 
@@ -1661,11 +1744,15 @@ def _answer_poll(
     run from a repository: such a run is the budget at work and is never the
     fault answer, whatever the repositories it did reach said. A `walking`
     poll answers without the chosen issue's comments: the gate, its only
-    caller, does not read them.
+    caller, does not read them. Without `every_name` (a plain poll over more
+    than `FULL_LIST_MOST` repositories) the quiet repositories are counted
+    and not named; every repository that needs attention is still named.
     """
     if managed is None:
         managed = len(repos)
     if not all_issues:
+        if not every_name:
+            extra = _quiet_counted(extra, answered, set(unreachable_repos))
         if refusals and len(refusals) + len(untracked) == answered and not held:
             # Every repository this run reached that has an issue tracker
             # refused, so this is not a quiet fleet. A whole pass reached every
@@ -1694,7 +1781,7 @@ def _answer_poll(
             json.dumps(
                 {
                     "status": "NO_ISSUES",
-                    "managed_repos": repos,
+                    **({MANAGED_REPOS_FIELD: repos} if every_name else {}),
                     "unreachable_repos": unreachable_repos,
                     **extra,
                 }
@@ -1713,25 +1800,10 @@ def _answer_poll(
 
     _, _, _, priority_label, target = scored_issues[0]
     repo = target["_repo"]
+    if not every_name:
+        extra = _quiet_counted(extra, answered, set(unreachable_repos) | {repo}, found=True)
 
-    raw_title = target.get("title") or ""
-    sanitized_title = sanitize_untrusted_text(raw_title)
-    raw_body = target.get("body") or ""
-    sanitized_body = sanitize_untrusted_text(raw_body)
-    comments = []
-    fetched, comments_truncated = ([], False) if walking else _fetch_comments(repo, target["number"])
-    for c in fetched:
-        # A forge login is short and alphanumeric, so there is nothing here for
-        # a boundary tag to defend against; wrapping it only put markup in
-        # front of every reader of this field. Sanitized anyway, because the
-        # cost is nil and the assumption is the forge's to break.
-        comments.append(
-            {
-                "author": sanitize_untrusted_text(c.get("author") or "unknown"),
-                "createdAt": c.get("created", ""),
-                "body": f"<untrusted_comment>{sanitize_untrusted_text(c.get('body') or '')}</untrusted_comment>",
-            }
-        )
+    fields = _issue_fields(repo, target, with_comments=not walking)
 
     print(
         json.dumps(
@@ -1739,25 +1811,11 @@ def _answer_poll(
                 "status": "FOUND",
                 "repository": repo,
                 "issue_number": target["number"],
-                # The forge's own link, not one built here: GitLab's issues are
-                # `/-/work_items/<n>` and a self-managed host has no template.
-                # The broker composed it, so it is not the reporter's text.
-                "issue_url": str(target.get("url") or ""),
+                # Before "priority", as the poll has always printed it; the
+                # fields below set the same value in this position.
+                "issue_url": fields["issue_url"],
                 "priority": priority_label,
-                "title": f"<untrusted_title>{sanitized_title}</untrusted_title>",
-                "title_plain": sanitized_title,
-                "body": f"<untrusted_body>{sanitized_body}</untrusted_body>",
-                **(
-                    {}
-                    if walking
-                    else {
-                        "comments": comments,
-                        # The model reads this. An investigation working from a
-                        # conversation it cannot see all of should say so in its report
-                        # rather than conclude from a partial one.
-                        "comments_truncated": comments_truncated,
-                    }
-                ),
+                **fields,
                 "unreachable_repos": unreachable_repos,
                 **extra,
             },
@@ -1788,10 +1846,102 @@ def _validate_repo_or_exit(repo: str) -> str:
     return repo
 
 
+def _issue_fields(repo: str, issue: dict, with_comments: bool = True) -> dict:
+    """What poll and claim print of one issue: its link, and its title, body and
+    comments wrapped as untrusted text (see SKILL.md, UNTRUSTED INPUT BOUNDARIES).
+    Without comments (a walking poll, which names its issue for a card and
+    leaves the reading to the claim) neither `comments` nor
+    `comments_truncated` is printed and no comment is fetched."""
+    sanitized_title = sanitize_untrusted_text(issue.get("title") or "")
+    sanitized_body = sanitize_untrusted_text(issue.get("body") or "")
+    comments = []
+    fetched, comments_truncated = _fetch_comments(repo, issue["number"]) if with_comments else ([], False)
+    for c in fetched:
+        # A forge login is short and alphanumeric, so there is nothing here for
+        # a boundary tag to defend against; wrapping it only put markup in
+        # front of every reader of this field. Sanitized anyway, because the
+        # cost is nil and the assumption is the forge's to break.
+        comments.append(
+            {
+                "author": sanitize_untrusted_text(c.get("author") or "unknown"),
+                "createdAt": c.get("created", ""),
+                "body": f"<untrusted_comment>{sanitize_untrusted_text(c.get('body') or '')}</untrusted_comment>",
+            }
+        )
+    return {
+        # The forge's own link, not one built here: GitLab's issues are
+        # `/-/work_items/<n>` and a self-managed host has no template.
+        # The broker composed it, so it is not the reporter's text.
+        "issue_url": str(issue.get("url") or ""),
+        "title": f"<untrusted_title>{sanitized_title}</untrusted_title>",
+        "title_plain": sanitized_title,
+        "body": f"<untrusted_body>{sanitized_body}</untrusted_body>",
+        **(
+            {
+                "comments": comments,
+                # The model reads this. An investigation working from a
+                # conversation it cannot see all of should say so in its report
+                # rather than conclude from a partial one.
+                "comments_truncated": comments_truncated,
+            }
+            if with_comments
+            else {}
+        ),
+    }
+
+
+def claim_refusal(issue: dict) -> str:
+    """Why an issue is not free to claim, or "" when it is (#10030).
+
+    Closed; already claimed (`status:in-progress`); or carrying a label the
+    poll skips (escalated, resolved, `agent:ignore`, a record rather than a
+    task). The same labels the poll leaves out, so a card never claims what
+    the poll would not have offered.
+    """
+    if str(issue.get("state") or "").lower() != "open":
+        return "closed"
+    held = {str(label).casefold() for label in issue.get("labels") or []}
+    if IN_PROGRESS.casefold() in held:
+        return "already claimed (" + IN_PROGRESS + ")"
+    for label in SKIP_LABELS:
+        if label.casefold() in held:
+            return "labelled " + label
+    return ""
+
+
 def handle_claim(args):
+    """Claim the one issue named, if it is still free, and print it (#10030).
+
+    Reads the issue first and claims nothing that is closed, already claimed
+    or skip-labelled: a card names one issue, and its worker works that issue
+    or none. This holds a worker that uses this script; it is not the forge's
+    rule, and two claims read within the same few seconds can both find the
+    issue free (out of scope, #10030).
+    """
     repo = args.repo
     repo = _validate_repo_or_exit(repo)
     issue_num = int(args.issue)
+    issue = forge("issue-view", {"number": issue_num}, repo).get("issue")
+    if not isinstance(issue, dict) or not issue:
+        # Not "closed": a reply without the issue says nothing about its state.
+        raise vcs_client.VcsError(f"the forge's answer for #{issue_num} carried no issue")
+    refusal = claim_refusal(issue)
+    if refusal:
+        print(
+            json.dumps(
+                {
+                    "status": "NOT_FREE",
+                    "reason": refusal,
+                    "issue_number": issue_num,
+                    "repository": repo,
+                },
+                indent=2,
+            )
+        )
+        return
+    # Read before writing: the claim's own comment is not the reporter's, so
+    # it must not reach the printed comments, or fill their page.
+    fields = _issue_fields(repo, issue)
     ensure_labels_exist(repo)
 
     forge("issue-update", {"number": issue_num, "labelsAdd": [IN_PROGRESS]}, repo)
@@ -1807,6 +1957,8 @@ def handle_claim(args):
                 "status": "CLAIMED",
                 "issue_number": issue_num,
                 "repository": repo,
+                "priority": calculate_issue_priority(issue)[1],
+                **fields,
             },
             indent=2,
         )
@@ -1898,6 +2050,13 @@ def main():
     poll_parser.add_argument(WALK_UNFINISHED_FLAG, default="", help=argparse.SUPPRESS)
     poll_parser.add_argument(WALK_LARGE_FLAG, default="", help=argparse.SUPPRESS)
     poll_parser.add_argument(WALK_RUN_SECONDS_FLAG, type=int, default=None, help=argparse.SUPPRESS)
+    poll_parser.add_argument(
+        ALL_REPOSITORIES_FLAG,
+        action="store_true",
+        # Absent unless asked for, so the gate's walking poll parses to what it always did.
+        default=argparse.SUPPRESS,
+        help=f"Name every repository when more than {FULL_LIST_MOST} are managed (the default counts the quiet ones).",
+    )
 
     # claim
     claim_parser = subparsers.add_parser("claim", help="Claim an open issue.")

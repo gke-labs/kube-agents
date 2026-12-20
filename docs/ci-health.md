@@ -551,13 +551,13 @@ Three Prow jobs keep the pool in shape from outside any run, and until this
 rule existed they reported nowhere but TestGrid: `ci-kube-agents-pull-sweep`
 (the GitOps stale-pull-request sweep, hourly) and the seeded-fleet
 reconcile, as a postsubmit on every merge that changes the stack and as a
-daily pass over every project. Six more, `ci-kube-agents-validated-capabilities-1` to `-6`, are
+daily pass over every project. Twelve more, `ci-kube-agents-validated-capabilities-1` to `-12`, are
 not pool jobs but the validated-capabilities lane's weekly jobs, each grading the whole suite, watched here because
 their record is their logs bucket and nothing else reads a failed build of them. The lane's publish job,
 `ci-kube-agents-validated-capabilities-publish`, writes the lane's list; its only reader is the next
-release's packaging, which warns and ships without it. It is red, and writes nothing, until all six jobs'
+release's packaging, which warns and ships without it. It is red, and writes nothing, until all twelve jobs'
 newest builds name the release it would publish; its error names each job behind. The next weekend's builds clear it; a weekday Rerun grades
-the newest GA release, so Rerun all six rather than only the jobs behind. It is also red on the other refusals
+the newest GA release, so Rerun all twelve rather than only the jobs behind. It is also red on the other refusals
 [`ci-pool-projects.md`](ci-pool-projects.md#59-the-validated-capabilities-lane) lists, including a cut lane build, which no Rerun clears. Another,
 `ci-kube-agents-eval-replay-lane`, is the inference-replay lane, watched because it gates nothing
 and publishes no dashboard data, so nothing else reads a failed build of it either, and so is
@@ -680,8 +680,11 @@ leaves one comment on each pull request (the newest red run per pull request
 when there are several). Three shapes outside that filter also get one, below:
 a not-evaluated run, a lost pod and a deadline kill.
 
-- a heading, `❌ Smoke gate: failed`, or `· hard failure` when the run failed
-  with no gate case collapsing (an absolute check, or a truncated log); during
+- a heading, `❌ Smoke gate: failed`; `· judged regression` when no gate case
+  collapsed and the only rung that blocked is rung 6 (a case's graded answers
+  below main's, `runs[].eval_red_rungs`), with a box that says so and names no
+  case; or `· hard failure` when the run failed with no gate case collapsing
+  for any other reason (an absolute check, or a truncated log); during
   a `forge_outage` condition the hard-failure box of a run that carries its
   signature (three forge repetitions) also names the outage, with no repetition count; a hard failure
   without it is left as it is;

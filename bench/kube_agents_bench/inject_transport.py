@@ -80,6 +80,7 @@ __all__ = [
     "INFRASTRUCTURE_REASONS",
     "INTENTS",
     "INTENT_CONFIRM",
+    "OFFER_ID_FIELD",
     "OUTCOME_DEADLINE",
     "OUTCOME_NEVER_STARTED",
     "OUTCOME_NOT_ACCEPTED",
@@ -191,6 +192,14 @@ INTENT_FIELD = "intent"
 REPLY_TO_FIELD = "replyTo"
 INTENT_CONFIRM = "confirm"
 INTENTS = frozenset({INTENT_CONFIRM})
+# The POST body's optional offerId (``injectRequest.OfferID`` in
+# ``a2a/gateway/inject.go``, added by #10451): the conversation's live confirm
+# offer, which the read route's probe reports under the same key
+# (``probeReport.OfferID``), so
+# a confirm names the change the agent offered (#4429). The door answers 400
+# when it comes without the ``confirm`` intent or is not shaped as an id the
+# gateway mints, and this side refuses the first before sending.
+OFFER_ID_FIELD = "offerId"
 # The POST body's optional clicked (``injectRequest.Clicked`` in
 # ``a2a/gateway/inject.go``): the ``messageId`` of a report that the plant
 # route planted on the conversation. The door then delivers the turn as a
@@ -322,6 +331,9 @@ PROBE_CHILD_ADDRESSEES_KEY = "childAddressees"
 # names the pod that ran a turn.
 PROBE_ROUTE_KEY = "route"
 PROBE_SESSION_POD_KEY = "sessionPod"
+# The read route's live confirm offer (``probeReport.OfferID``, #10451): absent when
+# the conversation has none, or its newest was used or has expired.
+PROBE_OFFER_ID_KEY = OFFER_ID_FIELD
 ROUTE_PLATFORM = "platform"
 ROUTE_SESSION = "session"
 #: The trajectory entry the harness writes for a turn whose door reported its
@@ -595,7 +607,9 @@ PERSONA_REASONS = frozenset(
 # The two canceled terminals. After this transport's own cancel the executor
 # answers canceled-by-request, which is the graded timeout; a task the bridge
 # cancelled out of its queue before ever spawning answers
-# canceled-before-start, which is infrastructure -- nothing ran.
+# canceled-before-start, which is infrastructure -- nothing ran -- unless
+# the harness's own stop for a session chain dropped it (the harness's
+# ``_inject_infrastructure`` leaves that one to the stop hook).
 REASON_CANCELED_BEFORE_START = "canceled-before-start"
 REASON_CANCELED_BY_REQUEST = "canceled-by-request"
 
@@ -1430,7 +1444,8 @@ class Fold:
         canceled-before-start says the bridge dropped a queued task that
         never ran. None is an answer. Every other failed or canceled
         terminal, including one with a reason this side does not know, is
-        graded.
+        graded. The harness overrides one case: a canceled-before-start
+        after its own stop for a session chain goes to the stop hook.
         """
         if not self.final or self.gateway_declared:
             return ""
@@ -1648,6 +1663,9 @@ class Probe:
     # session named after it, which is where the harness finds the kanban
     # cards a delegating turn filed (``harness._await_delegated_cards``).
     context_id: str = ""
+    # The conversation's live confirm offer (:data:`PROBE_OFFER_ID_KEY`), the
+    # id a confirm names; ``""`` when there is none or the door predates it.
+    offer_id: str = ""
 
     @classmethod
     def from_body(cls, body: dict[str, Any]) -> Probe | None:
@@ -1712,6 +1730,7 @@ class Probe:
             last_post=str(last_post.get("text") or "") if isinstance(last_post, dict) else "",
             error=str(raw.get("error") or ""),
             context_id=str(raw.get("contextId") or ""),
+            offer_id=str(raw.get(PROBE_OFFER_ID_KEY) or ""),
         )
 
     @property
@@ -1925,6 +1944,7 @@ class InjectTask:
         intent: str = "",
         reply_to: str = "",
         clicked: str = "",
+        offer_id: str = "",
     ) -> None:
         # Refused here, before anything is sent: a typo would otherwise cost a
         # lease to learn from the door's 400.
@@ -1932,6 +1952,8 @@ class InjectTask:
             raise ValueError(
                 f"inject intent {intent!r} is not one the door takes: empty or one of {sorted(INTENTS)}"
             )
+        if offer_id and intent != INTENT_CONFIRM:
+            raise ValueError(f"an inject offerId goes only with the {INTENT_CONFIRM!r} intent")
         # The same for a click: the door answers each of these with a 400.
         if clicked and (reply_to or intent or profile or parameters):
             raise ValueError("an inject click takes no replyTo, no intent, no profile and no parameters")
@@ -1957,6 +1979,9 @@ class InjectTask:
         # The planted report that the turn clicks (CLICKED_FIELD); empty sends
         # a typed message, as every turn was sent before.
         self.clicked = clicked
+        # The offer a confirm names (OFFER_ID_FIELD); empty sends a confirm
+        # naming none, or no confirm at all.
+        self.offer_id = offer_id
         # The entries of the door's answer to the POST. For a turn that
         # started no task, the gateway's reply is in them.
         self.answer_entries: list[dict[str, Any]] = []
@@ -2031,6 +2056,18 @@ class InjectTask:
             )
         return probe
 
+    def live_offer(self) -> Probe | None:
+        """One probed read of the conversation. Its :attr:`Probe.offer_id` is
+        the live confirm offer: ``""`` for none, or a door that predates the
+        field. ``None`` when the answer carried no probe; a probe whose
+        :attr:`Probe.could_look` is false saw nothing either, so neither says
+        there is no offer.
+
+        Raises:
+            InjectUnavailable: The gateway could not be reached.
+        """
+        return Probe.from_body(self._poll("", 0, 0))
+
     def submit(self) -> str:
         """POST the prompt and return the task id the gateway started.
 
@@ -2065,6 +2102,8 @@ class InjectTask:
                 payload["parameters"] = self.parameters
         if self.intent:
             payload[INTENT_FIELD] = self.intent
+        if self.offer_id:
+            payload[OFFER_ID_FIELD] = self.offer_id
         if self.reply_to:
             payload[REPLY_TO_FIELD] = self.reply_to
         if self.clicked:

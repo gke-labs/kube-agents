@@ -331,21 +331,21 @@ with `fallback.reasoningEffort` set to `low`/`medium`/`high`, LiteLLM sets
 (`low`/`medium`/`high`, default empty, meaning none) puts a `reasoning_effort`
 under every primary alias the same way (the fallback alias carries
 `fallback.reasoningEffort`); LiteLLM maps it to `thinkingLevel` on Gemini 3.x
-([details](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#setting-the-reasoning-effort)).
+([details](https://kubeagents.dev/concepts/inference-gateway/#setting-the-reasoning-effort)).
 On a Gemini 2.5 or 3.x model the gateway asks for the model's thoughts with a
 `thinking` key under every primary alias, which a `reasoningEffort` value replaces
-([why](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#geminis-thoughts)).
+([why](https://kubeagents.dev/concepts/inference-gateway/#geminis-thoughts)).
 `litellm.budget.usd` (default `0`, meaning none) with `litellm.budget.period`
 (default `1d`) puts a spend ceiling on the gateway, LiteLLM's provider budget
 for the model's provider split evenly across `litellm.replicaCount`; a replica
 whose share is spent refuses model calls until the window ends, and exports the
 remaining share as `litellm_provider_remaining_budget_metric`
-([details](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#setting-a-spend-ceiling)).
+([details](https://kubeagents.dev/concepts/inference-gateway/#setting-a-spend-ceiling)).
 On a Claude model behind `anthropic`, `vertex_ai` or `sap` the gateway
 drops `temperature`, `top_p` and `top_k` from every request
-([why](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#setting-the-default-model)),
+([why](https://kubeagents.dev/concepts/inference-gateway/#setting-the-default-model)),
 and only a Claude model gets the prompt-caching breakpoints
-([why](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#prompt-caching)).
+([why](https://kubeagents.dev/concepts/inference-gateway/#prompt-caching)).
 `litellm.fallback` and `litellm.dropParams` (both off
 by default) add a fallback alias at a specified reasoning effort with
 `router_settings.fallbacks` to it and drop parameters the
@@ -434,10 +434,10 @@ service-account key Secret when `litellm.vertex.credentialsSecretRef` is set).
 defaults to `platformAgent.harness.projectId`; `location` defaults to `global`
 rather than the harness location, since a model is only callable from a
 location that serves it. Set a region for a data-residency requirement or a
-Model Garden partner model: [Concepts → Inference gateway](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#vertex-ai-and-model-garden). That GSA, its
+Model Garden partner model: [Concepts → Inference gateway](https://kubeagents.dev/concepts/inference-gateway/#vertex-ai-and-model-garden). That GSA, its
 `roles/aiplatform.user` grant, and its binding to the gateway's KSA are not
 chart resources — see
-[Security & IAM](https://gke-labs.github.io/kube-agents/reference/security-and-iam/).
+[Security & IAM](https://kubeagents.dev/reference/security-and-iam/).
 
 The chart does create the gateway KSA whenever `modelProvider=vertex_ai`, since no
 operator reconciles this one. Pass the Workload Identity annotation so it
@@ -457,7 +457,7 @@ the annotated KSA.
 `litellm.vertex.sessionAffinity` (off by default) sends each Gemini
 conversation a Vertex `session_id` so a new conversation's first turn can read
 a prompt another conversation warmed:
-[Concepts → Inference gateway](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#prompt-caching).
+[Concepts → Inference gateway](https://kubeagents.dev/concepts/inference-gateway/#prompt-caching).
 
 To override the Vertex AI endpoint host through `litellm.envFromSecret`
 ([below](#a-credentials-secret-for-the-gateway-litellmenvfromsecret)) with
@@ -492,7 +492,7 @@ non-default `platformAgent.harness.universeDomain` renders `api_base`
 (`VERTEXAI_PROJECT`, `VERTEXAI_LOCATION`, and `GOOGLE_CLOUD_UNIVERSE_DOMAIN`
 when `platformAgent.harness.universeDomain` is non-default) always override
 matching keys in `litellm.envFromSecret`. Full precedence and examples:
-[Concepts → Inference gateway](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#vertex-ai-and-model-garden).
+[Concepts → Inference gateway](https://kubeagents.dev/concepts/inference-gateway/#vertex-ai-and-model-garden).
 
 #### OpenAI-compatible endpoints (`litellm.modelProvider=openai_compatible`)
 
@@ -572,13 +572,13 @@ in the credentials Secret, or custom environment variables for `vertex_ai`:
   (required; the chart has no default for it), and the driver's variables in
   the Secret. For `openrouter` that is `OPENROUTER_API_KEY`, with the model
   in OpenRouter's `<vendor>/<model>` form
-  ([what the chart derives for it](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#other-litellm-providers)).
+  ([what the chart derives for it](https://kubeagents.dev/concepts/inference-gateway/#other-litellm-providers)).
 - **An OpenAI-compatible gateway behind OAuth2 client credentials.** With
   `openai_compatible` and `OPENAI_COMPATIBLE_OAUTH_TOKEN_URL`,
   `OPENAI_COMPATIBLE_OAUTH_CLIENT_ID` and `OPENAI_COMPATIBLE_OAUTH_CLIENT_SECRET`
   in the Secret, the chart ships a pre-call hook that fetches the bearer token,
   caches it and renews it before expiry
-  ([details](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#oauth2-client-credentials)).
+  ([details](https://kubeagents.dev/concepts/inference-gateway/#oauth2-client-credentials)).
 - **Vertex AI custom environment variables (`litellm.modelProvider=vertex_ai`).**
   Set `VERTEXAI_API_BASE` (a host that resolves to a public address) or other custom
   variables in the Secret (`envFrom`, which does not render `api_base` in
@@ -717,7 +717,7 @@ KMS signing key come from `terraform/modules/github-minter`, and the App
 private key must be imported into that key (see the module README) before the
 Deployment passes its readiness probe. The chart never imports it;
 `install.sh --github-pem-path` does, or you import it yourself Ahead-Of-Time —
-see the [Token minter guide](https://gke-labs.github.io/kube-agents/deploy/token-minter/).
+see the [Token minter guide](https://kubeagents.dev/deploy/token-minter/).
 
 The image is `github-token-minter`, which this project builds: minty compiled
 from upstream's source with newer Go modules than upstream's own image. It
@@ -730,7 +730,7 @@ When the GitHub forge in `platformAgent.integration.forges` is at a GitHub
 Enterprise Server host, the minter mints there, from the forge declaration
 alone: no `githubMinter.*` value repeats the host or the CA. What the chart
 sets, and the restart a new or rotated CA Secret needs, are in
-[GitHub Enterprise Server](https://gke-labs.github.io/kube-agents/deploy/token-minter/#github-enterprise-server)
+[GitHub Enterprise Server](https://kubeagents.dev/deploy/token-minter/#github-enterprise-server)
 in the token minter guide.
 
 ### Web console
@@ -767,9 +767,11 @@ which also carries its bus identity. With `webConsole.environment.enabled` (the 
 binds it to a ClusterRole that lists nodes,
 namespaces, pods and workloads, and a namespaced Role that lists ReplicaSets,
 gets/lists `AgentProfile` resources (for `@`-mention autocomplete and the Agents drawer), and
-gets/patches the `PlatformAgent` resource (for repository topology, preferred
+gets/patches the `PlatformAgent` resource (for the repository list and topology, preferred
 model annotations, applied PR annotations, and the `status.usage` block behind
-the banner's totals and the feedback attachment). `webConsole.resources` is
+the banner's totals and the feedback attachment). With it set to `false` the
+console is given the repository list in one environment variable instead, and
+the render fails for a list over 131,000 bytes of JSON. `webConsole.resources` is
 sized to run under its requests, which is what GKE Autopilot without Pod
 bursting clamps the limits to; the console reads the memory limit the cluster
 admitted through the Downward API and sets its Go soft memory limit to nine
@@ -777,7 +779,7 @@ tenths of it. For a busier console raise `webConsole.resources.requests.memory`
 under that clamp, where the request is the ceiling, and `limits.memory` where
 bursting is on and the limit is. `values.yaml`
 describes each toggle. The
-[Web console page](https://gke-labs.github.io/kube-agents/deploy/web-console/)
+[Web console page](https://kubeagents.dev/deploy/web-console/)
 is canonical for what it does and how it is reached.
 
 ### Telemetry
@@ -811,7 +813,7 @@ not name its namespace: it tells both renders the collector is in-cluster
 whatever the host looks like, and they open 4317/4318 to that namespace instead
 of applying the port-443 check. The site's telemetry page is canonical for this
 rule as well as for the full precedence
-ladder and discovery rules: [Deploy → Telemetry](https://gke-labs.github.io/kube-agents/deploy/telemetry/#pointing-at-your-own-collector).
+ladder and discovery rules: [Deploy → Telemetry](https://kubeagents.dev/deploy/telemetry/#pointing-at-your-own-collector).
 
 `platformAgent.podMonitoring` renders a `PodMonitoring` for each of the agent's
 pods that serves metrics: the gateway pod, so GKE Managed Prometheus scrapes the
@@ -846,7 +848,7 @@ When deploying via GitOps tools like ArgoCD, `helm template` passes the destinat
 `operator.metrics` is the operator's own listener: the manager serves controller-runtime's
 series and every `PlatformAgent`'s `status.usage`, `status.phase` and `status.inference` as gauges
 (`kubeagents_platformagent_usage`, `kubeagents_platformagent_usage_time_seconds`,
-`kubeagents_platformagent_phase`, `kubeagents_platformagent_model`; [Observability](https://gke-labs.github.io/kube-agents/concepts/observability/#prometheus-metrics))
+`kubeagents_platformagent_phase`, `kubeagents_platformagent_model`; [Observability](https://kubeagents.dev/concepts/observability/#prometheus-metrics))
 on port `8080` (container port `metrics`), plain HTTP on the pod network.
 `operator.metrics.podMonitoring` renders `<release>-operator-monitoring` over the operator's
 pods, the same `null` tri-state as `platformAgent.podMonitoring`, `litellm.podMonitoring`
@@ -864,7 +866,7 @@ a release that predates `operator.metrics` renders with the listener off until t
 `Rules` object in the release namespace with the install's At-Risk and Friction alerts over the
 operator's gauges (plus one over the A2A gateway's Slack connection gauge, one over the profile
 dispatcher's task counter and one over the scrape jobs' `up`), and the recording rules for their ratios; the alerts are listed on
-[Observability](https://gke-labs.github.io/kube-agents/concepts/observability/#health-cohorts-and-alerts).
+[Observability](https://kubeagents.dev/concepts/observability/#health-cohorts-and-alerts).
 Off by default, and a plain boolean rather than the tri-state above: on means alerts fire,
 into Managed Prometheus's managed Alertmanager, which routes them by the `alertmanager` Secret
 in `gmp-public`; configure that first, since a Cloud Monitoring alerting policy does not read a
@@ -1032,7 +1034,7 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   place for it, so a repository that sets one renders as the lists, and on a
   live install the render fails unless the installed CRD has the field. A
   repository registered only in the ConfigMap is not pinned. The
-  [PlatformAgent CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/)
+  [PlatformAgent CRD reference](https://kubeagents.dev/operator/platformagent-crd/)
   describes what the broker does with it.
 - **External MCP servers** — `platformAgent.integration.mcpServers` lists the
   external MCP servers that are on (`name`, `site`, and `credentialsRef` with
@@ -1072,7 +1074,7 @@ ServiceAccount, its NetworkPolicy and its token Secret. An `A2A_MCP_DOOR` entry 
 release where `operator.mcpServer.enabled` defaulted to `false` uses
 `--reset-then-reuse-values` (or `--set operator.mcpServer.enabled=true`), since
 `--reuse-values` preserves the earlier chart's default. The
-[MCP server page](https://gke-labs.github.io/kube-agents/reference/a2a-mcp/) is canonical for
+[MCP server page](https://kubeagents.dev/reference/a2a-mcp/) is canonical for
 what it renders and how a client connects.
 
 ### Scheduled runs (`operator.agentSchedules.enabled`)
@@ -1083,7 +1085,7 @@ schedules. The one built-in row is the compliance-audit canary, which renders on
 `operator.agentSchedules.enabled: false` sets `A2A_AGENT_SCHEDULES=false` on the controller
 manager: schedules are then stored and nothing fires, and the operator holds no trigger grant
 on the bus. An `A2A_AGENT_SCHEDULES` entry in `operator.extraEnv` still works and wins over the
-value. The [AgentSchedule page](https://gke-labs.github.io/kube-agents/operator/agentschedule-crd/)
+value. The [AgentSchedule page](https://kubeagents.dev/operator/agentschedule-crd/)
 is canonical for what a schedule does.
 
 ### Card stop (`operator.cardStop.enabled`)
@@ -1094,7 +1096,7 @@ kanban cards the conversation filed. It defaults to `false`, because the stop ne
 hermes-bridge sidecar and agent image that answer it; an older pair answers that it couldn't
 confirm the cards stopped. An `A2A_CARD_STOP` entry in `operator.extraEnv` wins over the value.
 The install's `CARD_STOP_ENABLED` key sets it through `terraform/examples/full-install`. The
-[ChatOps page](https://gke-labs.github.io/kube-agents/concepts/chatops/) is canonical for what a
+[ChatOps page](https://kubeagents.dev/concepts/chatops/) is canonical for what a
 stop replies.
 
 ### Slack end-to-end test users (`operator.slackTestUsers`)
@@ -1147,7 +1149,7 @@ lower value is admitted and the operator keeps the claims at their size. Setting
 to `null` leaves claims above the default at their size, and grows claims below it to the
 default. The render fails on a size of zero or above `64Ti`, and on a live install whose CRD
 predates `spec.storage`. The
-[PlatformAgent CRD page](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/#specstorage)
+[PlatformAgent CRD page](https://kubeagents.dev/operator/platformagent-crd/#specstorage)
 is canonical for the behaviour.
 
 `platformAgent.storage.expectedClusterProfiles` (CR: `spec.storage.expectedClusterProfiles`, 1 to 20000) raises the agent's claim alone to at least `8Gi` plus `400Mi` per expected Cluster Agent
@@ -1174,7 +1176,7 @@ credential proxy does not pass the pod's value to the commands it runs, and sets
 itself for every command it runs. Pass the file beside your own values with
 `-f charts/kube-agents/examples/values-fleet.yaml`,
 after applying `crds/` on an existing install ([Notes](#notes)). The tier thresholds, the per-pod sum and the host-cluster shapes are on the
-[fleet sizing page](https://gke-labs.github.io/kube-agents/deploy/fleet-sizing/).
+[fleet sizing page](https://kubeagents.dev/deploy/fleet-sizing/).
 
 ### People seen (`platformAgent.telemetry.peopleSeen`)
 
@@ -1188,7 +1190,7 @@ serves no sample. Set it with `--set platformAgent.telemetry.peopleSeen=false`, 
 `install.sh` install with
 `TF_VAR_extra_helm_values='{platformAgent={telemetry={peopleSeen=false}}}'` in `install.env`.
 The render fails on a live install whose CRD predates `spec.telemetry.peopleSeen`. The
-[PlatformAgent CRD page](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/#spectelemetry)
+[PlatformAgent CRD page](https://kubeagents.dev/operator/platformagent-crd/#spectelemetry)
 is canonical for the behaviour.
 
 ### Agent runtime knobs
@@ -1216,7 +1218,7 @@ container, the broker that runs every credentialed command in a pod of its own.
 It is forwarded to the CR's `spec.deployment.credentialProxy.resources` when any
 key is set, and the operator merges it over its defaults per key, so
 `limits: {memory: 3Gi}` raises the memory limit and keeps the rest. The
-[`spec.deployment` section of the CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/#specdeployment)
+[`spec.deployment` section of the CRD reference](https://kubeagents.dev/operator/platformagent-crd/#specdeployment)
 is canonical for the defaults, what the operator refuses and how it reports it,
 and the Autopilot warnings;
 [the child memory budget design](../../docs/designs/credential-proxy-child-memory-budget.md)
@@ -1246,7 +1248,7 @@ chart looks up the installed CRD and fails the upgrade instead.
 container the same way: forwarded to the CR's
 `spec.harness.experimental.shellSandbox.resources` when any key is set and merged
 over the operator's defaults per key, with the
-[`shellSandbox` section of the CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/#shellsandbox)
+[`shellSandbox` section of the CRD reference](https://kubeagents.dev/operator/platformagent-crd/#shellsandbox)
 canonical for the defaults and the refusals. The chart fails the render on the
 same shape faults (a key other than `requests`, `limits` and `claims`, a name
 the container does not declare, a quantity it cannot read) and leaves the
@@ -1262,7 +1264,7 @@ and what an unset value means), `medium`, `fleet`, or `auto`, which sets a clust
 floor (`medium` at 10, `fleet` at 25), promotes proactively when sustained utilization
 hits 75%, steps back on quota refusal or unschedulable surge pods, and steps down one
 tier at a time when shrinking dimensions remain at or below 55% of the lower row. The
-[`spec.deployment` section of the CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/#specdeployment)
+[`spec.deployment` section of the CRD reference](https://kubeagents.dev/operator/platformagent-crd/#specdeployment)
 has each row's figures and the auto rules. The three per-key overrides (the two
 above and `platformAgent.deployment.agentAPIAuth.resources`, the sidecar's) are
 applied over the preset, so an explicit key wins. The quota preflight counts
@@ -1278,7 +1280,7 @@ the render, because the operator forwards only literal values. Each apply that c
 that the chart renders replaces the full list on the CR, so entries added to the CR by hand are
 lost. Move them to `platformAgent.deployment.env` first. A re-tag to a chart without the value needs
 `upgrade.sh --drop-undeclared-values`. The
-[chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling) gives
+[chatops page](https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling) gives
 the buckets, the defaults and a sizing method.
 
 `platformAgent.deployment.incidentMaxOpenPullRequests` limits how many triage pull requests are open
@@ -1291,7 +1293,7 @@ wins, and a `valueFrom` entry for it fails the render while the key is above `0`
 the install's open pull requests, which the count reads and which the broker keeps anyway where its
 readings sweep runs (the default), unless
 `CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING` in `platformAgent.deployment.env` is `off`. The
-[chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#limiting-the-open-triage-pull-requests)
+[chatops page](https://kubeagents.dev/concepts/chatops/#limiting-the-open-triage-pull-requests)
 says what is counted and what a held triage does.
 
 `platformAgent.deployment.evalRunTags` is for eval installs that run the replay proxy in front of
@@ -1324,7 +1326,7 @@ pod restart (at the next pod restart if the agent image is older than the operat
 install, apply the chart's `crds/` first: against a CRD that predates the field, the chart fails the
 upgrade instead of letting the API server prune the rules. A `helm upgrade` that removes the last
 rule also removes an `enabled: false` set on the CR by hand. The
-[`spec.harness.eventWatcher` section of the CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/#specharnesseventwatcher)
+[`spec.harness.eventWatcher` section of the CRD reference](https://kubeagents.dev/operator/platformagent-crd/#specharnesseventwatcher)
 gives the rule parts, how they match, and an example.
 
 `platformAgent.deployment.incidentWorkloadDedupSeconds` is the window in which a broken workload's
@@ -1335,7 +1337,7 @@ renders into the agent container, the same hour. The same precedence rules as th
 an entry of that name in `platformAgent.deployment.env` wins, and a `valueFrom` entry for it fails
 the render while the key is set. A re-tag to a chart that does not declare the key, after it was
 set, needs `upgrade.sh --drop-undeclared-values`. The
-[chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#one-incident-per-workload)
+[chatops page](https://kubeagents.dev/concepts/chatops/#one-incident-per-workload)
 has the fold rules.
 
 `platformAgent.deployment.autonomyPilot` is a preset that expands into the Earned Autonomy pilot's
@@ -1361,7 +1363,7 @@ preset, because only the credential broker reads it and the operator forwards `v
 there. Both `values.schema.json` and the template reject invalid `mode`, `maxRisk`, and `admins`
 values. A re-tag to a chart that does not declare the key, after it was set, needs
 `upgrade.sh --drop-undeclared-values`. The
-[autonomy pilot runbook](https://gke-labs.github.io/kube-agents/deploy/autonomy-pilot/) covers
+[autonomy pilot runbook](https://kubeagents.dev/deploy/autonomy-pilot/) covers
 prerequisites, `.kube-agents/automation.yaml`, and Phase 1/Phase 2 rollout steps.
 
 #### PlatformAgent annotations
@@ -1370,7 +1372,7 @@ prerequisites, `.kube-agents/automation.yaml`, and Phase 1/Phase 2 rollout steps
 it is the chart's route to the `kubeagents.x-k8s.io/*` annotations the operator
 reads, such as `prevent-deletion`, `enable-litellm-network-policy`, and
 `otlp-collector-namespace` (see the
-[PlatformAgent CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/)).
+[PlatformAgent CRD reference](https://kubeagents.dev/operator/platformagent-crd/)).
 The Terraform composition uses the same route for
 `network-policy-enforcement: absent-accepted`, the record of an install that
 chose to proceed onto a cluster enforcing no NetworkPolicy; the operator doesn't
@@ -1453,7 +1455,7 @@ These knobs need context beyond the chart:
   above 0), and `<agent>-kube-proxy`; the shell sandbox (`<agent>-shell`), the
   A2A stack pods, `AgentProfile` workers, and the Teams inbound receiver are not
   placed by it and need schedulable room on an untainted pool (see the
-  [`spec.deployment` section of the CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/#specdeployment)).
+  [`spec.deployment` section of the CRD reference](https://kubeagents.dev/operator/platformagent-crd/#specdeployment)).
   Do not set a key-less `operator: Exists` toleration or the GKE Sandbox taint
   toleration on control-plane or credentialed workloads (`platformAgent.deployment.availability`,
   `githubMinter`, `operator`, `litellm`, or `hindsight`), or those pods can land
@@ -1492,7 +1494,7 @@ These knobs need context beyond the chart:
   `excludeNamespaces`, `minStallAgeMinutes` and `kinds`. The default `{}`
   renders no block, and the watch keeps its own defaults. The operator delivers
   the values in the agent's managed `.env`, so a change rolls the agent pod. The
-  [`spec.harness.stallWatch` section of the CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/#specharnessstallwatch)
+  [`spec.harness.stallWatch` section of the CRD reference](https://kubeagents.dev/operator/platformagent-crd/#specharnessstallwatch)
   is canonical for each field and for the opt-out annotation. If a field is
   set, the chart fails the render against an installed CRD that predates
   `spec.harness.stallWatch`.
@@ -1631,7 +1633,8 @@ only the operator's ServiceAccount create an `AgentSchedule` carrying the
 included, may add, remove or change either. On a schedule carrying them, anyone
 but the operator may change nothing in its spec but `spec.suspend`, and only the
 operator or an admin may add or change `run-now`. A schedule without them is
-untouched. The marks name the Hermes cron job a migrated schedule came from; the
+held only to not gaining them or the `migrated-paused`, `migrated-timezone` and
+`migrated-deliver` annotations, which only the operator's create may carry. The marks name the Hermes cron job a migrated schedule came from; the
 import that writes them hasn't shipped yet.
 
 Another, `kube-agents-operator-rbac`, is generated from
@@ -1685,7 +1688,7 @@ binding.
 
 `teamBindings` is a list of bindings that the chart renders, one `TeamBinding`
 per entry in the release namespace
-([TeamBinding CRD](https://gke-labs.github.io/kube-agents/operator/teambinding-crd/)).
+([TeamBinding CRD](https://kubeagents.dev/operator/teambinding-crd/)).
 An entry has a `name`, `members` and `clusters`, in the form of the kind's
 spec, and the values schema holds it to the limits of the kind's CRD in this
 chart. With an entry and no name in `admissionPolicy.teamBindingPrincipals` the
@@ -1726,6 +1729,26 @@ the `Tier` CRD and hold without it. With the preview
 `escalate` on clusterroles to install, roll back or uninstall it, or to upgrade
 it with changed rules.
 
+Another, `kube-agents-helpers-script-paths`, is written in the chart itself
+(`templates/helpers-script-paths-admission-policy.yaml`), since what it pins
+comes from the chart's values; it has no copy under `k8s-operator/config`. On a
+create or update of an `AgentProfile` named `helpers`, it refuses a
+`spec.scripts` entry named `sa-role-watch` or `upgrade-readiness-watch` whose
+path isn't the one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
+`spec.tools` entry (a tools image's `bin/` goes ahead on the script's `PATH`), and a
+`spec.harness.image` or `spec.persona.image` outside the repository the chart
+renders for the profile (`profiles.helpers.harness.image.repository` and
+`profiles.helpers.persona.image.repository`, through `global.imageRegistry`).
+Any tag, digest, or both after the repository passes, so an upgrade or a
+rollback is admitted. The credential broker gives a run of that script reads no
+other task gets, so what runs under the name can't be changed. It checks the
+content, not who writes it, since Helm applies the chart's profiles. Other
+entries and other profiles pass, and so does a `helpers` profile in another
+namespace (the broker serves only its own release's profiles). An update that
+leaves `spec` as it was on a profile being deleted passes too, so the
+operator's finalizer removal completes the delete of a profile that no longer
+matches.
+
 Another, `kube-agents-unattended-writes`, is generated from
 `k8s-operator/config/admission/unattended-writes-policy.yaml`. It refuses a
 create or update of a `PlatformAgent` that adds or changes an entry of
@@ -1735,6 +1758,13 @@ operator uses an entry of the list only when it saw the entry arrive while this
 policy and its binding were in the cluster as they ship. After a change of the
 policy or of its binding, the operator uses no entry until each one is removed
 and set again.
+
+Another, `kube-agents-unattended-writes-record`, is generated from
+`k8s-operator/config/admission/unattended-writes-record-policy.yaml`. It refuses
+an update or a patch of the status of a `PlatformAgent` that adds, changes or
+removes `status.unattendedWrites`, the operator's record of that list, unless
+the requester is the operator's ServiceAccount. A status write that leaves the
+record as it is passes.
 
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
@@ -1760,7 +1790,13 @@ first release's gateway pod policy also holds the second release's gateway,
 since it derives the install's name from the requester, but the second release's
 operator does not get `A2A_GATEWAY_POD_POLICY`, so features gated on it stay off
 there. The first release's `kube-agents-operator-rbac` names the first release's
-operator only, so the second release's operator's RBAC writes go unchecked.
+operator only, so the second release's operator's RBAC writes go unchecked. The
+first release's `kube-agents-unattended-writes-record` also names the first
+release's operator only: it refuses a change of `status.unattendedWrites` by the
+second release's operator, which then uses no entry of
+`spec.schedules.unattendedWrites`. The second release ships no
+`kube-agents-helpers-script-paths`, so its broker does not serve the
+sa-role-watch or upgrade-readiness watch routes.
 
 ### Quota preflight
 
@@ -2046,12 +2082,18 @@ Its allowlist is the chart's, not a value: each entry is a ported Hermes job's
 script, which a built-in schedule runs. The first is `feedback-prompt`, run by
 the `feedback-prompt-canary` built-in at 13:00 UTC daily, a shadow run of the
 feedback request that records its decision in the report store and posts
-nothing. Its persona is the `persona-helpers`
+nothing. The second is `memory-dream`, run hourly by the `memory-dream-canary`
+built-in, a shadow run of the decision-memory dream pass that records which
+managed repository a live run would dream for, and runs no curator command.
+`sa-role-watch` is at the path the worker image puts that script (the
+`kube-agents-helpers-script-paths` admission policy pins it); no schedule runs
+it yet. Its persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
 `management_project`, `min_age_minutes`, leeway-watch's thresholds, and
-feedback-prompt's `installed_at`, `enabled` and `delay`), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+feedback-prompt's `installed_at`, `enabled` and `delay`, and memory-dream's
+`interval_hours`), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
 at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
 prompt task on it (a chat turn, a model child, a schedule's prompt run).
@@ -2253,7 +2295,7 @@ helm uninstall kube-agents -n kubeagents-system
   upgraded (a Helm limitation) — apply `k8s-operator/config/crd/bases/`
   manually when upgrading across CRD changes. From a release before 0.32.0, set
   `spec.mode` first, as
-  [Moving to the A2A stack](https://gke-labs.github.io/kube-agents/install/upgrade/#moving-to-the-a2a-stack)
+  [Moving to the A2A stack](https://kubeagents.dev/install/upgrade/#moving-to-the-a2a-stack)
   says. Automating this (pre-upgrade hook) is deliberate follow-up scope; it
   first matters when upgrading between two published releases.
 - The CRD, RBAC and admission-policy manifests under this chart are generated

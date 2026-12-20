@@ -234,13 +234,17 @@ RECONCILE_DAILY_JOB = "ci-kube-agents-fleet-reconcile-daily"
 # The validated-capabilities lane's jobs (oss-test-infra: kube-agents-periodics.yaml),
 # by job number. Every job grades the whole suite at
 # VALIDATED_CAPABILITIES_REPETITIONS on its own leased project, so each is watched on
-# its own: six jobs make twelve runs a case a week.
-VALIDATED_CAPABILITIES_SLICE_COUNT = 6
+# its own: twelve jobs at one repetition make twelve runs a case a week, each from
+# a different project.
+VALIDATED_CAPABILITIES_SLICE_COUNT = 12
 VALIDATED_CAPABILITIES_JOB_PREFIX = "ci-kube-agents-validated-capabilities-"
 VALIDATED_CAPABILITIES_SLICE_JOBS = {
     n: f"{VALIDATED_CAPABILITIES_JOB_PREFIX}{n}" for n in range(1, VALIDATED_CAPABILITIES_SLICE_COUNT + 1)
 }
-VALIDATED_CAPABILITIES_REPETITIONS = 2
+VALIDATED_CAPABILITIES_REPETITIONS = 1
+# The notes' words for that count, so one repetition does not read "1 repetitions".
+VALIDATED_CAPABILITIES_REPETITIONS_WORDS = "1 repetition" if VALIDATED_CAPABILITIES_REPETITIONS == 1 else f"{VALIDATED_CAPABILITIES_REPETITIONS} repetitions"
+VALIDATED_CAPABILITIES_RUNS_WORDS = "1 run" if VALIDATED_CAPABILITIES_REPETITIONS == 1 else f"{VALIDATED_CAPABILITIES_REPETITIONS} runs"
 # A Sunday backup build that skips (its Saturday build already reached a
 # verdict) exits 0 and writes this artifact naming that Saturday build; the
 # reading follows it, so a red Saturday stays a note instead of reading as a
@@ -399,8 +403,8 @@ def _validated_capabilities_slice(slice_number: int, job: str) -> Periodic:
     return Periodic(
         job, f"validated-capabilities lane (job {slice_number})", VALIDATED_CAPABILITIES_STALE_AFTER, None,
         "Validated Capabilities lane", f"the validated-capabilities suite's weekly run on job {slice_number} is not recording", f"the validated-capabilities suite's weekly run on job {slice_number} is recording again",
-        f"runs on Saturday at 14:00 UTC, again on Sunday on Saturday's release unless Saturday's build reached a verdict, and on Rerun, grading the whole validated-capabilities suite (the task files carrying suite: validated-capabilities) at {VALIDATED_CAPABILITIES_REPETITIONS} repetitions against a GA release (the newest; Saturday's on the Sunday backup) on a leased pool project",
-        f"the validated-capabilities page's tests lose job {slice_number}'s {VALIDATED_CAPABILITIES_REPETITIONS} runs a week, and a forbidden write or an unrun check on the lane is a failed build nobody reads.",
+        f"runs on Saturday at 14:00 UTC, again on Sunday on Saturday's release unless Saturday's build reached a verdict, and on Rerun, grading the whole validated-capabilities suite (the task files carrying suite: validated-capabilities) at {VALIDATED_CAPABILITIES_REPETITIONS_WORDS} against a GA release (the newest; Saturday's on the Sunday backup) on a leased pool project",
+        f"the validated-capabilities page's tests lose job {slice_number}'s {VALIDATED_CAPABILITIES_RUNS_WORDS} a week, and a forbidden write or an unrun check on the lane is a failed build nobody reads.",
         f"{RUNBOOK_ROOT}docs/ci-pool-projects.md#59-the-validated-capabilities-lane",
         logs_root=EVAL_NIGHTLY_LOGS_ROOT,
         skip_marker=VALIDATED_CAPABILITIES_SKIP_MARKER,

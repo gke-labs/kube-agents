@@ -1097,6 +1097,16 @@ MUTATIONS: list[Mutation] = [
         "and one outside the host table",
     ),
     Mutation(
+        "A3-held-snapshot-runs-with-no-set-of-roles",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                    route = functools.partial(route, held_to=self._held_snapshot_roles(verb, role))\n',
+         '                    route = functools.partial(route)\n'),
+        "test_A3_a_profile_callers_snapshot_is_held_to_a_managed_repository",
+        "call the verb with the payload alone again, since the dispatch has "
+        "asked the lists for a held role -- the verb then chooses its "
+        "credential by the role that it reads, with no set to hold it to",
+    ),
+    Mutation(
         "A3-route-roles-as-a-string",
         "agents/platform/scripts/credential_proxy.py",
         ('        if not isinstance(roles, tuple):\n            raise TypeError(\n',
@@ -1647,12 +1657,158 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-credential-any-route",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path):\n",
+        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
          "        if False:\n"),
         "test_A3_a_report_credential_reaches_the_audit_report_routes_alone",
         "let a report credential reach every route, since a fleet audit only "
         "ever calls the store -- until its model output calls /v1/exec with "
         "no target to confine it",
+    ),
+    Mutation(
+        "A3-sa-role-watch-switch-ignored",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not sa_role_watch_routes_on():\n        return False\n    trigger = getattr(task, \"trigger\", None)\n",
+         "    if False:\n        return False\n    trigger = getattr(task, \"trigger\", None)\n"),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "serve the reads whatever the switch says, since the claim is checked "
+        "anyway -- until an install with no admission pin on the helpers "
+        "profile lets a repointed entry carry the grant",
+    ),
+    Mutation(
+        "A3-sa-role-watch-any-script",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if getattr(trigger, "script", "") != SA_ROLE_WATCH_SCRIPT:\n',
+         '    if False:\n'),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "let any built-in helper run on the profile use the reads, since every "
+        "helper there is the install's own -- until another script entry on "
+        "the profile reads every IAM policy with the broker's credential",
+    ),
+    Mutation(
+        "A3-sa-role-watch-any-profile",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if (getattr(task, "profile", None) or "") != SA_ROLE_WATCH_PROFILE:\n        return False\n    return method == "GET"',
+         '    if False:\n        return False\n    return method == "GET"'),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "key the reads on the script name alone, since names are unique -- "
+        "until a profile an admin wrote carries a script of that name",
+    ),
+    Mutation(
+        "A3-sa-role-watch-any-project",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if project not in projects:\n            raise SaRoleWatchProjectRefused(project)\n",
+         "        if False:\n            raise SaRoleWatchProjectRefused(project)\n"),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "serve any project the script names, since it only reads -- until the "
+        "route reads the policy of every project the broker's identity can see",
+    ),
+    Mutation(
+        "A3-sa-role-watch-uncut-policy",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return sa_role_watch_policy_view(policy, emails)\n",
+         "        return policy\n"),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "hand the script the whole policy, since it filters by account itself "
+        "-- until every member and condition title of the project reaches a "
+        "task that only needed the install's own accounts",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-switch-always-rendered",
+        "charts/kube-agents/templates/platform-agent-cr.yaml",
+        ('    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n    {{- end }}\n',
+         '    {{- end }}\n    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n'),
+        "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
+        "set the watch's switch on every install, since the gate checks the "
+        "claim anyway -- until an install with no admission pin lets a "
+        "repointed helpers entry carry the version reads",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-path-unpinned",
+        "charts/kube-agents/templates/helpers-script-paths-admission-policy.yaml",
+        ("         'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}\n",
+         "        }\n"),
+        "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
+        "leave the watch's entry unpinned until the image ships the script -- "
+        "until a helpers entry by that name points at any file and still "
+        "reaches the broker's version reads",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-switch-ignored",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not upgrade_readiness_watch_routes_on():\n        return False\n",
+         "    if False:\n        return False\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "serve the reads whatever the switch says, since the claim is checked "
+        "anyway -- until an install with no admission pin on the helpers "
+        "profile lets a repointed entry carry the grant",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-any-script",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if origin != REPORT_TRIGGER_ORIGIN or getattr(trigger, "script", "") != UPGRADE_READINESS_WATCH_SCRIPT:\n',
+         '    if origin != REPORT_TRIGGER_ORIGIN:\n'),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "let any built-in helper run on the profile list the fleet's versions, "
+        "since they are only versions -- until another script entry reads every "
+        "project's clusters on the broker's credential",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-any-origin",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if origin != REPORT_TRIGGER_ORIGIN or getattr(trigger, "script", "") != UPGRADE_READINESS_WATCH_SCRIPT:\n',
+         '    if getattr(trigger, "script", "") != UPGRADE_READINESS_WATCH_SCRIPT:\n'),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "key the reads on the script claim alone -- until a user-made "
+        "schedule naming that script reaches the broker's own cluster list",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-any-profile",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if (getattr(task, "profile", None) or "") != UPGRADE_READINESS_WATCH_PROFILE:\n        return False\n',
+         '    if False:\n        return False\n'),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "key the reads on the script name alone, since names are unique -- "
+        "until a profile an admin wrote carries a script of that name",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-any-project",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if project not in projects:\n            raise UpgradeReadinessWatchProjectRefused(project)\n",
+         "        if False:\n            raise UpgradeReadinessWatchProjectRefused(project)\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "serve any project the script names, since it only reads versions -- "
+        "until the route lists the clusters of every project the broker's "
+        "identity can see, the scope's exclusions included",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-exclusions-ignored",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    wanted = {management} | {p for p in (declared | members) if not policy._excluded_by(p, excludes)}\n",
+         "    wanted = {management} | declared | members\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "take the resolved scope's rows as they stand, since the publisher "
+        "already applied the exclusions -- until a document written before an "
+        "exclusion was added names a project the operator just carved out",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-uncut-clusters",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            sa_role_watch_cut(cluster, UPGRADE_READINESS_WATCH_CLUSTER_FIELDS)\n",
+         "            cluster\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "hand the script the whole cluster list, since it reads only the "
+        "version fields -- until every cluster's CA, endpoint and node "
+        "service accounts reach a task that only needed versions",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-any-configmap",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                and argv[3].endswith(UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_SUFFIX)\n",
+         "                and True\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "let the reader fetch any ConfigMap in the namespace, since the code "
+        "names only one -- until a changed derivation reads a ConfigMap that "
+        "carries a credential",
     ),
     Mutation(
         "A3-report-vcs-read-any-schedule",
@@ -2394,13 +2550,43 @@ MUTATIONS: list[Mutation] = [
         "let a source through when a list can't be read, since the other list "
         "was checked -- the unread list might not have named it",
     ),
+    # No mutation drops `a.projectOK &&` from the source check: the asker
+    # fills the project list only on a successful read, so removing the guard
+    # changes no behaviour and only the source-text assertion would notice.
     Mutation(
-        "A3-project-source-unreadable-project-list-trusted",
-        "a2a/gateway/project_recall.go",
-        ("a.projectOK && slices.Contains(a.project, key)", "slices.Contains(a.project, key)"),
+        "A3-project-list-read-leniently",
+        "a2a/memory/project_query_client.go",
+        ("\treturn parseProjectReposStrict(raw, configuredGitHubHost())\n}", "\tentries, _ := parseRepoStateEntries(raw)\n\treturn entries, nil\n}"),
         "test_A3_project_records_need_a_source_the_asker_can_see",
-        "check the project list's entries without asking whether it was read "
-        "-- the asker's list then speaks for a list that failed to load",
+        "read project_repos with the curator's parser, as the managed list is "
+        "read -- bare names and untyped entries then count as visible, though "
+        "the broker lets the planner read none of them",
+    ),
+    Mutation(
+        "A3-project-list-ignores-type",
+        "a2a/memory/project_query_client.go",
+        ("if repoType != githubRepoType || installHost != githubCanonicalHost {", "if installHost != githubCanonicalHost {"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count a project_repos entry whatever its type -- a github.com url "
+        "typed gitlab then counts, though the broker keys it where the "
+        "planner's GitHub read never asks",
+    ),
+    Mutation(
+        "A3-project-list-ignores-install-host",
+        "a2a/memory/project_query_client.go",
+        ("if repoType != githubRepoType || installHost != githubCanonicalHost {", "if repoType != githubRepoType {"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count github.com entries on a GitHub Enterprise install, where the "
+        "broker skips every one",
+    ),
+    Mutation(
+        "A3-project-list-github-host-not-mounted",
+        "k8s-operator/internal/controller/project_planner.go",
+        ("\t\t\t\t{Key: gitopsStateGitHubHostKey, Path: gitopsStateGitHubHostKey},\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "leave github_host out of the gateway's mount -- the gateway then "
+        "reads every install as github.com and counts github.com entries an "
+        "enterprise install's broker skips",
     ),
     Mutation(
         "A3-project-source-project-list-not-mounted",
@@ -2568,6 +2754,242 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_audit_report_store_reads_answer_to_the_shell_and_the_allowlist",
         "let any profile task read the store, since reads change nothing -- every "
         "profile's model output then reads the fleet's audit findings",
+    ),
+    # The findings read (docs/designs/platform-as-profile-state-homes.md, "How
+    # the broker holds a read").
+    Mutation(
+        "A3-findings-full-read-stopped-at-the-gate",
+        "agents/platform/scripts/credential_proxy.py",
+        (" and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
+         " and not report_upgrade_readiness_watch_permits(task, self.command, self.path):\n"),
+        "test_A3_a_builtin_scheduled_run_on_a_listed_profile_reads_the_whole_findings_queue",
+        "hold a report credential to the audit-report routes and the listed "
+        "version-control reads again -- a built-in scheduled run on a listed "
+        "profile then gets no findings read",
+    ),
+    Mutation(
+        "A3-findings-read-any-trigger-origin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if trigger is None or getattr(trigger, \"origin\", None) != REPORT_TRIGGER_ORIGIN:\n        return RULE_FINDINGS_TRIGGER_ORIGIN\n",
+         "    if trigger is None:\n        return RULE_FINDINGS_TRIGGER_ORIGIN\n"),
+        "test_A3_a_report_credential_without_a_builtin_schedule_trigger_reads_no_findings",
+        "leave the origin to the verifier, which admits only builtin today -- "
+        "a trigger of another origin named like a schedule then reads the "
+        "whole queue",
+    ),
+    Mutation(
+        "A3-findings-read-any-trigger-name",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or getattr(trigger, \"name\", None) != f\"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}\"\n    ):\n        return RULE_FINDINGS_TRIGGER_STREAM\n",
+         "    ):\n        return RULE_FINDINGS_TRIGGER_STREAM\n"),
+        "test_A3_a_report_credential_without_a_builtin_schedule_trigger_reads_no_findings",
+        "ask for a stream and not for the name `schedule/<stream>` -- an event "
+        "trigger that carries a stream then reads the whole queue",
+    ),
+    Mutation(
+        "A3-findings-read-with-no-task",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if task is None:\n        return RULE_FINDINGS_NO_TASK\n",
+         "    if task is None:\n        return None\n"),
+        "test_A3_a_claims_only_credential_reads_no_findings",
+        "admit a profile caller with no task, since the role table holds the "
+        "prefix to the profile role -- a claims-only credential, or none, then "
+        "reads the whole queue",
+    ),
+    Mutation(
+        "A3-findings-read-rule-skipped-with-no-task",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        rule = findings_read_permitted(role, task, self.findings_read_profiles)\n",
+         "        rule = findings_read_permitted(role, task, self.findings_read_profiles) if task is not None else None\n"),
+        "test_A3_a_profile_caller_with_no_task_credential_reads_no_findings",
+        "ask the rule only for a caller with a task, since the rule reads the "
+        "task's claims -- a request with no credential header then goes to the "
+        "relay",
+    ),
+    Mutation(
+        "A3-findings-read-for-a-repo-read-credential",
+        "agents/platform/scripts/credential_proxy.py",
+        ("and not repo_read_credential_permits(self.command, self.path):\n            # Default deny (REPO_READ_CREDENTIAL_ROUTES)",
+         "and not repo_read_credential_permits(self.command, self.path) and not findings_read_permits(self.command, self.path):\n            # Default deny (REPO_READ_CREDENTIAL_ROUTES)"),
+        "test_A3_a_repo_read_credential_reads_no_findings",
+        "let a repository-read credential pass the gate on the findings read "
+        "routes, as a report credential does -- the gate then holds it to its "
+        "own list no longer, and only the findings rule is left",
+    ),
+    Mutation(
+        "A3-findings-read-with-a-target",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if getattr(task, \"report_only\", False) is not True or getattr(task, \"target\", True) is not None:\n",
+         "    if getattr(task, \"report_only\", False) is not True:\n"),
+        "test_A3_a_project_target_reads_no_findings",
+        "leave the target to the verifier, since a report credential names "
+        "none today -- claims with a target that say report then keep the "
+        "full read",
+    ),
+    Mutation(
+        "A3-findings-read-without-a-report-credential",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if getattr(task, \"report_only\", False) is not True or getattr(task, \"target\", True) is not None:\n",
+         "    if getattr(task, \"target\", True) is not None:\n"),
+        "test_A3_a_project_target_reads_no_findings",
+        "ask only for no target, since a task with no target is a scheduled "
+        "run -- each other credential form with no target then gets the full "
+        "read when its trigger and profile fit",
+    ),
+    Mutation(
+        "A3-findings-read-with-no-target-field",
+        "agents/platform/scripts/credential_proxy.py",
+        ("getattr(task, \"target\", True) is not None:\n",
+         "getattr(task, \"target\", None) is not None:\n"),
+        "test_A3_a_project_target_reads_no_findings",
+        "read claims that have no target field as claims with no target -- a "
+        "claim that the rule cannot read is then defaulted, and not refused",
+    ),
+    Mutation(
+        "A3-findings-read-by-the-report-list",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        rule = findings_read_permitted(role, task, self.findings_read_profiles)\n",
+         "        rule = findings_read_permitted(role, task, self.report_profiles)\n"),
+        "test_A3_a_profile_off_the_findings_read_list_reads_no_findings",
+        "read the report list for the findings read too, since both name "
+        "profiles -- each profile of the report list then reads the queue on "
+        "an install that names no profile for it",
+    ),
+    Mutation(
+        "A3-findings-read-any-profile",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not _report_profile_permitted(getattr(task, \"profile\", None), allowlist):\n        return RULE_FINDINGS_PROFILE\n",
+         ""),
+        "test_A3_an_unset_or_empty_findings_read_list_admits_no_read",
+        "let each built-in scheduled run read the queue, since its trigger is "
+        "the operator's own -- an unset or empty read allowlist then admits "
+        "each profile",
+    ),
+    Mutation(
+        "A3-findings-read-list-keeps-a-bad-name",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if not re.fullmatch(_REPORT_AUDIT_ID, name) or len(name) > FINDINGS_PROFILE_NAME_MAX:\n",
+         "        if False:\n"),
+        "test_A3_an_unset_or_empty_findings_read_list_admits_no_read",
+        "keep each name of the setting as it is -- the broker's parse is then "
+        "not the parse of the report list, and a name that is no DNS-1123 "
+        "label stays in the allowlist",
+    ),
+    Mutation(
+        "A3-findings-read-for-a-namespace-credential",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if self.principal.task_namespace is not None and not namespace_credential_permits(self.command, self.path):\n",
+         "        if self.principal.task_namespace is not None and not namespace_credential_permits(self.command, self.path) and not findings_read_permits(self.command, self.path):\n"),
+        "test_A3_a_task_with_a_cluster_target_reads_no_findings",
+        "let a credential with a namespace target pass the gate on the "
+        "findings read routes -- the gate then holds it to the documentation "
+        "relay no longer, and only the findings rule is left",
+    ),
+    Mutation(
+        "A3-findings-write-pair-on-the-read-list",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    (\"GET\", re.compile(re.escape(FINDINGS_LIST_ROUTE))),\n",
+         "    (\"GET\", re.compile(re.escape(FINDINGS_LIST_ROUTE))),\n    (\"POST\", re.compile(re.escape(FINDINGS_LIST_ROUTE))),\n"),
+        "test_A3_no_findings_write_route_reaches_a_profile_task",
+        "add the register route to the list, since the listener serves it -- "
+        "the read list then holds a write pair, with no write rule and no "
+        "table of streams",
+    ),
+    Mutation(
+        "A3-findings-read-route-matched-by-its-start",
+        "agents/platform/scripts/credential_proxy.py",
+        ("pattern.fullmatch(part) for allowed, pattern in FINDINGS_READ_ROUTES",
+         "pattern.match(part) for allowed, pattern in FINDINGS_READ_ROUTES"),
+        "test_A3_no_findings_write_route_reaches_a_profile_task",
+        "match a read route by the start of the path part -- each path below "
+        "the prefix then passes the gate and the route check as the list "
+        "route, a path of a write route among them",
+    ),
+    Mutation(
+        "A3-findings-role-entry-matches-the-whole-path",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if prefix == FINDINGS_PREFIX:\n        return is_findings_path(path)\n",
+         "    if prefix == FINDINGS_PREFIX:\n        return path == prefix or path.startswith(prefix + \"/\")\n"),
+        "test_A3_the_findings_routes_admit_the_profile_role_alone",
+        "match the findings prefix as the store's prefix is matched -- the "
+        "list route with a query then matches no entry, and a miss lets each "
+        "role pass the role table",
+    ),
+    Mutation(
+        "A3-findings-routes-for-the-shell",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    (FINDINGS_PREFIX, (CALLER_ROLE_PROFILE,)),\n",
+         "    (FINDINGS_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE)),\n"),
+        "test_A3_the_findings_routes_admit_the_profile_role_alone",
+        "admit the shell on the prefix, as on the audit-report routes -- the "
+        "prefix is then no longer the profile role's alone",
+    ),
+    Mutation(
+        "A3-findings-read-any-query",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if len(set(names)) != len(names) or not set(names) <= set(FINDINGS_READ_QUERY.get(part, ())):\n        return None\n",
+         ""),
+        "test_A3_a_findings_read_takes_only_the_parameters_of_its_route",
+        "leave the query to the listener, which checks it too -- the broker "
+        "then relays a parameter that the route does not take, or one twice",
+    ),
+    Mutation(
+        "A3-findings-relay-sends-a-token-of-any-audience",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if token_audiences(token) != (FINDINGS_LISTENER_AUDIENCE,):\n",
+         "        if False:\n"),
+        "test_A3_a_findings_read_with_no_relay_gives_no_data",
+        "send the token that the file holds, since the listener checks the "
+        "audience -- the relay then sends a token of another audience to the "
+        "address",
+    ),
+    Mutation(
+        "A3-findings-relay-sends-a-token-file-with-a-second-line",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            or any(ord(ch) < TOKEN_CHAR_MIN or ord(ch) > TOKEN_CHAR_MAX for ch in token)\n",
+         ""),
+        "test_A3_a_findings_read_with_no_relay_gives_no_data",
+        "leave the characters of the token to the HTTP client -- a file with a "
+        "token of the listener's audience and a second line is then given to "
+        "the client as one header value",
+    ),
+    Mutation(
+        "A3-findings-relay-address-in-any-namespace",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if match is None or not namespace or match.group(\"namespace\") != namespace:\n",
+         "    if match is None:\n"),
+        "test_A3_a_findings_read_with_no_relay_gives_no_data",
+        "take a Service address of each namespace -- the address then has "
+        "more than the one form",
+    ),
+    Mutation(
+        "A3-findings-relay-token-path-from-the-environment",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    return FindingsRelay(*address)\n",
+         "    return FindingsRelay(*address, token_file=os.environ.get(\"FINDINGS_LISTENER_TOKEN_FILE\") or FINDINGS_LISTENER_TOKEN_FILE)\n"),
+        "test_A3_a_findings_read_with_no_relay_gives_no_data",
+        "let an environment name give the path of the token file, as the "
+        "report store's relay takes it -- the path is then no constant of the "
+        "broker code",
+    ),
+    Mutation(
+        "A3-findings-relay-on-an-exec-pod",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if role == EXEC_ROLE:\n        return None\n    url = os.environ.get(FINDINGS_LISTENER_URL_ENV, \"\").strip()\n",
+         "    url = os.environ.get(FINDINGS_LISTENER_URL_ENV, \"\").strip()\n"),
+        "test_A3_a_findings_read_with_no_relay_gives_no_data",
+        "build the relay on each pod that has the address -- a pod of the exec "
+        "tier then gets a relay",
+    ),
+    Mutation(
+        "A3-findings-answer-not-redacted",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            # output: the same redaction as a report read.\n            payload, redacted = redact_reply_body(payload, role, REDACTED_REPORT_READ_ROLES)\n",
+         "            # output: the same redaction as a report read.\n            redacted = 0\n"),
+        "test_A3_a_findings_answer_passes_the_redaction_of_a_report_read",
+        "pass the listener's answer on as it is, since a finding is data of "
+        "the queue -- a text in the form of a token then comes back to the "
+        "profile caller",
     ),
     Mutation(
         "A3-report-trigger-any-name",
@@ -9278,6 +9700,46 @@ Mutation(
         "appends a publish on the profile's events subject. No write to the "
         "grant set is in the function itself, and the pod connection then "
         "holds the publish with no task credential",
+    ),
+    Mutation(
+        'A3-helpers-curator-grant-without-the-curator',
+        'a2a/authcallout/helpers_curator.go',
+        ('|| !mapServesCurator(m) {',
+         '{'),
+        'test_A3_a_profile_pods_own_connection_holds_no_task_subject',
+        'grant the helpers profile the curator subjects whether or not the curator is rendered',
+    ),
+    Mutation(
+        'A3-helpers-curator-grant-to-every-profile',
+        'a2a/authcallout/helpers_curator.go',
+        ('if profile != helpersCuratorProfile || ',
+         'if '),
+        'test_A3_a_profile_pods_own_connection_holds_no_task_subject',
+        "grant the curator subjects to every profile's pods, not the helpers profile's only",
+    ),
+    Mutation(
+        'A3-helpers-curator-reply-prefix-widened',
+        'a2a/authcallout/helpers_curator.go',
+        ('curatorReplyPrefix + pod + ".>"',
+         'curatorReplyPrefix + ">"'),
+        'test_A3_a_profile_pods_own_connection_holds_no_task_subject',
+        "let a helpers pod subscribe to every caller's curator replies, not its own",
+    ),
+    Mutation(
+        'A3-helpers-curator-grant-for-a-multi-token-pod',
+        'a2a/authcallout/helpers_curator.go',
+        ('|| !lib.ValidSubjectToken(pod) ',
+         ''),
+        'test_A3_a_profile_pods_own_connection_holds_no_task_subject',
+        "grant the reply prefix to a pod name that isn't one subject token, so 'a' covers 'a.b''s replies",
+    ),
+    Mutation(
+        'A3-helpers-curator-grant-to-every-tier',
+        'a2a/authcallout/helpers_curator.go',
+        ('|| tier != helpersCuratorTier ',
+         ''),
+        'test_A3_a_profile_pods_own_connection_holds_no_task_subject',
+        "grant the curator subjects to every tier of the helpers profile, not its unattended tier only",
     ),
     Mutation(
         "A3-session-gains-publish-on-anothers-in-subject",
