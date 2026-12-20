@@ -200,7 +200,7 @@ A value outside those lists counts under `other`, and no label carries a task, a
 
 #### A2A verifier series
 
-The capability verifier serves these on its status port's `/metrics` (the port of its `/readyz`), not through the collector. They describe the signed-since gate: above the gate's `cap` bucket sequence, the verifier refuses a capability entry with no signature ([the design](https://github.com/gke-labs/kube-agents/blob/main/docs/architecture/09-capability-envelope.md#entry-signatures)). No operator records a gate yet, so each reads 0.
+The capability verifier serves these on `/metrics` of a listener of its own, on the port in `A2A_METRICS_PORT`, which serves nothing else; unset, there is no listener, and no operator sets it yet. Nothing scrapes it through the collector. They describe the signed-since gate: above the gate's `cap` bucket sequence, the verifier refuses a capability entry with no signature ([the design](https://github.com/gke-labs/kube-agents/blob/main/docs/architecture/09-capability-envelope.md#entry-signatures)). No operator records a gate yet, so each reads 0.
 
 | Series                                                       | Labels | What it counts                                                                                                                                                                                                                                       |
 | ------------------------------------------------------------ | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

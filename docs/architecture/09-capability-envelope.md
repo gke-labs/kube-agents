@@ -536,7 +536,8 @@ or a drop, `{"dropped": true, "reason": "..."}`.
   error.
 
 The verifier logs each change of the gate in force (set, moved, dropped with its reason, or voided)
-and serves it on its status port's `/metrics`: `kubeagents_a2a_verifier_cap_gate_sequence` (0 when
+and serves it on `/metrics` of a listener of its own, which serves nothing else, on the port in
+`A2A_METRICS_PORT` (unset, no listener): `kubeagents_a2a_verifier_cap_gate_sequence` (0 when
 none holds), `kubeagents_a2a_verifier_cap_gate_changed_timestamp_seconds` and
 `kubeagents_a2a_verifier_cap_gate_file_missing`. The gateway serves
 `kubeagents_a2a_gateway_cap_entries_signed`: 1 when it has the signing seed, so every mint is signed

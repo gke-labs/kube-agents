@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,7 +22,7 @@ import (
 func scrapeGate(t *testing.T, gate *capability.SignedSinceGate) string {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	readyMux(nil, nil, &driftGuard{}, gate).ServeHTTP(rec, httptest.NewRequest("GET", metricsPath, nil))
+	metricsMux(gate).ServeHTTP(rec, httptest.NewRequest("GET", metricsPath, nil))
 	body, _ := io.ReadAll(rec.Body)
 	if rec.Code != 200 {
 		t.Fatalf("GET %s: %d", metricsPath, rec.Code)
@@ -26,10 +30,10 @@ func scrapeGate(t *testing.T, gate *capability.SignedSinceGate) string {
 	return string(body)
 }
 
-// The status listener serves the gate's three gauges: the sequence in force
+// The metrics listener serves the gate's three gauges: the sequence in force
 // (0 when none), when it changed, and whether the file once read is missing.
 // The operator reads the sequence to confirm a drop reached every verifier.
-func TestTheStatusListenerServesTheGateGauges(t *testing.T) {
+func TestTheMetricsListenerServesTheGateGauges(t *testing.T) {
 	none := scrapeGate(t, nil)
 	for _, line := range []string{gateSequenceName + " 0", gateChangedName + " 0", gateFileMissingName + " 0"} {
 		if !strings.Contains(none, line+"\n") {
@@ -110,5 +114,95 @@ func TestTheVerifierAnswersWithTheGateItRead(t *testing.T) {
 	none := gatedResolver(ctx, log, func(string) string { return "" }, anyRevisionStore{val: val}, guard, nil, &capability.SignedSinceGate{})
 	if _, err := none.Resolve(ctx, "chat-aaaa11", capability.Ref{Key: key, Revision: 6}); err != nil {
 		t.Fatalf("no gate file: %v", err)
+	}
+}
+
+// The metrics listener serves GET /metrics and nothing else, and the status
+// listener no longer serves /metrics: a NetworkPolicy that opens the metrics
+// port opens the gauges and no probe or other path.
+func TestTheMetricsListenerServesOnlyMetrics(t *testing.T) {
+	mux := metricsMux(nil)
+	for _, c := range []struct {
+		method, path string
+		want         int
+	}{
+		{"GET", metricsPath, 200},
+		{"GET", "/readyz", 404},
+		{"GET", "/healthz", 404},
+		{"GET", "/", 404},
+		{"GET", "/debug/pprof/", 404},
+		{"POST", metricsPath, 405},
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(c.method, c.path, nil))
+		if rec.Code != c.want {
+			t.Errorf("%s %s: %d, want %d", c.method, c.path, rec.Code, c.want)
+		}
+	}
+	var serving atomic.Bool
+	rec := httptest.NewRecorder()
+	readyMux(nil, &serving, &driftGuard{}).ServeHTTP(rec, httptest.NewRequest("GET", metricsPath, nil))
+	if rec.Code != 404 {
+		t.Fatalf("the status listener answers %s: %d", metricsPath, rec.Code)
+	}
+}
+
+func TestMetricsPort(t *testing.T) {
+	env := func(v string) func(string) string {
+		return func(k string) string {
+			if k == envMetricsPort {
+				return v
+			}
+			return ""
+		}
+	}
+	if p, err := metricsPort(env("")); p != 0 || err != nil {
+		t.Fatalf("unset: %d, %v", p, err)
+	}
+	if p, err := metricsPort(env(" 9091 ")); p != 9091 || err != nil {
+		t.Fatalf("9091: %d, %v", p, err)
+	}
+	for _, bad := range []string{"x", "80", "0", "70000", "-1", "8080"} {
+		if _, err := metricsPort(env(bad)); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+// serveMetrics really listens on the port it is given, serves the gauges,
+// and stops when its context ends.
+func TestServeMetricsListensAndStops(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		serveMetrics(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)), port, nil)
+		close(done)
+	}()
+	url := "http://127.0.0.1:" + strconv.Itoa(port) + metricsPath
+	var body string
+	for i := 0; i < 50; i++ {
+		resp, err := http.Get(url) // #nosec G107 -- a test's own loopback listener
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			body = string(b)
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(body, gateSequenceName+" 0") {
+		t.Fatalf("the listener served:\n%s", body)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("serveMetrics did not stop with its context")
 	}
 }

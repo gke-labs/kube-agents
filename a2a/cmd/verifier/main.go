@@ -95,6 +95,14 @@ func run() int {
 		log.Error(capability.EnvSigningPublicKeys, "err", err)
 		return 1
 	}
+	// The gate's series, on a listener of their own (metrics.go). A port
+	// that doesn't parse is a start failure, as the key list is: a typo
+	// would otherwise leave the gauges silently off.
+	mport, err := metricsPort(os.Getenv)
+	if err != nil {
+		log.Error(envMetricsPort, "err", err)
+		return 1
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -127,7 +135,10 @@ func run() int {
 	var serving atomic.Bool
 	guard := &driftGuard{}
 	gate := &capability.SignedSinceGate{}
-	srv := serveReady(log, nc, &serving, guard, gate)
+	if mport != 0 {
+		go serveMetrics(ctx, log, mport, gate)
+	}
+	srv := serveReady(log, nc, &serving, guard)
 
 	store, err := bindStore(ctx, log, js, busClosed)
 	if err != nil {
@@ -278,7 +289,7 @@ func bindStore(ctx context.Context, log *slog.Logger, js jetstream.JetStream, bu
 }
 
 // readyMux is the status server's routing, split out from the listener so the
-// two probes and the gate's /metrics can be tested without a port.
+// two probes can be tested without a port.
 //
 // Ready means connected to the bus AND bound to the bucket. Connected alone is
 // not enough: bindStore can be waiting with a live connection -- that is the
@@ -292,9 +303,8 @@ func bindStore(ctx context.Context, log *slog.Logger, js jetstream.JetStream, bu
 // /healthz is deliberately unconditional and consults neither: a transient
 // disconnect must not kill a verifier that is about to reconnect, and the
 // bucket wait must not kill one that is about to bind.
-func readyMux(nc *nats.Conn, serving *atomic.Bool, guard *driftGuard, gate *capability.SignedSinceGate) *http.ServeMux {
+func readyMux(nc *nats.Conn, serving *atomic.Bool, guard *driftGuard) *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.Handle(metricsPath, gateMetricsHandler(gate))
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
 		if !serving.Load() {
 			http.Error(w, "the capability bucket is not bound yet", http.StatusServiceUnavailable)
@@ -322,8 +332,8 @@ func readyMux(nc *nats.Conn, serving *atomic.Bool, guard *driftGuard, gate *capa
 
 // serveReady starts the status listener. It is started before the bucket bind,
 // so it must not depend on anything the bind produces.
-func serveReady(log *slog.Logger, nc *nats.Conn, serving *atomic.Bool, guard *driftGuard, gate *capability.SignedSinceGate) *http.Server {
-	srv := &http.Server{Addr: readyPort, Handler: readyMux(nc, serving, guard, gate), ReadHeaderTimeout: readyTimeout}
+func serveReady(log *slog.Logger, nc *nats.Conn, serving *atomic.Bool, guard *driftGuard) *http.Server {
+	srv := &http.Server{Addr: readyPort, Handler: readyMux(nc, serving, guard), ReadHeaderTimeout: readyTimeout}
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("readiness listener", "err", err)

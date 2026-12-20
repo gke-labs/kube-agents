@@ -222,7 +222,7 @@ func TestReadinessIsFalseUntilTheBucketIsBound(t *testing.T) {
 	// bind and the connection decide here.
 	guard := &driftGuard{}
 	guard.observe(false, 0, time.Time{})
-	mux := readyMux(nc, &serving, guard, nil)
+	mux := readyMux(nc, &serving, guard)
 
 	// Connected but still binding: the fresh-install window.
 	if got := probe(mux, "/readyz"); got != http.StatusServiceUnavailable {
