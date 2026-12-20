@@ -547,7 +547,7 @@ Job, which reaches the CR as `Degraded`/`A2AProvisionFailed`.
 
 W is TBD - see Open questions. It is not just a cost knob; see the audit section.
 
-Eleven KV buckets ride the same JetStream deployment:
+Twelve KV buckets ride the same JetStream deployment:
 
 - `runtime-state` - which agents are alive, what is in flight. Runtime state does not
   belong in git, and this is where it goes instead.
@@ -699,6 +699,13 @@ Eleven KV buckets ride the same JetStream deployment:
   writer by grant, with STREAM.INFO, DIRECT.GET, and CONSUMER.CREATE and CONSUMER.DELETE on
   `KV_EVENT_REPORTS`, for the console's `#alerts` read. A 14-day max age (`--ttl=336h`), a 256KiB value cap and a 64MiB bucket cap.
   Provision and seed hold CREATE and INFO on it for the info-then-add guard.
+- `user-memory` - per-user and shared conversational memory notes for the gateway's file-mode
+  memory store (`a2a/usermemory`), keyed `u.<sanitized_user_id>` for private personal notes and
+  `shared` for shared organizational notes. The gateway is its only reader and writer by grant,
+  with STREAM.INFO and DIRECT.GET on `KV_user-memory` and no consumer verb: every read addresses
+  a known key directly, and session pods and profile workers hold no grant on it. No max age
+  (notes persist until forgotten), a 64KiB value cap and a 64MiB bucket cap. Provision and seed
+  hold CREATE and INFO on it for the info-then-add guard.
 
 ## Accounts and connection-time authorization
 

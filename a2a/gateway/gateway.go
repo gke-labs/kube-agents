@@ -386,7 +386,8 @@ var errTermBusGaveUp = errors.New("the bus didn't answer")
 var ErrTermBusLost = fmt.Errorf("%w: its connection to the bus was down mid-term", ErrLeadershipLost)
 
 // noticeBusUnreachable says a task's publish failed: on its rolling line, or
-// posted when the backend keeps none (StatusShower).
+// posted when the backend keeps none (StatusShower) or the line is a session
+// turn's there (sessionTurnKeepsLine).
 const noticeBusUnreachable = "❌ could not reach the bus; try again"
 
 // turnTimeout bounds one handler turn — an inbound message or a relay
@@ -531,8 +532,10 @@ type Gateway struct {
 	// the server stored it: time.Now, unless a test skews it.
 	claimClock func() time.Time
 	// scheduledKVHook, when a test sets it, runs before each scheduled
-	// record or thread operation, with the bucket's name: a slow store.
-	scheduledKVHook func(bucket string)
+	// record or thread operation, with the context the store works in and
+	// the bucket's name: a slow store, a read held until the store's time
+	// ends, or a look at the time a store has.
+	scheduledKVHook func(ctx context.Context, bucket string)
 	// reportIncidents keeps each posted report against the thread it
 	// landed in, for a reply there to be answered with it
 	// (schedule_threads.go); nil keeps nothing.
@@ -667,6 +670,11 @@ type Gateway struct {
 	warmMu       sync.Mutex
 	warmClaiming map[string]bool
 	warmDeleting map[string]bool
+	// warmKick queues one pass of the pool when a turn claims a warm pod
+	// (kickWarmPool), so the replacement starts then rather than on the
+	// next tick. It holds one, so a burst of claims is one pass.
+	warmKickOnce sync.Once
+	warmKick     chan struct{}
 	// warmMint, when set, mints the warm pool's pod names in place of
 	// mintSessionName: a test hook, so a name TASKS holds can be minted on
 	// purpose.
@@ -1027,6 +1035,13 @@ func New(o Options) (*Gateway, error) {
 	}
 	if o.Config.DelegationWidthMax <= 0 {
 		o.Config.DelegationWidthMax = defaultDelegationWidthMax
+	}
+	// FromEnv refuses a width past the writers' ceiling; a Config built
+	// directly is held to it here, so no part offers a batch the readers of
+	// the release before may refuse.
+	if o.Config.DelegationWidthMax > lib.DelegateBatchMax {
+		log.Warn("delegation width past the writers' ceiling; clamped", "set", o.Config.DelegationWidthMax, "using", lib.DelegateBatchMax)
+		o.Config.DelegationWidthMax = lib.DelegateBatchMax
 	}
 	o.Config.DelegationRoundsMax = clampDelegationRounds(o.Config.DelegationRoundsMax, log)
 	if o.Config.TaskDeadline <= 0 {
@@ -2823,7 +2838,17 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 			if healedTask != nil {
 				state = healedTask.State
 			}
-			g.editLine(rec.Key, active.StatusMsgID, withLineNote(terminalLine(state, ""), active.LineNote), "")
+			// The bare mark for a completed task on a backend that shows task
+			// status itself, as the relay closes the line there; a session
+			// turn's line there (fixedStatusLine) closes to the glyph alone,
+			// beside the card or notice posted above, and to the reap's
+			// lineNotStartedMark for a task that never started.
+			fixed := g.fixedStatusLine(rec, active.TaskID)
+			line := lineEndText(state, "", g.showsTaskStatus(rec.Key), fixed)
+			if fixed && healedSource == TerminalNeverStarted {
+				line = lineNotStartedMark
+			}
+			g.editLine(rec.Key, active.StatusMsgID, withLineNote(line, active.LineNote), "")
 		}
 		g.releaseEndedTask(ctx, rec, active)
 		// The same rule as relayTerminal's, for the same terminal reaching
@@ -4015,6 +4040,27 @@ func otherTaskAttr(id string) slog.Attr {
 	return slog.String(logKeyOtherTask, id)
 }
 
+// taskAttr is the log attribute of the task of the line (lib.LogKeyTask),
+// for a place that holds the id only on a condition. As with
+// correlationAttr, an empty id gives the empty attribute, which leaves the
+// key off the line.
+func taskAttr(id string) slog.Attr {
+	if id == "" {
+		return slog.Attr{}
+	}
+	return slog.String(lib.LogKeyTask, id)
+}
+
+// ratedAttr is taskAttr for the id that a rating names. Its key is
+// ratedLogKey's: lib.LogKeyTask for a task, logKeyPost for a post the agent
+// made on its own.
+func ratedAttr(id string) slog.Attr {
+	if id == "" {
+		return slog.Attr{}
+	}
+	return slog.String(ratedLogKey(id), id)
+}
+
 // childLineTask is the task of a log line on a child's event: the child,
 // or its parent when the line has no child task to name. A caller that
 // has no child passes the empty entry, and a batch entry that never became
@@ -4659,6 +4705,18 @@ func childKeepsLine(rec *SessionRecord, ts taskStart) bool {
 	return ok && parent.Tier == ""
 }
 
+// sessionTurnKeepsLine reports whether a task keeps its rolling line on a
+// backend that shows task status itself (StatusShower): a top-level turn on
+// the conversation's own session pod (ownSession), neither a child nor a
+// wake (#10339). The backend's own status is all such a turn shows, and the
+// session posts nothing until its turn ends: an opening turn that reads
+// before it delegates left the room with no reply for most of a minute. A
+// turn to the platform agent keeps the platform's own status, and a wake is
+// left lineless: it follows a child whose line the room has just watched.
+func sessionTurnKeepsLine(ts taskStart, ownSession bool) bool {
+	return ownSession && ts.Role == "" && ts.Route == nil
+}
+
 // startTask opens a turn for a human message, and returns its task id once
 // the submission is on the bus, "" otherwise (startTaskWith).
 func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg InboundMessage, backend, principal string, authority Authority, route *profileRoute) string {
@@ -4949,8 +5007,11 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// Placeholder first, so the rolling line exists before the first event
 	// can arrive (the demo posts one while the pod cold-starts; same idea).
 	// None on a backend that shows the task's status itself (StatusShower),
-	// except for a task delegated to a profile (childKeepsLine).
-	statusMsgID, lineless := "", g.showsTaskStatus(rec.Key) && !childKeepsLine(rec, ts)
+	// except for a task delegated to a profile (childKeepsLine) and a turn
+	// on the conversation's own session pod (sessionTurnKeepsLine).
+	showsStatus := g.showsTaskStatus(rec.Key)
+	sessionLine := showsStatus && sessionTurnKeepsLine(ts, ownSession)
+	statusMsgID, lineless := "", showsStatus && !childKeepsLine(rec, ts) && !sessionLine
 	// A trigger's conversation has no chat backend: no placeholder there
 	// (unpostableTrigger), for a child or a wake started on its record.
 	if !lineless && !g.unpostableTrigger(rec.Key) {
@@ -5022,6 +5083,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	}
 	ref.BatchIndex, ref.Target, ref.BatchRound = ts.BatchIndex, ts.Target, ts.BatchRound
 	ref.Lineless = lineless
+	ref.SessionLine = sessionLine
 	if ts.Role == "" {
 		ref.Request = capAsk(strings.TrimSpace(ts.Text))
 		// The message the chain's mark is drawn on (mark.go).
@@ -5111,9 +5173,19 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	}
 	if err != nil {
 		g.log.Error("task publish failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
-		if statusMsgID != "" {
+		switch {
+		case sessionLine:
+			// A session turn's line on a backend that shows task status
+			// itself closes to the glyph, and the notice posts on its own,
+			// so it notifies, as the turn's other ends do there; it posts
+			// whether or not the line was.
+			if statusMsgID != "" {
+				g.editLine(rec.Key, statusMsgID, terminalGlyph(lib.StateFailed), "")
+			}
+			g.post(rec.Key, noticeBusUnreachable)
+		case statusMsgID != "":
 			_ = g.adapter.Edit(rec.Key, statusMsgID, noticeBusUnreachable)
-		} else if lineless {
+		case lineless:
 			// No line to put it on, and nothing else would say the ask
 			// went nowhere.
 			g.post(rec.Key, noticeBusUnreachable)

@@ -166,11 +166,11 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 	// The addressee is the session's to write and nothing upstream bounds
 	// its length (only the text has a cap), so the audit lines carry it cut
 	// to delegateAddresseeLogCap: a valid one is a single short name. A
-	// batch's are each cut, and joined, for at most lib.DelegateBatchMax
+	// batch's are each cut, and joined, for at most lib.DelegateBatchReadMax
 	// entries: a longer batch is refused or ignored below.
 	var logNames []string
 	for i, e := range req.Entries() {
-		if i == lib.DelegateBatchMax {
+		if i == lib.DelegateBatchReadMax {
 			break
 		}
 		logNames = append(logNames, truncateRunes(strings.TrimSpace(e.Addressee), delegateAddresseeLogCap))
@@ -1190,6 +1190,22 @@ func handedOff(state lib.TaskState, handoff bool) bool {
 func foldHandedOff(task *lib.Task) bool {
 	art := task.Artifact(lib.ArtifactHandoff)
 	return art != nil && lastTextPart(art.Parts) == lib.HandoffCards
+}
+
+// foldCardsReported reports whether a folded task carries lib.ArtifactHandoff
+// with lib.HandoffCardsReported, for a terminal a replay found on the stream.
+func foldCardsReported(task *lib.Task) bool {
+	art := task.Artifact(lib.ArtifactHandoff)
+	return art != nil && lastTextPart(art.Parts) == lib.HandoffCardsReported
+}
+
+// cardsReportedPost reports whether a completed task's answer is left to its
+// cards' reports: a delegated child (taskRoleChild) whose executor said its
+// answer is the settled cards' reports alone (relayState.cardsReported),
+// which the kanban notifier posts into the conversation itself. Not on the
+// console, whose relay posts no deliverable anyway.
+func cardsReportedPost(rec *SessionRecord, ref TaskRef, rs *relayState) bool {
+	return rs.cardsReported && ref.Role == taskRoleChild && !isConsoleConversation(rec.Key)
 }
 
 // cardsPending reports whether a completed task's terminal mark signals that

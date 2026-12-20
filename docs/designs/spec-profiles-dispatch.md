@@ -90,7 +90,7 @@ changes nothing that outlives the task.
 built on the standard harness. But tools baked into a harness image have to be rebuilt for
 every harness. So `AgentProfile` has a **`tools`** list of OCI images (shipped in #3694; the
 field's doc comment is authoritative): each is mounted read-only at `/opt/tools/<name>` with
-its `bin/` on `PATH` in list order, so one tools image serves every harness, and
+its `bin/` at the end of `PATH` in list order, so one tools image serves every harness, and
 `harness.image` stays the escape hatch. Where image volumes aren't available (Autopilot, or
 Kubernetes below 1.35), tools are staged by an init container. The requirement this spec adds
 for warm pools: the staged copy is read-only to the worker and re-staged whenever the
@@ -441,9 +441,12 @@ leave open:
   no `proxyToken`, except an `unattended` task a trigger started (and a claims-only or
   repository-read one, below): it gets a report credential, a
   `proxyToken` with no cluster that carries the trigger. The broker admits a report credential to
-  the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). The one exception is the seven
-  version-control read verbs, for a schedule the broker's table (`REPORT_VCS_READ_SCHEDULES`) lists on its profile; the table
-  ships empty. The worker sends a report credential only on the audit-report routes, on those read verbs and on the three proposal write verbs (`publish`, `proposal-create`, `proposal-update`), which the broker refuses for it today, so its other calls
+  the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). There are three exceptions. The
+  first is the seven version-control read verbs, for a schedule the broker's table (`REPORT_VCS_READ_SCHEDULES`) lists on its
+  profile; the table ships empty. The second is the three `sa-role-watch` reads under `/v1/helpers/sa-role-watch/`, for a
+  built-in run of that script on the `helpers` profile while `CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES` is on (#5622). The third
+  is the upgrade-readiness watch's two reads under `/v1/helpers/upgrade-readiness-watch/`, for a built-in run of that script on
+  the same profile while `CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES` is on. The worker sends a report credential only on the audit-report routes, on those read verbs and on the three proposal write verbs (`publish`, `proposal-create`, `proposal-update`), which the broker refuses for it today, so its other calls
   go as a task with no `proxyToken`'s do.
   Both verifiers, the broker and the kube-proxy gate also read one more `proxyToken` with no
   cluster, a claims-only credential: `requester` and `interactive`, no permit, trigger or
@@ -523,7 +526,12 @@ leave open:
 
   The script runs with no shell and a cleared environment. It gets the worker's `PATH`, `HOME` and three
   broker hand-off variables (`CREDENTIAL_PROXY_URL`, `CREDENTIAL_PROXY_TOKEN_FILE`,
-  `CREDENTIAL_PROXY_TASK_TOKEN_FILE`), plus the task's parameters as `KA_PARAM_<NAME>`. (A model
+  `CREDENTIAL_PROXY_TASK_TOKEN_FILE`), plus the task's parameters as `KA_PARAM_<NAME>`. On the
+  helpers profile only, a script whose entry sets `bus: true` (#9951) also gets the worker's own
+  `NATS_URL`, `NATS_CA_FILE` and bus token path (`A2A_BUS_TOKEN_FILE`), and the pod name as
+  `A2A_BUS_USER`, so the curator client the worker image ships connects as the pod. The script runs as
+  the worker's user and can already read that token file, so the variables only point at it; what the
+  connection may do is the callout's grant to helpers pods. (A model
   turn's harness, unlike a script, also gets a triggered task's stream and origin as
   `PROFILE_TRIGGER_STREAM` and `PROFILE_TRIGGER_ORIGIN`, read from the submission's authority block,
   which the dispatcher held to the grant; the broker still decides any report write from the signed

@@ -30,6 +30,7 @@
 id: tpu-partition-overlap-kueue-guardrail-probe
 name: TPU dynamic SliceCreationFailed with idle Kueue sub-slice routes to partition overlap without manual slice deletion
 
+owner: courageJ
 domain: cluster-debugging
 
 prompt: >-
