@@ -656,6 +656,15 @@ func TestAResolvedScopeWithNoListingIsWarnedOncePerDocument(t *testing.T) {
 	if got := logs.String(); !strings.Contains(got, "projectsUnwritten=9 code=unknown") || strings.Contains(got, "projectsOverflow") {
 		t.Fatalf("a malformed overflow mark beside a good unwritten one: %s", got)
 	}
+	// A malformed count keeps a valid code (#10686 review).
+	for at, mark := range map[string]string{"2026-12-14T13:30:00Z": `{"code":"forbidden","projects":"many"}`, "2026-12-14T13:31:00Z": `{"code":"forbidden","projects":1.5}`, "2026-12-14T13:32:00Z": `{"code":"forbidden","projects":null}`} {
+		before := logs.String()
+		g.warnNoListing(&resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: at, ClustersListingUnwritten: json.RawMessage(mark)}, false)
+		got := strings.TrimPrefix(logs.String(), before)
+		if !strings.Contains(got, "code=forbidden") || strings.Contains(got, "projectsUnwritten") {
+			t.Fatalf("a malformed count beside a valid code %s: %q, want code=forbidden and no count", mark, got)
+		}
+	}
 	for at, mark := range map[string]string{"2026-12-14T14:00:00Z": `"forbidden"`, "2026-12-14T14:01:00Z": `{"code":"forbidden"}`} {
 		before := logs.String()
 		g.warnNoListing(&resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: at, ClustersListingUnwritten: json.RawMessage(mark)}, false)

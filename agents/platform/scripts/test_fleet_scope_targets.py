@@ -691,6 +691,33 @@ class ListScopeClustersTest(unittest.TestCase):
                                clock=lambda: float(sum(slept)))
         self.assertEqual(slept, [])
 
+    def test_a_pointer_with_no_digest_or_run_is_no_pointer(self):
+        # It can never match a file, so it neither waits nor says "digest mismatch"
+        # (#10686 review); the Go readers require a digest too.
+        import scope_publisher
+        render = {"present": True, "projects": [], "folders": ["1"]}
+        self._render(render)
+        self._listing({"member-a": {"at": "2026-11-10T12:00:00Z", "clusters": [["l", "c"]]}})
+        cases = {
+            "no sha256": lambda d: d["clustersRef"].pop("sha256"),
+            "empty sha256": lambda d: d["clustersRef"].update(sha256=""),
+            "no resolvedAt anywhere": lambda d: (d.pop("resolvedAt"), d["clustersRef"].pop("resolvedAt")),
+        }
+        for case, break_it in cases.items():
+            with self.subTest(case):
+                document = _resolved([("member-a", "ok")])
+                document["memberHash"] = scope_publisher.member_hash(render)
+                document["clustersRef"] = {"name": "pa-scope-clusters", "resolvedAt": document["resolvedAt"], "sha256": "ab"}
+                break_it(document)
+                self.assertEqual(fst._listing_map(document), (None, None, False))
+                self._resolved_file(document)
+                slept, stderr = [], io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    fst._from_resolved(str(self.home / "resolved-scope.json"), "mgmt", 90, sleep=slept.append,
+                                       clock=lambda: float(sum(slept)))
+                self.assertEqual(slept, [])
+                self.assertNotIn("digest mismatch", stderr.getvalue())
+
     def test_the_wait_is_past_the_kubelets_sync_period(self):
         self.assertGreater(fst.LISTING_SETTLE_SECONDS, 60)
         self.assertLessEqual(fst.LISTING_SETTLE_POLL_SECONDS, fst.LISTING_SETTLE_SECONDS)

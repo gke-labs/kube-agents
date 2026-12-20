@@ -10,6 +10,10 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
+// The fixed codes a clustersListingUnwritten mark carries
+// (scope_publisher.LISTING_UNWRITTEN_CODES); any other logs as "unknown".
+var listingUnwrittenCodes = []string{"forbidden", "not-found", "api-error"}
+
 // profileScopeClusters is the scopeClusters part a delegating profile
 // parent's submission carries beside its delegateTargets (#6789): one page of
 // the clusters a `cluster` child delegation from parent would be accepted
@@ -61,10 +65,6 @@ func (g *Gateway) profileScopeClusters(parent TaskRef, taskID string) lib.ScopeC
 	return g.buildScopeClustersFor(decl, doc, capability.Scope(parent.Scope), time.Now())
 }
 
-// The fixed codes a clustersListingUnwritten mark carries
-// (scope_publisher.LISTING_UNWRITTEN_CODES); any other logs as "unknown".
-var listingUnwrittenCodes = []string{"forbidden", "not-found", "api-error"}
-
 // warnNoListing logs, once per published document (its resolvedAt) and
 // gateway replica, on the first scopeClusters page built from it, that the
 // document's run wrote no cluster listing, so every scopeClusters page lists
@@ -85,9 +85,11 @@ func (g *Gateway) warnNoListing(doc *resolvedScope, listed bool) {
 	if len(doc.ClustersListingOverflow) > 0 && string(doc.ClustersListingOverflow) != "null" && json.Unmarshal(doc.ClustersListingOverflow, &overflow) == nil && overflow >= 0 {
 		attrs = append(attrs, "projectsOverflow", overflow)
 	}
+	// Both fields are kept raw and read on their own, so a malformed one costs
+	// only its own detail (the operator's ListingNotWritten reads them the same way).
 	var unwritten struct {
 		Code     json.RawMessage `json:"code"`
-		Projects *int            `json:"projects"`
+		Projects json.RawMessage `json:"projects"`
 	}
 	// Any unwritten mark is said, as the operator's ListingNotWritten says it:
 	// a malformed one costs only its detail (the count, the code).
@@ -98,8 +100,9 @@ func (g *Gateway) warnNoListing(doc *resolvedScope, listed bool) {
 			if json.Unmarshal(unwritten.Code, &c) == nil && slices.Contains(listingUnwrittenCodes, c) {
 				code = c
 			}
-			if unwritten.Projects != nil && *unwritten.Projects >= 0 {
-				attrs = append(attrs, "projectsUnwritten", *unwritten.Projects)
+			var n int
+			if len(unwritten.Projects) > 0 && string(unwritten.Projects) != "null" && json.Unmarshal(unwritten.Projects, &n) == nil && n >= 0 {
+				attrs = append(attrs, "projectsUnwritten", n)
 			}
 		}
 		attrs = append(attrs, "code", code)

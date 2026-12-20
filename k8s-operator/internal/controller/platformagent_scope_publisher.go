@@ -878,16 +878,19 @@ func scopeClustersListedCondition(agent *agentv1alpha1.PlatformAgent, data map[s
 		condition.Message = fmt.Sprintf("the cluster listings of %d projects would not fit one ConfigMap even compressed, so the publisher wrote no listing object", *overflow) + offeredNone
 		return condition
 	case unwritten:
+		// Both fields are kept raw and read on their own, so a malformed one
+		// costs only its own detail.
 		var mark struct {
-			Code     string          `json:"code"`
+			Code     json.RawMessage `json:"code"`
 			Projects json.RawMessage `json:"projects"`
 		}
 		code, projects := "unknown", "the"
 		if json.Unmarshal(doc.Unwritten, &mark) == nil {
-			if slices.Contains(scopeListingUnwrittenCodes, mark.Code) {
-				code = mark.Code
+			var c string
+			if json.Unmarshal(mark.Code, &c) == nil && slices.Contains(scopeListingUnwrittenCodes, c) {
+				code = c
 			}
-			if n := 0; json.Unmarshal(mark.Projects, &n) == nil && n >= 0 {
+			if n := 0; len(mark.Projects) > 0 && string(mark.Projects) != "null" && json.Unmarshal(mark.Projects, &n) == nil && n >= 0 {
 				projects = fmt.Sprintf("%d projects'", n)
 			}
 		}

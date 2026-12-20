@@ -1280,6 +1280,10 @@ func TestTheScopeClustersListedCondition(t *testing.T) {
 		"a malformed mark still says": {data: doc(`,"clustersListingUnwritten":"oops"`), wantStatus: metav1.ConditionFalse, wantReason: scopeClustersListedReasonListingNotWritten, wantInMsg: "could not write the cluster listings"},
 		"a malformed count":           {data: doc(`,"clustersListingUnwritten":{"code":"not-found","projects":-1}`), wantStatus: metav1.ConditionFalse, wantReason: scopeClustersListedReasonListingNotWritten, wantInMsg: "could not write the cluster listings to the ConfigMap test-agent-scope-clusters (not-found)"},
 		"a null mark":                 {data: doc(`,"clustersListingUnwritten":null`)},
+		// Each field of the mark is read on its own: a null count is no count, not
+		// zero, and a malformed code costs only the code (#10686 review).
+		"a null count":                     {data: doc(`,"clustersListingUnwritten":{"code":"forbidden","projects":null}`), wantStatus: metav1.ConditionFalse, wantReason: scopeClustersListedReasonListingNotWritten, wantInMsg: "could not write the cluster listings to the ConfigMap test-agent-scope-clusters (forbidden)"},
+		"a non-string code keeps the count": {data: doc(`,"clustersListingUnwritten":{"code":123,"projects":12}`), wantStatus: metav1.ConditionFalse, wantReason: scopeClustersListedReasonListingNotWritten, wantInMsg: "could not write 12 projects' cluster listings to the ConfigMap test-agent-scope-clusters (unknown)"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

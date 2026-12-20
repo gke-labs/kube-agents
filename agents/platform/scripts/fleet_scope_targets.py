@@ -693,7 +693,11 @@ def _listing_map(document: dict) -> tuple[dict | None, str | None, bool]:
     """
     ref = document.get(RESOLVED_CLUSTERS_REF_KEY)
     path = os.environ.get(SCOPE_CLUSTERS_FILE_ENV, "").strip()
-    if not path or not isinstance(ref, dict) or ref.get("resolvedAt") != document.get("resolvedAt"):
+    at, digest = document.get("resolvedAt"), (ref or {}).get("sha256") if isinstance(ref, dict) else None
+    # A pointer with no digest or no run can never match a file, so it is no pointer: it
+    # neither waits nor reads as a mismatch (the Go readers require the same).
+    if (not path or not isinstance(ref, dict) or not isinstance(at, str) or not at or ref.get("resolvedAt") != at
+            or not isinstance(digest, str) or not digest):
         return None, None, False
     try:
         data = Path(path).read_bytes()

@@ -50,8 +50,8 @@ from credential_proxy_client import EXIT_SECURITY_POLICY_BLOCKED, RETRY_DEADLINE
 SCOPE_FILE_ENV = rec.SCOPE_FILE_ENV
 CONFIGMAP_ENV = "KUBEAGENTS_RESOLVED_SCOPE_CONFIGMAP"
 # The cluster listings' own ConfigMap (#9662), which the operator applies empty and names
-# here. Unset (an older operator) means no listing object: the document carries the map as
-# before.
+# here. Unset (an operator from before #9662) means no listing object: the run's listings are
+# not published, and it says so (#10680).
 CLUSTERS_CONFIGMAP_ENV = "KUBEAGENTS_SCOPE_CLUSTERS_CONFIGMAP"
 NAMESPACE_ENV = "POD_NAMESPACE"
 # spec.harness.projectId. The publisher writes no row for it (the gateway admits it

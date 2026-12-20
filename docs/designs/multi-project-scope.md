@@ -454,7 +454,7 @@ show as retiring for a run.
 A retiring project is never a row. Readers admit on `projects` rows alone, and a row with a state
 would read as admissible to every reader that predates the state, so an id is in one list or the
 other, never both. `retiring` is display only: when the document would pass its budget it goes
-first, before the `clusters` map, marked `retiringOmitted` with the count.
+first, long before a row, marked `retiringOmitted` with the count.
 The operator applies that ConfigMap empty and owns it. The operator starts
 it as a Job every 15 minutes, when the membership fields change, and at creation. The broker's
 `scope` caller role admits only the lookups' five argv shapes, each on an argument the broker's
