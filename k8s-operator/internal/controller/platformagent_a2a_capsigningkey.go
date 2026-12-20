@@ -96,6 +96,7 @@ var a2aCapSigningKeySecret = a2aClusterKeySecret{
 // verifier reads what the gateway signs.
 var a2aCapSigningRotation = a2aKeyRotation{
 	key:     a2aCapSigningKeySecret,
+	ensure:  (*PlatformAgentReconciler).ensureA2ACapSigningKeySecret,
 	readers: []a2aKeyReader{{deployment: a2aVerifierName, container: a2aVerifierContainerName}},
 	env:     a2aCapSigningKeysEnvVar,
 	drain:   a2aCapSigningDrain,

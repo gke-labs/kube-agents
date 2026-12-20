@@ -127,6 +127,10 @@ type a2aKeyReader struct {
 // a2aKeyRotation is one key's rotation.
 type a2aKeyRotation struct {
 	key a2aClusterKeySecret
+	// ensure creates the key's Secret once and repairs a corrupt one: the
+	// key's own ensure, so each Secret name form keeps one writer
+	// (operatorSecretWriters).
+	ensure func(r *PlatformAgentReconciler, ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*a2aClusterKey, error)
 	// readers must each run a template listing both keys before the new
 	// one signs anything.
 	readers []a2aKeyReader
@@ -186,7 +190,7 @@ func clusterPublic(raw []byte) (string, bool) {
 // reconcileA2AKeyRotation ensures the key, advances a rotation that is due,
 // and returns what to render.
 func (r *PlatformAgentReconciler) reconcileA2AKeyRotation(ctx context.Context, agent *agentv1alpha1.PlatformAgent, k a2aKeyRotation) (a2aKeyRotationState, error) {
-	active, err := r.ensureA2AClusterKeySecret(ctx, agent, k.key)
+	active, err := k.ensure(r, ctx, agent)
 	if err != nil {
 		return a2aKeyRotationState{}, err
 	}
