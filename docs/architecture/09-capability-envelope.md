@@ -540,6 +540,12 @@ none holds), `kubeagents_a2a_verifier_cap_gate_changed_timestamp_seconds` and
 or fails, and 0 when its mints are unsigned. No operator records a gate yet; the operator half comes
 in a later release, and records one only while every gateway replica reports 1.
 
+The gate rests on one claim: in production only the gateway writes capability entries. The module's
+own test, `TestOnlyTheGatewayBuildsAMinter`, holds that the gateway's `capMinter` is the one place a
+`Minter` is built. `Minter.Attenuate`, which a broker would use to write a hop entry, has no caller
+in production. One that wrote unsigned would have its hops refused above a gate, so it needs its own
+signing first.
+
 The verifier takes at most two keys, so a rotation can overlap the current key with the one it
 replaces. The operator lists a second key when the Secret holds one in its previous or next slot
 (`cap-signing-previous-public`, `cap-signing-next-public`), in the order previous, current, next.
