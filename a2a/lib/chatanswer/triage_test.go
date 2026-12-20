@@ -429,10 +429,12 @@ func TestFromTriageGivesNoCardForAnIndentedFenceLineInTheOptionPart(t *testing.T
 // both rules read alike. Each report of the loop has a line that is code for
 // one rule and prose for the other: the one with only a links line fails when
 // the links of the two readings are not compared, the one with only a
-// recommendation line fails when their choices are not, and the one whose
-// link has parentheses in its address fails when triageLink does not read
-// such an address. The report behind the loop keeps its card: its link mark
-// is behind a word, so the line is no links line (linksLine).
+// recommendation line fails when their choices are not, the one whose link
+// has parentheses in its address fails when triageLink does not read such an
+// address, and the one with a code-span line in front of the first heading
+// fails when the second reading starts at the first heading. The report
+// behind the loop keeps its card: its link mark is behind a word, so the line
+// is no links line (linksLine).
 func TestFromTriageGivesNoCardWhenTheTwoFenceRulesGiveTwoResults(t *testing.T) {
 	t.Parallel()
 	plain := sharedPlainTriageReport(t)
@@ -451,6 +453,7 @@ func TestFromTriageGivesNoCardWhenTheTwoFenceRulesGiveTwoResults(t *testing.T) {
 		"only a link with parentheses in its address":        plain + "\n" + span + "🔗 [Logs](https://example.com/logs_(prod))\n" + "```\n",
 		"only a recommendation line behind a code-span line": triageReport(triageOptionA + triageOptionB + span + triageRecommendsB),
 		"a line that starts with the opener inside a block":  strings.Replace(plain, "- ✅ **Recommended", "```\nkubectl get pods\n```text\nmore output\n```\n"+link+"```\n- ✅ **Recommended", 1),
+		"a code-span line in front of the first heading":     "```x``` intro\n" + plain,
 	} {
 		if report == plain {
 			t.Fatalf("%s: the report is the plain report", name)

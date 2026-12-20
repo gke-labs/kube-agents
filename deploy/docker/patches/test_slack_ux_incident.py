@@ -593,6 +593,11 @@ class RuntimeTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNone(runtime.parse_triage(report))
 
+    def test_a_code_span_line_in_front_of_the_first_heading_keeps_the_threaded_reply(self):
+        # The second reading starts at the first line of the report. Fails when it reads the
+        # fence rule of the plugin from the first heading on.
+        self.assertIsNone(runtime.parse_triage("```x``` intro\n" + REPORT))
+
     def test_an_option_named_only_in_a_heading_keeps_the_threaded_reply(self):
         report = REPORT.replace("- ✅ **Recommended", "### Option C (Drain the node)\nmoves the pods.\n- ✅ **Recommended")
         self.assertIsNone(runtime.parse_triage(report))
