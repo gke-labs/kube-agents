@@ -353,6 +353,69 @@ class DeduplicationAndSafetyTest(WorkspaceTest):
         self.assertEqual(len(gh3.updated()), 1)
         self.assertIn("CRITICAL, 2 CVEs", gh3.updated()[0][1]["title"])
 
+        # Closed issue for same release and same image set prevents daily re-filing.
+        code, _, _, gh_rel = self.run_cli("--assignee", "kube-agents-robot", "--release", "0.62.0")
+        self.assertEqual(code, 0)
+        rel_body = gh_rel.created()[0]["body"]
+        rel_title = gh_rel.created()[0]["title"]
+        self.assertIn("<!-- image-scan-release: 0.62.0 -->", rel_body)
+        self.assertIn("<!-- image-scan-images: api -->", rel_body)
+        closed_rel = make_issue(16, rel_title, rel_body, state="closed", labels=[mod.LABEL_REMEDIATION])
+        gh_same_rel = FakeGitHub(issues_by_label={mod.LABEL_REMEDIATION: [closed_rel]})
+        code, out, _, _ = self.run_cli("--assignee", "kube-agents-robot", "--release", "0.62.0", github=gh_same_rel)
+        self.assertEqual(code, 0)
+        self.assertIn("closed issue #16", out)
+        self.assertEqual(gh_same_rel.created(), [])
+
+        # Closed issue for an older release does NOT suppress re-filing on the new release.
+        gh_new_rel = FakeGitHub(issues_by_label={mod.LABEL_REMEDIATION: [closed_rel]})
+        code, out, _, _ = self.run_cli("--assignee", "kube-agents-robot", "--release", "0.63.0", github=gh_new_rel)
+        self.assertEqual(code, 0)
+        self.assertIn("open     fix:urllib3:2.1", out)
+        self.assertEqual(len(gh_new_rel.created()), 1)
+        self.assertIn("<!-- image-scan-release: 0.63.0 -->", gh_new_rel.created()[0]["body"])
+
+        # Open issue still deduplicates across release and image-list changes (updated in place).
+        open_rel = make_issue(17, rel_title, rel_body, labels=[mod.LABEL_REMEDIATION], assignees=["kube-agents-robot"])
+        self.write_scan("worker", make_scan(make_vuln("CVE-2026-1111", "urllib3", "HIGH", "2.0", "2.1", "2026-12-01T00:00:00Z")))
+        gh_open_rel = FakeGitHub(issues_by_label={mod.LABEL_REMEDIATION: [open_rel]})
+        code, out, _, _ = self.run_cli("--assignee", "kube-agents-robot", "--release", "0.63.0", github=gh_open_rel)
+        self.assertEqual(code, 0)
+        self.assertIn("update   #17", out)
+        self.assertEqual(gh_open_rel.created(), [])
+        self.assertEqual(len(gh_open_rel.updated()), 1)
+        self.assertIn("<!-- image-scan-release: 0.63.0 -->", gh_open_rel.updated()[0][1]["body"])
+        self.assertIn("<!-- image-scan-images: api worker -->", gh_open_rel.updated()[0][1]["body"])
+
+        # Closed issue for the same release missing a newly affected image re-files.
+        gh_new_img = FakeGitHub(issues_by_label={mod.LABEL_REMEDIATION: [closed_rel]})
+        code, out, _, _ = self.run_cli("--assignee", "kube-agents-robot", "--release", "0.62.0", github=gh_new_img)
+        self.assertEqual(code, 0)
+        self.assertIn("open     fix:urllib3:2.1", out)
+        self.assertEqual(len(gh_new_img.created()), 1)
+        self.assertIn("<!-- image-scan-images: api worker -->", gh_new_img.created()[0]["body"])
+
+        # Closed legacy issue with missing/truncated image list fails open and re-files.
+        legacy_unparseable = make_issue(
+            18,
+            rel_title,
+            "<!-- image-scan-key: fix:urllib3:2.1 -->\n- **Release scanned:** `0.62.0`\n",
+            state="closed",
+            labels=[mod.LABEL_REMEDIATION],
+        )
+        legacy_truncated = make_issue(
+            19,
+            rel_title,
+            "<!-- image-scan-key: fix:urllib3:2.1 -->\n- **Release scanned:** `0.62.0`\n\n## Affected images\n\n- `api`\n- and 2 more\n",
+            state="closed",
+            labels=[mod.LABEL_REMEDIATION],
+        )
+        for legacy in (legacy_unparseable, legacy_truncated):
+            gh_legacy = FakeGitHub(issues_by_label={mod.LABEL_REMEDIATION: [legacy]})
+            code, _, _, _ = self.run_cli("--assignee", "kube-agents-robot", "--release", "0.62.0", github=gh_legacy)
+            self.assertEqual(code, 0)
+            self.assertEqual(len(gh_legacy.created()), 1)
+
         # Human-owned, human-assigned, and needs-human issues are skipped.
         human = make_issue(13, title, body, creator="alice", labels=[mod.LABEL_REMEDIATION])
         claimed = make_issue(14, title, body, labels=[mod.LABEL_REMEDIATION], assignees=["alice"])
@@ -363,6 +426,47 @@ class DeduplicationAndSafetyTest(WorkspaceTest):
             self.assertEqual(code, 0)
             self.assertIn(f"skip     #{issue['number']}", out)
             self.assertEqual(gh_skip.updated(), [])
+
+    def test_closed_vex_issue_suppresses_same_release_and_re_files_new_image(self):
+        self.write_scan("agent-sandbox", make_scan(make_vuln("CVE-2026-60002", "openssh-client", "CRITICAL", "1:10.0", "")))
+        code, _, _, gh1 = self.run_cli("--release", "0.62.0")
+        self.assertEqual(code, 0)
+        created = gh1.created()[0]
+        closed_vex = make_issue(25, created["title"], created["body"], state="closed", labels=[mod.LABEL_VEX])
+
+        # Same release + same image -> skipped.
+        gh_same = FakeGitHub(issues_by_label={mod.LABEL_VEX: [closed_vex]})
+        code, out, _, _ = self.run_cli("--release", "0.62.0", github=gh_same)
+        self.assertEqual(code, 0)
+        self.assertIn("closed issue #25", out)
+        self.assertEqual(gh_same.created(), [])
+
+        # Legacy closed VEX issue without hidden metadata markers still parses release and bullets.
+        legacy_vex = make_issue(
+            26,
+            created["title"],
+            (
+                "<!-- image-scan-key: vex:CVE-2026-60002 -->\n"
+                "- **Release scanned:** `0.62.0`\n\n"
+                "## Images missing OpenVEX coverage\n\n"
+                "- `agent-sandbox`\n"
+            ),
+            state="closed",
+            labels=[mod.LABEL_VEX],
+        )
+        gh_legacy = FakeGitHub(issues_by_label={mod.LABEL_VEX: [legacy_vex]})
+        code, out, _, _ = self.run_cli("--release", "0.62.0", github=gh_legacy)
+        self.assertEqual(code, 0)
+        self.assertIn("closed issue #26", out)
+        self.assertEqual(gh_legacy.created(), [])
+
+        # Same release with newly affected image -> re-filed.
+        self.write_scan("platform-agent", make_scan(make_vuln("CVE-2026-60002", "openssh-client", "CRITICAL", "1:10.0", "")))
+        gh_spread = FakeGitHub(issues_by_label={mod.LABEL_VEX: [closed_vex]})
+        code, out, _, _ = self.run_cli("--release", "0.62.0", github=gh_spread)
+        self.assertEqual(code, 0)
+        self.assertIn("open     vex:CVE-2026-60002", out)
+        self.assertEqual(len(gh_spread.created()), 1)
 
     def test_preserves_fallback_due_date_with_crlf_and_skips_update_on_unscanned_image(self):
         self.write_scan("api", make_scan(make_vuln("CVE-2026-2222", "openssl", "HIGH", "3.0", "3.1", published=None)))
@@ -494,8 +598,30 @@ class DeduplicationAndSafetyTest(WorkspaceTest):
         self.assertIn("not a list of issues", err)
         self.assertEqual(gh_bad.created(), [])
 
-        # Multi-page list finds issue on page 2.
+        # Single-label list finds issue only on page 2 (fails if pagination stops at page 1).
         padding = [make_issue(i, f"other {i}", "body", labels=[mod.LABEL_REMEDIATION]) for i in range(1, mod.PER_PAGE + 1)]
+        page2_only = make_issue(
+            mod.PER_PAGE + 5,
+            "human",
+            "<!-- image-scan-key: fix:curl:8.1 -->",
+            creator="alice",
+            labels=[mod.LABEL_REMEDIATION],
+        )
+        gh_page2 = FakeGitHub(issues_by_label={mod.LABEL_REMEDIATION: [*padding, page2_only]})
+        code, out, _, _ = self.run_cli(github=gh_page2)
+        self.assertEqual(code, 0)
+        self.assertTrue(
+            any(
+                method == "GET"
+                and urllib.parse.urlparse(path).path == f"/repos/{REPO_NAME}/issues"
+                and urllib.parse.parse_qs(urllib.parse.urlparse(path).query).get("page") == ["2"]
+                for method, path, _ in gh_page2.calls
+            )
+        )
+        self.assertIn(f"skip     #{mod.PER_PAGE + 5}", out)
+        self.assertEqual(gh_page2.created(), [])
+
+        # Multi-page list also deduplicates a dual-label issue by number.
         target = make_issue(
             mod.PER_PAGE + 5,
             "human",
@@ -511,6 +637,14 @@ class DeduplicationAndSafetyTest(WorkspaceTest):
         )
         code, out, _, _ = self.run_cli(github=gh_paged)
         self.assertEqual(code, 0)
+        self.assertTrue(
+            any(
+                method == "GET"
+                and urllib.parse.urlparse(path).path == f"/repos/{REPO_NAME}/issues"
+                and urllib.parse.parse_qs(urllib.parse.urlparse(path).query).get("page") == ["2"]
+                for method, path, _ in gh_paged.calls
+            )
+        )
         self.assertIn(f"skip     #{mod.PER_PAGE + 5}", out)
         self.assertNotIn("multiple open issues", out)
 

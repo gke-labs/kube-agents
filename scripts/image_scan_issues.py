@@ -20,8 +20,10 @@ Findings are filtered to CRITICAL and HIGH severities:
 
 Existing open and closed issues with the workflow labels are listed with strict
 pagination validation (`state=all`) so a truncated or malformed response stops
-the run instead of being treated as "no issues", and a closed issue is not
-re-filed on subsequent daily scans before the next release tag ships. Only
+the run instead of being treated as "no issues", and a closed issue suppresses
+re-filing only for the same scanned release when every currently affected image
+is already listed in that closed issue (failing open if the release differs or
+the image list is missing or truncated). Only
 bot-created issues that are not human-claimed are updated in place (and skipped
 when an image currently listed on the issue failed to scan in this run). Before
 creating a new issue, a bounded GitHub search also checks for an open PR or
@@ -133,6 +135,18 @@ MARKER_PREFIX = "<!-- image-scan-key: "
 MARKER_SUFFIX = " -->"
 MARKER_TEMPLATE = MARKER_PREFIX + "{key}" + MARKER_SUFFIX
 MARKER_RE = re.compile(r"^<!-- image-scan-key: ((?:fix|vex):[^\r\n>]+?) -->[ \t\r]*$", re.MULTILINE)
+RELEASE_MARKER_PREFIX = "<!-- image-scan-release: "
+RELEASE_MARKER_TEMPLATE = RELEASE_MARKER_PREFIX + "{release}" + MARKER_SUFFIX
+RELEASE_MARKER_RE = re.compile(r"^<!-- image-scan-release: ([^\r\n>]+?) -->[ \t\r]*$", re.MULTILINE)
+RELEASE_LINE_RE = re.compile(r"^- \*\*Release scanned:\*\* `([^`\r\n]+)`[ \t\r]*$", re.MULTILINE)
+IMAGES_MARKER_PREFIX = "<!-- image-scan-images: "
+IMAGES_MARKER_TEMPLATE = IMAGES_MARKER_PREFIX + "{images}" + MARKER_SUFFIX
+IMAGES_MARKER_RE = re.compile(r"^<!-- image-scan-images: ([^\r\n>]+?) -->[ \t\r]*$", re.MULTILINE)
+IMAGE_SECTION_HEADERS = ("## Affected images", "## Images missing OpenVEX coverage")
+SECTION_HEADING_PREFIX = "## "
+IMAGE_BULLET_RE = re.compile(r"^- `([^`\r\n]+)`[ \t\r]*$")
+MORE_ITEMS_RE = re.compile(r"^- and \d+ more[ \t\r]*$")
+MAX_IMAGES_MARKER_CHARS = 2048
 DUE_LINE_RE = re.compile(r"^- \*\*Due:\*\* (\d{4}-\d{2}-\d{2}) \(([^)\r\n]+)\)[ \t\r]*$", re.MULTILINE)
 
 KEY_SEP = ":"
@@ -247,6 +261,8 @@ class IssueCandidate:
     pkg_token: str = ""
     assignee: str | None = None
     tool_pins: tuple[str, ...] = ()
+    release: str = ""
+    images: tuple[str, ...] = ()
 
 
 def _is_issue(value: object) -> bool:
@@ -539,6 +555,18 @@ def _severity_breakdown(severities: list[str]) -> str:
     return " and ".join(parts)
 
 
+def _metadata_markers(marker_key: str, release: str, images: tuple[str, ...]) -> list[str]:
+    markers = [MARKER_TEMPLATE.format(key=marker_key)]
+    if release:
+        markers.append(RELEASE_MARKER_TEMPLATE.format(release=safe_token(release)))
+    image_tokens = SPACE.join(safe_token(image) for image in images)
+    if image_tokens:
+        image_marker = IMAGES_MARKER_TEMPLATE.format(images=image_tokens)
+        if len(image_marker) <= MAX_IMAGES_MARKER_CHARS:
+            markers.append(image_marker)
+    return markers
+
+
 def _render_fix_body(
     marker_key: str,
     pkg_name: str,
@@ -550,8 +578,8 @@ def _render_fix_body(
     group: list[Finding],
     tool_pins: tuple[str, ...],
     repo: str,
-) -> tuple[str, tuple[str, ...]]:
-    images = sorted({item.image for item in group})
+) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    images = tuple(sorted({item.image for item in group}))
     installed = sorted({item.installed for item in group if item.installed})
     installed_text = COMMA_JOIN.join(as_code(ver) for ver in installed) if installed else as_code(UNKNOWN_VALUE)
 
@@ -568,7 +596,7 @@ def _render_fix_body(
     breakdown = _severity_breakdown([info[0] for _, info in sorted_vulns])
 
     lines = [
-        MARKER_TEMPLATE.format(key=marker_key),
+        *_metadata_markers(marker_key, release, images),
         "",
         f"Bump {as_code(pkg_name)} from {installed_text} to {as_code(fixed)} to resolve {breakdown} finding(s).",
         "",
@@ -622,7 +650,7 @@ def _render_fix_body(
             "",
         ]
     )
-    return _cap_body(LF.join(lines)), tuple(vid for vid, _ in sorted_vulns)
+    return _cap_body(LF.join(lines)), tuple(vid for vid, _ in sorted_vulns), images
 
 
 def _render_vex_body(
@@ -633,13 +661,13 @@ def _render_vex_body(
     due_source: str,
     release: str,
     group: list[Finding],
-) -> str:
+) -> tuple[str, tuple[str, ...]]:
     url = next((item.url for item in group if item.url), "")
-    images = sorted({item.image for item in group})
+    images = tuple(sorted({item.image for item in group}))
     packages = sorted({(item.pkg_name, item.installed) for item in group})
 
     lines = [
-        MARKER_TEMPLATE.format(key=marker_key),
+        *_metadata_markers(marker_key, release, images),
         "",
         f"{_format_vuln_link(vuln_id, url)} is reported as {severity} with no upstream fix available yet, and is not covered by `{OPENVEX_REPO_PATH}` for the first-party image(s) below.",
         "",
@@ -673,7 +701,7 @@ def _render_vex_body(
             "",
         ]
     )
-    return _cap_body(LF.join(lines))
+    return _cap_body(LF.join(lines)), images
 
 
 def build_candidates(
@@ -686,6 +714,7 @@ def build_candidates(
     vex_images: set[str] | None = None,
 ) -> list[IssueCandidate]:
     """Group findings into fixable remediation candidates and unfixed OpenVEX candidates."""
+    release_clean = collapse_ws(release)
     fix_groups: dict[tuple[str, str], list[Finding]] = {}
     vex_groups: dict[str, list[Finding]] = {}
 
@@ -713,7 +742,9 @@ def build_candidates(
         count_label = f"{vuln_count} CVE" if vuln_count == 1 else f"{vuln_count} CVEs"
         title = sanitize_title(TITLE_FIX.format(pkg=pkg_name, fixed=fixed, severity=severity, count_label=count_label))
         tool_pins = matching_tool_pins(group)
-        body, vuln_ids = _render_fix_body(marker_key, pkg_name, fixed, severity, due_date, due_source, release, group, tool_pins, repo)
+        body, vuln_ids, images = _render_fix_body(
+            marker_key, pkg_name, fixed, severity, due_date, due_source, release_clean, group, tool_pins, repo
+        )
         candidates.append(
             IssueCandidate(
                 kind=KIND_FIX,
@@ -729,6 +760,8 @@ def build_candidates(
                 pkg_token=pkg_tok,
                 assignee=assignee or None,
                 tool_pins=tool_pins,
+                release=release_clean,
+                images=images,
             )
         )
 
@@ -738,7 +771,7 @@ def build_candidates(
         dates = [item.published for item in group if item.published is not None]
         due_date, due_source, is_fallback = compute_due_date(dates, today)
         title = sanitize_title(TITLE_VEX.format(vuln_id=vuln_id, severity=severity))
-        body = _render_vex_body(marker_key, vuln_id, severity, due_date, due_source, release, group)
+        body, images = _render_vex_body(marker_key, vuln_id, severity, due_date, due_source, release_clean, group)
         candidates.append(
             IssueCandidate(
                 kind=KIND_VEX,
@@ -752,6 +785,8 @@ def build_candidates(
                 search_term=vuln_id,
                 vuln_ids=(vuln_id,),
                 assignee=None,
+                release=release_clean,
+                images=images,
             )
         )
 
@@ -764,6 +799,58 @@ def build_candidates(
 def extract_marker_key(body: str | None) -> str | None:
     match = MARKER_RE.search(body or "")
     return match.group(1) if match else None
+
+
+def extract_recorded_release(body: str | None) -> str:
+    text = (body or "").replace(CRLF, LF)
+    match = RELEASE_MARKER_RE.search(text)
+    if match:
+        return match.group(1).strip()
+    line_match = RELEASE_LINE_RE.search(text)
+    if line_match:
+        return safe_token(line_match.group(1))
+    return ""
+
+
+def extract_recorded_images(body: str | None) -> set[str] | None:
+    """Return recorded image tokens from a closed issue, or `None` if missing or truncated."""
+    text = (body or "").replace(CRLF, LF)
+    match = IMAGES_MARKER_RE.search(text)
+    if match:
+        tokens = set(match.group(1).split())
+        return tokens or None
+    in_section = False
+    found: set[str] = set()
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped in IMAGE_SECTION_HEADERS:
+            in_section = True
+            continue
+        if not in_section:
+            continue
+        if stripped.startswith(SECTION_HEADING_PREFIX):
+            break
+        if not stripped:
+            continue
+        if MORE_ITEMS_RE.match(stripped):
+            return None
+        bullet = IMAGE_BULLET_RE.match(stripped)
+        if bullet:
+            found.add(safe_token(bullet.group(1)))
+    return found or None
+
+
+def _closed_issue_covers_candidate(issue: dict, candidate: IssueCandidate) -> bool:
+    """Return True only when a closed issue records the same release and every affected image."""
+    body = str(issue.get("body") or "")
+    candidate_release = safe_token(candidate.release) if candidate.release else ""
+    if extract_recorded_release(body) != candidate_release:
+        return False
+    recorded_images = extract_recorded_images(body)
+    if not recorded_images:
+        return False
+    candidate_images = {safe_token(image) for image in candidate.images}
+    return bool(candidate_images) and candidate_images.issubset(recorded_images)
 
 
 def is_bot_created(issue: dict) -> bool:
@@ -952,9 +1039,10 @@ def sync_issues(
             continue
 
         matched_closed = closed_by_marker.get(candidate.marker_key, [])
-        if matched_closed:
+        covering_closed = [item for item in matched_closed if _closed_issue_covers_candidate(item, candidate)]
+        if covering_closed:
             counts[ACTION_SKIP] += 1
-            print(f"skip     {candidate.marker_key}: closed issue #{matched_closed[-1]['number']} already tracks this", flush=True)
+            print(f"skip     {candidate.marker_key}: closed issue #{covering_closed[-1]['number']} already tracks this", flush=True)
             continue
 
         conflict = _find_labelled_conflict(candidate, open_by_label[candidate.label])
