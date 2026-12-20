@@ -539,6 +539,12 @@ _INJECT_STOP_SUFFIX = "/stop"
 # still to go (stop_hook.MID_TURN_DIRECTIVE), so the stop leaves within about
 # this much of its delay.
 _MID_TURN_POLL_SECONDS = 1.0
+# On the session front door a stop after the first card goes while the chain
+# still runs (the session's child on platform holds its turn for its cards, so
+# the opening turn ends only after them). Until it goes, each read of the
+# opening exchange blocks at most this long, and the board is read for the
+# conversation's first card at most this often: one exec per read.
+_CHAIN_STOP_POLL_SECONDS = 5.0
 # A pushed-report reply the door absorbed as a steer (the relay's record
 # still held the opening task) is sent again, under a fresh message id, this
 # many times in all, this long apart.
@@ -4407,6 +4413,7 @@ def _inject_infrastructure(
     timeout: float,
     timed_out: bool,
     stop_pending: bool,
+    stopped_in_chain: bool = False,
 ) -> AgentResult | None:
     """The infrastructure result for an exchange nothing graded can come
     from, or ``None`` for one whose answer is graded. Run after
@@ -4414,6 +4421,9 @@ def _inject_infrastructure(
     task the deadline read could not classify, one no executor took, one
     queued or parked for the whole budget, a terminal the gateway or the
     supervisor declared, or an executor's own failure around the task.
+    ``stopped_in_chain`` says the door took this harness's stop while the
+    session's chain ran; a task the bridge then dropped from its queue is
+    the stop's result, not infrastructure.
     """
     if exchange.outcome == inject.OUTCOME_UNCLASSIFIED:
         # The read at the deadline could not say -- the gateway could not
@@ -4504,12 +4514,16 @@ def _inject_infrastructure(
         )
 
     infrastructure = exchange.fold.infrastructure_terminal
-    if infrastructure and not timed_out:
+    stopped_in_queue = stopped_in_chain and exchange.fold.reason_token == inject.REASON_CANCELED_BEFORE_START
+    if infrastructure and not timed_out and not stopped_in_queue:
         # The executor's own failure around the task, not the persona's:
         # the terminal's reason names the bridge or the worker adapter
         # breaking, or the executor refusing the submission. A canceled
         # terminal after this harness's own cancel is excluded -- that is
-        # the graded timeout, whatever the bridge's reason says.
+        # the graded timeout, whatever the bridge's reason says. So is a
+        # task the bridge dropped from its queue after the door took this
+        # harness's stop for the chain: the stop ended it, and the stop
+        # hook grades what the stop left.
         return _infra_failure(
             f"task {exchange.task_id} ended {exchange.fold.terminal}: {infrastructure} "
             f"(reason: {exchange.fold.terminal_reason or 'none given'})"
@@ -7558,7 +7572,9 @@ class KubeAgentsHarness(AgentHarness):
         and classified as any other); a failed
         terminal carrying one of the executors' own reasons (bridge-shutdown,
         spawn-failed and the rest of :data:`inject.INFRASTRUCTURE_REASONS`),
-        a rejected one, or a canceled-before-start; and a deadline the read
+        a rejected one, or a canceled-before-start (except one that follows
+        this harness's own stop for a session chain, which the stop hook
+        grades); and a deadline the read
         cannot classify. Graded, in front of the judge with the terminal on
         ``errors``: a task an executor took and ended ``failed`` or
         ``canceled`` for any other reason, a task still ``working`` at the
@@ -7886,7 +7902,8 @@ class KubeAgentsHarness(AgentHarness):
             tasks.append(task)
 
         # A stopped ask waits on nothing it filed: the stop is the point. Sent
-        # after the opening turn ends, or, for a mid-turn stop, while it runs,
+        # after the opening turn ends, or, for a mid-turn stop and on the
+        # session front door, while it runs,
         # on the door's own key for the conversation, which the opening task
         # holds once its POST is answered.
         def _send_stop() -> tuple[bool, str]:
@@ -7965,13 +7982,59 @@ class KubeAgentsHarness(AgentHarness):
             mid_turn_sent.append((sent, detail, None))
             return None
 
+        # A stop after the first card, on the session front door: the opening
+        # turn there ends only when the whole chain has, the cards its child
+        # on platform waits for included, so a stop sent after it finds
+        # nothing running (gke-labs#8120). It goes from the opening exchange's
+        # polls instead, once the board shows a card in the conversation's
+        # session, and the cancel reaches the child while it holds its turn.
+        # On the platform door the route never reads session, and the stop
+        # goes after the turn as before; so does one on this door whose chain
+        # ended before any card showed.
+        chain_sent: list[tuple[bool, str, _TransportError | None]] = []
+        chain_read_at: list[float] = []
+
+        def _stop_in_chain(fold: inject.Fold) -> float | None:
+            if stop is None or stop.mid_turn_after is not None or chain_sent or fold.final:
+                return None
+            if not fold.route:
+                # The door has not said which route yet; its first read does.
+                return _CHAIN_STOP_POLL_SECONDS
+            if fold.route != inject.ROUTE_SESSION:
+                return None
+            session_id = board.api_session_id(task.last_context_id) if task.last_context_id else ""
+            if not session_id:
+                return _CHAIN_STOP_POLL_SECONDS
+            if chain_read_at and time.monotonic() - chain_read_at[0] < _CHAIN_STOP_POLL_SECONDS:
+                return _CHAIN_STOP_POLL_SECONDS
+            chain_read_at[:] = [time.monotonic()]
+            got = board.read_session_cards(_agent_shell, session_id, _EXEC_TIMEOUT)
+            if got is None or not got.session_found or not got.card_ids:
+                return _CHAIN_STOP_POLL_SECONDS
+            try:
+                sent, detail = _send_stop()
+            except _TransportError as exc:
+                if _refused_listener(exc):
+                    raise
+                chain_sent.append((False, str(exc), exc))
+                return None
+            _log.info("inject: stop sent while the session's chain ran, with card(s) %s on the board",
+                      ", ".join(got.card_ids))
+            chain_sent.append((sent, detail, None))
+            return None
+
+        def _stop_on_poll(fold: inject.Fold) -> float | None:
+            if stop is not None and stop.mid_turn_after is not None:
+                return _stop_mid_turn(fold)
+            return _stop_in_chain(fold)
+
         # An opening sent as a follow-up (``_InjectFollowUp.opening``) is
         # still the conversation's opening turn.
         opening_turn = follow_up is None or follow_up.opening
         try:
             # A follow-up is a status turn's kind of exchange: a door that
             # absorbs it as a steer answers no-task, which the caller retries.
-            exchange = _exchange(task, timeout, opening=opening_turn, on_poll=_stop_mid_turn)
+            exchange = _exchange(task, timeout, opening=opening_turn, on_poll=_stop_on_poll)
             opening_ended = time.monotonic()
         except inject.BudgetBelowFloor as exc:
             # Configuration, refused before the POST: the same class as a
@@ -7989,7 +8052,9 @@ class KubeAgentsHarness(AgentHarness):
 
         timed_out, stop_pending = _bound_stray(task, exchange)
 
-        infrastructure = _inject_infrastructure(task, exchange, timeout, timed_out, stop_pending)
+        infrastructure = _inject_infrastructure(
+            task, exchange, timeout, timed_out, stop_pending, stopped_in_chain=bool(chain_sent and chain_sent[0][0])
+        )
         if infrastructure is not None:
             # The planted-report run cleans up by the conversation's session,
             # which a fresh infrastructure result would otherwise drop.
@@ -8029,7 +8094,19 @@ class KubeAgentsHarness(AgentHarness):
                     raise unreachable
                 return sent, detail
 
-            send = _send_stop if stop.mid_turn_after is None else _sent_mid_turn
+            def _sent_in_chain() -> tuple[bool, str]:
+                """What the stop said, sent while the session's chain ran."""
+                sent, detail, unreachable = chain_sent[0]
+                if unreachable is not None:
+                    raise unreachable
+                return sent, detail
+
+            if stop.mid_turn_after is not None:
+                send = _sent_mid_turn
+            elif chain_sent:
+                send = _sent_in_chain
+            else:
+                send = _send_stop
             context_id = exchange.probe.context_id if exchange.probe else ""
             try:
                 self._stop_after_first_card(
@@ -8213,8 +8290,9 @@ class KubeAgentsHarness(AgentHarness):
         """Stop the work a stopped ask filed, then watch it for the window (:mod:`stop_hook`).
 
         The opening turn has ended. ``send_stop`` sends ``stop`` on the
-        conversation first, or, for a mid-turn stop, reports the ``stop``
-        already sent while that turn ran: the gateway finds the conversation's cards
+        conversation first, or, for a mid-turn stop or a stop sent while the
+        session door's chain ran, reports the ``stop`` already sent while that
+        turn ran: the gateway finds the conversation's cards
         itself, so the stop needs no card ids and reaches a card the turn
         saved a moment late. A stop the gateway took is then watched for the
         observation window with no further turn, polling the board, and graded
