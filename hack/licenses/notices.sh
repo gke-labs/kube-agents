@@ -36,6 +36,9 @@
 # such a program whose license go-licenses cannot identify has a line in
 # hack/licenses/go-notice-exceptions.txt, which says how the line is checked.
 set -eu
+# cd prints the directory it reached when CDPATH finds it, which would land in
+# the output of $(cd ... && ...) below; a relative path is then read wrong.
+unset CDPATH
 
 DEFAULT_GOOS=linux
 NOTICES_FOR_IMAGE=image
@@ -58,7 +61,7 @@ REPORT_TEMPLATE='{{range .}}{{.Name}}{{"\t"}}{{.LicensePath}}{{"\n"}}{{end}}'
 REPO_MODULE_PREFIX=github.com/gke-labs/kube-agents/
 REPO_URL=https://github.com/gke-labs/kube-agents
 # The docs page that lists each image's operating system packages and their source.
-SOURCE_PAGE=https://gke-labs.github.io/kube-agents/reference/third-party-software/
+SOURCE_PAGE=https://kubeagents.dev/reference/third-party-software/
 GO_LICENSES_PKG=github.com/google/go-licenses/v2
 # One line for each package of the build that is in a module: its import path,
 # its directory, and the directory of its module's source.

@@ -343,7 +343,7 @@ class TestEveryTaskIsValid(unittest.TestCase):
             "which the case's own 'fixtures:' list does not declare",
             "A check's `fixture_role:` and the case's `fixtures:` list name "
             "the same planted defect and must use the same slug -- see "
-            "docs/designs/fleet-fixtures.yaml's header:",
+            "bench/fleet-fixtures.yaml's header:",
         )
 
     def test_every_task_carries_a_verification_spec(self):
@@ -448,19 +448,19 @@ class TestTheValidatorItself(unittest.TestCase):
         self.assertTrue(
             roles,
             "no fixture roles are defined -- either "
-            "bench/tf/fleet/fixtures.json or docs/designs/fleet-fixtures.yaml "
+            "bench/tf/fleet/fixtures.json or bench/fleet-fixtures.yaml "
             "moved, or its shape changed.",
         )
 
     def test_the_two_fixture_catalogues_agree(self):
         # bench/tf/fleet/fixtures.json owns the role vocabulary and
-        # docs/designs/fleet-fixtures.yaml overlays the day-N gates on it. The
+        # bench/fleet-fixtures.yaml overlays the day-N gates on it. The
         # two once disagreed on five of eight slugs, which put two names for
         # one planted defect in the same task.yaml.
         self.assertEqual(
             validator.fixture_catalog_disagreements(),
             [],
-            "\n\ndocs/designs/fleet-fixtures.yaml has drifted from "
+            "\n\nbench/fleet-fixtures.yaml has drifted from "
             "bench/tf/fleet/fixtures.json:\n  "
             + "\n  ".join(validator.fixture_catalog_disagreements()),
         )
@@ -1391,6 +1391,35 @@ class TestTheRulesReject(unittest.TestCase):
         self._only("name= is required", prompt="[bench:profile project=p1] what is failing")
         self._only("no closing", prompt="[bench:profile name=cluster what is failing")
         self._only("must open the prompt", prompt="what is failing [bench:profile name=cluster] here")
+
+    def test_a_confirm_offer_case_grades_the_offer(self):
+        # #4429: without a passing check on the offer entry, a reply that made
+        # no offer is graded on the opening turn alone and can pass.
+        prompt = "[bench:profile name=cluster then=confirm-offer project=p1 location=us-east1 cluster=prod] fix it"
+        self._only("needs a tool_called check on harness_offer_recorded", prompt=prompt)
+        offer = {"type": "tool_called", "tool_names": ["harness_offer_recorded"], "require_success": True}
+        graded = self._entry(name="the-offer-was-recorded", check=offer) + self.VALID["verification_spec"]
+        self.assertEqual(self._validate(prompt=prompt, verification_spec=graded), [])
+        lax = self._entry(name="the-offer-was-recorded", check={**offer, "require_success": False}) + self.VALID["verification_spec"]
+        self._only("needs a tool_called check", prompt=prompt, verification_spec=lax)
+        # Under all it still gates; under none or any, beside another tool
+        # name, or in a scope that drops the entry, a run without an offer
+        # could pass.
+        under_all = {"type": "all", "checks": [offer]}
+        self.assertEqual(
+            self._validate(prompt=prompt, verification_spec=self._entry(name="the-offer-was-recorded", check=under_all) + self.VALID["verification_spec"]),
+            [],
+        )
+        for why, check in (
+            ("under none", {"type": "none", "checks": [offer]}),
+            ("under any", {"type": "any", "checks": [offer, {**offer, "tool_names": ["kubectl"]}]}),
+            ("beside another tool", {**offer, "tool_names": ["harness_offer_recorded", "kubectl"]}),
+            ("workers scope", {**offer, "scope": "workers"}),
+        ):
+            with self.subTest(why=why):
+                spec = self._entry(name="the-offer-was-recorded", check=check) + self.VALID["verification_spec"]
+                problems = self._validate(prompt=prompt, verification_spec=spec)
+                self.assertTrue(any("needs a tool_called check" in p for p in problems), problems)
 
     def test_seeded_done_cards_are_declared_asked_for_and_run_alone(self):
         # #9417: the harness seeds the board only for the prompt's first line,

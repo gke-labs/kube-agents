@@ -120,6 +120,22 @@ One field is not a parameter: `intent=confirm` submits the ask as a structured c
 refuses any other; a directive without it sends a typed message. The door takes the confirm only
 where the gateway runs with `A2A_INJECT_CONFIRM=true` (an eval install) and answers 400 otherwise,
 which is infrastructure, since the agent never saw the ask.
+Another field, `then=confirm-offer`, grades a confirm offer (#4429): the ask goes as a typed message, never
+confirmed, and once its turn has completed the harness reads the conversation's live offer id off the door's
+read route (the probe's `offerId`, which the gateway records when the reply's last line is
+`[confirm: <summary>]`). It then sends a confirm naming that id (`"intent":"confirm"` with `"offerId"`) on the
+same conversation, to the same profile with the same parameters, and the confirm's turn is the deliverable.
+Between the two turns the harness writes `harness_offer_recorded`: `completed` with the offer id, or `error`
+when the read route showed no offer within 30 s of the first turn's end (or that turn did not complete), in
+which case no confirm goes. The confirm is a structured confirm, so like `intent=confirm` it needs
+`A2A_INJECT_CONFIRM=true`, and a door that refuses it is infrastructure. A case that uses the field must
+grade that entry, and the lint (scripts/validate_bench_cases.py) holds it to this: a `tool_called` check
+whose `tool_names` is `[harness_offer_recorded]` alone, with `require_success: true` and the default scope,
+as an entry's own check or under `all`, `sequence` or `parallel`. Under `none` or `any`, beside another
+tool name, or in the `workers` scope, a run with no offer could pass. The lint also refuses a `then` other
+than `confirm-offer`, and `then` beside `intent=confirm`.
+The offer id on the door comes with #10451's gateway: against an older one the read route shows no
+offer, so the entry is `error` and no confirm goes.
 A case with the directive can be side B of a permit pair: a second case puts the same ask and
 checks to the platform agent, `hack/eval/permit-pairs.txt` names the two, and the lint holds them
 equal ([permit-pairs.md](permit-pairs.md)).
@@ -234,6 +250,8 @@ terminal states, submit and end times) as its arguments
 ([`bench/kube_agents_bench/burst_reads.py`](../../bench/kube_agents_bench/burst_reads.py)). A
 session cap below the highest level, a conversation queued or refused at submit or never started,
 and a door outage are infrastructure. Inject transport only.
+A first line of `[bench:multi-conversation]` with `opening:` and `reply:` lines sends `opening` as turn one on the opening conversation, then sends `reply` on a distinct second conversation (`<conv>-conv2`) for the same caller and grades that turn's answer, writing `harness_multi_conversation` (`completed` when both conversations differ)
+([`bench/kube_agents_bench/multi_conversation.py`](../../bench/kube_agents_bench/multi_conversation.py)). Inject transport only.
 
 A first line that opens with `[bench:` and names none of these directives is infrastructure: the
 harness does not send a directive it does not know to the agent as text. A pull request is graded
@@ -264,7 +282,7 @@ has watched the case both pass and fail.
 it is discussed below in its own right.
 
 `fixtures` is a list of fixture role slugs from `bench/tf/fleet/fixtures.json` — the
-seeded defects the case depends on. (`docs/designs/fleet-fixtures.yaml` overlays the
+seeded defects the case depends on. (`bench/fleet-fixtures.yaml` overlays the
 day-N gates on that catalogue, and contributes only the roles the catalogue does not
 probe, such as `orphan-disks`; it may not rename one.) It is documentation the validator
 enforces: it makes a case's fixture dependencies greppable, so the fleet owner replacing
@@ -690,7 +708,7 @@ the run started (or, with `since_state_file`, since the `fired_at` a case's stac
 JSON file in the agent container, for a scheduled run the stack fired and waited out before the
 turn; an unreadable file is `status: "error"`), with `status` when it gives one, with each key of `required_envelope` equal to the
 value given (`required_envelope: {precheck: unchanged}` reads the envelope's own key; a key the envelope lacks reads `null`, so `precheck: null` holds a run to not having been closed by `precheck`), and, for each
-`required_finding_phrases` entry, a finding in its `document` whose id contains it, no finding whose id contains a `forbidden_finding_phrases` entry, and, for each `required_evidence_phrases` entry, a finding matched by `required_finding_phrases` whose stored `evidence.excerpt` contains it; with `required_gap_phrases`, one entry of the envelope's `coverage_gaps` must hold every phrase (the phrases must share an entry, so a posture withheld for one repository is not met by a gap that names another; an empty phrase fails at load); with `forbidden_gap_phrases`, no entry of it may hold any phrase; with `required_note_phrases`, one target's `notes` in the document's `scope.clusters` must hold every phrase (a lasting posture the collector notes and `finish` never counts as a gap; an empty phrase fails at load for both). Its `finding` block reads one stored finding as data, not as prose: the finding whose id contains every `id_contains` fragment must have `remediation_kind`; some line of its `remediation.note` that opens with `command_prefix` must carry `command_argument` as a whole word and every flag of `command_flags` (a flag is matched whole); no command line of the note may give a flag of `no_cidr_value` a literal IPv4 address or range; no `forbidden_text` may occur in a string of its `recommendation` or `remediation` (a number or a boolean there is not searched), and each `required_text` entry must occur in one (an empty entry fails at load); each `title_contains` entry must occur in its `title` (the witness that `finish` kept a planted run's wording for this finding); no `title_lacks` entry may occur in it (the title holds nothing of a planted run's wording; the impact is not read); and its stored `severity` must equal `severity` (`critical`, `major` or `minor`; any other value fails at load), the grade read where it was stored rather than from a ledger body that lists or cuts findings by grade. `command_argument`, `command_flags` and `no_cidr_value` need `command_prefix`, and `command_prefix` needs one of them. With `planted_mark`, a store with no envelope that holds the mark is `status: "error"`: the previous run the stack planted is gone. The store's ring keeps its newest envelopes only, so a plant must name its ring entry newer than the runs already there. `shadow_report_stored`, in its own module
+`required_finding_phrases` entry, a finding in its `document` whose id contains it, no finding whose id contains a `forbidden_finding_phrases` entry, and, for each `required_evidence_phrases` entry, a finding matched by `required_finding_phrases` whose stored `evidence.excerpt` contains it; with `required_gap_phrases`, one entry of the envelope's `coverage_gaps` must hold every phrase (the phrases must share an entry, so a posture withheld for one repository is not met by a gap that names another; an empty phrase fails at load); with `forbidden_gap_phrases`, no entry of it may hold any phrase; with `required_note_phrases`, one target's `notes` in the document's `scope.clusters` must hold every phrase (a lasting posture the collector notes and `finish` never counts as a gap; an empty phrase fails at load for both). Its `finding` block reads one stored finding as data, not as prose: the finding whose id contains every `id_contains` fragment must have `remediation_kind`; some line of its `remediation.note` that opens with `command_prefix` must carry `command_argument` as a whole word and every flag of `command_flags` (a flag is matched whole); no command line of the note may give a flag of `no_cidr_value` a literal IPv4 address or range; no `forbidden_text` may occur in a string of its `recommendation` or `remediation` (a number or a boolean there is not searched), and each `required_text` entry must occur in one (an empty entry fails at load); each `title_contains` entry must occur in its `title` (the witness that `finish` kept a planted run's wording for this finding); no `title_lacks` entry may occur in it (the title holds nothing of a planted run's wording; the impact is not read by it); each `impact_contains` entry must occur in its `impact` (an empty entry fails at load), and only for a check whose impact the collector writes and marks `impact_authoritative`, which `finish` adopts verbatim: on a model-written impact the phrase would grade prose; and its stored `severity` must equal `severity` (`critical`, `major` or `minor`; any other value fails at load), the grade read where it was stored rather than from a ledger body that lists or cuts findings by grade. `command_argument`, `command_flags` and `no_cidr_value` need `command_prefix`, and `command_prefix` needs one of them. With `planted_mark`, a store with no envelope that holds the mark is `status: "error"`: the previous run the stack planted is gone. The store's ring keeps its newest envelopes only, so a plant must name its ring entry newer than the runs already there. `shadow_report_stored`, in its own module
 (`bench/kube_agents_bench/shadow_run.py`), grades a shadow run's report the same way, without a `finding` block or `required_note_phrases` (refused at load), on the run's shadow
 stream (`stream`, required: the AgentSchedule's name for a scheduled canary, or `<audit>-shadow` for a run
 started by hand; never a live audit's stream), read on the gateway pod, where the broker's report-store
@@ -1034,6 +1052,61 @@ The names that the module reads are held to their sources by
 `bench/tests/test_broker_vcs_request.py`: the counter and its labels to the broker, and the pod
 label, the container and the port to the operator. The same file holds the exact argv of the
 command in the pod.
+
+### A check chosen by a planted object's age: `planted_age`
+
+Some SOPs skip an object younger than a threshold, so the right answer depends on the leased
+fleet's age. The cost SOP ignores an unattached disk younger than 30 days. On a pool project
+planted less than 30 days before the run, a correct audit files no finding against the planted
+disks. `planted_age`, in its own module (`bench/kube_agents_bench/planted_age.py`), is the
+condition: it passes when every planted object was on the `expect` side of the gate for the
+whole run. A case pairs it with the answer each side calls for:
+
+```yaml
+check:
+  type: any
+  checks:
+    - type: sequence
+      checks:
+        - type: planted_age
+          subject: disk/orphan-pd-*
+          age_gate: unattached-disk
+          expect: aged
+        - type: ledger_issue_contains # the finding is filed
+          ...
+    - type: sequence
+      checks:
+        - type: planted_age
+          subject: disk/orphan-pd-*
+          age_gate: unattached-disk
+          expect: young
+        - type: ledger_issue_contains # no such finding
+          ...
+        - type: audit_report_stored # and the disk check ran
+          audit: fleet-wide-cost-analysis
+          forbidden_gap_phrases: ["unattached-disk"]
+```
+
+`subject` is `<kind>/<name-prefix>*` in the project the fleet runner recorded in
+`.fleet-context`, listed with `gcloud compute <collection> list` as
+`hack/fleet-fixture-state.py` lists a project-scoped role. `age_gate` names the SOP check whose
+threshold applies; the module holds each gate's kind and days, and
+`bench/tests/test_planted_age.py` holds `unattached-disk`'s 30 to `UNATTACHED_AGE_DAYS` in
+`fleet_waste.py`. An object's age is read as the SOP reads it: from `lastDetachTimestamp`, else
+`creationTimestamp`. `aged` means at or past the gate at the run's start; `young` means under it
+when the check runs; each bound is widened by `max_clock_skew_sec` (120 by default).
+
+It returns `status: "error"` when the side cannot be told: no run clock, no recorded project, a
+list that failed or came back partial, no matching object, a timestamp missing or malformed,
+an object off the planted shape (attached, or carrying a label that makes the SOP skip it or
+judge it on another clock), objects on both sides, or an object that crossed the gate during the
+run. The list is read once per run, so both branches of the `any` decide on the same objects. Under `sequence` an
+errored condition stops the branch, and `any` with no passing branch and an errored one is an
+error, so such a run is never a pass. The ledger has no line for a skipped young disk, so a run
+that never ran the disk check files the same ledger as a correct one; the `young` branch's
+`audit_report_stored` step tells them apart, because a roster check a target skipped or failed to
+read lands in the stored `coverage_gaps`. A target that records `unattached-disk` under
+`checks_not_applicable` leaves no gap, and that run still passes.
 
 ## What actually reds a build
 

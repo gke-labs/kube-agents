@@ -315,6 +315,9 @@ check_base_image distroless-static mocks/fleet/Dockerfile DISTROLESS_IMAGE DISTR
 # The shadow-mode replay proxy, an eval fixture (hack/replay-proxy/README.md):
 # built by hand or by an eval lane, never by an install.
 check_base_image python hack/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
+# The scripted mock LLM, a scale-test fixture (mocks/llm/README.md): built and
+# loaded by hand for a scale run, never by an install.
+check_base_image python mocks/llm/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 
 # The agent plugin images pin their base with a literal `FROM repo:tag@digest`
 # rather than an ARG pair, so the ARG check above never reaches them. This

@@ -330,6 +330,12 @@ func a2aProvisionLikeTheScript(t *testing.T, url, seedPassword string) {
 	}); err != nil {
 		t.Fatalf("provision bucket EVENT_REPORTS as seed: %v", err)
 	}
+	// `nats kv add user-memory --max-value-size=65536`: per-user and shared conversational memory notes.
+	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket: a2aUserMemoryBucket, History: 1, Replicas: 1, Storage: jetstream.FileStorage, MaxBytes: a2aUserMemoryMaxBucketBytes, MaxValueSize: a2aUserMemoryMaxValueBytes,
+	}); err != nil {
+		t.Fatalf("provision bucket %s as seed: %v", a2aUserMemoryBucket, err)
+	}
 }
 
 // TestBridgeJetStreamGrantOnARealServer is the refusal proof for the bridge's

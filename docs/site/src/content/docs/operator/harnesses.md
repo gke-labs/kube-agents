@@ -11,7 +11,7 @@ A worker pod runs one harness: the agent loop that holds the model conversation 
 
 Selection is pod configuration only. It isn't on an agent's card, and no bus subject or permission depends on it.
 
-An AgentProfile's workers take `spec.harness.type` ([AgentProfile](/kube-agents/operator/agentprofile-crd/)), and chat session pods take `spec.harness.sessionWorker.type` on the PlatformAgent ([PlatformAgent](/kube-agents/operator/platformagent-crd/)). Leave either field out to get the default, `core-agent`.
+An AgentProfile's workers take `spec.harness.type` ([AgentProfile](/operator/agentprofile-crd/)), and chat session pods take `spec.harness.sessionWorker.type` on the PlatformAgent ([PlatformAgent](/operator/platformagent-crd/)). Leave either field out to get the default, `core-agent`.
 
 The API accepts only `core-agent` and, so that existing objects still validate, `claude-code`. The worker image no longer carries Claude Code, so:
 

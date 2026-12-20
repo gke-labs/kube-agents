@@ -141,7 +141,20 @@ const (
 	// a2aEventReportsBucket is lib.EventReportsBucket: an event trigger's
 	// finished runs, written by the gateway alone.
 	a2aEventReportsBucket = "EVENT_REPORTS"
-	a2aKVStreamPrefix     = "KV_"
+	// a2aUserMemoryBucket is lib.UserMemoryBucket: per-user and shared
+	// conversational memory notes for the gateway's file-mode memory store,
+	// read and written by the gateway alone.
+	a2aUserMemoryBucket         = "user-memory"
+	a2aUserMemoryMaxBucketBytes = 64 * 1024 * 1024
+	a2aUserMemoryMaxValueBytes  = 64 * 1024
+	a2aKVStreamPrefix           = "KV_"
+
+	// a2aMemoryModeEnvVar names the gateway's conversational memory mode,
+	// derived from spec.harness.memory.provider (resolveA2AMemoryMode).
+	a2aMemoryModeEnvVar    = "A2A_MEMORY_MODE"
+	a2aMemoryModeOff       = "off"
+	a2aMemoryModeHindsight = "hindsight"
+	a2aMemoryModeFile      = "file"
 
 	// a2aProfileSubmitStream holds the profiles' submissions, every subject
 	// under a2aProfileSubmitPrefix (lib.ProfileSubmitStream and
@@ -2283,11 +2296,15 @@ func a2aNATSConfigSecretName(agent *agentv1alpha1.PlatformAgent) string {
 // inject door renders. One name for all four: they exist together, go
 // together, and naming them apart would only make the teardown list harder to
 // read.
-func a2aInjectName(agent *agentv1alpha1.PlatformAgent) string { return agent.Name + "-a2a-inject" }
+func a2aInjectName(agent *agentv1alpha1.PlatformAgent) string {
+	return agentv1alpha1.A2AInjectName(agent.Name)
+}
 
 // a2aDoorName is the same four for the A2A door. Its own name, not the inject
 // door's, so each door's objects come and go with its own flag.
-func a2aDoorName(agent *agentv1alpha1.PlatformAgent) string { return agent.Name + "-a2a-door" }
+func a2aDoorName(agent *agentv1alpha1.PlatformAgent) string {
+	return agentv1alpha1.A2ADoorName(agent.Name)
+}
 
 // a2aGatewayNetpolName is the gateway's own fence, the one no door flag
 // decides: it comes and goes with the gateway Deployment
@@ -2414,7 +2431,7 @@ var a2aProvisionedStreams = []string{
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback", "KV_people",
 	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "DISPATCH_STOPS", "KV_SCHEDULED_REPORTS",
 	"KV_SCHEDULE_THREADS", "KV_NOTIFY_THREADS", "KV_SCHEDULE_PROPOSALS",
-	"KV_EVENT_REPORTS",
+	"KV_EVENT_REPORTS", "KV_user-memory",
 }
 
 // a2aSeedJetStreamGrants is seed's publish allow-list for the JetStream API,
@@ -2717,6 +2734,12 @@ func a2aAgentJetStreamGrants() []string {
 //     CONSUMER.CREATE and CONSUMER.DELETE for the console's #alerts read.
 //     Its creates are publishes on $KV.EVENT_REPORTS.>.
 //
+//   - KV_user-memory, per-user and shared conversational memory notes
+//     (a2a/usermemory): STREAM.INFO to bind it and DIRECT.GET to read one
+//     user's or the shared key. Its creates, updates and purges are
+//     publishes on $KV.user-memory.>. No consumer verb: every read addresses
+//     a known key directly.
+//
 // Reads go through DIRECT.GET and not STREAM.MSG.GET because every stream the
 // provision script creates has allow_direct set: the script says
 // --allow-direct on each `stream add`, and a KV bucket always has it. nats.go
@@ -2804,6 +2827,7 @@ func a2aGatewayJetStreamGrants() []string {
 	kvNotifyThreads := a2aKVStreamPrefix + a2aNotifyThreadsBucket
 	kvScheduleProposals := a2aKVStreamPrefix + a2aScheduleProposalsBucket
 	kvEventReports := a2aKVStreamPrefix + a2aEventReportsBucket
+	kvUserMemory := a2aKVStreamPrefix + a2aUserMemoryBucket
 	return []string{
 		"$JS.API.STREAM.INFO." + a2aTasksStream,
 		"$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".>",
@@ -2838,6 +2862,8 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.DIRECT.GET." + kvEventReports + ".>",
 		"$JS.API.CONSUMER.CREATE." + kvEventReports + ".>",
 		"$JS.API.CONSUMER.DELETE." + kvEventReports + ".*",
+		"$JS.API.STREAM.INFO." + kvUserMemory,
+		"$JS.API.DIRECT.GET." + kvUserMemory + ".>",
 	}
 }
 
@@ -4703,6 +4729,14 @@ $NATS kv info SCHEDULE_PROPOSALS >/dev/null 2>&1 || $NATS kv add SCHEDULE_PROPOS
 # SCHEDULED_REPORTS' for a cut report's JSON escaping, and 64MiB, about
 # 2,500 full-size records.
 $NATS kv info EVENT_REPORTS >/dev/null 2>&1 || $NATS kv add EVENT_REPORTS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=67108864 --max-value-size=262144 --ttl=336h
+
+# user-memory: per-user and shared conversational memory notes for the
+# gateway's file-mode memory store (a2a/usermemory). Read and written only
+# by the gateway; session pods and profile workers hold no grant on it.
+# History 1; no TTL (memory persists until a user forgets it). A value is
+# capped at 64KiB (one user's note record, or the shared record), and 64MiB
+# holds over a thousand full-size records.
+$NATS kv info ` + a2aUserMemoryBucket + ` >/dev/null 2>&1 || $NATS kv add ` + a2aUserMemoryBucket + ` --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=` + strconv.Itoa(a2aUserMemoryMaxBucketBytes) + ` --max-value-size=` + strconv.Itoa(a2aUserMemoryMaxValueBytes) + `
 
 # PROFILE_SUBMITS: new tasks for AgentProfiles, one subject per task
 # (a2a.submit.<profile>.<tier>.<kind>.<task>), published by the gateway and
@@ -7846,6 +7880,23 @@ func a2aGatewayProxyEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	return out
 }
 
+// resolveA2AMemoryMode maps the PlatformAgent's resolved memory provider to
+// the gateway's A2A_MEMORY_MODE value: "off" when memory is disabled
+// (spec.harness.memory.provider: "none", which resolveMemoryProvider
+// translates to ""), "hindsight" when Hindsight-backed, and "file" otherwise
+// (including the default "multiuser_memory").
+func resolveA2AMemoryMode(agent *agentv1alpha1.PlatformAgent) string {
+	provider := resolveMemoryProvider(agent)
+	switch {
+	case provider == "":
+		return a2aMemoryModeOff
+	case memoryProviderIsHindsightBacked(provider):
+		return a2aMemoryModeHindsight
+	default:
+		return a2aMemoryModeFile
+	}
+}
+
 // buildA2AGatewayDeployment renders the A2A gateway (the chatops gateway of
 // docs/designs/spec-chatops-gateway.md). Which chat backends it starts are
 // the install's: the Google Chat env and relay token when a2aChatArmed, the
@@ -8160,6 +8211,12 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	if consoleEnv, _ := a2aConsoleIdentityEnv(agent); consoleEnv != nil {
 		env = append(env, consoleEnv...)
 	}
+	// The gateway's conversational memory mode, derived from
+	// spec.harness.memory.provider (resolveA2AMemoryMode): "off" when memory
+	// is disabled ("none"), "hindsight" when Hindsight-backed, and "file"
+	// otherwise (the default "multiuser_memory"). Rendered explicitly at
+	// every value so the gateway Deployment states which store is armed.
+	env = append(env, corev1.EnvVar{Name: a2aMemoryModeEnvVar, Value: resolveA2AMemoryMode(agent)})
 	// The Hindsight endpoint, only on an install whose memory provider is
 	// Hindsight-backed (memoryProviderIsHindsightBacked, the chart's own test
 	// for deploying Hindsight): the gateway recalls and retains per-user

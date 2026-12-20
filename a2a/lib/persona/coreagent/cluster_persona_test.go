@@ -261,7 +261,8 @@ const getCredentialsLine = "gcloud container clusters get-credentials <cluster_n
 
 // allowedSkillEdits is every way a persona skill may differ from its source:
 // no credential fetching, no kanban reporting, "card" read as "request", and
-// skill-relative script paths. Any other divergence fails
+// the persona's script paths (skill-relative in two skills, #10414; the
+// rendered path in gke-workload-security, #10225). Any other divergence fails
 // TestTheClusterPersonaSkillsMatchTheirSources.
 var (
 	allowedSkillEdits = map[string][]skillEdit{
@@ -328,8 +329,11 @@ var (
 			{"[assets/vpa-example.yaml](assets/vpa-example.yaml)", "`assets/vpa-example.yaml` (load it with `load_skill_resource`, `skill_name` `gke-workload-scaling`)", 1},
 		},
 		"gke-workload-security": {
-			{"/opt/data/scripts/audit_cluster.sh", "bash scripts/audit_cluster.sh", 1},
-			{"**Command:**", "**Command** (run from this skill's directory, the base directory the harness gives when it loads the skill):", 1},
+			// The path the rendering writes the script to (#10225): a profile
+			// worker runs from /scratch, where a path within the skill names
+			// nothing (TestTheClusterPersonasFileReferencesResolveOnTheWorker).
+			{"/opt/data/scripts/audit_cluster.sh", "bash /var/lib/agent-persona/skills/gke-workload-security/scripts/audit_cluster.sh", 1},
+			{"**Command:**", "**Command** (the script's path where the skill is installed, so it runs from any working directory):", 1},
 			// Written this way while the persona loader read a word-initial @
 			// as an import, a rule since dropped (#8198); the persona keeps it.
 			{"<gsa-name>@<project-id>", "GSA_NAME@PROJECT_ID", 2},

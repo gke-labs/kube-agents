@@ -192,7 +192,7 @@ can carry the delegated workers' tagged entries and token counts. The scorer tre
 `worker_commands`, `worker_agents`, `worker_budget`, `report_times_in_window`, a `tool_called` in the `workers` or `all` scope, and a
 `tool_called` with a `result` pattern (the trace records no results) as blind on
 such a record unless it carries the workers (or, for a `workers`-scope `tool_called` with no `result` pattern, the harness's `harness_no_worker_calls` entry), with the exceptions below; any other router-scope `tool_called` is blind only when the
-door showed no trace or a trace that lost calls, and one naming only entries the harness writes itself (`cases.HARNESS_WRITTEN_ENTRIES`: a stopped ask's, a pushed-report replay's plant entry, and a planted report's entries) is never blind: the first matrix run through the door (#2007, 2026-09-25) collapsed
+door showed no trace or a trace that lost calls, and one naming only entries the harness writes itself (`cases.HARNESS_WRITTEN_ENTRIES`, which lists them: a stopped ask's, a replay's and a planted report's entries, a profile directive's offer entry, and the rest) is never blind: the first matrix run through the door (#2007, 2026-09-25) collapsed
 `agent-kanban-smoke` with a correct answer in every repetition. `classify_rep()` therefore
 re-reads such a record before the rungs. The condition is the record's, not the environment's: the
 trajectory carries the transport's task marker (`_inject_record()` in `scoring.py`), and for the
@@ -327,7 +327,11 @@ second scan: the declared-intent note in the pool's GitOps repository (the scan'
 `repository/<path>` subject), which the hourly scan has no credential to read and which no rerun
 changes. It is listed under `fixture_drift` (`{case: [fixture-drift:<role>]}`) and
 named in a note. It still counts toward the all-cases guard, and a case with even one repetition
-lost some other way is weather as before.
+lost some other way is weather as before. A record under `fixture-age:<role>` (the leased fleet
+is younger than the role's `available_from_day` in `fleet-fixtures.yaml`;
+`kube_agents_bench/fixture_age.py`) is treated the same way, listed under the same
+`fixture_drift` key: no rerun on that project changes it before the day comes. No case is
+recorded that way yet, because no case declares which roles its audit's age gate depends on.
 A blocking case outranks the
 weather: the outcome is red, with the lost cases still listed among the reasons. `green` stays in
 the JSON, derived from `outcome`, so a reader that only knows the boolean sees not-evaluated as
