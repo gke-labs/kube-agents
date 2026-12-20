@@ -2571,6 +2571,10 @@ REMEDIATION_BUDGET_KEY = "budget"
 # so quoted Helm template expressions like "{{ .Release.Name }}-pdb" are not
 # recorded as literal budget names.
 PDB_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
+# DNS-1123 label (Kubernetes namespace syntax), so a PDB with a quoted Helm
+# template or non-string metadata.namespace is treated as ambiguous rather than
+# skipped as another namespace.
+PDB_NAMESPACE_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\Z")
 # The extension of the new file `finish` writes beside the workload's
 # declaration; its name is the recipe's (`fix_recipes/no-pdb/fix.py`).
 GENERATED_PDB_EXTENSION = ".yaml"
@@ -16125,9 +16129,13 @@ def _remediation_budget(finding: dict, snapshot: dict[str, bytes] | None) -> str
             meta = doc.get("metadata")
             if not isinstance(meta, dict):
                 return ""
-            doc_ns = str(meta.get("namespace") or "").strip()
-            if finding_ns and doc_ns and doc_ns != finding_ns:
-                continue
+            raw_ns = meta.get("namespace")
+            if raw_ns is not None:
+                if not isinstance(raw_ns, str) or not PDB_NAMESPACE_RE.match(raw_ns.strip()):
+                    return ""
+                doc_ns = raw_ns.strip()
+                if finding_ns and doc_ns != finding_ns:
+                    continue
             name = meta.get("name")
             if not isinstance(name, str) or not PDB_NAME_RE.match(name.strip()):
                 return ""

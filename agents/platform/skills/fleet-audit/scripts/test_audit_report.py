@@ -13755,11 +13755,24 @@ class TestOpenRemediationPr(HarnessTestCase):
             bad_pdb = b"apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: " + bad_name + b"\n"
             with self.subTest(bad_name=bad_name):
                 self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": bad_pdb}))
-        # Leaves budget unset when a valid PDB shares a file with an unusable PDB in the same namespace.
+        # Leaves budget unset when a valid PDB shares a file with an unusable PDB in the same namespace
+        # or a PDB whose metadata.namespace is templated or invalid.
         for label, unusable in (
             ("helm-template", b'kind: PodDisruptionBudget\nmetadata:\n  name: "{{ .Release.Name }}-pdb"\n  namespace: ns\n'),
             ("generateName", b"kind: PodDisruptionBudget\nmetadata:\n  generateName: x-pdb-\n  namespace: ns\n"),
             ("non-dict-metadata", b"kind: PodDisruptionBudget\nmetadata: null\n"),
+            (
+                "helm-template-namespace",
+                b'kind: PodDisruptionBudget\nmetadata:\n  name: templated-ns-pdb\n  namespace: "{{ .Release.Namespace }}"\n',
+            ),
+            (
+                "non-string-namespace",
+                b"kind: PodDisruptionBudget\nmetadata:\n  name: int-ns-pdb\n  namespace: 123\n",
+            ),
+            (
+                "invalid-namespace",
+                b"kind: PodDisruptionBudget\nmetadata:\n  name: bad-ns-pdb\n  namespace: Invalid_NS\n",
+            ),
         ):
             mixed = pdb_yaml + b"---\n" + unusable
             with self.subTest(mixed=label):
