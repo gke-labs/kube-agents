@@ -206,15 +206,27 @@ func TestUserMemoryAnswerRoundTripAndValidation(t *testing.T) {
 		}
 	}
 
-	// Trailing closing brace inside userMemoryEnabled data part must be rejected.
-	badEnabledPart := Part{Kind: "data", Data: json.RawMessage(`{"userMemoryEnabled":{"state":"attributed"}}`)}
-	if _, _, err := UserMemoryEnabledOf([]Part{badEnabledPart}); err != nil {
-		t.Fatalf("valid part failed: %v", err)
+	// Valid userMemoryEnabled part succeeds, while trailing tokens/braces, extra
+	// wrapper keys, and unknown inner fields are rejected.
+	if got, found, err := UserMemoryEnabledOf([]Part{{Kind: "data", Data: json.RawMessage(`{"userMemoryEnabled":{"state":"attributed"}}`)}}); err != nil || !found || got.State != UserMemoryStateAttributed {
+		t.Fatalf("valid userMemoryEnabled part = (%+v, %v, %v), want (attributed, true, nil)", got, found, err)
 	}
-	if _, _, err := UserMemoryEnabledOf([]Part{{Kind: "data", Data: json.RawMessage(`{"userMemoryEnabled":{"state":"attributed"}}`)}}); err != nil {
-		t.Fatalf("sanity check failed: %v", err)
+	for _, raw := range []string{
+		`{"userMemoryEnabled":{"state":"attributed"}}}`,
+		`{"userMemoryEnabled":{"state":"attributed"}}{}`,
+		`{"userMemoryEnabled":{"state":"attributed"}} trailing`,
+	} {
+		if got, found, err := UserMemoryEnabledOf([]Part{{Kind: "data", Data: json.RawMessage(raw)}}); found || err != nil {
+			t.Errorf("UserMemoryEnabledOf(%q) = (%+v, %v, %v), want not found on malformed JSON", raw, got, found, err)
+		}
 	}
-	if _, _, err := UserMemoryEnabledOf([]Part{{Kind: "data", Data: json.RawMessage(`{"userMemoryEnabled":{"state":"attributed","extra":true}}`)}}); err == nil {
-		t.Error("UserMemoryEnabledOf accepted unknown field")
+	for _, raw := range []string{
+		`{"userMemoryEnabled":{"state":"attributed"},"extra":true}`,
+		`{"userMemoryEnabled":{"state":"attributed","extra":true}}`,
+		`{"userMemoryEnabled":{"state":"unknown"}}`,
+	} {
+		if _, _, err := UserMemoryEnabledOf([]Part{{Kind: "data", Data: json.RawMessage(raw)}}); err == nil {
+			t.Errorf("UserMemoryEnabledOf(%q) accepted invalid payload", raw)
+		}
 	}
 }

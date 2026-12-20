@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +18,8 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/memory"
 )
+
+const goldenHindsightBankConfig = "testdata/hindsight_bank_config.json"
 
 type fakeHindsightDoc struct {
 	ID        string
@@ -628,5 +632,57 @@ func TestHindsightStoreEnsureBankWaiterRespectsContextCancel(t *testing.T) {
 	close(fake.blockGetConfig)
 	if err := <-leaderDone; err != nil {
 		t.Fatalf("leader failed after unblock: %v", err)
+	}
+}
+
+// Both the A2A gateway's HindsightStore and the Hermes kube_agents_memory
+// provider provision and query the same kube-agents-memory bank. This test
+// holds the Go constants to testdata/hindsight_bank_config.json while
+// tests/memory/test_hindsight_bank_config_parity.py holds config_schema.py to
+// the same file.
+func TestHindsightBankConfigMatchesHermesProviderGolden(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile(goldenHindsightBankConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var golden struct {
+		BankID     string `json:"bank_id"`
+		TagsMatch  string `json:"tags_match"`
+		Strategies struct {
+			Personal   string `json:"personal"`
+			Shared     string `json:"shared"`
+			Checkpoint string `json:"checkpoint"`
+		} `json:"strategies"`
+		ExtractionMode   string         `json:"extraction_mode"`
+		BankMission      string         `json:"bank_mission"`
+		RetainStrategies map[string]any `json:"retain_strategies"`
+	}
+	if err := json.Unmarshal(raw, &golden); err != nil {
+		t.Fatal(err)
+	}
+	if DefaultHindsightBankID != golden.BankID {
+		t.Errorf("DefaultHindsightBankID = %q, want %q", DefaultHindsightBankID, golden.BankID)
+	}
+	if hindsightTagsMatchAnyStrict != golden.TagsMatch {
+		t.Errorf("hindsightTagsMatchAnyStrict = %q, want %q", hindsightTagsMatchAnyStrict, golden.TagsMatch)
+	}
+	if hindsightStrategyPersonal != golden.Strategies.Personal {
+		t.Errorf("hindsightStrategyPersonal = %q, want %q", hindsightStrategyPersonal, golden.Strategies.Personal)
+	}
+	if hindsightStrategyShared != golden.Strategies.Shared {
+		t.Errorf("hindsightStrategyShared = %q, want %q", hindsightStrategyShared, golden.Strategies.Shared)
+	}
+	if hindsightStrategyCheckpoint != golden.Strategies.Checkpoint {
+		t.Errorf("hindsightStrategyCheckpoint = %q, want %q", hindsightStrategyCheckpoint, golden.Strategies.Checkpoint)
+	}
+	if hindsightExtractionModeChunks != golden.ExtractionMode {
+		t.Errorf("hindsightExtractionModeChunks = %q, want %q", hindsightExtractionModeChunks, golden.ExtractionMode)
+	}
+	if hindsightBankMission != golden.BankMission {
+		t.Errorf("hindsightBankMission drifted from %s", goldenHindsightBankConfig)
+	}
+	if got := hindsightRetainStrategies(); !reflect.DeepEqual(got, golden.RetainStrategies) {
+		t.Errorf("hindsightRetainStrategies() = %#v, want %#v", got, golden.RetainStrategies)
 	}
 }

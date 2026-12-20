@@ -31,7 +31,8 @@ const (
 	hindsightDocPrefixShared   = "um:shared:"
 	hindsightDocSep            = ":"
 
-	// Retain strategies matching agents/chat/plugins/memory/kube_agents_memory/config_schema.py.
+	// Retain strategies matching agents/chat/plugins/memory/kube_agents_memory/config_schema.py
+	// (pinned to testdata/hindsight_bank_config.json by Go and Python parity tests).
 	hindsightStrategyPersonal     = "personal"
 	hindsightStrategyShared       = "shared"
 	hindsightStrategyCheckpoint   = "checkpoint"

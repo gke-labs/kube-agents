@@ -29,9 +29,12 @@ Hermes base-image bump brings its fixes along with no merge to redo.
 | [`client.py`](client.py)               | Stock provider and generated-client calls plus NATS `curator recall` integration        | where a Hermes base-image bump lands |
 | [`session.py`](session.py)             | The provider class: identity, session states, tool dispatch                             | the wrapper's own logic              |
 
-Three things outside this package restate the constants in `config_schema.py` and must be kept in
+Four things outside this package restate the constants in `config_schema.py` and must be kept in
 step: [`memory_file_import.py`](../../../scripts/memory_file_import.py),
-[`memory_ttl_curator.py`](../../../scripts/memory_ttl_curator.py), and the tests under
+[`memory_ttl_curator.py`](../../../scripts/memory_ttl_curator.py),
+[`a2a/usermemory/hindsight.go`](../../../../../a2a/usermemory/hindsight.go) (pinned against
+[`a2a/usermemory/testdata/hindsight_bank_config.json`](../../../../../a2a/usermemory/testdata/hindsight_bank_config.json)
+by Go and Python parity tests), and the tests under
 [`tests/memory/`](../../../../../tests/memory/). The two scripts run as bare subprocesses with no
 Hermes profile on the path, which is why they copy rather than import; both say so where they do it.
 
