@@ -41,13 +41,16 @@ The project is at `0.y.z`. It commits to no response time. The times in
 
 These targets apply to a known vulnerability in an image that a release ships, when
 [Image Vulnerability Scan](https://github.com/gke-labs/kube-agents/blob/main/.github/workflows/image-scan.yml)
-reports it as Critical or High. A vulnerability is fixable when a fix is available upstream: in the
-base image or in the dependency that has the vulnerability. The 24-hour triage clock starts when the
-scan detects a new finding. The initial 7-day clock starts when the CVE is announced publicly and
-stops when a kube-agents release contains the fix or, when no upstream fix exists yet, when the
-project publishes an assessed OpenVEX statement. When an upstream fix is published after the CVE
-announcement (including after an OpenVEX statement is published), the target is a release containing
-the fix within 7 days of that fix becoming available.
+reports it as Critical or High. A vulnerability is fixable when a fixed version is available in the
+artifact kube-agents consumes (base image, package, Go/Python/npm module, or upstream-built binary),
+not merely in an upstream library that a prebuilt binary has not yet picked up. When a fix exists in
+a library but not yet in the upstream-built binary or base image consumed here, it follows the
+unfixed OpenVEX path until that artifact ships a fix. The 24-hour triage clock starts when the scan
+detects a new finding. The initial 7-day clock starts when the CVE is announced publicly and stops
+when a kube-agents release contains the fix or, when no fix is available in the consumed artifact
+yet, when the project publishes an assessed OpenVEX statement. When a fix becomes available in the
+consumed artifact after the CVE announcement (including after an OpenVEX statement is published),
+the target is a release containing the fix within 7 days of that fix becoming available.
 
 The fix ships in the latest release
 ([Which releases get security fixes](#which-releases-get-security-fixes)). An older release gets
@@ -58,20 +61,20 @@ High vulnerability does not wait for that time: a triage or remediation issue or
 targeted within 24 hours of detection, opened directly by a maintainer until automated creation is
 in place.
 
-| Vulnerability                      | Target                                                                                                                                     |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| New Critical or High (triage)      | A triage or remediation issue or pull request opens within 24 hours of detection (opened by a maintainer until automated creation exists). |
-| Critical or High, fixable upstream | A release contains the fix within 7 days of CVE announcement, or within 7 days of the upstream fix becoming available if published later.  |
-| Critical or High, no fix upstream  | An assessed OpenVEX statement and the release notes show it within 7 days of CVE announcement.                                             |
-| Under active exploitation          | An emergency release as soon as a fix is available.                                                                                        |
+| Vulnerability                                  | Target                                                                                                                                                    |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| New Critical or High (triage)                  | A triage or remediation issue or pull request opens within 24 hours of detection (opened by a maintainer until automated creation exists).                |
+| Critical or High, fixable in consumed artifact | A release contains the fix within 7 days of CVE announcement, or within 7 days of the fix becoming available in the consumed artifact if published later. |
+| Critical or High, no fix in consumed artifact  | An assessed OpenVEX statement and the release notes show it within 7 days of CVE announcement.                                                            |
+| Under active exploitation                      | An emergency release as soon as a fix is available.                                                                                                       |
 
-When no fix is available upstream for a Critical or High vulnerability, the initial 7-day target is
-met by publishing an assessed OpenVEX statement while tracking upstream for a fix. Once an upstream
-fix becomes available, the 7-day fix target above applies. The assessment says that the image is
-`not_affected`, with the justification, or that the image is `affected`, with an `action_statement`
-explaining what to do until a fix is available. A Medium or Low vulnerability with no upstream fix
-is not listed in the release notes or the OpenVEX document: the software bill of materials of each
-image lists its packages.
+When no fix is available in the consumed artifact for a Critical or High vulnerability, the initial
+7-day target is met by publishing an assessed OpenVEX statement while tracking upstream for a fix.
+Once a fix becomes available in that artifact, the 7-day fix target above applies. The assessment
+says that the image is `not_affected`, with the justification, or that the image is `affected`, with
+an `action_statement` explaining what to do until a fix is available. A Medium or Low vulnerability
+with no fix in the consumed artifact is not listed in the release notes or the OpenVEX document: the
+software bill of materials of each image lists its packages.
 [`openvex_statements.json`](https://github.com/gke-labs/kube-agents/blob/main/scripts/release/openvex_statements.json)
 holds these assessments. Each assessment names the first release that it applies to. An earlier
 release, such as a patch of an older release line, does not get the statement. A release gets a
