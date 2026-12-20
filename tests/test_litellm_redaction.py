@@ -907,7 +907,7 @@ class TestCallback(unittest.TestCase):
 
     # A signature-shaped value with a run inside it that a credential pattern
     # matches: base64 can spell one by chance, and the gateway must not touch it.
-    _KEY_RUN = "AIzaSy" + "C" * 33
+    _KEY_RUN = "xoxb-" + "1234567890-" * 3 + "AbCdEfGhI"
 
     def _signature(self) -> str:
         # Every byte value, so the encoding has + and / for the URL-safe case.
