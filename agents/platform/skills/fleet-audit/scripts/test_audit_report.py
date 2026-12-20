@@ -13766,8 +13766,12 @@ class TestOpenRemediationPr(HarnessTestCase):
                 b'kind: PodDisruptionBudget\nmetadata:\n  name: templated-ns-pdb\n  namespace: "{{ .Release.Namespace }}"\n',
             ),
             (
-                "non-string-namespace",
-                b"kind: PodDisruptionBudget\nmetadata:\n  name: int-ns-pdb\n  namespace: 123\n",
+                "non-scalar-namespace",
+                b"kind: PodDisruptionBudget\nmetadata:\n  name: list-ns-pdb\n  namespace: [ns]\n",
+            ),
+            (
+                "null-name",
+                b"kind: PodDisruptionBudget\nmetadata:\n  name: null\n  namespace: ns\n",
             ),
             (
                 "invalid-namespace",
@@ -13777,6 +13781,21 @@ class TestOpenRemediationPr(HarnessTestCase):
             mixed = pdb_yaml + b"---\n" + unusable
             with self.subTest(mixed=label):
                 self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": mixed}))
+        # Preserves valid Kubernetes namespaces and names that YAML 1.1 would coerce to bool/int.
+        for scalar_ns, scalar_name in (("on", "x-pdb"), ("no", "on"), ("123", "123"), ("0123", "0123")):
+            scalar_finding = {**one, "namespace": scalar_ns}
+            scalar_pdb = (
+                f"apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n"
+                f"  name: {scalar_name}\n  namespace: {scalar_ns}\n"
+            ).encode()
+            with self.subTest(scalar_ns=scalar_ns, scalar_name=scalar_name):
+                self.assertEqual(
+                    audit_report.remediation_target([scalar_finding], {"apps/ns/x-pdb.yaml": scalar_pdb})["budget"],
+                    scalar_name,
+                )
+        # PDB_NAME_RE and PDB_NAMESPACE_RE both anchor with \Z (no trailing newline match).
+        self.assertIsNone(audit_report.PDB_NAME_RE.match("x-pdb\n"))
+        self.assertIsNone(audit_report.PDB_NAMESPACE_RE.match("ns\n"))
         # An unusable PDB in a different namespace does not mask a valid PDB in the finding's namespace.
         other_ns_bad = (
             pdb_yaml

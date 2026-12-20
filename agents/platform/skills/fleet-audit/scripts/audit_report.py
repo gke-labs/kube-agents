@@ -2570,11 +2570,19 @@ REMEDIATION_BUDGET_KEY = "budget"
 # DNS-1123 subdomain (same as fix_recipes/no-pdb/fix.py KUBERNETES_NAME_PATTERN),
 # so quoted Helm template expressions like "{{ .Release.Name }}-pdb" are not
 # recorded as literal budget names.
-PDB_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
+PDB_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?\Z")
 # DNS-1123 label (Kubernetes namespace syntax), so a PDB with a quoted Helm
 # template or non-string metadata.namespace is treated as ambiguous rather than
 # skipped as another namespace.
 PDB_NAMESPACE_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\Z")
+# PyYAML node tag and manifest keys used when reading raw scalar values via
+# `yaml.compose_all` so YAML 1.1 scalars (`on`, `no`, `123`, `0123`) are not
+# coerced to bool/int before Kubernetes name/namespace validation.
+YAML_NULL_TAG = "tag:yaml.org,2002:null"
+YAML_KIND_KEY = "kind"
+YAML_METADATA_KEY = "metadata"
+YAML_NAMESPACE_KEY = "namespace"
+YAML_NAME_KEY = "name"
 # The extension of the new file `finish` writes beside the workload's
 # declaration; its name is the recipe's (`fix_recipes/no-pdb/fix.py`).
 GENERATED_PDB_EXTENSION = ".yaml"
@@ -16105,6 +16113,17 @@ def _select_pr_by_head(prs: list[dict], branch: str, alternate: str | None = Non
     return None
 
 
+def _yaml_mapping_get(node: Any, key: str, yaml_mod: Any) -> Any:
+    """Last value node for `key` in a PyYAML MappingNode, or None."""
+    if not isinstance(node, yaml_mod.MappingNode):
+        return None
+    found = None
+    for k_node, v_node in node.value:
+        if isinstance(k_node, yaml_mod.ScalarNode) and k_node.tag != YAML_NULL_TAG and k_node.value == key:
+            found = v_node
+    return found
+
+
 def _remediation_budget(finding: dict, snapshot: dict[str, bytes] | None) -> str:
     """`metadata.name` of the single PodDisruptionBudget the finding's staged YAML writes, else ""."""
     if not snapshot:
@@ -16120,26 +16139,38 @@ def _remediation_budget(finding: dict, snapshot: dict[str, bytes] | None) -> str
         if not isinstance(raw, bytes):
             continue
         try:
-            docs = list(yaml.safe_load_all(raw.decode("utf-8", errors="replace")))
+            # compose_all preserves raw scalar strings so PyYAML's YAML 1.1
+            # resolver does not coerce valid Kubernetes names/namespaces like
+            # `on`, `no`, `123`, or `0123` into bool/int before validation.
+            docs = list(yaml.compose_all(raw.decode("utf-8", errors="replace"), Loader=yaml.SafeLoader))
         except Exception:  # noqa: BLE001 -- malformed or non-YAML file leaves budget empty
             continue
         for doc in docs:
-            if not isinstance(doc, dict) or doc.get("kind") != PDB_RESOURCE_KIND:
+            kind_node = _yaml_mapping_get(doc, YAML_KIND_KEY, yaml)
+            if not (
+                isinstance(kind_node, yaml.ScalarNode)
+                and kind_node.tag != YAML_NULL_TAG
+                and kind_node.value == PDB_RESOURCE_KIND
+            ):
                 continue
-            meta = doc.get("metadata")
-            if not isinstance(meta, dict):
+            meta = _yaml_mapping_get(doc, YAML_METADATA_KEY, yaml)
+            if not isinstance(meta, yaml.MappingNode):
                 return ""
-            raw_ns = meta.get("namespace")
-            if raw_ns is not None:
-                if not isinstance(raw_ns, str) or not PDB_NAMESPACE_RE.match(raw_ns.strip()):
+            ns_node = _yaml_mapping_get(meta, YAML_NAMESPACE_KEY, yaml)
+            if ns_node is not None and not (isinstance(ns_node, yaml.ScalarNode) and ns_node.tag == YAML_NULL_TAG):
+                if not isinstance(ns_node, yaml.ScalarNode) or not PDB_NAMESPACE_RE.match(ns_node.value.strip()):
                     return ""
-                doc_ns = raw_ns.strip()
+                doc_ns = ns_node.value.strip()
                 if finding_ns and doc_ns != finding_ns:
                     continue
-            name = meta.get("name")
-            if not isinstance(name, str) or not PDB_NAME_RE.match(name.strip()):
+            name_node = _yaml_mapping_get(meta, YAML_NAME_KEY, yaml)
+            if (
+                not isinstance(name_node, yaml.ScalarNode)
+                or name_node.tag == YAML_NULL_TAG
+                or not PDB_NAME_RE.match(name_node.value.strip())
+            ):
                 return ""
-            names.add(name.strip())
+            names.add(name_node.value.strip())
     return next(iter(names)) if len(names) == 1 else ""
 
 
