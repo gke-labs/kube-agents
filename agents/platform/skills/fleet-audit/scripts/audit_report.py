@@ -2567,6 +2567,10 @@ GENERATED_FIX_CHECK = "no-pdb"
 # observation and re-check require the fix's own budget.
 PDB_RESOURCE_KIND = "PodDisruptionBudget"
 REMEDIATION_BUDGET_KEY = "budget"
+# DNS-1123 subdomain (same as fix_recipes/no-pdb/fix.py KUBERNETES_NAME_PATTERN),
+# so quoted Helm template expressions like "{{ .Release.Name }}-pdb" are not
+# recorded as literal budget names.
+PDB_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
 # The extension of the new file `finish` writes beside the workload's
 # declaration; its name is the recipe's (`fix_recipes/no-pdb/fix.py`).
 GENERATED_PDB_EXTENSION = ".yaml"
@@ -16125,7 +16129,7 @@ def _remediation_budget(finding: dict, snapshot: dict[str, bytes] | None) -> str
             if finding_ns and doc_ns and doc_ns != finding_ns:
                 continue
             name = meta.get("name")
-            if isinstance(name, str) and name.strip():
+            if isinstance(name, str) and PDB_NAME_RE.match(name.strip()):
                 names.add(name.strip())
     return next(iter(names)) if len(names) == 1 else ""
 

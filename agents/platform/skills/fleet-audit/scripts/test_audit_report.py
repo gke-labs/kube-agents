@@ -13682,6 +13682,23 @@ class TestOpenRemediationPr(HarnessTestCase):
         self.assertEqual(target, {"finding_id": self.group[0]["id"], "cluster": "prod-us-east",
                                   "namespace": "payments", "object": "Deployment/web"})
 
+    def test_create_forwards_snapshot_budget_on_proposal_target(self):
+        self.harness.replies = {"proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8")}
+        self.group = [dict(f, check=audit_report.GENERATED_FIX_CHECK, object="Deployment/web") for f in self.group]
+        self.snapshot = {
+            self.path: (
+                b"apiVersion: policy/v1\n"
+                b"kind: PodDisruptionBudget\n"
+                b"metadata:\n"
+                b"  name: web-pdb\n"
+                b"  namespace: payments\n"
+            ),
+        }
+        self.open_it()
+        [target] = [t for verb, t in self.harness.targets if verb == "proposal-create"]
+        self.assertEqual(target, {"finding_id": self.group[0]["id"], "cluster": "prod-us-east",
+                                  "namespace": "payments", "object": "Deployment/web", "budget": "web-pdb"})
+
     def test_create_names_no_target_for_another_check(self):
         self.harness.replies = {"proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8")}
         self.group = [dict(f, check="no-hpa") for f in self.group]
@@ -13733,6 +13750,11 @@ class TestOpenRemediationPr(HarnessTestCase):
         # Leaves budget unset when multiple distinct PDBs appear in the same file.
         two_pdbs = pdb_yaml + b"---\nkind: PodDisruptionBudget\nmetadata:\n  name: second-pdb\n  namespace: ns\n"
         self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": two_pdbs}))
+        # Rejects Helm template expressions and other invalid Kubernetes names.
+        for bad_name in (b'"{{ .Release.Name }}-pdb"', b"Invalid_Name"):
+            bad_pdb = b"apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: " + bad_name + b"\n"
+            with self.subTest(bad_name=bad_name):
+                self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": bad_pdb}))
 
     def test_create_carries_all_four_labels(self):
         self.harness.replies = {"proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8")}

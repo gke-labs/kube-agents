@@ -588,7 +588,10 @@ starts with a fixed category (`apply`, `health`, `re-check`, `unreadable`, `out 
 `scope unknown`).
 
 - `verified_fixed`: the health window passed and the fleet audit's check (`recheck.py`, imported from
-  the image's copy of the skill) no longer fires (recipe fixes).
+  the image's copy of the skill) no longer fires (recipe fixes). When `budget` is recorded,
+  `post_merge_scope.sandbox_recheck` passes it as `recheck.Target.budget` so a `no-pdb` re-check
+  requires that specific `PodDisruptionBudget` rather than any covering PDB; if another PDB covers
+  the workload instead, `recheck.py` returns `unchecked` and the record ends as `applied_not_rechecked`.
 - `verified_healthy`: the reconciler applied a `risk:` change and its health window passed (no recipe
   audit re-check applies).
 - `still_broken`: the health window failed, including a workload whose own reading is still not
