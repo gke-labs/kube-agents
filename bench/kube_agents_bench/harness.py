@@ -115,6 +115,15 @@ it reads):
         #9236). Recorded, never scored.
     PLATFORM_AGENT_TOKEN: Bearer token for the endpoint.
 
+    AGENT_CONSOLE_URL: (``AGENT_TRANSPORT=console``) ``http://localhost:<port>``
+        for a console already forwarded; unset, the harness forwards
+        ``AGENT_CONSOLE_SERVICE`` (default ``svc/kube-agents-web-console``) to
+        ``AGENT_CONSOLE_PORT`` (default 18080), refusing a listener there that
+        this process did not spawn.
+    AGENT_CONSOLE_TIMEOUT: (console) The whole turn's budget, checked on every
+        line of the stream (default 600 s); a turn past it is infrastructure.
+    AGENT_CONSOLE_REPORT_WAIT: (console) How long after the turn's reply to
+        keep reading the agent's later messages on the session (default 120 s).
     AGENT_TRANSPORT: ``inject`` (the default, below), ``api`` (everything above;
         an explicit, legacy choice, kept for the card-wake replay, the scale
         and sized-fleet tooling and the gitops pilot until they move to
@@ -125,7 +134,11 @@ it reads):
         ``[bench:reply-under-home-post: <marker>]`` replies under a post the agent
         made on its own instead, its wait for the post,
         ``BENCH_SLACK_HOME_POST_WAIT``, coming before that budget, and only this
-        transport takes it) or ``inject``, the transport every CI lane
+        transport takes it), ``console`` (one turn on the web console's own
+        HTTP door through a port-forward, the way a console user sends one, on
+        an install with ``webConsole.gatewayTurns`` on, graded on the
+        console-origin reply, :mod:`kube_agents_bench.console_transport`, #10581;
+        its variables are above) or ``inject``, the transport every CI lane
         grades through, which hands the prompt to the agent through the A2A gateway's inject backend
         instead -- ``POST /inject`` with the prompt, then the conversation's
         transcript folded until the task's terminal, the way the gateway
@@ -243,6 +256,7 @@ from typing import Any
 from devops_bench.agents import AgentConfig, AgentHarness, AgentResult
 from devops_bench.agents.result import empty_tokens
 
+from kube_agents_bench import console_transport as console
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
 from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, multi_conversation, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
@@ -304,11 +318,23 @@ TRANSPORT_INJECT = "inject"
 # reply read back from the thread (slack_transport.py). Advisory, for the Slack
 # lane only (hack/slack-lane/run.sh).
 TRANSPORT_SLACK = "slack"
-_TRANSPORTS = frozenset({TRANSPORT_API, TRANSPORT_INJECT, TRANSPORT_SLACK})
+# ``console`` goes the way a web console user does: one turn on the console's
+# own HTTP door through a port-forward, which the console sends to the
+# gateway's console door with webConsole.gatewayTurns on (console_transport.py,
+# #10581). It grades the console-origin card wait and synthesis turn.
+TRANSPORT_CONSOLE = "console"
+_TRANSPORTS = frozenset({TRANSPORT_API, TRANSPORT_INJECT, TRANSPORT_SLACK, TRANSPORT_CONSOLE})
 # The transport a run takes when ``AGENT_TRANSPORT`` is unset.
 DEFAULT_TRANSPORT = TRANSPORT_INJECT
 # The Slack transport's whole-turn budget when AGENT_SLACK_TIMEOUT is unset.
 _SLACK_DEFAULT_TIMEOUT = "600"
+# The console transport's whole-turn budget, how long it then waits for the
+# agent's later messages, the local port it forwards the console to, and the
+# console Service (the chart's <release>-web-console, release kube-agents).
+_CONSOLE_DEFAULT_TIMEOUT = "600"
+_CONSOLE_DEFAULT_REPORT_WAIT = "120"
+_CONSOLE_DEFAULT_PORT = "18080"
+_CONSOLE_DEFAULT_SERVICE = console.SERVICE
 
 # Board management tools that do not count as substantive worker action or final answer generation.
 _BOARD_NON_ACTION_TOOLS = frozenset({
@@ -424,6 +450,9 @@ _TOKEN_PORTS = (
     ("AGENT_LOCAL_PORT", SERVICE_API_PORT, "AGENT_URL"),
     ("AGENT_INJECT_LOCAL_PORT", _INJECT_DEFAULT_LOCAL_PORT, "AGENT_INJECT_URL"),
     ("AGENT_A2A_DOOR_LOCAL_PORT", _A2A_DOOR_DEFAULT_LOCAL_PORT, "AGENT_A2A_DOOR_URL"),
+    # The console carries no token, but a listener this run didn't spawn could
+    # forward to another install, and its answers would be graded as this one's.
+    ("AGENT_CONSOLE_PORT", int(_CONSOLE_DEFAULT_PORT), "AGENT_CONSOLE_URL"),
 )
 #: The longest a door ask waits between reads of its task.
 _A2A_DOOR_ASK_POLL_CEILING = 5.0
@@ -4737,6 +4766,113 @@ def _inject_tokens_note(fold: inject.Fold) -> str:
     return note
 
 
+def _execute_console(prompt: str) -> AgentResult:
+    """The console transport: one turn on the web console's HTTP door, graded on what the session delivered.
+
+    The report is the turn's own reply, the answer a console user reads once
+    the hermes-bridge's console-origin card wait and synthesis turn are done,
+    then each later assistant message on the session (a card that outlived the
+    turn's wait reports that way) as a "Result of delegated task console-<id>"
+    section (:func:`_fold_sections`), as the Slack transport names its later
+    posts. The turn's own reply is also kept alone as ``turn_reply``. No
+    trajectory is recorded: the console's transcript carries only a tool's name
+    and an argument preview, kept in the metadata, so a case that checks a
+    worker's tool calls cannot pass here.
+
+    Only a ``turn_refused`` ends a graded run without a reply. A console that
+    isn't sending turns to the gateway, every other console, bus, Hermes or
+    request error, a turn past ``AGENT_CONSOLE_TIMEOUT`` and a missing
+    port-forward are infrastructure, never graded. ``AGENT_CONSOLE_URL``
+    (``http://localhost:<port>``) names a console already reachable;
+    otherwise ``AGENT_CONSOLE_SERVICE`` is port-forwarded to
+    ``AGENT_CONSOLE_PORT``, refused if a listener this run didn't spawn holds
+    the port, and forwarded afresh once if the first read fails.
+    """
+    try:
+        timeout = _numeric_env("AGENT_CONSOLE_TIMEOUT", _CONSOLE_DEFAULT_TIMEOUT, float)
+        report_wait = _numeric_env("AGENT_CONSOLE_REPORT_WAIT", _CONSOLE_DEFAULT_REPORT_WAIT, float)
+        for name, value in (("AGENT_CONSOLE_TIMEOUT", timeout), ("AGENT_CONSOLE_REPORT_WAIT", report_wait)):
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be a finite number of seconds, at least 0")
+        console.check_text(prompt)
+    except ValueError as exc:
+        return AgentResult.errored(str(exc))
+    url = os.environ.get("AGENT_CONSOLE_URL", "").strip()
+    service = os.environ.get("AGENT_CONSOLE_SERVICE", "").strip() or _CONSOLE_DEFAULT_SERVICE
+    forwarded = not url
+    if url:
+        # A bad value is the lane's configuration, not the agent's failure.
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            host, port = parsed.hostname, parsed.port
+            if port == 0:
+                raise ValueError("port 0 names no listener")
+            if port is None:
+                port = 80
+        except ValueError as exc:
+            return _infra_failure(f"console: AGENT_CONSOLE_URL {url!r}: {exc}")
+        if parsed.scheme != "http" or host not in ("localhost", "127.0.0.1", "::1"):
+            return _infra_failure("console: AGENT_CONSOLE_URL must be http://localhost:<port>; the console answers only on loopback")
+    else:
+        try:
+            port = _numeric_env("AGENT_CONSOLE_PORT", _CONSOLE_DEFAULT_PORT, int)
+        except ValueError as exc:
+            return _infra_failure(f"console: {exc}")
+        host = "127.0.0.1"
+        try:
+            _ensure_port_forward(port, service=service, remote_port=console.SERVICE_PORT)
+        except (RuntimeError, _ForeignListener) as exc:
+            return _infra_failure(f"console: port-forward to {service}: {exc}")
+    run_id, case_id, repetition = _inject_identity()
+    session = console.session_id(run_id, case_id, repetition)
+    client = console.ConsoleClient(host, port)
+    door: str | None = None
+    if forwarded:
+        # A forward whose pod went away still listens locally: the door read is
+        # the first call, so a refused or dropped connection there gets one
+        # fresh forward before the run is called infrastructure. Nothing has
+        # been sent yet, so the retry can't double a turn. A healthy read is
+        # handed to the run, so it isn't made twice.
+        try:
+            door = client.door()
+        except console.ConsoleUnavailable:
+            try:
+                _reset_port_forward(port, service=service, remote_port=console.SERVICE_PORT)
+            except (RuntimeError, _ForeignListener) as exc:
+                return _infra_failure(f"console: port-forward to {service}: {exc}")
+    try:
+        exchange = console.run(client, session, prompt, timeout=timeout, report_wait=report_wait, door=door)
+    except console.ConsoleUnavailable as exc:
+        return _infra_failure(f"console: {exc}")
+    turn = exchange.turn
+    if turn.outcome == console.OUTCOME_NO_REPLY:
+        return _infra_failure(f"console: no reply or refusal within {timeout:g}s")
+    sections = [
+        _RESULT_SECTION.format(tid=console.report_id(m), text=str(m.get("content", "")).strip())
+        for m in exchange.reports
+    ]
+    report = _fold_sections(turn.reply, sections)
+    errors: list[str] = []
+    return AgentResult(
+        output=report,
+        trajectory=[],
+        tokens={},
+        errors=errors,
+        metadata={
+            "transport": TRANSPORT_CONSOLE,
+            "final_message": report,
+            "turn_reply": turn.reply,
+            "outcome": turn.outcome,
+            "console_session": session,
+            "console_error": turn.error or None,
+            "console_reply_id": turn.reply_id or None,
+            "console_progress_lines": len(turn.status_lines),
+            "console_later_messages": len(exchange.reports),
+            "console_steps": exchange.steps,
+        },
+    )
+
+
 def _execute_slack(prompt: str) -> AgentResult:
     """The Slack transport: one ask as the test user, graded on the report the thread delivered.
 
@@ -5325,6 +5461,8 @@ class KubeAgentsHarness(AgentHarness):
             )
         if transport == TRANSPORT_SLACK:
             return _execute_slack(prompt)
+        if transport == TRANSPORT_CONSOLE:
+            return _execute_console(prompt)
         return self._execute_api(prompt, workspace_path, opening_turn=opening_turn)
 
     def _execute_planted_report(self, prompt: str) -> AgentResult:
