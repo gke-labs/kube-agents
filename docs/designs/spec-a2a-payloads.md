@@ -1120,7 +1120,8 @@ gate: a card that says it delegates, no `via`, a route set) carries
 `{"scopeClusters": {"count", "clusters": [{"project", "location", "cluster"}, …], "truncated", "cursor", "unknown"?, "unlistedProjects"?, "unlistedCount"?, "oldestListing"?, "parentScoped"?, "unbounded"?}}`:
 one page of the clusters a `cluster` child delegation from that task would be accepted for, as far as
 the install's scope decides it. Both a task started from a turn and a scheduled run carry it. The
-source is the resolved scope document's `clusters` map, which the scope publisher writes for member
+source is the cluster listing the resolved scope document points to (its own ConfigMap, #9662; the
+document carries no map of its own, #10680), which the scope publisher writes for member
 projects (`{project: {at, clusters: [[location, name], …], complete, missingLocations?}}`,
 `scope_publisher.py`; `complete` is false, with the locations that did not answer, for a listing
 some locations did not respond to, #10388, and the page does not read it yet) and the gateway

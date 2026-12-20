@@ -610,7 +610,7 @@ class KubeApiTest(unittest.TestCase):
     def test_it_reads_the_previous_document_and_its_resource_version(self):
         doc = {"v": 1, "resolvedAt": "t", "memberHash": "h", "state": "ok", "excludedProjects": [], "projects": []}
         with self._urlopen({"metadata": {"resourceVersion": "42"}, "data": {pub.DATA_KEY: json.dumps(doc)}}):
-            self.assertEqual(pub.read_previous("kube-agents", "pa-resolved-scope"), (doc, "42"))
+            self.assertEqual(pub.read_previous("kube-agents", "pa-resolved-scope"), (doc, "42", None))
         request = self.requests[0]
         self.assertEqual(request.get_method(), "GET")
         self.assertEqual(request.full_url, "https://10.0.0.1:443/api/v1/namespaces/kube-agents/configmaps/pa-resolved-scope")
@@ -618,7 +618,7 @@ class KubeApiTest(unittest.TestCase):
 
     def test_an_empty_configmap_has_no_previous_document(self):
         with self._urlopen({"metadata": {"resourceVersion": "7"}}):
-            self.assertEqual(pub.read_previous("kube-agents", "pa-resolved-scope"), (None, "7"))
+            self.assertEqual(pub.read_previous("kube-agents", "pa-resolved-scope"), (None, "7", None))
 
     def test_it_merge_patches_the_data_key_at_the_version_it_read(self):
         with self._urlopen({}):
@@ -654,9 +654,13 @@ class KubeApiTest(unittest.TestCase):
         ref = {"name": "pa-scope-clusters", "resolvedAt": PREVIOUS_TIME, "sha256": "x"}
         for doc_ref, want in ((ref, ref), ({**ref, "name": "somebody-else"}, None),
                               ({**ref, "resolvedAt": "2026-01-01T00:00:00Z"}, None), ("not a dict", None)):
-            answer = {"data": {pub.DATA_KEY: json.dumps({"resolvedAt": PREVIOUS_TIME, pub.DOC_CLUSTERS_REF: doc_ref})}}
+            answer = {"data": {pub.DATA_KEY: json.dumps({"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": [],
+                                                         pub.DOC_CLUSTERS_REF: doc_ref})}}
+            self.requests.clear()
             with self._urlopen(answer):
-                self.assertEqual(pub.previous_ref("kube-agents", "pa-resolved-scope", "pa-scope-clusters"), want, doc_ref)
+                _, _, got = pub.read_previous("kube-agents", "pa-resolved-scope", "pa-scope-clusters")
+            self.assertEqual(got, want, doc_ref)
+            self.assertEqual(len(self.requests), 1, "one read gives the document and its pointer (#10686 review)")
 
     def test_the_listing_write_merge_patches_its_one_binary_key(self):
         with self._urlopen({}):
@@ -1563,7 +1567,7 @@ class MainTest(unittest.TestCase):
     def _main(self, env=None, read=None, write=None, broker=None):
         broker = broker or FakeBroker(assets={FOLDER_A: ["team-a"]})
         with mock.patch.dict(pub.os.environ, env if env is not None else self.env, clear=True), \
-                mock.patch.object(pub, "read_previous", **(read or {"return_value": (self.PREVIOUS, "42")})), \
+                mock.patch.object(pub, "read_previous", **(read or {"return_value": (self.PREVIOUS, "42", None)})), \
                 mock.patch.object(pub, "write_document", **(write or {})) as written, \
                 mock.patch.object(pub, "broker_run", broker):
             code = pub.main()
@@ -1611,7 +1615,7 @@ class MainTest(unittest.TestCase):
         self.scope_file.write_text("{not json")
         raw = json.dumps({"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok",
                           "projects": [{"id": "x-project", "via": [FOLDER_A]}]})
-        code, document, _ = self._main(read={"return_value": (pub.parse_document(raw), "42")})
+        code, document, _ = self._main(read={"return_value": (pub.parse_document(raw), "42", None)})
         self.assertEqual((code, document["state"], document["projects"]), (pub.EXIT_WRITTEN, pub.STATE_ERROR, []))
 
     def test_a_configmap_that_cannot_be_read_or_written_exits_non_zero(self):
@@ -1995,8 +1999,7 @@ class ListingObjectTest(unittest.TestCase):
         # team-a's probe fails this run, so its entry can only come from the listing object.
         broker = FakeBroker(assets={FOLDER_A: ["team-a"]}, probes={"team-a": DENIED_STDERR})
         with mock.patch.dict(pub.os.environ, env, clear=True), \
-                mock.patch.object(pub, "read_previous", return_value=(previous, "42")), \
-                mock.patch.object(pub, "previous_ref", return_value=ref), \
+                mock.patch.object(pub, "read_previous", return_value=(previous, "42", ref)), \
                 mock.patch.object(pub, "read_listing", side_effect=lambda ns, name, r: pub.decode_listing(listing, r)) as read, \
                 mock.patch.object(pub, "read_listing_bytes", return_value=listing), \
                 mock.patch.object(pub, "write_listing") as wrote_listing, \
@@ -2030,8 +2033,7 @@ class ListingObjectTest(unittest.TestCase):
         # team-a's probe fails this run, so its entry can only come from the listing object.
         broker = FakeBroker(assets={FOLDER_A: ["team-a"]}, probes={"team-a": DENIED_STDERR})
         with mock.patch.dict(pub.os.environ, env, clear=True), \
-                mock.patch.object(pub, "read_previous", return_value=(previous, "42")), \
-                mock.patch.object(pub, "previous_ref", return_value=ref), \
+                mock.patch.object(pub, "read_previous", return_value=(previous, "42", ref)), \
                 mock.patch.object(pub, "read_listing", side_effect=lambda ns, name, r: pub.decode_listing(listing, r)) as read, \
                 mock.patch.object(pub, "read_listing_bytes", return_value=listing), \
                 mock.patch.object(pub, "write_listing") as wrote_listing, \
@@ -2059,7 +2061,7 @@ class ListingObjectTest(unittest.TestCase):
         conflict = urllib.error.HTTPError("u", 409, "Conflict", {}, None)
         self.addCleanup(conflict.close)
         with mock.patch.dict(pub.os.environ, env, clear=True), \
-                mock.patch.object(pub, "read_previous", return_value=(None, "42")), \
+                mock.patch.object(pub, "read_previous", return_value=(None, "42", None)), \
                 mock.patch.object(pub, "read_listing_bytes", return_value=prior), \
                 mock.patch.object(pub, "write_listing") as wrote_listing, \
                 mock.patch.object(pub, "write_document", side_effect=conflict), \

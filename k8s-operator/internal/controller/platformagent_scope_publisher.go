@@ -257,6 +257,11 @@ const (
 	scopeClockSkewAllowance = time.Minute
 )
 
+// scopeListingUnwrittenCodes are the fixed codes the publisher writes in
+// clustersListingUnwritten (scope_publisher.py LISTING_UNWRITTEN_CODES). Any
+// other value reads as unknown, so the condition never quotes the document.
+var scopeListingUnwrittenCodes = []string{"forbidden", "not-found", "api-error"}
+
 // scopeResolvedConfigMapName is the resolved-scope ConfigMap's name.
 func scopeResolvedConfigMapName(agent *agentv1alpha1.PlatformAgent) string {
 	return agent.Name + scopeResolvedConfigMapSuffix
@@ -815,11 +820,6 @@ func scopeResolvedCondition(agent *agentv1alpha1.PlatformAgent, data map[string]
 	}
 	return condition, 0
 }
-
-// scopeListingUnwrittenCodes are the fixed codes the publisher writes in
-// clustersListingUnwritten (scope_publisher.py LISTING_UNWRITTEN_CODES). Any
-// other value reads as unknown, so the condition never quotes the document.
-var scopeListingUnwrittenCodes = []string{"forbidden", "not-found", "api-error"}
 
 // scopeClustersListedCondition is the ScopeClustersListed condition for the
 // document in data, for an ok document: True when it points to this agent's

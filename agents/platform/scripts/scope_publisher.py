@@ -584,27 +584,31 @@ def _clusters_map(projects: list, probes: dict, previous: dict | None, resolved_
     return out
 
 
-def read_previous(namespace: str, name: str) -> tuple[dict | None, str | None]:
-    """The ConfigMap's current document and its resourceVersion."""
+def read_previous(namespace: str, name: str, clusters_name: str | None = None
+                  ) -> tuple[dict | None, str | None, dict | None]:
+    """The ConfigMap's current document, its resourceVersion, and the document's pointer to
+    clusters_name (listing_ref), all from one read, so the pointer is the document's own."""
     configmap = _kube_request("GET", namespace, name)
     metadata = configmap.get("metadata") if isinstance(configmap.get("metadata"), dict) else {}
     data = configmap.get("data") if isinstance(configmap.get("data"), dict) else {}
-    return parse_document(data.get(DATA_KEY)), metadata.get("resourceVersion")
+    raw = data.get(DATA_KEY)
+    return parse_document(raw), metadata.get("resourceVersion"), listing_ref(raw, clusters_name)
 
 
-def previous_ref(namespace: str, name: str, clusters_name: str) -> dict | None:
-    """The current document's `clustersRef` when it names clusters_name and this document's
-    run, or None. parse_document keeps only the fields a new document is built from, so the
-    pointer is read from the raw document."""
-    try:
-        configmap = _kube_request("GET", namespace, name)
-        raw = json.loads(((configmap.get("data") or {}).get(DATA_KEY)) or "{}")
-    except Exception:  # noqa: BLE001 - no pointer to read is no pointer
+def listing_ref(raw, clusters_name: str | None) -> dict | None:
+    """The document's `clustersRef` when it names clusters_name and the document's run, or
+    None. parse_document keeps only the fields a new document is built from, so the pointer is
+    read from the raw text."""
+    if not clusters_name or not isinstance(raw, str):
         return None
-    ref = raw.get(DOC_CLUSTERS_REF) if isinstance(raw, dict) else None
+    try:
+        document = json.loads(raw)
+    except ValueError:
+        return None
+    ref = document.get(DOC_CLUSTERS_REF) if isinstance(document, dict) else None
     if not isinstance(ref, dict) or ref.get(REF_NAME) != clusters_name:
         return None
-    return ref if ref.get(REF_RESOLVED_AT) == raw.get(DOC_RESOLVED_AT) else None
+    return ref if ref.get(REF_RESOLVED_AT) == document.get(DOC_RESOLVED_AT) else None
 
 
 def write_document(namespace: str, name: str, text: str, resource_version: str | None) -> None:
@@ -1059,19 +1063,19 @@ def main() -> int:
         log(f"{NAMESPACE_ENV} and {CONFIGMAP_ENV} must both be set; nothing written.")
         return EXIT_NOT_WRITTEN
     started = time.monotonic()
+    clusters_name = os.environ.get(CLUSTERS_CONFIGMAP_ENV, "").strip() or None
     try:
-        previous, resource_version = read_previous(namespace, name)
+        previous, resource_version, ref = read_previous(namespace, name, clusters_name)
     except Exception as e:  # noqa: BLE001 - any failure to read is "not read"
         log(f"could not read ConfigMap {namespace}/{name} ({e}); nothing written.")
         return EXIT_NOT_WRITTEN
-    clusters_name = os.environ.get(CLUSTERS_CONFIGMAP_ENV, "").strip() or None
     if not clusters_name:
         log(f"{CLUSTERS_CONFIGMAP_ENV} is not set: no listing object to write, so this run's cluster "
             "listings are not published and every member's clusters read unread.")
     if clusters_name and previous is not None:
         # The previous run's listings, whose entries keep each project's last good probe, are in
         # the listing object its document pointed to: the only place this reads them from.
-        listing = read_listing(namespace, clusters_name, previous_ref(namespace, name, clusters_name))
+        listing = read_listing(namespace, clusters_name, ref)
         if listing is not None:
             cleaned = _clean_clusters(listing)
             if cleaned:
