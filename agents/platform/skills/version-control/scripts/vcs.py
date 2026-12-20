@@ -497,7 +497,9 @@ def build_parser() -> argparse.ArgumentParser:
     repo_option(status).set_defaults(run=verb_status)
 
     branch = verbs.add_parser("branch", help="list lines of development, or start one")
-    branch.add_argument("name", nargs="?", help="the branch to create or switch to")
+    branch.add_argument(
+        "name", nargs="?", help="the branch to create (under platform-agent/) or switch to"
+    )
     repo_option(branch).set_defaults(run=verb_branch)
 
     commit = verbs.add_parser("commit", help="record a revision locally")

@@ -306,7 +306,7 @@ python3 $V proposal comment 17 --body 'Rebased on main.'
 | `files`                | Tracked paths with the mode the revision records                                                                                                    |
 | `grep`                 | Text search over the working copy; `--regex`, `--ignore-case`                                                                                       |
 | `status`               | What the working copy has that its revision does not                                                                                                |
-| `branch`               | List lines of development, or start one. Local                                                                                                      |
+| `branch`               | List lines of development, or start one under `platform-agent/`. Local                                                                              |
 | `commit`               | Record a revision locally, with a real parent and identifier. Paths, or tracked changes only                                                        |
 | `publish`              | Send the revisions made since `clone` to the shared repository                                                                                      |
 | `discard`              | Remove the local copy; `--branch` when the repository is cloned once per branch                                                                     |
