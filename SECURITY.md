@@ -42,29 +42,36 @@ The project is at `0.y.z`. It commits to no response time. The times in
 These targets apply to a known vulnerability in an image that a release ships, when
 [Image Vulnerability Scan](https://github.com/gke-labs/kube-agents/blob/main/.github/workflows/image-scan.yml)
 reports it as Critical or High. A vulnerability is fixable when a fix is available upstream: in the
-base image or in the dependency that has the vulnerability. The time starts when the vulnerability
-is public and that fix is available, whichever comes later. The time stops when a kube-agents
-release contains the fix.
+base image or in the dependency that has the vulnerability. The 24-hour triage clock starts when the
+scan detects a new finding. The initial 7-day clock starts when the CVE is announced publicly and
+stops when a kube-agents release contains the fix or, when no upstream fix exists yet, when the
+project publishes an assessed OpenVEX statement. When an upstream fix is published after the CVE
+announcement (including after an OpenVEX statement is published), the target is a release containing
+the fix within 7 days of that fix becoming available.
 
 The fix ships in the latest release
 ([Which releases get security fixes](#which-releases-get-security-fixes)). An older release gets
 no backport by default.
 
 Dependabot waits 7 days before it proposes a new version of a dependency. A fix for a Critical or
-High vulnerability does not wait for that time: a maintainer opens the pull request for the update.
+High vulnerability does not wait for that time: a triage or remediation issue or pull request is
+targeted within 24 hours of detection, opened directly by a maintainer until automated creation is
+in place.
 
-| Vulnerability              | Target                                              |
-| -------------------------- | --------------------------------------------------- |
-| Critical severity, fixable | A release contains the fix in 7 days.               |
-| High severity, fixable     | A release contains the fix in 30 days.              |
-| Under active exploitation  | An emergency release as soon as a fix is available. |
-| Critical, no fix upstream  | An OpenVEX statement and the release notes show it. |
+| Vulnerability                      | Target                                                                                                                                     |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| New Critical or High (triage)      | A triage or remediation issue or pull request opens within 24 hours of detection (opened by a maintainer until automated creation exists). |
+| Critical or High, fixable upstream | A release contains the fix within 7 days of CVE announcement, or within 7 days of the upstream fix becoming available if published later.  |
+| Critical or High, no fix upstream  | An assessed OpenVEX statement and the release notes show it within 7 days of CVE announcement.                                             |
+| Under active exploitation          | An emergency release as soon as a fix is available.                                                                                        |
 
-When no fix is available upstream for a Critical vulnerability, the maintainers assess it. The
-assessment says that the image is not affected, with the reason, or that the image is affected,
-with the action to take until a fix is available. A High, Medium or Low vulnerability with no
-upstream fix is not listed in the release notes or the OpenVEX document: the software bill of
-materials of each image lists its packages, and the targets above apply once a fix exists.
+When no fix is available upstream for a Critical or High vulnerability, the initial 7-day target is
+met by publishing an assessed OpenVEX statement while tracking upstream for a fix. Once an upstream
+fix becomes available, the 7-day fix target above applies. The assessment says that the image is
+`not_affected`, with the justification, or that the image is `affected`, with an `action_statement`
+explaining what to do until a fix is available. A Medium or Low vulnerability with no upstream fix
+is not listed in the release notes or the OpenVEX document: the software bill of materials of each
+image lists its packages.
 [`openvex_statements.json`](https://github.com/gke-labs/kube-agents/blob/main/scripts/release/openvex_statements.json)
 holds these assessments. Each assessment names the first release that it applies to. An earlier
 release, such as a patch of an older release line, does not get the statement. A release gets a

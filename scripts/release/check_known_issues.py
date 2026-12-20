@@ -102,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
         where = f"release {args.release}" if args.release else "the release notes"
         print(
             f"::error title=Known Issues lists a CVE::{where} names {', '.join(cves)} under Known Issues. "
-            "Known Issues is for functional or operational regressions only; a Critical CVE with no "
+            "Known Issues is for functional or operational regressions only; a Critical or High CVE with no "
             "upstream fix goes in scripts/release/openvex_statements.json, and others are not listed "
             "(SECURITY.md, .agents/rules/third_party_cves.md)."
         )
