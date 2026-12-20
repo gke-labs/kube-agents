@@ -41,8 +41,9 @@ signature, and the model wrote it from input this hook had already redacted),
 redacted thinking's data and a thought signature; provider-encrypted
 content the provider checks byte for byte (a Responses reasoning item's
 `encrypted_content`, and in the assistant's turn a web search result's
-`encrypted_content`, `reasoning_details` data and signature, and the
-`thought_signature` LiteLLM carries on the message and its tool calls); and,
+`encrypted_content`, `reasoning_details` data and signature, the
+`thought_signature` LiteLLM carries on the message and its tool calls, and the
+one a client replays on a tool call under `extra_content.google`); and,
 anywhere a part may
 carry one, a binary payload of a listed binary media type (images, PDF,
 audio, video) that decodes as base64 and starts the way that media does; a
@@ -162,6 +163,19 @@ REASONING_DETAILS_KEY = "reasoning_details"
 REASONING_DETAIL_KEPT_KEYS = ("data", "signature")
 PROVIDER_FIELDS_KEY = "provider_specific_fields"
 PROVIDER_THOUGHT_SIGNATURE_KEY = "thought_signature"
+# Where an OpenAI-shaped client replays a Gemini tool call's thought signature
+# (tool_calls[k].extra_content.google.thought_signature, as the agent image's
+# Hermes sends it back on every later turn): the same opaque, model-written
+# value as the provider_specific_fields copy, kept at exactly that path in the
+# assistant's turn.
+EXTRA_CONTENT_KEY = "extra_content"
+EXTRA_CONTENT_GOOGLE_KEY = "google"
+# And only when it is shaped as a signature: one unbroken base64 string
+# (standard or URL-safe alphabet, padding optional) that decodes, within the
+# bounds a provider signature has. Anything else at that path, free text or a
+# JSON document, gets the text rules like any other value.
+THOUGHT_SIGNATURE_MIN_CHARS = 16
+THOUGHT_SIGNATURE_MAX_CHARS = 1 << 20
 TOOL_CALLS_KEY = "tool_calls"
 RESPONSES_INPUT_KEY = "input"
 # A Responses input part whose base64 payload sits at the part's own file_data.
@@ -329,6 +343,22 @@ def _config_path_from_env() -> str:
     return path
 
 
+def _signature_shaped(value: Any) -> bool:
+    """Whether value is shaped as a provider thought signature: a string of
+    THOUGHT_SIGNATURE_MIN_CHARS to THOUGHT_SIGNATURE_MAX_CHARS base64
+    characters (standard or URL-safe, padding only at the end) that decodes.
+    The strict decode refuses anything outside the alphabet, whitespace too."""
+    if not isinstance(value, str) or not THOUGHT_SIGNATURE_MIN_CHARS <= len(value) <= THOUGHT_SIGNATURE_MAX_CHARS:
+        return False
+    text = value.replace("-", "+").replace("_", "/")
+    text += "=" * (-len(text) % 4)
+    try:
+        base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    return True
+
+
 class KubeAgentsRedactionCallback(CustomLogger):
     """Redact request bodies before LiteLLM forwards them to the provider."""
 
@@ -427,8 +457,9 @@ class KubeAgentsRedactionCallback(CustomLogger):
 
     @staticmethod
     def _carve_assistant_opaque(message: Dict[str, Any], path: tuple, kept: List[tuple]) -> None:
-        """An assistant message's reasoning details and the thought signature
-        LiteLLM carries on the message and on each tool call."""
+        """An assistant message's reasoning details, the thought signature
+        LiteLLM carries on the message and on each tool call, and the one a
+        client replays on a tool call under extra_content.google."""
         details = message.get(REASONING_DETAILS_KEY)
         for j, detail in enumerate(details if isinstance(details, list) else []):
             if isinstance(detail, dict):
@@ -442,6 +473,14 @@ class KubeAgentsRedactionCallback(CustomLogger):
             fields = holder.get(PROVIDER_FIELDS_KEY)
             if isinstance(fields, dict) and isinstance(fields.get(PROVIDER_THOUGHT_SIGNATURE_KEY), str):
                 kept.append((where + (PROVIDER_FIELDS_KEY, PROVIDER_THOUGHT_SIGNATURE_KEY), fields[PROVIDER_THOUGHT_SIGNATURE_KEY]))
+        # A tool call's extra_content.google.thought_signature only: nothing
+        # else under extra_content, and never on the message itself.
+        for k, call in enumerate(calls if isinstance(calls, list) else []):
+            extra = call.get(EXTRA_CONTENT_KEY) if isinstance(call, dict) else None
+            google = extra.get(EXTRA_CONTENT_GOOGLE_KEY) if isinstance(extra, dict) else None
+            if isinstance(google, dict) and _signature_shaped(google.get(PROVIDER_THOUGHT_SIGNATURE_KEY)):
+                kept.append((path + (TOOL_CALLS_KEY, k, EXTRA_CONTENT_KEY, EXTRA_CONTENT_GOOGLE_KEY, PROVIDER_THOUGHT_SIGNATURE_KEY),
+                             google[PROVIDER_THOUGHT_SIGNATURE_KEY]))
 
     def _carve_parts(self, parts: List[Any], path: tuple, kept: List[tuple], nested: bool = False, assistant: bool = False) -> None:
         for i, part in enumerate(parts):

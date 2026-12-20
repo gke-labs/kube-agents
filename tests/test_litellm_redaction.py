@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import base64
 import json
 import os
 import pathlib
@@ -903,6 +904,89 @@ class TestCallback(unittest.TestCase):
         self.assertEqual(assistant["provider_specific_fields"]["thought_signature"], self._OPAQUE)
         self.assertEqual(assistant["tool_calls"][0]["provider_specific_fields"]["thought_signature"], self._OPAQUE)
         self.assertNotEqual(out["messages"][1]["provider_specific_fields"]["thought_signature"], self._OPAQUE, "not on a user's message")
+
+    # A signature-shaped value with a run inside it that a credential pattern
+    # matches: base64 can spell one by chance, and the gateway must not touch it.
+    _KEY_RUN = "AIzaSy" + "C" * 33
+
+    def _signature(self) -> str:
+        enc = base64.b64encode(bytes(range(60))).decode()
+        sig = enc[:40] + self._KEY_RUN + enc[40:] + "A"
+        self.assertEqual(len(sig) % 4, 0)
+        return sig
+
+    def _extra_call(self, value) -> dict:
+        return {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"},
+                "extra_content": {"google": {"thought_signature": value}}}
+
+    def test_a_tool_calls_extra_content_thought_signature_is_kept_on_an_assistant_turn(self) -> None:
+        sig = self._signature()
+        data = {"messages": [{"role": "assistant", "content": "", "tool_calls": [self._extra_call(sig)]}]}
+        out = self._run(data)
+        self.assertEqual(out["messages"][0]["tool_calls"][0]["extra_content"]["google"]["thought_signature"], sig)
+
+    def test_the_same_field_on_any_other_role_is_still_redacted(self) -> None:
+        sig = self._signature()
+        for role in ("user", "tool", "system"):
+            with self.subTest(role=role):
+                message = {"role": role, "content": "hi", "tool_calls": [self._extra_call(sig)]}
+                if role == "tool":
+                    message["tool_call_id"] = "c1"
+                out = self._run({"messages": [message]})
+                got = out["messages"][0]["tool_calls"][0]["extra_content"]["google"]["thought_signature"]
+                self.assertNotIn(self._KEY_RUN, got)
+
+    def test_other_places_in_the_same_assistant_message_are_still_masked(self) -> None:
+        sig = self._signature()
+        call = self._extra_call(sig)
+        call["extra_content"]["google"]["note"] = sig
+        # Ahead of google, so a carve that took the first object under
+        # extra_content would keep it.
+        call["extra_content"] = {"other": {"thought_signature": sig}, **call["extra_content"]}
+        call["function"]["arguments"] = json.dumps({"k": sig})
+        data = {"messages": [{"role": "assistant", "content": sig, "tool_calls": [call],
+                              "extra_content": {"google": {"thought_signature": sig}}}]}
+        out = self._run(data)
+        message = out["messages"][0]
+        got = message["tool_calls"][0]
+        self.assertEqual(got["extra_content"]["google"]["thought_signature"], sig)
+        for where, value in (
+            ("content", message["content"]),
+            ("another key under google", got["extra_content"]["google"]["note"]),
+            ("another key under extra_content", got["extra_content"]["other"]["thought_signature"]),
+            ("the arguments", got["function"]["arguments"]),
+            ("extra_content on the message itself", message["extra_content"]["google"]["thought_signature"]),
+        ):
+            with self.subTest(where=where):
+                self.assertNotIn(self._KEY_RUN, value)
+
+    def test_a_value_at_that_path_not_shaped_as_a_signature_is_still_redacted(self) -> None:
+        for name, value, secret in (
+            ("free text", f"token {_OAUTH_TOKEN} on prod-eu-1", _OAUTH_TOKEN),
+            ("a JSON document", json.dumps({"k": self._KEY_RUN, "where": "prod-eu-1"}), self._KEY_RUN),
+            ("base64 with a space in it", self._signature()[:60] + " " + self._signature()[60:], self._KEY_RUN),
+            ("base64 that doesn't decode", self._signature() + "A", self._KEY_RUN),
+            ("padding before the end", self._signature()[:40] + "==" + self._signature()[40:], self._KEY_RUN),
+            ("an object", {"sig": self._KEY_RUN}, self._KEY_RUN),
+        ):
+            with self.subTest(name=name):
+                out = self._run({"messages": [{"role": "assistant", "content": "", "tool_calls": [self._extra_call(value)]}]})
+                got = out["messages"][0]["tool_calls"][0]["extra_content"]["google"]["thought_signature"]
+                self.assertNotIn(secret, json.dumps(got))
+
+    def test_signature_shape_bounds(self) -> None:
+        shaped = self.module._signature_shaped
+        sig = self._signature()
+        self.assertTrue(shaped(sig))
+        self.assertTrue(shaped(sig.replace("+", "-").replace("/", "_")), "URL-safe alphabet")
+        self.assertTrue(shaped(base64.b64encode(b"x" * 20).decode()), "with padding")
+        self.assertTrue(shaped("A" * self.module.THOUGHT_SIGNATURE_MIN_CHARS))
+        self.assertFalse(shaped("A" * (self.module.THOUGHT_SIGNATURE_MIN_CHARS - 1)), "too short")
+        self.assertTrue(shaped("A" * self.module.THOUGHT_SIGNATURE_MAX_CHARS))
+        self.assertFalse(shaped("A" * (self.module.THOUGHT_SIGNATURE_MAX_CHARS + 4)), "too long")
+        self.assertFalse(shaped(sig + "\n"), "a trailing newline")
+        self.assertFalse(shaped(None))
+        self.assertFalse(shaped(b"AAAAAAAAAAAAAAAA"))
 
     def test_a_refused_request_shape_is_answered_with_400_through_the_hook(self) -> None:
         # Through the hook LiteLLM calls: a refused shape becomes an
