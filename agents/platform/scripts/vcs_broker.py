@@ -428,6 +428,10 @@ ROLE_CONTEXT = "context"
 ROLE_PROJECT = "project"
 ROLE_UNREGISTERED = "unregistered"
 
+# The roles that `_practice_rules` holds its `snapshot` read to. The
+# dispatcher holds the verbs that it serves to the managed list.
+MANAGED_READ_ROLES = frozenset({ROLE_MANAGED})
+
 # An empty `credential.helper` in the per-invocation config layer clears every
 # helper git read before it, the URL-scoped ones of the global file included.
 # `snapshot` puts it on every clone that must not ride the ambient write
@@ -2141,9 +2145,10 @@ class VcsBroker:
         literal repository-relative paths. `maxBytes` is the caller's own
         unpack bound (`_snapshot_max_bytes`).
 
-        With `held_to`, the set of repository roles that the dispatcher
-        admits the caller for, the role that is read here is held to that set
-        (`_snapshot_git`). A read outside the host table presents no
+        With `held_to`, a set of repository roles, the role that is read here
+        is held to that set (`_snapshot_git`). The dispatcher hands the roles
+        that it admits the caller for, and `_practice_rules` hands
+        `MANAGED_READ_ROLES`. A read outside the host table presents no
         credential, as an unregistered repository does: a set that holds the
         unregistered role serves it, and each other set refuses it as a
         repository that is not managed.
@@ -6957,7 +6962,8 @@ class VcsBroker:
         when the branch has none, refused for anything but one regular file."""
         try:
             snap = self.snapshot(
-                {"repository": payload.get("repository"), "ref": target or None, "paths": [automation_rules.RULES_FILE]}
+                {"repository": payload.get("repository"), "ref": target or None, "paths": [automation_rules.RULES_FILE]},
+                held_to=MANAGED_READ_ROLES,
             )
         except WorkspaceError as exc:
             if exc.fields.get("code") == "PATH_NOT_FOUND":

@@ -35,6 +35,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+import automation_rules
 import automerge_eligibility
 import providers
 import repo_ref
@@ -5418,6 +5419,68 @@ class SnapshotTest(unittest.TestCase):
             (exc.status, exc.fields.get("code"), str(exc)),
         )
         self.assertEqual(([], [], []), (self.refreshed, forge.read_ensured, self.calls))
+
+    # -- the read of the practice rules ---------------------------------------
+
+    RULES_TEXT = "version: 1\nautomerge:\n  allow:\n    - fix: no-pdb\n      environments: [dev]\n"
+
+    def practice_rules(self, broker, repository) -> tuple:
+        """The status and the error of what `_practice_rules` gives for main."""
+        rules = broker._practice_rules({"repository": repository}, "main")
+        return rules.status, rules.error
+
+    def test_the_practice_rules_read_a_managed_repository_on_the_managed_credential(self):
+        # `_practice_rules` hands `snapshot` the set that holds only the
+        # managed role. A managed repository is read on the managed
+        # credential, and the read-only credential is not made current.
+        self.commit_in(self.seed, automation_rules.RULES_FILE, self.RULES_TEXT, "rules")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        forge = ContextReadingForge(self.forges, self.refreshed, read_config=(("http.extraheader", "x"),))
+        forge.credential.config = (("credential.helper", "!managed"),)
+        broker = self.make_broker(forge, repository_role=lambda forge, repo: "managed")
+        self.assertEqual((automation_rules.LOADED, ""), self.practice_rules(broker, self.REPOSITORY))
+        self.assertEqual((["acme/infra"], []), (self.refreshed, forge.read_ensured))
+        self.assertEqual({(("credential.helper", "!managed"),)}, self.configs())
+
+    def test_the_practice_rules_read_no_repository_outside_the_managed_role(self):
+        # The set of the read holds only the managed role. For each other
+        # role, for lists that cannot be read, with no role reader and for a
+        # name outside the host table, `snapshot` answers one of its two
+        # refusals, and `_practice_rules` gives its result for a file that is
+        # not read. No credential is made current and no git command runs.
+        def unreadable(forge, repo):
+            raise RuntimeError("kubectl exited 1")
+
+        not_managed = str(vcs_broker._repository_not_managed())
+        lists_unavailable = str(vcs_broker._repository_lists_unavailable())
+        url = (self.forges / "acme/infra").as_uri()
+        cases = (
+            ("a project repository", {"repository_role": lambda forge, repo: "project"}, not_managed),
+            ("a context repository", {"repository_role": lambda forge, repo: "context"}, not_managed),
+            ("an unregistered repository", {"repository_role": lambda forge, repo: "unregistered"}, not_managed),
+            ("lists that cannot be read", {"repository_role": unreadable}, lists_unavailable),
+            ("no role reader", {}, not_managed),
+            (
+                "a name outside the host table",
+                {
+                    "repository_role": lambda forge, repo: "managed",
+                    "bare_name_fallback": lambda repository, forges: ("elsewhere", "acme/infra", url),
+                },
+                not_managed,
+            ),
+        )
+        for case, wiring, why in cases:
+            with self.subTest(case=case):
+                self.calls.clear()
+                self.refreshed.clear()
+                forge = ContextReadingForge(self.forges, self.refreshed, read_config=(("http.extraheader", "x"),))
+                forge.credential.config = (("credential.helper", "!managed"),)
+                broker = self.make_broker(forge, **wiring)
+                repository = "acme/infra" if "bare_name_fallback" in wiring else self.REPOSITORY
+                with self.assertNoLogs(vcs_broker.LOGGER, level="WARNING"):
+                    rules = self.practice_rules(broker, repository)
+                self.assertEqual((automation_rules.INVALID, f"not read ({why})"), rules)
+                self.assertEqual(([], [], []), (self.refreshed, forge.read_ensured, self.calls))
 
     def test_a_fallback_name_is_cloned_from_its_url_with_no_credential(self):
         url = (self.forges / "acme/infra").as_uri()
