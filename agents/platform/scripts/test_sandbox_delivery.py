@@ -154,6 +154,7 @@ def forwarded_paths() -> dict[str, str]:
         import forge
         import gke_cluster_reads
         import resolver
+        import self_update_worker
     finally:
         sys.path.pop(0)
 
@@ -161,6 +162,7 @@ def forwarded_paths() -> dict[str, str]:
         "forge": forge.SANDBOX_FORGE,
         "gke_cluster_reads": gke_cluster_reads.SANDBOX_GKE_READS,
         "resolver": resolver.SANDBOX_RESOLVER,
+        "self_update_worker": self_update_worker.SANDBOX_SELF_UPDATE_WORKER,
     }
 
 
