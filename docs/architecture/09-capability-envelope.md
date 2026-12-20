@@ -515,6 +515,30 @@ re-marshal, and checks them against each listed key.
 A verifier from before signatures decodes the stored value with `json.Unmarshal`, which ignores the
 member, and resolves the same entry.
 
+**The signed-since gate.** Above a recorded sequence of the `cap` bucket, the verifier refuses an
+entry with no signature: "the entry is unsigned and was written after the bucket's signed-since
+sequence", with an `ALERT verifier_cap_unsigned_above_gate` log line. At or below it an unsigned
+entry is accepted, and ages out with the bucket. The verifier reads the gate from a file, the path
+in `A2A_CAP_GATE_FILE`, and re-reads it every 30 seconds, so a change reaches it without a restart.
+The file is either a gate, `{"bucketCreated": "<the bucket's created time>", "sequence": N, "gatewayTemplate": "..."}`,
+or a drop, `{"dropped": true, "reason": "..."}`.
+
+- With no file ever read, there is no gate, as before. A verifier started while the file is missing
+  starts with none.
+- Once it has read a valid file, it keeps what it read when the file goes missing, empty or
+  unreadable, and alerts on each re-read (`ALERT verifier_cap_gate_unreadable`). Only a valid file
+  changes the gate. A drop is an explicit record, never a missing file.
+- A gate holds only while its `bucketCreated` equals the created time the bucket's config check last
+  read, so a recreated bucket voids it at once.
+
+The verifier logs each change of the gate in force (set, moved, dropped with its reason, or voided)
+and serves it on its status port's `/metrics`: `kubeagents_a2a_verifier_cap_gate_sequence` (0 when
+none holds), `kubeagents_a2a_verifier_cap_gate_changed_timestamp_seconds` and
+`kubeagents_a2a_verifier_cap_gate_file_missing`. The gateway serves
+`kubeagents_a2a_gateway_cap_entries_signed`: 1 when it has the signing seed, so every mint is signed
+or fails, and 0 when its mints are unsigned. No operator records a gate yet; the operator half comes
+in a later release, and records one only while every gateway replica reports 1.
+
 The verifier takes at most two keys, so a rotation can overlap the current key with the one it
 replaces. The operator lists a second key when the Secret holds one in its previous or next slot
 (`cap-signing-previous-public`, `cap-signing-next-public`), in the order previous, current, next.
