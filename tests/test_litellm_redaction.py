@@ -910,9 +910,11 @@ class TestCallback(unittest.TestCase):
     _KEY_RUN = "AIzaSy" + "C" * 33
 
     def _signature(self) -> str:
-        enc = base64.b64encode(bytes(range(60))).decode()
+        # Every byte value, so the encoding has + and / for the URL-safe case.
+        enc = base64.b64encode(bytes(range(255))).decode()
         sig = enc[:40] + self._KEY_RUN + enc[40:] + "A"
         self.assertEqual(len(sig) % 4, 0)
+        self.assertTrue("+" in sig and "/" in sig)
         return sig
 
     def _extra_call(self, value) -> dict:
@@ -979,7 +981,11 @@ class TestCallback(unittest.TestCase):
         sig = self._signature()
         self.assertTrue(shaped(sig))
         self.assertTrue(shaped(sig.replace("+", "-").replace("/", "_")), "URL-safe alphabet")
-        self.assertTrue(shaped(base64.b64encode(b"x" * 20).decode()), "with padding")
+        self.assertTrue(shaped(base64.b64encode(b"x" * 101).decode()), "with padding")
+        unpadded = base64.b64encode(b"x" * 101).decode().rstrip("=")
+        self.assertEqual(len(unpadded) % 4, 3)
+        self.assertTrue(shaped(unpadded), "without padding")
+        self.assertFalse(shaped("ghp_" + "A" * 36), "a bare token is under the floor")
         self.assertTrue(shaped("A" * self.module.THOUGHT_SIGNATURE_MIN_CHARS))
         self.assertFalse(shaped("A" * (self.module.THOUGHT_SIGNATURE_MIN_CHARS - 1)), "too short")
         self.assertTrue(shaped("A" * self.module.THOUGHT_SIGNATURE_MAX_CHARS))

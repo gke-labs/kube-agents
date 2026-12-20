@@ -43,7 +43,8 @@ content the provider checks byte for byte (a Responses reasoning item's
 `encrypted_content`, and in the assistant's turn a web search result's
 `encrypted_content`, `reasoning_details` data and signature, the
 `thought_signature` LiteLLM carries on the message and its tool calls, and the
-one a client replays on a tool call under `extra_content.google`); and,
+one a client replays on a tool call under `extra_content.google` when it is
+shaped as a signature); and,
 anywhere a part may
 carry one, a binary payload of a listed binary media type (images, PDF,
 audio, video) that decodes as base64 and starts the way that media does; a
@@ -174,7 +175,9 @@ EXTRA_CONTENT_GOOGLE_KEY = "google"
 # (standard or URL-safe alphabet, padding optional) that decodes, within the
 # bounds a provider signature has. Anything else at that path, free text or a
 # JSON document, gets the text rules like any other value.
-THOUGHT_SIGNATURE_MIN_CHARS = 16
+# A signature runs to hundreds of characters at least; the floor keeps a bare
+# key or token, almost always shorter, from passing as one.
+THOUGHT_SIGNATURE_MIN_CHARS = 128
 THOUGHT_SIGNATURE_MAX_CHARS = 1 << 20
 TOOL_CALLS_KEY = "tool_calls"
 RESPONSES_INPUT_KEY = "input"
