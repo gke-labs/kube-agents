@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 
+	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -31,12 +32,14 @@ import (
 var hermesCronProfilesSince = ""
 
 // hermesCronMigratedSince is the first release whose operator fires a
-// migrated schedule (#9880's fire path). A yielded migrated job is marked,
-// so a rollback keeps it off, only when that release and the profile reader
-// both precede this one: a rollback target then fires the schedule and
-// honours the mark. Earlier releases hold a migrated schedule without firing
-// it, so a mark would leave the job running nowhere; it yields in-process
-// only. "" until known: nothing migrated is marked.
+// migrated schedule (#9880's fire path, and the gateway's `migrated` origin
+// with it). A migrated job yields at all only when that release is strictly
+// before this one (hermesCronMigratedFiringSettled): during the upgrade into
+// it, gateway pods still on the previous image refuse every migrated run
+// while the schedule already reads Accepted, so a yielded job would run
+// nowhere. It is marked, so a rollback keeps it off, under the same rule
+// with the profile reader and the marker also before this release.
+// "" until known: nothing migrated yields.
 var hermesCronMigratedSince = ""
 
 // hermesCronTimeZoneSince is the first release whose operator fires a
@@ -91,7 +94,8 @@ type hermesCronMigrated struct {
 	// yielded is how many jobs yield, across profiles.
 	yielded int
 	// running is how many distinct migrated jobs keep running on Hermes cron:
-	// untrusted, waiting for adoption, not firing, or past a bound.
+	// untrusted, waiting for adoption, not firing, past a bound, or held back
+	// by the caller (clear).
 	running int
 	// overBound is how many firing jobs were left off the list because it
 	// would pass the reader's bounds, and fireProfiles how many profiles
@@ -106,6 +110,12 @@ type hermesCronMigrated struct {
 	untrusted bool
 	// total is how many distinct migrated jobs there are.
 	total int
+	// fireUnsettled is whether the release that first fires migrated
+	// schedules isn't yet before this one, so nothing migrated yields.
+	fireUnsettled bool
+	// gatewayMixed is why not every A2A gateway pod runs the rendered gateway
+	// image (hermesCronGatewayImagesSettled), "" when they all do.
+	gatewayMixed string
 	// runClaimsOff is whether run claims aren't on (runClaimsDecide), so
 	// nothing migrated yields: the switch requires them, and their check is
 	// also what verifies the gateway is the operator's own, where an older
@@ -131,11 +141,13 @@ func hermesCronScheduleFires(sched *agentv1alpha1.AgentSchedule) bool {
 }
 
 // hermesCronMigratedJobs reads the migrated schedules among schedules. A job
-// yields only when a schedule carrying its marks is trusted (policyTrue, the
-// ProvenancePolicy condition this pass, and created under policy, by
+// is listed only when a schedule carrying its marks is trusted (policyTrue,
+// the ProvenancePolicy condition this pass, and created under policy, by
 // migratedUnder), doesn't wait for adoption (migratedWaitsForAdoption, keyed
-// on the import's annotations, never on spec.suspend), and fires. Every
-// other migrated job keeps running on Hermes cron.
+// on the import's annotations, never on spec.suspend), and fires. The caller
+// narrows further (the reader's and the fire path's releases, run claims,
+// the image, Off in effect), clearing the list when any fails. Every other
+// migrated job keeps running on Hermes cron.
 func hermesCronMigratedJobs(schedules map[string]*agentv1alpha1.AgentSchedule, policyTrue bool, policy provenancePolicyInForce) hermesCronMigrated {
 	names := make([]string, 0, len(schedules))
 	for name, s := range schedules {
@@ -231,6 +243,16 @@ func hermesCronMigratedJobs(schedules map[string]*agentv1alpha1.AgentSchedule, p
 	return out
 }
 
+// hermesCronMigratedFiringSettled is whether migrated schedules fired in the
+// release before this one too (hermesCronMigratedSince strictly before it),
+// so a gateway pod a one-release upgrade leaves running takes their runs. It
+// reads releases, not pods: a gateway pinned by the run-claims annotation
+// is outside it.
+func hermesCronMigratedFiringSettled() bool {
+	major, minor, _, ok := hermesCronRelease(hermesCronThisRelease())
+	return ok && hermesCronLiveInReleaseBefore(hermesCronMigratedSince, major, minor)
+}
+
 // hermesCronProfilesWritable is whether this release may render the yield
 // list's profiles map: hermesCronProfilesSince, the release whose agent image
 // reads it, is strictly before this one. In the reader's own release an agent
@@ -319,8 +341,9 @@ func (r *PlatformAgentReconciler) hermesCronProvenancePolicy(ctx context.Context
 // hermesCronMigratedClause is what the HermesCron condition adds about
 // migrated jobs, "" when there are none: how many yield, which wait for
 // adoption because their Hermes time zone isn't UTC (the import's own reason
-// text), and why none yield when that is the provenance policy or the agent
-// image's reader.
+// text), and why none yield when that is run claims, the provenance policy,
+// the agent image's reader, an A2A gateway pod on another image, or the fire
+// path's release.
 func hermesCronMigratedClause(m hermesCronMigrated, profilesWritable, listRead bool) string {
 	if m.total == 0 {
 		return ""
@@ -347,6 +370,10 @@ func hermesCronMigratedClause(m hermesCronMigrated, profilesWritable, listRead b
 		out += "; migrated jobs run on Hermes cron alone while the AgentSchedule provenance policy isn't in place or can't be read (their AgentSchedules don't fire until it is)"
 	case !profilesWritable:
 		out += "; migrated jobs run on Hermes cron alone: this release's agent image doesn't take a profile's yield list"
+	case m.gatewayMixed != "":
+		out += "; migrated jobs run on Hermes cron alone until every A2A gateway pod runs this release's gateway image (" + m.gatewayMixed + ")"
+	case m.fireUnsettled:
+		out += "; migrated jobs run on Hermes cron alone while this release can't confirm every gateway pod takes migrated runs (that needs the release that first fires migrated schedules to be before this one)"
 	}
 	return out
 }
@@ -394,4 +421,32 @@ func migratedSchedulePredicate() predicate.Funcs {
 		DeleteFunc:  func(e event.DeleteEvent) bool { return migratedScheduleEventMatters(nil, e.Object) },
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
+}
+
+// hermesCronGatewayImagesSettled is whether every A2A gateway pod runs the
+// gateway image this operator renders, so each takes migrated runs: during
+// an upgrade that skipped a release, pods from before the fire path refuse
+// them while the schedules already read Accepted. It keys on images, not on
+// a finished rollout, so a config-only rollout of the same image keeps
+// yields. A pod list that fails reads as not settled (nothing migrated
+// yields), with why.
+func (r *PlatformAgentReconciler) hermesCronGatewayImagesSettled(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (bool, string) {
+	var pods corev1.PodList
+	if err := r.podReader().List(ctx, &pods, client.InNamespace(agent.Namespace), client.MatchingLabels{"app": a2aGatewayName(agent)}); err != nil {
+		return false, "the A2A gateway's pods can't be listed: " + err.Error()
+	}
+	want := a2aGatewayImage()
+	for i := range pods.Items {
+		// A pod that has finished (Failed, or Succeeded) runs nothing and
+		// takes no run, so a leftover one doesn't hold yields back forever.
+		if phase := pods.Items[i].Status.Phase; phase == corev1.PodFailed || phase == corev1.PodSucceeded {
+			continue
+		}
+		for _, c := range pods.Items[i].Spec.Containers {
+			if c.Name == a2aGatewayContainerName && c.Image != want {
+				return false, "A2A gateway pod " + pods.Items[i].Name + " runs " + c.Image + ", not " + want
+			}
+		}
+	}
+	return true, ""
 }

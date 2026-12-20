@@ -1,10 +1,12 @@
-"""Seam: the broker's kept listing of open proposals, and the two scripts that read it.
+"""Seam: the broker's kept listing of open proposals, and the scripts that read it.
 
 `proposal_listing.ProposalListing.read()` writes the answer of the
-`proposal-listing` verb. Two readers in other processes take it apart by field
+`proposal-listing` verb. Three readers in other processes take it apart by field
 names and a time format they declare for themselves: the session server's
-incident pull request count (`_open_triage_pull_request_branches`) and the
-watcher's `listing_none` sweep (`github_scan_gate.sweep_listing_none`). Each
+incident pull request count (`_open_triage_pull_request_branches`), the
+watcher's `listing_none` sweep (`github_scan_gate.sweep_listing_none`) and the
+watcher's pull request sweep (`github_scan_gate.sweep_pr_comments`), which asks
+only the repositories the listing shows an open proposal of the install's in. Each
 has unit tests over a fixture written by hand, so a field renamed or a stamp
 reformatted on the broker's side leaves every unit suite green while each
 count comes back unknown and every automatic incident pull request is held.
@@ -226,6 +228,20 @@ class ProposalListingReadersSeam(unittest.TestCase):
     def count(self):
         return session_kv_server._open_triage_pull_request_branches(HOP_TIMEOUT_SECONDS)
 
+    def asked_by_the_pull_request_sweep(self):
+        """The managed repositories the watcher's pull request sweep asks the forge about, with the listing on."""
+        provider = mock.Mock()
+        provider.viewer_login.return_value = INSTALL
+        provider.list_open_prs.return_value = []
+        provider.truncations.return_value = []
+        names = [key.partition(":")[2] for key in self.managed]
+        with mock.patch("gitops_workspace.get_managed_repos", return_value=names), \
+             mock.patch.object(forge, "provider_for", return_value=provider), \
+             mock.patch.dict(os.environ, {gate.PR_LISTING_ENV: "on"}):
+            result = gate.sweep_pr_comments()
+        self.assertEqual(([], []), (result.cards, result.warnings))
+        return [call.args[0] for call in provider.list_open_prs.call_args_list]
+
     def sweep(self):
         return gate.sweep_listing_none(now=datetime.fromtimestamp(self.clock.now, timezone.utc)).warnings
 
@@ -243,6 +259,30 @@ class ProposalListingReadersSeam(unittest.TestCase):
             [("proposal-listing", {vcs_broker.PROPOSAL_LISTING_MAX_AGE_FIELD: session_kv_server.TRIAGE_PR_LISTING_MAX_AGE_S})],
             self.payloads,
         )
+
+    # -- the watcher's pull request sweep --
+
+    def test_the_pull_request_sweep_asks_only_the_repository_a_real_listing_shows_an_agent_proposal_in(self):
+        # Before the first refresh nothing is listed, and the sweep asks every repository.
+        self.assertEqual([f"{HOST}/acme/{name}" for name in NAMES], self.asked_by_the_pull_request_sweep())
+        self.refresh()
+        self.payloads.clear()
+        self.assertEqual([f"{HOST}/acme/a"], self.asked_by_the_pull_request_sweep())
+        # The age the sweep sends is one the broker reads as an age.
+        self.assertEqual(
+            [("proposal-listing", {vcs_broker.PROPOSAL_LISTING_MAX_AGE_FIELD: gate.PR_LISTING_MAX_AGE_S})],
+            self.payloads,
+        )
+        # A listing older than the sweep accepts is not one it goes by.
+        self.clock.now += gate.PR_LISTING_MAX_AGE_S + 1
+        self.assertEqual([f"{HOST}/acme/{name}" for name in NAMES], self.asked_by_the_pull_request_sweep())
+
+    def test_the_pull_request_sweep_does_not_take_a_fork_s_or_a_person_s_proposal_in_a_real_listing(self):
+        self.forge.proposals["acme/a"] = [_proposal(11, "feat/human-work")]
+        self.forge.proposals["acme/b"] = [_proposal(12, INCIDENT_BRANCH, repo="stranger/b")]
+        self.forge.proposals["acme/c"] = [_proposal(13, INCIDENT_BRANCH, repo="acme/c")]
+        self.refresh()
+        self.assertEqual([f"{HOST}/acme/c"], self.asked_by_the_pull_request_sweep())
 
     def test_the_count_takes_a_repository_answered_none_and_refuses_one_answered_unknown(self):
         # Seven managed repositories: three may answer `none`.

@@ -7632,7 +7632,9 @@ func networkPolicyStatusUnchanged(status agentv1alpha1.NetworkPolicyStatus, prof
 // revision (replaceStuckA2ANATSPod), and one Get of the bus pod per reconcile
 // on a one-server bus with no migration in flight (noteA2ABusSingleServer), and
 // one list of the gateway's pods a minute while spec.schedules.hermesCron is in
-// effect (scrapeHermesCronGauge, cached per agent). Each is namespace-scoped and label-selected
+// effect (scrapeHermesCronGauge, cached per agent), and one list of the A2A
+// gateway's pods per reconcile while a migrated Hermes cron job would yield
+// (hermesCronGatewayImagesSettled). Each is namespace-scoped and label-selected
 // server-side, and controller-runtime leaves client-side rate limiting off
 // (cfg.QPS = -1, API Priority and Fairness instead), so they queue behind
 // nothing of the operator's own.
