@@ -1365,7 +1365,10 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(list(self.workflow["jobs"]), ["scan"], "a second job can get a file only through an artifact")
 
     def test_only_a_recorded_run_sends_alerts(self):
-        recorded = ("Send the Critical and High findings to code scanning",)
+        recorded = (
+            "Send the Critical and High findings to code scanning",
+            "File CVE remediation and OpenVEX issues",
+        )
         for name, step in self.steps.items():
             self.assertEqual("steps.images.outputs.record == 'true'" in step.get("if", ""), name in recorded, name)
         script = self.steps["List the images of the release"]["run"]
@@ -1407,7 +1410,10 @@ class WorkflowTest(unittest.TestCase):
         for name, step in self.steps.items():
             self.assertNotIn("actions/cache", step.get("uses", ""), name)
         self.assertEqual(self.workflow["permissions"], {"contents": "read"})
-        self.assertEqual(self.workflow["jobs"]["scan"]["permissions"], {"contents": "read", "security-events": "write"})
+        self.assertEqual(
+            self.workflow["jobs"]["scan"]["permissions"],
+            {"contents": "read", "security-events": "write", "issues": "write"},
+        )
         # The script names the workflow file in the address of the list of runs.
         self.assertEqual(image_scan.SCAN_WORKFLOW, WORKFLOW.name)
 

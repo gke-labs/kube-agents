@@ -30,7 +30,9 @@ name: Image Vulnerability Scan
 #   `image-license-lists`, with each value of `PUBLIC_OUTPUT`: the license of a
 #   package in a public image is not a finding about a weakness. Licenses go to
 #   no code scanning analysis and no baseline; the header of the script says
-#   why.
+#   why;
+# - when enabled, deduplicated GitHub issues for Critical/High findings (see
+#   below; off by default).
 #
 # One job scans each image in turn (some minutes in total). Two jobs can pass
 # a file only as an artifact, and each person can download an artifact of a
@@ -53,13 +55,36 @@ name: Image Vulnerability Scan
 # release workflow. That run uses the workflow file and the script of the
 # tagged commit, and scans the release that was published. The daily run reads
 # the vulnerability data of that day for the newest release.
+#
+# When enabled, the workflow also runs `scripts/image_scan_issues.py` inside the
+# same `scan` job against the full Trivy JSON in `${RUNNER_TEMP}/image-scan/scan/`
+# (never uploading raw scan results as an artifact) to open or update deduplicated
+# issues for fixable Critical/High CVEs (`ci:cve-remediation`) and unfixed
+# Critical/High CVEs on first-party images missing from
+# `scripts/release/openvex_statements.json` (`ci:cve-vex`). Nothing writes until a
+# maintainer enables it: a `workflow_dispatch` run with `remediation_issues` set
+# to `dry-run` prints planned actions and issue bodies without writing; `write`
+# writes on the newest release and default branch; and `schedule` / `release` runs
+# write only on the newest release while repository variable
+# `IMAGE_SCAN_REMEDIATION_ISSUES` is `on`. Pull request runs and patches of older
+# release lines never run this step.
 
 on:
   schedule:
     - cron: "23 8 * * *" # Daily, after release-scheduler.yml's 06:17 tick
   release:
     types: [published]
+  #checkov:skip=CKV_GHA_7:One choice input selecting off, dry-run, or write; passed through env to a shell case and never interpolated into a shell line
   workflow_dispatch:
+    inputs:
+      remediation_issues:
+        description: File or update CVE remediation and OpenVEX issues. `dry-run` prints planned actions without writing; `write` creates or updates issues
+        type: choice
+        options:
+          - "off"
+          - dry-run
+          - write
+        default: "off"
   # A change to the scan runs the scan, so that it is not first tried on `main`.
   # A pull request run sends nothing to code scanning and reads no baseline.
   pull_request:
@@ -95,7 +120,11 @@ env:
   # `new-count` the reduced files and the baseline file of a run hold a
   # SHA-256 of each finding in place of its id; the SHA-256 has no key, so a
   # person who runs the same scan can turn it back into the image, the id and
-  # the package.
+  # the package. `PUBLIC_OUTPUT` does not restrict the optional remediation-issue
+  # step when enabled: `write` creates public GitHub issues naming CVE IDs,
+  # packages, versions and images; `dry-run` prints full issue bodies to the
+  # public workflow log; and the job summary names affected Dockerfile tool pins
+  # (`helm`, `yq`, `gh`) when a fixable Critical/High finding hits them.
   # After a change of the value, delete the `image-scan-results` artifacts of
   # the earlier runs.
   PUBLIC_OUTPUT: new-count
@@ -125,6 +154,8 @@ jobs:
       contents: read
       # For the upload to code scanning, and for the read of the baseline.
       security-events: write
+      # For filing and updating CVE remediation and OpenVEX issues (never used on pull_request).
+      issues: write
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -266,6 +297,47 @@ jobs:
             --public-output "${PUBLIC_OUTPUT}" \
             --baseline "${RUNNER_TEMP}/image-scan/baseline.json" \
             --summary "${GITHUB_STEP_SUMMARY}"
+
+      # Reads the full Trivy JSON in runner temp inside this same job so raw
+      # results are never uploaded as a public artifact. Never runs on pull_request;
+      # writes also require `record == 'true'` (newest release, default branch) so
+      # patches of older release lines stay report-only.
+      - name: File CVE remediation and OpenVEX issues
+        if: >-
+          steps.images.outputs.ok == 'true' &&
+          github.event_name != 'pull_request' &&
+          ((github.event_name == 'workflow_dispatch' && inputs.remediation_issues == 'dry-run') ||
+            (steps.images.outputs.record == 'true' &&
+              ((github.event_name == 'workflow_dispatch' && inputs.remediation_issues == 'write') ||
+                (github.event_name != 'workflow_dispatch' && vars.IMAGE_SCAN_REMEDIATION_ISSUES == 'on'))))
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.remediation_issues || '' }}
+          RELEASE: ${{ steps.images.outputs.release }}
+        run: |
+          set -uo pipefail
+          set -- --work "${RUNNER_TEMP}/image-scan" \
+            --openvex scripts/release/openvex_statements.json \
+            --inventory "${RUNNER_TEMP}/image-scan/images.json" \
+            --release "${RELEASE}" \
+            --assignee kube-agents-robot \
+            --summary "${GITHUB_STEP_SUMMARY}"
+          case "${EVENT_NAME}:${INPUT_MODE}" in
+            workflow_dispatch:dry-run)
+              set -- "$@" --dry-run
+              ;;
+            workflow_dispatch:write | schedule: | release:)
+              ;;
+            *)
+              exit 0
+              ;;
+          esac
+          if ! python3 scripts/image_scan_issues.py "$@"; then
+            echo "::warning title=Image vulnerability scan::CVE remediation issue filing did not finish cleanly; see this step log."
+          fi
+          exit 0
 
       # Only with the two values of PUBLIC_OUTPUT that name findings: this
       # artifact names each finding of each image.

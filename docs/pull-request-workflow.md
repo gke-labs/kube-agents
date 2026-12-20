@@ -530,7 +530,14 @@ release that ships it. A scheduled run compares with the last scheduled or manua
 its result to code scanning: a Critical or High finding is new when that run had the image and not the
 finding. A run for a release compares with that same result, and the runs on `main` do not compare with the
 result of a run for a release. A run of a pull request reads no earlier result, so it reports no finding as
-new. The header of `image-scan.yml` says what a run reports and where.
+new. When enabled, [`scripts/image_scan_issues.py`](../scripts/image_scan_issues.py) runs inside the
+same `scan` job against the full Trivy JSON (without uploading it) to open or update deduplicated
+remediation (`ci:cve-remediation`, assigned to `kube-agents-robot`) and first-party OpenVEX
+(`ci:cve-vex`, unassigned) issues, capped at 10 new issues per run. Nothing writes until a
+maintainer dispatches with `remediation_issues` set to `write` (`dry-run` prints planned actions and
+issue bodies without writing) or sets repository variable `IMAGE_SCAN_REMEDIATION_ISSUES` to `on`;
+writes run only on the newest release and default branch, and pull request runs never run this step.
+The header of `image-scan.yml` says what a run reports and where.
 
 **Terraform module tests.** If you change a module or composition under `terraform/`, run
 `make terraform-test`. It runs the `terraform test` suite of each directory under
