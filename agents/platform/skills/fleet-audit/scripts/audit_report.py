@@ -2562,6 +2562,11 @@ RUN_RECORD_STARTED_KEY = "started_at"
 # cleared finding of it `manual`: a PodDisruptionBudget is fully determined by
 # the workload's selector (obtainability SOP §3.3), which the collector reads.
 GENERATED_FIX_CHECK = "no-pdb"
+# The Kubernetes kind and target key for the PodDisruptionBudget a `no-pdb`
+# remediation writes; extracted from the staged snapshot so post-merge
+# observation and re-check require the fix's own budget.
+PDB_RESOURCE_KIND = "PodDisruptionBudget"
+REMEDIATION_BUDGET_KEY = "budget"
 # The extension of the new file `finish` writes beside the workload's
 # declaration; its name is the recipe's (`fix_recipes/no-pdb/fix.py`).
 GENERATED_PDB_EXTENSION = ".yaml"
@@ -16092,17 +16097,56 @@ def _select_pr_by_head(prs: list[dict], branch: str, alternate: str | None = Non
     return None
 
 
-def remediation_target(group: list[dict]) -> dict | None:
+def _remediation_budget(finding: dict, snapshot: dict[str, bytes] | None) -> str:
+    """`metadata.name` of the single PodDisruptionBudget the finding's staged YAML writes, else ""."""
+    if not snapshot:
+        return ""
+    try:
+        import yaml  # noqa: PLC0415 -- optional; absence leaves budget empty
+    except ImportError:
+        return ""
+    finding_ns = str(finding.get("namespace") or "").strip()
+    names: set[str] = set()
+    for path in sorted(_finding_paths(finding)):
+        raw = snapshot.get(path)
+        if not isinstance(raw, bytes):
+            continue
+        try:
+            docs = list(yaml.safe_load_all(raw.decode("utf-8", errors="replace")))
+        except Exception:  # noqa: BLE001 -- malformed or non-YAML file leaves budget empty
+            continue
+        for doc in docs:
+            if not isinstance(doc, dict) or doc.get("kind") != PDB_RESOURCE_KIND:
+                continue
+            meta = doc.get("metadata")
+            if not isinstance(meta, dict):
+                continue
+            doc_ns = str(meta.get("namespace") or "").strip()
+            if finding_ns and doc_ns and doc_ns != finding_ns:
+                continue
+            name = meta.get("name")
+            if isinstance(name, str) and name.strip():
+                names.add(name.strip())
+    return next(iter(names)) if len(names) == 1 else ""
+
+
+def remediation_target(group: list[dict], snapshot: dict[str, bytes] | None = None) -> dict | None:
     """The finding a group fixes, for the post-merge check, else None.
 
     Only a group of one GENERATED_FIX_CHECK finding: the check re-checks one
-    workload, so a group fixing several is not followed.
+    workload, so a group fixing several is not followed. When `snapshot` holds
+    the fix's PodDisruptionBudget YAML, includes its `metadata.name` as
+    `budget`.
     """
     if len(group) != 1 or str(group[0].get("check", "")) != GENERATED_FIX_CHECK:
         return None
     finding = group[0]
-    return {key: str(finding.get(field) or "") for key, field in
-            (("finding_id", "id"), ("cluster", "cluster"), ("namespace", "namespace"), ("object", "object"))}
+    target = {key: str(finding.get(field) or "") for key, field in
+              (("finding_id", "id"), ("cluster", "cluster"), ("namespace", "namespace"), ("object", "object"))}
+    budget = _remediation_budget(finding, snapshot)
+    if budget:
+        target[REMEDIATION_BUDGET_KEY] = budget
+    return target
 
 
 def remediation_pr_title(audit_id: str, group: list[dict]) -> str:
@@ -19098,7 +19142,7 @@ def open_remediation_pr(
                 "proposal-create",
                 repo,
                 {"source": branch, "target": base, "title": title, "body": body},
-                target=remediation_target(group),
+                target=remediation_target(group, snapshot),
             ).get("proposal") or {}
         except ForgeError:
             # The forge refuses a second pull request from one branch. One is

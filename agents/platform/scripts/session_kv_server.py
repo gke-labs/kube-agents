@@ -104,6 +104,7 @@ PROPOSAL_OPENED_AT_MAX_CHARS = 64
 # pr_opened plugin read the kinds from fix_recipes/registry.py.
 POST_MERGE_KINDS = tuple(sorted(fix_recipes_registry.kinds()))
 POST_MERGE_RISK_PENDING_KIND = "risk:pending"
+POST_MERGE_BUDGET_FIELD = "budget"
 POST_MERGE_FIELD_MAX_CHARS = 256
 # The upward compression walk `_session_origin` takes, as
 # deploy/docker/patches/kanban_event_routing.py `_compression_ancestors` takes it.
@@ -2346,7 +2347,8 @@ def init_db() -> None:
                     followup_detail TEXT,
                     changed_paths   TEXT,
                     risk_level      TEXT,
-                    reason_codes    TEXT
+                    reason_codes    TEXT,
+                    budget          TEXT
                 )
                 """
             )
@@ -2371,6 +2373,12 @@ def init_db() -> None:
             if "reason_codes" not in existing_pm_cols:
                 try:
                     conn.execute("ALTER TABLE post_merge_records ADD COLUMN reason_codes TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if POST_MERGE_BUDGET_FIELD not in existing_pm_cols:
+                try:
+                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN budget TEXT")
                 except sqlite3.OperationalError as exc:
                     if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
                         raise
@@ -10597,6 +10605,7 @@ def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
         location = ""
         namespace = ""
         environment = None
+        budget = ""
     else:
         kind = finding_id.split(".", 1)[0]
         if kind not in POST_MERGE_KINDS:
@@ -10612,6 +10621,7 @@ def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
         # NULL when not sent, so post_merge_environment.py can tell "not read
         # yet" from a cluster read and found unlabelled, which it stores as "".
         environment = _bounded_text(request_data, "environment") or None
+        budget = _bounded_text(request_data, POST_MERGE_BUDGET_FIELD)
     origin, platform = _origin_fields(request_data)
     opened_at = request_data.get("opened_at") or datetime.now(timezone.utc).isoformat()
     if not isinstance(opened_at, str) or len(opened_at) > PROPOSAL_OPENED_AT_MAX_CHARS:
@@ -10637,13 +10647,15 @@ def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
         _bounded_text(request_data, "thread_platform"),
         _bounded_text(request_data, "thread_chat_id"),
         _bounded_text(request_data, "thread_id"),
+        budget,
     )
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:
         with conn:
             cursor = conn.execute(
                 "INSERT OR IGNORE INTO post_merge_records (url, repo, number, kind, finding_id, project, location, "
                 "cluster, namespace, object, environment, origin, origin_platform, opened_at, task_id, "
-                "thread_platform, thread_chat_id, thread_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "thread_platform, thread_chat_id, thread_id, budget) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 row,
             )
     return {"recorded": cursor.rowcount > 0}

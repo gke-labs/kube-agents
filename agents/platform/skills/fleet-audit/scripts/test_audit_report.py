@@ -13691,9 +13691,48 @@ class TestOpenRemediationPr(HarnessTestCase):
     def test_remediation_target_only_for_one_no_pdb_finding(self):
         one = {"id": "no-pdb.c.ns.Deployment/x", "check": "no-pdb", "cluster": "c", "namespace": "ns", "object": "Deployment/x"}
         self.assertEqual(audit_report.remediation_target([one])["finding_id"], "no-pdb.c.ns.Deployment/x")
+        self.assertNotIn("budget", audit_report.remediation_target([one]))
         self.assertIsNone(audit_report.remediation_target([one, dict(one, id="no-pdb.c.ns.Deployment/y")]))
         self.assertIsNone(audit_report.remediation_target([dict(one, check="no-hpa")]))
         self.assertIsNone(audit_report.remediation_target([]))
+
+    def test_remediation_target_extracts_budget_from_snapshot(self):
+        one = {
+            "id": "no-pdb.c.ns.Deployment/x",
+            "check": "no-pdb",
+            "cluster": "c",
+            "namespace": "ns",
+            "object": "Deployment/x",
+            "remediation": {"kind": "manifest", "path": "apps/ns/x-pdb.yaml"},
+        }
+        pdb_yaml = (
+            b"apiVersion: policy/v1\n"
+            b"kind: PodDisruptionBudget\n"
+            b"metadata:\n"
+            b"  name: x-pdb\n"
+            b"  namespace: ns\n"
+        )
+        # Extracts matching PDB name and ignores other files in snapshot.
+        snapshot = {
+            "apps/ns/x-pdb.yaml": pdb_yaml,
+            "apps/ns/other-pdb.yaml": b"kind: PodDisruptionBudget\nmetadata:\n  name: other-pdb\n  namespace: ns\n",
+        }
+        self.assertEqual(audit_report.remediation_target([one], snapshot)["budget"], "x-pdb")
+        # Matches when PDB omits metadata.namespace (e.g. Kustomize sets namespace).
+        no_ns_pdb = b"apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: kustomize-pdb\n"
+        self.assertEqual(
+            audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": no_ns_pdb})["budget"],
+            "kustomize-pdb",
+        )
+        # Ignores PDB in a different namespace.
+        other_ns_pdb = b"kind: PodDisruptionBudget\nmetadata:\n  name: wrong-ns-pdb\n  namespace: other\n"
+        self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": other_ns_pdb}))
+        # Ignores non-PDB YAML.
+        deploy_yaml = b"apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: x\n  namespace: ns\n"
+        self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": deploy_yaml}))
+        # Leaves budget unset when multiple distinct PDBs appear in the same file.
+        two_pdbs = pdb_yaml + b"---\nkind: PodDisruptionBudget\nmetadata:\n  name: second-pdb\n  namespace: ns\n"
+        self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": two_pdbs}))
 
     def test_create_carries_all_four_labels(self):
         self.harness.replies = {"proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8")}
