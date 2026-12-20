@@ -18,7 +18,7 @@ Want to watch real cluster walkthroughs? See the six live [Web Console demos](/d
 
 Each scenario below follows one trigger to the chat messages, issues, and pull requests it produces. Names such as `shop`, `checkout`, `redis`, and `prod-east` are placeholders.
 
-## A safe change ships and is verified after merge
+## A reviewed change ships with opt-in post-merge verification
 
 A team ships more frequent updates to a multi-replica `checkout` Deployment on cluster `prod-east`, and the workload lacks a PodDisruptionBudget (`no-pdb`). Without one, nothing limits concurrent replica evictions during node drains, upgrades, or autoscaler scale-downs. This install keeps `KUBEAGENTS_WRITE_MODE` at its default (`propose`) and opts into post-merge verification by setting `KUBEAGENTS_POST_MERGE_CHECK=report` ([Autonomy pilot](/deploy/autonomy-pilot/)).
 
@@ -26,7 +26,7 @@ The Platform Agent opens a pull request in the GitOps repository under `clusters
 
 Nothing mutates `prod-east` directly. A platform engineer reviews the diff, merges the pull request, and lets Argo CD, Flux, or Config Sync reconcile it. With `KUBEAGENTS_POST_MERGE_CHECK=report` enabled, `kube-agents` verifies the reconciled `no-pdb` change against cluster health and re-runs the audit check before posting the result on the pull request.
 
-Separately, in an opt-in non-production (`dev` or `test`) [preview](/reference/preview-features/) pilot with `KUBEAGENTS_POST_MERGE_CHECK` enabled on GitHub or Gitea, a failed fix carrying `kube-agents:auto-merge` triggers a revert pull request. When `KUBEAGENTS_AUTOMERGE=on` and `.kube-agents/automation.yaml` exists on the base branch, it also opens a deny-rule step-down pull request for human merge. See [Autonomy pilot](/deploy/autonomy-pilot/) for scope and switches.
+Separately, the opt-in [preview](/reference/preview-features/) auto-merge pilot covers recipe-based `no-pdb` rules in any environment an allow rule names, or `max_risk` rules in `dev` or `test`. With `KUBEAGENTS_POST_MERGE_CHECK` enabled on GitHub or Gitea, a failed `no-pdb` or `clusters/<cluster>/` fix carrying `kube-agents:auto-merge` triggers a revert pull request. When `KUBEAGENTS_AUTOMERGE=on` and `.kube-agents/automation.yaml` exists on the base branch, it also opens a deny-rule step-down pull request for human merge. See [Autonomy pilot](/deploy/autonomy-pilot/) for scope and switches.
 
 ## A scheduled audit finds an exposed database
 

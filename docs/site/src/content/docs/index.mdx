@@ -1,11 +1,11 @@
 ---
 title: kube-agents
-description: An open-source GKE operations teammate in the gke-labs organization. Safe, verified GitOps change loops, proactive fleet audits, and fast triage.
+description: An open-source GKE operations teammate in the gke-labs organization. Read-only in your clusters, reviewed GitOps pull requests with opt-in post-merge verification, proactive fleet audits, and fast triage.
 template: splash
 tableOfContents: false
 hero:
   title: kube-agents
-  tagline: Safe, verified GKE production changes around the clock. Works alongside coding agents, delivers reviewed GitOps pull requests, and defaults to Gemini.
+  tagline: Read-only in your clusters, delivering reviewed GitOps changes around the clock with opt-in post-merge verification. Works alongside coding agents and defaults to Gemini.
   actions:
     - text: Quick start
       link: /install/quickstart-gke/
@@ -40,7 +40,7 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
   <div class="ka-grid-3">
     <div class="ka-card">
       <span class="ka-card-tag">A · Priority 1</span>
-      <h3>Ship safe production changes</h3>
+      <h3>Ship reviewed production changes</h3>
       <p>
         Coding agents accelerate code changes. kube-agents delivers routine GKE fixes
         as reviewed GitOps pull requests, checks upgrade readiness, and verifies merged
@@ -53,7 +53,8 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
       <p>
         Runs scheduled audits including security, reliability, capacity, and network
         checks plus weekly upgrade-patch readiness across every cluster. Daily automated
-        patching and broader production auto-merge remain on the roadmap.
+        patching, additional fix recipes, and risk-based auto-merge beyond dev/test
+        remain on the roadmap.
       </p>
     </div>
     <div class="ka-card">
@@ -169,8 +170,9 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
       <h3>Three autonomy levels</h3>
       <p>
         Run in <strong>Explain</strong> (read-only audits), <strong>Propose fixes</strong>
-        (reviewed GitOps PRs, default), or opt-in non-prod <strong>Auto-merge</strong>
-        gated by repository policy and post-merge checks.
+        (reviewed GitOps PRs, default), or opt-in <strong>Auto-merge</strong> (<code>no-pdb</code>
+        in any environment an allow rule names; <code>max_risk</code> in dev/test) gated by
+        repository policy, with opt-in post-merge verification.
       </p>
     </div>
   </div>
@@ -225,7 +227,7 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
       <div>
         <h3>Why kube-agents</h3>
         <p>
-          Safe production change loops alongside coding agents, proactive fleet audits, and why home-built SRE agents stall.
+          Reviewed GitOps change loops alongside coding agents, proactive fleet audits, and why home-built SRE agents stall.
         </p>
       </div>
       <span class="ka-doc-link">Read overview →</span>
@@ -252,7 +254,7 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
       <div>
         <h3>A day with kube-agents</h3>
         <p>
-          From hour-one fleet scan to a verified disruption-budget fix, day-one audits, team memory, and pull requests across end-to-end scenarios.
+          From hour-one fleet scan to an opt-in post-merge verified disruption-budget fix, day-one audits, team memory, and pull requests across end-to-end scenarios.
         </p>
       </div>
       <span class="ka-doc-link">Follow the scenarios →</span>

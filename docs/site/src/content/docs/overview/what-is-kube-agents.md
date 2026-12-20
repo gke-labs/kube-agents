@@ -1,13 +1,13 @@
 ---
 title: Why kube-agents
-description: Safe production change loops alongside coding agents, proactive fleet health, faster triage, and why home-built SRE agents stall.
+description: Reviewed GitOps change loops alongside coding agents, proactive fleet health, faster triage, and why home-built SRE agents stall.
 ---
 
 Coding agents let teams write and change applications faster, raising the volume of production changes GKE platform teams must review and keep healthy. kube-agents is an open-source GKE operations teammate that runs inside your environment around the clock. It proposes every fix as a pull request your team reviews, verifies supported merged changes when opted in, and audits your fleet using GKE skills maintained in `gke-labs`.
 
 ## Three goals platform teams are measured on
 
-1. **Ship safe production changes.** Faster code generation increases the number of changes reaching production. kube-agents drafts manifest and Terraform changes as reviewed GitOps pull requests, flags upgrade blockers beforehand, and verifies merged `no-pdb` and `clusters/<cluster>/` risk-classified changes when `KUBEAGENTS_POST_MERGE_CHECK` is enabled. Selective non-production auto-merge is available as an opt-in [preview](/reference/preview-features/) ([Autonomy pilot](/deploy/autonomy-pilot/)); daily automated patching and broader auto-merge stay on the roadmap.
+1. **Ship reviewed production changes.** Faster code generation increases the number of changes reaching production. kube-agents drafts manifest and Terraform changes as reviewed GitOps pull requests, flags upgrade blockers beforehand, and verifies merged `no-pdb` and `clusters/<cluster>/` risk-classified changes when `KUBEAGENTS_POST_MERGE_CHECK` is enabled. Opt-in [preview](/reference/preview-features/) auto-merge ([Autonomy pilot](/deploy/autonomy-pilot/)) covers recipe-based `no-pdb` fixes in any environment an allow rule names and risk-based `max_risk` rules in dev and test; daily automated patching and broader auto-merge stay on the roadmap.
 2. **Proactive fleet health.** Reliability, security, and cost problems are often found after they reach users or the bill. kube-agents runs scheduled audits including daily security, reliability, capacity, networking, and compute checks plus weekly upgrade-patch readiness, waste, drift, and upgrade-retrospective reports across every cluster.
 3. **Faster triage and less toil.** Developers normally file tickets and wait on platform teams for routine questions and fixes. With kube-agents, they ask in chat — why a pod is failing, how to scale a service, or how to right-size requests — and get a grounded answer or a pull request to review.
 
@@ -21,7 +21,7 @@ Connecting an LLM to Slack or Google Chat is easy. Keeping an operations agent s
 - **Keeping know-how current.** GKE APIs, release channels, and best practices change constantly. A home-built agent's prompts go stale unless a team maintains and tests them. kube-agents ships a curated [Skill catalog](/skills/) kept current in the open and tested against hands-on failure scenarios (`devops-bench`).
 - **Accountability.** Engineers are accountable for production uptime. kube-agents never applies changes behind your back and attaches the exact reproducible read commands to every finding so your team can verify every claim.
 
-## Coding agents and safe fleet operations
+## Coding agents and continuous fleet operations
 
 Teams often ask how an always-on cluster agent fits alongside IDE or CLI coding agents (such as Antigravity or Claude Code). Coding agents accelerate inner-loop authoring and acute break-fix, raising change volume. kube-agents handles the continuous fleet loop: turning routine GKE changes into reviewed pull requests, running scheduled checks, and tracking fleet drift over time.
 
