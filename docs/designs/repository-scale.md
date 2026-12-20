@@ -175,9 +175,10 @@ wanted are 14,400 to 19,200 an hour against 12,500. Most jobs do not share the q
 - the broker counts every call and keeps each quota's reading, but holds only the two jobs that
   name themselves, the shared listing's refresh and the issue poll (section 15); the readings sweep
   reads the quota the forge reports and pauses near a floor on its own;
-- the conversation sweep, refused for rate limit on one repository, notes it and goes on to the
-  next, which is refused too. The issue poll did the same until its walk was built (section 7): it
-  now leaves the refused quota's repositories for a later run;
+- the conversation sweep and the issue poll, refused for rate limit on one repository, went on to
+  the next, which was refused too, until each was changed: the poll's walk leaves the refused
+  quota's repositories for a later run (section 7), and the sweep stops asking a quota at its first
+  rate-limit refusal in a run (section 15, "What the conversation sweep does so far");
 - the incident count, when it cannot finish in its 10 seconds, treats the install's limit as
   reached and opens no pull request (`TRIAGE_PR_UNCOUNTED_AT_LIMIT`).
 
@@ -770,7 +771,9 @@ container gets; the operator drops both names from an `AgentPlugin`'s `spec.env`
 on wherever the readings sweep runs. Where the sweep is off (`CREDENTIAL_PROXY_VCS_READINGS=off`), as
 on installs that share one App installation, the eval lanes among them, the listing is on only
 when the incident count runs, because otherwise its refresh would spend forge quota for no reader.
-The eval lanes set no limit, so the listing is off there with nothing set.
+The eval lanes set no limit, so the listing is off there with nothing set. The conversation sweep
+reads the listing too (section 15), and does not count here: where the broker keeps none, the sweep
+asks each repository as before.
 `CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING` in `spec.deployment.env` says otherwise either way: `on`
 (or `true`, `1`, `yes`) keeps the listing with no reader, and `off` (or `false`, `0`, `no`) keeps
 none beside one. Any other value is read as unset, with a warning. Off, the broker starts no
@@ -1251,7 +1254,8 @@ visited again on the next tick whether or not its update time moved. Priority 2 
 identity lookup the sweep makes for every repository on every tick today goes: the broker already
 knows the install's login for the listing's author check and answers with it. Because the listing
 is refreshed every 10 minutes and the sweep runs every 10 minutes, a new comment is seen up to 20
-minutes after it is written, against 10 today.
+minutes after it is written, against 10 today. Section 15, "What the conversation sweep does so
+far", says which parts of this paragraph are built.
 
 **Readings sweep.** Step 1 lists a repository only when section 6.4 says so. Step 2 keeps its cap
 of 1,000 calls an hour. Once the sweep has read a repository whole, step 1's listing is priority 2
@@ -1732,7 +1736,8 @@ Metrics, on the broker's existing endpoint, with closed label sets:
   (`kubeagents_vcs_forge_proposal_listing_unknown_answers_total{reason}`): the incident count is
   unknown whenever its read holds one. The watcher's read of the listing every 10 minutes, for
   the chat notice of section 7, on an install whose incident count runs, adds to it too, so the series rises while a repository is unknown
-  with no incident held. A refused request adds none, the listing being off included. And the number of repositories
+  with no incident held. So does the conversation sweep's read every 10 minutes, where it reads
+  the listing (section 15), which accepts a listing at most 1 hour old. A refused request adds none, the listing being off included. And the number of repositories
   the broker cannot list and would count at their last known rows for the incident count, by
   reason ("not found or not readable", or failed refreshes).
 
@@ -1742,8 +1747,9 @@ with how far behind; one line when a repository starts or stops being counted at
 rows for the incident count.
 
 Chat: one notice for a repository the broker has not been able to list for a day, on an install
-whose incident count runs, and one when the issue poll has been stopped by the rate limit for more
-than an hour (section 7).
+whose incident count runs, one when the issue poll has been stopped by the rate limit for more
+than an hour (section 7), and one for each quota on which the conversation sweep stopped early at
+a rate-limit refusal, said again each hour the stop holds (section 15).
 
 Docs, on the site pages that describe the `repositories` list: the limit of 800; the statement that
 how quickly the agent notices work in a repository depends on the forge's rate limit; and the table
@@ -1977,11 +1983,12 @@ wait, up to one hour.
 
 What is built so far, and the parts that come with later changes:
 
-- Two jobs read it. The incident count (`_open_triage_pull_request_branches` in
+- These read it. The incident count (`_open_triage_pull_request_branches` in
   `session_kv_server.py`, through `forge.call_install`): one read for the install, of listings
-  at most a day old, and no forge call. And the readings sweep's step 1, as the signal of section
-  6.4 ([`proposal-outcome-readings.md`](proposal-outcome-readings.md), section 5). The
-  conversation sweep moves onto it in its own change.
+  at most a day old, and no forge call. The readings sweep's step 1, as the signal of section
+  6.4 ([`proposal-outcome-readings.md`](proposal-outcome-readings.md), section 5). And the
+  conversation sweep, to tell which repositories to ask ("What the conversation sweep does so
+  far" below).
 - The lag, listing-age, counted-at-last-known and unknown-answer series of section 9 are built:
   `kubeagents_vcs_forge_job_lag_seconds{job}`, so far for `proposal-listing` alone,
   `kubeagents_vcs_forge_proposal_listing_oldest_age_seconds`,
@@ -2009,6 +2016,152 @@ What is built so far, and the parts that come with later changes:
   not built. The chat
   notice is the `listing_none` sweep of `github_scan_gate.py`, which reads the list every 10
   minutes on an install whose incident count runs and asks the broker nothing on any other.
+
+### What the conversation sweep does so far
+
+The conversation sweep is `sweep_pr_comments` in `agents/platform/scripts/github_scan_gate.py`. It
+runs in the agent pod every 10 minutes. This is what is built of section 7's paragraph for it, and
+what is not.
+
+**It reads the shared listing to choose which repositories to ask.** One `proposal-listing` read
+for the install, from the broker's memory, with no forge call. A repository is not asked at all,
+neither for its identity nor for its open proposals, when the broker answers it as listed, the
+listing is at most 1 hour old, and it holds no open proposal that is the sweep's: one on a branch
+with the agent's prefix, in the repository itself and not a fork, without the `agent:ignore`
+label. Every other repository is asked as before, with one identity lookup and one listing:
+
+- a repository whose listing holds such a proposal. The sweep does not take the proposal from the
+  listing's row, because a row carries neither the proposal's description, where a forge with no
+  labels keeps the `agent:ignore` line, nor its URL, which the chat lines link. A sweep that went
+  by the rows alone would act on a proposal a person parked on such a forge;
+- a repository the broker answers as `unknown` or `none`, or whose kept rows are from before it
+  grew past what a refresh reads (`too_many_open`), or that the answer does not name;
+- a repository whose answer the sweep cannot read (no login, no path, a row of another shape), and
+  one that two listing keys could both be.
+
+So the calls the sweep saves are those to the repositories with no open proposal of the install,
+which at 700 repositories is nearly all of them. For an install with open proposals in 10 of 700
+repositories, a run sends 20 calls where it sent 1,400, plus the visits.
+
+How late a comment is seen. A proposal the broker opens is in the listing at once, and its
+repository is asked on every run from then on, so a comment on it is seen within 10 minutes, as
+before. A proposal that becomes the sweep's another way (reopened, opened other than through the
+broker, or already listed and the `agent:ignore` label taken off) shows so in the listing after
+the next refresh that succeeds:
+up to 20 minutes for its first comment, and up to 1 hour while the refresh of that repository is
+failing or held, after which the listing is too old and the sweep asks the repository itself.
+
+**When it reads the listing.** By itself on an install of more than 50 managed repositories. At 50
+or fewer it asks each repository, as before this change. `PR_AGENT_SHARED_LISTING` in
+`spec.deployment.env` decides it whatever the count: `on` (or `true`, `1`, `yes`) reads the
+listing, `off` (or `false`, `0`, `no`) does not. Any other value is read as unset, with a line on
+the job's stderr. The count is the managed list's length at the start of the run.
+
+The sweep does not make the broker keep the listing (section 6.4, "Switch"). Where the broker
+keeps none, does not answer, or answers in a shape the sweep does not know, the sweep writes one
+line to stderr and asks every repository. It posts nothing for that.
+
+**A rate-limit refusal stops the quota for the run.** A quota is one owner on GitHub, where the
+broker mints a token for each owner and each has an allowance of its own, and the whole host on any
+other forge. GitHub is `github.com` or the install's GitHub Enterprise Server host, as the broker's
+GitHub adapter has it. The sweep reads the quota from the repository's name, in lower case. It walks
+each quota's repositories in sorted order, and it reads the comments of a repository's proposals as
+soon as it has listed that repository. At the first `FORGE_RATE_LIMITED` answer from a quota, to an
+identity lookup, a listing or a read of a proposal's comments, the sweep reads nothing more from
+that quota in the run: not the refused call again, not the repository's other proposals, and not the
+quota's next repository. The other quotas go on, the other owners on GitHub among them. What the run
+read before the stop is kept: the requests found there are acknowledged and filed as in a run that
+did not stop.
+
+Two things are outside the stop. The lookup of a comment author's write access, which the forge
+module makes inside the read of a proposal's comments, answers "not known" when it is refused, and
+the request is held for the next run as before. And the sweep still posts its refusal comments and
+acknowledgements for the proposals it read before the stop.
+
+Take four repositories on `github.com`: `aab/x` with a proposal, `aac/x` and `aac/y` whose owner
+is refused, and `bbb/y` with a proposal. `aab/x` is listed and its comments are read. `aac/x` is
+refused, so `aac/y` is not asked. `bbb/y` is listed and its comments are read. Chat gets one line,
+for `aac`.
+
+A host that is not GitHub is one quota whatever the owner. On such a host one owner's refusal ends
+the run for the host's other owners.
+
+Because comments are read right after each listing, a forge that admits only part of a quota's
+calls in a window still gets every repository read in turn. With four repositories and a forge
+that admits two a run, the first run reads the first two and the next run reads the other two.
+
+This holds with and without the shared listing, so an install of 50 or fewer repositories gets it
+too. Before this change the sweep listed every repository first, went on past a refused one to
+the next, which was refused as well, and posted one line for each repository and each proposal.
+
+**One chat line for each quota, said again each hour.** The run that stops posts one line for the
+quota, not one for each repository or proposal: that the sweep stopped early there, how many of the
+quota's repositories are still to read, and that the next run starts with what was not read. On
+GitHub the line names the owner: "⚠️ **Kage stopped reading pull request comments early on GitHub
+for `acme`:** GitHub's rate limit was reached before Kage had read 3 of the 12 repositories there.
+The next run, in 10 minutes, starts with what it did not read." On another forge it says "on
+GitLab", or the host's name, and a quota of one repository reads "the only repository there". A
+repository the listing shows quiet is not counted as not read. An install with several refused
+owners gets one line for each.
+
+While every following run stops on the same quota, nothing more is posted for an hour. A run that
+still stops 1 hour or more after the last line posts a second form of it: "⚠️ **Kage is still
+stopping early when it reads pull request comments on GitHub for `acme`:** GitHub's rate limit has
+been reached in every run for at least 2 hours, and this run did not read 3 of the 12 repositories
+there. Each run starts with what the last one did not read." The hours count from the first stopped
+run of the row. A run that finishes the quota ends the row, and a later stop posts the first form
+again. A saved time that is later than the clock, because the clock was set back, is read as now:
+nothing is posted, and the hour starts again. A proposal the sweep did not read because of the stop
+is not recorded as unreadable and is not reported as answered again.
+
+A refusal for any other reason is reported as before: one line that names the repository. The one
+line that says the watcher is not running at all is posted when every repository the sweep asked
+refused. With the listing those are the few that hold a proposal, so the line is then posted only
+when two or more were asked and all refused for one reason on one forge. Beside a stopped quota a
+repository's line does not say that the other repositories were swept.
+
+**The saved position.** For each quota it stopped on, the sweep saves the name of the last
+repository it finished, in `github-repo-watcher/pr-sweep.json` on the agent's volume. The next run
+starts that quota after that name, so the repositories not reached come first, and wraps round to
+the start of the list. A run that finishes no repository keeps the saved name. A saved name that has
+left the list starts at the next name in order. A run that finishes a quota whole removes its entry,
+and the following run starts from the first repository. A repository counts as finished when the
+listing showed it quiet, or when it was asked and every proposal of the sweep's in it was read, or
+when it was skipped or reported for a reason other than rate limit, as before. A repository in which
+the stop came between two proposals is not finished, and the next run starts with it.
+
+The same file holds, for each quota chat was told about, when it was last told and when the row of
+stopped runs began. A file that holds the position and the told quotas only, with no times, loads: a
+time that is missing is read as the time of the run that reads the file. An entry whose key is no
+quota of the install's, such as a bare `github.com`, is dropped. A file that cannot be read or
+written costs the position, and the line for a stopped quota is then posted by every run that stops.
+
+**Not built yet.**
+
+- The sweep names no job to the budget (`conversation-sweep`, priority 2), so the broker counts its
+  calls and never holds them. The stop above is for the forge's own refusal. Naming the job needs
+  the job name carried from the agent pod through the sandbox hop, and the sweep reading the
+  marker of a broker hold, so that a hold posts nothing.
+- The update time of the last complete visit, per proposal. The sweep still reads every open
+  proposal of the install's on every run.
+- The identity lookup and the listing for a repository that has open proposals. They go when a
+  listing row carries what the sweep needs: whether the description parks the proposal, and the
+  URL.
+
+- A lag series for the sweep (section 9).
+
+**Upgrade.** The sweep's change is in the agent image. A new agent image beside an older broker
+that knows no `proposal-listing` verb, or keeps no listing, gets a refusal, and asks every
+repository. An older agent image beside a new broker does not read the listing. The operator
+changes in one place: it passes `PR_AGENT_SHARED_LISTING` from `spec.deployment.env` to the agent
+container, which takes only the names on the operator's list. An older operator drops the entry,
+so beside it the setting has no effect and the count of repositories alone decides; an older agent
+image ignores the variable. The console and the CRD do not change. The saved position is a new file; an older image ignores it, and a newer
+image that finds none starts from the first repository. An install of more than 50 repositories
+that upgrades starts reading the listing with nothing set. The sentence about a rate limit that the
+sweep posted for one pull request is no longer posted; a record of it from before the upgrade
+clears, with the line that says the comments are answered again, when the pull request is next
+read.
 
 ### What the budget does not do until a job is moved onto it
 

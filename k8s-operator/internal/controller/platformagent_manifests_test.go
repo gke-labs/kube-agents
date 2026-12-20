@@ -1380,6 +1380,21 @@ func TestSafeSandboxEnvOverridesPassesTheEvalRunTagSwitchAsALiteralOnly(t *testi
 	}
 }
 
+func TestSafeSandboxEnvOverridesPassesThePullRequestSweepListingSwitch(t *testing.T) {
+	// PR_AGENT_SHARED_LISTING decides whether the pull request comment sweep
+	// reads the broker's kept listing; it reaches the agent only through this
+	// allowlist, and only as a literal value.
+	got := safeSandboxEnvOverrides([]corev1.EnvVar{
+		{Name: "PR_AGENT_SHARED_LISTING", Value: "off"},
+		{Name: "PR_AGENT_SHARED_LISTING", ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{Key: "listing"},
+		}},
+	})
+	if len(got) != 1 || got[0].Name != "PR_AGENT_SHARED_LISTING" || got[0].Value != "off" || got[0].ValueFrom != nil {
+		t.Fatalf("expected only the literal PR_AGENT_SHARED_LISTING=off to pass, got %#v", got)
+	}
+}
+
 func TestSafeSandboxEnvOverridesPassesThePostMergeReadCap(t *testing.T) {
 	// POST_MERGE_READS_PER_TICK bounds how many records one post-merge check
 	// step reads; it reaches the agent only through this allowlist, and only

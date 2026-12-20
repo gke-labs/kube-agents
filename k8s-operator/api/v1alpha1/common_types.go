@@ -4546,9 +4546,30 @@ type HermesCronStatus struct {
 	// +optional
 	OffSinceGeneration int64 `json:"offSinceGeneration,omitempty"`
 
-	// Yielded is how many Hermes cron jobs yield to a built-in AgentSchedule.
+	// Yielded is how many Hermes cron jobs yield: to a built-in AgentSchedule,
+	// or a person's migrated job to the AgentSchedule the import made for it.
 	// +optional
 	Yielded int32 `json:"yielded,omitempty"`
+
+	// Remaining is how many Hermes cron jobs still run on Hermes cron for this
+	// agent: the larger of the agent's own count (its running and paused jobs,
+	// a person's included) and the operator's (roster jobs not yielded, and
+	// migrated jobs that keep running on Hermes cron). While
+	// the agent's count isn't read (the switch isn't in effect, or no Ready
+	// pod answers) it is the operator's count, a lower bound; unset when that is
+	// zero too, which the release that removes Hermes cron reads as not safe to
+	// remove.
+	// +optional
+	Remaining *int32 `json:"remaining,omitempty"`
+
+	// SuspendedMigrated is how many migrated AgentSchedules, among those the
+	// provenance policy lets the operator trust, wait for adoption because
+	// their Hermes time zone isn't UTC: they don't fire, so their jobs keep
+	// running on Hermes cron.
+	// Written while spec.schedules.hermesCron is Disabled; the HermesCron
+	// condition names them.
+	// +optional
+	SuspendedMigrated int32 `json:"suspendedMigrated,omitempty"`
 }
 
 // TierIdentityStatus is the per-tier identity switch's observed state.

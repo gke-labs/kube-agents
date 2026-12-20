@@ -772,7 +772,11 @@ def task_mode() -> bool:
 
 # The broker routes a report credential (one naming no target cluster:
 # task_credential.REPORT_TIER) is admitted on, and refused on every other,
-# /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES). A claims-only
+# /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES), except the
+# version-control read verbs (report_vcs_read_permits), the sa-role-watch
+# reads (report_sa_role_watch_permits, SA_ROLE_WATCH_ROUTES) and the
+# upgrade-readiness watch's (report_upgrade_readiness_watch_permits,
+# UPGRADE_READINESS_WATCH_ROUTES). A claims-only
 # credential (#5624) names no target either, and is withheld the same way,
 # except on the schedule tool's route: the broker treats it as no task
 # everywhere, so withholding it changes no answer, and on that route alone it
@@ -816,6 +820,39 @@ UNATTENDED_WRITE_VCS_VERBS = frozenset({
     "proposal-list",
     "proposal-view",
     "identity",
+})
+# The three reads the helpers profile's sa-role-watch script makes in script
+# mode (#5622; sa_role_watch.BrokerReads), each a GET the broker runs itself
+# with a fixed argv: the PlatformAgent, the two namespaces' ServiceAccounts,
+# and one project's IAM policy (with `?project=<id>`, its only query). A
+# report credential is sent on these paths, matched on the path before any
+# query; the broker admits it only for a built-in run of that script on that
+# profile (credential_proxy.report_sa_role_watch_permits), and the broker's
+# routes are these constants.
+SA_ROLE_WATCH_ROUTE_PREFIX = "/v1/helpers/sa-role-watch/"
+SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE = SA_ROLE_WATCH_ROUTE_PREFIX + "platform-agent"
+SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE = SA_ROLE_WATCH_ROUTE_PREFIX + "service-accounts"
+SA_ROLE_WATCH_IAM_POLICY_ROUTE = SA_ROLE_WATCH_ROUTE_PREFIX + "iam-policy"
+SA_ROLE_WATCH_PROJECT_QUERY = "project"
+SA_ROLE_WATCH_ROUTES = frozenset({
+    SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE,
+    SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE,
+    SA_ROLE_WATCH_IAM_POLICY_ROUTE,
+})
+# The two reads the helpers profile's upgrade-readiness watch makes in script
+# mode (#5622), each a GET the broker runs itself with a fixed argv:
+# the projects the broker derives for the watch, and one of those projects'
+# version table (its clusters' versions and its locations' release channels,
+# with `?project=<id>`, its only query). Sent and admitted as the sa-role-watch
+# reads are, for a built-in run of that script on that profile alone
+# (credential_proxy.report_upgrade_readiness_watch_permits).
+UPGRADE_READINESS_WATCH_ROUTE_PREFIX = "/v1/helpers/upgrade-readiness-watch/"
+UPGRADE_READINESS_WATCH_PROJECTS_ROUTE = UPGRADE_READINESS_WATCH_ROUTE_PREFIX + "projects"
+UPGRADE_READINESS_WATCH_VERSIONS_ROUTE = UPGRADE_READINESS_WATCH_ROUTE_PREFIX + "versions"
+UPGRADE_READINESS_WATCH_PROJECT_QUERY = "project"
+UPGRADE_READINESS_WATCH_ROUTES = frozenset({
+    UPGRADE_READINESS_WATCH_PROJECTS_ROUTE,
+    UPGRADE_READINESS_WATCH_VERSIONS_ROUTE,
 })
 
 
@@ -868,6 +905,16 @@ def _unattended_write_path(path: str) -> bool:
     return path.startswith(VCS_ROUTE) and path[len(VCS_ROUTE):] in UNATTENDED_WRITE_VCS_VERBS
 
 
+def _sa_role_watch_path(path: str) -> bool:
+    # The path before any query, matched whole: the broker decides the query.
+    return path.partition("?")[0] in SA_ROLE_WATCH_ROUTES
+
+
+def _upgrade_readiness_watch_path(path: str) -> bool:
+    # As _sa_role_watch_path: the path before any query, matched whole.
+    return path.partition("?")[0] in UPGRADE_READINESS_WATCH_ROUTES
+
+
 def _is_report_credential(nats: dict) -> bool:
     # taskcred's ReportOnly, read unverified: a trigger, the report tier and no
     # repository read (a claims-only credential carries no trigger).
@@ -888,8 +935,10 @@ def task_credential_headers(path: str) -> dict[str, str]:
     """The task credential header for a broker request to `path`, or nothing.
 
     A report credential is sent only on the audit-report routes, the
-    version-control read verbs and the verbs of an unattended write
-    (UNATTENDED_WRITE_VCS_VERBS), the only ones the broker may admit it on
+    version-control read verbs, the verbs of an unattended write
+    (UNATTENDED_WRITE_VCS_VERBS), the sa-role-watch reads
+    (SA_ROLE_WATCH_ROUTES) and the upgrade-readiness watch's reads
+    (UPGRADE_READINESS_WATCH_ROUTES), the only ones the broker may admit it on
     (the read verbs only for a schedule its table lists; the three write
     verbs not at all today): on any other call the task goes without it and
     keeps the local-only commands a task with no credential gets.
@@ -927,7 +976,13 @@ def task_credential_headers(path: str) -> dict[str, str]:
             allowed = _audit_reports_path(path) or _schedule_path(path)
         else:
             allowed = _audit_reports_path(path) or (
-                _is_report_credential(nats) and (_repo_read_path(path) or _unattended_write_path(path))
+                _is_report_credential(nats)
+                and (
+                    _repo_read_path(path)
+                    or _unattended_write_path(path)
+                    or _sa_role_watch_path(path)
+                    or _upgrade_readiness_watch_path(path)
+                )
             )
         if not allowed:
             return {}

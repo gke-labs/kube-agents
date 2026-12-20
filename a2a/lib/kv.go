@@ -70,6 +70,18 @@ const ScheduleProposalsBucket = "SCHEDULE_PROPOSALS"
 // gateway's user is the only reader and writer.
 const EventReportsBucket = "EVENT_REPORTS"
 
+// UserMemoryBucket is the KV bucket holding per-user and shared conversational
+// memory notes for the gateway's file-mode memory store (a2a/usermemory).
+// Provisioned by the deployment with no max age (memory persists until a user
+// forgets it), a 64KiB value cap and a 64MiB bucket cap. The gateway's user is
+// the only reader and writer; session pods and profile workers hold no grant on
+// it.
+const (
+	UserMemoryBucket         = "user-memory"
+	UserMemoryMaxBucketBytes = 64 * 1024 * 1024
+	UserMemoryMaxValueBytes  = 64 * 1024
+)
+
 // KV returns a handle to the named KV bucket on the client's current
 // connection. Handles bind to that connection and do not survive a terminal
 // rebuild (NR-2), so callers fetch one per operation rather than caching it;

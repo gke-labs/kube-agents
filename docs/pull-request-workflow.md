@@ -901,7 +901,10 @@ The two labels are the two people:
   falls through [`hack/OWNERS`](../hack/OWNERS), which sets `no_parent_owners` but names no
   reviewers, so a change to the two presubmit roster files alone takes its `lgtm` from anyone in the
   root lists as well as from `eval-crew`, while its `approved` stays `eval-crew`'s alone — the reason
-  the root approvers are repeated under `reviewers`. This is what the auto-requested human reviewer
+  the root approvers are repeated under `reviewers`. The same holds for the files the other
+  `eval-crew` filters fence, in [`scripts/OWNERS`](../scripts/OWNERS),
+  [`charts/kube-agents/files/OWNERS`](../charts/kube-agents/files/OWNERS) and
+  [`tests/OWNERS`](../tests/OWNERS). This is what the auto-requested human reviewer
   is being asked for. Prow does not take an `/lgtm` from the pull request's own author, so every
   change needs one other person from those lists however it is approved.
   `trusted_team_for_sticky_lgtm: Googlers` is configured, which means a push after the label lands
@@ -917,7 +920,11 @@ The two labels are the two people:
   [`hack/OWNERS`](../hack/OWNERS) for the presubmit eval rosters (`hack/eval/presubmit-cases.txt` and `hack/eval/blocking-roster.txt`),
   the inject lane's exclusions and safeguards under `hack/eval/`, and `hack/replay-proxy/`, with [`OWNERS_ALIASES`](../OWNERS_ALIASES) expanding `eval-crew`. The last names only
   `eval-crew` and sets `no_parent_owners`, so a root approver's `/approve` does not clear a change
-  to what the presubmit runs, what blocks, or what replay serves ([`eval-gate-roster.md`](eval-gate-roster.md)); the nightly file and the case directories under
+  to what the presubmit runs, what blocks, or what replay serves ([`eval-gate-roster.md`](eval-gate-roster.md)).
+  The call-log hook, which the replay key leaves out whatever its bytes, is fenced the same way:
+  `charts/kube-agents/files/litellm_call_log_callback.py` ([its `OWNERS`](../charts/kube-agents/files/OWNERS))
+  and the tests that guard it, `tests/test_litellm_call_log.py` and `tests/test_litellm_replay_key.py`
+  ([`tests/OWNERS`](../tests/OWNERS)); the nightly file and the case directories under
   `bench/tasks/` fall through to the root approvers (#1546). What the fleet reconcile's requirements backfill grants every pool project
   is fenced the same way, to `eval-crew` alone with `no_parent_owners`: the requirement lists in `scripts/pool_requirements.py`
   ([`scripts/OWNERS`](../scripts/OWNERS)) and `hack/fleet_reconcile.py`, which applies them (`hack/OWNERS`;
