@@ -404,7 +404,7 @@ A failed source carries its members' rows forward with their outcome and `confir
 fields the gateway does not read carry the rest of what the reconcile's own snapshot carries: the
 number-to-ID memo and the members counted against the cap that have no row. A third field,
 `clusters` (added 11/11, #5621), keeps what each member's probe listed,
-`{"<project>": {"at": <when>, "clusters": [[location, name], ...]}}`. Its readers are the agent's
+`{"<project>": {"at": <when>, "clusters": [[location, name], ...], "complete": <bool>, "missingLocations"?: [location, ...]}}`. Its readers are the agent's
 helper scripts (`fleet_scope_targets.list_scope_clusters`;
 [`scheduling-on-profiles.md`](scheduling-on-profiles.md), section 8) and the A2A gateway's
 `scopeClusters` page for a delegating profile task
@@ -412,9 +412,17 @@ helper scripts (`fleet_scope_targets.list_scope_clusters`;
 map is absent. The gateway admits targets on the rows alone, never on this map. It also covers
 the management project and the explicit projects the reconcile keeps (not excluded, not over the
 cap): the publisher lists those after every member probe, for the map alone, and they still get
-no row. A probe that fails keeps the previous entry, `at` included, and never writes an empty list
-for a project it could not read. The `projects` rows don't change with it. The map counts toward the 900 KiB budget, but it is
-dropped first: a document whose rows fit is published without it rather than as `too-large`, marked `clustersOmitted` with
+no row. Since #10388 each entry also says whether its listing was complete:
+`"complete": true`, or `"complete": false` with `"missingLocations"`, the sorted locations a
+`clusters list` that exited 0 said did not respond; the clusters it did list are published all
+the same. The publisher lists through `rec._list_project`, gcloud through the broker's
+`/v1/exec`, and reads that from gcloud's "did not respond" warning on stderr. The reconcile,
+which lists through the broker's GKE relay first, reads the relay's `missingZones` too, and logs
+the silent locations it creates nothing for. An entry with no
+`complete`, as a publisher from before #10388 wrote it, is not known complete, and readers that
+predate the field ignore it. A probe that fails keeps the previous entry, `at` and completeness
+included, and never writes an empty list for a project it could not read. The `projects` rows don't change with it. The map counts toward the 900 KiB budget, but it is
+dropped before any row (after the display-only `retiring` list, below): a document whose rows fit is published without it rather than as `too-large`, marked `clustersOmitted` with
 the number of projects whose listings went (#9649). The operator reads only whether the map is present and that mark, for its
 `ScopeClustersListed` condition (`False`/`TooLarge` on a drop); the gateway logs the drop too. Since #9662 the publisher also writes the map
 to its own ConfigMap, `<agent>-scope-clusters`, as gzip JSON under one `binaryData` key, before the document. The document
@@ -422,6 +430,25 @@ points to it with `clustersRef`: that object's name, the run's `resolvedAt`, and
 `scopeClusters` page and `fleet_scope_targets.list_scope_clusters` through an optional mount) use the listing when its bytes and
 run match the pointer, and otherwise fall back to the document's own map, which this release still writes while it fits. A listing
 over about 700 KiB of gzip (some 30,000 clusters at one per project), or that would inflate past the 16 MiB readers allow, is not written, and the document is marked `clustersListingOverflow` instead.
+For the web console's scope page on the gateway path (#10228), the document also carries three
+optional keys, which every other reader ignores. `containers` lists each folder, organization,
+Shared VPC host and selector the declaration names, with this run's outcome and member count, in
+the reconcile's own shape. `boundary` says whether a scope block is declared; an `error` document
+carries none, and neither does a `too-large` one (nor `containers`). `retiring` lists the member
+projects that lost their row because the declaration no longer resolves them: their id, the
+sources that last placed them, and `absentSince`. Only a member with a row can retire; an
+explicit or management project, or a carried member, never had one. A project starts retiring on
+the first clean run that no longer resolves it, whatever its outcome would have been (a member
+over the cap has not left), and goes on the next clean run. A clean run has a scope block
+declared, every source answered and every member placed; any other run starts nothing retiring
+and drops nothing, so removing the whole block retires nothing, as in the reconcile. `absentSince`
+is the first clean run that found the project gone, which can be later than when it left, and
+there is no hold for a lagging folder index, so a project moving between declared folders can
+show as retiring for a run.
+A retiring project is never a row. Readers admit on `projects` rows alone, and a row with a state
+would read as admissible to every reader that predates the state, so an id is in one list or the
+other, never both. `retiring` is display only: when the document would pass its budget it goes
+first, before the `clusters` map, marked `retiringOmitted` with the count.
 The operator applies that ConfigMap empty and owns it. The operator starts
 it as a Job every 15 minutes, when the membership fields change, and at creation. The broker's
 `scope` caller role admits only the lookups' five argv shapes, each on an argument the broker's

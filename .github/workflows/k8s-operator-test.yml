@@ -78,7 +78,8 @@ on:
       # startup test reads too (kube-proxy-test.yml runs on kube-proxy/**).
       - "kube-proxy/testdata/**"
       # kwok-seed's payload_test.go holds the scale lane's profile files to
-      # the shapes the seeder documents (smoke-heavy is smoke plus a payload).
+      # the shapes the seeder documents (smoke-heavy is smoke plus a payload),
+      # and kwok-fake-upstream's main_test.go reads every one of them too.
       - "tests/scale/kwok/profiles/**"
       # `make manifests` trims the CRDs from gen_crd_docs.go's field model
       # (cmd/crd-trim), and cmd/crd-trim's kinds test reads generate_docs.py's
@@ -278,10 +279,23 @@ jobs:
       # argument is an int, is the analyzer being imprecise. G304 stays
       # enabled and still catches a file path that does come from outside.
       # The pin is k8s-operator/go.mod's; the module's tools.go imports it.
+      #
+      # gosec hands golang.org/x/tools/go/packages one absolute path per
+      # file, and go/packages loads a list over 16383 bytes in separate
+      # chunks, so on the runner's long checkout path internal/controller
+      # is type-checked in two halves and reads as having undefined names
+      # (#10485). Run it from a short, unique symlink to the module: the same
+      # packages and files, a much shorter list. Its output maps the link
+      # back to k8s-operator/, and pipefail keeps gosec's exit status.
       - name: Run gosec
         if: steps.filter.outputs.operator == 'true'
-        working-directory: k8s-operator
-        run: go run github.com/securego/gosec/v2/cmd/gosec -exclude=G703,G706 ./...
+        run: |
+          set -o pipefail
+          link="$(mktemp -d /tmp/ko.XXXXXX)/m"
+          trap 'rm -rf "$(dirname "$link")"' EXIT
+          ln -s "$GITHUB_WORKSPACE/k8s-operator" "$link"
+          cd "$link"
+          go run github.com/securego/gosec/v2/cmd/gosec -exclude=G703,G706 ./... 2>&1 | sed -e "s#$link/#k8s-operator/#g" -e "s#$link\$#k8s-operator#"
 
       - name: Run Tests
         if: steps.filter.outputs.operator == 'true'

@@ -449,10 +449,17 @@ func StartKubeProxyLoopback(cfg KubeProxyLoopbackConfig, log *slog.Logger) (*Kub
 			if errors.Is(err, context.Canceled) {
 				level = slog.LevelDebug
 			}
-			log.Log(r.Context(), level, "kube-proxy loopback: the request to kube-proxy failed", "path", r.URL.Path, "err", err)
+			// The request was admitted under a task: the line is that
+			// task's, on its logger.
+			taskLog := log
+			if adm, ok := r.Context().Value(kubeProxyAdmissionKey{}).(*kubeProxyAdmission); ok {
+				taskLog = adm.task.log
+			}
+			taskLog.Log(r.Context(), level, "kube-proxy loopback: the request to kube-proxy failed", "path", r.URL.Path, "err", err)
 			writeKubeProxyStatus(w, http.StatusBadGateway, kubeProxyUpstreamMessage)
 		},
-		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+		// ErrorLog is set for each request, in serve: the library's lines
+		// of a request are on the logger of its task.
 	}
 	p.srv = &http.Server{
 		Handler:           http.HandlerFunc(p.serve),
@@ -510,7 +517,9 @@ func (p *KubeProxyLoopback) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	podToken, err := p.podToken()
 	if err != nil {
-		p.log.Warn("kube-proxy loopback: the pod's token can't be read", "file", p.podTokenFile, "err", err)
+		// The token is the pod's; the request that could not get it is the
+		// task's, so the line is on the task's logger.
+		task.log.Warn("kube-proxy loopback: the pod's token can't be read", "file", p.podTokenFile, "err", err)
 		writeKubeProxyStatus(w, http.StatusServiceUnavailable, kubeProxyCallerUnknownMessage)
 		return
 	}
@@ -520,7 +529,12 @@ func (p *KubeProxyLoopback) serve(w http.ResponseWriter, r *http.Request) {
 	stop := context.AfterFunc(task.ctx, cancel)
 	defer stop()
 	ctx = context.WithValue(ctx, kubeProxyAdmissionKey{}, &kubeProxyAdmission{task: task, podToken: podToken})
-	p.rp.ServeHTTP(w, r.WithContext(ctx))
+	// The lines that the library writes for this request (a read of the
+	// answer that failed) are the task's too: a copy of the reverse proxy
+	// for the request, with the task's logger as its error log.
+	call := *p.rp
+	call.ErrorLog = slog.NewLogLogger(task.log.Handler(), slog.LevelWarn)
+	call.ServeHTTP(w, r.WithContext(ctx))
 }
 
 // kubeProxyPathCluster is the cluster a request path names, the segment

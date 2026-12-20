@@ -30,10 +30,10 @@ metadata:
   {{- $_ := set $annotations $litellmPolicyKey "false" }}
   {{- end }}
   {{- $collectorNamespaceKey := "kubeagents.x-k8s.io/otlp-collector-namespace" }}
-  {{- with .Values.telemetry.collectorNamespace }}
+  {{- with (.Values.telemetry | default dict).collectorNamespace }}
   {{- with get $annotations $collectorNamespaceKey }}
-  {{- if ne (toString .) $.Values.telemetry.collectorNamespace }}
-  {{- fail (printf "platformAgent.annotations[%q]=%q contradicts telemetry.collectorNamespace=%q. Set telemetry.collectorNamespace alone; the chart stamps the annotation from it." $collectorNamespaceKey (toString .) $.Values.telemetry.collectorNamespace) }}
+  {{- if ne (toString .) ($.Values.telemetry | default dict).collectorNamespace }}
+  {{- fail (printf "platformAgent.annotations[%q]=%q contradicts telemetry.collectorNamespace=%q. Set telemetry.collectorNamespace alone; the chart stamps the annotation from it." $collectorNamespaceKey (toString .) ($.Values.telemetry | default dict).collectorNamespace) }}
   {{- end }}
   {{- end }}
   {{- $_ := set $annotations $collectorNamespaceKey . }}
@@ -778,6 +778,32 @@ spec:
     {{- $redaction := (.Values.litellm | default dict).redaction | default dict }}
     {{- /* On unless set false (#8467); hasKey, as in litellm.yaml. */}}
     {{- $diskRedaction := and .Values.litellm .Values.litellm.enabled (ternary $redaction.enabled true (hasKey $redaction "enabled")) }}
+    {{- /*
+      CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES=1 turns on the broker's sa-role-watch
+      routes (#5622), which trust the helpers profile's script entry. It is set
+      under kube-agents.helpersScriptPinShips, the guard the
+      kube-agents-helpers-script-paths admission policy renders under, so the
+      routes are on exactly where that policy pins the profile. deployment.env
+      may not name it: the render fails rather than let a value decide it.
+    */}}
+    {{- $saRoleWatchRoutesName := "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES" }}
+    {{- if hasKey $userEnvNames $saRoleWatchRoutesName }}
+    {{- fail (printf "platformAgent.deployment.env sets %s. The chart sets it itself, where the kube-agents-helpers-script-paths admission policy ships (admissionPolicy.enabled, Kubernetes >= 1.30). Remove the entry." $saRoleWatchRoutesName) }}
+    {{- end }}
+    {{- /*
+      CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES=1 turns on the broker's
+      upgrade-readiness watch routes (#5622) the same way and under the same
+      guard: they trust the helpers profile's upgrade-readiness-watch entry,
+      which the same admission policy pins.
+    */}}
+    {{- $upgradeReadinessWatchRoutesName := "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES" }}
+    {{- if hasKey $userEnvNames $upgradeReadinessWatchRoutesName }}
+    {{- fail (printf "platformAgent.deployment.env sets %s. The chart sets it itself, where the kube-agents-helpers-script-paths admission policy ships (admissionPolicy.enabled, Kubernetes >= 1.30). Remove the entry." $upgradeReadinessWatchRoutesName) }}
+    {{- end }}
+    {{- if include "kube-agents.helpersScriptPinShips" . }}
+    {{- $env = append $env (dict "name" $saRoleWatchRoutesName "value" "1") }}
+    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}
+    {{- end }}
     {{- with concat $env $userEnv }}
     env:
       {{- /*
@@ -1109,9 +1135,9 @@ spec:
     a decision the chart made.
   */}}
   {{- $peopleSeenOff := eq (toString (.Values.platformAgent.telemetry | default dict).peopleSeen) "false" }}
-  {{- if or .Values.telemetry.otlpEndpoint $peopleSeenOff }}
+  {{- if or (.Values.telemetry | default dict).otlpEndpoint $peopleSeenOff }}
   telemetry:
-    {{- with .Values.telemetry.otlpEndpoint }}
+    {{- with (.Values.telemetry | default dict).otlpEndpoint }}
     otlpEndpoint: {{ . | quote }}
     {{- end }}
     {{- if $peopleSeenOff }}
@@ -1158,6 +1184,30 @@ spec:
   {{- end }}
   {{- if hasKey . "destinations" }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.destinations" "path" (list "schedules") "field" "destinations") }}
+  {{- end }}
+  {{- if hasKey . "unattendedWrites" }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.unattendedWrites" "path" (list "schedules") "field" "unattendedWrites") }}
+  {{- /*
+  repositories of an entry is newer than the list. A CRD that has the list
+  and not the key would prune it and leave the entry with no repository,
+  with nothing to say so. The shared guard reads no key of a list item, so
+  this one reads the installed CRD itself. `lookup` sees nothing under
+  `helm template`.
+  */}}
+  {{- $withRepositories := false }}
+  {{- range .unattendedWrites }}
+  {{- if and (kindIs "map" .) (hasKey . "repositories") }}
+  {{- $withRepositories = true }}
+  {{- end }}
+  {{- end }}
+  {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
+  {{- if and $withRepositories $crd }}
+  {{- range $crd.spec.versions }}
+  {{- if and .storage (not (hasKey (dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "schedules" "properties" "unattendedWrites" "items" "properties" (dict) .) "repositories")) }}
+  {{- fail "platformAgent.schedules.unattendedWrites[].repositories needs a PlatformAgent CRD that has the field, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/)" }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
   {{- end }}
   {{- if hasKey . "hermesCron" }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.hermesCron" "path" (list "schedules") "field" "hermesCron") }}

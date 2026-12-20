@@ -531,7 +531,7 @@ artifact, and nine names are reserved so renderers and audit tooling can rely on
 | `delegate` | The session's request to the gateway to mint a child task: one `data` part `{"addressee", "text", "parameters"?}`, or a batch `{"tasks": [{"addressee", "text", "parameters"?}, …]}` (never both; read strictly, so another key, at the top or in an entry, a key given twice in one object (the request's and an entry's keys compared case-folded, as the decoder matches fields; `parameters` keys exactly), or anything after the object makes the request malformed, never dropped; so a field added to the shape is `omitempty` and sent only to a gateway that advertises it), on the session's own task events (`parameters`: the child's task parameters, below; the batch: "Delegate targets", below). An entry may name `script` in place of `text` (#8282): a script child, which runs that one script from its own profile's `spec.scripts`. A script entry with any text is malformed. The gateway takes one only from a script run, a scheduled run whose bound trigger names a script, and refuses it from any other task (`delegation.script-parent`). It refuses a script the child profile's card doesn't list in `scripts` (`delegation.unknown-script`), and one whose target names no cluster (`delegation.script-target`), before anything is minted, and every rule a model child meets applies too. Consumed by the gateway's relay, never rendered to chat; reserved 10/5, used from the delegation primitive onward |
 | `turn`     | One finished turn's answer on a task with more turns queued (an executor that queues follow-ups). Chunked like `result`, posted by renderers as it completes, never the deliverable; the last turn's answer is the `result`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `notice`   | A message the task posts on its own, beside its live message and its answer (a PR it opened, say): a TextPart, optionally with a chat message. Each `notice` artifact posts once and is never edited. Not the gateway's own notices. A gateway older than 10/8 drops it, so a fact that matters is in the result too; reserved 10/8                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `handoff`  | The task handed work to kanban cards, which report into its conversation themselves: one TextPart, `cards`. The Hermes bridge's API executor publishes it ahead of the terminal of such a task whenever the conversation route was recorded (Slack or Google Chat). Never rendered; a delegated child's wake reads it as the cards-pending signal beside the terminal's mark, which the bridge sets only on Slack with `KAGE_SLACK_UX` on (#3258). Reserved 10/16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `handoff`  | The task handed work to kanban cards, which report into its conversation themselves: one TextPart, `cards`. The Hermes bridge's API executor publishes it ahead of the terminal of such a task whenever the conversation route was recorded (Slack or Google Chat). Never rendered; a delegated child's wake reads it as the cards-pending signal beside the terminal's mark, which the bridge sets only on Slack with `KAGE_SLACK_UX` on (#3258). A session's delegated child (`via.waitCards`) whose card wait answered with its cards' reports joined, every card completed with a result and no synthesis or text of the turn's own in the answer, publishes the part `cards-reported` instead, on any recorded route but the console's (a chat thread, or the eval inject door): not a cards-pending signal, it tells the gateway not to post that answer into the conversation, where the kanban notifier posts the reports. Reserved 10/16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `usage`    | What the task's turns cost: one `data` part per finished turn, published by the executor before the turn's answer settles and never after the terminal. The object carries `model`, `inputTokens`, `outputTokens`, `costUsd` and `durationMs`, every one optional (below). Readers tolerate its absence and sum a task's parts; a reserved-name validator takes a part only when it is a usage object. Reserved 10/20                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 **The session's tool-call capture (instrumentation, not an artifact).** A session pod's worker
@@ -806,6 +806,8 @@ A fixed option reply is exactly `apply` or `apply Option <letter>`, with one cap
 
 A choice may also carry `next: true`, which marks a finished answer's optional next step: a click arrives as the `choices` rule says, but nothing waits on it, so a renderer never reads a typed reply as its answer. A choice's `gateway` mark, which hands its press to the gateway unclaimed (#8959), is set by the gateway alone: a message that carries it is refused. A choice whose `text` or `reply` reads as a gateway confirm card's answer (`confirm proposal` or `cancel proposal`, case aside, alone or followed by more) is refused too: only the gateway's own card offers one ([scheduling section 6](scheduling-on-profiles.md#6-user-created-schedules)).
 
+A choice's `newestOnly` mark, which holds a click on it whose reply is a fixed option reply to the newest report of its thread ([spec-chatops-gateway.md](spec-chatops-gateway.md), "Proactive posts"), is set by the gateway alone as well: a message that carries it is refused.
+
 Block order is fixed so every renderer agrees: headline and note, detail, rows, after, fold,
 then the buttons, choices before links. In `progress` the `plan` follows the headline and
 takes the place of the rows. The caps on headline, row text and row detail, button
@@ -913,8 +915,9 @@ batch, on every end of a batch, and absent for a single delegation. A `tasks` li
 a single delegation, so its end has no `entry`. An end can arrive twice, so a parent waiting on a
 batch dedupes its ends on `round` and `entry` and counts them to the batch's size, and a single delegation's
 on `childTaskId`. `round` is the 1-based delegation round whose request minted the child, absent for round one,
-so an absent or `0` round reads as one. It is at most 16 (`lib.DelegateRoundsCeiling`), and a part whose
-`round` is negative, past that, or not a number isn't a child result, so a forged end can't put an arbitrary
+so an absent or `0` round reads as one. It is at most 64 (`lib.DelegateRoundsReadCeiling`), and `entry`
+at most 32 (`lib.DelegateBatchReadMax`); a part whose `round` is negative, past that, or not a number,
+or whose `entry` is past its bound, isn't a child result, so a forged end can't put an arbitrary
 round into a parent's dedupe. Nothing sends a round past one yet. An end can also be late or lost. A send that fails is recorded unsent and sent again when the
 gateway's heal next reads the conversation, which also finds a child whose terminal the relay
 missed. If its text passes the ask's retention (`A2A_ASK_TTL`) before that, the end is dropped, since nothing
@@ -949,7 +952,7 @@ The gateway mints nothing, records nothing and uses no round for it, so a parent
 count it either. `busy` is a JSON boolean, absent on every other refusal. The next round's children carry its
 number, their entries start again at 1, and the earlier rounds' children stay on the record for a stop to
 reach.
-`round` is a JSON number from 0 to 16 (`lib.DelegateRoundsCeiling`); a part whose `round` is another type or
+`round` is a JSON number from 0 to 64 (`lib.DelegateRoundsReadCeiling`); a part whose `round` is another type or
 out of that range isn't a refusal.
 
 This is the rule for a parent that waits by staying open: a profile task under the dispatcher. A
@@ -1000,12 +1003,15 @@ unchanged, and a worker that predates the part ignores it.
 - `widthMax` is how many children one `delegate` request from the turn may ask for, the gateway's
   `A2A_DELEGATION_WIDTH_MAX`, for a session turn and a profile task alike. The gateway sets it only when it is over one; absent means one, the
   single shape, so the tool offers `tasks` only when it is present. The gateway's default is 10, and
-  it accepts no wider setting. It is at most 16
-  (`lib.DelegateBatchMax`), the ceiling every reader holds a batch to; each entry's text has the
-  single shape's 16 KiB cap.
+  it accepts no wider setting. A gateway offers at most 16 (`lib.DelegateBatchMax`). A batch reader
+  takes up to 32 (`lib.DelegateBatchReadMax`), the ceiling it holds a batch to, so a release can offer
+  more once the release before it reads more; each entry's text has the single shape's 16 KiB cap.
+  The `scopeClusters` page's reader still stops at 16 (`lib.ScopeClustersPageMax`), so a release
+  that offers more widens that reader first.
 - `roundsMax` is how many `delegate` requests a profile task may make, the gateway's
   `A2A_DELEGATION_ROUNDS_MAX`. Only a profile task's list carries it, and only when it is over one;
-  absent means one. It is at most 16 (`lib.DelegateRoundsCeiling`). The gateway holds the setting to
+  absent means one. A gateway offers at most 16 (`lib.DelegateRoundsCeiling`), and a reader takes up
+  to 64 (`lib.DelegateRoundsReadCeiling`). The gateway holds the setting to
   one until a later change lifts it (the worker already takes later rounds), so no list carries it yet.
 - `scriptChildren` says the gateway takes a script child from this task (#8282). Only a script
   run's list carries it, set true. There each target lists `scripts`, the names from its card's
@@ -1115,7 +1121,9 @@ gate: a card that says it delegates, no `via`, a route set) carries
 one page of the clusters a `cluster` child delegation from that task would be accepted for, as far as
 the install's scope decides it. Both a task started from a turn and a scheduled run carry it. The
 source is the resolved scope document's `clusters` map, which the scope publisher writes for member
-projects (`{project: {at, clusters: [[location, name], …]}}`, `scope_publisher.py`) and the gateway
+projects (`{project: {at, clusters: [[location, name], …], complete, missingLocations?}}`,
+`scope_publisher.py`; `complete` is false, with the locations that did not answer, for a listing
+some locations did not respond to, #10388, and the page does not read it yet) and the gateway
 already reads with its own ServiceAccount. Each cluster is held to the delegation's own scope check
 (exclusions, the declaration, the resolved rows) and to the parent's scope, so the page offers
 nothing the delegation refuses on scope. It is checked on scope only, by design: a profile's own
@@ -1129,8 +1137,8 @@ can't be read, gets an empty page with a known `count` of 0.
   listing, and `truncated` is `count` past the page.
 - `cursor` is reserved for a later paging contract and is always empty; a reader ignores it.
 - `unknown` is set when the document has no `clusters` map to count from: no document, one that
-  isn't `ok`, or one the publisher wrote without the map (it drops the map first when the document
-  would pass its 900 KiB budget, and writes none when it has nothing listed). `count` is then only
+  isn't `ok`, or one the publisher wrote without the map (it drops the map, after the display-only
+  `retiring` list, when the document would pass its 900 KiB budget, and writes none when it has nothing listed). `count` is then only
   the clusters the gateway knows of, and `truncated` is always set. A dropped map is marked in the
   document as `clustersOmitted`, the number of projects whose listings went (#9649). The operator
   reports it as `ScopeClustersListed=False/TooLarge`, and the gateway logs it once per document. The
@@ -1179,7 +1187,7 @@ a reader that finds a part breaking that, or two parts, ignores them (`lib.Reply
 report up by the conversation alone.
 
 **Pushed report.** A turn under a report the gateway's notify route posted into the conversation
-carries `{"pushedReport": {"taskId"?, "text"}}`: the report's text, kept by the gateway from the
+carries `{"pushedReport": {"taskId"?, "text", "incidentSource"?}}`: the report's text, kept by the gateway from the
 report it posted (a post the kanban notifier marks as a card's report, `report`, naming its task
 with `reply_to` on a console post, or a scheduled run's report the gateway posted into the home
 channel; `spec-chatops-gateway.md`, "Proactive posts"), and, for a console
@@ -1190,20 +1198,37 @@ Google Chat or Teams thread key, `lib.ThreadKeyedConversation`), which names no 
 report kept for the thread's key, after which the gateway forgets the reports that turn read, except on a thread with its own session
 pod, where every opening typed turn carries the newest; a report the gateway stored in its session-state
 bucket outlives a gateway restart
-(`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). A click on a choice button that
+(`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). `incidentSource` is the incident
+source of the run that posted the report: `a2a-alert` (`lib.IncidentSourceAlert`) on the post of an
+alert route's run, and absent on each other report, from a gateway from before the field, and on a
+report that the gateway reads back from a row stored before the field (a row lives 14 days). The
+gateway keeps it with the report, in memory and on the stored row, so each turn that carries the
+report carries it. It is the word that the stored incident row of a new alert thread has, and the two
+can differ: a reply of an alert run in a thread recorded with no source, and a thread delivery of an
+alert run, are stored under another source and relayed with `a2a-alert`. So an absent field does
+not say that the report is no alert run's. A reader frames the text the same
+way with or without it; the hermes-bridge writes it on the log line of the attach. A click on a choice button that
 opens a turn in a chat thread carries the report kept as the message the click was made on, or no
-part, whatever the thread's newest is, on either route; the gateway reads its memory alone for a
-click, since a stored report names no message. With no report kept as that message, a click whose
-text is a fixed option reply opens a turn on the platform route alone: the turn carries no part, and
+part, whatever the thread's newest is, on either route; the gateway reads its memory alone for
+the report of such a click. A stored report names the message of its post, and the gateway reads
+that name only for the check of a click with the `newestOnly` mark (`spec-chatops-gateway.md`,
+"Proactive posts"). A click through the inject door names a
+root (`replyTo`, which the door sets from the clicked planted report) and carries the report
+kept on that root. With no report kept as that message, a click whose
+text is a fixed option reply opens a turn, after that check, on the platform route alone: the turn carries no part, and
 the bridge looks the report up; with none stored for the thread the turn carries the fixed option
 reply alone. On the session route the gateway opens no turn for that click and says so in the thread
 (`spec-chatops-gateway.md`, "Proactive posts"): it opens the turn of an option click there only
-when it finds the report of the clicked message kept as the click arrives. The hermes-bridge (the platform route, the install's default) frames
+when it finds the report of the clicked message kept as the click arrives. A click through the
+inject door on a plant that the plant route no longer keeps has a fixed option reply as its text
+and no report kept on its root: its turn opens on the platform route with no part, and on the
+session route the gateway opens no turn for it. The hermes-bridge (the platform route, the install's default) frames
 the text as it frames a report it looked up, untrusted and ahead of the words, and skips the lookup
 (`a2a/docs/hermes-bridge.md`); the a2a-worker (the session route) frames it the same way
 (`lib.FrameReport`) on the task's opening prompt. `text` is at most 64 KiB
 (`lib.PushedReportTextCap`), cut by the gateway with a note; a part with no text, text past the cap,
-a task id that is not a subject token, or a second part is ignored (`lib.PushedReportOf`) and the
+a task id that is not a subject token, an incident source that is not one of the gateway's
+(`lib.ValidKeptIncidentSource`), or a second part is ignored (`lib.PushedReportOf`) and the
 bridge looks the report up instead, while the worker, which has no lookup, runs the turn on the
 words alone. Only the gateway writes it; it is the gateway's own relay, not the sender's text.
 
@@ -1277,9 +1302,10 @@ the prompt's `mark.ask` on each `progress` heartbeat (the gateway draws the same
 when it accepts a human turn on any route, from the same keyword match, `a2a/lib/askkind`, so
 the reaction stands before the first heartbeat and a turn that ends sooner still shows it; a
 click or an answer continues an earlier ask and draws nothing new), and, when the turn filed a card (a
-`kanban_create` call that did not fail) in a Slack conversation with `KAGE_SLACK_UX` on and its conversation route recorded,
+`kanban_create` call that did not fail), or still has one running that an earlier turn filed (#9132), in a Slack conversation with `KAGE_SLACK_UX` on and its conversation route recorded,
 the terminal's mark-only message; anywhere else nothing settles the ask later, so the
-terminal keeps its default. The worker adapter lays out a completed turn's `result` the
+terminal keeps its default. A session's delegated child waits on its cards in the turn, so
+once that wait settles them nothing is left running and its terminal keeps the default too. The worker adapter lays out a completed turn's `result` the
 same way (`a2a/lib/chatanswer`, `publishResult`), from the scrubbed answer, with the step line
 left out of its text; a script run's output carries none, since it is tool output and not a model
 answer. It puts the prompt's `mark.ask` on each `progress` heartbeat as the bridge does and sends

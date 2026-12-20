@@ -97,7 +97,7 @@ NO_WRITE_FOR_REGULAR_USERS = (
 HANDOVER_SENTENCE = re.compile(rf"hand over the draft with{WITHIN_SENTENCE}{SENTENCE_END}")
 DRAFT_DESTINATIONS = (
     "https://github.com/gke-labs/kube-agents/issues",
-    "https://gke-labs.github.io/kube-agents/feedback",
+    "https://kubeagents.dev/feedback",
 )
 
 # (c) Consent attaches to the act, not to the repository. The user sees the
@@ -233,7 +233,7 @@ SECTION_SENTENCES = (
     (
         "In each of these cases, hand over the draft with the two places the user can send it: the "
         f"tracker at <https://github.com/{TRACKER}/issues>, where they open the issue themselves, and "
-        "the feedback form at <https://gke-labs.github.io/kube-agents/feedback>, which needs no GitHub "
+        "the feedback form at <https://kubeagents.dev/feedback>, which needs no GitHub "
         "account and is the only path for an enterprise-managed account; do not submit the form for "
         "them"
     ),

@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 
 from devops_bench.agents import AGENTS, AgentResult
-from kube_agents_bench import board, card_wake, harness, model_time, transcript, worker_trajectory
+from kube_agents_bench import board, broker_vcs_request, card_wake, harness, model_time, transcript, worker_trajectory
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench.verifiers import ReplayCardVerifier
 from kube_agents_bench.cases import CaseSpec
@@ -301,6 +301,9 @@ def stub_agent(monkeypatch: pytest.MonkeyPatch) -> Generator[_StubAgentServer, N
     thread.start()
     monkeypatch.setenv("AGENT_URL", f"http://127.0.0.1:{server.server_address[1]}")
     monkeypatch.setenv("PLATFORM_AGENT_TOKEN", "test-token")
+    # This stub is the agent API door, which is no longer the default
+    # transport (#10235): name it, as a run on it now must.
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_API)
     try:
         yield server
     finally:
@@ -1136,6 +1139,7 @@ def test_a_malformed_numeric_env_var_names_itself(
 ) -> None:
     """Known misconfiguration comes back as a named error, like AGENT_API_PATH --
     not as an opaque ValueError from the base class's safety net."""
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_API)  # the agent API door's settings (#10235)
     monkeypatch.setenv(var, value)
 
     result = KubeAgentsHarness().run("prompt")
@@ -1151,6 +1155,7 @@ def test_a_relative_api_path_is_rejected(monkeypatch: pytest.MonkeyPatch) -> Non
     ``@host/...`` would turn ``127.0.0.1:<port>`` into userinfo and send the
     request -- with the bearer token -- to ``host`` instead.
     """
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_API)  # the agent API door's settings (#10235)
     monkeypatch.setenv("AGENT_API_PATH", "@evil.example/v1/responses")
     monkeypatch.setenv("AGENT_LOCAL_PORT", "1")
 
@@ -1184,6 +1189,7 @@ def test_unreachable_endpoint_is_infra_not_an_answer(
 ) -> None:
     # A closed port with kubectl missing from PATH: the port-forward attempt
     # fails fast on every retry and gives up as a run class, not an answer.
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_API)  # the agent API door's settings (#10235)
     monkeypatch.setenv("AGENT_LOCAL_PORT", "1")  # privileged port, never open
     monkeypatch.setenv("PATH", "/nonexistent")
 
@@ -1212,6 +1218,7 @@ def test_a_dead_gateway_on_the_opening_tunnel_is_infra_not_an_answer(
     builds 2094792115153276928 and 2094793470475505664 it took all three
     repetitions at once, which repetition voting cannot absorb.
     """
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_API)  # the agent API door's settings (#10235)
     attempts: list[int] = []
 
     def _dead(port: int) -> None:
@@ -6096,6 +6103,33 @@ def test_run_stamps_the_wall_clock_start_on_the_stash(
     assert before <= snap.started_at <= after
 
 
+def test_run_takes_the_brokers_first_reading_for_a_profile_ask_alone(
+    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+) -> None:
+    """``broker_vcs_request`` compares its own reading with the one the harness
+    took before the prompt went out. Only a profile ask pays for that read; a
+    reading that failed is stashed as it came and fails nothing here."""
+    asked: list[str] = []
+    reading = {"counts": {}, "pods": {}, "ended": [], "gaps": ["could not list the broker pods: no cluster"]}
+
+    def first_reading(prompt: str) -> dict:
+        asked.append(prompt)
+        return reading
+
+    monkeypatch.setattr(broker_vcs_request, "first_reading", first_reading)
+
+    KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+    assert asked == []
+    assert transcript.get().broker_vcs_first is None
+
+    ask = "[bench:profile name=cluster project=p location=l cluster=c] Which write mode has this install?"
+    result = KubeAgentsHarness().run(ask)
+    assert asked == [ask]
+    assert transcript.get().broker_vcs_first == reading
+    # The api transport refuses a profile ask; the reading's gap is not that error.
+    assert "no cluster" not in " ".join(str(error) for error in result.errors)
+
+
 def test_an_errored_run_still_stamps_a_start(
     monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
 ) -> None:
@@ -6468,6 +6502,164 @@ def test_a_card_wake_refuses_an_unknown_transport(
     # Only the run-start clock read: nothing planted.
     assert scripts == [harness._POD_CLOCK_SCRIPT]
     assert stub_agent.requests == []
+
+
+# --- The default transport (#10235) -------------------------------------------
+
+
+def test_the_default_transport_is_inject(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+
+    assert harness.DEFAULT_TRANSPORT == harness.TRANSPORT_INJECT
+    assert harness._agent_transport() == harness.TRANSPORT_INJECT
+
+
+@pytest.mark.parametrize("named", sorted(harness._TRANSPORTS))
+def test_a_named_transport_is_taken_as_named(monkeypatch: pytest.MonkeyPatch, named: str) -> None:
+    monkeypatch.setenv("AGENT_TRANSPORT", named)
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+
+    assert harness._agent_transport() == named
+    # A named transport is left to its own checks, the inject door's token included.
+    assert harness._default_transport_refusal("ping") is None
+
+
+def test_an_explicit_api_transport_still_reaches_the_agent_api(stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_TRANSPORT", "api")
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+    stub_agent.turns = [_turn(_text("pong"))]
+
+    result = KubeAgentsHarness()._execute("ping")
+
+    assert not result.has_errors()
+    assert result.output == "pong"
+    assert [r["input"] for r in stub_agent.requests] == ["ping"]
+    assert stub_agent.last_auth == "Bearer test-token"
+
+
+@pytest.mark.parametrize("value", ["carrier-pigeon", ""])
+def test_an_unknown_transport_is_refused(stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    # Empty is not unset: a blanked variable is never read as the default.
+    monkeypatch.setenv("AGENT_TRANSPORT", value)
+
+    result = KubeAgentsHarness()._execute("ping")
+
+    assert result.errors == [f"AGENT_TRANSPORT must be one of ['api', 'inject', 'slack'], got {value!r}"]
+    assert stub_agent.requests == []
+
+
+@pytest.mark.parametrize("token", [None, "", "  "])
+def test_the_default_transport_without_the_inject_token_fails_fast(
+    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer, token: str | None
+) -> None:
+    """With AGENT_TRANSPORT unset and no AGENT_INJECT_TOKEN, a run is
+    infrastructure before it reaches the install, and the error names the
+    missing token, where to read it, and the explicit api choice."""
+    scripts: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+    if token is None:
+        monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("AGENT_INJECT_TOKEN", token)
+    monkeypatch.setenv("AGENT_SERVICE_NAME", "my-agent")
+    monkeypatch.setenv("AGENT_NAMESPACE", "my-ns")
+
+    result = KubeAgentsHarness().run("ping")
+
+    assert result.output == ""
+    [error] = result.errors
+    assert error.startswith(f"{harness.INFRA_FAILURE_MARKER}: AGENT_TRANSPORT is unset")
+    assert "AGENT_INJECT_TOKEN is unset" in error
+    assert "my-agent-a2a-inject Secret's `token` key in my-ns" in error
+    assert "A2A_INJECT_BACKEND=true" in error
+    assert "set AGENT_TRANSPORT=api" in error
+    # Nothing reached the install: not even the run-start clock read.
+    assert scripts == []
+    assert stub_agent.requests == []
+
+
+def test_a_card_wake_on_the_default_transport_needs_no_inject_token(
+    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+) -> None:
+    """The replay's turns go to the agent API whatever the transport, so the
+    default's token check leaves it alone: PLATFORM_AGENT_TOKEN is enough."""
+    scripts: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+    stub_agent.turns = [_turn(_text("[SILENT]")), _answer_turn()]
+
+    result = KubeAgentsHarness().run(_REPLAY_PROMPT)
+
+    assert not result.has_errors()
+    assert [r["input"] for r in stub_agent.requests] == [_REPLAY_WAKE, "seeded-b"]
+    assert _archived(scripts)
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "[bench:stop-in-card-wait]\nscale it",
+        "[bench:a2a-door caller=external-agent]\n/session how is the fleet?",
+        "[bench:seed-done-cards count=2]\n[bench:a2a-door caller=external-agent]\nhow many?",
+    ],
+    ids=["card-wait", "door-ask", "seeded-door-ask"],
+)
+def test_an_a2a_door_prompt_on_the_default_transport_needs_no_inject_token(
+    monkeypatch: pytest.MonkeyPatch, prompt: str
+) -> None:
+    """A card-wait ask and a door ask go through the A2A door whatever the
+    transport (AGENT_A2A_DOOR_TOKEN), so the default's token check passes them
+    on to _execute; a seed directive is looked through to the ask after it."""
+    assert harness.stop_hook.CARD_WAIT_DIRECTIVE == "[bench:stop-in-card-wait]"
+    assert harness.a2a_door.DIRECTIVE == "[bench:a2a-door"
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+    assert harness._default_transport_refusal(prompt) is None
+    seen: list[str] = []
+
+    def fake_execute(self: Any, sent: str, workspace_path: Any = None, **_kw: Any) -> AgentResult:
+        seen.append(sent)
+        return AgentResult(output="ok", trajectory=[])
+
+    monkeypatch.setattr(KubeAgentsHarness, "_execute", fake_execute)
+    monkeypatch.setattr(harness, "_pod_start", lambda: (None, False))
+    monkeypatch.setattr(harness.board_seed, "register", lambda *a, **k: None)
+    monkeypatch.setattr(harness.board_seed, "setup", lambda *a, **k: None)
+
+    result = KubeAgentsHarness().run(prompt)
+
+    assert not result.has_errors(), result.errors
+    assert len(seen) == 1 and seen[0].lstrip().startswith(("[bench:stop-in-card-wait]", "[bench:a2a-door"))
+
+
+def test_a_malformed_card_wake_on_the_default_transport_is_refused_for_the_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Not a replay the harness could send, so not one of the fixed paths.
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+    refusal = harness._default_transport_refusal(_REPLAY_PROMPT.replace("answer: seeded-b\n", ""))
+    assert refusal is not None and "AGENT_INJECT_TOKEN" in refusal
+
+
+def test_an_empty_transport_is_refused_as_unknown_not_as_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    scripts: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", _replay_shell(scripts))
+    monkeypatch.setattr(harness, "_pod_start", lambda: (None, False))
+    monkeypatch.setenv("AGENT_TRANSPORT", "")
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+
+    result = KubeAgentsHarness().run("ping")
+
+    assert result.errors == ["AGENT_TRANSPORT must be one of ['api', 'inject', 'slack'], got ''"]
+    assert "is unset" not in result.errors[0]
+
+
+def test_the_default_transport_with_the_inject_token_is_not_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGENT_TRANSPORT", raising=False)
+    monkeypatch.setenv("AGENT_INJECT_TOKEN", "door-token")
+
+    assert harness._default_transport_refusal("ping") is None
 
 
 # --- The fresh-session question replay (session: fresh) ----------------------
@@ -8255,6 +8447,7 @@ def test_the_placeholders_need_a_gke_context():
 def test_a_run_whose_prompt_names_the_agent_cluster_without_a_context_is_a_setup_failure(monkeypatch):
     # A setup error, not a model failure: the marker scoring reads, no output to
     # judge, and nothing sent (the transport would need a context to reach).
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)  # any named transport: the run must reach its setup check (#10235)
     monkeypatch.delenv("AGENT_CLUSTER_CONTEXT", raising=False)
     result = harness.KubeAgentsHarness().run("ask about {{AGENT_CLUSTER_NAME}}")
     assert result.output == ""
@@ -8297,6 +8490,7 @@ def test_an_unset_gitops_repo_is_a_setup_problem_not_the_models(monkeypatch):
 def test_a_run_whose_prompt_names_the_gitops_repo_without_one_is_a_setup_failure(monkeypatch, value):
     # Infrastructure naming the variable, and nothing sent: an empty repository
     # is never rendered into the prompt.
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)  # any named transport: the run must reach its setup check (#10235)
     if value is None:
         monkeypatch.delenv("BENCH_GITOPS_REPO", raising=False)
     else:
@@ -8469,6 +8663,8 @@ def test_a_seed_directive_fills_the_board_before_the_ask_and_leaves_it_for_the_g
         return AgentResult(output="241", trajectory=[])
 
     monkeypatch.setattr(KubeAgentsHarness, "_execute", fake_execute)
+    # The fake stands in for the transport; name one so the default's token check passes it (#10235).
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)
 
     result = KubeAgentsHarness().run("[bench:seed-done-cards count=241]\nHow many cards are done?")
 

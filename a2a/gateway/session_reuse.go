@@ -235,7 +235,7 @@ func (g *Gateway) retireOverdue(ctx context.Context, key string) {
 	active := rec.ActiveTask
 	started, err := g.spawner.PodStarted(ctx, rec.PodName)
 	if err != nil {
-		g.log.Error("overdue check: pod read failed; retrying next pass", "pod", rec.PodName, "err", err)
+		g.log.Error("overdue check: pod read failed; retrying next pass", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "pod", rec.PodName, "err", err)
 		return
 	}
 	if !g.startedOverdue(active.SubmittedAt, started, time.Now()) {
@@ -266,7 +266,7 @@ func (g *Gateway) retireOverdue(ctx context.Context, key string) {
 		// The terminal is out, so the relay releases the task, and the pod,
 		// still on the record, goes at the idle TTL like any idle pod, or
 		// at the next turn.
-		g.log.Error("overdue check: pod delete failed; unmarked for reuse, the reap retires it once idle", "pod", rec.PodName, "err", err)
+		g.log.Error("overdue check: pod delete failed; unmarked for reuse, the reap retires it once idle", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "pod", rec.PodName, "err", err)
 	} else {
 		g.log.Warn("overdue check: closed a wedged task and retired its pod", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "pod", rec.PodName,
 			"age", time.Since(active.SubmittedAt).Round(time.Second))
@@ -274,7 +274,7 @@ func (g *Gateway) retireOverdue(ctx context.Context, key string) {
 		g.kickCapQueue()
 	}
 	if err := g.reg.Put(ctx, rec); err != nil {
-		g.log.Error("overdue check: record write failed", "conversation", rec.Key, "err", err)
+		g.log.Error("overdue check: record write failed", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "conversation", rec.Key, "err", err)
 	}
 }
 
