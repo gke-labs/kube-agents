@@ -363,7 +363,8 @@ unparseable, broken-off or oversize answers (`hermes-api-failed`, `hermes-api-un
 reasoning (`hermes-unstructured-reasoning`), and any reason the harness does not know, are graded failures. A `rejected` terminal, which both executors publish for a
 submission with no text parts, is infrastructure and never graded, because it is the harness's
 own defect. A `canceled` terminal after the harness's own cancel is the graded timeout above, and
-`canceled-before-start` the infrastructure outcome above. The rule is the same on both
+`canceled-before-start` the infrastructure outcome above, except after the harness's own stop for
+a session chain, where the stop hook grades what the stop left. The rule is the same on both
 transports: the diagnostic transport below folds the same terminals and classifies them the same
 way.
 

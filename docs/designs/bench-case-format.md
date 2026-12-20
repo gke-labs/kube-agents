@@ -250,6 +250,8 @@ terminal states, submit and end times) as its arguments
 ([`bench/kube_agents_bench/burst_reads.py`](../../bench/kube_agents_bench/burst_reads.py)). A
 session cap below the highest level, a conversation queued or refused at submit or never started,
 and a door outage are infrastructure. Inject transport only.
+A first line of `[bench:multi-conversation]` with `opening:` and `reply:` lines sends `opening` as turn one on the opening conversation, then sends `reply` on a distinct second conversation (`<conv>-conv2`) for the same caller and grades that turn's answer, writing `harness_multi_conversation` (`completed` when both conversations differ)
+([`bench/kube_agents_bench/multi_conversation.py`](../../bench/kube_agents_bench/multi_conversation.py)). Inject transport only.
 
 A first line that opens with `[bench:` and names none of these directives is infrastructure: the
 harness does not send a directive it does not know to the agent as text. A pull request is graded

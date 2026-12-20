@@ -5,9 +5,11 @@ Run: python3 -m unittest test_credential_shapes   (from agents/platform/scripts)
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import multiprocessing
+import re
 import time
 import tracemalloc
 import unittest
@@ -725,17 +727,23 @@ def finishes_within(seconds, call, *args):
     return child.exitcode == 0
 
 
-def scales_linearly(call, text, *args, quarter=None, deadline=30.0, max_ratio=8.0, repetitions=3, clock=time.perf_counter):
+def scales_linearly(call, text, *args, quarter=None, deadline=30.0, max_ratio=8.0, repetitions=3, clock=time.thread_time):
     """Whether `call(*args, text)` takes time linear in `text`: the full text against a
     quarter of it, in the same process, each timed best of `repetitions`.
 
-    A ratio, not a wall-clock bound, so a loaded runner slows both runs alike
+    A ratio, not a bound in seconds, so a slower runner slows both runs alike
     and the answer stays the same (#9809). The two sizes are timed in turn,
-    not in two blocks, so a burst of load lands on both. Linear is about 4
-    and quadratic about 16; `max_ratio` sits between them. A call that doesn't
+    not in two blocks. Linear is about 4 and quadratic about 16; `max_ratio` sits between them. A call that doesn't
     finish within `deadline` fails first, in a child process
     (`finishes_within`), so a quadratic regression on the full text fails by
     name rather than running on.
+
+    It times with `time.thread_time`, the calling thread's CPU time, not the
+    wall clock: a thread preempted by a busy neighbour on a shared runner
+    accrues none while it waits, so a burst of load that lands on one timing
+    and not the other doesn't skew the ratio (#10582). The work it guards, a
+    regex's backtracking in CPython's engine, runs in this thread and counts
+    in full, so a super-linear pattern still reads about 16.
 
     The quarter must be the same text, shorter. By default `text` must be
     four copies of its quarter, a run of one repeated unit. A text that wraps
@@ -757,9 +765,10 @@ def scales_linearly(call, text, *args, quarter=None, deadline=30.0, max_ratio=8.
 
     # Each timing runs the call often enough that the quarter's takes at
     # least MIN_TIMED_SECONDS, the same count for both sizes: a call of a
-    # millisecond or less would let one preemption decide the ratio. The count
-    # is capped so the full text's timings together stay within half the
-    # deadline: a call worse than quadratic, or one that slows only above some
+    # millisecond or less would let clock resolution and cache noise decide
+    # the ratio. The count is capped so the full text's timings together take
+    # about half the deadline in CPU time (more in wall time on a loaded
+    # runner, which the clock doesn't count): a call worse than quadratic, or one that slows only above some
     # size, would otherwise run here for many times the deadline with no limit,
     # and the job's own timeout would fire instead of the test failing by name.
     once = timed(quarter, 1)
@@ -878,6 +887,20 @@ class ScalesLinearlyTest(unittest.TestCase):
         self.assertTrue(scales_linearly(linear, SCALES_LINEARLY_SAMPLE, clock=clock))
         self.assertFalse(scales_linearly(quadratic, SCALES_LINEARLY_SAMPLE, clock=clock))
 
+    def test_a_real_regex_rescan_fails_and_a_real_linear_scan_passes(self) -> None:
+        # On the default clock, the real thing: `a*b` over a run of `a`s
+        # rescans the rest of the run from every start, quadratic in CPython's
+        # engine, and must read as not linear; one scan for `ab` must not.
+        rescan, scan = re.compile(r"a*b"), re.compile(r"ab")
+        run = "a" * 16000
+        self.assertFalse(scales_linearly(rescan.findall, run), "a quadratic regex read as linear")
+        self.assertTrue(scales_linearly(scan.findall, run), "a linear regex read as not linear")
+
+    def test_it_times_cpu_not_the_wall_clock(self) -> None:
+        # A wall-clock default lets a burst of load on a shared runner flip the
+        # verdict (#10582); the thread's CPU time doesn't count time preempted.
+        self.assertIs(inspect.signature(scales_linearly).parameters["clock"].default, time.thread_time)
+
 
     def test_a_slow_full_text_caps_the_repeat_count(self) -> None:
         if "fork" not in multiprocessing.get_all_start_methods():
@@ -900,6 +923,29 @@ class ScalesLinearlyTest(unittest.TestCase):
         # Two calibration calls, then three repetitions of one call on each
         # size: the quarter's 0.001 s would have asked for 50 a timing.
         self.assertEqual(calls, 2 + 3 * 2)
+
+    def test_a_fast_quarter_is_repeated_until_it_takes_the_minimum(self) -> None:
+        if "fork" not in multiprocessing.get_all_start_methods():
+            self.skipTest("fork start method required: without it the deadline check calls once more in this process")
+        # A call of a few milliseconds would let clock resolution decide the ratio,
+        # so each timing repeats it until the quarter takes MIN_TIMED_SECONDS.
+        now = 0.0
+        calls = 0
+
+        def clock():
+            return now
+
+        def linear(text):
+            nonlocal now, calls
+            calls += 1
+            now += 0.012 if len(text) == len(SCALES_LINEARLY_SAMPLE) else 0.003
+
+        self.assertTrue(scales_linearly(linear, SCALES_LINEARLY_SAMPLE, clock=clock, deadline=30.0))
+        # 3 ms doesn't divide MIN_TIMED_SECONDS, so rounding down would fall short of it.
+        per_timing = math.ceil(MIN_TIMED_SECONDS / 0.003)
+        self.assertGreater(per_timing, MIN_TIMED_SECONDS / 0.003)
+        # Two calibration calls, then three repetitions of per_timing calls on each size.
+        self.assertEqual(calls, 2 + 3 * 2 * per_timing)
 
     def test_a_single_slow_reading_does_not_flip_the_verdict(self) -> None:
         def noop(_text):

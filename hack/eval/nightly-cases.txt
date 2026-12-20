@@ -2362,6 +2362,9 @@
 # reads no cluster; needs the inject door.
 ./tasks/session-recalls-opening-turn-after-reaps/task.yaml
 
+# Cross-conversation per-user memory (#6538 / #8071 / #8072): expected_fail until
+# cross-conversation recall/retain lands.
+./tasks/session-remembers-user-fact-across-conversations/task.yaml
 # #10339: the guard beside session-upgrade-question-delegates-before-reading.
 # On the session front door with the cluster view, a question about the
 # agent's own cluster is read and answered by the session, with at least one
