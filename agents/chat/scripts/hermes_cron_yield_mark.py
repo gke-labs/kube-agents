@@ -14,8 +14,10 @@ replacement the previous release also runs, and this step writes on each:
 
 The cron syncs of this image and later keep a job that carries the mark off
 (``cron_jobs_sync.merge_job``, ``profile_scaffold.merge_cron_store`` and
-``suspend_cron_jobs``). A job the operator stops marking has the mark removed
-here, and the sync that runs next returns it to the image's ``enabled``.
+``suspend_cron_jobs``), and refresh the ``enabled`` the mark replaced to the
+value they'd write without it, so a lift gives back today's value. A job the
+operator stops marking has the mark removed here, and the sync that runs next
+returns it to the image's ``enabled``.
 
 **What it reads.** The list comes only from the operator's mounted file, read
 by the gate's own reader, so the two never disagree on what the file says.
@@ -29,7 +31,10 @@ by the gate's own reader, so the two never disagree on what the file says.
   gate warns, the gauge reports ``yield_unreadable``). This is the one window
   in which a planted mark outlasts a restart.
 - A readable list: the jobs it marks are marked, and a mark on any other job,
-  in any profile's store, is removed.
+  in any profile's store, is removed. The top-level ``mark`` applies to every
+  store; a profile's own ``mark`` (version 2's ``profiles``) only to
+  ``profiles/<name>/cron/jobs.json``, so the same id in another store is not
+  marked there, and a mark on it there is removed.
 
 The cron syncs honour a mark only while the list still marks the job (or
 can't be read): ``profile_scaffold.yield_mark_holds``.
@@ -54,7 +59,7 @@ import sys
 from pathlib import Path
 
 from cron_jobs_sync import YIELD_MARK_FIELD, YIELD_MARK_PRIOR_FIELD, YIELD_MARK_VALUE, load_jobs, write_json
-from profile_scaffold import DEFAULT_YIELD_GATE, cron_jobs_lock, load_yield_gate
+from profile_scaffold import DEFAULT_YIELD_GATE, cron_jobs_lock, load_yield_gate, yield_profile_for_home
 
 #: Where deploy/docker/Dockerfile installs the gate.
 DEFAULT_GATE = Path(DEFAULT_YIELD_GATE)
@@ -66,13 +71,23 @@ def log(msg: str) -> None:
     print(f"[HERMES-CRON-YIELD-MARK] {msg}", file=sys.stderr)
 
 
-def stores(home: Path) -> list[Path]:
-    """The front door's store and every profile's, those that exist."""
-    found = [home / JOBS_RELATIVE]
+def stores(home: Path, gate=None) -> list[tuple[Path, str | None]]:
+    """The front door's store and every profile's, those that exist, each with
+    its profile: None for the front door's (by position, whatever its
+    directory is called); for ``profiles/<name>``'s, the profile the gate names
+    for that home once resolved (profile_scaffold.yield_profile_for_home), as
+    Hermes resolves it, so a symlinked home is named by its target and a name
+    no AgentProfile could carry is None (top-level ids alone). ``gate`` is the
+    gate module the list was read from, so a store's profile is named by the
+    same gate (``--gate``), not whichever the default lookup finds."""
+    found: list[tuple[Path, str | None]] = [(home / JOBS_RELATIVE, None)]
     profiles = home / PROFILES_DIR
     if profiles.is_dir():
-        found += sorted(p / JOBS_RELATIVE for p in profiles.iterdir() if p.is_dir())
-    return [p for p in found if p.is_file()]
+        found += sorted(
+            ((p / JOBS_RELATIVE, yield_profile_for_home(p, gate)) for p in profiles.iterdir() if p.is_dir()),
+            key=lambda pair: str(pair[0]),
+        )
+    return [(path, name) for path, name in found if path.is_file()]
 
 
 PHASE_LIFT = "lift"
@@ -84,7 +99,9 @@ def remark(jobs: list, mark_ids: frozenset | None, phase: str = PHASE_ALL) -> tu
     """Mark the jobs ``mark_ids`` names and unmark every other; None unmarks all.
 
     Changes ``jobs`` in place and returns the ids marked and unmarked. Marking
-    records the job's ``enabled`` beside the mark (YIELD_MARK_PRIOR_FIELD), once;
+    records the job's ``enabled`` beside the mark (YIELD_MARK_PRIOR_FIELD), once
+    (for a shipped job the cron syncs, which run first, refresh it on every
+    start while the mark holds, to the value they'd write without it);
     unmarking gives it back, so a job something else had turned off stays off
     and one the image doesn't ship isn't left off for good. The cron sync that
     runs next then gives a shipped job the image's value, as on any start.
@@ -139,17 +156,21 @@ def apply_to_store(path: Path, mark_ids: frozenset | None, phase: str = PHASE_AL
 
 def run(home: Path, gate_path: Path, phase: str = PHASE_ALL) -> int:
     gate = load_yield_gate(str(gate_path))
+    listed = None
     if gate is None:
         log(f"no off-switch gate at {gate_path}; clearing any mark")
-        mark_ids = None
     else:
         listed = gate.read_yield_list()
         if listed.state == gate.STATE_UNREADABLE:
             log("the yield list can't be read; leaving every mark as it is")
             return 0
-        mark_ids = listed.mark_ids if listed.active else None
+        if not listed.active:
+            listed = None
     ok = True
-    for path in stores(home):
+    for path, profile in stores(home, gate):
+        # Each store takes the top-level marks and its own profile's, never
+        # another profile's: an id is unique only within its profile.
+        mark_ids = listed.ids_for(profile).mark_ids if listed is not None else None
         ok = apply_to_store(path, mark_ids, phase) and ok
     return 0 if ok else 1
 

@@ -91,13 +91,131 @@ class ListFixture(unittest.TestCase):
             os.utime(self.listing, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
 
 
+class _OneScan:
+    """The least of cron/jobs.py's due scan the gate's scan reads."""
+
+    def __init__(self, raw):
+        from datetime import datetime, timezone
+
+        self.raw_jobs, self.needs_save, self.now = raw, False, datetime(2026, 12, 19, tzinfo=timezone.utc)
+
+    def find(self, job_id):
+        return next((j for j in self.raw_jobs if j.get("id") == job_id), None)
+
+
+class PriorRefreshTest(ListFixture):
+    """#10537: while a shipped job stays marked, each sync refreshes the enabled
+    the mark replaced, so the in-process lift gives back today's value."""
+
+    IMAGE = {"jobs": [{"id": "compliance-audit", "enabled": True}]}
+    SUSPEND = {"suspendAll": False, "overrides": {"compliance-audit": True}}
+
+    def start(self, live, setting):
+        merged = profile_scaffold.merge_cron_store(self.IMAGE, live)
+        return profile_scaffold.suspend_cron_jobs(merged, self.IMAGE, setting)
+
+    def test_suspended_at_first_mark_then_unsuspended_then_lost_comes_back_on(self):
+        self.list({"yield": ["compliance-audit"], "mark": ["compliance-audit"]})
+        # Start 1: suspended, then marked: the mark records off.
+        store = self.start({"jobs": [{"id": "compliance-audit", "enabled": True}]}, self.SUSPEND)
+        mark_step.remark(store["jobs"], frozenset({"compliance-audit"}))
+        self.assertIs(store["jobs"][0][cron_jobs_sync.YIELD_MARK_PRIOR_FIELD], False)
+        # Start 2: the suspension is gone (it reaches the pod only as an env
+        # var, so with a restart), and the job is still marked.
+        store = self.start(store, NO_SUSPEND)
+        mark_step.remark(store["jobs"], frozenset({"compliance-audit"}))
+        job = store["jobs"][0]
+        self.assertEqual((job["enabled"], job[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD]), (False, True))
+        # No restart: the replacement is lost and the list stops marking it;
+        # the gate's due scan lifts the mark in-process and gives back today's
+        # value.
+        self.assertIs(self.lift_in_process(job)["enabled"], True)
+
+    def lift_in_process(self, job):
+        """The list stops marking ``job``; one due scan through the gate."""
+        self.list({"yield": [], "mark": []})
+        gate._reset_for_tests()
+        raw = [dict(job, schedule={"kind": "interval", "minutes": 5})]
+        with self.assertLogs(gate.logger, "WARNING"):
+            gate.scan_job(dict(raw[0]), _OneScan(raw), lambda j: None, lambda d: d, lambda r: None)
+        self.assertNotIn(gate.MARK_FIELD, raw[0])
+        return raw[0]
+
+    def test_a_paused_job_stays_off_though_its_prior_was_refreshed(self):
+        # A person paused it in Hermes: the refreshed prior is the image's on,
+        # and the lift still keeps it off.
+        self.list({"yield": ["compliance-audit"], "mark": ["compliance-audit"]})
+        live = {"jobs": [{"id": "compliance-audit", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: False, "state": "paused"}]}
+        job = self.start(live, NO_SUSPEND)["jobs"][0]
+        self.assertIs(job[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD], True)
+        self.assertIs(self.lift_in_process(job)["enabled"], False)
+
+    def test_the_prior_follows_the_setting_while_marked(self):
+        self.list({"yield": ["compliance-audit"], "mark": ["compliance-audit"]})
+        live = {"jobs": [{"id": "compliance-audit", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: True}]}
+        job = self.start(live, self.SUSPEND)["jobs"][0]
+        self.assertEqual((job["enabled"], job[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD]), (False, False))
+
+    def test_with_no_setting_the_merge_alone_refreshes_from_the_image(self):
+        # No suspension setting: suspend_cron_jobs returns the store as is, so
+        # the merge's refresh is the one that counts.
+        self.list({"yield": ["compliance-audit"], "mark": ["compliance-audit"]})
+        live = {"jobs": [{"id": "compliance-audit", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: False}]}
+        job = self.start(live, None)["jobs"][0]
+        self.assertEqual((job["enabled"], job[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD]), (False, True))
+
+    def test_an_opt_in_jobs_prior_follows_its_override(self):
+        self.list({"yield": ["opt"], "mark": ["opt"]})
+        image = {"jobs": [{"id": "opt", "enabled": False, "opt_in": True}]}
+        live = {"jobs": [{"id": "opt", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: False}]}
+        for overrides, want in (({}, False), ({"opt": False}, True)):
+            with self.subTest(overrides=overrides):
+                setting = {"suspendAll": False, "overrides": overrides}
+                merged = profile_scaffold.merge_cron_store(image, live)
+                job = profile_scaffold.suspend_cron_jobs(merged, image, setting)["jobs"][0]
+                self.assertEqual((job["enabled"], job[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD]), (False, want))
+
+    def test_the_front_doors_sync_refreshes_from_the_image(self):
+        self.list({"yield": ["oobe"], "mark": ["oobe"]})
+        for image_enabled in (True, False):
+            with self.subTest(image_enabled=image_enabled):
+                merged = cron_jobs_sync.merge_job({"id": "oobe", "enabled": image_enabled},
+                                                  {"id": "oobe", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: not image_enabled})
+                self.assertEqual((merged["enabled"], merged[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD]), (False, image_enabled))
+
+    def test_no_refresh_outside_a_mark_the_list_holds(self):
+        # The list no longer marks it: the syncs leave the prior alone (the
+        # lift, not a sync, consumes it).
+        self.list({"yield": ["other"], "mark": ["other"]})
+        live = {"jobs": [{"id": "compliance-audit", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: False}]}
+        job = self.start(live, NO_SUSPEND)["jobs"][0]
+        self.assertIs(job[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD], False)
+        merged = cron_jobs_sync.merge_job({"id": "compliance-audit", "enabled": True}, live["jobs"][0])
+        self.assertIs(merged[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD], False)
+
+    def test_a_persons_own_job_keeps_its_prior(self):
+        self.list({"yield": ["mine"], "mark": ["mine"]})
+        live = {"jobs": [{"id": "mine", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: False}]}
+        job = next(j for j in self.start(live, NO_SUSPEND)["jobs"] if j["id"] == "mine")
+        self.assertIs(job[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD], False)
+
+
 class TheMarkIsOneValueTest(unittest.TestCase):
     def test_every_copy_of_the_mark_is_the_gates(self):
         self.assertEqual(cron_jobs_sync.YIELD_MARK_PRIOR_FIELD, gate.MARK_PRIOR_FIELD)
+        self.assertEqual(profile_scaffold.YIELD_MARK_PRIOR_FIELD, gate.MARK_PRIOR_FIELD)
         for module in (cron_jobs_sync, profile_scaffold):
             with self.subTest(module=module.__name__):
                 self.assertEqual((module.YIELD_MARK_FIELD, module.YIELD_MARK_VALUE), (gate.MARK_FIELD, gate.MARK_VALUE))
         self.assertEqual(profile_scaffold.DEFAULT_YIELD_GATE, "/opt/hermes/tools/cron_off_gate.py")
+
+    def test_the_store_layout_is_the_gates(self):
+        # The step names a store's profile by its directory; the gate by its path.
+        self.assertEqual(mark_step.PROFILES_DIR, gate.PROFILES_DIR)
+        self.assertEqual(profile_scaffold.profiles_base(Path("/h")).name, gate.PROFILES_DIR)
+        home = Path("/h")
+        self.assertEqual(gate.profile_for_store(home / mark_step.PROFILES_DIR / "alice" / mark_step.JOBS_RELATIVE), "alice")
+        self.assertIsNone(gate.profile_for_store(home / mark_step.JOBS_RELATIVE))
 
 
 class HonourTest(ListFixture):
@@ -307,6 +425,171 @@ class RollbackTest(ListFixture):
         # before deletes the row, so Hermes runs the job, and there is one runner.
         plain = {"jobs": [{"id": "compliance-audit", "enabled": True}]}
         self.assertIs(self.platform_start(n_scaffold, plain)["jobs"][0]["enabled"], True)
+
+
+class ProfileScopeTest(ListFixture):
+    """Version 2: a profile's marks apply to that profile's store only, through the real step, syncs and tick."""
+
+    DOC = {"version": 2, "yield": ["compliance-audit"], "mark": ["compliance-audit"],
+           "profiles": {"alice": {"yield": ["report"], "mark": ["report"]}, "bob": {"yield": ["digest"], "mark": []}}}
+
+    def store(self, relative: str, jobs) -> Path:
+        path = self.home / relative / "cron" / "jobs.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+        return path
+
+    def jobs(self, path: Path) -> dict:
+        return {j["id"]: j for j in json.loads(path.read_text(encoding="utf-8"))["jobs"]}
+
+    def run_step(self, phase=mark_step.PHASE_ALL) -> int:
+        gate._reset_for_tests()
+        return mark_step.run(self.home, GATE, phase)
+
+    def test_an_explicit_gate_names_the_stores_profiles_too(self):
+        # --gate with the image's default lookup pointing nowhere: the store's
+        # profile is named by the same gate the list was read with.
+        alice = self.store("profiles/alice", [{"id": "report", "enabled": True}])
+        self.list(self.DOC)
+        os.environ[profile_scaffold.YIELD_GATE_ENV] = str(self.home / "no-gate.py")
+        self.assertEqual(self.run_step(), 0)
+        self.assertEqual({k: self.jobs(alice)["report"][k] for k in MARK}, MARK)
+
+    def test_the_step_marks_a_profiles_job_in_its_own_store_only(self):
+        front = self.store(".", [{"id": "report", "enabled": True}])
+        alice = self.store("profiles/alice", [{"id": "report", "enabled": True}, {"id": "compliance-audit", "enabled": True}])
+        bob = self.store("profiles/bob", [{"id": "report", "enabled": True}, {"id": "digest", "enabled": True}])
+        self.list(self.DOC)
+        self.assertEqual(self.run_step(), 0)
+        self.assertEqual({k: self.jobs(alice)["report"][k] for k in MARK}, MARK)
+        self.assertEqual({k: self.jobs(alice)["compliance-audit"][k] for k in MARK}, MARK)  # top level: every store
+        self.assertNotIn("disabled_by", self.jobs(front)["report"])
+        self.assertNotIn("disabled_by", self.jobs(bob)["report"])
+        self.assertNotIn("disabled_by", self.jobs(bob)["digest"])  # yielded in bob's store, not marked
+
+    def test_the_front_door_takes_no_profile_marks_whatever_its_directory_is_called(self):
+        self.home = self.home / "alice"
+        front = self.store(".", [{"id": "report", "enabled": True}])
+        self.list(self.DOC)
+        self.run_step()
+        self.assertNotIn("disabled_by", self.jobs(front)["report"])
+
+    def test_a_mark_on_the_same_id_in_another_store_is_lifted(self):
+        front = self.store(".", [{"id": "report", **MARK}])
+        alice = self.store("profiles/alice", [{"id": "report", **MARK}])
+        bob = self.store("profiles/bob", [{"id": "report", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: True}])
+        self.list(self.DOC)
+        self.run_step(mark_step.PHASE_LIFT)
+        self.assertEqual({k: self.jobs(alice)["report"][k] for k in MARK}, MARK)
+        for path in (front, bob):
+            self.assertNotIn("disabled_by", self.jobs(path)["report"])
+        self.assertIs(self.jobs(bob)["report"]["enabled"], True)
+
+    def test_a_profile_dropping_its_mark_lifts_it_and_the_sync_gives_it_back(self):
+        alice = self.store("profiles/alice", [{"id": "report", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: True}])
+        self.list({**self.DOC, "profiles": {"alice": {"yield": ["report"], "mark": []}}})
+        self.run_step(mark_step.PHASE_LIFT)
+        job = self.jobs(alice)["report"]
+        self.assertNotIn("disabled_by", job)
+        self.assertIs(job["enabled"], True)
+
+    def test_the_syncs_hold_a_profiles_mark_only_in_its_store(self):
+        self.list(self.DOC)
+        image = {"jobs": [{"id": "report", "enabled": True}]}
+        live = {"jobs": [{"id": "report", **MARK}]}
+        for profile, held in (("alice", False), ("bob", True), (None, True), ("carol", True)):
+            with self.subTest(profile=profile):
+                merged = profile_scaffold.merge_cron_store(image, live, profile=profile)
+                suspended = profile_scaffold.suspend_cron_jobs(merged, image, NO_SUSPEND, profile)
+                self.assertIs(suspended["jobs"][0]["enabled"], held)
+                self.assertIs(cron_jobs_sync.merge_job({"id": "report", "enabled": True}, {"id": "report", **MARK}, profile)["enabled"], held)
+        self.assertTrue(profile_scaffold.yield_mark_holds("report", "alice"))
+        self.assertFalse(profile_scaffold.yield_mark_holds("report", "bob"))
+        self.assertFalse(profile_scaffold.yield_mark_holds("report"))
+        self.assertTrue(profile_scaffold.yield_mark_holds("compliance-audit", "bob"))  # top level: every store
+
+    def test_the_sync_scripts_take_the_profile_from_the_store_they_write(self):
+        self.list(self.DOC)
+        image_jobs = self.home / "image-jobs.json"
+        image_jobs.write_text(json.dumps({"jobs": [{"id": "report", "enabled": True}]}), encoding="utf-8")
+        results = {}
+        for relative in (".", "profiles/alice", "profiles/bob"):
+            runtime = self.store(relative, [{"id": "report", **MARK}])
+            gate._reset_for_tests()
+            self.assertEqual(cron_jobs_sync.sync(image_jobs, runtime, runtime.parent / "ledger.json"), 0)
+            results[relative] = self.jobs(runtime)["report"]["enabled"]
+        self.assertEqual(results, {".": True, "profiles/alice": False, "profiles/bob": True})
+
+    def test_the_scaffold_overlay_takes_the_profile_from_its_home(self):
+        self.list(self.DOC)
+        template = self.home / "template"
+        (template / "cron").mkdir(parents=True)
+        (template / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{"id": "report", "enabled": True}]}), encoding="utf-8")
+        # With a suspend setting the suspend pass holds the mark too; without
+        # one, the merge alone does.
+        for setting in (NO_SUSPEND, None):
+            results = {}
+            for relative in ("front", "profiles/alice", "profiles/bob"):
+                store = self.store(relative, [{"id": "report", **MARK}])
+                gate._reset_for_tests()
+                profile_scaffold.overlay_template(store.parent.parent, template, None, ("cron",), None, (), setting)
+                results[relative] = self.jobs(store)["report"]["enabled"]
+            self.assertEqual(results, {"front": True, "profiles/alice": False, "profiles/bob": True}, setting)
+
+    def test_the_tick_spawns_for_a_lift_only_where_the_profile_no_longer_marks(self):
+        from datetime import datetime, timezone
+
+        import profile_cron_tick
+
+        self.list(self.DOC)
+        held = {"id": "report", **MARK, "next_run_at": "2099-01-01T00:00:00+00:00"}
+        due = {}
+        for relative in (".", "profiles/alice", "profiles/bob"):
+            gate._reset_for_tests()
+            due[relative] = profile_cron_tick.due_job_ids(self.store(relative, [held]), datetime(2026, 12, 16, tzinfo=timezone.utc))
+        self.assertEqual(due, {".": ["report"], "profiles/alice": [], "profiles/bob": ["report"]})
+
+    def test_the_suspend_policy_reads_the_platform_profiles_marks(self):
+        from datetime import datetime, timezone
+
+        import cron_suspend_policy
+
+        self.list({"version": 2, "profiles": {"platform": {"yield": ["stall-watch"], "mark": ["stall-watch"]}}})
+        store = {"jobs": [{"id": "stall-watch", **MARK, "enabled": True}]}
+        image = {"jobs": [{"id": "stall-watch", "enabled": True}]}
+        now = datetime(2026, 12, 16, tzinfo=timezone.utc)
+        held = cron_suspend_policy.to_suspend(store, image, NO_SUSPEND, now, profile_scaffold,
+                                              cron_suspend_policy.PLATFORM_PROFILE)
+        self.assertEqual([j["id"] for j in held], ["stall-watch"])
+        self.assertEqual(cron_suspend_policy.to_suspend(store, image, NO_SUSPEND, now, profile_scaffold), [])
+        source = (HERE / "cron_suspend_policy.py").read_text(encoding="utf-8")
+        self.assertEqual(source.count("now, scaffold, PLATFORM_PROFILE)"), 2)
+
+    def test_a_symlinked_profile_home_is_named_by_its_target_everywhere(self):
+        # Hermes resolves its home before the gate names the store's profile;
+        # the step, the syncs, the tick and the gauge resolve it the same way.
+        target = self.home / "elsewhere" / "alice"
+        target.mkdir(parents=True)
+        (self.home / "profiles").mkdir()
+        (self.home / "profiles" / "alice").symlink_to(target, target_is_directory=True)
+        store = self.store("profiles/alice", [{"id": "report", "enabled": True}])
+        self.list(self.DOC)
+        self.assertIsNone(profile_scaffold.yield_profile_for_home(self.home / "profiles" / "alice"))
+        self.assertIsNone(profile_scaffold.yield_profile_for_store(store))
+        self.assertIsNone(gate.profile_for_store(os.path.realpath(store)))
+        self.run_step()
+        self.assertNotIn("disabled_by", self.jobs(store)["report"])  # not alice's store once resolved
+        (self.home / "profiles" / "bob").symlink_to(self.home / "profiles" / "alice", target_is_directory=True)
+        self.assertIsNone(profile_scaffold.yield_profile_for_home(self.home / "profiles" / "bob"))
+
+    def test_the_store_profile_is_the_gates(self):
+        self.assertEqual(profile_scaffold.yield_profile_for_home(self.home / "profiles" / "alice"), "alice")
+        self.assertIsNone(profile_scaffold.yield_profile_for_home(self.home))
+        self.assertIsNone(profile_scaffold.yield_profile_for_home(self.home / "profiles" / "Not_A_Profile"))
+        self.assertEqual(profile_scaffold.yield_profile_for_store(self.home / "profiles" / "alice" / "cron" / "jobs.json"), "alice")
+        self.assertIsNone(profile_scaffold.yield_profile_for_store(self.home / "cron" / "jobs.json"))
+        os.environ[profile_scaffold.YIELD_GATE_ENV] = str(self.home / "no-gate.py")
+        self.assertIsNone(profile_scaffold.yield_profile_for_home(self.home / "profiles" / "alice"))
 
 
 class EntrypointTest(unittest.TestCase):
