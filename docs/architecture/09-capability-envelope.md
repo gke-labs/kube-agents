@@ -517,17 +517,20 @@ member, and resolves the same entry.
 
 The verifier takes at most two keys, the current one and the one it replaces, so a rotation can
 overlap them. Setting the annotation `kubeagents.x-k8s.io/cap-signing-key-rotate` on the Secret to
-a value it hasn't had starts one:
+a value other than the last one it acted on (recorded in `kubeagents.x-k8s.io/cap-signing-key-rotate-handled`) starts one. A value set during a rotation starts the next one after it ends:
 
 1. The operator stages a new key in the Secret, and the verifier rolls out listing both keys. The
    gateway still signs with the old one.
 2. Once every verifier replica runs the template listing both, the new key becomes the gateway's,
    in one update to the Secret. The gateway's mounted file follows within the kubelet's sync window.
 3. Once every entry the old key signed has aged out of the bucket (its max age, or the operator's
-   bound if longer), the verifier lists the new key alone.
+   bound if longer, counted from 90 s after the promotion, the kubelet's sync window), the verifier
+   lists the new key alone.
 
-Nothing in flight is refused. A bucket with no max age holds step 3, since an entry in it may never
-age out. The condition `A2AKeyRotating` and an Event at each step report it, naming keys by a short
+Nothing in flight is refused, barring a verifier pod stuck shutting down on a cluster that doesn't
+report `terminatingReplicas` (see `A2AKeyRotating`). A bucket with no max age holds step 3, since an entry in it may never
+age out. The condition `A2AKeyRotating` and an Event at each step (`A2AKeyRotationStaged`,
+`A2AKeyRotationPromoted`, `A2AKeyRotationFinished`, and the Warning `A2AKeyRotationStopped`) report it, naming keys by a short
 fingerprint. The list holds at most two keys: the previous one and the current one, or the current
 one and the next. Repairing a Secret whose seed is corrupt replaces it whole and ends any rotation,
 so the new key is then the only one listed, as after deleting it.
