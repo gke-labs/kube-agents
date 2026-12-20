@@ -1072,7 +1072,7 @@ class TestScalesLinearly(unittest.TestCase):
     def test_a_fast_quarter_is_repeated_until_it_takes_the_minimum(self):
         if "fork" not in multiprocessing.get_all_start_methods():
             self.skipTest("fork start method required: without it the deadline check calls once more in this process")
-        # A call of a millisecond would let clock resolution decide the ratio,
+        # A call of a few milliseconds would let clock resolution decide the ratio,
         # so each timing repeats it until the quarter takes MIN_TIMED_SECONDS.
         now = 0.0
         calls = 0
@@ -1083,11 +1083,12 @@ class TestScalesLinearly(unittest.TestCase):
         def linear(text):
             nonlocal now, calls
             calls += 1
-            now += 0.004 if len(text) == len(SCALES_LINEARLY_SAMPLE) else 0.001
+            now += 0.012 if len(text) == len(SCALES_LINEARLY_SAMPLE) else 0.003
 
         self.assertTrue(scales_linearly(linear, SCALES_LINEARLY_SAMPLE, clock=clock, deadline=30.0))
-        per_timing = math.ceil(MIN_TIMED_SECONDS / 0.001)
-        self.assertGreater(per_timing, 1)
+        # 3 ms doesn't divide MIN_TIMED_SECONDS, so rounding down would fall short of it.
+        per_timing = math.ceil(MIN_TIMED_SECONDS / 0.003)
+        self.assertGreater(per_timing, MIN_TIMED_SECONDS / 0.003)
         # Two calibration calls, then three repetitions of per_timing calls on each size.
         self.assertEqual(calls, 2 + 3 * 2 * per_timing)
 
