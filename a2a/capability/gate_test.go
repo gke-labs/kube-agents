@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nats-io/nkeys"
 )
@@ -351,5 +352,83 @@ func TestTheResolverRefusesUnsignedAboveTheGate(t *testing.T) {
 	// And with no gate at all, as before step 2.
 	if _, err := (&Resolver{Store: st, Keys: both}).Resolve(ctx, podA, above); err != nil {
 		t.Fatalf("no gate: %v", err)
+	}
+}
+
+// The bus reports the bucket's created time in nanoseconds and a Kubernetes
+// time keeps seconds, so the gate holds when they agree to the second.
+func TestTheGateHoldsWhenTheCreatedTimesAgreeToTheSecond(t *testing.T) {
+	r := newGateRig(t)
+	created := gateBucket.Add(123456789 * time.Nanosecond)
+	r.gate.BucketCreated = func() time.Time { return created }
+	r.write(gateJSON(100)) // recorded as 06:00:00Z
+	r.read()
+	if !r.gate.RefusesUnsigned(101) {
+		t.Fatal("a gate recorded to the second is void against a nanosecond created time")
+	}
+	created = gateBucket.Add(time.Second)
+	if r.gate.RefusesUnsigned(101) {
+		t.Fatal("a created time a second later did not void the gate")
+	}
+	r.read()
+	if !strings.Contains(r.log.String(), "recorded_for") || !strings.Contains(r.log.String(), "bucket_created") {
+		t.Fatalf("the void log does not name both times:\n%s", r.log)
+	}
+}
+
+// Member names are exact and appear once: json.Unmarshal alone would match
+// them case-insensitively and let the last of two win.
+func TestTheGateFileMembersAreExactAndOnce(t *testing.T) {
+	for name, raw := range map[string]string{
+		"a capitalised member": `{"SEQUENCE":5,"bucketCreated":"2026-12-20T06:00:00Z"}`,
+		"a dropped twice":      `{"dropped":true,"dropped":false,"sequence":5,"bucketCreated":"2026-12-20T06:00:00Z"}`,
+		"a sequence twice":     `{"sequence":0,"sequence":5,"bucketCreated":"2026-12-20T06:00:00Z"}`,
+		"a null member":        `{"dropped":true,"bucketCreated":null}`,
+	} {
+		if _, err := ParseGateFile([]byte(raw)); err == nil {
+			t.Errorf("%s: parsed", name)
+		}
+	}
+}
+
+// A file present but never valid holds no gate, as none does, and says so
+// once rather than every read.
+func TestABadFileAtStartIsLoggedOnce(t *testing.T) {
+	r := newGateRig(t)
+	r.read() // missing: nothing to say
+	if r.log.Len() != 0 {
+		t.Fatalf("a missing file at start logged:\n%s", r.log)
+	}
+	r.write(`{"sequence":5}`)
+	r.read()
+	r.read()
+	if c := strings.Count(r.log.String(), "present but not a valid record"); c != 1 {
+		t.Fatalf("%d warnings for a bad file, want 1:\n%s", c, r.log)
+	}
+	if r.gate.RefusesUnsigned(1<<40) || r.gate.FileMissing() || strings.Contains(r.log.String(), "ALERT") {
+		t.Fatal("a file never valid holds a gate or alerts")
+	}
+}
+
+// A drop on disk at start is not news, and a missing file that keeps a drop
+// is a warning, not an alert: nothing is enforced on it.
+func TestAKeptDropIsQuiet(t *testing.T) {
+	r := newGateRig(t)
+	r.write(`{"dropped":true,"reason":"r"}`)
+	r.read()
+	if strings.Contains(r.log.String(), "level=WARN") {
+		t.Fatalf("a drop at start warned:\n%s", r.log)
+	}
+	r.remove()
+	r.read()
+	if strings.Contains(r.log.String(), "ALERT") || !strings.Contains(r.log.String(), "holds no gate") {
+		t.Fatalf("a missing file keeping a drop:\n%s", r.log)
+	}
+}
+
+func TestADropReasonIsCutOnARuneBoundary(t *testing.T) {
+	got := clipReason(strings.Repeat("a", gateReasonMax-1) + "é and more")
+	if !utf8.ValidString(got) || len(got) > gateReasonMax {
+		t.Fatalf("clipReason = %q", got)
 	}
 }

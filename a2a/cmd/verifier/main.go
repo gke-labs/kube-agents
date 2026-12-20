@@ -163,14 +163,8 @@ func run() int {
 	}
 	go guard.watch(ctx, log, js, capBucketCheckInterval)
 
-	// The signed-since gate (#9150 step 2), read once the bucket's created
-	// time is known, since a gate holds only for the bucket it was recorded
-	// for. With no file, no gate.
-	gate.BucketCreated = guard.createdAt
-	gate.StartGateFile(ctx, os.Getenv, log)
-
 	svc := &capability.Service{
-		Resolver: &capability.Resolver{Store: guardedStore{Store: store, guard: guard}, Keys: keys, Gate: gate},
+		Resolver: gatedResolver(ctx, log, os.Getenv, store, guard, keys, gate),
 		Log:      log,
 	}
 	// Handlers run under a context of their own, deliberately not the signal
@@ -225,6 +219,16 @@ func run() int {
 	_ = srv.Shutdown(shutdownCtx)
 	log.Info("stopped")
 	return 0
+}
+
+// gatedResolver is the resolver the verifier answers with: reads through the
+// drift guard, signatures checked against keys, and the signed-since gate
+// (#9150 step 2). The gate is read here, after the guard's first check, so
+// the bucket's created time it holds for is known; with no file, no gate.
+func gatedResolver(ctx context.Context, log *slog.Logger, getenv func(string) string, store capability.Store, guard *driftGuard, keys *capability.EntryKeys, gate *capability.SignedSinceGate) *capability.Resolver {
+	gate.BucketCreated = guard.createdAt
+	gate.StartGateFile(ctx, getenv, log)
+	return &capability.Resolver{Store: guardedStore{Store: store, guard: guard}, Keys: keys, Gate: gate}
 }
 
 // bindStore binds the capability bucket, retrying for as long as the process

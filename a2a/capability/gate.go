@@ -11,6 +11,7 @@ import (
 	"os"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // The signed-since gate (#9150 step 2). Above a recorded sequence of the cap
@@ -35,7 +36,11 @@ import (
 //     a pod restarted while the file is missing starts open.
 //   - The gate holds only within the bucket it was recorded for: while its
 //     bucketCreated equals the created time the bucket's config check last
-//     read. A recreated bucket voids it at once.
+//     read, to the second (an RFC 3339 time of any precision; the bus
+//     reports nanoseconds and a Kubernetes time keeps seconds). A recreated
+//     bucket voids it at once. One recreated within the same second keeps
+//     it, which can only accept an unsigned entry, never refuse a signed
+//     one: the new bucket's sequences start again at 1.
 //
 // With no file at all, the verifier behaves exactly as before.
 
@@ -75,6 +80,9 @@ func ParseGateFile(raw []byte) (GateRecord, error) {
 		Dropped         bool       `json:"dropped"`
 		Reason          string     `json:"reason"`
 	}
+	if err := gateKeysExact(raw); err != nil {
+		return GateRecord{}, err
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&f); err != nil {
@@ -101,6 +109,47 @@ func ParseGateFile(raw []byte) (GateRecord, error) {
 	return GateRecord{BucketCreated: *f.BucketCreated, Sequence: f.Sequence, GatewayTemplate: f.GatewayTemplate}, nil
 }
 
+// gateMembers are the gate file's members, spelled exactly.
+var gateMembers = map[string]bool{"bucketCreated": true, "sequence": true, "gatewayTemplate": true, "dropped": true, "reason": true}
+
+// gateKeysExact refuses a top-level member that isn't one of gateMembers
+// in its exact spelling, or that appears twice: json.Unmarshal would match
+// a member case-insensitively and let the last of two win, so a file could
+// mean something other than it reads.
+func gateKeysExact(raw []byte) error {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &members); err != nil {
+		return fmt.Errorf("gate file: %w", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if _, err := dec.Token(); err != nil {
+		return fmt.Errorf("gate file: %w", err)
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("gate file: %w", err)
+		}
+		name, _ := tok.(string)
+		if !gateMembers[name] {
+			return fmt.Errorf("gate file: unknown member %q", name)
+		}
+		if seen[name] {
+			return fmt.Errorf("gate file: member %q twice", name)
+		}
+		seen[name] = true
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return fmt.Errorf("gate file: %w", err)
+		}
+		if string(bytes.TrimSpace(skip)) == "null" {
+			return fmt.Errorf("gate file: member %q is null", name)
+		}
+	}
+	return nil
+}
+
 // SignedSinceGate is the verifier's gate: the last valid record it read, and
 // whether the file is readable now. The zero value, and a nil one, hold no
 // gate.
@@ -118,6 +167,9 @@ type SignedSinceGate struct {
 	// changed.
 	logged  gateState
 	changed time.Time
+	// badErr is the last read error logged for a file never read, so a
+	// bad file at start is logged once, not every read.
+	badErr string
 }
 
 // gateState is what the gate means at one moment, for the log and the
@@ -127,6 +179,12 @@ type gateState struct {
 	dropped  bool
 	reason   string
 	voided   bool
+	created  time.Time // the bucket's, when voided
+}
+
+// sameSecond compares two created times to the second.
+func sameSecond(a, b time.Time) bool {
+	return a.Truncate(time.Second).Equal(b.Truncate(time.Second))
 }
 
 // effective is the gate in force: its sequence, or 0 with why not.
@@ -141,8 +199,8 @@ func (g *SignedSinceGate) effective() gateState {
 	if g.BucketCreated != nil {
 		created = g.BucketCreated()
 	}
-	if created.IsZero() || !created.Equal(g.rec.BucketCreated) {
-		return gateState{voided: true}
+	if created.IsZero() || !sameSecond(created, g.rec.BucketCreated) {
+		return gateState{voided: true, created: created}
 	}
 	return gateState{sequence: g.rec.Sequence}
 }
@@ -205,16 +263,37 @@ func (g *SignedSinceGate) Read(path string, now time.Time, log *slog.Logger) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if err != nil {
-		if g.seen {
+		switch {
+		case g.seen && g.effective().sequence != 0:
 			g.missing = true
 			log.Error("ALERT verifier_cap_gate_unreadable: the signed-since gate file is missing, empty or unreadable; "+
 				"keeping the gate last read. Only the operator writes it, and it never deletes it: check the ConfigMap and the operator",
 				"path", path, "err", err, "sequence", g.effective().sequence)
+		case g.seen:
+			// What is kept holds no gate (a drop, or one void), so
+			// nothing is enforced on a stale record: a warning, not an
+			// alert.
+			g.missing = true
+			log.Warn("the signed-since gate file is missing, empty or unreadable; keeping the last record read, which holds no gate",
+				"path", path, "err", err)
+		case !errors.Is(err, os.ErrNotExist) && err.Error() != g.badErr:
+			// A file present but never valid: no gate holds, as with
+			// none, but say so once, or a bad record looks like no record.
+			g.badErr = err.Error()
+			log.Warn("the signed-since gate file is present but not a valid record; no gate holds until it is",
+				"path", path, "err", err)
 		}
 		g.logChange(now, log)
 		return
 	}
-	g.seen, g.rec, g.missing = true, rec, false
+	first := !g.seen
+	g.seen, g.rec, g.missing, g.badErr = true, rec, false, ""
+	if first && rec.Dropped {
+		// A drop already on disk when the process starts is not news.
+		g.logged, g.changed = g.effective(), now
+		log.Info("the signed-since gate file records a drop; no gate holds", "reason", clipReason(rec.Reason))
+		return
+	}
 	g.logChange(now, log)
 }
 
@@ -237,21 +316,26 @@ func (g *SignedSinceGate) logChange(now time.Time, log *slog.Logger) {
 		log.Warn("the signed-since gate is dropped: unsigned capability entries are accepted again",
 			"reason", clipReason(s.reason), "previous", prev.sequence, "at", now)
 	case s.voided:
-		log.Warn("the signed-since gate is void: it was recorded for another cap bucket (recreated since); unsigned entries are accepted until a new gate is recorded",
-			"previous", prev.sequence, "at", now)
+		log.Warn("the signed-since gate is void: the cap bucket's created time is not the one it was recorded for (recreated since, or not yet read); unsigned entries are accepted until a new gate is recorded",
+			"previous", prev.sequence, "recorded_for", g.rec.BucketCreated, "bucket_created", s.created, "at", now)
 	}
 }
 
 func clipReason(s string) string {
-	if len(s) > gateReasonMax {
-		return s[:gateReasonMax]
+	if len(s) <= gateReasonMax {
+		return s
 	}
-	return s
+	cut := gateReasonMax
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
-// Watch re-reads path every interval until ctx ends, and once more at each
-// tick re-checks the gate in force (a recreated bucket voids it without the
-// file changing).
+// Watch re-reads path every interval until ctx ends. Each read also
+// re-checks the gate in force for the log and the change time: a recreated
+// bucket voids the gate at once for refusals and the sequence gauge, and in
+// the log and the change time at the next read.
 func (g *SignedSinceGate) Watch(ctx context.Context, path string, interval time.Duration, log *slog.Logger) {
 	t := time.NewTicker(interval)
 	defer t.Stop()

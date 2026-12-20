@@ -39,19 +39,24 @@ func TestOnlyTheGatewayBuildsAMinter(t *testing.T) {
 			return err
 		}
 		for _, decl := range f.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
-				continue
+			owner := "<package-level>"
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				owner = fn.Name.Name
 			}
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
+			site := filepath.ToSlash(path) + ":" + owner
+			ast.Inspect(decl, func(n ast.Node) bool {
 				switch x := n.(type) {
 				case *ast.CallExpr:
-					if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "NewMinter" {
-						sites = append(sites, filepath.ToSlash(path)+":"+fn.Name.Name)
+					if isNamed(x.Fun, "NewMinter") {
+						sites = append(sites, site)
+					}
+					if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "new" && len(x.Args) == 1 && isNamed(x.Args[0], "Minter") {
+						sites = append(sites, site+" (new)")
 					}
 				case *ast.CompositeLit:
-					if id, ok := x.Type.(*ast.Ident); ok && id.Name == "Minter" && fn.Name.Name != "NewMinter" {
-						sites = append(sites, filepath.ToSlash(path)+":"+fn.Name.Name+" (literal)")
+					// The one literal is NewMinter's own.
+					if isNamed(x.Type, "Minter") && site != "../capability/store.go:NewMinter" {
+						sites = append(sites, site+" (literal)")
 					}
 				}
 				return true
@@ -66,4 +71,15 @@ func TestOnlyTheGatewayBuildsAMinter(t *testing.T) {
 	if len(sites) != 1 || sites[0] != want {
 		t.Fatalf("Minter built at %v, want only %s", sites, want)
 	}
+}
+
+// isNamed reports whether e is the identifier name, bare or qualified.
+func isNamed(e ast.Expr, name string) bool {
+	switch x := e.(type) {
+	case *ast.Ident:
+		return x.Name == name
+	case *ast.SelectorExpr:
+		return x.Sel.Name == name
+	}
+	return false
 }

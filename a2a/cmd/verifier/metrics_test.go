@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http/httptest"
@@ -59,5 +61,54 @@ func TestTheStatusListenerServesTheGateGauges(t *testing.T) {
 		if !strings.Contains(got, line+"\n") {
 			t.Fatalf("a missing file: missing %q in\n%s", line, got)
 		}
+	}
+}
+
+// anyRevisionStore answers every read with one unsigned entry.
+type anyRevisionStore struct{ val []byte }
+
+func (s anyRevisionStore) GetRevision(context.Context, string, uint64) ([]byte, error) {
+	return s.val, nil
+}
+
+// The verifier's own wiring: gatedResolver reads the gate file named by the
+// env, holds it for the bucket the drift guard last saw, and refuses an
+// unsigned entry above it. With no env, no gate.
+func TestTheVerifierAnswersWithTheGateItRead(t *testing.T) {
+	created := time.Date(2026, 12, 20, 6, 0, 0, 123456789, time.UTC)
+	guard := &driftGuard{}
+	guard.observe(false, 10, created)
+	path := filepath.Join(t.TempDir(), "gate.json")
+	// Recorded to the second, as a Kubernetes time would be.
+	if err := os.WriteFile(path, []byte(`{"bucketCreated":"2026-12-20T06:00:00Z","sequence":5}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	val, err := json.Marshal(capability.Entry{Tier: capability.TierPlatform, Scope: "project/P", Delegate: "chat-aaaa11"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := capability.RootKey("task-0000000000000000000000000000aa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	env := func(k string) string {
+		if k == capability.EnvCapGateFile {
+			return path
+		}
+		return ""
+	}
+	r := gatedResolver(ctx, log, env, anyRevisionStore{val: val}, guard, nil, &capability.SignedSinceGate{})
+	if _, err := r.Resolve(ctx, "chat-aaaa11", capability.Ref{Key: key, Revision: 5}); err != nil {
+		t.Fatalf("an unsigned entry at the gate: %v", err)
+	}
+	if _, err := r.Resolve(ctx, "chat-aaaa11", capability.Ref{Key: key, Revision: 6}); capability.Reason(err) != capability.RuleUnsignedAboveGate {
+		t.Fatalf("an unsigned entry above the gate: %v", err)
+	}
+	none := gatedResolver(ctx, log, func(string) string { return "" }, anyRevisionStore{val: val}, guard, nil, &capability.SignedSinceGate{})
+	if _, err := none.Resolve(ctx, "chat-aaaa11", capability.Ref{Key: key, Revision: 6}); err != nil {
+		t.Fatalf("no gate file: %v", err)
 	}
 }

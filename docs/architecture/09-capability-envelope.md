@@ -528,8 +528,9 @@ or a drop, `{"dropped": true, "reason": "..."}`.
 - Once it has read a valid file, it keeps what it read when the file goes missing, empty or
   unreadable, and alerts on each re-read (`ALERT verifier_cap_gate_unreadable`). Only a valid file
   changes the gate. A drop is an explicit record, never a missing file.
-- A gate holds only while its `bucketCreated` equals the created time the bucket's config check last
-  read, so a recreated bucket voids it at once.
+- A gate holds only while its `bucketCreated`, an RFC 3339 time, equals the created time the bucket's
+  config check last read, to the second. A recreated bucket voids it at once.
+- A file present but never valid holds no gate either, and the verifier logs that once.
 
 The verifier logs each change of the gate in force (set, moved, dropped with its reason, or voided)
 and serves it on its status port's `/metrics`: `kubeagents_a2a_verifier_cap_gate_sequence` (0 when
