@@ -145,6 +145,7 @@ litellmGateway:
   replicaCount: 1
   image:
     repository: "ghcr.io/berriai/litellm"
+    # The tag of the litellm pin in images.json; tests/test_staging_bundle_litellm_tag.py holds the two equal.
     tag: "v1.108.33"
   modelProvider: "gemini"
   modelName: "gemini-3.5-flash"

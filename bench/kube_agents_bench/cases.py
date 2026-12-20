@@ -41,7 +41,7 @@ from typing import Any
 import yaml
 from devops_bench.tasks.schema import Task as DevopsBenchTask
 
-from kube_agents_bench import board_seed, burst_reads, delegating_profile, idle_reply, inject_transport, option_click, planted_report, profile_hook, pushed_report, scope_exclude, scope_hold, session_cap, session_tools, stop_hook, worker_trajectory
+from kube_agents_bench import board_seed, burst_reads, delegating_profile, idle_reply, inject_transport, multi_conversation, option_click, planted_report, profile_hook, pushed_report, scope_exclude, scope_hold, session_cap, session_tools, stop_hook, worker_trajectory
 from kube_agents_bench.lane import REQUESTED_KEY as _REQUESTED_KEY
 from kube_agents_bench.lane import LaneSafeguardsError as _LaneSafeguardsError
 from kube_agents_bench.lane import declared_pull_requests as _lane_declared_pull_requests
@@ -170,6 +170,7 @@ HARNESS_WRITTEN_ENTRIES = frozenset(
         profile_hook.OFFER_ENTRY,
         idle_reply.WAIT_ENTRY,
         idle_reply.HOP_ENTRY,
+        multi_conversation.ENTRY_NAME,
         session_cap.QUEUED_ENTRY,
         burst_reads.ENTRY,
         planted_report.PLANTED_ENTRY,

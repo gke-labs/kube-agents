@@ -3375,7 +3375,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "769fbcb29a069912",
+      "version": "a090696fcae79e1d",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3411,6 +3411,7 @@ data:
               "$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
               "$JS.API.STREAM.CREATE.KV_SCHEDULED_RUN_STEPS",
               "$JS.API.STREAM.CREATE.KV_EVENT_RUN_STEPS",
+              "$JS.API.STREAM.CREATE.KV_user-memory",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -3430,6 +3431,7 @@ data:
               "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
               "$JS.API.STREAM.INFO.KV_SCHEDULED_RUN_STEPS",
               "$JS.API.STREAM.INFO.KV_EVENT_RUN_STEPS",
+              "$JS.API.STREAM.INFO.KV_user-memory",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -3568,6 +3570,7 @@ data:
               "$KV.EVENT_REPORTS.>",
               "$KV.SCHEDULED_RUN_STEPS.>",
               "$KV.EVENT_RUN_STEPS.>",
+              "$KV.user-memory.>",
               "chat.console.*.out",
               "chat.notify.reply.agent.>",
               "$KV.cap.root.*",
@@ -3612,6 +3615,8 @@ data:
               "$JS.API.DIRECT.GET.KV_SCHEDULED_RUN_STEPS.>",
               "$JS.API.STREAM.INFO.KV_EVENT_RUN_STEPS",
               "$JS.API.DIRECT.GET.KV_EVENT_RUN_STEPS.>",
+              "$JS.API.STREAM.INFO.KV_user-memory",
+              "$JS.API.DIRECT.GET.KV_user-memory.>",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
               "$JS.ACK.TASKS.>",
@@ -3695,7 +3700,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 769fbcb29a069912
+    kubeagents.x-k8s.io/a2a-authmap-version: a090696fcae79e1d
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4282,8 +4287,9 @@ stringData:
           # KV_SCHEDULE_THREADS, a schedule's thread for the day, on
           # KV_NOTIFY_THREADS, the threads its keyed notify posts opened, and on
           # KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm,
-          # and on KV_SCHEDULED_RUN_STEPS and KV_EVENT_RUN_STEPS, unattended
-          # runs' steps.
+          # on KV_SCHEDULED_RUN_STEPS and KV_EVENT_RUN_STEPS, unattended
+          # runs' steps, and on KV_user-memory, per-user and shared
+          # conversational memory notes.
           # So no STREAM.DELETE, PURGE,
           # UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here
           # used to destroy every task's history and the five consumers on it -
@@ -4310,6 +4316,7 @@ stringData:
                   "$KV.EVENT_REPORTS.>",
                   "$KV.SCHEDULED_RUN_STEPS.>",
                   "$KV.EVENT_RUN_STEPS.>",
+                  "$KV.user-memory.>",
                   "chat.console.*.out",
                   "chat.notify.reply.agent.>",
                   "$KV.cap.root.*",
@@ -4354,6 +4361,8 @@ stringData:
                   "$JS.API.DIRECT.GET.KV_SCHEDULED_RUN_STEPS.>",
                   "$JS.API.STREAM.INFO.KV_EVENT_RUN_STEPS",
                   "$JS.API.DIRECT.GET.KV_EVENT_RUN_STEPS.>",
+                  "$JS.API.STREAM.INFO.KV_user-memory",
+                  "$JS.API.DIRECT.GET.KV_user-memory.>",
                   "$JS.API.STREAM.INFO.DIRECTORY",
                   "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
                   "$JS.ACK.TASKS.>",
@@ -4473,6 +4482,8 @@ stringData:
                   "$JS.API.STREAM.INFO.KV_SCHEDULED_RUN_STEPS",
                   "$JS.API.STREAM.CREATE.KV_EVENT_RUN_STEPS",
                   "$JS.API.STREAM.INFO.KV_EVENT_RUN_STEPS",
+                  "$JS.API.STREAM.CREATE.KV_user-memory",
+                  "$JS.API.STREAM.INFO.KV_user-memory",
                   "_INBOX.seed.>"
                 ]
               }
@@ -6553,6 +6564,8 @@ spec:
                 secretKeyRef:
                   key: gateway-password
                   name: platformagent-a2a-nats-creds
+            - name: A2A_MEMORY_MODE
+              value: file
             - name: A2A_CONSOLE_DOOR
               value: "true"
             - name: A2A_MAX_SESSIONS
@@ -6810,7 +6823,7 @@ metadata:
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
-  name: platformagent-a2a-provision-aa602059
+  name: platformagent-a2a-provision-e3b7f027
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -7157,7 +7170,15 @@ spec:
               capped at 256KiB, and 256MiB, about 2,500 records at 100KB.\n$NATS kv info
               EVENT_RUN_STEPS >/dev/null 2>&1 || $NATS kv add EVENT_RUN_STEPS --history=1
               --replicas=\"${STREAM_REPLICAS}\" --storage=file --max-bucket-size=268435456
-              --max-value-size=262144 --ttl=336h\n\n# PROFILE_SUBMITS: new tasks for AgentProfiles,
+              --max-value-size=262144 --ttl=336h\n\n# user-memory: per-user and shared
+              conversational memory notes for the\n# gateway's file-mode memory store
+              (a2a/usermemory). Read and written only\n# by the gateway; session pods
+              and profile workers hold no grant on it.\n# History 1; no TTL (memory persists
+              until a user forgets it). A value is\n# capped at 64KiB (one user's note
+              record, or the shared record), and 64MiB\n# holds over a thousand full-size
+              records.\n$NATS kv info user-memory >/dev/null 2>&1 || $NATS kv add user-memory
+              --history=1 --replicas=\"${STREAM_REPLICAS}\" --storage=file --max-bucket-size=67108864
+              --max-value-size=65536\n\n# PROFILE_SUBMITS: new tasks for AgentProfiles,
               one subject per task\n# (a2a.submit.<profile>.<tier>.<kind>.<task>), published
               by the gateway and\n# held by the dispatcher on the operator's durables
               (contract on #3655). It is\n# its own stream so that the operator is the
