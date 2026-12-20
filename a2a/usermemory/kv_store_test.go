@@ -803,3 +803,34 @@ func TestKVStoreFromOpener(t *testing.T) {
 		}
 	})
 }
+
+func TestLibUserMemoryConstantParity(t *testing.T) {
+	t.Parallel()
+	if lib.UserMemoryMaxEntryBytes != DefaultMaxNoteBytes {
+		t.Errorf("lib.UserMemoryMaxEntryBytes = %d, want DefaultMaxNoteBytes (%d)", lib.UserMemoryMaxEntryBytes, DefaultMaxNoteBytes)
+	}
+	if lib.UserMemoryAnswerMaxEntries != DefaultMaxNotesPerUser {
+		t.Errorf("lib.UserMemoryAnswerMaxEntries = %d, want DefaultMaxNotesPerUser (%d)", lib.UserMemoryAnswerMaxEntries, DefaultMaxNotesPerUser)
+	}
+	if lib.UserMemoryAnswerMaxTotalBytes != DefaultMaxUserRecordBytes {
+		t.Errorf("lib.UserMemoryAnswerMaxTotalBytes = %d, want DefaultMaxUserRecordBytes (%d)", lib.UserMemoryAnswerMaxTotalBytes, DefaultMaxUserRecordBytes)
+	}
+	if lib.UserMemoryStateAttributed != string(StateAttributed) {
+		t.Errorf("lib.UserMemoryStateAttributed = %q, want %q", lib.UserMemoryStateAttributed, StateAttributed)
+	}
+	if lib.UserMemoryStateSharedSpace != string(StateSharedSpace) {
+		t.Errorf("lib.UserMemoryStateSharedSpace = %q, want %q", lib.UserMemoryStateSharedSpace, StateSharedSpace)
+	}
+	if lib.UserMemoryStateUnattributable != string(StateUnattributable) {
+		t.Errorf("lib.UserMemoryStateUnattributable = %q, want %q", lib.UserMemoryStateUnattributable, StateUnattributable)
+	}
+	if lib.UserMemoryStateUnattended != string(StateUnattended) {
+		t.Errorf("lib.UserMemoryStateUnattended = %q, want %q", lib.UserMemoryStateUnattended, StateUnattended)
+	}
+	if lib.UserMemoryScopePersonal != string(NoteScopePersonal) {
+		t.Errorf("lib.UserMemoryScopePersonal = %q, want %q", lib.UserMemoryScopePersonal, NoteScopePersonal)
+	}
+	if lib.UserMemoryScopeShared != string(NoteScopeShared) {
+		t.Errorf("lib.UserMemoryScopeShared = %q, want %q", lib.UserMemoryScopeShared, NoteScopeShared)
+	}
+}

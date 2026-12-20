@@ -64,8 +64,17 @@ const (
 )
 
 const (
-	a2aJSStreamInfoPrefix      = "$JS.API.STREAM.INFO."
-	a2aJSStreamUpdatePrefix    = "$JS.API.STREAM.UPDATE."
+	a2aJSStreamInfoPrefix   = "$JS.API.STREAM.INFO."
+	a2aJSStreamUpdatePrefix = "$JS.API.STREAM.UPDATE."
+
+	// lib.UserMemoryAskWildcard and lib.UserMemoryReplyWildcard (#8073): a
+	// session pod asks the gateway to read or mutate its own caller's
+	// conversational memory (memory.session.ask.<pod>, derived per pod by the
+	// callout), and the gateway answers on memory.session.reply.<pod>.<id>.
+	// Outside a2a.*, beyond every a2a.> grant.
+	a2aUserMemoryAskWildcard   = "memory.session.ask.*"
+	a2aUserMemoryReplyWildcard = "memory.session.reply.>"
+
 	a2aOperatorIdentityComment = "the operator. Publishes each AgentProfile's agent card and its tombstone\n" +
 		"on the directory, reads one back to tell a missing card from a current\n" +
 		"one, and appends missing rendered subjects to TOPICS-STATE on upgrade\n" +
@@ -785,6 +794,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// piece 4): the gateway is the one writer, and the broker identity
 		// the one reader (brokerBusIdentity).
 		a2aScheduleReplyWildcard,
+		// The answer to a session pod's conversational memory ask (#8073):
+		// the gateway is the one writer, and the callout lets each pod read
+		// only its own memory.session.reply.<pod>.>.
+		a2aUserMemoryReplyWildcard,
 	}
 	publish = append(publish, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read (a2a/gateway/profiledir.go): the
@@ -902,6 +915,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			// one subject per calling pod. The broker identity is the one
 			// writer (brokerBusIdentity).
 			a2aScheduleAskWildcard,
+			// Session pods' conversational memory RPC asks (#8073). The
+			// callout binds each pod to its own memory.session.ask.<pod>,
+			// so the subject token attests the caller.
+			a2aUserMemoryAskWildcard,
 			"_INBOX.gateway.>",
 		},
 		// Defence in depth rather than a live subtraction. This deny was
