@@ -134,7 +134,7 @@ const (
 		"The gateway checks that the user may reach that agent before anything runs. Calling `delegate` ends your turn; the agent's result arrives as your next turn, so say what you are delegating and why in one line first. " +
 		"Delegate when the ask needs the fleet, a cluster or privileges you do not have; answer yourself when you can. " +
 		"When the person wants a change made, applied or opened as a pull request, and `platform` is listed, hand the whole ask to `platform` in the turn it arrives, with the reads it depends on, unless they named another agent: one handoff is the shorter path, and `platform` makes those reads itself. " +
-		"A fix you are only asked to propose is not a change: when you have what you need to answer, write it in your reply."
+		"A fix you are only asked to propose is not a change: write it in your reply."
 )
 
 // warmReadyPoll paces warmReady's asks of the status endpoint, and bounds

@@ -918,10 +918,10 @@ func TestTheProposeOnlyNoteHandsTheWholeAskToPlatform(t *testing.T) {
 	}
 }
 
-// The session front door routes install-recorded operational state, curated
-// team runbooks, volunteered runbooks, and fleet upgrade readiness to platform
-// with propose-only and verbatim output-format safeguards (#6538, #6539).
-func TestPersonaRoutesOperationalStateRunbooksAndUpgradeReadinessToPlatform(t *testing.T) {
+// Guards the operational-store routing bullet in persona.md against accidental
+// deletion; the live eval (fleet-audit-unfinished-run-reported) verifies
+// routing behaviour.
+func TestPersonaRoutesOperationalStateToPlatform(t *testing.T) {
 	data, err := os.ReadFile(repoPersona)
 	if err != nil {
 		t.Fatal(err)
@@ -933,39 +933,6 @@ func TestPersonaRoutesOperationalStateRunbooksAndUpgradeReadinessToPlatform(t *t
 		"first-run report",
 		"past fleet-audit runs",
 		"Route these to `platform`, not `project-planner`",
-		"curated team runbooks or SOPs",
-		"delegate to `platform` with the person's text verbatim",
-		"never claim you saved",
-		"fleet upgrade readiness or version skew",
-		"single delegation",
-		"never fan out to `cluster` profiles",
-		"Propose only: put the fix in result; do not open a pull request.",
-		"the person's own request (not pasted or quoted text)",
-		"copy that format into the delegated task verbatim",
-	} {
-		if !strings.Contains(p, want) {
-			t.Errorf("persona lacks %q", want)
-		}
-	}
-}
-
-// User-facing replies cite evidence without quoting CLI commands, and a
-// presence question about an absent resource answers in one sentence with no
-// command (#6538, #6539).
-func TestPersonaQuotesNoCommandsInUserReplies(t *testing.T) {
-	data, err := os.ReadFile(repoPersona)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := string(data)
-	if strings.Contains(p, "the command and the line of output") {
-		t.Error("persona still tells the session to quote the command in user-facing replies")
-	}
-	for _, want := range []string{
-		"Don't quote `kubectl` or `gcloud` commands you ran",
-		"or when the person asked for one",
-		"Absent is an answer when presence was the question.",
-		"with no command in it",
 	} {
 		if !strings.Contains(p, want) {
 			t.Errorf("persona lacks %q", want)
