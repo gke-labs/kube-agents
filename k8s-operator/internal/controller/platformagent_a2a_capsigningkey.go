@@ -109,28 +109,28 @@ var a2aCapSigningRotation = a2aKeyRotation{
 // the bound has passed: a bucket raised to the bound during the drain keeps
 // its entries that long. A bucket with no max age, or whose age can't be
 // read, holds the drain, since an entry in it may never age out.
-func a2aCapSigningDrain(ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent, from time.Time) (time.Time, string, error) {
+func a2aCapSigningDrain(ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent, from time.Time) (time.Time, string) {
 	bound, _, err := r.a2aCapBucketAgeFor(ctx, agent)
 	if err != nil {
 		// No bound, no drain: hold, never drop on a failed read.
 		logf.FromContext(ctx).Info("the cap bucket's age bound can't be read; holding the capability-signing key's drain", "err", err.Error())
-		return time.Time{}, "the operator's bound for the cap bucket's age can't be read", nil
+		return time.Time{}, "the operator's bound for the cap bucket's age can't be read"
 	}
 	if r.clockNow().Before(from.Add(bound)) {
-		return from.Add(bound), "", nil
+		return from.Add(bound), ""
 	}
 	streams, err := r.a2aBusStreamState(ctx, agent)
 	if err != nil {
-		return time.Time{}, "the cap bucket's max age can't be read from the bus's stream report", nil
+		return time.Time{}, "the cap bucket's max age can't be read from the bus's stream report"
 	}
 	bucket, listed := streams["KV_"+a2aCapBucket]
 	if !listed {
-		return time.Time{}, "the bus's stream report doesn't list the cap bucket", nil
+		return time.Time{}, "the bus's stream report doesn't list the cap bucket"
 	}
 	if bucket.MaxAge <= 0 {
-		return time.Time{}, "the cap bucket has no max age, so an entry the old key signed may never age out", nil
+		return time.Time{}, "the cap bucket has no max age, so an entry the old key signed may never age out"
 	}
-	return from.Add(max(bound, bucket.MaxAge)), "", nil
+	return from.Add(max(bound, bucket.MaxAge)), ""
 }
 
 // a2aCapSigningKeyName is the Secret holding the capability-signing key.

@@ -140,7 +140,7 @@ type a2aKeyRotation struct {
 	// counting from `from` (the promotion, plus the kubelet's sync window
 	// for the signer to pick up the new seed). A non-empty hold says why it
 	// can't say yet; the previous key then stays listed.
-	drain func(ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent, from time.Time) (due time.Time, hold string, err error)
+	drain func(ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent, from time.Time) (due time.Time, hold string)
 }
 
 // a2aKeyRotationState is a pass's outcome: the active key (the signer's),
@@ -170,6 +170,31 @@ func (k a2aKeyRotation) dataKey(slot, half string) string {
 	return strings.TrimSuffix(k.key.seedKey, "-seed") + "-" + slot + "-" + half
 }
 
+// foreignActiveA2AKey reads the key's Secret, if this agent controls one,
+// and stops the pass when its active slot records a key type this operator
+// doesn't know. A seed that still reads as a cluster key is held: rendered
+// with the keys the Secret holds, nothing written. One that doesn't read
+// can't be rendered to a verifier, which takes only cluster keys, and must
+// not be replaced, so the pass fails with the reason and requeues, leaving
+// every component as it stands. A missing or unowned Secret is the
+// ensure's to handle.
+func (r *PlatformAgentReconciler) foreignActiveA2AKey(ctx context.Context, agent *agentv1alpha1.PlatformAgent, k a2aKeyRotation) (a2aKeyRotationState, bool, error) {
+	secret := &corev1.Secret{}
+	if err := r.a2aReader().Get(ctx, types.NamespacedName{Name: k.key.name(agent), Namespace: agent.Namespace}, secret); err != nil || !metav1.IsControlledBy(secret, agent) {
+		return a2aKeyRotationState{}, false, nil
+	}
+	t := secret.Annotations[k.annotation(a2aKeySlotActive+"-type")]
+	if t == "" || t == a2aClusterKeyType {
+		return a2aKeyRotationState{}, false, nil
+	}
+	why := fmt.Sprintf("the active key's type is %.64q, and this operator rotates only %q", t, a2aClusterKeyType)
+	active, ok := readA2AClusterKey(secret, k.key)
+	if !ok {
+		return a2aKeyRotationState{}, true, fmt.Errorf("the %s's Secret %s holds an active key of type %.64q, which this operator can't read and won't replace; restore the operator that wrote it, or delete the Secret to cut to a new key at once", k.key.what, secret.Name, t)
+	}
+	return k.heldState(active, k.renderList(secret, active.Public), why), true, nil
+}
+
 // a2aKeyID is a short public fingerprint of a public key, for the
 // annotations, the condition and the Events: enough to tell keys apart and
 // match a Secret to a status, without the key itself.
@@ -190,6 +215,13 @@ func clusterPublic(raw []byte) (string, bool) {
 // reconcileA2AKeyRotation ensures the key, advances a rotation that is due,
 // and returns what to render.
 func (r *PlatformAgentReconciler) reconcileA2AKeyRotation(ctx context.Context, agent *agentv1alpha1.PlatformAgent, k a2aKeyRotation) (a2aKeyRotationState, error) {
+	// An active key of a type this operator doesn't know, perhaps from a
+	// later one rolled back from, is never written over, in any phase. It
+	// is checked before the ensure, which would replace a seed it can't
+	// read with a fresh key.
+	if held, stop, err := r.foreignActiveA2AKey(ctx, agent, k); stop {
+		return held, err
+	}
 	active, err := k.ensure(r, ctx, agent)
 	if err != nil {
 		return a2aKeyRotationState{}, err
@@ -211,11 +243,6 @@ func (r *PlatformAgentReconciler) reconcileA2AKeyRotation(ctx context.Context, a
 	now := r.clockNow()
 	switch ann[k.annotation(a2aKeyPhase)] {
 	case "":
-		// A type this operator doesn't know, perhaps from a later one, is
-		// never overwritten: the Secret stays as it is, held.
-		if t := ann[k.annotation(a2aKeySlotActive+"-type")]; t != "" && t != a2aClusterKeyType {
-			return k.heldState(active, k.renderList(secret, active.Public), fmt.Sprintf("the active key's type is %.64q, and this operator rotates only %q", t, a2aClusterKeyType)), nil
-		}
 		if want := ann[k.annotation(a2aKeyRotateRequest)]; want != "" && want != ann[k.annotation(a2aKeyRotateHandled)] {
 			return r.stageA2AKey(ctx, agent, k, secret, active, want, now)
 		}
@@ -368,7 +395,7 @@ func (r *PlatformAgentReconciler) advanceStagedA2AKey(ctx context.Context, agent
 	r.recordEvent(agent, corev1.EventTypeNormal, a2aKeyRotationPromotedEvent,
 		fmt.Sprintf("The %s %s now signs; %s stays listed until nothing it signed can still be read.", k.key.what, a2aKeyID(next.Public), previousID))
 	promoted := &a2aClusterKey{Seed: next.Seed, Public: next.Public}
-	return r.drainingA2AKeyState(ctx, agent, k, promoted, active.Public, now, now)
+	return r.drainingA2AKeyState(ctx, agent, k, promoted, active.Public, now, now), nil
 }
 
 func (r *PlatformAgentReconciler) advanceDrainingA2AKey(ctx context.Context, agent *agentv1alpha1.PlatformAgent, k a2aKeyRotation, secret *corev1.Secret, active *a2aClusterKey, now time.Time) (a2aKeyRotationState, error) {
@@ -397,9 +424,8 @@ func (r *PlatformAgentReconciler) advanceDrainingA2AKey(ctx context.Context, age
 	if err != nil {
 		return k.heldState(active, list, fmt.Sprintf("the Secret's annotation %s is %s, not an RFC 3339 time, so the drain has no start", k.annotation(a2aKeyPhaseSince), truncatedValue(raw))), nil
 	}
-	st, err := r.drainingA2AKeyState(ctx, agent, k, active, previous, since, now)
-	if err != nil || st.list != active.Public {
-		return st, err
+	if st := r.drainingA2AKeyState(ctx, agent, k, active, previous, since, now); st.list != active.Public {
+		return st, nil
 	}
 	return r.finishA2AKeyRotation(ctx, agent, k, secret, active, previous)
 }
@@ -421,21 +447,18 @@ func (k a2aKeyRotation) heldState(active *a2aClusterKey, list, why string) a2aKe
 // drainingA2AKeyState asks the drain clock whether the previous key is due
 // to go. Due, it returns the active key alone as the list, and the caller
 // finishes.
-func (r *PlatformAgentReconciler) drainingA2AKeyState(ctx context.Context, agent *agentv1alpha1.PlatformAgent, k a2aKeyRotation, active *a2aClusterKey, previous string, since, now time.Time) (a2aKeyRotationState, error) {
+func (r *PlatformAgentReconciler) drainingA2AKeyState(ctx context.Context, agent *agentv1alpha1.PlatformAgent, k a2aKeyRotation, active *a2aClusterKey, previous string, since, now time.Time) a2aKeyRotationState {
 	list := previous + "," + active.Public
-	due, hold, err := k.drain(ctx, r, agent, since.Add(a2aBusKubeletSyncWindow))
-	if err != nil {
-		return a2aKeyRotationState{}, err
-	}
+	due, hold := k.drain(ctx, r, agent, since.Add(a2aBusKubeletSyncWindow))
 	if hold != "" {
 		return a2aKeyRotationState{active: active, list: list, reason: a2aKeyRotatingReasonHeld, requeue: a2aKeyRotationHeldRequeue,
-			message: fmt.Sprintf("Rotating the %s: %s signs since %s, and %s stays listed because %s.", k.key.what, a2aKeyID(active.Public), since.UTC().Format(time.RFC3339), a2aKeyID(previous), hold)}, nil
+			message: fmt.Sprintf("Rotating the %s: %s signs since %s, and %s stays listed because %s.", k.key.what, a2aKeyID(active.Public), since.UTC().Format(time.RFC3339), a2aKeyID(previous), hold)}
 	}
 	if now.Before(due) {
 		return a2aKeyRotationState{active: active, list: list, reason: a2aKeyRotatingReasonDraining, requeue: max(due.Sub(now), time.Second),
-			message: fmt.Sprintf("Rotating the %s: %s signs since %s, and %s stays listed until %s, when nothing it signed can still be read.", k.key.what, a2aKeyID(active.Public), since.UTC().Format(time.RFC3339), a2aKeyID(previous), due.UTC().Format(time.RFC3339))}, nil
+			message: fmt.Sprintf("Rotating the %s: %s signs since %s, and %s stays listed until %s, when nothing it signed can still be read.", k.key.what, a2aKeyID(active.Public), since.UTC().Format(time.RFC3339), a2aKeyID(previous), due.UTC().Format(time.RFC3339))}
 	}
-	return a2aKeyRotationState{active: active, list: active.Public}, nil
+	return a2aKeyRotationState{active: active, list: active.Public}
 }
 
 func (r *PlatformAgentReconciler) finishA2AKeyRotation(ctx context.Context, agent *agentv1alpha1.PlatformAgent, k a2aKeyRotation, secret *corev1.Secret, active *a2aClusterKey, previous string) (a2aKeyRotationState, error) {

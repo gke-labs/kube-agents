@@ -673,6 +673,72 @@ func TestAForeignActiveKeyTypeIsHeld(t *testing.T) {
 	g.wantNoEvent()
 }
 
+// The same in a rotation's phases: a foreign active type recorded while
+// staged or draining holds the rotation, unadvanced and unwritten.
+func TestAForeignActiveKeyTypeHoldsARotationInFlight(t *testing.T) {
+	t.Run("staged", func(t *testing.T) {
+		g := newRotationRig(t)
+		a := g.pass().active.Public
+		g.annotate(capAnn("rotate"), "r1")
+		b := strings.TrimPrefix(g.pass().list, a+",")
+		g.verifier(a+","+b, converged())
+		for len(g.events.Events) > 0 {
+			<-g.events.Events
+		}
+		g.annotate(capAnn("active-type"), "ml-dsa-65")
+		rv := g.secret().ResourceVersion
+		st := g.pass()
+		if st.active.Public != a || st.list != a+","+b || st.reason != a2aKeyRotatingReasonHeld || !strings.Contains(st.message, "ml-dsa-65") {
+			t.Fatalf("%+v, want held with both keys and the old one signing", st)
+		}
+		if g.secret().ResourceVersion != rv {
+			t.Fatal("the Secret was written: the rotation advanced")
+		}
+		g.wantNoEvent()
+	})
+	t.Run("draining", func(t *testing.T) {
+		g := newRotationRig(t)
+		g.jsz = bucketAged(time.Hour)
+		a, b, _ := g.promoted()
+		g.annotate(capAnn("active-type"), "ml-dsa-65")
+		rv := g.secret().ResourceVersion
+		g.now = g.now.Add(30 * 24 * time.Hour)
+		st := g.pass()
+		if st.list != a+","+b || st.reason != a2aKeyRotatingReasonHeld {
+			t.Fatalf("%+v, want held with both keys listed past the drain", st)
+		}
+		if g.secret().ResourceVersion != rv {
+			t.Fatal("the Secret was written: the old key was dropped")
+		}
+		g.wantNoEvent()
+	})
+}
+
+// An active key of a foreign type whose seed this operator can't read is
+// not replaced: the ensure would generate a fresh key over it, so the pass
+// stops first with the reason, and the Secret is left exactly as it is.
+func TestAForeignActiveKeyThisOperatorCantReadIsNotReplaced(t *testing.T) {
+	g := newRotationRig(t)
+	g.pass()
+	s := g.secret()
+	s.Data["cap-signing-seed"] = []byte("mldsa65-seed:not-an-nkey")
+	s.Data["cap-signing-public"] = []byte("mldsa65:not-an-nkey")
+	setAnnotation(s, capAnn("active-type"), "ml-dsa-65")
+	if err := g.cl.Update(g.ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	rv := g.secret().ResourceVersion
+	_, err := g.r.reconcileA2AKeyRotation(g.ctx, g.agent, a2aCapSigningRotation)
+	if err == nil || !strings.Contains(err.Error(), "ml-dsa-65") || !strings.Contains(err.Error(), "won't replace") {
+		t.Fatalf("err = %v, want the pass stopped naming the type", err)
+	}
+	s = g.secret()
+	if s.ResourceVersion != rv || string(s.Data["cap-signing-seed"]) != "mldsa65-seed:not-an-nkey" {
+		t.Fatal("the foreign active key was replaced")
+	}
+	g.wantNoEvent()
+}
+
 // listFailer fails every List, as an API server that can't list
 // AgentProfiles would.
 type listFailer struct{ client.Client }
