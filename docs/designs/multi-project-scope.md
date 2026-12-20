@@ -426,7 +426,10 @@ writes the map to its own ConfigMap, `<agent>-scope-clusters`, as gzip JSON unde
 (#9662), and since #10680 only there: the document carries no copy, so the map never counts toward its 900 KiB budget. The document
 points to it with `clustersRef`: that object's name, the run's `resolvedAt`, and a sha256 of the gzip bytes. Readers (the gateway's
 `scopeClusters` page and `fleet_scope_targets.list_scope_clusters` through an optional mount) use the listing when its bytes and
-run match the pointer; otherwise they have none, and every member's clusters read as unread, never as no clusters. A listing
+run match the pointer; otherwise they have none, and every member's clusters read as unread, never as no clusters. The two
+ConfigMaps are separate volumes the kubelet refreshes apart, so just after a run the helpers' document and listing files can
+be from different runs: on a digest mismatch the helpers read both again every 10 seconds for up to 90 before reading
+unread (the Slack Home tab's snapshot, built inside a request, doesn't wait). A listing
 over about 700 KiB of gzip (some 30,000 clusters at one per project), or that would inflate past the 16 MiB readers allow, is not written, and the document is marked `clustersListingOverflow` instead.
 A listing whose write is refused is marked `clustersListingUnwritten`, with a fixed code (`forbidden`, `not-found` or `api-error`,
 never the API's message) and the number of projects; the next run that writes clears it. The operator reads only the pointer and

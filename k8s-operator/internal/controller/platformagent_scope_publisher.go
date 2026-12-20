@@ -90,8 +90,8 @@ const (
 	// share the document's budget. Applied empty and owned like the resolved
 	// scope's, read by the gateway (A2A_SCOPE_CLUSTERS_CONFIGMAP) and mounted
 	// optional into the agent container for the helper scripts. A reader that
-	// can't read it, or whose bytes don't match the pointer, falls back to the
-	// document's own map, which the publisher keeps writing while it fits.
+	// can't read it, or whose bytes don't match the pointer, has no listing:
+	// the document carries no copy of its own (#10680).
 	scopeClustersConfigMapSuffix = "-scope-clusters"
 	scopeClustersDataKey         = "scope-clusters.json.gz"
 	scopeClustersVolumeName      = "platform-agent-scope-clusters-vol"

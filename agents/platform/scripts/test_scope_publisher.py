@@ -1772,10 +1772,11 @@ class ClustersMapTest(unittest.TestCase):
             "not-a-dict": ["us-east1", "a"],
             "bad-at": {"at": "yesterday", "clusters": [["us-east1", "a"]]},
         }})
-        self.assertEqual(pub.parse_document(raw)["clusters"],
+        # #10680: a map left in a previous document is not kept; the previous run's listings
+        # come back from its listing object (main), cleaned the same way.
+        self.assertNotIn("clusters", pub.parse_document(raw))
+        self.assertEqual(pub._clean_clusters(json.loads(raw)["clusters"]),
                          {"ok": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "a"]]}})
-        self.assertNotIn("clusters", pub.parse_document(json.dumps(
-            {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": []})))
 
     def test_rows_that_fit_publish_whatever_the_listing_size(self):
         # The listings no longer share the document's budget: a large listing costs the
@@ -1961,8 +1962,8 @@ class ListingObjectTest(unittest.TestCase):
     def test_the_listings_data_key_is_one_name_on_every_side(self):
         # The publisher writes this key, the operator mounts it as the agent's one item, and the
         # gateway reads it: three literals in three languages and modules (#9775 review). A
-        # rename on one side would leave the optional volume empty and every reader on the
-        # document's map, silently, so each Go side's literal is read from its source here.
+        # rename on one side would leave the optional volume empty and every reader with no
+        # listing, so each Go side's literal is read from its source here.
         root = Path(__file__).resolve().parents[3]
         for path in ("a2a/gateway/resolved_scope.go", "k8s-operator/internal/controller/platformagent_scope_publisher.go"):
             with self.subTest(path):
@@ -1984,6 +1985,41 @@ class ListingObjectTest(unittest.TestCase):
         ref = {"name": "pa-scope-clusters", "resolvedAt": PREVIOUS_TIME, "sha256": hashlib.sha256(listing).hexdigest()}
         previous = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "excludedProjects": [], "projects": [
             {"id": "team-a", "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME}]}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        scope_file = Path(tmp.name) / "scope.json"
+        scope_file.write_text(json.dumps(_scope(folders=["111111111111"])))
+        env = {"POD_NAMESPACE": "kube-agents", "KUBEAGENTS_RESOLVED_SCOPE_CONFIGMAP": "pa-resolved-scope",
+               "KUBEAGENTS_SCOPE_CLUSTERS_CONFIGMAP": "pa-scope-clusters",
+               "KUBEAGENTS_SCOPE_FILE": str(scope_file), "KUBEAGENTS_MANAGEMENT_PROJECT": MANAGEMENT}
+        # team-a's probe fails this run, so its entry can only come from the listing object.
+        broker = FakeBroker(assets={FOLDER_A: ["team-a"]}, probes={"team-a": DENIED_STDERR})
+        with mock.patch.dict(pub.os.environ, env, clear=True), \
+                mock.patch.object(pub, "read_previous", return_value=(previous, "42")), \
+                mock.patch.object(pub, "previous_ref", return_value=ref), \
+                mock.patch.object(pub, "read_listing", side_effect=lambda ns, name, r: pub.decode_listing(listing, r)) as read, \
+                mock.patch.object(pub, "read_listing_bytes", return_value=listing), \
+                mock.patch.object(pub, "write_listing") as wrote_listing, \
+                mock.patch.object(pub, "write_document") as written, \
+                mock.patch.object(pub, "broker_run", broker), \
+                mock.patch.object(rec, "log"), mock.patch.object(pub, "log"), mock.patch.object(rec, "COMMAND_RUNNER", None):
+            self.assertEqual(pub.main(), pub.EXIT_WRITTEN)
+        read.assert_called_once_with("kube-agents", "pa-scope-clusters", ref)
+        document = json.loads(written.call_args[0][2])
+        self.assertNotIn("clusters", document)
+        self.assertEqual(document[pub.DOC_CLUSTERS_REF]["resolvedAt"], document["resolvedAt"])
+        listed = pub.decode_listing(wrote_listing.call_args[0][2], document[pub.DOC_CLUSTERS_REF])
+        self.assertEqual(listed["team-a"], self.CLUSTERS["team-a"])
+
+
+    def test_main_carries_forward_from_the_listing_object_not_a_map_left_in_the_document(self):
+        # A previous document from before #10680 carries both a map and its pointer: the
+        # listing object's entries carry forward, never the document's map.
+        listing = pub.encode_listing(self.CLUSTERS)
+        ref = {"name": "pa-scope-clusters", "resolvedAt": PREVIOUS_TIME, "sha256": hashlib.sha256(listing).hexdigest()}
+        previous = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "excludedProjects": [], "projects": [
+            {"id": "team-a", "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME}],
+            "clusters": {"team-a": {"at": PREVIOUS_TIME, "clusters": [["us-central1", "from-the-document"]]}}}
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         scope_file = Path(tmp.name) / "scope.json"
@@ -2100,9 +2136,10 @@ class ClustersCompletenessTest(unittest.TestCase):
             "team-c": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "c"]]},
         }
         raw = json.dumps({"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": [
-            {"id": p, "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME} for p in entries],
-            "clusters": entries})
+            {"id": p, "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME} for p in entries]})
         previous = pub.parse_document(raw)
+        # As main puts them back from the previous run's listing object.
+        previous["clusters"] = pub._clean_clusters(entries)
         self.assertEqual(previous["clusters"], entries)
         broker = FakeBroker(assets={FOLDER_A: list(entries)}, probes={p: DENIED_STDERR for p in entries})
         document = self._build(broker, _scope(folders=[FOLDER_A.split("/")[1]]), previous)

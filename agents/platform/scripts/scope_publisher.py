@@ -445,12 +445,13 @@ def parse_document(raw) -> dict | None:
     numbers = document.get(DOC_NUMBERS)
     clean[DOC_NUMBERS] = ({n: p for n, p in numbers.items() if isinstance(n, str) and isinstance(p, str)}
                           if isinstance(numbers, dict) else {})
-    clean[DOC_CLUSTERS] = _clean_clusters(document.get(DOC_CLUSTERS))
+    # The previous run's listings are read back from its listing object (main), never from
+    # a map left in the document by a publisher from before #10680.
     clean[DOC_RETIRING] = [_clean_retiring(entry) for entry in (document.get(DOC_RETIRING)
                                                                 if isinstance(document.get(DOC_RETIRING), list) else [])
                            if _clean_retiring(entry)]
     # The optional keys stay out when empty, as in the documents this program writes.
-    for key in (DOC_CARRIED, DOC_NUMBERS, DOC_CLUSTERS, DOC_RETIRING):
+    for key in (DOC_CARRIED, DOC_NUMBERS, DOC_RETIRING):
         if not clean[key]:
             del clean[key]
     return clean
@@ -1064,10 +1065,12 @@ def main() -> int:
         log(f"could not read ConfigMap {namespace}/{name} ({e}); nothing written.")
         return EXIT_NOT_WRITTEN
     clusters_name = os.environ.get(CLUSTERS_CONFIGMAP_ENV, "").strip() or None
-    if clusters_name and previous is not None and DOC_CLUSTERS not in previous:
-        # The previous document's listings, whose entries keep each project's last good probe,
-        # are in the listing object it pointed to (a document from before #10680 may still
-        # carry its own map, which parse_document kept).
+    if not clusters_name:
+        log(f"{CLUSTERS_CONFIGMAP_ENV} is not set: no listing object to write, so this run's cluster "
+            "listings are not published and every member's clusters read unread.")
+    if clusters_name and previous is not None:
+        # The previous run's listings, whose entries keep each project's last good probe, are in
+        # the listing object its document pointed to: the only place this reads them from.
         listing = read_listing(namespace, clusters_name, previous_ref(namespace, name, clusters_name))
         if listing is not None:
             cleaned = _clean_clusters(listing)
