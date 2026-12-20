@@ -146,6 +146,7 @@ class InstallerBootstrapTest(unittest.TestCase):
         piped: bool = False,
         override_path: Path | None = None,
         tmpdir: str | None = None,
+        cwd: Path | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[dict], dict | None]:
         bin_dir = override_path if override_path is not None else tmp_path / "bin"
         log_path = tmp_path / "curl_log.json"
@@ -173,6 +174,7 @@ class InstallerBootstrapTest(unittest.TestCase):
             proc = subprocess.run(
                 cmd,
                 input=script_path.read_text(encoding="utf-8"),
+                cwd=cwd,
                 env=env,
                 capture_output=True,
                 text=True,
@@ -180,6 +182,7 @@ class InstallerBootstrapTest(unittest.TestCase):
         else:
             proc = subprocess.run(
                 [bash_bin, str(script_path), *args],
+                cwd=cwd,
                 env=env,
                 capture_output=True,
                 text=True,
@@ -233,24 +236,35 @@ class InstallerBootstrapTest(unittest.TestCase):
             expected_url = f"{RAW_HOST}/{DEFAULT_REPO}/refs/tags/{DEFAULT_VERSION}/install.sh"
             script = _stamp_bootstrap(tmp_path / "install.sh", sha256=_sha256(payload))
 
-            for dirname, suffix in (("dir with spaces", "/"), ("-leading-dash", "")):
-                with self.subTest(dirname=dirname):
+            for dirname, suffix, relative in (
+                ("dir with spaces", "/", False),
+                ("-leading-dash", "", True),
+            ):
+                with self.subTest(dirname=dirname, relative=relative):
                     custom_tmp = tmp_path / dirname
                     custom_tmp.mkdir()
                     planted = custom_tmp / "install.defaults.env"
                     planted.write_text("export PLANTED_SOURCED=yes\n", encoding="utf-8")
+                    tmpdir_val = f"{dirname}{suffix}" if relative else f"{custom_tmp}{suffix}"
+                    run_cwd = tmp_path if relative else None
                     proc, calls, result = self._run_bootstrap(
                         tmp_path,
                         script,
                         responses={expected_url: payload},
-                        tmpdir=f"{custom_tmp}{suffix}",
+                        tmpdir=tmpdir_val,
+                        cwd=run_cwd,
                         piped=True,
                     )
                     self.assertEqual(proc.returncode, 0, msg=proc.stderr)
                     self.assertEqual(result["bash_source"], "")
                     self.assertIsNone(result["planted_sourced"])
                     # Download lands inside a private subdirectory of TMPDIR, not directly in TMPDIR.
-                    out_path = Path(calls[0]["out_file"])
+                    raw_out = calls[0]["out_file"]
+                    if relative:
+                        self.assertTrue(raw_out.startswith(f"{dirname}/"), msg=raw_out)
+                        out_path = tmp_path / raw_out
+                    else:
+                        out_path = Path(raw_out)
                     self.assertNotEqual(out_path.parent, custom_tmp)
                     self.assertEqual(out_path.parent.parent, custom_tmp)
                     self.assertEqual(list(custom_tmp.iterdir()), [planted])

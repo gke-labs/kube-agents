@@ -33,8 +33,9 @@ _PAGES_SCRIPT_URL = re.compile(
 )
 # The short `kubeagents.dev/install.sh` bootstrapper URL is allowed only in the
 # curated human entry points below, and every occurrence must start with `https://`.
-_PAGES_INSTALL_URL = re.compile(r"kubeagents\.dev(?::\d+)?/+install\.sh", re.IGNORECASE)
-_INSECURE_PAGES_INSTALL_URL = re.compile(r"(?<!https://)kubeagents\.dev(?::\d+)?/+install\.sh", re.IGNORECASE)
+_PAGES_INSTALL_TARGET = r"kubeagents\.dev\.?(?::\d+)?/+(?:\.{1,2}/+|[^/\s\"'<>|`]+/+\.\./+)*install\.sh"
+_PAGES_INSTALL_URL = re.compile(_PAGES_INSTALL_TARGET, re.IGNORECASE)
+_INSECURE_PAGES_INSTALL_URL = re.compile(rf"(?<!https://){_PAGES_INSTALL_TARGET}", re.IGNORECASE)
 _PAGES_INSTALL_ALLOWED_FILES = frozenset(
     {
         "README.md",
@@ -158,11 +159,27 @@ class ReleasePinnedEntryPointsTest(unittest.TestCase):
             "wget -qO- kubeagents.dev/install.sh",
             "kubeagents.dev//install.sh",
             "kubeagents.dev:443/install.sh",
+            "http://kubeagents.dev./install.sh",
+            "http://kubeagents.dev/./install.sh",
+            "http://kubeagents.dev/././install.sh",
+            "http://kubeagents.dev/../install.sh",
+            "http://kubeagents.dev/a/../install.sh",
+            "kubeagents.dev.:443/./install.sh",
         ):
             with self.subTest(insecure=bad):
+                self.assertIsNotNone(_PAGES_INSTALL_URL.search(bad))
                 self.assertIsNotNone(_INSECURE_PAGES_INSTALL_URL.search(bad))
-        self.assertIsNotNone(_PAGES_INSTALL_URL.search("https://KUBEAGENTS.DEV/install.sh"))
-        self.assertIsNone(_INSECURE_PAGES_INSTALL_URL.search("curl -fsSL https://kubeagents.dev/install.sh | bash"))
+        host = "kubeagents.dev"
+        for scoped in (
+            f"https://{host.upper()}/install.sh",
+            f"https://{host}./install.sh",
+            f"https://{host}/./install.sh",
+            f"https://{host}/a/../install.sh",
+        ):
+            with self.subTest(scoped=scoped):
+                self.assertIsNotNone(_PAGES_INSTALL_URL.search(scoped))
+        self.assertIsNone(_INSECURE_PAGES_INSTALL_URL.search(f"curl -fsSL https://{host}/install.sh | bash"))
+        self.assertIsNone(_PAGES_INSTALL_URL.search(f"https://{host}/.install.sh"))
 
     def test_the_feedback_link_is_untouched(self):
         """The Pages site itself is fine; only the scripts served from it are not.
