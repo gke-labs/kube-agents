@@ -107,7 +107,7 @@ func TestTheConfigCheckRefusesWhileTheBucketHasDrifted(t *testing.T) {
 	store := guardedStore{Store: okStore{}, guard: guard}
 	var serving atomic.Bool
 	serving.Store(true)
-	mux := readyMux(nc, &serving, guard)
+	mux := readyMux(nc, &serving, guard, nil)
 	read := func(rev uint64) error { _, err := store.GetRevision(ctx, "root.k", rev); return err }
 
 	before := write("root.before")
@@ -197,7 +197,7 @@ func TestTheGuardRefusesUntilAConfigCheckHasReadTheBucket(t *testing.T) {
 	store := guardedStore{Store: okStore{}, guard: guard}
 	var serving atomic.Bool
 	serving.Store(true)
-	mux := readyMux(nc, &serving, guard)
+	mux := readyMux(nc, &serving, guard, nil)
 	refused := func(when string) {
 		t.Helper()
 		if _, err := store.GetRevision(ctx, "root.k", 1); !errors.Is(err, capability.ErrBucketDrifted) {

@@ -126,7 +126,8 @@ func run() int {
 	// readiness honest across the gap -- see readyMux.
 	var serving atomic.Bool
 	guard := &driftGuard{}
-	srv := serveReady(log, nc, &serving, guard)
+	gate := &capability.SignedSinceGate{}
+	srv := serveReady(log, nc, &serving, guard, gate)
 
 	store, err := bindStore(ctx, log, js, busClosed)
 	if err != nil {
@@ -162,8 +163,14 @@ func run() int {
 	}
 	go guard.watch(ctx, log, js, capBucketCheckInterval)
 
+	// The signed-since gate (#9150 step 2), read once the bucket's created
+	// time is known, since a gate holds only for the bucket it was recorded
+	// for. With no file, no gate.
+	gate.BucketCreated = guard.createdAt
+	gate.StartGateFile(ctx, os.Getenv, log)
+
 	svc := &capability.Service{
-		Resolver: &capability.Resolver{Store: guardedStore{Store: store, guard: guard}, Keys: keys},
+		Resolver: &capability.Resolver{Store: guardedStore{Store: store, guard: guard}, Keys: keys, Gate: gate},
 		Log:      log,
 	}
 	// Handlers run under a context of their own, deliberately not the signal
@@ -281,8 +288,9 @@ func bindStore(ctx context.Context, log *slog.Logger, js jetstream.JetStream, bu
 // /healthz is deliberately unconditional and consults neither: a transient
 // disconnect must not kill a verifier that is about to reconnect, and the
 // bucket wait must not kill one that is about to bind.
-func readyMux(nc *nats.Conn, serving *atomic.Bool, guard *driftGuard) *http.ServeMux {
+func readyMux(nc *nats.Conn, serving *atomic.Bool, guard *driftGuard, gate *capability.SignedSinceGate) *http.ServeMux {
 	mux := http.NewServeMux()
+	mux.Handle(metricsPath, gateMetricsHandler(gate))
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
 		if !serving.Load() {
 			http.Error(w, "the capability bucket is not bound yet", http.StatusServiceUnavailable)
@@ -310,8 +318,8 @@ func readyMux(nc *nats.Conn, serving *atomic.Bool, guard *driftGuard) *http.Serv
 
 // serveReady starts the status listener. It is started before the bucket bind,
 // so it must not depend on anything the bind produces.
-func serveReady(log *slog.Logger, nc *nats.Conn, serving *atomic.Bool, guard *driftGuard) *http.Server {
-	srv := &http.Server{Addr: readyPort, Handler: readyMux(nc, serving, guard), ReadHeaderTimeout: readyTimeout}
+func serveReady(log *slog.Logger, nc *nats.Conn, serving *atomic.Bool, guard *driftGuard, gate *capability.SignedSinceGate) *http.Server {
+	srv := &http.Server{Addr: readyPort, Handler: readyMux(nc, serving, guard, gate), ReadHeaderTimeout: readyTimeout}
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("readiness listener", "err", err)

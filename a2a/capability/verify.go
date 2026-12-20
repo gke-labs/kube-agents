@@ -71,6 +71,10 @@ type Resolver struct {
 	// (signing.go). An unsigned entry is accepted; a signed one is refused
 	// unless one of Keys made its signature over it at its key.
 	Keys *EntryKeys
+
+	// Gate is the signed-since gate (gate.go). Above its sequence an
+	// unsigned entry is refused; nil holds no gate.
+	Gate *SignedSinceGate
 }
 
 // Resolve walks from ref to a root and returns the leaf entry, or the rule that
@@ -184,12 +188,18 @@ func (r *Resolver) fetch(ctx context.Context, ref Ref) (Entry, error) {
 	case err != nil:
 		return Entry{}, fmt.Errorf("capability store: %w", err)
 	}
+	_, _, signed := cutSignature(b)
 	b, err = openEntry(b, ref.Key, r.Keys)
 	switch {
 	case errors.Is(err, ErrBadSignature):
 		return Entry{}, refuse("the entry's signature is not valid")
 	case err != nil:
 		return Entry{}, err
+	}
+	// openEntry accepted it, so an entry with no signature it could cut is
+	// an unsigned one.
+	if !signed && r.Gate.RefusesUnsigned(ref.Revision) {
+		return Entry{}, refuse(RuleUnsignedAboveGate)
 	}
 	var e Entry
 	if err := json.Unmarshal(b, &e); err != nil {

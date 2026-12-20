@@ -1206,6 +1206,8 @@ func New(o Options) (*Gateway, error) {
 	if g.metrics == nil {
 		g.metrics = NewMetrics()
 	}
+	// The same test capMinter makes: a configured seed signs every mint.
+	g.metrics.setCapEntriesSigned(o.Config.CapSigningSeedFile != "")
 	return g, nil
 }
 
