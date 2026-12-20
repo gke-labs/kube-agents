@@ -502,18 +502,18 @@ def declared_scope_targets(agent_home: str | os.PathLike | None = None) -> Scope
 #
 # The helper scripts' fleet cluster list. Under spec.mode: next the operator
 # mounts the scope publisher's resolved scope read-only and names it in
-# KUBEAGENTS_RESOLVED_SCOPE_FILE (pinned empty outside next); the document's
-# `clusters` map holds each member project's clusters as the publisher's probe
-# listed them. Without it the list is what it was before: the Cluster Agent
+# KUBEAGENTS_RESOLVED_SCOPE_FILE (pinned empty outside next); the listing the
+# document points to (below) holds each member project's clusters as the
+# publisher's probe listed them. Without it the list is what it was before: the Cluster Agent
 # profiles' `cluster_identity` blocks, and this module is the one place that
 # walks the profiles directory for them (the scripts used to walk it each on
 # their own). `list_scope_clusters` is the narrow interface a later fleet read
 # cache can stand behind.
 RESOLVED_SCOPE_FILE_ENV = "KUBEAGENTS_RESOLVED_SCOPE_FILE"
 # The cluster listings' own ConfigMap, mounted beside it (#9662): the gzip map the
-# document's `clustersRef` points to. Read in place of the document's own map when its
-# sha256 and run match the pointer; anything else (unset, unmounted, another run's bytes)
-# falls back to the document's map, so an unreadable listing never reads as "no clusters".
+# document's `clustersRef` points to, read when its sha256 and run match the pointer. The
+# document carries no map of its own (#10680), so anything else (unset, unmounted, another
+# run's bytes) reads each member as unread, never as "no clusters".
 SCOPE_CLUSTERS_FILE_ENV = "KUBEAGENTS_SCOPE_CLUSTERS_FILE"
 RESOLVED_CLUSTERS_REF_KEY = "clustersRef"
 # What the listing file may inflate to: scope_publisher.LISTING_MAX_JSON_BYTES, the gateway's
@@ -524,7 +524,7 @@ PROFILES_DIR = "profiles"
 # imported here, because it imports the reconcile, whose import has side effects).
 RESOLVED_VERSION = 1
 RESOLVED_STATE_OK = "ok"
-RESOLVED_CLUSTERS_KEY = "clusters"
+RESOLVED_CLUSTERS_KEY = "clusters"  # a listing entry's clusters
 RESOLVED_AT_KEY = "at"
 # Which source answered `list_scope_clusters`.
 SOURCE_RESOLVED_SCOPE = "resolved-scope"
@@ -668,9 +668,9 @@ def _read_resolved(path: str) -> tuple[dict | None, list, str | None]:
 
 
 def _listing_map(document: dict) -> dict | None:
-    """The clusters map from the listing file the document points to, or None to use the
-    document's own map: no pointer, no file, another run's or another object's bytes, or
-    bytes that aren't the gzip JSON object the publisher writes.
+    """The clusters map from the listing file the document points to, or None when there is
+    none to read (each member then reads unread): no pointer, no file, another run's or
+    another object's bytes, or bytes that aren't the gzip JSON object the publisher writes.
 
     `document` is already an ok document of this version (_read_resolved). The pointer's
     name isn't checked: the file is the operator's one listing ConfigMap, mounted, and the
@@ -700,7 +700,7 @@ def _listing_map(document: dict) -> dict | None:
 
 
 def _listing_unusable(path: str, problem: str) -> None:
-    print(f"scope cluster listings at {path} {problem}; using the resolved scope's own map", file=sys.stderr)
+    print(f"scope cluster listings at {path} {problem}; the members' clusters read unread", file=sys.stderr)
     return None
 
 
@@ -763,10 +763,8 @@ def _from_resolved(path: str, management_project: str | None) -> ScopeClusters:
                 entries.append(ProjectClusters(project, STATUS_LIST_LIVE, reason=LIVE_EXPLICIT_REASON))
                 seen.add(project)
     note = DOCUMENT_UNREAD_REASON.format(path=path, problem=problem) if problem else None
-    clusters_map = _listing_map(document) if document else None
-    if clusters_map is None:
-        clusters_map = (document or {}).get(RESOLVED_CLUSTERS_KEY)
-    clusters_map = clusters_map if isinstance(clusters_map, dict) else {}
+    # Only the listing object: a map left in a document from before #10680 is not read.
+    clusters_map = (_listing_map(document) if document else None) or {}
     for row in sorted(rows, key=lambda r: r["id"]):
         project = row["id"]
         if project in seen or left_out(project):

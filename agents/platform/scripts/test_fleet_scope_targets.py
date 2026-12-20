@@ -522,6 +522,14 @@ class ListScopeClustersTest(unittest.TestCase):
         os.environ[fst.SCOPE_FILE_ENV] = str(path)
 
     def _resolved_file(self, document):
+        # A fixture's `clusters` map goes where the publisher writes it (#10680): to the
+        # listing file, with the document pointing to it. A fixture that sets its own
+        # pointer is written as given.
+        if isinstance(document, dict) and "clusters" in document and "clustersRef" not in document:
+            document = dict(document)
+            data = self._listing(document.pop("clusters"))
+            document["clustersRef"] = {"name": "pa-scope-clusters", "resolvedAt": document.get("resolvedAt"),
+                                       "sha256": hashlib.sha256(data).hexdigest()}
         path = self.home / "resolved-scope.json"
         path.write_text(document if isinstance(document, str) else json.dumps(document), encoding="utf-8")
         os.environ[fst.RESOLVED_SCOPE_FILE_ENV] = str(path)
@@ -579,9 +587,10 @@ class ListScopeClustersTest(unittest.TestCase):
         self.assertEqual(by["member-a"].status, fst.STATUS_LISTED)
         self.assertEqual(by["member-a"].clusters, (("member-a", "us-central1", "from-listing"),))
 
-    def test_a_listing_file_it_cant_trust_falls_back_to_the_documents_map(self):
+    def test_a_listing_file_it_cant_trust_reads_unread(self):
         # Another run's bytes, another run's pointer, a file that isn't there, or no file
-        # named: the document's own map answers, never "no clusters".
+        # named: the member reads unread, never "no clusters". A map left in the document
+        # (a publisher from before #10680 wrote one) is not read (#10680).
         own = {"member-a": {"at": "2026-11-10T12:00:00Z", "clusters": [["us-central1", "from-document"]]}}
         listing = {"member-a": {"at": "2026-11-10T12:00:00Z", "clusters": [["us-central1", "from-listing"]]}}
         said = {"another run's bytes": "digest mismatch", "another run's pointer": "", "no file": "cannot be read",
@@ -610,7 +619,8 @@ class ListScopeClustersTest(unittest.TestCase):
                 stderr = io.StringIO()
                 with contextlib.redirect_stderr(stderr), mock.patch.object(fst, "LISTING_MAX_JSON_BYTES", bound):
                     by = self._next(document).by_project()
-                self.assertEqual(by["member-a"].clusters, (("member-a", "us-central1", "from-document"),))
+                self.assertEqual(by["member-a"].status, fst.STATUS_UNREAD)
+                self.assertIsNone(by["member-a"].clusters)
                 if said[case]:
                     self.assertIn(said[case], stderr.getvalue())
                 else:
@@ -881,10 +891,16 @@ class NoCallerWalksProfilesTest(unittest.TestCase):
             directory.mkdir(parents=True)
             (directory / "config.yaml").write_text(_identity_config(project, cluster, "us-east1"), encoding="utf-8")
         (home / "scope.json").write_text(json.dumps(render), encoding="utf-8")
-        document = _resolved(list(rows), clusters=clusters or {})
+        document = _resolved(list(rows))
         document["memberHash"] = scope_publisher.member_hash(render)
+        # The listings go to their own file, as the publisher writes them (#10680).
+        listing = scope_publisher.encode_listing(clusters or {})
+        (home / "scope-clusters.json.gz").write_bytes(listing)
+        document["clustersRef"] = {"name": "pa-scope-clusters", "resolvedAt": document["resolvedAt"],
+                                   "sha256": hashlib.sha256(listing).hexdigest()}
         (home / "resolved-scope.json").write_text(json.dumps(document), encoding="utf-8")
-        env = {fst.SCOPE_FILE_ENV: str(home / "scope.json"), fst.RESOLVED_SCOPE_FILE_ENV: str(home / "resolved-scope.json")}
+        env = {fst.SCOPE_FILE_ENV: str(home / "scope.json"), fst.RESOLVED_SCOPE_FILE_ENV: str(home / "resolved-scope.json"),
+               fst.SCOPE_CLUSTERS_FILE_ENV: str(home / "scope-clusters.json.gz")}
         patched = mock.patch.dict(os.environ, env)
         patched.start()
         self.addCleanup(patched.stop)
