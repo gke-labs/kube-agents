@@ -13755,6 +13755,24 @@ class TestOpenRemediationPr(HarnessTestCase):
             bad_pdb = b"apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: " + bad_name + b"\n"
             with self.subTest(bad_name=bad_name):
                 self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": bad_pdb}))
+        # Leaves budget unset when a valid PDB shares a file with an unusable PDB in the same namespace.
+        for label, unusable in (
+            ("helm-template", b'kind: PodDisruptionBudget\nmetadata:\n  name: "{{ .Release.Name }}-pdb"\n  namespace: ns\n'),
+            ("generateName", b"kind: PodDisruptionBudget\nmetadata:\n  generateName: x-pdb-\n  namespace: ns\n"),
+            ("non-dict-metadata", b"kind: PodDisruptionBudget\nmetadata: null\n"),
+        ):
+            mixed = pdb_yaml + b"---\n" + unusable
+            with self.subTest(mixed=label):
+                self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": mixed}))
+        # An unusable PDB in a different namespace does not mask a valid PDB in the finding's namespace.
+        other_ns_bad = (
+            pdb_yaml
+            + b'---\nkind: PodDisruptionBudget\nmetadata:\n  name: "{{ .Release.Name }}-pdb"\n  namespace: other\n'
+        )
+        self.assertEqual(
+            audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": other_ns_bad})["budget"],
+            "x-pdb",
+        )
 
     def test_create_carries_all_four_labels(self):
         self.harness.replies = {"proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8")}

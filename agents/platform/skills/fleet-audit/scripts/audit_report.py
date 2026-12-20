@@ -16124,13 +16124,14 @@ def _remediation_budget(finding: dict, snapshot: dict[str, bytes] | None) -> str
                 continue
             meta = doc.get("metadata")
             if not isinstance(meta, dict):
-                continue
+                return ""
             doc_ns = str(meta.get("namespace") or "").strip()
             if finding_ns and doc_ns and doc_ns != finding_ns:
                 continue
             name = meta.get("name")
-            if isinstance(name, str) and PDB_NAME_RE.match(name.strip()):
-                names.add(name.strip())
+            if not isinstance(name, str) or not PDB_NAME_RE.match(name.strip()):
+                return ""
+            names.add(name.strip())
     return next(iter(names)) if len(names) == 1 else ""
 
 
