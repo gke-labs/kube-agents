@@ -547,33 +547,58 @@ func TestRoomWorkspaceDelegatingParentFlushAdmittedAfterChildTakesActiveTask(t *
 		t.Fatalf("reg.Put: %v", err)
 	}
 
-	// Hydrate on the handed-off parent task is still refused (only flush is admitted).
-	hyd := c.g.handleRoomWorkspaceAsk(context.Background(), parentPod, roomAskMsg(lib.RoomWorkspaceOpHydrate, parentTask, "", "", nil))
-	if hyd.Header.Get(lib.RoomWorkspaceHeaderStatus) != lib.RoomWorkspaceStatusError {
-		t.Fatalf("hydrate after delegation handover = %q, want error", hyd.Header.Get(lib.RoomWorkspaceHeaderStatus))
+	// Seed rev 1 in KV from a concurrent thread so the delegating parent hits a
+	// CAS conflict and must rebase-hydrate before retrying its flush.
+	roomKey, ok := roomKeyForConversation(convKey)
+	if !ok {
+		t.Fatalf("roomKeyForConversation(%q) = false", convKey)
+	}
+	peerArchive := packGatewayRoomArchive(t, map[string]string{"peer.txt": "from another thread"})
+	if _, err := store.Create(context.Background(), roomWorkspaceKVKey(roomKey), peerArchive); err != nil {
+		t.Fatalf("seed peer revision: %v", err)
 	}
 
-	// Another pod cannot spoof the parent's flush.
+	// Another pod cannot spoof the parent's hydrate or flush.
+	spoofHyd := c.g.handleRoomWorkspaceAsk(context.Background(), "chat-room-9999", roomAskMsg(lib.RoomWorkspaceOpHydrate, parentTask, "", "", nil))
+	if spoofHyd.Header.Get(lib.RoomWorkspaceHeaderStatus) != lib.RoomWorkspaceStatusError {
+		t.Fatalf("spoofed delegating hydrate = %q, want error", spoofHyd.Header.Get(lib.RoomWorkspaceHeaderStatus))
+	}
 	spoof := c.g.handleRoomWorkspaceAsk(context.Background(), "chat-room-9999", roomAskMsg(lib.RoomWorkspaceOpFlush, parentTask, "0", "", packGatewayRoomArchive(t, map[string]string{"evil.txt": "no"})))
 	if spoof.Header.Get(lib.RoomWorkspaceHeaderStatus) != lib.RoomWorkspaceStatusError {
 		t.Fatalf("spoofed delegating flush = %q, want error", spoof.Header.Get(lib.RoomWorkspaceHeaderStatus))
 	}
 
-	// The owning parent pod's flush succeeds and persists into KV.
-	archive := packGatewayRoomArchive(t, map[string]string{"handover.md": "saved before delegate"})
-	resp := c.g.handleRoomWorkspaceAsk(context.Background(), parentPod, roomAskMsg(lib.RoomWorkspaceOpFlush, parentTask, "0", "", archive))
+	// Stale rev 0 flush returns conflict; the owning parent pod can rebase-hydrate
+	// and then flush at rev 1 after delegation handover.
+	archive := packGatewayRoomArchive(t, map[string]string{"peer.txt": "from another thread", "handover.md": "saved before delegate"})
+	conf := c.g.handleRoomWorkspaceAsk(context.Background(), parentPod, roomAskMsg(lib.RoomWorkspaceOpFlush, parentTask, "0", "", archive))
+	if conf.Header.Get(lib.RoomWorkspaceHeaderStatus) != lib.RoomWorkspaceStatusConflict {
+		t.Fatalf("stale delegating flush = status=%q err=%q, want conflict", conf.Header.Get(lib.RoomWorkspaceHeaderStatus), conf.Header.Get(lib.RoomWorkspaceHeaderError))
+	}
+	hyd := c.g.handleRoomWorkspaceAsk(context.Background(), parentPod, roomAskMsg(lib.RoomWorkspaceOpHydrate, parentTask, "", "", nil))
+	if hyd.Header.Get(lib.RoomWorkspaceHeaderStatus) != lib.RoomWorkspaceStatusOK ||
+		hyd.Header.Get(lib.RoomWorkspaceHeaderRev) != "1" ||
+		!bytes.Equal(hyd.Data, peerArchive) {
+		t.Fatalf("delegating parent rebase hydrate = status=%q rev=%q len=%d err=%q",
+			hyd.Header.Get(lib.RoomWorkspaceHeaderStatus), hyd.Header.Get(lib.RoomWorkspaceHeaderRev), len(hyd.Data), hyd.Header.Get(lib.RoomWorkspaceHeaderError))
+	}
+	resp := c.g.handleRoomWorkspaceAsk(context.Background(), parentPod, roomAskMsg(lib.RoomWorkspaceOpFlush, parentTask, "1", "", archive))
 	if resp.Header.Get(lib.RoomWorkspaceHeaderStatus) != lib.RoomWorkspaceStatusOK ||
-		resp.Header.Get(lib.RoomWorkspaceHeaderRev) != "1" {
-		t.Fatalf("delegating parent flush = status=%q rev=%q err=%q", resp.Header.Get(lib.RoomWorkspaceHeaderStatus), resp.Header.Get(lib.RoomWorkspaceHeaderRev), resp.Header.Get(lib.RoomWorkspaceHeaderError))
+		resp.Header.Get(lib.RoomWorkspaceHeaderRev) != "2" {
+		t.Fatalf("delegating parent rebased flush = status=%q rev=%q err=%q", resp.Header.Get(lib.RoomWorkspaceHeaderStatus), resp.Header.Get(lib.RoomWorkspaceHeaderRev), resp.Header.Get(lib.RoomWorkspaceHeaderError))
 	}
 
-	// Once TerminalObserved is set on the parent, further flushes are refused
-	// whether or not PodName rotated, and no second revision is written.
+	// Once TerminalObserved is set on the parent, both hydrate and flush are
+	// refused whether or not PodName rotated, and no third revision is written.
 	rec.Tasks[idx].TerminalObserved = true
 	if err := c.g.reg.Put(context.Background(), rec); err != nil {
 		t.Fatalf("reg.Put(terminal): %v", err)
 	}
-	afterEndRotated := c.g.handleRoomWorkspaceAsk(context.Background(), parentPod, roomAskMsg(lib.RoomWorkspaceOpFlush, parentTask, "1", "", archive))
+	afterEndHydRotated := c.g.handleRoomWorkspaceAsk(context.Background(), parentPod, roomAskMsg(lib.RoomWorkspaceOpHydrate, parentTask, "", "", nil))
+	if afterEndHydRotated.Header.Get(lib.RoomWorkspaceHeaderStatus) != lib.RoomWorkspaceStatusError {
+		t.Fatalf("post-terminal delegating hydrate (rotated pod) = status=%q err=%q, want error", afterEndHydRotated.Header.Get(lib.RoomWorkspaceHeaderStatus), afterEndHydRotated.Header.Get(lib.RoomWorkspaceHeaderError))
+	}
+	afterEndRotated := c.g.handleRoomWorkspaceAsk(context.Background(), parentPod, roomAskMsg(lib.RoomWorkspaceOpFlush, parentTask, "2", "", archive))
 	if afterEndRotated.Header.Get(lib.RoomWorkspaceHeaderStatus) != lib.RoomWorkspaceStatusError {
 		t.Fatalf("post-terminal delegating flush (rotated pod) = status=%q err=%q, want error", afterEndRotated.Header.Get(lib.RoomWorkspaceHeaderStatus), afterEndRotated.Header.Get(lib.RoomWorkspaceHeaderError))
 	}
@@ -581,7 +606,12 @@ func TestRoomWorkspaceDelegatingParentFlushAdmittedAfterChildTakesActiveTask(t *
 	if err := c.g.reg.Put(context.Background(), rec); err != nil {
 		t.Fatalf("reg.Put(terminal same pod): %v", err)
 	}
-	afterEnd := c.g.handleRoomWorkspaceAsk(context.Background(), parentPod, roomAskMsg(lib.RoomWorkspaceOpFlush, parentTask, "1", "", archive))
+	afterEndHyd := c.g.handleRoomWorkspaceAsk(context.Background(), parentPod, roomAskMsg(lib.RoomWorkspaceOpHydrate, parentTask, "", "", nil))
+	if afterEndHyd.Header.Get(lib.RoomWorkspaceHeaderStatus) != lib.RoomWorkspaceStatusError ||
+		afterEndHyd.Header.Get(lib.RoomWorkspaceHeaderError) != roomWorkspaceTurnEnded {
+		t.Fatalf("post-terminal delegating hydrate = status=%q err=%q, want error/%q", afterEndHyd.Header.Get(lib.RoomWorkspaceHeaderStatus), afterEndHyd.Header.Get(lib.RoomWorkspaceHeaderError), roomWorkspaceTurnEnded)
+	}
+	afterEnd := c.g.handleRoomWorkspaceAsk(context.Background(), parentPod, roomAskMsg(lib.RoomWorkspaceOpFlush, parentTask, "2", "", archive))
 	if afterEnd.Header.Get(lib.RoomWorkspaceHeaderStatus) != lib.RoomWorkspaceStatusError ||
 		afterEnd.Header.Get(lib.RoomWorkspaceHeaderError) != roomWorkspaceTurnEnded {
 		t.Fatalf("post-terminal delegating flush = status=%q err=%q, want error/%q", afterEnd.Header.Get(lib.RoomWorkspaceHeaderStatus), afterEnd.Header.Get(lib.RoomWorkspaceHeaderError), roomWorkspaceTurnEnded)

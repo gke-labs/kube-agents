@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -337,6 +338,12 @@ func (a *adapter) flushRoomWorkspaceBounded(ctx context.Context, timeout time.Du
 		return
 	}
 
+	// Keep remoteRev local during rebase/forced fallback: ws.dir on disk
+	// still holds the pre-rebase tree (without peer changes), so ws.baseRev
+	// and ws.baseline must NOT advance here. If a rebased flush fails
+	// transiently or resetRoomWorkspaceFlushed re-arms flushing after a failed
+	// delegation handover, a subsequent flush still diffs from ws.baseline
+	// and triggers CAS rebase rather than clobbering peer files.
 	lastPacked := packed
 	for attempt := 1; attempt <= roomWorkspaceRebaseRetries; attempt++ {
 		remoteData, remoteRev, err := client.Hydrate(fctx, a.taskID)
@@ -349,17 +356,14 @@ func (a *adapter) flushRoomWorkspaceBounded(ctx context.Context, timeout time.Du
 			a.log.Warn("room workspace rebase failed; aborting flush", "attempt", attempt, "err", err)
 			return
 		}
-		ws.baseRev = remoteRev
 		lastPacked = rebased
 
-		newRev, conflict, err := client.Flush(fctx, a.taskID, rebased, ws.baseRev, false)
+		newRev, conflict, err := client.Flush(fctx, a.taskID, rebased, remoteRev, false)
 		if err != nil {
-			a.log.Warn("room workspace rebased flush failed", "attempt", attempt, "rev", ws.baseRev, "err", err)
+			a.log.Warn("room workspace rebased flush failed", "attempt", attempt, "rev", remoteRev, "err", err)
 			return
 		}
 		if !conflict {
-			ws.baseRev = newRev
-			ws.baseline = current
 			ws.flushed = true
 			a.log.Info("room workspace flushed after rebase", "dir", ws.dir, "attempt", attempt, "rev", newRev, "bytes", len(rebased))
 			return
@@ -373,8 +377,6 @@ func (a *adapter) flushRoomWorkspaceBounded(ctx context.Context, timeout time.Du
 		a.log.Warn("room workspace forced flush failed", "dir", ws.dir, "err", err)
 		return
 	}
-	ws.baseRev = forcedRev
-	ws.baseline = current
 	ws.flushed = true
 	a.log.Info("room workspace flushed via forced fallback", "dir", ws.dir, "rev", forcedRev, "bytes", len(lastPacked))
 }
@@ -457,7 +459,7 @@ func applyRoomDelta(dir string, delta roomDelta) error {
 	for _, rel := range delta.deleted {
 		target := filepath.Join(dir, filepath.FromSlash(rel))
 		fi, err := os.Lstat(target)
-		if errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			continue
 		}
 		if err != nil {
@@ -471,11 +473,12 @@ func applyRoomDelta(dir string, delta roomDelta) error {
 	}
 	// Remove directories deleted by this turn only when empty: if another
 	// thread added a file under a deleted directory, keep that directory and
-	// the peer's file intact.
+	// the peer's file intact. ENOTDIR means a peer replaced an ancestor
+	// directory with a regular file, so the deleted subtree is already gone.
 	for _, rel := range delta.deletedDirs {
 		target := filepath.Join(dir, filepath.FromSlash(rel))
 		fi, err := os.Lstat(target)
-		if errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			continue
 		}
 		if err != nil {

@@ -32,6 +32,7 @@ type fakeRoomWorkspaceClient struct {
 	flushCalls    int
 	forcedFlushes int
 	onConflict    func(call int, c *fakeRoomWorkspaceClient)
+	onFlush       func(call int, expectedRev uint64, force bool, c *fakeRoomWorkspaceClient) error
 }
 
 func (f *fakeRoomWorkspaceClient) Hydrate(_ context.Context, _ string) ([]byte, uint64, error) {
@@ -48,6 +49,11 @@ func (f *fakeRoomWorkspaceClient) Flush(_ context.Context, _ string, data []byte
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.flushCalls++
+	if f.onFlush != nil {
+		if err := f.onFlush(f.flushCalls, expectedRev, force, f); err != nil {
+			return 0, false, err
+		}
+	}
 	if f.flushErr != nil {
 		return 0, false, f.flushErr
 	}
@@ -447,6 +453,7 @@ func TestNATSRoomWorkspaceClientRoundTripAndRetries(t *testing.T) {
 
 	const pod = "chat-room-client-1"
 	var hydAttempts atomic.Int32
+	var flushAttempts atomic.Int32
 	if _, err := nc.Subscribe(lib.RoomWorkspaceAskSubject(pod), func(m *nats.Msg) {
 		op := m.Header.Get(lib.RoomWorkspaceHeaderOp)
 		resp := nats.NewMsg(m.Reply)
@@ -461,6 +468,7 @@ func TestNATSRoomWorkspaceClientRoundTripAndRetries(t *testing.T) {
 				resp.Data = []byte("payload-11")
 			}
 		case lib.RoomWorkspaceOpFlush:
+			flushAttempts.Add(1)
 			if m.Header.Get(lib.RoomWorkspaceHeaderForce) == lib.RoomWorkspaceForceTrue {
 				resp.Header.Set(lib.RoomWorkspaceHeaderStatus, lib.RoomWorkspaceStatusOK)
 				resp.Header.Set(lib.RoomWorkspaceHeaderRev, "13")
@@ -501,14 +509,14 @@ func TestNATSRoomWorkspaceClientRoundTripAndRetries(t *testing.T) {
 		t.Fatalf("Flush(force) = (%d, %v, %v), want (13, false, nil)", forcedRev, conflict, err)
 	}
 
-	// Non-retryable error returns immediately.
-	start := time.Now()
+	// Non-retryable error returns after a single attempt without retrying.
+	beforeErr := flushAttempts.Load()
 	_, _, err = client.Flush(context.Background(), "task-1", []byte("next"), 99, false)
 	if err == nil || !errors.Is(err, errRoomWorkspaceRefused) {
 		t.Fatalf("Flush(error) = %v, want errRoomWorkspaceRefused", err)
 	}
-	if time.Since(start) > time.Second {
-		t.Fatalf("non-retryable error waited %v instead of failing immediately", time.Since(start))
+	if got := flushAttempts.Load() - beforeErr; got != 1 {
+		t.Fatalf("non-retryable error made %d flush attempts, want 1", got)
 	}
 }
 
@@ -891,4 +899,161 @@ sleep 60
 			t.Fatalf("workspace after delegated SIGTERM eviction = %+v, want evict.txt=evicted-delegate", stored)
 		}
 	})
+}
+
+func TestRoomWorkspaceRebasePreservesBaseRevAndPeerFilesAcrossRetriesAndReset(t *testing.T) {
+	t.Parallel()
+
+	t.Run("transient error on rebased flush does not advance baseRev or clobber peer on retry", func(t *testing.T) {
+		t.Parallel()
+		dir := filepath.Join(t.TempDir(), "room")
+		fake := &fakeRoomWorkspaceClient{
+			data: packTestFiles(t, map[string]string{"base.txt": "v1"}),
+			rev:  1,
+		}
+		a := &adapter{
+			cfg:        Config{RoomWorkspaceDir: dir, Logger: slog.Default()},
+			log:        slog.Default(),
+			taskID:     "task-rebase-err",
+			roomClient: fake,
+		}
+		if got := a.prepareRoomWorkspace(context.Background(), roomOrigin(t, "task-rebase-err", true)); got != dir {
+			t.Fatalf("prepareRoomWorkspace = %q", got)
+		}
+
+		// Peer advances remote to rev 2 with peer.txt while this turn writes mine.txt.
+		fake.data = packTestFiles(t, map[string]string{"base.txt": "v1", "peer.txt": "from-peer"})
+		fake.rev = 2
+		if err := os.WriteFile(filepath.Join(dir, "mine.txt"), []byte("from-me"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// First flush call (expectedRev=1) conflicts; second flush call (the rebased
+		// flush at expectedRev=2) fails transiently.
+		fake.onFlush = func(call int, _ uint64, _ bool, _ *fakeRoomWorkspaceClient) error {
+			if call == 2 {
+				return errors.New("transient gateway timeout")
+			}
+			return nil
+		}
+		a.flushRoomWorkspace(context.Background())
+		if a.roomWS.flushed {
+			t.Fatal("flushed = true after transient error on rebased flush")
+		}
+		if a.roomWS.baseRev != 1 {
+			t.Fatalf("baseRev = %d after failed rebased flush, want 1 (unchanged)", a.roomWS.baseRev)
+		}
+
+		// Retry flush: must still conflict at expectedRev=1, rebase against rev 2,
+		// and preserve peer.txt alongside mine.txt.
+		fake.onFlush = nil
+		a.flushRoomWorkspace(context.Background())
+		if !a.roomWS.flushed {
+			t.Fatal("flushed = false after retry flush")
+		}
+		stored := unpackTestFiles(t, fake.data)
+		if stored["base.txt"] != "v1" || stored["peer.txt"] != "from-peer" || stored["mine.txt"] != "from-me" {
+			t.Fatalf("stored after retry = %+v, want base.txt + peer.txt + mine.txt", stored)
+		}
+	})
+
+	t.Run("resetRoomWorkspaceFlushed after rebased flush preserves peer files on second flush", func(t *testing.T) {
+		t.Parallel()
+		dir := filepath.Join(t.TempDir(), "room")
+		fake := &fakeRoomWorkspaceClient{
+			data: packTestFiles(t, map[string]string{"base.txt": "v1"}),
+			rev:  1,
+		}
+		a := &adapter{
+			cfg:        Config{RoomWorkspaceDir: dir, Logger: slog.Default()},
+			log:        slog.Default(),
+			taskID:     "task-rebase-reset",
+			roomClient: fake,
+		}
+		if got := a.prepareRoomWorkspace(context.Background(), roomOrigin(t, "task-rebase-reset", true)); got != dir {
+			t.Fatalf("prepareRoomWorkspace = %q", got)
+		}
+
+		// Peer advances remote to rev 2; this turn writes mine.txt and flushes via rebase -> rev 3.
+		fake.data = packTestFiles(t, map[string]string{"base.txt": "v1", "peer.txt": "from-peer"})
+		fake.rev = 2
+		if err := os.WriteFile(filepath.Join(dir, "mine.txt"), []byte("from-me"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a.flushRoomWorkspace(context.Background())
+		if !a.roomWS.flushed || fake.rev != 3 {
+			t.Fatalf("after rebased flush: flushed=%v rev=%d, want true and 3", a.roomWS.flushed, fake.rev)
+		}
+		if a.roomWS.baseRev != 1 {
+			t.Fatalf("baseRev = %d after rebased flush, want 1 (disk still pre-rebase)", a.roomWS.baseRev)
+		}
+
+		// Simulate publishDelegate error calling resetRoomWorkspaceFlushed, followed
+		// by another edit and turn-end flush: peer.txt must NOT be clobbered!
+		a.resetRoomWorkspaceFlushed()
+		if err := os.WriteFile(filepath.Join(dir, "extra.txt"), []byte("after-reset"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a.flushRoomWorkspace(context.Background())
+		stored := unpackTestFiles(t, fake.data)
+		if stored["base.txt"] != "v1" || stored["peer.txt"] != "from-peer" || stored["mine.txt"] != "from-me" || stored["extra.txt"] != "after-reset" {
+			t.Fatalf("stored after reset+reflush = %+v, want base.txt + peer.txt + mine.txt + extra.txt", stored)
+		}
+	})
+}
+
+func TestRoomWorkspaceRebaseHandlesPeerReplacingDeletedDirWithFile(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "room")
+
+	// Seed baseline (rev 1) with foo/bar.txt, foo/sub (empty dir), and keep.txt.
+	seedDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(seedDir, "foo", "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seedDir, "foo", "bar.txt"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seedDir, "keep.txt"), []byte("v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseArchive, err := lib.PackRoomDir(seedDir, lib.RoomWorkspaceMaxCompressedBytes, lib.RoomWorkspaceMaxUnpackedBytes, lib.RoomWorkspaceMaxFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fake := &fakeRoomWorkspaceClient{data: baseArchive, rev: 1}
+	a := &adapter{
+		cfg:        Config{RoomWorkspaceDir: dir, Logger: slog.Default()},
+		log:        slog.Default(),
+		taskID:     "task-enotdir",
+		roomClient: fake,
+	}
+	if got := a.prepareRoomWorkspace(context.Background(), roomOrigin(t, "task-enotdir", true)); got != dir {
+		t.Fatalf("prepareRoomWorkspace = %q", got)
+	}
+
+	// Peer (rev 2) replaces directory foo with a regular file foo.
+	fake.data = packTestFiles(t, map[string]string{"foo": "peer-file", "keep.txt": "v1"})
+	fake.rev = 2
+
+	// This turn removes foo/bar.txt and foo/sub (plus foo itself) and updates keep.txt.
+	if err := os.RemoveAll(filepath.Join(dir, "foo")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "keep.txt"), []byte("v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a.flushRoomWorkspace(context.Background())
+	if !a.roomWS.flushed {
+		t.Fatal("flush failed on ENOTDIR rebase")
+	}
+	if fake.forcedFlushes != 0 {
+		t.Fatalf("forcedFlushes = %d, want 0 (clean rebase)", fake.forcedFlushes)
+	}
+	stored := unpackTestFiles(t, fake.data)
+	if stored["foo"] != "peer-file" || stored["keep.txt"] != "v2" {
+		t.Fatalf("stored after ENOTDIR rebase = %+v, want foo=peer-file and keep.txt=v2", stored)
+	}
 }

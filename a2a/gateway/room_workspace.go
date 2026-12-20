@@ -361,13 +361,14 @@ func findTaskIndex(rec *SessionRecord, taskID string) int {
 	return -1
 }
 
-// isDelegatingParentFlush reports whether taskID is a non-terminal,
+// isDelegatingParentRoomOp reports whether taskID is a non-terminal,
 // non-canceled parent task on rec that was assigned to pod and has already
-// minted child tasks. During delegation handover, rec.ActiveTask moves to the
-// child (and a fast wake may rotate rec.PodName), while the parent pod is
-// still finishing its clean flush before publishing its completed terminal.
-func isDelegatingParentFlush(rec *SessionRecord, idx int, pod, op string) bool {
-	if op != lib.RoomWorkspaceOpFlush || idx < 0 || idx >= len(rec.Tasks) {
+// minted child tasks, for either flush or rebase-hydrate. During delegation
+// handover, rec.ActiveTask moves to the child (and a fast wake may rotate
+// rec.PodName), while the parent pod may still be finishing its clean flush
+// (or rebasing after a CAS conflict) before publishing its completed terminal.
+func isDelegatingParentRoomOp(rec *SessionRecord, idx int, pod, op string) bool {
+	if (op != lib.RoomWorkspaceOpFlush && op != lib.RoomWorkspaceOpHydrate) || idx < 0 || idx >= len(rec.Tasks) {
 		return false
 	}
 	ref := rec.Tasks[idx]
@@ -378,10 +379,10 @@ func isDelegatingParentFlush(rec *SessionRecord, idx int, pod, op string) bool {
 }
 
 // verifyRoomWorkspaceCaller confirms that taskID is an active, non-terminal,
-// non-detached task assigned to pod (or, for flush, a non-terminal,
-// non-canceled delegating parent task assigned to pod with minted children)
-// and returns the server-derived room key and the task's correlation ID. The
-// session lock is released before any ROOM_WORKSPACES KV I/O runs.
+// non-detached task assigned to pod (or, for flush/rebase-hydrate, a
+// non-terminal, non-canceled delegating parent task assigned to pod with minted
+// children) and returns the server-derived room key and the task's correlation
+// ID. The session lock is released before any ROOM_WORKSPACES KV I/O runs.
 func (g *Gateway) verifyRoomWorkspaceCaller(ctx context.Context, pod, taskID, op string) (string, string, *nats.Msg) {
 	key, err := g.lookupTaskSession(ctx, taskID)
 	if err != nil {
@@ -392,7 +393,7 @@ func (g *Gateway) verifyRoomWorkspaceCaller(ctx context.Context, pod, taskID, op
 	}
 	if pre, err := g.reg.Get(ctx, key); err == nil && pre != nil && pre.PodName != "" &&
 		sessionTurnCredentialPod(pre, pod) != pod &&
-		!isDelegatingParentFlush(pre, findTaskIndex(pre, taskID), pod, op) {
+		!isDelegatingParentRoomOp(pre, findTaskIndex(pre, taskID), pod, op) {
 		return "", "", roomWorkspaceReply(lib.RoomWorkspaceStatusError, "", roomWorkspaceNotThisPods, nil)
 	}
 
@@ -413,12 +414,12 @@ func (g *Gateway) verifyRoomWorkspaceCaller(ctx context.Context, pod, taskID, op
 		return "", "", roomWorkspaceReply(lib.RoomWorkspaceStatusError, "", roomWorkspaceNotThisPods, nil)
 	}
 	idx := findTaskIndex(rec, taskID)
-	delegatingFlush := isDelegatingParentFlush(rec, idx, pod, op)
-	if rec.PodName == "" && !delegatingFlush {
+	delegatingOp := isDelegatingParentRoomOp(rec, idx, pod, op)
+	if rec.PodName == "" && !delegatingOp {
 		// Cold pod whose spawn has not finished storing PodName yet: retryable.
 		return "", "", roomWorkspaceReply(lib.RoomWorkspaceStatusRetry, "", roomWorkspaceReadFailed, nil)
 	}
-	if sessionTurnCredentialPod(rec, pod) != pod && !delegatingFlush {
+	if sessionTurnCredentialPod(rec, pod) != pod && !delegatingOp {
 		g.log.Warn("room workspace ask refused: pod does not run the task's conversation", lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "pod", pod)
 		return "", "", roomWorkspaceReply(lib.RoomWorkspaceStatusError, "", roomWorkspaceNotThisPods, nil)
 	}
@@ -427,7 +428,7 @@ func (g *Gateway) verifyRoomWorkspaceCaller(ctx context.Context, pod, taskID, op
 	}
 	ref := rec.Tasks[idx]
 	active := rec.ActiveTask != nil && rec.ActiveTask.TaskID == taskID && !rec.ActiveTask.Detached
-	if ref.TerminalObserved || ref.Canceled || (!active && !delegatingFlush) {
+	if ref.TerminalObserved || ref.Canceled || (!active && !delegatingOp) {
 		return "", "", roomWorkspaceReply(lib.RoomWorkspaceStatusError, "", roomWorkspaceTurnEnded, nil)
 	}
 	roomKey, ok := roomKeyForConversation(rec.Key)

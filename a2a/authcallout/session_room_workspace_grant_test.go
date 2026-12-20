@@ -159,14 +159,23 @@ func TestSessionPodsCannotAccessRoomWorkspacesKVDirectly(t *testing.T) {
 		kvDirectGet      = "$JS.API.DIRECT.GET.KV_" + lib.RoomWorkspacesBucket + "." + kvDataSubject
 		kvConsumerCreate = "$JS.API.CONSUMER.CREATE.KV_" + lib.RoomWorkspacesBucket + ".peek"
 	)
-	for _, pod := range []scheduledReportsPrincipal{p.podA, p.podB} {
-		for _, subj := range []string{kvDataSubject, kvStreamInfo, kvDirectGet, kvConsumerCreate} {
-			if !publishRefused(t, pod.nc, pod.v, subj) {
-				t.Errorf("%s may publish directly to %s", pod.name, subj)
+	nonGateway := append(append([]scheduledReportsPrincipal{}, p.others...), p.podA, p.podB)
+	for _, principal := range nonGateway {
+		if principal.name == "sys" {
+			continue
+		}
+		for _, subj := range []string{kvDataSubject, kvDirectGet, kvConsumerCreate} {
+			if !publishRefused(t, principal.nc, principal.v, subj) {
+				t.Errorf("%s may publish directly to %s", principal.name, subj)
 			}
 		}
-		if !subscribeRefused(t, pod.nc, pod.v, "$KV."+lib.RoomWorkspacesBucket+".>") {
-			t.Errorf("%s may subscribe directly to $KV.%s.>", pod.name, lib.RoomWorkspacesBucket)
+		if principal.name != "seed" && principal.name != "provision" {
+			if !publishRefused(t, principal.nc, principal.v, kvStreamInfo) {
+				t.Errorf("%s may publish directly to %s", principal.name, kvStreamInfo)
+			}
+		}
+		if !subscribeRefused(t, principal.nc, principal.v, "$KV."+lib.RoomWorkspacesBucket+".>") {
+			t.Errorf("%s may subscribe directly to $KV.%s.>", principal.name, lib.RoomWorkspacesBucket)
 		}
 	}
 }

@@ -168,14 +168,9 @@ func HasRoomWorkspacePart(parts []Part) (bool, error) {
 		if err := json.Unmarshal(p.Data, &wrap); err != nil || len(wrap) != 1 {
 			return false, errors.New("room workspace: the part carries more than the marker")
 		}
-		var marker RoomWorkspace
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&marker); err != nil {
-			return false, fmt.Errorf("room workspace: %w", err)
-		}
-		if dec.More() {
-			return false, errors.New("room workspace: trailing data")
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &obj); err != nil || obj == nil || len(obj) != 0 {
+			return false, errors.New("room workspace: marker must be an empty JSON object")
 		}
 		found = true
 	}
@@ -219,7 +214,7 @@ func PackRoomDir(dir string, maxCompressed, maxUnpacked, maxFiles int) ([]byte, 
 	}
 	defer func() { _ = root.Close() }()
 
-	entries, err := walkRoomTree(root, maxUnpacked, maxFiles, true)
+	entries, err := walkRoomTree(root, maxUnpacked, maxFiles)
 	if err != nil {
 		return nil, fmt.Errorf("pack room dir: %w", err)
 	}
@@ -513,7 +508,7 @@ func SnapshotRoomDir(dir string) (RoomSnapshot, error) {
 	}
 	defer func() { _ = root.Close() }()
 
-	entries, err := walkRoomTree(root, RoomWorkspaceMaxUnpackedBytes, RoomWorkspaceMaxFiles, true)
+	entries, err := walkRoomTree(root, RoomWorkspaceMaxUnpackedBytes, RoomWorkspaceMaxFiles)
 	if err != nil {
 		return RoomSnapshot{}, fmt.Errorf("snapshot room dir: %w", err)
 	}
@@ -554,7 +549,7 @@ func isHardlinkedFile(fi fs.FileInfo) bool {
 	return false
 }
 
-func walkRoomTree(root *os.Root, maxUnpacked, maxFiles int, includeDirs bool) ([]roomTreeEntry, error) {
+func walkRoomTree(root *os.Root, maxUnpacked, maxFiles int) ([]roomTreeEntry, error) {
 	var out []roomTreeEntry
 	var fileCount, dirCount int
 	var unpackedBytes int64
@@ -585,15 +580,16 @@ func walkRoomTree(root *os.Root, maxUnpacked, maxFiles int, includeDirs bool) ([
 				return err
 			}
 			mode := fi.Mode()
+			if _, _, err := validateRoomEntryPath(rel, mode.IsDir()); err != nil {
+				return err
+			}
 			switch {
 			case mode.IsDir():
 				dirCount++
 				if dirCount > maxFiles {
 					return fmt.Errorf("directory count exceeds limit %d", maxFiles)
 				}
-				if includeDirs {
-					out = append(out, roomTreeEntry{rel: rel, isDir: true})
-				}
+				out = append(out, roomTreeEntry{rel: rel, isDir: true})
 				if err := walk(rel); err != nil {
 					return err
 				}
@@ -629,7 +625,7 @@ func walkRoomTree(root *os.Root, maxUnpacked, maxFiles int, includeDirs bool) ([
 }
 
 func readRootFileBounded(root *os.Root, rel string, remaining int64) ([]byte, error) {
-	f, err := root.Open(rel)
+	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}

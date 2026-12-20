@@ -83,6 +83,12 @@ func TestHasRoomWorkspacePart(t *testing.T) {
 	if _, err := HasRoomWorkspacePart([]Part{{Kind: "data", Data: json.RawMessage(`{"roomWorkspace":{"room":"x"}}`)}}); err == nil {
 		t.Error("unknown field inside roomWorkspace accepted")
 	}
+	// Null or non-object marker value rejected.
+	for _, raw := range []string{`{"roomWorkspace":null}`, `{"roomWorkspace":[]}`, `{"roomWorkspace":true}`} {
+		if _, err := HasRoomWorkspacePart([]Part{{Kind: "data", Data: json.RawMessage(raw)}}); err == nil {
+			t.Errorf("non-object marker %s accepted", raw)
+		}
+	}
 }
 
 func TestPackUnpackSnapshotDeterministicRoundTrip(t *testing.T) {
@@ -340,7 +346,7 @@ func TestPackAndSnapshotRejectSymlinksHardlinksFifosAndCaps(t *testing.T) {
 	})
 	t.Run("fifo", func(t *testing.T) {
 		dir := t.TempDir()
-		if err := syscall.Mkfifo(filepath.Join(dir, "pipe"), 0o644); err != nil {
+		if err := syscall.Mkfifo(filepath.Join(dir, "pipe"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := PackRoomDir(dir, RoomWorkspaceMaxCompressedBytes, RoomWorkspaceMaxUnpackedBytes, RoomWorkspaceMaxFiles); err == nil {
@@ -348,6 +354,28 @@ func TestPackAndSnapshotRejectSymlinksHardlinksFifosAndCaps(t *testing.T) {
 		}
 		if _, err := SnapshotRoomDir(dir); err == nil {
 			t.Error("SnapshotRoomDir accepted FIFO")
+		}
+		// Direct readRootFileBounded on a writer-less FIFO must return an error
+		// immediately (O_NONBLOCK) rather than blocking on open.
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = root.Close() }()
+		if _, err := readRootFileBounded(root, "pipe", 1024); err == nil {
+			t.Error("readRootFileBounded accepted FIFO")
+		}
+	})
+	t.Run("backslash filename", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, `bad\file.txt`), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := PackRoomDir(dir, RoomWorkspaceMaxCompressedBytes, RoomWorkspaceMaxUnpackedBytes, RoomWorkspaceMaxFiles); err == nil {
+			t.Error("PackRoomDir accepted backslash filename")
+		}
+		if _, err := SnapshotRoomDir(dir); err == nil {
+			t.Error("SnapshotRoomDir accepted backslash filename")
 		}
 	})
 	t.Run("compressed cap", func(t *testing.T) {

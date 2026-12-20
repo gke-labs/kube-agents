@@ -4771,7 +4771,7 @@ $NATS kv info ` + a2aUserMemoryBucket + ` >/dev/null 2>&1 || $NATS kv add ` + a2
 # drops inactive rooms, a value is capped at 768KiB (under NATS's 1MiB
 # max_payload with header headroom), and 1GiB holds over a thousand full-size
 # workspaces.
-$NATS kv info ` + a2aRoomWorkspacesBucket + ` >/dev/null 2>&1 || $NATS kv add ` + a2aRoomWorkspacesBucket + ` --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=` + strconv.Itoa(a2aRoomWorkspacesMaxBytes) + ` --max-value-size=` + strconv.Itoa(a2aRoomWorkspacesMaxValueSize) + ` --ttl=720h
+$NATS kv info ` + a2aRoomWorkspacesBucket + ` >/dev/null 2>&1 || $NATS kv add ` + a2aRoomWorkspacesBucket + ` --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=` + strconv.Itoa(a2aRoomWorkspacesMaxBytes) + ` --max-value-size=` + strconv.Itoa(a2aRoomWorkspacesMaxValueSize) + ` --ttl=` + strconv.Itoa(int(a2aRoomWorkspacesTTL.Hours())) + `h
 
 # PROFILE_SUBMITS: new tasks for AgentProfiles, one subject per task
 # (a2a.submit.<profile>.<tier>.<kind>.<task>), published by the gateway and
