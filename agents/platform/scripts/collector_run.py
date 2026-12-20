@@ -740,6 +740,8 @@ def run_paged_kubectl_json(
                 timeout=remaining,
                 check=False,
             )
+        except subprocess.TimeoutExpired:
+            return Run(argv, 1, "", f"{failed_page_text(argv)}: {budget_error}", 0.0)
         except Exception as exc:
             return Run(argv, 1, "", str(exc), 0.0)
         last_stdout = res.stdout

@@ -2705,6 +2705,40 @@ class TestDomainAuditorPagination(unittest.TestCase):
                 self.assertEqual(len(seen), 1)
                 self.assertIn("exceeded", data["error"])
 
+    def test_paged_list_timeout_expired_elides_continue_token_and_preserves_reason(self):
+        long_token = "tok-" + ("a" * 180)
+        for mod, args in (
+            (audit_networking, ["get", "svc", "-A"]),
+            (audit_storage, ["get", "pvc", "-A"]),
+        ):
+            with self.subTest(module=mod.__name__):
+                calls = 0
+
+                def fake_run(cmd, **kwargs):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            json.dumps({"metadata": {"continue": long_token}, "items": [{"metadata": {"name": "obj-1"}}]}),
+                            "",
+                        )
+                    raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+                with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                    code, data = mod.run_kubectl_json(args, {})
+
+                expected_budget_error = mod.collector_run.PAGED_BUDGET_EXHAUSTED_FORMAT.format(
+                    timeout=mod.KUBECTL_TIMEOUT_SECONDS
+                )
+                self.assertNotEqual(code, 0)
+                self.assertEqual(calls, 2)
+                self.assertIn(f"continue={mod.collector_run.CONTINUE_ELIDED}", data["error"])
+                self.assertNotIn(long_token, data["error"])
+                self.assertIn(expected_budget_error, data["error"])
+                self.assertLessEqual(len(data["error"]), mod.UNREAD_REASON_MAX_CHARS)
+
 
 if __name__ == "__main__":
     unittest.main()
