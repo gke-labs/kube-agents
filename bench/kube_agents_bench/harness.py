@@ -4822,20 +4822,22 @@ def _execute_console(prompt: str) -> AgentResult:
     run_id, case_id, repetition = _inject_identity()
     session = console.session_id(run_id, case_id, repetition)
     client = console.ConsoleClient(host, port)
+    door: str | None = None
     if forwarded:
         # A forward whose pod went away still listens locally: the door read is
         # the first call, so a refused or dropped connection there gets one
         # fresh forward before the run is called infrastructure. Nothing has
-        # been sent yet, so the retry can't double a turn.
+        # been sent yet, so the retry can't double a turn. A healthy read is
+        # handed to the run, so it isn't made twice.
         try:
-            client.door()
+            door = client.door()
         except console.ConsoleUnavailable:
             try:
                 _reset_port_forward(port, service=service, remote_port=console.SERVICE_PORT)
             except (RuntimeError, _ForeignListener) as exc:
                 return _infra_failure(f"console: port-forward to {service}: {exc}")
     try:
-        exchange = console.run(client, session, prompt, timeout=timeout, report_wait=report_wait)
+        exchange = console.run(client, session, prompt, timeout=timeout, report_wait=report_wait, door=door)
     except console.ConsoleUnavailable as exc:
         return _infra_failure(f"console: {exc}")
     turn = exchange.turn

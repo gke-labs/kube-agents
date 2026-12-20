@@ -216,6 +216,10 @@ def _progress_line(name: str, data: str) -> str:
     return str(body.get("text", "")).strip()
 
 
+# How often, after a turn's reply, the session is read for the agent's later
+# messages while AGENT_CONSOLE_REPORT_WAIT runs.
+REPORT_POLL_SECONDS = 5.0
+
 # How long one read of the console may block: a status, messages or
 # transcript GET, and each line of a turn's stream (the console sends
 # keepalives well inside this while a turn's cards run).
@@ -301,14 +305,33 @@ class ConsoleClient:
         finally:
             conn.close()
 
+    def _rows(self, path: str) -> list[dict[str, Any]]:
+        """A body's ``messages``: a list of objects, ``null`` or absent read as none.
+
+        Each row's ``id`` must be an integer and its ``steps``, if any, a list
+        of objects, so nothing past this point reads a field of the wrong type.
+        Anything else is infrastructure.
+        """
+        rows = self._get_json(path).get("messages")
+        if rows is None:
+            return []
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ConsoleUnavailable(f"GET {path}: messages is not a list of objects")
+        for row in rows:
+            row_id, steps = row.get("id", 0), row.get("steps")
+            if isinstance(row_id, bool) or not isinstance(row_id, int):
+                raise ConsoleUnavailable(f"GET {path}: a message id is not an integer")
+            if steps is not None and (not isinstance(steps, list) or not all(isinstance(st, dict) for st in steps)):
+                raise ConsoleUnavailable(f"GET {path}: a message's steps are not a list of objects")
+        return rows
+
     def messages(self, session: str, after: int) -> list[dict[str, Any]]:
         """Messages on ``session`` with an ID above ``after``, oldest first."""
-        path = f"/api/sessions/{urllib.parse.quote(session)}/messages?after={after}"
-        return list(self._get_json(path).get("messages") or [])
+        return self._rows(f"/api/sessions/{urllib.parse.quote(session)}/messages?after={after}")
 
     def transcript(self, session: str) -> list[dict[str, Any]]:
         """The session's transcript rows, oldest first."""
-        return list(self._get_json(f"/api/sessions/{urllib.parse.quote(session)}/transcript").get("messages") or [])
+        return self._rows(f"/api/sessions/{urllib.parse.quote(session)}/transcript")
 
 
 @dataclasses.dataclass
@@ -328,11 +351,14 @@ def run(
     *,
     timeout: float,
     report_wait: float,
-    poll_interval: float = 5.0,
+    poll_interval: float = REPORT_POLL_SECONDS,
+    door: str | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Exchange:
     """Send one turn, then collect card reports that arrive after it.
+
+    ``door``, when the caller has just read it, saves a second status read.
 
     The console must name the gateway door first: a console still on the agent
     API door would run the turn without the console-origin card wait, and a
@@ -343,7 +369,8 @@ def run(
     message, as the page shows it. The transcript's tool steps are read last.
     """
     check_text(text)
-    door = client.door()
+    if door is None:
+        door = client.door()
     if door != DOOR_GATEWAY:
         raise ConsoleUnavailable(
             f"the web console sends turns through {door or 'an unnamed door'!r}, not {DOOR_GATEWAY!r}: "
@@ -357,7 +384,7 @@ def run(
         seen, deadline = exchange.turn.reply_id, clock() + report_wait
         while clock() < deadline:
             for message in client.messages(session, seen):
-                seen = max(seen, int(message.get("id") or 0))
+                seen = max(seen, message.get("id", 0))
                 if message.get("role") == "assistant" and str(message.get("content", "")).strip():
                     exchange.reports.append(message)
             if clock() >= deadline:

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import http.client
 import http.server
+import itertools
 import json
 import re
 import threading
@@ -49,6 +50,9 @@ class FakeConsole:
         # seconds, as the console does while a turn's cards run.
         self.keepalives = 0
         self.keepalive_gap = 0.0
+        self.status_reads = 0
+        # Set to replace the messages route's whole body (a malformed one).
+        self.messages_body: Any = None
 
     def serve(self) -> tuple[http.server.ThreadingHTTPServer, int]:
         fake = self
@@ -67,10 +71,14 @@ class FakeConsole:
 
             def do_GET(self) -> None:
                 if self.path == "/api/status":
+                    fake.status_reads += 1
                     self._json(200, {"door": fake.door} if fake.door else {})
                 elif re.fullmatch(r"/api/sessions/[^/]+/messages\?after=\d+", self.path):
                     after = int(self.path.rsplit("=", 1)[1])
-                    self._json(200, {"messages": [m for m in fake.messages if m["id"] > after]})
+                    if fake.messages_body is not None:
+                        self._json(200, fake.messages_body)
+                    else:
+                        self._json(200, {"messages": [m for m in fake.messages if m["id"] > after]})
                 elif re.fullmatch(r"/api/sessions/[^/]+/transcript", self.path):
                     self._json(200, {"messages": fake.transcript})
                 else:
@@ -111,6 +119,13 @@ def fake():
     f.port = port
     yield f
     server.shutdown()
+
+
+def _ticking(step: float = 0.4):
+    """A clock that advances ``step`` seconds per read: enough reads for a
+    short stream inside a 5 s budget, then one report poll inside a 1 s wait."""
+    ticks = itertools.count()
+    return lambda: next(ticks) * step
 
 
 def _reply(text: str, reply_id: int = 10) -> tuple[str, dict[str, Any]]:
@@ -207,6 +222,31 @@ class TestRun:
         with pytest.raises(console.ConsoleUnavailable, match="IncompleteRead"):
             console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "6" * 32, "q",
                         timeout=5, report_wait=0)
+
+    @pytest.mark.parametrize("body", [
+        {"messages": 3}, {"messages": "text"}, {"messages": ["not an object"]},
+        {"messages": [{"id": "seven", "role": "assistant", "content": "x"}]},
+        {"messages": [{"id": True, "role": "assistant", "content": "x"}]},
+        {"messages": [{"id": 8, "role": "assistant", "content": "x", "steps": "not a list"}]},
+        {"messages": [{"id": 8, "role": "assistant", "content": "x", "steps": ["not an object"]}]},
+    ])
+    def test_a_malformed_messages_body_is_infrastructure(self, fake, body):
+        # Checked where the body is decoded, so a wrong type never reaches a
+        # field read as an AttributeError or TypeError that would be graded.
+        fake.events = [_reply("answered", reply_id=5)]
+        fake.messages_body = body
+        with pytest.raises(console.ConsoleUnavailable, match="GET /api/sessions/"):
+            console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "7" * 32, "q",
+                        timeout=5, report_wait=1, clock=_ticking(),
+                        sleep=lambda s: None)
+
+    def test_null_messages_read_as_none(self, fake):
+        fake.events = [_reply("answered", reply_id=5)]
+        fake.messages_body = {"messages": None}
+        exchange = console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "8" * 32, "q",
+                               timeout=5, report_wait=1, clock=_ticking(),
+                               sleep=lambda s: None)
+        assert exchange.reports == []
 
     def test_a_console_that_names_no_door_is_refused(self, fake):
         fake.door = ""
@@ -316,6 +356,15 @@ class TestHarness:
         result = harness._execute_console("hi")
         assert result.output == "" and result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
         assert why in result.errors[0]
+
+    def test_a_healthy_forwarded_run_reads_the_door_once(self, fake, monkeypatch):
+        monkeypatch.delenv("AGENT_CONSOLE_URL")
+        monkeypatch.setenv("AGENT_CONSOLE_PORT", str(fake.port))
+        monkeypatch.setattr(harness, "_ensure_port_forward", lambda port, **kw: None)
+        monkeypatch.setattr(harness, "_reset_port_forward", lambda port, **kw: pytest.fail("no reset on a healthy forward"))
+        fake.events = [_reply("answered", reply_id=5)]
+        assert harness._execute_console("hi").output == "answered"
+        assert fake.status_reads == 1
 
     def test_a_stale_forward_gets_one_fresh_forward_before_the_turn(self, fake, monkeypatch):
         # The forwarded path: the first door read fails as a dead forward
