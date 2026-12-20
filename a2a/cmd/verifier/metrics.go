@@ -80,7 +80,7 @@ func serveMetrics(ctx context.Context, log *slog.Logger, port int, gate *capabil
 	}
 	go func() {
 		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), metricsDeadline)
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), metricsDeadline)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
