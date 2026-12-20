@@ -191,7 +191,8 @@ Not each line carries the `correlationId`. The places in the code that write `ta
   a pod in `main`, which has the pod's logger and the id that the pod started with. The 4
   functions make a logger with the task id and no key of an envelope: `loop`, for an offer that
   the worker declines; `Run`, for a one-task pod and the first task of a session pod, before the
-  fetch of the envelope; `subjectLog`, for a message that the task watcher of a session pod
+  fetch of the envelope, and for the lines of the bus connections of a one-task pod, which keep
+  that logger after the fetch; `subjectLog`, for a message that the task watcher of a session pod
   skips, with the id of the task that the subject names (the line of a submission for another
   session adds the keys of its envelope); and `startLogger`, for a pod that starts with a task:
   the lines that `main` writes before `Run`. The count of this part is of `main` at `581568654`
@@ -283,17 +284,16 @@ server, which holds no call of a task, are lines of the pod and have no `task`.
 The adapter gives the NATS library five lines at the dial of a bus connection, each for the raw
 connection: a refusal by the bus, another asynchronous error of the library, and the drop, the
 return and the last close of the connection. They are on the logger that the dial has, for as
-long as the connection lives. The library client that the same dial opens writes its own
-connection lines on that logger (`a2a/lib/client.go`), and what follows holds for them too. A
-profile worker opens a connection for each task with the logger of that task, so there the five
-lines carry `task` and the `correlationId`. Each other connection is opened with the pod's
-logger, and its five lines are lines of the pod and have no `task`, in each kind of pod. The pod
-connection of a profile worker reaches no subject of a task
-([`spec-subagent-profiles.md`](spec-subagent-profiles.md)). A warm pod dials with no task. A session pod with reuse runs each later task on the same connection, so the id at the dial
-is the id of the first task only. A pod of one task has its task id at the dial and not the
-`correlationId`, because it dials before it fetches the envelope of its task. Its five lines stay
-on the pod's logger: a logger with the id at the dial would write `task` with no `correlationId`
-for as long as the connection lives.
+long as the connection lives. The library client that the same dial opens writes its lines on
+that logger (`a2a/lib/client.go`), and what follows holds for them too. A profile worker opens a
+connection for each task with the logger of that task, so there the five lines carry `task` and
+the `correlationId`. A pod of one task dials with the logger that `Run` makes for its task before
+the fetch of the envelope. Its connection lives as long as its task, so there the five lines
+carry `task`, and no `correlationId`. Each other connection is opened with the pod's logger, and
+its five lines are lines of the pod and have no `task`. The pod connection of a profile worker
+reaches no subject of a task ([`spec-subagent-profiles.md`](spec-subagent-profiles.md)). A warm
+pod dials with no task. A session pod with reuse runs each later task on the same connection, so
+the id at the dial is the id of the first task only.
 
 The write-permit design ([`unattended-write-permit.md`](unattended-write-permit.md)) has a row for
 the broker's line of an admitted unattended write. That line and the record of this document must
