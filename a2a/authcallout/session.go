@@ -156,7 +156,7 @@ func sessionGrants(pod string) (Grants, error) {
 	// pod's own reply namespace. Both are outside a2a.*, beyond every a2a.>
 	// grant (web and console hold one), as credential.session.turnend is.
 	g.Publish = append(g.Publish, lib.SessionTurnCredentialAskSubject(pod))
-	g.Subscribe = append(g.Subscribe, lib.SessionTurnCredentialReplyPrefix+pod+subjectSubtreeWildcard)
+	g.Subscribe = append(g.Subscribe, lib.SessionTurnCredentialReplyPrefix+pod+".>")
 
 	// The user-memory RPC path (#8073): identical attested-pod ask-and-answer
 	// shape outside a2a.*, so a session pod asks only in its own attested name
