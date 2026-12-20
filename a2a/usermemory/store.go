@@ -40,10 +40,10 @@ var (
 	// ErrPersonalUnavailable is returned when a personal memory operation is
 	// attempted on a Scope that is not attributed to a verified person.
 	ErrPersonalUnavailable = errors.New("personal memory is unavailable for this scope")
-	// ErrSharedUnavailable is returned when a shared memory write is attempted
-	// on a Scope that carries no conversational memory (wakes, profile children,
-	// or malformed scopes).
-	ErrSharedUnavailable = errors.New("shared memory write is unavailable for this scope")
+	// ErrSharedUnavailable is returned when a shared memory operation is
+	// attempted on a Scope that carries no conversational memory (wakes,
+	// profile children, or malformed scopes).
+	ErrSharedUnavailable = errors.New("shared memory is unavailable for this scope")
 	// ErrInvalidScope is returned when a caller passes an unrecognized NoteScope.
 	ErrInvalidScope = errors.New("invalid note scope")
 	// ErrEmptyNote is returned when Remember is called with empty or blank text.
@@ -86,10 +86,19 @@ type Store interface {
 	// or case-insensitive substring match, returning the count removed.
 	// Refuses any non-personal scope.
 	Forget(ctx context.Context, scope Scope, queryOrID string) (int, error)
+	// ForgetScoped removes notes in target (NoteScopePersonal or
+	// NoteScopeShared; empty defaults to NoteScopePersonal) matching queryOrID
+	// by exact ID or case-insensitive substring match, returning the count
+	// removed. Personal refuses non-personal scopes; shared requires a scope
+	// permitted to touch shared memory.
+	ForgetScoped(ctx context.Context, scope Scope, target NoteScope, queryOrID string) (int, error)
 	// ForgetAll purges the user's entire personal memory entry for scope.
-	// Refuses any non-personal scope.
+	// Refuses any non-personal scope and never touches shared notes.
 	ForgetAll(ctx context.Context, scope Scope) error
 	// List returns all personal notes stored for scope. Refuses any
 	// non-personal scope.
 	List(ctx context.Context, scope Scope) ([]Note, error)
+	// ListScoped returns all notes stored in target (NoteScopePersonal or
+	// NoteScopeShared; empty defaults to NoteScopePersonal) for scope.
+	ListScoped(ctx context.Context, scope Scope, target NoteScope) ([]Note, error)
 }
