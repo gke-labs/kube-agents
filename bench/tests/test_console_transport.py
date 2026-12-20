@@ -19,6 +19,7 @@ transport that drops either is refused here as it would be by the console.
 """
 from __future__ import annotations
 
+import http.client
 import http.server
 import json
 import re
@@ -119,8 +120,26 @@ def _reply(text: str, reply_id: int = 10) -> tuple[str, dict[str, Any]]:
 class TestParsing:
     def test_events_split_on_blank_lines_and_join_data(self):
         lines = [": keepalive\n", "event: status\n", "data: {\"text\": \"a\"}\n", "\n",
-                 "event: reply\n", "data: line one\n", "data: line two\n"]
+                 "event: reply\n", "data: line one\n", "data: line two\n", "\n"]
         assert list(console.parse_sse(lines)) == [("status", '{"text": "a"}'), ("reply", "line one\nline two")]
+
+    def test_crlf_line_endings_parse_the_same(self):
+        lines = ["event: reply\r\n", 'data: {"reply": "x", "reply_id": 3}\r\n', "\r\n"]
+        assert list(console.parse_sse(lines)) == [("reply", '{"reply": "x", "reply_id": 3}')]
+
+    def test_an_event_the_stream_ends_inside_is_discarded(self):
+        # Cut after its data but before the blank line that dispatches it.
+        assert list(console.parse_sse(["event: reply\n", 'data: {"reply": "x"}\n'])) == []
+
+    def test_a_reply_cut_before_its_data_is_no_reply_not_an_empty_one(self):
+        # The deadline or a dropped connection between `event: reply` and
+        # its data: never graded as an empty answer.
+        for lines in (["event: reply\n"], ["event: reply\n", "\n"]):
+            assert console.read_turn(console.parse_sse(lines)).outcome == console.OUTCOME_NO_REPLY
+
+    def test_a_reply_event_with_empty_data_is_infrastructure(self):
+        with pytest.raises(console.ConsoleUnavailable, match="no data"):
+            console.read_turn([("reply", "")])
 
     def test_a_turn_reads_progress_ignores_deltas_and_ends_on_its_reply(self):
         turn = console.read_turn([
@@ -171,6 +190,23 @@ class TestRun:
             console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "0" * 32, "hi",
                         timeout=5, report_wait=0)
         assert fake.posts == []
+
+    def test_a_status_body_that_isnt_a_json_object_is_infrastructure(self, fake, monkeypatch):
+        monkeypatch.setattr(console.json, "loads", lambda body: [])
+        with pytest.raises(console.ConsoleUnavailable, match="JSON object"):
+            console.ConsoleClient("127.0.0.1", fake.port).door()
+
+    def test_a_connection_cut_mid_stream_is_infrastructure(self, fake, monkeypatch):
+        # The console's stream is chunked: a port-forward that drops mid-turn
+        # surfaces as IncompleteRead, an HTTPException rather than an OSError.
+        def cut(self):
+            raise http.client.IncompleteRead(b"")
+
+        fake.events = [_reply("never read")]
+        monkeypatch.setattr(http.client.HTTPResponse, "readline", cut)
+        with pytest.raises(console.ConsoleUnavailable, match="IncompleteRead"):
+            console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "6" * 32, "q",
+                        timeout=5, report_wait=0)
 
     def test_a_console_that_names_no_door_is_refused(self, fake):
         fake.door = ""

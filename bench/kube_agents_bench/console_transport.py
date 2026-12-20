@@ -124,14 +124,18 @@ class ConsoleUnavailable(RuntimeError):
 def parse_sse(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
     """``(event, data)`` for each server-sent event in ``lines``.
 
-    Multiple ``data:`` lines join with newlines, a blank line ends an event,
-    and comment lines (``:``) are skipped, per the SSE format.
+    Per the SSE format: multiple ``data:`` lines join with newlines, a blank
+    line dispatches the event, comment lines (``:``) are skipped, an event
+    with no data is not dispatched, and an event the input ends inside (no
+    blank line after it) is discarded. So a stream cut between ``event:
+    reply`` and its ``data:``, by the deadline or a dropped connection, yields
+    no reply rather than an empty one.
     """
     event, data = "", []
     for raw in lines:
         line = raw.rstrip("\r\n")
         if not line:
-            if data or event:
+            if data:
                 yield event or "message", "\n".join(data)
             event, data = "", []
             continue
@@ -143,8 +147,6 @@ def parse_sse(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
             event = value
         elif field == "data":
             data.append(value)
-    if data or event:
-        yield event or "message", "\n".join(data)
 
 
 @dataclasses.dataclass
@@ -172,8 +174,10 @@ def read_turn(events: Iterable[tuple[str, str]]) -> Turn:
             continue
         if name not in (EVENT_REPLY, EVENT_ERROR):
             continue
+        if not data.strip():
+            raise ConsoleUnavailable(f"console sent a {name} event with no data")
         try:
-            body = json.loads(data) if data else {}
+            body = json.loads(data)
         except json.JSONDecodeError as exc:
             raise ConsoleUnavailable(f"console sent a {name} event that isn't JSON: {exc}") from exc
         if not isinstance(body, dict):
@@ -212,10 +216,16 @@ def _progress_line(name: str, data: str) -> str:
     return str(body.get("text", "")).strip()
 
 
+# How long one read of the console may block: a status, messages or
+# transcript GET, and each line of a turn's stream (the console sends
+# keepalives well inside this while a turn's cards run).
+REQUEST_TIMEOUT_SECONDS = 30.0
+
+
 class ConsoleClient:
     """The web console's HTTP door at ``host:port`` (a local port-forward)."""
 
-    def __init__(self, host: str, port: int, *, timeout: float = 30.0) -> None:
+    def __init__(self, host: str, port: int, *, timeout: float = REQUEST_TIMEOUT_SECONDS) -> None:
         self.host, self.port, self.timeout = host, port, timeout
 
     def _connection(self, timeout: float) -> http.client.HTTPConnection:
@@ -234,16 +244,19 @@ class ConsoleClient:
             conn.request("GET", path, headers=self._headers(post=False))
             resp = conn.getresponse()
             body = resp.read()
-        except OSError as exc:
-            raise ConsoleUnavailable(f"GET {path}: {exc}") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise ConsoleUnavailable(f"GET {path}: {exc!r}") from exc
         finally:
             conn.close()
         if resp.status != 200:
             raise ConsoleUnavailable(f"GET {path}: HTTP {resp.status}: {body[:200]!r}")
         try:
-            return json.loads(body)
+            parsed = json.loads(body)
         except json.JSONDecodeError as exc:
             raise ConsoleUnavailable(f"GET {path}: not JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ConsoleUnavailable(f"GET {path}: not a JSON object")
+        return parsed
 
     def door(self) -> str:
         """The door ``/api/status`` names, or "" from a console that names none."""
@@ -281,8 +294,10 @@ class ConsoleClient:
                     yield raw.decode("utf-8", "replace")
 
             return read_turn(parse_sse(lines()))
-        except OSError as exc:
-            raise ConsoleUnavailable(f"POST /api/chat/stream: {exc}") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            # A connection dropped mid-stream (the console's stream is
+            # chunked, so a cut shows as IncompleteRead) is infrastructure.
+            raise ConsoleUnavailable(f"POST /api/chat/stream: {exc!r}") from exc
         finally:
             conn.close()
 
@@ -334,7 +349,7 @@ def run(
             f"the web console sends turns through {door or 'an unnamed door'!r}, not {DOOR_GATEWAY!r}: "
             "the console transport needs webConsole.gatewayTurns on"
         )
-    exchange = Exchange(session=session, turn=client.stream_turn(session, text, timeout))
+    exchange = Exchange(session=session, turn=client.stream_turn(session, text, timeout, clock=clock))
     # Without the reply's own message ID there is no telling the reply from
     # what came after it, so nothing is read past the turn: reading from 0
     # would file the turn's own text under a delegated-task header.
