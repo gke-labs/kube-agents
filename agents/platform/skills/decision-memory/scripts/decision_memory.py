@@ -152,6 +152,12 @@ VCS_VERB_ISSUE_LIST = "issue-list"
 VCS_VERB_IDENTITY = "identity"
 VCS_VERB_PROPOSAL_VIEW = "proposal-view"
 VCS_STATE_ALL = "all"
+FORGE_RATE_LIMITED_CODE = "FORGE_RATE_LIMITED"
+FORGE_ERROR_CODE_FIELD = "code"
+FORGE_ERROR_FIELDS_ATTR = "fields"
+FORGE_RETRY_AT_FIELD = "retry_at"
+HOLD_STATE_HELD_KEY = "held"
+BOOTSTRAP_HELD_OUTPUT_KEY = "forge_budget_held"
 DEFAULT_SCRIPTS_DIRS = ("/opt/defaults/scripts", "/opt/data/scripts")
 WITHDRAWN_EVAL_PROBE_TITLE = "[withdrawn-eval-probe]"
 DEFAULT_QUOTA_PATH = "spec.hard.requests\\.memory"
@@ -3425,11 +3431,32 @@ def _load_vcs_client() -> Any:
     return vcs_client
 
 
+def _is_forge_rate_limited(exc: BaseException) -> bool:
+    """Whether ``exc`` is a forge-budget hold or rate-limit refusal from the broker."""
+    if getattr(exc, FORGE_ERROR_CODE_FIELD, None) == FORGE_RATE_LIMITED_CODE:
+        return True
+    fields = getattr(exc, FORGE_ERROR_FIELDS_ATTR, None)
+    return isinstance(fields, dict) and fields.get(FORGE_ERROR_CODE_FIELD) == FORGE_RATE_LIMITED_CODE
+
+
+def _forge_rate_limit_retry_at(exc: BaseException) -> Optional[int]:
+    """Return ``retry_at`` (epoch seconds) from a rate-limited VcsError or WorkspaceError, if present."""
+    retry_at = getattr(exc, FORGE_RETRY_AT_FIELD, None)
+    if retry_at is None:
+        fields = getattr(exc, FORGE_ERROR_FIELDS_ATTR, None)
+        if isinstance(fields, dict):
+            retry_at = fields.get(FORGE_RETRY_AT_FIELD)
+    if isinstance(retry_at, int) and not isinstance(retry_at, bool):
+        return retry_at
+    return None
+
+
 def _vcs_fetch_all(
     repo: Path,
     repo_spec: str,
     cutoff_date: Optional[str] = None,
     deadline: Optional[float] = None,
+    hold_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Fetch proposals and issues across GitHub, GitLab, and Bitbucket via vcs_client.
 
@@ -3445,18 +3472,46 @@ def _vcs_fetch_all(
     record loop can reach more proposals. The listing stays unbounded (at most 20
     pages), because a proposal merged inside the window can sit behind older ones
     in the forge's order.
+
+    Calls are tagged with ``MEMORY_SCAN_FORGE_JOB`` (priority 4, the first held
+    under forge-budget pressure). When the broker holds or rate-limits a call
+    (``FORGE_RATE_LIMITED``), fetching stops cleanly without issuing further
+    forge calls, returns whatever records were gathered so far, and records the
+    hold in ``hold_state`` when provided. Non-rate-limit errors still raise.
     """
     vc = _load_vcs_client()
     prs: List[Dict[str, Any]] = []
     seen_nums = set()
+    held = False
+
+    def _record_hold(verb: str, exc: BaseException) -> None:
+        nonlocal held
+        held = True
+        retry_at = _forge_rate_limit_retry_at(exc)
+        if hold_state is not None:
+            hold_state[HOLD_STATE_HELD_KEY] = True
+            if retry_at is not None:
+                hold_state[FORGE_RETRY_AT_FIELD] = retry_at
+        suffix = f" (retry_at={retry_at})" if retry_at is not None else ""
+        print(
+            f"decision-memory: {repo_spec}: {verb}: {FORGE_RATE_LIMITED_CODE}{suffix}; stopping scan early",
+            file=sys.stderr,
+        )
+
     page = 1
     while page <= 20:
-        resp = vc.forge(
-            VCS_VERB_PROPOSAL_LIST,
-            {"state": VCS_STATE_ALL, "limit": DEFAULT_PAGE_SIZE, "page": page},
-            repository=repo_spec,
-            job=MEMORY_SCAN_FORGE_JOB,
-        )
+        try:
+            resp = vc.forge(
+                VCS_VERB_PROPOSAL_LIST,
+                {"state": VCS_STATE_ALL, "limit": DEFAULT_PAGE_SIZE, "page": page},
+                repository=repo_spec,
+                job=MEMORY_SCAN_FORGE_JOB,
+            )
+        except Exception as exc:
+            if _is_forge_rate_limited(exc):
+                _record_hold(VCS_VERB_PROPOSAL_LIST, exc)
+                break
+            raise
         batch = resp.get("proposals") or []
         new_items = [b for b in batch if b.get("number") not in seen_nums]
         if not new_items:
@@ -3468,13 +3523,21 @@ def _vcs_fetch_all(
             break
         page += 1
 
-    issues_resp = vc.forge(
-        VCS_VERB_ISSUE_LIST,
-        {"state": VCS_STATE_ALL, "limit": DEFAULT_PAGE_SIZE},
-        repository=repo_spec,
-        job=MEMORY_SCAN_FORGE_JOB,
-    )
-    issues = [_normalize_issue(i) for i in (issues_resp.get("issues") or [])]
+    issues: List[Dict[str, Any]] = []
+    if not held:
+        try:
+            issues_resp = vc.forge(
+                VCS_VERB_ISSUE_LIST,
+                {"state": VCS_STATE_ALL, "limit": DEFAULT_PAGE_SIZE},
+                repository=repo_spec,
+                job=MEMORY_SCAN_FORGE_JOB,
+            )
+            issues = [_normalize_issue(i) for i in (issues_resp.get("issues") or [])]
+        except Exception as exc:
+            if _is_forge_rate_limited(exc):
+                _record_hold(VCS_VERB_ISSUE_LIST, exc)
+            else:
+                raise
 
     re_rejected = re.compile(r"rejection of\s+(?:PR|MR|pull request|merge request)?\s*[#!]\s*(\d+)", re.I)
     referenced_rejected = {
@@ -3489,7 +3552,7 @@ def _vcs_fetch_all(
 
     def _check_author_write(author: str, is_bot: bool) -> bool:
         clean_author = author.strip()
-        if not clean_author or is_bot:
+        if not clean_author or is_bot or held:
             return False
         cache_key = (clean_author.lower(), bool(is_bot))
         if cache_key not in author_can_write:
@@ -3500,7 +3563,9 @@ def _vcs_fetch_all(
                 id_resp = vc.forge(VCS_VERB_IDENTITY, payload, repository=repo_spec, job=MEMORY_SCAN_FORGE_JOB)
                 ident = (id_resp.get("identity") or {}) if isinstance(id_resp, dict) else {}
                 author_can_write[cache_key] = ident.get("canWrite") is True
-            except Exception:
+            except Exception as exc:
+                if _is_forge_rate_limited(exc):
+                    _record_hold(VCS_VERB_IDENTITY, exc)
                 author_can_write[cache_key] = False
         return author_can_write[cache_key]
 
@@ -3510,7 +3575,8 @@ def _vcs_fetch_all(
         is_closed_unmerged = not pr.get("merged_at") and pr.get("state") == "closed"
         is_eval_noise = bool(re_eval_noise.search(f"{pr.get('title', '')} {pr.get('body', '')}"))
         if (
-            is_closed_unmerged
+            not held
+            and is_closed_unmerged
             and (int(pr["number"]) in referenced_rejected or not is_eval_noise)
             and _in_since_window(pr, cutoff_date)
             and (deadline is None or time.monotonic() <= deadline)
@@ -3538,8 +3604,9 @@ def _vcs_fetch_all(
                 pr["_comments"] = verified_comments
                 if not pr.get("_files") and view.get("diff"):
                     pr["_files"] = _files_from_diff(view["diff"])
-            except Exception:
-                pass
+            except Exception as exc:
+                if _is_forge_rate_limited(exc):
+                    _record_hold(VCS_VERB_PROPOSAL_VIEW, exc)
         normalized_prs.append(pr)
     return normalized_prs, issues
 
@@ -3607,11 +3674,18 @@ def cmd_bootstrap(a) -> Dict[str, Any]:
     repo = _resolve_repo_dir(a.repo)
     gh_repo = a.github_repo or repo_identity(repo)
     by_pr, by_sha = _git_commit_index(repo)
+    hold_state: Dict[str, Any] = {}
     if a.prs_json and a.issues_json:
         prs = [_normalize_proposal(p, by_pr, by_sha) for p in json.loads(Path(a.prs_json).read_text(encoding="utf-8"))]
         issues = [_normalize_issue(i) for i in json.loads(Path(a.issues_json).read_text(encoding="utf-8"))]
     else:
-        prs, issues = _vcs_fetch_all(repo, gh_repo, cutoff_date=cutoff_date, deadline=deadline)
+        prs, issues = _vcs_fetch_all(
+            repo,
+            gh_repo,
+            cutoff_date=cutoff_date,
+            deadline=deadline,
+            hold_state=hold_state,
+        )
 
     prs = [p for p in prs if p.get("title") != WITHDRAWN_EVAL_PROBE_TITLE and _in_since_window(p, cutoff_date)]
     pr_by_num = {int(p["number"]): p for p in prs}
@@ -4132,7 +4206,7 @@ def cmd_bootstrap(a) -> Dict[str, Any]:
                                 bank=a.bank, force=True, extra_repo=getattr(a, "extra_repo", None) or [])
         idx_res = cmd_index(ns)
 
-    return {
+    result: Dict[str, Any] = {
         "github_repo": gh_repo,
         "prs_scanned": len(prs),
         "issues_scanned": len(issues),
@@ -4142,6 +4216,11 @@ def cmd_bootstrap(a) -> Dict[str, Any]:
         "written": written,
         "index": idx_res,
     }
+    if hold_state.get(HOLD_STATE_HELD_KEY):
+        result[BOOTSTRAP_HELD_OUTPUT_KEY] = True
+        if FORGE_RETRY_AT_FIELD in hold_state:
+            result[FORGE_RETRY_AT_FIELD] = hold_state[FORGE_RETRY_AT_FIELD]
+    return result
 
 
 def cmd_runbook(a) -> Dict[str, Any]:
