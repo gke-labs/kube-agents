@@ -125,16 +125,19 @@ func TestPackUnpackSnapshotDeterministicRoundTrip(t *testing.T) {
 		t.Fatalf("UnpackRoomDir: %v", err)
 	}
 
-	// Permissions are normalized to 0644/0755 (subject to umask on files, check mode bits match expectations).
+	// Permissions are normalized to 0600/0700 (owner-only; no execute or group/other bits on files).
 	fi, err := os.Stat(filepath.Join(dst, "notes", "sub", "plan.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm()&0o111 != 0 {
-		t.Errorf("unpacked file retained execute bits: %o", fi.Mode().Perm())
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("unpacked file mode = %o, want 0600", fi.Mode().Perm())
 	}
-	if _, err := os.Stat(filepath.Join(dst, "empty-dir")); err != nil {
+	di, err := os.Stat(filepath.Join(dst, "empty-dir"))
+	if err != nil {
 		t.Errorf("empty-dir not preserved: %v", err)
+	} else if di.Mode().Perm() != 0o700 {
+		t.Errorf("unpacked dir mode = %o, want 0700", di.Mode().Perm())
 	}
 
 	srcSnap, err := SnapshotRoomDir(src)

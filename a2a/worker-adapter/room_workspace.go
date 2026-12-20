@@ -44,8 +44,8 @@ const (
 	roomWorkspaceFlushTimeout      = 30 * time.Second
 	roomWorkspaceEvictFlushTimeout = 5 * time.Second
 	roomWorkspaceRebaseRetries     = 3
-	roomWorkspaceDirMode           = fs.FileMode(0o755)
-	roomWorkspaceFileMode          = fs.FileMode(0o644)
+	roomWorkspaceDirMode           = fs.FileMode(0o700)
+	roomWorkspaceFileMode          = fs.FileMode(0o600)
 	roomWorkspaceRebaseTmpPrefix   = "room-workspace-rebase-"
 )
 

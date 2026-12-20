@@ -89,8 +89,8 @@ const (
 	EnvRoomDir = "A2A_ROOM_DIR"
 
 	roomWorkspacePartKey             = "roomWorkspace"
-	roomWorkspaceFileMode            = fs.FileMode(0o644)
-	roomWorkspaceDirMode             = fs.FileMode(0o755)
+	roomWorkspaceFileMode            = fs.FileMode(0o600)
+	roomWorkspaceDirMode             = fs.FileMode(0o700)
 	roomWorkspaceGzipOSUnknown       = byte(255)
 	roomWorkspaceTarOverheadPerEntry = 4096
 	roomWorkspaceTarTrailerBytes     = 2048
@@ -200,7 +200,7 @@ type roomTreeEntry struct {
 
 // PackRoomDir packs dir into a deterministic gzipped tar archive containing
 // only regular files (with link count 1) and directories with normalized
-// permissions (0644/0755) and zeroed timestamps. Symlinks, hardlinks, FIFOs,
+// permissions (0600/0700) and zeroed timestamps. Symlinks, hardlinks, FIFOs,
 // devices, sockets, and trees exceeding maxFiles, maxUnpacked, or
 // maxCompressed are rejected.
 func PackRoomDir(dir string, maxCompressed, maxUnpacked, maxFiles int) ([]byte, error) {
@@ -301,7 +301,7 @@ func ValidateRoomArchive(data []byte, maxCompressed, maxUnpacked, maxFiles int) 
 
 // UnpackRoomDir unpacks a gzipped tar archive into dir, accepting only regular
 // files and directories with safe clean relative paths, normalizing permissions
-// to 0644/0755, and enforcing maxUnpacked and maxFiles (including implicit
+// to 0600/0700, and enforcing maxUnpacked and maxFiles (including implicit
 // intermediate directories) during extraction. Empty data is treated as an
 // empty workspace.
 func UnpackRoomDir(data []byte, dir string, maxUnpacked, maxFiles int) error {
