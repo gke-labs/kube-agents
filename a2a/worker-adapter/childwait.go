@@ -25,7 +25,7 @@ import (
 const (
 	// childQueueDepth buffers child ends between the in consumer and
 	// supervise: a batch's ends, each possibly sent twice, with room over.
-	childQueueDepth = 4 * lib.DelegateBatchMax
+	childQueueDepth = 4 * lib.DelegateBatchReadMax
 
 	// The deadline reserve: the wait delivers what has arrived this long
 	// before the task's deadline, so the parent writes its report instead of

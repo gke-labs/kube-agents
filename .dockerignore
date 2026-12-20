@@ -51,6 +51,10 @@ agents/**/conftest.py
 agents/**/tests
 agents/**/__tests__
 agents/**/testdata
+# Copies of two scripts from the release before the Hermes cron off-switch's
+# mark, which only test_hermes_cron_yield_mark.py (itself not shipped) loads
+# (under testdata/ too, so the line above already leaves them out).
+agents/**/*.py.fixture
 
 node_modules/
 **/node_modules/
