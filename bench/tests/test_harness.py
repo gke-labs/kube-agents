@@ -6498,7 +6498,7 @@ def test_a_card_wake_refuses_an_unknown_transport(
 
     result = KubeAgentsHarness().run(_REPLAY_PROMPT)
 
-    assert result.errors == ["AGENT_TRANSPORT must be one of ['api', 'inject', 'slack'], got 'smoke-signal'"]
+    assert result.errors == ["AGENT_TRANSPORT must be one of ['api', 'console', 'inject', 'slack'], got 'smoke-signal'"]
     # Only the run-start clock read: nothing planted.
     assert scripts == [harness._POD_CLOCK_SCRIPT]
     assert stub_agent.requests == []
@@ -6544,7 +6544,7 @@ def test_an_unknown_transport_is_refused(stub_agent: _StubAgentServer, monkeypat
 
     result = KubeAgentsHarness()._execute("ping")
 
-    assert result.errors == [f"AGENT_TRANSPORT must be one of ['api', 'inject', 'slack'], got {value!r}"]
+    assert result.errors == [f"AGENT_TRANSPORT must be one of ['api', 'console', 'inject', 'slack'], got {value!r}"]
     assert stub_agent.requests == []
 
 
@@ -6651,7 +6651,7 @@ def test_an_empty_transport_is_refused_as_unknown_not_as_unset(monkeypatch: pyte
 
     result = KubeAgentsHarness().run("ping")
 
-    assert result.errors == ["AGENT_TRANSPORT must be one of ['api', 'inject', 'slack'], got ''"]
+    assert result.errors == ["AGENT_TRANSPORT must be one of ['api', 'console', 'inject', 'slack'], got ''"]
     assert "is unset" not in result.errors[0]
 
 

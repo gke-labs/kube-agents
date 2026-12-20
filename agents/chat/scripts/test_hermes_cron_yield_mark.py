@@ -91,9 +91,119 @@ class ListFixture(unittest.TestCase):
             os.utime(self.listing, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
 
 
+class _OneScan:
+    """The least of cron/jobs.py's due scan the gate's scan reads."""
+
+    def __init__(self, raw):
+        from datetime import datetime, timezone
+
+        self.raw_jobs, self.needs_save, self.now = raw, False, datetime(2026, 12, 19, tzinfo=timezone.utc)
+
+    def find(self, job_id):
+        return next((j for j in self.raw_jobs if j.get("id") == job_id), None)
+
+
+class PriorRefreshTest(ListFixture):
+    """#10537: while a shipped job stays marked, each sync refreshes the enabled
+    the mark replaced, so the in-process lift gives back today's value."""
+
+    IMAGE = {"jobs": [{"id": "compliance-audit", "enabled": True}]}
+    SUSPEND = {"suspendAll": False, "overrides": {"compliance-audit": True}}
+
+    def start(self, live, setting):
+        merged = profile_scaffold.merge_cron_store(self.IMAGE, live)
+        return profile_scaffold.suspend_cron_jobs(merged, self.IMAGE, setting)
+
+    def test_suspended_at_first_mark_then_unsuspended_then_lost_comes_back_on(self):
+        self.list({"yield": ["compliance-audit"], "mark": ["compliance-audit"]})
+        # Start 1: suspended, then marked: the mark records off.
+        store = self.start({"jobs": [{"id": "compliance-audit", "enabled": True}]}, self.SUSPEND)
+        mark_step.remark(store["jobs"], frozenset({"compliance-audit"}))
+        self.assertIs(store["jobs"][0][cron_jobs_sync.YIELD_MARK_PRIOR_FIELD], False)
+        # Start 2: the suspension is gone (it reaches the pod only as an env
+        # var, so with a restart), and the job is still marked.
+        store = self.start(store, NO_SUSPEND)
+        mark_step.remark(store["jobs"], frozenset({"compliance-audit"}))
+        job = store["jobs"][0]
+        self.assertEqual((job["enabled"], job[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD]), (False, True))
+        # No restart: the replacement is lost and the list stops marking it;
+        # the gate's due scan lifts the mark in-process and gives back today's
+        # value.
+        self.assertIs(self.lift_in_process(job)["enabled"], True)
+
+    def lift_in_process(self, job):
+        """The list stops marking ``job``; one due scan through the gate."""
+        self.list({"yield": [], "mark": []})
+        gate._reset_for_tests()
+        raw = [dict(job, schedule={"kind": "interval", "minutes": 5})]
+        with self.assertLogs(gate.logger, "WARNING"):
+            gate.scan_job(dict(raw[0]), _OneScan(raw), lambda j: None, lambda d: d, lambda r: None)
+        self.assertNotIn(gate.MARK_FIELD, raw[0])
+        return raw[0]
+
+    def test_a_paused_job_stays_off_though_its_prior_was_refreshed(self):
+        # A person paused it in Hermes: the refreshed prior is the image's on,
+        # and the lift still keeps it off.
+        self.list({"yield": ["compliance-audit"], "mark": ["compliance-audit"]})
+        live = {"jobs": [{"id": "compliance-audit", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: False, "state": "paused"}]}
+        job = self.start(live, NO_SUSPEND)["jobs"][0]
+        self.assertIs(job[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD], True)
+        self.assertIs(self.lift_in_process(job)["enabled"], False)
+
+    def test_the_prior_follows_the_setting_while_marked(self):
+        self.list({"yield": ["compliance-audit"], "mark": ["compliance-audit"]})
+        live = {"jobs": [{"id": "compliance-audit", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: True}]}
+        job = self.start(live, self.SUSPEND)["jobs"][0]
+        self.assertEqual((job["enabled"], job[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD]), (False, False))
+
+    def test_with_no_setting_the_merge_alone_refreshes_from_the_image(self):
+        # No suspension setting: suspend_cron_jobs returns the store as is, so
+        # the merge's refresh is the one that counts.
+        self.list({"yield": ["compliance-audit"], "mark": ["compliance-audit"]})
+        live = {"jobs": [{"id": "compliance-audit", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: False}]}
+        job = self.start(live, None)["jobs"][0]
+        self.assertEqual((job["enabled"], job[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD]), (False, True))
+
+    def test_an_opt_in_jobs_prior_follows_its_override(self):
+        self.list({"yield": ["opt"], "mark": ["opt"]})
+        image = {"jobs": [{"id": "opt", "enabled": False, "opt_in": True}]}
+        live = {"jobs": [{"id": "opt", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: False}]}
+        for overrides, want in (({}, False), ({"opt": False}, True)):
+            with self.subTest(overrides=overrides):
+                setting = {"suspendAll": False, "overrides": overrides}
+                merged = profile_scaffold.merge_cron_store(image, live)
+                job = profile_scaffold.suspend_cron_jobs(merged, image, setting)["jobs"][0]
+                self.assertEqual((job["enabled"], job[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD]), (False, want))
+
+    def test_the_front_doors_sync_refreshes_from_the_image(self):
+        self.list({"yield": ["oobe"], "mark": ["oobe"]})
+        for image_enabled in (True, False):
+            with self.subTest(image_enabled=image_enabled):
+                merged = cron_jobs_sync.merge_job({"id": "oobe", "enabled": image_enabled},
+                                                  {"id": "oobe", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: not image_enabled})
+                self.assertEqual((merged["enabled"], merged[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD]), (False, image_enabled))
+
+    def test_no_refresh_outside_a_mark_the_list_holds(self):
+        # The list no longer marks it: the syncs leave the prior alone (the
+        # lift, not a sync, consumes it).
+        self.list({"yield": ["other"], "mark": ["other"]})
+        live = {"jobs": [{"id": "compliance-audit", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: False}]}
+        job = self.start(live, NO_SUSPEND)["jobs"][0]
+        self.assertIs(job[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD], False)
+        merged = cron_jobs_sync.merge_job({"id": "compliance-audit", "enabled": True}, live["jobs"][0])
+        self.assertIs(merged[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD], False)
+
+    def test_a_persons_own_job_keeps_its_prior(self):
+        self.list({"yield": ["mine"], "mark": ["mine"]})
+        live = {"jobs": [{"id": "mine", **MARK, cron_jobs_sync.YIELD_MARK_PRIOR_FIELD: False}]}
+        job = next(j for j in self.start(live, NO_SUSPEND)["jobs"] if j["id"] == "mine")
+        self.assertIs(job[cron_jobs_sync.YIELD_MARK_PRIOR_FIELD], False)
+
+
 class TheMarkIsOneValueTest(unittest.TestCase):
     def test_every_copy_of_the_mark_is_the_gates(self):
         self.assertEqual(cron_jobs_sync.YIELD_MARK_PRIOR_FIELD, gate.MARK_PRIOR_FIELD)
+        self.assertEqual(profile_scaffold.YIELD_MARK_PRIOR_FIELD, gate.MARK_PRIOR_FIELD)
         for module in (cron_jobs_sync, profile_scaffold):
             with self.subTest(module=module.__name__):
                 self.assertEqual((module.YIELD_MARK_FIELD, module.YIELD_MARK_VALUE), (gate.MARK_FIELD, gate.MARK_VALUE))
