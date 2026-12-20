@@ -89,9 +89,10 @@ func a2aGatewayRendered(ctx context.Context, reader client.Reader, agent *agentv
 // scheduleRunnersFor is the A2A gateway username of the namespace's active
 // PlatformAgent, if its gateway is rendered (a2aGatewayRendered), read
 // uncached, and every PlatformAgent there, a terminating one included (the
-// list's owners). The active agent is the oldest (creationTimestamp, then
-// name, a terminating one included), the rule for one PlatformAgent per
-// namespace (#9261): a newer agent is parked and its gateway is never listed,
+// list's owners). The active agent is the cluster's oldest (creationTimestamp,
+// then name, a terminating one included), and only when it is in this
+// namespace: a newer agent, in this namespace (#9261) or another, is parked
+// and its gateway is never listed,
 // so no gateway can stamp, change or run another agent's schedules. The list
 // names one gateway at most. While the active agent is on its way out (a
 // deletion timestamp) it names none: its gateway stops being listed the
