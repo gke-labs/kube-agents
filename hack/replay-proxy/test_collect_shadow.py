@@ -9,6 +9,7 @@ The last class runs collect_shadow.py as a process with fake `kubectl` and
 """
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -38,6 +39,12 @@ PROCESS_WAIT_SECONDS = 30
 SLOW_START_SECONDS = 1.0
 
 
+# sha256 (first 16 hex) of collect_shadow.SEED_SCRIPT and SEEDED_SCRIPT as presubmits run them
+# (test_the_in_pod_seed_scripts_are_as_presubmits_run_them).
+SEED_SCRIPT_SHA = "db9a984977f8aa59"
+SEEDED_SCRIPT_SHA = "c05c6f6345d56413"
+
+
 class FakeCluster:
     """Pods as directories, and a bucket as a directory, behind a Runner."""
 
@@ -54,6 +61,8 @@ class FakeCluster:
         self.draining = set()
         # Pods whose exec fails as a pod deleted mid-copy does.
         self.gone = set()
+        # Pods that read not Ready to `kubectl get pod <name>` (the seed retry's wait).
+        self.not_ready = set()
         self.calls = []
 
     def add_pod(self, name):
@@ -90,6 +99,15 @@ class FakeCluster:
         raise AssertionError(cmd)
 
     def kubectl(self, cmd, input):
+        if "get" in cmd and "pod" in cmd:
+            name = cmd[cmd.index("pod") + 1]
+            if name not in self.pods:
+                assert "--ignore-not-found" in cmd, cmd
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            ready = "False" if name in self.not_ready else "True"
+            obj = {"metadata": {"name": name}, "status": {"phase": "Running", "conditions": [
+                {"type": "Ready", "status": ready}]}}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(obj).encode(), b"")
         if "get" in cmd:
             if self.list_pods_fail:
                 return subprocess.CompletedProcess(cmd, 1, b"", b"Unable to connect to the server: dial tcp: i/o timeout")
@@ -995,6 +1013,135 @@ class ReplayModeTest(CollectorTestCase):
         self.cluster.gone.add("proxy-b")
         self.assertEqual(self.collector.seed_all(), (2, 1))
         self.assertNotIn("seed_skipped_vanished", self.out.getvalue())
+
+    def _flaky_seeds(self, fail_first):
+        """Make the first `fail_first` seed execs fail as a broken stream does; count every seed exec."""
+        cluster, seeds = self.cluster, []
+        self.ready_budgets = []
+
+        def runner(cmd, input=None, remaining=None, env=None, stdin_path=None):
+            if "get" in cmd and "pod" in cmd:
+                self.ready_budgets.append(remaining())
+            if C.SEED_SCRIPT in cmd:
+                seeds.append(cmd[cmd.index("exec") + 2])
+                if len(seeds) <= fail_first:
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"error: unexpected EOF")
+            return cluster(cmd, input=input, remaining=remaining, env=env, stdin_path=stdin_path)
+
+        self.collector.runner = runner
+        self.sleeps = []
+
+        def sleep(seconds):
+            self.sleeps.append(seconds)
+            self.now += seconds
+
+        self.collector.sleep = sleep
+        return seeds
+
+    def test_without_retries_seed_all_seeds_each_pod_once_and_reads_no_readiness(self):
+        # The presubmit path: no --seed-retries, so a failed seed is not tried again here.
+        self.cluster.add_pod("proxy-b")
+        seeds = self._flaky_seeds(fail_first=1)
+        self.assertEqual(self.collector.seed_retries, 0)
+        self.assertEqual(self.collector.seed_all(), (2, 1))
+        self.assertEqual(seeds, ["proxy-a", "proxy-b"])
+        self.assertFalse([c for c in self.cluster.calls if "get" in c and "pod" in c])
+        self.assertNotIn("seed_retry", self.out.getvalue())
+        self.assertEqual(self.collector.totals.errors, {"seed_network": 1})
+
+    def test_a_retry_seeds_a_failed_pod_again_once_it_is_ready(self):
+        self.cluster.add_pod("proxy-b")
+        self.collector.seed_retries = 2
+        seeds = self._flaky_seeds(fail_first=1)
+        self.assertEqual(self.collector.seed_all(), (2, 2))
+        self.assertEqual(seeds, ["proxy-a", "proxy-b", "proxy-a"])
+        self.assertTrue(os.path.isfile(os.path.join(self.pod, CACHE, C.CACHE_SEED_MARKER)))
+        retries = [json.loads(line) for line in self.out.getvalue().splitlines() if '"seed_retry"' in line]
+        self.assertEqual(retries, [{"event": "seed_retry", "attempt": 1, "pods": 1}])
+        self.assertEqual(self.collector.totals.errors, {"seed_network": 1})
+
+    def test_a_retry_settles_then_waits_for_the_pod_to_read_ready(self):
+        # A pod's Ready lags its node's failure, so each attempt first waits SEED_RETRY_SETTLE_SECONDS.
+        self.collector.seed_retries = 1
+        seeds = self._flaky_seeds(fail_first=1)
+        self.cluster.not_ready.add("proxy-a")
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            self.now += seconds
+            if len(sleeps) == 4:
+                self.cluster.not_ready.discard("proxy-a")
+
+        self.collector.sleep = sleep
+        self.assertEqual(self.collector.seed_all(), (1, 1))
+        self.assertEqual(sleeps, [C.SEED_RETRY_SETTLE_SECONDS] + [C.SEED_RETRY_POLL_SECONDS] * 3)
+        self.assertEqual(seeds, ["proxy-a", "proxy-a"])
+
+    def test_a_pod_never_ready_is_not_reseeded_and_the_wait_is_bounded(self):
+        self.collector.seed_retries = 2
+        seeds = self._flaky_seeds(fail_first=1)
+        self.cluster.not_ready.add("proxy-a")
+        waited = []
+
+        def sleep(seconds):
+            waited.append(seconds)
+            self.now += seconds
+
+        self.collector.sleep = sleep
+        self.assertEqual(self.collector.seed_all(), (1, 0))
+        self.assertEqual(seeds, ["proxy-a"], "never seeded again while it reads not Ready")
+        self.assertLessEqual(sum(waited), 2 * (C.SEED_RETRY_SETTLE_SECONDS + C.SEED_RETRY_READY_SECONDS),
+                             "each attempt waits at most the settle time and the bound")
+        self.assertEqual(self.out.getvalue().count('"event": "seed_retry_not_ready"'), 2)
+        # No readiness read may outlive the wait: each gets at most what is left of SEED_RETRY_READY_SECONDS.
+        self.assertTrue(self.ready_budgets)
+        self.assertLessEqual(max(self.ready_budgets), C.SEED_RETRY_READY_SECONDS)
+        self.assertLess(min(self.ready_budgets), C.KUBECTL_TIMEOUT_SECONDS / 2, "the budget shrinks as the wait runs out")
+
+    def test_retries_stop_after_the_number_asked_for(self):
+        self.collector.seed_retries = 2
+        seeds = self._flaky_seeds(fail_first=10)
+        self.assertEqual(self.collector.seed_all(), (1, 0))
+        self.assertEqual(seeds, ["proxy-a"] * 3, "the first seed and two retries")
+
+    def test_a_pod_gone_during_its_retries_leaves_them_at_once_and_counts_as_vanished(self):
+        self.cluster.add_pod("proxy-b")
+        self.collector.seed_retries = 2
+        self._flaky_seeds(fail_first=1)
+        seed = self.collector.seed
+
+        def seed_then_delete(pod):
+            took = seed(pod)
+            if not took:
+                self.cluster.pods.pop(pod, None)
+            return took
+
+        self.collector.seed = seed_then_delete
+        self.assertEqual(self.collector.seed_all(), (1, 1))
+        self.assertIn('"event": "seed_skipped_vanished", "pods": 1', self.out.getvalue())
+        # The retry ran and read the pod gone at once: only the settle waits, no polling, no error per read.
+        self.assertIn('"event": "seed_retry"', self.out.getvalue())
+        self.assertTrue([c for c in self.cluster.calls if "get" in c and "pod" in c])
+        self.assertEqual(self.sleeps, [C.SEED_RETRY_SETTLE_SECONDS], "one settle, then the gone pod leaves the retries")
+        self.assertNotIn("pod_ready", "".join(self.collector.totals.errors))
+
+    def test_the_seed_retries_flag_takes_zero_to_two_and_defaults_to_zero(self):
+        base = ["--namespace", NAMESPACE, "--selector", SELECTOR, "--container", CONTAINER, "--bucket", BUCKET,
+                "--build", "1790000000000000000", "--kind", "replay-lane", "--mode", "replay", "--keep-dir", self.root,
+                "--seed-dir", self.root, "--seed-once"]
+        self.assertEqual(C.parse_args(base).seed_retries, 0)
+        self.assertEqual(C.parse_args(base + ["--seed-retries", "2"]).seed_retries, 2)
+        for bad in ("3", "-1", "x"):
+            with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                C.parse_args(base + ["--seed-retries", bad])
+
+    def test_the_in_pod_seed_scripts_are_as_presubmits_run_them(self):
+        # The seed and the marker are what a presubmit's seed writes; this change does not touch them. A change
+        # to either changes the presubmit path and must update these on purpose (the marker-over-a-partial-cache
+        # gap is known and deferred: a stream cut at a tar header ends the loop quietly and writes the marker).
+        self.assertEqual(hashlib.sha256(C.SEED_SCRIPT.encode()).hexdigest()[:16], SEED_SCRIPT_SHA)
+        self.assertEqual(hashlib.sha256(C.SEEDED_SCRIPT.encode()).hexdigest()[:16], SEEDED_SCRIPT_SHA)
 
     def test_a_pass_seeds_no_draining_pod_but_collects_its_lines(self):
         old = self.cluster.add_pod("proxy-old")

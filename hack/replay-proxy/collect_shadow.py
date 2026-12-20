@@ -92,7 +92,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 import replay_cache
 
@@ -184,6 +184,22 @@ KUBECTL_TIMEOUT_SECONDS = 120.0
 # the 2026-12-03 to 12-08 lanes ran at 12.3 MiB/s.
 SEED_FLOOR_BYTES_PER_SECOND = 2 * 1024 * 1024
 SEED_MAX_TIMEOUT_SECONDS = 600.0
+# --seed-retries (the replay lane passes it; presubmits never do): a pod whose
+# seed failed is seeded again, at most that many times, each only once the pod
+# reads Ready again. A seed is one long exec stream through the pod's node, and
+# a node that goes NotReady for a while breaks it and then recovers; an
+# immediate retry onto that node would likely fail the same way. Each attempt
+# first waits SEED_RETRY_SETTLE_SECONDS: a pod's Ready condition lags its node's
+# failure by the node controller's grace period (40-50 s), so a check at once
+# could read a pod on a broken node as Ready. A pod not Ready within
+# SEED_RETRY_READY_SECONDS after that is not seeded on that attempt; one gone
+# leaves the retries at once and counts as vanished, as seed_all already counts
+# it.
+SEED_RETRY_SETTLE_SECONDS = 60.0
+SEED_RETRY_READY_SECONDS = 120.0
+SEED_RETRY_POLL_SECONDS = 5.0
+POD_GONE = "gone"
+POD_CONDITION_READY = "Ready"
 GCLOUD_TIMEOUT_SECONDS = 180.0
 # One exec's tar stream is held in memory; one pass copies at most this much,
 # so a backlog drains over several passes and no pass outlives the deadline.
@@ -531,6 +547,7 @@ class Collector:
         publisher=None, publish_interval: float = DEFAULT_PUBLISH_INTERVAL_SECONDS,
         lane_report: Optional[Callable[[str], Optional[str]]] = None,
         record_counts: Optional[Callable[[bool], Dict[str, int]]] = None,
+        seed_retries: int = 0, sleep: Callable[[float], None] = time.sleep,
     ):
         self.kubectl = ["kubectl"] + (["--context", context] if context else []) + ["-n", namespace]
         self.selector = selector
@@ -550,6 +567,9 @@ class Collector:
         self.cache_subdir = cache_subdir
         self.seed_dir = seed_dir
         self.seed_tar: Optional[str] = None
+        # Further seeds of a pod whose seed failed (--seed-retries); 0 keeps seed_all as it was.
+        self.seed_retries = seed_retries
+        self.sleep = sleep
         # (pod, path in the pod) of every saved answer copied out already.
         self.kept_cache: Set[Tuple[str, str]] = set()
         self.publisher = publisher
@@ -872,6 +892,8 @@ class Collector:
         if len(live) < len(listed):
             self.emit({"event": "seed_skipped_draining", "pods": len(listed) - len(live)})
         failed = [pod for pod in live if not self.seed(pod)]
+        if failed and self.seed_retries:
+            failed = self._retry_seeds(failed)
         if not failed:
             return len(live), len(live)
         relisted = self.listed_pods()
@@ -882,6 +904,61 @@ class Collector:
         if vanished:
             self.emit({"event": "seed_skipped_vanished", "pods": len(vanished)})
         return len(live) - len(vanished), len(live) - len(failed)
+
+    def pod_ready(self, pod: str, timeout: float = KUBECTL_TIMEOUT_SECONDS) -> Union[bool, str, None]:
+        """Whether one pod is Running, not being deleted, and Ready: True or
+        False; POD_GONE when it no longer exists; None when it could not be read."""
+        proc = self.run("pod_ready", self.kubectl + ["get", "pod", pod, "-o", "json", "--ignore-not-found"], timeout)
+        if proc is None:
+            return None
+        if not proc.stdout.strip():
+            return POD_GONE
+        try:
+            obj = json.loads(proc.stdout)
+            status = obj.get("status") or {}
+            if (obj.get("metadata") or {}).get(POD_DELETION_FIELD) or status.get("phase") != POD_PHASE_RUNNING:
+                return False
+            return any(c.get("type") == POD_CONDITION_READY and c.get("status") == "True"
+                       for c in status.get("conditions") or [])
+        except (ValueError, AttributeError, TypeError):
+            self.fail("pod_ready_parse")
+            return None
+
+    def wait_ready(self, pod: str) -> Union[bool, str]:
+        """Poll pod_ready until the pod is Ready (True), it is gone (POD_GONE),
+        or SEED_RETRY_READY_SECONDS have passed (False); no read outlives the bound."""
+        give_up = self.clock() + SEED_RETRY_READY_SECONDS
+        while True:
+            state = self.pod_ready(pod, timeout=max(1.0, min(KUBECTL_TIMEOUT_SECONDS, give_up - self.clock())))
+            if state is True or state == POD_GONE:
+                return state
+            if self.clock() + SEED_RETRY_POLL_SECONDS > give_up:
+                return False
+            self.sleep(SEED_RETRY_POLL_SECONDS)
+
+    def _retry_seeds(self, failed: List[str]) -> List[str]:
+        """Seed the pods in `failed` again, up to seed_retries times, each once it
+        reads Ready; the pods that still have not taken the cache. A pod read as
+        gone leaves the retries at once (seed_all's relisting counts it as vanished)."""
+        gone: List[str] = []
+        for attempt in range(1, self.seed_retries + 1):
+            if not failed:
+                break
+            self.emit({"event": "seed_retry", "attempt": attempt, "pods": len(failed)})
+            self.sleep(SEED_RETRY_SETTLE_SECONDS)
+            still = []
+            for pod in failed:
+                state = self.wait_ready(pod)
+                if state == POD_GONE:
+                    gone.append(pod)
+                    continue
+                if state is not True:
+                    self.emit({"event": "seed_retry_not_ready", "attempt": attempt})
+                    still.append(pod)
+                elif not self.seed(pod):
+                    still.append(pod)
+            failed = still
+        return failed + gone
 
     def _publish(self, final: bool) -> None:
         try:
@@ -1163,6 +1240,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help="replay: whether that commit is the recording night's or main")
     parser.add_argument("--seed-dir", default="", help="replay: the cache fetch_cache.py filled, seeded into each pod")
     parser.add_argument("--seed-once", action="store_true", help="replay: seed every live proxy pod, then exit")
+    parser.add_argument("--seed-retries", type=int, default=0, choices=range(0, 3), metavar="{0,1,2}",
+                        help="replay: seed a pod whose seed failed again, this many times, each once it is Ready "
+                             "(the replay lane; presubmits leave it at 0)")
     parser.add_argument("--nightly-runs", default="", help="replay: fetch_cache.py's runs per recording build")
     parser.add_argument("--newest-night", default="",
                         help="replay: fetch_cache.py's newest night's builds by commit (--night-out)")
@@ -1270,7 +1350,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                               context=args.context, data_dir=args.data_dir, mode=args.mode,
                               keep_dir=args.keep_dir, cache_subdir=args.cache_subdir, seed_dir=args.seed_dir,
                               publish_interval=args.publish_interval, lane_report=make_lane_report(args),
-                              record_counts=make_record_counts(args))
+                              record_counts=make_record_counts(args), seed_retries=args.seed_retries)
         collector.publisher = make_publisher(args, collector)
         if args.seed_once:
             pods, took = collector.seed_all()
