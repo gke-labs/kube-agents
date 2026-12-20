@@ -1231,8 +1231,8 @@ Layout:
   the gateway posted in that thread, so within a served channel the gateway's word is taken.
   Core NATS.
 
-- **The session user-memory route.** Reserved subject namespace for session pods' conversational
-  memory tool asks (`remember`, `list_memories`, `forget`, `forget_all`) to the elected gateway
+- **The session user-memory route.** Subject namespace for session pods' conversational memory
+  tool asks (`remember`, `list_memories`, `forget`, `forget_all`) to the elected gateway
   (`a2a/lib/usermemory_rpc.go`). Outside `a2a.*`, mirroring the session turn-credential route:
   each session pod's derived `authcallout` grants (`a2a/authcallout/session.go`) allow publish on
   exact `memory.session.ask.<pod>` and subscribe on `memory.session.reply.<pod>.>`, while the
@@ -1241,9 +1241,9 @@ Layout:
   `TRUSTED` exports `memory.session.reply.>` to `APP` (`platformagent_a2a_manifests.go`). No
   other principal holds either subject, so session pods never reach the `user-memory` KV bucket
   or Hindsight directly and cannot subscribe to another pod's private memory replies; the gateway
-  reads `<pod>` from the bus subject rather than from the payload. Core NATS. Only the wire
-  types, bus grants, and cross-account exports/imports are wired today; no gateway handler
-  subscribes on `memory.session.ask.*` and no session worker publishes to it yet.
+  reads `<pod>` from the bus subject rather than from the payload. Core NATS. The session worker
+  (`a2a/worker-adapter`) publishes on `memory.session.ask.<pod>` on turns carrying a validated
+  `userMemoryEnabled` part; no gateway handler subscribes on `memory.session.ask.*` yet.
 
 - **Bucket access is subject access.** KV and the Object Store ride internal subjects -
   `$KV.{bucket}.>`, `$O.{bucket}.C.>` / `$O.{bucket}.M.>`, plus the `$JS.API` surface for

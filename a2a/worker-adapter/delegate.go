@@ -25,6 +25,13 @@ const (
 	delegateHandoffWait    = 10 * time.Second
 	delegatePublishTimeout = 3 * time.Second
 	delegateConnDeadline   = delegateHandoffWait + delegatePublishTimeout + time.Second
+
+	// taskSocketSuffixBytes is the random part of a reused pod's per-turn
+	// socket name, in bytes (twice as many hex characters).
+	taskSocketSuffixBytes   = 8
+	delegateSocketLabel     = "delegate"
+	taskSocketNameSep       = "-"
+	taskSocketNameErrFormat = "%s socket name: %w"
 )
 
 // delegateAsk is one request handed from the listener to supervise, which
@@ -192,24 +199,25 @@ func delegatedTo(req lib.DelegateRequest) string {
 	return fmt.Sprintf("delegated %d tasks to %s", len(entries), strings.Join(names, ", "))
 }
 
-// taskSocketSuffixBytes is the random part of a reused pod's per-turn
-// delegate socket name, in bytes (twice as many hex characters).
-const taskSocketSuffixBytes = 8
-
-// taskDelegateSocket is a fresh delegate socket path for one turn of a reused
-// pod: the configured socket's name with a random suffix, in the same
-// directory. The socket itself is 0600 (startDelegateListener); the name keeps
-// a process holding an earlier turn's path, or the configured one, from
-// reaching this turn, but not one running as the pod's user that lists the
-// directory.
-func taskDelegateSocket(base string) (string, error) {
+// taskRandomSocket returns a fresh per-turn socket path in base's directory
+// with a random hex suffix so nothing surviving an earlier turn knows the
+// current turn's socket path. The socket itself is 0600; the name keeps a
+// process holding an earlier turn's path, or the configured one, from reaching
+// this turn, though not one running as the pod's user that lists the directory.
+func taskRandomSocket(base, label string) (string, error) {
 	suffix := make([]byte, taskSocketSuffixBytes)
 	if _, err := rand.Read(suffix); err != nil {
-		return "", fmt.Errorf("delegate socket name: %w", err)
+		return "", fmt.Errorf(taskSocketNameErrFormat, label, err)
 	}
 	ext := filepath.Ext(base)
-	name := strings.TrimSuffix(filepath.Base(base), ext) + "-" + hex.EncodeToString(suffix) + ext
+	name := strings.TrimSuffix(filepath.Base(base), ext) + taskSocketNameSep + hex.EncodeToString(suffix) + ext
 	return filepath.Join(filepath.Dir(base), name), nil
+}
+
+// taskDelegateSocket is a fresh delegate socket path for one turn of a reused
+// pod.
+func taskDelegateSocket(base string) (string, error) {
+	return taskRandomSocket(base, delegateSocketLabel)
 }
 
 // withDelegateSocketEnv is env with this turn's delegate socket added, for

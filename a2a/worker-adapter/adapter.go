@@ -64,6 +64,17 @@ const (
 	// message of the line says which id it is. The task of a line is
 	// lib.LogKeyTask, from the task's logger (tasklog.go).
 	logKeyOtherTask = "otherTask"
+
+	// userMemoryIgnoredWarn and userMemoryAttachedLog log pre-turn memory
+	// framing outcomes without ever logging note text or user identifiers.
+	userMemoryIgnoredWarn        = "userMemory part ignored; the turn runs without recalled memory"
+	userMemoryAttachedLog        = "user memory attached from gateway recall"
+	userMemoryEnabledIgnoredWarn = "userMemoryEnabled part ignored; conversational memory tools stay off"
+	userMemorySocketFailedWarn   = "user memory socket setup failed; the turn runs without memory tools"
+	userMemoryGrantFailedReason  = "reason: harness-config-failed - "
+	userMemoryLogState           = "state"
+	userMemoryLogEntries         = "entries"
+	userMemoryLogErr             = "err"
 )
 
 var (
@@ -210,6 +221,15 @@ type Config struct {
 	// DelegateInstructions are the system-prompt lines that tell the model of
 	// the delegate tool, added only on a turn that gets DelegateMCP.
 	DelegateInstructions []string
+	// UserMemoryMCP is the conversational memory MCP server for a core-agent
+	// session pod: attached ONLY on a turn whose gateway submission carries
+	// lib.UserMemoryEnabledPart (never when A2A_MEMORY_MODE=off, on wakes,
+	// children, or profile workers). Nil for any other harness or profile pod.
+	UserMemoryMCP *persona.MCPServer
+	// UserMemoryInstructions are the system-prompt lines that tell the model
+	// of the conversational memory tools, added only on turns that get
+	// UserMemoryMCP.
+	UserMemoryInstructions []string
 	// HarnessCommand is the full argv of the harness. Tests point it at a
 	// stub; the pod's is the harness binary and its flags (cmd/worker-adapter).
 	HarnessCommand []string
@@ -317,6 +337,11 @@ type Config struct {
 	// the adapter on (the `worker-adapter mcp` subcommand dials it). Empty
 	// disables the listener, and the harness has no way to delegate.
 	DelegateSocket string
+
+	// UserMemorySocket is the unix socket the conversational memory MCP
+	// subcommand (`worker-adapter memory-mcp`) dials on turns where the
+	// gateway advertises lib.UserMemoryEnabledPart. Empty disables it.
+	UserMemorySocket string
 
 	// DelegationResultDir is where a dispatched task's delegated results
 	// are also written as files when its wait settles (#8359): one per
@@ -550,12 +575,15 @@ type adapter struct {
 	// credFetcher fetches a due turn's credential (turnCredentialFetcherFor);
 	// nil is the bus's.
 	credFetcher turnCredentialFetcher
-	log         *slog.Logger
-	c           *lib.Client
-	nc          *nats.Conn
-	js          jetstream.JetStream
-	from        lib.Party
-	exec        *lib.TaskExecution
+	// memCaller handles attested-pod conversational memory RPCs
+	// (userMemoryCallerFor); nil uses the bus.
+	memCaller userMemoryCaller
+	log       *slog.Logger
+	c         *lib.Client
+	nc        *nats.Conn
+	js        jetstream.JetStream
+	from      lib.Party
+	exec      *lib.TaskExecution
 	// Identifiers bound from the originating message (assertions 14/15);
 	// the TaskExecution carries them too, but hand-built artifact and
 	// status payloads need them directly.
@@ -1085,9 +1113,10 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		return done(Result{State: state}, err)
 	}
 	// The kind is the ask's words, as the bridge reads them: the message's
-	// own text, before any report or primer.
+	// own text, before any report, recalled memory, or primer.
 	a.askKind = askkind.Kind(prompt)
 	prompt = a.withPushedReport(origin, prompt, plan.framed)
+	prompt = a.withUserMemory(origin, prompt)
 	prompt = withPrimer(plan.primer, prompt)
 
 	// The live in-subject consumer opens positioned just after the
@@ -1169,16 +1198,54 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		env = withoutDelegateTaskDirEnv(env)
 	}
 
+	// Conversational memory tools are armed per turn ONLY when the gateway
+	// submission carries a valid userMemoryEnabled part (never when
+	// A2A_MEMORY_MODE=off, on wakes, children, or profile workers). Socket
+	// setup fails open so a local socket error never blocks a turn or
+	// advertises a broken tool.
+	memCfg, memFound, memErr := lib.ExtractUserMemoryEnabled(origin.Payload)
+	if memErr != nil {
+		log.Warn(userMemoryEnabledIgnoredWarn, userMemoryLogErr, memErr)
+	}
+	memEnabled := memFound && memErr == nil && !cfg.ProfileExecutor && cfg.UserMemorySocket != "" && cfg.UserMemoryMCP != nil
+	memState := ""
+	memSocket := ""
+	stopMem := func() {}
+	if memEnabled {
+		memState = memCfg.State
+		memSocket = cfg.UserMemorySocket
+		if cfg.SessionReuse {
+			memSocket, err = taskUserMemorySocket(cfg.UserMemorySocket)
+			if err != nil {
+				log.Warn(userMemorySocketFailedWarn, userMemoryLogErr, err)
+				memEnabled = false
+				memSocket = ""
+			}
+		}
+	}
+	if memEnabled {
+		stopMem, err = startUserMemoryListener(ctx, memSocket, a.taskID, a.userMemoryCallerFor(), log)
+		if err != nil {
+			log.Warn(userMemorySocketFailedWarn, userMemoryLogErr, err)
+			memEnabled = false
+			memSocket = ""
+			stopMem = func() {}
+		}
+	}
+	defer stopMem()
+
 	// A harness that takes its MCP servers in-process gets this turn's in its
 	// envelope, built from source here each turn so nothing an earlier turn
 	// added carries over: the persona's, then, on a turn that may delegate,
 	// the delegate server at this turn's socket with its targets, with its
 	// gate rule and the instruction that names the tool, all three together
-	// (a wake, or a pod with the tool off, gets none). The turn's driver
-	// stays local: a reused pod's next turn, or a wake, starts again from the
-	// pod's.
+	// (a wake, or a pod with the tool off, gets none), and on a turn with
+	// conversational memory enabled, the memory server with its gate rules and
+	// instruction. The turn's driver stays local: a reused pod's next turn, or
+	// a wake, starts again from the pod's.
 	ds := turnDelegateServer(cfg.DelegateMCP, delegate, socket, taskDir, origin)
-	drv = turnDriver(drv, cfg.PersonaMCP, ds)
+	ms := turnUserMemoryServer(cfg.UserMemoryMCP, memEnabled, memSocket, memState)
+	drv = turnDriver(drv, cfg.PersonaMCP, ds, ms)
 	if ds != nil {
 		if drv, err = withDelegateGrant(drv, ds); err != nil {
 			state := lib.StateFailed
@@ -1186,6 +1253,14 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 			return broken(Result{State: state}, ferr)
 		}
 		drv = withTurnInstructions(drv, cfg.DelegateInstructions)
+	}
+	if ms != nil {
+		if drv, err = withMCPGrant(drv, ms); err != nil {
+			state := lib.StateFailed
+			ferr := a.finalize(state, userMemoryGrantFailedReason+err.Error(), "")
+			return broken(Result{State: state}, ferr)
+		}
+		drv = withTurnInstructions(drv, cfg.UserMemoryInstructions)
 	}
 
 	if delegate {
@@ -1297,7 +1372,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		}
 	}
 
-	res, err := a.supervise(ctx, proc, steerCh, cancelCh, delegateCh, respawn)
+	res, err := a.supervise(ctx, proc, steerCh, cancelCh, delegateCh, respawn, stopMem)
 	// A later process that couldn't be prepared or started is the pod's
 	// fault, as it is before the first process: the pod ends (podBroken).
 	return turnOutcome{res: res, err: err, launched: true, harnessSession: a.harnessSession, turnCommitted: a.turnCommitted, podBroken: a.respawnRefused, reportFramed: a.reportFramed, harnessResult: a.harnessResult}
@@ -1377,7 +1452,7 @@ var supervisorStops = []supervisorStop{stopDecided, stopCanceled, stopDeadline, 
 // the next process the same way; between its hand-off turn's clean exit and
 // that delivery no process is alive, and the loop runs on
 // (waitingBetweenProcesses, #7894).
-func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-chan string, cancelCh <-chan struct{}, delegateCh <-chan delegateAsk, respawn *respawner) (Result, error) {
+func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-chan string, cancelCh <-chan struct{}, delegateCh <-chan delegateAsk, respawn *respawner, onHalt func()) (Result, error) {
 	log := a.log
 	started := time.Now()
 	deadline := time.NewTimer(a.cfg.TaskDeadline)
@@ -1479,7 +1554,14 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 	)
 
 	// halt records a stop. Every place below that stops the task calls it.
-	halt := func(s supervisorStop) { halted = append(halted, s) }
+	// onHalt, when set, runs immediately on stop (for example, shutting down
+	// the per-turn memory listener before KillGrace waits for the harness).
+	halt := func(s supervisorStop) {
+		halted = append(halted, s)
+		if onHalt != nil {
+			onHalt()
+		}
+	}
 
 	// pendingStops takes, without waiting, a stop that is already waiting
 	// on one of the channels the loop selects on: what the loop's own arms
@@ -3665,6 +3747,26 @@ func (a *adapter) withPushedReport(origin *lib.Envelope, prompt string, framed *
 	a.log.Info("pushed report attached from the gateway's relay",
 		"reportTask", report.TaskID, "bytes", len(report.Text))
 	return lib.FrameReport(report.Text, prompt)
+}
+
+// withUserMemory prepends the gateway's recalled conversational memories as a
+// fenced untrusted data block ahead of the user message (lib.FrameUserMemory)
+// when the submission carries a validated userMemory part with entries.
+// Leaving the static system prompt untouched preserves prompt caching across
+// turns and keeps recalled notes at user-data privilege. A malformed or
+// duplicate part is logged and ignored so the turn runs on the person's words
+// alone.
+func (a *adapter) withUserMemory(origin *lib.Envelope, prompt string) string {
+	mem, found, err := lib.ExtractUserMemory(origin.Payload)
+	if err != nil {
+		a.log.Warn(userMemoryIgnoredWarn, userMemoryLogErr, err)
+		return prompt
+	}
+	if !found || len(mem.Entries) == 0 {
+		return prompt
+	}
+	a.log.Info(userMemoryAttachedLog, userMemoryLogState, mem.State, userMemoryLogEntries, len(mem.Entries))
+	return lib.FrameUserMemory(*mem, prompt)
 }
 
 func textFromParts(parts []lib.Part) string {
