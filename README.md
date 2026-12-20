@@ -1,15 +1,15 @@
 # 🧭 kube-agents — The Kubernetes Agentic Harness
 
-**Stop driving your clusters. Start delegating them.**
+**Safe, verified GKE production changes around the clock.**
 
-`kube-agents` replaces the traditional imperative DevOps presentation layer — `kubectl`, `gcloud`, the Google Cloud Console — with autonomous, proactive AI agents that manage your Kubernetes/GKE infrastructure, enforce multi-tenant governance, and continuously audit security posture. Instead of you reacting to pages and typing commands, a **Platform Agent** watches your fleet around the clock, opens pull requests with fixes, and reports to you in chat.
+`kube-agents` runs inside your GKE environment alongside coding agents. It turns routine changes into reviewed GitOps pull requests (with opt-in post-merge health checks for supported change classes), runs scheduled fleet audits across security, reliability, capacity, and upgrade readiness, and answers developer questions in chat.
 
 | Traditional Ops                              | With `kube-agents`                                                                                           |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| Reactive, manual toil (`kubectl` + runbooks) | Proactive, intent-driven operations                                                                          |
-| Drift discovered during incidents            | Scheduled compliance & blueprint audits ([autonomous watchdogs](agents/platform/cron/jobs.json))             |
+| Manual change checks and slow review queues  | Reviewed GitOps PRs with opt-in post-merge health checks on supported changes                                |
+| Drift discovered during incidents            | Scheduled compliance & fleet audits ([autonomous watchdogs](agents/platform/cron/jobs.json))                 |
 | Hand-rolled RBAC and tenancy reviews         | Automated RBAC & boundary enforcement, [credential isolation by design](docs/credential-isolation-design.md) |
-| Patch Tuesdays and CVE spreadsheets          | Daily vulnerability & patch scans with staggered rollout orchestration                                       |
+| Patch Tuesdays and CVE spreadsheets          | Weekly upgrade & patch-readiness audits (daily patching on the roadmap)                                      |
 | One human, one terminal                      | ChatOps with the agent over Google Chat, Slack & Microsoft Teams                                             |
 
 📗 **Full documentation: [kubeagents.dev](https://kubeagents.dev/)**
@@ -90,7 +90,7 @@ The harness runs co-located agents in a single operator-deployed pod: the **Plan
 
 The runtime is built on the Hermes agent framework and wires in MCP servers for platform control and GKE's hosted MCP endpoint, so the agent speaks to your clusters through structured tools rather than raw shell access.
 
-For three scenarios from trigger to pull request (a scheduled audit, a crash loop alert, and a chat question), see [A day with kube-agents](https://kubeagents.dev/overview/day-in-the-life/).
+For end-to-end scenarios from trigger to pull request (a verified disruption-budget fix, a scheduled audit, a crash loop alert, and a chat question), see [A day with kube-agents](https://kubeagents.dev/overview/day-in-the-life/).
 
 ---
 

@@ -1,15 +1,15 @@
 ---
 title: Why kube-agents
-description: What platform teams are measured on, why home-built SRE agents stall, and how always-on fleet care complements coding agents.
+description: Safe production change loops alongside coding agents, proactive fleet health, faster triage, and why home-built SRE agents stall.
 ---
 
-Platform teams run more clusters every year with the same headcount. kube-agents is an open-source GKE operations teammate that runs inside your environment around the clock. It audits your fleet against open-source GKE skills maintained in `gke-labs` and proposes every fix as a pull request your team reviews.
+Coding agents let teams write and change applications faster, raising the volume of production changes GKE platform teams must review and keep healthy. kube-agents is an open-source GKE operations teammate that runs inside your environment around the clock. It proposes every fix as a pull request your team reviews, verifies supported merged changes when opted in, and audits your fleet using GKE skills maintained in `gke-labs`.
 
 ## Three goals platform teams are measured on
 
-1. **Keep production healthy.** Reliability, security, and cost problems are often found after they reach users or the bill. kube-agents checks every cluster against upgrade-readiness rules and watches drift, stalled controllers, crash loops, security posture, and capacity continuously.
-2. **Developer velocity.** Developers normally file tickets and wait on the platform team for routine requests. With kube-agents, they ask in chat — why a pod is failing, how to scale a service, or how to right-size requests — and get a grounded answer or a pull request to approve. Larger changes, such as a new node pool, come back as Terraform pull requests for the platform team.
-3. **Team efficiency.** Skilled engineers spend hours on entry-level toil: security patches, routine checks, and repeat questions. kube-agents takes on the repetitive inspection and PR drafting so each engineer can cover more clusters.
+1. **Ship safe production changes.** Faster code generation increases the number of changes reaching production. kube-agents drafts manifest and Terraform changes as reviewed GitOps pull requests, flags upgrade blockers beforehand, and verifies merged `no-pdb` and `clusters/<cluster>/` risk-classified changes when `KUBEAGENTS_POST_MERGE_CHECK` is enabled. Selective non-production auto-merge is available as an opt-in [preview](/reference/preview-features/) ([Autonomy pilot](/deploy/autonomy-pilot/)); daily automated patching and broader auto-merge stay on the roadmap.
+2. **Proactive fleet health.** Reliability, security, and cost problems are often found after they reach users or the bill. kube-agents runs scheduled audits including daily security, reliability, capacity, networking, and compute checks plus weekly upgrade-patch readiness, waste, drift, and upgrade-retrospective reports across every cluster.
+3. **Faster triage and less toil.** Developers normally file tickets and wait on platform teams for routine questions and fixes. With kube-agents, they ask in chat — why a pod is failing, how to scale a service, or how to right-size requests — and get a grounded answer or a pull request to review.
 
 Underneath all three goals is a single foundation: your team stays in control. kube-agents is read-only in your clusters, keeps credentials in an isolated broker, and routes every production change through your GitOps review process.
 
@@ -21,11 +21,11 @@ Connecting an LLM to Slack or Google Chat is easy. Keeping an operations agent s
 - **Keeping know-how current.** GKE APIs, release channels, and best practices change constantly. A home-built agent's prompts go stale unless a team maintains and tests them. kube-agents ships a curated [Skill catalog](/skills/) kept current in the open and tested against hands-on failure scenarios (`devops-bench`).
 - **Accountability.** Engineers are accountable for production uptime. kube-agents never applies changes behind your back and attaches the exact reproducible read commands to every finding so your team can verify every claim.
 
-## Urgent care vs. preventive fleet care
+## Coding agents and safe fleet operations
 
-Teams often ask why an always-on cluster agent matters when engineers already use IDE or CLI coding agents (such as Antigravity or Claude Code). Think of the two as **urgent care** and **preventive care**: they solve different halves of operations and work best together.
+Teams often ask how an always-on cluster agent fits alongside IDE or CLI coding agents (such as Antigravity or Claude Code). Coding agents accelerate inner-loop authoring and acute break-fix, raising change volume. kube-agents handles the continuous fleet loop: turning routine GKE changes into reviewed pull requests, running scheduled checks, and tracking fleet drift over time.
 
-| Dimension             | Coding agents (urgent care)                                                                     | kube-agents (preventive fleet care)                                                                                      |
+| Dimension             | Coding agents                                                                                   | kube-agents                                                                                                              |
 | :-------------------- | :---------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------- |
 | **When it runs**      | On-demand sessions triggered by an engineer for an incident, ticket, or feature; stops on exit. | 24/7 inside your cluster across scheduled [watchdogs](/reference/cron-jobs/), stall sweeps, and event triage.            |
 | **State and memory**  | Scoped to the active branch, pasted logs, and current window.                                   | Longitudinal fleet record: standing audit ledgers, peer-cluster drift baselines, upgrade retros, and curated Git memory. |
@@ -40,7 +40,7 @@ kube-agents installs into a single `kubeagents-system` namespace and co-exists a
 
 - **Kubernetes operator (`k8s-operator/`)** — reconciles `PlatformAgent`, `AgentProfile`, `AgentPlugin`, `AgentSchedule`, and `Tier` custom resources.
 - **Agent runtime** — hosts the **Planning Agent** (chat front door and router), the **Platform Agent** (fleet audits, GitOps PRs, and skills), and per-cluster read-only **Cluster Agents** (single-cluster runtime debugging).
-- **Inference gateway (`LiteLLM`)** — one in-cluster OpenAI-compatible endpoint so you can switch models (Gemini, Claude, GPT, SAP AI Core, or self-hosted Gemma) in config without changing agent code.
+- **Inference gateway (`LiteLLM`)** — one in-cluster OpenAI-compatible endpoint. Gemini (API key) is the default provider, Vertex AI Workload Identity (`vertex_ai`) provides keyless GKE access, and you can switch to Claude, GPT, SAP AI Core, or self-hosted Gemma in config without changing agent code.
 - **Security and A2A stack** — NATS JetStream message bus, A2A chat gateway (Google Chat, Slack, and Microsoft Teams), `k8s-api-proxy` (read-only enforcement), Envoy credential broker, and Minty (Cloud KMS GitHub App token minter). The opt-in Web Console talks directly to the agent API.
 
 ## Where to go next

@@ -1,9 +1,9 @@
 ---
 title: Proactive autonomy
-description: The background watchdogs that make kube-agents more than a chatbot — audit, remediate, PR.
+description: Scheduled fleet checks and event triage that turn drift and patch readiness into reviewed GitOps pull requests.
 ---
 
-Most agent products are reactive: you ask, they answer. `kube-agents` is designed to _also_ act on its own. Cron-scheduled jobs, defined in [`agents/platform/cron/jobs.json`](https://github.com/gke-labs/kube-agents/blob/main/agents/platform/cron/jobs.json) ([how they fire](/concepts/autonomous-watchdogs/#how-a-watchdog-fires)), point the Platform Agent at governance SOPs on a rolling schedule. Findings become a standing report issue on your GitOps repo and, where the fix is mergeable, proposed pull requests against it.
+Most agent tools wait for a prompt. `kube-agents` also runs scheduled fleet audits to catch drift, reliability gaps, and security posture issues as application delivery accelerates. Cron-scheduled jobs, defined in [`agents/platform/cron/jobs.json`](https://github.com/gke-labs/kube-agents/blob/main/agents/platform/cron/jobs.json) ([how they fire](/concepts/autonomous-watchdogs/#how-a-watchdog-fires)), point the Platform Agent at governance SOPs on a rolling schedule. Findings become a standing report issue on your GitOps repo and, where the fix is mergeable, proposed pull requests against it. Post-merge verification (`KUBEAGENTS_POST_MERGE_CHECK`) ships off by default and covers merged `no-pdb` and `clusters/<cluster>/` risk-classified changes ([Autonomy pilot](/deploy/autonomy-pilot/)). Today the Upgrade & Patch Readiness Audit runs weekly (Monday 07:20 UTC); daily automated patching and broader auto-merge remain on the roadmap.
 
 ## The hands-free loop
 
@@ -72,4 +72,4 @@ The design goal: fleet issues stop rotting silently while the on-call queue is q
 - [Autonomous watchdogs](/concepts/autonomous-watchdogs/) — how cron ticks become tool calls.
 - [Declarative workflow](/concepts/declarative-workflow/) — the `submit-suggestion` + Minty PR path.
 - [Governance SOPs](/concepts/governance-sops/) — the playbooks the watchdogs execute.
-- [A day with kube-agents](/overview/day-in-the-life/) — three scenarios from trigger to pull request.
+- [A day with kube-agents](/overview/day-in-the-life/) — end-to-end scenarios from trigger to pull request.
