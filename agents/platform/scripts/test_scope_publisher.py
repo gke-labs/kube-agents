@@ -1528,30 +1528,21 @@ class ConsoleFieldsDocumentTest(unittest.TestCase):
         self.assertEqual(document["retiring"], previous["retiring"])
         self.assertNotIn("boundary", document, "an error document's boundary is unknown")
 
-    def test_retiring_goes_before_the_clusters_map_and_long_before_a_row(self):
+    def test_retiring_goes_before_a_row(self):
         rows = [{"id": f"p{i:029d}", "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME} for i in range(50)]
         retiring = [{"id": f"r{i:029d}", "via": [FOLDER_A], "absentSince": PREVIOUS_TIME} for i in range(400)]
-        clusters = {r["id"]: {"at": PREVIOUS_TIME, "clusters": [["us-central1", "web"]]} for r in rows}
         doc = {"v": 1, "resolvedAt": PREVIOUS_TIME, "memberHash": MEMBER_HASH_VECTOR_HASH, "state": pub.STATE_OK,
-               "excludedProjects": [], "projects": rows, "clusters": clusters, "retiring": retiring, "boundary": True}
+               "excludedProjects": [], "projects": rows, "retiring": retiring, "boundary": True}
         size = lambda d: len(json.dumps(d, separators=(",", ":")).encode())
         without_retiring = {k: v for k, v in doc.items() if k != "retiring"}
         without_retiring["retiringOmitted"] = 400
-        # A budget the document misses only by its retiring list: the clusters map stays.
+        # A budget the document misses only by its retiring list: the rows still publish.
         with mock.patch.object(pub, "MAX_DOCUMENT_BYTES", size(without_retiring)):
             published = json.loads(pub.encode_document(doc))
         self.assertNotIn("retiring", published)
         self.assertEqual(published["retiringOmitted"], 400)
-        self.assertIn("clusters", published, "the clusters map outlives the retiring list")
-        self.assertEqual(len(published["projects"]), 50)
-        # Smaller still: retiring, then the map, go; the rows still publish.
-        with mock.patch.object(pub, "MAX_DOCUMENT_BYTES", size(without_retiring) - 200):
-            published = json.loads(pub.encode_document(doc))
-        self.assertNotIn("retiring", published)
-        self.assertNotIn("clusters", published)
         self.assertEqual(published["state"], pub.STATE_OK)
         self.assertEqual(len(published["projects"]), 50)
-
 
 class MainTest(unittest.TestCase):
     PREVIOUS = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "excludedProjects": ["legacy-1"], "projects": [
@@ -1786,35 +1777,22 @@ class ClustersMapTest(unittest.TestCase):
         self.assertNotIn("clusters", pub.parse_document(json.dumps(
             {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": []})))
 
-    def test_the_map_is_dropped_before_the_rows_are(self):
-        # The map is for helper scripts. Past the budget it goes first, so it
-        # can never cost the gateway the rows it admits on.
+    def test_rows_that_fit_publish_whatever_the_listing_size(self):
+        # The listings no longer share the document's budget: a large listing costs the
+        # rows nothing.
         rows = [{"id": f"p{i:029d}", "via": ["folders/111111111111"], "outcome": "ok",
                  "confirmedAt": PREVIOUS_TIME} for i in range(4000)]
         clusters = {r["id"]: {"at": PREVIOUS_TIME, "clusters": [["us-central1", f"cluster-{j:02d}"] for j in range(10)]}
                     for r in rows}
         doc = {"v": 1, "resolvedAt": PREVIOUS_TIME, "memberHash": MEMBER_HASH_VECTOR_HASH,
                "state": pub.STATE_OK, "excludedProjects": [], "projects": rows, "clusters": clusters}
-        with mock.patch.object(pub, "log") as log:
+        with mock.patch.object(pub, "write_listing"), mock.patch.object(pub, "log"):
+            pub.attach_listing(doc, "kube-agents", "pa-scope-clusters")
             published = json.loads(pub.encode_document(doc))
         self.assertEqual(published["state"], pub.STATE_OK)
         self.assertEqual(len(published["projects"]), 4000)
         self.assertNotIn("clusters", published)
-        # The drop is marked in the document itself, for the operator's ScopeClustersListed
-        # condition (#9649): the count of projects whose listings went.
-        self.assertEqual(published[pub.DOC_CLUSTERS_OMITTED], 4000)
-        logged = " ".join(str(c) for c in log.call_args_list)
-        self.assertIn("without its 4000 projects' cluster listings", logged, "dropping the map is logged with its count")
-        self.assertIn("reads unread", logged, "with no listing object, the listings are gone")
-        # With a pointer to the listing object, the log says the listings are still there
-        # rather than lost (#9775 review).
-        doc[pub.DOC_CLUSTERS_REF] = {"name": "pa-scope-clusters", "resolvedAt": PREVIOUS_TIME, "sha256": "x"}
-        with mock.patch.object(pub, "log") as log:
-            published = json.loads(pub.encode_document(doc))
-        logged = " ".join(str(c) for c in log.call_args_list)
         self.assertEqual(published[pub.DOC_CLUSTERS_REF]["name"], "pa-scope-clusters")
-        self.assertIn("ConfigMap pa-scope-clusters, still carries them", logged)
-        self.assertNotIn("reads unread", logged)
 
     def test_an_ok_probe_with_no_clusters_writes_an_empty_list(self):
         previous = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": [
@@ -1831,14 +1809,19 @@ class ClustersMapTest(unittest.TestCase):
         self.assertEqual(document["clusters"]["team-a"]["clusters"],
                          [["asia-east1", "beta"], ["us-west1", "alpha"], ["us-west1", "zeta"]])
 
-    def test_a_document_that_fits_carries_no_omitted_mark(self):
-        # Only a dropped map is marked: a document with its map, or with no listing at all
-        # (the key left out because the map is empty), carries no clustersOmitted.
+    def test_the_document_never_carries_the_map_or_the_old_omitted_mark(self):
+        # #10680: the map goes only to the listing object, so no document carries it, and
+        # the mark that said it was dropped for size is gone with it.
         base = {"v": 1, "resolvedAt": PREVIOUS_TIME, "memberHash": MEMBER_HASH_VECTOR_HASH,
                 "state": pub.STATE_OK, "excludedProjects": [], "projects": []}
         with_map = {**base, "clusters": {"team-a": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "a"]]}}}
-        for document in (base, with_map):
-            self.assertNotIn(pub.DOC_CLUSTERS_OMITTED, json.loads(pub.encode_document(document)))
+        for name in ("pa-scope-clusters", None):
+            document = json.loads(json.dumps(with_map))
+            with mock.patch.object(pub, "write_listing"), mock.patch.object(pub, "log"):
+                pub.attach_listing(document, "kube-agents", name)
+            published = json.loads(pub.encode_document(document))
+            self.assertNotIn("clusters", published)
+            self.assertNotIn("clustersOmitted", published)
 
     def test_a_thousand_clusters_fit_well_inside_the_budget(self):
         # The design's target: about 40 bytes a cluster, so 1,000 clusters across 100
@@ -1918,14 +1901,35 @@ class ListingObjectTest(unittest.TestCase):
         self.assertEqual((namespace, name), ("kube-agents", "pa-scope-clusters"))
         self.assertEqual(document[pub.DOC_CLUSTERS_REF], {"name": "pa-scope-clusters", "resolvedAt": "2026-12-15T10:00:00Z",
                                                           "sha256": hashlib.sha256(data).hexdigest()})
-        self.assertEqual(document["clusters"], self.CLUSTERS, "the document keeps its own map for older readers")
+        self.assertEqual(pub.decode_listing(data, document[pub.DOC_CLUSTERS_REF]), self.CLUSTERS)
+        self.assertNotIn("clusters", document, "the map goes only to the listing object (#10680)")
 
-    def test_a_refused_listing_write_costs_only_the_pointer(self):
+    def test_a_refused_listing_write_is_marked_with_a_fixed_code(self):
+        # No pointer and no map: the mark says why the listings read unread, with the API's
+        # status as a fixed code and never its message, which can carry names (#10680).
+        cases = (
+            (urllib.error.HTTPError("u", 403, "configmaps \"pa-scope-clusters\" is forbidden: User \"x\"", {}, None), "forbidden"),
+            (urllib.error.HTTPError("u", 404, "not found", {}, None), "not-found"),
+            (urllib.error.HTTPError("u", 500, "boom", {}, None), "api-error"),
+            (OSError("connection reset"), "api-error"),
+        )
+        for error, code in cases:
+            with self.subTest(code=code, error=type(error).__name__):
+                document = self._document()
+                with mock.patch.object(pub, "write_listing", side_effect=error), mock.patch.object(pub, "log"):
+                    pub.attach_listing(document, "kube-agents", "pa-scope-clusters")
+                self.assertNotIn(pub.DOC_CLUSTERS_REF, document)
+                self.assertNotIn("clusters", document)
+                self.assertEqual(document[pub.DOC_CLUSTERS_UNWRITTEN], {"code": code, "projects": len(self.CLUSTERS)})
+                self.assertIn(code, pub.LISTING_UNWRITTEN_CODES)
+                self.assertNotIn("forbidden:", json.dumps(document), "no API message in the document")
+
+    def test_a_written_listing_carries_no_unwritten_mark(self):
         document = self._document()
-        with mock.patch.object(pub, "write_listing", side_effect=OSError("forbidden")), mock.patch.object(pub, "log"):
+        with mock.patch.object(pub, "write_listing"):
             pub.attach_listing(document, "kube-agents", "pa-scope-clusters")
-        self.assertNotIn(pub.DOC_CLUSTERS_REF, document)
-        self.assertEqual(document["clusters"], self.CLUSTERS)
+        self.assertNotIn(pub.DOC_CLUSTERS_UNWRITTEN, document)
+        self.assertNotIn(pub.DOC_CLUSTERS_OVERFLOW, document)
 
     def test_a_listing_over_its_budget_is_not_written_and_is_marked(self):
         document = self._document()
@@ -1973,20 +1977,9 @@ class ListingObjectTest(unittest.TestCase):
             write.assert_not_called()
             self.assertNotIn(pub.DOC_CLUSTERS_REF, document)
 
-    def test_a_dropped_document_map_keeps_its_pointer(self):
-        # Over the document's budget the map goes, as before, but the pointer stays, so the
-        # listing object still serves.
-        document = self._document()
-        document[pub.DOC_CLUSTERS_REF] = {"name": "pa-scope-clusters", "resolvedAt": document["resolvedAt"], "sha256": "x"}
-        with mock.patch.object(pub, "MAX_DOCUMENT_BYTES", len(json.dumps({k: v for k, v in document.items() if k != "clusters"})) + 40), \
-                mock.patch.object(pub, "log"):
-            published = json.loads(pub.encode_document(document))
-        self.assertNotIn("clusters", published)
-        self.assertEqual(published[pub.DOC_CLUSTERS_REF]["sha256"], "x")
-
-    def test_main_carries_a_dropped_map_forward_from_the_listing_object(self):
-        # The previous document dropped its map but pointed to the listing object: the run
-        # reads the listings there, so each project's last good probe carries forward.
+    def test_main_carries_the_listings_forward_from_the_listing_object(self):
+        # The previous document carries no map, only its pointer: the run reads the listings
+        # there, so each project's last good probe carries forward.
         listing = pub.encode_listing(self.CLUSTERS)
         ref = {"name": "pa-scope-clusters", "resolvedAt": PREVIOUS_TIME, "sha256": hashlib.sha256(listing).hexdigest()}
         previous = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "excludedProjects": [], "projects": [
@@ -2012,9 +2005,10 @@ class ListingObjectTest(unittest.TestCase):
             self.assertEqual(pub.main(), pub.EXIT_WRITTEN)
         read.assert_called_once_with("kube-agents", "pa-scope-clusters", ref)
         document = json.loads(written.call_args[0][2])
-        self.assertEqual(document["clusters"]["team-a"], self.CLUSTERS["team-a"])
-        self.assertTrue(wrote_listing.called)
+        self.assertNotIn("clusters", document)
         self.assertEqual(document[pub.DOC_CLUSTERS_REF]["resolvedAt"], document["resolvedAt"])
+        listed = pub.decode_listing(wrote_listing.call_args[0][2], document[pub.DOC_CLUSTERS_REF])
+        self.assertEqual(listed["team-a"], self.CLUSTERS["team-a"])
 
 
     def _main_with_failing_document_write(self, prior):
@@ -2166,8 +2160,4 @@ class ClustersCompletenessTest(unittest.TestCase):
             pub.attach_listing(document, "kube-agents", "pa-scope-clusters")
         write.assert_not_called()
         self.assertEqual(document[pub.DOC_CLUSTERS_OVERFLOW], 2)
-        rows_only = len(json.dumps({k: v for k, v in document.items() if k != "clusters"}, separators=(",", ":")))
-        with mock.patch.object(pub, "MAX_DOCUMENT_BYTES", rows_only + 40), mock.patch.object(pub, "log"):
-            published = json.loads(pub.encode_document(document))
-        self.assertNotIn("clusters", published)
-        self.assertEqual(published[pub.DOC_CLUSTERS_OMITTED], 2)
+        self.assertNotIn("clusters", document)

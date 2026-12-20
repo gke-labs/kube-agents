@@ -36,6 +36,7 @@ import ssl
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -92,12 +93,12 @@ ROW_CONFIRMED_AT = "confirmedAt"
 # declared source still lists every member it admits.
 DOC_NUMBERS = rec.NUMBERS_KEY
 DOC_CARRIED = "carried"
-# A third optional key the operator does not read (#5621): the clusters of each **member
-# project** a probe listed. Its readers are the agent's helper scripts
+# The clusters of each **member project** a probe listed (#5621), built with the document and
+# written only to the listing object (attach_listing; see DOC_CLUSTERS_REF), never into the
+# document itself (#10680). Its readers are the agent's helper scripts
 # (`fleet_scope_targets.list_scope_clusters`) and the A2A gateway's scopeClusters page for a
 # delegating profile task (spec-a2a-payloads.md, "Scope clusters"); the gateway admits targets on
-# the rows alone, never on this map. It counts toward the document's budget, and goes when
-# the document is over it, after the display-only `retiring` list (encode_document). It also
+# the rows alone, never on this map. It also
 # holds the management project and the explicit projects the reconcile keeps (not excluded,
 # not over the cap), probed for this map
 # alone: the broker's `scope` role runs `clusters list` for those directly
@@ -112,19 +113,26 @@ DOC_CARRIED = "carried"
 # `at` and completeness included, so a reader can tell its age; it never writes an empty list
 # for a project it could not read, and a project with no entry is unread.
 DOC_CLUSTERS = "clusters"
-# Set only on a document published without its clusters map for size (encode_document): how
-# many projects' listings were dropped. The operator's ScopeClustersListed condition reads it
-# (#9649); an ok document without the map and without this key simply has no listing.
-DOC_CLUSTERS_OMITTED = "clustersOmitted"
 # The listings' own object (#9662). The publisher writes the clusters map there as gzip JSON
 # under one binaryData key, then points to it from the document: `clustersRef` is
 # {"name": <ConfigMap>, "resolvedAt": <this run's>, "sha256": <hex digest of the gzip bytes>}.
-# A reader trusts the object's bytes only when their digest and the run match the pointer,
-# and otherwise falls back to the document's own map, which this release still writes while
-# it fits. `clustersListingOverflow` (the number of projects) is set instead of a pointer when
-# the gzip listing would pass LISTING_BUDGET: no object is written, and the rows still are.
+# A reader trusts the object's bytes only when their digest and the run match the pointer;
+# otherwise the run's listings read unread. The document no longer carries the map itself
+# (#10680): the map above is built in memory and goes only to the listing object.
+# `clustersListingOverflow` (the number of projects) is set instead of a pointer when the gzip
+# listing would pass LISTING_BUDGET: no object is written, and the rows still are.
+# `clustersListingUnwritten` is set instead of a pointer when the listing object's write was
+# refused: {"code": one of LISTING_UNWRITTEN_CODES, "projects": <count>}. A fixed code, never
+# the API's error text, which can carry names. The next run that writes clears it.
 DOC_CLUSTERS_REF = "clustersRef"
 DOC_CLUSTERS_OVERFLOW = "clustersListingOverflow"
+DOC_CLUSTERS_UNWRITTEN = "clustersListingUnwritten"
+UNWRITTEN_CODE = "code"
+UNWRITTEN_PROJECTS = "projects"
+UNWRITTEN_FORBIDDEN = "forbidden"
+UNWRITTEN_NOT_FOUND = "not-found"
+UNWRITTEN_API_ERROR = "api-error"
+LISTING_UNWRITTEN_CODES = (UNWRITTEN_FORBIDDEN, UNWRITTEN_NOT_FOUND, UNWRITTEN_API_ERROR)
 # For the web console's scope page on the gateway path (#10228), all optional, so every
 # reader that predates them ignores them and admits exactly as before:
 # - `containers`: each folder, organization, Shared VPC host or selector the declaration
@@ -671,21 +679,30 @@ def restore_listing(namespace: str, name: str, prior: bytes | None) -> None:
         return
     try:
         write_listing(namespace, name, prior)
-    except Exception as e:  # noqa: BLE001 - logged; readers fall back to the document's map
-        log(f"could not restore the cluster listing in ConfigMap {namespace}/{name} ({e}); readers use "
-            "the document's own map until the next run.")
+    except Exception as e:  # noqa: BLE001 - logged; the listings read unread until the next run
+        log(f"could not restore the cluster listing in ConfigMap {namespace}/{name} ({e}); the "
+            "cluster listings read unread until the next run.")
+
+
+def unwritten_code(error: BaseException) -> str:
+    """The fixed code for a refused listing write: the API's status, never its message."""
+    if isinstance(error, urllib.error.HTTPError):
+        if error.code == 403:
+            return UNWRITTEN_FORBIDDEN
+        if error.code == 404:
+            return UNWRITTEN_NOT_FOUND
+    return UNWRITTEN_API_ERROR
 
 
 def attach_listing(document: dict, namespace: str, name: str | None) -> None:
-    """Write the document's clusters map to its own object and point to it (#9662).
+    """Move the document's clusters map to its own object and point to it (#9662, #10680).
 
     Before the document is written, so a pointer never names bytes not yet stored. The map
-    stays in the document too (encode_document drops it, after the `retiring` list, if it doesn't
-    fit), so a reader
-    from before the listing object still finds it. Over LISTING_BUDGET, or with the write
-    refused, no pointer is set and the rows publish all the same.
+    always leaves the document. Over LISTING_BUDGET the document carries the overflow mark;
+    with the write refused, the unwritten mark; either way no pointer is set and the rows
+    publish all the same.
     """
-    clusters = document.get(DOC_CLUSTERS)
+    clusters = document.pop(DOC_CLUSTERS, None)
     if not name or not clusters or document.get(DOC_STATE) != STATE_OK:
         return
     text = listing_json(clusters)
@@ -698,9 +715,11 @@ def attach_listing(document: dict, namespace: str, name: str | None) -> None:
         return
     try:
         write_listing(namespace, name, data)
-    except Exception as e:  # noqa: BLE001 - a listing not written costs only the pointer
-        log(f"could not write the cluster listing to ConfigMap {namespace}/{name} ({e}); the document "
-            "keeps its own map where it fits.")
+    except Exception as e:  # noqa: BLE001 - a listing not written costs the run's listings, marked
+        code = unwritten_code(e)
+        log(f"could not write the cluster listing to ConfigMap {namespace}/{name} ({e}); the "
+            f"{len(clusters)} projects' cluster listings read unread until a run writes it ({code}).")
+        document[DOC_CLUSTERS_UNWRITTEN] = {UNWRITTEN_CODE: code, UNWRITTEN_PROJECTS: len(clusters)}
         return
     document[DOC_CLUSTERS_REF] = {REF_NAME: name, REF_RESOLVED_AT: document[DOC_RESOLVED_AT],
                                   REF_SHA256: hashlib.sha256(data).hexdigest()}
@@ -709,19 +728,14 @@ def attach_listing(document: dict, namespace: str, name: str | None) -> None:
 def encode_document(document: dict) -> str:
     """The document as compact JSON, or the `too-large` document when it is over the budget.
 
-    The `retiring` list goes first (display only, #10228), then the `clusters` map: it is for
-    cluster listings (the helper scripts and the A2A gateway's scopeClusters page), and the
-    rows are what the gateway admits on, so a document whose rows fit is published without
-    them rather than as `too-large` with no rows. With
-    a `clustersRef` (attach_listing wrote the listing object), readers still list from there.
-    Without one, a helper-script reader finds every member unread until a run fits, and the
-    gateway's page reads its cluster count as unknown.
+    The `retiring` list goes first (display only, #10228). The `clusters` map is never here:
+    attach_listing moved it to the listing object (#10680).
     """
     text = json.dumps(document, separators=(",", ":"), ensure_ascii=False)
     if len(text.encode("utf-8")) <= MAX_DOCUMENT_BYTES:
         return text
     if DOC_RETIRING in document:
-        # Display only (#10228): it goes before the clusters map, and long before a row. The
+        # Display only (#10228): it goes long before a row. The
         # next run then has no retiring list to carry, so those projects leave the page a run
         # early, which is all a drop costs.
         omitted = len(document[DOC_RETIRING])
@@ -731,19 +745,6 @@ def encode_document(document: dict) -> str:
         document[DOC_RETIRING_OMITTED] = omitted
         text = json.dumps(document, separators=(",", ":"), ensure_ascii=False)
         if len(text.encode("utf-8")) <= MAX_DOCUMENT_BYTES:
-            return text
-    if DOC_CLUSTERS in document:
-        rows_only = {key: value for key, value in document.items() if key != DOC_CLUSTERS}
-        # The mark counts toward the budget too: a rows-only document within its few bytes of
-        # the budget goes `too-large`, which the operator reports as well.
-        rows_only[DOC_CLUSTERS_OMITTED] = len(document[DOC_CLUSTERS])
-        text = json.dumps(rows_only, separators=(",", ":"), ensure_ascii=False)
-        if len(text.encode("utf-8")) <= MAX_DOCUMENT_BYTES:
-            ref = document.get(DOC_CLUSTERS_REF)
-            where = (f"their listing object, ConfigMap {ref.get(REF_NAME)}, still carries them" if isinstance(ref, dict)
-                     else "and no listing object carries them, so every project's cluster list reads unread")
-            log(f"the resolved scope with the clusters map is over the {MAX_DOCUMENT_BYTES}-byte budget; "
-                f"publishing the rows without its {len(document[DOC_CLUSTERS])} projects' cluster listings; {where}.")
             return text
     log(f"the resolved scope is {len(text.encode('utf-8'))} bytes, over the {MAX_DOCUMENT_BYTES}-byte "
         f"budget; publishing {STATE_TOO_LARGE} with no rows.")
@@ -1064,8 +1065,9 @@ def main() -> int:
         return EXIT_NOT_WRITTEN
     clusters_name = os.environ.get(CLUSTERS_CONFIGMAP_ENV, "").strip() or None
     if clusters_name and previous is not None and DOC_CLUSTERS not in previous:
-        # The previous document dropped its map for size: its listings, whose entries keep
-        # each project's last good probe, are in the listing object it pointed to.
+        # The previous document's listings, whose entries keep each project's last good probe,
+        # are in the listing object it pointed to (a document from before #10680 may still
+        # carry its own map, which parse_document kept).
         listing = read_listing(namespace, clusters_name, previous_ref(namespace, name, clusters_name))
         if listing is not None:
             cleaned = _clean_clusters(listing)
