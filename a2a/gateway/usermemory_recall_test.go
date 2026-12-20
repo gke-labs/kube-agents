@@ -377,8 +377,9 @@ func TestUserMemoryRecall_MultiAuthorSessionFailsClosed(t *testing.T) {
 }
 
 type fakeUserMemoryStore struct {
-	calls    atomic.Int32
-	recallFn func(ctx context.Context, scope usermemory.Scope, query string) (usermemory.RecallResult, error)
+	calls        atomic.Int32
+	recallFn     func(ctx context.Context, scope usermemory.Scope, query string) (usermemory.RecallResult, error)
+	listScopedFn func(ctx context.Context, scope usermemory.Scope, target usermemory.NoteScope) ([]usermemory.Note, error)
 }
 
 func (f *fakeUserMemoryStore) Recall(ctx context.Context, scope usermemory.Scope, query string) (usermemory.RecallResult, error) {
@@ -409,7 +410,10 @@ func (f *fakeUserMemoryStore) List(context.Context, usermemory.Scope) ([]usermem
 	return nil, errors.New("not implemented")
 }
 
-func (f *fakeUserMemoryStore) ListScoped(context.Context, usermemory.Scope, usermemory.NoteScope) ([]usermemory.Note, error) {
+func (f *fakeUserMemoryStore) ListScoped(ctx context.Context, scope usermemory.Scope, target usermemory.NoteScope) ([]usermemory.Note, error) {
+	if f.listScopedFn != nil {
+		return f.listScopedFn(ctx, scope, target)
+	}
 	return nil, errors.New("not implemented")
 }
 
@@ -839,8 +843,9 @@ func TestUserMemoryRecall_CapsQueryLength(t *testing.T) {
 		},
 	}
 
-	// Build a >4 KiB query with multi-byte UTF-8 runes crossing the 2048-byte boundary.
-	oversized := strings.Repeat("a", userMemoryMaxQueryBytes-2) + "ééé" + strings.Repeat("b", userMemoryMaxQueryBytes)
+	// Place a 2-byte UTF-8 rune ("é", 0xC3 0xA9) strictly straddling the
+	// 2048-byte boundary (byte offsets 2047..2048) to exercise mid-rune truncation.
+	oversized := strings.Repeat("a", userMemoryMaxQueryBytes-1) + "é" + strings.Repeat("b", userMemoryMaxQueryBytes)
 	r.adapter.inbox <- InboundMessage{
 		Conversation: "discord:dm-long-query",
 		Kind:         sessionKindDM,
@@ -853,8 +858,8 @@ func TestUserMemoryRecall_CapsQueryLength(t *testing.T) {
 	if got == "" {
 		t.Fatal("Recall was not called with a query")
 	}
-	if len(got) > userMemoryMaxQueryBytes {
-		t.Fatalf("query length = %d bytes, exceeds cap %d", len(got), userMemoryMaxQueryBytes)
+	if len(got) != userMemoryMaxQueryBytes-1 {
+		t.Fatalf("query length = %d bytes, want %d (dropped straddling 2-byte rune)", len(got), userMemoryMaxQueryBytes-1)
 	}
 	if !utf8.ValidString(got) {
 		t.Fatalf("truncated query is not valid UTF-8")
@@ -883,13 +888,16 @@ func TestUserMemoryRecall_EncodedSizeDropLoop(t *testing.T) {
 	if len(payload.Entries) != 4 {
 		t.Fatalf("buildUserMemoryPayload kept %d entries, want 4 before JSON encoding cap", len(payload.Entries))
 	}
-	part, ok := encodeUserMemoryPayload(payload)
+	part, kept, ok := encodeUserMemoryPayload(payload)
 	if !ok {
 		t.Fatal("encodeUserMemoryPayload failed to drop trailing entries to fit encoded cap")
 	}
 	got, found, err := lib.UserMemoryOf([]lib.Part{part})
 	if err != nil || !found {
 		t.Fatalf("UserMemoryOf = %+v, found=%v, err=%v", got, found, err)
+	}
+	if kept != len(got.Entries) {
+		t.Fatalf("encodeUserMemoryPayload kept=%d != decoded entries=%d", kept, len(got.Entries))
 	}
 	if len(got.Entries) == 0 || len(got.Entries) >= 4 {
 		t.Fatalf("expected trailing entries to be dropped to fit 32 KiB encoded cap, got %d entries", len(got.Entries))
@@ -898,7 +906,7 @@ func TestUserMemoryRecall_EncodedSizeDropLoop(t *testing.T) {
 		t.Fatalf("first entry ID = %q, want n-esc-0 (highest relevance kept)", got.Entries[0].ID)
 	}
 
-	// End-to-end through gateway recall.
+	// End-to-end through gateway recall: logged entry count matches the kept count.
 	r, _, _ := startMemorySessionRig(t, false, nil)
 	r.g.userMemoryStore = &fakeUserMemoryStore{
 		recallFn: func(_ context.Context, sc usermemory.Scope, _ string) (usermemory.RecallResult, error) {
@@ -917,8 +925,12 @@ func TestUserMemoryRecall_EncodedSizeDropLoop(t *testing.T) {
 	if err != nil || !found || extracted == nil {
 		t.Fatalf("ExtractUserMemory = %+v, found=%v, err=%v", extracted, found, err)
 	}
-	if len(extracted.Entries) == 0 || len(extracted.Entries) >= 4 {
-		t.Fatalf("expected dropped entries on wire, got %d", len(extracted.Entries))
+	if len(extracted.Entries) != kept {
+		t.Fatalf("expected %d kept entries on wire, got %d", kept, len(extracted.Entries))
+	}
+	wantLog := fmt.Sprintf("%s=%d", userMemoryLogEntries, kept)
+	if !strings.Contains(r.logs.String(), wantLog) {
+		t.Fatalf("gateway recall log did not record kept count %q:\n%s", wantLog, r.logs.String())
 	}
 }
 

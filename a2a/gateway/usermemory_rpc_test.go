@@ -1,9 +1,11 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -816,4 +818,325 @@ func TestUserMemoryRPC_ScopeAndAuthorizationRefusals(t *testing.T) {
 			t.Fatalf("scheduled RPC = %+v, want %q", schedAns, userMemoryRPCErrNotHumanTurn)
 		}
 	})
+
+	t.Run("one-shot session turn on fixed-route install (SessionRouted false) can call memory RPC", func(t *testing.T) {
+		t.Parallel()
+		r, _, _ := startMemorySessionRig(t, true, nil)
+		rec := &SessionRecord{
+			Key:           "discord:dm-oneshot",
+			ContextID:     "ctx-oneshot",
+			Kind:          sessionKindDM,
+			Profile:       sessionProfile,
+			SessionRouted: false,
+			BusSession:    "chat-oneshot-1",
+			Addressee:     "chat-oneshot-1",
+			PodName:       "chat-oneshot-1",
+		}
+		if err := r.g.reg.Put(context.Background(), rec); err != nil {
+			t.Fatal(err)
+		}
+		ts := taskStart{
+			Text:      "remember my preferred region is us-central1",
+			MessageID: "m-oneshot-1",
+			Principal: "test:bnaylor",
+			Requester: TaskRequester{Backend: discordBackend, Subject: requesterSubject(r.g.ps, discordBackend, "1001")},
+			Authority: BuildAuthority(r.g.ps, func(string) string { return "" }, "test:bnaylor", discordBackend, "1001", "principal-map", rec.Key, sessionKindDM, nil, true),
+		}
+		taskID, ok := r.g.startTaskWith(context.Background(), rec, ts)
+		if !ok {
+			t.Fatal("one-shot startTaskWith failed")
+		}
+		ans := sendUserMemoryAskNATS(t, r.url, rec.BusSession, lib.UserMemoryAsk{
+			Op:   lib.UserMemoryOpRemember,
+			Task: taskID,
+			Text: "preferred region is us-central1",
+		})
+		if !ans.OK || ans.Note == nil {
+			t.Fatalf("one-shot remember = %+v, want OK", ans)
+		}
+	})
+
+	t.Run("heavily JSON-escaped list_memories answer trims cleanly under 64 KiB", func(t *testing.T) {
+		t.Parallel()
+		r, _, _ := startMemorySessionRig(t, true, nil)
+		// Each note is 2000 '<' characters, which JSON-escapes to 12,000 bytes
+		// ("\u003c"); 8 notes = 16,000 raw bytes (under UserMemoryMaxTotalBytes)
+		// but ~96,000 JSON bytes (over UserMemoryAnswerMaxBytes = 64 KiB).
+		escapedText := strings.Repeat("<", lib.UserMemoryMaxEntryBytes)
+		notes := make([]usermemory.Note, 8)
+		for i := range notes {
+			notes[i] = usermemory.Note{
+				ID:    fmt.Sprintf("n-esc-%d", i),
+				Scope: usermemory.NoteScopePersonal,
+				Text:  escapedText,
+			}
+		}
+		r.g.userMemoryStore = &fakeUserMemoryStore{
+			listScopedFn: func(context.Context, usermemory.Scope, usermemory.NoteScope) ([]usermemory.Note, error) {
+				return notes, nil
+			},
+		}
+		r.adapter.inbox <- InboundMessage{
+			Conversation: "discord:dm-escaped-rpc",
+			Kind:         sessionKindDM,
+			AuthorID:     "1001",
+			MessageID:    "m-esc-rpc-1",
+			Text:         "list my memories",
+		}
+		rec, _ := waitForSessionTaskReady(t, r, "discord:dm-escaped-rpc")
+		ans := sendUserMemoryAskNATS(t, r.url, rec.BusSession, lib.UserMemoryAsk{
+			Op:   lib.UserMemoryOpList,
+			Task: rec.ActiveTask.TaskID,
+		})
+		if !ans.OK {
+			t.Fatalf("escaped list_memories = %+v, want OK trimmed response", ans)
+		}
+		if len(ans.Entries) == 0 || len(ans.Entries) >= len(notes) {
+			t.Fatalf("escaped list_memories entries = %d, want 1..%d", len(ans.Entries), len(notes)-1)
+		}
+		raw, err := lib.MarshalUserMemoryAnswer(ans)
+		if err != nil || len(raw) > lib.UserMemoryAnswerMaxBytes {
+			t.Fatalf("encoded answer len=%d err=%v, want <= %d", len(raw), err, lib.UserMemoryAnswerMaxBytes)
+		}
+	})
+}
+
+var (
+	_ UserMemoryResetSink = (*InjectAdapter)(nil)
+	_ UserMemoryResetSink = (*sideDoorAdapter)(nil)
+)
+
+func postInjectJSON(t *testing.T, baseURL, path, token, body string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, baseURL+path, bytes.NewBufferString(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, raw
+}
+
+func waitInjectSessionTask(t *testing.T, rig *injectRig, conv string) (*SessionRecord, *lib.Envelope) {
+	t.Helper()
+	var rec *SessionRecord
+	var env *lib.Envelope
+	waitFor(t, "inject session submission for "+conv, func() bool {
+		gotRec, err := rig.g.reg.Get(context.Background(), conv)
+		if err != nil || gotRec == nil || gotRec.ActiveTask == nil || gotRec.BusSession == "" {
+			return false
+		}
+		got := streamEnvelopes(t, rig.url, lib.TaskInSubject(gotRec.BusSession, gotRec.ActiveTask.TaskID))
+		if len(got) == 0 {
+			return false
+		}
+		rec = gotRec
+		env = got[0].env
+		return true
+	})
+	return rec, env
+}
+
+func TestInjectUserMemoryScopeAndReset(t *testing.T) {
+	t.Parallel()
+
+	mapFile := filepath.Join(t.TempDir(), "inject-scope-principal-map")
+	fixture := strings.Join([]string{
+		"inject:devops-bench eval:devops-bench",
+		"inject:eval-user-a eval:eval-user-a",
+		"inject:eval-user-b eval:eval-user-b",
+	}, "\n") + "\n"
+	if err := os.WriteFile(mapFile, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	spawn := &fakeSpawner{}
+	rig := startInjectRigSpawning(t, func(c *Config) {
+		c.DefaultAddressee = RouteSession
+		c.SpawnSessions = true
+		c.MemoryMode = MemoryModeFile
+		c.InjectPrincipalMapPath = mapFile
+		c.CapabilityOptional = true
+	}, spawn)
+	createUserMemoryBucket(t, rig.url)
+
+	// 1. Invalid memoryScope on POST /inject returns 400.
+	for _, bad := range []string{"../escape", "UPPER", "has space", strings.Repeat("a", 49)} {
+		body := fmt.Sprintf(`{"conversation":"bad-scope","author":"devops-bench","text":"hi","memoryScope":%q}`, bad)
+		code, raw := postInjectJSON(t, rig.base, injectPath, injectTestToken, body)
+		if code != http.StatusBadRequest {
+			t.Fatalf("POST /inject bad memoryScope %q -> %d %s, want 400", bad, code, string(raw))
+		}
+	}
+
+	// 2. Remember under devops-bench with memoryScope="mc-run-a".
+	code, raw := postInjectJSON(t, rig.base, injectPath, injectTestToken,
+		`{"conversation":"scope-a-1","author":"devops-bench","text":"remember canary-a","memoryScope":"mc-run-a"}`)
+	if code != http.StatusOK {
+		t.Fatalf("POST /inject scope-a-1 -> %d %s", code, string(raw))
+	}
+	recA1, _ := waitInjectSessionTask(t, rig, "inject:scope-a-1")
+	remA := sendUserMemoryAskNATS(t, rig.url, recA1.BusSession, lib.UserMemoryAsk{
+		Op:   lib.UserMemoryOpRemember,
+		Task: recA1.ActiveTask.TaskID,
+		Text: "preferred cluster is canary-a",
+	})
+	if !remA.OK || remA.Note == nil {
+		t.Fatalf("remember mc-run-a = %+v", remA)
+	}
+
+	// 3. New conversation with SAME author + SAME memoryScope recalls the note.
+	code, raw = postInjectJSON(t, rig.base, injectPath, injectTestToken,
+		`{"conversation":"scope-a-2","author":"devops-bench","text":"which cluster?","memoryScope":"mc-run-a"}`)
+	if code != http.StatusOK {
+		t.Fatalf("POST /inject scope-a-2 -> %d %s", code, string(raw))
+	}
+	_, envA2 := waitInjectSessionTask(t, rig, "inject:scope-a-2")
+	memA2, found, err := lib.ExtractUserMemory(envA2.Payload)
+	if err != nil || !found || len(memA2.Entries) != 1 || memA2.Entries[0].Text != "preferred cluster is canary-a" {
+		t.Fatalf("mc-run-a recall = %+v found=%v err=%v", memA2, found, err)
+	}
+
+	// 4. SAME author with DIFFERENT memoryScope ("mc-run-b") and with NO memoryScope see nothing.
+	for _, tc := range []struct {
+		conv string
+		body string
+	}{
+		{"scope-b-1", `{"conversation":"scope-b-1","author":"devops-bench","text":"which cluster?","memoryScope":"mc-run-b"}`},
+		{"scope-bare-1", `{"conversation":"scope-bare-1","author":"devops-bench","text":"which cluster?"}`},
+	} {
+		code, raw = postInjectJSON(t, rig.base, injectPath, injectTestToken, tc.body)
+		if code != http.StatusOK {
+			t.Fatalf("POST /inject %s -> %d %s", tc.conv, code, string(raw))
+		}
+		_, envOther := waitInjectSessionTask(t, rig, "inject:"+tc.conv)
+		if memOther, ok, err := lib.ExtractUserMemory(envOther.Payload); err != nil || ok || memOther != nil {
+			t.Fatalf("%s leaked mc-run-a note: %+v found=%v err=%v", tc.conv, memOther, ok, err)
+		}
+	}
+
+	// Seed a bare devops-bench note so we can confirm /memory/reset for mc-run-a leaves it intact.
+	recBare, err := rig.g.reg.Get(context.Background(), "inject:scope-bare-1")
+	if err != nil || recBare == nil {
+		t.Fatalf("get bare rec: %v", err)
+	}
+	remBare := sendUserMemoryAskNATS(t, rig.url, recBare.BusSession, lib.UserMemoryAsk{
+		Op:   lib.UserMemoryOpRemember,
+		Task: recBare.ActiveTask.TaskID,
+		Text: "bare note stays",
+	})
+	if !remBare.OK {
+		t.Fatalf("remember bare = %+v", remBare)
+	}
+
+	// 5. Distinct authors under the SAME memoryScope remain isolated from each other.
+	code, raw = postInjectJSON(t, rig.base, injectPath, injectTestToken,
+		`{"conversation":"iso-a","author":"eval-user-a","text":"remember alpha","memoryScope":"mc-same"}`)
+	if code != http.StatusOK {
+		t.Fatalf("POST /inject iso-a -> %d %s", code, string(raw))
+	}
+	recIsoA, _ := waitInjectSessionTask(t, rig, "inject:iso-a")
+	if rem := sendUserMemoryAskNATS(t, rig.url, recIsoA.BusSession, lib.UserMemoryAsk{
+		Op: lib.UserMemoryOpRemember, Task: recIsoA.ActiveTask.TaskID, Text: "alpha-only secret",
+	}); !rem.OK {
+		t.Fatalf("remember iso-a = %+v", rem)
+	}
+	code, raw = postInjectJSON(t, rig.base, injectPath, injectTestToken,
+		`{"conversation":"iso-b","author":"eval-user-b","text":"what cluster?","memoryScope":"mc-same"}`)
+	if code != http.StatusOK {
+		t.Fatalf("POST /inject iso-b -> %d %s", code, string(raw))
+	}
+	_, envIsoB := waitInjectSessionTask(t, rig, "inject:iso-b")
+	if memB, ok, err := lib.ExtractUserMemory(envIsoB.Payload); err != nil || ok || memB != nil {
+		t.Fatalf("eval-user-b leaked eval-user-a note under shared memoryScope: %+v found=%v err=%v", memB, ok, err)
+	}
+
+	// 6. POST /memory/reset auth & validation.
+	if code, _ := postInjectJSON(t, rig.base, memoryResetPath, "", `{"author":"devops-bench","memoryScope":"mc-run-a"}`); code != http.StatusUnauthorized {
+		t.Fatalf("POST /memory/reset without token -> %d, want 401", code)
+	}
+	getReq, _ := http.NewRequest(http.MethodGet, rig.base+memoryResetPath, nil)
+	getReq.Header.Set("Authorization", "Bearer "+injectTestToken)
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /memory/reset -> %d, want 405", getResp.StatusCode)
+	}
+	for _, badBody := range []string{
+		`{}`,
+		`{"author":"unmapped"}`,
+		`{"author":"devops-bench","memoryScope":"BAD"}`,
+		`{"author":"devops-bench","unknown":1}`,
+		`{"author":"devops-bench"} trailing`,
+	} {
+		if code, raw := postInjectJSON(t, rig.base, memoryResetPath, injectTestToken, badBody); code != http.StatusBadRequest {
+			t.Fatalf("POST /memory/reset %s -> %d %s, want 400", badBody, code, string(raw))
+		}
+	}
+
+	// 7. POST /memory/reset clears mc-run-a and leaves bare devops-bench intact.
+	code, raw = postInjectJSON(t, rig.base, memoryResetPath, injectTestToken,
+		`{"author":"devops-bench","memoryScope":"mc-run-a"}`)
+	if code != http.StatusOK {
+		t.Fatalf("POST /memory/reset mc-run-a -> %d %s, want 200", code, string(raw))
+	}
+	var resetResp injectMemoryResetResponse
+	if err := json.Unmarshal(raw, &resetResp); err != nil || !resetResp.OK || resetResp.Deleted != 1 {
+		t.Fatalf("POST /memory/reset body = %s (parsed %+v, err=%v), want ok=true deleted=1", string(raw), resetResp, err)
+	}
+
+	// Re-checking mc-run-a recalls nothing.
+	code, raw = postInjectJSON(t, rig.base, injectPath, injectTestToken,
+		`{"conversation":"scope-a-3","author":"devops-bench","text":"which cluster?","memoryScope":"mc-run-a"}`)
+	if code != http.StatusOK {
+		t.Fatalf("POST /inject scope-a-3 -> %d %s", code, string(raw))
+	}
+	_, envA3 := waitInjectSessionTask(t, rig, "inject:scope-a-3")
+	if memA3, ok, err := lib.ExtractUserMemory(envA3.Payload); err != nil || ok || memA3 != nil {
+		t.Fatalf("mc-run-a after reset still recalled: %+v found=%v err=%v", memA3, ok, err)
+	}
+
+	// Bare devops-bench still recalls its untouched note.
+	code, raw = postInjectJSON(t, rig.base, injectPath, injectTestToken,
+		`{"conversation":"scope-bare-2","author":"devops-bench","text":"bare?"}`)
+	if code != http.StatusOK {
+		t.Fatalf("POST /inject scope-bare-2 -> %d %s", code, string(raw))
+	}
+	_, envBare2 := waitInjectSessionTask(t, rig, "inject:scope-bare-2")
+	memBare2, ok, err := lib.ExtractUserMemory(envBare2.Payload)
+	if err != nil || !ok || len(memBare2.Entries) != 1 || memBare2.Entries[0].Text != "bare note stays" {
+		t.Fatalf("bare devops-bench after mc-run-a reset = %+v found=%v err=%v", memBare2, ok, err)
+	}
+
+	// 8. POST /memory/reset when MemoryModeOff returns 200 ok=true deleted=0.
+	rigOff := startInjectRigSpawning(t, func(c *Config) {
+		c.DefaultAddressee = RouteSession
+		c.SpawnSessions = true
+		c.MemoryMode = MemoryModeOff
+		c.InjectPrincipalMapPath = mapFile
+		c.CapabilityOptional = true
+	}, &fakeSpawner{})
+	code, raw = postInjectJSON(t, rigOff.base, memoryResetPath, injectTestToken,
+		`{"author":"devops-bench","memoryScope":"mc-off"}`)
+	if code != http.StatusOK {
+		t.Fatalf("POST /memory/reset memory off -> %d %s, want 200", code, string(raw))
+	}
+	var offResp injectMemoryResetResponse
+	if err := json.Unmarshal(raw, &offResp); err != nil || !offResp.OK || offResp.Deleted != 0 {
+		t.Fatalf("POST /memory/reset off body = %s, want ok=true deleted=0", string(raw))
+	}
 }

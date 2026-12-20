@@ -78,6 +78,10 @@ type InboundMessage struct {
 	// Run). Empty means the gateway's own configured backend, which is only
 	// the case for a hand-built single-adapter gateway with no mux.
 	Backend string
+	// MemoryScope is an optional eval-only key suffix set exclusively by the
+	// armed inject door (POST /inject memoryScope) to isolate concurrent or
+	// repeated multi-conversation eval runs under a shared eval author.
+	MemoryScope string
 
 	// Profile, when set, addresses this turn to an AgentProfile, with
 	// Parameters its task parameters (the target cluster's project, location
@@ -738,6 +742,17 @@ type ConversationProbe func(ctx context.Context, conversation, taskID string) (C
 // not implement it is never offered one.
 type ProbeSink interface {
 	SetProbe(ConversationProbe)
+}
+
+// UserMemoryResetter clears personal conversational memories for a mapped eval
+// author (optionally scoped by memoryScope) on the dev/eval-only inject door,
+// returning how many notes were removed.
+type UserMemoryResetter func(ctx context.Context, author, memoryScope string) (int, error)
+
+// UserMemoryResetSink is the optional extension the inject door implements to
+// receive the gateway's UserMemoryResetter.
+type UserMemoryResetSink interface {
+	SetUserMemoryResetter(UserMemoryResetter)
 }
 
 // TaskLocator answers which door conversation's record lists a task, or ""

@@ -603,6 +603,9 @@ class _InjectFollowUp:
     parameters: tuple[tuple[str, str], ...] = ()
     intent: str = ""
     offer_id: str = ""
+    # Per-invocation memory isolation scope carried from the opening turn to
+    # the second conversation in a [bench:multi-conversation] run.
+    memory_scope: str = ""
 # The three budgets both transports share, named here rather than spelled at
 # each _numeric_env call: one default per knob, or the two doors disagree
 # about how long a case may take.
@@ -7387,6 +7390,8 @@ class KubeAgentsHarness(AgentHarness):
         opening: AgentResult,
         exchange: inject.Exchange,
         replay: multi_conversation.Replay,
+        *,
+        memory_scope: str = "",
     ) -> AgentResult:
         """Send ``replay.reply`` in a distinct conversation after ``opening`` completes."""
         if exchange.fold.terminal != inject.STATE_COMPLETED:
@@ -7410,6 +7415,7 @@ class KubeAgentsHarness(AgentHarness):
                 repetition=str(opening.metadata.get("repetition") or ""),
                 suffix=multi_conversation.REPLY_SUFFIX,
                 opening=True,
+                memory_scope=memory_scope,
             ),
         )
         if reply.metadata.get("infra_failure") is not None:
@@ -7889,6 +7895,17 @@ class KubeAgentsHarness(AgentHarness):
             addressed["intent"] = follow_up.intent
         if follow_up is not None and follow_up.offer_id:
             addressed["offer_id"] = follow_up.offer_id
+        memory_scope = (
+            follow_up.memory_scope
+            if follow_up is not None
+            else (
+                f"{inject.MEMORY_SCOPE_PREFIX}{uuid.uuid4().hex[:inject.MEMORY_SCOPE_HEX_LEN]}"
+                if multi is not None
+                else ""
+            )
+        )
+        if memory_scope:
+            addressed["memory_scope"] = memory_scope
         task = inject.InjectTask(
             base_url=base_url,
             conversation=conversation,
@@ -8032,116 +8049,132 @@ class KubeAgentsHarness(AgentHarness):
         # still the conversation's opening turn.
         opening_turn = follow_up is None or follow_up.opening
         try:
-            # A follow-up is a status turn's kind of exchange: a door that
-            # absorbs it as a steer answers no-task, which the caller retries.
-            exchange = _exchange(task, timeout, opening=opening_turn, on_poll=_stop_on_poll)
-            opening_ended = time.monotonic()
-        except inject.BudgetBelowFloor as exc:
-            # Configuration, refused before the POST: the same class as a
-            # non-numeric budget, and nothing ran.
-            return AgentResult.errored(f"AGENT_INJECT_TIMEOUT: {exc}")
-        except inject.InjectUnavailable as exc:
-            return _with_context(
-                _infra_failure(f"the inject exchange on {conversation} failed: {exc}{_abandon(task, exc)}"),
-                _last_context_id(task),
-            )
-        except _TransportError as exc:
-            return _with_context(_infra_failure(f"{exc}{_abandon(task, exc)}"), _last_context_id(task))
-        identity["inject_only"] = task.inject_only
-        identity["backend"] = task.backend
-
-        timed_out, stop_pending = _bound_stray(task, exchange)
-
-        infrastructure = _inject_infrastructure(
-            task, exchange, timeout, timed_out, stop_pending, stopped_in_chain=bool(chain_sent and chain_sent[0][0])
-        )
-        if infrastructure is not None:
-            # The planted-report run cleans up by the conversation's session,
-            # which a fresh infrastructure result would otherwise drop.
-            return _with_context(
-                infrastructure, (exchange.probe.context_id if exchange.probe else "") or _last_context_id(task)
-            )
-
-        opening_took = opening_ended - opening_accepted[0] if opening_accepted else None
-        if (
-            opening_turn
-            and opening_took is not None
-            and opening_took < timeout
-            and exchange.outcome == inject.OUTCOME_TERMINAL
-            and exchange.fold.terminal == inject.STATE_COMPLETED
-        ):
-            # The opening task completed and the relay posted it: timed from
-            # the door accepting the POST to the read that saw the terminal,
-            # any wait in the bridge's queue and the poll pause included.
-            # Nothing else is timed, as only a turn that answered is on the
-            # api path: not a failed or canceled terminal, not one read only
-            # off the stream (its settle wait for the relay would pad the
-            # time), not one the deadline read found (the time is the
-            # budget), and nothing the paths above classified as
-            # infrastructure.
-            _write_turn_timing(opening_took)
-        result = _graded_inject_result(task, exchange, identity, timeout, timed_out, stop_pending)
-        if opening_turn:
-            self._note_opening_return(result, opening_ended)
-
-        if stop is not None:
-            def _sent_mid_turn() -> tuple[bool, str]:
-                """What the mid-turn stop said, sent from the opening exchange's polls."""
-                if not mid_turn_sent:
-                    return False, "the opening turn ended before the stop could land while it ran"
-                sent, detail, unreachable = mid_turn_sent[0]
-                if unreachable is not None:
-                    raise unreachable
-                return sent, detail
-
-            def _sent_in_chain() -> tuple[bool, str]:
-                """What the stop said, sent while the session's chain ran."""
-                sent, detail, unreachable = chain_sent[0]
-                if unreachable is not None:
-                    raise unreachable
-                return sent, detail
-
-            if stop.mid_turn_after is not None:
-                send = _sent_mid_turn
-            elif chain_sent:
-                send = _sent_in_chain
-            else:
-                send = _send_stop
-            context_id = exchange.probe.context_id if exchange.probe else ""
             try:
-                self._stop_after_first_card(
-                    result,
-                    board.api_session_id(context_id) if context_id else "",
-                    stop,
-                    send_stop=send,
-                    poll_interval=poll_interval,
+                # A follow-up is a status turn's kind of exchange: a door that
+                # absorbs it as a steer answers no-task, which the caller retries.
+                exchange = _exchange(task, timeout, opening=opening_turn, on_poll=_stop_on_poll)
+                opening_ended = time.monotonic()
+            except inject.BudgetBelowFloor as exc:
+                # Configuration, refused before the POST: the same class as a
+                # non-numeric budget, and nothing ran.
+                return AgentResult.errored(f"AGENT_INJECT_TIMEOUT: {exc}")
+            except inject.InjectUnavailable as exc:
+                return _with_context(
+                    _infra_failure(f"the inject exchange on {conversation} failed: {exc}{_abandon(task, exc)}"),
+                    _last_context_id(task),
                 )
             except _TransportError as exc:
-                return _infra_failure(str(exc))
-            return result
+                return _with_context(_infra_failure(f"{exc}{_abandon(task, exc)}"), _last_context_id(task))
+            identity["inject_only"] = task.inject_only
+            identity["backend"] = task.backend
 
-        if follow_up is not None:
-            if exchange.outcome == inject.OUTCOME_NOT_ACCEPTED:
-                result.metadata["refusal"] = task.refusal
-                result.errors.append(
-                    f"{task.refusal_text}, on {exchange.conversation}: {task.note}"
-                )
-            return result
+            timed_out, stop_pending = _bound_stray(task, exchange)
 
-        if target is not None and target.confirm_offer:
-            return self._confirm_live_offer(result, exchange, task, target)
-        if pushed is not None:
-            return self._reply_under_pushed_report(
-                result,
-                exchange,
-                pushed,
-                delegation_timeout=delegation_timeout,
-                poll_interval=poll_interval,
+            infrastructure = _inject_infrastructure(
+                task, exchange, timeout, timed_out, stop_pending, stopped_in_chain=bool(chain_sent and chain_sent[0][0])
             )
-        if idle is not None:
-            return self._reply_after_idle(result, exchange, idle)
-        if multi is not None:
-            return self._reply_in_new_conversation(result, exchange, multi)
+            if infrastructure is not None:
+                # The planted-report run cleans up by the conversation's session,
+                # which a fresh infrastructure result would otherwise drop.
+                return _with_context(
+                    infrastructure, (exchange.probe.context_id if exchange.probe else "") or _last_context_id(task)
+                )
+
+            opening_took = opening_ended - opening_accepted[0] if opening_accepted else None
+            if (
+                opening_turn
+                and opening_took is not None
+                and opening_took < timeout
+                and exchange.outcome == inject.OUTCOME_TERMINAL
+                and exchange.fold.terminal == inject.STATE_COMPLETED
+            ):
+                # The opening task completed and the relay posted it: timed from
+                # the door accepting the POST to the read that saw the terminal,
+                # any wait in the bridge's queue and the poll pause included.
+                # Nothing else is timed, as only a turn that answered is on the
+                # api path: not a failed or canceled terminal, not one read only
+                # off the stream (its settle wait for the relay would pad the
+                # time), not one the deadline read found (the time is the
+                # budget), and nothing the paths above classified as
+                # infrastructure.
+                _write_turn_timing(opening_took)
+            result = _graded_inject_result(task, exchange, identity, timeout, timed_out, stop_pending)
+            if opening_turn:
+                self._note_opening_return(result, opening_ended)
+
+            if stop is not None:
+                def _sent_mid_turn() -> tuple[bool, str]:
+                    """What the mid-turn stop said, sent from the opening exchange's polls."""
+                    if not mid_turn_sent:
+                        return False, "the opening turn ended before the stop could land while it ran"
+                    sent, detail, unreachable = mid_turn_sent[0]
+                    if unreachable is not None:
+                        raise unreachable
+                    return sent, detail
+
+                def _sent_in_chain() -> tuple[bool, str]:
+                    """What the stop said, sent while the session's chain ran."""
+                    sent, detail, unreachable = chain_sent[0]
+                    if unreachable is not None:
+                        raise unreachable
+                    return sent, detail
+
+                if stop.mid_turn_after is not None:
+                    send = _sent_mid_turn
+                elif chain_sent:
+                    send = _sent_in_chain
+                else:
+                    send = _send_stop
+                context_id = exchange.probe.context_id if exchange.probe else ""
+                try:
+                    self._stop_after_first_card(
+                        result,
+                        board.api_session_id(context_id) if context_id else "",
+                        stop,
+                        send_stop=send,
+                        poll_interval=poll_interval,
+                    )
+                except _TransportError as exc:
+                    return _infra_failure(str(exc))
+                return result
+
+            if follow_up is not None:
+                if exchange.outcome == inject.OUTCOME_NOT_ACCEPTED:
+                    result.metadata["refusal"] = task.refusal
+                    result.errors.append(
+                        f"{task.refusal_text}, on {exchange.conversation}: {task.note}"
+                    )
+                return result
+
+            if target is not None and target.confirm_offer:
+                return self._confirm_live_offer(result, exchange, task, target)
+            if pushed is not None:
+                return self._reply_under_pushed_report(
+                    result,
+                    exchange,
+                    pushed,
+                    delegation_timeout=delegation_timeout,
+                    poll_interval=poll_interval,
+                )
+            if idle is not None:
+                return self._reply_after_idle(result, exchange, idle)
+            if multi is not None:
+                return self._reply_in_new_conversation(
+                    result, exchange, multi, memory_scope=memory_scope
+                )
+        finally:
+            if multi is not None and memory_scope:
+                try:
+                    inject.reset_inject_memory(
+                        base_url, token, author=author, memory_scope=memory_scope
+                    )
+                except Exception as exc:  # noqa: BLE001 - best-effort eval cleanup
+                    _log.warning(
+                        "inject: memory reset for author=%s scope=%s failed: %s",
+                        author,
+                        memory_scope,
+                        exc,
+                    )
 
         if delegation_timeout > 0:
             # The seam for delegated work, and it is the case runner's rather

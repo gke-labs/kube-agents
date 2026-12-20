@@ -27,14 +27,18 @@ type fakeHindsightDoc struct {
 }
 
 type fakeHindsightServer struct {
-	mu              sync.Mutex
-	bankExists      bool
-	bankMission     string
-	retainDefault   string
-	strategies      map[string]any
-	docs            map[string]fakeHindsightDoc
-	httpRequests    int
-	extraRecallHits []memory.HindsightRecallResult
+	mu                       sync.Mutex
+	bankExists               bool
+	bankMission              string
+	retainDefault            string
+	strategies               map[string]any
+	docs                     map[string]fakeHindsightDoc
+	httpRequests             int
+	patchCount               int
+	extraRecallHits          []memory.HindsightRecallResult
+	failMemoriesNotFoundOnce bool
+	blockGetConfig           chan struct{}
+	getConfigStarted         chan struct{}
 }
 
 func newFakeHindsightServer(t *testing.T) (*fakeHindsightServer, *memory.HindsightClient) {
@@ -72,6 +76,24 @@ func (f *fakeHindsightServer) serveHTTP(w http.ResponseWriter, r *http.Request) 
 		return
 
 	case r.Method == http.MethodGet && sub == "/config":
+		if f.blockGetConfig != nil {
+			started := f.getConfigStarted
+			unblock := f.blockGetConfig
+			f.mu.Unlock()
+			if started != nil {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-unblock:
+			case <-r.Context().Done():
+				f.mu.Lock()
+				return
+			}
+			f.mu.Lock()
+		}
 		if !f.bankExists {
 			http.Error(w, "bank not found", http.StatusNotFound)
 			return
@@ -99,10 +121,17 @@ func (f *fakeHindsightServer) serveHTTP(w http.ResponseWriter, r *http.Request) 
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.strategies = body.Updates.RetainStrategies
 		f.retainDefault = body.Updates.RetainDefaultStrategy
+		f.patchCount++
 		_, _ = w.Write([]byte(`{}`))
 		return
 
 	case r.Method == http.MethodPost && sub == "/memories":
+		if f.failMemoriesNotFoundOnce {
+			f.failMemoriesNotFoundOnce = false
+			f.bankExists = false
+			http.Error(w, "bank not found", http.StatusNotFound)
+			return
+		}
 		var body struct {
 			Items []struct {
 				Content    string            `json:"content"`
@@ -511,5 +540,93 @@ func TestHindsightStoreProvisionsBankAndDropsForeignRecallHits(t *testing.T) {
 	// Nil store/client fails closed with ErrNilHindsightClient.
 	if _, err := NewHindsightStore(nil).List(ctx, alice); !errors.Is(err, ErrNilHindsightClient) {
 		t.Fatalf("nil client List = %v, want ErrNilHindsightClient", err)
+	}
+}
+
+func TestHindsightStoreRecoversBank404AndVerifiesChunksMode(t *testing.T) {
+	fake, client := newFakeHindsightServer(t)
+	store := NewHindsightStore(client)
+	ctx := context.Background()
+	alice := attributedScope("eval:eval-user-a")
+
+	// Pre-populate bank with a checkpoint strategy that is missing retain_extraction_mode=chunks.
+	fake.mu.Lock()
+	fake.bankExists = true
+	fake.retainDefault = hindsightStrategyPersonal
+	fake.strategies = map[string]any{
+		hindsightStrategyPersonal:   map[string]any{"retain_mission": "m"},
+		hindsightStrategyShared:     map[string]any{"retain_mission": "m"},
+		hindsightStrategyCheckpoint: map[string]any{},
+	}
+	fake.mu.Unlock()
+
+	if _, err := store.Remember(ctx, alice, NoteScopePersonal, "first note"); err != nil {
+		t.Fatalf("Remember with incomplete checkpoint strategy: %v", err)
+	}
+	fake.mu.Lock()
+	patches := fake.patchCount
+	cpMap, _ := fake.strategies[hindsightStrategyCheckpoint].(map[string]any)
+	fake.mu.Unlock()
+	if patches != 1 || cpMap["retain_extraction_mode"] != hindsightExtractionModeChunks {
+		t.Fatalf("expected /config patch adding chunks mode: patches=%d checkpoint=%+v", patches, cpMap)
+	}
+
+	// Simulate bank deleted externally before ListDocumentsTagged (404).
+	fake.mu.Lock()
+	fake.bankExists = false
+	fake.docs = map[string]fakeHindsightDoc{}
+	fake.mu.Unlock()
+	if _, err := store.Remember(ctx, alice, NoteScopePersonal, "after list 404"); err != nil {
+		t.Fatalf("Remember after list 404: %v", err)
+	}
+	fake.mu.Lock()
+	if !fake.bankExists || fake.patchCount != 2 {
+		t.Fatalf("expected re-provisioning after list 404: exists=%v patches=%d", fake.bankExists, fake.patchCount)
+	}
+	// Simulate bank deleted between ListDocumentsTagged and RetainItems (404 on POST /memories).
+	fake.failMemoriesNotFoundOnce = true
+	fake.mu.Unlock()
+	if _, err := store.Remember(ctx, alice, NoteScopePersonal, "after retain 404"); err != nil {
+		t.Fatalf("Remember after retain 404: %v", err)
+	}
+	fake.mu.Lock()
+	if !fake.bankExists || fake.patchCount != 3 {
+		t.Fatalf("expected re-provisioning after retain 404: exists=%v patches=%d", fake.bankExists, fake.patchCount)
+	}
+	fake.mu.Unlock()
+}
+
+func TestHindsightStoreEnsureBankWaiterRespectsContextCancel(t *testing.T) {
+	fake, client := newFakeHindsightServer(t)
+	fake.blockGetConfig = make(chan struct{})
+	fake.getConfigStarted = make(chan struct{}, 1)
+	store := NewHindsightStore(client)
+	alice := attributedScope("eval:eval-user-a")
+
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := store.Remember(context.Background(), alice, NoteScopePersonal, "leader note")
+		leaderDone <- err
+	}()
+	select {
+	case <-fake.getConfigStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("leader did not reach GET /config")
+	}
+
+	waiterCtx, cancelWaiter := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelWaiter()
+	start := time.Now()
+	_, err := store.Remember(waiterCtx, alice, NoteScopePersonal, "waiter note")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiter error = %v, want DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("waiter blocked past its context deadline: %v", elapsed)
+	}
+
+	close(fake.blockGetConfig)
+	if err := <-leaderDone; err != nil {
+		t.Fatalf("leader failed after unblock: %v", err)
 	}
 }

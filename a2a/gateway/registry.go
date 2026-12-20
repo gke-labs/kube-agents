@@ -587,6 +587,10 @@ type TaskRef struct {
 	// A2A_INJECT_PRINCIPAL_MAP so in-turn user-memory RPCs classify its scope
 	// identically to pre-turn recall without storing plaintext principals.
 	InjectEvalAttributed bool `json:"injectEvalAttributed,omitempty"`
+	// InjectMemoryPrincipal, when set beside InjectEvalAttributed, holds the
+	// HMAC'd scoped eval principal (g.ps.Hash(rawPrincipal + ":" + memoryScope))
+	// so in-turn RPCs hit the same isolated user-memory bucket as pre-turn recall.
+	InjectMemoryPrincipal string `json:"injectMemoryPrincipal,omitempty"`
 	// InteractiveBelow marks a task minted below a turn whose grant carries
 	// the interactive claim, and InteractiveOwner is that turn's requester:
 	// the one person who may steer it (steerTask). Both are copied down the

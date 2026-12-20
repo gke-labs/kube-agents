@@ -40,7 +40,7 @@ const (
 	userMemoryRPCErrTurnEnded      = "the turn has ended"
 	userMemoryRPCErrNotHumanTurn   = "conversational memory tools are unavailable for delegated, wake, profile, or scheduled turns"
 	userMemoryRPCErrNoRequester    = "the turn has no verified requester"
-	userMemoryRPCErrPersonalGroup  = "personal memory is unavailable in a shared group conversation; pass scope=\"shared\" for team-wide notes"
+	userMemoryRPCErrPersonalGroup  = "personal memory is unavailable in a shared conversation; tell the user nothing was saved and that personal facts can be saved in a direct message (do not save personal facts to shared memory or mention internal scope names)"
 	userMemoryRPCErrPersonalUnattr = "personal memory is unavailable because the speaker cannot be attributed to a single verified person"
 	userMemoryRPCErrSharedUnavail  = "shared memory is unavailable for this turn"
 	userMemoryRPCErrForgetAllScope = "forget_all clears only your personal memories; use forget with a specific note id to remove a shared note"
@@ -139,9 +139,18 @@ func (g *Gateway) startUserMemoryAsks(ctx context.Context) {
 				go func(m *nats.Msg) {
 					defer inFlight.release(pod)
 					ans := g.handleUserMemoryAsk(ctx, pod, m.Data)
+					if ctx.Err() != nil {
+						return
+					}
 					data, err := lib.MarshalUserMemoryAnswer(ans)
 					if err != nil {
 						g.log.Warn("user memory answer not encodable", userMemoryRPCLogPod, pod, "err", err)
+						data, err = lib.MarshalUserMemoryAnswer(lib.UserMemoryAnswer{Error: userMemoryRPCErrStoreFailed})
+						if err != nil {
+							return
+						}
+					}
+					if ctx.Err() != nil {
 						return
 					}
 					if err := m.Respond(data); err != nil {
@@ -218,9 +227,13 @@ func (g *Gateway) userMemoryTurnFromTaskRef(rec *SessionRecord, ref TaskRef, aut
 		g.cfg.InjectListen != "" &&
 		g.injectPM != nil &&
 		ref.InjectEvalAttributed
+	principal := auth.Requester.Principal
+	if allowInject && ref.InjectMemoryPrincipal != "" {
+		principal = ref.InjectMemoryPrincipal
+	}
 	return usermemory.Turn{
 		Kind:                       usermemory.TurnHuman,
-		Principal:                  auth.Requester.Principal,
+		Principal:                  principal,
 		Backend:                    auth.Requester.Backend,
 		VerifiedBy:                 auth.Requester.VerifiedBy,
 		Conversation:               auth.Audience.Conversation,
@@ -256,7 +269,7 @@ func (g *Gateway) resolveUserMemoryRPCTask(ctx context.Context, pod, taskID stri
 	}); err != nil {
 		return usermemory.Scope{}, "", userMemoryRPCErrTaskRead
 	}
-	if rec == nil || !rec.SessionRouted || !userMemoryPodMatches(rec, pod) {
+	if rec == nil || rec.BusSession == "" || !userMemoryPodMatches(rec, pod) {
 		return usermemory.Scope{}, "", userMemoryRPCErrNotThisPods
 	}
 
@@ -374,6 +387,19 @@ func buildUserMemoryRPCEntries(scope usermemory.Scope, target usermemory.NoteSco
 		}
 		entries = append(entries, entry)
 		totalBytes += len(entry.Text)
+	}
+	return fitUserMemoryRPCEntries(entries)
+}
+
+// fitUserMemoryRPCEntries drops trailing entries if JSON escaping (for example
+// `<`, `>`, `&` expanding to `\u003c`) pushes the serialized answer past
+// lib.UserMemoryAnswerMaxBytes.
+func fitUserMemoryRPCEntries(entries []lib.UserMemoryEntry) []lib.UserMemoryEntry {
+	for len(entries) > 0 {
+		if _, err := lib.MarshalUserMemoryAnswer(lib.UserMemoryAnswer{OK: true, Entries: entries}); err == nil {
+			return entries
+		}
+		entries = entries[:len(entries)-1]
 	}
 	return entries
 }

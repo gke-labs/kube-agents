@@ -46,6 +46,22 @@ func (f *fakeUserMemoryCaller) last() lib.UserMemoryAsk {
 	return f.calls[len(f.calls)-1]
 }
 
+func (f *fakeUserMemoryCaller) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func userMemorySock(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "m.sock")
+}
+
 func userMemoryTemplate(sock string) *persona.MCPServer {
 	return &persona.MCPServer{
 		Name:    UserMemoryMCPServer,
@@ -78,7 +94,7 @@ func mcpRoundTrip(t *testing.T, w io.Writer, r *bufio.Reader, req any) rpcRespon
 
 func TestUserMemoryMCP_InitializeListAndCallAllFourTools(t *testing.T) {
 	t.Parallel()
-	sock := filepath.Join(t.TempDir(), "mem.sock")
+	sock := userMemorySock(t)
 	caller := &fakeUserMemoryCaller{
 		fn: func(_ context.Context, ask lib.UserMemoryAsk) (lib.UserMemoryAnswer, error) {
 			switch ask.Op {
@@ -177,8 +193,8 @@ func TestUserMemoryMCP_InitializeListAndCallAllFourTools(t *testing.T) {
 	}
 
 	txt, isErr := callAndReadText(3, UserMemoryToolRemember, map[string]any{"text": "default cluster is prod-east"})
-	if isErr || !strings.Contains(txt, "n-42") {
-		t.Fatalf("remember = (%q, err=%v), want saved id n-42", txt, isErr)
+	if isErr || txt != "Saved personal memory." || strings.Contains(txt, "n-42") {
+		t.Fatalf("remember = (%q, err=%v), want %q with no internal id", txt, isErr, "Saved personal memory.")
 	}
 	if got := caller.last(); got.Task != "task-bound-99" || got.Op != lib.UserMemoryOpRemember || got.Text != "default cluster is prod-east" {
 		t.Fatalf("remember ask = %+v", got)
@@ -192,6 +208,21 @@ func TestUserMemoryMCP_InitializeListAndCallAllFourTools(t *testing.T) {
 	txt, isErr = callAndReadText(5, UserMemoryToolForget, map[string]any{"id": "n-42"})
 	if isErr || txt != userMemoryMsgForgotOne {
 		t.Fatalf("forget = (%q, err=%v), want %q", txt, isErr, userMemoryMsgForgotOne)
+	}
+
+	// forget_all with unexpected arguments (e.g. scope=shared or id) must be
+	// refused locally and NEVER forward a personal wipe to the gateway!
+	callsBefore := caller.count()
+	txt, isErr = callAndReadText(60, UserMemoryToolForgetAll, map[string]any{"scope": lib.UserMemoryScopeShared})
+	if !isErr || txt != userMemoryErrForgetAllScope {
+		t.Fatalf("forget_all(scope=shared) = (%q, err=%v), want %q", txt, isErr, userMemoryErrForgetAllScope)
+	}
+	txt, isErr = callAndReadText(61, UserMemoryToolForgetAll, map[string]any{"id": "n-42"})
+	if !isErr || txt != userMemoryErrForgetAllArgs {
+		t.Fatalf("forget_all(id=n-42) = (%q, err=%v), want %q", txt, isErr, userMemoryErrForgetAllArgs)
+	}
+	if caller.count() != callsBefore {
+		t.Fatalf("rejected forget_all calls forwarded %d requests to gateway, want 0", caller.count()-callsBefore)
 	}
 
 	txt, isErr = callAndReadText(6, UserMemoryToolForgetAll, map[string]any{})
@@ -250,9 +281,13 @@ func TestUserMemoryMCP_ValidationAndMissingSocket(t *testing.T) {
 		{"empty text", UserMemoryToolRemember, map[string]any{"text": "   "}, userMemoryErrTextRequired},
 		{"too long text", UserMemoryToolRemember, map[string]any{"text": strings.Repeat("a", lib.UserMemoryMaxEntryBytes+1)}, userMemoryErrTextTooLong},
 		{"bad scope", UserMemoryToolRemember, map[string]any{"text": "ok", "scope": "global"}, userMemoryErrInvalidScope},
+		{"unknown arg on remember", UserMemoryToolRemember, map[string]any{"text": "ok", "user_id": "victim"}, userMemoryErrBadArgs},
 		{"empty id", UserMemoryToolForget, map[string]any{"id": ""}, userMemoryErrIDRequired},
+		{"too long id", UserMemoryToolForget, map[string]any{"id": strings.Repeat("q", lib.UserMemoryForgetQueryMaxBytes+1)}, userMemoryErrIDTooLong},
+		{"forget_all shared scope", UserMemoryToolForgetAll, map[string]any{"scope": lib.UserMemoryScopeShared}, userMemoryErrForgetAllScope},
+		{"forget_all extra arg", UserMemoryToolForgetAll, map[string]any{"foo": "bar"}, userMemoryErrForgetAllArgs},
 		{"unknown tool", "delete_database", map[string]any{}, userMemoryErrUnknownTool},
-		{"missing socket", UserMemoryToolList, map[string]any{}, userMemoryErrChannelUnavail},
+		{"missing socket", UserMemoryToolList, map[string]any{}, userMemoryMsgUnavailable},
 	}
 	for i, tc := range cases {
 		resp := mcpRoundTrip(t, inW, reader, map[string]any{
@@ -268,6 +303,9 @@ func TestUserMemoryMCP_ValidationAndMissingSocket(t *testing.T) {
 		text, _ := first["text"].(string)
 		if !isErr || !strings.Contains(text, tc.wantSub) {
 			t.Errorf("%s: got (%q, err=%v), want err containing %q", tc.name, text, isErr, tc.wantSub)
+		}
+		if strings.Contains(text, absent) {
+			t.Errorf("%s: tool error leaked internal socket path %q: %q", tc.name, absent, text)
 		}
 	}
 }
@@ -369,7 +407,7 @@ func TestUserMemoryMCP_AdapterTurnGatingAcrossReusedTurns(t *testing.T) {
 	c := testClient(t, url)
 	const session = "chat-otter-memturn"
 	dir := t.TempDir()
-	memSock := filepath.Join(t.TempDir(), "mem.sock")
+	memSock := userMemorySock(t)
 	const memPromptMarker = "USER-MEMORY-PROMPT-MARKER"
 
 	enabledPart, err := lib.UserMemoryEnabledPart(lib.UserMemoryEnabled{State: lib.UserMemoryStateAttributed})

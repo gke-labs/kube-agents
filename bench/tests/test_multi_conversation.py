@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import http.server
+import json
+import os
+import threading
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 import sys
+from unittest import mock
 
 _BENCH_ROOT = Path(__file__).resolve().parents[1]
 if str(_BENCH_ROOT) not in sys.path:
@@ -179,12 +184,133 @@ class ReplyInNewConversationTest(unittest.TestCase):
             self._opening(),
             self._exchange(),
             multi_conversation.Replay(opening="a", reply="b"),
+            memory_scope="mc-0123456789ab",
         )
         fu = seen["follow_up"]
         self.assertEqual(fu.conversation, "inject:run/case/1-conv2")  # type: ignore[union-attr]
+        self.assertEqual(fu.memory_scope, "mc-0123456789ab")  # type: ignore[union-attr]
         self.assertTrue(fu.opening)  # type: ignore[union-attr]
         self.assertEqual(res.output, "prod-obsidian-419")
         self.assertTrue(any(e.get("name") == multi_conversation.ENTRY_NAME for e in res.trajectory))
+
+
+class MultiConversationMemoryScopeAndResetTest(unittest.TestCase):
+    def _run_multi(self, *, opening_terminal: str = inject_transport.STATE_COMPLETED) -> tuple[
+        AgentResult, list[dict[str, object]], list[dict[str, object]]
+    ]:
+        inject_posts: list[dict[str, object]] = []
+        reset_posts: list[dict[str, object]] = []
+        tasks_by_conv: dict[str, str] = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def _send(self, code: int, obj: dict[str, object]) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == inject_transport.INJECT_PATH:
+                    inject_posts.append(body)
+                    task_id = f"task-{len(inject_posts)}"
+                    conv = str(body["conversation"])
+                    prefixed = conv if conv.startswith("inject:") else "inject:" + conv
+                    tasks_by_conv[prefixed] = task_id
+                    self._send(200, {"conversation": prefixed, "taskId": task_id, "firstEventGraceSeconds": 10})
+                    return
+                if self.path == inject_transport.MEMORY_RESET_PATH:
+                    reset_posts.append(body)
+                    self._send(200, {"ok": True, "deleted": 1})
+                    return
+                self._send(404, {"error": "not found"})
+
+            def do_GET(self) -> None:  # noqa: N802
+                if not self.path.startswith(inject_transport.CONVERSATIONS_PATH):
+                    self._send(404, {"error": "not found"})
+                    return
+                path_part, _, query = self.path.partition("?")
+                conv = path_part[len(inject_transport.CONVERSATIONS_PATH):]
+                from urllib.parse import parse_qs, unquote
+
+                conv = unquote(conv)
+                params = parse_qs(query)
+                task_id = (params.get("task") or [""])[0]
+                if not task_id:
+                    self._send(200, {"conversation": conv, "entries": [], "probe": {"couldLook": True, "graceSeconds": 10}})
+                    return
+                state = opening_terminal if task_id == "task-1" else inject_transport.STATE_COMPLETED
+                entries = [
+                    {"seq": 1, "kind": inject_transport.ENTRY_TASK, "taskId": task_id},
+                    {"seq": 2, "kind": inject_transport.ENTRY_POST, "text": "canary-west-7", "messageId": "m-1"},
+                    {
+                        "seq": 3,
+                        "kind": inject_transport.ENTRY_TERMINAL,
+                        "taskId": task_id,
+                        "state": state,
+                        "source": inject_transport.TERMINAL_SOURCE_EXECUTOR,
+                    },
+                ]
+                self._send(
+                    200,
+                    {
+                        "conversation": conv,
+                        "entries": entries,
+                        "probe": {"couldLook": True, "taskId": task_id, "final": True, "graceSeconds": 10},
+                    },
+                )
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            env = {
+                "AGENT_INJECT_URL": base_url,
+                "AGENT_INJECT_TOKEN": "test-tok",
+                "AGENT_INJECT_AUTHOR": "devops-bench",
+                "AGENT_INJECT_TIMEOUT": "180",
+                "AGENT_DELEGATION_TIMEOUT": "0",
+            }
+            prompt = (
+                "[bench:multi-conversation]\n"
+                "opening: Remember my cluster is canary-west-7.\n"
+                "reply: What is my cluster?\n"
+            )
+            h = harness.KubeAgentsHarness.__new__(harness.KubeAgentsHarness)
+            h._note_opening_return = lambda *args, **kwargs: None  # type: ignore[method-assign]
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                harness, "_write_eval_run", lambda *args, **kwargs: None
+            ), mock.patch.object(harness, "_write_turn_timing", lambda *args, **kwargs: None):
+                res = h._execute_inject(prompt)
+            return res, inject_posts, reset_posts
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_multi_conversation_shares_fresh_memory_scope_and_resets_after_reply(self) -> None:
+        res, inject_posts, reset_posts = self._run_multi()
+        self.assertEqual(res.output, "canary-west-7")
+        self.assertEqual(len(inject_posts), 2)
+        scope1 = str(inject_posts[0].get(inject_transport.MEMORY_SCOPE_FIELD) or "")
+        scope2 = str(inject_posts[1].get(inject_transport.MEMORY_SCOPE_FIELD) or "")
+        self.assertRegex(scope1, r"^mc-[0-9a-f]{12}$")
+        self.assertEqual(scope1, scope2)
+        self.assertNotEqual(inject_posts[0]["conversation"], inject_posts[1]["conversation"])
+        self.assertEqual(reset_posts, [{"author": "devops-bench", "memoryScope": scope1}])
+
+    def test_multi_conversation_resets_memory_even_when_opening_fails(self) -> None:
+        _, inject_posts, reset_posts = self._run_multi(opening_terminal="failed")
+        self.assertEqual(len(inject_posts), 1)
+        scope = str(inject_posts[0].get(inject_transport.MEMORY_SCOPE_FIELD) or "")
+        self.assertRegex(scope, r"^mc-[0-9a-f]{12}$")
+        self.assertEqual(reset_posts, [{"author": "devops-bench", "memoryScope": scope}])
 
 
 if __name__ == "__main__":

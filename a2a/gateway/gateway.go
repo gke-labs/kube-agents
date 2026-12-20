@@ -1190,6 +1190,11 @@ func New(o Options) (*Gateway, error) {
 	if sink, ok := o.Adapter.(BoardAdmitSink); ok {
 		sink.SetBoardAdmits(func(backend, author string) bool { return g.resolvePrincipal(backend, author) != "" })
 	}
+	// Dev/eval-only inject memory reset route (POST /memory/reset on the
+	// inject door, when armed). Never wired onto customer backends.
+	if sink, ok := o.Adapter.(UserMemoryResetSink); ok {
+		sink.SetUserMemoryResetter(g.resetInjectUserMemory)
+	}
 	g.events = newKeyedQueue(g.relayBatch)
 	if o.Spawner != nil {
 		g.spawner = o.Spawner
@@ -4693,6 +4698,11 @@ type taskStart struct {
 	// WakeDelegate goes onto a wake's entry (TaskRef.WakeDelegate). Set
 	// only by startWake, from wakeMayDelegate.
 	WakeDelegate bool
+	// MemoryScope is the optional dev/eval-only per-invocation scope from
+	// POST /inject (InboundMessage.MemoryScope), used to isolate eval
+	// repetitions sharing one mapped eval author. Always empty on customer
+	// doors.
+	MemoryScope string
 }
 
 // scheduledChild reports whether the task is delegated below a schedule: it
@@ -4753,6 +4763,7 @@ func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		Authority:     authority,
 		// A structured confirm action only: free text never sets it.
 		ChangeRequested: msg.Intent == IntentConfirm,
+		MemoryScope:     msg.MemoryScope,
 	})
 	return taskID
 }
@@ -5073,6 +5084,11 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			Ask: truncateRunes(ts.Text, askCap), SubmittedAt: time.Now(), Capability: capRef, LineNote: ts.LineNote}
 	}
 	requester := ts.Requester
+	injectEvalAttr := ownSession && ts.Route == nil && ts.Role == "" && g.injectEvalMemoryAllowed(ts)
+	var injectMemPrincipal string
+	if injectEvalAttr && ts.MemoryScope != "" {
+		injectMemPrincipal = g.userMemoryPrincipalFor(ts.Authority.Requester.Principal, ts.Principal, ts.MemoryScope, true)
+	}
 	ref := TaskRef{
 		ID: taskID, Addressee: addressee, CorrelationID: correlationID, Capability: capRef,
 		Requester:    &requester,
@@ -5093,9 +5109,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
 		// The credential the submission carries, whose end the turn's
 		// terminal publishes (publishSessionTurnEnd).
-		SessionCredential:    sessionCredential,
-		SessionCredentialDue: credentialDue,
-		InjectEvalAttributed: ownSession && ts.Route == nil && ts.Role == "" && g.injectEvalMemoryAllowed(ts),
+		SessionCredential:     sessionCredential,
+		SessionCredentialDue:  credentialDue,
+		InjectEvalAttributed:  injectEvalAttr,
+		InjectMemoryPrincipal: injectMemPrincipal,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID

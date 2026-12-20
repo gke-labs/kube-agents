@@ -531,6 +531,16 @@ func (s *sideDoorAdapter) SetProbe(probe ConversationProbe) {
 	}
 }
 
+// SetUserMemoryResetter hands the gateway's eval memory reset handler to every
+// door that implements UserMemoryResetSink (the inject door).
+func (s *sideDoorAdapter) SetUserMemoryResetter(reset UserMemoryResetter) {
+	for _, d := range s.doors {
+		if sink, ok := d.Door.(UserMemoryResetSink); ok {
+			sink.SetUserMemoryResetter(reset)
+		}
+	}
+}
+
 // SubmissionMatched goes to the door that owns the conversation, as the
 // task observers do; the primary never sets a submission key.
 func (s *sideDoorAdapter) SubmissionMatched(ctx context.Context, conversation, taskID string) bool {

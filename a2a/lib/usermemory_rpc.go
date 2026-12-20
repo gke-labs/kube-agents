@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 )
@@ -121,7 +122,7 @@ func UserMemoryEnabledOf(parts []Part) (UserMemoryEnabled, bool, error) {
 		if err := dec.Decode(&cfg); err != nil {
 			return UserMemoryEnabled{}, true, fmt.Errorf("user memory enabled: %w", err)
 		}
-		if dec.More() {
+		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 			return UserMemoryEnabled{}, true, errors.New("user memory enabled: trailing data")
 		}
 		if !validUserMemoryEnabledState(cfg.State) {
@@ -199,7 +200,7 @@ func ParseUserMemoryAsk(data []byte) (UserMemoryAsk, error) {
 	if err := dec.Decode(&a); err != nil {
 		return UserMemoryAsk{}, fmt.Errorf("user memory ask: %w", err)
 	}
-	if dec.More() {
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return UserMemoryAsk{}, errors.New("user memory ask: trailing data")
 	}
 	if err := validateUserMemoryAsk(a); err != nil {
@@ -279,7 +280,7 @@ func ParseUserMemoryAnswer(data []byte) (UserMemoryAnswer, error) {
 	if err := dec.Decode(&a); err != nil {
 		return UserMemoryAnswer{}, fmt.Errorf("user memory answer: %w", err)
 	}
-	if dec.More() {
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return UserMemoryAnswer{}, errors.New("user memory answer: trailing data")
 	}
 	if err := validateUserMemoryAnswer(a); err != nil {

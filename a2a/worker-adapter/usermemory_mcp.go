@@ -2,8 +2,10 @@ package workeradapter
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -46,26 +48,29 @@ const (
 	userMemoryMethodNotFoundCode = -32601
 
 	userMemoryDescRemember          = "Save a short preference or fact to conversational memory so it is recalled in future conversations. Defaults to personal scope (private to the speaking user). Never store operational runbooks, cluster procedures, secrets, or credentials here."
-	userMemoryDescRememberSharedTip = " Personal memory is unavailable in this conversation; pass scope=\"shared\" only for team-wide conversational facts."
+	userMemoryDescRememberSharedTip = " Personal memory is unavailable in this shared conversation; if the user asks to remember a personal fact, tell them nothing was saved and that personal facts can be saved in a direct message. Pass scope=\"shared\" only for explicitly team-wide facts."
 	userMemoryDescList              = "List saved conversational memory notes with their IDs. Defaults to personal scope."
-	userMemoryDescForget            = "Remove a saved conversational memory note by its note ID (from list_memories) or a short matching phrase."
-	userMemoryDescForgetAll         = "Remove all of the speaking user's personal conversational memory notes. Never removes shared team notes."
+	userMemoryDescForget            = "Remove a saved conversational memory note by its note ID (from memory_list_memories) or a short matching phrase."
+	userMemoryDescForgetAll         = "Remove all of the speaking user's personal conversational memory notes. Takes no arguments and never removes shared team notes."
 
 	userMemoryParamTextDesc      = "Concise note text to remember (for example, 'Default cluster is prod-us-east' or 'Prefer brief bullet summaries')."
 	userMemoryParamScopeDesc     = "Memory scope: \"personal\" (default, private to the speaker in direct conversations) or \"shared\" (visible across team conversations)."
-	userMemoryParamIDDesc        = "The note ID returned by list_memories (preferred), or a short phrase identifying the note to remove."
+	userMemoryParamIDDesc        = "The note ID returned by memory_list_memories (preferred), or a short phrase identifying the note to remove."
 	userMemoryErrUnknownTool     = "unknown tool"
 	userMemoryErrBadArgs         = "invalid tool arguments"
 	userMemoryErrTextRequired    = "text is required"
 	userMemoryErrTextTooLong     = "memory note exceeds the maximum allowed length"
 	userMemoryErrIDRequired      = "id is required"
+	userMemoryErrIDTooLong       = "forget id exceeds the maximum allowed length"
 	userMemoryErrInvalidScope    = "scope must be \"personal\" or \"shared\""
-	userMemoryErrChannelUnavail  = "the memory channel is unavailable: "
+	userMemoryErrForgetAllScope  = "forget_all clears only your personal memories; use memory_forget with a specific note id to remove a shared note"
+	userMemoryErrForgetAllArgs   = "forget_all takes no arguments"
 	userMemoryMethodInitialize   = "initialize"
 	userMemoryMethodToolsList    = "tools/list"
 	userMemoryMethodToolsCall    = "tools/call"
 	userMemoryMethodPing         = "ping"
 	userMemoryMethodNotFoundPref = "method not found: "
+	userMemoryJSONNull           = "null"
 )
 
 // UserMemoryTools returns the exact tool names served by ServeUserMemoryMCP,
@@ -114,7 +119,8 @@ func userMemoryToolSchemas(state string) []any {
 					"text":  map[string]any{"type": "string", "description": userMemoryParamTextDesc},
 					"scope": scopeProp,
 				},
-				"required": []string{"text"},
+				"required":             []string{"text"},
+				"additionalProperties": false,
 			},
 		},
 		map[string]any{
@@ -125,7 +131,8 @@ func userMemoryToolSchemas(state string) []any {
 				"properties": map[string]any{
 					"scope": scopeProp,
 				},
-				"required": []string{},
+				"required":             []string{},
+				"additionalProperties": false,
 			},
 		},
 		map[string]any{
@@ -137,16 +144,18 @@ func userMemoryToolSchemas(state string) []any {
 					"id":    map[string]any{"type": "string", "description": userMemoryParamIDDesc},
 					"scope": scopeProp,
 				},
-				"required": []string{"id"},
+				"required":             []string{"id"},
+				"additionalProperties": false,
 			},
 		},
 		map[string]any{
 			"name":        UserMemoryToolForgetAll,
 			"description": userMemoryDescForgetAll,
 			"inputSchema": map[string]any{
-				"type":       "object",
-				"properties": map[string]any{},
-				"required":   []string{},
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"required":             []string{},
+				"additionalProperties": false,
 			},
 		},
 	}
@@ -212,6 +221,22 @@ func validateUserMemoryScopeArg(scope string) (string, string) {
 	return scope, ""
 }
 
+func decodeStrictUserMemoryArgs(raw json.RawMessage, dst any) error {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == userMemoryJSONNull {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("trailing data")
+	}
+	return nil
+}
+
 func callUserMemoryTool(params json.RawMessage, socketPath string, log *slog.Logger) map[string]any {
 	var p struct {
 		Name      string          `json:"name"`
@@ -227,10 +252,8 @@ func callUserMemoryTool(params json.RawMessage, socketPath string, log *slog.Log
 			Text  string `json:"text"`
 			Scope string `json:"scope"`
 		}
-		if len(p.Arguments) > 0 {
-			if err := json.Unmarshal(p.Arguments, &args); err != nil {
-				return toolText(userMemoryErrBadArgs, true)
-			}
+		if err := decodeStrictUserMemoryArgs(p.Arguments, &args); err != nil {
+			return toolText(userMemoryErrBadArgs, true)
 		}
 		text := strings.TrimSpace(args.Text)
 		if text == "" {
@@ -249,10 +272,8 @@ func callUserMemoryTool(params json.RawMessage, socketPath string, log *slog.Log
 		var args struct {
 			Scope string `json:"scope"`
 		}
-		if len(p.Arguments) > 0 {
-			if err := json.Unmarshal(p.Arguments, &args); err != nil {
-				return toolText(userMemoryErrBadArgs, true)
-			}
+		if err := decodeStrictUserMemoryArgs(p.Arguments, &args); err != nil {
+			return toolText(userMemoryErrBadArgs, true)
 		}
 		scope, why := validateUserMemoryScopeArg(args.Scope)
 		if why != "" {
@@ -265,14 +286,15 @@ func callUserMemoryTool(params json.RawMessage, socketPath string, log *slog.Log
 			ID    string `json:"id"`
 			Scope string `json:"scope"`
 		}
-		if len(p.Arguments) > 0 {
-			if err := json.Unmarshal(p.Arguments, &args); err != nil {
-				return toolText(userMemoryErrBadArgs, true)
-			}
+		if err := decodeStrictUserMemoryArgs(p.Arguments, &args); err != nil {
+			return toolText(userMemoryErrBadArgs, true)
 		}
 		id := strings.TrimSpace(args.ID)
 		if id == "" {
 			return toolText(userMemoryErrIDRequired, true)
+		}
+		if len(id) > lib.UserMemoryForgetQueryMaxBytes {
+			return toolText(userMemoryErrIDTooLong, true)
 		}
 		scope, why := validateUserMemoryScopeArg(args.Scope)
 		if why != "" {
@@ -281,6 +303,16 @@ func callUserMemoryTool(params json.RawMessage, socketPath string, log *slog.Log
 		req = userMemoryLocalRequest{Op: lib.UserMemoryOpForget, ID: id, Scope: scope}
 
 	case UserMemoryToolForgetAll:
+		var empty struct{}
+		if err := decodeStrictUserMemoryArgs(p.Arguments, &empty); err != nil {
+			var probe struct {
+				Scope string `json:"scope"`
+			}
+			if json.Unmarshal(p.Arguments, &probe) == nil && strings.TrimSpace(probe.Scope) == lib.UserMemoryScopeShared {
+				return toolText(userMemoryErrForgetAllScope, true)
+			}
+			return toolText(userMemoryErrForgetAllArgs, true)
+		}
 		req = userMemoryLocalRequest{Op: lib.UserMemoryOpForgetAll}
 
 	default:
@@ -290,7 +322,7 @@ func callUserMemoryTool(params json.RawMessage, socketPath string, log *slog.Log
 	reply, err := forwardUserMemory(socketPath, req)
 	if err != nil {
 		log.Warn("memory-mcp: forward failed", userMemoryRPCLogOp, req.Op, "err", err)
-		return toolText(userMemoryErrChannelUnavail+err.Error(), true)
+		return toolText(userMemoryMsgUnavailable, true)
 	}
 	return toolText(reply.Message, !reply.OK)
 }

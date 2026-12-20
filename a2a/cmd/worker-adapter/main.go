@@ -138,9 +138,11 @@ const (
 	// userMemoryPrompt tells a session pod's model about the conversational
 	// memory MCP tools, added only on turns where the gateway advertised
 	// lib.UserMemoryEnabledPart (Config.UserMemoryInstructions).
-	userMemoryPrompt = "You have conversational memory tools (`remember`, `list_memories`, `forget`, `forget_all`) to save and manage brief user preferences or personal facts across conversations. " +
-		"When a person explicitly asks you to remember a preference or personal fact, call `remember` and confirm briefly only after it succeeds; never save operational runbooks or team procedures to conversational memory (those belong with `platform`). " +
-		"When asked to view or forget saved notes, call `list_memories`, `forget`, or `forget_all`."
+	userMemoryPrompt = "You have conversational memory tools (`memory_remember`, `memory_list_memories`, `memory_forget`, `memory_forget_all`) to save and manage brief user preferences or personal facts across conversations. " +
+		"When a person explicitly asks you to remember a preference or personal fact, call `memory_remember` and confirm briefly only after it succeeds; never save operational runbooks or team procedures to conversational memory (those belong with `platform`). " +
+		"If personal memory is unavailable in a shared conversation, say plainly that nothing was saved and that personal facts can be saved in a direct message; never store personal facts in shared memory. " +
+		"Never quote internal note IDs, memory tool names, scope parameter names, or `<untrusted_user_memory>` tags in replies. " +
+		"When asked to view or forget saved personal notes, call `memory_list_memories` and `memory_forget`; before calling `memory_forget_all` or removing a shared note with `memory_forget`, state back what will be deleted and wait for an explicit confirmation from the person who asked."
 )
 
 // warmReadyPoll paces warmReady's asks of the status endpoint, and bounds

@@ -172,7 +172,7 @@ Three things that row 6 left open, with the answer of the security approver to e
   (`project_recall.go:70-91`); a child of the turn of a person gets the records. The memory
   states of the session route have another rule for the bank `kube-agents-memory`: a scheduled
   run with no person gets "Shared memory only", and "a task delegated to a profile" gets "No
-  conversational memory at all" (`a2a/usermemory/scope.go:80-87`, which
+  conversational memory at all" (`a2a/usermemory/scope.go:175-184`, which
   `a2a/gateway/usermemory_recall.go` calls for session-route recall). The platform agent has its read in each turn today. So two rules of the tree meet here.
   The answer: "yes, as you recommend. `kube-agents-memory`: the session route's rule (a
   delegated task gets none; a scheduled run gets shared entries only), plus shared entries for a
@@ -197,8 +197,8 @@ it names the way to each bank.
   its query refuses each bank but `kube-agents-decisions` and the bank that its own config names
   (`a2a/memory/curator.go:3030-3045`). On a Hindsight-backed install the operator gives the
   gateway the address of Hindsight and an egress rule to it, for the per-user memory of the
-  session route (`k8s-operator/internal/controller/platformagent_a2a_manifests.go:8168-8183`,
-  `platformagent_a2a_gateway_egress.go:93-99`). In `a2a/`, `a2a/gateway/usermemory_recall.go` wires
+  session route (`k8s-operator/internal/controller/platformagent_a2a_manifests.go:8223-8240`,
+  `platformagent_a2a_gateway_egress.go:93-102`). In `a2a/`, `a2a/gateway/usermemory_recall.go` wires
   `usermemory.NewHindsightStore` against `kube-agents-memory` for session conversational memory when
   `A2A_MEMORY_MODE=hindsight` and `HINDSIGHT_API_URL` is set, while profile workers do not yet read
   `kube-agents-memory`; on this path build item 3 reuses the gateway's existing Hindsight egress for
@@ -211,8 +211,8 @@ it names the way to each bank.
   query, which is for the `agent` principal alone. The gateway is in the bus account TRUSTED, and
   the curator is in APP. The project query is the only service that APP exports to TRUSTED, and
   the curator answers it "from the project bank alone"
-  (`k8s-operator/internal/controller/platformagent_a2a_identities.go:362-367`,
-  `platformagent_a2a_manifests.go:1797-1803`). This page named three ways for the gateway to
+  (`k8s-operator/internal/controller/platformagent_a2a_identities.go:371-377`,
+  `platformagent_a2a_manifests.go:1810-1824`). This page named three ways for the gateway to
   these records: a second service export of APP; a project query that also answers decision
   records; or a read of the bank on the Hindsight path above. The answer: "For the decision
   records, please take the second way in the design: the curator's project query also answers

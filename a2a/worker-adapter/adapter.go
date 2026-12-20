@@ -71,7 +71,7 @@ const (
 	userMemoryAttachedLog        = "user memory attached from gateway recall"
 	userMemoryEnabledIgnoredWarn = "userMemoryEnabled part ignored; conversational memory tools stay off"
 	userMemorySocketFailedWarn   = "user memory socket setup failed; the turn runs without memory tools"
-	userMemoryGrantFailedReason  = "reason: usermemory-grant-failed - "
+	userMemoryGrantFailedReason  = "reason: harness-config-failed - "
 	userMemoryLogState           = "state"
 	userMemoryLogEntries         = "entries"
 	userMemoryLogErr             = "err"

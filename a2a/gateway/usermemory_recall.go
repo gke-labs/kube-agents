@@ -53,6 +53,9 @@ const (
 	userMemoryLogRecalled            = "user memory recalled"
 	userMemoryLogEncodeFailed        = "user memory part not attached; the turn starts without it"
 	userMemoryLogHindsightMissingURL = "conversational memory mode hindsight has no HINDSIGHT_API_URL configured; conversational memory is off"
+	userMemoryLogInjectResetListFail = "inject memory reset list failed"
+	userMemoryLogInjectResetFail     = "inject memory reset failed"
+	injectMemoryResetConversation    = "reset"
 )
 
 // newUserMemoryStore wires the gateway's conversational memory store for cfg.
@@ -116,6 +119,63 @@ func (g *Gateway) injectEvalMemoryAllowed(ts taskStart) bool {
 	return ok && strings.TrimSpace(suffix) != ""
 }
 
+// userMemoryPrincipalFor returns the principal passed into usermemory.Turn.
+// On an armed inject-door eval turn carrying a validated memoryScope, it hashes
+// "<rawEvalPrincipal>:<memoryScope>" through g.ps so repetitions and parallel
+// eval runs never collide under a shared eval author while distinct authors
+// under the same memoryScope remain isolated.
+func (g *Gateway) userMemoryPrincipalFor(authorityPrincipal, rawPrincipal, memoryScope string, allowInject bool) string {
+	if allowInject && memoryScope != "" && rawPrincipal != "" && g.ps != nil {
+		return g.ps.Hash(rawPrincipal + injectMemoryScopeSep + memoryScope)
+	}
+	return authorityPrincipal
+}
+
+// resetInjectUserMemory clears all personal conversational memory notes for a
+// mapped eval author (optionally scoped by memoryScope) on an armed inject
+// door. Returns (0, nil) when conversational memory is off or unconfigured.
+func (g *Gateway) resetInjectUserMemory(ctx context.Context, author, memoryScope string) (int, error) {
+	if g.cfg == nil || g.cfg.InjectListen == "" || g.injectPM == nil || g.ps == nil {
+		return 0, errInjectAuthorUnknown
+	}
+	rawPrincipal := g.resolveInjectPrincipal(author)
+	if rawPrincipal == "" {
+		return 0, errInjectAuthorUnknown
+	}
+	if g.cfg.MemoryMode == "" || g.cfg.MemoryMode == MemoryModeOff || g.userMemoryStore == nil {
+		return 0, nil
+	}
+	principal := g.ps.Hash(rawPrincipal)
+	if memoryScope != "" {
+		principal = g.ps.Hash(rawPrincipal + injectMemoryScopeSep + memoryScope)
+	}
+	scope := usermemory.Classify(usermemory.Turn{
+		Kind:                       usermemory.TurnHuman,
+		Principal:                  principal,
+		Backend:                    injectBackend,
+		VerifiedBy:                 injectVerifiedBy,
+		Conversation:               injectKeyPrefix + injectMemoryResetConversation,
+		AudienceKind:               injectConversationKind,
+		AllowInjectEvalAttribution: true,
+	})
+	if !scope.Personal() {
+		return 0, nil
+	}
+	notes, err := g.userMemoryStore.ListScoped(ctx, scope, usermemory.NoteScopePersonal)
+	if err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) {
+		g.log.Warn(userMemoryLogInjectResetListFail, userMemoryLogReason, userMemoryErrorName(err))
+		return 0, err
+	}
+	if err := g.userMemoryStore.ForgetAll(ctx, scope); err != nil {
+		if errors.Is(err, jetstream.ErrBucketNotFound) {
+			return 0, nil
+		}
+		g.log.Warn(userMemoryLogInjectResetFail, userMemoryLogReason, userMemoryErrorName(err))
+		return 0, err
+	}
+	return len(notes), nil
+}
+
 // userMemoryTurn maps one gateway taskStart and its SessionRecord into the
 // classifier's input. It reads identity and audience from ts.Authority (never
 // fabricating missing values) and carries every author known to have spoken in
@@ -155,9 +215,10 @@ func (g *Gateway) userMemoryTurn(rec *SessionRecord, ts taskStart, ownSession bo
 		overflow = overflow || unknown
 	}
 
+	allowInject := g.injectEvalMemoryAllowed(ts)
 	return usermemory.Turn{
 		Kind:                       kind,
-		Principal:                  ts.Authority.Requester.Principal,
+		Principal:                  g.userMemoryPrincipalFor(ts.Authority.Requester.Principal, ts.Principal, ts.MemoryScope, allowInject),
 		Backend:                    ts.Authority.Requester.Backend,
 		VerifiedBy:                 ts.Authority.Requester.VerifiedBy,
 		Conversation:               ts.Authority.Audience.Conversation,
@@ -165,7 +226,7 @@ func (g *Gateway) userMemoryTurn(rec *SessionRecord, ts taskStart, ownSession bo
 		Requester:                  requester,
 		SteerAuthors:               steerAuthors,
 		AuthorsOverflow:            overflow,
-		AllowInjectEvalAttribution: g.injectEvalMemoryAllowed(ts),
+		AllowInjectEvalAttribution: allowInject,
 	}
 }
 
@@ -236,7 +297,7 @@ func (g *Gateway) userMemoryRecallPart(ctx context.Context, rec *SessionRecord, 
 	if len(payload.Entries) == 0 {
 		return lib.Part{}, false
 	}
-	part, ok := encodeUserMemoryPayload(payload)
+	part, kept, ok := encodeUserMemoryPayload(payload)
 	if !ok {
 		g.log.Warn(userMemoryLogEncodeFailed,
 			lib.LogKeyTask, taskID, correlationAttr(correlationID),
@@ -245,7 +306,7 @@ func (g *Gateway) userMemoryRecallPart(ctx context.Context, rec *SessionRecord, 
 	}
 	g.log.Info(userMemoryLogRecalled,
 		lib.LogKeyTask, taskID, correlationAttr(correlationID),
-		userMemoryLogState, payload.State, userMemoryLogEntries, len(payload.Entries))
+		userMemoryLogState, payload.State, userMemoryLogEntries, kept)
 	return part, true
 }
 
@@ -292,16 +353,17 @@ func buildUserMemoryPayload(scope usermemory.Scope, notes []usermemory.Note) lib
 
 // encodeUserMemoryPayload builds a validated userMemory Part, dropping
 // trailing entries if heavy JSON escaping pushes the serialized form past
-// lib.UserMemoryMaxEncodedBytes.
-func encodeUserMemoryPayload(payload lib.UserMemoryPayload) (lib.Part, bool) {
+// lib.UserMemoryMaxEncodedBytes. It returns the built part and the kept entry
+// count.
+func encodeUserMemoryPayload(payload lib.UserMemoryPayload) (lib.Part, int, bool) {
 	for len(payload.Entries) > 0 {
 		part, err := lib.UserMemoryPart(payload)
 		if err == nil {
-			return part, true
+			return part, len(payload.Entries), true
 		}
 		payload.Entries = payload.Entries[:len(payload.Entries)-1]
 	}
-	return lib.Part{}, false
+	return lib.Part{}, 0, false
 }
 
 func sanitizeUserMemoryID(id string) string {

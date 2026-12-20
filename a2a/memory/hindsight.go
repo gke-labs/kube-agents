@@ -240,8 +240,9 @@ func (h *HindsightClient) EnsureBankConfig(ctx context.Context, bankID, mission 
 	if err := h.doBankJSON(ctx, bankID, http.MethodGet, "/config", nil, &existing); err == nil {
 		hasAll := existing.Config.RetainDefaultStrategy == defaultStrategy
 		if hasAll {
-			for k := range strategies {
-				if _, ok := existing.Config.RetainStrategies[k]; !ok {
+			for k, want := range strategies {
+				got, ok := existing.Config.RetainStrategies[k]
+				if !ok || !hindsightStrategyMatches(got, want) {
 					hasAll = false
 					break
 				}
@@ -263,6 +264,24 @@ func (h *HindsightClient) EnsureBankConfig(ctx context.Context, bankID, mission 
 	return h.doBankJSON(ctx, bankID, http.MethodPatch, "/config", map[string]any{
 		"updates": updates,
 	}, nil)
+}
+
+func hindsightStrategyMatches(got, want any) bool {
+	wantMap, ok := want.(map[string]any)
+	if !ok {
+		return got == want
+	}
+	gotMap, ok := got.(map[string]any)
+	if !ok {
+		return false
+	}
+	for k, wv := range wantMap {
+		gv, exists := gotMap[k]
+		if !exists || !hindsightStrategyMatches(gv, wv) {
+			return false
+		}
+	}
+	return true
 }
 
 // RetainRecord upserts one OKF record into Hindsight with document_id="okf:<repo>:<id>"

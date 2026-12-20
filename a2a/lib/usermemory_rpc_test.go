@@ -145,10 +145,12 @@ func TestUserMemoryAskRoundTripAndValidation(t *testing.T) {
 		}
 	}
 
-	// Unknown fields (such as a spoofed user_id!) must be rejected strictly.
+	// Unknown fields (such as a spoofed user_id!) and trailing tokens must be rejected strictly.
 	for _, raw := range []string{
 		`{"op":"remember","task":"t-1","text":"hi","user_id":"alice"}`,
 		`{"op":"list_memories","task":"t-1"} trailing`,
+		`{"op":"list_memories","task":"t-1"}}`,
+		`{"op":"list_memories","task":"t-1"}{"op":"list_memories","task":"t-1"}`,
 		strings.Repeat(" ", UserMemoryAskMaxBytes+1),
 	} {
 		if _, err := ParseUserMemoryAsk([]byte(raw)); err == nil {
@@ -192,5 +194,27 @@ func TestUserMemoryAnswerRoundTripAndValidation(t *testing.T) {
 		if _, err := MarshalUserMemoryAnswer(tc); err == nil {
 			t.Errorf("MarshalUserMemoryAnswer accepted invalid answer: %+v", tc)
 		}
+	}
+
+	for _, raw := range []string{
+		`{"ok":true}}`,
+		`{"ok":true} trailing`,
+		`{"ok":true,"extra":1}`,
+	} {
+		if _, err := ParseUserMemoryAnswer([]byte(raw)); err == nil {
+			t.Errorf("ParseUserMemoryAnswer accepted invalid raw: %q", raw)
+		}
+	}
+
+	// Trailing closing brace inside userMemoryEnabled data part must be rejected.
+	badEnabledPart := Part{Kind: "data", Data: json.RawMessage(`{"userMemoryEnabled":{"state":"attributed"}}`)}
+	if _, _, err := UserMemoryEnabledOf([]Part{badEnabledPart}); err != nil {
+		t.Fatalf("valid part failed: %v", err)
+	}
+	if _, _, err := UserMemoryEnabledOf([]Part{{Kind: "data", Data: json.RawMessage(`{"userMemoryEnabled":{"state":"attributed"}}`)}}); err != nil {
+		t.Fatalf("sanity check failed: %v", err)
+	}
+	if _, _, err := UserMemoryEnabledOf([]Part{{Kind: "data", Data: json.RawMessage(`{"userMemoryEnabled":{"state":"attributed","extra":true}}`)}}); err == nil {
+		t.Error("UserMemoryEnabledOf accepted unknown field")
 	}
 }

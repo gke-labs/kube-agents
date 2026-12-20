@@ -136,6 +136,11 @@ func WithHindsightClock(fn func() time.Time) HindsightStoreOption {
 	}
 }
 
+type ensureCall struct {
+	done chan struct{}
+	err  error
+}
+
 // HindsightStore implements Store on top of Hindsight's scoped REST API
 // (a2a/memory.HindsightClient), storing explicit user-memory notes verbatim
 // under the checkpoint (chunks) strategy with per-user or shared scope tags
@@ -150,6 +155,7 @@ type HindsightStore struct {
 
 	ensureMu        sync.Mutex
 	bankProvisioned bool
+	ensureInFlight  *ensureCall
 }
 
 var _ Store = (*HindsightStore)(nil)
@@ -179,21 +185,53 @@ func (s *HindsightStore) requireClient() (*memory.HindsightClient, error) {
 	return s.client, nil
 }
 
-func (s *HindsightStore) ensureBank(ctx context.Context) error {
+func (s *HindsightStore) resetBankProvisioned() {
 	s.ensureMu.Lock()
-	defer s.ensureMu.Unlock()
-	if s.bankProvisioned {
-		return nil
-	}
-	c, err := s.requireClient()
-	if err != nil {
+	s.bankProvisioned = false
+	s.ensureMu.Unlock()
+}
+
+func (s *HindsightStore) ensureBank(ctx context.Context) error {
+	for {
+		s.ensureMu.Lock()
+		if s.bankProvisioned {
+			s.ensureMu.Unlock()
+			return nil
+		}
+		if call := s.ensureInFlight; call != nil {
+			s.ensureMu.Unlock()
+			select {
+			case <-call.done:
+				if call.err == nil {
+					return nil
+				}
+				if errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded) {
+					continue
+				}
+				return call.err
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		call := &ensureCall{done: make(chan struct{})}
+		s.ensureInFlight = call
+		s.ensureMu.Unlock()
+
+		c, err := s.requireClient()
+		if err == nil {
+			err = c.EnsureBankConfig(ctx, s.bankID, hindsightBankMission, hindsightRetainStrategies(), hindsightStrategyPersonal)
+		}
+
+		s.ensureMu.Lock()
+		call.err = err
+		if err == nil {
+			s.bankProvisioned = true
+		}
+		s.ensureInFlight = nil
+		close(call.done)
+		s.ensureMu.Unlock()
 		return err
 	}
-	if err := c.EnsureBankConfig(ctx, s.bankID, hindsightBankMission, hindsightRetainStrategies(), hindsightStrategyPersonal); err != nil {
-		return err
-	}
-	s.bankProvisioned = true
-	return nil
 }
 
 func resolveHindsightTarget(scope Scope, target NoteScope) (tag, docPrefix string, resolved NoteScope, err error) {
@@ -472,8 +510,19 @@ func (s *HindsightStore) Remember(ctx context.Context, scope Scope, target NoteS
 	createdAt := ts
 
 	docs, err := c.ListDocumentsTagged(ctx, s.bankID, []string{tag})
-	if err != nil && !memory.IsHindsightNotFound(err) {
-		return Note{}, err
+	if err != nil {
+		if !memory.IsHindsightNotFound(err) {
+			return Note{}, err
+		}
+		// Bank may have been deleted or reset after initial provisioning.
+		s.resetBankProvisioned()
+		if err := s.ensureBank(ctx); err != nil {
+			return Note{}, err
+		}
+		docs, err = c.ListDocumentsTagged(ctx, s.bankID, []string{tag})
+		if err != nil && !memory.IsHindsightNotFound(err) {
+			return Note{}, err
+		}
 	}
 	existingCount := 0
 	foundExisting := false
@@ -517,7 +566,16 @@ func (s *HindsightStore) Remember(ctx context.Context, scope Scope, target NoteS
 		Timestamp: ts.Format(time.RFC3339),
 	}
 	if err := c.RetainItems(ctx, s.bankID, []memory.RetainItem{item}, false); err != nil {
-		return Note{}, err
+		if !memory.IsHindsightNotFound(err) {
+			return Note{}, err
+		}
+		s.resetBankProvisioned()
+		if err := s.ensureBank(ctx); err != nil {
+			return Note{}, err
+		}
+		if err := c.RetainItems(ctx, s.bankID, []memory.RetainItem{item}, false); err != nil {
+			return Note{}, err
+		}
 	}
 	return Note{
 		ID:        id,
