@@ -42,9 +42,10 @@ import (
 // Secret is still the immediate cut, for a key that may be compromised.
 //
 // It is asked for by setting the rotate annotation on the key's Secret
-// (a2aKeyRotation.annotation(a2aKeyRotateRequest)) to a value it hasn't had:
-// whoever can write that Secret can already replace the seed. The operator
-// doesn't watch Secrets, so a request is picked up on the next pass.
+// (a2aKeyRotation.annotation(a2aKeyRotateRequest)) to a value other than
+// the last one acted on: whoever can write that Secret can already replace
+// the seed. The operator doesn't watch Secrets, so a request is picked up
+// on the next pass.
 //
 // The phases, all kept in the Secret:
 //
@@ -177,10 +178,17 @@ func (k a2aKeyRotation) dataKey(slot, half string) string {
 // can't be rendered to a verifier, which takes only cluster keys, and must
 // not be replaced, so the pass fails with the reason and requeues, leaving
 // every component as it stands. A missing or unowned Secret is the
-// ensure's to handle.
+// ensure's to handle; any other failed read stops the pass too, since the
+// ensure's own read could then succeed and replace a key never checked.
 func (r *PlatformAgentReconciler) foreignActiveA2AKey(ctx context.Context, agent *agentv1alpha1.PlatformAgent, k a2aKeyRotation) (a2aKeyRotationState, bool, error) {
 	secret := &corev1.Secret{}
-	if err := r.a2aReader().Get(ctx, types.NamespacedName{Name: k.key.name(agent), Namespace: agent.Namespace}, secret); err != nil || !metav1.IsControlledBy(secret, agent) {
+	if err := r.a2aReader().Get(ctx, types.NamespacedName{Name: k.key.name(agent), Namespace: agent.Namespace}, secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return a2aKeyRotationState{}, false, nil
+		}
+		return a2aKeyRotationState{}, true, fmt.Errorf("reading the %s's Secret: %w", k.key.what, err)
+	}
+	if !metav1.IsControlledBy(secret, agent) {
 		return a2aKeyRotationState{}, false, nil
 	}
 	t := secret.Annotations[k.annotation(a2aKeySlotActive+"-type")]

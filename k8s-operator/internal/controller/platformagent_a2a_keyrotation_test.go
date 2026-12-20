@@ -739,6 +739,47 @@ func TestAForeignActiveKeyThisOperatorCantReadIsNotReplaced(t *testing.T) {
 	g.wantNoEvent()
 }
 
+// getFailsOnce fails its first Get, as an API server that times out once
+// would, and reads through after that.
+type getFailsOnce struct {
+	client.Reader
+	failed bool
+}
+
+func (f *getFailsOnce) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if !f.failed {
+		f.failed = true
+		return errors.New("the API server timed out")
+	}
+	return f.Reader.Get(ctx, key, obj, opts...)
+}
+
+// A failed read of the key's Secret stops the pass with the error: only a
+// missing Secret is the ensure's to create. Read as missing, it would let the
+// ensure, whose own read can succeed, replace a foreign active key.
+func TestAFailedReadOfTheKeyStopsThePassBeforeTheEnsure(t *testing.T) {
+	g := newRotationRig(t)
+	g.pass()
+	s := g.secret()
+	s.Data["cap-signing-seed"] = []byte("mldsa65-seed:not-an-nkey")
+	s.Data["cap-signing-public"] = []byte("mldsa65:not-an-nkey")
+	setAnnotation(s, capAnn("active-type"), "ml-dsa-65")
+	if err := g.cl.Update(g.ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	rv := g.secret().ResourceVersion
+	g.r.APIReader = &getFailsOnce{Reader: g.cl}
+	_, err := g.r.reconcileA2AKeyRotation(g.ctx, g.agent, a2aCapSigningRotation)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("err = %v, want the read's error", err)
+	}
+	s = g.secret()
+	if s.ResourceVersion != rv || string(s.Data["cap-signing-seed"]) != "mldsa65-seed:not-an-nkey" {
+		t.Fatal("the foreign active key was replaced after a failed read")
+	}
+	g.wantNoEvent()
+}
+
 // listFailer fails every List, as an API server that can't list
 // AgentProfiles would.
 type listFailer struct{ client.Client }
