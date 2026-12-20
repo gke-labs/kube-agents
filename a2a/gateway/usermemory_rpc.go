@@ -3,9 +3,11 @@ package gateway
 import (
 	"context"
 	"errors"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nats-io/nats.go"
 
@@ -28,30 +30,51 @@ import (
 // scope name, state, and counts — never note text, queries, user tags, or raw
 // store error strings.
 const (
-	userMemoryAskRetry      = 10 * time.Second
-	userMemoryRPCTimeout    = 10 * time.Second
-	userMemoryAsksInFlight  = 32
-	userMemoryAsksPerPodMax = 4
+	userMemoryAskRetry              = 10 * time.Second
+	userMemoryRPCTimeout            = 10 * time.Second
+	userMemoryForgetAllConfirmTTL   = 15 * time.Minute
+	userMemoryAsksInFlight          = 32
+	userMemoryAsksPerPodMax         = 4
+	userMemoryConfirmMaxRunes       = 80
+	userMemoryConfirmTargetMaxRunes = 160
+	userMemoryMinFenceLen           = 3
+	userMemoryBacktickChar          = '`'
+	userMemoryTildeChar             = '~'
+	userMemoryQuotePrefix           = ">"
+	userMemoryQuestionMark          = "?"
+	userMemoryActorSep              = ":"
+	userMemoryLF                    = "\n"
+	userMemorySpace                 = " "
+	userMemoryRightSingleQuote      = "\u2019"
+	userMemoryLeftSingleQuote       = "\u2018"
+	userMemoryASCIIApostrophe       = "'"
 
-	userMemoryRPCErrMalformed      = "invalid memory request"
-	userMemoryRPCErrDisabled       = "conversational memory is disabled"
-	userMemoryRPCErrNotThisPods    = "the turn is not active on this pod"
-	userMemoryRPCErrTaskRead       = "the turn could not be verified"
-	userMemoryRPCErrTurnEnded      = "the turn has ended"
-	userMemoryRPCErrNotHumanTurn   = "conversational memory tools are unavailable for delegated, wake, profile, or scheduled turns"
-	userMemoryRPCErrNoRequester    = "the turn has no verified requester"
-	userMemoryRPCErrPersonalGroup  = "personal memory is unavailable in a shared conversation; tell the user nothing was saved and that personal facts can be saved in a direct message (do not save personal facts to shared memory or mention internal scope names)"
-	userMemoryRPCErrPersonalUnattr = "personal memory is unavailable because the speaker cannot be attributed to a single verified person"
-	userMemoryRPCErrSharedUnavail  = "shared memory is unavailable for this turn"
-	userMemoryRPCErrForgetAllScope = "forget_all clears only your personal memories; use forget with a specific note id to remove a shared note"
-	userMemoryRPCErrInvalidScope   = "scope must be \"personal\" or \"shared\""
-	userMemoryRPCErrEmptyNote      = "memory note text is empty"
-	userMemoryRPCErrEmptyQuery     = "forget id is empty"
-	userMemoryRPCErrNoteTooLarge   = "memory note exceeds the maximum allowed length"
-	userMemoryRPCErrLimitReached   = "memory note limit reached; forget older notes before saving more"
-	userMemoryRPCErrRecordTooLarge = "memory storage limit reached; forget older notes before saving more"
-	userMemoryRPCErrStoreFailed    = "memory store request failed"
-	userMemoryRPCErrBusy           = "too many concurrent memory requests for this pod; try again"
+	userMemoryRPCErrMalformed                  = "invalid memory request"
+	userMemoryRPCErrDisabled                   = "conversational memory is disabled"
+	userMemoryRPCErrNotThisPods                = "the turn is not active on this pod"
+	userMemoryRPCErrTaskRead                   = "the turn could not be verified"
+	userMemoryRPCErrTurnEnded                  = "the turn has ended"
+	userMemoryRPCErrNotHumanTurn               = "conversational memory tools are unavailable for delegated, wake, profile, or scheduled turns"
+	userMemoryRPCErrUntrustedTurn              = "conversational memory tools are unavailable on turns carrying a quoted message or pushed report"
+	userMemoryRPCErrWritePermitTurn            = "conversational memory tools are unavailable on confirmed-change turns"
+	userMemoryRPCErrNoRequester                = "the turn has no verified requester"
+	userMemoryRPCErrPersonalGroup              = "personal memory is unavailable in a shared conversation; tell the user nothing was saved and that personal facts can be saved in a direct message (do not save personal facts to shared memory or mention internal scope names)"
+	userMemoryRPCErrPersonalUnattr             = "personal memory is unavailable because the speaker cannot be attributed to a single verified person"
+	userMemoryRPCErrSharedUnavail              = "shared memory is unavailable for this turn"
+	userMemoryRPCErrSharedNotRequested         = "shared memory changes require the user to explicitly ask to save or remove a shared team note"
+	userMemoryRPCErrSharedForgetConfirm        = "confirmation required before removing a shared memory note; state back the note text and ask the user to confirm in their next reply"
+	userMemoryRPCErrSharedForgetUnattributable = "removing a shared memory note requires a single attributable speaker so the gateway can confirm the request"
+	userMemoryRPCErrForgetAllScope             = "forget_all clears only your personal memories; use forget with a specific note id to remove a shared note"
+	userMemoryRPCErrForgetAllNotAsked          = "clearing all personal memories requires an explicit request from the user first"
+	userMemoryRPCErrForgetAllConfirm           = "confirmation required before clearing all personal memories; state back that all saved personal memories will be deleted and ask the user to confirm in their next reply"
+	userMemoryRPCErrInvalidScope               = "scope must be \"personal\" or \"shared\""
+	userMemoryRPCErrEmptyNote                  = "memory note text is empty"
+	userMemoryRPCErrEmptyQuery                 = "forget id is empty"
+	userMemoryRPCErrNoteTooLarge               = "memory note exceeds the maximum allowed length"
+	userMemoryRPCErrLimitReached               = "memory note limit reached; forget older notes before saving more"
+	userMemoryRPCErrRecordTooLarge             = "memory storage limit reached; forget older notes before saving more"
+	userMemoryRPCErrStoreFailed                = "memory store request failed"
+	userMemoryRPCErrBusy                       = "too many concurrent memory requests for this pod; try again"
 
 	userMemoryRPCLogOp      = "op"
 	userMemoryRPCLogScope   = "scope"
@@ -100,7 +123,257 @@ func (l *userMemoryAsksLimiter) release(pod string) {
 	<-l.slots
 }
 
-var errUserMemoryAskRefused = errors.New("the server refused the user memory ask subscription (permissions violation)")
+var (
+	errUserMemoryAskRefused = errors.New("the server refused the user memory ask subscription (permissions violation)")
+
+	// userMemoryApostrophes normalizes typographic curly single quotes (such as
+	// Slack/macOS smart quotes) to ASCII apostrophes before negation/decline
+	// checks so "don\u2019t" matches identically to "don't".
+	userMemoryApostrophes = strings.NewReplacer(
+		userMemoryRightSingleQuote, userMemoryASCIIApostrophe,
+		userMemoryLeftSingleQuote, userMemoryASCIIApostrophe,
+	)
+
+	// Shared-scope cues and memory/note nouns used to gate shared remember and
+	// shared forget separately on the user's own unquoted, unfenced turn text.
+	userMemorySharedScopeRE = regexp.MustCompile(`(?i)\b(` +
+		`shared\s+(?:[a-z0-9_-]+\s+){0,4}(?:memory|memories|note|notes)` +
+		`|team\s+(?:[a-z0-9_-]+\s+){0,4}(?:memory|memories|note|notes)` +
+		`|team(?:\s|-)+wide` +
+		`|for\s+(?:everyone|the\s+team|our\s+team|all\s+users|this\s+channel|the\s+channel|this\s+room|the\s+room)` +
+		`|(?:in|to|as|from)\s+shared` +
+		`|shared\s+with\s+(?:the\s+team|our\s+team|everyone|this\s+channel|the\s+channel|this\s+room|the\s+room)` +
+		`|with\s+(?:the\s+team|our\s+team|everyone)` +
+		`|everyone\s+in\s+(?:this|the)\s+(?:channel|room)` +
+		`)\b`)
+	userMemoryNounRE                   = regexp.MustCompile(`(?i)\b(memory|memories|note|notes)\b`)
+	userMemorySharedWriteVerbRE        = regexp.MustCompile(`(?i)(?:\b(?:remember|save|memorize|memorise)\b|\bstore\s+(?:this\s+|that\s+|it\s+)?(?:in|to|as)\s+shared\b|\bnote\s+(?:down|this|in|to)\b|(?:^|[.!?;]\s+|\bplease\s+)note\s+for\b|\b(?:make|take)\s+a\s+note\b)`)
+	userMemorySharedGenericWriteVerbRE = regexp.MustCompile(`(?i)\b(keep|add|write|update|store|record|share)\b`)
+	userMemorySharedRememberNegRE      = regexp.MustCompile(`(?i)\b(?:don'?t|do\s+not|never|do\s+n't|shouldn'?t|won'?t|not\s+to)\s+(?:[a-z]+\s+){0,2}(?:remember|save|store|keep|note|record|memorize|memorise|add|write|share|update)\b`)
+	userMemoryForgetExactVerbRE        = regexp.MustCompile(`(?i)\bforget\b`)
+	userMemoryDeleteVerbRE             = regexp.MustCompile(`(?i)\b(delete|remove|drop|clear|erase)\b`)
+	userMemorySharedForgetNegRE        = regexp.MustCompile(`(?i)\b(?:don'?t|do\s+not|never|do\s+n't|shouldn'?t|won'?t|not\s+to)\s+(?:[a-z]+\s+){0,2}(?:forget|delete|remove|drop|clear|erase)\b`)
+
+	// userMemoryForgetAllRequestRE and userMemoryForgetAllNegRE match an
+	// explicit, unnegated user ask to wipe all personal conversational memories
+	// without matching unrelated ops deletions (e.g., "delete everything in staging").
+	userMemoryForgetAllRequestRE = regexp.MustCompile(`(?i)\b(` +
+		`(?:forget|clear|wipe|delete|erase|remove)\s+` +
+		`(?:` +
+		`all(?:\s+of)?\s+(?:the\s+|my\s+|personal\s+|saved\s+)*(?:memories|memory|notes)` +
+		`|(?:my\s+(?:personal\s+|saved\s+)?|personal\s+)(?:memories|memory|notes)` +
+		`|(?:all(?:\s+of)?\s+)?everything\s+(?:you\s+(?:know|remember|saved|have)|about\s+me)` +
+		`)` +
+		`|forget\s+everything` +
+		`|reset\s+(?:all\s+)?(?:my\s+)?(?:personal\s+)?(?:memories|memory)` +
+		`)\b`)
+	userMemoryForgetAllNegRE = regexp.MustCompile(`(?i)\b(?:don'?t|do\s+not|never|do\s+n't|shouldn'?t|won'?t|not\s+to)\s+(?:[a-z]+\s+){0,2}(?:forget|clear|wipe|delete|erase|remove|reset)\b`)
+
+	// userMemoryConfirmStandaloneRE, userMemoryConfirmAffirmRE,
+	// userMemoryConfirmDeleteTargetRE, and userMemoryConfirmDeclineRE gate the
+	// second-turn confirmation required by the gateway before executing
+	// forget_all or shared memory_forget. Decline tokens and questions always
+	// fail closed, and non-standalone confirmations must name an explicit
+	// memory/note target within userMemoryConfirmTargetMaxRunes.
+	userMemoryConfirmStandaloneRE = regexp.MustCompile(`(?i)^\s*(?:(?:please|ok|okay|sure)[\s,;:-]+)?` +
+		`(?:yes|yeah|yep|yup|i\s+confirm|confirm|confirmed|go\s+ahead|proceed|do\s+it|please\s+do)` +
+		`(?:[\s,;:-]+(?:please\s+|and\s+)?` +
+		`(?:please|i\s+confirm|confirm|confirmed|go\s+ahead|proceed|do\s+it|please\s+do` +
+		`|(?:forget|clear|delete|remove|wipe|erase)(?:\s+(?:everything|it|them|all(?:\s+of\s+them)?|my\s+(?:personal\s+)?(?:memories|memory|notes)|the\s+(?:shared\s+|team\s+)?(?:[a-z0-9_-]+\s+){0,4}note|that(?:\s+note)?))?` +
+		`))*[\s.!]*$`)
+	userMemoryConfirmAffirmRE       = regexp.MustCompile(`(?i)(?:^\s*(?:(?:please|ok|okay|sure)[\s,;:-]+)?confirm\b|\b(?:yes|yeah|yep|yup|confirmed|i\s+confirm|go\s+ahead|proceed|do\s+it)\b)`)
+	userMemoryConfirmDeleteTargetRE = regexp.MustCompile(`(?i)\b(?:forget|clear|delete|remove|wipe|erase)\s+` +
+		`(?:` +
+		`(?:all(?:\s+of)?\s+)?(?:the\s+|my\s+|personal\s+|saved\s+|shared\s+|team\s+)*(?:memories|memory|notes)` +
+		`|(?:the\s+|that\s+)?(?:shared\s+|team\s+)?(?:[a-z0-9_-]+\s+){0,5}note` +
+		`)\b`)
+	userMemoryConfirmDeclineRE = regexp.MustCompile(`(?i)\b(` +
+		`no|nope|nah|cancel|stop|never\s*mind|don'?t|do\s+not|abort` +
+		`|not|won'?t|shouldn'?t|wouldn'?t|can'?t|hold\s+off|wait|leave|changed\s+my\s+mind` +
+		`|keep\s+(?:it|them|my|all|the)` +
+		`)\b`)
+)
+
+func openingFence(trimmed string) (byte, int) {
+	if len(trimmed) < userMemoryMinFenceLen {
+		return 0, 0
+	}
+	ch := trimmed[0]
+	if ch != userMemoryBacktickChar && ch != userMemoryTildeChar {
+		return 0, 0
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < userMemoryMinFenceLen {
+		return 0, 0
+	}
+	return ch, n
+}
+
+func isClosingFence(trimmed string, fenceChar byte, minLen int) bool {
+	if len(trimmed) < minLen {
+		return false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == fenceChar {
+		n++
+	}
+	return n >= minLen && n == len(trimmed)
+}
+
+func findFenceRun(s string) (int, byte, int) {
+	for i := 0; i < len(s); {
+		ch := s[i]
+		if ch != userMemoryBacktickChar && ch != userMemoryTildeChar {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && s[j] == ch {
+			j++
+		}
+		if j-i >= userMemoryMinFenceLen {
+			return i, ch, j - i
+		}
+		i = j
+	}
+	return -1, 0, 0
+}
+
+func findMatchingClosingRun(s string, ch byte, minLen int) (int, int) {
+	for i := 0; i < len(s); {
+		if s[i] != ch {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && s[j] == ch {
+			j++
+		}
+		if j-i >= minLen {
+			return i, j - i
+		}
+		i = j
+	}
+	return -1, 0
+}
+
+// stripQuotedAndFenced removes Markdown blockquote lines and backtick/tilde
+// fenced code blocks (line-start, mid-line inline/multiline, and unclosed to
+// EOF) after normalizing all Unicode line breaks via shortcutAskLineEnds and
+// curly apostrophes via userMemoryApostrophes so pasted alerts, logs, or quoted
+// text cannot satisfy memory matchers and smart-quote negations still match.
+func stripQuotedAndFenced(raw string) string {
+	normalized := userMemoryApostrophes.Replace(shortcutAskLineEnds.Replace(raw))
+	lines := strings.Split(normalized, userMemoryLF)
+	kept := make([]string, 0, len(lines))
+	var inFence byte
+	fenceLen := 0
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if inFence != 0 {
+			if isClosingFence(trimmed, inFence, fenceLen) {
+				inFence = 0
+				fenceLen = 0
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, userMemoryQuotePrefix) {
+			continue
+		}
+		if ch, n := openingFence(trimmed); n >= userMemoryMinFenceLen {
+			// Fail closed: any line-start fence opens a fenced block until a
+			// matching closing fence line or EOF, even if the info string
+			// repeats the fence characters.
+			inFence = ch
+			fenceLen = n
+			continue
+		}
+		unclosedMidLine := false
+		for {
+			idx, ch, n := findFenceRun(line)
+			if idx < 0 {
+				break
+			}
+			before := line[:idx]
+			after := line[idx+n:]
+			if closeIdx, closeLen := findMatchingClosingRun(after, ch, n); closeIdx >= 0 {
+				line = before + userMemorySpace + after[closeIdx+closeLen:]
+				continue
+			}
+			if strings.TrimSpace(before) != "" {
+				kept = append(kept, before)
+			}
+			inFence = ch
+			fenceLen = n
+			unclosedMidLine = true
+			break
+		}
+		if unclosedMidLine {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.TrimSpace(strings.Join(kept, userMemoryLF))
+}
+
+func userTextRequestsSharedRemember(text string) bool {
+	cleaned := stripQuotedAndFenced(text)
+	if cleaned == "" || !userMemorySharedScopeRE.MatchString(cleaned) || userMemorySharedRememberNegRE.MatchString(cleaned) {
+		return false
+	}
+	return userMemorySharedWriteVerbRE.MatchString(cleaned) ||
+		(userMemorySharedGenericWriteVerbRE.MatchString(cleaned) && userMemoryNounRE.MatchString(cleaned))
+}
+
+func userTextRequestsSharedForget(text string) bool {
+	cleaned := stripQuotedAndFenced(text)
+	if cleaned == "" || !userMemorySharedScopeRE.MatchString(cleaned) || userMemorySharedForgetNegRE.MatchString(cleaned) {
+		return false
+	}
+	return userMemoryForgetExactVerbRE.MatchString(cleaned) ||
+		(userMemoryDeleteVerbRE.MatchString(cleaned) && userMemoryNounRE.MatchString(cleaned))
+}
+
+func userTextRequestsForgetAll(text string) bool {
+	cleaned := stripQuotedAndFenced(text)
+	if cleaned == "" || userMemoryForgetAllNegRE.MatchString(cleaned) {
+		return false
+	}
+	return userMemoryForgetAllRequestRE.MatchString(cleaned)
+}
+
+func userTextConfirmsMemoryAction(text string) bool {
+	cleaned := stripQuotedAndFenced(text)
+	if cleaned == "" || strings.Contains(cleaned, userMemoryQuestionMark) {
+		return false
+	}
+	if userMemoryConfirmDeclineRE.MatchString(cleaned) {
+		return false
+	}
+	runes := utf8.RuneCountInString(cleaned)
+	if runes <= userMemoryConfirmMaxRunes && userMemoryConfirmStandaloneRE.MatchString(cleaned) {
+		return true
+	}
+	return runes <= userMemoryConfirmTargetMaxRunes &&
+		userMemoryConfirmAffirmRE.MatchString(cleaned) &&
+		userMemoryConfirmDeleteTargetRE.MatchString(cleaned)
+}
+
+// userMemorySharedActor returns the verified pseudonymized speaker identifier
+// bound to a two-turn shared-note deletion challenge, or "" (fail closed) on
+// unattributable turns.
+func userMemorySharedActor(scope usermemory.Scope, req *TaskRequester) string {
+	if scope.Personal() {
+		return scope.UserTag
+	}
+	if scope.State == usermemory.StateSharedSpace && req != nil && req.Backend != "" && req.Subject != "" {
+		return req.Backend + userMemoryActorSep + req.Subject
+	}
+	return ""
+}
 
 // startUserMemoryAsks subscribes to every session pod's conversational memory
 // RPC ask on the elected gateway, answering only on the asking pod's own reply
@@ -245,16 +518,24 @@ func (g *Gateway) userMemoryTurnFromTaskRef(rec *SessionRecord, ref TaskRef, aut
 	}
 }
 
-func (g *Gateway) resolveUserMemoryRPCTask(ctx context.Context, pod, taskID string) (scope usermemory.Scope, correlationID, refusal string) {
+type resolvedUserMemoryTask struct {
+	key                   string
+	scope                 usermemory.Scope
+	sharedActor           string
+	correlationID         string
+	sharedMemoryRequested bool
+}
+
+func (g *Gateway) resolveUserMemoryRPCTask(ctx context.Context, pod, taskID string) (resolvedUserMemoryTask, string) {
 	key, err := g.lookupTaskSession(ctx, taskID)
 	if err != nil {
-		return usermemory.Scope{}, "", userMemoryRPCErrTaskRead
+		return resolvedUserMemoryTask{}, userMemoryRPCErrTaskRead
 	}
 	if key == "" {
-		return usermemory.Scope{}, "", userMemoryRPCErrNotThisPods
+		return resolvedUserMemoryTask{}, userMemoryRPCErrNotThisPods
 	}
 	if pre, err := g.reg.Get(ctx, key); err == nil && pre != nil && pre.PodName != "" && !userMemoryPodMatches(pre, pod) {
-		return usermemory.Scope{}, "", userMemoryRPCErrNotThisPods
+		return resolvedUserMemoryTask{}, userMemoryRPCErrNotThisPods
 	}
 
 	l := g.lockSession(key)
@@ -267,10 +548,10 @@ func (g *Gateway) resolveUserMemoryRPCTask(ctx context.Context, pod, taskID stri
 		rec, e = g.reg.Get(ctx, key)
 		return e
 	}); err != nil {
-		return usermemory.Scope{}, "", userMemoryRPCErrTaskRead
+		return resolvedUserMemoryTask{}, userMemoryRPCErrTaskRead
 	}
 	if rec == nil || rec.BusSession == "" || !userMemoryPodMatches(rec, pod) {
-		return usermemory.Scope{}, "", userMemoryRPCErrNotThisPods
+		return resolvedUserMemoryTask{}, userMemoryRPCErrNotThisPods
 	}
 
 	idx := -1
@@ -281,32 +562,196 @@ func (g *Gateway) resolveUserMemoryRPCTask(ctx context.Context, pod, taskID stri
 		}
 	}
 	if idx < 0 {
-		return usermemory.Scope{}, "", userMemoryRPCErrNotThisPods
+		return resolvedUserMemoryTask{}, userMemoryRPCErrNotThisPods
 	}
 	ref := rec.Tasks[idx]
 	if rec.ActiveTask == nil || rec.ActiveTask.TaskID != taskID || rec.ActiveTask.Detached ||
 		ref.TerminalObserved || ref.Canceled {
-		return usermemory.Scope{}, ref.CorrelationID, userMemoryRPCErrTurnEnded
+		return resolvedUserMemoryTask{correlationID: ref.CorrelationID}, userMemoryRPCErrTurnEnded
 	}
 	if ref.Addressee != pod {
-		return usermemory.Scope{}, ref.CorrelationID, userMemoryRPCErrNotThisPods
+		return resolvedUserMemoryTask{correlationID: ref.CorrelationID}, userMemoryRPCErrNotThisPods
 	}
 	if ref.Role != "" || ref.Tier != "" || ref.Scope != "" ||
 		ref.Scheduled || ref.ScheduledRun != "" ||
 		ref.TriggerStream != "" || ref.TriggerOrigin != "" || ref.TriggerScript != "" {
-		return usermemory.Scope{}, ref.CorrelationID, userMemoryRPCErrNotHumanTurn
+		return resolvedUserMemoryTask{correlationID: ref.CorrelationID}, userMemoryRPCErrNotHumanTurn
+	}
+	if ref.MemoryWritesBlocked {
+		return resolvedUserMemoryTask{correlationID: ref.CorrelationID}, userMemoryRPCErrUntrustedTurn
+	}
+	if ref.ChangeRequested {
+		return resolvedUserMemoryTask{correlationID: ref.CorrelationID}, userMemoryRPCErrWritePermitTurn
 	}
 	if ref.Requester == nil || len(ref.Attribution) == 0 {
-		return usermemory.Scope{}, ref.CorrelationID, userMemoryRPCErrNoRequester
+		return resolvedUserMemoryTask{correlationID: ref.CorrelationID}, userMemoryRPCErrNoRequester
 	}
 	auth, err := AuthorityFromAttribution(ref.Attribution)
 	if err != nil {
-		return usermemory.Scope{}, ref.CorrelationID, userMemoryRPCErrNoRequester
+		return resolvedUserMemoryTask{correlationID: ref.CorrelationID}, userMemoryRPCErrNoRequester
 	}
 	if auth.Via != nil || auth.Trigger != nil {
-		return usermemory.Scope{}, ref.CorrelationID, userMemoryRPCErrNotHumanTurn
+		return resolvedUserMemoryTask{correlationID: ref.CorrelationID}, userMemoryRPCErrNotHumanTurn
 	}
-	return usermemory.Classify(g.userMemoryTurnFromTaskRef(rec, ref, auth)), ref.CorrelationID, ""
+	scope := usermemory.Classify(g.userMemoryTurnFromTaskRef(rec, ref, auth))
+	return resolvedUserMemoryTask{
+		key:                   key,
+		scope:                 scope,
+		sharedActor:           userMemorySharedActor(scope, ref.Requester),
+		correlationID:         ref.CorrelationID,
+		sharedMemoryRequested: ref.SharedMemoryRequested,
+	}, ""
+}
+
+// loadActiveMemoryTaskLocked reloads the session record and verifies that
+// taskID is still the active, non-detached, non-terminal, unblocked human
+// session turn owned by pod. Caller must hold g.lockSession(key).
+func (g *Gateway) loadActiveMemoryTaskLocked(ctx context.Context, key, pod, taskID string) (*SessionRecord, TaskRef, string) {
+	var rec *SessionRecord
+	if err := withRetry(kvRetryAttempts, func() error {
+		var e error
+		rec, e = g.reg.Get(ctx, key)
+		return e
+	}); err != nil {
+		return nil, TaskRef{}, userMemoryRPCErrTaskRead
+	}
+	if rec == nil || rec.BusSession == "" || !userMemoryPodMatches(rec, pod) {
+		return nil, TaskRef{}, userMemoryRPCErrNotThisPods
+	}
+	idx := -1
+	for j := range rec.Tasks {
+		if rec.Tasks[j].ID == taskID {
+			idx = j
+			break
+		}
+	}
+	if idx < 0 {
+		return nil, TaskRef{}, userMemoryRPCErrNotThisPods
+	}
+	ref := rec.Tasks[idx]
+	if rec.ActiveTask == nil || rec.ActiveTask.TaskID != taskID || rec.ActiveTask.Detached ||
+		ref.TerminalObserved || ref.Canceled {
+		return nil, TaskRef{}, userMemoryRPCErrTurnEnded
+	}
+	if ref.MemoryWritesBlocked {
+		return nil, TaskRef{}, userMemoryRPCErrUntrustedTurn
+	}
+	if ref.ChangeRequested {
+		return nil, TaskRef{}, userMemoryRPCErrWritePermitTurn
+	}
+	return rec, ref, ""
+}
+
+// confirmOrArmForgetAll enforces gateway-side two-turn confirmation before
+// executing forget_all. Under the session lock it reloads the active TaskRef
+// and either consumes a matching unexpired pending challenge from an earlier
+// turn (when this turn carries an explicit user confirmation) or arms one on
+// an explicit forget-all request. An unrelated turn or duplicate call on a
+// confirm turn is refused without arming any pending state.
+func (g *Gateway) confirmOrArmForgetAll(ctx context.Context, resolved resolvedUserMemoryTask, pod, taskID string) string {
+	l := g.lockSession(resolved.key)
+	l.Lock()
+	defer l.Unlock()
+
+	rec, ref, refusal := g.loadActiveMemoryTaskLocked(ctx, resolved.key, pod, taskID)
+	if refusal != "" {
+		return refusal
+	}
+
+	now := time.Now().UTC()
+	if p := rec.PendingMemoryForgetAll; p != nil &&
+		now.Before(p.ExpiresAt) &&
+		p.Actor == resolved.scope.UserTag &&
+		p.RequestedTaskID != taskID &&
+		ref.ForgetAllConfirmed {
+		rec.PendingMemoryForgetAll = nil
+		if err := withRetry(kvRetryAttempts, func() error {
+			return g.reg.Put(ctx, rec)
+		}); err != nil {
+			g.log.Warn("user memory forget_all confirm persist failed",
+				lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID),
+				userMemoryRPCLogPod, pod, userMemoryLogReason, userMemoryErrorName(err))
+			return userMemoryRPCErrTaskRead
+		}
+		return ""
+	}
+
+	if !ref.ForgetAllRequested || ref.ForgetAllConfirmed {
+		return userMemoryRPCErrForgetAllNotAsked
+	}
+
+	rec.PendingMemoryForgetAll = &PendingMemoryConfirmation{
+		Actor:           resolved.scope.UserTag,
+		RequestedTaskID: taskID,
+		ExpiresAt:       now.Add(userMemoryForgetAllConfirmTTL),
+	}
+	if err := withRetry(kvRetryAttempts, func() error {
+		return g.reg.Put(ctx, rec)
+	}); err != nil {
+		g.log.Warn("user memory forget_all arm persist failed",
+			lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID),
+			userMemoryRPCLogPod, pod, userMemoryLogReason, userMemoryErrorName(err))
+		return userMemoryRPCErrTaskRead
+	}
+	return userMemoryRPCErrForgetAllConfirm
+}
+
+// confirmOrArmSharedForget enforces gateway-side two-turn confirmation before
+// executing a shared-scope memory_forget RPC, mirroring confirmOrArmForgetAll.
+// Under the session lock it reloads the active TaskRef and either consumes a
+// matching unexpired pending challenge from an earlier turn by the same speaker
+// or arms one on an explicit shared-forget request; an unattributable speaker,
+// duplicate call on a confirm turn, or unrelated turn is refused without arming.
+func (g *Gateway) confirmOrArmSharedForget(ctx context.Context, resolved resolvedUserMemoryTask, pod, taskID string) string {
+	l := g.lockSession(resolved.key)
+	l.Lock()
+	defer l.Unlock()
+
+	rec, ref, refusal := g.loadActiveMemoryTaskLocked(ctx, resolved.key, pod, taskID)
+	if refusal != "" {
+		return refusal
+	}
+
+	now := time.Now().UTC()
+	if p := rec.PendingSharedMemoryForget; p != nil &&
+		now.Before(p.ExpiresAt) &&
+		resolved.sharedActor != "" &&
+		p.Actor == resolved.sharedActor &&
+		p.RequestedTaskID != taskID &&
+		ref.SharedForgetConfirmed {
+		rec.PendingSharedMemoryForget = nil
+		if err := withRetry(kvRetryAttempts, func() error {
+			return g.reg.Put(ctx, rec)
+		}); err != nil {
+			g.log.Warn("user memory shared forget confirm persist failed",
+				lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID),
+				userMemoryRPCLogPod, pod, userMemoryLogReason, userMemoryErrorName(err))
+			return userMemoryRPCErrTaskRead
+		}
+		return ""
+	}
+
+	if !ref.SharedForgetRequested || ref.SharedForgetConfirmed {
+		return userMemoryRPCErrSharedNotRequested
+	}
+	if resolved.sharedActor == "" {
+		return userMemoryRPCErrSharedForgetUnattributable
+	}
+
+	rec.PendingSharedMemoryForget = &PendingMemoryConfirmation{
+		Actor:           resolved.sharedActor,
+		RequestedTaskID: taskID,
+		ExpiresAt:       now.Add(userMemoryForgetAllConfirmTTL),
+	}
+	if err := withRetry(kvRetryAttempts, func() error {
+		return g.reg.Put(ctx, rec)
+	}); err != nil {
+		g.log.Warn("user memory shared forget arm persist failed",
+			lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID),
+			userMemoryRPCLogPod, pod, userMemoryLogReason, userMemoryErrorName(err))
+		return userMemoryRPCErrTaskRead
+	}
+	return userMemoryRPCErrSharedForgetConfirm
 }
 
 func personalRefusalMessage(scope usermemory.Scope) string {
@@ -420,7 +865,9 @@ func (g *Gateway) handleUserMemoryAsk(ctx context.Context, pod string, data []by
 
 	// Resolve and verify pod/task ownership under the session lock, then
 	// release the lock before calling g.userMemoryStore.
-	scope, correlationID, refusal := g.resolveUserMemoryRPCTask(ctx, pod, ask.Task)
+	resolved, refusal := g.resolveUserMemoryRPCTask(ctx, pod, ask.Task)
+	scope := resolved.scope
+	correlationID := resolved.correlationID
 	if refusal != "" {
 		g.log.Info("user memory ask refused",
 			lib.LogKeyTask, ask.Task, correlationAttr(correlationID),
@@ -446,6 +893,12 @@ func (g *Gateway) handleUserMemoryAsk(ctx context.Context, pod string, data []by
 	}
 	if target == usermemory.NoteScopeShared && !scope.Shared() {
 		return lib.UserMemoryAnswer{Error: userMemoryRPCErrSharedUnavail}
+	}
+	if target == usermemory.NoteScopeShared && ask.Op == lib.UserMemoryOpRemember && !resolved.sharedMemoryRequested {
+		g.log.Info("user memory shared write refused: not requested by user",
+			lib.LogKeyTask, ask.Task, correlationAttr(correlationID),
+			userMemoryRPCLogPod, pod, userMemoryRPCLogOp, ask.Op, userMemoryLogState, string(scope.State))
+		return lib.UserMemoryAnswer{Error: userMemoryRPCErrSharedNotRequested}
 	}
 
 	switch ask.Op {
@@ -485,6 +938,15 @@ func (g *Gateway) handleUserMemoryAsk(ctx context.Context, pod string, data []by
 		return lib.UserMemoryAnswer{OK: true, Entries: entries}
 
 	case lib.UserMemoryOpForget:
+		if target == usermemory.NoteScopeShared {
+			if refusal := g.confirmOrArmSharedForget(ctx, resolved, pod, ask.Task); refusal != "" {
+				g.log.Info("user memory shared forget gated",
+					lib.LogKeyTask, ask.Task, correlationAttr(correlationID),
+					userMemoryRPCLogPod, pod, userMemoryLogState, string(scope.State),
+					userMemoryLogReason, refusal)
+				return lib.UserMemoryAnswer{Error: refusal}
+			}
+		}
 		removed, err := g.userMemoryStore.ForgetScoped(ctx, scope, target, ask.ID)
 		if err != nil {
 			g.log.Warn("user memory forget failed",
@@ -500,6 +962,13 @@ func (g *Gateway) handleUserMemoryAsk(ctx context.Context, pod string, data []by
 		return lib.UserMemoryAnswer{OK: true, Removed: removed}
 
 	case lib.UserMemoryOpForgetAll:
+		if refusal := g.confirmOrArmForgetAll(ctx, resolved, pod, ask.Task); refusal != "" {
+			g.log.Info("user memory forget_all gated",
+				lib.LogKeyTask, ask.Task, correlationAttr(correlationID),
+				userMemoryRPCLogPod, pod, userMemoryLogState, string(scope.State),
+				userMemoryLogReason, refusal)
+			return lib.UserMemoryAnswer{Error: refusal}
+		}
 		if err := g.userMemoryStore.ForgetAll(ctx, scope); err != nil {
 			g.log.Warn("user memory forget_all failed",
 				lib.LogKeyTask, ask.Task, correlationAttr(correlationID),

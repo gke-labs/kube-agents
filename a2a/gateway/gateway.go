@@ -80,6 +80,8 @@ func (g *Gateway) promptFresh(rec *SessionRecord, asker TaskRequester) {
 		g.post(rec.Key, noticeFreshWhileRunning)
 		return
 	}
+	rec.PendingMemoryForgetAll = nil
+	rec.PendingSharedMemoryForget = nil
 	if p := rec.FreshPrompt; p != nil {
 		if time.Since(p.At) < freshPromptTTL {
 			g.post(rec.Key, noticeFreshAlreadyAsked)
@@ -2316,11 +2318,15 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			g.tellRefusedOnLine(rec, msg, backend)
 		}
 	case stopping && isSlackStop(msg, backend) && g.cardStopWanted(rec, msg):
+		rec.PendingMemoryForgetAll = nil
+		rec.PendingSharedMemoryForget = nil
 		g.slackStop(ctx, rec, authority, backend)
 	case stopping && isChatStopPress(msg, backend) && msg.TaskID != "":
 		// A press on the running task answers on that task's own line, and
 		// posts nothing (chat_stop_press.go). With the card stop armed the
 		// press was made a typed stop above, and takes that path below.
+		rec.PendingMemoryForgetAll = nil
+		rec.PendingSharedMemoryForget = nil
 		g.chatStopPress(ctx, rec, msg, authority)
 	case stopping && isChatTypedStop(msg, backend) && active != nil && active.StatusMsgID != "" && !g.cardStopWanted(rec, msg):
 		// A stop typed on Google Chat or Teams with a line to answer on answers
@@ -2328,10 +2334,14 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		// the cancel, or "cancel already sent" while its terminal is
 		// pending. With the card stop armed, or no line, it takes the typed
 		// stop's path below, posts and all.
+		rec.PendingMemoryForgetAll = nil
+		rec.PendingSharedMemoryForget = nil
 		g.chatTypedStop(ctx, rec, authority)
 	case stopping && msg.TaskID != "" && (active == nil || active.TaskID != msg.TaskID):
 		// A cancel that names a task the conversation no longer holds as
 		// active -- the heal a few lines up may just have released it.
+		rec.PendingMemoryForgetAll = nil
+		rec.PendingSharedMemoryForget = nil
 		g.cancelNamedTask(ctx, rec, msg.TaskID, authority)
 	case active != nil && !active.Detached && stopping:
 		// The turn may already have filed a card, so an armed stop that
@@ -2340,6 +2350,8 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		// (cardStopWanted says which stops send one).
 		// A control already in flight may have passed this turn's cards
 		// by, so it is marked for one follow-up (markCardStopAgain).
+		rec.PendingMemoryForgetAll = nil
+		rec.PendingSharedMemoryForget = nil
 		if g.cancelTask(ctx, rec, authority) && g.cardStopWanted(rec, msg) {
 			if rec.CardStop == nil {
 				g.stopCards(ctx, rec, authority, backend, false)
@@ -2354,6 +2366,8 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		// running both land here, answered deterministically. Armed, the
 		// card stop answers both instead: the cards are what may still be
 		// running (gke-labs#3263), and one control at a time.
+		rec.PendingMemoryForgetAll = nil
+		rec.PendingSharedMemoryForget = nil
 		cardStop := g.cardStopWanted(rec, msg)
 		switch {
 		case cardStop && rec.CardStop != nil:
@@ -3596,8 +3610,11 @@ func (g *Gateway) sessionCommand(ctx context.Context, rec *SessionRecord, msg In
 		rec.BusSession = ""
 		rec.Addressee = g.cfg.DefaultAddressee
 		// An open "/new" prompt answers only on the session route, so it is
-		// closed with it, its buttons taken off (closeFresh).
+		// closed with it, its buttons taken off (closeFresh). Any open
+		// two-turn conversational memory confirmation clears with the route.
 		g.closeFresh(rec, noticeFreshRouteOff)
+		rec.PendingMemoryForgetAll = nil
+		rec.PendingSharedMemoryForget = nil
 		g.log.Info("session route off", "conversation", rec.Key, "addressee", rec.Addressee)
 		g.post(rec.Key, "↩️ session route off — back to `"+g.cfg.DefaultAddressee+"`")
 		return true
@@ -4703,6 +4720,12 @@ type taskStart struct {
 	// repetitions sharing one mapped eval author. Always empty on customer
 	// doors.
 	MemoryScope string
+	// Quoted marks a turn carrying another message quoted by the backend
+	// adapter (InboundMessage.Quoted != ""), and Shortcut marks a message
+	// shortcut ask (InboundMessage.Shortcut), so conversational memory writes
+	// and tools fail closed on untrusted quoted/shortcut text (#8073).
+	Quoted   bool
+	Shortcut bool
 }
 
 // scheduledChild reports whether the task is delegated below a schedule: it
@@ -4764,6 +4787,8 @@ func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		// A structured confirm action only: free text never sets it.
 		ChangeRequested: msg.Intent == IntentConfirm,
 		MemoryScope:     msg.MemoryScope,
+		Quoted:          msg.Quoted != "",
+		Shortcut:        msg.Shortcut,
 	})
 	return taskID
 }
@@ -4987,8 +5012,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// returns no number): every opening typed turn there carries the newest,
 	// and a click the report of its message.
 	var threadReportRead uint64
+	pushedReportAttached := false
 	if ts.Role == "" {
 		if report, seq, ok := g.relayedReport(rec, ts.ReplyTo, ts.Click, ts.Clicked); ok {
+			pushedReportAttached = true
 			if part, err := lib.PushedReportPart(report); err != nil {
 				g.log.Warn("pushed report not attached; the turn runs without it", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 			} else {
@@ -4997,17 +5024,28 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			}
 		}
 	}
+	// Untrusted-input memory gate (#8073): turns carrying a pushed report, a
+	// quoted alert/message, or a shortcut ask block conversational memory RPCs
+	// and omit userMemoryEnabled so untrusted text cannot steer memory ops.
+	quotedAlert := ts.Quoted || ts.Shortcut || strings.Contains(ts.Text, shortcutAskRule)
+	memoryWritesBlocked := pushedReportAttached || quotedAlert
+	writePermitTurn := turnHasWritePermit(ts)
 	// A human turn on the conversation's own session pod carries the
 	// userMemoryEnabled capability marker and the gateway-classified
 	// conversational memory notes permitted for its scope (usermemory_recall.go).
 	// Wakes, delegated children, profile tasks, and A2A_MEMORY_MODE=off carry
-	// neither; store timeouts or errors fail open on recall.
+	// neither; store timeouts or errors fail open on recall. Write-permit /
+	// confirmed-change turns skip pre-turn recall and omit memory tools (#6526 Q17).
 	if ownSession && ts.Route == nil && ts.Role == "" {
-		if part, ok := g.userMemoryEnabledPart(rec, ts, ownSession); ok {
-			extra = append(extra, part)
+		if !memoryWritesBlocked && !writePermitTurn {
+			if part, ok := g.userMemoryEnabledPart(rec, ts, ownSession); ok {
+				extra = append(extra, part)
+			}
 		}
-		if part, ok := g.userMemoryRecallPart(ctx, rec, ts, ownSession, taskID, correlationID); ok {
-			extra = append(extra, part)
+		if !writePermitTurn {
+			if part, ok := g.userMemoryRecallPart(ctx, rec, ts, ownSession, taskID, correlationID); ok {
+				extra = append(extra, part)
+			}
 		}
 	}
 	// A task to the project planner carries the project records its
@@ -5084,10 +5122,73 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			Ask: truncateRunes(ts.Text, askCap), SubmittedAt: time.Now(), Capability: capRef, LineNote: ts.LineNote}
 	}
 	requester := ts.Requester
-	injectEvalAttr := ownSession && ts.Route == nil && ts.Role == "" && g.injectEvalMemoryAllowed(ts)
+	ownHumanTurn := ownSession && ts.Route == nil && ts.Role == ""
+	injectEvalAttr := ownHumanTurn && g.injectEvalMemoryAllowed(ts)
 	var injectMemPrincipal string
 	if injectEvalAttr && ts.MemoryScope != "" {
 		injectMemPrincipal = g.userMemoryPrincipalFor(ts.Authority.Requester.Principal, ts.Principal, ts.MemoryScope, true)
+	}
+	sharedMemoryRequested := false
+	sharedForgetRequested := false
+	sharedForgetConfirmed := false
+	forgetAllRequested := false
+	forgetAllConfirmed := false
+	if ownHumanTurn {
+		now := time.Now().UTC()
+		memScope := usermemory.Classify(g.userMemoryTurn(rec, ts, ownSession))
+		cleanTurn := !memoryWritesBlocked && !writePermitTurn
+		sharedMemoryRequested = cleanTurn && userTextRequestsSharedRemember(ts.Text)
+		sharedForgetRequested = cleanTurn && userTextRequestsSharedForget(ts.Text)
+		forgetAllRequested = cleanTurn && userTextRequestsForgetAll(ts.Text)
+		confirmAction := cleanTurn && userTextConfirmsMemoryAction(ts.Text)
+
+		// Personal forget_all two-turn confirmation state: preserve an
+		// unexpired pending challenge when this turn confirms it for the same
+		// speaker so confirmOrArmForgetAll verifies and consumes it on the RPC;
+		// otherwise clear stale state before optionally arming on a new request.
+		if p := rec.PendingMemoryForgetAll; p != nil &&
+			confirmAction &&
+			memScope.Personal() &&
+			p.Actor == memScope.UserTag &&
+			now.Before(p.ExpiresAt) {
+			forgetAllConfirmed = true
+		} else {
+			rec.PendingMemoryForgetAll = nil
+			if forgetAllRequested && memScope.Personal() {
+				rec.PendingMemoryForgetAll = &PendingMemoryConfirmation{
+					Actor:           memScope.UserTag,
+					RequestedTaskID: taskID,
+					ExpiresAt:       now.Add(userMemoryForgetAllConfirmTTL),
+				}
+			}
+		}
+
+		// Shared-note forget two-turn confirmation state: mirrors forget_all,
+		// arming on an explicit shared-forget request and confirming on the
+		// next turn from the same speaker. Never authorizes shared remember.
+		sharedActor := userMemorySharedActor(memScope, &requester)
+		if p := rec.PendingSharedMemoryForget; p != nil &&
+			confirmAction &&
+			memScope.Shared() &&
+			sharedActor != "" &&
+			p.Actor == sharedActor &&
+			now.Before(p.ExpiresAt) {
+			sharedForgetConfirmed = true
+		} else {
+			rec.PendingSharedMemoryForget = nil
+			if sharedForgetRequested && memScope.Shared() && sharedActor != "" {
+				rec.PendingSharedMemoryForget = &PendingMemoryConfirmation{
+					Actor:           sharedActor,
+					RequestedTaskID: taskID,
+					ExpiresAt:       now.Add(userMemoryForgetAllConfirmTTL),
+				}
+			}
+		}
+	} else if ts.Role == "" {
+		// An intervening human turn routed away from the session pod clears any
+		// open two-turn memory confirmation challenge.
+		rec.PendingMemoryForgetAll = nil
+		rec.PendingSharedMemoryForget = nil
 	}
 	ref := TaskRef{
 		ID: taskID, Addressee: addressee, CorrelationID: correlationID, Capability: capRef,
@@ -5113,6 +5214,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		SessionCredentialDue:  credentialDue,
 		InjectEvalAttributed:  injectEvalAttr,
 		InjectMemoryPrincipal: injectMemPrincipal,
+		MemoryWritesBlocked:   memoryWritesBlocked,
+		SharedMemoryRequested: sharedMemoryRequested,
+		SharedForgetRequested: sharedForgetRequested,
+		SharedForgetConfirmed: sharedForgetConfirmed,
+		ForgetAllRequested:    forgetAllRequested,
+		ForgetAllConfirmed:    forgetAllConfirmed,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
@@ -5240,6 +5347,14 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		}
 		if !ts.KeepActive {
 			rec.ActiveTask = nil
+		}
+		// Roll back any two-turn memory confirmation armed for this task so a
+		// turn that never reached the bus leaves no dangling confirmation state.
+		if rec.PendingMemoryForgetAll != nil && rec.PendingMemoryForgetAll.RequestedTaskID == taskID {
+			rec.PendingMemoryForgetAll = nil
+		}
+		if rec.PendingSharedMemoryForget != nil && rec.PendingSharedMemoryForget.RequestedTaskID == taskID {
+			rec.PendingSharedMemoryForget = nil
 		}
 		g.mu.Lock()
 		delete(g.taskSessions, taskID)
@@ -5473,6 +5588,30 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	rec.SteeredSession = rec.BusSession
 	if rec.AddressedToOwnSession() {
 		rec.addSessionAuthor(author)
+	}
+	// Any steer to the running task clears open two-turn memory confirmation
+	// challenges on the conversation before publishing the steer. Untrusted
+	// (quoted/shortcut) steers also block conversational memory RPCs on the
+	// running task, and any non-confirming steer revokes pending confirmations
+	// and forget requests on the active TaskRef (#8073).
+	rec.PendingMemoryForgetAll = nil
+	rec.PendingSharedMemoryForget = nil
+	steerUntrusted := msg.Quoted != "" || msg.Shortcut || strings.Contains(agentText(msg), shortcutAskRule)
+	steerNonConfirm := steerUntrusted || !userTextConfirmsMemoryAction(agentText(msg))
+	for i := range rec.Tasks {
+		if rec.Tasks[i].ID == active.TaskID {
+			if steerUntrusted {
+				rec.Tasks[i].MemoryWritesBlocked = true
+				rec.Tasks[i].SharedMemoryRequested = false
+			}
+			if steerNonConfirm {
+				rec.Tasks[i].SharedForgetRequested = false
+				rec.Tasks[i].SharedForgetConfirmed = false
+				rec.Tasks[i].ForgetAllRequested = false
+				rec.Tasks[i].ForgetAllConfirmed = false
+			}
+			break
+		}
 	}
 	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("steer author record write failed; steer not sent", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "conversation", rec.Key, "err", err)

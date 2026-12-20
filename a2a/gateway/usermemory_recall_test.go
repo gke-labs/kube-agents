@@ -1173,3 +1173,77 @@ func TestUserMemoryRecall_ParentContextTimeoutDoesNotTripCooldown(t *testing.T) 
 		t.Fatalf("expected 2 Recall calls (no cooldown skip), got %d", n)
 	}
 }
+
+func TestUserMemoryRecall_SkipsWritePermitAndChangeRequestedTurns(t *testing.T) {
+	t.Parallel()
+	r, _, store := startMemorySessionRig(t, true, nil)
+	seedUserNote(t, store, r.g.ps, "test:bnaylor", usermemory.NoteScopePersonal, "primary cluster is canary-west-7")
+	seedUserNote(t, store, r.g.ps, "test:bnaylor", usermemory.NoteScopeShared, "deploy freeze is Friday")
+
+	// Confirmed change turn (ChangeRequested: true) must NOT attach recalled
+	// user memory (#6526 Q17), even when personal and shared notes exist.
+	recConfirm := &SessionRecord{
+		Key: "discord:dm-confirm-no-recall", ContextID: "ctx-confirm-no-recall", Kind: sessionKindDM,
+		Profile: sessionProfile, SessionRouted: true, BusSession: "chat-confirm-1", Addressee: "chat-confirm-1", PodName: "chat-confirm-1",
+	}
+	if err := r.g.reg.Put(context.Background(), recConfirm); err != nil {
+		t.Fatal(err)
+	}
+	tsConfirm := taskStart{
+		Text:            "apply the change",
+		MessageID:       "m-confirm-1",
+		Principal:       "test:bnaylor",
+		ChangeRequested: true,
+		Requester:       TaskRequester{Backend: discordBackend, Subject: requesterSubject(r.g.ps, discordBackend, "1001")},
+		Authority:       BuildAuthority(r.g.ps, func(string) string { return "" }, "test:bnaylor", discordBackend, "1001", "principal-map", recConfirm.Key, sessionKindDM, nil, true),
+	}
+	taskConfirm, ok := r.g.startTaskWith(context.Background(), recConfirm, tsConfirm)
+	if !ok {
+		t.Fatal("confirmed startTaskWith failed")
+	}
+	confirmEnvs := streamEnvelopes(t, r.url, lib.TaskInSubject(recConfirm.BusSession, taskConfirm))
+	if mem, found, err := lib.ExtractUserMemory(confirmEnvs[0].env.Payload); err != nil || found || mem != nil {
+		t.Fatalf("confirmed change turn attached userMemory: %+v found=%v err=%v", mem, found, err)
+	}
+	if en, found, err := lib.ExtractUserMemoryEnabled(confirmEnvs[0].env.Payload); err != nil || found || en != nil {
+		t.Fatalf("confirmed change turn attached userMemoryEnabled: %+v found=%v err=%v", en, found, err)
+	}
+	for _, ask := range []lib.UserMemoryAsk{
+		{Op: lib.UserMemoryOpList, Task: taskConfirm},
+		{Op: lib.UserMemoryOpRemember, Task: taskConfirm, Text: "should not save"},
+	} {
+		ans := sendUserMemoryAskNATS(t, r.url, recConfirm.BusSession, ask)
+		if ans.OK || ans.Error != userMemoryRPCErrWritePermitTurn {
+			t.Fatalf("confirmed change turn %s = %+v, want %q", ask.Op, ans, userMemoryRPCErrWritePermitTurn)
+		}
+	}
+
+	// An ordinary read-only human DM turn (ChangeRequested: false) right after
+	// DOES recall the notes and advertise memory tools as usual.
+	recNormal := &SessionRecord{
+		Key: "discord:dm-normal-recall", ContextID: "ctx-normal-recall", Kind: sessionKindDM,
+		Profile: sessionProfile, SessionRouted: true, BusSession: "chat-normal-1", Addressee: "chat-normal-1", PodName: "chat-normal-1",
+	}
+	if err := r.g.reg.Put(context.Background(), recNormal); err != nil {
+		t.Fatal(err)
+	}
+	tsNormal := taskStart{
+		Text:      "what is my cluster?",
+		MessageID: "m-normal-1",
+		Principal: "test:bnaylor",
+		Requester: TaskRequester{Backend: discordBackend, Subject: requesterSubject(r.g.ps, discordBackend, "1001")},
+		Authority: BuildAuthority(r.g.ps, func(string) string { return "" }, "test:bnaylor", discordBackend, "1001", "principal-map", recNormal.Key, sessionKindDM, nil, true),
+	}
+	taskNormal, ok := r.g.startTaskWith(context.Background(), recNormal, tsNormal)
+	if !ok {
+		t.Fatal("normal startTaskWith failed")
+	}
+	normalEnvs := streamEnvelopes(t, r.url, lib.TaskInSubject(recNormal.BusSession, taskNormal))
+	mem, found, err := lib.ExtractUserMemory(normalEnvs[0].env.Payload)
+	if err != nil || !found || mem == nil || len(mem.Entries) != 2 {
+		t.Fatalf("normal DM recall = %+v found=%v err=%v, want 2 entries", mem, found, err)
+	}
+	if en, found, err := lib.ExtractUserMemoryEnabled(normalEnvs[0].env.Payload); err != nil || !found || en == nil {
+		t.Fatalf("normal DM userMemoryEnabled = %+v found=%v err=%v, want enabled", en, found, err)
+	}
+}

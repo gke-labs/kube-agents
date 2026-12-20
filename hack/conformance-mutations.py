@@ -2457,6 +2457,139 @@ MUTATIONS: list[Mutation] = [
         "hit then passes as a project one",
     ),
     Mutation(
+        "A3-user-memory-hindsight-loose-tags-match",
+        "a2a/usermemory/hindsight.go",
+        ("\t\tTagsMatch: hindsightTagsMatchAnyStrict,\n", "\t\tTagsMatch: \"any\",\n"),
+        "test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope",
+        "use loose tags matching on Hindsight user-memory recall -- untagged "
+        "records in the shared bank then bleed into every user's recall",
+    ),
+    Mutation(
+        "A3-user-memory-hindsight-skip-recall-tag-filter",
+        "a2a/usermemory/hindsight.go",
+        ("\t\t\tif !scope.Personal() || t != scope.UserTag {\n", "\t\t\tif false {\n"),
+        "test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope",
+        "drop client-side user-tag check on Hindsight recall hits -- a foreign "
+        "user's memory returned by Hindsight then reaches another speaker",
+    ),
+    Mutation(
+        "A3-user-memory-hindsight-forgetall-skips-doc-tag-check",
+        "a2a/usermemory/hindsight.go",
+        ("\t\tif !docMatchesTarget(doc, NoteScopePersonal, scope.UserTag) {\n", "\t\tif false {\n"),
+        "test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope",
+        "delete every document returned by Hindsight without verifying its "
+        "personal user tag -- forget_all could then delete shared or foreign docs",
+    ),
+    Mutation(
+        "A3-user-memory-recall-on-write-permit",
+        "a2a/gateway/gateway.go",
+        ("\t\tif !writePermitTurn {\n", "\t\tif true {\n"),
+        "test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope",
+        "recall conversational memory on write-permit / confirmed-change turns "
+        "-- untrusted memory notes then ride alongside a write-authorized turn",
+    ),
+    Mutation(
+        "A3-user-memory-enabled-on-write-permit",
+        "a2a/gateway/gateway.go",
+        ("\t\tif !memoryWritesBlocked && !writePermitTurn {\n", "\t\tif !memoryWritesBlocked {\n"),
+        "test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope",
+        "advertise conversational memory tools on confirmed-change turns "
+        "-- write-authorized turns could then list or mutate memory",
+    ),
+    Mutation(
+        "A3-user-memory-start-drops-shortcut-block",
+        "a2a/gateway/gateway.go",
+        ("\tquotedAlert := ts.Quoted || ts.Shortcut || strings.Contains(ts.Text, shortcutAskRule)\n",
+         "\tquotedAlert := ts.Quoted || strings.Contains(ts.Text, shortcutAskRule)\n"),
+        "test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope",
+        "drop InboundMessage.Shortcut from the untrusted-turn memory gate "
+        "-- a shortcut ask without the footer text could then run memory RPCs",
+    ),
+    Mutation(
+        "A3-user-memory-steer-skips-block",
+        "a2a/gateway/gateway.go",
+        ("\t\t\t\trec.Tasks[i].MemoryWritesBlocked = true\n", "\t\t\t\t// skipped\n"),
+        "test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope",
+        "skip marking MemoryWritesBlocked on quoted/shortcut steers "
+        "-- an alert steered mid-turn could then drive memory RPCs",
+    ),
+    Mutation(
+        "A3-user-memory-turn-write-permit-inert",
+        "a2a/gateway/usermemory_recall.go",
+        ("func turnHasWritePermit(ts taskStart) bool {\n\treturn ts.ChangeRequested\n}",
+         "func turnHasWritePermit(ts taskStart) bool {\n\treturn false\n}"),
+        "test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope",
+        "leave turnHasWritePermit returning false -- confirmed-change turns "
+        "would silently resume recalling untrusted memory notes",
+    ),
+    Mutation(
+        "A3-user-memory-rpc-allows-untrusted-turn",
+        "a2a/gateway/usermemory_rpc.go",
+        ("\tif ref.MemoryWritesBlocked {\n\t\treturn resolvedUserMemoryTask{correlationID: ref.CorrelationID}, userMemoryRPCErrUntrustedTurn\n\t}\n", "\n"),
+        "test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope",
+        "skip the untrusted-turn check in resolveUserMemoryRPCTask -- a "
+        "pushed alert or quoted message could then drive memory RPCs",
+    ),
+    Mutation(
+        "A3-user-memory-rpc-allows-write-permit-turn",
+        "a2a/gateway/usermemory_rpc.go",
+        ("\tif ref.ChangeRequested {\n\t\treturn resolvedUserMemoryTask{correlationID: ref.CorrelationID}, userMemoryRPCErrWritePermitTurn\n\t}\n", "\n"),
+        "test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope",
+        "skip the ChangeRequested refusal in resolveUserMemoryRPCTask -- a "
+        "confirmed-change turn could then read or write conversational memory",
+    ),
+    Mutation(
+        "A3-user-memory-rpc-allows-unrequested-shared-write",
+        "a2a/gateway/usermemory_rpc.go",
+        ("\tif target == usermemory.NoteScopeShared && ask.Op == lib.UserMemoryOpRemember && !resolved.sharedMemoryRequested {\n", "\tif false {\n"),
+        "test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope",
+        "allow shared remember without explicit user request -- a "
+        "session pod could then poison shared team memory on any turn",
+    ),
+    Mutation(
+        "A3-user-memory-rpc-shared-forget-skips-confirm",
+        "a2a/gateway/usermemory_rpc.go",
+        ("\t\t\tif refusal := g.confirmOrArmSharedForget(ctx, resolved, pod, ask.Task); refusal != \"\" {\n", "\t\t\tif false {\n"),
+        "test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope",
+        "execute shared memory_forget without gateway-enforced two-turn confirmation "
+        "-- a session pod could then delete shared team notes in one turn",
+    ),
+    Mutation(
+        "A3-user-memory-shared-forget-ignores-expiry",
+        "a2a/gateway/usermemory_rpc.go",
+        ("\t\tnow.Before(p.ExpiresAt) &&\n\t\tresolved.sharedActor != \"\" &&\n",
+         "\t\tresolved.sharedActor != \"\" &&\n"),
+        "test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope",
+        "ignore ExpiresAt in confirmOrArmSharedForget -- an expired shared "
+        "deletion challenge could then be confirmed indefinitely later",
+    ),
+    Mutation(
+        "A3-user-memory-shared-forget-allows-unattributable",
+        "a2a/gateway/usermemory_rpc.go",
+        ("\tif resolved.sharedActor == \"\" {\n\t\treturn userMemoryRPCErrSharedForgetUnattributable\n\t}\n",
+         "\tif false {\n\t\treturn userMemoryRPCErrSharedForgetUnattributable\n\t}\n"),
+        "test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope",
+        "allow unattributable speakers to arm shared memory deletion -- an "
+        "anonymous/shared-credential turn could then arm a shared delete",
+    ),
+    Mutation(
+        "A3-user-memory-rpc-forgetall-skips-confirm",
+        "a2a/gateway/usermemory_rpc.go",
+        ("\t\tif refusal := g.confirmOrArmForgetAll(ctx, resolved, pod, ask.Task); refusal != \"\" {\n", "\t\tif false {\n"),
+        "test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope",
+        "execute forget_all without gateway-enforced two-turn confirmation -- "
+        "prompt injection in recalled notes could wipe a user's personal memory in one turn",
+    ),
+    Mutation(
+        "A3-user-memory-forgetall-ignores-expiry",
+        "a2a/gateway/usermemory_rpc.go",
+        ("\t\tnow.Before(p.ExpiresAt) &&\n\t\tp.Actor == resolved.scope.UserTag &&\n",
+         "\t\tp.Actor == resolved.scope.UserTag &&\n"),
+        "test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope",
+        "ignore ExpiresAt in confirmOrArmForgetAll -- an expired challenge "
+        "could then be confirmed indefinitely later",
+    ),
+    Mutation(
         "A3-app-exports-second-service",
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
         ('a2aMemoryProjectExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }',

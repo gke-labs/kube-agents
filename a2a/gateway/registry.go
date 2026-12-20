@@ -226,6 +226,15 @@ type SessionRecord struct {
 	// the session route, nil when none is (startFresh). An older gateway
 	// reads the record without it, and a yes there is an ordinary turn.
 	FreshPrompt *FreshPrompt `json:"freshPrompt,omitempty"`
+	// PendingMemoryForgetAll holds an open gateway-enforced two-turn
+	// confirmation challenge for conversational memory forget_all, cleared on
+	// confirmation, any non-confirming human turn, any steer, accepted stop,
+	// publish failure, expiry, /session off, or /new.
+	PendingMemoryForgetAll *PendingMemoryConfirmation `json:"pendingMemoryForgetAll,omitempty"`
+	// PendingSharedMemoryForget holds an open gateway-enforced two-turn
+	// confirmation challenge for removing a shared conversational memory note,
+	// with the same clearing rules as PendingMemoryForgetAll.
+	PendingSharedMemoryForget *PendingMemoryConfirmation `json:"pendingSharedMemoryForget,omitempty"`
 	// RetiredCardStops are the last controls that ended, newest last, at most
 	// cardStopRetiredKept, kept so a late event for one is dropped even when
 	// its task index outlived the route's retirement (a failed DropTask):
@@ -255,6 +264,19 @@ type SessionRecord struct {
 	// (triggerKeyTTL), after the run has left TriggerRuns, so a late repeat
 	// never starts a second task (#5617).
 	TriggerKeys map[string]TriggerKeyRecord `json:"triggerKeys,omitempty"`
+}
+
+// PendingMemoryConfirmation records a gateway-enforced two-turn confirmation
+// challenge for a destructive conversational memory operation (personal
+// forget_all or shared-note forget). Armed when an explicit user request
+// arrives on a clean turn, cleared on any non-confirming human turn, any steer,
+// accepted stop, publish failure, /session off, /new, or expiry, and consumed
+// when a subsequent turn by the same Actor carries an explicit confirmation
+// before ExpiresAt.
+type PendingMemoryConfirmation struct {
+	Actor           string    `json:"actor"`
+	RequestedTaskID string    `json:"requestedTaskId"`
+	ExpiresAt       time.Time `json:"expiresAt"`
 }
 
 // TriggerPendingRun is a submission's mint attempt before its run is
@@ -591,6 +613,27 @@ type TaskRef struct {
 	// HMAC'd scoped eval principal (g.ps.Hash(rawPrincipal + ":" + memoryScope))
 	// so in-turn RPCs hit the same isolated user-memory bucket as pre-turn recall.
 	InjectMemoryPrincipal string `json:"injectMemoryPrincipal,omitempty"`
+	// MemoryWritesBlocked marks a turn carrying a pushed report, a quoted
+	// message/alert, or a shortcut ask (or steered by one) (#8073):
+	// conversational memory RPCs are refused and userMemoryEnabled is omitted
+	// so untrusted text cannot steer memory ops.
+	MemoryWritesBlocked bool `json:"memoryWritesBlocked,omitempty"`
+	// SharedMemoryRequested marks a turn whose user's own unquoted, unfenced
+	// text explicitly asks to save/remember a shared/team memory (#8073);
+	// shared remember RPCs require it.
+	SharedMemoryRequested bool `json:"sharedMemoryRequested,omitempty"`
+	// SharedForgetRequested and SharedForgetConfirmed record whether the user's
+	// own unquoted, unfenced text on this turn explicitly asked to remove a
+	// shared team note or confirmed an open PendingSharedMemoryForget challenge
+	// from an earlier turn by the same speaker; authorizes only
+	// UserMemoryOpForget (never remember) on shared scope.
+	SharedForgetRequested bool `json:"sharedForgetRequested,omitempty"`
+	SharedForgetConfirmed bool `json:"sharedForgetConfirmed,omitempty"`
+	// ForgetAllRequested and ForgetAllConfirmed record whether the user's own
+	// unquoted text on this turn explicitly asked to clear all personal
+	// memories or confirmed an open PendingMemoryForgetAll challenge.
+	ForgetAllRequested bool `json:"forgetAllRequested,omitempty"`
+	ForgetAllConfirmed bool `json:"forgetAllConfirmed,omitempty"`
 	// InteractiveBelow marks a task minted below a turn whose grant carries
 	// the interactive claim, and InteractiveOwner is that turn's requester:
 	// the one person who may steer it (steerTask). Both are copied down the

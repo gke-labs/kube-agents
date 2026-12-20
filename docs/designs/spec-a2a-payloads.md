@@ -1246,7 +1246,8 @@ words alone. Only the gateway writes it; it is the gateway's own relay, not the 
   and `128` B per `id` (`lib.UserMemoryMaxIDBytes`, no spaces or control characters). Only the
   gateway writes it, on human own-session turns when `A2A_MEMORY_MODE` (`file` or `hindsight`)
   recalls at least one entry (`a2a/gateway/usermemory_recall.go`), failing closed on scope
-  (`usermemory.Classify` and `scope.Personal()`) and failing open on store timeout or error. A
+  (`usermemory.Classify` and `scope.Personal()`) and failing open on store timeout or error;
+  confirmed-change (`ChangeRequested`) turns skip pre-turn recall (`turnHasWritePermit`). A
   malformed, out-of-bounds, or duplicate part is logged and ignored (`lib.UserMemoryOf` /
   `lib.ExtractUserMemory`), and the turn runs on the user's words alone. `a2a-worker`
   (`withUserMemory`) frames entries as untrusted data inside `<untrusted_user_memory state="...">`
@@ -1254,7 +1255,8 @@ words alone. Only the gateway writes it; it is the gateway's own relay, not the 
 - `userMemoryEnabled`: `{"userMemoryEnabled":{"state":"attributed"}}` (`lib.UserMemoryEnabledPart` /
   `lib.ExtractUserMemoryEnabled`). Written by the gateway on eligible human own-session turns when
   `A2A_MEMORY_MODE` (`file` or `hindsight`) has an active store, even when zero notes were recalled,
-  and omitted when memory is off or on wake, child, profile, or scheduled turns. When present,
+  and omitted when memory is off or on wake, child, profile, scheduled, pushed-report,
+  quoted/shortcut, or confirmed-change (`ChangeRequested`) turns. When present,
   `a2a-worker` binds a per-turn Unix socket and attaches the `memory` MCP server
   (`worker-adapter memory-mcp`, exposing `remember`, `list_memories`, `forget`, and `forget_all`)
   and its tool grants; each tool call forwards over `memory.session.ask.<pod>` /

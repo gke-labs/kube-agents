@@ -241,7 +241,8 @@ func (g *Gateway) userMemoryEnabledPart(rec *SessionRecord, ts taskStart, ownSes
 		return lib.Part{}, false
 	}
 	if !ownSession || ts.Route != nil || ts.Role != "" ||
-		ts.Scheduled || ts.ScheduledRun != "" || ts.Authority.Trigger != nil {
+		ts.Scheduled || ts.ScheduledRun != "" || ts.Authority.Trigger != nil ||
+		turnHasWritePermit(ts) {
 		return lib.Part{}, false
 	}
 	scope := usermemory.Classify(g.userMemoryTurn(rec, ts, ownSession))
@@ -255,6 +256,16 @@ func (g *Gateway) userMemoryEnabledPart(rec *SessionRecord, ts taskStart, ownSes
 	return part, true
 }
 
+// turnHasWritePermit reports whether ts carries a write permit or confirmed
+// change authorization (#6526 Q17). Pre-turn conversational memory recall and
+// session memory tools are disabled on such turns so recalled untrusted notes
+// never ride alongside a write-authorized execution. Normal read-only human DMs
+// (which may hold a claims-only sessionTurnCredential and standard root
+// capability ref) return false.
+func turnHasWritePermit(ts taskStart) bool {
+	return ts.ChangeRequested
+}
+
 // userMemoryRecallPart recalls permitted conversational memories for a human
 // session turn and returns the encoded lib.UserMemoryPart, or false when
 // memory is off, the turn's scope recalls nothing, no notes match, or recall
@@ -266,7 +277,7 @@ func (g *Gateway) userMemoryRecallPart(ctx context.Context, rec *SessionRecord, 
 	if g.userMemoryStore == nil {
 		return lib.Part{}, false
 	}
-	if !ownSession || ts.Route != nil || ts.Role != "" {
+	if !ownSession || ts.Route != nil || ts.Role != "" || turnHasWritePermit(ts) {
 		return lib.Part{}, false
 	}
 	scope := usermemory.Classify(g.userMemoryTurn(rec, ts, ownSession))
