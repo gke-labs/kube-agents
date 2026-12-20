@@ -28,13 +28,15 @@ import (
 )
 
 const (
-	serverReadyTimeout    = 30 * time.Second
-	jetStreamOpTimeout    = 15 * time.Second
-	pollUntilTimeout      = 30 * time.Second
-	pollUntilInterval     = 20 * time.Millisecond
-	envPollUntilTimeout   = "A2A_TEST_POLL_TIMEOUT"
-	connectTestAttempts   = 3
-	connectTestRetryDelay = 100 * time.Millisecond
+	serverReadyTimeout        = 30 * time.Second
+	jetStreamOpTimeout        = 15 * time.Second
+	pollUntilTimeout          = 30 * time.Second
+	pollUntilInterval         = 20 * time.Millisecond
+	envPollUntilTimeout       = "A2A_TEST_POLL_TIMEOUT"
+	connectTestAttempts       = 3
+	connectTestRetryDelay     = 100 * time.Millisecond
+	tasksStreamSubjectPattern = "a2a.tasks.>"
+	tasksStreamMaxAge         = 72 * time.Hour
 )
 
 // pollUntilTimeoutFor returns the polling deadline for pollUntil, reading an
@@ -129,6 +131,23 @@ func connectClientTest(ctx context.Context, url string, opts ...lib.ClientOption
 	})
 }
 
+// provisionTasksStream creates only lib.TasksStream, shared by provision and
+// readiness tests that need the relay to bind without unrelated streams or
+// buckets.
+func provisionTasksStream(t *testing.T, js jetstream.JetStream) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), jetStreamOpTimeout)
+	defer cancel()
+	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		Name:      lib.TasksStream,
+		Subjects:  []string{tasksStreamSubjectPattern},
+		Retention: jetstream.LimitsPolicy,
+		MaxAge:    tasksStreamMaxAge,
+	}); err != nil {
+		t.Fatalf("create %s: %v", lib.TasksStream, err)
+	}
+}
+
 // provision creates the TASKS stream and the session-state and cap buckets
 // the way the W6 operator's provision Job does.
 func provision(t *testing.T, url string) {
@@ -142,16 +161,9 @@ func provision(t *testing.T, url string) {
 	if err != nil {
 		t.Fatalf("jetstream: %v", err)
 	}
+	provisionTasksStream(t, js)
 	ctx, cancel := context.WithTimeout(context.Background(), jetStreamOpTimeout)
 	defer cancel()
-	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-		Name:      lib.TasksStream,
-		Subjects:  []string{"a2a.tasks.>"},
-		Retention: jetstream.LimitsPolicy,
-		MaxAge:    72 * time.Hour,
-	}); err != nil {
-		t.Fatalf("create TASKS: %v", err)
-	}
 	// Profile submissions' own stream, as the provision Job makes it.
 	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
 		Name:      lib.ProfileSubmitStream,
@@ -1557,11 +1569,13 @@ type fakeSpawner struct {
 	uidReads []string
 	// warm is what WarmPods lists; warmSpawns records SpawnWarm's names,
 	// each added to warm as a pod not yet Ready; warmSpawnErr fails
-	// SpawnWarm and warmErr fails WarmPods.
+	// SpawnWarm and warmErr fails WarmPods. warmLists counts WarmPods
+	// calls: one per pool pass, and one per claim tried.
 	warm         []warmPod
 	warmSpawns   []string
 	warmSpawnErr error
 	warmErr      error
+	warmLists    int
 	// liveSpawns makes each spawn count in live, as the pod it creates
 	// would in the cluster, and maxLive the most live has been since; the
 	// session-cap line's tests free a slot by lowering live.

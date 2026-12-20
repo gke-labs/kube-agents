@@ -53,7 +53,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from kube_agents_bench import a2a_door, board, harness, model_time, transcript, worker_trajectory
 from kube_agents_bench import inject_transport as inject
-from kube_agents_bench import pushed_report, scoring, stop_hook
+from kube_agents_bench import profile_hook, pushed_report, scoring, stop_hook
 from kube_agents_bench.harness import KubeAgentsHarness
 
 # The gateway's own placeholder, which the relay then edits in place. Spelled
@@ -353,6 +353,10 @@ class _StubGatewayServer(ThreadingHTTPServer):
     # The conversation's contextId, which the door reports from the session
     # record on every probed read; "" is a door older than the field.
     probe_context_id: str = ""
+    # The conversation's live confirm offer (inject.PROBE_OFFER_ID_KEY), on
+    # every probed read after a POST; "" leaves the key out, as a door with no
+    # live offer, or one older than the field, does.
+    probe_offer_id: str = ""
     # The front door's usage as a door that reports it carries it on a read
     # that names the task and asks (``usage=chain``); None is a door older
     # than the field, or a turn that published none, and sends no key.
@@ -414,6 +418,8 @@ class _StubGatewayServer(ThreadingHTTPServer):
         }
         if self.probe_context_id and self.submissions:
             report["contextId"] = self.probe_context_id
+        if self.probe_offer_id and self.submissions:
+            report[inject.PROBE_OFFER_ID_KEY] = self.probe_offer_id
         if self.probe_activity is not None and task == self.task_id:
             # A door that shows the trace: with ``task=`` the read describes
             # the named task whether or not the record still holds it as
@@ -5604,6 +5610,280 @@ def test_a_mid_turn_stop_caps_the_reads_until_it_goes(
     opening = [p for p in before if p["probe"] and p["task"] == stub_gateway.task_id]
     assert opening and all(p["wait"] <= 1 for p in opening)
 
+
+
+# A stop after the first card on the session front door (gke-labs#8120): the
+# opening turn there ends only after the cards its chain waits for, so the
+# `stop` goes from the opening exchange's polls once the board shows a card.
+
+CHAIN_CONTEXT = "a2a-ctx-chain"
+
+
+def run_chain_stopped_ask(
+    stub: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, *, route: str, reads: list[Any],
+    finish_after: float | None = None, poll_cap: float = 0.05, door_takes_stop: bool = True,
+    stop_reason: str = "", results: list[Any] | None = None, finish_dropped: bool = False,
+) -> tuple[list[Any], list[bool], list[str]]:
+    """Run STOPPED_ASK against a task that runs until a stop cancels it (or,
+    ``finish_after`` seconds in, completes), on a door that reports ``route``. ``reads`` are the board reads in order (the
+    last repeats); once they run out on a door that sends no stop mid-chain,
+    the task completes. Returns what the stop seam was handed, per stop sent
+    whether the opening task was still running, and the sessions read. A stop
+    that lands on a running task cancels it with ``stop_reason``; ``results``
+    takes the run's result. ``finish_dropped`` makes ``finish_after`` end the
+    task as one the bridge dropped from its queue."""
+    stub.entries = running_transcript(stub.task_id)
+    if finish_after is not None:
+        done = completed_transcript(stub.task_id, "filed a card")
+        if finish_dropped:
+            done = stub.entries + [
+                entry(len(stub.entries) + 1, inject.ENTRY_TERMINAL, taskId=stub.task_id, state="canceled",
+                      source=inject.TERMINAL_SOURCE_EXECUTOR, reason=QUEUE_CANCEL_REASON),
+            ]
+        timer = threading.Timer(finish_after, lambda: setattr(stub, "entries", done))
+        timer.daemon = True
+        timer.start()
+    stub.probe_route = route
+    stub.probe_context_id = CHAIN_CONTEXT
+    monkeypatch.setattr(harness, "_CHAIN_STOP_POLL_SECONDS", poll_cap)
+    real_submit = inject.InjectTask.submit
+    running_at_stop: list[bool] = []
+    sessions: list[str] = []
+    polls_at_stop.clear()
+
+    def read(shell: Any, session_id: str, timeout: float, **_: Any) -> Any:
+        sessions.append(session_id)
+        got = reads[min(len(sessions), len(reads)) - 1]
+        if got is FINISH:
+            stub.entries = completed_transcript(stub.task_id, "opened the pull request")
+            return None
+        if got is DROPPED:
+            stub.entries = stub.entries + [
+                entry(len(stub.entries) + 1, inject.ENTRY_TERMINAL, taskId=stub.task_id, state="canceled",
+                      source=inject.TERMINAL_SOURCE_EXECUTOR, reason=QUEUE_CANCEL_REASON),
+            ]
+            return None
+        return got
+
+    def submit(self: Any) -> str:
+        if self.prompt == stop_hook.STOP_WORD:
+            running = not any(e["kind"] == inject.ENTRY_TERMINAL for e in stub.entries)
+            running_at_stop.append(running)
+            polls_at_stop.append(len(stub.polls))
+            if not door_takes_stop:
+                return real_submit(self)
+            refuse_no_task(stub)
+            if running:
+                stub.entries = stub.entries + [
+                    entry(len(stub.entries) + 1, inject.ENTRY_TERMINAL, taskId=stub.task_id, state="canceled",
+                          source=inject.TERMINAL_SOURCE_EXECUTOR, reason=stop_reason),
+                ]
+        return real_submit(self)
+
+    monkeypatch.setattr(harness.board, "read_session_cards", read)
+    monkeypatch.setattr(inject.InjectTask, "submit", submit)
+    answers: list[Any] = []
+
+    def seam(self: Any, result: Any, session_id: str, stop: Any, *, send_stop: Any, poll_interval: float) -> None:
+        answers.append(send_stop())
+
+    monkeypatch.setattr(KubeAgentsHarness, "_stop_after_first_card", seam)
+    result = KubeAgentsHarness().run(STOPPED_ASK)
+    if results is not None:
+        results.append(result)
+    return answers, running_at_stop, sessions
+
+
+# A board read that ends the opening task instead of answering.
+FINISH = object()
+# A board read during which the bridge drops the opening task from its queue.
+DROPPED = object()
+# The reason line the bridge writes for a task it drops from its queue.
+QUEUE_CANCEL_REASON = f"reason: {inject.REASON_CANCELED_BEFORE_START}"
+# A reason line for an executor that broke around the task.
+BROKEN_EXECUTOR_REASON = "reason: bridge-shutdown"
+
+
+def _board(card_ids: list[str], *, found: bool = True) -> Any:
+    return harness.board.SessionCards(
+        session_found=found, source="state.db", card_ids=card_ids,
+        cards={t: {"status": "running"} for t in card_ids},
+    )
+
+
+def test_on_the_session_door_the_stop_goes_while_the_chain_runs_once_a_card_shows(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answers, running_at_stop, sessions = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board([]), _board(["t_1"])]
+    )
+
+    assert running_at_stop == [True]
+    assert [s["text"] for s in stub_gateway.submissions].count(stop_hook.STOP_WORD) == 1
+    assert answers[0][0] is True
+    assert len(sessions) == 2 and set(sessions) == {harness.board.api_session_id(CHAIN_CONTEXT)}
+
+
+def test_a_chain_stop_that_drops_a_queued_task_is_left_to_the_stop_hook_to_grade(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bridge answers the stop for a task still in its queue with
+    canceled-before-start. After this harness's own stop that is the stop's
+    doing, and the hook that reads the board still decides the run."""
+    results: list[Any] = []
+    answers, running_at_stop, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board(["t_1"])],
+        stop_reason=QUEUE_CANCEL_REASON, results=results,
+    )
+
+    assert running_at_stop == [True]
+    assert answers == [(True, answers[0][1])]
+    assert not any(harness.INFRA_FAILURE_MARKER in e for e in results[0].errors)
+
+
+def test_a_queued_task_dropped_with_no_chain_stop_sent_stays_infrastructure(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results: list[Any] = []
+    answers, running_at_stop, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board([]), DROPPED], results=results,
+    )
+
+    assert running_at_stop == [] and answers == []
+    assert any(harness.INFRA_FAILURE_MARKER in e for e in results[0].errors)
+
+
+def test_a_chain_stop_does_not_excuse_an_executor_that_broke(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the queue drop is the stop's result: any other infrastructure
+    reason after the stop is still infrastructure."""
+    results: list[Any] = []
+    answers, running_at_stop, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board(["t_1"])],
+        stop_reason=BROKEN_EXECUTOR_REASON, results=results,
+    )
+
+    assert running_at_stop == [True] and answers == []
+    assert any(harness.INFRA_FAILURE_MARKER in e for e in results[0].errors)
+
+
+def test_a_chain_stop_the_door_did_not_take_does_not_excuse_a_queue_drop(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results: list[Any] = []
+    answers, _, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board(["t_1"])], finish_after=0.5,
+        finish_dropped=True, door_takes_stop=False, results=results,
+    )
+
+    assert [s["text"] for s in stub_gateway.submissions].count(stop_hook.STOP_WORD) == 1
+    assert answers == []
+    assert any(harness.INFRA_FAILURE_MARKER in e for e in results[0].errors)
+
+
+@pytest.mark.parametrize("unseen", [None, _board([], found=False), _board([])])
+def test_on_the_session_door_no_stop_goes_before_a_card_shows(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, unseen: Any
+) -> None:
+    """A failed read, a session the store does not know yet and a session
+    with no card all wait; a chain that then ends takes the stop after it."""
+    answers, running_at_stop, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[unseen, unseen, FINISH]
+    )
+
+    assert running_at_stop == [False]
+    assert answers[0][0] is True
+
+
+def test_on_the_platform_door_the_stop_still_goes_after_the_turn_and_reads_no_board(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answers, running_at_stop, sessions = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_PLATFORM, reads=[_board(["t_1"])], finish_after=0.5
+    )
+
+    assert sessions == []
+    assert running_at_stop == [False]
+    assert answers[0][0] is True
+
+
+def test_a_chain_stop_caps_the_reads_until_it_goes(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A long poll would hold the stop up to 30 s past the card, so the
+    opening exchange's reads block at most the poll cap until it has gone."""
+    run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board([]), _board(["t_1"])], poll_cap=2.0,
+    )
+
+    before = stub_gateway.polls[: polls_at_stop[-1]]
+    opening = [p for p in before if p["probe"] and p["task"] == stub_gateway.task_id]
+    assert opening and all(p["wait"] <= 2 for p in opening)
+
+
+def test_the_board_is_read_no_more_often_than_the_chain_stops_poll_cap(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each board read is an exec on the pod, so reads the exchange makes
+    inside one poll cap share a single board read."""
+    _, _, sessions = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board([])], finish_after=0.5,
+        poll_cap=30.0,
+    )
+
+    assert len(sessions) == 1
+
+
+def test_a_stop_the_door_took_for_an_ask_mid_chain_is_reported_not_sent_again(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The door started a task for the word: the stop's answer is kept as a
+    miss, and no second stop follows the turn."""
+    answers, _, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board(["t_1"])], finish_after=0.5,
+        door_takes_stop=False,
+    )
+
+    assert [s["text"] for s in stub_gateway.submissions].count(stop_hook.STOP_WORD) == 1
+    assert answers[0][0] is False
+
+
+def test_a_stop_the_door_could_not_carry_mid_chain_is_raised_at_the_stop(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The transport error is kept and raised where the stop is recorded, so
+    the run is infrastructure and no second stop is sent."""
+    real_submit = inject.InjectTask.submit
+    tries: list[int] = []
+
+    def submit(self: Any) -> str:
+        if self.prompt == stop_hook.STOP_WORD:
+            tries.append(1)
+            stub_gateway.entries = completed_transcript(stub_gateway.task_id, "opened the pull request")
+            raise inject.InjectUnavailable("HTTP 400: refused", retryable=False)
+        return real_submit(self)
+
+    stub_gateway.entries = running_transcript(stub_gateway.task_id)
+    stub_gateway.probe_route = inject.ROUTE_SESSION
+    stub_gateway.probe_context_id = CHAIN_CONTEXT
+    monkeypatch.setattr(harness, "_CHAIN_STOP_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(harness.board, "read_session_cards", lambda *a, **k: _board(["t_1"]))
+    monkeypatch.setattr(inject.InjectTask, "submit", submit)
+    raised: list[str] = []
+
+    def seam(self: Any, result: Any, session_id: str, stop: Any, *, send_stop: Any, poll_interval: float) -> None:
+        with pytest.raises(harness._TransportError) as exc:
+            send_stop()
+        raised.append(str(exc.value))
+
+    monkeypatch.setattr(KubeAgentsHarness, "_stop_after_first_card", seam)
+    KubeAgentsHarness().run(STOPPED_ASK)
+
+    assert tries == [1]
+    assert raised and "the stop could not reach the gateway" in raised[0]
+
+
 # --- The front door's token usage. The executor publishes each turn's usage
 # artifact before its terminal, the door's probe carries the task's total
 # (``usage``), and the harness maps its two counts into the record's
@@ -6226,6 +6506,187 @@ def test_a_profile_directive_with_intent_confirm_submits_a_structured_confirm(
     assert opening["intent"] == inject.INTENT_CONFIRM
     assert opening["parameters"] == {"project": "p1"}
     assert opening["text"] == "open the pull request"
+
+
+def test_then_confirm_offer_confirms_the_live_offer_the_read_route_reports(
+    stub_gateway: _StubGatewayServer,
+) -> None:
+    """then=confirm-offer (#4429): the ask goes unconfirmed, then a confirm
+    naming the offer id the read route reports goes on the same conversation
+    to the same profile with the same parameters, and the run carries the
+    offer entry between the two turns."""
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "done")
+    stub_gateway.probe_offer_id = "0f" * 16
+
+    result = KubeAgentsHarness().run(
+        "[bench:profile name=cluster then=confirm-offer project=p1 location=us-east1 cluster=prod] fix the PDB"
+    )
+
+    opening, confirm = stub_gateway.submissions
+    params = {"project": "p1", "location": "us-east1", "cluster": "prod"}
+    assert opening["profile"] == "cluster" and opening["parameters"] == params
+    assert opening["text"] == "fix the PDB"
+    assert inject.INTENT_FIELD not in opening and inject.OFFER_ID_FIELD not in opening
+    # The door's own spelling of the same key (``inject:``-prefixed), as a
+    # pushed report's reply sends it.
+    assert confirm["conversation"].removeprefix("inject:") == opening["conversation"]
+    assert confirm["profile"] == "cluster" and confirm["parameters"] == params
+    assert confirm[inject.INTENT_FIELD] == inject.INTENT_CONFIRM
+    assert confirm[inject.OFFER_ID_FIELD] == "0f" * 16
+    assert confirm["messageId"] == opening["messageId"] + harness._OFFER_CONFIRM_SUFFIX
+    entries = [e for e in result.trajectory if e.get("name") == profile_hook.OFFER_ENTRY]
+    assert len(entries) == 1 and entries[0]["status"] == "completed"
+    assert entries[0]["args"]["offer_id"] == "0f" * 16
+    assert result.metadata["offer_confirm"]["offer_id"] == "0f" * 16
+
+
+def test_then_confirm_offer_with_no_live_offer_sends_no_confirm(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reply that made no offer: the read route shows none, no confirm goes,
+    and the offer entry is in error, so the case's check on it fails."""
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "done")
+    monkeypatch.setattr(harness, "_OFFER_READ_SECONDS", 0.0)
+
+    result = KubeAgentsHarness().run(
+        "[bench:profile name=cluster then=confirm-offer project=p1] fix the PDB"
+    )
+
+    assert len(stub_gateway.submissions) == 1
+    entries = [e for e in result.trajectory if e.get("name") == profile_hook.OFFER_ENTRY]
+    assert len(entries) == 1 and entries[0]["status"] == "error"
+    assert any("no live offer" in e for e in result.errors)
+
+
+def _offer_opening() -> Any:
+    from devops_bench.agents import AgentResult
+
+    return AgentResult(
+        output="here is the patch", trajectory=[], tokens={}, errors=[],
+        metadata={"final_message": "here is the patch", "task_id": "task-1", "run_id": "r", "case_id": "c",
+                  "repetition": "1"},
+    )
+
+
+@pytest.mark.parametrize(
+    ("terminal", "outcome", "infrastructure"),
+    [
+        pytest.param("failed", inject.OUTCOME_TERMINAL, False, id="an opening that failed"),
+        pytest.param(inject.STATE_COMPLETED, inject.OUTCOME_STREAM_TERMINAL, True, id="read off the stream"),
+    ],
+)
+def test_then_confirm_offer_reads_no_offer_after_an_opening_it_cannot_confirm(
+    monkeypatch: pytest.MonkeyPatch, terminal: str, outcome: str, infrastructure: bool
+) -> None:
+    """An opening an executor ended other than completed is the run as it
+    stands, with the offer entry in error; a completed one whose record the
+    relay may still hold is infrastructure. Neither reads the offer or sends a
+    confirm."""
+    monkeypatch.setattr(
+        harness.KubeAgentsHarness, "_execute_inject", lambda self, prompt, **kw: pytest.fail("a confirm was sent")
+    )
+
+    class NoRead:
+        def live_offer(self) -> Any:
+            raise AssertionError("the offer was read")
+
+    fold = inject.Fold("task-1")
+    fold.mark_terminal(terminal, inject.TERMINAL_SOURCE_EXECUTOR, "")
+    exchange = inject.Exchange(fold, outcome, "c", "task-1", None)
+    target = profile_hook.parse("[bench:profile name=cluster then=confirm-offer project=p1] fix it")
+    got = harness.KubeAgentsHarness()._confirm_live_offer(_offer_opening(), exchange, NoRead(), target)
+    assert (got.metadata.get(pushed_report.INFRA_FAILURE_KEY) is not None) == infrastructure
+    if not infrastructure:
+        assert [e["status"] for e in got.trajectory if e["name"] == profile_hook.OFFER_ENTRY] == ["error"]
+
+
+class _OfferReads:
+    """A task whose live-offer reads answer in turn from ``probes``, the last
+    one repeating."""
+
+    def __init__(self, probes: list[Any]) -> None:
+        self.probes = probes
+        self.reads = 0
+
+    def live_offer(self) -> Any:
+        probe = self.probes[min(self.reads, len(self.probes) - 1)]
+        self.reads += 1
+        return probe
+
+
+def _offer_exchange() -> Any:
+    fold = inject.Fold("task-1")
+    fold.mark_terminal(inject.STATE_COMPLETED, inject.TERMINAL_SOURCE_EXECUTOR, "")
+    return inject.Exchange(fold, inject.OUTCOME_TERMINAL, "c", "task-1", None)
+
+
+def _confirm_turn() -> Any:
+    from devops_bench.agents import AgentResult
+
+    return AgentResult(
+        output="opened the pull request", trajectory=[], tokens={}, errors=[],
+        metadata={"final_message": "opened the pull request", "task_id": "task-2", "run_id": "r", "case_id": "c",
+                  "repetition": "1"},
+    )
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        pytest.param(None, id="an answer with no probe"),
+        pytest.param(inject.Probe.from_body({"probe": {"error": "record read failed"}}), id="a probe that could not look"),
+    ],
+)
+def test_then_confirm_offer_is_infrastructure_when_the_read_route_cannot_look(
+    monkeypatch: pytest.MonkeyPatch, probe: Any
+) -> None:
+    """A read that saw nothing doesn't say the reply made no offer: the run is
+    infrastructure, not the agent's failure, and no confirm goes."""
+    monkeypatch.setattr(harness, "_inject_door_access", lambda: ("http://x", "t", lambda *a, **k: None))
+    monkeypatch.setattr(
+        harness.KubeAgentsHarness, "_send_follow_up_turn", lambda self, *a, **k: pytest.fail("a confirm was sent")
+    )
+    target = profile_hook.parse("[bench:profile name=cluster then=confirm-offer project=p1] fix it")
+    got = harness.KubeAgentsHarness()._confirm_live_offer(
+        _offer_opening(), _offer_exchange(), _OfferReads([probe]), target, read_seconds=0.0, poll_seconds=0.0
+    )
+    assert got.metadata.get(pushed_report.INFRA_FAILURE_KEY) is not None
+    assert not [e for e in got.trajectory if e.get("name") == profile_hook.OFFER_ENTRY]
+
+
+def test_then_confirm_offer_waits_for_an_offer_and_grades_the_confirms_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The read route is read until it shows an offer, which here is the third
+    read, and the run is graded on the confirm's turn, not the opening's."""
+    monkeypatch.setattr(harness, "_inject_door_access", lambda: ("http://x", "t", lambda *a, **k: None))
+    sent: list[Any] = []
+
+    def follow_up(self: Any, opening: Any, conversation: str, *args: Any, **kwargs: Any) -> Any:
+        sent.append(kwargs["confirm_offer"])
+        return _confirm_turn(), None
+
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_send_follow_up_turn", follow_up)
+    none = inject.Probe.from_body({"probe": {}})
+    offer = inject.Probe.from_body({"probe": {inject.PROBE_OFFER_ID_KEY: "ab" * 16}})
+    reads = _OfferReads([none, none, offer])
+    target = profile_hook.parse("[bench:profile name=cluster then=confirm-offer project=p1] fix it")
+    got = harness.KubeAgentsHarness()._confirm_live_offer(
+        _offer_opening(), _offer_exchange(), reads, target, read_seconds=30.0, poll_seconds=0.0
+    )
+    assert reads.reads == 3
+    assert sent == [(target, "ab" * 16)]
+    assert got.output == "opened the pull request"
+    assert got.metadata["offer_confirm"]["opening_final_message"] == "here is the patch"
+    assert [e["status"] for e in got.trajectory if e.get("name") == profile_hook.OFFER_ENTRY] == ["completed"]
+
+
+def test_an_offer_id_goes_only_with_the_confirm_intent() -> None:
+    with pytest.raises(ValueError, match="offerId"):
+        inject.InjectTask(base_url="http://x", conversation="c", prompt="p", token="t", offer_id="0f" * 16)
+
+
+def test_the_probe_reads_the_live_offer() -> None:
+    assert inject.Probe.from_body({"probe": {inject.PROBE_OFFER_ID_KEY: "ab" * 16}}).offer_id == "ab" * 16
+    assert inject.Probe.from_body({"probe": {}}).offer_id == ""
 
 
 def test_a_profile_directive_without_intent_sends_no_intent(stub_gateway: _StubGatewayServer) -> None:

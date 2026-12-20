@@ -113,6 +113,10 @@ type credentialProxyProfileConfig struct {
 	// Not part of the profile role either: read here so one pass's live read
 	// reaches the broker's env, as SessionSigningPublic does.
 	HeldGitHubOrg string
+	// PinnedBases is the pass's rendering of the pinned-bases document
+	// (pinnedBasesDocumentFor), nil until one is made. Not part of the profile
+	// role either: carried here so the broker's env and mount reuse it.
+	PinnedBases *string
 }
 
 // credentialProxyProfileRead is one pass's reading of the profile

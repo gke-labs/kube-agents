@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -336,48 +337,132 @@ func dayThreadOf(t *testing.T, r *rig, at time.Time) *ScheduleThread {
 }
 
 // TestALiveDayClaimIsWaitedOnAndNotTakenOver: a day whose first post is
-// still in flight on another run is waited on for the thread's share of
-// this post's time, then handed back as a failed post with nothing posted;
-// the claim is taken over only once the server has held it past a post's
-// life, with this clock's skew allowed for.
+// still in flight on another run is waited on, read again each
+// scheduleThreadWait inside the thread's share of this post's time, then
+// handed back as a failed post with nothing posted; the claim is taken over
+// only once the server has held it past a post's life, with this clock's
+// skew allowed for.
+//
+// No deadline of the test decides it: the wait ends when the test ends the
+// batch between two reads, or, in the last live phase, when the lookup's own
+// time ends; the claim is aged from the time the server stored it, and the
+// time the wait may take is read off the context the thread's store works in.
 func TestALiveDayClaimIsWaitedOnAndNotTakenOver(t *testing.T) {
 	t.Parallel()
+	// How many times a post reads the live claim before the test ends its
+	// wait: the first read and two more, each a scheduleThreadWait later.
+	const liveClaimReads = 3
 	r, home, clock, _ := threadRig(t)
 	key := scheduleThreadKey("compliance-audit", clock.now())
-	if _, err := putScheduleThread(r.g.threadStore(context.Background()), key,
-		ScheduleThread{Claim: "task-other", CreatedAt: clock.now()}, 0); err != nil {
+	threads := r.g.threadStore(context.Background())
+	if _, err := putScheduleThread(threads, key, ScheduleThread{Claim: "task-other", CreatedAt: clock.now()}, 0); err != nil {
 		t.Fatal(err)
 	}
+	_, _, stored, err := getScheduleThread(threads, key)
+	if err != nil || stored.IsZero() {
+		t.Fatalf("the claim's stored time = %s (%v)", stored, err)
+	}
 	rec, ref, s := scheduledChatRun("task-0000000000000061")
-	try := terminalTry{redeliverable: true, delivery: 1}
-	start := time.Now()
-	if !r.g.deliverScheduledReport(shortPostCtx(t, 1500*time.Millisecond), rec, ref, ref.ID, s, "Waiting.", try) {
-		t.Fatal("a post behind a live claim was not handed back")
+
+	// waitBehindClaim delivers the report behind the claim, which this
+	// gateway's clock reads as stored age ago, and ends the batch as the
+	// post goes to wait after its liveClaimReads-th read of the claim.
+	waitBehindClaim := func(age time.Duration, delivery uint64) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var reads atomic.Int32
+		r.g.claimClock = func() time.Time {
+			if reads.Add(1) == liveClaimReads {
+				cancel()
+			}
+			return stored.Add(age)
+		}
+		// What the thread's store has left as its first read starts; -1 when
+		// its context has no deadline.
+		var first sync.Once
+		var lookupLeft atomic.Int64
+		r.g.scheduledKVHook = func(ctx context.Context, bucket string) {
+			if bucket != lib.ScheduleThreadsBucket {
+				return
+			}
+			first.Do(func() {
+				lookupLeft.Store(-1)
+				if dl, ok := ctx.Deadline(); ok {
+					lookupLeft.Store(int64(time.Until(dl)))
+				}
+			})
+		}
+		start := time.Now()
+		handedBack := r.g.deliverScheduledReport(ctx, rec, ref, ref.ID, s, "Waiting.", terminalTry{redeliverable: true, delivery: delivery})
+		waited := time.Since(start)
+		r.g.scheduledKVHook = nil
+		if posts := home.all(); len(posts) != 0 {
+			t.Fatalf("posted %+v behind a live claim", posts)
+		}
+		if !handedBack {
+			t.Fatal("a post behind a live claim was not handed back")
+		}
+		// It waited: the claim was read again, a scheduleThreadWait apart.
+		if got := reads.Load(); got != liveClaimReads {
+			t.Fatalf("the live claim was read %d times, want %d", got, liveClaimReads)
+		}
+		if least := (liveClaimReads - 1) * scheduleThreadWait; waited < least {
+			t.Fatalf("handed back after %s, before %d reads %s apart", waited, liveClaimReads, scheduleThreadWait)
+		}
+		// The thread's store has no more than the thread's share of the
+		// post's time. This batch has no deadline, so its post has
+		// scheduledPostTimeout. The phase below holds that the wait ends
+		// with the store's time.
+		share := scheduledPostTimeout / scheduleThreadShare
+		if left := time.Duration(lookupLeft.Load()); left <= 0 || left > share {
+			t.Fatalf("the thread's reads had %s left, want a deadline inside the thread's share (%s) of the post's time", left, share)
+		}
+		rep := readScheduledReport(t, r, "compliance-audit", ref.ID)
+		if rep.Status != scheduledPosting || !strings.Contains(rep.LastError, errThreadClaimBusy.Error()) {
+			t.Fatalf("record = %+v, want posting with the wait as its error", rep)
+		}
+		if got := dayThreadOf(t, r, clock.now()); got == nil || got.Claim != "task-other" {
+			t.Fatalf("the live claim was disturbed: %+v", got)
+		}
 	}
-	if waited := time.Since(start); waited > time.Second {
-		t.Fatalf("waited %s on the claim, past the thread's share of a 1.5s post", waited)
+
+	waitBehindClaim(0, 1)
+	// A clock ahead of the server by all the skew allowed: still live.
+	waitBehindClaim(scheduledPostStale+scheduleClaimSkew, 2)
+
+	// The batch is not ended: the lookup's own time ends the wait. The
+	// second read of the claim holds until the store's context is done, so
+	// the gateway's deadline decides the phase, about one thread's share of
+	// scheduledPostTimeout, and the post's context is still live then.
+	r.g.claimClock = func() time.Time { return stored }
+	var threadReads atomic.Int32
+	r.g.scheduledKVHook = func(ctx context.Context, bucket string) {
+		if bucket == lib.ScheduleThreadsBucket && threadReads.Add(1) == 2 {
+			<-ctx.Done()
+		}
 	}
-	if rep := readScheduledReport(t, r, "compliance-audit", ref.ID); rep.Status != scheduledPosting || rep.LastError == "" {
+	handedBack := r.g.deliverScheduledReport(context.Background(), rec, ref, ref.ID, s, "Waiting.", terminalTry{redeliverable: true, delivery: 3})
+	r.g.scheduledKVHook = nil
+	if posts := home.all(); len(posts) != 0 {
+		t.Fatalf("posted %+v behind a live claim when the lookup's time ended", posts)
+	}
+	if !handedBack {
+		t.Fatal("a post whose lookup's time ended behind a live claim was not handed back")
+	}
+	if got := threadReads.Load(); got < 2 {
+		t.Fatalf("the thread store was read %d times, want the held second read", got)
+	}
+	if rep := readScheduledReport(t, r, "compliance-audit", ref.ID); rep.Status != scheduledPosting || !strings.Contains(rep.LastError, errThreadClaimBusy.Error()) {
 		t.Fatalf("record = %+v, want posting with the wait as its error", rep)
 	}
 	if got := dayThreadOf(t, r, clock.now()); got == nil || got.Claim != "task-other" {
 		t.Fatalf("the live claim was disturbed: %+v", got)
 	}
 
-	// A clock ahead of the server by less than the skew allowed: still live.
-	r.g.claimClock = func() time.Time { return time.Now().Add(scheduledPostStale + scheduleClaimSkew - 5*time.Second) }
-	try.delivery = 2
-	if !r.g.deliverScheduledReport(shortPostCtx(t, 1500*time.Millisecond), rec, ref, ref.ID, s, "Waiting.", try) {
-		t.Fatal("a claim inside the skew allowance was taken over")
-	}
-	if posts := home.all(); len(posts) != 0 {
-		t.Fatalf("posted %+v behind a live claim", posts)
-	}
-
 	// Held past a post's life and the skew: taken over, and the day opened.
-	r.g.claimClock = func() time.Time { return time.Now().Add(scheduledPostStale + scheduleClaimSkew + 5*time.Second) }
-	try.delivery = 3
-	if r.g.deliverScheduledReport(context.Background(), rec, ref, ref.ID, s, "Waiting.", try) {
+	r.g.claimClock = func() time.Time { return stored.Add(scheduledPostStale + scheduleClaimSkew + time.Nanosecond) }
+	if r.g.deliverScheduledReport(context.Background(), rec, ref, ref.ID, s, "Waiting.", terminalTry{redeliverable: true, delivery: 4}) {
 		t.Fatal("a post after a stale claim's takeover was handed back")
 	}
 	if rep := readScheduledReport(t, r, "compliance-audit", ref.ID); rep.Status != scheduledPosted || rep.ThreadID != "t1" {
@@ -388,6 +473,62 @@ func TestALiveDayClaimIsWaitedOnAndNotTakenOver(t *testing.T) {
 	}
 }
 
+// TestTheThreadLookupTakesItsShareOfThePostsTime: the day's thread is read in
+// one scheduleThreadShare-th of the time the post has left, and of a whole
+// scheduledPostTimeout when the post's context has no deadline.
+func TestTheThreadLookupTakesItsShareOfThePostsTime(t *testing.T) {
+	t.Parallel()
+	if got, want := threadLookupBudget(context.Background()), scheduledPostTimeout/scheduleThreadShare; got != want {
+		t.Fatalf("with no deadline the lookup has %s, want %s", got, want)
+	}
+	for _, postTime := range []time.Duration{1500 * time.Millisecond, scheduledPostTimeout, time.Hour} {
+		before := time.Now()
+		ctx, cancel := context.WithDeadline(context.Background(), before.Add(postTime))
+		got := threadLookupBudget(ctx)
+		spent := time.Since(before)
+		cancel()
+		// The post had between postTime-spent and postTime left when asked.
+		if most, least := postTime/scheduleThreadShare, (postTime-spent)/scheduleThreadShare; got > most || got < least {
+			t.Fatalf("a post with %s left: the lookup has %s, want %s to %s", postTime, got, least, most)
+		}
+	}
+}
+
+// TestAClaimWaitEndingInsideAReadIsHandedBack: the wait's time running out
+// inside a read of a claim already seen live is the wait ending, not the
+// store failing: the day is busy, as when the time runs out between two
+// reads, and the claim stands.
+func TestAClaimWaitEndingInsideAReadIsHandedBack(t *testing.T) {
+	t.Parallel()
+	r, _, clock, _ := threadRig(t)
+	key := scheduleThreadKey("compliance-audit", clock.now())
+	if _, err := putScheduleThread(r.g.threadStore(context.Background()), key,
+		ScheduleThread{Claim: "task-other", CreatedAt: clock.now()}, 0); err != nil {
+		t.Fatal(err)
+	}
+	// The first read finds the claim; the wait's context ends as the second
+	// read starts, so that read fails on it.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var reads atomic.Int32
+	r.g.scheduledKVHook = func(_ context.Context, bucket string) {
+		if bucket == lib.ScheduleThreadsBucket && reads.Add(1) > 1 {
+			cancel()
+		}
+	}
+	thread, _, owned, err := r.g.dayThread(ctx, r.g.threadStore(ctx), key, "task-0000000000000062")
+	r.g.scheduledKVHook = nil
+	if !errors.Is(err, errThreadClaimBusy) {
+		t.Fatalf("a claim wait that ended inside a read: err = %v, want errThreadClaimBusy", err)
+	}
+	if owned || thread == nil || thread.Claim != "task-other" {
+		t.Fatalf("thread = %+v, owned = %v, want the live claim, not owned", thread, owned)
+	}
+	if got := dayThreadOf(t, r, clock.now()); got == nil || got.Claim != "task-other" {
+		t.Fatalf("the live claim was disturbed: %+v", got)
+	}
+}
+
 // TestASlowThreadStoreStillPostsTheReport: a thread store that is up but
 // slower than the thread's share of the post's time costs the thread, not
 // the report: the post goes out as a new message inside the post's time and
@@ -395,7 +536,7 @@ func TestALiveDayClaimIsWaitedOnAndNotTakenOver(t *testing.T) {
 func TestASlowThreadStoreStillPostsTheReport(t *testing.T) {
 	t.Parallel()
 	r, home, _, _ := threadRig(t)
-	r.g.scheduledKVHook = func(bucket string) {
+	r.g.scheduledKVHook = func(_ context.Context, bucket string) {
 		if bucket == lib.ScheduleThreadsBucket {
 			time.Sleep(1200 * time.Millisecond)
 		}

@@ -93,7 +93,7 @@ var errThreadClaimBusy = errors.New("the day's first post is still opening its t
 // in UTC, so a retry after midnight stays in its own day; for an alert
 // route's chat delivery it is the job key alone (deliverScheduledReport). A thread that
 // can't be read or kept costs the thread, never the report: it posts as a
-// new message. The thread's reads spend at most scheduleThreadShare of the
+// new message, except behind a live claim (canWait, below). The thread's reads spend at most scheduleThreadShare of the
 // post's time, and its writes after the post run in scheduledKVReserve.
 //
 // canWait says whether the run's terminal can come back for another try. A
@@ -222,13 +222,23 @@ func (g *Gateway) keepDayThread(threads scheduledStore, key string, post homePos
 // dayThread reads key's thread, or claims key for taskID when it has none
 // (owned true, rev the claim's revision). A key another post has claimed is
 // read again until that post records its thread, for as long as ctx lasts,
-// and is errThreadClaimBusy after. A claim the server stored longer ago than
-// scheduledPostStale plus scheduleClaimSkew is taken over.
+// and is errThreadClaimBusy after, also when ctx ends inside one of those
+// reads: a claim seen live is not then read as a store that is down. A
+// claim the server stored longer ago than scheduledPostStale plus
+// scheduleClaimSkew is taken over.
 func (g *Gateway) dayThread(ctx context.Context, threads scheduledStore, key, taskID string) (thread *ScheduleThread, rev uint64, owned bool, err error) {
+	// The last live claim a read found, and its revision.
+	var live *ScheduleThread
+	var liveRev uint64
 	for {
 		var stored time.Time
 		thread, rev, stored, err = getScheduleThread(threads, key)
 		if err != nil {
+			if live != nil && ctx.Err() != nil {
+				// The wait's time ran out inside the read: the claim is
+				// still the last thing known of the day.
+				return live, liveRev, false, errThreadClaimBusy
+			}
 			return nil, 0, false, err
 		}
 		if thread == nil {
@@ -262,6 +272,7 @@ func (g *Gateway) dayThread(ctx context.Context, threads scheduledStore, key, ta
 			}
 			continue // another post took it over first
 		}
+		live, liveRev = thread, rev
 		select {
 		case <-ctx.Done():
 			return thread, rev, false, errThreadClaimBusy

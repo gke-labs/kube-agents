@@ -119,7 +119,7 @@ LOG_PREFIX = "feedback_prompt"
 
 # Always the short link, never a Google Forms URL: `scripts/feedback_form/README.md`
 # records that the docs site serves this as a redirect to wherever the form is.
-FORM_URL = "https://gke-labs.github.io/kube-agents/feedback"
+FORM_URL = "https://kubeagents.dev/feedback"
 REPOSITORY = "gke-labs/kube-agents"
 
 # The first line names the message in the channel.
