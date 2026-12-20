@@ -938,7 +938,7 @@ def _refuse_a_collision(destination: Path, forge: str, repo: str, key: str) -> N
         f"{destination} is already the copy of {occupant.get('repo')} on "
         f"{key_of(occupant)}, which is a different branch with the same"
         f" directory name as {key} -- `/` and `__` are written the same way"
-        " there. Prepare this work under a name that does not collide, or"
+        f" there. Prepare this work under a name under {AGENT_BRANCH_PREFIX} that does not collide, or"
         f" `vcs.py discard --branch {key_of(occupant)}` first if that copy is"
         " finished with."
     )

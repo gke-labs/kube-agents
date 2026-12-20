@@ -1229,6 +1229,10 @@ class WorkingCopyTest(unittest.TestCase):
                 vcs_client.clone("acme/infra", key="fix__one", force=force)
             self.assertIn("fix/one", str(caught.exception))
             self.assertIn("different branch", str(caught.exception))
+            self.assertIn(
+                "Prepare this work under a name under platform-agent/ that does not collide, or",
+                str(caught.exception),
+            )
         # Neither the tree nor the record moved, so the first card still resolves.
         self.assertEqual(
             vcs_client.resolve_session("acme/infra", key="fix/one")["path"],
