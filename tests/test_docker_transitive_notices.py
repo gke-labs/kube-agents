@@ -26,6 +26,16 @@ GO_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+(?:\.[0-9]+)?$")
 GH_MIN_GO_FLOOR = (1, 27, 5)
 THEN_OR_END = re.compile(r"\s*(?:&&|$)")
 THEN_SEMI_OR_END = re.compile(r"\s*(?:&&|;|$)")
+ENV_GOSUMDB_OFF_RE = re.compile(r"\bGOSUMDB(?:\s*=|\s+)[\"']?off\b")
+RUN_GOSUMDB_OFF_RE = re.compile(r"\bGOSUMDB=[\"']?off\b")
+GH_INIT_DOWNLOAD = 'MODULE_SUM="$(GOSUMDB=off go-fetch-retry go mod download -json "${GH_MODULE}@v${GH_VERSION}" |'
+GH_GO_GET_CMD = 'go-fetch-retry go get "${GH_MODULE}/cmd/gh@v${GH_VERSION}"'
+GH_GO_BUILD_PREFIX = "go build -trimpath "
+GH_GO_TOOL_CMD = (
+    "GOPROXY=off GOSUMDB=off GO_LICENSES_BIN=/usr/local/bin/go-licenses "
+    "IDENTIFY_LICENSE_BIN=/usr/local/bin/identify_license "
+    '/mnt/go_tool_notices.sh save /tmp/gh-build /out/licenses /out/src gh "${GH_MODULE}" "${GH_MODULE}/cmd/gh"'
+)
 
 
 def instructions(text: str) -> list[str]:
@@ -101,7 +111,7 @@ def gh_and_envoy_faults(text: str) -> list[str]:
         return [*faults, "expected exactly 1 gh-builder stage"]
     if "ENV GOTOOLCHAIN=local" not in gh_stage:
         faults.append("gh-builder missing ENV GOTOOLCHAIN=local")
-    if any(line == "ENV GOSUMDB=off" or " GOSUMDB=off" in line and line.startswith("ENV ") for line in gh_stage):
+    if any(line.startswith("ENV ") and ENV_GOSUMDB_OFF_RE.search(line) for line in gh_stage):
         faults.append("gh-builder must not set stage-wide ENV GOSUMDB=off")
     if (
         "COPY --from=watcher-builder /usr/local/bin/go-licenses /usr/local/bin/identify_license /usr/local/bin/"
@@ -134,10 +144,13 @@ def gh_and_envoy_faults(text: str) -> list[str]:
         run = stage_runs[0]
         if " set -eu;" not in run:
             faults.append("gh-builder RUN missing `set -eu;`")
-        if "GOSUMDB=off go-fetch-retry go mod download -json " not in run:
+        if GH_INIT_DOWNLOAD not in run:
             faults.append("gh-builder RUN missing GOSUMDB=off on initial go mod download")
-        if re.search(r"GOSUMDB=off\s+(?:go-fetch-retry\s+)?go\s+get\b", run):
-            faults.append("gh-builder RUN must not disable GOSUMDB on go get")
+        remaining_run = run.replace(GH_INIT_DOWNLOAD, "", 1).replace(GH_GO_TOOL_CMD, "", 1)
+        if RUN_GOSUMDB_OFF_RE.search(remaining_run):
+            faults.append(
+                "gh-builder RUN must allow GOSUMDB=off only on initial go mod download and go_tool_notices.sh"
+            )
         sum_guard = re.search(
             r'if \[ -z "\$\{MODULE_SUM\}" \] \|\| \[ "\$\{MODULE_SUM\}" != "\$\{GH_MODULE_SUM\}" \]; then [^;]+; exit 1; fi;',
             run,
@@ -170,9 +183,13 @@ def gh_and_envoy_faults(text: str) -> list[str]:
         )
         if built_go_guard is None:
             faults.append("gh-builder RUN missing GH_MIN_GO_VERSION exit 1 guard")
-        go_get_pos = run.find('go-fetch-retry go get "${GH_MODULE}/cmd/gh@v${GH_VERSION}"')
-        go_build_pos = run.find("go build -trimpath ")
-        go_tool_cmd = 'GOPROXY=off GOSUMDB=off GO_LICENSES_BIN=/usr/local/bin/go-licenses IDENTIFY_LICENSE_BIN=/usr/local/bin/identify_license /mnt/go_tool_notices.sh save /tmp/gh-build /out/licenses /out/src gh "${GH_MODULE}" "${GH_MODULE}/cmd/gh"'
+        go_get_pos = run.find(GH_GO_GET_CMD)
+        if go_get_pos == -1:
+            faults.append("gh-builder RUN missing go-fetch-retry go get for gh module")
+        go_build_pos = run.find(GH_GO_BUILD_PREFIX)
+        if go_build_pos == -1:
+            faults.append("gh-builder RUN missing go build -trimpath")
+        go_tool_cmd = GH_GO_TOOL_CMD
         go_tool_pos = run.find(go_tool_cmd)
         if (
             sum_guard is not None
@@ -416,9 +433,49 @@ class DockerTransitiveNoticesTest(unittest.TestCase):
                 "AS gh-builder\nENV GOTOOLCHAIN=local\nENV GOSUMDB=off\n",
                 1,
             ),
+            "stage-wide ENV GOSUMDB off in gh-builder": text.replace(
+                "AS gh-builder\nENV GOTOOLCHAIN=local\n",
+                "AS gh-builder\nENV GOTOOLCHAIN=local\nENV GOSUMDB off\n",
+                1,
+            ),
+            'stage-wide ENV GOSUMDB="off" in gh-builder': text.replace(
+                "AS gh-builder\nENV GOTOOLCHAIN=local\n",
+                'AS gh-builder\nENV GOTOOLCHAIN=local\nENV GOSUMDB="off"\n',
+                1,
+            ),
+            "stage-wide ENV GOSUMDB='off' in gh-builder": text.replace(
+                "AS gh-builder\nENV GOTOOLCHAIN=local\n",
+                "AS gh-builder\nENV GOTOOLCHAIN=local\nENV GOSUMDB='off'\n",
+                1,
+            ),
+            "stage-wide ENV FOO=1 GOSUMDB=off in gh-builder": text.replace(
+                "AS gh-builder\nENV GOTOOLCHAIN=local\n",
+                "AS gh-builder\nENV GOTOOLCHAIN=local\nENV FOO=1 GOSUMDB=off\n",
+                1,
+            ),
+            "export GOSUMDB=off in gh-builder RUN": text.replace(
+                "    set -eu; \\\n",
+                "    set -eu; \\\n    export GOSUMDB=off; \\\n",
+                1,
+            ),
             "GOSUMDB=off on go get in gh-builder": text.replace(
                 'go-fetch-retry go get "${GH_MODULE}/cmd/gh@v${GH_VERSION}"',
                 'GOSUMDB=off go-fetch-retry go get "${GH_MODULE}/cmd/gh@v${GH_VERSION}"',
+                1,
+            ),
+            "GOSUMDB=off with GOPROXY on go get in gh-builder": text.replace(
+                'go-fetch-retry go get "${GH_MODULE}/cmd/gh@v${GH_VERSION}"',
+                'GOSUMDB=off GOPROXY=https://proxy.golang.org go-fetch-retry go get "${GH_MODULE}/cmd/gh@v${GH_VERSION}"',
+                1,
+            ),
+            "dropped -trimpath on go build in gh-builder": text.replace(
+                "go build -trimpath ",
+                "go build ",
+                1,
+            ),
+            "respelled go get gh module in gh-builder": text.replace(
+                'go-fetch-retry go get "${GH_MODULE}/cmd/gh@v${GH_VERSION}"',
+                'go-fetch-retry go get -- "${GH_MODULE}/cmd/gh@v${GH_VERSION}"',
                 1,
             ),
             "missing go-fetch-retry copy in gh-builder": text.replace(
