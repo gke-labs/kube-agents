@@ -171,9 +171,9 @@ PROVIDER_THOUGHT_SIGNATURE_KEY = "thought_signature"
 # assistant's turn.
 EXTRA_CONTENT_KEY = "extra_content"
 EXTRA_CONTENT_GOOGLE_KEY = "google"
-# And only when it is shaped as a signature: one unbroken base64 string
-# (standard or URL-safe alphabet, padding optional) that decodes, within the
-# bounds a provider signature has. Anything else at that path, free text or a
+# And only when it is shaped as a signature: one unbroken base64 string (one
+# alphabet, standard or URL-safe; padding optional but whole) that decodes,
+# within the bounds a provider signature has. Anything else at that path, free text or a
 # JSON document, gets the text rules like any other value.
 # A signature runs to hundreds of characters at least; the floor keeps a bare
 # key or token, almost always shorter, from passing as one.
@@ -349,12 +349,17 @@ def _config_path_from_env() -> str:
 def _signature_shaped(value: Any) -> bool:
     """Whether value is shaped as a provider thought signature: a string of
     THOUGHT_SIGNATURE_MIN_CHARS to THOUGHT_SIGNATURE_MAX_CHARS base64
-    characters (standard or URL-safe, padding only at the end) that decodes.
-    The strict decode refuses anything outside the alphabet, whitespace too."""
+    characters in one alphabet, standard or URL-safe, that decodes. Padding is
+    optional, but if present it is whole: a value ending in `=` must already be
+    a multiple of four long. The strict decode refuses anything outside the
+    alphabet, whitespace and `=` before the end too."""
     if not isinstance(value, str) or not THOUGHT_SIGNATURE_MIN_CHARS <= len(value) <= THOUGHT_SIGNATURE_MAX_CHARS:
         return False
+    if ("+" in value or "/" in value) and ("-" in value or "_" in value):
+        return False
     text = value.replace("-", "+").replace("_", "/")
-    text += "=" * (-len(text) % 4)
+    if not text.endswith("="):
+        text += "=" * (-len(text) % 4)
     try:
         base64.b64decode(text, validate=True)
     except (binascii.Error, ValueError):

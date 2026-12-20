@@ -910,11 +910,12 @@ class TestCallback(unittest.TestCase):
     _KEY_RUN = "xoxb-" + "1234567890-" * 3 + "AbCdEfGhI"
 
     def _signature(self) -> str:
-        # Every byte value, so the encoding has + and / for the URL-safe case.
-        enc = base64.b64encode(bytes(range(255))).decode()
+        # URL-safe, like the run inside it; every byte value, so the encoding
+        # has - and _ of its own.
+        enc = base64.urlsafe_b64encode(bytes(range(255))).decode()
         sig = enc[:40] + self._KEY_RUN + enc[40:] + "A"
         self.assertEqual(len(sig) % 4, 0)
-        self.assertTrue("+" in sig and "/" in sig)
+        self.assertTrue("-" in enc and "_" in enc)
         return sig
 
     def _extra_call(self, value) -> dict:
@@ -980,7 +981,14 @@ class TestCallback(unittest.TestCase):
         shaped = self.module._signature_shaped
         sig = self._signature()
         self.assertTrue(shaped(sig))
-        self.assertTrue(shaped(sig.replace("+", "-").replace("/", "_")), "URL-safe alphabet")
+        standard = base64.b64encode(bytes(range(255))).decode()
+        self.assertTrue("+" in standard and "/" in standard)
+        self.assertTrue(shaped(standard), "standard alphabet")
+        self.assertFalse(shaped(standard[:40] + "-" + standard[41:]), "both alphabets")
+        self.assertFalse(shaped(sig[:40] + "+" + sig[41:]), "both alphabets")
+        partial = base64.b64encode(b"x" * 100).decode()[:-1]
+        self.assertEqual((len(partial) % 4, partial[-1]), (3, "="))
+        self.assertFalse(shaped(partial), "padding cut short")
         self.assertTrue(shaped(base64.b64encode(b"x" * 101).decode()), "with padding")
         unpadded = base64.b64encode(b"x" * 101).decode().rstrip("=")
         self.assertEqual(len(unpadded) % 4, 3)
