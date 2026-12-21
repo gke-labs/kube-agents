@@ -349,7 +349,8 @@ func keptProfileRef(profile string) string {
 
 // rawKey and dupKey name a job that has no usable id, or a second job with
 // an id already taken, from its bytes: unchanged while the job is, so a run
-// again names the same record, and never a real id's name.
+// again names the same record. A JSON id spelling the same key is possible
+// but loses nothing: the name is then taken, and sameImport keeps it apart.
 func rawKey(raw json.RawMessage) string {
 	sum := sha256.Sum256(raw)
 	return "\x00raw:" + hex.EncodeToString(sum[:])
