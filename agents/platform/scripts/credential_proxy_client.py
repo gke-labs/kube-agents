@@ -965,8 +965,9 @@ def _upgrade_readiness_watch_path(path: str) -> bool:
 
 
 def _listing_none_watch_path(path: str) -> bool:
-    # As _sa_role_watch_path: the path before any query, matched whole.
-    return path.partition("?")[0] in LISTING_NONE_WATCH_ROUTES
+    # Whole, as the broker matches it (report_listing_none_watch_permits):
+    # the route takes no query, so a path with one goes without the credential.
+    return path in LISTING_NONE_WATCH_ROUTES
 
 
 def _is_report_credential(nats: dict) -> bool:

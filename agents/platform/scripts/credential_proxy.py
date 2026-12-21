@@ -22941,8 +22941,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         report credential is admitted and then held to REPORT_CREDENTIAL_ROUTES,
         except the version-control read verbs (report_vcs_read_permits), the
         sa-role-watch reads (report_sa_role_watch_permits), the
-        upgrade-readiness watch's (report_upgrade_readiness_watch_permits)
-        and, for a findings read, FINDINGS_READ_ROUTES: anything else is
+        upgrade-readiness watch's (report_upgrade_readiness_watch_permits),
+        the listing-none watch's (report_listing_none_watch_permits) and, for
+        a findings read, FINDINGS_READ_ROUTES: anything else is
         answered 403 with ``caller.report-credential-route``.
         A repository-read credential likewise to REPO_READ_CREDENTIAL_ROUTES,
         with ``caller.repo-read-credential-route``, and a credential with a
@@ -23751,6 +23752,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # listing's lock in a loop.
             with self._session_slot(CALLER_ROLE_PROFILE), self._request_slot(admission_class(CALLER_ROLE_PROFILE)):
                 answer = broker.proposal_listing({})
+        except CallerHungUp:
+            # The caller hung up while queued for a slot: no one reads an
+            # answer, and a 502 here would count a broker failure that didn't happen.
+            return
         except CommandSlotUnavailable as exc:
             LOGGER.warning("a listing-none watch read %s: %s", _busy_phrase(exc), exc)
             self._busy(exc)

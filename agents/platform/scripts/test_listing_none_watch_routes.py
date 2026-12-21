@@ -237,7 +237,7 @@ class RouteAndGate(unittest.TestCase):
             token_file.write_text(token, encoding="utf-8")
             with mock.patch.dict(os.environ, {client.TASK_TOKEN_FILE_ENV: str(token_file)}):
                 self.assertEqual({client.TASK_CREDENTIAL_HEADER: token}, client.task_credential_headers(ROUTE))
-                for path in (cp.LISTING_NONE_WATCH_PREFIX, ROUTE + "/", "/v1/exec", "/v1/helpers/other/listing"):
+                for path in (cp.LISTING_NONE_WATCH_PREFIX, ROUTE + "/", ROUTE + "?", ROUTE + "?foo=1", "/v1/exec", "/v1/helpers/other/listing"):
                     with self.subTest(path=path):
                         self.assertEqual({}, client.task_credential_headers(path))
 
@@ -405,6 +405,24 @@ class TheAnswer(unittest.TestCase):
         handler._handle_listing_none_watch()
         self.assertEqual(1, len(answered))
         self.assertEqual([], busy.calls, "a busy broker read the listing anyway")
+
+    def test_a_caller_hanging_up_while_queued_is_answered_nothing(self):
+        broker = FakeBroker(answer=LISTING)
+        handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+        handler.principal = dataclasses.replace(PRINCIPAL, task=tick())
+        handler.command, handler.path = "GET", ROUTE
+        handler.vcs = broker
+
+        def hung_up(klass=None, charge=None):
+            raise cp.CallerHungUp("gone")
+
+        handler._session_slot = lambda role: contextlib.nullcontext()
+        handler._request_slot = hung_up
+        replies: list = []
+        handler._json = lambda status, body: replies.append((int(status), body))
+        handler._handle_listing_none_watch()
+        self.assertEqual([], replies, "a caller that hung up was answered, so a broker failure was counted")
+        self.assertEqual([], broker.calls)
 
     def test_no_broker_is_a_503_and_a_failure_a_502_with_a_plain_text(self):
         status, body = serve(tick(), None)
