@@ -226,6 +226,9 @@ func TestTeamsKeepsTypingWhileTheWorkShowsItself(t *testing.T) {
 	if now := teamsTypingStopped(a, relay); now != closed {
 		t.Fatalf("typing posts after an edit with no ask open: %d then %d", closed, now)
 	}
+	// The stopped loop has ended, so nothing is in flight: a post in the
+	// intervals that follow is one the edit caused, by whatever path.
+	teamsTypingQuiet(t, relay, "after an edit with no ask open")
 }
 
 // An edit that starts an ended loop again waits one interval before its
