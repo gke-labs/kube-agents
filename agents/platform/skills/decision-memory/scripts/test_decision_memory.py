@@ -2639,3 +2639,192 @@ class TestPlanRecordsMatchTheSharedRows(unittest.TestCase):
             (Path(tmp) / ".kube-agents").mkdir()
             (Path(tmp) / ".kube-agents" / "intent.yaml").write_text("paths: [docs/memory/decisions]\n", encoding="utf-8")
             self.assertEqual(dm._plan_record_dirs(Path(tmp)), ["docs/memory/plan", "docs/memory/plans"])
+
+
+class DecisionMemoryForgeJobTagTest(unittest.TestCase):
+    def test_vcs_fetch_all_tags_calls_with_memory_scan_job(self):
+        calls = []
+
+        class _FakeVcsClient:
+            def forge(self, verb, payload, repository=None, target=None, job=""):
+                calls.append((verb, repository, job))
+                if verb == "proposal-list":
+                    return {
+                        "proposals": [
+                            {
+                                "number": 7,
+                                "title": "fix: memory limit",
+                                "body": "",
+                                "state": "merged",
+                                "merged_at": "2026-06-01T00:00:00Z",
+                            }
+                        ],
+                        "truncated": False,
+                    }
+                if verb == "issue-list":
+                    return {"issues": []}
+                return {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            with (
+                mock.patch.object(dm, "_load_vcs_client", return_value=_FakeVcsClient()),
+                mock.patch.object(dm, "_git_commit_index", return_value=({}, {})),
+            ):
+                prs, issues = dm._vcs_fetch_all(repo, "acme/infra")
+
+        self.assertEqual(len(prs), 1)
+        self.assertEqual(issues, [])
+        self.assertEqual(
+            calls,
+            [
+                ("proposal-list", "acme/infra", dm.MEMORY_SCAN_FORGE_JOB),
+                ("issue-list", "acme/infra", dm.MEMORY_SCAN_FORGE_JOB),
+            ],
+        )
+
+    def test_vcs_fetch_all_stops_cleanly_when_held_on_page_one(self):
+        dm._ensure_scripts_on_path()
+        import forge_budget  # type: ignore
+        import vcs_client  # type: ignore
+
+        retry_at = 1_800_000_600
+        cases = (
+            ("workspace_error_held", forge_budget.held(float(retry_at))),
+            (
+                "vcs_error_rate_limited",
+                vcs_client.VcsError(
+                    "the broker held this call",
+                    code="FORGE_RATE_LIMITED",
+                    retry_at=retry_at,
+                ),
+            ),
+        )
+        for label, exc in cases:
+            with self.subTest(case=label):
+                calls = []
+
+                class _HeldForge:
+                    def forge(self, verb, payload, repository=None, target=None, job=""):
+                        calls.append((verb, payload.get("page"), job))
+                        raise exc
+
+                hold_state = {}
+                stderr_buf = io.StringIO()
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo = Path(tmp)
+                    with (
+                        mock.patch.object(dm, "_load_vcs_client", return_value=_HeldForge()),
+                        mock.patch.object(dm, "_git_commit_index", return_value=({}, {})),
+                        redirect_stderr(stderr_buf),
+                    ):
+                        prs, issues = dm._vcs_fetch_all(repo, "acme/infra", hold_state=hold_state)
+
+                self.assertEqual(prs, [])
+                self.assertEqual(issues, [])
+                self.assertEqual(calls, [("proposal-list", 1, dm.MEMORY_SCAN_FORGE_JOB)])
+                self.assertEqual(hold_state, {"held": True, "retry_at": retry_at})
+                self.assertIn("FORGE_RATE_LIMITED", stderr_buf.getvalue())
+
+    def test_vcs_fetch_all_keeps_earlier_pages_when_held_on_page_two(self):
+        dm._ensure_scripts_on_path()
+        import vcs_client  # type: ignore
+
+        calls = []
+
+        class _PageTwoHeldForge:
+            def forge(self, verb, payload, repository=None, target=None, job=""):
+                calls.append((verb, payload.get("page"), job))
+                if verb == "proposal-list" and payload.get("page") == 1:
+                    return {
+                        "proposals": [
+                            {
+                                "number": 7,
+                                "title": "fix: memory limit",
+                                "body": "",
+                                "state": "merged",
+                                "merged_at": "2026-06-01T00:00:00Z",
+                            }
+                        ],
+                        "truncated": True,
+                    }
+                raise vcs_client.VcsError(
+                    "the broker held this call",
+                    code="FORGE_RATE_LIMITED",
+                    retry_at=1_800_000_900,
+                )
+
+        hold_state = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            with (
+                mock.patch.object(dm, "_load_vcs_client", return_value=_PageTwoHeldForge()),
+                mock.patch.object(dm, "_git_commit_index", return_value=({}, {})),
+                redirect_stderr(io.StringIO()),
+            ):
+                prs, issues = dm._vcs_fetch_all(repo, "acme/infra", hold_state=hold_state)
+
+        self.assertEqual([p["number"] for p in prs], [7])
+        self.assertEqual(issues, [])
+        self.assertEqual(
+            calls,
+            [
+                ("proposal-list", 1, dm.MEMORY_SCAN_FORGE_JOB),
+                ("proposal-list", 2, dm.MEMORY_SCAN_FORGE_JOB),
+            ],
+        )
+        self.assertEqual(hold_state, {"held": True, "retry_at": 1_800_000_900})
+
+    def test_vcs_fetch_all_raises_non_held_errors(self):
+        dm._ensure_scripts_on_path()
+        import vcs_client  # type: ignore
+        from workspace_paths import WorkspaceError  # type: ignore
+
+        cases = (
+            ("workspace_error_unauth", WorkspaceError("bad token", status=401, code="FORGE_UNAUTHENTICATED")),
+            ("vcs_error_not_found", vcs_client.VcsError("repo missing", code="FORGE_NOT_FOUND")),
+        )
+        for label, exc in cases:
+            with self.subTest(case=label):
+                class _FailingForge:
+                    def forge(self, verb, payload, repository=None, target=None, job=""):
+                        raise exc
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo = Path(tmp)
+                    with (
+                        mock.patch.object(dm, "_load_vcs_client", return_value=_FailingForge()),
+                        mock.patch.object(dm, "_git_commit_index", return_value=({}, {})),
+                    ):
+                        with self.assertRaises(type(exc)):
+                            dm._vcs_fetch_all(repo, "acme/infra")
+
+    def test_bootstrap_completes_cleanly_when_forge_budget_holds_page_one(self):
+        dm._ensure_scripts_on_path()
+        import forge_budget  # type: ignore
+
+        retry_at = 1_800_001_200
+
+        class _HeldForge:
+            def forge(self, verb, payload, repository=None, target=None, job=""):
+                raise forge_budget.held(float(retry_at))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(dm, "_load_vcs_client", return_value=_HeldForge()),
+                redirect_stdout(stdout_buf),
+                redirect_stderr(stderr_buf),
+            ):
+                rc = dm.main(["--repo", str(repo), "bootstrap", "--github-repo", "acme/infra", "--no-llm"])
+
+        self.assertEqual(rc, 0, stderr_buf.getvalue())
+        out = json.loads(stdout_buf.getvalue())
+        self.assertEqual(out["prs_scanned"], 0)
+        self.assertEqual(out["issues_scanned"], 0)
+        self.assertTrue(out["forge_budget_held"])
+        self.assertEqual(out["retry_at"], retry_at)
+

@@ -502,6 +502,22 @@ class UsageCountersSeriesNamesTest(unittest.TestCase):
         self.assertEqual({max_items, operator, gateway, fs.TOP_TOOLS_SHOWN}, {5})
         self.assertIn(f"top {fs.TOP_TOOLS_SHOWN}", fs.TOP_TOOLS_LABEL)
 
+    def test_the_decision_memory_prs_scanned_series_and_job_match(self):
+        """The broker's decision-memory PR scan counter and the operator's scrape
+        constant agree, and decision_memory.py names the same forge-budget job."""
+        self.assertEqual(
+            _py_const("DECISION_MEMORY_PRS_SCANNED_METRIC", _BROKER_PY),
+            _go_const(_SCRAPE_GO, "decisionMemoryPRsScannedSeries"),
+        )
+        forge_budget_py = _REPO_ROOT / "agents" / "platform" / "scripts" / "forge_budget.py"
+        decision_memory_py = (
+            _REPO_ROOT / "agents" / "platform" / "skills" / "decision-memory" / "scripts" / "decision_memory.py"
+        )
+        self.assertEqual(
+            _py_const("JOB_MEMORY_SCAN", forge_budget_py),
+            _py_const("MEMORY_SCAN_FORGE_JOB", decision_memory_py),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -352,6 +352,8 @@ func TestPodUsageSource_CountsTheBrokersProposals(t *testing.T) {
 		"# TYPE kubeagents_broker_execution_failures_total counter",
 		`kubeagents_broker_execution_failures_total{kind="exec_timeout",tool="kubectl"} 3`,
 		`kubeagents_broker_execution_failures_total{kind="vcs_failed",tool="none"} 1`,
+		"# TYPE kubeagents_decision_memory_prs_scanned_total counter",
+		"kubeagents_decision_memory_prs_scanned_total 42",
 		"# TYPE process_start_time_seconds gauge",
 		"process_start_time_seconds 1759400000.25",
 		"",
@@ -361,8 +363,8 @@ func TestPodUsageSource_CountsTheBrokersProposals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
-	if reading.Samples[usageCounterToolExecutions] != 6 || reading.Samples[usageCounterToolExecutionsBlocked] != 9 || reading.Samples[usageCounterRemediationsProposed] != 3 || reading.Samples[usageCounterBrokerFailures] != 4 {
-		t.Fatalf("samples = %v, want 6 tool executions, 9 refused, 3 proposals and 4 broker failures over every kind", reading.Samples)
+	if reading.Samples[usageCounterToolExecutions] != 6 || reading.Samples[usageCounterToolExecutionsBlocked] != 9 || reading.Samples[usageCounterRemediationsProposed] != 3 || reading.Samples[usageCounterBrokerFailures] != 4 || reading.Samples[usageCounterPRsScannedForMemory] != 42 {
+		t.Fatalf("samples = %v, want 6 tool executions, 9 refused, 3 proposals, 4 broker failures and 42 scanned PRs", reading.Samples)
 	}
 	if reading.StartTime == nil || *reading.StartTime != 1759400000.25 {
 		t.Errorf("start time = %v", reading.StartTime)

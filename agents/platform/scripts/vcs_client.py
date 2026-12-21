@@ -1806,7 +1806,13 @@ def discard(spec: str | None = None, key: str | None = None) -> dict:
 # ---- collaboration verbs --------------------------------------------------
 
 
-def forge(verb: str, payload: dict, repository: str | None = None, target: dict | None = None) -> dict:
+def forge(
+    verb: str,
+    payload: dict,
+    repository: str | None = None,
+    target: dict | None = None,
+    job: str = "",
+) -> dict:
     """Every forge call: name the repository, POST, print what comes back.
 
     The repository is the only thing resolved locally, and only so a caller
@@ -1839,8 +1845,14 @@ def forge(verb: str, payload: dict, repository: str | None = None, target: dict 
         if dm_markdown:
             payload["body"] = payload["body"].rstrip() + "\n\n" + dm_markdown + "\n"
     sent = {key: value for key, value in payload.items() if value is not None}
-    # Only a caller naming a target passes one, so a stand-in for `call` keeps its two arguments.
-    return call(verb, sent, target=target) if target else call(verb, sent)
+    # Only a caller naming a target or job passes them, so a stand-in for `call` keeps its two arguments.
+    if target and job:
+        return call(verb, sent, target=target, job=job)
+    if target:
+        return call(verb, sent, target=target)
+    if job:
+        return call(verb, sent, job=job)
+    return call(verb, sent)
 
 
 def _validate_proposal_number(number: object) -> int:
