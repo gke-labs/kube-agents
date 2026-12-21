@@ -32,6 +32,7 @@ import yaml
 from devops_bench.verification.spec import parse_node
 
 from kube_agents_bench import onboarding, transcript, verifiers
+from kube_agents_bench.case_spans import mark_repr
 from kube_agents_bench.verifiers import AuditReportStoredVerifier, ReportContainsVerifier, WorkerCommandsVerifier
 
 REPO = Path(__file__).resolve().parents[2]
@@ -963,7 +964,7 @@ def test_an_impact_that_holds_the_phrase_passes(root):
 def test_an_impact_without_the_phrase_fails(root, impact):
     _store_finding(root, impact=impact)
     result = _verify_finding(impact_contains=[IMPACT_CLAUSE])
-    assert result.status == "fail" and "impact does not hold" in result.reason
+    assert result.status == "fail" and f"impact does not hold {mark_repr([IMPACT_CLAUSE])}" in result.reason
 
 
 def test_the_phrase_in_the_title_or_recommendation_does_not_stand_in_for_the_impact(root):
