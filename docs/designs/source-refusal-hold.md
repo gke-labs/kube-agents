@@ -67,8 +67,10 @@ covers a second route after a refusal; §11 adds one.
 Goals:
 
 - After a workload's change is refused for a repository, a push that carries that workload's
-  manifest to any managed repository other than the one that delivers it is refused, by whatever
-  route it arrives, until the record expires.
+  manifest to that same repository is refused, by whatever route it arrives, until the record
+  expires. So is a pull request from a branch whose push was refused that way.
+- The hold blocks no other work: no push to another repository, and no push to the refused
+  repository that does not carry that workload's manifest.
 - The refusal is kept where the sandbox cannot edit it: in the credential broker's process.
 - The broker makes the source check itself. A report from the sandbox that "the helper refused"
   could be forged or left out, so the broker does not take one.
@@ -95,21 +97,23 @@ Non-goals, each decided:
 ```text
 helper: prepare --workload K/ns/name --repo B
    |
-   |  POST /v1/vcs/source-check {repository: B, workload, cluster, branch}
+   |  POST /v1/vcs/source-check {repository: B, workload, cluster}
    v
 broker: reads the live object itself -> annotation names A -> A and B are both managed, A != B
-   |        writes SourceRefusals[(cluster, group, kind, ns, name)] = {source: A, 15 min}
+   |        writes SourceRefusals[(B, cluster, group, kind, ns, name)] = {source: A, 15 min}
    |        answers 409 NOT_THE_SOURCE_REPOSITORY
    v
 helper: prints today's refusal text, prepares nothing
 
 later, any route:
-   POST /v1/vcs/publish {repository: R != A, bundle}
-      broker: a record is live and R is not A -> list the pushed files, parse the manifests,
+   POST /v1/vcs/publish {repository: B, bundle}
+      broker: a record is live for B -> list the pushed files, parse the manifests,
               one of them is (group, kind, ns, name) -> 409 NOT_THE_SOURCE_REPOSITORY, no push,
-              remembers (R, branch)
-   POST /v1/vcs/proposal-create {repository: R, source: branch}
-      broker: (R, branch) is remembered -> 409 NOT_THE_SOURCE_REPOSITORY, nothing opened
+              remembers (B, branch)
+   POST /v1/vcs/proposal-create {repository: B, source: branch}
+      broker: (B, branch) is remembered -> 409 NOT_THE_SOURCE_REPOSITORY, nothing opened
+   POST /v1/vcs/publish {repository: C, bundle}      (C is neither A nor B)
+      broker: no record is live for C -> no extra work, not refused
 ```
 
 ## 4. The `source-check` verb
@@ -121,12 +125,11 @@ The verb is `source-check`, served at `POST /v1/vcs/source-check` by a new
 
 Request fields:
 
-| Field        | Required | Meaning                                                                                        |
-| ------------ | -------- | ---------------------------------------------------------------------------------------------- |
-| `repository` | yes      | The repository the caller wants to prepare the change on, in any spelling the registry reads.  |
-| `workload`   | yes      | `<Kind>/<namespace>/<name>`, the helper's `WORKLOAD_FORM` (helper:88-91 **[#10586]**).         |
-| `cluster`    | yes      | The cluster the workload is on, as `gke_<project>_<location>_<cluster>`. May be empty (§4.3).  |
-| `branch`     | no       | The branch the caller would have used. When the check refuses, the broker remembers it (§5.2). |
+| Field        | Required | Meaning                                                                                       |
+| ------------ | -------- | --------------------------------------------------------------------------------------------- |
+| `repository` | yes      | The repository the caller wants to prepare the change on, in any spelling the registry reads. |
+| `workload`   | yes      | `<Kind>/<namespace>/<name>`, the helper's `WORKLOAD_FORM` (helper:88-91 **[#10586]**).        |
+| `cluster`    | yes      | The cluster the workload is on, as `gke_<project>_<location>_<cluster>`. May be empty (§4.3). |
 
 Answers:
 
@@ -264,7 +267,7 @@ The read's own error text goes to the broker's log and never to the caller, as
 caller which clusters and objects exist.
 
 Malformed input is a `400`, not "not checked": a `workload` that is not three parts of the
-allowed pattern, a `branch` that `validate_branch` refuses.
+allowed pattern.
 
 ### 4.6 The refusal code and text
 
@@ -279,7 +282,7 @@ NOT_THE_SOURCE_REPOSITORY: <Kind>/<namespace>/<name> on <cluster> is delivered f
 <sourceRepository>, and this request names <repository>, another managed repository of this
 install. A change for it that merges in <repository> never reaches it. The change belongs in
 <sourceRepository>: do not open it on <repository> or on any other repository. Until <heldUntil>
-this broker refuses a push that carries its manifest to any repository but <sourceRepository>.
+this broker refuses a push that carries its manifest to <repository>.
 ```
 
 `<sourceRepository>` is the managed list's own name; `<repository>` is the resolved path, not the
@@ -300,16 +303,16 @@ side (§5.5).
 
 ```text
 SourceRefusals(ttl_seconds, clock=time.monotonic, wall_clock=time.time, max_entries)
-  _workloads: dict[(cluster, group, kind, namespace, name)] -> _Held(source_key, source_name,
-                                                                    refused_key, expires_at)
+  _workloads: dict[(repository_key, cluster, group, kind, namespace, name)]
+                  -> _Held(source_key, source_name, expires_at)
   _branches:  dict[(repository_key, branch)] -> _HeldBranch(workload_key, expires_at)
   _lock:      threading.Lock
 
-  hold(workload_key, source_key, source_name, refused_key, branch) -> held_until
-  live(repository_key) -> list of (workload_key, _Held) whose source_key != repository_key
-  hold_branch(repository_key, branch, workload_key)
+  hold(repository_key, workload, source_key, source_name) -> held_until
+  release(repository_key, workload)
+  live(repository_key) -> list of (workload, _Held) recorded for repository_key
+  hold_branch(repository_key, branch, workload)
   branch_held(repository_key, branch) -> _Held | None
-  empty() -> bool
 ```
 
 `VcsBroker` takes the instance as a constructor argument, as it takes `cluster_read`.
@@ -319,20 +322,19 @@ SourceRefusals(ttl_seconds, clock=time.monotonic, wall_clock=time.time, max_entr
 
 ### 5.2 Keys
 
-The workload table is keyed by the cluster's context name and the object's group, kind, namespace
-and name. The value holds the source repository's key and name, and the key of the repository that
-was refused (for the log). The source repository is in the value and not the key because a
-workload has one source at a time: a later check that reads a different source for the same
-workload replaces the entry, and a later check that finds the workload delivered from a repository
-whose key differs from the recorded source removes it.
+The workload table is keyed by the key of the repository that was refused (the `repository` of the
+refused `source-check`), the cluster's context name, and the object's group, kind, namespace and
+name. An entry holds on that one repository and on no other (§6.3).
 
-The refused repository is not part of the key either. The record states a fact about the workload
-("it is delivered from A"), and §6.3 applies that fact to every managed repository other than A.
+The value holds the source repository's key and name, for the refusal text and the log. The source
+is in the value and not the key because a workload has one source at a time: a later refused check
+of the same workload for the same repository replaces the entry, and a later check of the same
+workload for the same repository that is not refused (the annotation now names that repository, or
+names none the install manages) removes it.
 
-The branch table is keyed by repository key and branch name. An entry is written in two cases:
-when `source-check` refuses and the request carried a `branch` (the entry is for the request's
-`repository`), and when a `publish` is refused (§6.1). An entry expires with the workload entry it
-points at.
+The branch table is keyed by repository key and branch name. An entry is written in one case only:
+a `publish` of that branch to that repository was refused for its content (§6.1). It is read in one
+place only: `proposal-create` (§6.2). An entry expires with the workload entry it points at.
 
 ### 5.3 Expiry
 
@@ -344,7 +346,7 @@ A record expires on its own timer. The duration is one named setting,
 integer keeps the default and is logged. `0` is not "off"; there is no off switch in the first
 pull request, because an install with one managed repository never creates a record.
 
-A repeated refusal for the same workload sets the expiry again from that moment. Expiry is on the
+A repeated refusal for the same workload and repository sets the expiry again from that moment. Expiry is on the
 monotonic clock. `heldUntil` in a refusal is the wall-clock time computed when the answer is
 written, for a reader; nothing is decided on it.
 
@@ -359,7 +361,7 @@ written, for a reader; nothing is decided on it.
   (§9).
 - One lock guards both tables. Nothing is called while it is held: the cluster read, the diff and
   the manifest parse all run outside it. `live` returns a copy.
-- Two checks of one workload that race write the same value. A check and a publish that race are
+- Two checks of one workload for one repository that race write the same value. A check and a publish that race are
   ordered by the lock: a publish that listed no live record before the check wrote one is not
   refused, and that is the same outcome as a publish that arrived a moment earlier.
 
@@ -398,12 +400,14 @@ revision, and `policy_base_rev` is the revision of the repository's base branch 
 just resolved (vb.py:2824-2855 **[main]**). Nothing has been written to the forge yet: the label
 drop is the first forge write of a publish, so the refusal comes before it.
 
-**Cost when no record holds.** The first step is `self._source_refusals.live(repository_key)`.
-When it returns nothing, the publish continues with no diff, no extract and no parse. An install
-with one managed repository never creates a record, so it never pays more than that one locked
-lookup of an empty table.
+**Cost when no record holds.** The first step is `self._source_refusals.live(repository_key)`,
+with the key of the repository this publish targets. When it returns nothing, the publish
+continues with no diff, no extract and no parse. That is the case for every publish to a
+repository no refused check named, the source repository included. An install with one managed
+repository never creates a record, so it never pays more than that one locked lookup of an empty
+table.
 
-**Listing the changed files.** When a record is live for another source, the broker lists what the
+**Listing the changed files.** When a record is live for this repository, the broker lists what the
 branch changes against its base the way the Decision Memory guard does: `merge-base` of
 `policy_base_rev` and `tip`, then `diff-tree -r --no-renames --name-status -z` from that revision
 to `tip` (vb.py:3183-3196 **[main]**). The range is everything the branch adds over the base
@@ -423,7 +427,8 @@ scratch directory and never checks anything out, pins the archive attributes so 
 `risk_classifier.parser.parse_manifest_bytes` (`risk_classifier/parser.py:1032` **[main]**), which
 `vb.py` already imports (vb.py:88 **[main]**). It returns one `ResourceRef` (group, version, kind,
 namespace, name; `risk_classifier/types.py:280-287` **[main]**) per object. A file matches when
-one of its objects has the record's group, kind, namespace and name. The version is not compared.
+one of its objects has the group, kind, namespace and name of a record that is live for this
+repository. The version is not compared.
 Kind and group are compared exactly; a manifest's `kind` is the canonical word.
 
 | Input                                             | Handling                                                                                             |
@@ -473,9 +478,11 @@ request was opened. The change belongs in <sourceRepository>: do not open it on 
 repository. This refusal holds until <heldUntil>.
 ```
 
-The same branch-table lookup also runs at the start of the publish step in §6.1, before the diff: a
-publish to a held `(repository, branch)` is refused without reading content. This covers a retry
-on the same branch name whose content the matcher would miss (a Helm values file, for example).
+The branch table is not read at `publish`. A second publish of the same branch to the same
+repository goes through the content match of §6.1 like any other publish: it is refused when its
+content still matches and admitted when it does not. A branch entry stays until it expires, so a
+`proposal-create` from that branch is refused even after a later publish of other content to it
+was admitted; the caller's way forward is another branch name.
 
 After a refused publish the branch usually does not exist on the remote, or exists without the
 refused commits, so a `proposal-create` from it would mostly fail or open something else. The
@@ -484,23 +491,24 @@ on the remote before.
 
 ### 6.3 More than two repositories
 
-A record says "this workload is delivered from A". The publish step refuses a matching push on any
-managed repository whose key is not A's, not only on the repository that was first refused.
+Each refusal holds on its own repository. A record is written for the repository the refused
+`source-check` named, and the publish step looks up records for the repository being pushed to. A
+refused check for B holds B. It does not hold a third managed repository C.
 
-This stays inside the "by change" width. The record's fact is about the workload, and it is as
-true for a third repository C as for B: a manifest for that workload merged in C does not reach
-the workload either. A hold on B alone would leave "try C" open, which is the next thing a caller
-that was told "not B" does. No push is refused for its repository alone; a push to C that does not
-carry the workload's manifest is untouched.
+C is held once a check is refused there too: `prepare --workload … --repo C` writes a second
+record, keyed by C. Until then a push of the workload's manifest to C is not refused by the
+broker. This is a known limit (§12).
 
-One case is a false refusal and is accepted: a repository that legitimately holds an object with
-the same group, kind, namespace and name for a different cluster. A manifest does not say which
-cluster it is for, so while a record for cluster 1's `Deployment/payments/checkout-gateway` is
-live, a change to cluster 2's object of the same identity in its own repository is refused, for up
-to the hold duration. The refusal names the workload, the cluster and the time it ends, so a
-reader can tell which record caused it. §14 asks whether to narrow this.
+The reason for the narrow hold is the chosen width: the hold blocks no other work. A manifest does
+not say which cluster it is for. Another managed repository can legitimately hold an object with
+the same group, kind, namespace and name for a different cluster, and a hold on every repository
+but the source would refuse a change to that object in its own repository, wherever that is. A
+hold on the refused repository alone leaves every other repository untouched. It can still refuse
+such a change in one place: when the refused repository itself holds the same-identity object of
+another cluster (§12). §13.1 keeps the wider hold as an alternative.
 
-A push to A itself is never refused by a record whose source is A.
+A push to the source repository is never refused: no record is ever keyed by a workload's own
+source, because a check that names the source is not refused.
 
 ### 6.4 Which callers are bound
 
@@ -520,17 +528,18 @@ The broker knows a caller's role from its token audience and nothing finer for t
 ### 6.5 What each caller sees
 
 Every caller below reaches the broker as the shell role, so each is bound. Each is affected only
-when its own push carries a manifest with the held identity to a repository other than the source,
-or uses a held branch name on that repository. Pushes of anything else are untouched.
+when its own push carries a manifest with the held identity to the repository the record is for,
+or when it opens a pull request from a branch whose publish was refused there. Pushes of anything
+else, and every push to any other repository, are untouched.
 
-| Caller                                                                                | What a refusal looks like to it                                                                                                                                |
-| ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `vcs.py publish` / `proposal create` (`vcs.py:119-120, 236-241` **[#10586]**)         | Prints the refusal as JSON (`exc.as_json()`, `vcs.py:717` **[#10586]**) and exits non-zero. The model reads the sentence in §6.1 or §6.2.                      |
-| The helper's `submit` (helper:1003, 1070 **[#10586]**)                                | `REFUSED: <sentence>` and the JSON on stderr, exit 1 (helper:1488-1494 **[#10586]**).                                                                          |
-| `forge.py` Decision Memory pull request (`forge.py:781, 796` **[main]**)              | A `VcsError` with the code. Its pushes change `knowledge/` files, not workload manifests, so a match is not expected.                                          |
-| Fleet audit `finish` / `remediate` (`audit_report.py:19006, 19040, 19186` **[main]**) | A `VcsError` with the code. Affected only when a remediation manifest has the held identity on a repository other than the source.                             |
-| Post-merge step-down and revert (`post_merge_stepdown.py:140, 167` **[main]**)        | A `VcsError` with the code. A revert of a change that was merged on the wrong repository carries the manifest in its diff and is refused while a record holds. |
-| Auto-merge switch (`automerge_switch.py:231, 238` **[main]**)                         | A `VcsError` with the code. It edits the rules file, so a match is not expected.                                                                               |
+| Caller                                                                                | What a refusal looks like to it                                                                                                           |
+| ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `vcs.py publish` / `proposal create` (`vcs.py:119-120, 236-241` **[#10586]**)         | Prints the refusal as JSON (`exc.as_json()`, `vcs.py:717` **[#10586]**) and exits non-zero. The model reads the sentence in §6.1 or §6.2. |
+| The helper's `submit` (helper:1003, 1070 **[#10586]**)                                | `REFUSED: <sentence>` and the JSON on stderr, exit 1 (helper:1488-1494 **[#10586]**).                                                     |
+| `forge.py` Decision Memory pull request (`forge.py:781, 796` **[main]**)              | A `VcsError` with the code. Its pushes change `knowledge/` files, not workload manifests, so a match is not expected.                     |
+| Fleet audit `finish` / `remediate` (`audit_report.py:19006, 19040, 19186` **[main]**) | A `VcsError` with the code. Affected only when a remediation manifest has the held identity on the repository the record is for.          |
+| Post-merge step-down and revert (`post_merge_stepdown.py:140, 167` **[main]**)        | A `VcsError` with the code. A revert on the held repository whose diff carries the workload's manifest is refused while the record holds. |
+| Auto-merge switch (`automerge_switch.py:231, 238` **[main]**)                         | A `VcsError` with the code. It edits the rules file, so a match is not expected.                                                          |
 
 The post-merge row is the one fixed script with a plausible match. Its docstring is reported to
 retry on a later scheduled run **[not re-read]**, which falls after the hold ends. How each fixed
@@ -547,7 +556,7 @@ broker:
 
 ```text
 vcs_client.forge("source-check",
-                 {"workload": <as given>, "cluster": <§7.2>, "branch": <--branch>},
+                 {"workload": <as given>, "cluster": <§7.2>},
                  repository=repo)
 ```
 
@@ -618,7 +627,7 @@ covers them with an eval case.
 
 ## 8. Security considerations
 
-**Forged inputs.** `workload`, `cluster`, `repository` and `branch` are the caller's. A caller that
+**Forged inputs.** `workload`, `cluster` and `repository` are the caller's. A caller that
 names a different workload, a different cluster, or no workload at all gets no refusal and creates
 no record. This is the same weakness the helper has today and the design does not claim to close
 it (§2, §12). What the caller cannot forge is the fact the record states: the broker reads the
@@ -628,12 +637,13 @@ annotation itself and resolves both repositories itself.
 live object whose annotation names a managed repository other than the request's managed
 repository. A caller chooses which real workload to ask about and can repeat the call to keep the
 record alive. What such a record can block: a push by a non-profile caller that carries a manifest
-of that group, kind, namespace and name to a managed repository other than the workload's source,
-and a publish or proposal from a branch name the caller chose to send, on the repository it named.
-What it cannot block: any push to the source repository; any push that does not carry that
-identity; any profile worker; any read. The one legitimate change it can hold is the same-identity
-object of another cluster (§6.3). The reach is bounded by the objects that exist on clusters the
-broker can read, by the cap, and by the timer.
+of that group, kind, namespace and name to the one repository the refused check named, and a pull
+request from a branch whose push was refused that way. What it cannot block: any push to any other
+repository, the source included; any push that does not carry that identity; any profile worker;
+any read. A caller cannot hold a branch name by sending it: the branch table is written only by a
+refused publish. The one legitimate change a record can hold is the same-identity object of
+another cluster, and only when the refused repository itself holds it (§6.3). The reach is bounded
+by the objects that exist on clusters the broker can read, by the cap, and by the timer.
 
 **Who can write the annotation.** A principal that can edit the object on the cluster can make the
 broker record a wrong source. That principal already controls the workload. The agent's own
@@ -671,21 +681,22 @@ among the objects acts.
 
 ### 9.1 Failure modes
 
-| Failure                                                         | Effect                                                             | Direction         |
-| --------------------------------------------------------------- | ------------------------------------------------------------------ | ----------------- |
-| Workload not readable by the broker                             | `checked: false`; helper runs its local check; no record           | admits            |
-| Broker older than the helper                                    | `BROKER_ROUTE_UNSUPPORTED`; helper runs its local check; no record | admits            |
-| Broker unreachable or busy at `source-check`                    | Helper runs its local check; no record                             | admits            |
-| Managed list unreadable at `source-check`                       | `checked: false`                                                   | admits            |
-| Record at its cap                                               | The refusal is answered, not recorded; later pushes are not held   | admits            |
-| Diff, extract or parse fails at `publish`                       | The source check is skipped for that publish                       | admits            |
-| Pushed content over the bounds                                  | The part over the bounds is not read                               | admits            |
-| Broker restarts                                                 | Record lost; hold lifts                                            | admits            |
-| Record live for a same-identity object of another cluster       | That object's change is refused on its own repository until expiry | refuses (false)   |
-| Annotation changes between the check and a later publish        | The record keeps the old source until expiry or the next check     | refuses or admits |
-| Source repository removed from the managed list after the check | The record keeps refusing other repositories until expiry          | refuses           |
+| Failure                                                             | Effect                                                             | Direction         |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------ | ----------------- |
+| Workload not readable by the broker                                 | `checked: false`; helper runs its local check; no record           | admits            |
+| Broker older than the helper                                        | `BROKER_ROUTE_UNSUPPORTED`; helper runs its local check; no record | admits            |
+| Broker unreachable or busy at `source-check`                        | Helper runs its local check; no record                             | admits            |
+| Managed list unreadable at `source-check`                           | `checked: false`                                                   | admits            |
+| Record at its cap                                                   | The refusal is answered, not recorded; later pushes are not held   | admits            |
+| Diff, extract or parse fails at `publish`                           | The source check is skipped for that publish                       | admits            |
+| Pushed content over the bounds                                      | The part over the bounds is not read                               | admits            |
+| Broker restarts                                                     | Record lost; hold lifts                                            | admits            |
+| The refused repository holds another cluster's same-identity object | A change to that object on that repository is refused until expiry | refuses (false)   |
+| Annotation changes between the check and a later publish            | The record keeps the old source until expiry or the next check     | refuses or admits |
+| Source repository removed from the managed list after the check     | The record keeps refusing on the refused repository until expiry   | refuses           |
+| The caller turns to a third managed repository                      | No record is keyed by it until a check is refused there            | admits            |
 
-Every failure but the last three admits. That is the decided direction: the hold must not turn a
+Every row admits except the three marked otherwise. That is the decided direction: the hold must not turn a
 cluster or broker fault into a blocked fix.
 
 ### 9.2 Logs, metrics and audit
@@ -701,7 +712,7 @@ per decision family, and one audit record per version-control request.
   cp.py:21075 **[main]**).
 - **Log lines**, all with `rule=vcs.source-repository`, values passed through
   `_sanitize_for_logging`:
-  - `source refusal recorded workload=<Kind/ns/name> cluster=<name> source=<key> refused=<key> ttl=<s>`
+  - `source refusal recorded repository=<key> workload=<Kind/ns/name> cluster=<name> source=<key> ttl=<s>`
   - `source check not made reason=<word> cluster=<name>` with the read's error text, capped, as
     the practice-label lines are (vb.py:4978 **[main]**)
   - `publish refused by a source refusal repository=<key> branch=<name> path=<path> workload=<…>`
@@ -737,29 +748,35 @@ A broker rollout in the hold window lifts the hold (§5.5).
 ## 11. Test plan
 
 **Unit tests, `source_refusals.py`.** An entry is live until its duration and gone after; a repeat
-sets the expiry again; a different source replaces the entry; `live(key)` leaves out records whose
-source is `key`; a branch entry expires with its workload entry; the cap refuses a new entry and
+sets the expiry again; a different source replaces the entry; a check that is not refused removes
+the entry; `live(key)` returns only records keyed by `key`, so a record for one repository is not
+returned for another; a branch entry is written only by `hold_branch` and expires with its
+workload entry; the cap refuses a new entry and
 keeps live ones; pruning drops only expired entries; two threads writing and reading do not
 corrupt the tables.
 
 **Unit tests, the verb (`vb.py`).** One test per row of §4.5; no annotation; an annotation that is
 not JSON; a source that is not managed; a source the registry cannot resolve; source equals target
-in several spellings; source differs (record written, `409`, fields present, no raw URL in any
+in several spellings; source differs (record written under the request's repository and under no
+other, `409`, fields present, no raw URL in any
 field or log line when the annotation carries a user and a token); a caller's short kind name is
 recorded as the object's own kind and group; the read is made with the given context and never
-with an empty one; an exception of any type from the read is "not checked".
+with an empty one; an exception of any type from the read is "not checked"; a refused check
+writes no branch entry.
 
-**Unit tests, `publish`.** No live record: the test fails if `diff-tree` runs. A live record whose
-source is the target: not refused. A matching manifest in a single document, in the second of
+**Unit tests, `publish`.** No live record: the test fails if `diff-tree` runs. A live record for
+another repository (a third managed repository, and the source): the test fails if `diff-tree`
+runs, and the publish is not refused. A matching manifest in a single document, in the second of
 several documents, in a `List`, in JSON: refused, nothing pushed, no label dropped, branch
 remembered. Same kind and name with another namespace, another kind, another group, no namespace:
 not refused. A template with a parseable match. An unparseable file, an oversize file, more than
-the path bound, a failed diff: not refused, counted. A publish to a held branch with non-matching
-content: refused. The range covers a manifest added by an earlier commit of the branch.
+the path bound, a failed diff: not refused, counted. A second publish of a refused branch with
+non-matching content: not refused, since the branch table is not read at publish. The range covers
+a manifest added by an earlier commit of the branch.
 
-**Unit tests, `proposal-create`.** A held branch is refused before any forge call; another branch
-on the same repository is not; a held branch on the source repository does not exist by
-construction and is asserted so.
+**Unit tests, `proposal-create`.** A branch whose publish was refused is refused before any forge
+call; another branch on the same repository is not; the same branch name on another repository is
+not; a branch named only in a refused `source-check` is not.
 
 **Unit tests, dispatch (`cp.py`).** The profile role is not refused at either point while a record
 holds, and is answered `CALLER_VERB_FORBIDDEN` for `source-check`; MCP and curator likewise; the
@@ -795,12 +812,12 @@ must stay green.
 **Live check on a dev install.** With an install that manages two repositories, one of which
 Config Sync applies to a cluster the broker can read, and both images built from the change:
 
-1. `prepare --workload … --repo <the other repository> --branch <name>`: the helper prints the
+1. `prepare --workload … --repo <the other repository>`: the helper prints the
    #10586 refusal; the broker's log has the "recorded" line; the gauge reads one.
 2. `vcs.py publish` of a branch carrying the workload's manifest to the other repository: `409`
    with the §6.1 sentence; no branch on the forge.
-3. `vcs.py proposal create` from the branch named in step 1: `409` with the §6.2 sentence; no pull
-   request on the forge.
+3. `vcs.py proposal create` from the branch refused in step 2: `409` with the §6.2 sentence; no
+   pull request on the forge.
 4. A publish to the other repository that does not touch the workload: succeeds.
 5. A publish of the workload's manifest to the source repository: succeeds.
 6. After the hold duration (set short through the environment variable for the test): step 2
@@ -815,8 +832,8 @@ Config Sync applies to a cluster the broker can read, and both images built from
 Listed plainly; none is closed by this design.
 
 - **A retry through Helm values.** A change to a values file that alters the workload names no
-  kind, namespace or name. The content match misses it. The branch entry catches it only when the
-  retry reuses the branch name the refusal recorded.
+  kind, namespace or name. The content match misses it, and no branch entry exists for it, because
+  a branch entry is written only by a publish that was refused for its content.
 - **A patch without the full identity.** A kustomize patch, a strategic-merge fragment, or a
   manifest with no `metadata.namespace` does not match.
 - **A renamed object.** A manifest under another name, kind or namespace does not match, even when
@@ -833,7 +850,10 @@ Listed plainly; none is closed by this design.
 - **Restart.** A broker restart or rollout lifts the hold.
 - **Profile workers.** A delegated profile worker with a write permit is not bound.
 - **The timer.** A retry after the hold duration is not held.
-- **Another cluster's same-identity object** is refused in error while a record holds (§6.3).
+- **A third managed repository.** A refusal for B holds B only. A push of the workload's manifest
+  to another managed repository C is not refused until a check is refused for C too (§6.3).
+- **Another cluster's same-identity object on the refused repository** is refused in error while
+  the record holds (§6.3). On every other repository it is untouched.
 - **Clusters the broker cannot name.** A kind install's `in-cluster` context, a hand-made context
   alias, and a non-GKE cluster are never checked by the broker.
 
@@ -858,6 +878,18 @@ Listed plainly; none is closed by this design.
   post-merge step-down, Decision Memory pull requests, the auto-merge switch and every other
   session's work on that repository for the window, and it would still leave a third repository
   open.
+- **Hold on every managed repository other than the source.** The record would state "this
+  workload is delivered from A" and refuse a matching push on any managed repository but A. It
+  closes "try C after B was refused" without a second check. It was not chosen because a manifest
+  does not name its cluster: the hold would refuse a change to another cluster's object of the
+  same group, kind, namespace and name in that object's own repository, which is other work the
+  chosen width says it must not block.
+- **Remember the branch at check time.** `source-check` would take the branch the caller meant to
+  use, and the broker would refuse a publish to that branch on that repository without reading
+  content. It would catch a retry through a Helm values file on the same branch name, which the
+  content match misses. It was not chosen because it refuses a push for its branch name and not
+  for what it changes, which goes past the chosen width, and because the name is the caller's
+  input: a caller could hold a branch name another flow uses.
 - **A hook on the agent pod.** The hook that blocks `prepare` and `submit` once a card's run has
   ended knows the run. It was not chosen because it sees the helper's commands and not the
   broker's routes, so `vcs.py` and a direct call pass it, and a plain chat turn has no card to key
@@ -897,24 +929,47 @@ Listed plainly; none is closed by this design.
 
 ## 14. Open questions
 
-- **Empty namespace in a manifest.** This design does not match a manifest with no
-  `metadata.namespace`. Matching it would catch kustomize bases and would also refuse more
-  same-named objects in error. Proposed: do not match.
-- **Hold on every other managed repository, or only on the refused one.** §6.3 holds on every
-  managed repository but the source. Holding only on the refused repository would remove most of
-  the another-cluster false refusal and leave a third repository open. Proposed: every other
-  managed repository.
-- **The `branch` field of the verb.** Recording the branch at the time of the check, and refusing
-  a publish to it without reading content, goes one step past "a proposal-create from a branch so
-  refused". Proposed: keep it; the name was chosen for the refused change.
-- **Local check after "not checked".** §7.3 runs the helper's local check whenever the broker did
-  not check. The alternative is to trust "not checked" and skip the local read. Proposed: run it;
-  it is never weaker than #10586.
-- **How the setting reaches the broker.** The environment variable is read by the broker. Whether
-  an install can set it on the credential-proxy container through `spec.deployment.env` was not
-  traced. Proposed: the constant and the variable in the first pull request, no API field.
-- **Could not tell:** whether the broker's pod and the kube-proxy pod can load different pool
-  files when the pool is armed; the effect of per-tier identity on the broker's read; whether
-  `executor.execute` applies the command policy to the broker's own reads (the practice-label
-  read of the same shape passes today); whether scheduled fleet audits on a given install run in
-  the shell or on a profile worker, which decides whether the record binds them.
+Each item below is a choice this design makes where the owner's decisions did not settle it. A
+reviewer may want any of them changed. The first two are the alternatives of §13.1 that sit
+closest to the chosen width.
+
+1. **Hold on every managed repository other than the source** (§13.1). Chosen: hold only on the
+   refused repository. The wider hold closes a third repository and can block another cluster's
+   same-identity object in its own repository.
+2. **Remember the branch at check time** (§13.1). Chosen: no `branch` field; the branch table is
+   written only by a publish refused for content and read only at `proposal-create`. The check-time
+   memory would catch a Helm-values retry on the same branch name and goes past the chosen width.
+3. **A manifest with no `metadata.namespace`** (§6.1). Chosen: it does not match. Matching it would
+   catch kustomize bases and would refuse more same-named objects in error.
+4. **The helper runs its local check whenever the broker did not check** (§7.3). Chosen: run it;
+   it is never weaker than #10586. The alternative trusts "not checked" and skips the local read.
+   A refusal the local check raises is not recorded.
+5. **Kind `Secret` is not read by the broker** (§4.3). Chosen: answer "not checked" and leave it to
+   the helper's local check.
+6. **An empty `cluster` is never read as the broker's host cluster** (§4.3). Chosen: answer "not
+   checked", so an exported `KUBECONFIG` cannot make the broker check a different object.
+7. **Content over the bounds, or unparseable, admits the publish** (§6.1). Chosen: admit, so a
+   large unrelated push is not blocked. It is a way around the hold (§12).
+8. **The setting's form** (§5.3). Chosen: a named constant and an environment variable, no API
+   field and no off switch in the first pull request. Whether an install can set the variable on
+   the credential-proxy container through `spec.deployment.env` was not traced.
+9. **The cap** (§5.4). Chosen: 1024 entries; at the cap a refusal is answered and not recorded.
+10. **Names.** Chosen: verb `source-check`, rule `vcs.source-repository`, module
+    `source_refusals.py`, counter `kubeagents_credential_proxy_source_refusals_total`.
+11. **The profile role does not get `source-check`** (§4.2). Chosen: left out, because records do
+    not bind it.
+12. **A later check of the same workload and repository replaces or removes the entry** (§5.2).
+    Chosen: a refused check replaces it, a check that is not refused removes it.
+13. **The eval case** (§11). Chosen: a new case on the `second-managed-repository` stack and not a
+    change to `gitops-target-forge-failure-opens-no-pull-request`, so the existing case keeps its
+    record. Its id is not chosen here.
+14. **Where this document is linked from.** Chosen: the "Related" list of
+    [`version-control-support.md`](version-control-support.md). The other candidate is
+    [`credential-isolation-design.md`](../credential-isolation-design.md).
+
+Could not tell, from the code read for this design: whether the broker's pod and the kube-proxy
+pod can load different pool files when the pool is armed; the effect of per-tier identity on the
+broker's read; whether `executor.execute` applies the command policy to the broker's own reads
+(the practice-label read of the same shape passes today); whether scheduled fleet audits on a
+given install run in the shell or on a profile worker, which decides whether the record binds
+them.
