@@ -3,6 +3,7 @@ package cronmigrate
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,9 +11,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -22,11 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/util/retry"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
@@ -60,6 +57,48 @@ type Creator interface {
 	Existing(ctx context.Context, namespace, name string) (*agentv1alpha1.AgentSchedule, error)
 }
 
+// heldByReconciler is the reconciler's hold, which the apply guard checks
+// each kept-only record against. A variable only so a test can show the
+// guard refuses.
+var heldByReconciler = controller.MigratedWaitsForAdoption
+
+// targetID is a Hermes delivery target's id after its platform
+// ("slack:C0123:T9", "google_chat:spaces/AAA"): a chat, DM or thread id.
+var targetID = regexp.MustCompile(`\b([A-Za-z][A-Za-z0-9_-]*):([^\s,"\\]+)`)
+
+// redactingWriter masks delivery target ids in what it writes, keeping the
+// platform: the import's log lines are one write each.
+type redactingWriter struct{ w io.Writer }
+
+func (r redactingWriter) Write(p []byte) (int, error) {
+	if _, err := r.w.Write(targetID.ReplaceAll(p, []byte("$1:<id>"))); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// invalidFields is an Invalid refusal as the fields it names, never the
+// values the API server may echo.
+func invalidFields(err error) string {
+	var fields []string
+	var status apierrors.APIStatus
+	if errors.As(err, &status) && status.Status().Details != nil {
+		for _, c := range status.Status().Details.Causes {
+			if c.Field != "" && !slices.Contains(fields, c.Field) {
+				fields = append(fields, c.Field)
+			}
+		}
+	}
+	if len(fields) == 0 {
+		return "invalid"
+	}
+	return "invalid " + strings.Join(fields, ", ")
+}
+
+// keptNotHeld is why a kept-only record isn't written: the reconciler would
+// not hold it, so it could run. Only a bug reaches it.
+const keptNotHeld = "refused: the reconciler wouldn't hold this kept-only record, so it isn't written"
+
 // ErrOriginalDiffers is a key already holding another record: a job changed
 // since a run before kept it. The kept record is left as it is.
 var ErrOriginalDiffers = errors.New("a different record is already kept under this name")
@@ -73,65 +112,65 @@ var ErrOriginalsNotOwned = errors.New("the Secret of that name isn't the Platfor
 // server's 1 MiB per Secret, with room for its metadata.
 const originalsBudget = 1<<20 - 128<<10
 
-// Main is `manager cron-migrate`: it reads every profile's cron/jobs.json
-// under -profiles-dir, plans the import against the operator's inputs, and
-// creates each schedule. It writes one line per job to w and exits 0 when
-// every create succeeded or already existed, 1 when one failed (so the
-// operator runs it again: a create is never repeated), 2 on bad flags.
-func Main(ctx context.Context, args []string, w io.Writer) int {
+// Main is `manager cron-migrate`, the Job's half of the import: it reads
+// every profile's cron/jobs.json and time zone under -profiles-dir (the
+// agent's volume, mounted read-only) into a Snapshot and prints it to w
+// sealed to -seal-to, the operator's public key for this run, bound to -run
+// (Seal). The Job's output reaches the cluster's log store and a Snapshot
+// carries job prompts and chat ids, so nothing is ever printed in plaintext.
+// It has no API client, and takes nothing else from the operator. It exits 0
+// when it printed the sealed line (a Snapshot whose directory couldn't be
+// read included: that's the operator's to report), 1 when sealing or
+// printing failed, 2 on bad flags, printing nothing but the sealed line.
+func Main(_ context.Context, args []string, w io.Writer) int {
 	fl := flag.NewFlagSet(Subcommand, flag.ContinueOnError)
-	fl.SetOutput(w)
+	fl.SetOutput(io.Discard)
 	dir := fl.String("profiles-dir", "", "the profiles directory, mounted read-only")
-	ns := fl.String("namespace", "", "the namespace to create schedules in")
-	profiles := fl.String("profiles", "", "comma-separated AgentProfiles a user schedule may name")
-	live := fl.Int("live-user-schedules", -1, "user schedules the install already has with a creator stamped (not migrated ones: this run counts each it creates or finds there, so a run again counts the same)")
-	tz := fl.String("default-timezone", "", "the agent's HERMES_TIMEZONE, if set")
-	platforms := fl.String("chat-platforms", "", "comma-separated chat platforms the install connects and the gateway routes, in Hermes's names (slack, google_chat); with exactly one (a repeat counts twice), a job delivering to all, or to it by name from an origin elsewhere, maps to chat; the operator passes these, never the agent volume")
-	agent := fl.String("platform-agent", "", "the PlatformAgent whose jobs these are: names, and owns, each profile's Secret keeping original Hermes records")
-	agentUID := fl.String("platform-agent-uid", "", "that PlatformAgent's uid, for the Secrets' owner reference")
-	resultFile := fl.String("result-file", "", "where to write the run's Result as JSON (the pod's termination message, say)")
-	if err := fl.Parse(args); err != nil {
+	sealTo := fl.String("seal-to", "", "the operator's X25519 public key for this run, base64")
+	run := fl.String("run", "", "this run's binding (the Job's name and a random value the operator draws for the run)")
+	if err := fl.Parse(args); err != nil || *dir == "" || *run == "" || fl.NArg() != 0 {
 		return 2
 	}
-	for _, p := range splitList(*platforms) {
-		// A Hermes delivery keyword (in any case, as Hermes reads them) or
-		// a channel id given as a platform would read real targets as the
-		// home channel and carry them without a note.
-		if lp := strings.ToLower(p); lp == deliverLocal || lp == deliverAll || lp == agentv1alpha1.AgentScheduleDeliveryChat || lp == deliverOrigin || lp == deliverBotChat || strings.Contains(p, ":") {
-			fmt.Fprintf(w, "cron-migrate: -chat-platforms names %q, which is not a platform\n", p)
-			return 2
-		}
-	}
-	if *dir == "" || *ns == "" || *live < 0 || *agent == "" || *agentUID == "" {
-		fmt.Fprintln(w, "cron-migrate: -profiles-dir, -namespace, -live-user-schedules, -platform-agent and -platform-agent-uid are required")
+	key, err := ParseSealKey(*sealTo)
+	if err != nil {
 		return 2
 	}
-	scheme := runtime.NewScheme()
-	_ = clientgoscheme.AddToScheme(scheme)
-	_ = agentv1alpha1.AddToScheme(scheme)
-	cfg, err := ctrl.GetConfig()
-	if err != nil {
-		fmt.Fprintln(w, "cron-migrate: no cluster config:", err)
+	var plain bytes.Buffer
+	if err := WriteSnapshot(&plain, TakeSnapshot(*dir)); err != nil {
 		return 1
 	}
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	line, err := Seal(plain.Bytes(), key, *run)
 	if err != nil {
-		fmt.Fprintln(w, "cron-migrate: client:", err)
 		return 1
 	}
-	in := Inputs{Namespace: *ns, Profiles: splitList(*profiles), LiveUserSchedules: *live, ChatPlatforms: splitList(*platforms), PlatformAgent: *agent}
-	owner := metav1.OwnerReference{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent", Name: *agent, UID: types.UID(*agentUID)}
-	code, res := Run(ctx, *dir, in, *tz, clientCreator{c: c, owner: owner}, w)
-	if *resultFile != "" {
-		if err := os.WriteFile(*resultFile, res.JSON(), 0o600); err != nil {
-			fmt.Fprintln(w, "cron-migrate: writing the result:", err)
-		}
+	if _, err := w.Write(line); err != nil {
+		return 1
 	}
-	return code
+	return 0
 }
 
-// resultMaxBytes keeps a Result inside a pod's termination message (4096
-// bytes), where the operator reads it.
+// CheckChatPlatforms refuses a Hermes delivery keyword (in any case, as
+// Hermes reads them) or a channel id given as a chat platform: it would read
+// real targets as the home channel and carry them without a note.
+func CheckChatPlatforms(platforms []string) error {
+	for _, p := range platforms {
+		if lp := strings.ToLower(p); lp == deliverLocal || lp == deliverAll || lp == agentv1alpha1.AgentScheduleDeliveryChat || lp == deliverOrigin || lp == deliverBotChat || strings.Contains(p, ":") {
+			return fmt.Errorf("chat platform %q is not a platform", p)
+		}
+	}
+	return nil
+}
+
+// NewClientCreator is the Creator the operator applies with: c as the
+// operator, and owner, the PlatformAgent being reconciled, on every
+// originals Secret it makes. The owner is the caller's live object, never a
+// value from configuration.
+func NewClientCreator(c client.Client, owner metav1.OwnerReference) Creator {
+	return clientCreator{c: c, owner: owner}
+}
+
+// resultMaxBytes bounds a Result's JSON for wherever the operator records it
+// (a condition or an Event), at what a pod's termination message once held.
 const resultMaxBytes = 4000
 
 // Result is a run's counts, for the operator to put on the PlatformAgent:
@@ -157,6 +196,9 @@ type Result struct {
 	// each keeps its runs' reports and posts nothing until a later release
 	// carries its target over, so the operator names them for an admin.
 	StoreOnly []string `json:"storeOnly,omitempty"`
+	// Unlisted is how many profile directories the Job couldn't list: a
+	// name that can't be a profile, or past its listing bound.
+	Unlisted int `json:"unlisted,omitempty"`
 	// StoreOnlyOmitted is how many names did not fit.
 	StoreOnlyOmitted int `json:"storeOnlyOmitted,omitempty"`
 	// OverBound is how many jobs (and unreadable files) past MaxKeptRecords
@@ -267,18 +309,65 @@ func (cc clientCreator) KeepOriginal(ctx context.Context, namespace, name, key s
 	return kept, err
 }
 
-// Run reads dir, plans and creates. It is Main without flags or a cluster.
-func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creator, w io.Writer) (int, Result) {
-	var res Result
-	files, timezones, err := ReadProfiles(dir, defaultTZ)
-	if err != nil {
-		// The one refusal (#10783, path 1): the profiles directory itself
-		// can't be read, an infrastructure fault, not anything in a store.
-		// Named with its fix, so an install sees it in a transition release.
-		fmt.Fprintln(w, "cron-migrate: reading", dir+":", err)
-		fmt.Fprintln(w, "cron-migrate: "+ProfilesDirFix)
-		return 1, res
+// Apply is the operator's half of the import: it plans snap, the Job's
+// Snapshot, against in, what the operator knows, and creates each schedule
+// and keeps each record through cr. It refuses the whole import, writing
+// nothing, when in names something that isn't a chat platform, or when the
+// Job couldn't read the profiles directory (the one refusal, #10783 path 1,
+// named with its fix).
+func Apply(ctx context.Context, snap Snapshot, defaultTZ string, in Inputs, cr Creator, w io.Writer) (int, Result) {
+	if err := CheckChatPlatforms(in.ChatPlatforms); err != nil {
+		fmt.Fprintln(w, "cron-migrate:", err)
+		return 1, Result{}
 	}
+	if snap.DirErr != "" {
+		fmt.Fprintln(w, "cron-migrate: reading the profiles directory:", snap.DirErr)
+		fmt.Fprintln(w, "cron-migrate: "+ProfilesDirFix)
+		return 1, Result{}
+	}
+	files, timezones := snap.files(defaultTZ)
+	code, res := apply(ctx, files, timezones, in, cr, w)
+	if snap.Unlisted > 0 {
+		// Directories the Job couldn't list (a name that can't be a
+		// profile, or past the listing bound): counted, so none is lost
+		// unseen.
+		res.Unlisted = snap.Unlisted
+		fmt.Fprintf(w, "cron-migrate: %d profile directories not listed: a name that can't be a profile, or past the %d listed\n", snap.Unlisted, snapshotListMax)
+	}
+	return code, res
+}
+
+// ImportSealed is what the operator runs over the Job's log: it opens the
+// one sealed line with key, this run's private key, for run (Open), reads
+// the Snapshot strictly under SnapshotCap (ReadSnapshot), and applies it. A
+// line that doesn't open (an operator restarted since the run began holds
+// another key, and runs the Job again), or a Snapshot past the cap or not
+// valid, refuses the whole import before anything is written. The error
+// names the rule and the byte count, never content.
+func ImportSealed(ctx context.Context, log io.Reader, key *ecdh.PrivateKey, run, defaultTZ string, in Inputs, cr Creator, w io.Writer) (int, Result, error) {
+	plain, err := Open(log, key, run)
+	if err != nil {
+		return 1, Result{}, err
+	}
+	snap, err := ReadSnapshot(bytes.NewReader(plain))
+	if err != nil {
+		return 1, Result{}, err
+	}
+	code, res := Apply(ctx, snap, defaultTZ, in, cr, w)
+	return code, res, nil
+}
+
+// Run reads dir, plans and creates: Apply over a directory read in-process,
+// for tests.
+func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creator, w io.Writer) (int, Result) {
+	return Apply(ctx, TakeSnapshot(dir), defaultTZ, in, cr, w)
+}
+
+func apply(ctx context.Context, files []File, timezones map[string]string, in Inputs, cr Creator, w io.Writer) (int, Result) {
+	// The operator's log reaches the cluster's log store, so delivery
+	// targets in it (a channel, DM or thread id) are masked.
+	w = redactingWriter{w}
+	var res Result
 	in.Timezones = timezones
 	code := 0
 	// The cap counts schedules that are there after the create: made now
@@ -336,6 +425,16 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			fmt.Fprintf(w, "kept %s with the jobs past the bound: %q\n", where, KeptCapReason)
 			return
 		}
+		// The guard: a record meant never to run is written only if the
+		// reconciler this release ships holds it, so no release that writes
+		// one lacks the hold (#9880 PR 2, after #10783). It runs before the
+		// record is kept, so a refusal writes nothing.
+		if heldByReconciler(k.Schedule) == "" {
+			code = 1
+			res.Failed++
+			fmt.Fprintf(w, "failed %s from %s: %s\n", k.Schedule.Name, where, keptNotHeld)
+			return
+		}
 		// Its record is kept under its name, so first make sure the name is
 		// free: this job's own schedule from a run before is left as it is,
 		// and another object's name sends the record to a name of its own.
@@ -382,7 +481,7 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			fmt.Fprintf(w, "exists %s from %s (kept, never run; left as it is)\n", k.Schedule.Name, where)
 		case apierrors.IsInvalid(err):
 			res.Skipped++
-			fmt.Fprintf(w, "skipped %s: %q\n", where, "the API server refused even its kept record: "+err.Error())
+			fmt.Fprintf(w, "skipped %s: %q\n", where, "the API server refused even its kept record: "+invalidFields(err))
 		default:
 			code = 1
 			res.Failed++
@@ -515,7 +614,7 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		case apierrors.IsInvalid(err):
 			// The API server refused the object itself: it would refuse it on
 			// every run, so the job is kept instead, never run (#10783).
-			if k, ok := o.kept(ReasonRefused, "the API server refused the schedule it would make: "+err.Error()); ok {
+			if k, ok := o.kept(ReasonRefused, "the API server refused the schedule it would make: "+invalidFields(err)); ok {
 				makeKept(k, where)
 			} else {
 				res.Skipped++
@@ -550,48 +649,6 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 	fmt.Fprintf(w, "cron-migrate: %d created, %d already there, %d skipped, %d failed, %d built-ins not migrated though they differ, %d created store-only, %d past the kept bound\n",
 		res.Created, res.Existed, res.Skipped, res.Failed, len(res.DifferingBuiltins), len(res.StoreOnly), res.OverBound)
 	return code, res
-}
-
-// ReadProfiles reads each profile's cron/jobs.json and time zone under dir.
-// dir is the agent's volume, which the agent can write, so every read goes
-// through an os.Root: a symlink that leaves the directory (to the Job's own
-// token, say) is refused, and only a regular file of bounded size is read.
-// A profile whose file is missing has no jobs; one that cannot be read is a
-// File with no data, which Plan reports as unreadable.
-func ReadProfiles(dir, defaultTZ string) ([]File, map[string]string, error) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer root.Close()
-	entries, err := fs.ReadDir(root.FS(), ".")
-	if err != nil {
-		return nil, nil, err
-	}
-	var files []File
-	timezones := map[string]string{}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		profile := e.Name()
-		data, err := readBounded(root, path.Join(profile, jobsFile), fileMaxBytes)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			files = append(files, File{Profile: profile, Err: err})
-			continue
-		}
-		files = append(files, File{Profile: profile, Data: data})
-		if tz := profileTimezone(root, profile); tz != "" {
-			timezones[profile] = tz
-		} else if defaultTZ != "" {
-			timezones[profile] = defaultTZ
-		}
-	}
-	sort.Slice(files, func(i, j int) bool { return files[i].Profile < files[j].Profile })
-	return files, timezones, nil
 }
 
 // readBounded reads name under root if it is a regular file (after any

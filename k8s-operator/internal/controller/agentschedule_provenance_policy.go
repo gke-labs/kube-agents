@@ -215,6 +215,13 @@ func migratedSchedule(sched *agentv1alpha1.AgentSchedule) bool {
 		sched.Annotations[MigratedJobIDAnnotation] != ""
 }
 
+// MigratedWaitsForAdoption is migratedWaitsForAdoption, for the import to
+// check a record it means never to run against the reconciler it ships with
+// (cronmigrate's apply guard, #9880 PR 2).
+func MigratedWaitsForAdoption(sched *agentv1alpha1.AgentSchedule) string {
+	return migratedWaitsForAdoption(sched)
+}
+
 // migratedWaitsForAdoption is why migrated schedule sched runs only once a
 // person adopts it, or "". The time-zone hold is the exception: it lifts
 // with no adoption once spec.timeZone matches the migrated-timezone
