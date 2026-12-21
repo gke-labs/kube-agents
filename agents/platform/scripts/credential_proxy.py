@@ -1041,8 +1041,6 @@ API_RELAY_PROXIED_ATTR = "_kube_agents_via_proxy"
 # (rendered only when spec.proxy.trustCABundleForCloudAPIRelay is true).
 SYSTEM_CA_BUNDLE_PATH = "/etc/ssl/certs/ca-certificates.crt"
 CLOUD_API_RELAY_CA_BUNDLE_ENV = "CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE"
-# The lowest TLS version an external MCP entry's connection accepts.
-EXTERNAL_TLS_MINIMUM_VERSION = ssl.TLSVersion.TLSv1_2
 API_RELAY_TLS_VERIFY_FAILED_CODE = "UPSTREAM_TLS_VERIFY_FAILED"
 API_RELAY_OPT_IN_FIELD = "spec.proxy.trustCABundleForCloudAPIRelay"
 API_RELAY_EXEMPT_WILDCARD = "*.googleapis.com"
@@ -12208,10 +12206,13 @@ class GoogleApiRelay:
         # pass `_tls_context` to an external entry: behind a proxy that
         # re-signs TLS the entry would then need the Cloud API opt-in, which
         # also gives the proxy the Google token.
-        self._external_tls_context = ssl.create_default_context()
         # Python's default already refuses TLS 1.0 and 1.1; this states the
-        # floor on the context itself.
-        self._external_tls_context.minimum_version = EXTERNAL_TLS_MINIMUM_VERSION
+        # floor on the context itself. The floor is set on a local name and
+        # with the literal version, before the attribute holds the context:
+        # CodeQL's py/insecure-protocol reads no other form as a floor.
+        external_context = ssl.create_default_context()
+        external_context.minimum_version = ssl.TLSVersion.TLSv1_2
+        self._external_tls_context = external_context
 
     def authorization_header(self) -> str:
         """`Bearer <token>` for the broker's identity, refreshed if it has lapsed."""
