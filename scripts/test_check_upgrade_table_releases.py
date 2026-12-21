@@ -741,7 +741,7 @@ class BatchingAndCacheIsolationTest(unittest.TestCase):
         stderr = io.StringIO()
         with mock.patch.dict(os.environ, clean, clear=True), mock.patch.object(sys, "stderr", stderr):
             code = self.check.main()
-        self.assertIsNone(self.check._ACTIVE_CACHE)
+        self.assertIsNone(self.check._ACTIVE_CACHE.get())
         return code, stderr.getvalue()
 
     def test_in_process_calls_do_not_leak_cache_across_edits_or_repos(self):
@@ -821,19 +821,19 @@ class BatchingAndCacheIsolationTest(unittest.TestCase):
         os.chdir(self.repo_a.root)
         with self.assertRaises(subprocess.CalledProcessError):
             self.check.first_release_containing("0" * 40)
-        with self.check._run_cache(use_ancestry=True):
+        with self.check.run_cache(use_ancestry=True):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.check.first_release_containing("0" * 40)
-        # Exception inside _run_cache restores _ACTIVE_CACHE, and chdir mid-scope isolates caches.
+        # Exception inside run_cache restores _ACTIVE_CACHE, and chdir mid-scope isolates caches.
         with self.assertRaises(RuntimeError):
-            with self.check._run_cache():
+            with self.check.run_cache():
                 raise RuntimeError("boom")
-        self.assertIsNone(self.check._ACTIVE_CACHE)
-        with self.check._run_cache():
+        self.assertIsNone(self.check._ACTIVE_CACHE.get())
+        with self.check.run_cache():
             self.assertEqual(self.check.release_tags(), {"0.9.0"})
             os.chdir(self.repo_b.root)
             self.assertEqual(self.check.release_tags(), {"0.1.0"})
-        self.assertIsNone(self.check._ACTIVE_CACHE)
+        self.assertIsNone(self.check._ACTIVE_CACHE.get())
         # Git subprocess count stays bounded with 10 tags, 10 rows, and 2 unshipped fragments.
         for i in range(10):
             self.repo_a.commit(f"feat: {i}", row=row(f"1.{i}.0", f"change {i}"))
@@ -855,6 +855,122 @@ class BatchingAndCacheIsolationTest(unittest.TestCase):
             code, err = self._run_main(self.repo_a, GITHUB_EVENT_NAME="push")
         self.assertEqual((code, err), (0, ""))
         self.assertLessEqual(len(calls), 15, calls)
+
+    def _commit_with_raw_pending(self, repo: Repo, pending_entries: dict[bytes, bytes],
+                                 page_bytes: bytes | None = None, parent: str = "HEAD") -> str:
+        """Build a commit whose `docs/upgrade-pending/` tree holds raw byte entry names (including non-UTF-8
+        or trailing-newline names) without requiring the host filesystem to accept them."""
+        def hash_blob(data: bytes) -> bytes:
+            return subprocess.run(
+                ["git", "hash-object", "-w", "--stdin"],
+                cwd=repo.root, input=data, check=True, capture_output=True,
+            ).stdout.strip()
+
+        def mktree(entries: list[bytes]) -> bytes:
+            return subprocess.run(
+                ["git", "mktree", "-z"],
+                cwd=repo.root, input=b"".join(e + b"\x00" for e in entries), check=True, capture_output=True,
+            ).stdout.strip()
+
+        docs_entries: list[bytes] = []
+        if pending_entries:
+            pending_tree = mktree([b"100644 blob " + hash_blob(data) + b"\t" + name
+                                   for name, data in sorted(pending_entries.items())])
+            docs_entries.append(b"040000 tree " + pending_tree + b"\tupgrade-pending")
+        if page_bytes is not None:
+            install_tree = mktree([b"100644 blob " + hash_blob(page_bytes) + b"\tupgrade.md"])
+            docs_sub = mktree([b"040000 tree " + install_tree + b"\tinstall"])
+            content_tree = mktree([b"040000 tree " + docs_sub + b"\tdocs"])
+            src_tree = mktree([b"040000 tree " + content_tree + b"\tcontent"])
+            site_tree = mktree([b"040000 tree " + src_tree + b"\tsrc"])
+            docs_entries.append(b"040000 tree " + site_tree + b"\tsite")
+        root_tree = mktree([b"040000 tree " + mktree(docs_entries) + b"\tdocs"])
+        stamp = f"@{repo.tick()} +0000"
+        env = {**os.environ, "GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp}
+        parent_sha = repo.git("rev-parse", parent).strip()
+        return subprocess.run(
+            ["git", "commit-tree", root_tree.decode(), "-p", parent_sha, "-m", "raw pending tree"],
+            cwd=repo.root, env=env, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def test_bare_cr_nul_past_8kb_cannot_forge_commit_header(self):
+        early = self.repo_a.commit("feat: before cut")
+        self.repo_a.tag("1.0.0", early)
+        page = self.repo_a.root / PAGE
+        base_bytes = page.read_bytes()
+        # Pad past git's 8,000-byte binary-sniff threshold so git emits a text diff containing `\r\x00`.
+        forgery = (
+            b"\n"
+            + b"x" * 8100
+            + f"\r\x00{early}\t1\r@@ -0,0 +1,1 @@\r+| 1.0.0 | forged row | x |\n".encode()
+        )
+        page.write_bytes(base_bytes + forgery)
+        late = self.repo_a.commit("docs: add forgery payload", code=False)
+        raw_diff = subprocess.run(
+            ["git", "show", late, "--", PAGE], cwd=self.repo_a.root, check=True, capture_output=True,
+        ).stdout
+        self.assertIn(b"@@ ", raw_diff)
+        self.assertNotIn(b"Binary files", raw_diff)
+        os.chdir(self.repo_a.root)
+        with self.check.run_cache(use_ancestry=True) as cache:
+            self.assertIsNone(self.check.row_commit("forged row"))
+            self.assertNotIn(early, self.check.row_commits())
+            self.assertEqual(cache.page_diffs, {})
+        # Adding the real row in a subsequent commit must trace to that commit, not to `early`.
+        late2 = self.repo_a.commit("docs: add real row", row=row("1.0.0", "forged row"), code=False)
+        self.assertEqual(self.check.row_commit("forged row"), late2)
+        code, err = self._run_main(self.repo_a, GITHUB_EVENT_NAME="push")
+        self.assertEqual(code, 1)
+        self.assertIn(f"does not contain {late2[:12]}", err)
+
+    def test_non_utf8_tree_entries_and_preload_base_fallbacks(self):
+        self.assertIsNone(self.check.UNQUOTED_ENTRY_NAME.match("foo.yaml\n"))
+        non_utf8_commit = self._commit_with_raw_pending(self.repo_a, {b"\xffbad.yaml": b'change: "c"\nmeets: "x"\n'})
+        self.repo_a.tag("0.9.1", non_utf8_commit)
+        trailing_nl_commit = self._commit_with_raw_pending(self.repo_a, {b"trailing.yaml\n": b'change: "c"\nmeets: "x"\n'})
+        self.repo_a.tag("0.9.2", trailing_nl_commit)
+        valid_commit = self._commit_with_raw_pending(self.repo_a, {b"change-x.yaml": b'change: "change x"\nmeets: "x"\n'})
+        self.repo_a.tag("1.0.0", valid_commit)
+        os.chdir(self.repo_a.root)
+        with self.check.run_cache(use_ancestry=True) as cache:
+            self.check._preload_tag_changes(cache, ["0.9.1", "1.0.0"])
+            self.assertNotIn("0.9.1", cache.tag_changes)
+            self.assertIn("change x", cache.tag_changes["1.0.0"])
+            self.assertEqual(self.check.tag_changes("0.9.1"), frozenset())
+            # _preload_base skips LINE_FEED in base, missing base, non-UTF-8 entry, and trailing-newline entry.
+            self.check._preload_base(cache, "HEAD\nHEAD")
+            self.check._preload_base(cache, "0" * 40)
+            self.check._preload_base(cache, "refs/tags/0.9.1")
+            self.check._preload_base(cache, "refs/tags/0.9.2")
+            for ref in ("HEAD\nHEAD", "0" * 40, "refs/tags/0.9.1", "refs/tags/0.9.2"):
+                self.assertNotIn(ref, cache.fragment_files)
+            self.assertNotIn(("HEAD\nHEAD", PAGE), cache.files)
+            self.assertNotIn(("0" * 40, PAGE), cache.files)
+            # Direct fragment_files fallback on the non-UTF-8 tag returns cleanly (git ls-tree quotes the name).
+            self.assertEqual(len(self.check.fragment_files("refs/tags/0.9.1")), 1)
+
+    def test_invalid_utf8_in_later_tag_does_not_block_earlier_tag_match(self):
+        base = self.repo_a.git("rev-parse", "HEAD").strip()
+        ok_commit = self._commit_with_raw_pending(
+            self.repo_a, {b"change-ok.yaml": b'change: "change ok"\nmeets: "x"\n'}, parent=base,
+        )
+        self.repo_a.tag("1.0.0", ok_commit)
+        bad_frag_commit = self._commit_with_raw_pending(
+            self.repo_a, {b"bad-utf8.yaml": b'change: "\xff\xfe"\nmeets: "x"\n'}, parent=base,
+        )
+        self.repo_a.tag("1.1.0", bad_frag_commit)
+        bad_page_commit = self._commit_with_raw_pending(self.repo_a, {}, page_bytes=b"\xff\xfe", parent=base)
+        self.repo_a.tag("1.2.0", bad_page_commit)
+        os.chdir(self.repo_a.root)
+        frag = self.check.Fragment("docs/upgrade-pending/change-ok.yaml", "change ok", "x")
+        tags = {"1.0.0", "1.1.0", "1.2.0"}
+        self.assertEqual(self.check.fragment_release(frag, tags), ("1.0.0", False))
+        with self.check.run_cache(use_ancestry=True):
+            self.assertEqual(self.check.fragment_release(frag, tags), ("1.0.0", False))
+        # A fragment absent from 1.0.0 still hits the invalid UTF-8 tag and fails closed.
+        missing = self.check.Fragment("docs/upgrade-pending/other.yaml", "other", "x")
+        with self.assertRaises(UnicodeDecodeError):
+            self.check.fragment_release(missing, tags)
 
 
 if __name__ == "__main__":

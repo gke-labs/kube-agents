@@ -134,16 +134,17 @@ def with_traces(text: str, moved: list[tuple[check.Fragment, str, str]]) -> str:
 
 
 def main() -> int:
-    problem = check.clone_problem()
-    if problem:
-        print(f"error: {problem}", file=sys.stderr)
-        return check.EXIT_FAILED
-    traced, _ = check.traces()
-    root = Path(check.git("rev-parse", "--show-toplevel").strip())
-    page_path = root / check.UPGRADE_PAGE
-    page = page_path.read_text(encoding="utf-8")
-    tags = check.release_tags()
-    moved, left = moves(check.fragments()[0], tags, traced)
+    with check.run_cache(use_ancestry=True):
+        problem = check.clone_problem()
+        if problem:
+            print(f"error: {problem}", file=sys.stderr)
+            return check.EXIT_FAILED
+        traced, _ = check.traces()
+        root = Path(check.git("rev-parse", "--show-toplevel").strip())
+        page_path = root / check.UPGRADE_PAGE
+        page = page_path.read_text(encoding="utf-8")
+        tags = check.release_tags()
+        moved, left = moves(check.fragments()[0], tags, traced)
     for note in left:
         print(f"{check.WARNING_PREFIX}{note}", file=sys.stderr)
     if moved:

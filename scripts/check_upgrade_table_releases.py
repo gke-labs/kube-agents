@@ -77,6 +77,7 @@ import sys
 import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
@@ -196,8 +197,9 @@ TAG_REF_FORMAT = (
     "--format=%(refname:strip=2)%09%(creatordate:unix)%09%(*objecttype)%09%(objecttype)%09%(*objectname)%09%(objectname)"
 )
 LOG_COMMIT_FORMAT = "--format=%x00%H%x09%ct"
-# Lookbehind keeps back-to-back empty commit headers (`\x00<sha>\t<ts>\n\x00...`) distinct; diff lines never
-# begin with NUL, so a literal NUL inside a file line (`+\x00...`) cannot match at column zero.
+# Lookbehind keeps back-to-back empty commit headers (`\x00<sha>\t<ts>\n\x00...`) distinct; _load_row_history
+# reads git log stdout in binary mode without universal-newline translation, so diff lines never begin with
+# NUL at column zero and a bare `\r\x00` inside a file cannot turn into `\n\x00`.
 LOG_COMMIT_RE = re.compile(r"(?:^|(?<=\n))\x00([0-9a-f]+)\t(-?\d+)(?:\n|\Z)")
 GIT_COMMIT_HASH_FORMAT = "--format=%H"
 DIFF_HEADER_PREFIX = "diff --git "
@@ -219,7 +221,8 @@ SPECS_PER_TAG = 2
 # gitlinks (160000) fall back to git show / ls-tree so behaviour stays unchanged.
 BLOB_TREE_MODES = frozenset({b"100644", b"100755", b"120000"})
 # Names git `ls-tree --name-only` prints verbatim without C-style quoting under default `core.quotePath`.
-UNQUOTED_ENTRY_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+UNQUOTED_ENTRY_NAME = re.compile(r"^[A-Za-z0-9._-]+\Z")
+CACHE_CONTEXT_NAME = "upgrade_table_run_cache"
 HEX_CHARS_PER_BYTE = 2
 MERGE_PARENT_COUNT_THRESHOLD = 2
 FIRST_PARENT_INDEX = 1
@@ -292,39 +295,39 @@ class _RunCache:
     table_added_time: int | None = None
 
 
-_ACTIVE_CACHE: _RunCache | None = None
+_ACTIVE_CACHE: ContextVar[_RunCache | None] = ContextVar(CACHE_CONTEXT_NAME, default=None)
 
 
 @contextmanager
-def _run_cache(*, use_ancestry: bool = False, fresh: bool = False) -> Iterator[_RunCache]:
+def run_cache(*, use_ancestry: bool = False, fresh: bool = False) -> Iterator[_RunCache]:
     """Reuse one cache across nested calls in the same run and discard it on exit so subsequent calls in the
     same process never observe stale state after a repository edit or directory change."""
-    global _ACTIVE_CACHE
     cwd = os.getcwd()
-    previous = _ACTIVE_CACHE
+    previous = _ACTIVE_CACHE.get()
     if not fresh and previous is not None and previous.cwd == cwd:
         if use_ancestry and not previous.use_ancestry:
             previous.use_ancestry = True
         yield previous
         return
     cache = _RunCache(cwd=cwd, use_ancestry=use_ancestry)
-    _ACTIVE_CACHE = cache
+    token = _ACTIVE_CACHE.set(cache)
     try:
         yield cache
     finally:
-        _ACTIVE_CACHE = previous
+        _ACTIVE_CACHE.reset(token)
 
 
 def _current_cache() -> _RunCache:
-    assert _ACTIVE_CACHE is not None
-    return _ACTIVE_CACHE
+    cache = _ACTIVE_CACHE.get()
+    assert cache is not None
+    return cache
 
 
 def _scoped(*, use_ancestry: bool = False, fresh: bool = False) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
         @wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            with _run_cache(use_ancestry=use_ancestry, fresh=fresh):
+            with run_cache(use_ancestry=use_ancestry, fresh=fresh):
                 return fn(*args, **kwargs)
         return wrapper
     return decorate
@@ -362,19 +365,19 @@ def _cat_file_batch(specs: list[str]) -> list[tuple[str, str, bytes] | None]:
     return results
 
 
-def _parse_tree(tree_oid: str, raw: bytes) -> list[tuple[bytes, str, str]]:
-    """Parse a raw git tree payload into `(mode, name, hex_oid)` entries."""
+def _parse_tree(tree_oid: str, raw: bytes) -> list[tuple[bytes, bytes, str]]:
+    """Parse a raw git tree payload into `(mode, raw_name, hex_oid)` entries."""
     digest_len = len(tree_oid) // HEX_CHARS_PER_BYTE
-    entries: list[tuple[bytes, str, str]] = []
+    entries: list[tuple[bytes, bytes, str]] = []
     pos = 0
     length = len(raw)
     while pos < length:
         space = raw.index(SPACE_BYTE, pos)
         mode = raw[pos:space]
         nul = raw.index(NUL_BYTE, space + 1)
-        name = raw[space + 1:nul].decode(TEXT_ENCODING)
+        raw_name = raw[space + 1:nul]
         oid_end = nul + 1 + digest_len
-        entries.append((mode, name, raw[nul + 1:oid_end].hex()))
+        entries.append((mode, raw_name, raw[nul + 1:oid_end].hex()))
         pos = oid_end
     return entries
 
@@ -507,14 +510,18 @@ def _tags_containing_set(cache: _RunCache, commit: str, tags: set[str]) -> froze
 
 def _load_row_history(cache: _RunCache, ref: str) -> None:
     """Walk `ref`'s patches of `UPGRADE_PAGE` once, oldest first, collecting table-touching commits, each
-    row's latest adding commit, and (for `HEAD`) the timestamp of the first commit that changed the count of
-    `TABLE_HEADING`."""
+    row's oldest adding commit since the last commit that removed it, and (for `HEAD`) the timestamp of the
+    first commit that changed the count of `TABLE_HEADING`."""
     if ref in cache.row_commits:
         return
-    raw = git(
-        GIT_CMD_LOG, LOG_COMMIT_FORMAT, GIT_REVERSE_FLAG, GIT_PATCH_FLAG,
-        ref, GIT_PATH_SEPARATOR, UPGRADE_PAGE,
-    )
+    # Read stdout as raw bytes so Python's universal-newline decoding cannot convert a bare `\r\x00` past
+    # git's 8 KB binary-sniff window into a `\n\x00` commit header delimiter.
+    raw = subprocess.run(
+        [GIT_BIN, GIT_CMD_LOG, LOG_COMMIT_FORMAT, GIT_REVERSE_FLAG, GIT_PATCH_FLAG,
+         ref, GIT_PATH_SEPARATOR, UPGRADE_PAGE],
+        check=True,
+        capture_output=True,
+    ).stdout.decode(TEXT_ENCODING)
     matches = list(LOG_COMMIT_RE.finditer(raw))
     commits: list[str] = []
     origins: dict[str, str] = {}
@@ -525,15 +532,14 @@ def _load_row_history(cache: _RunCache, ref: str) -> None:
         body = raw[match.end():end]
         if body.startswith(LINE_FEED):
             body = body[1:]
-        lines = tuple(body.splitlines())
-        cache.page_diffs.setdefault(commit, lines)
         added: set[str] = set()
         removed: set[str] = set()
         has_table_diff = False
         added_heading = 0
         removed_heading = 0
         in_hunk = False
-        for line in lines:
+        for raw_line in body.split(LINE_FEED):
+            line = raw_line.rstrip(CARRIAGE_RETURN)
             if line.startswith(DIFF_HEADER_PREFIX):
                 in_hunk = False
                 continue
@@ -591,9 +597,15 @@ def _preload_base(cache: _RunCache, base: str) -> None:
     if frag_tree_obj is None or frag_tree_obj[1] != TREE_OBJECT_TYPE:
         cache.fragment_files[base] = {}
         return
-    parsed = _parse_tree(frag_tree_obj[0], frag_tree_obj[2])
-    if not all(mode in BLOB_TREE_MODES and UNQUOTED_ENTRY_NAME.match(name) for mode, name, _ in parsed):
-        return
+    parsed: list[tuple[bytes, str, str]] = []
+    for mode, raw_name, oid in _parse_tree(frag_tree_obj[0], frag_tree_obj[2]):
+        try:
+            name = raw_name.decode(TEXT_ENCODING)
+        except UnicodeDecodeError:
+            return
+        if mode not in BLOB_TREE_MODES or not UNQUOTED_ENTRY_NAME.match(name):
+            return
+        parsed.append((mode, name, oid))
     oids = list(dict.fromkeys(oid for _, _, oid in parsed))
     blob_map = {
         oid: _decode_text(obj[2])
@@ -640,7 +652,12 @@ def _preload_tag_changes(cache: _RunCache, tags: Iterable[str]) -> None:
             frag_entries[tag] = []
             continue
         entries: list[tuple[str, str]] = []
-        for mode, name, oid in _parse_tree(tree_obj[0], tree_obj[2]):
+        for mode, raw_name, oid in _parse_tree(tree_obj[0], tree_obj[2]):
+            try:
+                name = raw_name.decode(TEXT_ENCODING)
+            except UnicodeDecodeError:
+                skipped.add(tag)
+                break
             if name == FRAGMENT_README:
                 continue
             slug = name[:-len(FRAGMENT_SUFFIX)] if name.endswith(FRAGMENT_SUFFIX) else ""
@@ -654,14 +671,19 @@ def _preload_tag_changes(cache: _RunCache, tags: Iterable[str]) -> None:
         if tag not in skipped:
             frag_entries[tag] = entries
     blob_list = list(needed_blobs)
-    blob_texts = {
-        oid: _decode_text(obj[2])
+    blob_bytes = {
+        oid: obj[2]
         for oid, obj in zip(blob_list, _cat_file_batch(blob_list))
         if obj is not None and obj[1] == BLOB_OBJECT_TYPE
     }
-    if len(blob_texts) != len(blob_list):
+    if len(blob_bytes) != len(blob_list):
         return
+    # Decode per tag and defer any tag with invalid UTF-8 to `tag_changes()` so an unreadable later tag cannot
+    # block an earlier tag match in `fragment_release()`.
     page_changes_by_oid: dict[str, frozenset[str]] = {}
+    failed_page_oids: set[str] = set()
+    blob_texts: dict[str, str] = {}
+    failed_blob_oids: set[str] = set()
     frag_change_by_pair: dict[tuple[str, str], str | None] = {}
     for tag in missing:
         if tag in skipped:
@@ -670,17 +692,36 @@ def _preload_tag_changes(cache: _RunCache, tags: Iterable[str]) -> None:
         page_entry = page_entries[tag]
         if page_entry is not None:
             oid, raw = page_entry
+            if oid in failed_page_oids:
+                skipped.add(tag)
+                continue
             if oid not in page_changes_by_oid:
-                page_changes_by_oid[oid] = frozenset(text_key(row.change) for row in rows(_decode_text(raw)))
+                try:
+                    page_changes_by_oid[oid] = frozenset(text_key(row.change) for row in rows(_decode_text(raw)))
+                except UnicodeDecodeError:
+                    failed_page_oids.add(oid)
+                    skipped.add(tag)
+                    continue
             changes.update(page_changes_by_oid[oid])
         for path, oid in frag_entries[tag]:
             pair = (path, oid)
             if pair not in frag_change_by_pair:
+                if oid in failed_blob_oids:
+                    skipped.add(tag)
+                    break
+                if oid not in blob_texts:
+                    try:
+                        blob_texts[oid] = _decode_text(blob_bytes[oid])
+                    except UnicodeDecodeError:
+                        failed_blob_oids.add(oid)
+                        skipped.add(tag)
+                        break
                 fragment = parse_fragment(path, blob_texts[oid])[0]
                 frag_change_by_pair[pair] = text_key(fragment.change) if fragment is not None else None
             if (change := frag_change_by_pair[pair]) is not None:
                 changes.add(change)
-        cache.tag_changes[tag] = frozenset(changes)
+        if tag not in skipped:
+            cache.tag_changes[tag] = frozenset(changes)
 
 
 def _table_added_time(cache: _RunCache) -> int:
@@ -712,7 +753,7 @@ def rows(text: str) -> list[Row]:
 
 
 def release_tags() -> set[str]:
-    with _run_cache() as cache:
+    with run_cache() as cache:
         return {tag for tag in _all_tags(cache) if RELEASE_TAG.match(tag)}
 
 
@@ -727,25 +768,15 @@ def open_candidates(tags: set[str]) -> list[str]:
     return sorted(tag for tag in listed if CANDIDATE_TAG.match(tag))
 
 
-def commits_adding(text: str) -> list[str]:
-    """The commits in HEAD's history whose diff of the page changes how often `text` occurs, oldest first."""
-    return git("log", "--format=%H", "--reverse", "-S", text, "HEAD", "--", UPGRADE_PAGE).split()
-
-
-def oldest_adding(text: str) -> str | None:
-    commits = commits_adding(text)
-    return commits[0] if commits else None
-
-
 def row_commits(ref: str = HEAD_REF) -> list[str]:
     """The commits in `ref`'s history whose diff of the page adds or removes a table line, oldest first."""
-    with _run_cache() as cache:
+    with run_cache() as cache:
         _load_row_history(cache, ref)
         return list(cache.row_commits[ref])
 
 
 def page_diff(commit: str) -> list[str]:
-    with _run_cache() as cache:
+    with run_cache() as cache:
         if commit not in cache.page_diffs:
             cache.page_diffs[commit] = tuple(
                 git(GIT_CMD_SHOW, GIT_FORMAT_EMPTY_FLAG, commit, GIT_PATH_SEPARATOR, UPGRADE_PAGE).splitlines()
@@ -753,19 +784,15 @@ def page_diff(commit: str) -> list[str]:
         return list(cache.page_diffs[commit])
 
 
-def holds(diff: list[str], sign: str, change: str) -> bool:
-    return any(line.startswith(sign) and (m := TABLE_LINE.match(line[1:])) and m["change"] == change for line in diff)
-
-
 def row_commit(change: str, ref: str = HEAD_REF) -> str | None:
     """The oldest commit that adds a table row holding `change` since the last commit that removed it."""
-    with _run_cache() as cache:
+    with run_cache() as cache:
         _load_row_history(cache, ref)
         return cache.row_origins[ref].get(change)
 
 
 def first_release_containing(commit: str) -> str | None:
-    with _run_cache() as cache:
+    with run_cache() as cache:
         if cache.use_ancestry:
             index = _ancestry_index(cache)
             if commit in index.masks:
@@ -904,18 +931,14 @@ def order_problems(text: str) -> list[str]:
     return found
 
 
-def commit_time(commit: str) -> int:
-    return int(git("log", "-1", "--format=%ct", commit).strip())
-
-
 def tag_time(tag: str) -> int:
-    with _run_cache() as cache:
+    with run_cache() as cache:
         info = _all_tags(cache).get(tag)
         return int(info.created_at if info is not None else "")
 
 
 def file_at(ref: str, path: str) -> str:
-    with _run_cache() as cache:
+    with run_cache() as cache:
         key = (ref, path)
         if key not in cache.files:
             result = subprocess.run(
@@ -932,7 +955,7 @@ def page_at(tag: str) -> str:
 
 
 def working_file(path: str) -> str:
-    with _run_cache() as cache:
+    with run_cache() as cache:
         text = _read_working_file(cache, path)
         return "" if text is None else text
 
@@ -989,7 +1012,7 @@ def clone_problem() -> str | None:
 
 
 def working_file_lines() -> list[str]:
-    with _run_cache() as cache:
+    with run_cache() as cache:
         text = _read_working_file(cache, UPGRADE_PAGE)
         if text is None:
             return (_repo_root(cache) / UPGRADE_PAGE).read_text(encoding=TEXT_ENCODING).splitlines()
@@ -1055,7 +1078,7 @@ def labelled_row_problem(row: Row, traced: dict[str, str]) -> str | None:
 def fragment_files(ref: str | None = None) -> dict[str, str]:
     """The entries of FRAGMENT_DIR (path from the top of the repository -> text), in the working tree, or at
     `ref`; {} with no such directory. A directory in it reads as empty text."""
-    with _run_cache() as cache:
+    with run_cache() as cache:
         if ref in cache.fragment_files:
             return dict(cache.fragment_files[ref])
         if ref is None:
@@ -1143,7 +1166,7 @@ def adding_commit(path: str, ref: str = HEAD_REF) -> str | None:
     same slug again, and the commit that added the earlier file is not this one's. Renames are not
     followed: git guesses them by similarity, and two short fragments look alike, so a new fragment
     added beside a deleted one would take the deleted one's commit."""
-    with _run_cache() as cache:
+    with run_cache() as cache:
         key = (ref, path)
         if key not in cache.adding_commits:
             commits = git(
@@ -1161,7 +1184,7 @@ def fragment_commit(fragment: Fragment, ref: str = HEAD_REF) -> str | None:
 
 def tag_changes(tag: str) -> frozenset[str]:
     """The change texts a release's own tree holds, its table's rows and its fragments, by text_key()."""
-    with _run_cache() as cache:
+    with run_cache() as cache:
         if tag not in cache.tag_changes:
             cache.tag_changes[tag] = frozenset(
                 {text_key(row.change) for row in rows(page_at(tag))}
@@ -1177,7 +1200,7 @@ def fragment_release(fragment: Fragment, tags: set[str], ref: str = HEAD_REF) ->
     A release contains it when its tag contains the fragment's commit, or when its own tree holds the
     change text, as a fragment or a table row (a change cherry-picked to the release branch). The relabel
     (relabel_upgrade_table_pending.py) calls this too, so it moves what this check fails on."""
-    with _run_cache() as cache:
+    with run_cache() as cache:
         ordered = sorted(tags, key=version_key)
         if not ordered:
             return None
