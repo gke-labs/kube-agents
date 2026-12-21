@@ -19,6 +19,8 @@ from admin_console.telemetry import (
     redact_evidence,
 )
 
+CLOUD_TRACE_SOURCE = "Cloud Trace"
+
 
 class TokenRunner:
     def run(self, arguments: list[str], *, timeout: int = 15) -> CommandResult:
@@ -78,6 +80,10 @@ def logging_payload(insert_id: str) -> dict:
             "tool_name": "terminal",
         },
     }
+
+
+def cloud_trace_source(snapshot):
+    return next(source for source in snapshot.sources if source.name == CLOUD_TRACE_SOURCE)
 
 
 class TelemetryNormalizationTest(unittest.TestCase):
@@ -232,7 +238,7 @@ class TelemetryNormalizationTest(unittest.TestCase):
 
         snapshot = provider._build_snapshot()
         events = snapshot.events
-        state = snapshot.sources[1]
+        state = cloud_trace_source(snapshot)
 
         self.assertEqual(len(events), 2)
         self.assertEqual(state.records_read, 2)
@@ -266,7 +272,7 @@ class TelemetryNormalizationTest(unittest.TestCase):
                 time.monotonic() + TELEMETRY_LOAD_DEADLINE_SECONDS,
             )
 
-        state = provider._trace_source_state([], provider._trace_cursor)
+        state = cloud_trace_source(provider._build_snapshot())
 
         self.assertTrue(state.truncated)
         self.assertEqual(state.records_read, 1)
