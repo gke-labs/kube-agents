@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -70,9 +71,104 @@ func TestHermesCronGatesCoverTheRosters(t *testing.T) {
 		t.Fatalf("hermesCronGates is out of step with the rosters:\n got %v\nwant %v", hermesCronShippedRoster, shipped)
 	}
 	for id, g := range hermesCronGates {
-		if g.replaced == (g.retiresWith != "") {
-			t.Errorf("%s: a gate is either replaced or retires with an issue, not both or neither", id)
+		kinds := 0
+		for _, set := range []bool{g.replaced, g.droppedWith != "", g.sweeps != nil, g.derived} {
+			if set {
+				kinds++
+			}
 		}
+		if kinds != 1 {
+			t.Errorf("%s: a gate is exactly one of replaced, droppedWith, sweeps or derived; it sets %d", id, kinds)
+		}
+		if g.sweeps != nil && len(g.sweeps) == 0 {
+			t.Errorf("%s: a sweeps gate names its sweeps", id)
+		}
+	}
+}
+
+// The repo watcher leaves the roster only once every sweep it runs has a home,
+// so its gate names exactly the sweeps github_scan_gate.py registers: a sweep
+// added there fails here until the gate says where it moves.
+func TestTheRepoWatcherGateNamesEverySweep(t *testing.T) {
+	raw, err := os.ReadFile("../../../agents/platform/scripts/github_scan_gate.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := regexp.MustCompile(`(?ms)^SWEEPS = \{\n(.*?)^\}`).FindSubmatch(raw)
+	if block == nil {
+		t.Fatal("github_scan_gate.py has no SWEEPS = { ... } block")
+	}
+	var want []string
+	for _, m := range regexp.MustCompile(`(?m)^\s+"([a-z_]+)":`).FindAllSubmatch(block[1], -1) {
+		want = append(want, string(m[1]))
+	}
+	slices.Sort(want)
+	var got []string
+	for name := range hermesCronGates["github-repo-watcher"].sweeps {
+		got = append(got, name)
+	}
+	slices.Sort(got)
+	if len(want) == 0 || !slices.Equal(got, want) {
+		t.Fatalf("github-repo-watcher's gate names sweeps %v; github_scan_gate.py registers %v", got, want)
+	}
+}
+
+// The tick is derived: it waits while any other job's gate or the migration
+// does, and is met once they all are, though it is still rostered.
+func TestTheTicksGateWaitsForEveryOtherGate(t *testing.T) {
+	live := []builtinSchedule{{Name: "compliance-audit", ReplacesHermes: true}}
+	roster := []string{"compliance-audit", hermesCronTickJob}
+	tick := hermesCronTickJob + " (after every other job and the migration)"
+	if got := hermesCronUnmet(live, roster, true); len(got) != 0 {
+		t.Errorf("every other gate met and the migration in: the tick should be met, got %v", got)
+	}
+	if got := hermesCronUnmet(live, roster, false); !slices.Equal(got, []string{hermesCronMigrationPrerequisite, tick}) {
+		t.Errorf("without the migration the tick waits: got %v", got)
+	}
+	if got := hermesCronUnmet(nil, roster, true); !slices.Equal(got, []string{"compliance-audit", tick}) {
+		t.Errorf("with a job unreplaced the tick waits: got %v", got)
+	}
+	if got := hermesCronUnmet(nil, []string{"chat-delivery-watch", "github-repo-watcher"}, true); !slices.Contains(got, "chat-delivery-watch (dropped with #5622)") ||
+		!slices.ContainsFunc(got, func(u string) bool {
+			return strings.HasPrefix(u, "github-repo-watcher (moves with its sweeps: issues (#5622), listing_none (")
+		}) {
+		t.Errorf("a dropped or sweeps job is unmet while rostered: got %v", got)
+	}
+}
+
+// The removal release can't be chosen while any gate is unmet, without the
+// migration, or before the marks and the profiles map have shipped a release
+// earlier (a rollback out of it would run yielded jobs again).
+func TestTheRemovalReleaseMeetsEveryGate(t *testing.T) {
+	if got := hermesCronRemovalProblems(hermesCronRemovalSince, builtinSchedules(a2aTestAgent()), hermesCronShippedRoster,
+		hermesCronMigrationInRelease, hermesCronMarkerSince, hermesCronProfilesSince); len(got) != 0 {
+		t.Fatalf("hermesCronRemovalSince %q can't remove Hermes cron in this release:\n%s", hermesCronRemovalSince, strings.Join(got, "\n"))
+	}
+	live := []builtinSchedule{{Name: "compliance-audit", ReplacesHermes: true}}
+	roster := []string{"compliance-audit", hermesCronTickJob}
+	for _, tc := range []struct {
+		name, removal, marker, profiles string
+		rows                            []builtinSchedule
+		migration                       bool
+		want                            []string
+	}{
+		{name: "not chosen", removal: "", want: nil},
+		{name: "every gate met, marks and profiles a release earlier", removal: "0.70.0", marker: "0.69.0", profiles: "0.68.0", rows: live, migration: true},
+		{name: "not a release", removal: "latest", want: []string{"the removal release latest isn't a release (X.Y.0)"}},
+		{name: "a job unreplaced", removal: "0.70.0", marker: "0.69.0", profiles: "0.69.0", migration: true,
+			want: []string{"unmet: compliance-audit", "unmet: " + hermesCronTickJob + " (after every other job and the migration)"}},
+		{name: "no migration", removal: "0.70.0", marker: "0.69.0", profiles: "0.69.0", rows: live,
+			want: []string{"unmet: " + hermesCronMigrationPrerequisite, "unmet: " + hermesCronTickJob + " (after every other job and the migration)"}},
+		{name: "marks in the same release", removal: "0.70.0", marker: "0.70.0", profiles: "0.69.0", rows: live, migration: true,
+			want: []string{"hermesCronMarkerSince 0.70.0 isn't strictly before 0.70.0, so a rollback out of it would run yielded jobs again"}},
+		{name: "no profiles release", removal: "0.70.0", marker: "0.69.0", rows: live, migration: true,
+			want: []string{"hermesCronProfilesSince names no release (X.Y.0), so a rollback out of 0.70.0 would run yielded jobs again"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hermesCronRemovalProblems(tc.removal, tc.rows, roster, tc.migration, tc.marker, tc.profiles); !slices.Equal(got, tc.want) {
+				t.Errorf("got  %q\nwant %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -80,7 +176,7 @@ func TestHermesCronGatesCoverTheRosters(t *testing.T) {
 // migration isn't in, so Off is refused and names them.
 func TestHermesCronGatesAreUnmetInThisRelease(t *testing.T) {
 	unmet := hermesCronUnmetInRelease(builtinSchedules(a2aTestAgent()), hermesCronShippedRoster)
-	for _, want := range []string{"compliance-audit", "post-merge-check", "oobe", "profile-cron-tick (retires with #5625)", hermesCronMigrationPrerequisite} {
+	for _, want := range []string{"compliance-audit", "post-merge-check", "oobe", "profile-cron-tick (after every other job and the migration)", hermesCronMigrationPrerequisite} {
 		if !slices.Contains(unmet, want) {
 			t.Errorf("unmet gates lack %q: %v", want, unmet)
 		}
