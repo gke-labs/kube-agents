@@ -1180,6 +1180,7 @@ class ExecConfigConnectorTest(unittest.TestCase):
         status, body = self.as_profile(raw)
         self.assertEqual(200, status, body)
         self.assertNotIn(self.VALUE, body["stdout"])
+        self.assertFalse(body["timedOut"], "the stub ran past the executor's timeout")
         code, items, _err = kcc_fleet_audit.parse_json_kcc_page(body["stdout"])[:3]
         self.assertEqual((0, ["vm"]), (code, [item["metadata"]["name"] for item in items]))
         args = self.recorded("")
