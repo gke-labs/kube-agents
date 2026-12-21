@@ -59,7 +59,6 @@ Run: python3 delegate_client.py targets | wait | delegate '<json list of tasks>'
 from __future__ import annotations
 
 import json
-import math
 import os
 import socket
 import sys
@@ -253,9 +252,9 @@ def _stamp(v: Any, now: float) -> float | None:
     if isinstance(v, int) and not 0 <= v <= now + FUTURE_SLACK_S:
         return None  # Checked as an int first: a huge int overflows float().
     v = float(v)
-    if not math.isfinite(v) or not 0 <= v <= now + FUTURE_SLACK_S:
-        return None
-    return v
+    # The range is also the finite check: NaN fails every comparison, and an
+    # infinity is outside it.
+    return v if 0 <= v <= now + FUTURE_SLACK_S else None
 
 
 def _stamps(raw: Any, field: str, now: float) -> dict[str, float]:
