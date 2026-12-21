@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import selectors
 import signal
 import socket
 import subprocess
@@ -12,16 +13,18 @@ import sys
 import threading
 import time
 import unittest
-import urllib.error
-import urllib.request
+from http import HTTPStatus
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from typing import NoReturn
 
 from mocks.llm.server import (
     COMPLETIONS_PATH,
+    DEFAULT_SSE_CHUNKS,
+    ENCODING_UTF8,
     HEALTH_PATH,
     MAX_REQUEST_BODY_BYTES,
-    DEFAULT_SSE_CHUNKS,
+    READY_LINE_PREFIX,
     SHELL_TOOL_NAME,
     MockLLMState,
     decide_response,
@@ -31,9 +34,13 @@ from mocks.llm.server import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+LOOPBACK_HOST = "127.0.0.1"
 START_DEADLINE_S = 20
 STOP_DEADLINE_S = 10
 POLL_INTERVAL_S = 0.1
+HEALTH_PROBE_TIMEOUT_S = 1
+REQUEST_TIMEOUT_S = 5
+READ_CHUNK_BYTES = 1024
 SHORT_SOCKET_TIMEOUT_S = 0.3
 IDLE_CLOSE_DEADLINE_S = 10
 DEEP_NESTING = 200_000
@@ -209,52 +216,151 @@ class TestRequestHandling(unittest.TestCase):
 
 
 class TestProcess(unittest.TestCase):
+    def _cleanup_proc(self, proc: subprocess.Popen[bytes]) -> None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=STOP_DEADLINE_S)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=STOP_DEADLINE_S)
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+
+    def _read_stderr(self, proc: subprocess.Popen[bytes]) -> str:
+        if proc.stderr is None:
+            return ""
+        return proc.stderr.read().decode(ENCODING_UTF8, errors="replace")
+
+    def _fail_startup(
+        self, proc: subprocess.Popen[bytes], reason: str, *, expect_exit: bool = False
+    ) -> NoReturn:
+        returncode = proc.poll()
+        if returncode is None and expect_exit:
+            try:
+                returncode = proc.wait(timeout=STOP_DEADLINE_S)
+            except subprocess.TimeoutExpired:
+                pass
+        if returncode is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=STOP_DEADLINE_S)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=STOP_DEADLINE_S)
+        stderr = self._read_stderr(proc)
+        self.fail(f"{reason}; returncode={returncode}; stderr={stderr!r}")
+
+    def _read_ready_port(self, proc: subprocess.Popen[bytes], deadline: float) -> int:
+        assert proc.stdout is not None
+        buf = bytearray()
+        fd = proc.stdout.fileno()
+        with selectors.DefaultSelector() as sel:
+            sel.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    stdout_text = buf.decode(ENCODING_UTF8, errors="replace")
+                    self._fail_startup(proc, f"timed out waiting for ready line; stdout={stdout_text!r}")
+                if not sel.select(timeout=remaining):
+                    continue
+                chunk = os.read(fd, READ_CHUNK_BYTES)
+                if not chunk:
+                    stdout_text = buf.decode(ENCODING_UTF8, errors="replace")
+                    self._fail_startup(
+                        proc,
+                        f"stdout closed before ready line; stdout={stdout_text!r}",
+                        expect_exit=True,
+                    )
+                buf.extend(chunk)
+                if b"\n" in buf:
+                    line = bytes(buf).splitlines()[0].decode(ENCODING_UTF8, errors="replace").strip()
+                    if not line.startswith(READY_LINE_PREFIX):
+                        self._fail_startup(proc, f"unexpected startup line: {line!r}")
+                    try:
+                        _, port_text = line[len(READY_LINE_PREFIX) :].rsplit(":", 1)
+                        return int(port_text)
+                    except ValueError:
+                        self._fail_startup(proc, f"invalid port in startup line: {line!r}")
+
     def test_sigterm_stops_the_server_with_exit_0(self) -> None:
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
         proc = subprocess.Popen(
-            [sys.executable, "-m", "mocks.llm.server", f"--port={port}"],
+            [sys.executable, "-m", "mocks.llm.server", "--port=0"],
             cwd=REPO_ROOT,
             env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
-        self.addCleanup(proc.kill)
+        self.addCleanup(self._cleanup_proc, proc)
         deadline = time.monotonic() + START_DEADLINE_S
+        port = self._read_ready_port(proc, deadline)
         while True:
+            conn = http.client.HTTPConnection(LOOPBACK_HOST, port, timeout=HEALTH_PROBE_TIMEOUT_S)
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}{HEALTH_PATH}", timeout=1) as resp:
-                    self.assertEqual(resp.status, 200)
-                break
-            except OSError:
-                if time.monotonic() > deadline or proc.poll() is not None:
-                    self.fail("the server did not start")
-                time.sleep(POLL_INTERVAL_S)
+                conn.request("GET", HEALTH_PATH)
+                resp = conn.getresponse()
+                resp.read()
+                if resp.status == HTTPStatus.OK:
+                    break
+            except (OSError, http.client.HTTPException):
+                pass
+            finally:
+                conn.close()
+            if time.monotonic() > deadline or proc.poll() is not None:
+                self._fail_startup(proc, f"server on port {port} did not answer {HEALTH_PATH}")
+            time.sleep(POLL_INTERVAL_S)
         proc.send_signal(signal.SIGTERM)
-        self.assertEqual(proc.wait(timeout=STOP_DEADLINE_S), 0)
+        try:
+            returncode = proc.wait(timeout=STOP_DEADLINE_S)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=STOP_DEADLINE_S)
+            stderr = self._read_stderr(proc)
+            self.fail(
+                f"server did not exit within {STOP_DEADLINE_S}s of SIGTERM; stderr={stderr!r}"
+            )
+        stderr = self._read_stderr(proc)
+        self.assertEqual(returncode, 0, f"expected exit 0 on SIGTERM; stderr={stderr!r}")
 
 
 class TestMockLLMServer(unittest.TestCase):
+    def _post_completions(self, port: int, body: bytes) -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection(LOOPBACK_HOST, port, timeout=REQUEST_TIMEOUT_S)
+        try:
+            conn.request(
+                "POST",
+                COMPLETIONS_PATH,
+                body=body,
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
     def test_scripted_llm_tool_call_and_streaming(self) -> None:
         state = MockLLMState(sse_delay_ms=1)
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+        srv = ThreadingHTTPServer((LOOPBACK_HOST, 0), make_handler(state))
         port = srv.server_address[1]
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
         try:
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/v1/chat/completions",
-                data=json.dumps(
+            status, raw_body = self._post_completions(
+                port,
+                json.dumps(
                     {
                         "model": "mock",
                         "messages": [{"role": "user", "content": "Run fleet-audit"}],
                         "tools": [{"type": "function", "function": {"name": "terminal"}}],
                     }
-                ).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
+                ).encode(ENCODING_UTF8),
             )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(status, HTTPStatus.OK)
+            data = json.loads(raw_body.decode(ENCODING_UTF8))
             self.assertEqual(data["choices"][0]["finish_reason"], "tool_calls")
             self.assertEqual(
                 data["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
@@ -262,21 +368,19 @@ class TestMockLLMServer(unittest.TestCase):
             )
 
             # Streaming tool calls include the OpenAI SSE index field.
-            req_stream_tool = urllib.request.Request(
-                f"http://127.0.0.1:{port}/v1/chat/completions",
-                data=json.dumps(
+            status, raw_tool_bytes = self._post_completions(
+                port,
+                json.dumps(
                     {
                         "model": "mock",
                         "stream": True,
                         "messages": [{"role": "user", "content": "Investigate incident"}],
                         "tools": [{"type": "function", "function": {"name": "terminal"}}],
                     }
-                ).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
+                ).encode(ENCODING_UTF8),
             )
-            with urllib.request.urlopen(req_stream_tool, timeout=5) as resp:
-                raw_tool_sse = resp.read().decode("utf-8")
+            self.assertEqual(status, HTTPStatus.OK)
+            raw_tool_sse = raw_tool_bytes.decode(ENCODING_UTF8)
             self.assertIn("data: [DONE]", raw_tool_sse)
             first_data = next(
                 line[len("data: ") :]
@@ -288,9 +392,9 @@ class TestMockLLMServer(unittest.TestCase):
             self.assertEqual(delta_calls[0]["index"], 0)
             self.assertEqual(delta_calls[0]["function"]["name"], "terminal")
 
-            req2 = urllib.request.Request(
-                f"http://127.0.0.1:{port}/v1/chat/completions",
-                data=json.dumps(
+            status, raw_stream_bytes = self._post_completions(
+                port,
+                json.dumps(
                     {
                         "model": "mock",
                         "stream": True,
@@ -299,20 +403,18 @@ class TestMockLLMServer(unittest.TestCase):
                             {"role": "tool", "content": "ok"},
                         ],
                     }
-                ).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
+                ).encode(ENCODING_UTF8),
             )
-            with urllib.request.urlopen(req2, timeout=5) as resp:
-                raw = resp.read().decode("utf-8")
+            self.assertEqual(status, HTTPStatus.OK)
+            raw = raw_stream_bytes.decode(ENCODING_UTF8)
             self.assertIn("data: [DONE]", raw)
             self.assertIn("Audit sweep completed", raw)
             self.assertEqual(state.snapshot()["requests"], 3)
 
             # Prompt carrying both markers chooses fleet-audit on both turns.
-            req_both = urllib.request.Request(
-                f"http://127.0.0.1:{port}/v1/chat/completions",
-                data=json.dumps(
+            status, both_bytes = self._post_completions(
+                port,
+                json.dumps(
                     {
                         "model": "mock",
                         "messages": [
@@ -321,12 +423,10 @@ class TestMockLLMServer(unittest.TestCase):
                         ],
                         "tools": [{"type": "function", "function": {"name": "terminal"}}],
                     }
-                ).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
+                ).encode(ENCODING_UTF8),
             )
-            with urllib.request.urlopen(req_both, timeout=5) as resp:
-                both_data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(status, HTTPStatus.OK)
+            both_data = json.loads(both_bytes.decode(ENCODING_UTF8))
             self.assertIn(
                 "get deploy",
                 both_data["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
@@ -337,22 +437,14 @@ class TestMockLLMServer(unittest.TestCase):
 
     def test_malformed_post_bodies_return_400(self) -> None:
         state = MockLLMState(sse_delay_ms=0)
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+        srv = ThreadingHTTPServer((LOOPBACK_HOST, 0), make_handler(state))
         port = srv.server_address[1]
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
         try:
             for bad_body in (b"[1, 2, 3]", b"null", b"\xff\xfe", b"{not-json"):
-                req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/v1/chat/completions",
-                    data=bad_body,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(req, timeout=5)
-                self.assertEqual(ctx.exception.code, 400)
-                ctx.exception.close()
+                status, _ = self._post_completions(port, bad_body)
+                self.assertEqual(status, HTTPStatus.BAD_REQUEST)
         finally:
             srv.shutdown()
             srv.server_close()

@@ -128,19 +128,25 @@ func outboundCAGoEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 }
 
 // outboundCABrokerEnv points the broker's clients, and through the executor's
-// forwarded list the commands it runs, at the combined file.
+// forwarded list the commands it runs, at the combined file. The Cloud API
+// relay's own CA variable is added only when the admin opts in through
+// spec.proxy.trustCABundleForCloudAPIRelay.
 func outboundCABrokerEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	if !outboundCAConfigured(agent) {
 		return nil
 	}
 	file := path.Join(outboundCATrustDir, outboundCATrustFileName)
-	return []corev1.EnvVar{
+	env := []corev1.EnvVar{
 		{Name: sslCertFileEnv, Value: file},
 		{Name: requestsCABundleEnv, Value: file},
 		{Name: httplib2CACertsEnv, Value: file},
 		{Name: grpcRootsFileEnv, Value: file},
 		{Name: credentialProxyOutboundCABundleEnv, Value: file},
 	}
+	if agent.Spec.Proxy.TrustCABundleForCloudAPIRelay {
+		env = append(env, corev1.EnvVar{Name: agentv1alpha1.CredentialProxyCloudAPIRelayCABundleEnv, Value: file})
+	}
+	return env
 }
 
 // outboundCABrokerVolumes is the proxy's bundle and the volume the combined

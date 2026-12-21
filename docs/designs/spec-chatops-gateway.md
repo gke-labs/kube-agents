@@ -570,8 +570,8 @@ one, and a wake inherits its child's) - `FromEnv` refuses a configured value und
 rather than read it as "off", which is the worker's own `A2A_DELEGATE_TOOL` switch, a different
 knob. Width, the number of children one request may ask for, is bounded by
 `A2A_DELEGATION_WIDTH_MAX`, 10 by default and at most 10: `FromEnv` refuses anything wider at
-boot, naming the variable. Every reader holds a batch to `lib.DelegateBatchMax` (16) whatever the
-setting. A batch wider than the setting is refused whole,
+boot, naming the variable. A batch reader takes up to `lib.DelegateBatchReadMax` (32) whatever the
+setting, past `lib.DelegateBatchMax` (16), the most any gateway may offer. A batch wider than the setting is refused whole,
 with a notice naming the cap, so the session can split it or choose (`delegation.width`). An absent `AllowedUsers`, or one that renders as `[""]`, admits every authenticated user, the
 same as today's ingress door; a list present but blank once its entries are trimmed and split
 admits nobody, the rule #2207 already holds for the Chat ingress list. The A2A door (backend
@@ -709,9 +709,10 @@ order, the first being the delegated request's, then the result, each follow-up'
 `(follow-up N answer)`; one that answered turns and then failed or was rejected wakes with those
 answers, then its reason under `(then it failed)` (or `was rejected`). Over the cap the earlier
 answers are cut first, so the newest answer or the reason arrives whole unless it alone is over
-the cap. The request is stored on the turn's history entry capped at 1 KiB
+the cap. The request is stored on the turn's history entry capped at 4000 JSON-encoded bytes
 (each of up to fifty entries carries one, and 16 KiB each would put a full record near the KV's
-message ceiling). It is user content at rest under the same posture as the active task's ask copy,
+1 MiB message ceiling; bounding JSON-encoded length keeps fifty entries around 200 KB even with
+JSON escaping while preserving long asks and their trailing instructions). It is user content at rest under the same posture as the active task's ask copy,
 cleared with the requester copy at `A2A_ASK_TTL`. An entry with none, written before the field,
 wakes with the outcome header alone. A heal that finds the child's terminal already on the stream, undelivered by
 the relay, wakes the session exactly as the relay would have, with the same guards, cap and fence; a
@@ -824,7 +825,18 @@ fewer, the gateway's cap, the session quota and the provision Job's check follow
 with no room for one session sends plain conversations to `platform`. On an existing install, until
 the width has been read once, the provision Job waits. The operator's `A2A_SESSION_CLUSTER_VIEW`
 doesn't change the route: with the session pods' cluster view on, plain turns still go to session
-pods (#6538, 2026-11-20). On `platform` none of this runs. The Delegate flow covers one task; the
+pods (#6538, 2026-11-20). On `platform` none of this runs. On the session route the `cluster`
+AgentProfile is where a session's `delegate` tool sends a task for one cluster, so a fleet fan-out
+sends it one child per cluster. A session doesn't carry the list of clusters it may name yet, so
+today it delegates to `cluster` only when the person asks for that agent. The profile keeps its own
+default, off in the chart (`profiles.cluster.enabled`): the route neither turns it on nor refuses to
+become the default without it, because the profile's warm pool costs pods that an install sending
+fleet questions to `platform` doesn't need (#10227, 2026-12-19). The operator reports the gap
+instead: on the session route the PlatformAgent's `ClusterProfileAvailable` condition is `False`
+while no `cluster` profile has a published card. With no profile (`NoClusterProfile`, with a Warning
+event) its message names the refusal a session meets and the fix; with a profile that isn't ready
+(`ClusterProfileNotReady`) it points to that profile's `CardPublished` condition. The Delegate flow
+covers one task; the
 per-conversation opt-in is `/session`: deterministic, resolved before status, stop and steer,
 naming a route rather than a handle. A bare `/session` marks the conversation session-routed
 and the next message opens the pod; `/session <text>` marks it and runs the text as the first
@@ -993,7 +1005,10 @@ dispatcher also needs its Job runner and a Job template at `read`, which the car
 mode, the operator renders a template at each live tier with an identity of a profile it admits, unless the profile's
 worker would never schedule, so the gateway
 keeps listing such scripts and the dispatcher's refusal names Job mode when it can't run one. Every rule above applies to it
-as to a model child, and it mints the script into that child's grant and authority block alone. A scriptsOnly profile
+as to a model child, and it mints the script into that child's grant and authority block alone. On a
+scriptsOnly profile with delegates on, the script asks through a unix socket its worker serves for that one task, and its wait returns each child's
+end as JSON, held to the same per-child cap, scrub and deadline reserve as a profile parent's
+([the script's delegate socket](profile-worker-hooks.md)). A scriptsOnly profile
 takes a script child and refuses a model child. A child's
 end reaches a profile parent as a `childResult` message on the parent's `.in`, and a refusal as a
 `delegationRefused` one (#4860), which the parent reads while it waits open. Every request the gateway handles
@@ -1031,12 +1046,12 @@ pinned to it: its tier, its `unattended` listing and its allow-lists) wait for t
 still refuses there. A scheduled run of a delegating profile carries the list too, built
 the same way when the trigger ingress submits it. Beside the list, under the same gate, rides the
 `scopeClusters` part (`spec-a2a-payloads.md`): one page of the clusters a `cluster` child would be
-accepted for, from the resolved scope's cluster listings (the listing ConfigMap its `clustersRef` points to,
-`A2A_SCOPE_CLUSTERS_CONFIGMAP`, when its digest matches, else the document's own `clusters` map), each held to the delegation's own scope check
+accepted for, from the resolved scope's cluster listings (only the listing ConfigMap its `clustersRef` points to,
+`A2A_SCOPE_CLUSTERS_CONFIGMAP`, when its digest matches; the document carries no map of its own, #10680), each held to the delegation's own scope check
 and the parent's scope (a profile's tiers and pins are left to the delegation), with the count, a
 reserved empty cursor, the projects in scope whose clusters are listed elsewhere (explicit and
 management projects, members not yet listed), and `unknown` with `truncated` when the document
-isn't `ok` or neither source has a listing (the map dropped for its 900 KiB budget and no usable listing ConfigMap, or absent), or when the scope draws no boundary. The
+isn't `ok` or has no usable listing (no pointer, as when the listing would not fit one ConfigMap or its write was refused, or a listing that doesn't match it), or when the scope draws no boundary. The
 delegate tool names the page once in its own description when an agent on the list takes a cluster. Any other profile submission is unchanged. The
 tool offers `parameters`, a map of names to values, and the adapter holds a call's set only to the
 bounds every reader holds it to. The gateway holds the names to the resolved profile's card, on a
@@ -1264,7 +1279,8 @@ a new delegation in its conversation (above) until its own terminal, or a heal, 
 gateway replays the context's tasks from JetStream - `tasks/get`, which folds each
 task's `…events` and `…supervisor` together - into a transcript primer, and hands it to
 the new pod as its first input. The primer carries both sides of each earlier turn: what
-the user asked (the copy session-state keeps until `AskTTL`) and each result, labelled by
+the user asked (the copy session-state keeps until `AskTTL`, capped at 1 KiB per turn in the
+primer) and each result, labelled by
 who answered, and how a turn that didn't finish ended (failed, stopped or rejected, with the
 executor's reason), each fenced so a user's text can't pass for an earlier answer. A turn past
 `A2A_ASK_TTL` is left out. When the turns don't all fit 8 KiB, it keeps the opening turn and the
@@ -1758,7 +1774,14 @@ not be silent about it.
   to a `pushedReport` part's cap. The door appends one relayed entry marked `report` and `kept`,
   keeps the text, in a cache of its own apart from the notify route's kept reports so a plant can never evict a real conversation's, under a root it mints (`planted-<hex>`, a task id's shape that names no task),
   and answers `{"conversation", "root", "messageId"}`; a turn whose `replyTo` names that root
-  carries the report as its `pushedReport` part, as a turn under a card's report does. The key
+  carries the report as its `pushedReport` part, as a turn under a card's report does. The body
+  may also carry `"alertRun": true`, which plants the report as the post of an alert route's run:
+  the part of a turn or a click under that root then names the incident source `a2a-alert`
+  (`incidentSource`, `spec-a2a-payloads.md`), and the answer has `"alertRun": true` too. The
+  gateway sets that one word and takes no source from the body. Only the value `true` sets the
+  mark: each other value reads as no mark, as an absent key does, so the route refuses no body
+  that it took before. The door reads the key with no regard to letter case, as it reads each key
+  of a body. A door from before the mark drops the key and answers without it. The key
   check is the other routes', so only an `inject:` conversation can be planted on. The route
   answers 404 unless the gateway handed the door its report keeper, which `realMain` does
   beside the inject notify route, for an armed door alone. No other door or route can produce
@@ -1826,7 +1849,7 @@ terminal status message the bridge and the worker adapter write as `reason: <tok
 because a failed terminal is not always the persona's failure: the harness reads the token and
 classifies the executors' own reasons (`bridge-shutdown`, `bridge-queue-overflow`,
 `bus-publish-failed`, `spawn-failed`, `bridge-died-without-terminal-event`, `hermes-rate-limited`,
-`hermes-provider-error`, `hermes-api-unreachable`, `hermes-api-refused`, `session-busy`, `internal-panic`, `worker-evicted`, `bus-subscribe-failed`), a `rejected` terminal and a `canceled-before-start` as infrastructure,
+`hermes-provider-error`, `hermes-api-unreachable`, `hermes-api-refused`, `session-busy`, `internal-panic`, `worker-evicted`, `bus-subscribe-failed`), a `rejected` terminal and a `canceled-before-start` as infrastructure (except a `canceled-before-start` that follows the harness's own stop for a session chain, which the stop hook grades),
 and grades the persona's (`hermes-exited-nonzero`, `deadline-exceeded`, `hermes-api-failed`,
 `hermes-api-unreadable`, `hermes-api-read-failed`, `hermes-api-oversize`, `hermes-cli-oversize`, `hermes-unstructured-reasoning`) and any reason it does not
 know; a `canceled` after the harness's own cancel is the graded timeout. An eval install's bridge
@@ -2167,7 +2190,8 @@ core NATS request on `chat.notify.gchat` carrying `{"text", "thread"?, "wait_ms"
 under `chat.notify.reply.agent.`; the gateway posts the text into the home space
 (`googleChat.homeChannel`, carried as `A2A_GCHAT_HOME_CHANNEL`, else the learned space), as a new thread or as a reply
 on a thread of that space, and answers with `message_id` (the field `hermes send --json`
-prints) and `thread_id`, the thread it landed in, or an `error` naming why nothing was
+prints), `thread_id`, the thread it landed in, and `chat_id`, the space it posted into
+(the one its thread record keeps; on a home post alone), or an `error` naming why nothing was
 posted. A home request on a gateway that has no home channel is refused that way and kept
 (`a2a/gateway/notify_refused.go`): the text goes into the session-state bucket under the
 gateway's `refused.<backend>.` keys, at most fifty per backend, each pruned past thirty days
@@ -3353,8 +3377,8 @@ their question and the answer are kept, read from the bucket's max age, or, when
 holds no ask (past `AskTTL`, a reaped session), how long the answer is kept: "This answer is kept on
 your install for 30 days so an operator can turn it into a test."); a write that fails opens
 nothing. The gateway takes the ask from the session record: the human message that started the
-rated chain (`TaskRef.Request` on the root entry, as written and held to its 1 KiB cap, until
-`AskTTL` clears it), so a later message in the thread, or another person's, is never taken for
+rated chain (`TaskRef.Request` on the root entry, as written and held to its 4000-byte JSON-encoded
+cap, until `AskTTL` clears it), so a later message in the thread, or another person's, is never taken for
 it, and the adapter reads nothing of the thread; a draft whose ask was no longer on record says so
 in its `prompt` rather than shipping an empty one. The answer is the rated message's text, which for a text answer longer than one chunk is
 its last chunk. Send writes the note into the kept 👎 and posts "Thanks. I kept this answer for
@@ -3812,7 +3836,7 @@ task runs is not steered into it: the console's human and its MCP server publish
 author, so the gateway refuses every steer into a change-requested task and tells the tab to stop
 it and confirm again. The adapter posts the gateway's
 own notices back as `{"messageId","text","edit"}` on
-`chat.console.<token>.out`. A turn frame may also name `replySubject`, `a2a.console.reply.<32 lowercase hex>` and nothing else (#9346). Once the gateway admits the turn (after the conversation's owner check, so on an owned conversation only the owner's turns count), the adapter publishes every frame of that conversation to it as well as to `.out`, until the next admitted turn names another or none (a stop or a status ask included), or two hours pass; a session-cap retry leaves it unless the retry claims the conversation. A refused frame's notice goes to `.out` and to that frame's own reply subject, never to the current one, so an owner's stream carries no one else's refusals. An unowned conversation is the shared read-tier principal's, whose output any console reader already sees on `.out`; a reply subject there is a mirror that hides nothing, and it is how a turn with no login token (a port-forward) gets its answer. Anything other than that shape is ignored and logged. The mapping is the leader's, in memory: a restart or a lease handover drops it. The web console, whose bus identity can't read `.out`, names a random one on every frame and reads anything it missed through the read route; only it subscribes to `a2a.console.reply.>`. A chain's one terminal frame (`kind: result`) also names the inbound frame whose turn started it (`inReplyTo`, the root's recorded `messageId`, never caller text), so a client takes the one result that answers its own frame whatever the chain's shape: a delegation, a wake carrying the answer, or cards. An older gateway leaves it off. A profile task's status line also names its task and profile
+`chat.console.<token>.out`. A turn frame may also name `replySubject`, `a2a.console.reply.<32 lowercase hex>` and nothing else (#9346). Once the gateway admits the turn (after the conversation's owner check, so on an owned conversation only the owner's turns count), the adapter publishes every frame of that conversation to it as well as to `.out`, until the next admitted turn names another or none (a stop or a status ask included), or two hours pass; a session-cap retry leaves it unless the retry claims the conversation. A refused frame's notice goes to `.out` and to that frame's own reply subject, never to the current one, so an owner's stream carries no one else's refusals. An unowned conversation is the shared read-tier principal's, whose output any console reader already sees on `.out`; a reply subject there is a mirror that hides nothing, and it is how a turn with no login token (a port-forward) gets its answer. Anything other than that shape is ignored and logged. The mapping is the leader's, in memory: a restart or a lease handover drops it. The web console, whose bus identity can't read `.out`, names a random one on every frame and reads anything it missed through the read route; only it subscribes to `a2a.console.reply.>`. A chain's one terminal frame (`kind: result`) also names the inbound frame whose turn started it (`inReplyTo`, the root's recorded `messageId`, never caller text), so a client takes the one result that answers its own frame whatever the chain's shape: a delegation, a wake carrying the answer, or cards. An older gateway leaves it off. A frame whose turn starts no chain gets a frame of its own that ends the turn, naming it in `inReplyTo` (#9982). On a refused frame's own reply subject its notice is `kind: refused` and names the frame. Its copy on `.out` is a plain notice, with no kind and no frame named, as before: a client that predates the kind (the MCP server, which deploys apart from the gateway) reads only a frame with no kind as a notice, and anyone with the conversation's token can have a frame refused with any id. A frame the conversation's owner check admitted and the gateway handled without a task (a stop, a status ask, a command, a steer into the running task) gets `kind: notice` with no text, after the notices that answer it, on the same connection, on `.out` and that frame's own reply subject. A typed `Confirm proposal` or `Cancel proposal`, answered ahead of the owner check, gets it on its own reply subject alone. A stop that sends a card-stop control gets it after the control's answer. A stop that arrives while a control is in flight gets it after its notice that the answer is coming, and that answer follows on the conversation, not on its turn. A frame the session cap's line holds, waiting or behind a waiter as a follow-up, gets nothing until it is handled, or until the line lets it go (a stop, the wait bound, the gateway stopping), when it gets one after the notice that says so. On an unowned conversation with a turn waiting at the cap, another frame's status or stop notice goes to the waiting turn's reply subject, which that frame didn't take, and its end to its own. An end on `.out` names an admitted frame's id, so on an unowned conversation, which is the shared read-tier principal's, a frame sent with another's id while that one waits can end it for a client reading `.out`; the web console reads only its own reply subject. A steer's turn so ends before the running task does, and that task's answer, mirrored to the steer's reply subject, reaches a client only through the read route. A profile task's status line also names its task and profile
 (`taskId`, `addressee`), since a console client can't see the profile's submission on
 `a2a.submit`. A top-level profile task's line also names the inbound frame whose turn started it
 (`inReplyTo`), and a client takes only the line that answers its own frame as its turn's task. A

@@ -36,8 +36,8 @@
 # Tier's spec.permissions, or deleting a Tier that has them, needs the escalate verb on
 # clusterroles.
 # And templates/helpers-script-paths-admission-policy.yaml, written in the chart: the helpers
-# AgentProfile must keep its sa-role-watch script entry at the path the worker image puts the
-# script at, spec.scriptsOnly true, no spec.tools, and its harness and persona images in the
+# AgentProfile must keep its sa-role-watch and upgrade-readiness-watch script entries at the
+# paths reserved for them in the worker image, spec.scriptsOnly true, no spec.tools, and its harness and persona images in the
 # repositories this chart renders for it from profiles.helpers and global.imageRegistry (any tag
 # or digest).
 # And templates/unattended-writes-admission-policy.yaml: a new or changed entry of the
@@ -968,7 +968,7 @@ hindsight:
     # tag, because that is what mirror-images pushes.
     image:
       repository: ghcr.io/vectorize-io/hindsight-api
-      tag: "1.3.2@sha256:d0b69080da1ac67179a7646803ffa5a35b6d88a160c4b01cb33104fe4a1de35a"
+      tag: "1.3.3@sha256:531b56f3d7085e26c7616f5a8fe17694a3e154f09b55dfba59ee2991ae2a2774"
       pullPolicy: IfNotPresent
     # Rollout strategy for the hindsight-api Deployment.
     #
@@ -2255,15 +2255,22 @@ platformAgent:
     # Convenience for dev installs: create the Secret from `data` below.
     # Prefer a pre-created Secret (external secret management) in production.
     #
-    # Two further keys are read from this Secret and generated rather than
+    # Three keys are read from this Secret and generated rather than
     # required, because nobody has to choose their value:
+    #   API_SERVER_KEY      bearer key for the agent API door (agent-api-auth),
+    #                       which the web console presents
     #   SESSION_KV_API_KEY  bearer token for the pod-local Session KV server
     #   SESSION_KV_SALT     HMAC salt for pseudonymising chat identities
     # With create=true they are generated on install and carried forward on
-    # upgrade. With create=false (the production path) they come from whatever
-    # created the Secret — the terraform/examples/full-install composition
-    # generates them.
-    # If they are absent the pod still starts, but not everything in it does:
+    # upgrade (a value in `data` wins). With create=false (the production
+    # path) they come from whatever created the Secret. (The
+    # terraform/examples/full-install composition uses create=true and
+    # supplies all three through `data`.) Under
+    # `helm template` or `--dry-run` there is no cluster to carry a value from,
+    # so a rendered-only manifest shows a fresh one; a client-side render that
+    # is applied (Argo CD) uses create=false instead.
+    # If the Session KV pair is absent the pod still starts, but not
+    # everything in it does:
     #   - the in-pod k8s-event-watcher treats an empty SESSION_KV_API_KEY as
     #     fatal and exits on every start, so NO cluster events are watched.
     #     The container stays Ready, so its log is the only place this shows.
@@ -2335,12 +2342,31 @@ platformAgent:
   # caBundleRef is for a proxy that re-signs HTTPS with a private CA: it names
   # a Secret key, in the release namespace, holding that CA's certificates in
   # PEM (key defaults to ca.crt). The same pods trust them beside the
-  # public CAs for every request they make out of the cluster, so whoever
-  # holds that CA's private key can read and change those requests. It needs
-  # httpsProxy. A pod reads the bundle when it starts: restart the credential
-  # broker and its exec tier, the A2A gateway, the Teams inbound receiver,
-  # kube-proxy, LiteLLM and the token minter after creating or changing the
-  # Secret.
+  # public CAs for every request they make out of the cluster except the
+  # credential broker's Google API relays (Cloud API /v1/gcp/, remote MCP
+  # /v1/mcp/, watcher GCP /v1/watcher/gcp/, Pub/Sub platform /v1/pubsub/gcp/,
+  # and /v1/k8s/ endpoint discovery), which verify against the public roots
+  # only by default: exempt *.googleapis.com (or your custom universe domain)
+  # from TLS inspection at the proxy, or set trustCABundleForCloudAPIRelay:
+  # true (which lets the proxy terminate TLS for those relays and read the
+  # relay's Google access token). The fleet-Kubernetes watcher relay to a
+  # cluster reached by its DNS endpoint carries the same token and follows the
+  # same rule: public roots only (exempt *.gke.goog at the proxy) unless
+  # trustCABundleForCloudAPIRelay is true. Those broker relays and the
+  # fleet-Kubernetes watcher relay also require an http:// CONNECT proxy URL
+  # (not https://). trustCABundleForCloudAPIRelay governs those relays' own
+  # connections only: the broker's token refresh uses the Google auth library,
+  # which trusts caBundleRef and follows the proxy (with
+  # security.workloadIdentityFederation set; with Workload Identity alone the
+  # token comes from the metadata server, which never goes to the proxy), and
+  # gcloud and kubectl that the broker runs for the agent trust caBundleRef by
+  # design.
+  # Whoever holds the CA's private key can read and change requests from pods
+  # that trust it. caBundleRef needs httpsProxy, and
+  # trustCABundleForCloudAPIRelay needs caBundleRef. A pod reads the bundle
+  # when it starts: restart the credential broker and its exec tier, the A2A
+  # gateway, the Teams inbound receiver, kube-proxy, LiteLLM and the token
+  # minter after creating or changing the Secret.
   #
   #   proxy:
   #     httpsProxy: http://proxy.corp.example:3128
@@ -2351,6 +2377,7 @@ platformAgent:
   #         ports: [{ protocol: TCP, port: 3128 }]
   #     caBundleRef:
   #       name: corp-proxy-ca
+  #     trustCABundleForCloudAPIRelay: false
   proxy: {}
   # PlatformAgent.spec.schedules, passed through as written: which built-in
   # scheduled jobs run. Unset, every built-in follows its shipped default.
@@ -3022,11 +3049,12 @@ profiles:
   # allowlist is the chart's, not a value: each entry is a ported Hermes job's
   # script, run by a built-in schedule: feedback-prompt, by the
   # feedback-prompt-canary built-in (13:00 UTC daily, a shadow run that posts
-  # nothing). It also holds sa-role-watch (no schedule runs it yet), and the
-  # kube-agents-helpers-script-paths admission policy pins that entry,
-  # scriptsOnly, an empty spec.tools and its harness and persona image
-  # repositories. It always sets scriptsOnly (not a value), so the gateway
-  # refuses a prompt task on it.
+  # nothing), and memory-dream, by the memory-dream-canary built-in (hourly, a
+  # shadow run that runs no curator command). It also holds sa-role-watch (no
+  # schedule runs it yet), and the kube-agents-helpers-script-paths admission
+  # policy pins that entry, scriptsOnly, an empty spec.tools and its harness and
+  # persona image repositories. It always sets scriptsOnly (not a value), so the
+  # gateway refuses a prompt task on it.
   # Enabling it needs this chart's AgentProfile CRD: apply crds/ first, since
   # helm upgrade doesn't. Off until the first helper schedule runs on it.
   helpers:

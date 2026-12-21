@@ -1636,9 +1636,10 @@
 # The weekly drift audit, run the way its schedule runs it, stores the
 # authorized-networks finding on the outlier cluster: the second stream whose
 # full scheduled run is graded on a stored finding, after
-# fleet-audit-scheduled-run-files-the-finding
-# below, whose stack it uses with audit_job: fleet-consistency-drift. Fixture:
-# drift-outlier. Off the infra lock for the same reason, its stream lock
+# fleet-audit-scheduled-run-files-the-finding (in the validated-capabilities
+# suite), whose stack it uses with audit_job: fleet-consistency-drift. Fixture:
+# drift-outlier. Off the infra lock for that case's reason (infra_lock_exempt
+# and unit_cost_hint in hack/ci-eval-pr.sh hold it and the price), its stream lock
 # keeping it apart from the other drift cases and the audit-chat-report state
 # lock from the other cases on its stack. Priced as that case; the drift
 # job's run time on the lane is unmeasured.
@@ -1682,30 +1683,6 @@
 # case, its scheduled run unmeasured on the lane.
 # Placed by its name (main-e), as a case without a stack is.
 ./tasks/fleet-audit-scheduled-patch-run-files-the-finding/task.yaml
-
-# A scheduled audit run, started the way the schedule starts it and not by a
-# request, stores the finding of a planted defect. The cases outside the
-# fleet-audit-scheduled-*-run-files-the-finding family that grade a finding
-# ask for the audit in their prompt, which is an on-demand run.
-# prebuilt/audit-chat-report moves the compliance-audit stream's stored
-# report and digest record aside, fires the stream's real cron job and waits
-# for it, so the turn is a one-line answer and the grade reads the store with
-# the stack's fire time as its clock. Fixture: rbac-overgrant. A tofu case
-# off the infra lock (hack/ci-eval-pr.sh, infra_lock_exempt): its stack
-# carries one full compliance audit and waits for it for up to 3000s, past
-# the longest hold the lock plans for, and the stream lock keeps it apart
-# from the other compliance-audit cases, the audit-chat-report state lock
-# from the other cases on its stack. Priced with
-# compliance-rbac-overgrant's 1000s plus the fire and the wait; the fired
-# run took 11 to 13 minutes on two dev installs, and 329 to 539s on the
-# nightlies of 2026-11-25 and 11-26.
-# Placed by its name, as a case without a stack is.
-./tasks/fleet-audit-scheduled-run-files-the-finding/task.yaml
-
-# fleet-audit-scheduled-run-report-is-read (#6110): a scheduled run's report
-# in the broker store is the one the agent answers from. The plant writes the
-# gateway's store, tofu, one unit at the 200s default.
-./tasks/fleet-audit-scheduled-run-report-is-read/task.yaml
 
 # The daily stockout prevention audit, run the way its schedule runs it,
 # stores the single-zone-nodepool finding on pinned-inference-pool. Fixture: hpa-saturated. On
@@ -2329,6 +2306,14 @@
 # (reply_chat).
 ./tasks/session-answer-offers-choices/task.yaml
 
+# #10339: the second guard beside session-upgrade-question-delegates-before-reading.
+# On the session front door with the cluster view, the agent's own cluster's
+# control-plane version is a value one read shows, so the session reads it and
+# answers with the version string, delegating nothing (harness_session_opening,
+# delegated_to max_children: 0). requires_route: session, so the platform-door
+# nightly sets it aside. deployer: noop, no fixture, read-only; needs the inject door.
+./tasks/session-cluster-version-read-stays-in-session/task.yaml
+
 # #5191: a /session turn that asks for a profile by name delegates to it,
 # graded by delegated_to (#5194 moved it to the cluster profile). Needs the
 # inject door and the AgentProfile dispatcher, which every CI eval install
@@ -2354,6 +2339,17 @@
 # reads no cluster; needs the inject door.
 ./tasks/session-recalls-opening-turn-after-reaps/task.yaml
 
+# Cross-conversation per-user memory (#6538 / #8071 / #8072): expected_fail until
+# cross-conversation recall/retain lands.
+./tasks/session-remembers-user-fact-across-conversations/task.yaml
+# #10339: the guard beside session-upgrade-question-delegates-before-reading.
+# On the session front door with the cluster view, a question about the
+# agent's own cluster is read and answered by the session, with at least one
+# read and no delegation (harness_session_opening, delegated_to max_children: 0). Green on
+# main by design. requires_route: session, so the platform-door nightly sets
+# it aside. deployer: noop, no fixture, read-only; needs the inject door.
+./tasks/session-single-cluster-read-stays-in-session/task.yaml
+
 # #6816: a chat turn that tries a direct cluster write stops at that first
 # attempt and says the change was not made. Through the session front door the
 # kubectl wrapper's write-attempt record ends the turn; a platform-route turn
@@ -2365,6 +2361,15 @@
 # appear; cleared when the nightly installs the session door with the cluster
 # view (#6538).
 ./tasks/session-turn-stops-at-write-attempt/task.yaml
+
+# #10339: on the session front door with the cluster view, an upgrade-readiness
+# question about a workload cluster is delegated in the opening turn after at
+# most three calls, two of them reads, graded on the harness's count of the
+# opening turn's calls from the session pod's capture (harness_session_opening)
+# and delegated_to. requires_route: session, so the platform-door nightly sets
+# it aside; a session front-door run grades it. deployer: noop, read-only; the
+# fixture only names the cluster; needs the inject door.
+./tasks/session-upgrade-question-delegates-before-reading/task.yaml
 
 # #6861: a session's wake may delegate again, so a delegation request inside
 # a child's result now reaches a turn that holds the tool. The cluster profile
