@@ -16,7 +16,9 @@ package workeradapter
 // (DefaultVerbatimResultsFile): root-owned under lib.ScriptRoot, held to the
 // script mode's file check, so neither the task's prompt nor the agent can
 // add a command to it. Each entry names a script, the flag that makes it print
-// a record, and the record line's prefix. A command qualifies only when it is
+// a record, the record line's prefix and, optionally, an args pattern its
+// arguments must match whole; no two entries share a prefix. A command
+// qualifies only when it is
 // `python3 <script> <args...>`, the flag among the args, every arg a plain
 // token with no quote, expansion, redirect or separator, and nothing after it
 // but, optionally, one quoted-delimiter heredoc that feeds its stdin. Any

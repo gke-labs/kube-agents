@@ -394,9 +394,9 @@ const (
 	testAuditScript = lib.ScriptRoot + "fleet-audit/audit_report.py"
 	testAuditPrefix = "FLEET_AUDIT_RECORD "
 	// auditSealCmd is the compliance canary child's seal with its
-	// placeholders filled; the operator's
+	// placeholders filled. The operator's
 	// TestTheChildsSealCommandIsTheOneTheWorkerReturnsVerbatim holds the
-	// prompt to it.
+	// prompt to the shipped allowlist itself, not to this copy.
 	auditSealCmd = "python3 " + testAuditScript + " record --audit compliance-audit --file /tmp/fleet-audit-record.json --from-manifest /tmp/fleet-audit-manifest.json --cluster p1/us-central1/c1 --seal"
 )
 

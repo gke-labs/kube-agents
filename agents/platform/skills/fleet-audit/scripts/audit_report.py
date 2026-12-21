@@ -71,6 +71,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24273,21 +24274,26 @@ def _draft_refusal(path: Path, fresh: str) -> str | None:
 # compose the whole findings document in its own model calls, and a long
 # enough call outlasts the gateway proxy's idle bound and is cut (#9058).
 # These commands take that job away from the model: each `cluster` child
-# builds its part one small item per call (`record`) and prints it sealed
-# (`record --seal`) as its result; the parent merges the results the worker
-# saved verbatim, by path (`assemble`), writes one finding's recommendation
-# per call (`fill`), and `finish --assembled` refuses a document they did not
-# produce. This generalises the upgrade retrospective's sealed reviews
-# (`upgrade_retrospective.py --cluster-review`, `--merge-reviews`) to the
-# findings document itself. Nothing uses these until the persona does.
+# seals its part with one command (`record --from-manifest ... --cluster ...
+# --seal`), whose record the worker returns from its stdout verbatim
+# (verbatim-results.json), with one small item per call (`record`, then
+# `record --seal`) as the fallback; the parent merges the results its worker
+# saved, from `--record-file <project>/<location>/<cluster>=<path>` pairs each
+# bound to the cluster it delegated (`assemble`), writes one finding's
+# recommendation per call (`fill`), and `finish --assembled` refuses a
+# document they did not produce. This generalises the upgrade retrospective's
+# sealed reviews (`upgrade_retrospective.py --cluster-review`,
+# `--merge-reviews`) to the findings document itself. The fleet-audit persona
+# and the compliance, ai-security, drift and upgrade canaries use them.
 RECORD_KIND = "fleet-audit-findings-record"
 RECORD_VERSION = 1
 RECORD_PREFIX = "FLEET_AUDIT_RECORD "
 # One item per call: past this the call is the shape the commands exist to
 # end, so it is refused with how to split it, never cut.
 RECORD_ITEM_MAX_BYTES = 8 * 1024
-# A sealed record travels in the child's result, which the child types as
-# its reply and the worker cuts at lib.ChildResultTextCap (64 KiB). Held
+# A sealed record travels in the child's result, which the worker returns
+# from the seal command's stdout (verbatim-results.json) and the parent's
+# worker cuts at lib.ChildResultTextCap (64 KiB). Held
 # under it with room for the reply's other lines. A real CI cluster (30-39
 # candidates, about 550 bytes a finding after compaction, an 8 KiB scope
 # entry) needs about 27 KiB; a busier one fills by severity and counts the
@@ -24320,8 +24326,9 @@ FILL_FIELDS = ("action", "rationale", "risk")
 # already pass.
 RECORD_PENDING_TEXT = "pending: the parent fills this recommendation with audit_report.py fill"
 RECORD_REASON_CHARS = 300
-# A delegated cluster no usable record covered. Which result was meant for it
-# isn't known when its record is refused, so the refusals are logged apart.
+# A delegated cluster no usable record covered: its pair named no saved
+# result, or the result's record was refused. Each refusal's reason is
+# logged with the saved path it was read from.
 RECORD_MISSING_REASON = "no usable findings record came back from its child task"
 # A cluster `--record-file` names twice: neither result is used.
 RECORD_CONTESTED_TEXT = "--record-file names {cluster!r} more than once, so neither result was used"
@@ -24343,7 +24350,11 @@ _PROJECT_ID = re.compile(r"\A(?:[a-z0-9][a-z0-9.-]*[a-z0-9]:)?[a-z][a-z0-9-]{4,2
 # fleet_drift.py's --vote-records and upgrade_retrospective.py's
 # --merge-reviews take theirs.
 _RECORD_FILE_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
-RECORD_FILE_TARGET = re.compile(rf"\A{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}\Z")
+# The project may be domain-scoped (`example.com:proj`), as _PROJECT_ID and
+# the seal's allowlisted --cluster take it.
+RECORD_FILE_TARGET = re.compile(
+    rf"\A(?:[a-z0-9][a-z0-9.-]*[a-z0-9]:)?{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}\Z"
+)
 # A busy cluster's candidates past the sealed record's cap: `record
 # --from-manifest` leaves the least severe out and names how many, by check,
 # in the cluster's limitations; the reserve keeps room for that line.
@@ -24403,7 +24414,10 @@ def load_record_file(path: str, audit_id: str) -> dict:
 def _record_commands(clusters: list) -> dict[str, dict[str, str]]:
     """Each scope entry's command per check, by cluster name."""
     return {
-        str(e.get("name")): {str(c.get("check")): str(c.get("command") or "") for c in e.get("checks_run") or [] if isinstance(c, dict)}
+        str(e.get("name")): {
+            str(c.get("check")): str(c.get("command") or "")
+            for c in (e.get("checks_run") if isinstance(e.get("checks_run"), list) else []) if isinstance(c, dict)
+        }
         for e in clusters if isinstance(e, dict)
     }
 
@@ -24491,7 +24505,7 @@ def validate_record(record: dict, audit_id: str) -> None:
     document, its recommendations aside. A record with no scope entry carries
     only skipped clusters, or the parent's own parts, which `assemble` checks
     in the whole document."""
-    in_scope = {e.get("name") for e in record["clusters"] if isinstance(e, dict)}
+    in_scope = {e.get("name") for e in record["clusters"] if isinstance(e, dict) and isinstance(e.get("name"), str)}
     named: set[str] = set()
     for i, entry in enumerate(record["skipped"]):
         problem = _skipped_problem(entry, f"skipped[{i}]")
@@ -24515,7 +24529,7 @@ def validate_record(record: dict, audit_id: str) -> None:
         for part in RECORD_BOUND_PARTS:
             for i, entry in enumerate(record[part]):
                 cluster = entry.get("cluster") if isinstance(entry, dict) else None
-                if cluster not in in_scope:
+                if not isinstance(cluster, str) or cluster not in in_scope:
                     raise ValidationError(
                         f"{part}[{i}]: names cluster {str(cluster)[:80]!r}, which has no scope entry in this record; "
                         "a record's entries are for the cluster it covers"
@@ -24650,6 +24664,10 @@ def assemble_document(
                 validate_record(record, audit_id)
             except ValidationError as exc:
                 record, reason = None, f"the record is refused: {str(exc).splitlines()[0]}"
+            except (TypeError, ValueError, AttributeError):
+                # A shape validation did not foresee: the record is refused,
+                # and only its own cluster is lost, never the run.
+                record, reason = None, "the record is refused: a field has the wrong type"
         if record is not None:
             names = _record_clusters(record)
             if len(names) != 1:
@@ -24793,7 +24811,7 @@ def check_assembled(path: str) -> None:
     side = Path(path + ASSEMBLED_SUFFIX)
     how = (
         "On the fleet-audit profile the document is built only by `audit_report.py assemble` over the "
-        "children's saved results, then `fill` once per finding; write nothing into it by hand."
+        "children's saved records or a collector manifest, then `fill` once per finding; write nothing into it by hand."
     )
     try:
         recorded = json.loads(side.read_text(encoding="utf-8")).get(DIGEST_KEY)
@@ -24848,8 +24866,9 @@ def _redacted_candidate(finding: dict) -> dict:
 
 
 def _fit_item(finding: dict) -> dict | None:
-    """`finding`, or a copy with its evidence excerpt and then its impact cut
-    to fit the one-item cap, marked as cut. Its id, check, object and
+    """`finding`, or a copy with the longer of its evidence excerpt and its
+    impact cut, then the other if still needed, to fit the one-item cap,
+    marked as cut. Its id, check, object and
     severity are kept, so a long excerpt can't take a finding out of the
     record. None only when it can't fit with both cut to nothing."""
     over = _item_size(finding) - RECORD_ITEM_MAX_BYTES
@@ -24865,7 +24884,14 @@ def _fit_item(finding: dict) -> dict | None:
     over = _item_size(out) - RECORD_ITEM_MAX_BYTES
     if over <= 0:
         return out
-    for path in (("evidence", "excerpt"), ("impact",)):
+    def text_len(path: tuple[str, ...]) -> int:
+        holder = out.get(path[0]) if len(path) == 2 else out
+        value = holder.get(path[-1]) if isinstance(holder, dict) else None
+        return len(value.encode("utf-8")) if isinstance(value, str) else 0
+
+    # The longer field first, so a short excerpt isn't cut away when the
+    # impact alone is what overflows (the excerpt goes first on a tie).
+    for path in sorted((("evidence", "excerpt"), ("impact",)), key=lambda p: -text_len(p)):
         holder = out.get(path[0]) if len(path) == 2 else out
         key = path[-1]
         if isinstance(holder, dict) and isinstance(holder.get(key), str) and holder[key]:
@@ -24887,7 +24913,7 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
     A busy cluster's candidates can outgrow the sealed record's cap. Then the
     findings go in by severity until the next would pass it. A candidate over
     the one-item cap keeps its id, check, object and severity, with its
-    excerpt, then its impact, cut and marked (`_fit_item`); every finding left out
+    longer of its excerpt and impact cut first, and marked (`_fit_item`); every finding left out
     is counted, by check, in the scope entry's limitations, which `finish`
     publishes as a coverage gap. So the record always seals, and no candidate
     is lost without a count."""
@@ -24920,33 +24946,54 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
     findings = sorted(document["findings"], key=lambda f: SEVERITY_RANK.get(str(f.get("severity")), len(SEVERITIES)))
     left_out: dict[str, int] = {}
     left_out_severity: dict[str, int] = {}
+
+    def leave_out(finding: dict) -> None:
+        left_out[finding["check"]] = left_out.get(finding["check"], 0) + 1
+        severity = str(finding.get("severity") or "unrated")
+        left_out_severity[severity] = left_out_severity.get(severity, 0) + 1
+
     # Room for the limitation that counts what is left out.
     budget = RECORD_MAX_BYTES - RECORD_LEFT_OUT_RESERVE
+    base = out
     commands = _record_commands(out["clusters"])
+    kept: list[dict] = []
     for drafted in findings:
         finding = _fit_item(compact_record_finding(_redacted_candidate(drafted), commands))
         if finding is None:
-            left_out[drafted["check"]] = left_out.get(drafted["check"], 0) + 1
-            severity = str(drafted.get("severity") or "unrated")
-            left_out_severity[severity] = left_out_severity.get(severity, 0) + 1
+            leave_out(drafted)
             continue
         trial = add_record_item(out, "findings", finding)
         if _sealed_size(trial) > budget:
-            left_out[finding["check"]] = left_out.get(finding["check"], 0) + 1
-            severity = str(finding.get("severity") or "unrated")
-            left_out_severity[severity] = left_out_severity.get(severity, 0) + 1
+            leave_out(finding)
             continue
         out = trial
-    if left_out and out["clusters"]:
-        entry = out["clusters"][-1]
-        parts = [f"{n} {sev}" for sev, n in sorted(left_out_severity.items(),
-                                                     key=lambda kv: SEVERITY_RANK.get(kv[0], len(SEVERITIES)))]
-        note = RECORD_LEFT_OUT_TEXT.format(
-            by_severity=parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1],
-            checks=", ".join(f"{check} {n}" for check, n in sorted(left_out.items(), key=lambda kv: (-kv[1], kv[0]))),
-        )
-        entry["limitations"] = "; ".join(part for part in (str(entry.get("limitations") or "").strip(), note) if part)
-    return out
+        kept.append(finding)
+    # The note can outgrow its reserve (a scope entry near the cap, or many
+    # checks left out): the least severe kept findings then go too, each
+    # counted in the note, until the record fits. One that can't fit even
+    # with none kept is refused, never sealed without its count.
+    while True:
+        result = copy.deepcopy(out)
+        if left_out and result["clusters"]:
+            entry = result["clusters"][-1]
+            parts = [f"{n} {sev}" for sev, n in sorted(left_out_severity.items(),
+                                                         key=lambda kv: SEVERITY_RANK.get(kv[0], len(SEVERITIES)))]
+            note = RECORD_LEFT_OUT_TEXT.format(
+                by_severity=parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1],
+                checks=", ".join(f"{check} {n}" for check, n in sorted(left_out.items(), key=lambda kv: (-kv[1], kv[0]))),
+            )
+            entry["limitations"] = "; ".join(part for part in (str(entry.get("limitations") or "").strip(), note) if part)
+        if _sealed_size(result) <= RECORD_MAX_BYTES:
+            return result
+        if not kept:
+            raise ValidationError(
+                f"--from-manifest: {cluster[:80]!r}'s scope entry and the count of its findings left out are over the "
+                f"{RECORD_MAX_BYTES}-byte sealed record cap; no record is sealed"
+            )
+        leave_out(kept.pop())
+        out = base
+        for finding in kept:
+            out = add_record_item(out, "findings", finding)
 
 
 def handle_record(args: argparse.Namespace) -> None:
@@ -24998,13 +25045,39 @@ def _record_and_seal_from_manifest(args: argparse.Namespace, audit_id: str) -> N
     record = record_from_manifest(empty_record(audit_id), manifest, args.cluster, audit_id)
     validate_record(record, audit_id)
     line = seal_record(record)
+    body = json.dumps(record, indent=2) + "\n"
     try:
         fd = os.open(args.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     except FileExistsError as exc:
+        # The same command run again (a model re-running it to see its
+        # output) finds the file it wrote, holding the record this call drafts
+        # from the same manifest, and prints it again, so the worker's last
+        # run still returns the record. Any other file, or a symlink, is
+        # refused as before.
+        if _existing_record_file(args.file) == body:
+            sys.stdout.write(line + "\n")
+            return
         raise ValidationError(f"--file: {args.file} already exists; the sealed record is created by this command alone") from exc
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, indent=2) + "\n")
+        fh.write(body)
     sys.stdout.write(line + "\n")
+
+
+def _existing_record_file(path: str) -> str | None:
+    """The text of the regular file at path, opened without following a
+    symlink, or None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            return None
+        data = fh.read(RECORD_MAX_BYTES * 4 + 1)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def handle_assemble(args: argparse.Namespace) -> None:
@@ -25022,10 +25095,14 @@ def handle_assemble(args: argparse.Namespace) -> None:
     more = args.listing_unavailable_more
     if more is not None and not unlisted:
         raise ValidationError("--listing-unavailable-more: only beside --listing-unavailable, for the projects the page folded")
-    if more is not None and more != "unknown" and not (more.isdigit() and int(more) > 0):
+    if more is not None and more != "unknown" and not re.fullmatch(r"[1-9][0-9]{0,9}", more):
         raise ValidationError(f"--listing-unavailable-more takes a positive count or `unknown`, not {more[:40]!r}")
     if not (pairs or args.manifest_file or unlisted):
-        raise ValidationError("assemble: give --record-file pairs, --manifest-file, or --listing-unavailable")
+        raise ValidationError(
+            "assemble: give --record-file pairs, --manifest-file, or --listing-unavailable. With no cluster in scope "
+            "and no project listed elsewhere there is no document to build: an audit that enumerated no clusters is a "
+            "failure, not a clean run, so end the run saying no cluster was in scope, and write no document by hand."
+        )
     out = Path(args.out or findings_path_for(audit_id))
     if not args.overwrite and _assembled_has_fills(out):
         raise SystemExit(
@@ -30599,7 +30676,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "The document was built by `assemble` and `fill` (#9572): refuse it if it changed "
-            "after they wrote it. For the fleet-audit profile's record path."
+            "after they wrote it. For the fleet-audit profile's routes, over the children's saved records or a "
+            "collector manifest."
         ),
     )
     # One or the other, never both: a waiver says the collector produced no
@@ -30696,7 +30774,8 @@ def build_parser() -> argparse.ArgumentParser:
     record_parser = subparsers.add_parser(
         "record",
         help="A cluster child's findings record (#9572): add one item, read as JSON on stdin, to the "
-        "working record --file, or print the record sealed with --seal as the task's result.",
+        "working record --file, draft it from a collector manifest with --from-manifest and --cluster (with "
+        "--seal, the child's one command), or print the record sealed with --seal as the task's result.",
     )
     record_parser.add_argument("--audit", required=True, help="Audit id.")
     record_parser.add_argument("--file", required=True, help="The working record, created on the first item.")

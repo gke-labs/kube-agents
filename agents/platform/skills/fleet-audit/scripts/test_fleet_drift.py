@@ -3049,6 +3049,37 @@ class KubeletConfigPoolVoteTest(unittest.TestCase):
 
 
 class ManifestComposesWithAuditReportTest(unittest.TestCase):
+    def test_assemble_takes_the_collectors_manifest_as_draft_does(self):
+        # The persona's one-step route for this audit: `assemble --manifest-file`
+        # on what the collector wrote, a fleet-wide manifest with a drifted
+        # cluster, gives draft's document and passes `finish --assembled`'s check.
+        import audit_report
+
+        clusters = [cluster(f"c{i}", labels={"environment": "prod"}) for i in range(4)]
+        clusters[3]["masterAuthorizedNetworksConfig"] = {"enabled": False}
+        clusters_json = json.dumps(clusters)
+
+        def run(argv, **kwargs):
+            if "list" in argv and "clusters" in argv:
+                return run_of(0, clusters_json)
+            return run_of(0)
+
+        manifest = collected(run, now=NOW)
+        self.assertTrue(any(e.get("candidates") for e in manifest["clusters"]), "no drift to carry")
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path, out = tmp / "manifest.json", tmp / "findings.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc = audit_report.main(["assemble", "--audit", "fleet-consistency-drift", "--manifest-file", str(path), "--out", str(out)])
+        self.assertEqual(rc, 0, err.getvalue())
+        document = json.loads(out.read_text())
+        drafted = audit_report.draft_findings(manifest, "fleet-consistency-drift")
+        self.assertEqual({k: v for k, v in document.items() if k in drafted}, drafted)
+        self.assertTrue(document["findings"])
+        audit_report.check_assembled(str(out))
+
     def test_checks_run_copied_from_a_collected_cluster_survives_cross_check(self):
         import audit_report
 
