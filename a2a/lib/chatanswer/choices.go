@@ -797,16 +797,18 @@ func markerShaped(line string) bool {
 // shows the marker, which only the result needs: the result goes through
 // PostedOffer, and the gateway draws the offer from it.
 func progressText(piece string) string {
-	shown := steplessText(piece)
-	lines := strings.Split(shown, "\n")
-	at := len(lines) - 1
-	for at >= 0 && strings.TrimSpace(lines[at]) == "" {
-		at--
+	// One pass over every trailing blank, step-shaped and marker-shaped line,
+	// so a run of markers (a repeated or revised one) leaves none behind.
+	lines := strings.Split(strings.TrimRightFunc(piece, unicode.IsSpace), "\n")
+	end, took := len(lines), false
+	for end > 0 && (strings.TrimSpace(lines[end-1]) == "" || stepShaped(lines[end-1]) || markerShaped(lines[end-1])) {
+		took = took || strings.TrimSpace(lines[end-1]) != ""
+		end--
 	}
-	if at < 0 || !markerShaped(lines[at]) {
-		return shown
+	if !took {
+		return piece
 	}
-	return steplessText(strings.TrimRightFunc(strings.Join(lines[:at], "\n"), unicode.IsSpace))
+	return strings.TrimRightFunc(strings.Join(lines[:end], "\n"), unicode.IsSpace)
 }
 
 // OfferMarker is the gateway's confirm marker rule (parseConfirmMarker in

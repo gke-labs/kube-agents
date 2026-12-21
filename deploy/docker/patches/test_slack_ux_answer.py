@@ -536,6 +536,28 @@ class SendTest(unittest.TestCase):
                 asyncio.run(wrapped.send(CHANNEL, answer, metadata=METADATA))
                 self.assertEqual(adapter.log, [("send", CHANNEL, f"{ANSWER}\n\n[confirm: scale the pool]", METADATA)])
 
+    def test_a_marker_without_a_step_keeps_one_blank_line_above_it(self):
+        # No step line comes off, so the blank line above the marker stays as written: one
+        # paragraph break, not two.
+        marker = "[confirm: scale the pool to 6 nodes]"
+        adapter = _Adapter()
+        self.send(adapter, f"{ANSWER}\n\n{marker}")
+        self.assertEqual(adapter.log[0][1]["text"], f"mrkdwn({ANSWER}\n\n{marker})")
+
+    def test_the_text_fallback_is_visible_text(self):
+        # Only a step line and a marker: the step line is plumbing, so the marker alone is posted.
+        # A marker under a single newline keeps its single newline.
+        adapter = _Adapter(extra={})
+        wrapped = runtime.adapter_for(
+            adapter, "slack", SimpleNamespace(kind="completed"), SimpleNamespace(), {"chat_id": CHANNEL}
+        )
+        for answer, want in (("[next: check it]\n[confirm: scale the pool]", "[confirm: scale the pool]"),
+                             ("Up.\n[confirm: scale the pool]", "Up.\n[confirm: scale the pool]")):
+            with self.subTest(answer=answer):
+                adapter.log.clear()
+                asyncio.run(wrapped.send(CHANNEL, answer, metadata=METADATA))
+                self.assertEqual(adapter.log, [("send", CHANNEL, want, METADATA)])
+
     def test_a_declared_step_on_an_answer_the_fold_refuses_draws_it_whole(self):
         # One sentence and a step: nothing follows the lead to fold, so upstream's rendering, then the button.
         adapter = _Adapter()

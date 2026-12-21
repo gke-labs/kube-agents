@@ -1759,13 +1759,14 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						if answerscrub.OpensWithUnstructuredReasoning(ev.Text) {
 							break
 						}
-						// The step line is the result's button, not prose: the
-						// last text block repeats on progress, where a reader
-						// takes its last line, so it goes there without it
-						// (chatanswer.VisibleText), as the result's text does.
-						// A streamed piece can end partway into a step line
-						// that the next piece finishes, so an open one at its end
-						// waits for it.
+						// The step line is the result's button, not prose, and a
+						// confirm marker is plumbing the gateway reads off the
+						// result: the last text block repeats on progress, where a
+						// reader takes its last line, so it goes there without
+						// either (chatanswer.ProgressText). A streamed piece can
+						// end partway into a step or marker line that the next
+						// piece finishes, so an open one at its end waits for it,
+						// with the step lines above it (chatanswer.HeldStepTail).
 						// A whole block publishes a tail an earlier piece held
 						// first, so the two go out in order.
 						piece := ev.Text

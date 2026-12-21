@@ -159,6 +159,7 @@ def _with_marker(text: str, marker: str) -> str:
     """``text`` with ``marker`` back as its last line, or ``text`` when there is none."""
     if not marker:
         return text
+    text = text.rstrip("\n")
     return f"{text}{MARKER_BREAK}{marker}" if text else marker
 
 
@@ -365,10 +366,9 @@ class _AnswerFolder:
                     logger.warning("slack_ux_answer: could not post the answer folded, posting it whole: %s", exc)
             if posted is not None:
                 return posted
-            # Whatever posts it, the declared step's line is plumbing no one reads as text. A confirm
-            # marker stays, as the last line (_marker_aside: nothing draws its control here).
-            unmarked, marker = _marker_aside(content)
-            content = _with_marker(_moments.visible_text(unmarked) or unmarked, marker)
+            # Whatever posts it, the declared step's line is plumbing no one reads as text;
+            # visible_text keeps an accepted confirm marker last (nothing draws its control here).
+            content = _moments.visible_text(content) or content
         return await self._adapter.send(chat_id, content, metadata=metadata, **kwargs)
 
     async def _post(self, content: str, metadata: Any) -> Any:

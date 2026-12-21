@@ -733,6 +733,9 @@ func TestProgressTextNeverShowsAMarker(t *testing.T) {
 		"Up.\n[next: a]\n[confirm: do it]\nMore.": "Up.\n[next: a]\n[confirm: do it]\nMore.",
 		"Up.\n[next: a]":                          "Up.",
 		"Up.\n":                                   "Up.\n",
+		// A run of markers, repeated or revised, leaves none behind.
+		"Up.\n[confirm: a]\n[confirm: b]":            "Up.",
+		"Up.\n[confirm: a]\n[next: x]\n[confirm: b]": "Up.",
 	} {
 		if got := ProgressText(in); got != want {
 			t.Errorf("ProgressText(%q) = %q, want %q", in, got, want)
