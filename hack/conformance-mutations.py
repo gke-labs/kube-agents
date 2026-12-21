@@ -1850,6 +1850,26 @@ MUTATIONS: list[Mutation] = [
         "reaches the broker's version reads",
     ),
     Mutation(
+        "A3-upgrade-readiness-watch-any-refusal-is-api-disabled",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    return bool(number) and named == {number}\n",
+         "    return True\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "read any disabled-API refusal that names a number as the project's own, "
+        "since the marker says the API is off -- until a quota project's refusal "
+        "files a project's clusters as none and its versions go ungraded",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-another-projects-id-is-api-disabled",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return re.search(UPGRADE_READINESS_WATCH_REFUSED_ID_PATTERN.format(project=re.escape(project)), refusal) is not None\n",
+         "        return True\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "read a disabled-API refusal naming no number as this project's, since "
+        "gcloud names the project it was asked about -- until it names the quota "
+        "project instead",
+    ),
+    Mutation(
         "A3-upgrade-readiness-watch-switch-ignored",
         "agents/platform/scripts/credential_proxy.py",
         ("    if not upgrade_readiness_watch_routes_on():\n        return False\n",
