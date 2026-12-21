@@ -1524,6 +1524,13 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 	// the provenance policy keeping the marks to the operator: so it is
 	// admitted only while that policy is in place, and only if it was
 	// created under it.
+	// A record the import kept, never run, is held whether or not it still
+	// reads as migrated: a creator stamped on it later (an adoption in
+	// place, or a write in a window with no provenance policy) must not let
+	// it run. Default deny on the store-only code (MigratedStoreOnlyRuns).
+	if code, ok := sched.Annotations[MigratedStoreOnlyAnnotation]; ok && !MigratedStoreOnlyRuns(code) {
+		return agentScheduleReasonKeptOnly, migratedWaitsForAdoption(sched) + "; its original Hermes record is kept in its profile's originals Secret", nil
+	}
 	migrated := migratedSchedule(sched)
 	if migrated {
 		p, why, err := provenancePolicyInPlace(ctx, r.APIReader, self, sched.Namespace)
@@ -1770,6 +1777,9 @@ func userScheduleAdmissible(o *agentv1alpha1.AgentSchedule, agent *agentv1alpha1
 		agentScheduleScriptProblem(o, agentv1alpha1.AgentScheduleOriginUser) != "" ||
 		!(hasUserScheduleCreator(o) || migratedSchedule(o)) || !profiles[o.Spec.ProfileRef.Name] {
 		return false
+	}
+	if code, ok := o.Annotations[MigratedStoreOnlyAnnotation]; ok && !MigratedStoreOnlyRuns(code) {
+		return false // a kept record never runs, whatever else it carries
 	}
 	if migratedSchedule(o) && (migratedWaitsForAdoption(o) != "" || !unattended[o.Spec.ProfileRef.Name]) {
 		return false

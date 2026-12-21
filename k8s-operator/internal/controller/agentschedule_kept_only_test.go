@@ -125,8 +125,30 @@ func TestAKeptOnlyRecordTakesNoPlaceUnderTheCap(t *testing.T) {
 			s.Spec.Suspend = false
 		})
 	}
+	// One with a creator stamped on it, so it no longer reads as migrated.
+	mk("k-stamped", "kubeagents-system", scheduleCreated.Add(-10*time.Minute), func(s *agentv1alpha1.AgentSchedule) {
+		keptOnlyMut("script")(s)
+		userScheduleMut(true)(s)
+		s.Annotations[MigratedStoreOnlyAnnotation] = "script"
+		s.Spec.Suspend = false
+	})
 	g.at(t, hourAt(1, 45))
 	if cond := acceptedOf(t, g); cond == nil || cond.Reason != agentScheduleReasonUserDeferred {
 		t.Fatalf("Accepted = %+v, want admitted: a kept-only record took a place", cond)
+	}
+}
+
+// The hold keys on the store-only code alone: a kept record that a creator
+// was stamped on later (so it no longer reads as migrated) still never runs.
+func TestAKeptOnlyRecordWithACreatorStillNeverRuns(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		keptOnlyMut("script")(s)
+		userScheduleMut(true)(s)
+		s.Annotations[MigratedStoreOnlyAnnotation] = "script"
+		s.Spec.Suspend = false
+	})
+	f.at(t, hourAt(0, 45))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason != agentScheduleReasonKeptOnly {
+		t.Fatalf("Accepted = %+v, want %s", cond, agentScheduleReasonKeptOnly)
 	}
 }
