@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"encoding/json"
 	"slices"
 	"sort"
 	"strings"
@@ -10,23 +11,28 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
+// The fixed codes a clustersListingUnwritten mark carries
+// (scope_publisher.LISTING_UNWRITTEN_CODES); any other logs as "unknown".
+var listingUnwrittenCodes = []string{"forbidden", "not-found", "api-error"}
+
 // profileScopeClusters is the scopeClusters part a delegating profile
 // parent's submission carries beside its delegateTargets (#6789): one page of
 // the clusters a `cluster` child delegation from parent would be accepted
 // for, as far as the install's scope decides it. The clusters come from the
-// resolved scope document's `clusters` map, which the scope publisher writes
-// for member projects; each is held to the delegation's own scope check
-// (scopeVerdict: exclusions, the declaration, the resolved rows) and to the
-// parent's scope (parentScopeHolds), so the page offers nothing the
-// delegation refuses on scope. A profile's own rules (tiers, pins, lists)
+// cluster listing the scope publisher writes for member projects to its own
+// ConfigMap, which the resolved scope document points to (#9662; the
+// document's own `clusters` map is never read, #10680); each is held to the
+// delegation's own scope check (scopeVerdict: exclusions, the declaration,
+// the resolved rows) and to the parent's scope (parentScopeHolds), so the
+// page offers nothing the delegation refuses on scope. A profile's own rules (tiers, pins, lists)
 // are the delegateTargets list's, and are left to the delegation.
 //
 // The page is the first min(DelegationWidthMax, ScopeClustersPageMax) in
 // (project, location, cluster) order; Count is every cluster accepted.
 // Projects in scope the map doesn't cover (an explicit project, the
 // management project, a member no probe has listed) go in UnlistedProjects.
-// With no map at all (no document, or one that dropped the map for size)
-// Count is only what is known: Unknown, and Truncated. An install whose
+// With no listing at all (no document, no pointer, or a listing that can't
+// be read or verified) Count is only what is known: Unknown, and Truncated. An install whose
 // scope declares no boundary admits any project not excluded, so no list can
 // be complete: Unknown and Unbounded, and no projects named as listed
 // elsewhere. OldestListing is the oldest `at` among the projects the counted
@@ -76,30 +82,60 @@ func (g *Gateway) profileScopeView(parent TaskRef, taskID string) scopeClustersV
 	return g.buildScopeViewFor(decl, doc, capability.Scope(parent.Scope), time.Now())
 }
 
-// warnClustersOmitted logs, once per published document (its resolvedAt) and
-// gateway replica, on the first scopeClusters page built from it,
-// that the document came without its clusters map for size, so every
-// scopeClusters page lists no cluster until a run fits (#9649). The
-// operator's ScopeClustersListed condition says the same on the
-// PlatformAgent; this puts it in the gateway's log beside the canary runs
-// it explains. listed is whether the listings' own ConfigMap (#9662) served
-// this page: then the document isn't short of them. Any other way the page
-// fell back to the document's own map (no listing ConfigMap named, a pointer
-// for another object or run, an unreadable listing) still warns.
-func (g *Gateway) warnClustersOmitted(doc *resolvedScope, listed bool) {
-	n, ok := clustersOmittedCount(doc)
-	if !ok || listed || doc.V != resolvedScopeVersion || doc.State != resolvedScopeStateOK {
+// warnNoListing logs, once per published document (its resolvedAt) and
+// gateway replica, on the first scopeClusters page built from it, that the
+// document's run wrote no cluster listing, so every scopeClusters page lists
+// none until a run writes one (#10680): the listing would not fit one object
+// (clustersListingOverflow) or its write was refused
+// (clustersListingUnwritten). The operator's ScopeClustersListed condition
+// says the same on the PlatformAgent; this puts it in the gateway's log
+// beside the canary runs it explains. listed is whether the listings' own
+// ConfigMap (#9662) served this page: then the document isn't short of
+// them. Each mark is decoded on its own, so a malformed one costs only its
+// part of the warning, never the rows.
+func (g *Gateway) warnNoListing(doc *resolvedScope, listed bool) {
+	if doc == nil || listed || doc.V != resolvedScopeVersion || doc.State != resolvedScopeStateOK {
 		return
 	}
-	g.clustersOmittedMu.Lock()
-	seen := g.clustersOmittedWarned == doc.ResolvedAt
-	g.clustersOmittedWarned = doc.ResolvedAt
-	g.clustersOmittedMu.Unlock()
+	var attrs []any
+	var overflow int
+	if len(doc.ClustersListingOverflow) > 0 && string(doc.ClustersListingOverflow) != "null" && json.Unmarshal(doc.ClustersListingOverflow, &overflow) == nil && overflow >= 0 {
+		attrs = append(attrs, "projectsOverflow", overflow)
+	}
+	// Both fields are kept raw and read on their own, so a malformed one costs
+	// only its own detail (the operator's ListingNotWritten reads them the same way).
+	var unwritten struct {
+		Code     json.RawMessage `json:"code"`
+		Projects json.RawMessage `json:"projects"`
+	}
+	// Any unwritten mark is said, as the operator's ListingNotWritten says it:
+	// a malformed one costs only its detail (the count, the code).
+	if len(doc.ClustersListingUnwritten) > 0 && string(doc.ClustersListingUnwritten) != "null" {
+		code := "unknown"
+		if json.Unmarshal(doc.ClustersListingUnwritten, &unwritten) == nil {
+			var c string
+			if json.Unmarshal(unwritten.Code, &c) == nil && slices.Contains(listingUnwrittenCodes, c) {
+				code = c
+			}
+			var n int
+			if len(unwritten.Projects) > 0 && string(unwritten.Projects) != "null" && json.Unmarshal(unwritten.Projects, &n) == nil && n >= 0 {
+				attrs = append(attrs, "projectsUnwritten", n)
+			}
+		}
+		attrs = append(attrs, "code", code)
+	}
+	if len(attrs) == 0 {
+		return
+	}
+	g.noListingMu.Lock()
+	seen := g.noListingWarned == doc.ResolvedAt
+	g.noListingWarned = doc.ResolvedAt
+	g.noListingMu.Unlock()
 	if seen {
 		return
 	}
-	g.log.Warn("resolved scope has no clusters map (omitted for size); scope clusters pages list none",
-		"resolvedAt", doc.ResolvedAt, "projectsOmitted", n)
+	g.log.Warn("resolved scope has no cluster listing (not written for this run); scope clusters pages list none",
+		append([]any{"resolvedAt", doc.ResolvedAt}, attrs...)...)
 }
 
 // buildScopeClustersFor is the page for decl and doc under a parent at
@@ -113,7 +149,7 @@ func (g *Gateway) buildScopeClustersFor(decl *scopeDeclaration, doc *resolvedSco
 // beside it, from one read and one pass.
 func (g *Gateway) buildScopeViewFor(decl *scopeDeclaration, doc *resolvedScope, parentScope capability.Scope, now time.Time) scopeClustersView {
 	listing, known, listed := g.resolvedClusters(doc)
-	g.warnClustersOmitted(doc, listed)
+	g.warnNoListing(doc, listed)
 	return buildScopeView(scopeClustersInput{
 		decl: decl, doc: doc, listing: listing, known: known, now: now,
 		parentScope: parentScope, pageMax: g.scopeClustersPageMax(),

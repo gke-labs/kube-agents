@@ -10,7 +10,7 @@ import (
 
 // platformTargetDescription is how a session's delegate tool describes the
 // platform agent. It has no card on DIRECTORY, so the gateway words it.
-const platformTargetDescription = "the platform agent, which can read and act across the fleet"
+const platformTargetDescription = "the platform agent: fleet-wide reads and changes, alert history, first-run onboarding report, fleet-audit reports, curated runbooks, and upgrade readiness"
 
 // profileLister is what delegateTargets reads the profiles from: every card
 // the gateway holds, in name order. The profile directory serves it from the
