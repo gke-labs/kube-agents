@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -708,6 +709,152 @@ class CheckUpgradeTableReleasesTest(unittest.TestCase):
         result = subprocess.run([sys.executable, str(SCRIPT)], cwd=clone, capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn("shallow", result.stderr)
+
+
+class BatchingAndCacheIsolationTest(unittest.TestCase):
+    """Verify per-run caching never leaks across repo edits or cwd switches, and batched paths match git."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.orig_cwd = os.getcwd()
+        self.addCleanup(os.chdir, self.orig_cwd)
+        if str(SCRIPT.parent) not in sys.path:
+            sys.path.insert(0, str(SCRIPT.parent))
+        import check_upgrade_table_releases as check
+        self.check = check
+        dir_a = Path(self.tmp.name) / "a"
+        dir_b = Path(self.tmp.name) / "b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        self.repo_a = Repo(dir_a)
+        self.repo_a.commit("start", row=row("0.9.0", "an old change"))
+        self.repo_a.tag("0.9.0")
+        self.repo_b = Repo(dir_b)
+        self.repo_b.commit("start b", row=row("0.1.0", "repo b change"))
+        self.repo_b.tag("0.1.0")
+
+    def _run_main(self, repo: Repo, **env: str) -> tuple[int, str]:
+        os.chdir(repo.root)
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+        clean.update(env)
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, clean, clear=True), mock.patch.object(sys, "stderr", stderr):
+            code = self.check.main()
+        self.assertIsNone(self.check._ACTIVE_CACHE)
+        return code, stderr.getvalue()
+
+    def test_in_process_calls_do_not_leak_cache_across_edits_or_repos(self):
+        self.assertEqual(self._run_main(self.repo_a, GITHUB_EVENT_NAME="push"), (0, ""))
+        self.assertEqual(self.check.release_tags(), {"0.9.0"})
+        # Mutate repo_a in place: new tag and mislabelled row.
+        self.repo_a.mislabel()
+        self.assertEqual(self.check.release_tags(), {"0.9.0", "1.0.0"})
+        self.assertIsNotNone(self.check.row_commit("change b"))
+        self.assertIn("change b", self.check.working_file(PAGE))
+        code, err = self._run_main(self.repo_a, GITHUB_EVENT_NAME="push")
+        self.assertEqual(code, 1)
+        self.assertIn('"change b"', err)
+        # Working-tree edit fixes it without committing.
+        self.repo_a.relabel("change b", "1.1.0")
+        self.assertEqual(self._run_main(self.repo_a, GITHUB_EVENT_NAME="push"), (0, ""))
+        # Switching cwd to another repo sees only that repo's state.
+        os.chdir(self.repo_b.root)
+        self.assertEqual(self.check.release_tags(), {"0.1.0"})
+        self.assertIsNone(self.check.row_commit("change b"))
+        self.assertIsNotNone(self.check.row_commit("repo b change"))
+        self.assertEqual(self._run_main(self.repo_b, GITHUB_EVENT_NAME="push"), (0, ""))
+
+    def test_branch_sharing_tag_name_annotated_tag_trace_and_blob_tag(self):
+        shipped = self.repo_a.commit("feat: a", row=row("1.0.0", "change a"))
+        self.repo_a.tag("1.0.0")
+        # Create a branch with the same name as tag 1.0.0; tag name must stay `1.0.0`, not `tags/1.0.0`.
+        self.repo_a.git("branch", "1.0.0", shipped)
+        # Create a lightweight tag and an annotated tag pointing at a blob (non-commit).
+        self.repo_a.git("tag", "1.0.1", shipped)
+        blob = self.repo_a.git("hash-object", "-w", str(self.repo_a.root / PAGE)).strip()
+        self.repo_a.git("tag", "-a", "1.0.2", "-m", "blob tag", blob, at=self.repo_a.tick())
+        # Trace using the annotated tag's own OID (git merge-base peels it to the commit).
+        tag_oid = self.repo_a.git("rev-parse", "refs/tags/1.0.0").strip()
+        self.repo_a.trace(f"{tag_oid} change a")
+        os.chdir(self.repo_a.root)
+        self.assertEqual(self.check.release_tags(), {"0.9.0", "1.0.0", "1.0.1", "1.0.2"})
+        self.assertEqual(self._run_main(self.repo_a, GITHUB_EVENT_NAME="push"), (0, ""))
+        # A row labelled with the blob-pointing tag fails closed instead of passing.
+        self.repo_a.commit("feat: blob", row=row("1.0.2", "change blob"))
+        code, err = self._run_main(self.repo_a, GITHUB_EVENT_NAME="push")
+        self.assertEqual(code, 1)
+        self.assertIn("1.0.2 does not contain", err)
+
+    def test_fragment_cherry_pick_beats_later_commit_tag_and_subdir_falls_back(self):
+        # Put a directory named like a fragment in an older tag so batch tree parsing takes the fallback path.
+        sub = self.repo_a.root / "docs" / "upgrade-pending" / "sub.yaml" / "note.txt"
+        sub.parent.mkdir(parents=True, exist_ok=True)
+        sub.write_text("not a fragment\n", encoding="utf-8")
+        base = self.repo_a.commit("docs: subdir in pending")
+        self.repo_a.tag("0.9.1")
+        self.repo_a.git("checkout", "-q", "-b", "release", base)
+        frag_path = self.repo_a.root / "docs" / "upgrade-pending" / "change-p.yaml"
+        frag_path.write_text('change: "change p"\nmeets: "x"\n', encoding="utf-8")
+        self.repo_a.commit("feat: cherry-pick p")
+        self.repo_a.tag("1.0.0")
+        self.repo_a.git("checkout", "-q", "main")
+        frag_path.write_text('change: "change p"\nmeets: "x"\n', encoding="utf-8")
+        self.repo_a.commit("feat: p on main")
+        self.repo_a.tag("1.1.0")
+        code, err = self._run_main(self.repo_a, GITHUB_EVENT_NAME="push")
+        self.assertEqual(code, 1)
+        self.assertIn("1.0.0 contains its change text in its own tree", err)
+        # Standalone fragment_release (outside main, without ancestry bitmask) matches.
+        frag = self.check.Fragment("docs/upgrade-pending/change-p.yaml", "change p", "x")
+        self.assertEqual(self.check.fragment_release(frag, self.check.release_tags()), ("1.0.0", False))
+
+    def test_batch_edge_cases_and_bounded_git_calls(self):
+        # Adjacent empty commit headers stay distinct.
+        adjacent = f"\x00{'a' * 40}\t10\n\x00{'b' * 40}\t20\n"
+        self.assertEqual(self.check.LOG_COMMIT_RE.findall(adjacent), [("a" * 40, "10"), ("b" * 40, "20")])
+        # Incremental line counting in rows() matches naive newline counting.
+        sample = "# H\n\n" + HEADING + HEADER + "".join(row(f"1.{i}.0", f"c {i}") for i in range(5))
+        expected = [sample.count("\n", 0, m.start()) + 1 for m in self.check.ROW.finditer(sample)]
+        self.assertEqual([r.line for r in self.check.rows(sample)], expected)
+        # Unknown commit still raises CalledProcessError in first_release_containing().
+        os.chdir(self.repo_a.root)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.check.first_release_containing("0" * 40)
+        with self.check._run_cache(use_ancestry=True):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.check.first_release_containing("0" * 40)
+        # Exception inside _run_cache restores _ACTIVE_CACHE, and chdir mid-scope isolates caches.
+        with self.assertRaises(RuntimeError):
+            with self.check._run_cache():
+                raise RuntimeError("boom")
+        self.assertIsNone(self.check._ACTIVE_CACHE)
+        with self.check._run_cache():
+            self.assertEqual(self.check.release_tags(), {"0.9.0"})
+            os.chdir(self.repo_b.root)
+            self.assertEqual(self.check.release_tags(), {"0.1.0"})
+        self.assertIsNone(self.check._ACTIVE_CACHE)
+        # Git subprocess count stays bounded with 10 tags, 10 rows, and 2 unshipped fragments.
+        for i in range(10):
+            self.repo_a.commit(f"feat: {i}", row=row(f"1.{i}.0", f"change {i}"))
+            self.repo_a.tag(f"1.{i}.0")
+        for slug in ("frag-one", "frag-two"):
+            p = self.repo_a.root / "docs" / "upgrade-pending" / f"{slug}.yaml"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f'change: "{slug}"\nmeets: "x"\n', encoding="utf-8")
+        self.repo_a.commit("docs: two fragments")
+        real_run = subprocess.run
+        calls: list[list[str]] = []
+
+        def spy(cmd, *args, **kwargs):
+            if cmd and cmd[0] == "git":
+                calls.append(list(cmd))
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(subprocess, "run", side_effect=spy):
+            code, err = self._run_main(self.repo_a, GITHUB_EVENT_NAME="push")
+        self.assertEqual((code, err), (0, ""))
+        self.assertLessEqual(len(calls), 15, calls)
 
 
 if __name__ == "__main__":

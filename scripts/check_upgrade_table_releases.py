@@ -75,9 +75,12 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
-from functools import cache
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
+from typing import Any
 
 UPGRADE_PAGE = "docs/site/src/content/docs/install/upgrade.md"
 TABLE_HEADING = "### Breaking changes in recent releases"
@@ -86,12 +89,10 @@ TABLE_HEADING = "### Breaking changes in recent releases"
 # `pending` fails; the label is still read, since older tables and older releases' trees hold such rows.
 PENDING = "pending"
 ROW = re.compile(rf"^\| (?P<release>\d+\.\d+\.\d+|{PENDING})\s*\| (?P<change>[^|]+?)\s*\|", re.MULTILINE)
-# A table line in a diff: `git log -G` lists the commits that add or remove one. A commit counts as
-# adding a row only when one of its added lines is a release row (or one an older table labelled `pending`)
-# whose change cell is the change text, after an optional `#<number>: ` prefix that later cells
-# dropped. So the same words in prose, in another table or inside a longer cell do not stand in for
+# A commit counts as adding a row only when one of its added lines is a release row (or one an older table
+# labelled `pending`) whose change cell is the change text, after an optional `#<number>: ` prefix that later
+# cells dropped. So the same words in prose, in another table or inside a longer cell do not stand in for
 # the row, and a row whose cell later lost the prefix still traces to its start.
-DIFF_TABLE_LINE = r"^\| "
 # A change cell's optional `#<number>: ` prefix, which older cells carried and later ones dropped. Every
 # reader of a cell drops it, and surrounding spaces, so one row reads the same everywhere.
 CHANGE_PREFIX = re.compile(r"^#\d+:\s*")
@@ -157,6 +158,80 @@ FRAGMENT_CELLS = (FRAGMENT_CHANGE, FRAGMENT_MEETS)
 # row; every such fragment has shipped and moved, so a fragment's adding commit is its origin and the key is
 # refused, with its own message.
 RETIRED_ORIGIN = "origin"
+# Batched git query settings used by _RunCache so a single check run does not spawn a subprocess per row,
+# tag, or historical commit.
+GIT_BIN = "git"
+GIT_CMD_CAT_FILE = "cat-file"
+GIT_CMD_FOR_EACH_REF = "for-each-ref"
+GIT_CMD_LOG = "log"
+GIT_CMD_LS_TREE = "ls-tree"
+GIT_CMD_MERGE_BASE = "merge-base"
+GIT_CMD_REV_LIST = "rev-list"
+GIT_CMD_REV_PARSE = "rev-parse"
+GIT_CMD_SHOW = "show"
+GIT_CMD_TAG = "tag"
+GIT_BATCH_FLAG = "--batch"
+GIT_CONTAINS_FLAG = "--contains"
+GIT_DIFF_FILTER_ADDED = "--diff-filter=A"
+GIT_FORMAT_EMPTY_FLAG = "--format="
+GIT_IS_ANCESTOR_FLAG = "--is-ancestor"
+GIT_LIMIT_FLAG = "-n"
+GIT_LIST_FLAG = "--list"
+GIT_NAME_ONLY_FLAG = "--name-only"
+GIT_NO_RENAMES_FLAG = "--no-renames"
+GIT_PARENTS_FLAG = "--parents"
+GIT_PATCH_FLAG = "-p"
+GIT_PATH_SEPARATOR = "--"
+GIT_QUIET_FLAG = "-q"
+GIT_REVERSE_FLAG = "--reverse"
+GIT_SHOW_TOPLEVEL_FLAG = "--show-toplevel"
+GIT_STDIN_FLAG = "--stdin"
+GIT_TOPO_ORDER_FLAG = "--topo-order"
+GIT_VERIFY_FLAG = "--verify"
+HEAD_REF = "HEAD"
+TAG_REFS_PREFIX = "refs/tags"
+# Strip `refs/tags/` unconditionally instead of using `refname:short`, which prepends `tags/` when a branch
+# shares a tag's name. Include peeled and raw types/object IDs so non-commit tags are skipped safely.
+TAG_REF_FORMAT = (
+    "--format=%(refname:strip=2)%09%(creatordate:unix)%09%(*objecttype)%09%(objecttype)%09%(*objectname)%09%(objectname)"
+)
+LOG_COMMIT_FORMAT = "--format=%x00%H%x09%ct"
+# Lookbehind keeps back-to-back empty commit headers (`\x00<sha>\t<ts>\n\x00...`) distinct; diff lines never
+# begin with NUL, so a literal NUL inside a file line (`+\x00...`) cannot match at column zero.
+LOG_COMMIT_RE = re.compile(r"(?:^|(?<=\n))\x00([0-9a-f]+)\t(-?\d+)(?:\n|\Z)")
+GIT_COMMIT_HASH_FORMAT = "--format=%H"
+DIFF_HEADER_PREFIX = "diff --git "
+HUNK_HEADER_PREFIX = "@@ "
+ROW_RELEASE_GROUP = "release"
+LOG_TIMESTAMP_GROUP = 2
+COMMIT_PEEL_SUFFIX = "^{commit}"
+TREE_PEEL_SUFFIX = "^{tree}"
+REF_PATH_SEPARATOR = ":"
+FIELD_SEPARATOR = "\t"
+COMMIT_OBJECT_TYPE = "commit"
+BLOB_OBJECT_TYPE = "blob"
+TREE_OBJECT_TYPE = "tree"
+TAG_OBJECT_TYPE = "tag"
+GIT_OBJECT_TYPES = frozenset({BLOB_OBJECT_TYPE, TREE_OBJECT_TYPE, COMMIT_OBJECT_TYPE, TAG_OBJECT_TYPE})
+BATCH_HEADER_FIELDS = 3
+SPECS_PER_TAG = 2
+# Git raw tree modes whose objects hold text blobs (regular, executable, symlink); subtrees (40000) and
+# gitlinks (160000) fall back to git show / ls-tree so behaviour stays unchanged.
+BLOB_TREE_MODES = frozenset({b"100644", b"100755", b"120000"})
+# Names git `ls-tree --name-only` prints verbatim without C-style quoting under default `core.quotePath`.
+UNQUOTED_ENTRY_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+HEX_CHARS_PER_BYTE = 2
+MERGE_PARENT_COUNT_THRESHOLD = 2
+FIRST_PARENT_INDEX = 1
+SINGLE_COMMIT_LIMIT = "1"
+TEXT_ENCODING = "utf-8"
+LINE_FEED = "\n"
+CARRIAGE_RETURN = "\r"
+CRLF = "\r\n"
+SPACE = " "
+SPACE_BYTE = b" "
+NUL_BYTE = b"\x00"
+LINE_FEED_BYTE = b"\n"
 try:
     from check_docs_prose import CELL_WORD_LIMIT, word_count
 except ImportError:  # a copy of this script on its own, as the relabel's tests run it
@@ -182,22 +257,463 @@ class Fragment:
     meets: str
 
 
+@dataclass(frozen=True)
+class _TagInfo:
+    created_at: str
+    commit: str
+
+
+@dataclass(frozen=True)
+class _AncestryIndex:
+    ordered_tags: tuple[str, ...]
+    tag_bits: dict[str, int]
+    release_mask: int
+    masks: dict[str, int]
+
+
+@dataclass
+class _RunCache:
+    """Per-run git and working-tree cache, scoped to one call tree and one working directory."""
+    cwd: str
+    use_ancestry: bool = False
+    root: Path | None = None
+    tags: dict[str, _TagInfo] | None = None
+    ancestry: _AncestryIndex | None = None
+    resolved_commits: dict[str, str | None] = field(default_factory=dict)
+    tags_containing: dict[tuple[str, str | None], frozenset[str]] = field(default_factory=dict)
+    row_commits: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    row_origins: dict[str, dict[str, str]] = field(default_factory=dict)
+    page_diffs: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    files: dict[tuple[str, str], str] = field(default_factory=dict)
+    working_files: dict[str, str | None] = field(default_factory=dict)
+    fragment_files: dict[str | None, dict[str, str]] = field(default_factory=dict)
+    tag_changes: dict[str, frozenset[str]] = field(default_factory=dict)
+    adding_commits: dict[tuple[str, str], str | None] = field(default_factory=dict)
+    table_added_time: int | None = None
+
+
+_ACTIVE_CACHE: _RunCache | None = None
+
+
+@contextmanager
+def _run_cache(*, use_ancestry: bool = False, fresh: bool = False) -> Iterator[_RunCache]:
+    """Reuse one cache across nested calls in the same run and discard it on exit so subsequent calls in the
+    same process never observe stale state after a repository edit or directory change."""
+    global _ACTIVE_CACHE
+    cwd = os.getcwd()
+    previous = _ACTIVE_CACHE
+    if not fresh and previous is not None and previous.cwd == cwd:
+        if use_ancestry and not previous.use_ancestry:
+            previous.use_ancestry = True
+        yield previous
+        return
+    cache = _RunCache(cwd=cwd, use_ancestry=use_ancestry)
+    _ACTIVE_CACHE = cache
+    try:
+        yield cache
+    finally:
+        _ACTIVE_CACHE = previous
+
+
+def _current_cache() -> _RunCache:
+    assert _ACTIVE_CACHE is not None
+    return _ACTIVE_CACHE
+
+
+def _scoped(*, use_ancestry: bool = False, fresh: bool = False) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            with _run_cache(use_ancestry=use_ancestry, fresh=fresh):
+                return fn(*args, **kwargs)
+        return wrapper
+    return decorate
+
+
+def _decode_text(raw: bytes) -> str:
+    return raw.decode(TEXT_ENCODING).replace(CRLF, LINE_FEED).replace(CARRIAGE_RETURN, LINE_FEED)
+
+
+def _cat_file_batch(specs: list[str]) -> list[tuple[str, str, bytes] | None]:
+    """Read each object spec in one `git cat-file --batch` call; return `(oid, type, payload)` or None."""
+    if not specs:
+        return []
+    payload_in = (LINE_FEED.join(specs) + LINE_FEED).encode(TEXT_ENCODING)
+    raw = subprocess.run(
+        [GIT_BIN, GIT_CMD_CAT_FILE, GIT_BATCH_FLAG],
+        input=payload_in,
+        check=True,
+        capture_output=True,
+    ).stdout
+    results: list[tuple[str, str, bytes] | None] = []
+    pos = 0
+    for _ in specs:
+        end = raw.index(LINE_FEED_BYTE, pos)
+        header = raw[pos:end].decode(TEXT_ENCODING)
+        pos = end + 1
+        parts = header.rsplit(SPACE, BATCH_HEADER_FIELDS - 1)
+        if len(parts) == BATCH_HEADER_FIELDS and parts[1] in GIT_OBJECT_TYPES and parts[BATCH_HEADER_FIELDS - 1].isdigit():
+            oid, obj_type, size_text = parts
+            size = int(size_text)
+            results.append((oid, obj_type, raw[pos:pos + size]))
+            pos += size + 1
+        else:
+            results.append(None)
+    return results
+
+
+def _parse_tree(tree_oid: str, raw: bytes) -> list[tuple[bytes, str, str]]:
+    """Parse a raw git tree payload into `(mode, name, hex_oid)` entries."""
+    digest_len = len(tree_oid) // HEX_CHARS_PER_BYTE
+    entries: list[tuple[bytes, str, str]] = []
+    pos = 0
+    length = len(raw)
+    while pos < length:
+        space = raw.index(SPACE_BYTE, pos)
+        mode = raw[pos:space]
+        nul = raw.index(NUL_BYTE, space + 1)
+        name = raw[space + 1:nul].decode(TEXT_ENCODING)
+        oid_end = nul + 1 + digest_len
+        entries.append((mode, name, raw[nul + 1:oid_end].hex()))
+        pos = oid_end
+    return entries
+
+
+def _repo_root(cache: _RunCache) -> Path:
+    if cache.root is None:
+        cache.root = Path(git(GIT_CMD_REV_PARSE, GIT_SHOW_TOPLEVEL_FLAG).strip())
+    return cache.root
+
+
+def _read_working_file(cache: _RunCache, path: str) -> str | None:
+    if path not in cache.working_files:
+        file = _repo_root(cache) / path
+        cache.working_files[path] = file.read_text(encoding=TEXT_ENCODING) if file.exists() else None
+    return cache.working_files[path]
+
+
+def _all_tags(cache: _RunCache) -> dict[str, _TagInfo]:
+    if cache.tags is None:
+        tags: dict[str, _TagInfo] = {}
+        for line in git(GIT_CMD_FOR_EACH_REF, TAG_REF_FORMAT, TAG_REFS_PREFIX).splitlines():
+            name, created_at, peeled_type, object_type, peeled_oid, object_oid = line.split(FIELD_SEPARATOR)
+            target_commit = (peeled_oid or object_oid) if (peeled_type or object_type) == COMMIT_OBJECT_TYPE else ""
+            tags[name] = _TagInfo(created_at, target_commit)
+        cache.tags = tags
+    return cache.tags
+
+
+def _ancestry_index(cache: _RunCache) -> _AncestryIndex:
+    """Walk commits reachable from `HEAD` and all release tags once in topological order, recording a bitmask
+    of reaching tips on each commit so ancestry and first-release queries run in O(1) without spawning git."""
+    if cache.ancestry is not None:
+        return cache.ancestry
+    all_tags = _all_tags(cache)
+    ordered = tuple(sorted(
+        (name for name, info in all_tags.items() if RELEASE_TAG.match(name) and info.commit),
+        key=version_key,
+    ))
+    tag_bits: dict[str, int] = {}
+    masks: dict[str, int] = {}
+    tips: set[str] = set()
+    for bit_index, name in enumerate(ordered):
+        bit = 1 << bit_index
+        tag_bits[name] = bit
+        commit = all_tags[name].commit
+        masks[commit] = masks.get(commit, 0) | bit
+        tips.add(commit)
+    release_mask = (1 << len(ordered)) - 1
+    head_result = subprocess.run(
+        [GIT_BIN, GIT_CMD_REV_PARSE, GIT_VERIFY_FLAG, GIT_QUIET_FLAG, f"{HEAD_REF}{COMMIT_PEEL_SUFFIX}"],
+        capture_output=True,
+        text=True,
+    )
+    if head_result.returncode == 0 and (head := head_result.stdout.strip()):
+        masks[head] = masks.get(head, 0) | (1 << len(ordered))
+        tips.add(head)
+    if tips:
+        rev_input = LINE_FEED.join(sorted(tips)) + LINE_FEED
+        out = subprocess.run(
+            [GIT_BIN, GIT_CMD_REV_LIST, GIT_TOPO_ORDER_FLAG, GIT_PARENTS_FLAG, GIT_STDIN_FLAG],
+            input=rev_input,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            bits = masks.get(parts[0], 0)
+            if bits:
+                for parent in parts[1:]:
+                    masks[parent] = masks.get(parent, 0) | bits
+    cache.ancestry = _AncestryIndex(ordered, tag_bits, release_mask, masks)
+    return cache.ancestry
+
+
+def _resolve_commit(cache: _RunCache, ref: str, index: _AncestryIndex) -> str | None:
+    if ref in index.masks:
+        return ref
+    if ref not in cache.resolved_commits:
+        result = subprocess.run(
+            [GIT_BIN, GIT_CMD_REV_PARSE, GIT_VERIFY_FLAG, GIT_QUIET_FLAG, f"{ref}{COMMIT_PEEL_SUFFIX}"],
+            capture_output=True,
+            text=True,
+        )
+        cache.resolved_commits[ref] = result.stdout.strip() if result.returncode == 0 else None
+    return cache.resolved_commits[ref]
+
+
+def _is_ancestor_of_head_or_release(cache: _RunCache, commit: str) -> bool:
+    index = _ancestry_index(cache)
+    resolved = _resolve_commit(cache, commit, index)
+    return resolved is not None and resolved in index.masks
+
+
+def _is_ancestor_of_tag(cache: _RunCache, commit: str, tag: str) -> bool:
+    if cache.use_ancestry:
+        info = _all_tags(cache).get(tag)
+        if info is None or not info.commit:
+            return False
+        index = _ancestry_index(cache)
+        if (bit := index.tag_bits.get(tag)) is not None:
+            resolved = _resolve_commit(cache, commit, index)
+            return resolved is not None and bool(index.masks.get(resolved, 0) & bit)
+    return git_ok(GIT_CMD_MERGE_BASE, GIT_IS_ANCESTOR_FLAG, commit, f"{TAG_REFS_PREFIX}/{tag}")
+
+
+def _tags_containing_commit(cache: _RunCache, commit: str, glob: str | None = None) -> frozenset[str]:
+    key = (commit, glob)
+    if key not in cache.tags_containing:
+        args = [GIT_CMD_TAG, GIT_LIST_FLAG, GIT_CONTAINS_FLAG, commit]
+        if glob is not None:
+            args.append(glob)
+        result = subprocess.run([GIT_BIN, *args], capture_output=True, text=True)
+        cache.tags_containing[key] = frozenset(result.stdout.split()) if result.returncode == 0 else frozenset()
+    return cache.tags_containing[key]
+
+
+def _tags_containing_set(cache: _RunCache, commit: str, tags: set[str]) -> frozenset[str]:
+    if cache.use_ancestry:
+        all_tags = _all_tags(cache)
+        index = _ancestry_index(cache)
+        if all(tag in index.tag_bits or tag not in all_tags or not all_tags[tag].commit for tag in tags):
+            resolved = _resolve_commit(cache, commit, index)
+            bits = index.masks.get(resolved, 0) if resolved is not None else 0
+            if not bits:
+                return frozenset()
+            return frozenset(tag for tag in tags if bits & index.tag_bits.get(tag, 0))
+    return _tags_containing_commit(cache, commit) & tags
+
+
+def _load_row_history(cache: _RunCache, ref: str) -> None:
+    """Walk `ref`'s patches of `UPGRADE_PAGE` once, oldest first, collecting table-touching commits, each
+    row's latest adding commit, and (for `HEAD`) the timestamp of the first commit that changed the count of
+    `TABLE_HEADING`."""
+    if ref in cache.row_commits:
+        return
+    raw = git(
+        GIT_CMD_LOG, LOG_COMMIT_FORMAT, GIT_REVERSE_FLAG, GIT_PATCH_FLAG,
+        ref, GIT_PATH_SEPARATOR, UPGRADE_PAGE,
+    )
+    matches = list(LOG_COMMIT_RE.finditer(raw))
+    commits: list[str] = []
+    origins: dict[str, str] = {}
+    table_time: int | None = None
+    for index, match in enumerate(matches):
+        commit = match.group(1)
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(raw)
+        body = raw[match.end():end]
+        if body.startswith(LINE_FEED):
+            body = body[1:]
+        lines = tuple(body.splitlines())
+        cache.page_diffs.setdefault(commit, lines)
+        added: set[str] = set()
+        removed: set[str] = set()
+        has_table_diff = False
+        added_heading = 0
+        removed_heading = 0
+        in_hunk = False
+        for line in lines:
+            if line.startswith(DIFF_HEADER_PREFIX):
+                in_hunk = False
+                continue
+            if not in_hunk:
+                if line.startswith(HUNK_HEADER_PREFIX):
+                    in_hunk = True
+                continue
+            if line.startswith(ADDED):
+                content = line[1:]
+                if content.startswith(CELL_PREFIX):
+                    has_table_diff = True
+                    if row_match := TABLE_LINE.match(content):
+                        added.add(row_match[FRAGMENT_CHANGE])
+                if table_time is None and TABLE_HEADING in content:
+                    added_heading += content.count(TABLE_HEADING)
+            elif line.startswith(REMOVED):
+                content = line[1:]
+                if content.startswith(CELL_PREFIX):
+                    has_table_diff = True
+                    if row_match := TABLE_LINE.match(content):
+                        removed.add(row_match[FRAGMENT_CHANGE])
+                if table_time is None and TABLE_HEADING in content:
+                    removed_heading += content.count(TABLE_HEADING)
+        if table_time is None and added_heading != removed_heading:
+            table_time = int(match.group(LOG_TIMESTAMP_GROUP))
+        if has_table_diff:
+            commits.append(commit)
+            for change in added:
+                origins.setdefault(change, commit)
+            for change in removed - added:
+                origins.pop(change, None)
+    cache.row_commits[ref] = tuple(commits)
+    cache.row_origins[ref] = origins
+    if ref == HEAD_REF and cache.table_added_time is None:
+        cache.table_added_time = 0 if table_time is None else table_time
+
+
+def _preload_base(cache: _RunCache, base: str) -> None:
+    """Batch-read the base revision's upgrade page, trace file, and fragment directory."""
+    if LINE_FEED in base:
+        return
+    tree_obj, page_obj, trace_obj, frag_tree_obj = _cat_file_batch([
+        f"{base}{TREE_PEEL_SUFFIX}",
+        f"{base}{REF_PATH_SEPARATOR}{UPGRADE_PAGE}",
+        f"{base}{REF_PATH_SEPARATOR}{TRACES_FILE}",
+        f"{base}{REF_PATH_SEPARATOR}{FRAGMENT_DIR}",
+    ])
+    if tree_obj is None:
+        return
+    for path, obj in ((UPGRADE_PAGE, page_obj), (TRACES_FILE, trace_obj)):
+        if obj is None:
+            cache.files[(base, path)] = ""
+        elif obj[1] == BLOB_OBJECT_TYPE:
+            cache.files[(base, path)] = _decode_text(obj[2])
+    if frag_tree_obj is None or frag_tree_obj[1] != TREE_OBJECT_TYPE:
+        cache.fragment_files[base] = {}
+        return
+    parsed = _parse_tree(frag_tree_obj[0], frag_tree_obj[2])
+    if not all(mode in BLOB_TREE_MODES and UNQUOTED_ENTRY_NAME.match(name) for mode, name, _ in parsed):
+        return
+    oids = list(dict.fromkeys(oid for _, _, oid in parsed))
+    blob_map = {
+        oid: _decode_text(obj[2])
+        for oid, obj in zip(oids, _cat_file_batch(oids))
+        if obj is not None and obj[1] == BLOB_OBJECT_TYPE
+    }
+    if len(blob_map) != len(oids):
+        return
+    files: dict[str, str] = {}
+    for _, name, oid in sorted(parsed, key=lambda item: item[1]):
+        path = f"{FRAGMENT_DIR}/{name}"
+        files[path] = blob_map[oid]
+        cache.files[(base, path)] = blob_map[oid]
+    cache.fragment_files[base] = files
+
+
+def _preload_tag_changes(cache: _RunCache, tags: Iterable[str]) -> None:
+    """Batch-read `tag_changes()` for uncached commit-pointing tags in at most two `cat-file --batch` calls."""
+    all_tags = _all_tags(cache)
+    missing = [tag for tag in dict.fromkeys(tags)
+               if tag not in cache.tag_changes and tag in all_tags and all_tags[tag].commit]
+    if not missing:
+        return
+    specs: list[str] = []
+    for tag in missing:
+        specs.append(f"{TAG_REFS_PREFIX}/{tag}{REF_PATH_SEPARATOR}{UPGRADE_PAGE}")
+        specs.append(f"{TAG_REFS_PREFIX}/{tag}{REF_PATH_SEPARATOR}{FRAGMENT_DIR}")
+    fetched = _cat_file_batch(specs)
+    page_entries: dict[str, tuple[str, bytes] | None] = {}
+    frag_entries: dict[str, list[tuple[str, str]]] = {}
+    needed_blobs: dict[str, None] = {}
+    skipped: set[str] = set()
+    for index, tag in enumerate(missing):
+        page_obj = fetched[index * SPECS_PER_TAG]
+        tree_obj = fetched[index * SPECS_PER_TAG + 1]
+        if page_obj is None:
+            page_entries[tag] = None
+        elif page_obj[1] == BLOB_OBJECT_TYPE:
+            page_entries[tag] = (page_obj[0], page_obj[2])
+        else:
+            skipped.add(tag)
+            continue
+        if tree_obj is None or tree_obj[1] != TREE_OBJECT_TYPE:
+            frag_entries[tag] = []
+            continue
+        entries: list[tuple[str, str]] = []
+        for mode, name, oid in _parse_tree(tree_obj[0], tree_obj[2]):
+            if name == FRAGMENT_README:
+                continue
+            slug = name[:-len(FRAGMENT_SUFFIX)] if name.endswith(FRAGMENT_SUFFIX) else ""
+            if not FRAGMENT_SLUG.match(slug):
+                continue
+            if mode not in BLOB_TREE_MODES:
+                skipped.add(tag)
+                break
+            entries.append((f"{FRAGMENT_DIR}/{name}", oid))
+            needed_blobs.setdefault(oid, None)
+        if tag not in skipped:
+            frag_entries[tag] = entries
+    blob_list = list(needed_blobs)
+    blob_texts = {
+        oid: _decode_text(obj[2])
+        for oid, obj in zip(blob_list, _cat_file_batch(blob_list))
+        if obj is not None and obj[1] == BLOB_OBJECT_TYPE
+    }
+    if len(blob_texts) != len(blob_list):
+        return
+    page_changes_by_oid: dict[str, frozenset[str]] = {}
+    frag_change_by_pair: dict[tuple[str, str], str | None] = {}
+    for tag in missing:
+        if tag in skipped:
+            continue
+        changes: set[str] = set()
+        page_entry = page_entries[tag]
+        if page_entry is not None:
+            oid, raw = page_entry
+            if oid not in page_changes_by_oid:
+                page_changes_by_oid[oid] = frozenset(text_key(row.change) for row in rows(_decode_text(raw)))
+            changes.update(page_changes_by_oid[oid])
+        for path, oid in frag_entries[tag]:
+            pair = (path, oid)
+            if pair not in frag_change_by_pair:
+                fragment = parse_fragment(path, blob_texts[oid])[0]
+                frag_change_by_pair[pair] = text_key(fragment.change) if fragment is not None else None
+            if (change := frag_change_by_pair[pair]) is not None:
+                changes.add(change)
+        cache.tag_changes[tag] = frozenset(changes)
+
+
+def _table_added_time(cache: _RunCache) -> int:
+    if cache.table_added_time is None:
+        _load_row_history(cache, HEAD_REF)
+    assert cache.table_added_time is not None
+    return cache.table_added_time
+
+
 def git(*args: str) -> str:
-    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+    return subprocess.run([GIT_BIN, *args], check=True, capture_output=True, text=True).stdout
 
 
 def git_ok(*args: str) -> bool:
-    return subprocess.run(["git", *args], capture_output=True).returncode == 0
+    return subprocess.run([GIT_BIN, *args], capture_output=True).returncode == 0
 
 
 def rows(text: str) -> list[Row]:
     """The table's rows, each change normalized by change_key() so every reader compares the same text."""
-    return [Row(text.count("\n", 0, match.start()) + 1, match["release"], change_key(match["change"]))
-            for match in ROW.finditer(text)]
+    found: list[Row] = []
+    line = 1
+    pos = 0
+    for match in ROW.finditer(text):
+        start = match.start()
+        line += text.count(LINE_FEED, pos, start)
+        pos = start
+        found.append(Row(line, match[ROW_RELEASE_GROUP], change_key(match[FRAGMENT_CHANGE])))
+    return found
 
 
 def release_tags() -> set[str]:
-    return {tag for tag in git("tag", "--list").split() if RELEASE_TAG.match(tag)}
+    with _run_cache() as cache:
+        return {tag for tag in _all_tags(cache) if RELEASE_TAG.match(tag)}
 
 
 def open_candidates(tags: set[str]) -> list[str]:
@@ -221,35 +737,41 @@ def oldest_adding(text: str) -> str | None:
     return commits[0] if commits else None
 
 
-@cache
-def row_commits(ref: str = "HEAD") -> list[str]:
+def row_commits(ref: str = HEAD_REF) -> list[str]:
     """The commits in `ref`'s history whose diff of the page adds or removes a table line, oldest first."""
-    return git("log", "--format=%H", "--reverse", "-G", DIFF_TABLE_LINE, ref, "--", UPGRADE_PAGE).split()
+    with _run_cache() as cache:
+        _load_row_history(cache, ref)
+        return list(cache.row_commits[ref])
 
 
-@cache
 def page_diff(commit: str) -> list[str]:
-    return git("show", "--format=", commit, "--", UPGRADE_PAGE).splitlines()
+    with _run_cache() as cache:
+        if commit not in cache.page_diffs:
+            cache.page_diffs[commit] = tuple(
+                git(GIT_CMD_SHOW, GIT_FORMAT_EMPTY_FLAG, commit, GIT_PATH_SEPARATOR, UPGRADE_PAGE).splitlines()
+            )
+        return list(cache.page_diffs[commit])
 
 
 def holds(diff: list[str], sign: str, change: str) -> bool:
     return any(line.startswith(sign) and (m := TABLE_LINE.match(line[1:])) and m["change"] == change for line in diff)
 
 
-def row_commit(change: str, ref: str = "HEAD") -> str | None:
+def row_commit(change: str, ref: str = HEAD_REF) -> str | None:
     """The oldest commit that adds a table row holding `change` since the last commit that removed it."""
-    origin = None
-    for commit in row_commits(ref):
-        diff = page_diff(commit)
-        if holds(diff, ADDED, change):
-            origin = origin or commit
-        elif holds(diff, REMOVED, change):
-            origin = None
-    return origin
+    with _run_cache() as cache:
+        _load_row_history(cache, ref)
+        return cache.row_origins[ref].get(change)
 
 
 def first_release_containing(commit: str) -> str | None:
-    tags = [tag for tag in git("tag", "--contains", commit).split() if RELEASE_TAG.match(tag)]
+    with _run_cache() as cache:
+        if cache.use_ancestry:
+            index = _ancestry_index(cache)
+            if commit in index.masks:
+                bits = index.masks[commit] & index.release_mask
+                return index.ordered_tags[(bits & -bits).bit_length() - 1] if bits else None
+    tags = [tag for tag in git(GIT_CMD_TAG, GIT_CONTAINS_FLAG, commit).split() if RELEASE_TAG.match(tag)]
     return min(tags, key=version_key) if tags else None
 
 
@@ -270,6 +792,7 @@ def text_key(change: str) -> str:
     return " ".join(change_key(change).split())
 
 
+@_scoped()
 def recorded_rewords(base: str, traced: dict[str, str]) -> list[Row]:
     """The rows this change adds to the table with a TRACES_FILE entry: each is a recorded reword, and excuses
     one removed fragment of its release (removed_fragment_problems), since the check cannot tell which new
@@ -386,12 +909,22 @@ def commit_time(commit: str) -> int:
 
 
 def tag_time(tag: str) -> int:
-    return int(git("for-each-ref", "--format=%(creatordate:unix)", f"refs/tags/{tag}").strip())
+    with _run_cache() as cache:
+        info = _all_tags(cache).get(tag)
+        return int(info.created_at if info is not None else "")
 
 
 def file_at(ref: str, path: str) -> str:
-    result = subprocess.run(["git", "show", f"{ref}:{path}"], capture_output=True, text=True)
-    return result.stdout if result.returncode == 0 else ""
+    with _run_cache() as cache:
+        key = (ref, path)
+        if key not in cache.files:
+            result = subprocess.run(
+                [GIT_BIN, GIT_CMD_SHOW, f"{ref}{REF_PATH_SEPARATOR}{path}"],
+                capture_output=True,
+                text=True,
+            )
+            cache.files[key] = result.stdout if result.returncode == 0 else ""
+        return cache.files[key]
 
 
 def page_at(tag: str) -> str:
@@ -399,8 +932,9 @@ def page_at(tag: str) -> str:
 
 
 def working_file(path: str) -> str:
-    file = Path(git("rev-parse", "--show-toplevel").strip()) / path
-    return file.read_text(encoding="utf-8") if file.exists() else ""
+    with _run_cache() as cache:
+        text = _read_working_file(cache, path)
+        return "" if text is None else text
 
 
 def trace_entries(text: str) -> tuple[dict[str, tuple[int, str]], list[str]]:
@@ -422,16 +956,18 @@ def trace_entries(text: str) -> tuple[dict[str, tuple[int, str]], list[str]]:
     return entries, found
 
 
+@_scoped(use_ancestry=True)
 def traces() -> tuple[dict[str, str], list[str]]:
     """TRACES_FILE's usable entries (a row's change text -> commit), and what is wrong with the file."""
     entries, found = trace_entries(working_file(TRACES_FILE))
+    if not entries:
+        return {}, found
     changes = {row.change.strip(): row.change for row in page_rows()}
-    tags = release_tags()
+    cache = _current_cache()
     usable: dict[str, str] = {}
     for change, (number, commit) in entries.items():
         where = f"{TRACES_FILE}:{number}"
-        if not (git_ok("merge-base", "--is-ancestor", commit, "HEAD")
-                or any(git_ok("merge-base", "--is-ancestor", commit, f"refs/tags/{tag}") for tag in tags)):
+        if not _is_ancestor_of_head_or_release(cache, commit):
             found.append(f"{where}: {commit} is not a commit in this history or in a release's")
         elif change not in changes:
             found.append(f"{where}: no row of the table has the change text \"{change}\"; remove the entry")
@@ -440,6 +976,7 @@ def traces() -> tuple[dict[str, str], list[str]]:
     return usable, found
 
 
+@_scoped()
 def clone_problem() -> str | None:
     """Why this clone cannot check anything, or None: it fails the run on every event."""
     if git("rev-parse", "--is-shallow-repository").strip() == "true":
@@ -452,8 +989,11 @@ def clone_problem() -> str | None:
 
 
 def working_file_lines() -> list[str]:
-    page = Path(git("rev-parse", "--show-toplevel").strip()) / UPGRADE_PAGE
-    return page.read_text(encoding="utf-8").splitlines()
+    with _run_cache() as cache:
+        text = _read_working_file(cache, UPGRADE_PAGE)
+        if text is None:
+            return (_repo_root(cache) / UPGRADE_PAGE).read_text(encoding=TEXT_ENCODING).splitlines()
+        return text.splitlines()
 
 
 def page_rows() -> list[Row]:
@@ -461,11 +1001,11 @@ def page_rows() -> list[Row]:
     return rows(working_file(UPGRADE_PAGE))
 
 
+@_scoped(use_ancestry=True)
 def problems(traced: dict[str, str]) -> list[tuple[Row, str]]:
     tags = release_tags()
     found = []
-    table_added = oldest_adding(TABLE_HEADING)
-    table_time = commit_time(table_added) if table_added else 0
+    table_time = _table_added_time(_current_cache())
     # A `pending` row in the table fails release_cell_problems; one anywhere else on the page (after the
     # table's end, say) is reported here, so no `pending` row escapes, and main() fails it on every run too.
     in_table = {row.line for row in table_rows(working_file(UPGRADE_PAGE))}
@@ -481,15 +1021,17 @@ def problems(traced: dict[str, str]) -> list[tuple[Row, str]]:
     return found
 
 
+@_scoped()
 def labelled_row_problem(row: Row, traced: dict[str, str]) -> str | None:
     """Why a row labelled with a tagged release is wrong, or None when that release contains it.
 
     The release job's relabel (relabel_upgrade_table_pending.py) asks this of each row it would move into
     the table, and leaves the fragment in place rather than write one this rejects.
     """
+    cache = _current_cache()
     where = f"{UPGRADE_PAGE}:{row.line}"
     if row.change in traced:
-        if git_ok("merge-base", "--is-ancestor", traced[row.change], f"refs/tags/{row.release}"):
+        if _is_ancestor_of_tag(cache, traced[row.change], row.release):
             return None
         return (f"{where}: the row \"{row.change}\" is labelled {row.release}, but {row.release} "
                 f"does not contain {traced[row.change][:12]}, the commit {TRACES_FILE} names for it")
@@ -497,7 +1039,7 @@ def labelled_row_problem(row: Row, traced: dict[str, str]) -> str | None:
     if commit is None:
         return (f"{where}: no commit in this history adds the row \"{row.change}\", so its "
                 f"{row.release} label cannot be checked")
-    if git_ok("merge-base", "--is-ancestor", commit, f"refs/tags/{row.release}"):
+    if _is_ancestor_of_tag(cache, commit, row.release):
         return None
     if any(tagged.change == row.change for tagged in rows(page_at(row.release))):
         return None
@@ -513,14 +1055,27 @@ def labelled_row_problem(row: Row, traced: dict[str, str]) -> str | None:
 def fragment_files(ref: str | None = None) -> dict[str, str]:
     """The entries of FRAGMENT_DIR (path from the top of the repository -> text), in the working tree, or at
     `ref`; {} with no such directory. A directory in it reads as empty text."""
-    if ref is None:
-        folder = Path(git("rev-parse", "--show-toplevel").strip()) / FRAGMENT_DIR
-        if not folder.is_dir():
-            return {}
-        return {f"{FRAGMENT_DIR}/{entry.name}": entry.read_text(encoding="utf-8") if entry.is_file() else ""
-                for entry in sorted(folder.iterdir())}
-    listed = git("ls-tree", "--name-only", ref, "--", f"{FRAGMENT_DIR}/").splitlines()
-    return {path: file_at(ref, path) for path in sorted(listed)}
+    with _run_cache() as cache:
+        if ref in cache.fragment_files:
+            return dict(cache.fragment_files[ref])
+        if ref is None:
+            folder = _repo_root(cache) / FRAGMENT_DIR
+            files: dict[str, str] = {}
+            if folder.is_dir():
+                for entry in sorted(folder.iterdir()):
+                    path = f"{FRAGMENT_DIR}/{entry.name}"
+                    if entry.is_file():
+                        text = entry.read_text(encoding=TEXT_ENCODING)
+                        cache.working_files.setdefault(path, text)
+                        files[path] = text
+                    else:
+                        files[path] = ""
+            cache.fragment_files[None] = files
+            return dict(files)
+        listed = git(GIT_CMD_LS_TREE, GIT_NAME_ONLY_FLAG, ref, GIT_PATH_SEPARATOR, f"{FRAGMENT_DIR}/").splitlines()
+        files = {path: file_at(ref, path) for path in sorted(listed)}
+        cache.fragment_files[ref] = files
+        return dict(files)
 
 
 def fragment_row(release: str, fragment: Fragment) -> str:
@@ -581,45 +1136,65 @@ def fragments(ref: str | None = None) -> tuple[list[Fragment], list[tuple[str, s
     return found, malformed
 
 
-def adding_commit(path: str, ref: str = "HEAD") -> str | None:
+def adding_commit(path: str, ref: str = HEAD_REF) -> str | None:
     """The newest commit in `ref`'s history that added `path`; None when none did.
 
     The newest, not the oldest: the relabel deletes a fragment it moves, so a later change can use the
     same slug again, and the commit that added the earlier file is not this one's. Renames are not
     followed: git guesses them by similarity, and two short fragments look alike, so a new fragment
     added beside a deleted one would take the deleted one's commit."""
-    commits = git("log", "--format=%H", "--diff-filter=A", "--no-renames", ref, "--", path).split()
-    return commits[0] if commits else None
+    with _run_cache() as cache:
+        key = (ref, path)
+        if key not in cache.adding_commits:
+            commits = git(
+                GIT_CMD_LOG, GIT_LIMIT_FLAG, SINGLE_COMMIT_LIMIT, GIT_COMMIT_HASH_FORMAT,
+                GIT_DIFF_FILTER_ADDED, GIT_NO_RENAMES_FLAG, ref, GIT_PATH_SEPARATOR, path,
+            ).split()
+            cache.adding_commits[key] = commits[0] if commits else None
+        return cache.adding_commits[key]
 
 
-def fragment_commit(fragment: Fragment, ref: str = "HEAD") -> str | None:
+def fragment_commit(fragment: Fragment, ref: str = HEAD_REF) -> str | None:
     """The commit a fragment's change shipped in: the commit that added it (adding_commit)."""
     return adding_commit(fragment.path, ref)
 
 
-@cache
 def tag_changes(tag: str) -> frozenset[str]:
     """The change texts a release's own tree holds, its table's rows and its fragments, by text_key()."""
-    return frozenset({text_key(row.change) for row in rows(page_at(tag))}
-                     | {text_key(f.change) for f in fragments(tag)[0]})
+    with _run_cache() as cache:
+        if tag not in cache.tag_changes:
+            cache.tag_changes[tag] = frozenset(
+                {text_key(row.change) for row in rows(page_at(tag))}
+                | {text_key(f.change) for f in fragments(tag)[0]}
+            )
+        return cache.tag_changes[tag]
 
 
-def fragment_release(fragment: Fragment, tags: set[str], ref: str = "HEAD") -> tuple[str, bool] | None:
+def fragment_release(fragment: Fragment, tags: set[str], ref: str = HEAD_REF) -> tuple[str, bool] | None:
     """The first release, in version order, that contains a fragment, and whether by its commit
     (fragment_commit); None while no release does.
 
     A release contains it when its tag contains the fragment's commit, or when its own tree holds the
     change text, as a fragment or a table row (a change cherry-picked to the release branch). The relabel
     (relabel_upgrade_table_pending.py) calls this too, so it moves what this check fails on."""
-    commit = fragment_commit(fragment, ref)
-    for tag in sorted(tags, key=version_key):
-        if commit and git_ok("merge-base", "--is-ancestor", commit, f"refs/tags/{tag}"):
-            return tag, True
-        if text_key(fragment.change) in tag_changes(tag):
-            return tag, False
-    return None
+    with _run_cache() as cache:
+        ordered = sorted(tags, key=version_key)
+        if not ordered:
+            return None
+        commit = fragment_commit(fragment, ref)
+        containing = _tags_containing_set(cache, commit, tags) if commit else frozenset()
+        first_by_commit = next((i for i, tag in enumerate(ordered) if tag in containing), len(ordered))
+        _preload_tag_changes(cache, ordered[:first_by_commit])
+        wanted = text_key(fragment.change)
+        for tag in ordered:
+            if tag in containing:
+                return tag, True
+            if wanted in tag_changes(tag):
+                return tag, False
+        return None
 
 
+@_scoped()
 def fragment_problem(fragment: Fragment, tags: set[str]) -> str | None:
     """Why a fragment must be moved into the table (fragment_release names the release), or None."""
     shipping = fragment_release(fragment, tags)
@@ -633,6 +1208,7 @@ def fragment_problem(fragment: Fragment, tags: set[str]) -> str | None:
             "request is stuck, whoever owns the release workflow re-runs scripts/release/open_upgrade_relabel_pr.sh.")
 
 
+@_scoped()
 def fragment_in_grace(fragment: Fragment, tags: set[str]) -> bool:
     """Whether the first release containing a fragment was tagged under PENDING_GRACE_HOURS ago."""
     shipping = fragment_release(fragment, tags)
@@ -659,6 +1235,7 @@ def duplicate_fragment_problems(found: list[Fragment]) -> list[tuple[tuple[str, 
     return problems_
 
 
+@_scoped(use_ancestry=True)
 def fragment_findings(base: str | None, tags: set[str]) -> tuple[list[str], list[str], list[str]]:
     """The fragment problems that fail this run, those that only warn it, and those a fresh release graces.
 
@@ -690,6 +1267,7 @@ def fragment_findings(base: str | None, tags: set[str]) -> tuple[list[str], list
     return failed, warned, graced
 
 
+@_scoped()
 def removed_fragment_problems(base: str, tags: set[str], traced: dict[str, str],
                               recorded: list[Row] | None = None) -> list[str]:
     """The fragments of the base that a release, or an open release candidate, already contains and whose
@@ -703,6 +1281,7 @@ def removed_fragment_problems(base: str, tags: set[str], traced: dict[str, str],
     base_fragments, _ = fragments(base)
     if not base_fragments:
         return []
+    cache = _current_cache()
     current = page_rows()
     texts = {text_key(fragment.change) for fragment in fragments()[0]} | {text_key(row.change) for row in current}
     recorded = recorded_rewords(base, traced) if recorded is None else recorded
@@ -715,9 +1294,15 @@ def removed_fragment_problems(base: str, tags: set[str], traced: dict[str, str],
         if shipping is None:
             candidates = open_candidates(tags) if candidates is None else candidates
             commit = fragment_commit(fragment, base)
+            containing = (
+                _tags_containing_commit(cache, commit, CANDIDATE_GLOB)
+                if commit and candidates else frozenset()
+            )
+            first_by_commit = next((i for i, tag in enumerate(candidates) if tag in containing), len(candidates))
+            _preload_tag_changes(cache, candidates[:first_by_commit])
+            wanted = text_key(fragment.change)
             candidate = next((tag for tag in candidates
-                              if (commit and git_ok("merge-base", "--is-ancestor", commit, f"refs/tags/{tag}"))
-                              or text_key(fragment.change) in tag_changes(tag)), None)
+                              if tag in containing or wanted in tag_changes(tag)), None)
             if candidate is not None:
                 found.append(f"{fragment.path}: this change removes the fragment \"{fragment.change}\", which the "
                              f"release candidate {candidate} already contains, so its release ships the old text. "
@@ -744,8 +1329,10 @@ def comparison_base() -> str | None:
         return None
     if event in (PULL_REQUEST_EVENT, MERGE_GROUP_EVENT):
         # A pull request runs on its merge commit, whose first parent is the base it merges into.
-        if event == PULL_REQUEST_EVENT and len(git("rev-list", "--parents", "-n", "1", "HEAD").split()) > 2:
-            return git("rev-parse", "HEAD^1").strip()
+        if event == PULL_REQUEST_EVENT:
+            parents = git(GIT_CMD_REV_LIST, GIT_PARENTS_FLAG, GIT_LIMIT_FLAG, SINGLE_COMMIT_LIMIT, HEAD_REF).split()
+            if len(parents) > MERGE_PARENT_COUNT_THRESHOLD:
+                return parents[FIRST_PARENT_INDEX]
         payload = json.loads(Path(os.environ.get(EVENT_PATH_ENV, "")).read_text(encoding="utf-8"))
         if event == MERGE_GROUP_EVENT:
             return payload["merge_group"]["base_sha"]
@@ -756,6 +1343,7 @@ def comparison_base() -> str | None:
     return None
 
 
+@_scoped(use_ancestry=True, fresh=True)
 def main() -> int:
     unusable = clone_problem()
     if unusable:
@@ -769,6 +1357,8 @@ def main() -> int:
     found = problems(traced)
     cells = release_cell_problems()
     base = comparison_base()
+    if base is not None:
+        _preload_base(_current_cache(), base)
     # Rows out of newest-first order fail a push to main and a change that edits the page, and warn on any
     # other: a disorder that reached main some other way doesn't turn every open pull request red.
     order = order_problems(working_file(UPGRADE_PAGE))
