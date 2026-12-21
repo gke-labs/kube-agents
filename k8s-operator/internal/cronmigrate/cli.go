@@ -262,6 +262,10 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 	// or before. An object the API server refuses takes no place, so the
 	// next job gets it.
 	room := controller.MaxUserSchedules - in.LiveUserSchedules
+	// Kept-only records take no place under the cap, but each is an object
+	// made from the agent's own volume, so they have a bound of their own:
+	// past it a job is skipped, and the log says why (#10783).
+	keptRoom := MaxKeptRecords
 	// keep stores o's original record before its schedule is made, so a
 	// schedule never names a record that isn't there, and names it only
 	// once stored. False is a failure to store it: the schedule is not made,
@@ -312,6 +316,11 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			fmt.Fprintf(w, "skipped %s: %q\n", where, CapReason)
 			continue
 		}
+		if !runs && keptRoom <= 0 {
+			res.Skipped++
+			fmt.Fprintf(w, "skipped %s: %q\n", where, KeptCapReason)
+			continue
+		}
 		if o.Original != nil && !keep(&o, where) {
 			continue
 		}
@@ -319,6 +328,8 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		case err == nil:
 			if runs {
 				room--
+			} else {
+				keptRoom--
 			}
 			res.Created++
 			if o.DifferingBuiltin {
@@ -343,6 +354,8 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		case apierrors.IsAlreadyExists(err):
 			if runs {
 				room--
+			} else {
+				keptRoom--
 			}
 			res.Existed++
 			fmt.Fprintf(w, "exists %s from %s (left as it is)\n", o.Schedule.Name, where)
@@ -476,3 +489,13 @@ func keptOnlyCode(s *agentv1alpha1.AgentSchedule) string {
 	}
 	return code
 }
+
+// MaxKeptRecords bounds the kept-only records one run makes, across every
+// profile: each is an AgentSchedule made from the agent's own volume, which
+// the agent can write, so a jobs.json of many small entries must not make
+// objects without limit. Four times the user-schedule cap: well past any
+// real store, small beside the API server's object counts.
+const MaxKeptRecords = 4 * controller.MaxUserSchedules
+
+// KeptCapReason is the skip for a job past MaxKeptRecords.
+var KeptCapReason = fmt.Sprintf("the import keeps at most %d jobs it can't run, and this run has kept that many", MaxKeptRecords)

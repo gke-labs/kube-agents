@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -173,5 +174,29 @@ func TestTheDroppedJobsAreNotKept(t *testing.T) {
 		if o.Schedule != nil || o.Skipped == "" {
 			t.Errorf("%s: %+v, want dropped", name, o)
 		}
+	}
+}
+
+// Kept-only records have a bound of their own (MaxKeptRecords): a jobs.json
+// of many small unrunnable entries makes at most that many objects, and the
+// rest are skipped with the reason. A run again counts the ones already
+// there.
+func TestKeptOnlyRecordsHaveABoundOfTheirOwn(t *testing.T) {
+	var jobs []string
+	for i := 0; i < MaxKeptRecords+5; i++ {
+		jobs = append(jobs, fmt.Sprintf(`"not a job %d"`, i))
+	}
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(jobs...)))
+	cr := &fakeCreator{made: map[string]bool{}}
+	var out bytes.Buffer
+	_, res := Run(context.Background(), dir, inputs(0), "", cr, &out)
+	if res.Created != MaxKeptRecords || res.Skipped != 5 || !strings.Contains(out.String(), KeptCapReason) {
+		t.Fatalf("%+v, want %d kept and 5 skipped for the bound:\n%s", res, MaxKeptRecords, out.String()[:min(len(out.String()), 2000)])
+	}
+	var again bytes.Buffer
+	_, res = Run(context.Background(), dir, inputs(0), "", cr, &again)
+	if res.Created != 0 || res.Existed != MaxKeptRecords || res.Skipped != 5 {
+		t.Fatalf("a run again: %+v, want the kept ones there and the rest still skipped", res)
 	}
 }
