@@ -204,10 +204,12 @@ a change to one of those three jobs goes into its copy in the same pull request.
 its job and its row in that test; when the last one goes, delete the workflow, the test, its name in
 `WATCHED_WORKFLOWS` (`scripts/notify_flaky_check.py`) and in `_POOL_COPY_WORKFLOWS`
 (`tests/test_gosec_in_module_checks.py`).
-`bench-tests-pool.yml` is the same for `bench-tests` in `python-tests.yml`, held by `tests/test_bench_tests_pool_copy.py`; its header says what to delete.
-`bus-nats-server-versions-pool.yml` holds copies of both jobs of `bus-nats-server-versions.yml`, and
-`tests/test_bus_nats_server_versions_pool_copy.py` holds them to the hosted jobs and names each
-difference: no `sudo`, no cache save.
+Three more workflows hold copies in the same way, each with its own test in `tests/` and a header
+that names its differences and what to delete: `bench-tests-pool.yml` (`bench-tests` of
+`python-tests.yml`), `bus-nats-server-versions-pool.yml` (both jobs of
+`bus-nats-server-versions.yml`, with no `sudo` and no cache save) and `codeql-pool.yml` (the Go and
+Python legs of `codeql.yml`, with `upload: never` and no `security-events` permission, so code
+scanning keeps one analysis for each commit).
 To take any other job off the pool, set its `runs-on` back to
 `ubuntu-latest`; nothing else names the pool.
 
