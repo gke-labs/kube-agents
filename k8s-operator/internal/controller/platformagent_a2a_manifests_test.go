@@ -61,6 +61,13 @@ import (
 	"k8s.io/client-go/tools/record"
 )
 
+const (
+	// JetStream dispatches RePublish asynchronously after the source publish
+	// ack; poll TASKS stream info with this cadence and ceiling.
+	a2aRePublishPollInterval = 20 * time.Millisecond
+	a2aRePublishPollTimeout  = 5 * time.Second
+)
+
 func a2aTestAgent() *agentv1alpha1.PlatformAgent {
 	return &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
@@ -3392,11 +3399,39 @@ func TestProvisionCannotUpdateTopicsStateOnARealServer(t *testing.T) {
 	if _, err := provisionJS.Publish(ctx, a2aSharedBlueprintSubject, []byte("via-republish")); err != nil {
 		t.Fatalf("publishing starter topic %s as provision: %v", a2aSharedBlueprintSubject, err)
 	}
-	tasksAfter, err := provisionJS.Stream(ctx, a2aTasksStream)
-	if err != nil {
-		t.Fatalf("reading %s info as provision: %v", a2aTasksStream, err)
+	var (
+		gotMsgs uint64
+		lastErr error
+	)
+	deadline := time.Now().Add(a2aRePublishPollTimeout)
+	ticker := time.NewTicker(a2aRePublishPollInterval)
+	defer ticker.Stop()
+poll:
+	for {
+		var tasksAfter jetstream.Stream
+		tasksAfter, lastErr = provisionJS.Stream(ctx, a2aTasksStream)
+		if lastErr == nil {
+			gotMsgs = tasksAfter.CachedInfo().State.Msgs
+			if gotMsgs >= 1 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break poll
+		case <-ticker.C:
+		}
 	}
-	if gotMsgs := tasksAfter.CachedInfo().State.Msgs; gotMsgs != 1 {
+	if lastErr != nil {
+		t.Fatalf("reading %s info as provision: %v", a2aTasksStream, lastErr)
+	}
+	if gotMsgs != 1 {
 		t.Errorf("%s message count after TOPICS-STATE RePublish = %d, want 1", a2aTasksStream, gotMsgs)
 	}
 }
@@ -3901,6 +3936,9 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"$KV.SCHEDULE_PROPOSALS.>",
 		// An event trigger's finished runs.
 		"$KV.EVENT_REPORTS.>",
+		// A schedule's and an event trigger's finished runs' steps.
+		"$KV.SCHEDULED_RUN_STEPS.>",
+		"$KV.EVENT_RUN_STEPS.>",
 		// Per-user and shared conversational memory notes.
 		"$KV.user-memory.>",
 		"chat.console.*.out",
@@ -4090,6 +4128,12 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aEventReportsBucket + ".>":      true,
 		"$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aEventReportsBucket + ".>": true,
 		"$JS.API.CONSUMER.DELETE." + a2aKVStreamPrefix + a2aEventReportsBucket + ".*": true,
+		// A schedule's and an event trigger's finished runs' steps: bind
+		// and read one record by key, no consumer.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket:       true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket + ".>": true,
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aEventRunStepsBucket:           true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aEventRunStepsBucket + ".>":     true,
 		// Per-user and shared conversational memory notes: bind and read by key.
 		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aUserMemoryBucket:       true,
 		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aUserMemoryBucket + ".>": true,
@@ -4227,7 +4271,7 @@ func TestGatewayGrantNamesTheBucketItsDataPlaneWritesTo(t *testing.T) {
 	grants := a2aGrantSubjects(t, conf, "gateway", "publish")
 
 	known := []string{a2aTasksStream}
-	for _, bucket := range []string{a2aSessionStateBucket, a2aFeedbackBucket, a2aPeopleBucket, a2aScheduledReportsBucket, a2aScheduleThreadsBucket, a2aNotifyThreadsBucket, a2aScheduleProposalsBucket, a2aEventReportsBucket, a2aUserMemoryBucket} {
+	for _, bucket := range []string{a2aSessionStateBucket, a2aFeedbackBucket, a2aPeopleBucket, a2aScheduledReportsBucket, a2aScheduleThreadsBucket, a2aNotifyThreadsBucket, a2aScheduleProposalsBucket, a2aEventReportsBucket, a2aScheduledRunStepsBucket, a2aEventRunStepsBucket, a2aUserMemoryBucket} {
 		dataPlane := "$KV." + bucket + ".>"
 		if !slices.Contains(grants, dataPlane) {
 			t.Errorf("the gateway's publish list has no %q; its JetStream grants name bucket %q, so the two no longer describe one bucket",
@@ -4749,6 +4793,10 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 				a2aKVStreamPrefix + a2aScheduleProposalsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// An event trigger's finished runs: the same five.
 				a2aKVStreamPrefix + a2aEventReportsBucket: {"KV", "STREAM.INFO", "DIRECT.GET", "CONSUMER.CREATE", "CONSUMER.DELETE"},
+				// A schedule's and an event trigger's finished runs'
+				// steps: bind, read by key and write, the same three.
+				a2aKVStreamPrefix + a2aScheduledRunStepsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
+				a2aKVStreamPrefix + a2aEventRunStepsBucket:     {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// Per-user and shared conversational memory notes: bind, direct get, and writes.
 				a2aKVStreamPrefix + a2aUserMemoryBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// Minting, and only minting. The grant is

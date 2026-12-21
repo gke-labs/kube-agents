@@ -17,9 +17,27 @@ _HERE = pathlib.Path(__file__).resolve().parent
 _REPO_ROOT = _HERE.parent
 _CHART = _REPO_ROOT / "charts" / "kube-agents"
 _ENTRYPOINT = _REPO_ROOT / "deploy" / "shared" / "docker-entrypoint.sh"
+_PROJECT_PLANNER_PERSONA = (
+    _REPO_ROOT / "agents" / "project-planner" / "persona" / "persona.yaml"
+)
+_A2A_PAYLOAD_GO = _REPO_ROOT / "a2a" / "lib" / "payload.go"
+_DELEGATE_TARGET_DESCRIPTION_MAX_RE = re.compile(
+    r"^\s*DelegateTargetDescriptionMax\s*=\s*(\d+)\b",
+    re.MULTILINE,
+)
 
 sys.path.insert(0, str(_HERE))
 from _lift_shell import lift_constant, lift_function  # noqa: E402
+
+
+def _delegate_target_description_max() -> int:
+    text = _A2A_PAYLOAD_GO.read_text(encoding="utf-8")
+    match = _DELEGATE_TARGET_DESCRIPTION_MAX_RE.search(text)
+    if match is None:
+        raise AssertionError(
+            f"DelegateTargetDescriptionMax not found in {_A2A_PAYLOAD_GO}"
+        )
+    return int(match.group(1))
 
 
 class EntrypointOptionalProfilesTest(unittest.TestCase):
@@ -948,8 +966,8 @@ class HelmHelpersClusterProfileReuseValuesTest(unittest.TestCase):
 
 
 class HelmProjectPlannerProfileTest(unittest.TestCase):
-    """The project planner's AgentProfile (#8279): read-only answers about the
-    install's own history, with repository reads and no cluster."""
+    """The project planner's AgentProfile (#8279): read-only repository and
+    reviewed decision/lesson history, with repository reads and no cluster."""
 
     def _render(self, *extra: str) -> subprocess.CompletedProcess:
         cmd = ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS, *extra]
@@ -1009,6 +1027,29 @@ class HelmProjectPlannerProfileTest(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn('the name "project-planner" is reserved', proc.stderr)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_description_fits_delegate_target_cap_and_matches_persona(self):
+        persona = yaml.safe_load(_PROJECT_PLANNER_PERSONA.read_text(encoding="utf-8"))
+        values = yaml.safe_load((_CHART / "values.yaml").read_text(encoding="utf-8"))
+        rendered = self._profile(
+            self._render("--set", "profiles.projectPlanner.enabled=true").stdout
+        )["spec"]["description"]
+
+        persona_desc = " ".join(persona["description"].split())
+        values_desc = " ".join(values["profiles"]["projectPlanner"]["description"].split())
+        rendered_desc = " ".join(rendered.split())
+
+        max_bytes = _delegate_target_description_max()
+        self.assertEqual(values_desc, persona_desc)
+        self.assertEqual(rendered_desc, persona_desc)
+        self.assertLessEqual(
+            len(rendered_desc.encode("utf-8")),
+            max_bytes,
+            f"project-planner description exceeds {max_bytes} bytes: {rendered_desc!r}",
+        )
+        for required in ("managed repositories'", "alert history", "onboarding", "fleet-audit reports"):
+            self.assertIn(required, rendered_desc)
 
 
 class HelmProjectPlannerProfileReuseValuesTest(unittest.TestCase):

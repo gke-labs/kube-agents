@@ -111,10 +111,15 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
         shipped = {DEST + Path(s).name: REPO_ROOT / s for s in SOURCES}
         for e in entries:
             with self.subTest(script=e["script"]):
-                self.assertEqual(sorted(e), ["flag", "prefix", "script"])
+                # `args`, optional, pins the arguments after the script (the
+                # worker anchors it); an entry with one still names its flag.
+                self.assertIn(sorted(e), (["flag", "prefix", "script"], ["args", "flag", "prefix", "script"]))
+                if "args" in e:
+                    re.compile(e["args"])
+                    self.assertIn(e["flag"], e["args"].split())
                 self.assertIn(e["script"], shipped, "an entry names a script the image doesn't ship")
                 code = shipped[e["script"]].read_text()
-                self.assertIn(f'add_argument("{e["flag"]}"', code)
+                self.assertRegex(code, r'add_argument\(\s*' + re.escape(json.dumps(e["flag"])))
                 self.assertRegex(code, r'(?m)^[A-Z_]+_PREFIX = ' + re.escape(json.dumps(e["prefix"])) + "$")
 
     def test_the_scripts_are_under_the_helper_script_root(self):
