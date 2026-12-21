@@ -10163,7 +10163,10 @@ class TestReadOnlyActivityFeed(unittest.TestCase):
             session_kv_server.init_db()
             session_kv_server.init_db()
         with sqlite3.connect(legacy_db) as conn:
-            self.assertEqual(conn.execute("SELECT url, changed_paths FROM post_merge_records").fetchall(), [("u", None)])
+            self.assertEqual(
+                conn.execute("SELECT url, changed_paths, budget FROM post_merge_records").fetchall(),
+                [("u", None, None)],
+            )
 
     def test_init_db_adds_session_id_column_idempotently_to_legacy_ledger(self):
         import sqlite3
@@ -17073,6 +17076,7 @@ class TestProposalOrigin(unittest.TestCase):
             "cluster": "spoofed-cluster",
             "namespace": "spoofed-ns",
             "object": "Deployment/spoofed",
+            "budget": "spoofed-pdb",
             "environment": "dev",
             "risk_level": "low",
             "reason_codes": '["SPOOFED"]',
@@ -17089,9 +17093,31 @@ class TestProposalOrigin(unittest.TestCase):
         self.assertEqual(row["cluster"], "")
         self.assertEqual(row["namespace"], "")
         self.assertEqual(row["object"], "")
+        self.assertEqual(row["budget"], "")
         self.assertIsNone(row["environment"])
         self.assertIsNone(row["risk_level"])
         self.assertIsNone(row["reason_codes"])
+
+    def test_post_merge_record_stores_budget_for_recipe_fix(self):
+        import sqlite3
+
+        url = "https://github.com/example/fleet/pull/778"
+        body = {
+            "url": url,
+            "finding_id": "no-pdb.p/l/c.shop.Deployment/checkout",
+            "cluster": "p/l/c",
+            "namespace": "shop",
+            "object": "Deployment/checkout",
+            "budget": "checkout-pdb",
+            "origin": "audit",
+        }
+        res = self.client.post("/v1/post-merge/records", json=body)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json(), {"recorded": True})
+        with sqlite3.connect(temp_db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            row = dict(conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,)).fetchone())
+        self.assertEqual(row["budget"], "checkout-pdb")
 
     def test_proposals_opened_counts_zero_fill_every_origin(self):
         for n, (origin, platform) in enumerate((("chat", "slack"), ("chat", "slack"), ("chat", "googlechat"), ("drift", ""))):
