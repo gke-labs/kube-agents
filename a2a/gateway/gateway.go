@@ -595,8 +595,8 @@ type Gateway struct {
 	// consoleReplies takes an admitted console turn's reply subject
 	// (SetConsoleReplySink); nil sends console output to .out alone.
 	consoleReplies ConsoleReplySink
-	log             *slog.Logger
-	spawner         spawner // nil until SpawnSessions arms (W4)
+	log            *slog.Logger
+	spawner        spawner // nil until SpawnSessions arms (W4)
 	// usage reads what "/feedback summary" prints (feedback_summary.go);
 	// nil where the gateway has no cluster credentials, and the command then
 	// answers that the summary is unavailable.

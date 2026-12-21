@@ -41,7 +41,6 @@ func consoleMemberUsable(user string) bool {
 	return user != ""
 }
 
-
 // ValidateTierMembership checks spec.tiers.membership at admission (#3659):
 //   - a member's tier mustn't be unattended, the built-in or a Tier of that
 //     mode: an unattended tier runs Jobs nobody steers, and a person's task
