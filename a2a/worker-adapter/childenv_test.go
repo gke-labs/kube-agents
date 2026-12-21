@@ -232,10 +232,24 @@ var toolChildWithheldOnPurpose = map[string]string{
 	// Platform Agent, outside this image.
 	"KA_PARAM_MANAGEMENT_PROJECT": "a script-mode parameter (script.go's scriptParamPrefix), which script mode hands sa_role_watch.py itself; the script is not run as a tool child",
 	"KA_PARAM_NAMESPACE":          "a script-mode parameter (script.go's scriptParamPrefix), which script mode hands sa_role_watch.py itself; the script is not run as a tool child",
-	"KA_PARAM_DRY_RUN":            "a script-mode parameter (script.go's scriptParamPrefix), which script mode hands sa_role_watch.py itself; the script is not run as a tool child",
+	"KA_PARAM_DRY_RUN":            "a script-mode parameter (script.go's scriptParamPrefix), which script mode hands the script itself (sa_role_watch.py, the findings nudge); a script is not run as a tool child",
 	"SA_ROLE_WATCH_STATE":         "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
 	"SA_ROLE_WATCH_PROJECT":       "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
 	"GCP_PROJECT_ID":              "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
+	// The findings nudge and the modules it imports (scripts/findings-nudge,
+	// #5622): run as a profile's script task, which gets the script runner's
+	// own environment, never a tool child's.
+	"SESSION_KV_ENDPOINT":      "the findings nudge's queue endpoint on the platform agent; a profile pod is given no Session KV address",
+	"SESSION_KV_API_KEY":       "the findings nudge's queue key on the platform agent; a profile pod is given no Session KV key",
+	"SESSION_KV_DB_PATH":       "chat_notify.py's Session KV database on the platform agent, imported by the findings nudge; a profile pod has none",
+	"FINDINGS_NUDGE_HOME":      "the findings nudge's state-home override on the platform agent; a profile run keeps no state file there",
+	"A2A_NOTIFY_PLATFORM":      "chat_notify.py's home-channel routing on the platform agent, imported by the findings nudge; a profile pod posts no home message",
+	"A2A_NOTIFY_CONVERSATIONS": "chat_notify.py's home-channel routing on the platform agent, imported by the findings nudge; a profile pod posts no home message",
+	"NATS_URL":                 "chat_notify.py's bus connection on the platform agent, imported by the findings nudge; a tool child gets no bus credential",
+	"NATS_USER":                "chat_notify.py's bus identity on the platform agent, imported by the findings nudge; a tool child gets no bus credential",
+	"A2A_BUS_USER":             "chat_notify.py's bus identity on the platform agent, imported by the findings nudge; a tool child gets no bus credential",
+	"NATS_CA_FILE":             "chat_notify.py's bus CA on the platform agent, imported by the findings nudge; a tool child gets no bus credential",
+	"KAGE_SLACK_UX":            "the platform agent's Slack presentation switch, read by slack_presenter.py where the findings nudge imports it; unset means on",
 }
 
 var (
