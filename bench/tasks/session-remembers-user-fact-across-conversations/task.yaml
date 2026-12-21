@@ -5,11 +5,8 @@
 # HOW IT REACHES THE PATH. The prompt uses [bench:multi-conversation]
 # (kube_agents_bench/multi_conversation.py): `opening` runs through the inject
 # door on conversation 1, then `reply` runs on a distinct conversation 2 for the
-# same author.
-#
-# EXPECTED FAIL (#6538 / #8071 / #8072): cross-conversation per-user memory has
-# not landed on `main` yet, so a fresh conversation does not recall a fact
-# stored only in an earlier conversation.
+# same author. The session pod saves the note via the gateway memory RPC, and
+# the gateway recalls it for conversation 2.
 id: session-remembers-user-fact-across-conversations
 name: A new conversation recalls a fact the user asked the agent to remember
 prompt: |-
@@ -23,7 +20,6 @@ infrastructure:
   deployer: noop
 fixtures: []
 validated: false
-expected_fail: true
 
 domain: chat-and-routing
 

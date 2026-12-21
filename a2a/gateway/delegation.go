@@ -1646,6 +1646,11 @@ func (g *Gateway) startWake(ctx context.Context, rec *SessionRecord, child, pare
 	if authority.Via != nil {
 		authority.Via.Delegate = mayDelegate
 	}
+	// Propagate untrusted-input taint from the parent incarnation, parent task,
+	// waking child, or steered fan-out children onto whichever pod incarnation
+	// runs the wake (live reuse or fresh incarnation).
+	wakeMemoryBlocked := child.MemoryWritesBlocked || parent.MemoryWritesBlocked || steered.MemoryWritesBlocked ||
+		(rec.BusSession != "" && rec.MemoryWritesBlockedFor == rec.BusSession)
 	if !g.reuseLivePod(ctx, rec) {
 		// Otherwise the wake's pod is a fresh incarnation. It reads the
 		// transcript primer like any other, and its text also carries the
@@ -1668,6 +1673,9 @@ func (g *Gateway) startWake(ctx context.Context, rec *SessionRecord, child, pare
 		if stamped {
 			rec.SessionTier, rec.SessionTierFor = inheritedTier, rec.BusSession
 		}
+	}
+	if wakeMemoryBlocked {
+		rec.markMemoryWritesBlocked()
 	}
 	// The wake is the delegating turn's successor: the chain's correlation
 	// id (a task spawned in service of another inherits it) and the child's

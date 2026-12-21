@@ -24,6 +24,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
 	"github.com/gke-labs/kube-agents/a2a/lib/identitytoken"
 	"github.com/gke-labs/kube-agents/a2a/memory"
+	"github.com/gke-labs/kube-agents/a2a/usermemory"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel/trace"
@@ -576,6 +577,16 @@ type Gateway struct {
 	// projectRecallPausedUntil is when the project recall may run again
 	// (UnixNano), after a round trip that timed out or found no curator.
 	projectRecallPausedUntil atomic.Int64
+	// userMemoryStore serves pre-turn conversational memory recall and
+	// attested-pod memory RPCs on human session turns (usermemory_recall.go,
+	// usermemory_rpc.go); nil when A2A_MEMORY_MODE is off or unconfigured.
+	// userMemoryPausedUntil holds the cooldown deadline (UnixNano) after a
+	// store timeout. The duration fields are test hooks; zero uses
+	// userMemoryRecallTimeout / userMemoryRecallCooldown.
+	userMemoryStore          usermemory.Store
+	userMemoryPausedUntil    atomic.Int64
+	userMemoryRecallTimeout  time.Duration
+	userMemoryRecallCooldown time.Duration
 	// schedules is the AgentSchedule watch the schedule check reads
 	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
 	// answers every schedule submission unavailable while the check is on.
@@ -595,8 +606,8 @@ type Gateway struct {
 	// consoleReplies takes an admitted console turn's reply subject
 	// (SetConsoleReplySink); nil sends console output to .out alone.
 	consoleReplies ConsoleReplySink
-	log             *slog.Logger
-	spawner         spawner // nil until SpawnSessions arms (W4)
+	log            *slog.Logger
+	spawner        spawner // nil until SpawnSessions arms (W4)
 	// usage reads what "/feedback summary" prints (feedback_summary.go);
 	// nil where the gateway has no cluster credentials, and the command then
 	// answers that the summary is unavailable.
@@ -1180,6 +1191,11 @@ func New(o Options) (*Gateway, error) {
 	if sink, ok := o.Adapter.(BoardAdmitSink); ok {
 		sink.SetBoardAdmits(func(backend, author string) bool { return g.resolvePrincipal(backend, author) != "" })
 	}
+	// Dev/eval-only inject memory reset route (POST /memory/reset on the
+	// inject door, when armed). Never wired onto customer backends.
+	if sink, ok := o.Adapter.(UserMemoryResetSink); ok {
+		sink.SetUserMemoryResetter(g.resetInjectUserMemory)
+	}
 	g.events = newKeyedQueue(g.relayBatch)
 	if o.Spawner != nil {
 		g.spawner = o.Spawner
@@ -1201,6 +1217,10 @@ func New(o Options) (*Gateway, error) {
 	}
 	if o.Config.SessionClusterView && o.Config.CredentialProxyURL == "" {
 		return nil, fmt.Errorf("A2A_SESSION_CLUSTER_VIEW=true requires A2A_CREDENTIAL_PROXY_URL: a session pod with the view and no broker address would have wrappers that dial nothing")
+	}
+	g.userMemoryStore = newUserMemoryStore(o.Config, o.Client)
+	if o.Config.MemoryMode == MemoryModeHindsight && g.userMemoryStore == nil {
+		log.Warn(userMemoryLogHindsightMissingURL)
 	}
 	g.metrics = o.Metrics
 	if g.metrics == nil {
@@ -1455,6 +1475,9 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	// Session pods' asks for the credential their turn's submission could
 	// not carry (#7878), answered by the elected gateway alone.
 	g.startSessionCredentialAsks(ctx)
+	// Session pods' conversational memory RPC asks (#8073), answered by the
+	// elected gateway alone.
+	g.startUserMemoryAsks(ctx)
 	// The web console's read asks (#9208), behind A2A_CONSOLE_READ.
 	if g.cfg.ConsoleRead {
 		g.startConsoleReads(ctx)
@@ -4676,6 +4699,17 @@ type taskStart struct {
 	// WakeDelegate goes onto a wake's entry (TaskRef.WakeDelegate). Set
 	// only by startWake, from wakeMayDelegate.
 	WakeDelegate bool
+	// MemoryScope is the optional dev/eval-only per-invocation scope from
+	// POST /inject (InboundMessage.MemoryScope), used to isolate eval
+	// repetitions sharing one mapped eval author. Always empty on customer
+	// doors.
+	MemoryScope string
+	// Quoted marks a turn carrying another message quoted by the backend
+	// adapter (InboundMessage.Quoted != ""), and Shortcut marks a message
+	// shortcut ask (InboundMessage.Shortcut), so conversational memory writes
+	// and tools fail closed on untrusted quoted/shortcut text (#8073).
+	Quoted   bool
+	Shortcut bool
 }
 
 // scheduledChild reports whether the task is delegated below a schedule: it
@@ -4736,6 +4770,9 @@ func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		Authority:     authority,
 		// A structured confirm action only: free text never sets it.
 		ChangeRequested: msg.Intent == IntentConfirm,
+		MemoryScope:     msg.MemoryScope,
+		Quoted:          msg.Quoted != "",
+		Shortcut:        msg.Shortcut,
 	})
 	return taskID
 }
@@ -4959,13 +4996,40 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// returns no number): every opening typed turn there carries the newest,
 	// and a click the report of its message.
 	var threadReportRead uint64
+	pushedReportAttached := false
 	if ts.Role == "" {
 		if report, seq, ok := g.relayedReport(rec, ts.ReplyTo, ts.Click, ts.Clicked); ok {
+			pushedReportAttached = true
 			if part, err := lib.PushedReportPart(report); err != nil {
 				g.log.Warn("pushed report not attached; the turn runs without it", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 			} else {
 				extra = append(extra, part)
 				threadReportRead = seq
+			}
+		}
+	}
+	// Untrusted-input memory gate (#8073): turns carrying a pushed report, a
+	// quoted alert/message, or a shortcut ask — or continuing/rehydrating an
+	// incarnation tainted by one — block conversational memory RPCs and omit
+	// userMemoryEnabled so untrusted text cannot steer memory ops.
+	quotedAlert := ts.Quoted || ts.Shortcut || strings.Contains(ts.Text, shortcutAskRule)
+	memoryWritesBlocked := pushedReportAttached || quotedAlert || (ownSession && incarnationMemoryWritesBlocked(rec))
+	writePermitTurn := turnHasWritePermit(ts)
+	// A human turn on the conversation's own session pod carries the
+	// userMemoryEnabled capability marker and the gateway-classified
+	// conversational memory notes permitted for its scope (usermemory_recall.go).
+	// Wakes, delegated children, profile tasks, and A2A_MEMORY_MODE=off carry
+	// neither; store timeouts or errors fail open on recall. Write-permit /
+	// confirmed-change turns skip pre-turn recall and omit memory tools (#6526 Q17).
+	if ownSession && ts.Route == nil && ts.Role == "" {
+		if !memoryWritesBlocked && !writePermitTurn {
+			if part, ok := g.userMemoryEnabledPart(rec, ts, ownSession); ok {
+				extra = append(extra, part)
+			}
+		}
+		if !writePermitTurn {
+			if part, ok := g.userMemoryRecallPart(ctx, rec, ts, ownSession, taskID, correlationID); ok {
+				extra = append(extra, part)
 			}
 		}
 	}
@@ -5043,6 +5107,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			Ask: truncateRunes(ts.Text, askCap), SubmittedAt: time.Now(), Capability: capRef, LineNote: ts.LineNote}
 	}
 	requester := ts.Requester
+	ownHumanTurn := ownSession && ts.Route == nil && ts.Role == ""
+	injectEvalAttr := ownHumanTurn && g.injectEvalMemoryAllowed(ts)
+	var injectMemPrincipal string
+	if injectEvalAttr && ts.MemoryScope != "" {
+		injectMemPrincipal = g.userMemoryPrincipalFor(ts.Authority.Requester.Principal, ts.Principal, ts.MemoryScope, true)
+	}
 	ref := TaskRef{
 		ID: taskID, Addressee: addressee, CorrelationID: correlationID, Capability: capRef,
 		Requester:    &requester,
@@ -5063,8 +5133,11 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
 		// The credential the submission carries, whose end the turn's
 		// terminal publishes (publishSessionTurnEnd).
-		SessionCredential:    sessionCredential,
-		SessionCredentialDue: credentialDue,
+		SessionCredential:     sessionCredential,
+		SessionCredentialDue:  credentialDue,
+		InjectEvalAttributed:  injectEvalAttr,
+		InjectMemoryPrincipal: injectMemPrincipal,
+		MemoryWritesBlocked:   memoryWritesBlocked,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
@@ -5119,9 +5192,13 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		}
 	}
 	// Text published to the conversation's own incarnation joins its author
-	// set; a child to platform does not reach the incarnation.
+	// set; a child to platform does not reach the incarnation. An untrusted
+	// turn also taints this incarnation so reused turns stay memory-blocked.
 	if ownSession {
 		rec.addTurnToSession(requester, ref.SteerAuthors, ref.SteerAuthorsOverflow)
+		if memoryWritesBlocked {
+			rec.markMemoryWritesBlocked()
+		}
 	}
 	rec.LastTaskActivity = time.Now().UTC()
 	held := sessionCredentialsHeld(rec)
@@ -5425,6 +5502,22 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	rec.SteeredSession = rec.BusSession
 	if rec.AddressedToOwnSession() {
 		rec.addSessionAuthor(author)
+	}
+	// Untrusted (quoted/shortcut) steers block conversational memory RPCs on
+	// the running task and for the rest of this conversation's pod incarnation
+	// before publishing the steer (#8073) — including steers on a delegated
+	// child, whose output wakes back into the session pod.
+	steerUntrusted := msg.Quoted != "" || msg.Shortcut || strings.Contains(agentText(msg), shortcutAskRule)
+	if steerUntrusted {
+		for i := range rec.Tasks {
+			if rec.Tasks[i].ID == active.TaskID {
+				rec.Tasks[i].MemoryWritesBlocked = true
+				break
+			}
+		}
+		if rec.BusSession != "" {
+			rec.markMemoryWritesBlocked()
+		}
 	}
 	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("steer author record write failed; steer not sent", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "conversation", rec.Key, "err", err)

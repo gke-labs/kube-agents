@@ -77,6 +77,8 @@ func setBaseEnv(t *testing.T) {
 	t.Setenv("A2A_CONSOLE_DOOR", "")
 	t.Setenv(EnvMintRunClaims, "")
 	t.Setenv(envSessionRuntimeClass, "")
+	t.Setenv(envMemoryMode, "")
+	t.Setenv(envHindsightAPIURL, "")
 }
 
 // TestFromEnvSaltPrecedence: the salt is SESSION_KV_SALT, the one the
@@ -1564,4 +1566,67 @@ func TestFromEnvReadsSessionRuntimeClass(t *testing.T) {
 	if cfg.SessionRuntimeClass != gvisorRuntimeClass {
 		t.Fatalf("trimmed %s gave %q, want %q", envSessionRuntimeClass, cfg.SessionRuntimeClass, gvisorRuntimeClass)
 	}
+}
+
+func TestFromEnvMemoryMode(t *testing.T) {
+	setBaseEnv(t)
+
+	cfg, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MemoryMode != MemoryModeOff {
+		t.Fatalf("unset %s gave %q, want %q", envMemoryMode, cfg.MemoryMode, MemoryModeOff)
+	}
+	if cfg.HindsightAPIURL != "" {
+		t.Fatalf("unset %s gave %q, want empty", envHindsightAPIURL, cfg.HindsightAPIURL)
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"   ", MemoryModeOff},
+		{"off", MemoryModeOff},
+		{"OFF", MemoryModeOff},
+		{"file", MemoryModeFile},
+		{" File \n", MemoryModeFile},
+		{"hindsight", MemoryModeHindsight},
+		{" HINDSIGHT ", MemoryModeHindsight},
+	} {
+		t.Run("valid/"+tc.raw, func(t *testing.T) {
+			setBaseEnv(t)
+			t.Setenv(envMemoryMode, tc.raw)
+			got, err := FromEnv()
+			if err != nil {
+				t.Fatalf("FromEnv(%q): %v", tc.raw, err)
+			}
+			if got.MemoryMode != tc.want {
+				t.Fatalf("MemoryMode = %q, want %q", got.MemoryMode, tc.want)
+			}
+		})
+	}
+
+	for _, bad := range []string{"multiuser_memory", "none", "sqlite", "true"} {
+		t.Run("invalid/"+bad, func(t *testing.T) {
+			setBaseEnv(t)
+			t.Setenv(envMemoryMode, bad)
+			if _, err := FromEnv(); err == nil {
+				t.Fatalf("FromEnv accepted invalid %s=%q", envMemoryMode, bad)
+			}
+		})
+	}
+
+	t.Run("hindsight url trimmed", func(t *testing.T) {
+		setBaseEnv(t)
+		t.Setenv(envMemoryMode, MemoryModeHindsight)
+		t.Setenv(envHindsightAPIURL, "  http://hindsight-api.ns.svc.cluster.local:8888 \n")
+		got, err := FromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "http://hindsight-api.ns.svc.cluster.local:8888"; got.HindsightAPIURL != want {
+			t.Fatalf("HindsightAPIURL = %q, want %q", got.HindsightAPIURL, want)
+		}
+	})
 }

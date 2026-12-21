@@ -290,6 +290,15 @@ Only a Hindsight-backed provider reaches the specialist profiles, because only t
 read-only and scoped by tag. Under any other value the specialists get no provider at all and the
 Planning Agent keeps the store to itself.
 
+On session-routed conversations, `provider` also sets the A2A gateway's `A2A_MEMORY_MODE`.
+`multiuser_memory` (the default) maps to `file`, backed by the gateway's `user-memory` NATS KV bucket.
+A Hindsight-backed provider maps to `hindsight`, backed by the `kube-agents-memory` bank, and `none` maps to `off`.
+
+In both active modes, the gateway mediates every read and write.
+It frames recalled notes ahead of each human turn and serves narrow memory tool RPCs from the session pod.
+Session pods hold no store credentials.
+Personal notes stay limited to attributed direct messages, and shared team notes are read-only from session turns.
+
 `memoryEnabled` and `userProfileEnabled` are a **different** mechanism — Hermes' built-in
 `MEMORY.md` / `USER.md` files, which have no per-user scoping. Both providers above replace that
 store rather than supplement it, so both run with `memoryEnabled: false`.

@@ -204,6 +204,12 @@ type SessionRecord struct {
 	SessionAuthorsFor     string          `json:"sessionAuthorsFor,omitempty"`
 	SessionAuthorsUnknown bool            `json:"sessionAuthorsUnknown,omitempty"`
 	SessionAuthorsSince   time.Time       `json:"sessionAuthorsSince,omitzero"`
+	// MemoryWritesBlockedFor names the BusSession incarnation whose pod
+	// carries untrusted input (a pushed report, quoted message/alert, shortcut
+	// ask, untrusted steer, or rehydrated primer replaying one), blocking
+	// conversational memory tools and RPCs for the rest of that incarnation
+	// until /new starts a fresh conversation.
+	MemoryWritesBlockedFor string `json:"memoryWritesBlockedFor,omitempty"`
 	// SessionTier is what the incarnation named by SessionTierFor holds
 	// working state from, stamped while the tier-identity switch is on
 	// (Config.TierIdentity, #9693): a person's turn stamps its tier, or
@@ -442,6 +448,39 @@ func (rec *SessionRecord) seedSessionAuthors(authors []TaskRequester, unknown bo
 	}
 }
 
+// markMemoryWritesBlocked marks the current BusSession incarnation as carrying
+// untrusted input so conversational memory tools and RPCs stay blocked on later
+// turns of this pod incarnation.
+func (rec *SessionRecord) markMemoryWritesBlocked() {
+	if rec == nil || rec.BusSession == "" {
+		return
+	}
+	rec.MemoryWritesBlockedFor = rec.BusSession
+}
+
+// incarnationMemoryWritesBlocked reports whether the current session pod
+// incarnation carries untrusted input: either already marked for this
+// BusSession (reused pod after an untrusted turn/steer, or rehydrated pod whose
+// primer replayed one), or — before a cold spawn builds its primer
+// (rec.PodName == "") — when any rehydration-eligible prior task in rec.Tasks
+// (non-nil Requester, matching buildRehydrationPrimer) had MemoryWritesBlocked.
+func incarnationMemoryWritesBlocked(rec *SessionRecord) bool {
+	if rec == nil || rec.BusSession == "" {
+		return false
+	}
+	if rec.MemoryWritesBlockedFor == rec.BusSession {
+		return true
+	}
+	if rec.PodName == "" {
+		for _, ref := range rec.Tasks {
+			if ref.Requester != nil && ref.MemoryWritesBlocked {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // TaskRequester is the turn's requester as the target's allowlist is checked
 // against it when this turn asks the gateway to mint a child task: the
 // backend it came in on and its Subject, the author id normalized for that
@@ -582,6 +621,20 @@ type TaskRef struct {
 	// older gateway drops it when it rewrites the record, and the pod's ask
 	// is then refused: the turn runs without a credential, as before.
 	SessionCredentialDue bool `json:"sessionCredentialDue,omitempty"`
+	// InjectEvalAttributed marks a human session turn admitted through an
+	// armed eval-only inject door with a verified eval: principal from
+	// A2A_INJECT_PRINCIPAL_MAP so in-turn user-memory RPCs classify its scope
+	// identically to pre-turn recall without storing plaintext principals.
+	InjectEvalAttributed bool `json:"injectEvalAttributed,omitempty"`
+	// InjectMemoryPrincipal, when set beside InjectEvalAttributed, holds the
+	// HMAC'd scoped eval principal (g.ps.Hash(rawPrincipal + ":" + memoryScope))
+	// so in-turn RPCs hit the same isolated user-memory bucket as pre-turn recall.
+	InjectMemoryPrincipal string `json:"injectMemoryPrincipal,omitempty"`
+	// MemoryWritesBlocked marks a turn carrying a pushed report, a quoted
+	// message/alert, or a shortcut ask (or steered by one) (#8073):
+	// conversational memory RPCs are refused and userMemoryEnabled is omitted
+	// so untrusted text cannot steer memory ops.
+	MemoryWritesBlocked bool `json:"memoryWritesBlocked,omitempty"`
 	// InteractiveBelow marks a task minted below a turn whose grant carries
 	// the interactive claim, and InteractiveOwner is that turn's requester:
 	// the one person who may steer it (steerTask). Both are copied down the

@@ -280,6 +280,7 @@ func (g *Gateway) wakeBatch(ctx context.Context, rec *SessionRecord, parent, las
 	steered.carrySteerAuthors(parentRef)
 	for _, k := range kids {
 		steered.carrySteerAuthors(k)
+		steered.MemoryWritesBlocked = steered.MemoryWritesBlocked || k.MemoryWritesBlocked
 		if k.BatchEnd != nil {
 			unposted = unposted || k.BatchEnd.Unposted
 			cards = cards || k.BatchEnd.Cards

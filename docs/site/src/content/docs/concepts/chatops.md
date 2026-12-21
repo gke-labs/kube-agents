@@ -564,6 +564,8 @@ On Slack, start the message with the bot's mention, `@bot /session`, because Sla
 
 If a task is already running on the `platform` route when you send `/session`, that task finishes there, and the message after it opens the first session pod; `/session <text>` sent then is not run, and the gateway says so. A message that starts with `delegate`, such as `delegate check the node pools`, sends that one task to a fresh session pod and leaves the conversation on the `platform` route.
 
+When [`spec.harness.memory.provider`](/operator/platformagent-crd/#specharnessmemory) is enabled, session turns recall saved notes across conversations. You can ask the agent to remember, list, or forget brief personal preferences. Personal notes are stored and recalled only in attributed direct messages, and shared team notes are read-only from session turns. Running `/new` clears conversation history without erasing saved memories.
+
 ### Answer feedback
 
 On Slack, Google Chat and Microsoft Teams, the final answer to each ask ends with 👍 and 👎 buttons. That is the agent's own answer or, when it hands the work to a card, the card's report rather than its acknowledgement, once per ask however many cards it fanned out to. An ask whose cards were still running when the agent restarted gets none. The exception is a card that posts progress after the restart while the thread's latest question was also handed to cards: its report is rated under that question. In a conversation, plan rows, progress, questions waiting on you and notices have none. A tap from someone the gateway would not answer changes nothing.

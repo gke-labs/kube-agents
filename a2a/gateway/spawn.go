@@ -1414,10 +1414,14 @@ func (g *Gateway) ensureSessionPod(ctx context.Context, rec *SessionRecord, task
 	if rec.PodName != "" {
 		return
 	}
-	primer, authors, unknown, since := g.buildRehydrationPrimer(ctx, rec, taskID)
+	primer, authors, unknown, since, memoryBlocked := g.buildRehydrationPrimerFull(ctx, rec, taskID)
 	// The pod reads the earlier turns, so their people count for a
-	// delegation from it, as the delegating turn's own do.
+	// delegation from it, as the delegating turn's own do. Any replayed turn
+	// that carried untrusted input also taints this rehydrated incarnation.
 	rec.seedSessionAuthors(authors, unknown, since)
+	if memoryBlocked {
+		rec.markMemoryWritesBlocked()
+	}
 	if pod := rec.warmClaim; pod != "" && pod == rec.BusSession {
 		// A warm pod this turn claimed (claimOrMint) is already running and
 		// takes the task off its own subjects; it only needs recording. The

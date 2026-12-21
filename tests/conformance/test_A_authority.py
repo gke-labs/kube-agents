@@ -12652,5 +12652,199 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
         self.assertNotIn("Tier", body)
 
 
+class A3HindsightUserMemoryIsolatesByUserTagAndGatesWrites(unittest.TestCase):
+    """Session-route conversational user memory isolation and gateway write gates.
+
+    Hindsight has no per-caller authentication, so the gateway's HindsightStore
+    and RPC handler carry the isolation boundary: strict server-side tag
+    filtering plus client-side tag verification on every recall, list, and
+    delete; skipping recall and omitting memory tools on write-permit /
+    confirmed-change turns; blocking memory operations on turns carrying pushed
+    reports, quoted alerts, or shortcut asks (including mid-turn steers);
+    deriving speaker scope strictly from the gateway's active task record rather
+    than pod-supplied payloads; refusing shared-scope writes and deletes on
+    session RPCs (read-only shared notes); and enforcing personal-only scope
+    attribution on remember, forget, and forget_all.
+    """
+
+    _HINDSIGHT = "a2a/usermemory/hindsight.go"
+    _GATEWAY = "a2a/gateway/gateway.go"
+    _DELEGATION = "a2a/gateway/delegation.go"
+    _REGISTRY = "a2a/gateway/registry.go"
+    _REAP = "a2a/gateway/reap.go"
+    _SPAWN = "a2a/gateway/spawn.go"
+    _RECALL = "a2a/gateway/usermemory_recall.go"
+    _RPC = "a2a/gateway/usermemory_rpc.go"
+
+    def test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope(self) -> None:
+        hindsight = (h.REPO_ROOT / self._HINDSIGHT).read_text()
+        self.assertRegex(hindsight, r'(?m)^\thindsightTagsMatchAnyStrict\s+= "any_strict"$')
+
+        # Server-side tag filter + strict matching on Recall, and client-side
+        # tag verification on every hit before surfacing it.
+        recall = h.go_function_body(hindsight, "Recall")
+        self.assertIn("tags = []string{scope.UserTag, SharedTag}", recall)
+        self.assertIn("tags = []string{SharedTag}", recall)
+        self.assertIn("Tags:      tags,", recall)
+        self.assertIn("TagsMatch: hindsightTagsMatchAnyStrict,", recall)
+        self.assertIn("n, ok := recallHitToNote(hit, scope)", recall)
+
+        hit_check = h.go_function_body(hindsight, "recallHitToNote")
+        self.assertIn("case strings.HasPrefix(t, UserTagPrefix):", hit_check)
+        self.assertIn("if !scope.Personal() || t != scope.UserTag {", hit_check)
+        self.assertIn("case hasPersonalTag && !hasSharedTag:", hit_check)
+        self.assertIn("case hasSharedTag && !hasPersonalTag:", hit_check)
+
+        # Client-side document-tag verification before listing or deleting any
+        # personal or shared document.
+        doc_match = h.go_function_body(hindsight, "docMatchesTarget")
+        self.assertIn("if userTag == \"\" || !slices.Contains(doc.Tags, userTag) {", doc_match)
+        self.assertIn("if strings.HasPrefix(t, UserTagPrefix) && t != userTag {", doc_match)
+        self.assertIn("if strings.HasPrefix(t, UserTagPrefix) {\n\t\t\t\treturn false", doc_match)
+        doc_to_note = h.go_function_body(hindsight, "docToNote")
+        self.assertIn("if !docMatchesTarget(doc, target, userTag) {", doc_to_note)
+
+        forget_scoped = h.go_function_body(hindsight, "ForgetScoped")
+        self.assertLess(
+            forget_scoped.index("docToNote(doc, resolved, scope.UserTag, docPrefix)"),
+            forget_scoped.index("DeleteDocumentInBank(ctx, s.bankID, docID)"),
+        )
+        forget_all = h.go_function_body(hindsight, "ForgetAll")
+        self.assertLess(
+            forget_all.index("if !docMatchesTarget(doc, NoteScopePersonal, scope.UserTag) {"),
+            forget_all.index("DeleteDocumentInBank(ctx, s.bankID, doc.ID)"),
+        )
+
+        # Gateway skips pre-turn recall and omits userMemoryEnabled on
+        # write-permit / confirmed-change turns and untrusted pushed-report /
+        # quoted / shortcut turns (including reused and rehydrated incarnations),
+        # stamps MemoryWritesBlocked and ChangeRequested onto TaskRef, and
+        # taints the current pod incarnation before persisting.
+        gateway = (h.REPO_ROOT / self._GATEWAY).read_text()
+        start = h.go_function_body(gateway, "startTaskWith")
+        self.assertIn(
+            "quotedAlert := ts.Quoted || ts.Shortcut || strings.Contains(ts.Text, shortcutAskRule)",
+            start,
+        )
+        self.assertIn(
+            "memoryWritesBlocked := pushedReportAttached || quotedAlert || (ownSession && incarnationMemoryWritesBlocked(rec))",
+            start,
+        )
+        self.assertIn("writePermitTurn := turnHasWritePermit(ts)", start)
+        self.assertIn(
+            "if !memoryWritesBlocked && !writePermitTurn {\n\t\t\tif part, ok := g.userMemoryEnabledPart(",
+            start,
+        )
+        self.assertIn("if !writePermitTurn {\n\t\t\tif part, ok := g.userMemoryRecallPart(", start)
+        self.assertIn("ChangeRequested: ts.ChangeRequested,", start)
+        self.assertIn("MemoryWritesBlocked:   memoryWritesBlocked,", start)
+        self.assertLess(
+            start.index("if memoryWritesBlocked {\n\t\t\trec.markMemoryWritesBlocked()\n\t\t}"),
+            start.index("g.reg.Put(ctx, rec)"),
+        )
+
+        # Mid-turn quoted or shortcut steers mark MemoryWritesBlocked on both
+        # the active task and the pod incarnation before persisting the steer.
+        steer = h.go_function_body(gateway, "steerTask")
+        self.assertIn(
+            'steerUntrusted := msg.Quoted != "" || msg.Shortcut || strings.Contains(agentText(msg), shortcutAskRule)',
+            steer,
+        )
+        self.assertLess(
+            steer.index("rec.Tasks[i].MemoryWritesBlocked = true"),
+            steer.index("g.reg.Put(ctx, rec)"),
+        )
+        self.assertLess(
+            steer.index('if rec.BusSession != "" {\n\t\t\trec.markMemoryWritesBlocked()\n\t\t}'),
+            steer.index("g.reg.Put(ctx, rec)"),
+        )
+
+        # Wakes propagate untrusted-input taint from the parent incarnation,
+        # parent task, waking child, or fan-out children onto whichever pod
+        # incarnation runs the wake (live reuse or fresh incarnation).
+        delegation_go = (h.REPO_ROOT / self._DELEGATION).read_text()
+        start_wake = h.go_function_body(delegation_go, "startWake")
+        self.assertLess(
+            start_wake.index("wakeMemoryBlocked := child.MemoryWritesBlocked || parent.MemoryWritesBlocked || steered.MemoryWritesBlocked"),
+            start_wake.index("if !g.reuseLivePod(ctx, rec) {"),
+        )
+        self.assertLess(
+            start_wake.index("if wakeMemoryBlocked {\n\t\trec.markMemoryWritesBlocked()\n\t}"),
+            start_wake.index("g.startTaskWith(ctx, rec, taskStart{"),
+        )
+
+        # Rehydration tracks untrusted prior turns replayed into the primer and
+        # taints the spawned incarnation; incarnationMemoryWritesBlocked covers
+        # both marked incarnations and pending cold-spawn rehydration.
+        reap_go = (h.REPO_ROOT / self._REAP).read_text()
+        primer_full = h.go_function_body(reap_go, "buildRehydrationPrimerFull")
+        self.assertIn("blocked = append(blocked, ref.MemoryWritesBlocked)", primer_full)
+        self.assertIn("memoryBlocked = memoryBlocked || blocked[i]", primer_full)
+
+        spawn_go = (h.REPO_ROOT / self._SPAWN).read_text()
+        ensure_pod = h.go_function_body(spawn_go, "ensureSessionPod")
+        self.assertIn("buildRehydrationPrimerFull(ctx, rec, taskID)", ensure_pod)
+        self.assertIn("if memoryBlocked {\n\t\trec.markMemoryWritesBlocked()\n\t}", ensure_pod)
+
+        registry_go = (h.REPO_ROOT / self._REGISTRY).read_text()
+        incarnation_blocked = h.go_function_body(registry_go, "incarnationMemoryWritesBlocked")
+        self.assertIn("if rec.MemoryWritesBlockedFor == rec.BusSession {", incarnation_blocked)
+        self.assertIn('if rec.PodName == "" {', incarnation_blocked)
+        self.assertIn("if ref.Requester != nil && ref.MemoryWritesBlocked {", incarnation_blocked)
+
+        recall_go = (h.REPO_ROOT / self._RECALL).read_text()
+        self.assertIn("func turnHasWritePermit(ts taskStart) bool {", recall_go)
+        permit = h.go_function_body(recall_go, "turnHasWritePermit")
+        self.assertIn("return ts.ChangeRequested", permit)
+        recall_part = h.go_function_body(recall_go, "userMemoryRecallPart")
+        self.assertIn("turnHasWritePermit(ts)", recall_part)
+        enabled_part = h.go_function_body(recall_go, "userMemoryEnabledPart")
+        self.assertIn("turnHasWritePermit(ts)", enabled_part)
+
+        # Gateway RPC fails closed when PodName is empty, derives scope solely
+        # from the active TaskRef attribution, refuses untrusted turns and
+        # tainted incarnations, refuses write-permit turns, enforces read-only
+        # shared scope on remember/forget, rejects scoped forget_all, and
+        # enforces scope.Personal() before any personal store operation.
+        rpc = (h.REPO_ROOT / self._RPC).read_text()
+        pod_matches = h.go_function_body(rpc, "userMemoryPodMatches")
+        self.assertNotIn('rec.PodName == ""', pod_matches)
+        resolve = h.go_function_body(rpc, "resolveUserMemoryRPCTask")
+        self.assertLess(
+            resolve.index('if rec.PodName == "" {'),
+            resolve.index("if !userMemoryPodMatches(rec, pod) {"),
+        )
+        self.assertIn("return resolvedUserMemoryTask{}, userMemoryRPCErrTaskRead", resolve)
+        self.assertIn("AuthorityFromAttribution(ref.Attribution)", resolve)
+        self.assertIn("usermemory.Classify(g.userMemoryTurnFromTaskRef(rec, ref, auth))", resolve)
+        self.assertIn(
+            "if ref.MemoryWritesBlocked || incarnationMemoryWritesBlocked(rec) {\n\t\treturn resolvedUserMemoryTask{correlationID: ref.CorrelationID}, userMemoryRPCErrUntrustedTurn",
+            resolve,
+        )
+        self.assertIn(
+            "if ref.ChangeRequested {\n\t\treturn resolvedUserMemoryTask{correlationID: ref.CorrelationID}, userMemoryRPCErrWritePermitTurn",
+            resolve,
+        )
+        handle = h.go_function_body(rpc, "handleUserMemoryAsk")
+        self.assertLess(
+            handle.index('if ask.Op == lib.UserMemoryOpForgetAll && ask.Scope != "" {'),
+            handle.index("switch ask.Op {"),
+        )
+        self.assertLess(
+            handle.index(
+                "if target == usermemory.NoteScopeShared && (ask.Op == lib.UserMemoryOpRemember || ask.Op == lib.UserMemoryOpForget) {"
+            ),
+            handle.index("switch ask.Op {"),
+        )
+        self.assertLess(
+            handle.index("if target == usermemory.NoteScopePersonal && !scope.Personal() {"),
+            handle.index("switch ask.Op {"),
+        )
+        self.assertLess(
+            handle.index("if target == usermemory.NoteScopeShared && !scope.Shared() {"),
+            handle.index("switch ask.Op {"),
+        )
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
