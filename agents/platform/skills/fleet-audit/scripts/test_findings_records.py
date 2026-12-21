@@ -11,6 +11,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 
 import audit_report  # noqa: E402
+import gitops_workspace  # noqa: E402
+import no_live_google_auth  # noqa: E402
+import no_live_kubectl  # noqa: E402
 import vcs_client  # noqa: E402
 
 AUDIT = "compliance-audit"
@@ -274,6 +278,58 @@ class RecordsTest(unittest.TestCase):
             rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(self.dir / "f.json"), "--record-file", bad])
             self.assertEqual(rc, 2, bad)
             self.assertIn("--record-file takes PROJECT/LOCATION/CLUSTER=PATH", err)
+
+    def test_a_record_file_pair_takes_a_domain_scoped_project(self):
+        # The seal's allowlisted --cluster takes one, so its pair must too.
+        pairs = audit_report.parse_record_file_pairs(["example.com:acme-prod/us-east1/prod-a=/tmp/x.txt"])
+        self.assertEqual(pairs, [("example.com:acme-prod/us-east1/prod-a", "/tmp/x.txt")])
+        with self.assertRaises(audit_report.ValidationError):
+            audit_report.parse_record_file_pairs([":acme-prod/us-east1/prod-a=/tmp/x.txt"])
+
+    def test_with_nothing_in_scope_assemble_says_the_run_is_a_failure_not_a_document(self):
+        # An empty scope is a failed audit (validate_findings), on main as
+        # here: assemble builds nothing and says how to end the run.
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(self.dir / "f.json")])
+        self.assertEqual(rc, 2)
+        self.assertIn("no cluster in scope", err)
+        self.assertIn("failure, not a clean run", err)
+        self.assertFalse((self.dir / "f.json").exists())
+
+    def test_the_personas_item_route_for_a_direct_submission_yields_a_record_assemble_takes(self):
+        # A request that gives no cluster task's text (a direct submission,
+        # onboarding's first inventory): the persona ends each child's text
+        # with the item route's steps. Those steps, with exactly the keys the
+        # persona names, produce a sealed record, and the cluster is inspected.
+        persona = Path(__file__).resolve().parents[5] / "agents/fleet-audit/persona/instructions.md"
+        steps = persona.read_text(encoding="utf-8")
+        command = re.search(r"`(python3 \S+audit_report\.py record --audit <audit id> --file (\S+))`", steps)
+        self.assertIsNotNone(command, "the persona names no item-route record command")
+        scope_keys = set(re.findall(r'"(\w+)"', re.search(r"`--scope` with `(\{.*?\})`", steps).group(1)))
+        finding_keys = set(re.findall(r'"(\w+)"', re.search(r"`--finding` once per problem with `(\{.*?\})`", steps).group(1)))
+        self.assertEqual(scope_keys, {"name", "project", "location", "checks_run", "check", "command"})
+        # The record names each cluster as delegated, in full.
+        self.assertIn('"name": "<project>/<location>/<cluster>"', steps)
+        self.assertIn('"cluster" (that same <project>/<location>/<cluster>)', steps)
+        rec = self.dir / "direct.json"
+        rc, _, err = self.record(rec, "scope", {"name": "acme-prod/us-east1/prod-a", "project": "acme-prod", "location": "us-east1",
+                                                 "checks_run": [{"check": "privileged-container", "command": "kubectl get pods -A -o json"}]})
+        self.assertEqual(rc, 0, err)
+        item = {"check": "privileged-container", "severity": "major", "title": "Privileged container", "cluster": "acme-prod/us-east1/prod-a",
+                "namespace": "payments", "object": "Pod/api",
+                "evidence": {"command": "kubectl get pods -A -o json", "excerpt": "privileged: true"},
+                "impact": "The container can reach the node."}
+        self.assertEqual(set(item), finding_keys - {"command", "excerpt"})
+        rc, _, err = self.record(rec, "finding", item)
+        self.assertEqual(rc, 0, err)
+        rc, line, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(rec), "--seal"])
+        self.assertEqual(rc, 0, err)
+        saved = self.dir / "direct.txt"
+        saved.write_text(line + "\nChecked the cluster.\n")
+        rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", saved)])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(out.read_text())
+        self.assertEqual(document["scope"]["skipped"], [])
+        self.assertEqual(len(document["findings"]), 1)
 
     def test_a_delegated_cluster_with_no_saved_result_is_skipped(self):
         # A child that never started has no saved file: its pair names the
@@ -807,6 +863,40 @@ class RecordsTest(unittest.TestCase):
             with self.assertRaisesRegex(audit_report.ValidationError, "--assembled"):
                 audit_report._finish(args, AUDIT)
 
+    def test_assemble_fill_and_finish_assembled_run_end_to_end(self):
+        # The persona's route with no collector manifest: children's records,
+        # `assemble`, `fill`, then `finish --assembled --no-collector-manifest`,
+        # run as the script itself in a dry run that reaches no cluster or forge.
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [finding(name, recommendation=False)])
+        rc, out, err = self.assemble([(name, a)])
+        self.assertEqual(rc, 0, err)
+        fid = audit_report._shorten_id(audit_report.derive_finding_id(json.loads(out.read_text())["findings"][0]))
+        self.assertEqual(self.fill(out, fid)[0], 0)
+        state_dir = self.dir / "state"
+        state_dir.mkdir()
+        # The guards reach the child only through the environment install()
+        # writes (a stand-in kubectl first on PATH, KUBECONFIG, credentials),
+        # so the child's env is built after it.
+        guards = [no_live_kubectl.install(), no_live_google_auth.install()]
+        try:
+            env = {**os.environ, "CREDENTIAL_PROXY_URL": "", "FLEET_AUDIT_REPORT_STORE": "",
+                   no_live_kubectl.STATE_PATH_ENV: str(state_dir / gitops_workspace.MANAGED_REPOS_KEY),
+                   "FLEET_AUDIT_SCRATCH_DIR": str(self.dir / "scratch"), "FLEET_AUDIT_GITOPS_ROOT": str(self.dir / "gitops"),
+                   "FLEET_AUDIT_REPORTS_DIR": str(self.dir / "reports")}
+            proc = subprocess.run([sys.executable, str(Path(audit_report.__file__).resolve()), "finish", "--audit", AUDIT,
+                                   "--findings-file", str(out), "--assembled", "--dry-run",
+                                   "--no-collector-manifest", "the children recorded what they read"],
+                                  capture_output=True, text=True, env=env)
+        finally:
+            for guard in reversed(guards):
+                guard.uninstall()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        # The ledger names the assembled finding (withheld here: the fixture
+        # records no declared-intent search) and the waiver's reason.
+        self.assertIn("`netpol-missing` on `Namespace/payments` in `acme-prod/us-east1/prod-a`", proc.stdout)
+        self.assertIn("the collector manifest was waived — the children recorded what they read", proc.stdout)
+
     def test_finish_without_assembled_skips_the_check(self):
         doc = self.dir / "findings.json"
         doc.write_text("{}", encoding="utf-8")
@@ -819,6 +909,32 @@ class RecordsTest(unittest.TestCase):
         self.assertIs(caught.exception, sentinel)
 
     # review gaps
+
+    def test_a_malformed_record_is_refused_and_the_other_clusters_assemble(self):
+        # A digest-valid record whose fields have the wrong types (written by
+        # hand, not by `record --seal`) costs its own cluster, never the run.
+        good = "acme-prod/us-east1/prod-a"
+        good_result = self.child_result(good, [finding(good)])
+        for tag, bad, mutate in (
+            ("checks-run-not-a-list", "acme-prod/us-east1/prod-b", lambda body, name: body["clusters"][0].update(checks_run=1)),
+            ("name-not-a-string", "acme-prod/us-east1/prod-c", lambda body, name: body["clusters"][0].update(name=[name])),
+            ("finding-cluster-a-list", "acme-prod/us-east1/prod-d",
+             lambda body, name: body["findings"].append(finding(name) | {"cluster": [name]})),
+        ):
+            with self.subTest(tag):
+                body = audit_report.empty_record(AUDIT)
+                body["clusters"].append(scope(bad))
+                mutate(body, bad)
+                saved = self.dir / f"{tag}.txt"
+                saved.write_text(audit_report.RECORD_PREFIX + audit_report._record_canonical({**body, "digest": audit_report._record_digest(body)}))
+                (self.dir / "findings.json").unlink(missing_ok=True)
+                rc, out, err = self.assemble([(good, good_result), (bad, saved)])
+                self.assertEqual(rc, 0, err)
+                document = json.loads(out.read_text())
+                self.assertEqual([c["name"] for c in document["scope"]["clusters"]], [good])
+                self.assertEqual(len(document["findings"]), 1)
+                self.assertIn({"cluster": bad, "reason": audit_report.RECORD_MISSING_REASON}, document["scope"]["skipped"])
+                self.assertIn(f"{saved}: the record is refused", err)
 
     def test_a_result_with_two_record_lines_is_refused(self):
         saved = self.child_result("acme-prod/us-east1/prod-a")
@@ -1041,6 +1157,14 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         names = [c["name"] for c in json.loads(out.read_text())["scope"]["clusters"]]
         self.assertEqual(names, ["acme-prod/us-east1/prod-a", "project/acme-dev"])
+
+    def test_the_folded_count_is_a_plain_positive_number_or_unknown(self):
+        for more in ("0", "00005", "²", "١", "-3", "12345678901", "1" * 5000):
+            with self.subTest(more=more[:12]):
+                rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(self.dir / "f.json"),
+                                           "--listing-unavailable", "acme-prod", "--listing-unavailable-more", more])
+                self.assertEqual(rc, 2, err)
+                self.assertIn("--listing-unavailable-more takes a positive count", err)
 
     def test_the_folded_projects_are_counted_in_the_gap(self):
         for more, want in (("40", "plus 40 more projects not listed by name"), ("unknown", "plus an unknown number of more projects")):
@@ -1296,6 +1420,54 @@ class RecordsTest(unittest.TestCase):
         self.assertTrue(any("left out of this cluster's findings record" in g
                             for g in audit_report.coverage_gaps(audit_report._with_pending_recommendations(document))))
 
+    def test_a_left_out_note_past_its_reserve_drops_kept_findings_and_counts_them(self):
+        # A note longer than the room reserved for it pushes the record over
+        # the cap: the least severe kept ones go too, and the note's count
+        # includes them.
+        k = audit_report.RECORD_MAX_BYTES // (24 * 1024)
+        cands = self.candidates(30 * k, "netpol-missing", "minor") + self.candidates(10 * k, "cluster-admin-binding", "critical")
+        manifest = json.loads(self.child_manifest(candidates=cands).read_text())
+        name = "acme-prod/us-east1/prod-a"
+        long_note = audit_report.RECORD_LEFT_OUT_TEXT + " " + "n" * (audit_report.RECORD_LEFT_OUT_RESERVE + 1024)
+        with mock.patch.object(audit_report, "RECORD_LEFT_OUT_TEXT", long_note):
+            record = audit_report.record_from_manifest(audit_report.empty_record(AUDIT), manifest, name, AUDIT)
+        self.assertLessEqual(audit_report._sealed_size(record), audit_report.RECORD_MAX_BYTES)
+        audit_report.seal_record(record)
+        entry = record["clusters"][0]
+        self.assertEqual(len(record["findings"]) + self.left_out_count(entry), 40 * k)
+        kept_minor = sum(1 for f in record["findings"] if f["severity"] == "minor")
+        self.assertEqual(self.left_out_by_severity(entry), {"minor": 30 * k - kept_minor})
+        # The overflow cost kept findings, beyond what the reserved budget left out.
+        reserved = audit_report.record_from_manifest(audit_report.empty_record(AUDIT), manifest, name, AUDIT)
+        self.assertLess(len(record["findings"]), len(reserved["findings"]))
+
+    def test_a_scope_entry_that_cant_carry_its_left_out_count_is_refused(self):
+        # Nothing kept and the count still doesn't fit: refused with a reason,
+        # never looped and never sealed without the count.
+        name = "acme-prod/us-east1/prod-a"
+        bare = audit_report.record_from_manifest(audit_report.empty_record(AUDIT), json.loads(self.child_manifest().read_text()), name, AUDIT)
+        manifest = json.loads(self.child_manifest(candidates=self.candidates(3)).read_text())
+        cap = audit_report._sealed_size(bare) + 8
+        with mock.patch.object(audit_report, "RECORD_MAX_BYTES", cap), \
+                mock.patch.object(audit_report, "RECORD_LEFT_OUT_RESERVE", 0):
+            with self.assertRaisesRegex(audit_report.ValidationError, "count of its findings left out are over"):
+                audit_report.record_from_manifest(audit_report.empty_record(AUDIT), manifest, name, AUDIT)
+
+    def test_an_oversized_impact_is_cut_before_a_short_excerpt(self):
+        name = "acme-prod/us-east1/prod-a"
+        item = finding(name, recommendation=False)
+        item["evidence"]["excerpt"] = "short evidence line"
+        item["impact"] = "i" * (audit_report.RECORD_ITEM_MAX_BYTES + 1024)
+        fitted = audit_report._fit_item(item)
+        self.assertEqual(fitted["evidence"]["excerpt"], "short evidence line")
+        self.assertTrue(fitted["impact"].endswith(audit_report.RECORD_CUT_MARK))
+        self.assertLessEqual(audit_report._item_size(fitted), audit_report.RECORD_ITEM_MAX_BYTES)
+        # An oversized excerpt is still the one cut when it is the longer.
+        item["evidence"]["excerpt"], item["impact"] = item["impact"], "short impact"
+        fitted = audit_report._fit_item(item)
+        self.assertEqual(fitted["impact"], "short impact")
+        self.assertTrue(fitted["evidence"]["excerpt"].endswith(audit_report.RECORD_CUT_MARK))
+
     def test_hundreds_of_resources_on_one_check_still_seal_and_are_all_counted(self):
         rec = self.dir / "rec.json"
         rc, _, err = self.from_manifest(rec, self.child_manifest(candidates=self.candidates(500)))
@@ -1378,6 +1550,22 @@ class RecordsTest(unittest.TestCase):
         planted = self.dir / "planted.json"
         planted.write_text(json.dumps(audit_report.empty_record(AUDIT)))
         rc, out, err = self.seal_from_manifest(planted, manifest)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("already exists", err)
+
+    def test_the_one_command_seal_run_again_prints_its_record_again(self):
+        # A model re-running the seal to see its output must not leave the
+        # worker's last run with no record.
+        manifest = self.child_manifest(candidates=self.candidates(2))
+        rec = self.dir / "again.json"
+        rc, first, err = self.seal_from_manifest(rec, manifest)
+        self.assertEqual(rc, 0, err)
+        rc, second, err = self.seal_from_manifest(rec, manifest)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(second, first)
+        # From another manifest, the file is not this call's: refused.
+        rc, out, err = self.seal_from_manifest(rec, self.child_manifest(candidates=self.candidates(3)))
         self.assertNotEqual(rc, 0)
         self.assertEqual(out, "")
         self.assertIn("already exists", err)

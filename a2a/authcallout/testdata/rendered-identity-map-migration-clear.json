@@ -1,5 +1,5 @@
 {
-  "version": "471f7101d4da6362",
+  "version": "4dec63a02b904266",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -40,7 +40,9 @@
           "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
           "$JS.API.STREAM.DELETE.KV_NOTIFY_THREADS",
           "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
-          "$JS.API.STREAM.DELETE.KV_SCHEDULE_PROPOSALS"
+          "$JS.API.STREAM.DELETE.KV_SCHEDULE_PROPOSALS",
+          "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+          "$JS.API.STREAM.DELETE.KV_EVENT_REPORTS"
         ],
         "subscribe": [
           "_INBOX.migrate-stream-3-1.>"

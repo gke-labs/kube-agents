@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -83,7 +84,18 @@ const (
 	algPrefixRSA    = "RS"
 	algPrefixRSAPSS = "PS"
 	algPrefixECDSA  = "ES"
+	// algorithmNameSeparator joins the algorithm names an error lists.
+	algorithmNameSeparator = ", "
 )
+
+// asymmetricAlgorithms are the algorithms Config.SignatureAlgorithms may name: the RSA
+// (PKCS #1 and PSS) and ECDSA families. Symmetric (HS*) algorithms and "none" are not among
+// them, so neither can be enabled.
+var asymmetricAlgorithms = []jose.SignatureAlgorithm{
+	jose.RS256, jose.RS384, jose.RS512,
+	jose.PS256, jose.PS384, jose.PS512,
+	jose.ES256, jose.ES384, jose.ES512,
+}
 
 // defaultSignatureAlgorithms are the asymmetric algorithms a token may be signed with.
 // Symmetric (HS*) algorithms and "none" are never accepted.
@@ -380,11 +392,23 @@ func httpsPort(u *url.URL) string {
 }
 
 func isAsymmetric(alg jose.SignatureAlgorithm) bool {
-	switch alg {
-	case jose.RS256, jose.RS384, jose.RS512, jose.PS256, jose.PS384, jose.PS512, jose.ES256, jose.ES384, jose.ES512:
-		return true
+	return slices.Contains(asymmetricAlgorithms, alg)
+}
+
+// ParseSignatureAlgorithm returns the algorithm a JOSE name such as "RS256" spells, for a
+// Config.SignatureAlgorithms read from text. The name is matched exactly, as a token's alg
+// header is. A name NewAuthenticator would refuse is an error: an unknown one, a symmetric
+// (HS*) algorithm, or "none".
+func ParseSignatureAlgorithm(name string) (jose.SignatureAlgorithm, error) {
+	alg := jose.SignatureAlgorithm(name)
+	if !isAsymmetric(alg) {
+		names := make([]string, 0, len(asymmetricAlgorithms))
+		for _, known := range asymmetricAlgorithms {
+			names = append(names, string(known))
+		}
+		return "", fmt.Errorf("jwtauth: %q is not a signature algorithm that can be accepted: only the asymmetric %s are", name, strings.Join(names, algorithmNameSeparator))
 	}
-	return false
+	return alg, nil
 }
 
 func (a *authenticator) AuthenticateRequest(r *http.Request) (*k8sapiproxy.CallerIdentity, error) {

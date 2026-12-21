@@ -2,6 +2,8 @@
 
 Part of the `fleet-audit` skill (`/var/lib/agent-persona/skills/fleet-audit/SKILL.md`), which says when to open this file.
 
+`audit_report.py assemble` writes the document's scope, findings and `checks_run` from the children's records; you write only each finding's `recommendation` and `remediation`, through `fill`. The rules below say what those fields hold and what the scripts refuse, for when a refusal names one.
+
 ## The findings document
 
 ```json

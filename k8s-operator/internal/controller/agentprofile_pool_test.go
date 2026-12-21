@@ -451,8 +451,8 @@ func TestOnePoolFailureDoesntStrandTheRest(t *testing.T) {
 	}
 }
 
-// A profile with tools has PATH rebuilt with the tools' bin directories in
-// front, and the credential proxy's shims stay ahead of the system
+// A profile with tools has PATH rebuilt with the tools' bin directories at
+// its end. The credential proxy's shims stay ahead of the system
 // directories, so kubectl and gcloud still go through the broker.
 func TestAToolEquippedWorkerKeepsTheBrokerShimsOnPath(t *testing.T) {
 	agent := a2aTestAgent()
@@ -476,6 +476,31 @@ func TestAToolEquippedWorkerKeepsTheBrokerShimsOnPath(t *testing.T) {
 	}
 	if shims < 0 || system < 0 || shims > system {
 		t.Errorf("PATH %q: the credential proxy's shims must come before the system directories", path)
+	}
+}
+
+// A profile with tools has PATH rebuilt with the worker image's directories
+// first, in the image's order, and the tools' bin directories behind them, in
+// list order. The first check fails when a tools directory stands ahead of an
+// image directory or the image's directories change; the second fails when a
+// tool is missing or the tools leave list order.
+func TestAToolEquippedWorkerPathHasTheImageDirectoriesFirst(t *testing.T) {
+	agent := a2aTestAgent()
+	profile := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.Tools = []agentv1alpha1.AgentProfileTool{
+			{Name: "jq", Image: "registry.example/jq:1"},
+			{Name: "helm", Image: "registry.example/helm:3"},
+		}
+	})
+	spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false)
+	path := envOf(spec.Containers[0])["PATH"]
+	const image = "/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	tools, found := strings.CutPrefix(path, image+":")
+	if !found {
+		t.Fatalf("PATH %q does not start with the worker image's directories %q", path, image)
+	}
+	if want := "/opt/tools/jq/bin:/opt/tools/helm/bin"; tools != want {
+		t.Errorf("PATH %q has %q behind the image's directories, want the tools' bin directories %q in list order", path, tools, want)
 	}
 }
 
@@ -676,6 +701,10 @@ func TestGateOffRemovesThePoolsWhateverElseFails(t *testing.T) {
 // documented limit it stays inside Autopilot's 10Gi per pod, so a profile at
 // the limit still schedules.
 func TestTheWorkerFitsAutopilotUpToTheToolLimit(t *testing.T) {
+	// With the stager set, as on a cluster where the operator knows its
+	// digest: its emptyDir counts against the pod too (#9327).
+	SetStagerImage("registry.example/op@sha256:" + strings.Repeat("0", 64))
+	t.Cleanup(func() { SetStagerImage("") })
 	// A core-agent profile's pod adds the persona render's emptyDir.
 	for _, harness := range []string{"", coreAgentHarnessType} {
 		agent := a2aTestAgent()

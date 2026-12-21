@@ -6,8 +6,8 @@ toolchain go1.27.5
 
 require (
 	github.com/bwmarrin/discordgo v0.29.0
-	github.com/go-steer/core-agent/v3 v3.3.0-dev.1
-	github.com/go-steer/core-models v0.17.1
+	github.com/go-steer/core-agent/v3 v3.3.0
+	github.com/go-steer/core-models v0.17.2
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/modelcontextprotocol/go-sdk v1.9.1
@@ -17,11 +17,7 @@ require (
 	github.com/nats-io/jwt/v2 v2.8.3
 	github.com/nats-io/nats-server/v2 v2.15.3
 	github.com/nats-io/nats.go v1.56.0
-	// Held below v0.5: with v0.5, IsValidPublicClusterKey also accepts an ML-DSA cluster key, so
-	// taskcred.ValidPublicKey and the operator would accept a task-signing key that the Python
-	// verifier refuses. The hold ends in the change that takes v0.5 and records that difference.
-	// k8s-operator and kube-proxy stay in step.
-	github.com/nats-io/nkeys v0.4.18
+	github.com/nats-io/nkeys v0.5.1
 	github.com/nats-io/nuid v1.0.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
@@ -34,11 +30,7 @@ require (
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/text v0.45.0
-	// Held below v2.9: v2.9.0 adds the method Capabilities to model.LLM. The adkv2 adapter
-	// v0.16.1 and go-steer/core-agent/v3 v3.3.0-dev.1 do not have it, so the build fails.
-	// The hold ends with a core-agent release that builds with adk v2.9; adkv2 v0.17 moves
-	// in the same change.
-	google.golang.org/adk/v2 v2.8.0
+	google.golang.org/adk/v2 v2.9.0
 	google.golang.org/genai v1.82.0
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4
@@ -80,7 +72,7 @@ require (
 	github.com/go-openapi/swag/stringutils v0.30.0 // indirect
 	github.com/go-openapi/swag/typeutils v0.30.0 // indirect
 	github.com/go-openapi/swag/yamlutils v0.30.0 // indirect
-	github.com/go-steer/core-models/adkv2 v0.16.1 // indirect
+	github.com/go-steer/core-models/adkv2 v0.17.2 // indirect
 	github.com/google/gnostic-models v0.7.3 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/go-tpm v0.9.8 // indirect

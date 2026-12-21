@@ -13,12 +13,17 @@ import (
 
 const (
 	// deliverySpanName is the dispatcher's hop of a profile task: the first
-	// delivery of its submission, from the take to the offer, the hold, or a
-	// queued or refused answer, and a later delivery only when it ends the
-	// task (endOnSpan). It continues the gateway's submit span.
+	// delivery of its submission, from the take until its handling returns (a
+	// queued or refused answer, or, when it hands the task off or adopts it,
+	// the task's settlement or the dispatcher's stop), and a later delivery
+	// only when it ends the task (endOnSpan). It continues the gateway's
+	// submit span.
 	deliverySpanName = "a2a.dispatch.delivery"
 	// taskSpanName is a held task's run, from its worker's confirm to its
-	// end, under the delivery that handed it off.
+	// end: under the first delivery's span when that delivery handed it off or
+	// adopted it, under the gateway's submit span when a later delivery did,
+	// or a root of its own when the envelope had no traceparent
+	// (recordTaskSpan).
 	taskSpanName = "a2a.dispatch.task"
 )
 
@@ -37,7 +42,7 @@ func spanKindOf(kind string) string {
 // starts none: ctx carries the gateway's span alone, so a span started from
 // it (endOnSpan, a held task's run) still joins that trace, and the returned
 // span is that remote, non-recording one, whose End does nothing.
-func startDeliverySpan(ctx context.Context, del lib.Delivery, profile, tier, kind string) (context.Context, trace.Span) {
+func startDeliverySpan(ctx context.Context, del lib.Delivery, profile, tier, kind, taskID string) (context.Context, trace.Span) {
 	var traceparent string
 	if env := del.Envelope(); env != nil {
 		traceparent = env.Traceparent
@@ -46,9 +51,10 @@ func startDeliverySpan(ctx context.Context, del lib.Delivery, profile, tier, kin
 	if del.NumDelivered() > 1 {
 		return ctx, trace.SpanFromContext(ctx)
 	}
+	attrs := append(spans.TaskAttributes(profile, tier, spanKindOf(kind)), spans.TaskKeys(taskID, "", "", "")...)
 	return spans.Tracer().Start(ctx, deliverySpanName,
 		trace.WithSpanKind(trace.SpanKindConsumer),
-		trace.WithAttributes(spans.TaskAttributes(profile, tier, spanKindOf(kind))...))
+		trace.WithAttributes(attrs...))
 }
 
 // endOnSpan names the end of a task that no worker held: on the delivery's
@@ -59,14 +65,18 @@ func endOnSpan(ctx context.Context, hk holdKey, end string) {
 		span.SetAttributes(spans.End(end))
 		return
 	}
-	attrs := append(spans.TaskAttributes(hk.profile, hk.tier, spanKindOf(hk.kind)), spans.End(end))
+	attrs := append(spans.TaskAttributes(hk.profile, hk.tier, spanKindOf(hk.kind)), spans.TaskKeys(hk.taskID, "", "", "")...)
+	attrs = append(attrs, spans.End(end))
 	_, span := spans.Tracer().Start(ctx, deliverySpanName, trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(attrs...))
 	span.End()
 }
 
 // recordTaskSpan records a held task's run once it is settled: from start
-// (its worker's confirm; now when the record has none) to now, under the
-// delivery that handed it off, with its end.
+// (its worker's confirm; now when the record has none) to now, with its end,
+// under spanParent. That is the first delivery's span when the first delivery
+// handed the task off or adopted it; a later delivery starts none, so it is
+// then the gateway's submit span, or nothing (a root, joined by its task key)
+// when the envelope had no traceparent.
 func (d *Dispatcher) recordTaskSpan(h *holding, start time.Time, end string) {
 	now := d.now()
 	if start.IsZero() || start.After(now) {
@@ -76,7 +86,12 @@ func (d *Dispatcher) recordTaskSpan(h *holding, start time.Time, end string) {
 	if h.spanParent.IsValid() {
 		parent = trace.ContextWithRemoteSpanContext(parent, h.spanParent)
 	}
-	attrs := append(spans.TaskAttributes(h.profile, h.tier, spanKindOf(h.kind)), spans.End(end))
+	var triggerName, triggerOrigin string
+	if h.trigger != nil {
+		triggerName, triggerOrigin = h.trigger.Name, h.trigger.Origin
+	}
+	attrs := append(spans.TaskAttributes(h.profile, h.tier, spanKindOf(h.kind)), spans.TaskKeys(h.taskID, h.proxyJTI, triggerName, triggerOrigin)...)
+	attrs = append(attrs, spans.End(end))
 	_, span := spans.Tracer().Start(parent, taskSpanName, trace.WithTimestamp(start), trace.WithAttributes(attrs...))
 	span.End(trace.WithTimestamp(now))
 }

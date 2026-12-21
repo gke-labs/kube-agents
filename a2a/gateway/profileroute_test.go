@@ -333,7 +333,9 @@ func TestAProfileParentDelegatesWaitsAndEndsItsChain(t *testing.T) {
 	// A delegated child's status line names its profile, so a console
 	// client can key the line to the child (#9238), but no turn: only a
 	// top-level profile task's line names the turn that started it, so the
-	// child's is never taken for the turn's own task.
+	// child's is never taken for the turn's own task. It names the task
+	// that delegated it instead (#9395), so a client can walk from the turn's
+	// task down to the child.
 	waitFor(t, "the child's status line", func() bool {
 		for _, m := range r.adapter.stopPostsCopy() {
 			if m.Stop == childEnv.TaskID {
@@ -343,8 +345,12 @@ func TestAProfileParentDelegatesWaitsAndEndsItsChain(t *testing.T) {
 		return false
 	})
 	for _, m := range r.adapter.stopPostsCopy() {
-		if m.Stop == childEnv.TaskID && (m.Profile != "prod-east" || m.InReplyTo != "") {
-			t.Errorf("the child's status line names profile %q, answering %q; want prod-east and no turn", m.Profile, m.InReplyTo)
+		if m.Stop == childEnv.TaskID && (m.Profile != "prod-east" || m.InReplyTo != "" || m.ParentTaskID != origin.TaskID) {
+			t.Errorf("the child's status line names profile %q, answering %q, under parent %q; want prod-east, no turn, and parent %s",
+				m.Profile, m.InReplyTo, m.ParentTaskID, origin.TaskID)
+		}
+		if m.Stop == origin.TaskID && m.ParentTaskID != "" {
+			t.Errorf("the top-level task's status line names a parent, %q", m.ParentTaskID)
 		}
 	}
 	childSubject := ""
@@ -1164,4 +1170,25 @@ func TestAChildOfAnEndedProfileParentStillPosts(t *testing.T) {
 		}
 		return false
 	})
+}
+
+// Only a delegated child routed to a profile names its parent on its status
+// line (#9395, #9762): a top-level profile task, a wake, and a child routed to
+// the platform agent or a session name none.
+func TestOnlyAProfileChildsLineNamesItsParent(t *testing.T) {
+	route := &profileRoute{Profile: "prod-east", Kind: lib.SubmitKindChild}
+	for _, tc := range []struct {
+		name string
+		ts   taskStart
+		want string
+	}{
+		{"a profile child", taskStart{Route: route, Role: taskRoleChild, ParentTaskID: "task-p"}, "task-p"},
+		{"a child routed to the platform agent or a session", taskStart{Role: taskRoleChild, ParentTaskID: "task-p"}, ""},
+		{"a top-level profile task", taskStart{Route: &profileRoute{Profile: "prod-east", Kind: lib.SubmitKindTop}, ParentTaskID: "task-p"}, ""},
+		{"a wake", taskStart{Role: taskRoleWake, ParentTaskID: "task-p"}, ""},
+	} {
+		if got := lineParent(tc.ts); got != tc.want {
+			t.Errorf("%s: lineParent = %q, want %q", tc.name, got, tc.want)
+		}
+	}
 }

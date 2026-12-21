@@ -120,9 +120,14 @@ type consoleReader interface {
 	// Probe is the gateway's status read of one turn (probeConversation),
 	// settled the way every reader of a turn settles it.
 	Probe(ctx context.Context, key, taskID string) (ConversationState, error)
+	// The report channels' reads (consoleReports).
+	consoleReportSource
 }
 
-type gatewayConsoleReader struct{ g *Gateway }
+type gatewayConsoleReader struct {
+	g *Gateway
+	gatewayReportSource
+}
 
 func (r gatewayConsoleReader) Sessions(ctx context.Context) ([]*SessionRecord, error) {
 	return r.g.reg.Sessions(ctx)
@@ -135,7 +140,7 @@ func (r gatewayConsoleReader) Probe(ctx context.Context, key, taskID string) (Co
 }
 
 func (g *Gateway) handleConsoleRead(ctx context.Context, op string, data []byte) lib.ConsoleReadAnswer {
-	return consoleRead(ctx, g.consoleIdentity, g.ps, gatewayConsoleReader{g}, op, data)
+	return consoleRead(ctx, g.consoleIdentity, g.ps, gatewayConsoleReader{g, gatewayReportSource{g}}, op, data)
 }
 
 // consoleRead answers one ask. The person is the token's, checked here; the
@@ -163,6 +168,8 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 		return rec != nil && rec.Owner != nil && *rec.Owner == person && strings.HasPrefix(rec.Key, consoleKeyPrefix)
 	}
 	switch op {
+	case lib.ConsoleReadScheduled, lib.ConsoleReadAlerts:
+		return consoleReports(ctx, r, person, op, ask.Limit)
 	case lib.ConsoleReadConversations:
 		recs, err := r.Sessions(ctx)
 		if err != nil {

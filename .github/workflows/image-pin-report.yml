@@ -7,20 +7,21 @@ name: Image Pin Report
 # `scripts/image_pin_report.py` holds the rules; the report is the job summary.
 #
 # The report is not a gate. It changes no pin and opens no pull request. An
-# old pin does not make it red, and a registry read that fails shows as "not
-# checked". It is on no pull request and in no required check.
+# old pin does not make it red, and a tag list or a digest that it cannot read
+# shows as "not checked". It is on no pull request and in no required check.
 #
 # The job `tools` reports the tool pins of the image Dockerfiles (helm, yq,
-# tofu, gh, node, kubectl): a newer release on the line of each pin, and
-# a newer line for a person. `scripts/tool_pin_report.py` holds the rules. This
-# job also changes no pin and opens no pull request. Its report is the job
-# summary. The pins of helm, yq, tofu and gh that can move are a patch file,
-# kept as an artifact, that a person applies. node and kubectl are never in
-# the patch: the report shows a newer release, and a person bumps the pin by
-# hand. A pin moves only to a release that is 7 days old or more: the
-# cooldown, the same number as in .github/dependabot.yml. A dispatch with
-# `skip_cooldown` turns the cooldown off, for a security fix. The weekly run
-# always keeps it.
+# tofu, gh, node, npm, uv, gcloud, kubectl): a newer release on the line of
+# each pin, and a newer line for a person. `scripts/tool_pin_report.py` holds
+# the rules. This job also changes no pin and opens no pull request. Its report
+# is the job summary. The pins of helm, yq, tofu and gh that can move are a
+# patch file, kept as an artifact, that a person applies. node, npm, uv, gcloud
+# and kubectl are never in the patch: the report shows a newer release, and a
+# person bumps the pin by hand. A pin moves only to a release that is 7 days
+# old or more: the cooldown, the same number as in .github/dependabot.yml. A
+# dispatch with `skip_cooldown` turns the cooldown off, for a security fix. The
+# weekly run always keeps it. The cooldown does not apply to the row of gcloud:
+# its list has no publish time.
 #
 # The run can also keep one tracking issue current with the pins that are
 # due; `scripts/image_pin_tracking.py` holds its rules and its text. Nothing
@@ -29,32 +30,54 @@ name: Image Pin Report
 # by dispatch, then the first real run by dispatch with `dry_run` off, then
 # sets the variable.
 #
-# The script writes with the workflow's own GITHUB_TOKEN. An issue that
+# The run can also file one issue for each of helm, yq and gh whose pin can
+# move, with the label `ci:tool-pin` and no assignee; a contributor finds the
+# issue by that label, assigns itself, and opens the pull request. tofu gets
+# no issue: its pin has a second copy in `hack/install-opentofu.sh`.
+# `scripts/tool_pin_issues.py` holds its rules and its text. Nothing writes
+# until a maintainer starts it. The weekly run writes only if the repository
+# variable TOOL_PIN_ISSUES is `on`. A maintainer does a dry run by dispatch
+# with `tool_pin_issues` set to `dry-run`, then the first real run by dispatch
+# with `write`, then sets the variable. Neither job runs with `skip_cooldown`
+# on: an issue is only for a release that kept the cooldown.
+#
+# The scripts write with the workflow's own GITHUB_TOKEN. An issue that
 # GITHUB_TOKEN opens starts no other workflow, so this cannot start a loop.
 
 on:
   schedule:
     - cron: "37 6 * * 1" # Monday
-  #checkov:skip=CKV_GHA_7:Two booleans. dry_run selects the job; skip_cooldown goes through env to a shell test. No input goes into a shell line
+  #checkov:skip=CKV_GHA_7:Two booleans and one choice. dry_run, tool_pin_issues and skip_cooldown select the jobs; skip_cooldown also goes through env to a shell test. No input goes into a shell line
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Print the action for the tracking issue and write nothing
+        description: The tracking issue of the image pins. Print the action and write nothing to that issue
         type: boolean
         default: true
       skip_cooldown:
         description: For an on-demand run for a security fix. The tool pin report also takes a release that is younger than 7 days
         type: boolean
         default: false
+      tool_pin_issues:
+        description: The issues of the tool pins that can move. `dry-run` prints each action and writes nothing; `write` files the issues
+        type: choice
+        options:
+          - "off"
+          - dry-run
+          - write
+        default: "off"
 
-# The runs that can write share one group, so two runs never read the same
-# state and open the issue two times. GitHub holds one pending run for a group
-# and cancels an older pending run. That is safe: the last run of the group
-# reads the registries again. A dry run has a group of its own, so it cannot
-# replace a pending run that writes. With `dry_run` left on, a dispatch for
+# The runs that can write share one group, so two runs never read and write
+# at the same time. An issue list that is behind a write is a known limit of
+# the tool pin issues: `scripts/tool_pin_issues.py`. GitHub holds one pending
+# run for a group and cancels an older pending run. That is safe: the last
+# run of the group reads the registries and the release lists again. A
+# dispatch has a group of its own only when `dry_run` is on and
+# `tool_pin_issues` is not `write`; such a run cannot replace a pending run
+# of the group. With those two as they are by default, a dispatch for
 # `skip_cooldown` has a group of its own.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && github.run_id || 'write' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && inputs.tool_pin_issues != 'write' && github.run_id || 'write' }}
   cancel-in-progress: false
 
 permissions: {}
@@ -66,14 +89,16 @@ jobs:
     # nobody reads its summary.
     if: github.repository == 'gke-labs/kube-agents'
     runs-on: ubuntu-latest
-    # A backstop. A read that fails shows as "not checked" in the report. A
-    # registry that hangs on many reads ends the job here, and that run is red.
+    # A backstop. A tag list or a digest that the report cannot read shows as
+    # "not checked". A registry that hangs on many reads ends the job here, and
+    # that run is red.
     timeout-minutes: 60
     permissions:
       contents: read # check out images.json and its history
     outputs:
-      # The pins that are due, as one line of JSON. The two jobs below read it
-      # from an environment variable and check each value before use.
+      # The pins that are due, as one line of JSON. The two jobs of the
+      # tracking issue read it from an environment variable and check each
+      # value before use.
       tracking: ${{ steps.report.outputs.tracking }}
     steps:
       # The age of a pin is the time of the last commit that changed its line,
@@ -86,10 +111,11 @@ jobs:
 
       # The script reads the registries through `crane`, the tool that
       # `scripts/mirror_images.sh` takes for its copies: `crane ls` for a tag
-      # list and `crane digest` for the digest of a tag. This job has no login
-      # step, so the reads are anonymous. The release is pinned by version and
-      # by the sha256 of its archive. If the install fails, the run is red: a
-      # green run that read no registry would tell nobody.
+      # list, `crane digest` for the digest of a tag and `crane manifest` for
+      # the entries of a tag with a new digest, and of its pin. This job has no
+      # login step, so the reads are anonymous. The release is pinned by
+      # version and by the sha256 of its archive. If the install fails, the run
+      # is red: a green run that read no registry would tell nobody.
       - name: Install crane
         env:
           CRANE_VERSION: v0.22.1
@@ -126,6 +152,11 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read # check out the Dockerfiles that hold the pins
+    outputs:
+      # The pins that can move, as one line of JSON. The two jobs of the tool
+      # pin issues read it from an environment variable and check each value
+      # before use.
+      issues: ${{ steps.tool-report.outputs.issues }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -133,7 +164,7 @@ jobs:
           persist-credentials: false
 
       # The only `run:` step of this job that gets the token. The token of this
-      # job can only read contents. It goes to six fixed `gh api` calls, each
+      # job can only read contents. It goes to eight fixed `gh api` calls, each
       # a read of the public release list of one tool. The GraphQL API takes
       # no call without a token. The Python script below gets no token.
       #
@@ -170,7 +201,22 @@ jobs:
           read_releases tofu opentofu/opentofu
           read_releases gh cli/cli
           read_releases node nodejs/node
+          read_releases npm npm/cli
+          read_releases uv astral-sh/uv
           read_releases kubectl kubernetes/kubernetes
+
+      # The package index, for amd64, of the apt source that the image build
+      # installs gcloud from (`deploy/docker/Dockerfile`): the same host and the
+      # same suite, over https only. The read is anonymous, and this step gets
+      # no token. A read that fails does not make the job red: the step removes
+      # the file, and the report shows gcloud as "not checked".
+      - name: Read the apt index of gcloud
+        run: |
+          if ! curl -fsSL --proto '=https' --retry 3 --retry-all-errors --max-time 60 -o "$RUNNER_TEMP/tool-releases/gcloud.packages" \
+            "https://packages.cloud.google.com/apt/dists/cloud-sdk/main/binary-amd64/Packages"; then
+            rm -f "$RUNNER_TEMP/tool-releases/gcloud.packages"
+            echo "::warning::No apt index of gcloud. The report shows it as not checked."
+          fi
 
       # The script needs the standard library only. It calls no GitHub API and
       # gets no token; its downloads from the release hosts, the Go module
@@ -184,7 +230,8 @@ jobs:
           SKIP_COOLDOWN: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_cooldown }}
         run: |
           set -- --releases-dir "$RUNNER_TEMP/tool-releases" \
-            --patch-output "$RUNNER_TEMP/tool-pins.patch" --github-output "$GITHUB_OUTPUT"
+            --patch-output "$RUNNER_TEMP/tool-pins.patch" --github-output "$GITHUB_OUTPUT" \
+            --issues-output "$GITHUB_OUTPUT"
           if [ "$SKIP_COOLDOWN" = "true" ]; then
             set -- "$@" --skip-cooldown
           fi
@@ -264,3 +311,70 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE_PIN_TRACKING_DATA: ${{ needs.report.outputs.tracking }}
         run: python3 scripts/image_pin_tracking.py
+
+  # The two jobs below give the token to the script of the tool pin issues.
+  # They read no release list and download nothing. The job `tools` did that;
+  # its token can only read contents, and its Python script gets no token.
+  # Neither job runs with `skip_cooldown` on.
+  tool-issues-dry-run:
+    name: Tool pin issues, dry run
+    needs: tools
+    if: >-
+      github.repository == 'gke-labs/kube-agents' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.tool_pin_issues == 'dry-run' && !inputs.skip_cooldown
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # check out the script and the Dockerfiles
+      issues: read # read the issues with the label
+    steps:
+      # A dispatch checks out the ref that it started from, as the job `tools`
+      # of the same run did. That is the way to try the script and the pins of
+      # a branch; the script itself refuses each request that is not a GET in
+      # a dry run.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Print each action
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TOOL_PIN_ISSUES_DATA: ${{ needs.tools.outputs.issues }}
+        run: python3 scripts/tool_pin_issues.py --dry-run
+
+  tool-issues:
+    name: Tool pin issues
+    needs: tools
+    # The gate: the weekly run needs the repository variable; a dispatch with
+    # `tool_pin_issues` set to `write` is the maintainer's own decision.
+    if: >-
+      github.repository == 'gke-labs/kube-agents' &&
+      ((github.event_name == 'workflow_dispatch' &&
+          inputs.tool_pin_issues == 'write' && !inputs.skip_cooldown) ||
+        (github.event_name != 'workflow_dispatch' && vars.TOOL_PIN_ISSUES == 'on'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # check out the script and the Dockerfiles
+      issues: write # open, comment on and close the issues, and create their label
+    steps:
+      # A run that writes takes the script from the tip of main, and not from
+      # the commit that started it: a dispatch from a branch would run the
+      # script of that branch. The script also refuses to write when the ref of
+      # the run is not main, when the pins of this checkout are not the pins
+      # that the job `tools` read, when that job ran with the cooldown off,
+      # and when its data is some hours old. So a second attempt of this job
+      # alone, days after its report, fails here and writes nothing.
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: File the issues of the tool pins that can move
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TOOL_PIN_ISSUES_DATA: ${{ needs.tools.outputs.issues }}
+        run: python3 scripts/tool_pin_issues.py

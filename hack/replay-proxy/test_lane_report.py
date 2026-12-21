@@ -247,6 +247,15 @@ class LaneReportTest(unittest.TestCase):
             replay = json.load(handle)
         self.assertEqual((replay["requests"], replay["served_token_percent"]), (2, 100.0))
 
+    def test_an_undated_replay_line_is_counted_and_does_not_crash_the_report(self):
+        self.world.run("case-a", 1, "pass", ["t_00000001"])
+        self.conversation("t_00000001", (True, True))
+        del self.world.lines[-1]["ts"]
+        self.report({NIGHT: []})
+        with open(os.path.join(self.out, "replay.json")) as handle:
+            replay = json.load(handle)
+        self.assertEqual((replay["requests"], replay["undated_requests"]), (1, 1))
+
     def test_a_live_arm_that_was_served_says_it_was_not_live(self):
         self.world.run("case-a", 1, "pass", ["t_00000001"])
         self.conversation("t_00000001", (True, False))

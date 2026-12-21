@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/go-jose/go-jose/v4"
+
 	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/jwtauth"
 	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/k8sapiproxy"
 )
@@ -42,6 +44,10 @@ const (
 	jwtAllowedPartitionsEnv  = "KUBE_PROXY_JWT_ALLOWED_PARTITIONS"
 	jwtCAFileFlag            = "jwt-ca-file"
 	jwtCAFileEnv             = "KUBE_PROXY_JWT_CA_FILE"
+	// --jwt-signature-algorithms names the JOSE algorithms a caller's JWT may be signed
+	// with; unset, pkg/jwtauth's default set applies.
+	jwtSignatureAlgorithmsFlag = "jwt-signature-algorithms"
+	jwtSignatureAlgorithmsEnv  = "KUBE_PROXY_JWT_SIGNATURE_ALGORITHMS"
 
 	partitionByCallerFlag = "partition-by-caller"
 	partitionByCallerEnv  = "KUBE_PROXY_PARTITION_BY_CALLER"
@@ -109,7 +115,7 @@ func trimAuthFlags(cfg *proxyConfig) {
 	for _, value := range []*string{
 		&cfg.jwtIssuer, &cfg.jwtKeySetURL, &cfg.jwtAudiences, &cfg.jwtUsernameClaim, &cfg.jwtUIDClaim,
 		&cfg.jwtGroupsClaim, &cfg.jwtPartitionClaim, &cfg.jwtRequiredSubPrefix, &cfg.jwtAllowedPartitions,
-		&cfg.jwtCAFile, &cfg.partitionByCaller,
+		&cfg.jwtCAFile, &cfg.jwtSignatureAlgorithms, &cfg.partitionByCaller,
 	} {
 		*value = strings.TrimSpace(*value)
 	}
@@ -133,6 +139,7 @@ func jwtFlagsSet(cfg proxyConfig) []string {
 		{jwtRequiredSubPrefixFlag, cfg.jwtRequiredSubPrefix},
 		{jwtAllowedPartitionsFlag, cfg.jwtAllowedPartitions},
 		{jwtCAFileFlag, cfg.jwtCAFile},
+		{jwtSignatureAlgorithmsFlag, cfg.jwtSignatureAlgorithms},
 	} {
 		if f.value != "" {
 			set = append(set, "--"+f.name)
@@ -173,6 +180,32 @@ func validateAuthFlags(cfg proxyConfig, modes []string) error {
 	return nil
 }
 
+// parseJWTSignatureAlgorithms reads --jwt-signature-algorithms: nil when it is unset, which
+// leaves pkg/jwtauth's default set in place, and otherwise exactly the algorithms listed.
+// Unlike splitList it refuses an empty entry: a list with a stray separator is more likely a
+// lost name than the list its writer meant. jwtauth decides which names can be accepted.
+func parseJWTSignatureAlgorithms(raw string) ([]jose.SignatureAlgorithm, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var algorithms []jose.SignatureAlgorithm
+	for _, name := range strings.Split(raw, listSeparator) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil, fmt.Errorf("--%s (or %s) %q has an empty entry", jwtSignatureAlgorithmsFlag, jwtSignatureAlgorithmsEnv, raw)
+		}
+		alg, err := jwtauth.ParseSignatureAlgorithm(name)
+		if err != nil {
+			return nil, fmt.Errorf("--%s (or %s) %q: %w", jwtSignatureAlgorithmsFlag, jwtSignatureAlgorithmsEnv, raw, err)
+		}
+		if slices.Contains(algorithms, alg) {
+			return nil, fmt.Errorf("--%s (or %s) %q lists %s twice", jwtSignatureAlgorithmsFlag, jwtSignatureAlgorithmsEnv, raw, alg)
+		}
+		algorithms = append(algorithms, alg)
+	}
+	return algorithms, nil
+}
+
 // newJWTAuthenticator builds the jwt mode's authenticator from the --jwt-* flags. It has no
 // per-caller allowlist: every token the issuer signs for one of the audiences is admitted,
 // narrowed only by --jwt-required-sub-prefix and --jwt-allowed-partitions.
@@ -189,17 +222,22 @@ func newJWTAuthenticator(cfg proxyConfig, logger *slog.Logger) (k8sapiproxy.Call
 	if cfg.jwtAllowedPartitions != "" && len(allowedPartitions) == 0 {
 		return nil, fmt.Errorf("--%s (or %s) names no partition", jwtAllowedPartitionsFlag, jwtAllowedPartitionsEnv)
 	}
+	algorithms, err := parseJWTSignatureAlgorithms(cfg.jwtSignatureAlgorithms)
+	if err != nil {
+		return nil, err
+	}
 	authn, err := jwtauth.NewAuthenticator(jwtauth.Config{
-		Issuer:            cfg.jwtIssuer,
-		KeySetURL:         cfg.jwtKeySetURL,
-		Audiences:         audiences,
-		UsernameClaim:     cfg.jwtUsernameClaim,
-		UIDClaim:          cfg.jwtUIDClaim,
-		GroupsClaim:       cfg.jwtGroupsClaim,
-		PartitionClaim:    cfg.jwtPartitionClaim,
-		AllowedPartitions: allowedPartitions,
-		RequiredSubPrefix: cfg.jwtRequiredSubPrefix,
-		CAFile:            cfg.jwtCAFile,
+		Issuer:              cfg.jwtIssuer,
+		KeySetURL:           cfg.jwtKeySetURL,
+		Audiences:           audiences,
+		UsernameClaim:       cfg.jwtUsernameClaim,
+		UIDClaim:            cfg.jwtUIDClaim,
+		GroupsClaim:         cfg.jwtGroupsClaim,
+		PartitionClaim:      cfg.jwtPartitionClaim,
+		AllowedPartitions:   allowedPartitions,
+		RequiredSubPrefix:   cfg.jwtRequiredSubPrefix,
+		SignatureAlgorithms: algorithms,
+		CAFile:              cfg.jwtCAFile,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize JWT authenticator: %w", err)

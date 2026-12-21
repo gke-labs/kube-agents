@@ -154,7 +154,7 @@ not the other.
 
 **In short:** Each console gets one optional block of settings, off by default. The same rules hold for both consoles.
 
-Each console gets one optional block. It has the same shape for both, except `socketLifetime`, which only the A2A console's takes; where it lives differs
+Each console gets one optional block. It has the same shape for both, except `socketLifetime`, which only the A2A console's takes, and `signOutUrl`, which only the web console's takes; where it lives differs
 because the renderers differ.
 
 ```yaml
@@ -206,7 +206,10 @@ Rules that hold for both:
 
 - **Web console:** `webConsole.gateway` in `values.yaml`, with a closed schema. The chart validates
   and renders it; the operator is not involved. The installer and the Terraform module gain no
-  flag for it; an install sets it through the extra Helm values they already accept.
+  flag for it; an install sets it through the extra Helm values they already accept. An optional
+  `signOutUrl` in the block (a path or an `https://` URL, with no `$` because Kubernetes expands
+  `$(NAME)` in a container's environment) puts a "Sign out" link in the page's header that opens
+  the ingress gateway's sign-out address; the console still holds no session.
 - **A2A console:** a new optional field on the `PlatformAgent`, `spec.a2aConsole.gateway`,
   with CEL rules for the "both or neither" and acknowledgement rules, and the chart's
   `platformAgent.a2aConsole.gateway` passing it through. The A2A console has no
@@ -1136,6 +1139,18 @@ What a reviewer should weigh, stated without softening:
    the issuer can mint one. It is stricter in two ways: a fetched key set past its lifetime
    that can't be refetched checks nothing (the console keeps using it), and a token whose
    issuer gave it a longer life than `maxLifetimeSeconds` is refused.
+   **Amended 12/15 (#9345):** the same route answers the console's report channels. `scheduled`
+   lists a schedule's runs from `SCHEDULED_REPORTS`, and `alerts` lists an event trigger's runs
+   from `EVENT_REPORTS`, newest first and only what the asker may read. Event runs and built-in
+   schedules' runs are readable by everyone the console admits. A user schedule's runs are
+   readable by its creator and by people an explicit membership entry lists at the creator's
+   tier; the default tier everyone unlisted gets doesn't count, on either side: an unlisted creator's run is recorded at it, so a report at the default tier matches no tier. No membership entry can list a
+   console login until #9346, so until then only the creator sees them, and only signed in as the
+   identity that made the schedule: a person who made one from a chat backend doesn't see its
+   reports in the console until a console login is linked to that identity (#9555). A record
+   from before the origin field is shown to no one. No answer names a creator or a tier. A page
+   holds at most 20 reports, each cut to 6KiB, read newest first by when the record was last
+   written, from at most 500 records; `more` says records were left unread.
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
    steered into creating a pod with the product's label in the ingress gateway's namespace. That pod

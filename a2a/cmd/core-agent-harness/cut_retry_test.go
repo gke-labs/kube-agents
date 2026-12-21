@@ -105,7 +105,7 @@ var cutRetryStderrLine = regexp.MustCompile(`^` + regexp.QuoteMeta(coreagentwire
 
 // streamErrorStderrLine is one failed-attempt line (#9504), with its counts.
 var streamErrorStderrLine = regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(coreagentwire.ModelStreamErrorLogPrefix) +
-	`[0-9]+ ms; text ([0-9]+) B, thought ([0-9]+) B, function call (true|false), silent [0-9]+ ms\n`)
+	`[0-9]+ ms; text ([0-9]+) B, thought ([0-9]+) B, function call (true|false), silent [0-9]+ ms, finish ([A-Z_]+|none|other)\n`)
 
 // withoutStreamErrors is stderr less its failed-attempt lines, which every
 // attempt that ends in an error writes, so a test can read the retry lines.
@@ -262,6 +262,9 @@ type cutFakeLLM struct {
 
 func (f *cutFakeLLM) Name() string { return "fake" }
 
+// Capabilities is model.LLM's (adk v2.9): the zero value, no optional capabilities.
+func (f *cutFakeLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (f *cutFakeLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {
 		f.calls.Add(1)
@@ -397,5 +400,35 @@ func TestARetryThatFailsTooWritesItsOwnLine(t *testing.T) {
 	lines := streamErrorStderrLine.FindAllStringSubmatch(stderr, -1)
 	if calls.Load() != 2 || len(lines) != 2 || lines[0][1] != "0" || lines[1][1] != "3" {
 		t.Errorf("calls %d, stderr %q; want 2 calls and a line per attempt, the second with text 3 B", calls.Load(), stderr)
+	}
+}
+
+// The stream-error line names the last finish reason a chunk carried, so a
+// stream whose model had finished and whose end went missing says so (#9504),
+// and an odd value keeps the line's fixed shape.
+func TestTheStreamErrorLineNamesTheLastFinishReason(t *testing.T) {
+	var buf strings.Builder
+	old := refusalLog
+	refusalLog = &buf
+	defer func() { refusalLog = old }()
+	for _, tc := range []struct {
+		reasons []genai.FinishReason
+		want    string
+	}{
+		{nil, "none"},
+		{[]genai.FinishReason{"", genai.FinishReasonStop}, "STOP"},
+		{[]genai.FinishReason{genai.FinishReasonMaxTokens, ""}, "MAX_TOKENS"},
+		{[]genai.FinishReason{"stop now"}, "other"},
+	} {
+		buf.Reset()
+		tally := streamTally{start: time.Now()}
+		for _, r := range tc.reasons {
+			tally.see(&adkmodel.LLMResponse{FinishReason: r, Content: &genai.Content{Parts: []*genai.Part{{Text: "x"}}}})
+		}
+		tally.logError()
+		m := streamErrorStderrLine.FindStringSubmatch(buf.String())
+		if m == nil || m[4] != tc.want {
+			t.Errorf("reasons %v: line %q, want finish %s", tc.reasons, buf.String(), tc.want)
+		}
 	}
 }

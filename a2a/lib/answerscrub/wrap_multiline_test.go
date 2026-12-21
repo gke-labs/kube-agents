@@ -190,6 +190,7 @@ func TestCollectToolResultTracksAValueWrappedAcrossManyLines(t *testing.T) {
 // the long one; and a growth just over the bound read again, since
 // contention only ever adds time.
 func TestScrubAManyLineWrapInLinearTime(t *testing.T) {
+	largeInput(t)
 	const (
 		shortLines  = 16000
 		sizeRatio   = 4

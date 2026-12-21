@@ -150,13 +150,20 @@ class CiDeployLeaseHeartbeatTest(unittest.TestCase):
         traps = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("trap ") and ln.strip().endswith(" EXIT")]
         self.assertEqual(traps, ["trap deploy_exit EXIT", "trap cleanup_pf_and_dump EXIT", "trap deploy_exit EXIT"], traps)
         # The web console gate's tunnel (6a) is killed after the daemon stops;
-        # the dump still runs first, on the exit status it was armed with.
+        # the dump still runs before the daemon stops, on the exit status it
+        # was armed with (re-set after a failed deploy stops the presubmit's
+        # background cache fetch).
         self.assertIn(
-            "deploy_exit() {\n  dump_prow_artifacts_on_failure\n  stop_deploy_heartbeat\n  # The web console gate's tunnel (6a), if a failure left one open.\n  kill \"${WEB_CONSOLE_PF_PID:-}\" 2>/dev/null || true\n}",
+            "deploy_exit() {\n  local exit_code=$?\n  set +e\n"
+            "  # A failed deploy runs no eval to wait for the background fetch.\n"
+            "  [ \"${exit_code}\" -eq 0 ] || stop_replay_presubmit_fetch\n  (exit \"${exit_code}\")\n"
+            "  dump_prow_artifacts_on_failure\n  stop_deploy_heartbeat\n  # The web console gate's tunnel (6a), if a failure left one open.\n  kill \"${WEB_CONSOLE_PF_PID:-}\" 2>/dev/null || true\n}",
             text,
         )
         self.assertIn(
-            "cleanup_pf_and_dump() {\n  kill \"${PF_PID:-}\" 2>/dev/null || true\n  dump_prow_artifacts_on_failure\n  stop_deploy_heartbeat\n}",
+            "cleanup_pf_and_dump() {\n  local exit_code=$?\n  set +e\n  kill \"${PF_PID:-}\" 2>/dev/null\n"
+            "  [ \"${exit_code}\" -eq 0 ] || stop_replay_presubmit_fetch\n  (exit \"${exit_code}\")\n"
+            "  dump_prow_artifacts_on_failure\n  stop_deploy_heartbeat\n}",
             text,
         )
         self.assertLess(text.index("trap deploy_exit EXIT"), text.index('"${SCRIPT_DIR}/boskos_heartbeat.sh" &'))

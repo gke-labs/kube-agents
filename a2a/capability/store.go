@@ -247,9 +247,18 @@ func isTransientStoreErr(err error) bool {
 // exactly one subject — their own namespace — and nothing else.
 type Minter struct {
 	js jetstream.JetStream
+	// Sign, when set, signs each entry before it is written (signing.go).
+	// Nil writes it unsigned.
+	Sign EntrySigner
 }
 
 func NewMinter(js jetstream.JetStream) *Minter { return &Minter{js: js} }
+
+// WithSigner sets the minter's signer and returns it.
+func (m *Minter) WithSigner(s EntrySigner) *Minter {
+	m.Sign = s
+	return m
+}
 
 // Write creates an entry and returns the pinned reference. The expected-last-
 // sequence-per-subject of 0 makes this a create rather than an update: a
@@ -269,6 +278,11 @@ func (m *Minter) Write(ctx context.Context, key string, e Entry) (Ref, error) {
 	b, err := json.Marshal(e)
 	if err != nil {
 		return Ref{}, fmt.Errorf("marshal capability entry: %w", err)
+	}
+	if m.Sign != nil {
+		if b, err = m.Sign(key, b); err != nil {
+			return Ref{}, err
+		}
 	}
 	ack, err := m.js.PublishMsg(ctx,
 		&nats.Msg{Subject: Subject(key), Data: b},

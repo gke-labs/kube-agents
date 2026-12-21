@@ -322,8 +322,17 @@ func (g *Gateway) offeredScripts(rec *SessionRecord, parent TaskRef, c lib.Agent
 // the scopeClusters part, one page of the clusters a `cluster` child would
 // be accepted for (profileScopeClusters), under the same gate.
 func (g *Gateway) profileTargetsParts(rec *SessionRecord, parent TaskRef, taskID string) []lib.Part {
+	parts, _ := g.profileTargetsPartsWithPage(rec, parent, taskID)
+	return parts
+}
+
+// profileTargetsPartsWithPage is profileTargetsParts with the scopeClusters
+// page it attached, nil when it attached none: a profile that doesn't
+// delegate, or a part that couldn't be built. A scheduled run records what
+// that page said of its listing (TaskRef.ScopeListingUnavailable).
+func (g *Gateway) profileTargetsPartsWithPage(rec *SessionRecord, parent TaskRef, taskID string) ([]lib.Part, *lib.ScopeClusters) {
 	if !g.profileDelegates(parent.Addressee) {
-		return nil
+		return nil, nil
 	}
 	targets := g.profileDelegateTargets(rec, parent)
 	if !offersAnotherProfile(targets, parent.Addressee) {
@@ -332,14 +341,19 @@ func (g *Gateway) profileTargetsParts(rec *SessionRecord, parent TaskRef, taskID
 		// (#8398): below a schedule, only a profile whose card lists
 		// unattended is offered.
 		g.log.Warn("a delegating profile's task may delegate to no other profile; its delegate tool will offer nobody to hand work to",
-			"taskId", taskID, "profile", parent.Addressee, "belowSchedule", parent.belowSchedule())
+			lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), lib.LogKeyProfile, parent.Addressee, "belowSchedule", parent.belowSchedule())
 	}
 	part, err := lib.DelegateTargetsPart(targets)
 	if err != nil {
-		g.log.Warn("delegate targets not attached to a profile task; its delegate tool falls back to platform", "taskId", taskID, "err", err)
-		return nil
+		g.log.Warn("delegate targets not attached to a profile task; its delegate tool falls back to platform", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", err)
+		return nil, nil
 	}
-	return append([]lib.Part{part}, g.scopeClustersParts(parent, taskID)...)
+	page := g.profileScopeClusters(parent, taskID)
+	clusters := g.scopeClustersParts(page, taskID, parent.CorrelationID)
+	if len(clusters) == 0 {
+		return []lib.Part{part}, nil
+	}
+	return append([]lib.Part{part}, clusters...), &page
 }
 
 // offersAnotherProfile reports whether t lists a profile other than self.

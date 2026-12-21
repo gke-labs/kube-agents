@@ -31,6 +31,10 @@ const (
 // so the line hedges on a start that is merely late.
 const noFirstEventNotice = "⚠️ task `%s` has produced nothing on its event stream in %s; unless it starts first, your next message here starts a new task instead of going to it"
 
+// lineNotStartedMark is a session turn's line beside the no-first-event
+// notice (markSessionLineNotStarted): the notice's glyph alone.
+const lineNotStartedMark = "⚠️"
+
 // reapLoop enforces the idle TTL — a session nobody has written to for the
 // TTL loses its pod — the overdue bound on a reused pod's running task
 // (taskOverdue), and the ask bound (boundAskCopy), which runs on every record the
@@ -254,7 +258,7 @@ func (g *Gateway) boundAskCopyAt(ctx context.Context, rec *SessionRecord, now ti
 		if g.batchTextPast(*ref, now) {
 			if ref.BatchEnd.Unsent {
 				g.log.Warn("a batch child's end was never sent to its profile parent and is dropped at the ask bound; the parent's deadline bounds its wait",
-					"session", fresh.Key, "child", ref.ID, "parent", ref.ParentTaskID, "entry", ref.BatchIndex)
+					lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "session", fresh.Key, "child", ref.ID, "parent", ref.ParentTaskID, "entry", ref.BatchIndex)
 			}
 			ref.clearBatchText()
 			batchTextIDs = append(batchTextIDs, ref.ID)
@@ -280,7 +284,7 @@ func (g *Gateway) boundAskCopyAt(ctx context.Context, rec *SessionRecord, now ti
 		return
 	}
 	g.log.Info("ask bound: cleared copies past their TTL", "session", fresh.Key,
-		"taskId", askTaskID, "requesterTaskIds", requesterIDs, "sessionAuthors", sessionAuthorsCleared, "batchTextTaskIds", batchTextIDs)
+		otherTaskAttr(askTaskID), "requesterTaskIds", requesterIDs, "sessionAuthors", sessionAuthorsCleared, "batchTextTaskIds", batchTextIDs)
 }
 
 // batchTextPast reports a fan-out child's entry holding result text
@@ -789,16 +793,40 @@ func (g *Gateway) noticeNoFirstEvent(ctx context.Context, rec *SessionRecord) {
 	}
 	fresh.ActiveTask.NoFirstEventNoticeAt = time.Now().UTC()
 	if err := g.reg.Put(ctx, fresh); err != nil {
-		g.log.Error("no-first-event notice: record write failed", "conversation", fresh.Key, "err", err)
+		g.log.Error("no-first-event notice: record write failed", "conversation", fresh.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	g.log.Info("no first event inside the grace; told the conversation",
-		"taskId", active.TaskID, "conversation", fresh.Key, "addressee", fresh.AddresseeFor(active.TaskID),
+		lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "conversation", fresh.Key, "addressee", fresh.AddresseeFor(active.TaskID),
 		"age", time.Since(active.SubmittedAt).Round(time.Second), "grace", g.cfg.FirstEventGrace)
 	// A child whose line says it's waiting gets that line closed instead,
 	// so no ⏳ is left on it (closeWaitingLine); otherwise the post.
 	if g.closeWaitingLine(fresh) {
 		return
 	}
+	g.markSessionLineNotStarted(fresh)
 	g.post(fresh.Key, fmt.Sprintf(noFirstEventNotice, active.TaskID, g.cfg.FirstEventGrace))
+}
+
+// markSessionLineNotStarted edits the active task's line to lineNotStartedMark
+// beside the no-first-event notice, which posts on its own so it notifies,
+// when that line is a session turn's on a backend that shows task status
+// itself (fixedStatusLine) and still reads submitted: no ⏳ is left above
+// the notice, and the line doesn't repeat it. As closeWaitingLine does, it
+// marks the line shown, so the relay's own submitted render doesn't replace
+// it, and the task's first event does. Callers hold the conversation's
+// session lock.
+func (g *Gateway) markSessionLineNotStarted(rec *SessionRecord) {
+	active := rec.ActiveTask
+	if active == nil || active.StatusMsgID == "" || active.Detached || active.LineClosed || !g.fixedStatusLine(rec, active.TaskID) {
+		return
+	}
+	rs, still := g.lineStillWaiting(active.TaskID)
+	if !still {
+		return
+	}
+	if g.editLine(rec.Key, active.StatusMsgID, lineNotStartedMark, active.TaskID) {
+		rs.lastLine = lineNotStartedMark
+		rs.busyShown = true
+	}
 }

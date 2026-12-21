@@ -21,7 +21,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/gke-labs/kube-agents/k8s-operator/internal/testing/fakeapiserver"
+	"github.com/gke-labs/kube-agents/k8s-operator/pkg/fakeapiserver"
 )
 
 // testProfile is small enough to walk every object and large enough that

@@ -1,0 +1,107 @@
+# Rust crates resolved in uv's Cargo.lock that carry no root license file in
+# their published .crate archive on crates.io, and the license text(s) the
+# image ships for each instead. Read by hack/licenses/cargo_notices.py,
+# following the strict version-pinning rules of python-notice-exceptions.txt.
+#
+#   <crate>==<version> <path of its license text>
+#
+# Multiple lines for one <crate>==<version> copy each listed file into that
+# crate's notice directory. Each text under texts/ is copied from the release
+# tag or pinned commit of the crate's upstream repository, with its SHA-256
+# recorded beside the URL.
+
+# https://github.com/astral-sh/astral-codec/blob/v0.0.18/LICENSE-APACHE
+# sha256 c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4
+# https://github.com/astral-sh/astral-codec/blob/v0.0.18/LICENSE-MIT
+# sha256 860e3d7a86b84e6a7012c7a635fc64df475cebc6cce34dfeb73a5982ec58176c
+archive-trait==0.0.18 texts/astral-codec/LICENSE-APACHE
+archive-trait==0.0.18 texts/astral-codec/LICENSE-MIT
+tar-codec==0.0.18 texts/astral-codec/LICENSE-APACHE
+tar-codec==0.0.18 texts/astral-codec/LICENSE-MIT
+tar-framing==0.0.18 texts/astral-codec/LICENSE-APACHE
+tar-framing==0.0.18 texts/astral-codec/LICENSE-MIT
+
+# https://github.com/rusticata/asn1-rs/blob/asn1-rs-0.6.2/LICENSE-APACHE
+# sha256 a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
+# https://github.com/rusticata/asn1-rs/blob/asn1-rs-0.6.2/LICENSE-MIT
+# sha256 a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513
+asn1-rs-impl==0.2.0 texts/asn1-rs-impl/LICENSE-APACHE
+asn1-rs-impl==0.2.0 texts/asn1-rs-impl/LICENSE-MIT
+
+# https://github.com/astral-sh/astral-mail-headers/blob/v0.0.1/LICENSE-APACHE
+# sha256 c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4
+# https://github.com/astral-sh/astral-mail-headers/blob/v0.0.1/LICENSE-MIT
+# sha256 7eed948b4bb4122b67f174287f0b6c675916d4cbdf54da8930c2df6f923a7eec
+astral-mail-headers==0.0.1 texts/astral-mail-headers/LICENSE-APACHE
+astral-mail-headers==0.0.1 texts/astral-mail-headers/LICENSE-MIT
+
+# https://github.com/axodotdev/axoupdater/blob/v0.10.3/LICENSE-APACHE
+# sha256 4fa01c2031933992a1f9b40bd8ecf6d0ecf5b702d8b2f3cd770b7f9a2aca048e
+# https://github.com/axodotdev/axoupdater/blob/v0.10.3/LICENSE-MIT
+# sha256 46ef3b7986a58a36be4e559b9fcb7db2a9b0556705718e74e98efd692467b0eb
+axoupdater==0.10.3 texts/axoupdater/LICENSE-APACHE
+axoupdater==0.10.3 texts/axoupdater/LICENSE-MIT
+
+# https://github.com/madsmtm/objc2/blob/objc2-0.6.4/LICENSE.md
+# sha256 7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54
+block2==0.6.2 texts/objc2/LICENSE.md
+dispatch2==0.3.1 texts/objc2/LICENSE.md
+objc2==0.6.4 texts/objc2/LICENSE.md
+objc2-encode==4.1.0 texts/objc2/LICENSE.md
+
+# https://github.com/knurling-rs/defmt/blob/defmt-decoder-v1.0.0/LICENSE-APACHE
+# sha256 8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90
+# https://github.com/knurling-rs/defmt/blob/defmt-decoder-v1.0.0/LICENSE-MIT
+# sha256 2710a622a896bba67356913d4d0492cab5465f61b2ecce6d880aeb483834fb50
+defmt-parser==1.0.0 texts/defmt-parser/LICENSE-APACHE
+defmt-parser==1.0.0 texts/defmt-parser/LICENSE-MIT
+
+# https://github.com/DimaKudosh/difflib/blob/f035fb8e656f27119e23eca9d5b996df14f3885e/LICENSE
+# sha256 6725d1437fc6c77301f2ff0e7d52914cf4f9509213e1078dc77d9356dbe6eac5
+difflib==0.4.0 texts/difflib/LICENSE
+
+# https://github.com/jni-rs/jni-rs/blob/v0.22.4/LICENSE-APACHE
+# sha256 a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
+# https://github.com/jni-rs/jni-rs/blob/v0.22.4/LICENSE-MIT
+# sha256 fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960
+jni==0.22.4 texts/jni-rs/LICENSE-APACHE
+jni==0.22.4 texts/jni-rs/LICENSE-MIT
+jni-macros==0.22.4 texts/jni-rs/LICENSE-APACHE
+jni-macros==0.22.4 texts/jni-rs/LICENSE-MIT
+
+# https://github.com/jni-rs/jni-sys/blob/v0.4.1/LICENSE-APACHE
+# sha256 c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08
+# https://github.com/jni-rs/jni-sys/blob/v0.4.1/LICENSE-MIT
+# sha256 1d85bd754b04ceec93e98e890edd1fa3c6a22e81bcb32135806beeccefa51cd1
+jni-sys-macros==0.4.1 texts/jni-sys-macros/LICENSE-APACHE
+jni-sys-macros==0.4.1 texts/jni-sys-macros/LICENSE-MIT
+
+# https://github.com/garro95/priority-queue/blob/2.7.0/MPL-2.0.txt
+# sha256 c73cc0c27b0f24d5612e76bf83b5845c4fbd0374a1a8483f3d16befe58a60c9a
+priority-queue==2.7.0 texts/priority-queue/MPL-2.0.txt
+
+# https://github.com/rustls/rustls-platform-verifier/blob/v/0.1.1/LICENSE-APACHE
+# sha256 c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4
+# https://github.com/rustls/rustls-platform-verifier/blob/v/0.1.1/LICENSE-MIT
+# sha256 1c7cf76689c837a68ed8d704994e52a0f2940c087958f860d17f3186afbdcc0c
+rustls-platform-verifier-android==0.1.1 texts/rustls-platform-verifier-android/LICENSE-APACHE
+rustls-platform-verifier-android==0.1.1 texts/rustls-platform-verifier-android/LICENSE-MIT
+
+# https://gitlab.redox-os.org/redox-os/seahash/-/blob/74c02182146d1edd7c91a9e6eddefc7390682a70/LICENSE
+# sha256 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
+seahash==4.1.0 texts/seahash/LICENSE
+
+# License statement (upstream v0.3.5 publishes no LICENSE file and its Readme.md
+# states no license; Cargo.toml declares `license = "MIT OR Apache-2.0"`)
+# https://github.com/konstin/tracing-durations-export/blob/v0.3.5/Cargo.toml
+# sha256 d2a42c101621d6cac8867c17c2dd3be057f566d7c5bc72a324aa55d52364ca41
+tracing-durations-export==0.3.5 texts/tracing-durations-export/Cargo.toml
+
+# https://github.com/tokio-rs/valuable/blob/v0.1.1/LICENSE
+# sha256 ed60d479b8fd1f64e9cbc3de449a16a53ac1b3d1b6aeb9bf9d190a8e93061b44
+valuable==0.1.1 texts/valuable/LICENSE
+
+# License statement (r-efi ships AUTHORS only; no separate LICENSE file in repo)
+# https://github.com/r-efi/r-efi/blob/v6.0.0/README.md
+# sha256 420f65fec3ba2e89d49da51b222d2881d26959037a7b7d3794143db4bd4627b1
+r-efi==6.0.0 texts/r-efi/README.md

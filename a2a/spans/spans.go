@@ -34,14 +34,24 @@ const (
 	// process's own context is already done.
 	flushTimeout = 5 * time.Second
 
-	// The attributes a task span may carry, and nothing else: the profile,
-	// the tier, the submission kind and, on the span that ends the task, its
-	// end. The task id, the correlationId and the trigger's name stay off
-	// every span until the design's task keys reach spans.
-	AttrProfile = "kubeagents.profile"
-	AttrTier    = "kubeagents.tier"
-	AttrKind    = "kubeagents.kind"
-	AttrEnd     = "kubeagents.end"
+	// The attributes a task span may carry, and nothing else. The task keys
+	// (docs/designs/profile-pod-telemetry.md, "The task keys") take one name
+	// each, the names the broker's audit record is to use too, so one task is
+	// found under one set of names in each signal: the task id, the task
+	// credential's id, the profile, the tier, and the trigger's name and
+	// origin for a task whose grant binds a trigger. Beside them, the
+	// submission kind and, on the span that ends the task, its end. No
+	// correlationId, though the gateway and the dispatcher hold it: the
+	// broker's record, built from the task credential, has none, so the task
+	// id is what joins a span to it.
+	AttrTask          = "task"
+	AttrJTI           = "jti"
+	AttrProfile       = "profile"
+	AttrTier          = "tier"
+	AttrTrigger       = "trigger"
+	AttrTriggerOrigin = "triggerOrigin"
+	AttrKind          = "kind"
+	AttrEnd           = "end"
 )
 
 // Setup installs the process's tracer provider and the W3C trace-context
@@ -110,6 +120,21 @@ func TaskAttributes(profile, tier, kind string) []attribute.KeyValue {
 		attribute.String(AttrTier, tier),
 		attribute.String(AttrKind, kind),
 	}
+}
+
+// TaskKeys are a task's keys beyond the profile and tier: its id, its task
+// credential's id, and its trigger's name and origin. A key with no value
+// (no credential yet, no trigger) is left off rather than set empty.
+func TaskKeys(task, jti, trigger, triggerOrigin string) []attribute.KeyValue {
+	var keys []attribute.KeyValue
+	for _, kv := range []struct{ key, value string }{
+		{AttrTask, task}, {AttrJTI, jti}, {AttrTrigger, trigger}, {AttrTriggerOrigin, triggerOrigin},
+	} {
+		if kv.value != "" {
+			keys = append(keys, attribute.String(kv.key, kv.value))
+		}
+	}
+	return keys
 }
 
 // End is the attribute naming how a task ended.

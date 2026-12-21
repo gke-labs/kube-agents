@@ -55,6 +55,7 @@ JOB_ISSUE_POLL = "issue-poll"
 JOB_CONVERSATION_SWEEP = "conversation-sweep"
 JOB_PROPOSAL_LISTING = "proposal-listing"
 JOB_REVISION_CHECK = "revision-check"
+JOB_READINGS_LISTING = "readings-listing"
 JOB_READINGS_SWEEP = "readings-sweep"
 JOB_MEMORY_SCAN = "memory-scan"
 JOB_REPOSITORY_SCAN = "repository-scan"
@@ -62,6 +63,7 @@ JOBS: Mapping[str, int] = {
     JOB_ISSUE_POLL: PRIORITY_INTAKE,
     JOB_CONVERSATION_SWEEP: PRIORITY_INTAKE,
     JOB_PROPOSAL_LISTING: PRIORITY_INTAKE,
+    JOB_READINGS_LISTING: PRIORITY_INTAKE,
     JOB_REVISION_CHECK: PRIORITY_KEPT_STATE,
     JOB_READINGS_SWEEP: PRIORITY_NUMBERS,
     JOB_MEMORY_SCAN: PRIORITY_NUMBERS,
@@ -364,6 +366,20 @@ class ForgeBudget:
             else:
                 wait = REFUSAL_HOLD_SECONDS * REFUSAL_HOLD_GROWTH ** min(scope.refusals - 1, _GROWTH_STEPS_MAX)
             scope.refused_until = max(scope.refused_until, tick + min(wait, MAX_HOLD_SECONDS))
+
+    def above_reserve(self, key: QuotaKey) -> bool:
+        """Whether the forge reports more left of `key` than the reserve kept for priority 1.
+
+        False when the forge has reported no count for it, or the count's
+        window is over: nothing is reported then.
+        """
+        now, tick = self._clock(), self._monotonic()
+        with self._lock:
+            scope = self._scopes.get(key)
+            if scope is None:
+                return False
+            self._expire(scope, now, tick)
+            return scope.remaining is not None and scope.remaining > reserve(scope.limit)
 
     # ---- what an operator reads -------------------------------------------
 
@@ -704,6 +720,13 @@ class MeteredTransport:
         return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def quota_key(forge: Any, repo: str) -> QuotaKey:
+    """The main quota `repo`'s credential spends on `forge`: its host and scope."""
+    hosts = getattr(forge, "hosts", None) or ()
+    scope = getattr(forge, "quota_scope", None)
+    return QuotaKey(str(hosts[0] if hosts else forge.name), str(scope(repo)) if callable(scope) else "")
+
+
 def metered(budget: ForgeBudget | None, transport: Any, forge: Any, repo: str) -> Any:
     """`transport` counted against the quota `repo`'s credential spends on `forge`.
 
@@ -714,9 +737,7 @@ def metered(budget: ForgeBudget | None, transport: Any, forge: Any, repo: str) -
     """
     if budget is None:
         return transport
-    hosts = getattr(forge, "hosts", None) or ()
-    scope = getattr(forge, "quota_scope", None)
-    key = QuotaKey(str(hosts[0] if hosts else forge.name), str(scope(repo)) if callable(scope) else "")
+    key = quota_key(forge, repo)
     window = getattr(forge, "quota_window_seconds", None)
     resource_of = getattr(forge, "quota_resource", None)
     windows = getattr(forge, "quota_windows", None)
