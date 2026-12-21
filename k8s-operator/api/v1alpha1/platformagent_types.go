@@ -431,18 +431,23 @@ type TierMember struct {
 	// name themselves under a shared token; its Google and Entra sign-in
 	// classes are. The console is one only for a turn whose login token the
 	// gateway verified.
-	// +kubebuilder:validation:Enum=gchat;slack;discord;a2a-google;a2a-entra;console
+	// +kubebuilder:validation:Enum=gchat;slack;teams;discord;a2a-google;a2a-entra;console
 	// +required
 	Backend string `json:"backend"`
 
 	// User is the person's id on that backend: their email on Google Chat
 	// (compared without case) and on a2a-google (as their Google token
 	// carries it), their Entra object id on a2a-entra (as their Entra token
-	// carries it), their user id on Slack or Discord, and on the console the
-	// login token's subject (sub) under the console setting's issuer: the
-	// same subject from another issuer is someone else. A console entry is
-	// rendered only while that setting is set, and changing its issuer
-	// re-points every console entry at the new issuer's subjects.
+	// carries it) and on Microsoft Teams (compared without case), their user
+	// id on Slack or Discord, and on the console the login token's subject
+	// (sub) under the console setting's issuer: the same subject from another
+	// issuer is someone else. A console entry is rendered only while that
+	// setting is set, and changing its issuer re-points every console entry
+	// at the new issuer's subjects. A Teams entry covers Teams chat only: a
+	// person who also calls the a2a door needs an a2a-entra entry too. It
+	// matches the id the Teams turn is attributed to: the Entra object id,
+	// unless the Teams allowlist names the person by Bot Framework user id.
+	// List the object id.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^[^,=\s\v\x85\p{Z}]+$`

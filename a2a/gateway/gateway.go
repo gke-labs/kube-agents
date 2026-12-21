@@ -1048,6 +1048,13 @@ func New(o Options) (*Gateway, error) {
 	if o.Config.DelegationWidthMax <= 0 {
 		o.Config.DelegationWidthMax = defaultDelegationWidthMax
 	}
+	// FromEnv refuses a width past the writers' ceiling; a Config built
+	// directly is held to it here, so no part offers a batch the readers of
+	// the release before may refuse.
+	if o.Config.DelegationWidthMax > lib.DelegateBatchMax {
+		log.Warn("delegation width past the writers' ceiling; clamped", "set", o.Config.DelegationWidthMax, "using", lib.DelegateBatchMax)
+		o.Config.DelegationWidthMax = lib.DelegateBatchMax
+	}
 	o.Config.DelegationRoundsMax = clampDelegationRounds(o.Config.DelegationRoundsMax, log)
 	if o.Config.TaskDeadline <= 0 {
 		o.Config.TaskDeadline = defaultTaskDeadline

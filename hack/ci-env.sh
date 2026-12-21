@@ -1899,7 +1899,8 @@ _replay_prerecord_check() {
 
 # replay_preclaim_check <namespace> <artifact dir>: the re-record's checks
 # before it claims (REPLAY_PRECLAIM_CHECKS), report-only: their findings and
-# failed reads are written as advisory and never stop the tick. Returns non-zero
+# failed reads are written as advisory (a refused or transient read as a note)
+# and never stop the tick. Returns non-zero
 # only when the check could not run (an error, or a timeout: its own deadline or
 # the outer one), so the job releases its lease without spending a claim.
 replay_preclaim_check() {
@@ -3040,8 +3041,8 @@ dump_prow_artifacts_on_failure() {
       kubectl config current-context 2>&1 || true
       echo "=== RECENT CLOUD BUILDS ==="
       gcloud builds list --project="${PROJECT_ID}" --limit=5 2>&1 || true
-      echo "=== PORT FORWARD LOG (/tmp/pf-8642.log) ==="
-      cat /tmp/pf-8642.log 2>&1 || true
+      echo "=== PORT FORWARD LOG (/tmp/pf-inject.log, the connectivity check) ==="
+      cat /tmp/pf-inject.log 2>&1 || true
     } > "${artifact_dir}/ci-failure-summary.txt" 2>&1 || true
 
     # 2. Current running & previous crashed pod logs (crucial for rollout deadline / CrashLoopBackOff failures).

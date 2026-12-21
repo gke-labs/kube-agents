@@ -1309,5 +1309,19 @@ class RunPullRequestsTest(_StubbedScriptTest):
         self.assertIn("2026-10-05T12:00:00Z: 0, 0 onto main", proc.stderr)
 
 
+
+class PilotTransportTest(unittest.TestCase):
+    """The pilot names the agent API door: gitops.await_fix_cycle runs only on
+    the harness's api path, and the harness's default is inject (#10235)."""
+
+    def test_the_pilot_exports_the_api_transport_before_it_runs_the_bench(self):
+        script = _WRAPPER.read_text(encoding="utf-8")
+        exported = re.search(r"(?m)^export AGENT_TRANSPORT=api$", script)
+        self.assertIsNotNone(exported, "run-gitops-pilot.sh no longer exports AGENT_TRANSPORT=api")
+        run = script.index('uv run --no-sync devops-bench "${TASK_SOURCE}"')
+        self.assertLess(exported.start(), run)
+        self.assertNotRegex(script[exported.end():run], r"AGENT_TRANSPORT=")
+
+
 if __name__ == "__main__":
     unittest.main()

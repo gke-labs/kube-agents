@@ -41,13 +41,16 @@ const (
 // principal, which everyone on it without a verified token shares (#5557),
 // can never match one. Not inject, the eval transport; and not the a2a
 // door's eval class, whose caller names itself under a shared token. The
-// door's two sign-in classes count: each verifies one person.
+// door's two sign-in classes count: each verifies one person. A Teams entry
+// matches the id the turn is attributed to (authorForLocked): the Entra
+// object id, unless the Teams allowlist names the person by Bot Framework
+// user id.
 var tierMemberBackends = append(slices.Clone(teamBindingBackends), consoleBackend)
 
 // teamBindingBackends are the backends a team binding's member can name:
-// tierMemberBackends less the console, which this change doesn't extend to
-// team bindings.
-var teamBindingBackends = []string{gchatBackend, slackBackend, discordBackend, a2aGoogleBackend, a2aEntraBackend}
+// tierMemberBackends less the console, which #9346 doesn't extend to team
+// bindings.
+var teamBindingBackends = []string{gchatBackend, slackBackend, teamsBackend, discordBackend, a2aGoogleBackend, a2aEntraBackend}
 
 // parseTierMembership reads A2A_TIER_MEMBERSHIP. An entry that isn't
 // backend:user=tier, names an unknown backend or a tier that isn't a subject
@@ -80,10 +83,11 @@ func parseTierMembership(raw string) ([]TierMember, error) {
 			return nil, fmt.Errorf("%s: entry %q names a console person as %q; want the login token's subject", EnvTierMembership, entry, user)
 		}
 		// The key a turn is matched on (requesterSubject): a Google Chat id
-		// is case-blind, and so is an Entra object id (a GUID), so two
-		// spellings of one person are a repeat.
+		// is case-blind, and so is an Entra object id (a GUID), on Teams as
+		// on the door's Entra class, so two spellings of one person are a
+		// repeat.
 		key := backend + ":" + strings.TrimSpace(user)
-		if backend == gchatBackend || backend == a2aEntraBackend {
+		if backend == gchatBackend || backend == teamsBackend || backend == a2aEntraBackend {
 			key = strings.ToLower(key)
 		}
 		if seen[key] {
