@@ -1605,7 +1605,7 @@ func ScrubInline(s string) string {
 	if !hasStringLineEscape(s) {
 		return scrubInlineCore(s)
 	}
-	t := lastStepTextsOfPieces(s, lastStepParts)
+	t := newSharedLastStep(lastStepTextsOfPieces(s, lastStepParts))
 	core := func(p string) string { return scrubInlineCoreWith(p, t) }
 	return scrubStringLines(s, core, func(s string) string { return wholeChain(core(s)) })
 }
@@ -1619,14 +1619,14 @@ func scrubInlineCore(s string) string {
 }
 
 // scrubInlineCoreWith is scrubInlineCore on a piece of a text, its last step
-// also redacting what the whole text gave it (t).
-func scrubInlineCoreWith(p string, t lastStepTexts) string {
+// also redacting what the whole text gave it (t), made ready once.
+func scrubInlineCoreWith(p string, t sharedLastStep) string {
 	if p == "" || p == Redacted {
 		return p
 	}
 	own := lastStepParts(p)
-	out := scrubLastStepOf(scrubInlineTo(p, nil), lastStepTexts{parts: append(own.parts, t.parts...)})
-	return scrubGluedAuthorizationLast(out, lastStepTexts{creds: append(own.creds, t.creds...), gluedAuth: own.gluedAuth || t.gluedAuth})
+	out := scrubLastStepOf(scrubInlineTo(p, nil), lastStepTexts{parts: own.parts, shared: t.parts})
+	return scrubGluedAuthorizationLast(out, lastStepTexts{creds: own.creds, gluedAuth: own.gluedAuth || t.gluedAuth, shared: t.creds})
 }
 
 // scrubInlineJoinedJWTs is ScrubInline as it stands without the glued
@@ -1648,7 +1648,7 @@ func scrubGluedAuthorizationLast(out string, t lastStepTexts) string {
 	if !t.gluedAuth {
 		return out
 	}
-	creds := lastStepTexts{creds: t.creds}
+	creds := lastStepTexts{creds: t.creds, shared: t.shared}
 	// The rules and the credentials, read until they change nothing: the
 	// markers this step adds stand where the rules' own read put none, and
 	// a second scrub must change nothing. The rules only add markers.
@@ -4135,37 +4135,103 @@ type lastStepTexts struct {
 	// gluedAuth says an Authorization key glued onto a value was found,
 	// with a credential taken or not.
 	gluedAuth bool
+	// shared, when not nil, is more texts to redact, made ready once for
+	// every piece of a split text (scrubStringLines), after parts and creds.
+	shared *lastStepSet
 }
 
 // redactLastStep is redactJWTJoinedParts for parts and credentials both. A
 // credential is redacted wherever it stands from credentialMinWhole bytes,
 // and as a whole run below that; a part only from jwtPartMinWhole bytes.
+// Then t.shared's texts are redacted the same way.
 func redactLastStep(s string, t lastStepTexts) string {
-	if len(t.parts) == 0 && len(t.creds) == 0 {
-		return s
+	s = newLastStepSet(t.parts, t.creds).redact(s)
+	if t.shared != nil {
+		s = t.shared.redact(s)
+	}
+	return s
+}
+
+// lastStepSet is a last step's parts and credentials made ready to redact
+// (redactLastStep): its tries and piece finders are built once, so many
+// texts can be read against the same texts each in time linear in its
+// length.
+type lastStepSet struct {
+	empty bool
+	// whole holds the parts and credentials redacted wherever they stand,
+	// short the credentials redacted as a whole run only.
+	whole *valueTrie
+	short map[string]bool
+	// heads and tails find a part's piece by a marker, finders a
+	// credential's (redactPartPiecesAtMarkers); overflow says there were
+	// more credentials than are read one by one.
+	heads, tails *valueTrie
+	finders      []credentialPieceFinder
+	overflow     bool
+}
+
+func newLastStepSet(parts, creds []string) *lastStepSet {
+	if len(parts) == 0 && len(creds) == 0 {
+		return &lastStepSet{empty: true}
 	}
 	var whole []string
-	for _, p := range t.parts {
+	for _, p := range parts {
 		if len(p) >= jwtPartMinWhole {
 			whole = append(whole, p)
 		}
 	}
-	var short []string
-	for _, c := range t.creds {
+	short := map[string]bool{}
+	for _, c := range creds {
 		if len(c) >= credentialMinWhole {
 			whole = append(whole, c)
 		} else {
-			short = append(short, c)
+			short[c] = true
 		}
 	}
-	trie := newValueTrie(whole)
+	set := &lastStepSet{whole: newValueTrie(whole), short: short}
+	set.heads = newValueTrie(parts)
+	rev := make([]string, len(parts))
+	for i, p := range parts {
+		rev[i] = reverseString(p)
+	}
+	set.tails = newValueTrie(rev)
+	// Each distinct credential, up to lastStepPieceCreds of them, is read
+	// over its own length up to lastStepPieceWindow bytes from a marker, so a
+	// marker costs a bounded read; every credential is still redacted whole
+	// wherever it stands (redactLastStep). With more, the read fails closed.
+	seen := make(map[string]bool, len(creds))
+	for _, c := range creds {
+		// A short credential is redacted as a whole run only
+		// (redactShortCredentials): its one-byte pieces would take a
+		// separator beside any marker.
+		if seen[c] || len(c) < credentialMinWhole {
+			continue
+		}
+		seen[c] = true
+		if len(set.finders) == lastStepPieceCreds || len(c) > lastStepPieceWindow {
+			// More credentials than are read one by one, or one longer than
+			// the read: each marker takes in the whole run of credential
+			// bytes by it instead, failing closed.
+			set.overflow, set.finders = true, nil
+			break
+		}
+		set.finders = append(set.finders, newCredentialPieceFinder(c))
+	}
+	return set
+}
+
+// redact is redactLastStep over s with the set's texts.
+func (set *lastStepSet) redact(s string) string {
+	if set.empty {
+		return s
+	}
 	var sb strings.Builder
 	// Text between markers is read on its own, so a part that is also a
 	// piece of the marker's own word never cuts a marker apart.
 	for rest := s; rest != ""; {
 		seg, tail, found := strings.Cut(rest, Redacted)
 		last := 0
-		trie.eachMatch(seg, func(start, end int) {
+		set.whole.eachMatch(seg, func(start, end int) {
 			sb.WriteString(seg[last:start])
 			sb.WriteString(Redacted)
 			last = end
@@ -4176,7 +4242,7 @@ func redactLastStep(s string, t lastStepTexts) string {
 		}
 		rest = tail
 	}
-	return redactPartPiecesAtMarkers(redactShortCredentials(sb.String(), short), t.parts, t.creds)
+	return set.redactPartPiecesAtMarkers(redactShortCredentials(sb.String(), set.short))
 }
 
 // redactPartPiecesAtMarkers takes into each marker in s the text before it
@@ -4186,40 +4252,11 @@ func redactLastStep(s string, t lastStepTexts) string {
 // A credential's piece is the longest prefix of a credential that ends at
 // the marker, and the longest suffix of one that starts after it, read over
 // the credential's own length (credentialPieceFinder).
-func redactPartPiecesAtMarkers(s string, parts, creds []string) string {
+func (set *lastStepSet) redactPartPiecesAtMarkers(s string) string {
 	if !strings.Contains(s, Redacted) {
 		return s
 	}
-	heads := newValueTrie(parts)
-	rev := make([]string, len(parts))
-	for i, p := range parts {
-		rev[i] = reverseString(p)
-	}
-	tails := newValueTrie(rev)
-	// Each distinct credential, up to lastStepPieceCreds of them, is read
-	// over its own length up to lastStepPieceWindow bytes from a marker, so a
-	// marker costs a bounded read; every credential is still redacted whole
-	// wherever it stands (redactLastStep). With more, the read fails closed.
-	var finders []credentialPieceFinder
-	seen := make(map[string]bool, len(creds))
-	overflow := false
-	for _, c := range creds {
-		// A short credential is redacted as a whole run only
-		// (redactShortCredentials): its one-byte pieces would take a
-		// separator beside any marker.
-		if seen[c] || len(c) < credentialMinWhole {
-			continue
-		}
-		seen[c] = true
-		if len(finders) == lastStepPieceCreds || len(c) > lastStepPieceWindow {
-			// More credentials than are read one by one, or one longer than
-			// the read: each marker takes in the whole run of credential
-			// bytes by it instead, failing closed.
-			overflow, finders = true, nil
-			break
-		}
-		finders = append(finders, newCredentialPieceFinder(c))
-	}
+	heads, tails, finders, overflow := set.heads, set.tails, set.finders, set.overflow
 	var sb strings.Builder
 	last := 0
 	for i := 0; i < len(s); {
@@ -4286,17 +4323,13 @@ func redactPartPiecesAtMarkers(s string, parts, creds []string) string {
 	return sb.String()
 }
 
-// redactShortCredentials replaces each of creds, all shorter than
+// redactShortCredentials replaces each credential of set, all shorter than
 // credentialMinWhole, where it stands as a whole run of credential bytes
 // (credentialByte) in s: matched anywhere, a byte or two would cut ordinary
 // words apart.
-func redactShortCredentials(s string, creds []string) string {
-	if len(creds) == 0 {
+func redactShortCredentials(s string, set map[string]bool) string {
+	if len(set) == 0 {
 		return s
-	}
-	set := make(map[string]bool, len(creds))
-	for _, c := range creds {
-		set[c] = true
 	}
 	var sb strings.Builder
 	last := 0

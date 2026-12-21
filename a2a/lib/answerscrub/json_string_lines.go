@@ -544,3 +544,16 @@ func isHex4(h string) bool {
 func wholeChain(first string) string {
 	return scrubMarkerBracketRunsCore(scrubKeySeparatorFormsCore(first))
 }
+
+// sharedLastStep is what a split text's last step redacts in every piece,
+// made ready once (lastStepSet): the JWT parts the joined-parts step reads
+// and the credentials the glued Authorization step reads, and whether a
+// glued key was found.
+type sharedLastStep struct {
+	parts, creds *lastStepSet
+	gluedAuth    bool
+}
+
+func newSharedLastStep(t lastStepTexts) sharedLastStep {
+	return sharedLastStep{parts: newLastStepSet(t.parts, nil), creds: newLastStepSet(nil, t.creds), gluedAuth: t.gluedAuth}
+}

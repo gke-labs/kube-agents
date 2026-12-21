@@ -2,8 +2,10 @@ package answerscrub
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A JSON string holds its line breaks as backslash escapes. Each step of the
@@ -329,3 +331,32 @@ func TestTheChainSettlesEscapedQuotesBeforeALineEscape(t *testing.T) {
 	}
 }
 
+// The chain stays linear in the lines of a JSON string whose every line
+// gives the last step a credential: four times the lines may take at most
+// eight times as long (the best of three tries each).
+func TestTheChainReadsManyStringLinesInLinearTime(t *testing.T) {
+	largeInput(t)
+	text := func(lines int) string {
+		var b strings.Builder
+		b.WriteString(`{"log":"`)
+		for i := range lines {
+			fmt.Fprintf(&b, `xAuthorization:Bearer Zq%014d\n`, i)
+		}
+		b.WriteString(`"}`)
+		return b.String()
+	}
+	best := func(s string) time.Duration {
+		d := time.Duration(1 << 62)
+		for range 3 {
+			start := time.Now()
+			_ = gatewayScrub(s)
+			d = min(d, time.Since(start))
+		}
+		return d
+	}
+	small, large := best(text(500)), best(text(2000))
+	t.Logf("500 lines %v, 2000 lines %v", small, large)
+	if large > 8*small+50*time.Millisecond {
+		t.Errorf("2000 lines took %v, more than eight times 500 lines' %v", large, small)
+	}
+}

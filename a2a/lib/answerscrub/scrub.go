@@ -612,9 +612,10 @@ func Scrub(text string, seen *Seen) string {
 		return lastStepTexts{creds: creds, gluedAuth: g}
 	}
 	given, after := lastStepTextsOfPieces(text, glued), lastStepTextsOfPieces(redacted, glued)
-	last := lastStepTexts{creds: append(given.creds, after.creds...), gluedAuth: given.gluedAuth || after.gluedAuth}
+	sharedParts := lastStepTexts{shared: newLastStepSet(parts.parts, nil)}
+	last := lastStepTexts{gluedAuth: given.gluedAuth || after.gluedAuth, shared: newLastStepSet(nil, append(given.creds, after.creds...))}
 	core := func(p string) string {
-		return scrubGluedAuthorizationLast(scrubLastStepOf(scrubInlineJoinedJWTs(p), parts), last)
+		return scrubGluedAuthorizationLast(scrubLastStepOf(scrubInlineJoinedJWTs(p), sharedParts), last)
 	}
 	return scrubStringLines(redacted, core, func(s string) string { return wholeChain(core(s)) })
 }
