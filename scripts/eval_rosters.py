@@ -384,7 +384,7 @@ PRESUBMIT_FIXED_OVERHEAD_SECONDS = 15 * 60
 # either re-measures the hints it relies on or raises this number on purpose.
 # docs/eval-gate-roster.md, "The five rules a seat meets", rule (e), says why
 # it is 200. Priced at the script's default EVAL_REPETITIONS, the presubmit's.
-PRESUBMIT_WALL_BUDGET_MINUTES = 200
+PRESUBMIT_WALL_BUDGET_MINUTES = 210  # TEMPORARY (200 before merge): one held-out seat for #10643's eval evidence
 
 
 def parse_cost_hints(script_text: str) -> tuple[dict[str, int], int]:
