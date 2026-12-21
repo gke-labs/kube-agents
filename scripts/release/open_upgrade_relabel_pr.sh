@@ -9,7 +9,9 @@
 # release, by the rule `make docs-check-upgrade-releases` checks, deletes the fragment, adds the row's
 # entry to docs/upgrade-table-traces.txt and puts the table back in newest-first order (#8356), so the
 # check on main is not left failing until someone moves them by hand. It stages every file it
-# changes, and this commits what is staged. With nothing to move it changes nothing. Otherwise it pushes the relabel to one fixed branch and opens a pull request
+# changes, and this commits what is staged. It also dates, in scripts/release/release-dates.txt, every GA
+# tag that file lacks. With no fragment to move and every release dated it changes nothing. Otherwise it
+# pushes the change to one fixed branch and opens a pull request
 # against main, or updates the branch, title and description of the one already open (a re-run, or a
 # later release while the first is unmerged). The pull request still needs a reviewer: this writes no
 # commit to main itself.
@@ -164,6 +166,10 @@ if [ -n "${dated}" ]; then
   risk="A dates file that \`upgrade.sh\` reads: a wrong date can refuse an upgrade from that release, or let one through. Each date is the release tag's own. ${risk/Documentation only. /}"
 fi
 
+self_review_rule=""
+[ -z "${relabelled}" ] || self_review_rule="The script that wrote the cells applies the same rule as the check that reads them. "
+[ -z "${dated}" ] || self_review_rule="${self_review_rule}Each date is its release tag's own (UTC). "
+
 # The body answers every section of .github/PULL_REQUEST_TEMPLATE.md: the review bot holds a
 # description to each heading, and a section left out opens a thread that keeps the pull request out
 # of the merge queue. tests/test_open_upgrade_relabel_pr.py reads this body against the template.
@@ -205,7 +211,7 @@ ${ux}
 
 ## Self-Review
 
-No review pass ran: a script wrote this change, so no author exists to review it. The script that wrote the cells applies the same rule as the check that reads them. The reviewer is the first reader: confirm that the diff touches only the breaking-changes table on \`${UPGRADE_PAGE}\`, the deleted fragment files under \`docs/upgrade-pending/\`, \`docs/upgrade-table-traces.txt\` and \`${RELEASE_DATES_FILE}\` (the only paths the script lets into its commit), and that Documentation Checks pass.
+No review pass ran: a script wrote this change, so no author exists to review it. ${self_review_rule}The reviewer is the first reader: confirm that the diff touches only the breaking-changes table on \`${UPGRADE_PAGE}\`, the deleted fragment files under \`docs/upgrade-pending/\`, \`docs/upgrade-table-traces.txt\` and \`${RELEASE_DATES_FILE}\` (the only paths the script lets into its commit), and that Documentation Checks pass.
 
 ## Roster Admission
 

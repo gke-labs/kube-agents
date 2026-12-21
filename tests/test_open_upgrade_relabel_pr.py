@@ -333,6 +333,8 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         self.assertNotIn("Documentation only", text)
         self.assertIn("a wrong date can refuse an upgrade", text)
         self.assertIn("Not live-tested: a dates file", text)
+        self.assertNotIn("wrote the cells", text)
+        self.assertIn("Each date is its release tag's own (UTC).", text)
         wanted = [heading for heading, _ in template_sections(TEMPLATE.read_text(encoding="utf-8"))]
         written = {m.group(2): i for i, line in enumerate(body) if (m := HEADING_RE.match(line))}
         for heading in wanted:
