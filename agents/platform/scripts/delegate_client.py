@@ -375,7 +375,7 @@ def record_checks(results: Iterable[tuple[Cluster, str]], store: CursorStore,
         if state in stamped:
             k = cluster_key(tuple(c))
             checked[k] = now
-            seen.setdefault(k, now)
+            seen[k] = now  # listed this run, whatever happened to sweep_plan's save
     try:
         return bool(store.save({"v": CURSOR_VERSION, "checked": checked, "seen": seen}))
     except Exception:  # A store that fails to save is a lost stamp, not a failed run.

@@ -197,6 +197,19 @@ class StampStatesTest(unittest.TestCase):
         self.assertEqual(set(store.load()["checked"]), {dc.cluster_key(a), dc.cluster_key(b)})
 
 
+class RecordChecksSeenTest(unittest.TestCase):
+    def test_record_checks_refreshes_seen_for_a_checked_cluster(self):
+        # sweep_plan's save can be lost; record_checks then still marks the
+        # cluster it checked as seen this run, so it isn't pruned a day later.
+        k = ("p0001", "us-central1", "c")
+        store = MemStore({"v": 1, "checked": {}, "seen": {dc.cluster_key(k): 0.0}})
+        day = 86400.0
+        self.assertTrue(dc.record_checks([(k, "completed")], store, now=30 * day))
+        self.assertEqual(store.load()["seen"][dc.cluster_key(k)], 30 * day)
+        dc.sweep_plan([], 1, 1, store, now=31 * day)
+        self.assertIn(dc.cluster_key(k), store.load()["checked"])
+
+
 class UncheckedTest(unittest.TestCase):
     def test_every_listed_cluster_without_a_check_is_named(self):
         cs = clusters(6)
