@@ -7,11 +7,12 @@ name = "kube-agents-bench"
 version = "0.1.0"
 description = "devops-bench agent harness for the kube-agents platform agent"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 license = { text = "Apache-2.0" }
 dependencies = [
     # No PyPI release yet -- pin a kubernetes-sigs/devops-bench git SHA.
-    # Bump the SHA deliberately; the eval harness contract is the pin.
+    # Bump the SHA deliberately, and run `uv lock` in the same change: uv.lock
+    # pins this commit and everything under it.
     # Carries #48 (agent entry-point discovery) and #49 (BENCH_TF_ROOT), which
     # this harness requires, plus #47's deterministic verification -- the
     # `resource_property` verifier the upstream tasks score with.
@@ -121,9 +122,17 @@ dev = [
     "uvicorn>=0.35,<1",
 ]
 
+# `uv lock` skips a release that has no sdist and no wheel for Linux x86_64, where Prow runs.
+# It also skips a release with no sdist whose wheels are all for a Python below the
+# requires-python floor. The floor equals .python-version, the Python that CI runs.
+[tool.uv]
+required-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
 # Pin the index explicitly so a machine-wide default (a corporate mirror, an
 # internal proxy) cannot leak into resolution -- `uv sync` on any machine
 # resolves against public PyPI regardless of host-level uv configuration.
+# UV_DEFAULT_INDEX in the environment still outranks this index, and
+# tests/test_uv_lock.py fails a lock that records another index.
 [[tool.uv.index]]
 name = "pypi"
 url = "https://pypi.org/simple"

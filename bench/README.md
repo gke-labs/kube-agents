@@ -433,6 +433,16 @@ The deployer scans `*.tf` in the stack directory only and never descends into mo
 
 The harness is registered solely by the `devops_bench.agents` entry point declared in `pyproject.toml`. devops-bench scans that group on the first unresolved agent lookup, so `--agent-type kubeagents` resolves without importing this package — nothing in the invocation references `kube_agents_bench` by name. Importing the harness module has no side effects.
 
+## Dependencies
+
+`uv.lock` pins every package that `uv sync` and `uv run` install in this directory. `.python-version` pins the interpreter, and uv downloads that Python when the machine does not have it. The `requires-python` floor in `pyproject.toml` equals that pin. With that floor, `uv lock` skips a release that has no sdist and has wheels only for an older Python. The `required-environments` setting in `[tool.uv]` makes `uv lock` skip a release that has no sdist and no Linux x86_64 wheel. A release that has no sdist and has wheels only for a newer Python still goes into the lock. The container check below finds it.
+
+After you edit `dependencies`, a dependency group, `requires-python`, `version`, `[tool.uv]` or the devops-bench SHA, run `uvx uv@<newest> lock`. Commit `uv.lock` in the same change. `tests/test_uv_lock.py` fails until you do. Use plain `uv lock`. A lock that records `--exclude-newer` makes each plain `uv sync` resolve again.
+
+Refresh the pins with `uvx uv@<newest> lock --upgrade`, in a change of its own. Before you push it, run `uv lock --check` with each uv version that `deploy/docker/Dockerfile` (`ARG UV_VERSION`) and `hack/ci-scale-nightly.sh` (`UV_VERSION`) pin. Then run `uv sync --locked` in a linux/amd64 container on Python 3.13.
+
+A presubmit installs the lock of the merge target. The lock of a pull request reaches CI only after the pull request merges. A lock on `main` that cannot install stops each presubmit until a revert merges. The lock does not control what `scripts/release/install_e2e_deps.sh` installs, or `bench/hack/run-gitops-pilot.sh` with `DEVOPS_BENCH_PIN` set.
+
 ## Tests
 
 ```bash

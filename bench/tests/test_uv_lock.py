@@ -1,0 +1,135 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""bench/uv.lock agrees with bench/pyproject.toml and bench/.python-version.
+
+The lock pins every package that `uv sync` and `uv run` install in bench/. A
+run installs the files that the lock names. It does not take the newest files
+on PyPI, where a release can be half uploaded. CI runs plain `uv sync` and
+`uv run`, with no `--locked`. While the lock agrees with pyproject.toml, uv
+installs the lock and resolves nothing. When they disagree, uv resolves again
+on each run. These tests find the disagreements that an edit of pyproject.toml
+makes. They model only part of the check that uv does.
+
+To fix a failure, run `cd bench && uvx uv@<newest> lock` and commit uv.lock in
+the same change.
+
+.python-version holds 3.13, and the latest CPython is 3.15. The python3 of the
+CI image is 3.13. A newer pin makes uv download CPython on each Prow run, and
+the grader then runs on the Python whose wheels publish last. The hold lifts
+when the root .python-version moves.
+"""
+
+from __future__ import annotations
+
+import re
+import tomllib
+from pathlib import Path
+
+from packaging.markers import Marker
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
+from packaging.utils import canonicalize_name
+from packaging.version import Version
+
+BENCH = Path(__file__).resolve().parents[1]
+PYPROJECT = tomllib.loads((BENCH / "pyproject.toml").read_text(encoding="utf-8"))
+LOCK = tomllib.loads((BENCH / "uv.lock").read_text(encoding="utf-8"))
+PYTHON_PIN = (BENCH / ".python-version").read_text(encoding="utf-8").strip()
+PROJECT = PYPROJECT["project"]
+TOOL_UV = PYPROJECT.get("tool", {}).get("uv", {})
+HARNESS = "devops-bench"
+#: The index that pyproject.toml pins, as the lock records it.
+PYPI = "https://pypi.org/simple"
+#: The lock schema that the uv of each runner reads (0.11.7, 0.13.13, and the newest on Prow).
+LOCK_SCHEMA = 1
+#: The platform where Prow runs the grader.
+CI_PLATFORM = {"sys_platform": "linux", "platform_machine": "x86_64"}
+#: Lock options that make each plain `uv sync` resolve again when [tool.uv] does not set them.
+CUTOFF_OPTIONS = ("exclude-newer", "exclude-newer-package")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+RELOCK = "bench/uv.lock is stale: run `cd bench && uvx uv@<newest> lock` and commit uv.lock"
+
+
+def _package(name: str) -> dict:
+    return next(p for p in LOCK["package"] if canonicalize_name(p["name"]) == canonicalize_name(name))
+
+
+def _sha(url: str) -> str:
+    shas = set(SHA_RE.findall(url))
+    assert len(shas) == 1, f"{url} names {len(shas)} commits"
+    return shas.pop()
+
+
+def _declared(text: str) -> tuple[str, object]:
+    req = Requirement(text)
+    return canonicalize_name(req.name), (_sha(req.url) if req.url else frozenset(req.specifier))
+
+
+def _locked(entry: dict) -> tuple[str, object]:
+    pin = entry.get("git")
+    return canonicalize_name(entry["name"]), (_sha(pin) if pin else frozenset(SpecifierSet(entry.get("specifier", ""))))
+
+
+def _groups(groups: dict, read) -> dict:
+    return {canonicalize_name(name): {read(item) for item in items} for name, items in groups.items()}
+
+
+def test_the_lock_holds_the_dependencies_of_pyproject():
+    locked = {_locked(e) for e in _package(PROJECT["name"])["metadata"]["requires-dist"]}
+    assert locked == {_declared(d) for d in PROJECT["dependencies"]}, RELOCK
+
+
+def test_the_lock_holds_the_dependency_groups_of_pyproject():
+    locked = _groups(_package(PROJECT["name"])["metadata"].get("requires-dev", {}), _locked)
+    assert locked == _groups(PYPROJECT.get("dependency-groups", {}), _declared), RELOCK
+
+
+def test_the_locked_devops_bench_is_the_pinned_commit():
+    pinned = _sha(next(Requirement(d).url for d in PROJECT["dependencies"] if Requirement(d).name == HARNESS))
+    required = _sha(next(e["git"] for e in _package(PROJECT["name"])["metadata"]["requires-dist"] if e["name"] == HARNESS))
+    assert (required, set(SHA_RE.findall(_package(HARNESS)["source"]["git"]))) == (pinned, {pinned}), RELOCK
+
+
+def test_the_lock_holds_the_requires_python_of_pyproject():
+    assert SpecifierSet(LOCK["requires-python"]) == SpecifierSet(PROJECT["requires-python"]), RELOCK
+
+
+def test_every_locked_package_comes_from_pypi():
+    registries = {p["name"]: p["source"]["registry"] for p in LOCK["package"] if "registry" in p["source"]}
+    elsewhere = {name: url for name, url in registries.items() if url != PYPI}
+    assert registries and not elsewhere, f"locked from another index (was UV_DEFAULT_INDEX set?): {elsewhere}"
+
+
+def test_python_version_is_the_floor_of_requires_python():
+    floor = next(Version(s.version) for s in SpecifierSet(PROJECT["requires-python"]) if s.operator == ">=")
+    assert PYTHON_PIN == f"{floor.major}.{floor.minor}"
+
+
+def test_uv_lock_requires_a_wheel_for_the_ci_platform():
+    markers = TOOL_UV.get("required-environments", [])
+    assert any(Marker(m).evaluate(CI_PLATFORM) for m in markers), "[tool.uv] required-environments misses Linux x86_64"
+
+
+def test_the_lock_records_no_cutoff_that_pyproject_lacks():
+    extra = [k for k in CUTOFF_OPTIONS if k in LOCK.get("options", {}) and k not in TOOL_UV]
+    assert not extra, f"uv.lock records {extra}, so each plain `uv sync` resolves again: re-lock with plain `uv lock`"
+
+
+def test_the_lock_holds_the_version_of_pyproject():
+    assert Version(_package(PROJECT["name"])["version"]) == Version(PROJECT["version"]), RELOCK
+
+
+def test_the_uv_of_every_runner_reads_the_lock_schema():
+    assert LOCK["version"] == LOCK_SCHEMA, f"schema {LOCK['version']}: move the uv of every runner to a uv that reads it first"
