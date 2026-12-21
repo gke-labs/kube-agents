@@ -99,6 +99,22 @@ readonly DOWNGRADE_AGENT_DEPLOYMENT_DEFAULT="platform-agent-gateway"
 readonly DOWNGRADE_AGENT_CONTAINER="platform-agent"
 readonly DOWNGRADE_OPERATOR_DEPLOYMENT_DEFAULT="kube-agents-controller-manager"
 readonly DOWNGRADE_OPERATOR_CONTAINER="manager"
+# The upgrade support window (#10344, #10346): an install
+# moves forward straight from a release published in the last
+# UPGRADE_WINDOW_DAYS days, and from an older one only through the stepping
+# stone. It applies to 0.x now, by decision, ahead of 1.0.0. The publish dates
+# are read from UPGRADE_RELEASE_DATES_FILE in the sources this run applies,
+# which the release job extends after each release
+# (scripts/release/open_upgrade_relabel_pr.sh); a release it does not list is
+# not checked. The site's upgrade page has the steps.
+readonly UPGRADE_WINDOW_DAYS=30
+readonly UPGRADE_RELEASE_DATES_FILE="scripts/release/release-dates.txt"
+readonly UPGRADE_DOC="https://kubeagents.dev/install/upgrade/"
+# The one stepping stone until the release job marks one each month (#10347),
+# when the check reads those tags instead: 0.63.0, the newest release when the
+# window was first enforced. An install older than it and outside the window
+# upgrades to it first.
+readonly UPGRADE_STEPPING_STONE="0.63.0"
 # Admission budget defaults matching the operator (platformagent_manifests.go);
 # used to flag live CRs whose overrides put memoryBudgetMiB below workerRssCapMiB.
 readonly ADMISSION_DEFAULT_MEMORY_BUDGET_MIB=4096
@@ -1370,6 +1386,68 @@ breaking_commits_between() {
   rm -f -- "$log_file"
 }
 
+# Prints the day number (days since 1970-01-01) of a YYYY-MM-DD date, in shell
+# arithmetic alone: GNU and BSD date parse dates with different flags.
+civil_day_number() {
+  local y m d era yoe doy doe
+  [[ "${1:-}" =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})$ ]] || return 1
+  y=$((10#${BASH_REMATCH[1]}))
+  m=$((10#${BASH_REMATCH[2]}))
+  d=$((10#${BASH_REMATCH[3]}))
+  [ "$m" -ge 1 ] && [ "$m" -le 12 ] && [ "$d" -ge 1 ] && [ "$d" -le 31 ] || return 1
+  [ "$m" -gt 2 ] || y=$((y - 1))
+  era=$((y / 400))
+  yoe=$((y - era * 400))
+  if [ "$m" -gt 2 ]; then doy=$(((153 * (m - 3) + 2) / 5 + d - 1)); else doy=$(((153 * (m + 9) + 2) / 5 + d - 1)); fi
+  doe=$((yoe * 365 + yoe / 4 - yoe / 100 + doy))
+  printf '%s\n' "$((era * 146097 + doe - 719468))"
+}
+
+# Prints the publish date UPGRADE_RELEASE_DATES_FILE in $1 lists for release
+# $2, or nothing when the file or the release is not there.
+release_published_date() {
+  local file="$1/${UPGRADE_RELEASE_DATES_FILE}" version="" date="" rest=""
+  [ -f "$file" ] || return 0
+  while read -r version date rest; do
+    if [ "$version" = "$2" ]; then
+      printf '%s\n' "$date"
+      return 0
+    fi
+  done <"$file"
+}
+
+# Refuses a forward move to $2 from a release $3 published more than
+# UPGRADE_WINDOW_DAYS days ago, naming the stepping stone, and exits before
+# anything changes. It says nothing inside the window, for a move to the stone
+# or older, from the stone or newer, across a major version (the window resets
+# there, and that move is verified on its own), for a tag that is not a GA
+# release, and for a release the dates file does not list. A plan warns.
+check_upgrade_window() {
+  local repo_dir="$1" target="$2" installed="$3" component="${4:-the install}"
+  local published="" published_day="" today="" age=""
+  is_ga_version "$target" && is_ga_version "$installed" || return 0
+  ga_version_is_older "$installed" "$target" || return 0
+  [ "${installed%%.*}" = "${target%%.*}" ] || return 0
+  ga_version_is_older "$installed" "$UPGRADE_STEPPING_STONE" || return 0
+  ga_version_is_older "$UPGRADE_STEPPING_STONE" "$target" || return 0
+  published="$(release_published_date "$repo_dir" "$installed")"
+  if ! published_day="$(civil_day_number "$published")"; then
+    print_info "${UPGRADE_RELEASE_DATES_FILE} gives no publish date for ${installed}, so the upgrade window is not checked for ${component}."
+    return 0
+  fi
+  today="$(($(date -u +%s) / 86400))"
+  age="$((today - published_day))"
+  [ "$age" -gt "$UPGRADE_WINDOW_DAYS" ] || return 0
+  if [ "$PARAM_PLAN" = "true" ]; then
+    print_warning "${component} runs ${installed}, published ${published}, ${age} days ago: outside the ${UPGRADE_WINDOW_DAYS}-day upgrade window."
+    print_info "A real run refuses to move it to ${target}. Upgrade to ${UPGRADE_STEPPING_STONE} first, then to ${target}."
+    return 0
+  fi
+  print_error "${component} runs ${installed}, published ${published}, ${age} days ago. That is outside the ${UPGRADE_WINDOW_DAYS}-day upgrade window, so it cannot move straight to ${target}."
+  print_info "Upgrade to ${UPGRADE_STEPPING_STONE} first (--image-tag ${UPGRADE_STEPPING_STONE}), then to ${target}. ${UPGRADE_DOC} has the steps."
+  exit 1
+}
+
 # Prints the tag a Deployment's named container runs, or nothing when it cannot
 # be read or carries no tag (an untagged image, or a registry port's colon).
 deployment_image_tag() {
@@ -1384,7 +1462,8 @@ deployment_image_tag() {
   printf '%s\n' "${image##*:}"
 }
 
-# Checks the move to $3 against the tag of each component the mode moves: the
+# Checks the move to $3, for a downgrade and against the upgrade window, against
+# the tag of each component the mode moves: the
 # operator in operator mode, the agent in harness mode, both in full mode. The
 # two run different tags between the steps of a mode-by-mode move, so reading
 # only the agent would let an operator-mode rollback through unchecked.
@@ -1396,12 +1475,14 @@ check_downgrade_for_mode() {
   if [ "$mode" != "operator" ]; then
     agent_tag="$(deployment_image_tag "$namespace" "$agent_deployment" "$DOWNGRADE_AGENT_CONTAINER")"
     check_downgrade "$repo_dir" "$target" "$agent_tag" "deployment/${agent_deployment}"
+    check_upgrade_window "$repo_dir" "$target" "$agent_tag" "deployment/${agent_deployment}"
   fi
   if [ "$mode" != "harness" ]; then
     local operator_tag=""
     operator_tag="$(deployment_image_tag "$namespace" "$operator_deployment" "$DOWNGRADE_OPERATOR_CONTAINER")"
     if [ "$mode" = "operator" ] || [ "$operator_tag" != "$agent_tag" ]; then
       check_downgrade "$repo_dir" "$target" "$operator_tag" "deployment/${operator_deployment}"
+      check_upgrade_window "$repo_dir" "$target" "$operator_tag" "deployment/${operator_deployment}"
     fi
   fi
 }
