@@ -33,7 +33,7 @@ prow/prowjobs/gke-labs/kube-agents/). That python3 is 3.13: a nightly's
 `uv run` logs it as the interpreter at /usr/bin/python3. A newer pin makes uv
 download CPython on each Prow run, and the grader then runs on the Python whose
 wheels publish last. The hold lifts when that image's python3 moves. The
-bench-tests job sets up the Python that this file pins.
+bench-tests job sets up the same Python.
 """
 
 from __future__ import annotations
@@ -58,8 +58,8 @@ HARNESS = "devops-bench"
 #: The index that pyproject.toml pins, as the lock records it.
 PYPI = "https://pypi.org/simple"
 #: The lock schema that the uv of each runner reads: UV_VERSION in deploy/docker/Dockerfile (which
-#: .evals/setup-kind.sh and the bench-tests job install) and hack/ci-scale-nightly.sh, and the uv
-#: of the Prow image.
+#: the bench-tests job installs, and .evals/setup-kind.sh where the machine has no uv) and
+#: hack/ci-scale-nightly.sh, and the uv of the Prow image.
 LOCK_SCHEMA = 1
 #: The platform where Prow runs the grader.
 CI_PLATFORM = {"sys_platform": "linux", "platform_machine": "x86_64"}
@@ -145,7 +145,7 @@ def test_the_lock_holds_the_requires_python_of_pyproject():
 def test_every_locked_package_comes_from_pypi():
     registries = {p["name"]: p["source"]["registry"] for p in LOCK["package"] if "registry" in p["source"]}
     elsewhere = {name: url for name, url in registries.items() if url != PYPI}
-    assert registries and not elsewhere, f"locked from another index (was UV_DEFAULT_INDEX set?): {elsewhere}"
+    assert registries and not elsewhere, f"locked from another index (was UV_DEFAULT_INDEX or UV_INDEX set?): {elsewhere}"
 
 
 def test_python_version_is_the_floor_of_requires_python():

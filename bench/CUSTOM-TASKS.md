@@ -20,7 +20,7 @@ the fixture-sanitization check, the `owner` field and roster admission — see
 
 ## Prerequisites
 
-- [uv](https://docs.astral.sh/uv/). In `bench/`, uv installs the Python that `.python-version` pins; a private repository needs a Python that its own `requires-python` allows.
+- [uv](https://docs.astral.sh/uv/). In `bench/` it uses the Python that `.python-version` pins, and downloads it when the machine does not have it.
 - OpenTofu (`brew install opentofu`)
 - Docker (for local `kind` stacks) or cloud credentials (for cloud stacks)
 - A reachable agent for your `--agent-type`, and an API key for the judge model
@@ -79,7 +79,7 @@ myagent = "your_evals.harness:MyAgentHarness"
 allow-direct-references = true
 
 # Pin the index so that resolution uses public PyPI and not a machine-wide mirror.
-# UV_DEFAULT_INDEX in the environment still outranks it.
+# UV_DEFAULT_INDEX and UV_INDEX in the environment still outrank it.
 [[tool.uv.index]]
 name = "pypi"
 url = "https://pypi.org/simple"
