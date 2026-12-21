@@ -2,7 +2,7 @@
 
 - **Author:** lapis2002
 - **Date:** 2026-12-03
-- **Status:** proposal for decision. Part of the Teams parity epic #7052, the line "Public address".
+- **Status:** socket mode implemented; ships as [Preview](../site/src/content/docs/reference/preview-features.md) behind `spec.integration.teams.inbound.delivery: socket` with `inbound.enabled: true` (see [Without a public address](../site/src/content/docs/install/teams-app.md#without-a-public-address-preview)). Part of the Teams parity epic #7052, the line "Public address".
 - **Companions:** [the ChatOps gateway spec](spec-chatops-gateway.md#the-teams-adapter-added-1116), [the Teams guide](../chatops/microsoft-teams.md), [gateway replicas](gateway-replicas.md).
 
 ## 1. Purpose and scope

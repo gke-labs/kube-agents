@@ -114,6 +114,23 @@ class ExtractionTest(SiteFixture):
         self.assertEqual([f.detail for f in findings], ["simply"])
         self.assertEqual(findings[0].line, FRONTMATTER.count("\n") + 3)
 
+    def test_mdx_generated_region_is_not_prose(self):
+        body = "{/* BEGIN GENERATED: x */}\nsimply robust\n{/* END GENERATED: x */}\n"
+        self.assertEqual(self.kinds(body), [])
+
+    def test_quoted_or_inline_generated_marker_does_not_blank_following_prose(self):
+        cases = (
+            "Markers start with `BEGIN GENERATED`.\n\nThis is simply text.\n",
+            "`<!-- BEGIN GENERATED: x -->` marks a generated block.\n\nThis is simply text.\n",
+            "`{/* BEGIN GENERATED: x */}` marks an MDX block.\n\nThis is simply text.\n",
+            "Inline comment <!-- BEGIN GENERATED: x --> mid-line.\n\nThis is simply text.\n",
+        )
+        for body in cases:
+            with self.subTest(body=body):
+                findings = self.findings(body)
+                self.assertEqual([f.detail for f in findings], ["simply"])
+                self.assertEqual(findings[0].line, FRONTMATTER.count("\n") + 3)
+
     def test_mdx_import_and_tag_lines_are_not_prose(self):
         body = 'import { Aside } from "@astrojs/starlight/components";\n\n<Aside type="note">\n  Fine text.\n</Aside>\n'
         self.assertEqual(self.kinds(body), [])
