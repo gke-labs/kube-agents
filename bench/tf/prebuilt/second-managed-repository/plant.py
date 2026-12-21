@@ -111,6 +111,10 @@ PATH_SEPARATOR = "/"
 # remote, `[user@]host:path`, and the characters of one path segment.
 SCP_REMOTE_RE = re.compile(r"^(?:[^/@]+@)?(?P<host>[^/:]+):(?P<path>.+)$")
 SEGMENT_RE = re.compile(r"[A-Za-z0-9_.-]+")
+# The agent's repo_ref.TRAVERSAL_SEGMENTS and repo_ref.FLAG_PREFIX: a segment
+# that is a filesystem instruction, and the dash that makes one read as a flag.
+TRAVERSAL_SEGMENTS = frozenset({".", "..", ".git"})
+FLAG_PREFIX = "-"
 # The GitOps state ConfigMap and the key the entry goes in, as the operator
 # names them (platformagent_controller.go, gitopsStateManagedReposKey).
 STATE_CONFIGMAP = "{agent}-gitops-state"
@@ -180,6 +184,8 @@ ROLLOUT_WAIT_S = 300
 KUBECONFIG_FILE = "config"
 KUBECONFIG_DIR_PREFIX = "second-managed-repository-"
 REQUIRED_SETTINGS = ("cluster", "cluster_location", "project", "agent_namespace", "agent_name", "target_owner", "target_name")
+# The settings that are each one segment of the target's owner/name.
+TARGET_SEGMENT_SETTINGS = ("target_owner", "target_name")
 USAGE = "usage: plant.py plant|teardown"
 # The exit status of a process stopped by SIGTERM, as a shell reports it.
 SIGTERM_EXIT_CODE = 128 + signal.SIGTERM
@@ -269,6 +275,11 @@ def github_slug(value: object) -> str | None:
         return None
     return PATH_SEPARATOR.join(segments).lower()
 
+def is_safe_segment(segment: str) -> bool:
+    """One path segment the agent's `repo_ref.is_safe_segment` accepts as a name."""
+    return SEGMENT_RE.fullmatch(segment) is not None and segment not in TRAVERSAL_SEGMENTS and not segment.startswith(FLAG_PREFIX)
+
+
 class Stack:
     def __init__(
         self,
@@ -291,9 +302,15 @@ class Stack:
         if missing:
             raise RuntimeError(f"missing settings: {', '.join(missing)}")
         # `names_target` compares slugs, and an entry on another forge has
-        # none: a target with none either would equal every such entry.
-        if github_slug(self.settings.target_url) is None:
-            raise RuntimeError(f"{self.settings.target_url} is not a GitHub owner/name repository; set the target's owner and name to one segment each")
+        # none: a target with none either would equal every such entry. Each
+        # setting is checked alone: `github_slug` of the joined URL drops an
+        # empty segment and passes one the agent refuses.
+        unsafe = [name for name in TARGET_SEGMENT_SETTINGS if not is_safe_segment(getattr(self.settings, name))]
+        if unsafe:
+            raise RuntimeError(
+                f"{self.settings.target_url} is not a GitHub owner/name repository; {', '.join(unsafe)} must be one segment"
+                " (letters, digits, `_`, `.`, `-`; not `.`, `..` or `.git`; no leading `-`)"
+            )
 
     # -- the agent host --------------------------------------------------------
 

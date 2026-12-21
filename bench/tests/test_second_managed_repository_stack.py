@@ -38,6 +38,7 @@ import importlib.util
 import json
 import re
 import signal
+import sys
 from pathlib import Path
 
 import pytest
@@ -63,6 +64,12 @@ OURS = {"managed-by": "kube-agents-bench"}
 _spec = importlib.util.spec_from_file_location("second_managed_repository_plant", STACK / "plant.py")
 plant = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(plant)
+
+# The agent's reader, loaded by path: the stack's copy of its segment rule is compared with it.
+_spec = importlib.util.spec_from_file_location("second_managed_repository_repo_ref", REPO / "agents" / "platform" / "scripts" / "repo_ref.py")
+repo_ref = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = repo_ref
+_spec.loader.exec_module(repo_ref)
 
 
 class FakeHost:
@@ -629,6 +636,46 @@ def test_a_target_that_is_not_a_github_owner_and_name_is_refused_before_any_read
     assert stack.teardown() is False
     assert host.calls == [] and clock.sleeps == []
     assert host.entries() == [GITLAB_ENTRY, OWN_ENTRY] and host.namespace == OURS
+
+
+@pytest.mark.parametrize(
+    "setting, value",
+    [
+        ("target_owner", "gke-agentic/"),
+        ("target_owner", "a/b"),
+        ("target_owner", ".."),
+        ("target_owner", "."),
+        ("target_name", ".git"),
+        ("target_name", "-repo"),
+    ],
+)
+def test_an_owner_or_name_the_agent_refuses_as_a_segment_is_refused_before_any_read_or_write(setting, value):
+    # github_slug drops an empty segment and checks characters alone, so the target's URL passes with each of these.
+    host, clock = FakeHost(namespace=dict(OURS)), FakeClock()
+    stack = _stack(host, _settings(**{setting: value}), clock)
+    with pytest.raises(RuntimeError, match=f"is not a GitHub owner/name repository; {setting} must be one segment"):
+        stack.plant()
+    assert stack.teardown() is False
+    assert host.calls == [] and clock.sleeps == []
+    assert host.entries() == [OWN_ENTRY] and host.namespace == OURS
+
+
+def test_a_refused_owner_and_name_are_both_named():
+    with pytest.raises(RuntimeError, match="target_owner, target_name must be one segment"):
+        _stack(FakeHost(), _settings(target_owner="..", target_name=".git")).check_settings()
+
+
+@pytest.mark.parametrize("overrides", [{}, {"target_owner": "Acme_1", "target_name": "infra.v2"}, {"target_name": "repo.git"}])
+def test_an_owner_and_name_of_one_segment_each_pass(overrides):
+    _stack(FakeHost(), _settings(**overrides)).check_settings()
+
+
+@pytest.mark.parametrize(
+    "segment",
+    ["gke-agentic", "Acme_1", "infra.v2", "repo.git", "a-", "...", "", ".", "..", ".git", "-repo", "-", "a/b", "a/", "/a", "bad repo", "a\n"],
+)
+def test_the_stack_and_the_agent_agree_on_what_one_segment_is(segment):
+    assert plant.is_safe_segment(segment) == repo_ref.is_safe_segment(segment)
 
 
 def test_an_entry_on_another_forge_never_names_the_target():
