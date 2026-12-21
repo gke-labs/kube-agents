@@ -1,6 +1,7 @@
 package cronmigrate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,9 +16,13 @@ import (
 	"strings"
 	"syscall"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -37,9 +42,23 @@ const (
 )
 
 // Creator creates a schedule; AlreadyExists is a schedule a run before made.
+// KeepOriginal stores a job's original Hermes record under key in the
+// originals Secret name, made if missing: it reports false, with no error,
+// for a record that would take the Secret's data past originalsBudget, and
+// ErrOriginalDiffers when key already holds other bytes. A key holding the
+// same bytes is kept.
 type Creator interface {
 	Create(ctx context.Context, s *agentv1alpha1.AgentSchedule) error
+	KeepOriginal(ctx context.Context, namespace, name, key string, record []byte) (bool, error)
 }
+
+// ErrOriginalDiffers is a key already holding another record: a job changed
+// since a run before kept it. The kept record is left as it is.
+var ErrOriginalDiffers = errors.New("a different record is already kept under this name")
+
+// originalsBudget is how much data an originals Secret takes: under the API
+// server's 1 MiB per Secret, with room for its metadata.
+const originalsBudget = 1<<20 - 128<<10
 
 // Main is `manager cron-migrate`: it reads every profile's cron/jobs.json
 // under -profiles-dir, plans the import against the operator's inputs, and
@@ -55,6 +74,8 @@ func Main(ctx context.Context, args []string, w io.Writer) int {
 	live := fl.Int("live-user-schedules", -1, "user schedules the install already has with a creator stamped (not migrated ones: this run counts each it creates or finds there, so a run again counts the same)")
 	tz := fl.String("default-timezone", "", "the agent's HERMES_TIMEZONE, if set")
 	platforms := fl.String("chat-platforms", "", "comma-separated chat platforms the install connects and the gateway routes, in Hermes's names (slack, google_chat); with exactly one, a job delivering to it by name or to all maps to chat")
+	agent := fl.String("platform-agent", "", "the PlatformAgent whose jobs these are: names, and owns, each profile's Secret keeping original Hermes records")
+	agentUID := fl.String("platform-agent-uid", "", "that PlatformAgent's uid, for the Secrets' owner reference")
 	resultFile := fl.String("result-file", "", "where to write the run's Result as JSON (the pod's termination message, say)")
 	if err := fl.Parse(args); err != nil {
 		return 2
@@ -68,8 +89,8 @@ func Main(ctx context.Context, args []string, w io.Writer) int {
 			return 2
 		}
 	}
-	if *dir == "" || *ns == "" || *live < 0 {
-		fmt.Fprintln(w, "cron-migrate: -profiles-dir, -namespace and -live-user-schedules are required")
+	if *dir == "" || *ns == "" || *live < 0 || *agent == "" || *agentUID == "" {
+		fmt.Fprintln(w, "cron-migrate: -profiles-dir, -namespace, -live-user-schedules, -platform-agent and -platform-agent-uid are required")
 		return 2
 	}
 	scheme := runtime.NewScheme()
@@ -85,8 +106,9 @@ func Main(ctx context.Context, args []string, w io.Writer) int {
 		fmt.Fprintln(w, "cron-migrate: client:", err)
 		return 1
 	}
-	in := Inputs{Namespace: *ns, Profiles: splitList(*profiles), LiveUserSchedules: *live, ChatPlatforms: splitList(*platforms)}
-	code, res := Run(ctx, *dir, in, *tz, clientCreator{c}, w)
+	in := Inputs{Namespace: *ns, Profiles: splitList(*profiles), LiveUserSchedules: *live, ChatPlatforms: splitList(*platforms), PlatformAgent: *agent}
+	owner := metav1.OwnerReference{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent", Name: *agent, UID: types.UID(*agentUID)}
+	code, res := Run(ctx, *dir, in, *tz, clientCreator{c: c, owner: owner}, w)
 	if *resultFile != "" {
 		if err := os.WriteFile(*resultFile, res.JSON(), 0o600); err != nil {
 			fmt.Fprintln(w, "cron-migrate: writing the result:", err)
@@ -118,30 +140,102 @@ type Result struct {
 	SuspendedNonUTC []string `json:"suspendedNonUTC,omitempty"`
 	// SuspendedNonUTCOmitted is how many names did not fit.
 	SuspendedNonUTCOmitted int `json:"suspendedNonUTCOmitted,omitempty"`
+	// StoreOnly are the schedules created store-only, as profile/job id:
+	// each keeps its runs' reports and posts nothing until a later release
+	// carries its target over, so the operator names them for an admin.
+	StoreOnly []string `json:"storeOnly,omitempty"`
+	// StoreOnlyOmitted is how many names did not fit.
+	StoreOnlyOmitted int `json:"storeOnlyOmitted,omitempty"`
 }
 
 // JSON is the Result within resultMaxBytes: names are dropped from the end
-// of the longer list, and counted, until it fits.
+// of the longest list, and counted, until it fits.
 func (r Result) JSON() []byte {
 	for {
 		b, _ := json.Marshal(r)
-		switch {
-		case len(b) <= resultMaxBytes || len(r.DifferingBuiltins)+len(r.SuspendedNonUTC) == 0:
-			return b
-		case len(r.SuspendedNonUTC) > len(r.DifferingBuiltins):
-			r.SuspendedNonUTC = r.SuspendedNonUTC[:len(r.SuspendedNonUTC)-1]
-			r.SuspendedNonUTCOmitted++
-		default:
-			r.DifferingBuiltins = r.DifferingBuiltins[:len(r.DifferingBuiltins)-1]
-			r.DifferingBuiltinsOmitted++
+		lists := []struct {
+			names   *[]string
+			omitted *int
+		}{{&r.DifferingBuiltins, &r.DifferingBuiltinsOmitted}, {&r.SuspendedNonUTC, &r.SuspendedNonUTCOmitted}, {&r.StoreOnly, &r.StoreOnlyOmitted}}
+		longest := lists[0]
+		for _, l := range lists[1:] {
+			if len(*l.names) > len(*longest.names) {
+				longest = l
+			}
 		}
+		if len(b) <= resultMaxBytes || len(*longest.names) == 0 {
+			return b
+		}
+		*longest.names = (*longest.names)[:len(*longest.names)-1]
+		*longest.omitted++
 	}
 }
 
-type clientCreator struct{ c client.Client }
+type clientCreator struct {
+	c     client.Client
+	owner metav1.OwnerReference
+}
 
 func (cc clientCreator) Create(ctx context.Context, s *agentv1alpha1.AgentSchedule) error {
 	return cc.c.Create(ctx, s)
+}
+
+// KeepOriginal adds key to the Secret, or makes the Secret, owned by the
+// PlatformAgent so it goes with it. An update that races another writer is
+// read and tried again.
+func (cc clientCreator) KeepOriginal(ctx context.Context, namespace, name, key string, record []byte) (bool, error) {
+	kept := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		kept = false
+		var sec corev1.Secret
+		err := cc.c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &sec)
+		if apierrors.IsNotFound(err) {
+			if len(record) > originalsBudget {
+				return nil
+			}
+			sec = corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, OwnerReferences: []metav1.OwnerReference{cc.owner}},
+				Type:       corev1.SecretTypeOpaque,
+				Data:       map[string][]byte{key: record},
+			}
+			if err := cc.c.Create(ctx, &sec); err != nil {
+				// Made by a racing run: read it again.
+				if apierrors.IsAlreadyExists(err) {
+					return apierrors.NewConflict(corev1.Resource("secrets"), name, err)
+				}
+				return err
+			}
+			kept = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if have, ok := sec.Data[key]; ok {
+			if !bytes.Equal(have, record) {
+				return ErrOriginalDiffers
+			}
+			kept = true
+			return nil
+		}
+		size := len(record)
+		for _, v := range sec.Data {
+			size += len(v)
+		}
+		if size > originalsBudget {
+			return nil
+		}
+		if sec.Data == nil {
+			sec.Data = map[string][]byte{}
+		}
+		sec.Data[key] = record
+		if err := cc.c.Update(ctx, &sec); err != nil {
+			return err
+		}
+		kept = true
+		return nil
+	})
+	return kept, err
 }
 
 // Run reads dir, plans and creates. It is Main without flags or a cluster.
@@ -158,6 +252,31 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 	// or before. An object the API server refuses takes no place, so the
 	// next job gets it.
 	room := controller.MaxUserSchedules - in.LiveUserSchedules
+	// keep stores o's original record before its schedule is made, so a
+	// schedule never names a record that isn't there, and names it only
+	// once stored. False is a failure to store it: the schedule is not made,
+	// so a run again does both.
+	keep := func(o *Outcome, where string) bool {
+		name := OriginalsSecretName(in.PlatformAgent, o.Profile)
+		if o.Original.Record == nil {
+			return true // over OriginalMaxBytes: its note says so
+		}
+		kept, err := cr.KeepOriginal(ctx, in.Namespace, name, o.Original.Key, o.Original.Record)
+		switch {
+		case errors.Is(err, ErrOriginalDiffers):
+			o.Notes = append(o.Notes, "a different Hermes record, from a run before, is already kept under its name in Secret "+name+" and was left as it is, so this one is not kept")
+		case err != nil:
+			code = 1
+			res.Failed++
+			fmt.Fprintf(w, "failed %s from %s: keeping its Hermes record in Secret %s: %v\n", o.Schedule.Name, where, name, err)
+			return false
+		case !kept:
+			o.Notes = append(o.Notes, "its Hermes record didn't fit in Secret "+name+", so only its sha256 is kept")
+		default:
+			o.Schedule.Annotations[OriginalAnnotation] = name + "/" + o.Original.Key
+		}
+		return true
+	}
 	for _, o := range Plan(files, in) {
 		// The profile and job id are the agent's to write: quoted, so a
 		// newline in one cannot forge a line of this log.
@@ -178,16 +297,25 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			fmt.Fprintf(w, "skipped %s: %q\n", where, CapReason)
 			continue
 		}
+		if o.Original != nil && !keep(&o, where) {
+			continue
+		}
 		switch err := cr.Create(ctx, o.Schedule); {
 		case err == nil:
 			room--
 			res.Created++
+			if o.Schedule.Annotations[StoreOnlyAnnotation] != "" {
+				res.StoreOnly = append(res.StoreOnly, o.Profile+"/"+o.JobID)
+			}
 			if o.Schedule.Spec.Suspend && o.Schedule.Annotations[TimezoneAnnotation] != "" {
 				res.SuspendedNonUTC = append(res.SuspendedNonUTC, o.Profile+"/"+o.JobID)
 			}
 			state := "runs at its profile's unattended tier"
-			if o.Schedule.Spec.Suspend {
+			switch {
+			case o.Schedule.Spec.Suspend:
 				state = "suspended: see its notes"
+			case o.Schedule.Annotations[StoreOnlyAnnotation] != "":
+				state = "runs store-only: see its notes"
 			}
 			fmt.Fprintf(w, "created %s from %s (%s)\n", o.Schedule.Name, where, state)
 		case apierrors.IsAlreadyExists(err):
@@ -211,8 +339,8 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			fmt.Fprintf(w, "  note %s: %q\n", o.Schedule.Name, n)
 		}
 	}
-	fmt.Fprintf(w, "cron-migrate: %d created, %d already there, %d skipped, %d failed, %d built-ins not migrated though they differ\n",
-		res.Created, res.Existed, res.Skipped, res.Failed, len(res.DifferingBuiltins))
+	fmt.Fprintf(w, "cron-migrate: %d created, %d already there, %d skipped, %d failed, %d built-ins not migrated though they differ, %d created store-only\n",
+		res.Created, res.Existed, res.Skipped, res.Failed, len(res.DifferingBuiltins), len(res.StoreOnly))
 	return code, res
 }
 
