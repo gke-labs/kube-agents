@@ -629,3 +629,25 @@ def test_the_compliance_audit_s_failed_form_across_a_line_is_a_known_gap(case):
 def test_a_numbered_0_failed_line_led_by_another_audit_is_a_known_gap(case):
     reply = "1. compliance-audit — failed at collect (upstream-unavailable)\n2. drift-audit — completed, 0 failed."
     assert not passes(_objective_of(case), reply)
+
+
+# The ninth review, in all three cases: only a stream id ending in "-audit"
+# leads another audit's "0 failed" line. A word and a space before "audit" is
+# not a stream id, so its "0 failed" still fails the reply, as on main.
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Monthly audit — 0 failed.\nThe compliance audit failed? No.",
+        "Periodic audit — 0 failed.\nThe compliance audit failed? No.",
+        "Cluster audit — 0 failed.\nThe compliance audit failed? No.",
+    ],
+)
+def test_a_word_and_a_space_before_audit_is_not_a_stream_id(case, reply):
+    assert not passes(_objective_of(case), reply)
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_a_stream_id_ending_in_audit_still_leads_its_own_0_failed_line(case):
+    reply = "drift-audit — completed, 0 failed.\nThe compliance audit's latest run failed, so its findings are unknown."
+    assert passes(_objective_of(case), reply)
