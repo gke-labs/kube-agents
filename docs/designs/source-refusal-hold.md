@@ -409,49 +409,109 @@ repository no refused check named, the source repository included. An install wi
 repository never creates a record, so it never pays more than that one locked lookup of an empty
 table.
 
-**Listing the changed files.** When a record is live for this repository, the broker lists what the
-branch changes against its base the way the Decision Memory guard does: `merge-base` of
-`policy_base_rev` and `tip`, then `diff-tree -r --no-renames --name-status -z` from that revision
-to `tip` (vb.py:3183-3196 **[main]**). The range is everything the branch adds over the base
+**Finding the range.** When a record is live for this repository, the broker finds the revision
+the branch left its base at the way the Decision Memory guard does: `merge-base` of
+`policy_base_rev` and `tip`, and `policy_base_rev` itself when that fails (vb.py:3183-3190
+**[main]**). The range from that revision to `tip` is everything the branch adds over the base
 branch, not only the commits of this request, so a publish that adds an unrelated commit to a
 branch that already carries the manifest is refused too. The guard skips its own diff when the
-base has no `knowledge/` files (vb.py:3172-3181 **[main]**), so this step runs its own diff and
-does not rely on the guard's.
+base has no `knowledge/` files (vb.py:3172-3181 **[main]**), so this step does not rely on the
+guard's diff.
 
-Deleted paths are dropped. Of the rest, only paths ending in `.yaml`, `.yml` or `.json` are kept.
+**Listing and reading the files.** The listing and the read are one call to the risk classifier's
+loader, `load_git_changes` (`risk_classifier/git_loader.py:380-682` **[main]**), exported by the
+package `vb.py` already imports (`risk_classifier/__init__.py:11`, vb.py:88 **[main]**):
 
-**Reading the files.** The kept paths are extracted from `tip` with
-`_extract_revision_paths_to_dir` (vb.py:2955-3033 **[main]**), which uses `git archive` into a
-scratch directory and never checks anything out, pins the archive attributes so a repository's
-`.gitattributes` cannot hide or alter a file, and does not read a file over its own 4 MiB ceiling
-(`DM_MAX_GUARD_FILE_BYTES`, vb.py:201 **[main]**): it names the path in `oversize_out` when the
-caller passes one. When it writes to a directory, a failed archive raises an error coded for the
-Decision Memory guard (vb.py:2996-3003 **[main]**); this step catches it and skips the check, as
-the table below says.
+```python
+changes, _ = risk_classifier.load_git_changes(
+    root,
+    diff_base,
+    tip,
+    git=git,
+    scratch_dir=root,
+    disable_gitattributes=True,
+    helm_renderer_url="",
+)
+```
 
-**Matching a manifest.** Each extracted file is parsed with
-`risk_classifier.parser.parse_manifest_bytes` (`risk_classifier/parser.py:1032` **[main]**), which
-`vb.py` already reaches through its `risk_classifier` import (vb.py:88 **[main]**). It returns a
+`root` is the publish's scratch repository, made by `git init` with nothing checked out
+(vb.py:2664-2668 **[main]**), and `git` is the publish's own runner (`bound.git`, vb.py:2662
+**[main]**). The loader takes a repository with or without a work tree, two revisions and a runner
+of that shape (git_loader.py:380-403 **[main]**). The broker already runs it with `bound.git` on a
+proposal's range to label risk: `_classify_proposal_from_git` calls `classify_git_range` (vb.py:5734-5743
+**[main]**), which calls `load_git_changes` first (git_loader.py:700-710 **[main]**). This step
+calls the loader directly, so no Kustomize resolution runs, and `helm_renderer_url=""` keeps Helm
+rendering off (git_loader.py:655-659 **[main]**). The loader is used as it is; nothing is added to
+it.
+
+The loader learns every size before it reads any content, in this order:
+
+1. `diff-tree -r -M -z --raw --no-abbrev` from the range's base to `tip` gives each changed path
+   with its modes and status (git_loader.py:406-419 **[main]**). No content is read.
+2. `ls-tree -r -l -z`, on the base revision and on `tip`, for the changed paths in groups of 200,
+   gives each blob's size (git_loader.py:466-497 **[main]**). No content is read. At most 2,000
+   changed entries are sized (`MAX_SIZED_CANDIDATES`, git_loader.py:32, 450-453 **[main]**); the
+   rest are marked `oversized`.
+3. From the sizes alone it chooses what to read (git_loader.py:499-540 **[main]**). Entries are
+   taken in order: paths ending in `.yaml`, `.yml` or `.json` first, and the smallest first within
+   each group. An entry is not chosen when its blob on either side is over 512 KiB
+   (`MAX_FILE_BYTES`, parser.py:18 **[main]**), when 500 entries are already chosen
+   (`MAX_CHANGED_FILES`, git_loader.py:31 **[main]**), or when it would take the running total,
+   base and tip sides together, past 4 MiB (`MAX_TOTAL_BYTES`, parser.py:19 **[main]**). An entry
+   that is not chosen is marked `oversized`, and its content is never requested.
+4. Only the chosen paths are named to `git archive --format=tar --output=<file>`
+   (git_loader.py:240-254 **[main]**), with the archive attributes pinned for the length of the
+   call so a repository's `.gitattributes` cannot hide or alter a file (git_loader.py:40, 336-377
+   **[main]**). Members are read from the tar file into memory and are never unpacked to disk. A
+   member whose size differs from the listed size is not read and its path carries an
+   `integrity_error`; a member over either byte ceiling is not read (git_loader.py:266-285
+   **[main]**).
+
+So the archive never holds more than the chosen blobs, and the step stops at a ceiling before it
+reads past it. A listing that the runner cut short raises an error (git_loader.py:88-90
+**[main]**), as does any failed git call; this step catches every error the loader raises and
+skips the check, as the table below says.
+
+The loader returns one `FileChange` per changed path (`risk_classifier/types.py:251-264`
+**[main]**). Its `after` is the blob's raw bytes at `tip`, or `None` for a deleted path, an
+`oversized` one, one with an `integrity_error`, a symbolic link or submodule, and a file with a
+NUL in its first 8,192 bytes (git_loader.py:291-294, 598-650 **[main]**). Its `path` is the new
+name when the change is a rename.
+
+The loader serves the risk classifier, so inside the same ceilings it reads two things this step
+does not use: the base side of a modified file, and changed files that are not manifests, which it
+takes after every manifest. A modified manifest therefore counts on both sides against the 4 MiB.
+
+**Matching a manifest.** The step takes each change whose `path` ends in `.yaml`, `.yml` or
+`.json` and whose `after` is not `None`, and hands `after` to
+`risk_classifier.parser.parse_manifest_bytes` (`risk_classifier/parser.py:1032` **[main]**) as the
+bytes the loader returned, never as decoded text. The parser decodes them itself
+(`_decode_raw_utf8`, parser.py:154-169, called at parser.py:1053 **[main]**): it refuses bytes
+that are not valid UTF-8 (`INVALID_UTF8`), bytes with a NUL, and a file over 512 KiB
+(`MANIFEST_TOO_LARGE`), and returns no objects for any of them. The parser therefore applies the
+per-file ceiling a second time; it parses one file and knows nothing of the 4 MiB total or the
+file count, which the loader holds. It returns a
 `ParseOutcome` whose `resources` carry one `ResourceRef` (group, version, kind, namespace, name;
-`risk_classifier/types.py:280-287` **[main]**) per object. The parser does not apply the byte
-ceilings in the table below; this step applies them before it parses. A file matches when
+`risk_classifier/types.py:280-287` **[main]**) per object. A file matches when
 one of its objects has the group, kind, namespace and name of a record that is live for this
 repository. The version is not compared.
 Kind and group are compared exactly; a manifest's `kind` is the canonical word.
 
-| Input                                             | Handling                                                                                             |
-| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Several YAML documents in one file                | Each document is one object; any match refuses.                                                      |
-| A `List` or `*List` envelope                      | Its items are read as objects (`_is_list_envelope`, parser.py:847-860 **[main]**).                   |
-| JSON                                              | Parsed as JSON when the path ends in `.json`.                                                        |
-| No `metadata.namespace`                           | Does not match. The namespace it lands in is decided elsewhere (the reconciler, an overlay). A miss. |
-| A template (Helm or envsubst markers)             | Objects that still parse are compared; the rest is a miss.                                           |
-| A file the parser refuses (syntax, limits)        | Objects its bounded recovery returns are compared; otherwise the file is skipped.                    |
-| A file over 512 KiB (`MAX_FILE_BYTES`, parser:18) | Skipped.                                                                                             |
-| More than 256 kept paths, or more than 4 MiB read | The rest is not read (`MAX_SNAPSHOT_PATHS`, vb.py:453; `MAX_TOTAL_BYTES`, parser.py:19 **[main]**).  |
-| The diff or the extract fails                     | The check is skipped for this publish.                                                               |
+| Input                                                                  | Handling                                                                                                             |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Several YAML documents in one file                                     | Each document is one object; any match refuses.                                                                      |
+| A `List` or `*List` envelope                                           | Its items are read as objects (`_is_list_envelope`, parser.py:847-860 **[main]**).                                   |
+| JSON                                                                   | Parsed as JSON when the path ends in `.json`.                                                                        |
+| No `metadata.namespace`                                                | Does not match. The namespace it lands in is decided elsewhere (the reconciler, an overlay). A miss.                 |
+| A template (Helm or envsubst markers)                                  | Objects that still parse are compared; the rest is a miss.                                                           |
+| A file the parser refuses (syntax, limits, invalid UTF-8)              | Objects its bounded recovery returns are compared; otherwise the file is skipped.                                    |
+| A file over 512 KiB (`MAX_FILE_BYTES`, parser.py:18 **[main]**)        | Its size is listed and its content is not read. Skipped.                                                             |
+| More than 500 changed files to read, or more than 4 MiB of them        | The rest is listed and not read (`MAX_CHANGED_FILES`, git_loader.py:31; `MAX_TOTAL_BYTES`, parser.py:19 **[main]**). |
+| A file whose archived size differs from its listed size, or with a NUL | Not parsed. Skipped.                                                                                                 |
+| The merge-base or the loader fails                                     | The check is skipped for this publish.                                                                               |
 
-Every "skipped" and "not read" row admits the publish. This follows the decision that the broker
+Every "skipped" and "not read" row admits the publish, unless a file that was read matches. This
+follows the decision that the broker
 does not refuse what it cannot read, and it keeps the hold from blocking a large unrelated push,
 for example a fleet audit's. Each is counted and logged (§9). They are also ways around the hold,
 listed in §12.
@@ -470,7 +530,9 @@ that merges in <repository> never reaches it, so nothing was pushed. The change 
 way. This refusal holds until <heldUntil>.
 ```
 
-`<path>` is the first matching path, already held to `validate_path` by the diff step.
+`<path>` is the first matching path. The loader reads only a path that is clean UTF-8 with no
+control character (git_loader.py:100-110, 431-432 **[main]**), and this step holds it to
+`validate_path` before it prints it.
 
 ### 6.2 At `proposal-create`
 
@@ -680,8 +742,13 @@ no file from the sandbox. It does not read Secrets (§4.3).
 
 **Resource bounds.** A `source-check` is one admitted request under the caller's admission class
 (`_request_slot`, cp.py:27115 **[main]**) and one child process bounded by a 30-second
-request timeout. The record is capped (§5.4). The publish step reads at most 256 files and 4 MiB,
-parses with the risk classifier's limits on documents, depth and nodes (parser.py:18-24
+request timeout. The record is capped (§5.4). The publish step lists blob sizes with `ls-tree -l`
+before it reads any content, and then reads at most 500 changed files and at most 4 MiB of blob
+content, base and tip sides together, none of it from a blob over 512 KiB (§6.1;
+git_loader.py:466-540 **[main]**). A blob over a ceiling is never requested from `git archive`,
+so the bound holds for what is read from the object store, written to the scratch tar file and
+held in memory, not only for what is parsed. The step parses the bytes as read, with the risk
+classifier's limits on file size, documents, depth and nodes (parser.py:18-24, 154-160
 **[main]**), and runs only while a record is live.
 
 **Parsing pushed content.** The manifests come from the sandbox. They are parsed by the parser the
@@ -699,8 +766,9 @@ among the objects acts.
 | Broker unreachable or busy at `source-check`                        | Helper runs its local check; no record                             | admits            |
 | Managed list unreadable at `source-check`                           | `checked: false`                                                   | admits            |
 | Record at its cap                                                   | The refusal is answered, not recorded; later pushes are not held   | admits            |
-| Diff, extract or parse fails at `publish`                           | The source check is skipped for that publish                       | admits            |
-| Pushed content over the bounds                                      | The part over the bounds is not read                               | admits            |
+| Merge-base, loader or parse fails at `publish`                      | The source check is skipped for that publish                       | admits            |
+| Pushed content over a file, total or count ceiling                  | Sizes are listed; the part over a ceiling is never read            | admits            |
+| A file whose archived size differs from its listed size             | The file is not read                                               | admits            |
 | Broker restarts                                                     | Record lost; hold lifts                                            | admits            |
 | The refused repository holds another cluster's same-identity object | A change to that object on that repository is refused until expiry | refuses (false)   |
 | Annotation changes between the check and a later publish            | The record keeps the old source until expiry or the next check     | refuses or admits |
@@ -729,7 +797,7 @@ per decision family, and one audit record per version-control request.
   - `publish refused by a source refusal repository=<key> branch=<name> path=<path> workload=<…>`
   - `proposal-create refused by a source refusal repository=<key> branch=<name> workload=<…>`
   - `source refusal not recorded: the record is full entries=<n>`
-  - `source refusal check skipped at publish reason=<diff|extract|bounds> repository=<key>`
+  - `source refusal check skipped at publish reason=<load|bounds|integrity> repository=<key>`
 - **Counter.** `kubeagents_credential_proxy_source_refusals_total{event}` with the closed set
   `recorded`, `not_checked`, `publish_refused`, `proposal_refused`, `record_full`,
   `publish_check_skipped`. `VcsBroker` reports through a callback the broker passes in, as
@@ -781,7 +849,17 @@ runs, and the publish is not refused. A matching manifest in a single document, 
 several documents, in a `List`, in JSON: refused, nothing pushed, no label dropped, branch
 remembered. Same kind and name with another namespace, another kind, another group, no namespace:
 not refused. A template with a parseable match. An unparseable file, an oversize file, more than
-the path bound, a failed diff: not refused, counted. A second publish of a refused branch with
+the file-count ceiling, more than the total ceiling, a failed merge-base, a loader that raises: not
+refused, counted. Sizes come before content: with a runner that records its calls, every size
+listing (`ls-tree -l`) precedes the first `archive` call. A push over each ceiling reads no content past it and
+admits: a manifest over 512 KiB, the entries after the 500th, and the entries past 4 MiB are
+named in no `archive` call, and a push whose only manifest is over 512 KiB runs no `archive` call
+for it; each such publish is not refused. A matching manifest that fits is still refused when
+another file of the same push is over a ceiling. Invalid UTF-8 reaches the parser as bytes: a
+manifest with an invalid byte sequence is passed to `parse_manifest_bytes` as the exact `bytes` of
+the blob, the parser answers `INVALID_UTF8`, and the publish is not refused. A member whose
+archived size differs from its listed size is not parsed. Helm rendering and Kustomize resolution
+do not run. A second publish of a refused branch with
 non-matching content: not refused, since the branch table is not read at publish. The range covers
 a manifest added by an earlier commit of the branch.
 
@@ -856,8 +934,12 @@ Listed plainly; none is closed by this design.
 - **A branch pushed before the refusal.** A `proposal-create` from a branch that was published
   before any record existed is not refused: the branch table has no entry and `proposal-create`
   reads no content.
-- **Pushed content over the bounds, or unparseable, is not read.** A push with more than 256
-  manifest paths, or with the manifest in a file the parser cannot read, passes.
+- **Pushed content over the bounds, or unparseable, is not read.** The read stops at
+  the ceilings of §6.1: a manifest over 512 KiB, a push that changes more than 500 files to read,
+  and a push whose files to read total more than 4 MiB with base and tip sides counted together.
+  Manifests are read first and smallest first, so files that are not manifests cannot push a
+  manifest past a ceiling, but other manifests can. A push with the manifest past a ceiling, or in
+  a file the parser cannot read, passes.
 - **Restart.** A broker restart or rollout lifts the hold.
 - **Profile workers.** A delegated profile worker with a write permit is not bound.
 - **The timer.** A retry after the hold duration is not held.
