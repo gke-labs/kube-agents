@@ -204,6 +204,7 @@ a change to one of those three jobs goes into its copy in the same pull request.
 its job and its row in that test; when the last one goes, delete the workflow, the test, its name in
 `WATCHED_WORKFLOWS` (`scripts/notify_flaky_check.py`) and in `_POOL_COPY_WORKFLOWS`
 (`tests/test_gosec_in_module_checks.py`).
+`bench-tests-pool.yml` is the same for `bench-tests` in `python-tests.yml`, held by `tests/test_bench_tests_pool_copy.py`; its header says what to delete.
 To take any other job off the pool, set its `runs-on` back to
 `ubuntu-latest`; nothing else names the pool.
 
