@@ -44,7 +44,9 @@ SCANNED_FILES = ("deploy/docker/*.py",)
 # apply routes (`/v1/incidents/apply`, `/by-thread`, `/recent`, which write no
 # report). Also SQL inserting into or updating the table.
 _STORE_PATH_RE = re.compile(r"/v1/incidents(?=/?(?:\?|$)|/(?!(?:apply|by-thread|recent)\b))")
-_SQL_WRITE_RE = re.compile(r"\b(?:INTO|UPDATE)\s+incidents\b", re.IGNORECASE)
+_SQL_WRITE_RE = re.compile(
+    r"\b(?:INTO|UPDATE(?:\s+OR\s+\w+)?)\s+(?:[\w\"`\[\]]+\.)?[\"`\[]?incidents\b", re.IGNORECASE
+)
 # The apply route.
 _APPLY_PATH_RE = re.compile(r"/v1/incidents/apply\b")
 
@@ -157,7 +159,7 @@ class IncidentWritersTest(unittest.TestCase):
         found = set()
         for rel, path in _sources():
             text = path.read_text(encoding="utf-8")
-            if "incidents" not in text:
+            if "incidents" not in text.lower():
                 continue
             for func, literal in _literals(ast.parse(text)):
                 if _STORE_PATH_RE.search(literal.strip()) or _SQL_WRITE_RE.search(literal):
@@ -195,6 +197,17 @@ class IncidentWritersTest(unittest.TestCase):
             self.assertTrue(_STORE_PATH_RE.search(literal), literal)
         for literal in ("/v1/incidents/apply", "/v1/incidents/by-thread?", "/v1/incidents/recent?", "POST /v1/incidents``"):
             self.assertFalse(_STORE_PATH_RE.search(literal), literal)
+
+    def test_the_sql_write_pattern(self):
+        # SQLite table names are case-insensitive and may be quoted or
+        # schema-qualified; an UPDATE may carry a conflict clause.
+        for sql in ("INSERT INTO incidents (a) VALUES (1)", "insert into INCIDENTS (a) values (1)",
+                    'INSERT INTO "incidents" (a)', "INSERT INTO main.incidents (a)", "INSERT OR REPLACE INTO incidents",
+                    "UPDATE incidents SET a=1", "UPDATE OR REPLACE incidents SET a=1", "UPDATE OR IGNORE incidents SET a=1",
+                    "INSERT INTO [incidents] (a)", "INSERT INTO `incidents` (a)"):
+            self.assertTrue(_SQL_WRITE_RE.search(sql), sql)
+        for sql in ("SELECT * FROM incidents", "INSERT INTO incident_applies (a)", "UPDATE incidents_old SET a=1"):
+            self.assertFalse(_SQL_WRITE_RE.search(sql), sql)
 
     def test_kanban_triage_is_written_only_by_the_notifier_and_the_apply_lists(self):
         holders = {rel for rel, path in _sources() if "kanban-triage" in path.read_text(encoding="utf-8")}
