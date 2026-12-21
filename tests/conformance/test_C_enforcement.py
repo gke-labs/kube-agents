@@ -1685,7 +1685,7 @@ class C1IsolationIsStructural(unittest.TestCase):
                 )
 
     # The findings listener (#6669): the port findings_listener.py binds, and
-    # the prefix of the four names the operator reserves for it.
+    # the prefix of the listener's own four reserved names.
     _FINDINGS_LISTENER_PORT = 8701
     _FINDINGS_LISTENER_NAME_PREFIX = "FINDINGS_LISTENER_"
 
@@ -1746,6 +1746,42 @@ class C1IsolationIsStructural(unittest.TestCase):
                     if p.get("containerPort") == self._FINDINGS_LISTENER_PORT
                 ]
                 self.assertEqual(declared, [], "a container declares the findings listener's port")
+
+    # The two names the broker reads for the findings read (#6669): the
+    # listener's address and the read allowlist.
+    _FINDINGS_LISTENER_URL_ENV = "FINDINGS_LISTENER_URL"
+    _FINDINGS_READ_PAIRS_ENV = "CREDENTIAL_PROXY_FINDINGS_READ_PAIRS"
+
+    def test_C1_the_findings_read_names_are_reserved(self) -> None:
+        """A CR sets neither the read allowlist nor the listener's address.
+
+        The broker reads the pairs that may read findings from one
+        environment name, and the address of the listener from another. Both
+        names are reserved: the operator's list findingsReadEnvNames holds
+        exactly the two, and mergeCredentialProxyEnv, the path by which
+        spec.deployment.env reaches the broker, puts the list into its
+        reserved set. The Go test TestFindingsListenerEnvIsReserved holds the
+        drop on the rendered env.
+        """
+        proxy = h.credential_proxy
+        self.assertEqual(self._FINDINGS_LISTENER_URL_ENV, proxy.FINDINGS_LISTENER_URL_ENV, "the broker reads the address from another name")
+        self.assertEqual(self._FINDINGS_READ_PAIRS_ENV, proxy.FINDINGS_READ_PAIRS_ENV, "the broker reads the read allowlist from another name")
+
+        operator = h.text("findings_listener_operator")
+        self.assertRegex(operator, r'(?m)^\s*findingsListenerURLEnv\s*=\s*"%s"$' % self._FINDINGS_LISTENER_URL_ENV)
+        self.assertRegex(operator, r'(?m)^\s*findingsReadPairsEnv\s*=\s*"%s"$' % self._FINDINGS_READ_PAIRS_ENV)
+        block = re.sub(r"//[^\n]*", "", self._one_match(
+            r"(?s)var findingsReadEnvNames = \[\]string\{(.*?)\n\}", operator, "findingsReadEnvNames",
+        ))
+        self.assertEqual(
+            sorted(block.replace(",", " ").split()), ["findingsListenerURLEnv", "findingsReadPairsEnv"],
+            "the reserved list is not the listener's address and the read allowlist",
+        )
+        merge = " ".join(_go_code(h.text("manifests_go"), "mergeCredentialProxyEnv").split())
+        self.assertIn(
+            "for _, name := range findingsReadEnvNames { reserved[name] = struct{}{} }", merge,
+            "mergeCredentialProxyEnv does not reserve the read allowlist and the listener's address",
+        )
 
     # The agent API door (#4235): agent-api-auth's listener, the port the
     # agent's Service targets.

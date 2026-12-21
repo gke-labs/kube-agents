@@ -8797,6 +8797,22 @@ Mutation(
         "the listener then runs on each install",
     ),
     Mutation(
+        "C1-findings-read-names-not-merged-as-reserved",
+        "k8s-operator/internal/controller/platformagent_manifests.go",
+        ("\tfor _, name := range findingsReadEnvNames {\n\t\treserved[name] = struct{}{}\n\t}\n", ""),
+        "test_C1_the_findings_read_names_are_reserved",
+        "drop the loop that reserves the read allowlist and the listener's address -- "
+        "the merge then reserves neither name",
+    ),
+    Mutation(
+        "C1-findings-listener-address-unreserved",
+        "k8s-operator/internal/controller/findings_listener.go",
+        ("var findingsReadEnvNames = []string{\n\tfindingsListenerURLEnv,\n", "var findingsReadEnvNames = []string{\n"),
+        "test_C1_the_findings_read_names_are_reserved",
+        "reserve the read allowlist alone -- "
+        "the list then lacks the listener's address",
+    ),
+    Mutation(
         "C1-findings-listener-reads-the-session-kv-key",
         "agents/platform/scripts/findings_listener.py",
         ('findings_api_key = os.environ.get(LISTENER_KEY_ENV, "").strip()',

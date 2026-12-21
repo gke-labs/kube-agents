@@ -757,7 +757,7 @@ SOURCES: dict[str, Source] = {
     # reserves.
     "findings_listener_operator": Source(
         "k8s-operator/internal/controller/findings_listener.go",
-        ("findingsListenerEnvNames", "findingsListenerEnabledEnv"),
+        ("findingsListenerEnvNames", "findingsListenerEnabledEnv", "findingsReadEnvNames"),
     ),
     # The listener itself, read as text: the suite does not import it (it
     # needs FastAPI and cryptography).
