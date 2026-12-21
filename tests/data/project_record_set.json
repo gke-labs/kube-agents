@@ -1333,6 +1333,18 @@
       "intent": "paths: [knowledge/custom]\n# note weight: .inf\n",
       "indexed": {},
       "unknown": true
+    },
+    {
+      "name": "an intent paths key with only a comment after two spaces is null, so the root is knowledge",
+      "intent": "paths:  # custom roots\n",
+      "files": {
+        "knowledge/decision/DEC-2026-001.md": "---\ntype: decision\nid: DEC-2026-001\ntitle: Pin the base image\nstatus: active\ndate: '2026-12-01'\nscope:\n  paths:\n  - apps/**\nsources:\n- type: pr\n  ref: acme/gitops#297\n---\n\nBody.\n"
+      },
+      "indexed": {
+        "DEC-2026-001": [
+          "active"
+        ]
+      }
     }
   ]
 }
