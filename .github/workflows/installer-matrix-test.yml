@@ -13,6 +13,7 @@ on:
       - "scripts/installer/installer_common.sh"
       - "scripts/installer/min_versions.sh"
       - "scripts/installer/gke_dns_endpoint.sh"
+      - "terraform/examples/full-install/lifecycle.sh"
       - ".github/workflows/installer-matrix-test.yml"
   push:
     branches: [main]

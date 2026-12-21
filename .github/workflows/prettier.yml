@@ -47,14 +47,10 @@ jobs:
           else
             BASE="HEAD^1"
           fi
-          git diff --name-only --diff-filter=d -z "$BASE" HEAD > "$RUNNER_TEMP/changed-files.z"
-          if grep -zE '\.(md|yaml|yml)$' "$RUNNER_TEMP/changed-files.z" > "$RUNNER_TEMP/prettier-files.z"; then
+          git diff --name-only --diff-filter=d -z "$BASE" HEAD -- '*.md' '*.yaml' '*.yml' > "$RUNNER_TEMP/prettier-files.z"
+          if [ -s "$RUNNER_TEMP/prettier-files.z" ]; then
             echo "has-files=true" >> "$GITHUB_OUTPUT"
           else
-            grep_status=$?
-            if [ "$grep_status" -ne 1 ]; then
-              exit "$grep_status"
-            fi
             echo "has-files=false" >> "$GITHUB_OUTPUT"
             echo "No markdown or YAML files changed."
           fi
