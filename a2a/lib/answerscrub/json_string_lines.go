@@ -374,8 +374,9 @@ func coreFramed(core func(string) string, p string, lead, trail bool) string {
 // floorWords masks each word of out that whole does not show: whole is the
 // same step's result over the text read whole, so out masks no less than
 // it. A word is a run of bytes up to a blank, a quote, a bracket or brace,
-// one of ,;: or a backslash escape (taken whole, so a mask never splits
-// one); a word whole holds anywhere, and a marker's own word in any letter
+// one of ,;: or a backslash escape that is no character of a word
+// (floorWordEscape); escapes are taken whole, so a mask never splits one.
+// A word whole holds anywhere, and a marker's own word in any letter
 // case, is left as it is. A word glued onto a marker's "]" is masked with
 // that marker.
 func floorWords(out, whole string) string {
@@ -417,27 +418,52 @@ func eachFloorWord(s string, fn func(lo, hi int)) {
 		c := s[i]
 		stop, n := strings.IndexByte(floorWordStops, c) >= 0, 1
 		if c == '\\' {
-			stop, n = true, 2
-			if i+1 < len(s) && s[i+1] == 'u' && i+6 <= len(s) {
-				n = 6
-			}
+			stop, n = floorWordEscape(s, i)
 		}
-		if stop {
-			if lo >= 0 {
-				fn(lo, i)
-				lo = -1
+		if !stop {
+			if lo < 0 {
+				lo = i
 			}
 			i = min(i+n, len(s))
 			continue
 		}
-		if lo < 0 {
-			lo = i
+		if lo >= 0 {
+			fn(lo, i)
+			lo = -1
 		}
-		i++
+		i = min(i+n, len(s))
 	}
 	if lo >= 0 {
 		fn(lo, len(s))
 	}
+}
+
+// floorWordEscape reads the backslash escape at s[i] for eachFloorWord: an
+// escaped slash and a \u escape of a printable character stand in a word
+// as the character they write; any other escape (a line or control escape,
+// an escaped quote or backslash) ends one. n is the escape's length.
+func floorWordEscape(s string, i int) (stop bool, n int) {
+	if i+1 >= len(s) {
+		return true, 1
+	}
+	switch s[i+1] {
+	case '/':
+		return false, 2
+	case 'u':
+		if i+6 <= len(s) && isHex4(s[i+2:i+6]) {
+			return lineEscapeLen(s, i) > 0 || strings.EqualFold(s[i+2:i+4], "00") && (s[i+4]|0x20 == '7' && s[i+5]|0x20 == 'f'), 6
+		}
+	}
+	return true, 2
+}
+
+func isHex4(h string) bool {
+	for i := 0; i < len(h); i++ {
+		if !isHexByte(h[i] | 0x20) {
+			return false
+		}
+	}
+	return true
 }
 
 // wholeChain is the chain after a first step over a text read whole: the

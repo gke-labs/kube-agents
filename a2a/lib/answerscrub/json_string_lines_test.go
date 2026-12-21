@@ -262,3 +262,30 @@ func TestLiteralTailReadsAnEscapedBackslashBeforeAQuote(t *testing.T) {
 		}
 	}
 }
+
+// A value written as printable \u escapes (as JSON encoders that keep to
+// ASCII write other characters) is one word to the floor: on a line after
+// a split, it is masked where the text read whole masks it.
+func TestTheChainMasksAValueWrittenAsUnicodeEscapes(t *testing.T) {
+	const value = bs + `u00e9` + bs + `u00e8` + bs + `u00ea` + bs + `u00eb` + bs + `u00ee` + bs + `u00ef` + bs + `u00f4`
+	const cjk = bs + `u5bc6` + bs + `u7801` + bs + `u5b89` + bs + `u5168`
+	for _, in := range []string{
+		`{"c": "password=\n` + value + `"}`,
+		`{"c": "password=abc\n` + value + `"}`,
+		`{"c": "password=` + bs + `u0000` + value + `"}`,
+		`{"c": "X_PASSWORD=\r\n` + cjk + `"}`,
+		`{"c": "password=a\/b\n` + value + `"}`,
+	} {
+		for chain, scrub := range map[string]func(string) string{"inline": gatewayScrub, "scrub": executorScrub} {
+			out := scrub(in)
+			for _, v := range []string{value, cjk, bs + `u00e9`, bs + `u5bc6`} {
+				if strings.Contains(out, v) {
+					t.Errorf("%s chain(%q) = %q, leaves %q", chain, in, out, v)
+				}
+			}
+			if !json.Valid([]byte(out)) {
+				t.Errorf("%s chain(%q) = %q, not valid JSON", chain, in, out)
+			}
+		}
+	}
+}
