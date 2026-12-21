@@ -1028,7 +1028,7 @@ func TestTheChildsSealCommandIsTheOneTheWorkerReturnsVerbatim(t *testing.T) {
 }
 
 func TestTheCollectorCanariesRunTheRecordRoute(t *testing.T) {
-	for audit, prompt := range map[string]string{"compliance-audit": complianceAuditCanaryPrompt, "ai-security-audit": aiSecurityAuditCanaryPrompt} {
+	for audit, prompt := range map[string]string{"compliance-audit": complianceAuditCanaryPrompt, "ai-security-audit": aiSecurityAuditCanaryPrompt, "obtainability-audit": obtainabilityAuditCanaryPrompt} {
 		for _, part := range []string{
 			"/opt/kube-agents/scripts/fleet-audit/collect.py " + audit + " --project <project> --cluster <location>/<cluster> --scope-projects <project> --out /tmp/fleet-audit-manifest.json`",
 			"then, as its own command, exactly `python3 /opt/kube-agents/scripts/fleet-audit/audit_report.py record --audit " + audit + " --file /tmp/fleet-audit-record.json --from-manifest /tmp/fleet-audit-manifest.json --cluster <project>/<location>/<cluster> --seal`",
