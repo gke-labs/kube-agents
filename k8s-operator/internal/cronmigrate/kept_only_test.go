@@ -54,7 +54,7 @@ func assertKeptOnly(t *testing.T, o Outcome, code StoreOnlyReason, why string) {
 // forever (default deny there); the import's own codes must never be the
 // one that runs.
 func TestEveryKeptOnlyCodeIsHeldByTheController(t *testing.T) {
-	for _, code := range []StoreOnlyReason{ReasonInvalid, ReasonScript, ReasonNotCron} {
+	for _, code := range []StoreOnlyReason{ReasonInvalid, ReasonScript, ReasonNotCron, ReasonUnlistedProfile, ReasonOutOfBounds, ReasonEditedBuiltin} {
 		if code == ReasonUncarriedDelivery || controller.MigratedStoreOnlyRuns(string(code)) {
 			t.Errorf("%q: not held by the controller", code)
 		}
@@ -128,5 +128,50 @@ func TestAKeptOnlyRecordIsMadeWithTheCapFull(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "kept, never run") || !strings.Contains(out.String(), CapReason) {
 		t.Errorf("log doesn't say which was kept and which capped:\n%s", out.String())
+	}
+}
+
+// A job on a profile the operator doesn't list keeps its original profile
+// name (I-1047 A): suspended, store-only, never run, its profile named.
+func TestAnUnlistedProfileJobKeepsItsProfileName(t *testing.T) {
+	o := onlyOutcome(t, []File{{Profile: "gone", Data: jobsFileOf(userJob)}}, Inputs{Namespace: "ns", Profiles: []string{"ops"}})
+	assertKeptOnly(t, o, ReasonUnlistedProfile, `its profile "gone" is not an AgentProfile`)
+	if o.Schedule.Spec.ProfileRef.Name != "gone" {
+		t.Errorf("profileRef = %q, want the original name", o.Schedule.Spec.ProfileRef.Name)
+	}
+}
+
+// Only a name profileRef can't hold (over 63 characters; a profile is a
+// directory name, never empty) gets a stand-in, with the original named in
+// the record's prompt and the note.
+func TestAProfileNameTooLongForAProfileRefGetsAStandIn(t *testing.T) {
+	long := strings.Repeat("p", 64)
+	o := onlyOutcome(t, []File{{Profile: long, Data: jobsFileOf(userJob)}}, Inputs{Namespace: "ns", Profiles: []string{"ops"}})
+	assertKeptOnly(t, o, ReasonUnlistedProfile, "is not an AgentProfile")
+	ref := o.Schedule.Spec.ProfileRef.Name
+	if ref == long || len(ref) > 63 || !strings.HasPrefix(ref, "hermes-profile-") {
+		t.Errorf("profileRef = %q, want a stand-in", ref)
+	}
+	if !strings.Contains(o.Schedule.Spec.Prompt, long) || !strings.Contains(strings.Join(o.Notes, " "), long) {
+		t.Errorf("the original profile isn't named in the prompt and note: %q / %q", o.Schedule.Spec.Prompt, o.Notes)
+	}
+	for _, p := range []string{"ops", strings.Repeat("p", 63), "Odd_Name.1"} {
+		if keptProfileRef(p) != p {
+			t.Errorf("%q got a stand-in; profileRef holds it", p)
+		}
+	}
+}
+
+// The jobs the import drops rather than keeps: an unedited copy of a
+// built-in (its row covers it) and a one-shot that already ran.
+func TestTheDroppedJobsAreNotKept(t *testing.T) {
+	for name, job := range map[string]string{
+		"a one-shot that ran": withField(userJob, "state", `"completed"`),
+		"a retired built-in":  withField(userJob, "id", `"blueprint-sync"`),
+	} {
+		o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(job)}}, Inputs{Namespace: "ns", Profiles: []string{"ops"}})
+		if o.Schedule != nil || o.Skipped == "" {
+			t.Errorf("%s: %+v, want dropped", name, o)
+		}
 	}
 }

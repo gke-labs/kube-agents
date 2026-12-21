@@ -252,6 +252,18 @@ const (
 	// ReasonNotCron: no schedule, a one-shot or an interval, or an expression
 	// the import doesn't read.
 	ReasonNotCron StoreOnlyReason = "not-cron"
+	// ReasonUnlistedProfile: its profile is not one the operator lists for
+	// user schedules (a missing AgentProfile, a scriptsOnly one, a name the
+	// list leaves out). Kept under its original profile name (I-1047 A).
+	ReasonUnlistedProfile StoreOnlyReason = "unlisted-profile"
+	// ReasonOutOfBounds: a field past a user schedule's bounds (no prompt, a
+	// prompt, skills, max_turns or annotation too large, an expression that
+	// never fires or fires too often, an object too large).
+	ReasonOutOfBounds StoreOnlyReason = "out-of-bounds"
+	// ReasonEditedBuiltin: a built-in's id whose content is not this
+	// release's template: the person's edited copy, kept so the edit isn't
+	// lost. An unedited copy is dropped: the built-in row covers it.
+	ReasonEditedBuiltin StoreOnlyReason = "edited-builtin"
 )
 
 // keptOnlySchedule and keptOnlyPrompt stand in for a kept-only record's
@@ -261,8 +273,12 @@ const (
 // neither is ever used; the job's own fields are in its kept record.
 const keptOnlySchedule = "0 0 1 1 *"
 
-func keptOnlyPrompt(secret, key string) string {
-	return "This job was kept from Hermes cron and is not run. Its original Hermes record is kept in the Secret " + secret + " under the key " + key + "."
+func keptOnlyPrompt(secret, key, profile string) string {
+	p := "This job was kept from Hermes cron and is not run. Its original Hermes record is kept in the Secret " + secret + " under the key " + key + "."
+	if keptProfileRef(profile) != profile {
+		p += " Its profile was " + strconv.Quote(profile) + ", which a profileRef can't hold."
+	}
+	return p
 }
 
 // keptOnly is the Outcome keeping a job the import can't make a schedule
@@ -286,10 +302,13 @@ func keptOnly(profile, id, key string, raw json.RawMessage, in Inputs, reason St
 			Schedule:   keptOnlySchedule,
 			Suspend:    true,
 			ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: keptProfileRef(profile)},
-			Prompt:     keptOnlyPrompt(OriginalsSecretName(in.PlatformAgent, profile), name),
+			Prompt:     keptOnlyPrompt(OriginalsSecretName(in.PlatformAgent, profile), name, profile),
 		},
 	}
 	o := Outcome{Profile: profile, JobID: id, Schedule: s, Notes: []string{why + ", so it is kept, not run: its original Hermes record is kept in its profile's originals Secret"}}
+	if ref := keptProfileRef(profile); ref != profile {
+		o.Notes = append(o.Notes, "its profile "+strconv.Quote(profile)+" is longer than a profileRef holds, so the record names "+ref)
+	}
 	o.storeOnly(raw, reason, false)
 	return o
 }
@@ -459,7 +478,7 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 			// Its content is not this release's template: edited, or from
 			// an older release. Either way it is not imported, and the
 			// result says so by name, so an edit is not lost unseen.
-			o := skip(id, "built-in "+strconv.Quote(id)+" differs from this release's template (edited, or from an older release) and was not migrated; create it again as your own schedule if you need the edit")
+			o := keptOnly(profile, id, id, raw, in, ReasonEditedBuiltin, "built-in "+strconv.Quote(id)+" differs from this release's template (edited, or from an older release): your edited copy")
 			o.DifferingBuiltin = true
 			return o
 		}
@@ -476,30 +495,30 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 		return keptOnly(profile, id, id, raw, in, ReasonNotCron, why)
 	}
 	if !profiles[profile] {
-		return skip(id, "its profile is not an AgentProfile a user schedule may name")
+		return keptOnly(profile, id, id, raw, in, ReasonUnlistedProfile, "its profile "+strconv.Quote(clip(profile))+" is not an AgentProfile a user schedule may name")
 	}
 	prompt := strings.TrimSpace(j.Prompt)
 	if prompt == "" {
-		return skip(id, "it has no prompt")
+		return keptOnly(profile, id, id, raw, in, ReasonOutOfBounds, "it has no prompt")
 	}
 	if len(prompt) > promptMaxBytes {
-		return skip(id, fmt.Sprintf("its prompt is over %d bytes", promptMaxBytes))
+		return keptOnly(profile, id, id, raw, in, ReasonOutOfBounds, fmt.Sprintf("its prompt is over %d bytes", promptMaxBytes))
 	}
 	if len(skills) > skillsMax {
-		return skip(id, fmt.Sprintf("it names more than %d skills", skillsMax))
+		return keptOnly(profile, id, id, raw, in, ReasonOutOfBounds, fmt.Sprintf("it names more than %d skills", skillsMax))
 	}
 	if dup := firstDuplicate(skills); dup != "" {
-		return skip(id, "it names the skill "+strconv.Quote(clip(dup))+" twice")
+		return keptOnly(profile, id, id, raw, in, ReasonOutOfBounds, "it names the skill "+strconv.Quote(clip(dup))+" twice")
 	}
 	interval, err := controller.UserScheduleInterval(expr)
 	if errors.Is(err, controller.ErrScheduleNeverFires) {
-		return skip(id, "its schedule "+err.Error())
+		return keptOnly(profile, id, id, raw, in, ReasonOutOfBounds, "its schedule "+err.Error())
 	}
 	if err != nil {
-		return skip(id, "its schedule is not a cron expression the operator reads: "+err.Error())
+		return keptOnly(profile, id, id, raw, in, ReasonOutOfBounds, "its schedule is not a cron expression the operator reads: "+err.Error())
 	}
 	if interval < controller.UserScheduleMinInterval {
-		return skip(id, fmt.Sprintf("it fires more often than every %s, the most a user schedule may", controller.UserScheduleMinInterval))
+		return keptOnly(profile, id, id, raw, in, ReasonOutOfBounds, fmt.Sprintf("it fires more often than every %s, the most a user schedule may", controller.UserScheduleMinInterval))
 	}
 
 	var notes []string
@@ -544,12 +563,12 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 	}
 	for k, v := range annotations {
 		if len(v) > annotationValueMax {
-			return skip(id, fmt.Sprintf("its %s is over %d bytes", strings.TrimPrefix(k, "kubeagents.x-k8s.io/"), annotationValueMax))
+			return keptOnly(profile, id, id, raw, in, ReasonOutOfBounds, fmt.Sprintf("its %s is over %d bytes", strings.TrimPrefix(k, "kubeagents.x-k8s.io/"), annotationValueMax))
 		}
 	}
 	maxTurns, why := jobMaxTurns(j.MaxTurns)
 	if why != "" {
-		return skip(id, why)
+		return keptOnly(profile, id, id, raw, in, ReasonOutOfBounds, why)
 	}
 
 	s := &agentv1alpha1.AgentSchedule{
@@ -582,7 +601,7 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 		}
 	}
 	if b, err := json.Marshal(s); err != nil || len(b) > objectMaxBytes {
-		return skip(id, fmt.Sprintf("the schedule it would make is over %d bytes", objectMaxBytes))
+		return keptOnly(profile, id, id, raw, in, ReasonOutOfBounds, fmt.Sprintf("the schedule it would make is over %d bytes", objectMaxBytes))
 	}
 	return o
 }

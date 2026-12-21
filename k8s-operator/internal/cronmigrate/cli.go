@@ -321,6 +321,9 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 				room--
 			}
 			res.Created++
+			if o.DifferingBuiltin {
+				res.DifferingBuiltins = append(res.DifferingBuiltins, o.Profile+"/"+o.JobID)
+			}
 			if o.Schedule.Annotations[StoreOnlyAnnotation] != "" {
 				res.StoreOnly = append(res.StoreOnly, o.Profile+"/"+o.JobID)
 			}

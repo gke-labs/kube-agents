@@ -168,28 +168,28 @@ func TestJobsTheImportCannotRunAreKeptOrSkipped(t *testing.T) {
 		job, profile, why string
 		kept              StoreOnlyReason
 	}{
-		"built-in id":          {builtinByID, "ops", "built-in", ""},
+		"built-in id":          {builtinByID, "ops", "built-in", ReasonEditedBuiltin},
 		"retired built-in":     {withField(userJob, "id", `"blueprint-sync"`), "ops", "built-in", ""},
-		"duplicate skill":      {withField(userJob, "skills", `["x","y","x"]`), "ops", "twice", ""},
-		"never fires":          {withField(userJob, "schedule", `"0 0 30 2 *"`), "ops", "its schedule matches no date", ""},
+		"duplicate skill":      {withField(userJob, "skills", `["x","y","x"]`), "ops", "twice", ReasonOutOfBounds},
+		"never fires":          {withField(userJob, "schedule", `"0 0 30 2 *"`), "ops", "its schedule matches no date", ReasonOutOfBounds},
 		"script":               {withField(userJob, "script", `"report.py"`), "ops", "script", ReasonScript},
 		"no agent":             {withField(userJob, "no_agent", `true`), "ops", "script", ReasonScript},
 		"one-shot that ran":    {withField(userJob, "state", `"completed"`), "ops", "already ran", ""},
 		"interval":             {withField(userJob, "schedule", `{"kind":"interval","minutes":30}`), "ops", "interval", ReasonNotCron},
 		"no schedule":          {withField(userJob, "schedule", ""), "ops", "no schedule", ReasonNotCron},
 		"six fields":           {withField(userJob, "schedule", `"0 0 3 * * *"`), "ops", "5-field", ReasonNotCron},
-		"time zone prefix":     {withField(userJob, "schedule", `"TZ=UTC 0 3 * *"`), "ops", "cron expression", ""},
-		"too often":            {withField(userJob, "schedule", `"*/1 * * * *"`), "ops", "more often", ""},
-		"unknown profile":      {userJob, "gone", "profile", ""},
-		"no prompt":            {withField(userJob, "prompt", `"   "`), "ops", "no prompt", ""},
-		"prompt too big":       {withField(userJob, "prompt", `"`+long+`"`), "ops", "prompt is over", ""},
-		"too many skills":      {withField(userJob, "skills", string(many)), "ops", "more than", ""},
+		"time zone prefix":     {withField(userJob, "schedule", `"TZ=UTC 0 3 * *"`), "ops", "cron expression", ReasonOutOfBounds},
+		"too often":            {withField(userJob, "schedule", `"*/1 * * * *"`), "ops", "more often", ReasonOutOfBounds},
+		"unknown profile":      {userJob, "gone", "profile", ReasonUnlistedProfile},
+		"no prompt":            {withField(userJob, "prompt", `"   "`), "ops", "no prompt", ReasonOutOfBounds},
+		"prompt too big":       {withField(userJob, "prompt", `"`+long+`"`), "ops", "prompt is over", ReasonOutOfBounds},
+		"too many skills":      {withField(userJob, "skills", string(many)), "ops", "more than", ReasonOutOfBounds},
 		"skills not names":     {withField(userJob, "skills", `{"a":1}`), "ops", "skills", ReasonInvalid},
-		"max_turns zero":       {withField(userJob, "max_turns", `0`), "ops", "max_turns", ""},
-		"max_turns fraction":   {withField(userJob, "max_turns", `1.5`), "ops", "max_turns", ""},
-		"max_turns over":       {withField(userJob, "max_turns", `1001`), "ops", "max_turns", ""},
-		"annotation too big":   {withField(userJob, "name", `"`+strings.Repeat("n", annotationValueMax+1)+`"`), "ops", "over", ""},
-		"object too big":       {withField(userJob, "skills", string(big)), "ops", "bytes", ""},
+		"max_turns zero":       {withField(userJob, "max_turns", `0`), "ops", "max_turns", ReasonOutOfBounds},
+		"max_turns fraction":   {withField(userJob, "max_turns", `1.5`), "ops", "max_turns", ReasonOutOfBounds},
+		"max_turns over":       {withField(userJob, "max_turns", `1001`), "ops", "max_turns", ReasonOutOfBounds},
+		"annotation too big":   {withField(userJob, "name", `"`+strings.Repeat("n", annotationValueMax+1)+`"`), "ops", "over", ReasonOutOfBounds},
+		"object too big":       {withField(userJob, "skills", string(big)), "ops", "bytes", ReasonOutOfBounds},
 		"no id":                {withField(userJob, "id", ""), "ops", "no id", ReasonInvalid},
 		"not an object":        {`"just a string"`, "ops", "not a job", ReasonInvalid},
 		"cron kind, bad field": {withField(userJob, "schedule", `{"kind":"once","at":"2026-12-25T00:00:00Z"}`), "ops", "\"once\"", ReasonNotCron},
@@ -677,7 +677,10 @@ func TestADifferingBuiltinIsNamedInTheResult(t *testing.T) {
 	writeProfile(t, dir, "cluster", string(jobsFileOf(append([]string{jobs[1]}, jobs[2:]...)...)))
 	var out bytes.Buffer
 	code, res := Run(context.Background(), dir, inputs(0), "", &fakeCreator{made: map[string]bool{}}, &out)
-	if code != 0 || res.Created != 0 || !slices.Equal(res.DifferingBuiltins, []string{"cluster/" + plain.ID, "skills/" + plain.ID}) {
+	// Each edited copy is kept, never run (#10783), and named; the unedited
+	// ones are dropped, as the built-in row covers them.
+	if code != 0 || res.Created != 2 || !slices.Equal(res.DifferingBuiltins, []string{"cluster/" + plain.ID, "skills/" + plain.ID}) ||
+		!slices.Equal(res.StoreOnly, res.DifferingBuiltins) {
 		t.Fatalf("code %d, result %+v:\n%s", code, res, out.String())
 	}
 	if !strings.Contains(out.String(), "differs from this release's template") {
