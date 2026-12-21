@@ -593,6 +593,38 @@ class SaveFailedTest(HelperStateTestCase):
                          self.broker.record(STREAM, "task-1"))
         self.assertIsNone(self.broker.latest_body(STREAM)["last_good_run"])
 
+    def test_no_loaded_state_on_a_stream_that_has_one_is_refused(self):
+        """A caller that saves after load raised, passing None, must not store a null state over the baseline."""
+        self.run_ok("task-1", {"n": 1})
+        self.as_task("task-2")
+        failure = helper_state.classify(None, self.failure()).failure
+        with self.assertRaises(ValueError):
+            helper_state.save_failed(STREAM, None, failure)
+        self.assertNotIn((STREAM, "state-task-2"), self.broker.records)
+        self.as_task("task-3")
+        self.assertEqual({"n": 1}, helper_state.load(STREAM)[1]["state"])
+
+    def test_no_loaded_state_on_a_seeded_stream_is_refused(self):
+        seed = {"run_id": "seed", "v": 1, "state": {"n": 0}, "failure": None}
+        self.broker.records[(STREAM, "state-seed")] = json.dumps(seed).encode()
+        failure = helper_state.classify(None, self.failure()).failure
+        with self.assertRaises(ValueError):
+            helper_state.save_failed(STREAM, None, failure)
+        self.assertNotIn((STREAM, "state-task-1"), self.broker.records)
+
+    def test_no_loaded_state_when_the_record_cannot_be_read_is_refused(self):
+        """The store down, or a foreign record: the same read load does fails, and nothing is written."""
+        self.broker.records[(STREAM, "state-seed")] = json.dumps({"n": 0}).encode()
+        failure = helper_state.classify(None, self.failure()).failure
+        with self.assertRaises(ValueError):
+            helper_state.save_failed(STREAM, None, failure)
+        self.assertEqual({(STREAM, "state-seed")}, set(self.broker.records))
+        with mock.patch.object(helper_state.report_status, "current_run_record",
+                               side_effect=helper_state.report_status.ReportStoreError("down")):
+            with self.assertRaises(ValueError):
+                helper_state.save_failed(STREAM, None, failure)
+        self.assertEqual({(STREAM, "state-seed")}, set(self.broker.records))
+
     def test_a_seed_is_not_a_last_good_run(self):
         seed = {"run_id": "seed", "v": 1, "state": {"n": 0}, "failure": None}
         self.broker.records[(STREAM, "state-seed")] = json.dumps(seed).encode()

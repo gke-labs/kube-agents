@@ -330,12 +330,32 @@ def save_failed(stream: str, loaded: tuple[str, dict] | None, failure: dict) -> 
     "failed", "failure", "last_good_run", "run_id", "finished_at"}``, the
     failure as report_status projects it, and ``"shadow": true`` on a
     canary. Raises as `save_ok`, RunAlreadySaved included.
+
+    ``loaded`` None means a first run, and is checked: the stream is read
+    again, and a stream that has another run or a seed raises ValueError
+    before anything is written, as does a read that fails (this run's own
+    record is a retry, and raises RunAlreadySaved). Otherwise a run whose
+    `load` raised and that saved anyway would store a null state as the
+    newest record, and the run after would start from nothing. When `load`
+    raises, save nothing.
     """
     if not isinstance(failure, dict) or not isinstance(failure.get(FINGERPRINT_KEY), str):
         raise ValueError("save_failed takes classify(...).failure")
     stage = failure.get(STAGE_KEY)
     if not isinstance(stage, str) or not report_status.FAILURE_TOKEN_RE.fullmatch(stage):
         raise ValueError(f"a failure's stage must match {report_status.FAILURE_TOKEN_RE.pattern}: {stage!r}")
+    if loaded is None:
+        try:
+            found = load(stream)
+        except (report_status.ReportStoreError, ValueError) as err:
+            raise ValueError(f"save_failed with no loaded state, and {stream}'s record can't be read: save nothing") from err
+        # This task's own record is a retried run: the write below answers
+        # it as RunAlreadySaved, as it does for a caller that passed it.
+        if found is not None and found[0] != task_id():
+            raise ValueError(
+                f"save_failed with no loaded state, but {stream} has a {STATE_PREFIX}{found[0]} record: "
+                "pass load()'s result, or save nothing when load raised"
+            )
     run = task_id()
     state = loaded[1].get(STATE_KEY) if loaded is not None else None
     last_good = _last_good_run(loaded)
