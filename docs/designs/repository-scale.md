@@ -4,10 +4,11 @@
 6.4's shared listing and section 7's incident pull request count are built, each less the parts
 section 15 lists, and so are the issue poll's
 walk and its one listing on the per-repository path (sections 7 and 6.3), the batch verb of section
-6.1 with section 6.6's per-repository answers, which no job calls yet, the shared listing's refresh
-on GitLab's combined request (section 6.7),
+6.1 with section 6.6's per-repository answers, which the issue poll calls (section 6.8) and no
+other job yet, the shared listing's refresh on GitLab's combined request (section 6.7),
 the lag and listing-age series of section 9, the web console of section 8, as section 8.1
-describes it, and the pinned-bases file of section 4; nothing else in this document is. It extends
+describes it, the pinned-bases file of section 4, and the two warnings on the assumed figure
+(section 5, "When the assumed figure is wrong"); nothing else in this document is. It extends
 section 6 of [`version-control-support.md`](version-control-support.md), which
 owns the `forges` and `repositories` lists, and it changes five statements of
 [`proposal-outcome-readings.md`](proposal-outcome-readings.md), listed in section 6.4.
@@ -330,8 +331,15 @@ permission to write ConfigMaps in the agent's namespace covers the new object; n
 
 Two cases are left as they are:
 
-- A ConfigMap of this name that the PlatformAgent does not own is taken over when a base is set.
-  One is never deleted.
+- A ConfigMap of this name that the PlatformAgent does not control is taken over when a base is
+  set, because the name is reserved for the operator. Its `pinned-bases.json` key is overwritten
+  with the operator's list, a key the operator does not write stays, and the PlatformAgent becomes
+  its controller, so it is deleted with the last base like one the operator created. The operator
+  says so once for a takeover, after the apply: a `PinnedBasesConfigMapTakenOver` Warning event on the
+  PlatformAgent and a line in its log. A ConfigMap that has another controller owner is not taken
+  over: the API server refuses the apply, the broker's step of the reconcile fails until that
+  object is removed, and nothing is recorded as a takeover. With no base set, a ConfigMap the
+  PlatformAgent does not control is left alone.
 - When the last base is removed, the ConfigMap goes once both Deployments are applied without the
   mount, not once they have rolled. A pod of the old template that is replaced during a stalled
   rollout waits for the rollout to finish.
@@ -482,6 +490,139 @@ again on the next run.
 
 Nothing is skipped. It is visited later, and section 9 makes the lateness visible.
 
+### When the assumed figure is wrong
+
+Where a forge reports no quota, the pace is `KUBEAGENTS_FORGE_CALLS_PER_HOUR`, and nothing checks that
+figure against the forge or against the list. It can be wrong in two ways, and before this step
+both were silent:
+
+- too low for the repository list. The jobs that walk the list are held for most of every hour and
+  run hours behind. The hold shows only as a counter and one log line per priority;
+- higher than the forge allows. The forge refuses calls, and the broker holds priorities 2 to 4
+  after each refusal: for the time the forge names, or 60 seconds, doubling, up to an hour, when
+  it names none.
+
+The budget raises a warning for each. A warning changes no decision: the same calls are sent and
+held with it as without it. Each is one log line when it starts and one when it ends, a set of
+gauges on the broker's metrics endpoint, and a condition on the PlatformAgent that the operator
+writes from those gauges, by the path the `ForgeConnected` condition takes.
+
+| Warning   | Condition          | Raised when                                                                                                                                                   | Ends when                                                                    |
+| --------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `behind`  | `ForgePaceBehind`  | a call of priority 2 to 4 was held for allowance in three of the six 10-minute periods the budget keeps                                                       | none of those periods holds such a hold: 50 to 60 minutes after the last one |
+| `refused` | `ForgePaceRefused` | three different minutes of the last hour held a call the forge refused for rate limit, while the calls sent in that hour were no more than the assumed figure | 59 to 60 minutes after the last such refusal                                 |
+
+The 10-minute periods are the budget's own clock's, not a job's runs, so three of them can hold a
+hold a little over 10 minutes apart: one late in a period, one in the next, one early in the third.
+
+Both need the assumed figure to be what paces: the forge has answered a call on that quota, and no
+answer on any quota of that host has reported a count. The host is the unit because one kind of
+call can answer with no reading on a forge that reports its quota everywhere else: GitHub's
+identity lookup through the CLI reads no headers. A forge that reports its quota raises neither, however long its jobs
+are held and however often it refuses; its pace is the forge's own, and the quota gauges and the
+hold lines of section 9 already show it. A warning ends at once when the forge starts to report a
+count.
+
+**Why a measured trigger.** "Behind" is raised from holds the budget made, never from the length of
+the list. A list short enough for the figure is never held, so it raises nothing; no formula has to
+be right for that. A 10-minute period is the walking jobs' timer: one period with a hold is a
+first pass spending what a start saved, and three is three runs that each met a hold. The budget
+sees the hold and not what the job did next: a job that stops its run and a job that waits and
+goes on count the same, so a job that waits, retries and still ends inside its timer is reported
+behind as well.
+
+**Why the needed figure is arithmetic.** The budget cannot measure what the jobs want. A held call
+is not queued, and a job that is held stops its run, so "calls wanted" never reaches the budget:
+counting attempts gives the sent calls plus one held call for each run or retry, whatever the true
+need. So the figure a warning names is calculated: for each job that has asked on the quota, its
+calls an hour for one repository on the per-repository path (6 for the issue poll, its one
+listing a run of section 6.3; 6 for the refresh of the shared listing, section 6.5; 12 for each on
+Gitea, where the adapter reads a listing as a page of 50 and the empty page that ends it), times
+the managed repositories that spend that quota, and then the smallest figure whose allowance after
+the priority 1 reserve carries that many. The repositories that spend a quota are the whole host's,
+except on GitHub, where the budget keeps a quota per repository owner and they are that owner's.
+The setting is one figure, assumed of each quota alike, so where a host has several the figure
+reported is the largest any of them needs, with that quota's repositories beside it. Each change that moves a job onto the budget, or onto a
+combined request, sets that job's figure (`JOB_CALLS_PER_REPOSITORY_HOUR`, and
+`PROVIDER_JOB_CALLS_PER_REPOSITORY_HOUR` for a forge whose listing costs more). The message gives the
+needed figure only when it is above the figure in force; otherwise it says the jobs are held and
+names no number.
+
+That figure is an hour's average, and a run sends its calls in a burst at the start of each
+10-minute period. The average is enough only where the allowance the budget saves, half a window's
+worth, carries one period: a quota counted over 20 minutes or more, in practice the hour. On a
+quota counted over a minute, as GitLab's is, the budget saves half a minute of allowance, so a
+run is held at a figure whose hourly average would carry the list: at the figure the average gives
+for 2,000 repositories, the issue poll reaches under 300 of them a run. No figure is named there,
+in the log line, the gauge or the message: they say the jobs are held and to set what the forge
+allows.
+
+**What "refused" counts.** Answers of the forge with its rate-limit code that the broker saw, at
+any priority, by the minute they came in: three different minutes, not three answers. A call that
+names no job is never held, so one pass over many repositories can be refused many times in a
+second; that is one burst and raises nothing. The broker's own holds are not refusals. Priority 1 is never held, so it can send
+more than the assumed figure, and a forge that refuses then is not refusing because of the figure:
+the warning needs the calls sent in the hour to be within it. While a forge is refused it is not
+also reported behind, since asking for a higher figure is the wrong advice for it. That holds for
+the host as a whole: one that is refused on one of its quotas is not reported behind on another.
+
+**Two forges.** Each host is judged on its own, and the log names the host. The gauges are by
+provider, the closed label set the other forge series have: of two hosts of one provider the one
+that refuses is shown, then the one behind, then the one that needs the largest figure, so a
+refusing host is never hidden by one that is behind. The setting is one figure for every forge,
+so while any forge is reported refusing the operator writes no `ForgePaceBehind`, for that forge or
+for another. A condition's message
+names each provider with the hosts the spec declares for it; where it declares two or more, the
+message says the repositories counted are those of one of the hosts, and on GitHub it says they
+are one repository owner's. It holds no repository name, no
+count that moves from poll to poll, and nothing of a credential, since anyone who can read the
+PlatformAgent can read it.
+
+**After a broker restart** the budget has no history, and a restart is how a new figure is applied.
+A broker that has watched for less than an hour therefore cannot say a warning is over: the
+operator removes a condition only when the broker reports no warning and has watched an hour
+(`kubeagents_vcs_forge_pace_watched_seconds`), and writes one at once when the broker raises it. So
+a condition stays for up to an hour after the figure is corrected, and is not removed and written
+again around each restart. Two removals do not wait: when the broker reports a forge refusing,
+`ForgePaceBehind` goes at once, and when it reports a forge behind and none refusing,
+`ForgePaceRefused` goes at once, so advice to raise the figure never stands beside advice to lower
+it.
+
+A broker that serves none of these series leaves both conditions as they stand, as a poll that
+cannot read the broker does. So a condition written before the broker is rolled back to an image
+without the series stays on the PlatformAgent: nothing removes it until a broker that serves them
+has watched an hour.
+
+**The figure needed, by list size.** Arithmetic from the figures above, not a measurement, and no
+run has checked it. The value is the smallest `KUBEAGENTS_FORGE_CALLS_PER_HOUR` at which
+the walking jobs that name themselves today keep their 10-minute timer on a forge that reports no
+quota and counts its limit over an hour. There is no column for a quota counted over a minute:
+no figure is named for one, for the reason above.
+
+| Managed repositories on the forge | Issue poll | Issue poll and shared listing | Issue poll, Gitea | Issue poll and shared listing, Gitea |
+| --------------------------------- | ---------- | ----------------------------- | ----------------- | ------------------------------------ |
+| 64                                | 684        | 1,068                         | 1,068             | 1,836                                |
+| 100                               | 900        | 1,500                         | 1,500             | 2,700                                |
+| 250                               | 1,800      | 3,333                         | 3,333             | 6,666                                |
+| 500                               | 3,333      | 6,666                         | 6,666             | 13,333                               |
+| 800                               | 5,333      | 10,666                        | 10,666            | 21,333                               |
+| 1,000                             | 6,666      | 13,333                        | 13,333            | 26,666                               |
+| 2,000                             | 13,333     | 26,666                        | 26,666            | 53,333                               |
+
+The figure is a floor. A repository with 100 open issues or more takes two calls a run of the
+issue poll, not one (section 6.3), and the readings sweep lists a repository when its proposals
+change (section 6.4); the arithmetic counts neither. On Gitea the figure counts two requests a
+listing, which is a repository with 1 to 50 open issues or open pull requests: one with 51 or more
+takes three or more, and one with none takes one. An install that sets the figure and is still
+held is told so with no number.
+
+On an hour window the default of 1,000 carries 116 repositories for the issue poll alone and 58
+with the shared listing; on Gitea, 58 and 29. On a minute window a run of the issue poll at the default is held after
+about nine repositories, whatever the list's length. The figure is an upper bound on
+what the broker sends for priorities 2 to 4, so it must also be one the forge allows: an
+administrator sets it in `spec.deployment.env` of the PlatformAgent, to what the forge's own rate
+limit setting permits and at least the needed figure, and the broker restarts to read it.
+
 ## 6. Fewer calls
 
 To reduce the number of forge calls, this design does four things:
@@ -630,17 +771,16 @@ The plain poll the agent runs keeps the two calls: a planned follow-up makes it 
 Gitea reads one listing in pages of the server's size, so there it is one call of the broker and
 not always one request.
 
-On GitLab the two questions stay two shapes of the batch verb, because they differ in kind. "Open
-issues carrying the in-progress label" finds stuck claims, which by definition were not updated
-lately. "Issues updated since the last run" finds repositories with new activity. A repository
-with a row in the second gets one ordinary listing of its open issues in the same run, so the
-resolver chooses from the whole set as it does today, and the repository keeps getting that
-listing for as long as the resolver leaves eligible issues there untaken. Which repositories those
-are is kept in the poll's position file, with each repository's time T (section 5).
-
-The batch verb has since gained a shape for the poll's second question itself, "open issues that
-carry none of the skip labels" (`issues-unlabelled`). Section 6.6 describes it. The poll does not
-call it yet.
+On GitLab the two questions are two shapes of the batch verb, asked at different times, because
+they differ in kind. The second question, "open issues that carry none of the skip labels", is the
+`issues-unlabelled` shape of section 6.6, asked in every run. A repository it answers with no row
+has no new work and is not listed. A repository with a row gets one ordinary listing of its open
+issues in the same run, so the resolver chooses from the whole set as it does today, and the
+repository keeps getting that listing for as long as the resolver leaves eligible issues there
+untaken. Nothing is kept between runs for this: no time and no set of repositories. The first
+question, "open issues carrying the in-progress label", finds stuck claims. An issue in progress
+carries a skip label, so the second shape never shows it. It is the `issues-labelled` shape, asked
+every 30 minutes. Section 6.8 has both as built.
 
 ### 6.4 Jobs that ask the same question share one answer
 
@@ -924,7 +1064,7 @@ it takes the same load off the search quota.
 | Today                            | 33 to 39 (on GitHub 18 to 24 REST calls and 15 search calls)                                                                                                                                             |
 | Per repository, with 6.3 and 6.4 | about 18: open issue listing 6, open proposal listing 6, runbook revision check 6. 6 more for a repository with 100 open issues or more, and one readings listing when the repository's proposals change |
 | GitHub, with 6.2 as well         | close to 0 for a quiet repository, if section 6.2 holds with minted tokens                                                                                                                               |
-| Combined requests, GitLab        | about 1.9 as built: 255 requests a run for 800 repositories. About 1 at the largest sizes that were answered: 135 requests a run. Both are broken down below                                             |
+| Combined requests, GitLab        | at most 1.9 as built: 255 requests in the largest run for 800 repositories. About 1 at the largest sizes that were answered: 135 requests a run. Both are broken down below                              |
 
 At the largest sizes that were answered one run for 800 repositories is at least 20 requests for
 updated issues, 20 for in-progress issues, 37 for open proposals and 58 for head revisions. Those
@@ -936,7 +1076,10 @@ higher: with the sizes as built, 62 requests for either issue shape, about three
 for open proposals, about twice as many, and 58 for head revisions, the same. One run is then 255
 requests against 135, and at six runs an hour that is about 1.9 calls an hour for one repository.
 Each shape is its own request: the issue shapes are sent by the poll in the agent, the proposal
-shape by the broker's refresh.
+shape by the broker's refresh. As the poll is built (section 6.8) it sends the `issues-unlabelled`
+shape in place of "updated issues", at the same size, and the in-progress shape in every third
+run, so its 124 requests a run for 800 repositories are 62 in two runs of three, and the 1.9 calls
+an hour are about 1.6.
 
 ### 6.6 What the batch verb needs before a job calls it
 
@@ -952,7 +1095,8 @@ answer. On the per-repository path the forge's not-found (404) and forbidden (40
 the same entry. A rate limit, a refused credential and a forge that does not answer still fail the
 whole request: the next repository would meet the same refusal, and the job has to wait, not skip.
 A job treats a missing entry as it treats a repository its per-repository call cannot read: it
-skips it in this pass and does not count it as a repository with nothing in it.
+does not count it as a repository with nothing in it. The issue poll makes its ordinary visit of
+such a repository, and the visit's refusal names it (section 6.8).
 
 The managed list still decides what may be named. The broker's HTTP layer refuses a name outside
 it before the verb is entered, with one answer for every such name, and asks no forge. `missing`
@@ -979,7 +1123,7 @@ that carry none of its skip labels: that is the new work (section 6.3). The four
 ask it, so the poll would have needed one ordinary listing for every repository with activity.
 The new shape, `issues-unlabelled`, asks it: open issues carrying none of the labels in
 `excludeLabels` (1 to 10 names), most recently updated first, `rows` rows a repository. The poll
-learns for each repository whether such an issue exists, and gets the rows it ranks. On GitLab it
+learns for each repository whether such an issue exists (section 6.8). On GitLab it
 is `issues(state: opened, not: {labelName: $labels})`, with the names sent as one variable.
 Measured on gitlab.com: an issue carrying any one of the names is left out, and a request scores
 as the other issue shapes do (3, plus 16 for each project, at 20 rows, with 1 to 10 names), so a
@@ -1015,11 +1159,11 @@ Limits:
 - `updated` in a batch row is to the second on GitLab, and to the millisecond in `issue-list` and
   `proposal-list`. A job that compares a batch row with a kept row from the per-repository path
   must compare times, not text. The place for that is the job's own comparison (the shared
-  listing's "changed since" check, the poll's `since`), in the change that moves the job. The
-  shared listing's check does so (section 6.7).
+  listing's "changed since" check, the stuck-work check's reading of `updated` in section 6.8), in
+  the change that moves the job. The shared listing's check does so (section 6.7).
 
-Upgrade order. The verb has no caller yet, so this change alone alters no job. For the changes
-that follow:
+Upgrade order. The verb had no caller when these four things were changed, so that change alone
+altered no job. For the changes that follow, of which section 6.8 is the first:
 
 - A new job on an older broker. The older broker ignores `combined` and has no `missing`. The job
   tells by the answer: a broker that read `combined: "only"` sends it back at the top level of
@@ -1047,7 +1191,7 @@ hour in place of 4,800 and 12,000.
 
 **How a pass runs.** The refresh sends the request itself, inside the broker, through its read
 transport and under its own job name. It does not go through the `batch-list` verb's HTTP route,
-which still has no caller. A pass has three steps:
+which the issue poll calls (section 6.8). A pass has three steps:
 
 1. A listing walk that a hold stopped part of the way goes on first, from the page it stopped at.
 2. Each forge with a combined request is asked for its pending repositories, 11 a request, in
@@ -1122,12 +1266,154 @@ fields, and on GitLab its `updated` is to the second for a repository the combin
 A broker restart reads every listing again, as before. Rolling back the broker image goes back to
 one call a repository.
 
+### 6.8 The issue poll asks the combined request
+
+**What.** The walking poll puts its second question, "which repositories hold an open issue with
+none of the skip labels", to the batch verb's `issues-unlabelled` shape. A repository the forge
+answers with no row has nothing to pick up, and the poll does not list it. A separate check, every
+30 minutes, asks the `issues-labelled` shape for the in-progress label and escalates the claims
+left stuck. Both are in `resolver.py`; the scan gate (`github_scan_gate.py`) says when.
+
+**Why.** On the per-repository path a quiet repository costs one forge call in every visit. With
+2,000 repositories that is 2,000 calls a round, and most of them answer "nothing". One combined
+request asks 13 repositories for one call. The poll remembers nothing between runs to do this: it
+asks the forge the question it has, in every run.
+
+**The request.** One broker request names up to 13 repositories of one forge
+(`POLL_BATCH_REPOS`, one combined request's worth on GitLab for either issue shape), the 7 skip
+labels in `excludeLabels`, `rows: 1` and `combined: "only"`, under the job name `issue-poll`. One
+row is enough: it says the repository has work, and the listing that follows reads it. The poll
+tells a forge by the host in the repository's name; names with no host are one forge. The sorted
+names of a forge are cut into sets of 13 once, when the run begins, and a visit asks for the set
+its repository is in. So which names share a request, and how many requests a run sends, do not
+depend on which of the visits made at once asks first.
+A repository is asked once in a run. One request is in flight on a forge at a time, and the visits
+of a set wait for the answer they share.
+
+**What each answer leads to.**
+
+| Answer for a repository                        | What the poll does                                                           |
+| ---------------------------------------------- | ---------------------------------------------------------------------------- |
+| No row, and `complete: true`                   | Nothing to pick up. No listing. The walk counts the repository as answered.  |
+| A row, or `complete: false`                    | The visit the poll has always made: one listing, or the two filtered calls.  |
+| `missing: true`                                | The same visit. Its refusal names the repository unreachable, as before.     |
+| `combined: false`                              | The same visit. The forge has no combined request and was asked nothing.     |
+| The request refused for rate limit             | The forge is asked nothing more in this run, by a request or by a visit.     |
+| The request refused for anything else          | The same visit, for every repository of that forge, for the rest of the run. |
+| An answer that is not one entry for each name  | As a refusal for anything else.                                              |
+| No `combined: "only"` at the top of the answer | The entries are used. The forge takes no further request in the run.         |
+| Every entry of the answer is `combined: false` | The forge takes no further request in the run: one broker request, no call.  |
+
+"Anything else" covers a GitLab that refuses the filter (501 `FORGE_FILTER_UNSUPPORTED`), a broker
+from before the shape (a 400 with no code), a broker with no such route, a forge fault (502) and a
+broker that cannot be reached. In each case the poll lists those repositories as it does today, so
+a refusal the forge would give a listing is reported by that listing, with its own code. The next
+run asks again: one request for each forge (up to five in a run that makes a stuck-work check,
+which sends five at a time), which is how an upgraded GitLab or broker is found.
+
+A rate-limit refusal is not tried again in the run. The repositories of that forge answer as a
+repository whose listing was refused for rate limit does: the walk leaves their quotas behind
+(section 7) and the next run starts with them. A forge with one quota for the whole host costs one
+refused request in a run (up to five when the stuck-work check meets the refusal), where the per-repository path costs one refused call for each first
+segment of its names.
+
+**Stuck work.** A claim left in progress for two hours is released by the stale sweep, which was
+part of every visit. A repository the combined request answers with no row is not visited, and an
+issue in progress carries a skip label, so that request never shows it. The stuck-work check
+covers it:
+
+- It runs every 30 minutes, counted from the start of the check before. The interval is one named
+  constant in the scan gate (`ISSUE_POLL_STUCK_CHECK_EVERY_S`). The gate asks for a check in the
+  run whose time limit ends 30 minutes or more after the last check began, so a tick that comes a
+  few seconds early is still the third.
+- A check begins only after a run in which the combined request left a repository unlisted. Where
+  it leaves none (a forge with no combined request, a GitLab that refuses the filter, a list in
+  which every repository has work) every repository is visited and swept, and no check is asked
+  for. A check under way goes on whatever the last run counted.
+- It goes through the sorted list once, before the walk, with the `issues-labelled` shape for the
+  in-progress label, 20 rows a repository, 13 repositories a request, five requests at a time.
+- A repository that answers fewer than 20 rows has shown every claim. The stale ones are escalated
+  from those rows, with the same comment and label move as today and no listing. A repository
+  that answers 20 may hold more, and takes the stale sweep's own listing.
+- It may use a quarter of the run's time limit (`POLL_STUCK_RUN_SHARE`, 2 minutes of 8), and one
+  set of requests is waited for 20 seconds longer. A check that time stopped, or a rate limit, or
+  a request that did not end, goes on in the next run from the last repository before the first
+  set it did not finish. The gate keeps that name in the poll's position file.
+- A forge with no combined request is passed: each of its visits sweeps, as today.
+- A forge that refuses a request of the check for anything but a rate limit has its repositories
+  swept by the check one by one, with the stale sweep's own listing: the walk lists that forge
+  one by one in the run and may not reach them.
+- A combined request of the check that answers after the check has ended starts no escalation. A
+  repository whose sweep had begun by then is finished, its other stale claims included.
+
+So a stuck claim in a repository with no other work is released within 2 hours and 30 minutes,
+plus the runs a check needs to finish, where it was 2 hours and one round of the walk.
+
+**Who decides that the poll asks.** The resolver runs from the sandbox image and the scan gate
+from the agent image, and the stuck-work check needs both. So the resolver asks the combined
+request only when the gate hands it `--combined`, and the gate hands it only to a resolver whose
+last walk report carried `combined`: how many repositories the combined request left unlisted,
+which every walking run of this resolver reports (0 in a run that was not handed the argument).
+`--stuck` asks for a check and `--stuck-after` says where to go on. The position file keeps three
+values for this: `combined`, the last report's count, `stuck_at`, when the last check began, and
+`stuck_after`, where a check under way got. They are not part of the walk's place: a run whose
+card was not filed still saves them, and a run with no walk report forgets them. So the first run
+after an upgrade reports, the second asks the combined request, and the third makes the first
+check.
+
+**What does not change.** The plain poll a worker runs (`poll` with no argument) asks no combined
+request and prints what it printed. The walking poll's answer is the same for the same
+repositories and issues: the status, the issue chosen and the unreachable repositories. Its walk
+report gains `combined`, and `stuck` in a run that made a check; only the gate reads the report.
+The gate's chat lines are unchanged. On a forge with no combined request (GitHub, Gitea,
+Bitbucket) a run sends one broker request for each forge (up to five in a run that makes a
+stuck-work check), which is answered at no forge call, and
+then lists every repository as before.
+
+**Limits.**
+
+- The combined request is used on a forge only while the provider declares a size for the shape,
+  which is GitLab today.
+- A repository with work still costs one listing a run, for as long as its issues are left
+  untaken.
+- The stuck-work check has one place in the sorted list. A forge that keeps refusing for rate
+  limit holds the check in front of its repositories, and the forges after it in the list wait.
+- A request of the check that never ends costs each run up to 2 minutes and 20 seconds until it
+  ends. A request that the broker's own deadline ends is a refusal, and the check goes on.
+- A check that is due waits for a run that follows one with a repository left unlisted. On a list
+  that mixes forges, where one run can see only repositories that are listed one by one, a check
+  can begin a few runs late.
+- The check asks every repository of a combined forge, also the ones with work, which their visit
+  sweeps anyway.
+- `updated` in a row of the check is to the second (section 6.6). The check compares it as a time.
+- A request of the check that is refused for anything but a rate limit costs one listing for each
+  repository of that forge in the rest of that check.
+
+**Calls.** For 2,000 quiet repositories on one GitLab a run sends 154 combined requests, and 154
+more in the run that makes the check: 1,232 calls an hour, where the per-repository path makes
+2,000 calls for each round of the list. Sent one at a time at the 2 seconds of section 6.1, 154
+requests take about 5 minutes of the run's 8. Not measured: the time of a request with one row a
+repository, which is expected to be shorter.
+
+**Upgrade order.** The agent image carries the gate and a resolver; the sandbox image carries the
+resolver that runs; the broker serves the verb.
+
+| Gate (agent image) | Resolver (sandbox image) | Broker           | What happens                                                                                                                                                      |
+| ------------------ | ------------------------ | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| New                | New                      | New              | As this section says.                                                                                                                                             |
+| New                | Older                    | Any              | The walk report has no `combined`. The gate hands the resolver neither argument, and the poll is today's.                                                         |
+| Older              | New                      | Any              | The gate never hands `--combined`. The resolver asks no combined request, and every visit sweeps, as today. The gate ignores `combined` in the report.            |
+| New                | New                      | Before the shape | Each run sends one request for each forge, refused with a 400 at no forge call, and lists each repository as today. No repository is left unlisted, so no check.  |
+| New                | New, then put back       | Any              | The older resolver refuses the argument once. The gate runs its plain poll for that run, as it does for any argument it does not know, and forgets the arguments. |
+
+The operator, the console and the chart are not touched. No setting turns this on or off.
+
 ## 7. Each job after the change
 
 **Issue poll.** Every 10 minutes, priority 2, over the managed repositories, as section 6.3
-describes. On GitLab it is two batch shapes and a follow-up listing for each repository with new
-activity; section 6.6 adds a shape that asks the poll's second question directly, which the poll
-does not call yet. Elsewhere it is one listing of open issues per repository, five repositories at a time,
+describes. On GitLab it is the `issues-unlabelled` shape in every run, a follow-up listing for each
+repository it answers with a row, and the `issues-labelled` shape every 30 minutes for the claims
+left stuck (section 6.8). Elsewhere it is one listing of open issues per repository, five repositories at a time,
 with a saved position and a time limit of 8 minutes a run. At the measured 0.8 to 1.4 seconds a
 call that is 1,700 to 3,000 calls a run, so on such a forge the quota and not the clock sets the
 lag at 800. The walking run's timeout is a fixed 585 seconds (`RESOLVER_TIMEOUT_S`): that limit,
@@ -1135,7 +1421,8 @@ lag at 800. The walking run's timeout is a fixed 585 seconds (`RESOLVER_TIMEOUT_
 repository count stays, as `RESOLVER_PLAIN_TIMEOUT_PER_REPO_S`, for the plain poll the scan gate
 runs when the resolver in the sandbox does not know the walk.
 
-The walk is built, on every forge, GitLab included until its batch shapes are. The scan gate keeps
+The walk is built, on every forge. On GitLab the combined request answers inside it (section 6.8):
+a repository with nothing to pick up costs the walk no listing. The scan gate keeps
 the walk's place in `github-repo-watcher/issue-poll.json` under the profile home and hands it to
 `resolver.py poll --walk`, which sorts the list, continues after the saved name, asks five
 repositories at a time, names its calls `issue-poll`, and stops at 8 minutes. A repository still in
@@ -1576,6 +1863,33 @@ the summary, and `line` explains it. An older sandbox with a newer agent prints 
 refuses `--all-repositories` as an unknown argument. The Cluster Agent runs the same script and
 its instructions do not mention `searched_repos`; `line` explains the count there too.
 
+**API deprecation scan.** `api_deprecation_scan.py` prints a Markdown report with one section for
+each source: a managed repository when none is named, or each `--repo` and `--manifests-dir`. A
+clean section is a heading with the commit read and one `Clean:` line, about 170 bytes. The model
+reads the report and is told to carry each section's `repo manifests as of <sha>` line into its
+answer, so at 2,000 repositories both the report (about 339 KB) and the answer would carry 2,000
+lines that say nothing was found. Over 50 sources the report opens with a `## Sources` paragraph
+(sources scanned, how many need attention, how many scanned and clean) and prints a section only
+for a source that needs attention: a failed read, a hit, a source in which no Kubernetes
+document was read, because it holds no manifest file or only files with none (its
+"0 document(s) read" line stays in the text), or any line beyond the clean verdict
+(read in parts, the branch moved during the read, a part not read, a cap reached, a file skipped).
+The test for "quiet" is that the section is exactly the four lines of a plain clean section, so a
+line added to a section later makes that section an attention one without a change here. A clean
+report at 2,000 goes from about 339 KB to about 1.3 KB; a report in which every repository has a
+hit is as long as before (about 771 KB). The `--output` JSON is never shortened and names every
+source with the commit it was read at, which is what keeps a "clean" verdict checkable. The
+paragraph names that file and the flag for the agent; the skill text has the agent restate the
+counts in its reply in plain words, without the flag or the file path, since a reply carries
+neither. The exit code is unchanged.
+
+Upgrade order for the scan: the model runs the sandbox image's copy of the script and reads the
+agent image's skill text. A newer sandbox with an older agent prints the `## Sources` paragraph to
+a model whose skill text does not describe it; the paragraph says what it stands for and names the
+flag and the file. An older sandbox with a newer agent prints every section as before, and refuses
+`--all-repositories` as an unknown argument with exit 2, which the model reads as a usage error
+and can drop.
+
 **Left as they are.** `gitops_preflight.py` has its own step (the preflight printout above), and
 a program parses its `--list` lines. The fleet audit's `start` prints `context_repos`,
 `declared_intent_repos`, `declared_intent_searched`, `declared_intent_sources` and
@@ -1741,6 +2055,9 @@ Metrics, on the broker's existing endpoint, with closed label sets:
   the broker cannot list and would count at their last known rows for the incident count, by
   reason ("not found or not readable", or failed refreshes).
 
+For a forge that reports no quota, the six pace gauges, the two log lines and the two conditions
+of section 5, "When the assumed figure is wrong".
+
 Logs: one line when a priority starts being held for a quota scope and one when it stops, with the
 remaining quota and the reset time; one line a pass when a walking job finishes behind its timer,
 with how far behind; one line when a repository starts or stops being counted at its last known
@@ -1777,7 +2094,8 @@ How the fifth row is reached: 5,000 less the reserve of 500 leaves 4,500 an hour
 2 has 3,600. One pass of the issue listing and the open proposal listing is two calls a repository:
 1,600 calls at 800, so a pass every 27 minutes. The second row takes the 12,500 an installation of
 that size has (section 3): priority 2 has 9,000 against 9,600 wanted. On the third row one run is
-255 requests in 10 minutes with the sizes as built (section 6.5), 124 of them the issue poll's.
+255 requests in 10 minutes with the sizes as built (section 6.5), 124 of them the issue poll's in
+a run that makes the stuck-work check and 62 in the other runs (section 6.8).
 The batch shapes can send several requests close together, and
 the budget's count for the minute (section 5) is what keeps them under 100 a minute.
 

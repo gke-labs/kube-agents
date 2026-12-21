@@ -60,7 +60,8 @@ best-effort write after the send, so this process also remembers the alerts
 it edited and never edits one twice; only a failed write followed by a
 gateway restart leaves a thread open to a second edit. A report with no
 "What's wrong" sentence, an option named but not parsed, an
-:func:`_indented_fence` line from its "What to do" heading on, a fold
+:func:`_indented_fence` line outside a code fence from its "What to do"
+heading on, two results from the two fence rules (:func:`parse_triage`), a fold
 ``block_kit`` cannot render or that would hold a block outside
 ``FOLD_CHILD_TYPES``, or any failure to edit, also falls back to that reply,
 and a refused fold logs why. The fold stops at the report's first divider
@@ -264,25 +265,28 @@ def _part(heading: str, marked: list[tuple[str, bool]]) -> tuple[str, str, list[
     return heading, "\n".join(lines), prose, any(outside and _indented_fence(raw) for raw, outside in rows)
 
 
-def _parts(report: str) -> list[tuple[str, str, list[str], bool]]:
+def _parts(report: str, plugin: bool = False) -> list[tuple[str, str, list[str], bool]]:
     """``(heading, body, prose, indented)`` for each markdown heading in ``report``, in order.
 
     ``prose`` holds the lines of ``body`` outside code fences, fence lines dropped. ``indented``
     says that one of them was an :func:`_indented_fence` line in the report, before the body
-    lost the lead of its first line.
+    lost the lead of its first line. With ``plugin``, a line is outside a code fence by
+    :func:`_block_kit_fence`, read from the start of the report; the headings are the same.
     """
     out: list[tuple[str, str, list[str], bool]] = []
     heading, marked = None, []
-    fence = None
+    fence = drawn = None
     for line in report.split("\n"):
         was, fence = fence, _next_fence(line, fence)
+        was_drawn, drawn = drawn, _block_kit_fence(line, drawn)
         match = None if (was or fence) else HEADING.match(line)
         if match:
             if heading is not None:
                 out.append(_part(heading, marked))
             heading, marked = match.group(1).strip(), []
         elif heading is not None:
-            marked.append((line, was is None and fence is None))
+            outside = (was_drawn is None and drawn is None) if plugin else (was is None and fence is None)
+            marked.append((line, outside))
     if heading is not None:
         out.append(_part(heading, marked))
     return out
@@ -326,9 +330,18 @@ def parse_triage(report: str) -> dict | None:
     card of an alert run, with bounds of its own; a change of the form here goes there too.
 
     ``choices`` are ``(label, reply, recommended)`` triples in the report's order, and
-    ``titles`` holds each choice's whole title, for display.
+    ``titles`` holds each choice's whole title, for display. None too when the lines read as
+    prose by the presenter's fence rule and the lines read as prose by ``block_kit``'s
+    (:func:`_block_kit_fence`) give two results: such a report keeps the threaded reply.
     """
-    parts = _parts(report)
+    triage = _triage(_parts(report))
+    if triage is not None and triage != _triage(_parts(report, plugin=True)):
+        return None
+    return triage
+
+
+def _triage(parts: list[tuple[str, str, list[str], bool]]) -> dict | None:
+    """:func:`parse_triage` for one reading of the report's lines (:func:`_parts`)."""
     sections = [(heading, body) for heading, body, _prose, _indented in parts]
     starts = [i for i, (heading, _body) in enumerate(sections) if WHAT_TO_DO.search(heading)]
     if len(starts) > 1:
