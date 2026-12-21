@@ -24,7 +24,8 @@ broker's report routes. Nothing else writes that stream.
     planner_state.py plans [--repo <project repo clone>] [--rev HEAD] [--last last.json]
         Prints each active plan's open phase and gate result (the state's
         `plans`), the plans whose result changed since the last review, and
-        each changed plan's digest line, read from the clone's revision.
+        each changed plan's line, read from the clone's revision. `save` adds
+        those lines to the digest itself; a run never copies them in.
         The managed repositories come from vcs.py identity, never an argument;
         unreadable, it exits 1.
         No project repository: no plans.
@@ -276,6 +277,16 @@ def with_plan_lines(digest: str, lines: list[str]) -> str:
     return out
 
 
+def run_digest(saved: str) -> str:
+    """The digest the run wrote, from the one save kept: with_plan_lines undone. save refuses a plan line
+    the run wrote, so the plan lines right after a saved digest's header are save's own."""
+    header, _, rest = saved.partition("\n")
+    lines = rest.split("\n")
+    while len(lines) > 1 and lines[0].startswith("- plan: "):
+        lines.pop(0)
+    return header + "\n" + "\n".join(lines)
+
+
 def check_digest(digest: str) -> None:
     if digest.strip() == SILENT:
         raise Refused("a silent run passes no --digest")
@@ -347,8 +358,9 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime, p
     """The state to save: ``given`` checked against ``previous`` and the digest, pruned. Refuses on a broken rule.
 
     ``plans`` is plan_results' answer for this run, computed by `save` itself
-    (none without a project repository): the saved `plans` and the digest's
-    plan lines come from it, never from what the run wrote."""
+    (none without a project repository): the saved `plans` comes from it, never from what the run wrote.
+    The digest the run passes carries no plan line (check_digest); `save` adds them from the same read
+    (with_plan_lines)."""
     given = check_state(given)
     recorded = set(given.get("recorded", []))
     previous_named = previous.get("named", {}) if isinstance(previous.get("named"), dict) else {}

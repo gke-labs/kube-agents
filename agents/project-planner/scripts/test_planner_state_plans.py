@@ -1112,6 +1112,14 @@ class APlanClaimInAnySpelling(unittest.TestCase):
         self.assertEqual(ps.with_plan_lines("Project review, 2026-12-14: 1 item", [MET_LINE]),
                          "Project review, 2026-12-14: 1 item\n" + MET_LINE + "\n")
 
+    def test_the_runs_digest_comes_back_from_the_saved_one(self):
+        lines = [MET_LINE, "- plan: 2 more plans changed since the last review; ask me about them."]
+        for run in (digest(), digest("- stalled: acme/gitops#7"), digest("- stalled: acme/gitops#7", "- plan9 notes")):
+            with self.subTest(run=run):
+                self.assertEqual(ps.run_digest(ps.with_plan_lines(run, lines)), run)
+                self.assertEqual(ps.run_digest(run), run)
+                ps.check_digest(ps.run_digest(ps.with_plan_lines(run, lines)))
+
     def test_the_digest_with_its_plan_lines_stays_a_chat_message(self):
         near = digest("- stalled: " + "x" * (ps.DIGEST_MAX_BYTES - 200))
         ps.check_digest(near)
