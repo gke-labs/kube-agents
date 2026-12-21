@@ -1,0 +1,79 @@
+name: Agent Sandbox Layer Cache
+
+# Writes the layer cache that the `build` job of docker-build.yml reads for the
+# Agent Sandbox image, which is the longest build of that job.
+#
+# Its own workflow, on the push to main only. The write needs `packages: write`,
+# and a job's permissions are the same on every event, so in `build` a
+# merge-queue run, which builds a tree that has not landed, would hold it too.
+# It is also not a job of `Docker Build` because main-broken-notify.yml reads
+# that workflow's red on main as a broken tree. A red here says the registry
+# refused a write, and pull requests then read the cache of the merge before.
+# Nothing requires this check and nothing watches it.
+#
+# It builds fresh, with no cache read, so that the layers a pull request
+# restores are the ones main's tree gives today: the sandbox Dockerfile installs
+# apt packages without version pins, and a cache that read itself would keep the
+# first set for ever. mode=max, because the time is in the builder stages, which
+# mode=min leaves out. The cost is one more sandbox build for each merge, about
+# seven minutes.
+#
+# One manual step, once. The registry creates the package private, and `build`
+# reads it with no login. After the first green run here, a package
+# administrator sets `kube-agents/buildcache/agent-sandbox` to public in the
+# package settings. Until then the read fails and the build is as slow as it was.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  # The same reference as SANDBOX_CACHE_REF in docker-build.yml. One tag, which
+  # each write replaces.
+  SANDBOX_CACHE_REF: ghcr.io/gke-labs/kube-agents/buildcache/agent-sandbox:main
+
+jobs:
+  write:
+    name: Write the Agent Sandbox layer cache
+    # The ref clause repeats the trigger: a later push trigger for another
+    # branch or a tag must not write main's cache from another tree.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'gke-labs/kube-agents'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The same builder settings as docker-build.yml, which gives the reasons.
+      # No retry: a failed run costs one stale cache, and the next merge writes
+      # again. cleanup: false skips a teardown that the runner's end makes
+      # unnecessary.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          buildkitd-config: .github/buildkitd.toml
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          cleanup: false
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # push: false with no output: the image stays in the builder, and only the
+      # cache goes to the registry.
+      - name: Build Agent Sandbox and write its layer cache
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/sandbox/Dockerfile
+          platforms: linux/amd64
+          push: false
+          cache-to: type=registry,ref=${{ env.SANDBOX_CACHE_REF }},mode=max
