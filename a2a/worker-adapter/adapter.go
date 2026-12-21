@@ -318,6 +318,14 @@ type Config struct {
 	// disables the listener, and the harness has no way to delegate.
 	DelegateSocket string
 
+	// RemoteToolsEnabled enables gateway-backed session tools declared on a
+	// turn's sessionTools data part (remote_tools.go). Set on core-agent
+	// session pods only; profile workers and profile executors leave it off.
+	RemoteToolsEnabled bool
+	// RemoteToolsSocket is the base path for each turn's random session-tool
+	// Unix socket. Empty defaults to DefaultRemoteToolsSocket.
+	RemoteToolsSocket string
+
 	// ProfileScriptsOnly is a profile worker whose AgentProfile sets
 	// spec.scriptsOnly (lib.EnvProfileScriptsOnly, ProfileScriptsOnly). It is
 	// one of the gates on a script run's delegate socket (scriptdelegate.go):
@@ -561,12 +569,15 @@ type adapter struct {
 	// credFetcher fetches a due turn's credential (turnCredentialFetcherFor);
 	// nil is the bus's.
 	credFetcher turnCredentialFetcher
-	log         *slog.Logger
-	c           *lib.Client
-	nc          *nats.Conn
-	js          jetstream.JetStream
-	from        lib.Party
-	exec        *lib.TaskExecution
+	// remoteToolCaller invokes gateway-backed session tools
+	// (sessionToolCallerFor); nil is the bus's.
+	remoteToolCaller sessionToolCaller
+	log              *slog.Logger
+	c                *lib.Client
+	nc               *nats.Conn
+	js               jetstream.JetStream
+	from             lib.Party
+	exec             *lib.TaskExecution
 	// Identifiers bound from the originating message (assertions 14/15);
 	// the TaskExecution carries them too, but hand-built artifact and
 	// status payloads need them directly.
@@ -1220,6 +1231,9 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		}
 		drv = withTurnInstructions(drv, cfg.DelegateInstructions)
 	}
+	remoteTools, remoteSock, stopRemoteTools := a.startTurnRemoteTools(ctx, origin, drv)
+	defer stopRemoteTools()
+	drv = withRemoteTools(drv, remoteTools, remoteSock)
 
 	if delegate {
 		// The agents this turn's requester may delegate to, as the gateway
@@ -1330,7 +1344,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		}
 	}
 
-	res, err := a.supervise(ctx, proc, steerCh, cancelCh, delegateCh, respawn)
+	res, err := a.supervise(ctx, proc, steerCh, cancelCh, delegateCh, respawn, stopRemoteTools)
 	// A later process that couldn't be prepared or started is the pod's
 	// fault, as it is before the first process: the pod ends (podBroken).
 	return turnOutcome{res: res, err: err, launched: true, harnessSession: a.harnessSession, turnCommitted: a.turnCommitted, podBroken: a.respawnRefused, reportFramed: a.reportFramed, harnessResult: a.harnessResult}
@@ -1410,7 +1424,7 @@ var supervisorStops = []supervisorStop{stopDecided, stopCanceled, stopDeadline, 
 // the next process the same way; between its hand-off turn's clean exit and
 // that delivery no process is alive, and the loop runs on
 // (waitingBetweenProcesses, #7894).
-func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-chan string, cancelCh <-chan struct{}, delegateCh <-chan delegateAsk, respawn *respawner) (Result, error) {
+func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-chan string, cancelCh <-chan struct{}, delegateCh <-chan delegateAsk, respawn *respawner, stopRemoteTools func()) (Result, error) {
 	log := a.log
 	started := time.Now()
 	deadline := time.NewTimer(a.cfg.TaskDeadline)
@@ -1511,8 +1525,14 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		deliveryAhead int
 	)
 
-	// halt records a stop. Every place below that stops the task calls it.
-	halt := func(s supervisorStop) { halted = append(halted, s) }
+	// halt records a stop and tears down the remote-tools listener before any
+	// kill grace window opens. Every place below that stops the task calls it.
+	halt := func(s supervisorStop) {
+		halted = append(halted, s)
+		if stopRemoteTools != nil {
+			stopRemoteTools()
+		}
+	}
 
 	// pendingStops takes, without waiting, a stop that is already waiting
 	// on one of the channels the loop selects on: what the loop's own arms
