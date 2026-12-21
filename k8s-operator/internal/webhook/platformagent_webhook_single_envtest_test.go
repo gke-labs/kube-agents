@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -123,11 +124,18 @@ func tryStartAdmissionEnvtest(t *testing.T, attempt int, beforeManager func(atte
 	if err != nil {
 		t.Fatalf("envtest start: %v", err)
 	}
+	// Registered before anything else can fail, so no exit leaves the API
+	// server and etcd running; the retry path stops them early through the
+	// same guard. The manager's cleanup is registered later and so runs first.
+	var stopOnce sync.Once
 	stopEnv := func() {
-		if err := env.Stop(); err != nil {
-			t.Errorf("envtest stop: %v", err)
-		}
+		stopOnce.Do(func() {
+			if err := env.Stop(); err != nil {
+				t.Errorf("envtest stop: %v", err)
+			}
+		})
 	}
+	t.Cleanup(stopEnv)
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(agentv1alpha1.AddToScheme(scheme))
@@ -181,7 +189,6 @@ func tryStartAdmissionEnvtest(t *testing.T, attempt int, beforeManager func(atte
 		time.Sleep(webhookServingPoll)
 	}
 	// Cleanups run last-registered first: the manager stops, then the API server.
-	t.Cleanup(stopEnv)
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -391,6 +398,10 @@ func TestAdmissionEnvtestStartsAgainWhenTheWebhookPortIsTakenEnvtest(t *testing.
 			return
 		}
 		held, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+		if errors.Is(err, syscall.EADDRINUSE) {
+			// Something else took it first, which holds it just as well.
+			return
+		}
 		if err != nil {
 			t.Fatalf("take the webhook port of the first attempt: %v", err)
 		}
