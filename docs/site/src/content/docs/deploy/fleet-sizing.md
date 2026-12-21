@@ -177,15 +177,17 @@ has that row. It is not the example values file's column in
 [the pod table](#what-each-pod-needs): the credential proxy is the same, the sidecar's memory
 limit is 8 GiB and the shell's is 4 GiB.
 
-The row raises memory limits on the sidecar and the shell and leaves their requests alone. On
-GKE Autopilot without Pod bursting, where a limit follows its request, the sidecar therefore
-keeps its 384 MiB request and the shell its 512 MiB request at this fleet size. Set
-`requests.memory` on
-[`agentAPIAuth.resources`](/operator/platformagent-crd/#specdeployment) and
-[`shellSandbox.resources`](/operator/platformagent-crd/#shellsandbox) there; each
-key merges over the row. The example file's `agentAPIAuth` block does that with a 2 GiB
-request, and its 4 GiB limit replaces the row's 8 GiB. On Standard, or with bursting, the row
-needs no override.
+On Standard, the row raises memory limits on the sidecar and the shell and leaves their
+requests alone. On GKE Autopilot, the row also raises both requests, to 1 vCPU and 4 GiB each.
+A cluster without Pod bursting, where a limit follows its request, therefore needs no override
+at this fleet size.
+
+A `requests.memory` on
+[`agentAPIAuth.resources`](/operator/platformagent-crd/#specdeployment) or
+[`shellSandbox.resources`](/operator/platformagent-crd/#shellsandbox) replaces the
+row's figure. The example file's `agentAPIAuth` block sets a 2 GiB request and a 4 GiB limit,
+which on Autopilot are below the row's 4 GiB request and 8 GiB limit. Leave that block out
+under `auto` on Autopilot.
 
 The data volume needs no raise: [the formula](#the-data-volume) gives 32Gi for 60 profiles,
 under the 50Gi default. The host cluster is either option below, sized for the proxy's 4 vCPU

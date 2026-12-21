@@ -885,8 +885,11 @@ type usageClusterGauges struct {
 // usageFleetShape is the watcher's fleet-shape totals in one body, populated
 // when k8s_event_watcher_fleet_shape_clusters{outcome="counted"} > 0.
 type usageFleetShape struct {
-	Nodes          int64
-	NodePools      int64
+	Nodes     int64
+	NodePools int64
+	// NodePoolsSeen is whether the body carried the node pool series. A
+	// watcher older than that series carries the others without it.
+	NodePoolsSeen  bool
 	Controllers    int64
 	Pods           int64
 	MaxClusterPods int64
@@ -1334,6 +1337,7 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
 							}
 							fleetShape.NodePools = int64(value)
+							fleetShape.NodePoolsSeen = true
 							continue
 						case fleetControllersSeries:
 							if value >= float64(math.MaxInt64) {

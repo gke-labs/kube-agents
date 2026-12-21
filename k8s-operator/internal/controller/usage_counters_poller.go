@@ -818,6 +818,7 @@ func usageFleetShapeForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usageS
 		}
 		reading.Nodes = max(reading.Nodes, s.FleetShape.Nodes)
 		reading.NodePools = max(reading.NodePools, s.FleetShape.NodePools)
+		reading.NodePoolsSeen = reading.NodePoolsSeen || s.FleetShape.NodePoolsSeen
 		reading.Controllers = max(reading.Controllers, s.FleetShape.Controllers)
 		reading.Pods = max(reading.Pods, s.FleetShape.Pods)
 		reading.MaxClusterPods = max(reading.MaxClusterPods, s.FleetShape.MaxClusterPods)
@@ -832,7 +833,10 @@ func usageFleetShapeFields(reading *usageFleetShape) (nodes, nodePools, controll
 	if reading == nil {
 		return nil, nil, nil, nil, nil
 	}
-	return ptr.To(reading.Nodes), ptr.To(reading.NodePools), ptr.To(reading.Controllers), ptr.To(reading.Pods), ptr.To(reading.MaxClusterPods)
+	if reading.NodePoolsSeen {
+		nodePools = ptr.To(reading.NodePools)
+	}
+	return ptr.To(reading.Nodes), nodePools, ptr.To(reading.Controllers), ptr.To(reading.Pods), ptr.To(reading.MaxClusterPods)
 }
 
 // usageReadingsForPoll is the readings this poll projects, by status field,

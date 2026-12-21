@@ -841,6 +841,31 @@ func sizedContainerStepBetween(agent *agentv1alpha1.PlatformAgent, autopilot boo
 	return step
 }
 
+// sizingStepSum is the room two steps need when the namespace must admit
+// both: the positive entries of each side added, and the surge pods added. A
+// negative entry is left out, so a reduction in one step cannot offset the
+// other's increase: the two do not land in one admission.
+func sizingStepSum(a, b sizingStep) sizingStep {
+	sum := sizingStep{requests: corev1.ResourceList{}, limits: corev1.ResourceList{}, surgePods: a.surgePods + b.surgePods}
+	for _, step := range []sizingStep{a, b} {
+		addResourcePositive(sum.requests, step.requests)
+		addResourcePositive(sum.limits, step.limits)
+	}
+	return sum
+}
+
+func addResourcePositive(total, add corev1.ResourceList) {
+	for _, name := range sortedResourceNames(add) {
+		quantity := add[name]
+		if quantity.Sign() <= 0 {
+			continue
+		}
+		sum := total[name]
+		sum.Add(quantity)
+		total[name] = sum
+	}
+}
+
 // addSurgeStep charges the full replacement surge pod when either its
 // resources change or a tier transition changes CREDENTIAL_PROXY_MAX_CONCURRENT_COMMANDS
 // (which changes the pod template hash and still triggers a RollingUpdate surge).
@@ -1688,10 +1713,15 @@ func sizingPodFigures(template corev1.PodTemplateSpec, name string, rendered cor
 // The ratio is compared as the plugin compares it, limit over request in
 // milli-units against the item's figure.
 func sizingLimitRangeBound(agent *agentv1alpha1.PlatformAgent, autopilot bool, clamped bool, ranges []corev1.LimitRange, templates map[string]corev1.PodTemplateSpec, to sizingTier) *sizingBound {
+	return sizingLimitRangeBoundFor(renderedSizedContainersAt(agent, autopilot, to), clamped, ranges, templates)
+}
+
+// sizingLimitRangeBoundFor is sizingLimitRangeBound over the containers given,
+// for a step that moves fewer than the three sized containers.
+func sizingLimitRangeBoundFor(containers []sizedRender, clamped bool, ranges []corev1.LimitRange, templates map[string]corev1.PodTemplateSpec) *sizingBound {
 	if len(ranges) == 0 {
 		return nil
 	}
-	containers := renderedSizedContainersAt(agent, autopilot, to)
 	for i := range ranges {
 		for _, item := range ranges[i].Spec.Limits {
 			var scope string
@@ -2319,7 +2349,7 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 			}
 			r.sizingNextRequeue.Delete(client.ObjectKeyFromObject(agent))
 			if tier > sizingTierSmall && r.sizingAutopilot(ctx, agent) {
-				if err := r.checkSameTierAutopilotUpgrade(ctx, agent, true, r.sizingRunningLimitsClamped(ctx, agent), tier, &capped, &short, &bound); err != nil {
+				if err := r.checkSameTierAutopilotUpgrade(ctx, agent, true, r.sizingRunningLimitsClamped(ctx, agent), tier, sizingStep{}, &capped, &short, &bound); err != nil {
 					return err
 				}
 			} else {
@@ -2349,7 +2379,7 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 				}
 				r.sizingNextRequeue.Delete(client.ObjectKeyFromObject(agent))
 				if tier > sizingTierSmall && r.sizingAutopilot(ctx, agent) {
-					if err := r.checkSameTierAutopilotUpgrade(ctx, agent, true, r.sizingRunningLimitsClamped(ctx, agent), tier, &capped, &short, &bound); err != nil {
+					if err := r.checkSameTierAutopilotUpgrade(ctx, agent, true, r.sizingRunningLimitsClamped(ctx, agent), tier, sizingStep{}, &capped, &short, &bound); err != nil {
 						return err
 					}
 				} else {
@@ -2438,6 +2468,9 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 					if waitingOn == "" && !heldBack {
 						classes, answered = r.sizingQuotaPriorityClasses(ctx, agent, quotas)
 					}
+					// What a step down admitted in this pass and has not rolled
+					// yet; the same-tier upgrade check below adds it to its own step.
+					var pendingStep sizingStep
 					switch {
 					case waitingOn != "":
 						capped = sizingCappedCondition(agent)
@@ -2465,9 +2498,18 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 							"clusters", count)
 					default:
 						canSurge := r.canControlBroker() && credentialProxyActiveStandby(agent)
+						// While the same-tier upgrade is held, the gateway and the
+						// shell run below the running tier's Autopilot rows, and a
+						// step up also rolls them from there. heldStep is that
+						// part, which the tier step does not have.
+						held := autopilot && r.isSizingUpgradeHeld(agent)
 						templates := map[string]corev1.PodTemplateSpec{}
-						if len(ranges) > 0 {
+						if len(ranges) > 0 || held {
 							templates = r.sizedPodTemplates(ctx, agent)
+						}
+						var heldStep sizingStep
+						if held {
+							heldStep, _ = sizingSameTierAutopilotUpgradeStep(agent, clamped, templates, running)
 						}
 						if desired > running {
 							for candidate := desired; candidate > running; candidate-- {
@@ -2475,7 +2517,11 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 									bound, short = crossed, nil
 									continue
 								}
-								if shortfall := sizingQuotaShortfall(agent, autopilot, clamped, canSurge, quotas, classes, running, candidate); shortfall != nil {
+								tierStep := sizingStepBetweenForRollout(agent, autopilot, clamped, canSurge, running, candidate)
+								if held {
+									tierStep = sizingStepSum(tierStep, heldStep)
+								}
+								if shortfall := sizingQuotaShortfallForStep(quotas, classes, tierStep); shortfall != nil {
 									short, bound = shortfall, nil
 									continue
 								}
@@ -2504,6 +2550,7 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 								short = shortfall
 							} else {
 								tier = desired
+								pendingStep = sizingStepBetweenForRollout(agent, autopilot, clamped, canSurge, running, desired)
 							}
 							switch {
 							case bound != nil:
@@ -2516,7 +2563,7 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 						}
 					}
 					if tier <= running {
-						if err := r.checkSameTierAutopilotUpgrade(ctx, agent, autopilot, clamped, tier, &capped, &short, &bound); err != nil {
+						if err := r.checkSameTierAutopilotUpgrade(ctx, agent, autopilot, clamped, tier, pendingStep, &capped, &short, &bound); err != nil {
 							return err
 						}
 					} else {
@@ -2532,7 +2579,7 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 					if _, heldBack := r.sizingStepBackHeld(agent); heldBack || watcherReadingGone {
 						capped = sizingCappedCondition(agent)
 					}
-					if err := r.checkSameTierAutopilotUpgrade(ctx, agent, autopilot, clamped, running, &capped, &short, &bound); err != nil {
+					if err := r.checkSameTierAutopilotUpgrade(ctx, agent, autopilot, clamped, running, sizingStep{}, &capped, &short, &bound); err != nil {
 						return err
 					}
 					if (floorKnown || sample.HasAnyData()) && agent.Status.Sizing == nil && prevStatus == nil && !sample.HasAnyData() && sizingCappedConditionCurrent(agent, capped) && agent.Status.EffectiveSizingTier == tier.String() {
@@ -2621,6 +2668,7 @@ func (r *PlatformAgentReconciler) checkSameTierAutopilotUpgrade(
 	agent *agentv1alpha1.PlatformAgent,
 	autopilot, clamped bool,
 	tier sizingTier,
+	pending sizingStep,
 	capped *sizingCap,
 	short **sizingShortfall,
 	bound **sizingBound,
@@ -2629,7 +2677,7 @@ func (r *PlatformAgentReconciler) checkSameTierAutopilotUpgrade(
 		r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
 		return nil
 	}
-	upShort, upBound, answered, err := r.sizingSameTierAutopilotUpgradePreflight(ctx, agent, clamped, tier)
+	upShort, upBound, answered, err := r.sizingSameTierAutopilotUpgradePreflight(ctx, agent, clamped, tier, pending)
 	if err != nil {
 		return err
 	}
@@ -2651,6 +2699,16 @@ func (r *PlatformAgentReconciler) checkSameTierAutopilotUpgrade(
 	return nil
 }
 
+// sizingSameTierAutopilotUpgradeTargets is the two containers the same-tier
+// upgrade moves, at tier's Autopilot rows: the gateway sidecar and the shell.
+// The broker is not one: its Autopilot row did not change.
+func sizingSameTierAutopilotUpgradeTargets(agent *agentv1alpha1.PlatformAgent, tier sizingTier) []sizedRender {
+	return []sizedRender{
+		{agentAPIAuthContainerName, renderedAgentAPIAuthResourcesAt(agent.Spec.Deployment, true, tier)},
+		{shellSandboxContainerName, renderedShellSandboxResourcesAt(agent, true, tier)},
+	}
+}
+
 // sizingSameTierAutopilotUpgradeStep computes the net resource increase when
 // live gateway (agent-api-auth) or shell (shell-sandbox) templates on an
 // Autopilot medium/fleet install still carry pre-upgrade lower requests than
@@ -2658,11 +2716,7 @@ func (r *PlatformAgentReconciler) checkSameTierAutopilotUpgrade(
 // workload exists yet or both already carry at least the Autopilot row.
 func sizingSameTierAutopilotUpgradeStep(agent *agentv1alpha1.PlatformAgent, clamped bool, templates map[string]corev1.PodTemplateSpec, tier sizingTier) (sizingStep, bool) {
 	step := sizingStep{requests: corev1.ResourceList{}, limits: corev1.ResourceList{}}
-	targets := []sizedRender{
-		{agentAPIAuthContainerName, renderedAgentAPIAuthResourcesAt(agent.Spec.Deployment, true, tier)},
-		{shellSandboxContainerName, renderedShellSandboxResourcesAt(agent, true, tier)},
-	}
-	for _, target := range targets {
+	for _, target := range sizingSameTierAutopilotUpgradeTargets(agent, tier) {
 		tmpl, ok := templates[target.container]
 		if !ok {
 			continue
@@ -2692,7 +2746,11 @@ func sizingSameTierAutopilotUpgradeStep(agent *agentv1alpha1.PlatformAgent, clam
 // When refused (or while PriorityClass admission cannot answer), it marks
 // sizingUpgradeHeld so reconcileWorkload and reconcileShellSandbox keep the
 // pre-upgrade requests without deleting or disrupting running pods.
-func (r *PlatformAgentReconciler) sizingSameTierAutopilotUpgradePreflight(ctx context.Context, agent *agentv1alpha1.PlatformAgent, clamped bool, tier sizingTier) (*sizingShortfall, *sizingBound, bool, error) {
+//
+// pending is a step the same pass already admitted and has not rolled (the
+// broker's surge on a step down). The quota must take both, so the check reads
+// their sum.
+func (r *PlatformAgentReconciler) sizingSameTierAutopilotUpgradePreflight(ctx context.Context, agent *agentv1alpha1.PlatformAgent, clamped bool, tier sizingTier, pending sizingStep) (*sizingShortfall, *sizingBound, bool, error) {
 	key := client.ObjectKeyFromObject(agent)
 	templates := r.sizedPodTemplates(ctx, agent)
 	step, hasIncrease := sizingSameTierAutopilotUpgradeStep(agent, clamped, templates, tier)
@@ -2712,7 +2770,7 @@ func (r *PlatformAgentReconciler) sizingSameTierAutopilotUpgradePreflight(ctx co
 		r.sizingUpgradeHeld.Delete(key)
 		return nil, nil, true, nil
 	}
-	if crossed := sizingLimitRangeBound(agent, true, clamped, ranges, templates, tier); crossed != nil {
+	if crossed := sizingLimitRangeBoundFor(sizingSameTierAutopilotUpgradeTargets(agent, tier), clamped, ranges, templates); crossed != nil {
 		r.sizingUpgradeHeld.Store(key, struct{}{})
 		return nil, crossed, true, nil
 	}
@@ -2721,7 +2779,7 @@ func (r *PlatformAgentReconciler) sizingSameTierAutopilotUpgradePreflight(ctx co
 		r.sizingUpgradeHeld.Store(key, struct{}{})
 		return nil, nil, false, nil
 	}
-	if shortfall := sizingQuotaShortfallForStep(quotas, classes, step); shortfall != nil {
+	if shortfall := sizingQuotaShortfallForStep(quotas, classes, sizingStepSum(step, pending)); shortfall != nil {
 		r.sizingUpgradeHeld.Store(key, struct{}{})
 		return shortfall, nil, true, nil
 	}

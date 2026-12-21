@@ -250,16 +250,49 @@ func TestFoldUsageBodySuppressesFleetShapeWhenUncountedOrStarting(t *testing.T) 
 	}
 }
 
+// A watcher older than the node pool series carries the other fleet-shape
+// series without it. The node pool field is then absent, not 0: the watcher
+// did not count zero node pools.
+func TestFoldUsageBodyLeavesNodePoolsAbsentWithoutItsSeries(t *testing.T) {
+	t.Parallel()
+	body := strings.Join([]string{
+		`k8s_event_watcher_fleet_shape_clusters{outcome="counted"} 2`,
+		`k8s_event_watcher_fleet_nodes 40`,
+		`k8s_event_watcher_fleet_controllers 300`,
+		`k8s_event_watcher_fleet_pods 900`,
+		`k8s_event_watcher_fleet_max_cluster_pods 500`,
+	}, "\n") + "\n"
+	reading, err := foldUsageBody(strings.NewReader(body), []string{usageCounterEventsIngested}, nil)
+	if err != nil {
+		t.Fatalf("foldUsageBody: %v", err)
+	}
+	if reading.FleetShape == nil {
+		t.Fatalf("reading.FleetShape = nil, want the counted shape")
+	}
+	nodes, nodePools, _, _, _ := usageFleetShapeFields(reading.FleetShape)
+	if nodes == nil || *nodes != 40 {
+		t.Errorf("nodes = %v, want 40", nodes)
+	}
+	if nodePools != nil {
+		t.Errorf("nodePools = %d, want absent: the body has no %s series", *nodePools, fleetNodePoolsSeries)
+	}
+}
+
 func TestUsageFleetShapeForPoll(t *testing.T) {
 	t.Parallel()
 	agent := sizingAgent(sizingProfileAuto, sizingProfileSmall, nil, nil)
 	scraped := []usageScrapedPod{
-		{FleetShape: &usageFleetShape{Nodes: 100, NodePools: 10, Controllers: 50, Pods: 500, MaxClusterPods: 300}},
-		{FleetShape: &usageFleetShape{Nodes: 250, NodePools: 25, Controllers: 80, Pods: 900, MaxClusterPods: 600}},
+		{FleetShape: &usageFleetShape{Nodes: 100, NodePools: 25, NodePoolsSeen: true, Controllers: 50, Pods: 500, MaxClusterPods: 300}},
+		{FleetShape: &usageFleetShape{Nodes: 250, Controllers: 80, Pods: 900, MaxClusterPods: 600}},
 	}
 	got, known := usageFleetShapeForPoll(agent, scraped, false)
 	if !known || got == nil {
 		t.Fatalf("usageFleetShapeForPoll = (%v, %v), want known non-nil", got, known)
+	}
+	// One replica's watcher exports the node pool series and one does not:
+	// the reading has the count.
+	if _, nodePools, _, _, _ := usageFleetShapeFields(got); nodePools == nil || *nodePools != 25 {
+		t.Fatalf("nodePools = %v, want 25 from the replica that exports the series", nodePools)
 	}
 	if got.Nodes != 250 || got.NodePools != 25 || got.Controllers != 80 || got.Pods != 900 || got.MaxClusterPods != 600 {
 		t.Fatalf("usageFleetShapeForPoll = %+v, want max across replicas", *got)

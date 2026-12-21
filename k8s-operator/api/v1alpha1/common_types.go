@@ -4271,7 +4271,8 @@ type AgentUsageStatus struct {
 
 	// FleetNodePools is the total node pool count across watched clusters from the
 	// event watcher's latest fleet-shape probe (k8s_event_watcher_fleet_node_pools).
-	// Absent and cleared on FleetNodes' terms.
+	// Absent and cleared on FleetNodes' terms, and absent while the watcher
+	// that runs does not export that series.
 	// +optional
 	FleetNodePools *int64 `json:"fleetNodePools,omitempty"`
 

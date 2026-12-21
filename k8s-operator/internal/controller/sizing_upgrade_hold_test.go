@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -120,7 +121,180 @@ func TestSameTierAutopilotUpgradeHoldsOnALimitRange(t *testing.T) {
 	if !rig.r.isSizingUpgradeHeld(rig.agent) {
 		t.Errorf("isSizingUpgradeHeld = false, want true while the LimitRange refuses the Autopilot rows")
 	}
+	// The upgrade moves the sidecar and the shell. The broker also crosses
+	// this LimitRange, and it is not the container the condition names.
+	if cond != nil && (!strings.Contains(cond.Message, agentAPIAuthContainerName+" container") || strings.Contains(cond.Message, credentialProxyContainerName)) {
+		t.Errorf("message = %q, want it to name %s and not %s", cond.Message, agentAPIAuthContainerName, credentialProxyContainerName)
+	}
 	rig.assertPreUpgradeRequests(t)
+}
+
+// The same-tier upgrade reads a LimitRange for the two containers it moves. A
+// ceiling that only the broker's row crosses, on a cluster that clamps limits
+// to requests, does not bound the upgrade.
+func TestSameTierAutopilotUpgradeReadsALimitRangeForItsOwnContainers(t *testing.T) {
+	t.Parallel()
+	agent := sizingAgent(sizingProfileAuto, sizingProfileMedium, ptr.To[int64](12), nil)
+	ranges := []corev1.LimitRange{{
+		ObjectMeta: metav1.ObjectMeta{Name: "container-ceiling", Namespace: "kubeagents-system"},
+		Spec: corev1.LimitRangeSpec{Limits: []corev1.LimitRangeItem{{
+			Type: corev1.LimitTypeContainer,
+			Max:  corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("3Gi")},
+		}}},
+	}}
+	all := sizingLimitRangeBound(agent, true, true, ranges, nil, sizingTierMedium)
+	if all == nil || all.container != credentialProxyContainerName {
+		t.Fatalf("sizingLimitRangeBound = %+v, want the broker's row to cross the ceiling: the fixture proves nothing otherwise", all)
+	}
+	if crossed := sizingLimitRangeBoundFor(sizingSameTierAutopilotUpgradeTargets(agent, sizingTierMedium), true, ranges, nil); crossed != nil {
+		t.Errorf("the upgrade's containers cross the ceiling on %s, want none", crossed.container)
+	}
+}
+
+// Two steps that the namespace admits apart need the room of each: a
+// reduction in one does not pay for the other's increase.
+func TestSizingStepSumLeavesAReductionOut(t *testing.T) {
+	t.Parallel()
+	memory := func(quantity string) corev1.ResourceList {
+		return corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(quantity)}
+	}
+	sum := sizingStepSum(
+		sizingStep{requests: memory("4Gi"), limits: memory("4Gi"), surgePods: 1},
+		sizingStep{requests: memory("-3Gi"), limits: memory("2Gi")},
+	)
+	if got := sum.requests[corev1.ResourceMemory]; got.Cmp(resource.MustParse("4Gi")) != 0 {
+		t.Errorf("requests.memory = %s, want 4Gi", got.String())
+	}
+	if got := sum.limits[corev1.ResourceMemory]; got.Cmp(resource.MustParse("6Gi")) != 0 {
+		t.Errorf("limits.memory = %s, want 6Gi", got.String())
+	}
+	if sum.surgePods != 1 {
+		t.Errorf("surgePods = %d, want 1", sum.surgePods)
+	}
+}
+
+// heldTierStepRig is an auto-sized Autopilot install latched at a tier with
+// the broker at that tier's Autopilot row, the gateway and the shell at the
+// rows the previous operator rendered, and one requests.memory quota.
+type heldTierStepRig struct {
+	r     *PlatformAgentReconciler
+	cl    client.Client
+	agent *agentv1alpha1.PlatformAgent
+	quota *corev1.ResourceQuota
+	now   time.Time
+}
+
+func newHeldTierStepRig(t *testing.T, latched string, clusters int64, operatorNamespace string) *heldTierStepRig {
+	t.Helper()
+	rig := &heldTierStepRig{now: time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)}
+	tier, _ := parseSizingTier(latched)
+	rig.agent = sizingAgent(sizingProfileAuto, latched, ptr.To(clusters), nil)
+	rig.agent.Status.Sizing = &agentv1alpha1.SizingStatus{
+		ActiveTier:         latched,
+		DesiredTier:        latched,
+		Trigger:            sizingTriggerUtilization,
+		LastTransitionTime: ptr.To(metav1.NewTime(rig.now)),
+	}
+	proxy := sizedWorkloadsOn(rig.agent, tier, true)[0]
+	standard := sizedWorkloadsOn(rig.agent, tier, false)
+	// 1Gi free: the same-tier upgrade does not fit, so the first pass holds it.
+	rig.quota = sizingQuota("platform-baseline-quota", "100Gi", "99Gi")
+	scheme := setupScheme()
+	rig.cl = fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(rig.agent, proxy, standard[1], standard[2], rig.quota).
+		WithStatusSubresource(rig.agent).Build()
+	rig.r = &PlatformAgentReconciler{
+		Client:            rig.cl,
+		APIReader:         rig.cl,
+		Scheme:            scheme,
+		Recorder:          record.NewFakeRecorder(32),
+		autopilot:         true,
+		autopilotResolved: true,
+		OperatorNamespace: operatorNamespace,
+		nowFn:             func() time.Time { return rig.now },
+		UtilizationReader: func(context.Context, *agentv1alpha1.PlatformAgent) (SizingUtilizationSample, error) {
+			return idleSample(rig.now), nil
+		},
+	}
+	if err := rig.r.resolveSizingTier(context.Background(), rig.agent); err != nil {
+		t.Fatalf("first pass: %v", err)
+	}
+	if !rig.r.isSizingUpgradeHeld(rig.agent) || rig.agent.Status.EffectiveSizingTier != latched {
+		t.Fatalf("after the first pass: tier %q, held %v; want %q and held", rig.agent.Status.EffectiveSizingTier, rig.r.isSizingUpgradeHeld(rig.agent), latched)
+	}
+	return rig
+}
+
+// setFree leaves free of the quota's requests.memory unused.
+func (rig *heldTierStepRig) setFree(t *testing.T, free string) {
+	t.Helper()
+	live := &corev1.ResourceQuota{}
+	if err := rig.cl.Get(context.Background(), client.ObjectKeyFromObject(rig.quota), live); err != nil {
+		t.Fatalf("get quota: %v", err)
+	}
+	used := live.Spec.Hard[corev1.ResourceRequestsMemory].DeepCopy()
+	used.Sub(resource.MustParse(free))
+	live.Status.Used[corev1.ResourceRequestsMemory] = used
+	if err := rig.cl.Update(context.Background(), live); err != nil {
+		t.Fatalf("update quota: %v", err)
+	}
+}
+
+// While the same-tier upgrade is held, the gateway and the shell run below
+// the running tier's Autopilot rows, so a step up rolls them from there. The
+// quota gate has to measure that roll: the tier step alone is 8Gi here, and
+// the roll from the held templates is 11392Mi.
+func TestAStepUpWhileTheUpgradeIsHeldMeasuresTheRollFromTheHeldRows(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ free, want string }{
+		{free: "9Gi", want: sizingProfileMedium},
+		{free: "11391Mi", want: sizingProfileMedium},
+		{free: "11392Mi", want: sizingProfileFleet},
+	} {
+		t.Run(tc.free, func(t *testing.T) {
+			t.Parallel()
+			rig := newHeldTierStepRig(t, sizingProfileMedium, 30, "")
+			rig.setFree(t, tc.free)
+			if err := rig.r.resolveSizingTier(context.Background(), rig.agent); err != nil {
+				t.Fatalf("second pass: %v", err)
+			}
+			if got := rig.agent.Status.EffectiveSizingTier; got != tc.want {
+				t.Errorf("EffectiveSizingTier = %q with %s free, want %q", got, tc.free, tc.want)
+			}
+		})
+	}
+}
+
+// A step down with the broker's surge and the release of a held upgrade ask
+// the quota for room in the same pass. The step down goes ahead on the
+// surge's room alone; the hold stays unless the quota takes the two together
+// (4Gi of surge and 3200Mi of upgrade here).
+func TestAStepDownReleasesAHeldUpgradeOnlyWhenTheQuotaTakesBoth(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		free string
+		held bool
+	}{
+		{free: "5Gi", held: true},
+		{free: "7295Mi", held: true},
+		{free: "7296Mi", held: false},
+	} {
+		t.Run(tc.free, func(t *testing.T) {
+			t.Parallel()
+			rig := newHeldTierStepRig(t, sizingProfileFleet, 3, "kubeagents-system")
+			rig.setFree(t, tc.free)
+			rig.now = rig.now.Add(sizingTransitionCooldown)
+			if err := rig.r.resolveSizingTier(context.Background(), rig.agent); err != nil {
+				t.Fatalf("second pass: %v", err)
+			}
+			if got := rig.agent.Status.EffectiveSizingTier; got != sizingProfileMedium {
+				t.Fatalf("EffectiveSizingTier = %q with %s free, want %q: the surge fits", got, tc.free, sizingProfileMedium)
+			}
+			if got := rig.r.isSizingUpgradeHeld(rig.agent); got != tc.held {
+				t.Errorf("isSizingUpgradeHeld = %v with %s free, want %v", got, tc.free, tc.held)
+			}
+		})
+	}
 }
 
 // A ResourceQuota scoped by PriorityClass needs admission's answer on the
@@ -268,7 +442,7 @@ func TestUsagePoller_FleetShapeHoldsOneMissAndClearsAfterTheStreak(t *testing.T)
 	h.stub.set(gatewayAddr(), 100, ptr.To(1.0))
 	h.stub.set(brokerAddr(), 0, nil)
 	h.stub.setClusters(gatewayAddr(), 3, 3)
-	h.stub.setFleetShape(gatewayAddr(), &usageFleetShape{Nodes: 1200, NodePools: 40, Controllers: 300, Pods: 6000, MaxClusterPods: 2600})
+	h.stub.setFleetShape(gatewayAddr(), &usageFleetShape{Nodes: 1200, NodePools: 40, NodePoolsSeen: true, Controllers: 300, Pods: 6000, MaxClusterPods: 2600})
 	h.poll(5)
 	if status := h.status(); gaugeValue(status.FleetNodes) != 1200 || gaugeValue(status.FleetNodePools) != 40 || gaugeValue(status.FleetPods) != 6000 {
 		t.Fatalf("after a counted probe: %+v, want the fleet-shape fields written", status)
