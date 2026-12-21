@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import importlib.util
 import io
 import json
 import logging
@@ -47,22 +48,15 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import yaml
 
-# `risk_classifier/go_template_audit.py` ships beside this script under
-# `/opt/defaults/scripts/` (via `COPY agents/platform/scripts/`). Branch on
-# `__package__` so package imports stay relative while bare-module and
-# standalone `python3 -I` runs (which omit the script directory from `sys.path`)
-# still resolve the sibling module.
-if __package__:
-    from .risk_classifier.go_template_audit import TemplateAuditError, audit_chart_templates
-else:
-    _SCRIPT_DIR = str(Path(__file__).resolve().parent)
-    if _SCRIPT_DIR not in sys.path:
-        sys.path.insert(0, _SCRIPT_DIR)
-    from risk_classifier.go_template_audit import TemplateAuditError, audit_chart_templates  # noqa: E402
+_GO_TEMPLATE_AUDIT_PACKAGE = "risk_classifier"
+_GO_TEMPLATE_AUDIT_ATTR = "go_template_audit"
+_GO_TEMPLATE_AUDIT_MODULE = "risk_classifier.go_template_audit"
+_GO_TEMPLATE_AUDIT_RELPATH = Path("risk_classifier") / "go_template_audit.py"
 
 LOGGER = logging.getLogger("helm_renderer")
 
@@ -148,6 +142,41 @@ _ALLOWED_YAML_TAGS = frozenset(
     }
 )
 _BaseYAMLLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+# Only `risk_classifier/go_template_audit.py` is required beside this script.
+# Loading it directly by path avoids mutating `sys.path` and avoids eagerly
+# executing `risk_classifier/__init__.py` (which imports broker-side modules).
+# `helm_renderer_server.py` is not yet deployed by any chart or operator target,
+# though `/opt/defaults/scripts/` copies all of `agents/platform/scripts/`.
+def _load_go_template_audit() -> ModuleType:
+    existing = sys.modules.get(_GO_TEMPLATE_AUDIT_MODULE)
+    if existing is not None:
+        return existing
+    audit_path = Path(__file__).resolve().parent / _GO_TEMPLATE_AUDIT_RELPATH
+    if not audit_path.is_file():
+        raise ImportError(f"missing {_GO_TEMPLATE_AUDIT_MODULE} at {audit_path}")
+    spec = importlib.util.spec_from_file_location(_GO_TEMPLATE_AUDIT_MODULE, audit_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {_GO_TEMPLATE_AUDIT_MODULE} from {audit_path}")
+    module = importlib.util.module_from_spec(spec)
+    # Register before exec_module so `@dataclass` with `from __future__ import annotations`
+    # resolves the module cleanly; remove on failure so `sys.modules` is not poisoned.
+    sys.modules[_GO_TEMPLATE_AUDIT_MODULE] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(_GO_TEMPLATE_AUDIT_MODULE, None)
+        raise
+    parent = sys.modules.get(_GO_TEMPLATE_AUDIT_PACKAGE)
+    if parent is not None and not hasattr(parent, _GO_TEMPLATE_AUDIT_ATTR):
+        setattr(parent, _GO_TEMPLATE_AUDIT_ATTR, module)
+    return module
+
+
+_GO_TEMPLATE_AUDIT = _load_go_template_audit()
+TemplateAuditError = _GO_TEMPLATE_AUDIT.TemplateAuditError
+audit_chart_templates = _GO_TEMPLATE_AUDIT.audit_chart_templates
 
 
 class _StrictChartYAMLLoader(_BaseYAMLLoader):

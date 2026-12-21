@@ -536,6 +536,150 @@ class HelmRendererServerSecurityTests(unittest.TestCase):
         hrs.scan_chart_templates_for_offline_directives(adjacent_chart)
         audit_chart_templates(adjacent_chart)
 
+    def test_go_template_audit_direct_import_modes(self) -> None:
+        scripts_dir = Path(__file__).resolve().parent
+        repo_root = scripts_dir.parents[2]
+        server_path = scripts_dir / "helm_renderer_server.py"
+        audit_src = scripts_dir / "risk_classifier" / "go_template_audit.py"
+        init_src = scripts_dir / "risk_classifier" / "__init__.py"
+        work_cwd = self.td / "cwd"
+        work_cwd.mkdir()
+
+        def _run(args: list[str], *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            proc = subprocess.run(
+                [sys.executable, *args],
+                cwd=str(work_cwd),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"args={args}\nstdout={proc.stdout}\nstderr={proc.stderr}")
+            return proc
+
+        # 1. Isolated dir with helm_renderer_server.py + risk_classifier/{__init__,go_template_audit}.py
+        # (no classifier.py or other broker-side modules): python3 -I, symlink, and synthetic dotted spec.
+        iso_dir = self.td / "iso"
+        iso_pkg = iso_dir / "risk_classifier"
+        iso_pkg.mkdir(parents=True)
+        iso_server = iso_dir / "helm_renderer_server.py"
+        shutil.copy2(server_path, iso_server)
+        shutil.copy2(audit_src, iso_pkg / "go_template_audit.py")
+        shutil.copy2(init_src, iso_pkg / "__init__.py")
+        iso_link = self.td / "helm_renderer_link.py"
+        iso_link.symlink_to(iso_server)
+
+        iso_check = (
+            "import importlib.util, runpy, sys\n"
+            "mode, target, iso_dir = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+            "if mode == 'runpy':\n"
+            "    ns = runpy.run_path(target, run_name='__test_main__')\n"
+            "    scan = ns['scan_chart_templates_for_offline_directives']\n"
+            "    err_cls = ns['RenderValidationError']\n"
+            "else:\n"
+            "    spec = importlib.util.spec_from_file_location('synthetic_pkg.helm_renderer_server', target)\n"
+            "    mod = importlib.util.module_from_spec(spec)\n"
+            "    spec.loader.exec_module(mod)\n"
+            "    scan = mod.scan_chart_templates_for_offline_directives\n"
+            "    err_cls = mod.RenderValidationError\n"
+            "assert 'risk_classifier' not in sys.modules, list(sys.modules)\n"
+            "assert 'risk_classifier.classifier' not in sys.modules\n"
+            "assert iso_dir not in sys.path, sys.path\n"
+            "scan({'templates/ok.yaml': '{{ .Values.foo }}'})\n"
+            "try:\n"
+            "    scan({'templates/bad.yaml': '{{ print (.Values)/*c*/.Release.IsUpgrade }}'})\n"
+            "except err_cls:\n"
+            "    pass\n"
+            "else:\n"
+            "    raise AssertionError('expected RenderValidationError')\n"
+        )
+        for label, mode, target in (
+            ("isolated_runpy", "runpy", iso_server),
+            ("isolated_symlink_runpy", "runpy", iso_link),
+            ("isolated_synthetic_dotted", "spec", iso_server),
+            ("repo_tree_isolated_runpy", "runpy", server_path),
+            ("repo_tree_synthetic_dotted", "spec", server_path),
+        ):
+            with self.subTest(case=label):
+                parent_dir = str(target.resolve().parent)
+                _run(["-I", "-c", iso_check, mode, str(target), parent_dir])
+
+        # 2. Failed exec_module must not poison sys.modules.
+        broken_dir = self.td / "broken"
+        (broken_dir / "risk_classifier").mkdir(parents=True)
+        broken_server = broken_dir / "helm_renderer_server.py"
+        shutil.copy2(server_path, broken_server)
+        (broken_dir / "risk_classifier" / "go_template_audit.py").write_text(
+            "raise RuntimeError('boom')\n", encoding="utf-8"
+        )
+        broken_check = (
+            "import runpy, sys\n"
+            "try:\n"
+            "    runpy.run_path(sys.argv[1], run_name='__test_main__')\n"
+            "except RuntimeError as exc:\n"
+            "    assert str(exc) == 'boom'\n"
+            "else:\n"
+            "    raise AssertionError('expected RuntimeError')\n"
+            "assert 'risk_classifier.go_template_audit' not in sys.modules\n"
+        )
+        with self.subTest(case="failed_load_cleans_sys_modules"):
+            _run(["-I", "-c", broken_check, str(broken_server)])
+
+        # 3. TemplateAuditError identity across import orders and package imports.
+        scripts_env = {**os.environ, "PYTHONPATH": str(scripts_dir)}
+        repo_env = {**os.environ, "PYTHONPATH": str(repo_root)}
+        order_cases = (
+            (
+                "hrs_then_from_import",
+                scripts_env,
+                "import sys, helm_renderer_server as hrs\n"
+                "from risk_classifier.go_template_audit import TemplateAuditError\n"
+                "assert hrs.TemplateAuditError is TemplateAuditError\n"
+                "assert 'risk_classifier.classifier' not in sys.modules\n",
+            ),
+            (
+                "hrs_then_import_as",
+                scripts_env,
+                "import helm_renderer_server as hrs\n"
+                "import risk_classifier.go_template_audit as gta\n"
+                "assert hrs.TemplateAuditError is gta.TemplateAuditError\n",
+            ),
+            (
+                "hrs_then_bare_dotted_import",
+                scripts_env,
+                "import helm_renderer_server as hrs\n"
+                "import risk_classifier.go_template_audit\n"
+                "assert hrs.TemplateAuditError is risk_classifier.go_template_audit.TemplateAuditError\n",
+            ),
+            (
+                "pkg_then_hrs_then_bare_dotted_import",
+                scripts_env,
+                "import risk_classifier, helm_renderer_server as hrs\n"
+                "import risk_classifier.go_template_audit\n"
+                "assert hrs.TemplateAuditError is risk_classifier.go_template_audit.TemplateAuditError\n",
+            ),
+            (
+                "from_import_then_hrs",
+                scripts_env,
+                "from risk_classifier.go_template_audit import TemplateAuditError\n"
+                "import helm_renderer_server as hrs\n"
+                "assert hrs.TemplateAuditError is TemplateAuditError\n",
+            ),
+            (
+                "package_import_no_eager_classifier",
+                repo_env,
+                f"import sys, agents.platform.scripts.helm_renderer_server as hrs\n"
+                f"from risk_classifier.go_template_audit import TemplateAuditError\n"
+                f"assert hrs.TemplateAuditError is TemplateAuditError\n"
+                f"assert 'risk_classifier.classifier' not in sys.modules\n"
+                f"assert {str(scripts_dir)!r} not in sys.path\n",
+            ),
+        )
+        for label, env, snippet in order_cases:
+            with self.subTest(case=label):
+                _run(["-c", snippet], env=env)
+
 
 class HelmClassifierEndToEndTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -2093,7 +2237,7 @@ class HelmReviewRegressionAndMutantTests(unittest.TestCase):
                 with self.assertRaises(TemplateAuditError):
                     audit_chart_templates(chart)
 
-        # Idiomatic helm create helpers + with .Values.* + toYaml . must pass both scanners.
+        # Idiomatic helm create helpers + with .Values.* + toYaml . must pass both entry points.
         idiomatic_chart = {
             "templates/_helpers.tpl": (
                 '{{- define "mychart.name" -}}\n'
