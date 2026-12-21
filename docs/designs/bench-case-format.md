@@ -1384,7 +1384,10 @@ spent:
 
 A fourth divergence is caught: PyYAML's `safe_load` keeps the last of two equal keys
 silently, where `YAML(typ="safe")` raises `DuplicateKeyError`, so the validator loads with
-a `SafeLoader` subclass that refuses a key written twice in one mapping.
+a `CSafeLoader` subclass (falling back to `SafeLoader` when libyaml is absent) that
+refuses a key written twice in one mapping. `CSafeLoader` is restricted to non-runtime
+repository files and task YAML passed on the CLI, never untrusted runtime agent or cluster
+payloads.
 
 `make bench-case-check` needs PyYAML alone, so it runs in a checkout with no `bench/`
 virtualenv and no harness install, which is what makes it cheap enough to run on every

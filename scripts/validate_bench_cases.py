@@ -187,8 +187,9 @@ YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
 # Bounded capacity for per-file stat-keyed caches (keeps the repository file warm
 # alongside scratch paths swapped in by tests).
 STAT_CACHE_MAXSIZE = 16
-# Repository-tracked YAML only — never untrusted agent or cluster payloads, where
-# libyaml's CSafeLoader recurses in C and can SIGSEGV on deeply nested input
+# Non-runtime repository YAML and local/PR task files passed on the CLI only —
+# never untrusted runtime agent or cluster payloads, where libyaml's CSafeLoader
+# recurses in C and can SIGSEGV on deeply nested input
 # (see agents/platform/scripts/credential_proxy_client.py).
 _BaseYAMLLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _FileStamp = tuple[str, int, int, int, int, int]
@@ -1455,10 +1456,13 @@ def _stat_cache(fn: Callable[[pathlib.Path], _T]) -> Callable[[pathlib.Path], _T
     def cached(path: pathlib.Path, _stamp: _FileStamp) -> _T:
         return fn(path)
 
+    @functools.wraps(fn)
     def lookup(path: pathlib.Path) -> _T:
         stamp = _file_stamp(path)
         return fn(path) if stamp is None else cached(path, stamp)
 
+    lookup.cache_clear = cached.cache_clear  # type: ignore[attr-defined]
+    lookup.cache_info = cached.cache_info  # type: ignore[attr-defined]
     return lookup
 
 
@@ -1467,6 +1471,8 @@ def _freeze_value(value: Any) -> Any:
         return types.MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
     if isinstance(value, list):
         return tuple(_freeze_value(item) for item in value)
+    if isinstance(value, set):
+        return frozenset(value)
     return value
 
 
@@ -1489,11 +1495,19 @@ def _reader_module(module_name: str, path: pathlib.Path) -> Any:
     return _load_module(module_name, path) if stamp is None else _cached_module(module_name, path, stamp)
 
 
+def _parse_yaml(text: str, path: pathlib.Path) -> Any:
+    try:
+        return yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - a CSafeLoader/SafeLoader subclass
+    except yaml.YAMLError as exc:
+        raise CaseError(f"{path}: could not be parsed as YAML: {exc}") from exc
+
+
 def _load_yaml(path: pathlib.Path) -> Any:
     try:
-        return yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)  # noqa: S506 - a CSafeLoader/SafeLoader subclass
-    except (OSError, yaml.YAMLError) as exc:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
         raise CaseError(f"{path}: could not be parsed as YAML: {exc}") from exc
+    return _parse_yaml(text, path)
 
 
 def audit_streams_reader() -> Any:
@@ -1738,9 +1752,9 @@ def platform_job_ids() -> set[str]:
 def _cached_known_domains(path: pathlib.Path) -> frozenset[str]:
     try:
         text = path.read_text(encoding="utf-8")
-        data = yaml.load(text, Loader=_UniqueKeyLoader) or {}  # noqa: S506 - a CSafeLoader/SafeLoader subclass
-    except (OSError, yaml.YAMLError) as exc:
+    except OSError as exc:
         raise CaseError(f"{path}: could not be parsed as YAML: {exc}") from exc
+    data = _parse_yaml(text, path) or {}
     rows = data.get("domains") or []
     # The filer resolves a case with no owner through case_owner's line scan
     # of this file, so a row the scan reads differently (slug not first, a
@@ -3176,6 +3190,9 @@ def greet_phrase_collisions(
     The plugin takes the first request, in file-name order, whose phrase is in
     the turn's message, so the other case's turn can be greeted with this
     case's variant. Unreadable files are skipped; validate_case reports them.
+    When ``specs`` is given, entries already present in it are reused instead
+    of re-parsing their paths (``validate_all`` passes the specs it parsed,
+    recording ``None`` for unreadable files so they are skipped).
     """
     phrases: dict[str, str] = {}
     prompts: dict[str, str] = {}

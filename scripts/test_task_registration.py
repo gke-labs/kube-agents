@@ -2354,61 +2354,133 @@ class TestTheAllowlistsAndTheSweep(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
 
+            self.assertEqual(validator._cached_known_domains.__name__, "_cached_known_domains")
+            self.assertTrue(callable(validator._cached_known_domains.cache_clear))
+
+            def assert_delta(cached_fn, before, *, hits: int, misses: int) -> None:
+                after = cached_fn.cache_info()
+                self.assertEqual((after.hits - before.hits, after.misses - before.misses), (hits, misses))
+
             domains = root / "domains.yaml"
             domains.write_text("domains:\n  - slug: alpha\n    owner: alice\n", encoding="utf-8")
+            before = validator._cached_known_domains.cache_info()
             with mock.patch.object(validator, "DOMAINS_FILE", domains):
                 first = validator.known_domains()
                 self.assertEqual(first, {"alpha"})
+                assert_delta(validator._cached_known_domains, before, hits=0, misses=1)
                 first.add("poisoned")
                 self.assertEqual(validator.known_domains(), {"alpha"})
+                assert_delta(validator._cached_known_domains, before, hits=1, misses=1)
                 atomic_write(domains, "domains:\n  - slug: beta\n    owner: bob\n")
                 self.assertEqual(validator.known_domains(), {"beta"})
+                assert_delta(validator._cached_known_domains, before, hits=1, misses=2)
 
             fixtures = root / "fleet-fixtures.yaml"
-            fixtures.write_text("fixtures:\n  - role: one\n    slot: null\n", encoding="utf-8")
+            fixtures.write_text(
+                "fixtures:\n  - role: one\n    slot: null\n    meta:\n      nested: [x, y]\n"
+                "    tags: !!set\n      a: null\n      b: null\n",
+                encoding="utf-8",
+            )
+            before = validator._cached_overlay_fixtures.cache_info()
             with mock.patch.object(validator, "FIXTURES_FILE", fixtures):
                 loaded = validator._overlay_fixtures()
+                assert_delta(validator._cached_overlay_fixtures, before, hits=0, misses=1)
+                self.assertIsInstance(loaded, tuple)
                 self.assertEqual(len(loaded), 1)
                 self.assertEqual(loaded[0]["role"], "one")
+                self.assertEqual(loaded[0]["meta"]["nested"], ("x", "y"))
+                self.assertIsInstance(loaded[0]["meta"]["nested"], tuple)
+                self.assertEqual(loaded[0]["tags"], frozenset({"a", "b"}))
+                self.assertIsInstance(loaded[0]["tags"], frozenset)
                 with self.assertRaises(TypeError):
                     loaded[0]["role"] = "poisoned"
+                with self.assertRaises(TypeError):
+                    loaded[0]["meta"]["nested"] = ()
+                self.assertIs(validator._overlay_fixtures(), loaded)
+                assert_delta(validator._cached_overlay_fixtures, before, hits=1, misses=1)
                 atomic_write(fixtures, "fixtures:\n  - role: two\n    slot: a\n")
-                self.assertEqual(validator._overlay_fixtures()[0]["role"], "two")
+                reloaded = validator._overlay_fixtures()
+                self.assertIsNot(reloaded, loaded)
+                self.assertEqual(reloaded[0]["role"], "two")
+                assert_delta(validator._cached_overlay_fixtures, before, hits=1, misses=2)
 
             catalog = root / "fixtures.json"
-            catalog.write_text(json.dumps({"cluster_slots": {"a": {}}, "roles": {"r1": {"cluster_slot": "a"}}}), encoding="utf-8")
+            catalog.write_text(
+                json.dumps(
+                    {
+                        "cluster_slots": {"a": {}},
+                        "roles": {"r1": {"cluster_slot": "a", "probes": ["pod/p1"], "extra": {"k": "v"}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            before = validator._cached_role_catalog.cache_info()
             with mock.patch.object(validator, "ROLE_CATALOG", catalog):
                 slots = validator._catalog_slots()
                 self.assertEqual(slots, {"a"})
+                assert_delta(validator._cached_role_catalog, before, hits=0, misses=1)
                 slots.add("z")
                 self.assertEqual(validator._catalog_slots(), {"a"})
+                assert_delta(validator._cached_role_catalog, before, hits=1, misses=1)
+                # _catalog_roles shares the same cached parse as _catalog_slots.
                 roles = validator._catalog_roles()
+                assert_delta(validator._cached_role_catalog, before, hits=2, misses=1)
+                self.assertIs(validator._catalog_roles(), roles)
+                assert_delta(validator._cached_role_catalog, before, hits=3, misses=1)
+                self.assertIsInstance(roles["r1"]["probes"], tuple)
                 with self.assertRaises(TypeError):
                     roles["r1"] = {}
+                with self.assertRaises(TypeError):
+                    roles["r1"]["cluster_slot"] = "b"
+                with self.assertRaises(TypeError):
+                    roles["r1"]["extra"]["k"] = "w"
                 atomic_write(catalog, json.dumps({"cluster_slots": {"b": {}}, "roles": {"r2": {"cluster_slot": "c"}}}))
                 self.assertEqual(validator._catalog_slots(), {"b", "c"})
-                self.assertEqual(set(validator._catalog_roles()), {"r2"})
+                assert_delta(validator._cached_role_catalog, before, hits=3, misses=2)
+                roles_after = validator._catalog_roles()
+                self.assertIsNot(roles_after, roles)
+                self.assertEqual(set(roles_after), {"r2"})
+                assert_delta(validator._cached_role_catalog, before, hits=4, misses=2)
 
             jobs = root / "jobs.json"
             jobs.write_text(json.dumps({"jobs": [{"id": "j1"}]}), encoding="utf-8")
+            before = validator._cached_platform_job_ids.cache_info()
             with mock.patch.object(validator, "PLATFORM_JOBS_FILE", jobs):
                 ids = validator.platform_job_ids()
                 self.assertEqual(ids, {"j1"})
+                assert_delta(validator._cached_platform_job_ids, before, hits=0, misses=1)
                 ids.add("poisoned")
                 self.assertEqual(validator.platform_job_ids(), {"j1"})
+                assert_delta(validator._cached_platform_job_ids, before, hits=1, misses=1)
                 atomic_write(jobs, json.dumps({"jobs": [{"id": "j2"}]}))
                 self.assertEqual(validator.platform_job_ids(), {"j2"})
+                assert_delta(validator._cached_platform_job_ids, before, hits=1, misses=2)
 
-            reader_mod = root / "reader.py"
-            reader_mod.write_text("VALUE = 1\n", encoding="utf-8")
-            with mock.patch.object(validator, "AUDIT_STREAMS_FILE", reader_mod):
-                mod_a = validator.audit_streams_reader()
-                self.assertIs(validator.audit_streams_reader(), mod_a)
-                self.assertEqual(mod_a.VALUE, 1)
-                atomic_write(reader_mod, "VALUE = 22\n")
-                mod_b = validator.audit_streams_reader()
-                self.assertIsNot(mod_b, mod_a)
-                self.assertEqual(mod_b.VALUE, 22)
+            seen_readers: list[object] = []
+            for idx, (attr, reader_fn) in enumerate(
+                (
+                    ("AUDIT_STREAMS_FILE", validator.audit_streams_reader),
+                    ("SCOPE_EXCLUDE_FILE", validator.scope_exclude_reader),
+                    ("SCOPE_HOLD_FILE", validator.scope_hold_reader),
+                ),
+                start=1,
+            ):
+                reader_mod = root / f"reader_{idx}.py"
+                reader_mod.write_text(f"VALUE = {idx}\n", encoding="utf-8")
+                before = validator._cached_module.cache_info()
+                with self.subTest(reader=attr), mock.patch.object(validator, attr, reader_mod):
+                    mod_a = reader_fn()
+                    assert_delta(validator._cached_module, before, hits=0, misses=1)
+                    self.assertIs(reader_fn(), mod_a)
+                    assert_delta(validator._cached_module, before, hits=1, misses=1)
+                    self.assertEqual(mod_a.VALUE, idx)
+                    seen_readers.append(mod_a)
+                    atomic_write(reader_mod, f"VALUE = {idx + 20}\n")
+                    mod_b = reader_fn()
+                    assert_delta(validator._cached_module, before, hits=1, misses=2)
+                    self.assertIsNot(mod_b, mod_a)
+                    self.assertEqual(mod_b.VALUE, idx + 20)
+            self.assertEqual(len({id(mod) for mod in seen_readers}), 3)
 
             # _load_yaml stays uncached so a same-size in-place rewrite is visible immediately.
             scratch = root / "task.yaml"
