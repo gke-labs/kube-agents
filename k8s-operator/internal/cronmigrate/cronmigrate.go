@@ -48,24 +48,28 @@ const (
 	MigratedFromLabel      = controller.MigratedFromLabel
 	MigratedFromHermesCron = controller.MigratedFromHermesCron
 
-	JobIDAnnotation      = controller.MigratedJobIDAnnotation
-	JobNameAnnotation    = "kubeagents.x-k8s.io/migrated-job-name"
-	TimezoneAnnotation   = controller.MigratedTimezoneAnnotation
-	DeliverAnnotation    = controller.MigratedDeliverAnnotation
-	PausedAnnotation     = controller.MigratedPausedAnnotation
-	DroppedAnnotation    = "kubeagents.x-k8s.io/migrated-dropped"
-	namePrefix           = "user-"
-	profileNamePartMax   = 40
-	nameHashLen          = 10
-	annotationValueMax   = 512
-	promptMaxBytes       = 16384
-	skillsMax            = 16
-	maxTurnsMin          = 1
-	maxTurnsMax          = 1000
-	objectMaxBytes       = 24 << 10
-	scheduleMaxLen       = 128
-	clipMax              = 64
-	deliverLocal         = "local"
+	JobIDAnnotation    = controller.MigratedJobIDAnnotation
+	JobNameAnnotation  = "kubeagents.x-k8s.io/migrated-job-name"
+	TimezoneAnnotation = controller.MigratedTimezoneAnnotation
+	DeliverAnnotation  = controller.MigratedDeliverAnnotation
+	PausedAnnotation   = controller.MigratedPausedAnnotation
+	DroppedAnnotation  = "kubeagents.x-k8s.io/migrated-dropped"
+	namePrefix         = "user-"
+	profileNamePartMax = 40
+	nameHashLen        = 10
+	annotationValueMax = 512
+	promptMaxBytes     = 16384
+	skillsMax          = 16
+	maxTurnsMin        = 1
+	maxTurnsMax        = 1000
+	objectMaxBytes     = 24 << 10
+	scheduleMaxLen     = 128
+	clipMax            = 64
+	deliverLocal       = "local"
+	// deliverAll is Hermes's every connected platform's home channel.
+	deliverAll = "all"
+	// deliverOrigin is Hermes's conversation the job came from.
+	deliverOrigin        = "origin"
 	scheduleKindCron     = "cron"
 	hermesStateCompleted = "completed"
 	hermesStatePaused    = "paused"
@@ -169,8 +173,8 @@ type Inputs struct {
 	Timezones map[string]string
 	// ChatPlatforms are the install's connected chat platforms, in Hermes's
 	// names (slack, google_chat). With exactly one, a job that delivered to
-	// that platform by name delivered to its home channel, which is what
-	// `chat` posts to; with none or several, such a job is noted.
+	// that platform by name, or to `all`, delivered to its home channel, which
+	// is what `chat` posts to; with none or several, such a job is noted.
 	ChatPlatforms []string
 }
 
@@ -484,11 +488,13 @@ func checkExpr(expr string) (string, string) {
 // note is "" when the mapping loses nothing; original is what the job said.
 //
 // It loses nothing when every target is one the CRD can say: `local`, `chat`
-// (the home channel), or the install's only chat platform named bare (its
-// home channel too, so the same as `chat`). A list of those is the same as
+// (the home channel), or, on an install with exactly one chat platform, that
+// platform named bare or `all` (each its home channel, so the same as
+// `chat`). A list of those is the same as
 // its parts: chat keeps the run's report as local does and also posts it, so
 // local alongside chat adds nothing. Any other target (origin, a channel, a
-// thread, all, another platform) the CRD cannot name, so it is noted.
+// thread, another platform, `all` across several) the CRD cannot name, so it
+// is noted.
 func deliveryMode(raw json.RawMessage, platforms []string) (mode, note, original string) {
 	var targets []string
 	if present(raw) {
@@ -508,7 +514,7 @@ func deliveryMode(raw json.RawMessage, platforms []string) (mode, note, original
 		return agentv1alpha1.AgentScheduleDeliveryLocal, "", original
 	}
 	homeChannel := func(t string) bool {
-		return t == agentv1alpha1.AgentScheduleDeliveryChat || (len(platforms) == 1 && t == platforms[0])
+		return t == agentv1alpha1.AgentScheduleDeliveryChat || (len(platforms) == 1 && (t == platforms[0] || t == deliverAll))
 	}
 	if !slices.ContainsFunc(targets, func(t string) bool { return t != deliverLocal && !homeChannel(t) }) {
 		return agentv1alpha1.AgentScheduleDeliveryChat, "", original

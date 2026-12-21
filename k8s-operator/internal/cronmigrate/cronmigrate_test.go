@@ -244,7 +244,12 @@ func TestTheInstallsOnlyPlatformNamedBareIsTheHomeChannel(t *testing.T) {
 		{[]string{"google_chat"}, `["chat","google_chat"]`, true},
 		{[]string{"google_chat"}, `"slack"`, false},
 		{[]string{"google_chat"}, `"google_chat:spaces/AAA"`, false},
-		{[]string{"google_chat"}, `"all"`, false},
+		// `all` is every connected platform's home channel: with one platform,
+		// that is `chat`; with several or none, it can't be said.
+		{[]string{"google_chat"}, `"all"`, true},
+		{[]string{"google_chat"}, `"all,local"`, true},
+		{[]string{"slack", "google_chat"}, `"all"`, false},
+		{nil, `"all"`, false},
 		{[]string{"google_chat"}, `"origin"`, false},
 		{[]string{"google_chat"}, `"google_chat,origin"`, false},
 		{[]string{"slack", "google_chat"}, `"slack"`, false},
@@ -649,5 +654,20 @@ func TestTheResultFitsWithBothLists(t *testing.T) {
 	if len(back.DifferingBuiltins)+back.DifferingBuiltinsOmitted != 300 || len(back.SuspendedNonUTC)+back.SuspendedNonUTCOmitted != 300 ||
 		len(back.SuspendedNonUTC) == 0 || len(back.DifferingBuiltins) == 0 {
 		t.Errorf("result: %d+%d differing, %d+%d suspended", len(back.DifferingBuiltins), back.DifferingBuiltinsOmitted, len(back.SuspendedNonUTC), back.SuspendedNonUTCOmitted)
+	}
+}
+
+// A Hermes delivery keyword or a channel id given as a chat platform would
+// read real targets as the home channel and carry them without a note, so the
+// flag refuses it before the run touches the cluster.
+func TestChatPlatformsRefusesWhatIsNotAPlatform(t *testing.T) {
+	for _, p := range []string{"local", "chat", "all", "origin", "slack:C123"} {
+		var out bytes.Buffer
+		code := Main(context.Background(), []string{
+			"-profiles-dir", t.TempDir(), "-namespace", "ns", "-live-user-schedules", "0", "-chat-platforms", "slack," + p,
+		}, &out)
+		if code != 2 || !strings.Contains(out.String(), "not a platform") {
+			t.Errorf("-chat-platforms slack,%s: exit %d, output %q; want 2 and a refusal", p, code, out.String())
+		}
 	}
 }
