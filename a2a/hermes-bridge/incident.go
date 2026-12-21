@@ -234,12 +234,16 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 	if !ok {
 		return prompt
 	}
-	if lib.IsIncidentApply(prompt, first.report) && !lib.IncidentOffersFix(first.source, first.report) {
-		incident, at, found := b.findIncident(ctx, env, sessionID, addrs, offersFix)
-		if !found {
+	if lib.MayBeIncidentApply(prompt) && !lib.IncidentOffersFix(first.source, first.report) {
+		// Whether the reply is an apply depends on the report: a button or
+		// colon form names an option only the card's report has. So look
+		// for a row that offers a fix and takes this reply as its apply
+		// before deciding from the first row alone.
+		if incident, at, found := b.findIncident(ctx, env, sessionID, addrs, offersFix); found {
+			first, addr = incident, at
+		} else if lib.IsIncidentApply(prompt, first.report) {
 			return b.refuseIncidentApply(env, sessionID, key, first.source, prompt)
 		}
-		first, addr = incident, at
 	}
 	b.cfg.Logger.Info("pushed report attached to the reply under it",
 		"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID,

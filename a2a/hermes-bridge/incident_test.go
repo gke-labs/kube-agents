@@ -832,21 +832,27 @@ func newScheduleAndTriageStore(t *testing.T, contextID string) *incidentStore {
 // (session_kv_server._incident_apply_times), and the row acted on is not
 // there.
 func TestAPI_AnApplyPassesOverAStoredRowThatOffersNoFix(t *testing.T) {
-	_, url := startServer(t)
-	store := newScheduleAndTriageStore(t, "ctx-pass")
-	stub := newAPIStub(t, nil)
-	startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
-	c := gatewayClient(t, url)
+	// The button and colon forms name an option only the card's report has,
+	// so they are an apply only against that report, not the first row.
+	for _, reply := range []string{"apply Option B", "Restore the secret — apply Option B", "apply Option B: Restore the secret"} {
+		t.Run(reply, func(t *testing.T) {
+			_, url := startServer(t)
+			store := newScheduleAndTriageStore(t, "ctx-pass")
+			stub := newAPIStub(t, nil)
+			startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+			c := gatewayClient(t, url)
 
-	submitFrom(t, c, "task-pass", "ctx-pass", "slack:C0HOME/1712.0001", "apply Option B")
-	if task := waitTerminal(t, c, "task-pass"); task.State != lib.StateCompleted {
-		t.Fatalf("state = %s, want completed", task.State)
-	}
-	if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != incidentReply(incidentApplyReport, "apply Option B") {
-		t.Fatalf("prompt = %+v, want the notifier's report framed ahead of the reply", calls)
-	}
-	if got := store.applied(); len(got) != 0 {
-		t.Fatalf("applies = %+v, want none: the home thread's row was not acted on", got)
+			submitFrom(t, c, "task-pass", "ctx-pass", "slack:C0HOME/1712.0001", reply)
+			if task := waitTerminal(t, c, "task-pass"); task.State != lib.StateCompleted {
+				t.Fatalf("state = %s, want completed", task.State)
+			}
+			if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != incidentReply(incidentApplyReport, reply) {
+				t.Fatalf("prompt = %+v, want the notifier's report framed ahead of the reply", calls)
+			}
+			if got := store.applied(); len(got) != 0 {
+				t.Fatalf("applies = %+v, want none: the home thread's row was not acted on", got)
+			}
+		})
 	}
 }
 
