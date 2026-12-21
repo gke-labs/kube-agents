@@ -64,7 +64,10 @@ Which clusters. Target clusters are resolved on the agent pod:
    A run whose children's ends came back saves as a good run even when no
    child read anything; one that never reached a round saves as failed,
    keeping the state it loaded. A full lap of the cursor with no clean read
-   posts one line of its own (`count_outage`).
+   posts one line of its own (`count_outage`). The first run on a stream
+   with no record at all, the cutover from the roster's job, records its
+   open findings as reported and lists them once as already open, not as
+   new (`cutover_message`); every run after it posts as usual.
 
 Where it runs. `leeway` is baked into `agent-sandbox` at `/usr/local/bin/leeway`
 and routes Kubernetes object reads through the sandbox's `kubectl`
@@ -693,6 +696,15 @@ RESOLVED_HEADLINE = "{count} {problems} {has} cleared"
 # their refresh window ends that reads their cluster: usually the daily run on
 # that date, later when that run starts early or the cluster is not read.
 DUE_FOLLOW_UP = "Ask me how to fix any of these. If they're still open, I'll post them again on or after {next_date}."
+# The first script run on an empty run record (the cutover from the roster's
+# job): the findings open then are listed once, as already open, rather than
+# each posted as new. Its items are the findings' labels, capped as the due
+# list is (MAX_CHAT_ITEMS).
+CUTOVER_HEADLINE = "{count} {problems} on {where} (already open, not new)"
+CUTOVER_FOLLOW_UP = (
+    "These were open before this check started keeping its own record, so none is posted as new. "
+    + DUE_FOLLOW_UP
+)
 # Why a finding is in this message, in the order the headline lists them.
 REASON_LABELS: dict[str, str] = {
     REASON_NEW: "new",
@@ -1773,16 +1785,37 @@ def resolved_message(labels: list[str]) -> str:
     return chat_message(headline, labels)
 
 
+def due_where(due_items: list[dict[str, Any]]) -> str:
+    """Where due findings are: the one cluster by name, or how many clusters."""
+    clusters = sorted({str(item.get(CLUSTER_FIELD) or "") for item in due_items})
+    if len(clusters) == 1:
+        return DUE_WHERE_CLUSTER.format(
+            cluster=clip_text(clusters[0].rsplit(CLUSTER_KEY_SEPARATOR, 1)[-1], CHAT_NAME_MAX_CHARS)
+        )
+    return DUE_WHERE_CLUSTERS.format(count=len(clusters), clusters=plural(CLUSTER_NOUN, len(clusters)))
+
+
+def cutover_message(due_items: list[dict[str, Any]], next_date: str) -> str:
+    """The cutover run's one post: every finding open then, by its label, as
+    already open rather than new (`_cutover`)."""
+    count = len(due_items)
+    headline = CUTOVER_HEADLINE.format(count=count, problems=plural(PROBLEM_NOUN, count), where=due_where(due_items))
+    items = [short_finding_label(item) for item in sorted(due_items, key=chat_item_order)]
+    return chat_message(headline, items, CUTOVER_FOLLOW_UP.format(next_date=next_date))
+
+
+def report_message(due_items: list[dict[str, Any]], due_reasons: list[str], next_date: str) -> str:
+    """The post for this tick's due findings: the cutover list on a script
+    run's first run on an empty record, else `due_message`."""
+    if _cutover:
+        return cutover_message(due_items, next_date)
+    return due_message(due_items, due_reasons, next_date)
+
+
 def due_message(due_items: list[dict[str, Any]], due_reasons: list[str], next_date: str) -> str:
     """The chat message for findings due this tick: how many, where, and why."""
     count = len(due_items)
-    clusters = sorted({str(item.get(CLUSTER_FIELD) or "") for item in due_items})
-    if len(clusters) == 1:
-        where = DUE_WHERE_CLUSTER.format(
-            cluster=clip_text(clusters[0].rsplit(CLUSTER_KEY_SEPARATOR, 1)[-1], CHAT_NAME_MAX_CHARS)
-        )
-    else:
-        where = DUE_WHERE_CLUSTERS.format(count=len(clusters), clusters=plural(CLUSTER_NOUN, len(clusters)))
+    where = due_where(due_items)
     labels = [(label, due_reasons.count(reason)) for reason, label in REASON_LABELS.items() if reason in due_reasons]
     if len(labels) == 1:
         label = labels[0][0]
@@ -2821,6 +2854,10 @@ Cluster = tuple[str, str, str]
 _round_reached = False
 _tick_failure: Exception | None = None
 _outage_clusters: int | None = None
+# Whether this tick is a script run's first on an empty run record: its due
+# findings, all new to an empty ledger, post once as already open
+# (cutover_message). Set only by run_as_script, for its tick alone.
+_cutover = False
 
 
 class LedgerCursorStore:
@@ -3546,7 +3583,7 @@ def tick(*, dry_run: bool = False, now: datetime | None = None) -> int:
             next_date = (moment + timedelta(days=days)).strftime(DATE_FORMAT)
             print(
                 DRY_RUN_PREFIX
-                + due_message(due_items, [due_reasons[k] for k in sorted(due_reasons)], next_date)
+                + report_message(due_items, [due_reasons[k] for k in sorted(due_reasons)], next_date)
             )
         if retired_labels:
             print(DRY_RUN_PREFIX + resolved_message(retired_labels))
@@ -3602,7 +3639,7 @@ def tick(*, dry_run: bool = False, now: datetime | None = None) -> int:
             md_path = write_report_files(home, report, markdown, moment)
             due_items = [active_findings[k] for k in sorted(due_reasons)]
             next_date = (moment + timedelta(days=days)).strftime(DATE_FORMAT)
-            report_line = due_message(due_items, [due_reasons[k] for k in sorted(due_reasons)], next_date)
+            report_line = report_message(due_items, [due_reasons[k] for k in sorted(due_reasons)], next_date)
             _, err_detail = publish_blackboard_topic(
                 topic_summary(report_line), md_path.with_suffix(REPORT_JSON_SUFFIX)
             )
@@ -3888,7 +3925,7 @@ def run_as_script(hand_dry_run: bool) -> int:
     no state, and the next run would start from an empty ledger and post
     every open finding as new.
     """
-    global _round_reached, _tick_failure, _outage_clusters
+    global _round_reached, _tick_failure, _outage_clusters, _cutover
     # Imported here: it is in the worker image only, and the roster's run never imports it.
     import helper_state
 
@@ -3928,11 +3965,16 @@ def run_as_script(hand_dry_run: bool) -> int:
                     os.environ.pop(name, None)
                 else:
                     os.environ[name] = value
+            # Only a stream with no record at all is the cutover: a record
+            # that loads, even an empty one, is not, and a load that failed
+            # never reaches here.
+            _cutover = loaded is None
             with contextlib.redirect_stdout(said):
                 tick(dry_run=preview)
         except Exception as exc:  # noqa: BLE001 - a tick that raised past its own failure path
             crashed = exc
         finally:
+            _cutover = False
             for name, value in before.items():
                 if value is None:
                     os.environ.pop(name, None)

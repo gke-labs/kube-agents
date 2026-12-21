@@ -5202,6 +5202,87 @@ class ScriptRunStateTests(unittest.TestCase):
         self.assertLessEqual(len(err.getvalue().encode()), watch.STDERR_PREVIEW_MAX_BYTES)
         self.assertTrue(err.getvalue().endswith(watch.STDERR_PREVIEW_CUT_MARK))
 
+    def cutover_fleet(self, per_cluster: dict[str, int]) -> FakeDelegate:
+        clusters = sorted(per_cluster)
+        return FakeDelegate(
+            delegate_targets(clusters),
+            {c: ("completed", child_ok(c, [make_topology_finding(name=f"w{i}") for i in range(n)])) for c, n in per_cluster.items()},
+        )
+
+    def test_the_first_run_on_an_empty_record_lists_open_findings_once_as_not_new(self) -> None:
+        out, _ = self.run_main(self.cutover_fleet({C1: 1, C2: 1}))
+        self.assertEqual(
+            "**2 pod placement problems on 2 clusters (already open, not new)**\n"
+            "- w0 (shop) on c1\n"
+            "- w0 (shop) on c2\n"
+            "These were open before this check started keeping its own record, so none is posted as new. "
+            "Ask me how to fix any of these. If they're still open, I'll post them again on or after "
+            f"{(watch.now_utc() + timedelta(days=7)).strftime('%Y-%m-%d')}.\n",
+            out,
+        )
+        self.assertNotIn("new)", out.replace("not new)", ""))
+        kind, state, _ = self.store.saves[-1]
+        self.assertEqual("ok", kind)
+        findings = state["ledger"]["findings"].values()
+        self.assertEqual(2, len(findings))
+        self.assertTrue(all(f["first_seen"] == f["last_report_at"] for f in findings))
+        # After it, every run is a normal one: quiet while nothing changes, a
+        # severity rise posts as changed, and a new finding posts as new.
+        self.assertEqual("[SILENT]\n", self.run_main(self.cutover_fleet({C1: 1, C2: 1}))[0])
+        worse = FakeDelegate(delegate_targets([C1, C2]), {
+            C1: ("completed", child_ok(C1, [make_topology_finding(name="w0", severity="critical")])),
+            C2: ("completed", child_ok(C2, [make_topology_finding(name="w0"), make_topology_finding(name="w9")])),
+        })
+        out, _ = self.run_main(worse)
+        self.assertIn("(1 new, 1 changed)", out)
+        self.assertNotIn("already open", out)
+
+    def test_the_cutover_is_for_that_run_alone(self) -> None:
+        self.run_main(self.cutover_fleet({C1: 1}))
+        # A roster tick in the same process afterwards posts its findings as new.
+        rep = {"clusters": [{"cluster": C1, "status": "ok", "topology_findings": [make_topology_finding()], "rank_findings": []}]}
+        out = io.StringIO()
+        os.environ.pop(watch.SCRIPT_MODE_ENV)
+        with mock.patch.dict(os.environ, {watch.WATCH_HOME_ENV: str(Path(self.tmp.name) / "roster"), watch.CLUSTERS_ENV: C1}), \
+                mock.patch.object(watch.sandbox_exec, "run", return_value=completed_json(rep)), redirect_stdout(out):
+            watch.tick(now=T0)
+        self.assertIn("(new)", out.getvalue())
+        self.assertNotIn("already open", out.getvalue())
+
+    def test_the_cutover_list_is_capped_as_the_due_list_is(self) -> None:
+        out, _ = self.run_main(self.cutover_fleet({C1: 5}))
+        lines = out.splitlines()
+        self.assertEqual("**5 pod placement problems on cluster c1 (already open, not new)**", lines[0])
+        self.assertEqual(watch.MAX_CHAT_ITEMS, sum(1 for line in lines if line.startswith("- w")))
+        self.assertIn("- and 2 more", lines)
+        self.assertEqual(5, len(self.store.state()["ledger"]["findings"]))
+
+    def test_a_record_that_loads_is_no_cutover(self) -> None:
+        empty = {"ledger": {"schema_version": 1, "findings": {}}, "last_failure": None}
+        self.store.record = ("run-0", {"run_id": "run-0", "v": 1, "state": empty, "failure": None})
+        out, _ = self.run_main(self.cutover_fleet({C1: 1}))
+        self.assertIn("(new)", out)
+        self.assertNotIn("already open", out)
+
+    def test_a_restored_state_with_findings_is_no_cutover(self) -> None:
+        self.run_main(self.cutover_fleet({C1: 1}))
+        out, _ = self.run_main(self.cutover_fleet({C1: 2}))
+        self.assertIn("(new)", out)
+        self.assertNotIn("already open", out)
+
+    def test_an_empty_record_with_no_open_findings_posts_nothing(self) -> None:
+        out, _ = self.run_main(self.cutover_fleet({C1: 0, C2: 0}))
+        self.assertEqual("[SILENT]\n", out)
+        self.assertEqual("ok", self.store.saves[-1][0])
+
+    def test_a_canary_on_an_empty_stream_posts_nothing_and_saves_the_findings(self) -> None:
+        with mock.patch.dict(os.environ, {watch.DRY_RUN_PARAM_ENV: "true"}):
+            out, err = self.run_main(self.cutover_fleet({C1: 2}))
+        self.assertEqual("[SILENT]\n", out)
+        self.assertIn("(already open, not new)", err)
+        self.assertEqual(2, len(self.store.state()["ledger"]["findings"]))
+        self.assertEqual(["leeway-watch-canary"], self.store.streams)
+
     def test_a_full_lap_with_no_clean_read_posts_the_outage_line_once(self) -> None:
         clusters = [f"p1/us-central1/c{i}" for i in range(4)]
         error = {c: ("completed", watch.part_to_child_text({"clusters": [{"cluster": c, "status": "error", "error": "forbidden"}]}, c)) for c in clusters}
