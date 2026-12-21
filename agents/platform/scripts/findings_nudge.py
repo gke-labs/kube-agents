@@ -66,6 +66,13 @@ nothing. Its counts go to stderr, which the worker keeps only by size, so a
 dry run's visible result is its exit status; recording the counts in the run's
 own record comes with the run-record store. :func:`report_envelope` builds the
 ``kube-agents.report/v1`` object for a run's nudge; nothing stores it yet.
+A script run reads the queue through the credential broker's findings read
+routes (:func:`credential_proxy_client.findings_read`, at
+``CREDENTIAL_PROXY_URL``), never the Session KV server, which a profile pod
+neither reaches nor is handed. The broker has no write route to the queue yet
+(#6669), and the snooze expiry and the surfaced marks are writes, so only a
+dry run can run there: a script run that is not one fails before it reads,
+rather than read, post, and post the same findings again the next hour.
 Run as the Hermes job, the script behaves as described above.
 """
 
@@ -88,6 +95,7 @@ from typing import NamedTuple, Protocol
 sys.path.insert(0, str(Path(__file__).parent.absolute()))
 
 import chat_message
+import credential_proxy_client as broker
 import findings_nudge_card as nudge_card
 import findings_queue as fq
 import slack_audit_report
@@ -154,6 +162,16 @@ FIRST_REPORT_HOLD = timedelta(hours=FIRST_REPORT_HOLD_HOURS)
 TIME_FORMAT = "%Y-%m-%d %H:%M UTC"
 
 LOG_PREFIX = "findings_nudge"
+# The queue's read routes, as both the Session KV server and the broker serve
+# them; the broker takes a read's query as parameters, apart from its route.
+RANKED_ROUTE = broker.FINDINGS_RANKED_ROUTE
+ADDITIONS_ROUTE = broker.FINDINGS_ADDITIONS_ROUTE
+ADDITIONS_DAY_PARAM = "day"
+NO_BROKER_DETAIL = f"{LOG_PREFIX}: {broker.BROKER_URL_ENV} is unset, so a script run has no queue to read\n"
+NO_WRITE_ROUTE_DETAIL = (
+    f"{LOG_PREFIX}: the credential broker has no write route to the findings queue yet (#6669), "
+    "so a script run can only be a dry run (KA_PARAM_DRY_RUN)\n"
+)
 
 # Script mode (#5622): only a profile worker sets this, for a script task.
 SCRIPT_MODE_ENV = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
@@ -373,6 +391,25 @@ def _request(endpoint: str, path: str, body: dict | None = None, method: str = "
     )
     with _SESSION_KV_OPENER.open(req, timeout=TIMEOUT_SECONDS) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _read(endpoint: str, route: str, query: dict[str, str] | None = None, via_broker: bool = False) -> dict:
+    """One read of the queue: through the broker's findings read routes for a
+    script run, from the Session KV server for the Hermes job."""
+    if via_broker:
+        return broker.findings_read(endpoint, route, query)
+    return _request(endpoint, route + ("?" + urllib.parse.urlencode(query) if query else ""))
+
+
+def _read_failure_detail(exc: BaseException) -> str:
+    """What a failed queue read says on stderr. A broker refusal is its status
+    and the rule it names; the refusal's own text stays out."""
+    if isinstance(exc, broker.FindingsReadRefused):
+        rule = exc.payload.get("rule") if isinstance(exc.payload, dict) else None
+        return f"HTTP {exc.status}" + (f" (rule {rule})" if isinstance(rule, str) and rule else "")
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.read().decode("utf-8", "replace")
+    return str(exc)
 
 
 def _homes() -> tuple[Path, Path]:
@@ -1074,10 +1111,10 @@ def compose(
     return build_nudge(plan, open_count, daily, rows=rows, backlog_url=backlog_url).text
 
 
-def _backlog_url(endpoint: str) -> str:
+def _backlog_url(endpoint: str, via_broker: bool = False) -> str:
     """Best-effort read of the published backlog URL; empty when unpublished or unreachable."""
     try:
-        pub = _request(endpoint, BACKLOG_PUBLICATION_PATH)
+        pub = _read(endpoint, BACKLOG_PUBLICATION_PATH, via_broker=via_broker)
     except Exception:
         return ""
     if not isinstance(pub, dict):
@@ -1172,7 +1209,16 @@ class _Tracked:
 def _run(clock, store: StateStore | None, dry: bool, out, scripted: bool) -> int:
     now = clock().astimezone(timezone.utc)
     today = now.date().isoformat()
-    endpoint = (os.environ.get("SESSION_KV_ENDPOINT") or DEFAULT_ENDPOINT).rstrip("/")
+    if scripted:
+        endpoint = (os.environ.get(broker.BROKER_URL_ENV) or "").strip()
+        if not endpoint:
+            sys.stderr.write(NO_BROKER_DETAIL)
+            return 1
+        if not dry:
+            sys.stderr.write(NO_WRITE_ROUTE_DETAIL)
+            return 1
+    else:
+        endpoint = (os.environ.get("SESSION_KV_ENDPOINT") or DEFAULT_ENDPOINT).rstrip("/")
     gateway_home, home = _homes()
     store = store if store is not None else FileStateStore(home)
     if dry:
@@ -1189,10 +1235,13 @@ def _run(clock, store: StateStore | None, dry: bool, out, scripted: bool) -> int
             sys.stderr.write(f"{LOG_PREFIX}: could not expire lapsed snoozes: {exc}\n")
 
     try:
-        rows = _request(endpoint, "/v1/findings/ranked").get("findings") or []
-        added_today = _request(endpoint, f"/v1/findings/additions?day={today}")
-    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, AttributeError) as exc:
-        detail = exc.read().decode("utf-8", "replace") if isinstance(exc, urllib.error.HTTPError) else str(exc)
+        rows = _read(endpoint, RANKED_ROUTE, via_broker=scripted).get("findings") or []
+        added_today = _read(endpoint, ADDITIONS_ROUTE, {ADDITIONS_DAY_PARAM: today}, via_broker=scripted)
+    except (
+        urllib.error.URLError, http.client.HTTPException, OSError, ValueError, AttributeError,
+        broker.FindingsReadRefused, broker.BrokerDisconnected,
+    ) as exc:
+        detail = _read_failure_detail(exc)
         # Nothing on stdout: a run that could not read the queue must not read
         # as a quiet hour.
         sys.stderr.write(f"{LOG_PREFIX}: could not read the queue at {endpoint}: {detail}\n")
@@ -1220,7 +1269,7 @@ def _run(clock, store: StateStore | None, dry: bool, out, scripted: bool) -> int
         )
         daily = now.hour >= fq.REMIND_HOUR and state.get(DAILY_KEY) != today
         open_count = len({fq.item_key(row) for row in rows if not fq.rolled_up(row)}) + plan.rolled_up
-        backlog_url = _backlog_url(endpoint) if has_items(plan, daily) else ""
+        backlog_url = _backlog_url(endpoint, via_broker=scripted) if has_items(plan, daily) else ""
         bundle = build_nudge(plan, open_count, daily, rows=rows, backlog_url=backlog_url)
     except Exception:
         sys.stderr.write(f"{LOG_PREFIX}: failed before posting:\n{traceback.format_exc()}")
