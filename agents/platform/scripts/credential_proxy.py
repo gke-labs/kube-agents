@@ -2056,8 +2056,10 @@ AUDIT_STATUS_BUSY = "busy"
 # started, the trigger's name and its origin. Each value is a claim of the
 # caller's verified task credential, never a value of the request. The exec
 # route, the Cloud API relay, the version-control route, the MCP relay, the
-# audit-report store, the schedule tool's route and the findings read routes
-# write them, and so does the refusal line of a task credential's route list.
+# audit-report store, the schedule tool's route, the findings read routes and
+# the two groups of helper read routes (the sa-role-watch reads and the
+# upgrade-readiness watch's reads) write them, and so does the refusal line of
+# a task credential's route list.
 # A caller with no task gets none: one with no credential, and one whose
 # credential is claims-only, which ProfileTaskGate.admit admits as no task.
 TASK_AUDIT_TASK_KEY = "task"
@@ -5234,6 +5236,41 @@ SA_ROLE_WATCH_PROJECT_RE = re.compile(r"(?:[a-z0-9][a-z0-9.-]{0,62}:)?[a-z0-9][a
 _SA_ROLE_WATCH_PROJECT_QUERY_RE = re.compile(
     re.escape(credential_proxy_client.SA_ROLE_WATCH_PROJECT_QUERY) + "=(" + SA_ROLE_WATCH_PROJECT_RE.pattern + ")"
 )
+# The audit vocabulary of a helper read, for the sa-role-watch reads here and
+# for the upgrade-readiness watch's reads below: the tool is one fixed word for
+# each group, and the subcommand is the word of the read route, else
+# LABEL_OTHER (`helper_read_audit_subcommand`). The handler writes one record
+# at each of its exits (`_log_helper_read`): the status is the word of the
+# answer's HTTP status (`audit_report_audit_status`), AUDIT_STATUS_BUSY for a
+# read that gets no command slot, and AUDIT_STATUS_ABANDONED for one whose
+# caller hung up.
+SA_ROLE_WATCH_AUDIT_TOOL = "sa-role-watch"
+SA_ROLE_WATCH_AUDIT_SUBCOMMANDS: Mapping[str, str] = types.MappingProxyType({
+    SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE: "platform-agent",
+    SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE: "service-accounts",
+    SA_ROLE_WATCH_IAM_POLICY_ROUTE: "iam-policy",
+})
+# The line of a helper read's audit record: the tool word, the method, the
+# caller, the status word of the record and the path. The path is caller text,
+# so it is the last word: it can't stand in front of a word the broker sets.
+HELPER_READ_LOG = "%s read %s principal=%s status=%s path=%s"
+# Longer than the default 64, so the line names the project of a read: the
+# longest target a route admits has 180 characters (the versions route and a
+# domain-scoped project id). The same 256 the Cloud API relay gives a path.
+HELPER_READ_PATH_LOG_LENGTH = 256
+# The statuses whose record is an info line. Each other record is a warning
+# line, so a broker that logs at the warning level keeps the record of a
+# refusal, of a failed read and of a read that got no slot.
+HELPER_READ_INFO_STATUSES = frozenset({AUDIT_STATUS_COMPLETED, AUDIT_STATUS_ABANDONED})
+
+
+def helper_read_audit_subcommand(path: str, words: Mapping[str, str]) -> str:
+    """The subcommand label of a helper read's audit record: the word of its route in ``words``, else LABEL_OTHER.
+
+    The path part in front of the query is matched whole. The label is a word
+    of ``words``, never a text of the path or of the query.
+    """
+    return words.get(path.split("?", 1)[0], LABEL_OTHER)
 
 
 def sa_role_watch_route(path: str) -> tuple[str, str | None] | None:
@@ -5568,6 +5605,13 @@ _UPGRADE_READINESS_WATCH_PROJECT_QUERY_RE = re.compile(
     + UPGRADE_READINESS_WATCH_PROJECT_RE.pattern
     + ")"
 )
+# The audit vocabulary of a read of the upgrade-readiness watch, in the form of
+# SA_ROLE_WATCH_AUDIT_TOOL and SA_ROLE_WATCH_AUDIT_SUBCOMMANDS.
+UPGRADE_READINESS_WATCH_AUDIT_TOOL = "upgrade-readiness-watch"
+UPGRADE_READINESS_WATCH_AUDIT_SUBCOMMANDS: Mapping[str, str] = types.MappingProxyType({
+    UPGRADE_READINESS_WATCH_PROJECTS_ROUTE: "projects",
+    UPGRADE_READINESS_WATCH_VERSIONS_ROUTE: "versions",
+})
 # A GKE location (a region, or a zone: the region and a suffix of letters and
 # digits, `-a` or an AI zone's `-ai1a`), as a listed cluster's must be to be
 # read. No second `-` after the suffix, so it can't spell a flag.
@@ -23509,6 +23553,27 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:  # noqa: N802
         self._serve_audit_report_write()
 
+    def _log_helper_read(self, tool: str, subcommands: Mapping[str, str], status: str, rule: str | None = None) -> None:
+        # The tool word, the method, the caller, the status word and the path:
+        # never the token, an argv or an answer. The line is the route's
+        # tool-execution audit record: its own request id, closed labels, the
+        # rule of a refusal, and the task keys of the caller's verified
+        # credential (`_task_audit`). It is an info line for a status of
+        # HELPER_READ_INFO_STATUSES, else a warning line.
+        principal = getattr(self, "principal", None)
+        LOGGER.log(
+            logging.INFO if status in HELPER_READ_INFO_STATUSES else logging.WARNING,
+            HELPER_READ_LOG,
+            tool,
+            _sanitize_for_logging(self.command),
+            _sanitize_for_logging(principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            status,
+            _sanitize_for_logging(self.path, max_length=HELPER_READ_PATH_LOG_LENGTH),
+            extra=self._task_audit(
+                status, str(uuid.uuid4()), tool, helper_read_audit_subcommand(self.path, subcommands), rule=rule,
+            ),
+        )
+
     def _handle_sa_role_watch(self) -> None:
         """Answer one of the sa-role-watch helper's reads (#5622), run by the broker itself.
 
@@ -23519,8 +23584,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         is answered 403. The broker then reads in its own install namespace
         with fixed argvs (sa_role_watch_answer): a policy only for a project
         the derivation names (403 otherwise). A failed read is a 502 with a
-        plain text, never a command's output.
+        plain text, never a command's output. Each exit writes the route's
+        audit record (`_log_helper_read`).
         """
+        audit = functools.partial(self._log_helper_read, SA_ROLE_WATCH_AUDIT_TOOL, SA_ROLE_WATCH_AUDIT_SUBCOMMANDS)
         principal = self.principal
         task = principal.task if principal is not None else None
         if task is None or not getattr(task, "report_only", False) or not report_sa_role_watch_permits(task, self.command, self.path):
@@ -23530,6 +23597,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 _sanitize_for_logging(self.path),
                 _sanitize_for_logging(principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH),
             )
+            audit(audit_report_audit_status(HTTPStatus.FORBIDDEN), rule=RULE_SA_ROLE_WATCH_ROUTE)
             self._json(
                 HTTPStatus.FORBIDDEN,
                 {
@@ -23544,6 +23612,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         ns = os.environ.get(PLATFORM_NAMESPACE_ENV, "").strip()
         executor = getattr(self, "executor", None)
         if not SA_ROLE_WATCH_OBJECT_NAME_RE.fullmatch(ns) or executor is None:
+            audit(audit_report_audit_status(HTTPStatus.SERVICE_UNAVAILABLE))
             self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": SA_ROLE_WATCH_NO_NAMESPACE})
             return
         caller = getattr(self, "connection", None)
@@ -23554,6 +23623,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             with self._session_slot(CALLER_ROLE_PROFILE), self._request_slot(admission_class(CALLER_ROLE_PROFILE)):
                 body = sa_role_watch_answer(route, project, ns, read)
         except SaRoleWatchProjectRefused:
+            audit(audit_report_audit_status(HTTPStatus.FORBIDDEN), rule=RULE_SA_ROLE_WATCH_PROJECT)
             self._json(
                 HTTPStatus.FORBIDDEN,
                 {
@@ -23567,20 +23637,25 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         except (CallerHungUp, HelperReadAbandoned):
             # The caller hung up mid-read: no one reads an answer, and a 502
             # here would count a broker failure that didn't happen.
+            audit(AUDIT_STATUS_ABANDONED)
             return
         except CommandSlotUnavailable as exc:
             LOGGER.warning("an sa-role-watch read %s: %s", _busy_phrase(exc), exc)
+            audit(AUDIT_STATUS_BUSY)
             self._busy(exc)
             return
         # A 502 is counted once, by log_request (BROKER_FAILURE_STATUS_CODES).
         except SaRoleWatchReadFailed as exc:
             LOGGER.warning("an sa-role-watch read failed path=%s reason=%s", _sanitize_for_logging(self.path), exc)
+            audit(audit_report_audit_status(HTTPStatus.BAD_GATEWAY))
             self._json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
             return
         except Exception as exc:  # noqa: BLE001 - no failure's own text reaches the caller
             LOGGER.warning("an sa-role-watch read failed path=%s type=%s", _sanitize_for_logging(self.path), type(exc).__name__)
+            audit(audit_report_audit_status(HTTPStatus.BAD_GATEWAY))
             self._json(HTTPStatus.BAD_GATEWAY, {"error": SA_ROLE_WATCH_READ_FAILED})
             return
+        audit(audit_report_audit_status(HTTPStatus.OK))
         self._json(HTTPStatus.OK, body)
 
     def _handle_upgrade_readiness_watch(self) -> None:
@@ -23596,8 +23671,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         cluster-list read is a 502 with a plain text, never a command's
         output, except the project's own disabled-API refusal, a 200 with no
         clusters (#10654); one location's failed server-config read is an error
-        in that location of a 200.
+        in that location of a 200. Each exit writes the route's audit record
+        (`_log_helper_read`).
         """
+        audit = functools.partial(
+            self._log_helper_read, UPGRADE_READINESS_WATCH_AUDIT_TOOL, UPGRADE_READINESS_WATCH_AUDIT_SUBCOMMANDS,
+        )
         principal = self.principal
         task = principal.task if principal is not None else None
         if task is None or not getattr(task, "report_only", False) or not report_upgrade_readiness_watch_permits(task, self.command, self.path):
@@ -23607,6 +23686,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 _sanitize_for_logging(self.path),
                 _sanitize_for_logging(principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH),
             )
+            audit(audit_report_audit_status(HTTPStatus.FORBIDDEN), rule=RULE_UPGRADE_READINESS_WATCH_ROUTE)
             self._json(
                 HTTPStatus.FORBIDDEN,
                 {
@@ -23621,6 +23701,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         ns = os.environ.get(PLATFORM_NAMESPACE_ENV, "").strip()
         executor = getattr(self, "executor", None)
         if not SA_ROLE_WATCH_OBJECT_NAME_RE.fullmatch(ns) or executor is None:
+            audit(audit_report_audit_status(HTTPStatus.SERVICE_UNAVAILABLE))
             self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": SA_ROLE_WATCH_NO_NAMESPACE})
             return
         caller = getattr(self, "connection", None)
@@ -23629,6 +23710,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             with self._session_slot(CALLER_ROLE_PROFILE), self._request_slot(admission_class(CALLER_ROLE_PROFILE)):
                 body = upgrade_readiness_watch_answer(route, project, ns, read)
         except UpgradeReadinessWatchProjectRefused:
+            audit(audit_report_audit_status(HTTPStatus.FORBIDDEN), rule=RULE_UPGRADE_READINESS_WATCH_PROJECT)
             self._json(
                 HTTPStatus.FORBIDDEN,
                 {
@@ -23642,20 +23724,25 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         except (CallerHungUp, HelperReadAbandoned):
             # The caller hung up mid-read: no one reads an answer, and a 502
             # here would count a broker failure that didn't happen.
+            audit(AUDIT_STATUS_ABANDONED)
             return
         except CommandSlotUnavailable as exc:
             LOGGER.warning("an upgrade-readiness watch read %s: %s", _busy_phrase(exc), exc)
+            audit(AUDIT_STATUS_BUSY)
             self._busy(exc)
             return
         # A 502 is counted once, by log_request (BROKER_FAILURE_STATUS_CODES).
         except HelperReadFailed as exc:
             LOGGER.warning("an upgrade-readiness watch read failed path=%s reason=%s", _sanitize_for_logging(self.path), exc)
+            audit(audit_report_audit_status(HTTPStatus.BAD_GATEWAY))
             self._json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
             return
         except Exception as exc:  # noqa: BLE001 - no failure's own text reaches the caller
             LOGGER.warning("an upgrade-readiness watch read failed path=%s type=%s", _sanitize_for_logging(self.path), type(exc).__name__)
+            audit(audit_report_audit_status(HTTPStatus.BAD_GATEWAY))
             self._json(HTTPStatus.BAD_GATEWAY, {"error": SA_ROLE_WATCH_READ_FAILED})
             return
+        audit(audit_report_audit_status(HTTPStatus.OK))
         self._json(HTTPStatus.OK, body)
 
     def _serve_audit_report_write(self) -> None:
