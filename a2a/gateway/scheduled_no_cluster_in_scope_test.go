@@ -7,10 +7,6 @@ import (
 	"testing"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes/fake"
-
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
@@ -33,9 +29,10 @@ type scopeDoc struct {
 	memberOutcome string   // member-b's row outcome, "ok" when empty
 	memberCluster []string // a cluster the member's listing holds
 	memberMissing bool     // the member's listing is absent
-	noMap         bool     // the `clusters` map was left out
-	omittedMark   bool     // the publisher's clustersOmitted mark, as when it drops the map for size
-	emptyMap      bool     // the `clusters` map is there but empty, as when it went over the document's budget
+	noMap         bool     // no cluster listing was written
+	overflowMark  bool     // the publisher's clustersListingOverflow mark: the listing would not fit one object
+	unwrittenMark bool     // the publisher's clustersListingUnwritten mark: the listing write was refused
+	emptyMap      bool     // the listing is empty, so the publisher writes none
 	listingAgo    time.Duration
 	carried       []string // IDs in the publisher's `carried` key
 	carriedBad    bool     // `carried` isn't a list of rows
@@ -85,8 +82,11 @@ func (o scopeDoc) render(t *testing.T, decl *scopeDeclaration, now time.Time) st
 			doc["clusters"] = map[string]any{}
 		}
 	}
-	if o.omittedMark {
-		doc["clustersOmitted"] = 2
+	if o.overflowMark {
+		doc["clustersListingOverflow"] = 2
+	}
+	if o.unwrittenMark {
+		doc["clustersListingUnwritten"] = map[string]any{"code": "forbidden", "projects": 2}
 	}
 	if o.carried != nil {
 		carried := []any{}
@@ -119,11 +119,7 @@ func startScopedReportRig(t *testing.T, scope string, doc func(*scopeDeclaration
 		c.ManagementProject = scTestManagement
 		c.DelegationWidthMax = scTestWidth
 	})
-	client := fake.NewSimpleClientset(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "kubeagents-system", Name: scTestConfigMap},
-		Data:       map[string]string{resolvedScopeDataKey: doc(scopeFrom(t, scope))},
-	})
-	tr.g.SetResolvedScope(client, "kubeagents-system", scTestConfigMap)
+	armResolvedScope(t, tr.g, "kubeagents-system", scTestConfigMap, doc(scopeFrom(t, scope)))
 	tr.g.schedules = settledSource(storedReportSchedule())
 	tr.g.reportStore = &fakeReportStore{answer: func(string) (*reportEnvelope, error) { return nil, errReportStoreMissing }}
 	return tr

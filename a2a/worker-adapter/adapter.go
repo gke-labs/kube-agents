@@ -711,11 +711,6 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	if err := cfg.validate(); err != nil {
 		return Result{}, err
 	}
-	b, closeBus, err := dialBus(ctx, cfg)
-	if err != nil {
-		return Result{}, err
-	}
-	defer closeBus()
 	// A pod that starts with a task writes on that task's logger from here:
 	// it has the task id, and the keys of the envelope once the fetch has
 	// it. A warm pod has no task yet.
@@ -723,6 +718,19 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	if !cfg.Warm {
 		startLog = withTaskKey(cfg.Logger, cfg.TaskID)
 	}
+	// A pod of one task dials with that logger: its bus connections live as
+	// long as its task, so their lines are the task's. A session pod with
+	// reuse runs each later task on the same connections, and a warm pod
+	// dials with no task: both dial with the pod's logger.
+	dial := cfg
+	if !cfg.Warm && !cfg.SessionReuse {
+		dial.Logger = startLog
+	}
+	b, closeBus, err := dialBus(ctx, dial)
+	if err != nil {
+		return Result{}, err
+	}
+	defer closeBus()
 	// A file an earlier process of this pod left goes before anything waits
 	// or runs.
 	removeTurnCredential(cfg.TurnCredentialFile, startLog)

@@ -336,13 +336,15 @@ class CredentialShapesTest(unittest.TestCase):
         # Each on a line of its own, and each in a JSON string of its own (a
         # block that stops at its closing quote, so every BEGIN is a lookup).
         for line in ("-----BEGIN PRIVATE KEY-----\n", '"-----BEGIN PRIVATE KEY-----", '):
-            text = line * (4 * 1024 * 1024 // len(line))
+            # A multiple of four lines, so the text is four copies of its quarter.
+            text = line * (4 * 1024 * 1024 // len(line) // 4 * 4)
             with self.subTest(line=line):
-                started = time.monotonic()
+                # Linear in the text, timed against its quarter in CPU time
+                # (#10564): the scan-per-BEGIN form ran past a minute.
+                self.assertTrue(
+                    scales_linearly(lambda t: cs.PRIVATE_KEY_BLOCK.subn(cs.REDACTED, t), text), "not linear"
+                )
                 out, count = cs.PRIVATE_KEY_BLOCK.subn(cs.REDACTED, text)
-                # About half a second on a laptop; the bound leaves room for a
-                # loaded runner. The scan-per-BEGIN form ran past a minute.
-                self.assertLess(time.monotonic() - started, 2.0)
                 self.assertGreaterEqual(count, 1)
                 self.assertIsNone(cs.PRIVATE_KEY_BEGIN.search(out), "a whole armour line was left")
                 # Memory: the output and its pieces, not a list per END line or run.
@@ -539,17 +541,14 @@ class WrappedTokenTest(unittest.TestCase):
         # of the text from each one (several seconds at a tenth of this size).
         # And heads glued into one run that wraps at its end: every start in
         # the run is searched, from where the last match ended.
-        for text in (
-            "xoxb-" * 800_000,
-            "xoxb-AAAAAAAAAAAA-\nB " * 200_000,
-            "eyJA." * 800_000 + "-\nNOTATOKEN0\n",
-            "AIza-" * 800_000 + "\nNOTATOKEN0\n",
+        for text, quarter in (
+            wrapped("", "xoxb-", 800_000),
+            wrapped("", "xoxb-AAAAAAAAAAAA-\nB ", 200_000),
+            wrapped("", "eyJA.", 800_000, "-\nNOTATOKEN0\n"),
+            wrapped("", "AIza-", 800_000, "\nNOTATOKEN0\n"),
         ):
             with self.subTest(text=text[:24]):
-                started = time.monotonic()
-                cs.redact_wrapped_tokens(text)
-                # Under a second on a laptop; the bound leaves room for a loaded runner.
-                self.assertLess(time.monotonic() - started, 4.0)
+                self.assertTrue(scales_linearly(cs.redact_wrapped_tokens, text, quarter=quarter), "not linear")
 
     def test_a_token_wrapped_across_more_lines_goes_whole(self) -> None:
         # Each line but the last ends in a joiner and is one run alone on its
@@ -610,14 +609,14 @@ class WrappedTokenTest(unittest.TestCase):
     def test_a_token_wrapped_across_many_lines_is_read_in_linear_time(self) -> None:
         # Each line taken is consumed once; a chain rebuilt or rescanned per
         # line is quadratic here.
-        for text in (
-            f"v: {WRAPPED_HEAD}\n" + "AAAA-\n" * 400_000 + "END0\n",
-            (f"v: {WRAPPED_HEAD}\n" + "AAAA-\n" * 1_000 + "END0\n") * 400,
+        block = f"v: {WRAPPED_HEAD}\n" + "AAAA-\n" * 1_000 + "END0\n"
+        for text, quarter in (
+            wrapped(f"v: {WRAPPED_HEAD}\n", "AAAA-\n", 400_000, "END0\n"),
+            (block * 400, block * 100),
         ):
             with self.subTest(text=text[:24], size=len(text)):
-                started = time.monotonic()
+                self.assertTrue(scales_linearly(cs.redact_wrapped_tokens, text, quarter=quarter), "not linear")
                 out, count = cs.redact_wrapped_tokens(text)
-                self.assertLess(time.monotonic() - started, 4.0)
                 self.assertNotIn("AAAA", out)
                 self.assertEqual(text.count("v: "), count)
 
@@ -692,16 +691,14 @@ class WrappedTokenTest(unittest.TestCase):
         self.assertEqual((f"v: {cs.REDACTED}", 1), cs.redact_cut_tail("v: AIza-xoxb-SYN-\nNOT"))
 
     def test_a_cut_wrapped_tail_is_read_in_linear_time(self) -> None:
-        for text in (
-            "eyJ" * 1_000_000 + "-\nAB",
-            "xoxb-" * 600_000 + "\nAB",
-            "a" * 3_000_000 + "-\nAB",
-            "v: xoxb-SYN-" + " " * 3_000_000 + "\nAB",
+        for text, quarter in (
+            wrapped("", "eyJ", 1_000_000, "-\nAB"),
+            wrapped("", "xoxb-", 600_000, "\nAB"),
+            wrapped("", "a", 3_000_000, "-\nAB"),
+            wrapped("v: xoxb-SYN-", " ", 3_000_000, "\nAB"),
         ):
             with self.subTest(text=text[:16]):
-                started = time.monotonic()
-                cs.redact_cut_tail(text)
-                self.assertLess(time.monotonic() - started, 4.0)
+                self.assertTrue(scales_linearly(cs.redact_cut_tail, text, quarter=quarter), "not linear")
 
 
 def finishes_within(seconds, call, *args):
