@@ -212,6 +212,7 @@ jobs:
               - ".github/workflows/docker-publish-ghcr.yml"
               - "agents/platform/skills/fleet-audit/references/findings-document.md"
               - "agents/platform/governance/onboarding_audit_sop.md"
+              - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
               - "agents/platform/plugins/incident_context/**"
               - "agents/platform/scripts/kanban_session_cards.py"
               - "agents/platform/scripts/chat_message.py"
