@@ -57,7 +57,14 @@ Which clusters. Target clusters are resolved on the agent pod:
    and a cluster gone from its project's list retires as gone only when the
    window is the whole list (nothing outside it, the count exact, and every
    unlisted project named). No delegate socket, no sweep part, or no
-   children advertised fails the tick.
+   children advertised fails the tick. A script run has no writable home:
+   its ledger and last failure live in helper_state's run record on the
+   `leeway-watch` stream (`run_as_script`), unpacked into a scratch home for
+   the tick and saved back held to the ledger's own bounds (`bound_state`).
+   A run whose children's ends came back saves as a good run even when no
+   child read anything; one that never reached a round saves as failed,
+   keeping the state it loaded. A full lap of the cursor with no clean read
+   posts one line of its own (`count_outage`).
 
 Where it runs. `leeway` is baked into `agent-sandbox` at `/usr/local/bin/leeway`
 and routes Kubernetes object reads through the sandbox's `kubectl`
@@ -230,6 +237,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -861,6 +869,61 @@ CHILD_RESULT_CUT_MARGIN_BYTES = 1024
 CHILD_PART_MAX_BYTES = 60 * 1024
 CHILD_PART_TOO_LARGE_ERROR = "the report is too large for one child result"
 CHILD_DUPLICATE_CAUSE = "its leeway child brought back more than one result"
+
+# Script mode's run state (#5622): a script run has no writable home, so the
+# ledger lives in helper_state's run record on the "leeway-watch" stream, and
+# the run's home is a scratch directory the record is unpacked into and read
+# back from. The state is {"ledger": <the ledger as ledger.json holds it>,
+# "last_failure": <the plain reason last-failure.txt holds, or null>}.
+STATE_STREAM = "leeway-watch"
+# The run record's state key (helper_state.STATE_KEY).
+RECORD_STATE_KEY = "state"
+STATE_LEDGER_KEY = "ledger"
+STATE_LAST_FAILURE_KEY = "last_failure"
+SCRATCH_HOME_PREFIX = "leeway-watch-"
+# helper_state failure stages: plain tokens.
+STAGE_DELEGATE = "delegate-unavailable"
+STAGE_TICK = "tick"
+STAGE_STATE = "state"
+# The good run's summary: kept to a count, since the ledger is the state.
+SUMMARY_OPEN_FINDINGS_KEY = "open_findings"
+# The whole state-<task> record is capped at 1 MiB (report_status.STATE_MAX_BYTES);
+# the state keeps 4 KiB of it for the record's own keys and a failure.
+STATE_BUDGET_BYTES = (1 << 20) - 4 * 1024
+# The ledger's own bounds, each past what a fleet carries and together about
+# 900 KB at the longest names GKE and Kubernetes allow, under the budget (the
+# size test holds them there). Open findings: 300, at about 1.3 KB each at
+# those names (half that at typical ones), is dozens of findings on each of
+# ten clusters, and a dropped one costs a repeat post, never a lost hold. Open
+# episodes: one a project, so 64 projects failing at once, each remembering up
+# to 8 clusters; one with more is held open as a whole instead. Cluster stamps
+# (cluster_runs, project_runs, and each map of the delegate cursor): 1024, one
+# sweep window; a dropped stamp only sends that cluster to the front of the
+# rotation. Scan errors: one a project, 128, each cut to 300 characters.
+FINDINGS_MAX = 300
+EPISODES_MAX = 64
+EPISODE_CLUSTERS_MAX = 8
+STAMPS_MAX = 1024
+SCAN_ERRORS_MAX = 128
+SCAN_ERROR_DETAIL_MAX = 300
+# What one pass of the last-resort fit drops of the remaining findings.
+FIT_DROP_SHARE = 0.1
+CURSOR_STAMP_MAPS = ("checked", "seen")
+TRIMMED_LINE = "The topology skew check's record was full, so it dropped {parts}."
+TRIMMED_FINDINGS_PART = "{count} open findings (posted again as new if still there)"
+TRIMMED_EPISODES_PART = "{count} open scan-failure records"
+TRIMMED_STAMPS_PART = "{count} rotation stamps"
+TRIMMED_SCAN_ERRORS_PART = "{count} scan-error entries"
+# The fleet-wide-outage counter: since when no child has read a cluster
+# clean, and whether its line was posted. A full lap of the cursor (every
+# listed cluster asked since then) with no clean read trips it once.
+OUTAGE_KEY = "outage"
+OUTAGE_SINCE_KEY = "since"
+OUTAGE_ANNOUNCED_KEY = "announced"
+OUTAGE_LINE = (
+    "**The topology skew check couldn't read any of its {count} clusters in a full pass.** "
+    "Its access to the clusters may be broken; existing findings are kept until a clean read."
+)
 CHILD_NO_RESULT_CAUSE = "its leeway child brought back no result"
 CHILD_ENDED_CAUSE = "its leeway child ended {state}"
 CHILD_CUT_CAUSE = "its leeway child's output was cut"
@@ -2742,6 +2805,13 @@ def sweep_fleet(
 # A cluster as the targets file lists it: (project, location, cluster).
 Cluster = tuple[str, str, str]
 
+# What this script run's tick did, for run_as_script's save: whether a round's
+# ends came back, the exception the tick's failure path caught, and the
+# cluster count when the outage counter tripped this run.
+_round_reached = False
+_tick_failure: Exception | None = None
+_outage_clusters: int | None = None
+
 
 class LedgerCursorStore:
     """delegate_client's CursorStore over a key in the ledger dict: the
@@ -2944,6 +3014,37 @@ def part_to_child_text(report: dict[str, Any], cluster: str) -> str:
     return text
 
 
+def count_outage(ledger: dict[str, Any], listed: list[Cluster], read_clean: bool, checks_from: float) -> None:
+    """Keep the fleet-wide-outage counter in `ledger`: reset by any clean
+    read, and tripped once, setting `_outage_clusters`, when every listed
+    cluster's cursor stamp is at or after its start: a full lap with no
+    clean read, as a broken credential path gives, said once rather than as
+    one failure a cluster. An error row is not a clean read."""
+    global _outage_clusters
+    if read_clean:
+        ledger[OUTAGE_KEY] = {OUTAGE_SINCE_KEY: time.time(), OUTAGE_ANNOUNCED_KEY: False}
+        return
+    held = ledger.get(OUTAGE_KEY)
+    held = held if isinstance(held, dict) else {}
+    since = held.get(OUTAGE_SINCE_KEY)
+    if isinstance(since, bool) or not isinstance(since, (int, float)) or not math.isfinite(since):
+        # No counter yet: this run's checks are its first.
+        since = checks_from
+    announced = held.get(OUTAGE_ANNOUNCED_KEY) is True
+    cursor = ledger.get(DELEGATE_CURSOR_KEY)
+    checked = cursor.get(CURSOR_STAMP_MAPS[0]) if isinstance(cursor, dict) else None
+    checked = checked if isinstance(checked, dict) else {}
+
+    def after(key: str) -> bool:
+        stamp = checked.get(key)
+        return isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and stamp >= since
+
+    if listed and not announced and all(after(CLUSTER_KEY_SEPARATOR.join(c)) for c in listed):
+        _outage_clusters = len(listed)
+        announced = True
+    ledger[OUTAGE_KEY] = {OUTAGE_SINCE_KEY: since, OUTAGE_ANNOUNCED_KEY: announced}
+
+
 def delegated_sweep(
     ledger: dict[str, Any],
     now: datetime,
@@ -2982,6 +3083,7 @@ def delegated_sweep(
     episode and no cluster in the window is a not-reached entry, so the
     episode neither closes nor drops.
     """
+    global _round_reached
     cluster_runs = ledger_cluster_runs(ledger) if cluster_runs is None else cluster_runs
     project_runs = dict(ledger.get(PROJECT_RUNS_KEY) or {}) if project_runs is None else project_runs
     target_reads = {} if target_reads is None else target_reads
@@ -3021,6 +3123,7 @@ def delegated_sweep(
                 break
             raise DelegateUnavailable(f"{type(exc).__name__}: {exc}") from exc
         gate.round_done(time.monotonic() - started)
+        _round_reached = True
         keys = [CLUSTER_KEY_SEPARATOR.join(c) for c in round_clusters]
         asked.update(keys)
         cluster_runs.update(dict.fromkeys(keys, iso(now)))
@@ -3057,7 +3160,9 @@ def delegated_sweep(
             except (ValueError, TypeError, RecursionError):
                 causes[key] = CHILD_UNREADABLE_CAUSE
             ends.append((cluster, CHILD_COMPLETED if key in rows else CHILD_FAILED))
+    checks_from = time.time()
     delegate_client.record_checks(ends, store, stamp=CHILD_STAMPED_ENDS)
+    count_outage(ledger, listing.clusters, any(r.get(STATUS_FIELD) == STATUS_OK for r in rows.values()), checks_from)
     not_checked = {CLUSTER_KEY_SEPARATOR.join(c) for c in delegate_client.unchecked(listing.clusters, ends)}
 
     by_project: dict[str, list[str]] = {}
@@ -3294,6 +3399,7 @@ def save_stamps(
 
 
 def tick(*, dry_run: bool = False, now: datetime | None = None) -> int:
+    global _tick_failure
     moment = now or now_utc()
     home = watch_home()
     days = refresh_days()
@@ -3318,6 +3424,7 @@ def tick(*, dry_run: bool = False, now: datetime | None = None) -> int:
             ledger, moment, deadline, cluster_runs, project_runs, target_reads
         )
     except Exception as exc:  # noqa: BLE001
+        _tick_failure = exc
         if ledger is not None and not dry_run:
             save_stamps(home, ledger, project_runs, cluster_runs, cursor_at_load)
         for line in record_tick_failure(home, exc, dry_run=dry_run):
@@ -3528,8 +3635,10 @@ def tick(*, dry_run: bool = False, now: datetime | None = None) -> int:
         }
         if cluster_runs:
             updated_ledger[CLUSTER_RUNS_KEY] = cluster_runs
-        if script_mode() and isinstance(ledger.get(DELEGATE_CURSOR_KEY), dict):
-            updated_ledger[DELEGATE_CURSOR_KEY] = ledger[DELEGATE_CURSOR_KEY]
+        if script_mode():
+            for kept in (DELEGATE_CURSOR_KEY, OUTAGE_KEY):
+                if isinstance(ledger.get(kept), dict):
+                    updated_ledger[kept] = ledger[kept]
         if scan_errors:
             updated_ledger[SCAN_ERRORS_KEY] = scan_errors
         if announced:
@@ -3562,6 +3671,266 @@ def dry_run_param() -> bool:
     return script_mode() and (os.environ.get(DRY_RUN_PARAM_ENV) or "").strip().lower() not in DRY_RUN_PARAM_FALSE
 
 
+# --- script mode: run state ---------------------------------------------------
+
+
+def unpack_state(state: object) -> tuple[dict[str, Any] | None, str]:
+    """The ledger and the last failure's plain reason a run record's state
+    holds; (None, "") for none. ValueError for a state that is not this
+    script's, so it is kept as it was rather than started over."""
+    if state is None:
+        return None, ""
+    if not isinstance(state, dict):
+        raise ValueError("the run record's state is not an object")
+    ledger = state.get(STATE_LEDGER_KEY)
+    if ledger is not None and (
+        not isinstance(ledger, dict) or (FINDINGS_KEY in ledger and not isinstance(ledger.get(FINDINGS_KEY), dict))
+    ):
+        raise ValueError("the run record's ledger is not this job's ledger")
+    reason = state.get(STATE_LAST_FAILURE_KEY)
+    if reason is not None and not isinstance(reason, str):
+        raise ValueError("the run record's last failure is not text")
+    return ledger, reason or ""
+
+
+def _newest(stamps: dict[str, Any], limit: int) -> tuple[dict[str, Any], int]:
+    """The `limit` newest of `stamps` (ISO strings or numbers, each map one
+    kind), and how many were dropped; an unsortable stamp goes first."""
+    if len(stamps) <= limit:
+        return stamps, 0
+
+    def key(item: tuple[str, Any]) -> tuple[int, str, str]:
+        value = item[1]
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return 1, f"{float(value):024.6f}", item[0]
+        return (1, value, item[0]) if isinstance(value, str) else (0, "", item[0])
+
+    kept = dict(sorted(stamps.items(), key=key, reverse=True)[:limit])
+    return kept, len(stamps) - limit
+
+
+def _finding_rank(item: tuple[str, Any]) -> tuple[int, str, str]:
+    """Which open findings a full record keeps: most severe, then most
+    recently posted, then by key."""
+    key, entry = item
+    entry = entry if isinstance(entry, dict) else {}
+    return (
+        SEVERITY_RANKS.get(str(entry.get(SEVERITY_FIELD) or ""), 0),
+        str(entry.get(LAST_REPORT_KEY) or ""),
+        key,
+    )
+
+
+def state_size(state: dict[str, Any]) -> int:
+    """The state's bytes as helper_state encodes the record holding it."""
+    return len(json.dumps(state, sort_keys=True, separators=COMPACT_JSON_SEPARATORS).encode())
+
+
+def bound_state(ledger: dict[str, Any], last_failure: str) -> tuple[dict[str, Any], list[str]]:
+    """The run state to save, held to the ledger's own bounds and then to
+    STATE_BUDGET_BYTES, never left to the store to refuse; and the line
+    saying what was dropped to fit, if anything was.
+
+    Stamps for clusters no longer listed are already gone by the whole-list
+    rule (delegated_sweep); these caps are for a fleet past them. An episode
+    cut to its first EPISODE_CLUSTERS_MAX clusters is marked as failed as a
+    whole, so it can't close on the clusters it no longer names."""
+    ledger = dict(ledger)
+    dropped = {"findings": 0, "episodes": 0, "stamps": 0, "scan_errors": 0}
+    findings = ledger.get(FINDINGS_KEY)
+    findings = findings if isinstance(findings, dict) else {}
+    if len(findings) > FINDINGS_MAX:
+        dropped["findings"] = len(findings) - FINDINGS_MAX
+        findings = dict(sorted(findings.items(), key=_finding_rank, reverse=True)[:FINDINGS_MAX])
+    ledger[FINDINGS_KEY] = findings
+    announced = ledger.get(ANNOUNCED_KEY)
+    if isinstance(announced, dict) and isinstance(announced.get(ANNOUNCED_FAILED_TARGETS_KEY), dict):
+        announced = dict(announced)
+        targets = announced[ANNOUNCED_FAILED_TARGETS_KEY]
+        kept_targets = sorted(targets)[:EPISODES_MAX]
+        dropped["episodes"] = len(targets) - len(kept_targets)
+        episodes: dict[str, Any] = {}
+        for target in kept_targets:
+            clusters = targets[target]
+            if isinstance(clusters, list) and len(clusters) > EPISODE_CLUSTERS_MAX:
+                named = sorted(str(c) for c in clusters if c != WHOLE_TARGET_MARKER)[:EPISODE_CLUSTERS_MAX]
+                clusters = sorted({*named, WHOLE_TARGET_MARKER})
+            episodes[target] = clusters
+        announced[ANNOUNCED_FAILED_TARGETS_KEY] = episodes
+        ledger[ANNOUNCED_KEY] = announced
+    for stamp_key in (CLUSTER_RUNS_KEY, PROJECT_RUNS_KEY):
+        if isinstance(ledger.get(stamp_key), dict):
+            ledger[stamp_key], gone = _newest(ledger[stamp_key], STAMPS_MAX)
+            dropped["stamps"] += gone
+    cursor = ledger.get(DELEGATE_CURSOR_KEY)
+    if isinstance(cursor, dict):
+        cursor = dict(cursor)
+        for stamp_map in CURSOR_STAMP_MAPS:
+            if isinstance(cursor.get(stamp_map), dict):
+                cursor[stamp_map], gone = _newest(cursor[stamp_map], STAMPS_MAX)
+                dropped["stamps"] += gone
+        ledger[DELEGATE_CURSOR_KEY] = cursor
+    scan_errors = ledger.get(SCAN_ERRORS_KEY)
+    if isinstance(scan_errors, dict):
+        kept_errors = sorted(scan_errors)[:SCAN_ERRORS_MAX]
+        dropped["scan_errors"] = len(scan_errors) - len(kept_errors)
+        ledger[SCAN_ERRORS_KEY] = {k: clip_text(str(scan_errors[k]), SCAN_ERROR_DETAIL_MAX) for k in kept_errors}
+    state = {STATE_LEDGER_KEY: ledger, STATE_LAST_FAILURE_KEY: last_failure or None}
+    # The caps hold the state under the budget at the longest names; a ledger
+    # that still doesn't fit sheds its lowest-ranked findings until it does.
+    while state_size(state) > STATE_BUDGET_BYTES and ledger[FINDINGS_KEY]:
+        ranked = sorted(ledger[FINDINGS_KEY].items(), key=_finding_rank, reverse=True)
+        keep = min(len(ranked) - 1, int(len(ranked) * (1 - FIT_DROP_SHARE)))
+        dropped["findings"] += len(ranked) - keep
+        ledger[FINDINGS_KEY] = dict(ranked[:keep])
+    parts = [
+        part.format(count=dropped[name])
+        for name, part in (
+            ("findings", TRIMMED_FINDINGS_PART),
+            ("episodes", TRIMMED_EPISODES_PART),
+            ("stamps", TRIMMED_STAMPS_PART),
+            ("scan_errors", TRIMMED_SCAN_ERRORS_PART),
+        )
+        if dropped[name]
+    ]
+    return state, [TRIMMED_LINE.format(parts=format_name_list(parts))] if parts else []
+
+
+def redacted_detail(exc: BaseException) -> str:
+    """A failure's detail for the run record, with credential shapes blanked
+    (credential_shapes.redact, the scripts' one list). helper_state stores
+    the detail as given, so without the redactor none is stored."""
+    try:
+        # Imported here: only the script-mode failure path needs it.
+        import credential_shapes
+    except ImportError:
+        return ""
+    return credential_shapes.redact(failure_detail(exc) if isinstance(exc, Exception) else str(exc))
+
+
+def tick_failure_line(exc: Exception) -> str:
+    """The failed tick's chat line, as record_tick_failure words it."""
+    reason = failure_reason(exc)
+    return FAILED_TICK_LINE.format(reason=reason, next=next_attempt(needs_admin(reason)))
+
+
+def emit(text: str, *, dry_run: bool) -> int:
+    """A script task's result: the run's text, or SILENT_MARKER for none. The
+    gateway posts an empty result, and only the exact marker is silent
+    (a2a/gateway/scheduled_reports.go). A dry run posts only the marker; its
+    preview goes to stderr, which the worker keeps only by size."""
+    if dry_run:
+        sys.stderr.write(text)
+        text = ""
+    sys.stdout.write(text if text.strip() else SILENT_MARKER + "\n")
+    return 0
+
+
+def save_failed_run(helper_state: Any, stream: str, loaded: Any, stage: str, exc: Exception, *, dry_run: bool) -> int:
+    """A run that never reached a round: helper_state keeps the loaded state
+    unchanged and counts the failure, and the line posts only when the
+    failure is new, so a standing one says nothing."""
+    failure = {"stage": stage, "detail": redacted_detail(exc), "error_class": type(exc).__name__}
+    if dry_run:
+        return emit(tick_failure_line(exc) + "\n", dry_run=True)
+    transition = helper_state.classify(loaded, failure)
+    text = tick_failure_line(exc) + "\n" if transition.new_failure else ""
+    try:
+        helper_state.save_failed(stream, loaded, transition.failure)
+    except helper_state.RunAlreadySaved:
+        # A retried run whose first attempt saved and posted: say nothing more.
+        return emit("", dry_run=False)
+    except Exception as save_exc:  # noqa: BLE001 - an unsaved failure still posts its line
+        sys.stderr.write(f"{LINE_PREFIX} watch: saving the failed run: {type(save_exc).__name__}\n")
+    return emit(text, dry_run=False)
+
+
+def run_as_script(dry_run: bool) -> int:
+    """A script task's run: load the run record, unpack it into a scratch
+    home, tick there, and save what the tick left through helper_state.
+
+    The save follows what the run reached. One whose children's ends came
+    back is a good run (save_ok), even if every child failed: the cursor
+    moved, and the tick's own failure text posts as on the roster's run.
+    One that never reached a round (no socket, no sweep part, no children
+    advertised, a refused first round), or whose state is not this script's,
+    is a failed run (save_failed), keeping the loaded state. A dry run saves
+    nothing. The text is posted after the save, so a retried run that gets
+    RunAlreadySaved posts nothing: its first attempt posted.
+
+    A record that can't be loaded is not saved over: save_failed would store
+    no state, and the next run would start from an empty ledger and post
+    every open finding as new.
+    """
+    global _round_reached, _tick_failure, _outage_clusters
+    # Imported here: it is in the worker image only, and the roster's run never imports it.
+    import helper_state
+
+    stream = helper_state.stream_name(STATE_STREAM)
+    try:
+        loaded = helper_state.load(stream)
+    except Exception as exc:  # noqa: BLE001 - the store, or a record that is not this script's
+        sys.stderr.write(f"{LINE_PREFIX} watch: loading its run record: {type(exc).__name__}\n")
+        return emit(tick_failure_line(LedgerUnusable(type(exc).__name__)) + "\n", dry_run=dry_run)
+    try:
+        ledger, last_failure = unpack_state(loaded[1].get(RECORD_STATE_KEY) if loaded is not None else None)
+    except ValueError as exc:
+        return save_failed_run(helper_state, stream, loaded, STAGE_STATE, LedgerUnusable(str(exc)), dry_run=dry_run)
+
+    _round_reached, _tick_failure, _outage_clusters = False, None, None
+    crashed: Exception | None = None
+    said = io.StringIO()
+    with tempfile.TemporaryDirectory(prefix=SCRATCH_HOME_PREFIX) as scratch:
+        home = Path(scratch)
+        if ledger is not None:
+            save_ledger(home, ledger)
+        if last_failure:
+            (home / FAILURE_MARKER_FILE_NAME).write_text(last_failure + "\n", encoding="utf-8")
+        before = os.environ.get(WATCH_HOME_ENV)
+        os.environ[WATCH_HOME_ENV] = scratch
+        try:
+            with contextlib.redirect_stdout(said):
+                tick(dry_run=dry_run)
+        except Exception as exc:  # noqa: BLE001 - a tick that raised past its own failure path
+            crashed = exc
+        finally:
+            if before is None:
+                os.environ.pop(WATCH_HOME_ENV, None)
+            else:
+                os.environ[WATCH_HOME_ENV] = before
+        if crashed is not None or (_tick_failure is not None and not _round_reached):
+            failure = crashed or _tick_failure
+            stage = STAGE_DELEGATE if isinstance(failure, DelegateUnavailable) else STAGE_TICK
+            return save_failed_run(helper_state, stream, loaded, stage, failure, dry_run=dry_run)
+        try:
+            next_ledger = load_ledger(home)
+        except LedgerUnusable as exc:
+            return save_failed_run(helper_state, stream, loaded, STAGE_TICK, exc, dry_run=dry_run)
+        next_failure = previous_tick_failure(home)
+
+    lines = said.getvalue().splitlines()
+    if _outage_clusters:
+        lines.append(OUTAGE_LINE.format(count=_outage_clusters))
+    if dry_run:
+        return emit("".join(line + "\n" for line in lines), dry_run=True)
+    transition = helper_state.classify(loaded, None)
+    if transition.recovered and RECOVERED_LINE not in lines:
+        # The run before failed without a round, so its failure is in the
+        # record, not in last-failure.
+        lines.insert(0, RECOVERED_LINE)
+    state, trimmed = bound_state(next_ledger, next_failure)
+    lines.extend(trimmed)
+    summary = {SUMMARY_OPEN_FINDINGS_KEY: len(state[STATE_LEDGER_KEY][FINDINGS_KEY])}
+    try:
+        helper_state.save_ok(stream, state, summary)
+    except helper_state.RunAlreadySaved:
+        return emit("", dry_run=False)
+    except Exception as exc:  # noqa: BLE001 - as the roster's run, an unsaved run posts only that it couldn't save
+        sys.stderr.write(f"{LINE_PREFIX} watch: saving the run: {type(exc).__name__}\n")
+        return emit(FAILED_WRITE_LINE.format(reason=FAILED_REASON_WRITE, next=next_attempt(False)) + "\n", dry_run=False)
+    return emit("".join(line + "\n" for line in lines), dry_run=False)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the daily fleet topology skew & leeway watch.")
     parser.add_argument(
@@ -3579,27 +3948,9 @@ def main(argv: list[str] | None = None) -> int:
             for line in record_tick_failure(watch_home(), exc, dry_run=args.dry_run):
                 print(line)
             return 0
-    # A script task (#5622): its result is the post. What the tick says is held
-    # back until it ends, so a quiet tick says the silence marker instead: the
-    # gateway posts an empty result, and only the exact marker is silent
-    # (a2a/gateway/scheduled_reports.go). A dry run (KA_PARAM_DRY_RUN; a script
-    # task gets no arguments) changes nothing and posts nothing: its preview
-    # goes to stderr, which the worker keeps only by size.
-    dry = args.dry_run or dry_run_param()
-    said = io.StringIO()
-    with contextlib.redirect_stdout(said):
-        try:
-            code = tick(dry_run=dry)
-        except Exception as exc:  # noqa: BLE001
-            for line in record_tick_failure(watch_home(), exc, dry_run=dry):
-                print(line)
-            code = 0
-    text = said.getvalue()
-    if dry:
-        sys.stderr.write(text)
-        text = ""
-    sys.stdout.write(text if text.strip() else SILENT_MARKER + "\n")
-    return code
+    # A script task (#5622): its result is the post, and its state is
+    # helper_state's run record (run_as_script).
+    return run_as_script(args.dry_run or dry_run_param())
 
 
 if __name__ == "__main__":

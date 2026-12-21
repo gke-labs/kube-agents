@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import types
+import typing
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -4348,9 +4349,10 @@ class SilenceMarkerTests(unittest.TestCase):
 
         environ = {"CREDENTIAL_PROXY_TASK_TOKEN_FILE": "/run/token"} if env is None else env
         out, err = io.StringIO(), io.StringIO()
+        # A script run keeps its state through helper_state, faked here.
         with mock.patch.dict(os.environ, environ, clear=False), mock.patch.object(
             watch, "tick", side_effect=tick
-        ), redirect_stdout(out), redirect_stderr(err):
+        ), mock.patch.dict(sys.modules, {"helper_state": FakeHelperState().module}), redirect_stdout(out), redirect_stderr(err):
             for name in ("CREDENTIAL_PROXY_TASK_TOKEN_FILE", "KA_PARAM_DRY_RUN"):
                 if name not in environ:
                     os.environ.pop(name, None)
@@ -4371,10 +4373,9 @@ class SilenceMarkerTests(unittest.TestCase):
         self.assertEqual("one\ntwo\n", self.run_main(says)[0])
 
     def test_a_failed_tick_still_prints_its_failure_line(self) -> None:
-        with mock.patch.object(watch, "record_tick_failure", return_value=["it failed"]), mock.patch.object(
-            watch, "watch_home", return_value=Path("/nonexistent")
-        ):
-            self.assertEqual("it failed\n", self.run_main(RuntimeError("boom"))[0])
+        out = self.run_main(RuntimeError("boom"))[0]
+        self.assertIn("didn't run today", out)
+        self.assertNotIn("[SILENT]", out)
 
     def test_the_rosters_quiet_tick_prints_nothing(self) -> None:
         for token in (None, "", "  "):
@@ -4940,6 +4941,326 @@ class ChildPartTests(unittest.TestCase):
         for width, want in ((4, 4), (16, 16), (17, 10), (0, 10), (True, 10), ("8", 10), (None, 10)):
             with self.subTest(width=width):
                 self.assertEqual(want, watch.round_width(delegate_targets([C1], width=width)))
+
+
+class FakeTransition(typing.NamedTuple):
+    new_failure: bool
+    standing: bool
+    recovered: bool
+    previous: dict | None
+    failure: dict | None
+
+
+class FakeHelperState:
+    """helper_state with its store faked in memory: the newest record is what
+    the next load returns, a failed save carries the loaded state unchanged,
+    and a failure stands while its stage and class repeat."""
+
+    def __init__(self, record: tuple[str, dict] | None = None, *, load_error=None, save_error=None) -> None:
+        self.record = record
+        self.load_error = load_error
+        self.save_error = save_error
+        self.saves: list[tuple[str, object, object]] = []
+        self.streams: list[str] = []
+        self.module = types.ModuleType("helper_state")
+
+        class RunAlreadySaved(Exception):
+            pass
+
+        self.module.RunAlreadySaved = RunAlreadySaved
+        self.module.stream_name = lambda base: base
+        self.module.load = self.load
+        self.module.classify = self.classify
+        self.module.save_ok = self.save_ok
+        self.module.save_failed = self.save_failed
+
+    def load(self, stream):
+        self.streams.append(stream)
+        if self.load_error is not None:
+            raise self.load_error
+        return self.record
+
+    def classify(self, loaded, failure):
+        previous = loaded[1].get("failure") if loaded is not None else None
+        if failure is None:
+            return FakeTransition(False, False, previous is not None, previous, None)
+        stored = {**failure, "fingerprint": f"{failure['stage']}/{failure['error_class']}"}
+        standing = previous is not None and previous.get("fingerprint") == stored["fingerprint"]
+        return FakeTransition(not standing, standing, False, previous, stored)
+
+    def save_ok(self, stream, state, summary):
+        if self.save_error is not None:
+            raise self.save_error
+        # What the store keeps is JSON: a state that isn't fails here.
+        state = json.loads(json.dumps(state))
+        self.saves.append(("ok", state, summary))
+        self.record = (f"run-{len(self.saves)}", {"run_id": f"run-{len(self.saves)}", "v": 1, "state": state, "failure": None})
+
+    def save_failed(self, stream, loaded, failure):
+        if self.save_error is not None:
+            raise self.save_error
+        state = loaded[1].get("state") if loaded is not None else None
+        self.saves.append(("failed", state, failure))
+        self.record = (f"run-{len(self.saves)}", {"run_id": f"run-{len(self.saves)}", "v": 1, "state": state, "failure": failure})
+
+    def state(self) -> dict:
+        return self.record[1]["state"]
+
+
+class ScriptRunStateTests(unittest.TestCase):
+    """A script run's ledger lives in helper_state's run record: loaded,
+    unpacked into a scratch home, saved back as a good or a failed run."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(
+            os.environ,
+            {
+                watch.HOME_ENV: self.tmp.name,
+                watch.SCRIPT_MODE_ENV: "/run/token",
+                "PLATFORM_AGENT_HOME": str(Path(self.tmp.name) / "agent"),
+                watch.CLUSTERS_ENV: "",
+                watch.PROJECTS_ENV: "",
+                watch.NATS_URL_ENV: "",
+                watch.DRY_RUN_PARAM_ENV: "",
+            },
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(watch.WATCH_HOME_ENV, None)
+        for name in (watch.REFRESH_DAYS_ENV, watch.MIN_SEVERITY_ENV, watch.MIN_DRIFT_ENV,
+                     watch.MIN_MAX_DOMAIN_SHARE_ENV, watch.MIN_EXCESS_OVER_FLOOR_ENV):
+            os.environ.pop(name, None)
+            os.environ.pop(watch.PARAM_ENV_PREFIX + name.removeprefix(watch.WATCH_ENV_PREFIX), None)
+        self.store = FakeHelperState()
+
+    def run_main(self, fake: FakeDelegate, *, dry: bool = False) -> tuple[str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(sys.modules, {"delegate_client": fake.module, "helper_state": self.store.module}), \
+                mock.patch.object(watch.sandbox_exec, "run", side_effect=AssertionError("the parent runs no leeway")), \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(0, watch.main(["--dry-run"] if dry else []))
+        self.assertIsNone(os.environ.get(watch.WATCH_HOME_ENV))
+        return out.getvalue(), err.getvalue()
+
+    def ok_fleet(self, findings: bool = True) -> FakeDelegate:
+        return FakeDelegate(
+            delegate_targets([C1, C2]),
+            {c: ("completed", child_ok(c, [make_topology_finding(name=c[-2:])] if findings else [])) for c in (C1, C2)},
+        )
+
+    def test_a_good_run_saves_its_ledger_and_the_next_run_loads_it(self) -> None:
+        out, _ = self.run_main(self.ok_fleet())
+        self.assertIn("2 pod placement problems", out)
+        kind, state, summary = self.store.saves[-1]
+        self.assertEqual("ok", kind)
+        self.assertEqual({"open_findings": 2}, summary)
+        ledger = state["ledger"]
+        self.assertEqual({C1, C2}, {f["cluster"] for f in ledger["findings"].values()})
+        self.assertEqual({C1, C2}, set(ledger[watch.DELEGATE_CURSOR_KEY]["checked"]))
+        self.assertEqual({C1, C2}, set(ledger[watch.CLUSTER_RUNS_KEY]))
+        self.assertIsNone(state["last_failure"])
+        self.assertEqual(["leeway-watch"], self.store.streams)
+        first_seen = {k: f["first_seen"] for k, f in ledger["findings"].items()}
+
+        out, _ = self.run_main(self.ok_fleet())
+        self.assertEqual("[SILENT]\n", out)
+        self.assertEqual(first_seen, {k: f["first_seen"] for k, f in self.store.state()["ledger"]["findings"].items()})
+
+    def test_a_run_whose_children_all_failed_is_a_good_run_that_advances_the_cursor(self) -> None:
+        self.run_main(self.ok_fleet())
+        failing = FakeDelegate(delegate_targets([C1, C2]), {C1: ("failed", ""), C2: ("failed", "")})
+        before = self.store.state()["ledger"][watch.DELEGATE_CURSOR_KEY]
+        out, _ = self.run_main(failing)
+        self.assertIn("Reading the clusters failed", out)
+        kind, state, _ = self.store.saves[-1]
+        self.assertEqual("ok", kind)
+        self.assertNotEqual(before, state["ledger"][watch.DELEGATE_CURSOR_KEY])
+        self.assertEqual(watch.FAILED_REASON_ERROR, state["last_failure"])
+        # Held, not retired, and the failure posts once while it stands.
+        self.assertEqual(2, len(state["ledger"]["findings"]))
+        out, _ = self.run_main(failing)
+        self.assertEqual("[SILENT]\n", out)
+        out, _ = self.run_main(self.ok_fleet())
+        self.assertIn(watch.RECOVERED_LINE, out)
+        self.assertIsNone(self.store.state()["last_failure"])
+
+    def test_a_run_that_never_reached_a_round_keeps_the_loaded_state(self) -> None:
+        self.run_main(self.ok_fleet())
+        loaded_state = self.store.state()
+        no_socket = FakeDelegate(real_delegate_client.NoDelegateSocket())
+        out, _ = self.run_main(no_socket)
+        self.assertIn("didn't run today", out)
+        kind, state, failure = self.store.saves[-1]
+        self.assertEqual(("failed", "delegate-unavailable", "DelegateUnavailable"), (kind, failure["stage"], failure["error_class"]))
+        self.assertEqual(loaded_state, state)
+        # A standing failure says nothing; the run after it says it recovered.
+        out, _ = self.run_main(no_socket)
+        self.assertEqual("[SILENT]\n", out)
+        self.assertEqual("failed", self.store.saves[-1][0])
+        out, _ = self.run_main(self.ok_fleet())
+        self.assertEqual(watch.RECOVERED_LINE, out.splitlines()[0])
+        self.assertEqual("ok", self.store.saves[-1][0])
+
+    def test_a_refused_first_round_and_no_advertised_children_are_failed_runs(self) -> None:
+        refused = FakeDelegate(delegate_targets([C1]))
+        refused.module.delegate = mock.Mock(side_effect=real_delegate_client.DelegateError("refused"))
+        for fake in (refused, FakeDelegate(delegate_targets([C1], advertised=False))):
+            with self.subTest(fake=fake):
+                self.run_main(fake)
+                self.assertEqual("failed", self.store.saves[-1][0])
+
+    def test_a_failure_detail_is_redacted_before_it_is_stored(self) -> None:
+        token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        self.run_main(FakeDelegate(RuntimeError(f"socket said Authorization: Bearer {token}")))
+        detail = self.store.saves[-1][2]["detail"]
+        self.assertNotIn(token, detail)
+        self.assertIn("[REDACTED]", detail)
+
+    def test_a_state_that_is_not_this_scripts_is_kept_as_a_failed_run(self) -> None:
+        self.store.record = ("run-0", {"run_id": "run-0", "v": 1, "state": {"ledger": []}, "failure": None})
+        out, _ = self.run_main(self.ok_fleet())
+        kind, state, failure = self.store.saves[-1]
+        self.assertEqual(("failed", "state", {"ledger": []}), (kind, failure["stage"], state))
+        self.assertIn("record of earlier runs", out)
+
+    def test_a_record_that_cannot_be_loaded_is_not_saved_over(self) -> None:
+        self.store.load_error = RuntimeError("store down")
+        out, _ = self.run_main(self.ok_fleet())
+        self.assertEqual([], self.store.saves)
+        self.assertIn("record of earlier runs", out)
+
+    def test_a_retried_run_posts_nothing_more(self) -> None:
+        self.store.save_error = self.store.module.RunAlreadySaved("saved before")
+        self.assertEqual(("[SILENT]\n"), self.run_main(self.ok_fleet())[0])
+        self.assertEqual(("[SILENT]\n"), self.run_main(FakeDelegate(real_delegate_client.NoDelegateSocket()))[0])
+
+    def test_a_run_that_cannot_save_posts_only_that(self) -> None:
+        self.store.save_error = RuntimeError("store down")
+        out, _ = self.run_main(self.ok_fleet())
+        self.assertIn("It couldn't save its report", out)
+        self.assertNotIn("pod placement", out)
+
+    def test_a_dry_run_saves_nothing(self) -> None:
+        out, err = self.run_main(self.ok_fleet(), dry=True)
+        self.assertEqual("[SILENT]\n", out)
+        self.assertIn("pod placement problems", err)
+        self.assertEqual([], self.store.saves)
+        out, err = self.run_main(FakeDelegate(real_delegate_client.NoDelegateSocket()), dry=True)
+        self.assertEqual(("[SILENT]\n", []), (out, self.store.saves))
+
+    def test_a_full_lap_with_no_clean_read_posts_the_outage_line_once(self) -> None:
+        clusters = [f"p1/us-central1/c{i}" for i in range(4)]
+        error = {c: ("completed", watch.part_to_child_text({"clusters": [{"cluster": c, "status": "error", "error": "forbidden"}]}, c)) for c in clusters}
+        outage = watch.OUTAGE_LINE.format(count=4)
+
+        def run(children) -> str:
+            return self.run_main(FakeDelegate(delegate_targets(clusters, width=2), children))[0]
+
+        # c0 and c1, then c2 and c3: every cluster asked, none read clean
+        # (an error row is no clean read).
+        self.assertNotIn(outage, run(error))
+        self.assertIn(outage, run(error))
+        self.assertNotIn(outage, run(error))
+        self.assertTrue(self.store.state()["ledger"][watch.OUTAGE_KEY]["announced"])
+        # A clean read resets it, and a later full lap trips it again.
+        some_clean = {**error, **{c: ("completed", child_ok(c)) for c in clusters[:1] + clusters[2:3]}}
+        self.assertNotIn(outage, run(some_clean))
+        self.assertFalse(self.store.state()["ledger"][watch.OUTAGE_KEY]["announced"])
+        self.assertNotIn(outage, run(error))
+        self.assertIn(outage, run(error))
+
+    def test_children_that_never_ran_count_toward_the_lap(self) -> None:
+        clusters = [f"p1/us-central1/c{i}" for i in range(2)]
+        out, _ = self.run_main(FakeDelegate(delegate_targets(clusters), {c: ("refused", "") for c in clusters}))
+        self.assertIn(watch.OUTAGE_LINE.format(count=2), out)
+        self.assertEqual("ok", self.store.saves[-1][0])
+
+
+class StateBoundsTests(unittest.TestCase):
+    """The run state is held to the ledger's own caps and the record's budget."""
+
+    # The longest names GKE allows: a 30-character project, a zone, a
+    # 40-character cluster; Kubernetes names at their 63 and 253 limits.
+    PROJECT = "p" * 30
+    LOCATION = "northamerica-northeast1-a"
+
+    def cluster(self, i: int) -> str:
+        return f"{self.PROJECT}/{self.LOCATION}/{f'c{i:05d}'.ljust(40, 'x')}"
+
+    def finding(self, i: int) -> tuple[str, dict]:
+        cluster = self.cluster(i % 64)
+        name = (f"w{i:05d}").ljust(253, "n")
+        namespace = (f"ns{i % 7}").ljust(63, "s")
+        key = f"{cluster}/{namespace}/Deployment/{name}/topology.kubernetes.io/zone/leeway.placement_drift"
+        return key, {
+            "cluster": cluster, "kind": "leeway.placement_drift", "namespace": namespace,
+            "subject_kind": "Deployment", "subject_name": name, "topology_key": "topology.kubernetes.io/zone",
+            "tier": "B", "severity": "warning", "suspected_cause": "constraint_ignored", "observed_skew": 12,
+            "max_domain_share": 0.9375, "excess_over_floor": 11,
+            "first_seen": "2026-10-19T08:30:00Z", "last_report_at": "2026-10-19T08:30:00Z",
+        }
+
+    def full_ledger(self, scale: int = 1) -> dict:
+        stamp = "2026-10-19T08:30:00Z"
+        clusters = [self.cluster(i) for i in range(watch.STAMPS_MAX * scale)]
+        return {
+            "schema_version": 1,
+            "last_tick": stamp,
+            "findings": dict(self.finding(i) for i in range(watch.FINDINGS_MAX * scale)),
+            "project_runs": {f"{self.PROJECT[:-5]}{i:05d}": stamp for i in range(watch.STAMPS_MAX * scale)},
+            "cluster_runs": dict.fromkeys(clusters, stamp),
+            "scan_errors": {f"{self.PROJECT[:-5]}{i:05d}": "x" * 1000 for i in range(watch.SCAN_ERRORS_MAX * scale)},
+            "announced": {"failed_targets": {
+                f"{self.PROJECT[:-5]}{i:05d}": [self.cluster(j) for j in range(watch.EPISODE_CLUSTERS_MAX * scale)]
+                for i in range(watch.EPISODES_MAX * scale)
+            }},
+            watch.DELEGATE_CURSOR_KEY: {"v": 1, "checked": dict.fromkeys(clusters, 1.7e9 + 0.123456),
+                                        "seen": dict.fromkeys(clusters, 1.7e9 + 0.123456)},
+            watch.OUTAGE_KEY: {"since": 1.7e9, "announced": False},
+        }
+
+    def test_a_ledger_at_the_caps_fits_the_budget_untouched(self) -> None:
+        state, lines = watch.bound_state(self.full_ledger(), watch.FAILED_REASON_ERROR)
+        self.assertEqual([], lines)
+        self.assertEqual(watch.FINDINGS_MAX, len(state["ledger"]["findings"]))
+        self.assertLess(watch.state_size(state), watch.STATE_BUDGET_BYTES)
+
+    def test_past_the_caps_it_drops_to_them_and_says_so(self) -> None:
+        state, lines = watch.bound_state(self.full_ledger(scale=2), "")
+        ledger = state["ledger"]
+        self.assertEqual(watch.FINDINGS_MAX, len(ledger["findings"]))
+        self.assertEqual(watch.EPISODES_MAX, len(ledger["announced"]["failed_targets"]))
+        episode = next(iter(ledger["announced"]["failed_targets"].values()))
+        self.assertIn(watch.WHOLE_TARGET_MARKER, episode)
+        self.assertEqual(watch.EPISODE_CLUSTERS_MAX + 1, len(episode))
+        for stamps in (ledger["cluster_runs"], ledger["project_runs"], ledger[watch.DELEGATE_CURSOR_KEY]["seen"]):
+            self.assertEqual(watch.STAMPS_MAX, len(stamps))
+        self.assertEqual(watch.SCAN_ERRORS_MAX, len(ledger["scan_errors"]))
+        self.assertLess(watch.state_size(state), watch.STATE_BUDGET_BYTES)
+        self.assertEqual(1, len(lines))
+        self.assertIn(f"{watch.FINDINGS_MAX} open findings", lines[0])
+
+    def test_the_most_severe_and_newest_findings_are_kept(self) -> None:
+        ledger = {"findings": dict(self.finding(i) for i in range(watch.FINDINGS_MAX + 2))}
+        critical = next(iter(ledger["findings"]))
+        ledger["findings"][critical] = {**ledger["findings"][critical], "severity": "critical"}
+        state, _ = watch.bound_state(ledger, "")
+        self.assertIn(critical, state["ledger"]["findings"])
+
+    def test_a_ledger_that_still_does_not_fit_sheds_findings_until_it_does(self) -> None:
+        with mock.patch.object(watch, "STATE_BUDGET_BYTES", 100_000):
+            state, lines = watch.bound_state({"findings": dict(self.finding(i) for i in range(watch.FINDINGS_MAX))}, "")
+            self.assertLess(watch.state_size(state), 100_000)
+        self.assertTrue(state["ledger"]["findings"])
+        self.assertIn("open findings", lines[0])
+
+    def test_the_newest_stamps_are_kept(self) -> None:
+        stamps = {f"c{i}": watch.iso(T0 + timedelta(minutes=i)) for i in range(watch.STAMPS_MAX + 5)}
+        state, _ = watch.bound_state({"findings": {}, "cluster_runs": stamps}, "")
+        self.assertNotIn("c0", state["ledger"]["cluster_runs"])
+        self.assertIn(f"c{watch.STAMPS_MAX + 4}", state["ledger"]["cluster_runs"])
 
 
 if __name__ == "__main__":
