@@ -77,6 +77,7 @@ from typing import Any
 
 from kube_agents_bench.forges import (
     FORGE_ENV_VAR,
+    FORGE_GITEA,
     FORGE_GITHUB,
     FORGE_GITLAB,
     FORGES,
@@ -86,6 +87,7 @@ from kube_agents_bench.forges import (
     GITLAB_HOST_ENV_VAR,
     UnknownForge,
     forge_name,
+    gitea_api_root,
     github_api_root,
     gitlab_agent_login,
     gitlab_host,
@@ -790,6 +792,8 @@ def client_for(
     a GitHub one on ``BENCH_GITHUB_API_ROOT`` when set."""
     if forge == FORGE_GITLAB:
         return GitLabClient(token, transport, timeout, gitlab_host(environ), agent_login=gitlab_agent_login(environ))
+    if forge == FORGE_GITEA:
+        return GitHubClient(token, transport, timeout, gitea_api_root(environ))
     return GitHubClient(token, transport, timeout, github_api_root(environ))
 
 def proposal_numbers_named(

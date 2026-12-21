@@ -55,10 +55,14 @@ __all__ = [
     "FORGES",
     "FORGE_CA_FILE_ENV_VAR",
     "FORGE_ENV_VAR",
+    "FORGE_GITEA",
     "FORGE_GITHUB",
     "FORGE_GITLAB",
     "FORGE_SAFEGUARD_MARKER",
     "FORGE_UNAVAILABLE_MARKER",
+    "GITEA_API_ROOT_ENV_VAR",
+    "GITEA_HOST_ENV_VAR",
+    "GITEA_TOKEN_ENV_VARS",
     "GITHUB_API_ROOT",
     "GITHUB_API_ROOT_ENV_VAR",
     "GITHUB_DEFAULT_HOST",
@@ -73,6 +77,8 @@ __all__ = [
     "file_token",
     "forge_name",
     "forge_ssl_context",
+    "gitea_api_root",
+    "gitea_host",
     "github_api_root",
     "github_host",
     "gitlab_agent_login",
@@ -92,7 +98,8 @@ __all__ = [
 FORGE_ENV_VAR = "BENCH_FORGE"
 FORGE_GITHUB = "github"
 FORGE_GITLAB = "gitlab"
-FORGES = (FORGE_GITHUB, FORGE_GITLAB)
+FORGE_GITEA = "gitea"
+FORGES = (FORGE_GITHUB, FORGE_GITLAB, FORGE_GITEA)
 #: What a check's reason starts with when it could not be evaluated and every
 #: forge read behind the error that failed did so in a way that says nothing
 #: about the run: a 5xx after the retries, a transport failure, or, on GitHub with the
@@ -161,6 +168,16 @@ GITHUB_TOKEN_ENV_VARS = ("BENCH_GITHUB_TOKEN", "GITHUB_TOKEN")
 #: while the unit runs, which an environment variable read at startup cannot.
 GITHUB_TOKEN_FILE_ENV_VAR = "BENCH_GITHUB_TOKEN_FILE"
 GITLAB_TOKEN_ENV_VARS = ("BENCH_GITLAB_TOKEN",)
+#: The Gitea instance's web host (with optional port, e.g.
+#: ``gitea.kubeagents-system.svc.cluster.local:3000``), API root (optional;
+#: defaults to ``http(s)://<host>/api/v1``), and grading access token.
+GITEA_HOST_ENV_VAR = "BENCH_GITEA_HOST"
+GITEA_API_ROOT_ENV_VAR = "BENCH_GITEA_API_ROOT"
+GITEA_TOKEN_ENV_VARS = ("BENCH_GITEA_TOKEN",)
+GITEA_API_PATH_SUFFIX = "/api/v1"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+_IN_CLUSTER_HOST_SUFFIXES = (".svc", ".svc.cluster.local")
+_MAX_PORT = 65535
 
 # One path segment of a GitLab project path: a group, a subgroup or the
 # project, which may start with `_` or `.`.
@@ -201,6 +218,9 @@ def forge_name(environ: Mapping[str, str] | None = None) -> str:
     # error, rather than at whichever later read first builds a URL.
     if name == FORGE_GITLAB:
         gitlab_host(environ)
+    elif name == FORGE_GITEA:
+        gitea_host(environ)
+        gitea_api_root(environ)
     else:
         github_host(environ)
         github_api_root(environ)
@@ -210,7 +230,11 @@ def forge_name(environ: Mapping[str, str] | None = None) -> str:
 
 def token_env_vars(forge: str) -> tuple[str, ...]:
     """The environment variables the grading credential is read from, first set wins."""
-    return GITLAB_TOKEN_ENV_VARS if forge == FORGE_GITLAB else GITHUB_TOKEN_ENV_VARS
+    if forge == FORGE_GITLAB:
+        return GITLAB_TOKEN_ENV_VARS
+    if forge == FORGE_GITEA:
+        return GITEA_TOKEN_ENV_VARS
+    return GITHUB_TOKEN_ENV_VARS
 
 
 def read_token(forge: str, environ: Mapping[str, str] | None = None) -> str | None:
@@ -233,7 +257,7 @@ def read_token(forge: str, environ: Mapping[str, str] | None = None) -> str | No
 def file_token(forge: str, env: Mapping[str, str]) -> str | None:
     """GITHUB_TOKEN_FILE_ENV_VAR's token when it names a file holding one."""
     token_file = env.get(GITHUB_TOKEN_FILE_ENV_VAR)
-    if forge == FORGE_GITLAB or not token_file:
+    if forge != FORGE_GITHUB or not token_file:
         return None
     try:
         # Checked before the open: opening a FIFO blocks until it has a writer.
@@ -265,7 +289,7 @@ def missing_token_hint(forge: str, environ: Mapping[str, str] | None = None) -> 
     env = _env(environ)
     hint = f"set one of {', '.join(token_env_vars(forge))}"
     token_file = env.get(GITHUB_TOKEN_FILE_ENV_VAR)
-    if forge != FORGE_GITLAB and token_file:
+    if forge == FORGE_GITHUB and token_file:
         hint += (
             f" ({GITHUB_TOKEN_FILE_ENV_VAR} names {token_file}, which was refused: "
             "not a regular file, unreadable, empty, or not one line of printable ASCII)"
@@ -306,6 +330,68 @@ def github_host(environ: Mapping[str, str] | None = None) -> str:
 _API_ROOT_RE = re.compile(
     r"^https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d{1,5})?(?:/[A-Za-z0-9._~%-]+)*\Z"
 )
+_GITEA_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::\d{1,5})?\Z"
+)
+_GITEA_API_ROOT_RE = re.compile(
+    r"^https?://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d{1,5})?(?:/[A-Za-z0-9._~%-]+)*\Z"
+)
+
+
+def _is_local_or_in_cluster_host(hostname: str) -> bool:
+    host = hostname.lower()
+    return host in _LOOPBACK_HOSTS or host.endswith(_IN_CLUSTER_HOST_SUFFIXES)
+
+
+def gitea_host(environ: Mapping[str, str] | None = None) -> str:
+    """The Gitea instance's web host (``host`` or ``host:port``), lower-cased.
+    Refused as :class:`UnknownForge` when unset or malformed."""
+    host = (_env(environ).get(GITEA_HOST_ENV_VAR) or "").strip().lower()
+    valid = bool(_GITEA_HOST_RE.match(host))
+    if valid and ":" in host:
+        port_text = host.rsplit(":", 1)[1]
+        port = int(port_text)
+        valid = 1 <= port <= _MAX_PORT
+    if not valid:
+        raise UnknownForge(
+            f"{GITEA_HOST_ENV_VAR}={host!r} must be a hostname with optional port "
+            "(e.g. gitea.kubeagents-system.svc.cluster.local:3000); this check could "
+            "not be evaluated"
+        )
+    return host
+
+
+def gitea_api_root(environ: Mapping[str, str] | None = None) -> str:
+    """The Gitea REST API root: ``BENCH_GITEA_API_ROOT`` without a trailing slash,
+    else ``http(s)://<BENCH_GITEA_HOST>/api/v1``. Plain ``http://`` is permitted
+    only for loopback (``127.0.0.1``, ``localhost``) and in-cluster Service DNS
+    names (``*.svc``, ``*.svc.cluster.local``)."""
+    raw = (_env(environ).get(GITEA_API_ROOT_ENV_VAR) or "").strip()
+    if not raw:
+        host = gitea_host(environ)
+        hostname = host.split(":", 1)[0]
+        scheme = "http" if _is_local_or_in_cluster_host(hostname) else "https"
+        return f"{scheme}://{host}{GITEA_API_PATH_SUFFIX}"
+    root = raw.rstrip("/")
+    valid = bool(_GITEA_API_ROOT_RE.match(root))
+    if valid:
+        parsed = urllib.parse.urlsplit(root)
+        try:
+            port = parsed.port
+        except ValueError:
+            valid = False
+        else:
+            if port is not None and not (1 <= port <= _MAX_PORT):
+                valid = False
+            if parsed.scheme == "http" and not _is_local_or_in_cluster_host(parsed.hostname or ""):
+                valid = False
+    if not valid:
+        raise UnknownForge(
+            f"{GITEA_API_ROOT_ENV_VAR}={raw!r} must be an https URL (or http URL on "
+            "loopback / *.svc.cluster.local) with no query or fragment "
+            "(e.g. http://127.0.0.1:13000/api/v1); this check could not be evaluated"
+        )
+    return root
 
 
 def github_api_root(environ: Mapping[str, str] | None = None) -> str:
@@ -382,7 +468,11 @@ def is_gitlab_token_bot(user: Mapping[str, object]) -> bool:
 
 def web_host(forge: str, environ: Mapping[str, str] | None = None) -> str:
     """The host a reply's URLs must be on: how a reason names the forge."""
-    return gitlab_host(environ) if forge == FORGE_GITLAB else github_host(environ)
+    if forge == FORGE_GITLAB:
+        return gitlab_host(environ)
+    if forge == FORGE_GITEA:
+        return gitea_host(environ)
+    return github_host(environ)
 
 
 def gitlab_api_root(environ: Mapping[str, str] | None = None) -> str:
@@ -398,6 +488,13 @@ def gitlab_project_path(repo: str) -> str:
 def _gitlab_url_re(host: str, kinds: str) -> re.Pattern[str]:
     return re.compile(
         rf"https://{re.escape(host)}/({_SEGMENT}(?:/{_SEGMENT})+)/-/(?:{kinds})/(\d+)",
+        re.IGNORECASE,
+    )
+
+
+def _gitea_url_re(host: str, kind: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"https?://{re.escape(host)}/({_GITHUB_SEGMENT}/{_GITHUB_SEGMENT})/{kind}/(\d+)",
         re.IGNORECASE,
     )
 
@@ -421,6 +518,8 @@ def issue_refs(
     not to the instance, fails the check."""
     if forge == FORGE_GITLAB:
         return _refs(_gitlab_url_re(gitlab_host(environ), "issues|work_items"), text)
+    if forge == FORGE_GITEA:
+        return _refs(_gitea_url_re(gitea_host(environ), "issues"), text)
     return _refs(_github_url_re(github_host(environ), "issues"), text)
 
 
@@ -432,4 +531,6 @@ def proposal_refs(
     ``BENCH_GITHUB_HOST`` for GitHub as :func:`issue_refs` reads it."""
     if forge == FORGE_GITLAB:
         return _refs(_gitlab_url_re(gitlab_host(environ), "merge_requests"), text)
+    if forge == FORGE_GITEA:
+        return _refs(_gitea_url_re(gitea_host(environ), "pulls"), text)
     return _refs(_github_url_re(github_host(environ), "pull"), text)

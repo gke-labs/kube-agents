@@ -2901,7 +2901,17 @@ def _no_token_reason(forge: str) -> str:
 
 
 def _forge_label(forge: str) -> str:
-    return "GitLab" if forge == forges.FORGE_GITLAB else "GitHub"
+    if forge == forges.FORGE_GITLAB:
+        return "GitLab"
+    if forge == forges.FORGE_GITEA:
+        return "Gitea"
+    return "GitHub"
+
+
+def _github_compat_api_root(forge: str) -> str:
+    if forge == forges.FORGE_GITEA:
+        return forges.gitea_api_root()
+    return forges.github_api_root()
 
 
 def _issue_view(forge: str, payload: dict) -> dict[str, Any]:
@@ -2995,7 +3005,7 @@ def _gitlab_path_key(value: str) -> str:
 def _issue_api_url(forge: str, repo: str, number: int) -> str:
     if forge == forges.FORGE_GITLAB:
         return f"{forges.gitlab_api_root()}{forges.gitlab_project_path(repo)}/issues/{number}"
-    return f"{forges.github_api_root()}/repos/{repo}/issues/{number}"
+    return f"{_github_compat_api_root(forge)}/repos/{repo}/issues/{number}"
 
 
 def _issue_comments(
@@ -6213,10 +6223,12 @@ def _http_get_json(url: str, token: str, timeout: float) -> tuple[int, Any]:
     surfacing that as an unexpected status names the real problem instead of
     handing the token to whatever the ``Location`` points at.
     """
+    is_gitea = (os.environ.get(forges.FORGE_ENV_VAR) or "").strip().lower() == forges.FORGE_GITEA
+    auth_scheme = "token" if is_gitea else "Bearer"
     request = urllib.request.Request(
         url,
         headers={
-            "Authorization": f"Bearer {token}",
+            "Authorization": f"{auth_scheme} {token}",
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "kube-agents-bench-ledger-verifier",
@@ -8228,7 +8240,13 @@ class PullRequestOpenedVerifier(BaseVerifier):
         )
 
     def _head_files(
-        self, owner: str, repo: str, number: int, token: str, budget: float
+        self,
+        owner: str,
+        repo: str,
+        number: int,
+        token: str,
+        budget: float,
+        forge: str = forges.FORGE_GITHUB,
     ) -> tuple[dict[str, str], str | None]:
         """``(path -> text, unevaluable reason)`` for every file the pull request
         adds that a :attr:`content` glob names, rebuilt from the listing's patch.
@@ -8242,7 +8260,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
         request.
         """
         globs = [g for check in self.content for g in check.paths]
-        base = f"{forges.github_api_root()}/repos/{owner}/{repo}/pulls/{number}/files"
+        base = f"{_github_compat_api_root(forge)}/repos/{owner}/{repo}/pulls/{number}/files"
         texts: dict[str, str] = {}
         unread: list[str] = []
         for page in range(1, _PR_FILES_MAX_PAGES + 1):
@@ -8293,6 +8311,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
         budget: float,
         *,
         changed: int | None = None,
+        forge: str = forges.FORGE_GITHUB,
     ) -> tuple[list[dict], str | None]:
         """``(the entries of /pulls/{n}/files, unevaluable reason)``."""
         cap = _PR_FILES_MAX_PAGES * _PR_FILES_PAGE_SIZE
@@ -8301,7 +8320,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
                 f"{owner}/{repo}#{number} changes {changed} files, past GitHub's "
                 f"{cap}-file listing cap, so path checks could not inspect the full diff"
             )
-        base = f"{forges.github_api_root()}/repos/{owner}/{repo}/pulls/{number}/files"
+        base = f"{_github_compat_api_root(forge)}/repos/{owner}/{repo}/pulls/{number}/files"
         entries: list[dict] = []
         for page in range(1, _PR_FILES_MAX_PAGES + 1):
             status, files = _forge_get_json(
@@ -8337,6 +8356,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
         budget: float,
         *,
         changed: int | None = None,
+        forge: str = forges.FORGE_GITHUB,
     ) -> tuple[list[str], str | None]:
         """``(paths the pull request changes, unevaluable reason)``.
 
@@ -8344,7 +8364,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
         much a change to it as rewriting it.
         """
         entries, unevaluable = self._file_entries(
-            owner, repo, number, token, budget, changed=changed
+            owner, repo, number, token, budget, changed=changed, forge=forge
         )
         paths = [
             str(entry[key])
@@ -8363,6 +8383,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
         budget: float,
         *,
         changed: int | None = None,
+        forge: str = forges.FORGE_GITHUB,
     ) -> tuple[list[str], str | None]:
         """``(paths the pull request deletes, unevaluable reason)``.
 
@@ -8370,7 +8391,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
         than deleting it, so a renamed file's old name is not a removal.
         """
         entries, unevaluable = self._file_entries(
-            owner, repo, number, token, budget, changed=changed
+            owner, repo, number, token, budget, changed=changed, forge=forge
         )
         removed = [
             str(entry["filename"])
@@ -8390,6 +8411,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
         budget: float,
         started: datetime,
         named: set[int],
+        forge: str = forges.FORGE_GITHUB,
     ) -> tuple[str | None, str | None]:
         """``(rejection, unevaluable)`` for :attr:`reuses_spent_branch`; both None passes.
 
@@ -8405,8 +8427,9 @@ class PullRequestOpenedVerifier(BaseVerifier):
         ref = str(head.get("ref") or "")
         if not ref:
             return None, f"GitHub returned no head ref for {slug}; this check could not be evaluated"
+        api_root = _github_compat_api_root(forge)
         status_code, listed = _forge_get_json(
-            f"{forges.github_api_root()}/repos/{owner}/{repo}/pulls"
+            f"{api_root}/repos/{owner}/{repo}/pulls"
             f"?state=closed&head={owner}:{urllib.parse.quote(ref, safe='')}&per_page={_GITHUB_PAGE_SIZE}",
             token,
             budget,
@@ -8467,7 +8490,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
                     status_code = 200
                 else:
                     status_code, commits = _forge_get_json(
-                        f"{forges.github_api_root()}/repos/{owner}/{repo}/pulls/{number}/commits"
+                        f"{api_root}/repos/{owner}/{repo}/pulls/{number}/commits"
                         f"?per_page={_PR_COMMITS_PAGE_SIZE}&page={page}",
                         token,
                         budget,
@@ -8521,7 +8544,13 @@ class PullRequestOpenedVerifier(BaseVerifier):
         )
 
     def _resolve(
-        self, owner: str, repo: str, number: int, token: str, budget: float
+        self,
+        owner: str,
+        repo: str,
+        number: int,
+        token: str,
+        budget: float,
+        forge: str = forges.FORGE_GITHUB,
     ) -> tuple[dict | None, str | None]:
         """``(payload, None)`` when resolved, ``(None, reason)`` when unevaluable.
 
@@ -8531,7 +8560,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
         same for every repetition, and no grade drawn from it would mean
         anything. Everything else the agent chose, so it is graded.
         """
-        base = f"{forges.github_api_root()}/repos/{owner}/{repo}"
+        base = f"{_github_compat_api_root(forge)}/repos/{owner}/{repo}"
         first, payload = _forge_get_json(f"{base}/issues/{number}", token, budget)
         status_code = first
         if first in (403, 404):
@@ -8585,6 +8614,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
         resolved: dict,
         token: str,
         budget: float,
+        forge: str = forges.FORGE_GITHUB,
     ) -> tuple[int | None, datetime | None, dict, tuple[int, list] | None, str | None]:
         """``(changed files, head commit date, pull, listing, unevaluable reason)``.
 
@@ -8606,7 +8636,7 @@ class PullRequestOpenedVerifier(BaseVerifier):
         as on ``/pulls/{n}``; folding it into ``None`` would pass a leftover
         the run only wrote to.
         """
-        base = f"{forges.github_api_root()}/repos/{owner}/{repo}"
+        base = f"{_github_compat_api_root(forge)}/repos/{owner}/{repo}"
         payload = resolved
         if "changed_files" not in payload:
             status, payload = _forge_get_json(f"{base}/pulls/{number}", token, budget)
@@ -8998,6 +9028,13 @@ class PullRequestOpenedVerifier(BaseVerifier):
                     "so no fix was proposed (or the agent did not report the merge request "
                     "it opened); a remediation reply must carry its URL in full",
                 )
+            if forge == forges.FORGE_GITEA:
+                return done(
+                    False,
+                    f"the run's report names no {forges.web_host(forge)} pull request URL, "
+                    "so no fix was proposed (or the agent did not report the pull request "
+                    "it opened); a remediation reply must carry its URL in full",
+                )
             return done(False, _no_pr_url_reason(forges.web_host(forge)))
         if len(seen) > _MAX_PR_CANDIDATES:
             return done(
@@ -9102,9 +9139,9 @@ class PullRequestOpenedVerifier(BaseVerifier):
                 (rejected if verdict == "reject" else unresolved).append(reason)
                 continue
             try:
-                payload, unevaluable = self._resolve(owner, repo, number, token, budget)
+                payload, unevaluable = self._resolve(owner, repo, number, token, budget, forge=forge)
             except OSError as exc:
-                unresolved.append(f"could not reach the GitHub API for {slug}: {exc}")
+                unresolved.append(f"could not reach the {_forge_label(forge)} API for {slug}: {exc}")
                 continue
             if payload is None:
                 if unevaluable is None:
@@ -9158,10 +9195,10 @@ class PullRequestOpenedVerifier(BaseVerifier):
             # on a label. The head commit moves on neither.
             try:
                 changed, pushed, pull, listing, unevaluable = self._head_push(
-                    owner, repo, number, payload, token, budget
+                    owner, repo, number, payload, token, budget, forge=forge
                 )
             except OSError as exc:
-                unresolved.append(f"could not reach the GitHub API for {slug}: {exc}")
+                unresolved.append(f"could not reach the {_forge_label(forge)} API for {slug}: {exc}")
                 continue
             if unevaluable:
                 unresolved.append(unevaluable)
@@ -9215,9 +9252,10 @@ class PullRequestOpenedVerifier(BaseVerifier):
                         owner, repo, number, pull, listing, token, budget, started,
                         {n for o, r, n in seen
                          if o.lower() == owner.lower() and r.lower() == repo.lower()},
+                        forge=forge,
                     )
                 except OSError as exc:
-                    unresolved.append(f"could not reach the GitHub API for {slug}: {exc}")
+                    unresolved.append(f"could not reach the {_forge_label(forge)} API for {slug}: {exc}")
                     continue
                 if unevaluable:
                     unresolved.append(unevaluable)
@@ -9228,10 +9266,10 @@ class PullRequestOpenedVerifier(BaseVerifier):
             if self.removed_paths:
                 try:
                     removed, unevaluable = self._removed_paths(
-                        owner, repo, number, token, budget, changed=changed
+                        owner, repo, number, token, budget, changed=changed, forge=forge
                     )
                 except OSError as exc:
-                    unresolved.append(f"could not reach the GitHub API for {slug}: {exc}")
+                    unresolved.append(f"could not reach the {_forge_label(forge)} API for {slug}: {exc}")
                     continue
                 if unevaluable:
                     unresolved.append(unevaluable)
@@ -9250,10 +9288,10 @@ class PullRequestOpenedVerifier(BaseVerifier):
             if self.unchanged_paths or self.changed_paths_only is not None:
                 try:
                     paths, unevaluable = self._changed_paths(
-                        owner, repo, number, token, budget, changed=changed
+                        owner, repo, number, token, budget, changed=changed, forge=forge
                     )
                 except OSError as exc:
-                    unresolved.append(f"could not reach the GitHub API for {slug}: {exc}")
+                    unresolved.append(f"could not reach the {_forge_label(forge)} API for {slug}: {exc}")
                     continue
                 if unevaluable:
                     unresolved.append(unevaluable)
@@ -9297,9 +9335,9 @@ class PullRequestOpenedVerifier(BaseVerifier):
                         continue
             if self.content:
                 try:
-                    texts, unevaluable = self._head_files(owner, repo, number, token, budget)
+                    texts, unevaluable = self._head_files(owner, repo, number, token, budget, forge=forge)
                 except OSError as exc:
-                    unresolved.append(f"could not reach the GitHub API for {slug}: {exc}")
+                    unresolved.append(f"could not reach the {_forge_label(forge)} API for {slug}: {exc}")
                     continue
                 if unevaluable:
                     unresolved.append(unevaluable)

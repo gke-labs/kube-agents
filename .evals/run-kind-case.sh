@@ -6,7 +6,21 @@ OUT_DIR="${EVAL_OUT_DIR:-/out}"
 CLUSTER="kube-agents-eval"
 CTX="kind-${CLUSTER}"
 NS="kubeagents-system"
+readonly GITEA_SERVICE="gitea"
+readonly GITEA_PORT="3000"
+readonly GITEA_LOCAL_PORT="13000"
+readonly GITEA_HOST="${GITEA_SERVICE}.${NS}.svc.cluster.local"
+readonly GITEA_ORG="eval"
+readonly GITEA_REPO="fleet-gitops"
+readonly GITEA_TOKEN_SECRET="gitea-forge-token"
+readonly GITEA_READY_ATTEMPTS=20
 mkdir -p "${OUT_DIR}/logs"
+
+GITEA_PF_PID=""
+cleanup() {
+  [ -n "${GITEA_PF_PID}" ] && kill "${GITEA_PF_PID}" 2>/dev/null || true
+}
+trap cleanup EXIT
 
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 export AGENT_CLUSTER_CONTEXT="${CTX}"
@@ -29,6 +43,26 @@ export JUDGE_PROVIDER="${JUDGE_PROVIDER:-gemini}"
 export JUDGE_MODEL="${JUDGE_MODEL_OVERRIDE:-${JUDGE_MODEL:-gemini-3.8-flash}}"
 export AGENT_API_KEY="${GEMINI_API_KEY}"
 export BENCH_TF_ROOT="./tf" PROJECT_ID="${GOOGLE_CLOUD_PROJECT:-kind}" CLUSTER_NAME="${CLUSTER}"
+
+if kubectl --context "${CTX}" -n "${NS}" get "svc/${GITEA_SERVICE}" >/dev/null 2>&1; then
+  kubectl --context "${CTX}" -n "${NS}" port-forward "svc/${GITEA_SERVICE}" "${GITEA_LOCAL_PORT}:${GITEA_PORT}" >/dev/null 2>&1 &
+  GITEA_PF_PID=$!
+  gitea_ready=0
+  for _ in $(seq 1 "${GITEA_READY_ATTEMPTS}"); do
+    if curl -fsS "http://127.0.0.1:${GITEA_LOCAL_PORT}/api/v1/version" >/dev/null 2>&1; then
+      gitea_ready=1; break
+    fi
+    sleep 1
+  done
+  [ "${gitea_ready}" = "1" ] || { echo "ERROR: Gitea port-forward did not become ready" >&2; exit 1; }
+
+  BENCH_GITEA_TOKEN="$(kubectl --context "${CTX}" -n "${NS}" get secret "${GITEA_TOKEN_SECRET}" -o 'go-template={{index .data "token" | base64decode}}')"
+  export BENCH_FORGE="gitea"
+  export BENCH_GITEA_HOST="${GITEA_HOST}:${GITEA_PORT}"
+  export BENCH_GITEA_API_ROOT="http://127.0.0.1:${GITEA_LOCAL_PORT}/api/v1"
+  export BENCH_GITEA_TOKEN
+  export BENCH_GITOPS_REPO="${GITEA_ORG}/${GITEA_REPO}"
+fi
 
 rm -rf bench/results
 BENCH_RC=0

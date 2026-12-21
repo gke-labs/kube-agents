@@ -46,10 +46,24 @@ class EvalsKindTest(unittest.TestCase):
         eval_sets = {es["name"]: es for es in manifest["evalSets"]}
         self.assertEqual(
             set(eval_sets),
-            {"kind-kube-agents", "kind-kube-agents-session", "kind-kube-agents-cap2", "kind-kube-agents-api"},
+            {
+                "kind-kube-agents",
+                "kind-kube-agents-session",
+                "kind-kube-agents-cap2",
+                "kind-kube-agents-api",
+                "kind-kube-agents-gitea",
+            },
         )
         self.assertGreater(len(eval_sets["kind-kube-agents"]["evals"]), 0)
         self.assertGreater(len(eval_sets["kind-kube-agents-session"]["evals"]), 0)
+        self.assertEqual(
+            eval_sets["kind-kube-agents-gitea"]["setupCommand"],
+            ["env", "EVAL_FORGE=gitea", "bash", ".evals/setup-kind.sh"],
+        )
+        self.assertIn(
+            "kube-agents/gitops-pdb-pr-gitea",
+            {entry["id"] for entry in eval_sets["kind-kube-agents-gitea"]["evals"]},
+        )
 
         seen_ids = set()
         for eval_set in eval_sets.values():

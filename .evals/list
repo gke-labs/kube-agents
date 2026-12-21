@@ -12,6 +12,7 @@ SANDBOX_IMAGE = "ubuntu:24.04"
 UNSUPPORTED_PLACEHOLDERS = ("{{AGENT_CLUSTER_", "{{PROJECT_ID}}")
 CAP2_TASK = "session-front-door-cap-busy-notice"
 API_TASK = "chat-question-typed-answer-fresh-session"
+GITEA_TASKS = ("gitops-pdb-pr-gitea",)
 SESSION_ROUTE_PREFIXES = ("chat-", "session-")
 SKIP_TASKS = {
     CAP2_TASK,
@@ -128,6 +129,15 @@ if pathlib.Path(f"bench/tasks/{CAP2_TASK}/task.yaml").exists():
     eval_sets.append(make_eval_set("kind-kube-agents-cap2", [make_eval(CAP2_TASK)], ["env", "EVAL_MAX_SESSIONS=2"]))
 if pathlib.Path(f"bench/tasks/{API_TASK}/task.yaml").exists():
     eval_sets.append(make_eval_set("kind-kube-agents-api", [make_eval(API_TASK, ["env", "AGENT_TRANSPORT=api"])]))
+gitea_tasks = [t for t in GITEA_TASKS if pathlib.Path(f"bench/tasks/{t}/task.yaml").exists()]
+if gitea_tasks:
+    eval_sets.append(
+        make_eval_set(
+            "kind-kube-agents-gitea",
+            [make_eval(t) for t in gitea_tasks],
+            ["env", "EVAL_FORGE=gitea"],
+        )
+    )
 
 manifest = {
     "prebuilds": {

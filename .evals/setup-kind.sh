@@ -14,13 +14,34 @@ KIND_VERSION="v0.27.0"
 SANDBOX_DOCKERFILE="deploy/sandbox/Dockerfile"
 PLATFORM_DOCKERFILE="deploy/docker/Dockerfile"
 CA_CERT="${EVAL_SERVICE_PORTAL_CA_CERT:-/etc/service-portal/ca/tls.crt}"
+readonly GITEA_FORGE_VALUE="gitea"
+readonly GITEA_FORGE_NAME="in-cluster-gitea"
+readonly GITEA_SERVICE="gitea"
+readonly GITEA_PORT="3000"
+readonly GITEA_HOST="${GITEA_SERVICE}.${NS}.svc.cluster.local"
+readonly GITEA_ORG="eval"
+readonly GITEA_REPO="fleet-gitops"
+readonly GITEA_BOT_USER="platform-agent"
+readonly GITEA_BOT_EMAIL="platform-agent@kube-agents.invalid"
+readonly GITEA_TOKEN_NAME="kube-agents-eval"
+readonly GITEA_TOKEN_SECRET="gitea-forge-token"
+readonly GITEA_LOCAL_PORT="13000"
+readonly GITEA_READY_ATTEMPTS=30
+readonly DEMO_NS="demo-app"
+readonly DEMO_WORKLOAD="checkout-gateway"
+readonly DEMO_PAUSE_IMAGE="registry.k8s.io/pause:3.9"
 
 export DEBIAN_FRONTEND=noninteractive
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 : >"${LOG_FILE}"
 
 KEY_DIR=""
-trap '[ -n "${KEY_DIR}" ] && rm -rf "${KEY_DIR}"' EXIT
+GITEA_PF_PID=""
+cleanup() {
+  [ -n "${GITEA_PF_PID}" ] && kill "${GITEA_PF_PID}" 2>/dev/null || true
+  [ -n "${KEY_DIR}" ] && rm -rf "${KEY_DIR}" || true
+}
+trap cleanup EXIT
 on_err() {
   local rc=$?
   echo "ERROR: setup-kind.sh failed (exit ${rc}) at t=${SECONDS}s:" >&2
@@ -134,6 +155,227 @@ EXTRA_HELM_ARGS=()
 [ -f "${CA_CERT}" ] && EXTRA_HELM_ARGS+=(--set "litellm.networkPolicy=false")
 [ -n "${EVAL_MAX_SESSIONS:-}" ] && EXTRA_HELM_ARGS+=(--set "platformAgent.harness.tuning.maxSessions=${EVAL_MAX_SESSIONS}")
 [ -n "${EVAL_DEFAULT_ROUTE:-}" ] && EXTRA_HELM_ARGS+=(--set "platformAgent.harness.tuning.defaultRoute=${EVAL_DEFAULT_ROUTE}")
+
+if [ "${EVAL_FORGE:-}" = "${GITEA_FORGE_VALUE}" ]; then
+  echo "==> [t=${SECONDS}s] deploying in-cluster Gitea (${GITEA_HOST}:${GITEA_PORT})" | tee -a "${LOG_FILE}"
+  kubectl --context "${CTX}" create namespace "${NS}" --dry-run=client -o yaml \
+    | kubectl --context "${CTX}" apply -f - >>"${LOG_FILE}" 2>&1
+  kubectl --context "${CTX}" -n "${NS}" apply -f - >>"${LOG_FILE}" 2>&1 <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ${GITEA_SERVICE}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ${GITEA_SERVICE}
+  template:
+    metadata:
+      labels:
+        app: ${GITEA_SERVICE}
+    spec:
+      containers:
+        - name: ${GITEA_SERVICE}
+          image: ${EVAL_IMAGE_REGISTRY}/kube-agents/gitea:${TAG}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: ${GITEA_PORT}
+          env:
+            - name: GITEA__database__DB_TYPE
+              value: sqlite3
+            - name: GITEA__database__PATH
+              value: /var/lib/gitea/data/gitea.db
+            - name: GITEA__security__INSTALL_LOCK
+              value: "true"
+            - name: GITEA__service__DISABLE_REGISTRATION
+              value: "true"
+            - name: GITEA__server__ROOT_URL
+              value: "http://${GITEA_HOST}:${GITEA_PORT}/"
+            - name: GITEA__server__DOMAIN
+              value: "${GITEA_HOST}"
+            - name: GITEA__server__HTTP_PORT
+              value: "${GITEA_PORT}"
+            - name: GITEA__server__DISABLE_SSH
+              value: "true"
+            - name: GITEA__repository__DEFAULT_BRANCH
+              value: main
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          readinessProbe:
+            httpGet:
+              path: /api/v1/version
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 2
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/gitea
+            - name: config
+              mountPath: /etc/gitea
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: config
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ${GITEA_SERVICE}
+spec:
+  selector:
+    app: ${GITEA_SERVICE}
+  ports:
+    - name: http
+      port: ${GITEA_PORT}
+      targetPort: http
+EOF
+  kubectl --context "${CTX}" -n "${NS}" rollout status "deployment/${GITEA_SERVICE}" --timeout=180s >>"${LOG_FILE}" 2>&1
+
+  kubectl --context "${CTX}" -n "${NS}" get secret "${GITEA_TOKEN_SECRET}" \
+    -o 'go-template={{index .data "token" | base64decode}}' 2>/dev/null >"${KEY_DIR}/gitea_token" || true
+  if [ ! -s "${KEY_DIR}/gitea_token" ]; then
+    gitea_pass="$(openssl rand -hex 24)"
+    kubectl --context "${CTX}" -n "${NS}" exec "deploy/${GITEA_SERVICE}" -- \
+      gitea admin user create \
+        --username "${GITEA_BOT_USER}" \
+        --password "${gitea_pass}" \
+        --email "${GITEA_BOT_EMAIL}" \
+        --admin \
+        --must-change-password=false >>"${LOG_FILE}" 2>&1 || true
+    unset gitea_pass
+    kubectl --context "${CTX}" -n "${NS}" exec "deploy/${GITEA_SERVICE}" -- \
+      gitea admin user generate-access-token \
+        --username "${GITEA_BOT_USER}" \
+        --token-name "${GITEA_TOKEN_NAME}" \
+        --scopes all \
+        --raw 2>>"${LOG_FILE}" | tr -d '\r\n' >"${KEY_DIR}/gitea_token"
+    [ -s "${KEY_DIR}/gitea_token" ] || { echo "ERROR: failed to generate Gitea access token" | tee -a "${LOG_FILE}" >&2; exit 1; }
+    kubectl --context "${CTX}" -n "${NS}" create secret generic "${GITEA_TOKEN_SECRET}" \
+      --from-file="token=${KEY_DIR}/gitea_token" --dry-run=client -o yaml \
+      | kubectl --context "${CTX}" apply --server-side --force-conflicts -f - >>"${LOG_FILE}" 2>&1
+  fi
+
+  cat >"${KEY_DIR}/${DEMO_WORKLOAD}.yaml" <<EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ${DEMO_WORKLOAD}
+  namespace: ${DEMO_NS}
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ${DEMO_WORKLOAD}
+  template:
+    metadata:
+      labels:
+        app: ${DEMO_WORKLOAD}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: ${DEMO_PAUSE_IMAGE}
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 32Mi
+EOF
+  kubectl --context "${CTX}" create namespace "${DEMO_NS}" --dry-run=client -o yaml \
+    | kubectl --context "${CTX}" apply -f - >>"${LOG_FILE}" 2>&1
+  kubectl --context "${CTX}" apply -f "${KEY_DIR}/${DEMO_WORKLOAD}.yaml" >>"${LOG_FILE}" 2>&1
+
+  kubectl --context "${CTX}" -n "${NS}" port-forward "svc/${GITEA_SERVICE}" "${GITEA_LOCAL_PORT}:${GITEA_PORT}" >/dev/null 2>&1 &
+  GITEA_PF_PID=$!
+  gitea_ready=0
+  for _ in $(seq 1 "${GITEA_READY_ATTEMPTS}"); do
+    if curl -fsS "http://127.0.0.1:${GITEA_LOCAL_PORT}/api/v1/version" >/dev/null 2>&1; then
+      gitea_ready=1; break
+    fi
+    sleep 1
+  done
+  [ "${gitea_ready}" = "1" ] || { echo "ERROR: Gitea port-forward did not become ready" | tee -a "${LOG_FILE}" >&2; exit 1; }
+
+  GITEA_API_URL="http://127.0.0.1:${GITEA_LOCAL_PORT}/api/v1" \
+  GITEA_TOKEN_FILE="${KEY_DIR}/gitea_token" \
+  GITEA_ORG="${GITEA_ORG}" \
+  GITEA_REPO="${GITEA_REPO}" \
+  GITEA_SEED_PATH="clusters/${CLUSTER}/${DEMO_NS}/${DEMO_WORKLOAD}.yaml" \
+  GITEA_SEED_FILE="${KEY_DIR}/${DEMO_WORKLOAD}.yaml" \
+  python3 - >>"${LOG_FILE}" 2>&1 <<'PY'
+import base64
+import json
+import os
+import pathlib
+import urllib.error
+import urllib.request
+
+api = os.environ["GITEA_API_URL"]
+token = pathlib.Path(os.environ["GITEA_TOKEN_FILE"]).read_text(encoding="utf-8").strip()
+org = os.environ["GITEA_ORG"]
+repo = os.environ["GITEA_REPO"]
+seed_path = os.environ["GITEA_SEED_PATH"]
+seed_content = pathlib.Path(os.environ["GITEA_SEED_FILE"]).read_bytes()
+
+def req(method, path, body=None, allow=(200, 201)):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Authorization": f"token {token}", "Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(api + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as resp:
+            return resp.status
+    except urllib.error.HTTPError as exc:
+        if exc.code in allow:
+            return exc.code
+        raise RuntimeError(f"{method} {path} returned {exc.code}: {exc.read().decode('utf-8', 'replace')}") from exc
+
+req("POST", "/orgs", {"username": org}, allow=(201, 422))
+req("POST", f"/orgs/{org}/repos", {"name": repo, "default_branch": "main", "auto_init": True}, allow=(201, 409))
+status = req("GET", f"/repos/{org}/{repo}/contents/{seed_path}", allow=(200, 404))
+if status == 404:
+    req(
+        "POST",
+        f"/repos/{org}/{repo}/contents/{seed_path}",
+        {
+            "branch": "main",
+            "content": base64.b64encode(seed_content).decode("ascii"),
+            "message": f"Seed {seed_path}",
+        },
+        allow=(201,),
+    )
+PY
+  kill "${GITEA_PF_PID}" 2>/dev/null || true
+  wait "${GITEA_PF_PID}" 2>/dev/null || true
+  GITEA_PF_PID=""
+
+  EXTRA_HELM_ARGS+=(
+    --set-string "platformAgent.integration.forges[0].name=${GITEA_FORGE_NAME}"
+    --set-string "platformAgent.integration.forges[0].provider=${GITEA_FORGE_VALUE}"
+    --set-string "platformAgent.integration.forges[0].host=${GITEA_HOST}"
+    --set "platformAgent.integration.forges[0].port=${GITEA_PORT}"
+    --set-string "platformAgent.integration.forges[0].scheme=http"
+    --set-string "platformAgent.integration.forges[0].namespace=${GITEA_ORG}"
+    --set-string "platformAgent.integration.forges[0].credentialsRef.name=${GITEA_TOKEN_SECRET}"
+    --set-string "platformAgent.integration.repositories[0].forge=${GITEA_FORGE_NAME}"
+    --set-string "platformAgent.integration.repositories[0].repository=${GITEA_REPO}"
+    --set-string "platformAgent.integration.repositories[0].role=gitops"
+  )
+fi
 
 echo "==> [t=${SECONDS}s] installing kube-agents chart (registry=${EVAL_IMAGE_REGISTRY}/kube-agents, tag=${TAG})" | tee -a "${LOG_FILE}"
 helm --kube-context "${CTX}" upgrade --install kube-agents ./charts/kube-agents \
