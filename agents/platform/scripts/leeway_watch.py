@@ -64,10 +64,19 @@ Which clusters. Target clusters are resolved on the agent pod:
    A run whose children's ends came back saves as a good run even when no
    child read anything; one that never reached a round saves as failed,
    keeping the state it loaded. A full lap of the cursor with no clean read
-   posts one line of its own (`count_outage`). The first run on a stream
-   with no record at all, the cutover from the roster's job, records its
-   open findings as reported and lists them once as already open, not as
-   new (`cutover_message`); every run after it posts as usual.
+   posts one line of its own (`count_outage`). The cutover from the
+   roster's job is one bounded lap (`advance_cutover`), started only by a
+   run on a stream with no record at all: in each run of it, the findings on
+   a cluster read clean for the first time in the lap are recorded as
+   reported and listed once as already open, not as new
+   (`cutover_message`); any other due finding posts as usual, a new one on
+   a cluster read earlier in the lap included. A run that reads nothing
+   clean neither counts nor labels. The lap's run cap is fixed at its first
+   run: cap_runs = ceil(listed clusters / round width) + 3. The lap ends at
+   the first of: every cluster listed that run has had its first clean
+   read; it has counted cap_runs runs; 14 days after it started. From then
+   on every finding posts as usual, so one on a cluster never read in the
+   lap posts as new.
 
 Where it runs. `leeway` is baked into `agent-sandbox` at `/usr/local/bin/leeway`
 and routes Kubernetes object reads through the sandbox's `kubectl`
@@ -696,15 +705,24 @@ RESOLVED_HEADLINE = "{count} {problems} {has} cleared"
 # their refresh window ends that reads their cluster: usually the daily run on
 # that date, later when that run starts early or the cluster is not read.
 DUE_FOLLOW_UP = "Ask me how to fix any of these. If they're still open, I'll post them again on or after {next_date}."
-# The first script run on an empty run record (the cutover from the roster's
-# job): the findings open then are listed once, as already open, rather than
-# each posted as new. Its items are the findings' labels, capped as the due
-# list is (MAX_CHAT_ITEMS).
+# The cutover from the roster's job: during the lap that starts on an empty
+# run record, the findings on a cluster's first clean read are listed once, as
+# already open, rather than each posted as new. Its items are the findings'
+# labels, capped as the due list is (MAX_CHAT_ITEMS). The follow-up's last
+# sentence is the due list's, left off when a due list follows in the post.
 CUTOVER_HEADLINE = "{count} {problems} on {where} (already open, not new)"
-CUTOVER_FOLLOW_UP = (
-    "These were open before this check started keeping its own record, so none is posted as new. "
-    + DUE_FOLLOW_UP
-)
+CUTOVER_NOTE = "These were open before this check started keeping its own record, so none is posted as new."
+CUTOVER_FOLLOW_UP = CUTOVER_NOTE + " " + DUE_FOLLOW_UP
+# The lap's ledger entry and its keys.
+CUTOVER_KEY = "cutover"
+CUTOVER_STARTED_KEY = "started"
+CUTOVER_RUNS_KEY = "runs"
+CUTOVER_CAP_RUNS_KEY = "cap_runs"
+CUTOVER_FIRST_READ_KEY = "first_read"
+# The lap's bounds past one turn of the cursor: three runs of slack for
+# clusters that failed their first turn, and two weeks whatever the schedule.
+CUTOVER_SLACK_RUNS = 3
+CUTOVER_MAX_DAYS = 14
 # Why a finding is in this message, in the order the headline lists them.
 REASON_LABELS: dict[str, str] = {
     REASON_NEW: "new",
@@ -1795,21 +1813,33 @@ def due_where(due_items: list[dict[str, Any]]) -> str:
     return DUE_WHERE_CLUSTERS.format(count=len(clusters), clusters=plural(CLUSTER_NOUN, len(clusters)))
 
 
-def cutover_message(due_items: list[dict[str, Any]], next_date: str) -> str:
-    """The cutover run's one post: every finding open then, by its label, as
-    already open rather than new (`_cutover`)."""
+def cutover_message(due_items: list[dict[str, Any]], next_date: str, *, follow_up: bool = True) -> str:
+    """The cutover list: findings on clusters read clean for the first time in
+    the lap, by their labels, as already open rather than new. Without
+    `follow_up` (a due list follows with its own) it ends on the note alone."""
     count = len(due_items)
     headline = CUTOVER_HEADLINE.format(count=count, problems=plural(PROBLEM_NOUN, count), where=due_where(due_items))
     items = [short_finding_label(item) for item in sorted(due_items, key=chat_item_order)]
-    return chat_message(headline, items, CUTOVER_FOLLOW_UP.format(next_date=next_date))
+    tail = CUTOVER_FOLLOW_UP.format(next_date=next_date) if follow_up else CUTOVER_NOTE
+    return chat_message(headline, items, tail)
 
 
 def report_message(due_items: list[dict[str, Any]], due_reasons: list[str], next_date: str) -> str:
-    """The post for this tick's due findings: the cutover list on a script
-    run's first run on an empty record, else `due_message`."""
-    if _cutover:
-        return cutover_message(due_items, next_date)
-    return due_message(due_items, due_reasons, next_date)
+    """The post for this tick's due findings. A new finding on a cluster read
+    clean for the first time in the cutover lap (`_cutover_clusters`) goes in
+    the cutover list; every other due finding, a new one on a cluster read
+    clean earlier in the lap included, goes in `due_message` after it."""
+    first = [
+        i for i, (item, reason) in enumerate(zip(due_items, due_reasons))
+        if reason == REASON_NEW and str(item.get(CLUSTER_FIELD) or "") in _cutover_clusters
+    ]
+    if not first:
+        return due_message(due_items, due_reasons, next_date)
+    rest = [i for i in range(len(due_items)) if i not in set(first)]
+    parts = [cutover_message([due_items[i] for i in first], next_date, follow_up=not rest)]
+    if rest:
+        parts.append(due_message([due_items[i] for i in rest], [due_reasons[i] for i in rest], next_date))
+    return CHAT_LINE_SEPARATOR.join(parts)
 
 
 def due_message(due_items: list[dict[str, Any]], due_reasons: list[str], next_date: str) -> str:
@@ -2854,10 +2884,12 @@ Cluster = tuple[str, str, str]
 _round_reached = False
 _tick_failure: Exception | None = None
 _outage_clusters: int | None = None
-# Whether this tick is a script run's first on an empty run record: its due
-# findings, all new to an empty ledger, post once as already open
-# (cutover_message). Set only by run_as_script, for its tick alone.
-_cutover = False
+# Whether this tick is a script run on an empty run record, which starts the
+# cutover lap (set only by run_as_script, for its tick alone), and the
+# clusters this run read clean for the first time in the lap, whose new
+# findings post as already open (report_message).
+_cutover_start = False
+_cutover_clusters: frozenset[str] = frozenset()
 
 
 class LedgerCursorStore:
@@ -3061,6 +3093,57 @@ def part_to_child_text(report: dict[str, Any], cluster: str) -> str:
     return text
 
 
+def advance_cutover(ledger: dict[str, Any], listed: list[str], clean: set[str], width: int, now: datetime) -> None:
+    """Keep the cutover lap in `ledger`, and set `_cutover_clusters` to the
+    clusters this run read clean for the first time in it.
+
+    The lap starts on an empty run record (`_cutover_start`), with its run cap
+    fixed then: ceil(listed / width) + CUTOVER_SLACK_RUNS, one turn of the
+    cursor and some slack. A run that read nothing clean neither counts nor
+    labels. The lap ends, and its entry is dropped, when every cluster listed
+    this run has had its first clean read, when it has counted cap_runs runs,
+    or CUTOVER_MAX_DAYS after it started (checked first, so a run past it
+    labels nothing). After it, a cluster never read in it is posted as usual:
+    when unsure, its findings post as new."""
+    global _cutover_clusters
+    _cutover_clusters = frozenset()
+    lap = ledger.get(CUTOVER_KEY)
+    if lap is None and _cutover_start:
+        lap = {
+            CUTOVER_STARTED_KEY: iso(now),
+            CUTOVER_RUNS_KEY: 0,
+            CUTOVER_CAP_RUNS_KEY: -(-len(listed) // max(1, width)) + CUTOVER_SLACK_RUNS,
+            CUTOVER_FIRST_READ_KEY: [],
+        }
+    if not isinstance(lap, dict):
+        ledger.pop(CUTOVER_KEY, None)
+        return
+    started = parse_iso(lap.get(CUTOVER_STARTED_KEY))
+    runs = lap.get(CUTOVER_RUNS_KEY)
+    cap = lap.get(CUTOVER_CAP_RUNS_KEY)
+    first_read = lap.get(CUTOVER_FIRST_READ_KEY)
+    if (
+        started is None
+        or now - started >= timedelta(days=CUTOVER_MAX_DAYS)
+        or not isinstance(runs, int)
+        or not isinstance(cap, int)
+        or not isinstance(first_read, list)
+    ):
+        # Over, or an entry this run can't read: normal rules from here.
+        ledger.pop(CUTOVER_KEY, None)
+        return
+    seen = {str(c) for c in first_read}
+    if clean:
+        new = frozenset(clean - seen)
+        _cutover_clusters = new
+        seen |= new
+        runs += 1
+    if (listed and set(listed) <= seen) or runs >= cap:
+        ledger.pop(CUTOVER_KEY, None)
+        return
+    ledger[CUTOVER_KEY] = {**lap, CUTOVER_RUNS_KEY: runs, CUTOVER_FIRST_READ_KEY: sorted(seen)}
+
+
 def count_outage(ledger: dict[str, Any], listed: list[Cluster], read_clean: bool, checks_from: float) -> None:
     """Keep the fleet-wide-outage counter in `ledger`: reset by any clean
     read, and tripped once, setting `_outage_clusters`, when every listed
@@ -3210,6 +3293,13 @@ def delegated_sweep(
     checks_from = time.time()
     delegate_client.record_checks(ends, store, stamp=CHILD_STAMPED_ENDS)
     count_outage(ledger, listing.clusters, any(r.get(STATUS_FIELD) == STATUS_OK for r in rows.values()), checks_from)
+    advance_cutover(
+        ledger,
+        [CLUSTER_KEY_SEPARATOR.join(c) for c in listing.clusters],
+        {k for k, r in rows.items() if r.get(STATUS_FIELD) == STATUS_OK},
+        round_width(targets),
+        now,
+    )
     not_checked = {CLUSTER_KEY_SEPARATOR.join(c) for c in delegate_client.unchecked(listing.clusters, ends)}
 
     by_project: dict[str, list[str]] = {}
@@ -3683,7 +3773,7 @@ def tick(*, dry_run: bool = False, now: datetime | None = None) -> int:
         if cluster_runs:
             updated_ledger[CLUSTER_RUNS_KEY] = cluster_runs
         if script_mode():
-            for kept in (DELEGATE_CURSOR_KEY, OUTAGE_KEY):
+            for kept in (DELEGATE_CURSOR_KEY, OUTAGE_KEY, CUTOVER_KEY):
                 if isinstance(ledger.get(kept), dict):
                     updated_ledger[kept] = ledger[kept]
         if scan_errors:
@@ -3817,6 +3907,15 @@ def bound_state(ledger: dict[str, Any], last_failure: str) -> tuple[dict[str, An
                 cursor[stamp_map], gone = _newest(cursor[stamp_map], STAMPS_MAX)
                 dropped["stamps"] += gone
         ledger[DELEGATE_CURSOR_KEY] = cursor
+    lap = ledger.get(CUTOVER_KEY)
+    if isinstance(lap, dict) and isinstance(lap.get(CUTOVER_FIRST_READ_KEY), list):
+        first_read = lap[CUTOVER_FIRST_READ_KEY]
+        if len(first_read) > STAMPS_MAX:
+            # A cluster dropped here is labelled again on a re-read only if a
+            # finding there is new to the ledger, and the lap still ends by
+            # its run or day cap.
+            dropped["stamps"] += len(first_read) - STAMPS_MAX
+            ledger[CUTOVER_KEY] = {**lap, CUTOVER_FIRST_READ_KEY: sorted(map(str, first_read))[:STAMPS_MAX]}
     scan_errors = ledger.get(SCAN_ERRORS_KEY)
     if isinstance(scan_errors, dict):
         kept_errors = sorted(scan_errors)[:SCAN_ERRORS_MAX]
@@ -3925,7 +4024,7 @@ def run_as_script(hand_dry_run: bool) -> int:
     no state, and the next run would start from an empty ledger and post
     every open finding as new.
     """
-    global _round_reached, _tick_failure, _outage_clusters, _cutover
+    global _round_reached, _tick_failure, _outage_clusters, _cutover_start, _cutover_clusters
     # Imported here: it is in the worker image only, and the roster's run never imports it.
     import helper_state
 
@@ -3965,16 +4064,17 @@ def run_as_script(hand_dry_run: bool) -> int:
                     os.environ.pop(name, None)
                 else:
                     os.environ[name] = value
-            # Only a stream with no record at all is the cutover: a record
-            # that loads, even an empty one, is not, and a load that failed
-            # never reaches here.
-            _cutover = loaded is None
+            # Only a stream with no record at all starts the cutover lap: a
+            # record that loads, even an empty one, does not, and a load that
+            # failed never reaches here.
+            _cutover_start = loaded is None
+            _cutover_clusters = frozenset()
             with contextlib.redirect_stdout(said):
                 tick(dry_run=preview)
         except Exception as exc:  # noqa: BLE001 - a tick that raised past its own failure path
             crashed = exc
         finally:
-            _cutover = False
+            _cutover_start, _cutover_clusters = False, frozenset()
             for name, value in before.items():
                 if value is None:
                     os.environ.pop(name, None)

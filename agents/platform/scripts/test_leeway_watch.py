@@ -5237,6 +5237,94 @@ class ScriptRunStateTests(unittest.TestCase):
         self.assertIn("(1 new, 1 changed)", out)
         self.assertNotIn("already open", out)
 
+    def lap_fleet(self, children: dict[str, object], *, width: int | None = None) -> FakeDelegate:
+        """Clusters, each a list of finding names (read clean) or "fail"."""
+        ends = {
+            c: ("failed", "") if spec == "fail" else ("completed", child_ok(c, [make_topology_finding(name=n) for n in spec]))
+            for c, spec in children.items()
+        }
+        return FakeDelegate(delegate_targets(sorted(children), width=width), ends)
+
+    def lap(self) -> dict | None:
+        return self.store.state()["ledger"].get(watch.CUTOVER_KEY)
+
+    def test_a_finding_opening_on_a_cluster_read_earlier_in_the_lap_posts_as_new(self) -> None:
+        c = [f"p1/us-central1/c{i}" for i in range(3)]
+        self.run_main(self.lap_fleet({c[0]: ["w0"], c[1]: ["w0"], c[2]: ["w0"]}, width=2))
+        self.assertEqual({"runs": 1, "cap_runs": 5, "first_read": c[:2]}, {k: v for k, v in self.lap().items() if k != "started"})
+        # The second run reads c2 for the first time and c0 again, where w9 opened.
+        out, _ = self.run_main(self.lap_fleet({c[0]: ["w0", "w9"], c[1]: ["w0"], c[2]: ["w0"]}, width=2))
+        self.assertIn("**1 pod placement problem on cluster c2 (already open, not new)**\n- w0 (shop) on c2\n" + watch.CUTOVER_NOTE + "\n", out)
+        self.assertIn("**1 pod placement problem on cluster c0 (new)**\n- w9 (shop) on c0:", out)
+        self.assertEqual(1, out.count("Ask me how to fix"))
+
+    def test_a_fleet_of_one_round_has_one_cutover_post(self) -> None:
+        self.run_main(self.cutover_fleet({C1: 1, C2: 1}))
+        self.assertIsNone(self.lap())
+
+    def test_a_fleet_past_one_round_lists_each_clusters_first_read_then_turns_normal(self) -> None:
+        c = [f"p1/us-central1/c{i}" for i in range(4)]
+        fleet = {k: ["w0"] for k in c}
+        out, _ = self.run_main(self.lap_fleet(fleet, width=2))
+        self.assertIn("**2 pod placement problems on 2 clusters (already open, not new)**", out)
+        self.assertEqual(5, self.lap()["cap_runs"])
+        out, _ = self.run_main(self.lap_fleet(fleet, width=2))
+        self.assertIn("- w0 (shop) on c2\n- w0 (shop) on c3", out)
+        self.assertIn("already open, not new", out)
+        self.assertIsNone(self.lap())
+        out, _ = self.run_main(self.lap_fleet({**fleet, c[0]: ["w0", "w9"]}, width=2))
+        self.assertIn("(new)", out)
+        self.assertNotIn("already open", out)
+
+    def test_a_run_that_reads_nothing_clean_does_not_advance_the_lap(self) -> None:
+        out, _ = self.run_main(self.lap_fleet({C1: "fail", C2: "fail"}))
+        self.assertNotIn("already open", out)
+        self.assertEqual((0, []), (self.lap()["runs"], self.lap()["first_read"]))
+        out, _ = self.run_main(self.lap_fleet({C1: ["w0"], C2: ["w0"]}))
+        self.assertIn("**2 pod placement problems on 2 clusters (already open, not new)**", out)
+
+    def test_the_run_cap_ends_the_lap_and_a_late_read_posts_as_new(self) -> None:
+        # cap_runs = ceil(2 / 2) + 3 = 4.
+        for run in range(1, 5):
+            self.run_main(self.lap_fleet({C1: ["w0"], C2: "fail"}, width=2))
+            if run < 4:
+                self.assertEqual(run, self.lap()["runs"])
+        self.assertIsNone(self.lap())
+        out, _ = self.run_main(self.lap_fleet({C1: ["w0"], C2: ["w0"]}, width=2))
+        self.assertIn("**1 pod placement problem on cluster c2 (new)**", out)
+        self.assertNotIn("already open", out)
+
+    def test_the_day_cap_ends_the_lap_even_when_runs_are_skipped(self) -> None:
+        c = [f"p1/us-central1/c{i}" for i in range(4)]
+        fleet = {k: ["w0"] for k in c}
+        with mock.patch.object(watch, "now_utc", return_value=T0):
+            self.run_main(self.lap_fleet(fleet, width=2))
+        self.assertIsNotNone(self.lap())
+        with mock.patch.object(watch, "now_utc", return_value=T0 + timedelta(days=watch.CUTOVER_MAX_DAYS)):
+            out, _ = self.run_main(self.lap_fleet(fleet, width=2))
+        self.assertIn("w0 (shop) on c2", out)
+        self.assertNotIn("already open", out)
+        self.assertIsNone(self.lap())
+
+    def test_a_cluster_joining_mid_lap_is_labelled_inside_it_and_normal_after(self) -> None:
+        c = [f"p1/us-central1/c{i}" for i in range(5)]
+        self.run_main(self.lap_fleet({k: ["w0"] for k in c[:3]}, width=2))
+        out, _ = self.run_main(self.lap_fleet({k: ["w0"] for k in c[:4]}, width=2))
+        self.assertIn("- w0 (shop) on c2\n- w0 (shop) on c3", out)
+        self.assertIn("already open, not new", out)
+        self.assertIsNone(self.lap())
+        out, _ = self.run_main(self.lap_fleet({k: ["w0"] for k in c}, width=2))
+        self.assertIn("**1 pod placement problem on cluster c4 (new)**", out)
+
+    def test_the_follow_up_date_is_the_refresh_cooldown(self) -> None:
+        for days, date in (("3", "2026-10-22"), ("10", "2026-10-29")):
+            with self.subTest(days=days):
+                self.store = FakeHelperState()
+                with mock.patch.dict(os.environ, {"KA_PARAM_REFRESH_DAYS": days}), \
+                        mock.patch.object(watch, "now_utc", return_value=T0):
+                    out, _ = self.run_main(self.cutover_fleet({C1: 1}))
+                self.assertIn(f"I'll post them again on or after {date}.", out)
+
     def test_the_cutover_is_for_that_run_alone(self) -> None:
         self.run_main(self.cutover_fleet({C1: 1}))
         # A roster tick in the same process afterwards posts its findings as new.
@@ -5263,6 +5351,7 @@ class ScriptRunStateTests(unittest.TestCase):
         out, _ = self.run_main(self.cutover_fleet({C1: 1}))
         self.assertIn("(new)", out)
         self.assertNotIn("already open", out)
+        self.assertIsNone(self.lap())
 
     def test_a_restored_state_with_findings_is_no_cutover(self) -> None:
         self.run_main(self.cutover_fleet({C1: 1}))
@@ -5352,6 +5441,7 @@ class StateBoundsTests(unittest.TestCase):
             watch.DELEGATE_CURSOR_KEY: {"v": 1, "checked": dict.fromkeys(clusters, 1.7e9 + 0.123456),
                                         "seen": dict.fromkeys(clusters, 1.7e9 + 0.123456)},
             watch.OUTAGE_KEY: {"since": 1.7e9, "announced": False},
+            watch.CUTOVER_KEY: {"started": stamp, "runs": 3, "cap_runs": 105, "first_read": sorted(clusters)},
         }
 
     def test_a_ledger_at_the_caps_fits_the_budget_untouched(self) -> None:
