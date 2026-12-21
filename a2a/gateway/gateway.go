@@ -759,6 +759,10 @@ type Gateway struct {
 	// executor, so the first follow-up to one is acknowledged and refused
 	// before this is learned.
 	steersRefusedBy map[string]bool
+	// sessionMCPProviders are the gateway-served MCP servers exposed to
+	// session pods over NATS (mcp_server.go), guarded by mu. Empty leaves
+	// both the subscription and turn projection inert.
+	sessionMCPProviders []sessionMCPProvider
 
 	// backend names the gateway's configured chat backend, which is what a
 	// message that names none is attributed to (backendFor). Behind the mux
@@ -1455,6 +1459,10 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	// Session pods' asks for the credential their turn's submission could
 	// not carry (#7878), answered by the elected gateway alone.
 	g.startSessionCredentialAsks(ctx)
+	if len(g.sessionMCPProvidersSnapshot()) > 0 {
+		stopSessionMCP, _ := g.startSessionMCPAsks(ctx)
+		defer stopSessionMCP()
+	}
 	// The web console's read asks (#9208), behind A2A_CONSOLE_READ.
 	if g.cfg.ConsoleRead {
 		g.startConsoleReads(ctx)
@@ -4917,6 +4925,68 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		extra = append(extra, lib.SessionTurnCredentialDuePart())
 		credentialDue = true
 	}
+	requester := ts.Requester
+	ref := TaskRef{
+		ID: taskID, Addressee: addressee, CorrelationID: correlationID, Capability: capRef,
+		Requester:    &requester,
+		Attribution:  ts.Authority.Attribution(),
+		StartedAt:    time.Now().UTC(),
+		Role:         ts.Role,
+		ParentTaskID: ts.ParentTaskID,
+		Depth:        ts.Depth,
+		RootTaskID:   ts.RootTaskID,
+		Request:      ts.Request,
+		LineNote:     ts.LineNote,
+		// What a child of this task inherits (handleDelegateRequest).
+		ChangeRequested: ts.ChangeRequested,
+		WakeDelegate:    ts.WakeDelegate,
+		// The grant's own claim, from the block startTaskWith rendered it
+		// onto, or a qualifying session turn's (with or without its
+		// credential): only this task's, never inherited.
+		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
+		// The credential the submission carries, whose end the turn's
+		// terminal publishes (publishSessionTurnEnd).
+		SessionCredential:    sessionCredential,
+		SessionCredentialDue: credentialDue,
+	}
+	if ref.RootTaskID == "" {
+		ref.RootTaskID = taskID
+	}
+	if ts.ParentTaskID != "" {
+		if owner, ok := interactiveOwner(rec, ts.ParentTaskID); ok {
+			ref.InteractiveBelow = true
+			if owner != nil {
+				o := *owner
+				ref.InteractiveOwner = &o
+			}
+		}
+	}
+	ref.BatchIndex, ref.Target, ref.BatchRound = ts.BatchIndex, ts.Target, ts.BatchRound
+	if ts.Role == "" {
+		ref.Request = capAsk(strings.TrimSpace(ts.Text))
+	}
+	ref.carrySteerAuthors(TaskRef{SteerAuthors: ts.SteerAuthors, SteerAuthorsOverflow: ts.SteerAuthorsOverflow})
+	if ts.Route != nil {
+		ref.Tier = string(ts.Route.Tier)
+		ref.Scope = string(ts.Route.Scope)
+		ref.ProfileChain = ts.ProfileChain
+	}
+	// The schedule mark goes on whatever carries it: a profile task below a
+	// scheduled run, and a wake continuing such a chain, which has no route
+	// (startWake), so a delegation from it is refused as one below a schedule.
+	ref.Scheduled = ts.Scheduled
+	ref.ScheduledRun = ts.ScheduledRun
+	if ts.SubmissionKey != "" && ref.rootID() == taskID {
+		ref.SubmissionKey = ts.SubmissionKey
+	}
+	if ownSession && ts.Route == nil && ts.Role == "" && len(g.sessionMCPProvidersSnapshot()) > 0 {
+		projRec := *rec
+		projRec.SessionAuthors = slices.Clone(rec.SessionAuthors)
+		projRec.addTurnToSession(requester, ref.SteerAuthors, ref.SteerAuthorsOverflow)
+		if part, ok := g.sessionMCPPart(&projRec, &ref); ok {
+			extra = append(extra, part)
+		}
+	}
 	// A profile task submitted on its own, neither a child nor a wake (no
 	// via), of a profile whose card says it delegates, carries the profiles
 	// it may delegate to and the width, which its worker's delegate tool
@@ -5042,50 +5112,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		rec.ActiveTask = &ActiveTask{TaskID: taskID, CorrelationID: correlationID, StatusMsgID: statusMsgID,
 			Ask: truncateRunes(ts.Text, askCap), SubmittedAt: time.Now(), Capability: capRef, LineNote: ts.LineNote}
 	}
-	requester := ts.Requester
-	ref := TaskRef{
-		ID: taskID, Addressee: addressee, CorrelationID: correlationID, Capability: capRef,
-		Requester:    &requester,
-		Attribution:  ts.Authority.Attribution(),
-		StartedAt:    time.Now().UTC(),
-		Role:         ts.Role,
-		ParentTaskID: ts.ParentTaskID,
-		Depth:        ts.Depth,
-		RootTaskID:   ts.RootTaskID,
-		Request:      ts.Request,
-		LineNote:     ts.LineNote,
-		// What a child of this task inherits (handleDelegateRequest).
-		ChangeRequested: ts.ChangeRequested,
-		WakeDelegate:    ts.WakeDelegate,
-		// The grant's own claim, from the block startTaskWith rendered it
-		// onto, or a qualifying session turn's (with or without its
-		// credential): only this task's, never inherited.
-		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
-		// The credential the submission carries, whose end the turn's
-		// terminal publishes (publishSessionTurnEnd).
-		SessionCredential:    sessionCredential,
-		SessionCredentialDue: credentialDue,
-	}
-	if ref.RootTaskID == "" {
-		ref.RootTaskID = taskID
-	}
-	if ts.ParentTaskID != "" {
-		if owner, ok := interactiveOwner(rec, ts.ParentTaskID); ok {
-			ref.InteractiveBelow = true
-			if owner != nil {
-				o := *owner
-				ref.InteractiveOwner = &o
-			}
-		}
-	}
 	if ts.KeepActive {
 		ref.StatusMsgID = statusMsgID
 	}
-	ref.BatchIndex, ref.Target, ref.BatchRound = ts.BatchIndex, ts.Target, ts.BatchRound
 	ref.Lineless = lineless
 	ref.SessionLine = sessionLine
 	if ts.Role == "" {
-		ref.Request = capAsk(strings.TrimSpace(ts.Text))
 		// The message the chain's mark is drawn on (mark.go).
 		ref.AskMessageID = ts.MessageID
 		if ts.Click || ts.Answer {
@@ -5095,20 +5127,6 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 				ref.AskMessageID = ""
 			}
 		}
-	}
-	ref.carrySteerAuthors(TaskRef{SteerAuthors: ts.SteerAuthors, SteerAuthorsOverflow: ts.SteerAuthorsOverflow})
-	if ts.Route != nil {
-		ref.Tier = string(ts.Route.Tier)
-		ref.Scope = string(ts.Route.Scope)
-		ref.ProfileChain = ts.ProfileChain
-	}
-	// The schedule mark goes on whatever carries it: a profile task below a
-	// scheduled run, and a wake continuing such a chain, which has no route
-	// (startWake), so a delegation from it is refused as one below a schedule.
-	ref.Scheduled = ts.Scheduled
-	ref.ScheduledRun = ts.ScheduledRun
-	if ts.SubmissionKey != "" && ref.rootID() == taskID {
-		ref.SubmissionKey = ts.SubmissionKey
 	}
 	rec.Tasks = append(rec.Tasks, ref)
 	if ts.LinkParent {
