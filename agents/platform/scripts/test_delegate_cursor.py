@@ -1,6 +1,7 @@
 """Tests for delegate_client's rotation cursor and round gate."""
 
 import unittest
+from unittest import mock
 
 import delegate_client as dc
 
@@ -151,6 +152,33 @@ class RoundGateTest(unittest.TestCase):
         self.assertFalse(g.may_start(now=0))
 
 
+    def test_a_reserve_under_the_tail_counts_the_shortfall(self):
+        # 1200 s: the reserve is 180 s, under the 300 s tail. A first round
+        # that overruns into the reserve would leave the tail 120 s short, so
+        # the gate counts the shortfall: 660 + 300 + 120 > 1200 - 180.
+        self.assertEqual(dc.RoundGate.reserve(1200), 180)
+        self.assertFalse(dc.RoundGate(1200, started=0).may_start(now=0))
+        # 2000 s and up: the reserve covers the tail, so nothing changes.
+        for deadline in (2000, 3000, 14900):
+            limit = deadline - dc.RoundGate.reserve(deadline)
+            g = dc.RoundGate(deadline, started=0)
+            self.assertTrue(g.may_start(now=limit - 960), deadline)
+            self.assertFalse(g.may_start(now=limit - 960 + 1), deadline)
+
+    def test_a_negative_elapsed_reads_as_zero(self):
+        # The estimate fits with 1 s to spare under elapsed 0 only if elapsed
+        # went negative: a clock before started is elapsed 0.
+        g = dc.RoundGate(14900, started=5000)
+        g.round_done(14900 - 2235 - 300 + 1)
+        self.assertFalse(g.may_start(now=5000))
+        self.assertFalse(g.may_start(now=4990))
+
+    def test_elapsed_is_on_the_monotonic_clock(self):
+        with mock.patch.object(dc.time, "monotonic", return_value=100.0), \
+                mock.patch.object(dc.time, "time", return_value=1e9):
+            g = dc.RoundGate(14900)
+            self.assertEqual(g.started, 100.0)
+            self.assertTrue(g.may_start())
 
 
 class UncheckedTest(unittest.TestCase):
@@ -158,7 +186,23 @@ class UncheckedTest(unittest.TestCase):
         cs = clusters(6)
         results = [(cs[0], "completed"), (cs[1], "failed"), (cs[2], "refused"), (cs[3], "unreported")]
         # cs[4] and cs[5] were never started (past the rounds or the gate).
-        self.assertEqual(dc.unchecked(cs + [cs[0]], results), [cs[2], cs[3], cs[4], cs[5]])
+        self.assertEqual(dc.unchecked(cs + [cs[0]], results), [cs[1], cs[2], cs[3], cs[4], cs[5]])
+
+    def test_a_failed_child_is_stamped_and_still_named(self):
+        # A failed end can be a check that failed or a child that never
+        # started: the socket doesn't tell them apart. It is stamped, so an
+        # always-failing cluster doesn't hold the front of the queue, and it is
+        # named, so it is never counted as checked silently.
+        cs = clusters(2)
+        store = MemStore()
+        results = [(cs[0], "completed"), (cs[1], "failed")]
+        dc.record_checks(results, store, now=5)
+        self.assertEqual(store.state["checked"][dc.cluster_key(cs[1])], 5)
+        self.assertEqual(dc.unchecked(cs, results), [cs[1]])
+
+    def test_a_completed_child_is_not_named(self):
+        cs = clusters(1)
+        self.assertEqual(dc.unchecked(cs, [(cs[0], "completed")]), [])
 
 
 class PruneTiedToTheWindowTest(unittest.TestCase):
@@ -239,17 +283,201 @@ class RoundGateWavesTest(unittest.TestCase):
         self.assertEqual(self.rounds_run(660, 16, 3), 3)
 
     def test_measured_rounds_govern_after_the_first(self):
-        # Expected on a default install (3 slots), at per-child read times
-        # r = 14, 43 and 120 s plus a per-child overhead of 18.5 s (Job to
-        # script start and script end to pod gone): a round of 16 is 6 waves,
-        # so 195, 369 and 831 s. The
-        # floor is one wave (660 s), a minimum under the estimate, so the first
-        # two reach the 16-round ceiling (256 clusters) and r = 120 s reaches 14
-        # rounds (224). Width 10 (4 waves) reaches the ceiling, 160, at all three.
-        for r, rounds16 in ((14, 16), (43, 16), (120, 14)):
-            child = r + 18.5
-            self.assertEqual(self.rounds_run(child, 16, 3), rounds16, r)
-            self.assertEqual(self.rounds_run(child, 10, 3), 16, r)
+        # Assumed inputs, not measurements: a default install's 3 slots, and
+        # assumed per-child times of 35, 65 and 140 s, end to end. A round of 16
+        # is 6 waves, so 210, 390 and 840 s. The floor is one wave (660 s), a
+        # minimum under the estimate, so the first two reach the 16-round
+        # ceiling (256 clusters) and 140 s reaches 14 rounds (224). Width 10
+        # (4 waves) reaches the ceiling, 160, at all three.
+        for child, rounds16 in ((35, 16), (65, 16), (140, 14)):
+            self.assertEqual(self.rounds_run(child, 16, 3), rounds16, child)
+            self.assertEqual(self.rounds_run(child, 10, 3), 16, child)
+
+
+class RaisingLoadStore(MemStore):
+    """A store whose next load raises, then reads normally."""
+
+    def __init__(self, state=None, fails=1):
+        super().__init__(state)
+        self.fails = fails
+
+    def load(self):
+        if self.fails:
+            self.fails -= 1
+            raise OSError("unreadable")
+        return super().load()
+
+
+class RaisingSaveStore(MemStore):
+    def __init__(self, state=None, exc=RuntimeError):
+        super().__init__(state)
+        self.exc = exc
+
+    def save(self, state):
+        raise self.exc("no space")
+
+
+class ReturnsStore(MemStore):
+    def __init__(self, value):
+        super().__init__()
+        self.value = value
+
+    def save(self, state):
+        self.state = state
+        return self.value
+
+
+class MalformedRecordTest(unittest.TestCase):
+    """Nothing malformed raises, and a bad stamp reads as absent."""
+
+    NOW = 10 * DAY
+
+    def plan_order(self, record, cs):
+        plan = dc.sweep_plan(cs, 1, 10, MemStore(record), now=self.NOW)
+        return plan[0]
+
+    def test_a_bad_checked_stamp_reads_as_never_checked(self):
+        # cs[0] has a good stamp; cs[1] a bad one, which reads as never
+        # checked and so sorts first, ahead of cs[0].
+        cs = clusters(2)
+        k0, k1 = dc.cluster_key(cs[0]), dc.cluster_key(cs[1])
+        for bad in [10 ** 400, float("nan"), float("inf"), float("-inf"), -1, self.NOW + 2 * DAY,
+                    True, "later", None, [1]]:
+            record = {"v": 1, "checked": {k0: self.NOW - DAY, k1: bad}}
+            self.assertEqual(self.plan_order(record, cs), [cs[1], cs[0]], repr(bad))
+
+    def test_a_stamp_up_to_a_day_ahead_is_kept(self):
+        cs = clusters(2)
+        record = {"v": 1, "checked": {dc.cluster_key(cs[0]): self.NOW + DAY - 1}}
+        self.assertEqual(self.plan_order(record, cs), [cs[1], cs[0]])
+
+    def test_record_checks_survives_bad_stamps(self):
+        cs = clusters(2)
+        k1 = dc.cluster_key(cs[1])
+        for bad in [10 ** 400, float("nan"), float("inf"), True, "x"]:
+            store = MemStore({"v": 1, "checked": {k1: bad}, "seen": {k1: bad}})
+            self.assertTrue(dc.record_checks([(cs[0], "completed")], store, now=self.NOW), repr(bad))
+            self.assertNotIn(k1, store.state["checked"], repr(bad))
+
+    def test_a_bad_seen_stamp_is_refreshed_when_listed(self):
+        cs = clusters(1)
+        k = dc.cluster_key(cs[0])
+        for bad in [float("inf"), float("nan"), 10 ** 400, self.NOW + 2 * DAY]:
+            store = MemStore({"v": 1, "checked": {k: 1.0}, "seen": {k: bad}})
+            dc.sweep_plan(cs, 1, 10, store, now=self.NOW)
+            self.assertEqual(store.state["seen"][k], self.NOW, repr(bad))
+
+    def test_a_bad_seen_stamp_does_not_keep_a_cluster_forever(self):
+        # Unlisted with a bad seen stamp: its prune clock starts now, and it
+        # is dropped once unlisted for the prune age.
+        cs = clusters(2)
+        gone = dc.cluster_key(cs[1])
+        store = MemStore({"v": 1, "checked": {gone: 1.0}, "seen": {gone: float("inf")}})
+        dc.sweep_plan(cs[:1], 1, 10, store, now=self.NOW)
+        self.assertIn(gone, store.state["checked"])
+        dc.sweep_plan(cs[:1], 1, 10, store, now=self.NOW + dc.PRUNE_AFTER_S + 1)
+        self.assertNotIn(gone, store.state["checked"])
+        self.assertNotIn(gone, store.state["seen"])
+
+    def test_the_version_must_be_the_int_one(self):
+        cs = clusters(2)
+        k0 = dc.cluster_key(cs[0])
+        self.assertEqual(self.plan_order({"v": 1, "checked": {k0: 5.0}}, cs), [cs[1], cs[0]])
+        for v in [True, 1.0, 2, "1", None]:
+            self.assertEqual(self.plan_order({"v": v, "checked": {k0: 5.0}}, cs), [cs[0], cs[1]], repr(v))
+        self.assertEqual(self.plan_order({"checked": {k0: 5.0}}, cs), [cs[0], cs[1]])
+
+    def test_a_field_that_is_not_a_dict_reads_as_empty(self):
+        cs = clusters(2)
+        for bad in ["nope", [1, 2], 3, None]:
+            self.assertEqual(self.plan_order({"v": 1, "checked": bad, "seen": bad}, cs), cs, repr(bad))
+            store = MemStore({"v": 1, "checked": bad, "seen": bad})
+            self.assertTrue(dc.record_checks([(cs[0], "completed")], store, now=self.NOW), repr(bad))
+
+    def test_never_checked_sorts_ahead_of_a_stamp_of_zero(self):
+        cs = clusters(2)
+        record = {"v": 1, "checked": {dc.cluster_key(cs[0]): 0}}
+        self.assertEqual(self.plan_order(record, cs), [cs[1], cs[0]])
+
+
+class StoreFailureTest(unittest.TestCase):
+    NOW = 10 * DAY
+
+    def test_a_load_that_raises_does_not_save_over_the_record(self):
+        cs = clusters(2)
+        record = {"v": 1, "checked": {dc.cluster_key(cs[0]): 5.0}, "seen": {dc.cluster_key(cs[0]): 5.0}}
+        store = RaisingLoadStore(dict(record))
+        plan = dc.sweep_plan(cs, 1, 10, store, now=self.NOW)
+        self.assertEqual(sorted(plan[0]), sorted(cs))
+        self.assertEqual(store.saves, 0)
+        self.assertEqual(store.state, record)
+        store.fails = 1
+        self.assertIs(dc.record_checks([(cs[1], "completed")], store, now=self.NOW), False)
+        self.assertEqual(store.saves, 0)
+        self.assertEqual(store.state, record)
+
+    def test_a_newer_version_is_not_overwritten(self):
+        cs = clusters(2)
+        for v in [2, True, 1.0, "1"]:
+            record = {"v": v, "checked": {"a/b/c": 1.0}, "cursor": 7}
+            store = MemStore(dict(record))
+            plan = dc.sweep_plan(cs, 1, 10, store, now=self.NOW)
+            self.assertEqual(plan, [cs], repr(v))
+            self.assertIs(dc.record_checks([(cs[0], "completed")], store, now=self.NOW), False, repr(v))
+            self.assertEqual(store.saves, 0, repr(v))
+            self.assertEqual(store.state, record, repr(v))
+
+    def test_a_missing_or_malformed_v1_record_is_written(self):
+        cs = clusters(1)
+        for record in [None, {}, {"v": 1, "checked": "nope"}, {"checked": {"x": 1}}]:
+            store = MemStore(record)
+            dc.sweep_plan(cs, 1, 10, store, now=self.NOW)
+            self.assertEqual(store.saves, 1, repr(record))
+            self.assertIs(dc.record_checks([(cs[0], "completed")], store, now=self.NOW), True, repr(record))
+            self.assertEqual(store.state["v"], 1)
+
+    def test_a_save_that_raises_in_sweep_plan_still_returns_the_plan(self):
+        cs = clusters(3)
+        self.assertEqual(dc.sweep_plan(cs, 1, 10, RaisingSaveStore(), now=self.NOW), [cs])
+
+    def test_record_checks_returns_false_for_any_save_exception(self):
+        cs = clusters(1)
+        for exc in [RuntimeError, ValueError, TypeError, OSError, KeyError]:
+            self.assertIs(dc.record_checks([(cs[0], "completed")], RaisingSaveStore(exc=exc), now=1), False, exc)
+
+    def test_record_checks_returns_a_bool(self):
+        cs = clusters(1)
+        for value, want in [(None, False), (0, False), ("", False), (1, True), ("ok", True)]:
+            self.assertIs(dc.record_checks([(cs[0], "completed")], ReturnsStore(value), now=1), want, repr(value))
+
+
+class PruneEdgeTest(unittest.TestCase):
+    def test_a_cluster_unseen_for_exactly_the_limit_is_kept(self):
+        cs = clusters(2)
+        store = MemStore()
+        dc.sweep_plan(cs, 1, 10, store, now=0)
+        dc.sweep_plan(cs[:1], 1, 10, store, now=dc.PRUNE_AFTER_S)
+        self.assertIn(dc.cluster_key(cs[1]), store.state["seen"])
+        dc.sweep_plan(cs[:1], 1, 10, store, now=dc.PRUNE_AFTER_S + 1)
+        self.assertNotIn(dc.cluster_key(cs[1]), store.state["seen"])
+
+    def test_the_window_turns_round_up(self):
+        # 20,001 in windows of 1,000 is 21 turns, not 20: kept 42 days.
+        self.assertEqual(dc.prune_after_s(1000, 20001), 42 * DAY)
+        self.assertEqual(dc.prune_after_s(1000, 20000), 40 * DAY)
+
+    def test_record_checks_starts_the_prune_clock_of_an_unseen_cluster(self):
+        cs = clusters(2)
+        store = MemStore()
+        dc.record_checks([(cs[1], "completed")], store, now=0)
+        self.assertEqual(store.state["seen"][dc.cluster_key(cs[1])], 0)
+        dc.sweep_plan(cs[:1], 1, 10, store, now=dc.PRUNE_AFTER_S + 1)
+        self.assertNotIn(dc.cluster_key(cs[1]), store.state["checked"])
+
+    def test_a_width_under_one_is_one(self):
+        cs = clusters(3)
+        self.assertEqual(dc.sweep_plan(cs, 2, 0, MemStore(), now=1), [[cs[0]], [cs[1]]])
+        self.assertEqual(dc.sweep_plan(cs, 2, -5, MemStore(), now=1), [[cs[0]], [cs[1]]])
 
 
 if __name__ == "__main__":
