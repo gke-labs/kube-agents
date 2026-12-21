@@ -63,6 +63,9 @@ class FakeCluster:
         self.gone = set()
         # Pods that read not Ready to `kubectl get pod <name>` (the seed retry's wait).
         self.not_ready = set()
+        # A pod's phase as `kubectl get pod <name>` reads it (Running unless set), and whether that read fails.
+        self.phase = {}
+        self.get_pod_fail = False
         self.calls = []
 
     def add_pod(self, name):
@@ -104,8 +107,11 @@ class FakeCluster:
             if name not in self.pods:
                 assert "--ignore-not-found" in cmd, cmd
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if self.get_pod_fail:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"Unable to connect to the server: dial tcp: i/o timeout")
             ready = "False" if name in self.not_ready else "True"
-            obj = {"metadata": {"name": name}, "status": {"phase": "Running", "conditions": [
+            meta = {"name": name, **({"deletionTimestamp": "2026-12-21T06:00:00Z"} if name in self.draining else {})}
+            obj = {"metadata": meta, "status": {"phase": self.phase.get(name, "Running"), "conditions": [
                 {"type": "Ready", "status": ready}]}}
             return subprocess.CompletedProcess(cmd, 0, json.dumps(obj).encode(), b"")
         if "get" in cmd:
@@ -1125,6 +1131,83 @@ class ReplayModeTest(CollectorTestCase):
         self.assertTrue([c for c in self.cluster.calls if "get" in c and "pod" in c])
         self.assertEqual(self.sleeps, [C.SEED_RETRY_SETTLE_SECONDS], "one settle, then the gone pod leaves the retries")
         self.assertNotIn("pod_ready", "".join(self.collector.totals.errors))
+
+    def test_a_pod_being_deleted_or_finished_leaves_the_retries_at_once(self):
+        # It will never be seeded again: no Ready wait, one settle, counted as vanished-or-refused by seed_all.
+        for case, setup in (("being deleted", lambda: self.cluster.draining.add("proxy-a")),
+                            ("Failed", lambda: self.cluster.phase.update({"proxy-a": "Failed"})),
+                            ("Succeeded", lambda: self.cluster.phase.update({"proxy-a": "Succeeded"}))):
+            with self.subTest(case=case):
+                self.setUp()
+                self.collector.seed_retries = 2
+                seeds = self._flaky_seeds(fail_first=1)
+                original = self.collector.seed
+
+                def seed_then_mark(pod, original=original, setup=setup):
+                    took = original(pod)
+                    if not took:
+                        setup()
+                    return took
+
+                self.collector.seed = seed_then_mark
+                self.collector.seed_all()
+                self.assertEqual(seeds, ["proxy-a"], case)
+                self.assertEqual(self.sleeps, [C.SEED_RETRY_SETTLE_SECONDS], case)
+
+    def test_a_pending_pod_is_waited_for_not_dropped(self):
+        self.collector.seed_retries = 1
+        seeds = self._flaky_seeds(fail_first=1)
+        self.cluster.phase["proxy-a"] = "Pending"
+        sleep = self.collector.sleep
+
+        def sleep_then_run(seconds):
+            sleep(seconds)
+            if len(self.sleeps) == 3:
+                self.cluster.phase.pop("proxy-a")
+
+        self.collector.sleep = sleep_then_run
+        self.assertEqual(self.collector.seed_all(), (1, 1))
+        self.assertEqual(seeds, ["proxy-a", "proxy-a"])
+
+    def test_retries_stop_once_past_the_deadline(self):
+        # A SIGTERM moves the deadline: no further settle or poll, and the pod is left unseeded.
+        self.collector.seed_retries = 2
+        seeds = self._flaky_seeds(fail_first=1)
+        original = self.collector.seed
+
+        def seed_then_terminate(pod):
+            took = original(pod)
+            if not took:
+                self.collector.deadline = self.now
+            return took
+
+        self.collector.seed = seed_then_terminate
+        self.assertEqual(self.collector.seed_all(), (1, 0))
+        self.assertEqual(seeds, ["proxy-a"])
+        self.assertEqual(self.sleeps, [])
+        self.assertFalse([c for c in self.cluster.calls if "get" in c and "pod" in c])
+
+    def test_a_deadline_during_the_settle_stops_before_any_poll(self):
+        self.collector.seed_retries = 2
+        seeds = self._flaky_seeds(fail_first=1)
+        sleep = self.collector.sleep
+
+        def sleep_then_terminate(seconds):
+            sleep(seconds)
+            self.collector.deadline = self.now
+
+        self.collector.sleep = sleep_then_terminate
+        self.assertEqual(self.collector.seed_all(), (1, 0))
+        self.assertEqual(self.sleeps, [C.SEED_RETRY_SETTLE_SECONDS])
+        self.assertFalse([c for c in self.cluster.calls if "get" in c and "pod" in c])
+
+    def test_a_pod_that_cannot_be_read_ends_that_attempts_wait(self):
+        self.collector.seed_retries = 1
+        seeds = self._flaky_seeds(fail_first=1)
+        self.cluster.get_pod_fail = True
+        self.assertEqual(self.collector.seed_all(), (1, 0))
+        self.assertEqual(self.sleeps, [C.SEED_RETRY_SETTLE_SECONDS], "no polling after an unreadable pod")
+        self.assertEqual(seeds, ["proxy-a"])
 
     def test_the_seed_retries_flag_takes_zero_to_two_and_defaults_to_zero(self):
         base = ["--namespace", NAMESPACE, "--selector", SELECTOR, "--container", CONTAINER, "--bucket", BUCKET,

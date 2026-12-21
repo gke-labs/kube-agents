@@ -199,6 +199,8 @@ SEED_RETRY_SETTLE_SECONDS = 60.0
 SEED_RETRY_READY_SECONDS = 120.0
 SEED_RETRY_POLL_SECONDS = 5.0
 POD_GONE = "gone"
+# Phases a pod never leaves: it will not run, so not be seeded, again.
+POD_PHASES_TERMINAL = ("Failed", "Succeeded")
 POD_CONDITION_READY = "Ready"
 GCLOUD_TIMEOUT_SECONDS = 180.0
 # One exec's tar stream is held in memory; one pass copies at most this much,
@@ -906,8 +908,10 @@ class Collector:
         return len(live) - len(vanished), len(live) - len(failed)
 
     def pod_ready(self, pod: str, timeout: float = KUBECTL_TIMEOUT_SECONDS) -> Union[bool, str, None]:
-        """Whether one pod is Running, not being deleted, and Ready: True or
-        False; POD_GONE when it no longer exists; None when it could not be read."""
+        """Whether one pod is Running and Ready: True or False (False while it is
+        Pending or not yet Ready); POD_GONE when it no longer exists, is being
+        deleted, or has reached a phase it never leaves (Failed, Succeeded);
+        None when it could not be read."""
         proc = self.run("pod_ready", self.kubectl + ["get", "pod", pod, "-o", "json", "--ignore-not-found"], timeout)
         if proc is None:
             return None
@@ -916,7 +920,9 @@ class Collector:
         try:
             obj = json.loads(proc.stdout)
             status = obj.get("status") or {}
-            if (obj.get("metadata") or {}).get(POD_DELETION_FIELD) or status.get("phase") != POD_PHASE_RUNNING:
+            if (obj.get("metadata") or {}).get(POD_DELETION_FIELD) or status.get("phase") in POD_PHASES_TERMINAL:
+                return POD_GONE
+            if status.get("phase") != POD_PHASE_RUNNING:
                 return False
             return any(c.get("type") == POD_CONDITION_READY and c.get("status") == "True"
                        for c in status.get("conditions") or [])
@@ -926,13 +932,17 @@ class Collector:
 
     def wait_ready(self, pod: str) -> Union[bool, str]:
         """Poll pod_ready until the pod is Ready (True), it is gone (POD_GONE),
-        or SEED_RETRY_READY_SECONDS have passed (False); no read outlives the bound."""
+        or SEED_RETRY_READY_SECONDS have passed (False); no read outlives the
+        bound. It stops (False) at once when the pod could not be read, or the
+        collector is past its deadline (a SIGTERM or SIGINT sets one)."""
         give_up = self.clock() + SEED_RETRY_READY_SECONDS
         while True:
+            if self.past_deadline():
+                return False
             state = self.pod_ready(pod, timeout=max(1.0, min(KUBECTL_TIMEOUT_SECONDS, give_up - self.clock())))
             if state is True or state == POD_GONE:
                 return state
-            if self.clock() + SEED_RETRY_POLL_SECONDS > give_up:
+            if state is None or self.clock() + SEED_RETRY_POLL_SECONDS > give_up:
                 return False
             self.sleep(SEED_RETRY_POLL_SECONDS)
 
@@ -942,10 +952,12 @@ class Collector:
         gone leaves the retries at once (seed_all's relisting counts it as vanished)."""
         gone: List[str] = []
         for attempt in range(1, self.seed_retries + 1):
-            if not failed:
+            if not failed or self.past_deadline():
                 break
             self.emit({"event": "seed_retry", "attempt": attempt, "pods": len(failed)})
             self.sleep(SEED_RETRY_SETTLE_SECONDS)
+            if self.past_deadline():
+                break
             still = []
             for pod in failed:
                 state = self.wait_ready(pod)

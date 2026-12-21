@@ -488,6 +488,12 @@ readonly REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR="hack/replay-proxy"
 # object count). A base whose fetch_cache.py predates a flag is asked without
 # it (_replay_presubmit_fetch_flags), never refused.
 readonly REPLAY_PRESUBMIT_FETCH_FLAGS=(--no-messages)
+# How many more times the lane seeds a proxy pod whose seed failed, each once
+# the pod reads Ready (collect_shadow.py --seed-retries). A lane can't start its
+# replay arm with a pod that lacks the cache, so it retries; a presubmit passes
+# none and keeps its own fallback (it warns, runs, and the collector seeds the
+# pod at its next pass).
+readonly REPLAY_LANE_SEED_RETRIES=2
 # The deploy starts that fetch in the background (start_replay_presubmit_fetch),
 # so its 20-40 minutes overlap the image build and the install, and the eval
 # waits for it before its first case (prepare_replay_presubmit_cache). The two
@@ -1824,12 +1830,6 @@ REPLAY_SHADOW_COLLECTOR_WAIT_SECONDS=""
 REPLAY_SHADOW_COLLECTOR_MODE=""
 REPLAY_KEEP_DIR=""
 REPLAY_LANE_SEED_DIR=""
-# How many more times the lane seeds a proxy pod whose seed failed, each once
-# the pod reads Ready (collect_shadow.py --seed-retries). A lane can't start its
-# replay arm with a pod that lacks the cache, so it retries; a presubmit passes
-# none and keeps its own fallback (it warns, runs, and the collector seeds the
-# pod at its next pass).
-readonly REPLAY_LANE_SEED_RETRIES=2
 REPLAY_LANE_NIGHTLY_RUNS=""
 REPLAY_LANE_NEWEST_NIGHT=""
 # The commit this checkout is at, or nothing when git can't say or prints
