@@ -94,7 +94,7 @@
       "repository": "ghcr.io/gke-labs/kube-agents/persona-cluster",
       "tagPolicy": "release",
       "pulledBy": "The worker pods of the cluster AgentProfile, when the chart's profiles.cluster.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
-      "description": "The cluster agent's persona (agents/cluster/persona) as a persona image (a2a/Dockerfile.persona-cluster): the manifest, instructions, MCP servers and skills under /files, on Debian for the staging copy."
+      "description": "The cluster agent's persona (agents/cluster/persona) as a persona image (a2a/Dockerfile.persona-cluster): the manifest, instructions, MCP servers and skills under /files, on distroless static: the operator's kube-agents-stager copies them where image volumes are unavailable."
     },
     {
       "name": "persona-tse",
@@ -102,7 +102,7 @@
       "repository": "ghcr.io/gke-labs/kube-agents/persona-tse",
       "tagPolicy": "release",
       "pulledBy": "The worker pods of the tse AgentProfile, when the chart's profiles.tse.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
-      "description": "The GKE Support Agent's persona (agents/tse/persona) as a persona image (a2a/Dockerfile.persona-tse): the manifest, instructions, MCP servers and skill under /files, on Debian for the staging copy."
+      "description": "The GKE Support Agent's persona (agents/tse/persona) as a persona image (a2a/Dockerfile.persona-tse): the manifest, instructions, MCP servers and skill under /files, on distroless static: the operator's kube-agents-stager copies them where image volumes are unavailable."
     },
     {
       "name": "persona-fleet-audit",
@@ -110,7 +110,7 @@
       "repository": "ghcr.io/gke-labs/kube-agents/persona-fleet-audit",
       "tagPolicy": "release",
       "pulledBy": "The worker pods of the fleet-audit AgentProfile, when the chart's profiles.fleetAudit.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
-      "description": "The fleet-audit AgentProfile's persona (agents/fleet-audit/persona) as a persona image (a2a/Dockerfile.persona-fleet-audit): the manifest, instructions and skill under /files, text only, on Debian for the staging copy."
+      "description": "The fleet-audit AgentProfile's persona (agents/fleet-audit/persona) as a persona image (a2a/Dockerfile.persona-fleet-audit): the manifest, instructions and skill under /files, text only, on distroless static: the operator's kube-agents-stager copies them where image volumes are unavailable."
     },
     {
       "name": "persona-helpers",
@@ -118,7 +118,7 @@
       "repository": "ghcr.io/gke-labs/kube-agents/persona-helpers",
       "tagPolicy": "release",
       "pulledBy": "The worker pods of the helpers AgentProfile, when the chart's profiles.helpers.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
-      "description": "The helpers AgentProfile's persona (agents/helpers/persona) as a persona image (a2a/Dockerfile.persona-helpers): a manifest that grants no tools and a short instructions file under /files, text only, on Debian for the staging copy."
+      "description": "The helpers AgentProfile's persona (agents/helpers/persona) as a persona image (a2a/Dockerfile.persona-helpers): a manifest that grants no tools and a short instructions file under /files, text only, on distroless static: the operator's kube-agents-stager copies them where image volumes are unavailable."
     },
     {
       "name": "persona-helpers-cluster",
@@ -126,7 +126,7 @@
       "repository": "ghcr.io/gke-labs/kube-agents/persona-helpers-cluster",
       "tagPolicy": "release",
       "pulledBy": "The worker pods of the helpers-cluster AgentProfile, when the chart's profiles.helpersCluster.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
-      "description": "The helpers-cluster AgentProfile's persona (agents/helpers-cluster/persona) as a persona image (a2a/Dockerfile.persona-helpers-cluster): a manifest that grants no tools and declares the cluster target, and a short instructions file under /files, text only, on Debian for the staging copy."
+      "description": "The helpers-cluster AgentProfile's persona (agents/helpers-cluster/persona) as a persona image (a2a/Dockerfile.persona-helpers-cluster): a manifest that grants no tools and declares the cluster target, and a short instructions file under /files, text only, on distroless static: the operator's kube-agents-stager copies them where image volumes are unavailable."
     },
     {
       "name": "persona-project-planner",
@@ -134,7 +134,7 @@
       "repository": "ghcr.io/gke-labs/kube-agents/persona-project-planner",
       "tagPolicy": "release",
       "pulledBy": "The worker pods of the project-planner AgentProfile, when the chart's profiles.projectPlanner.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
-      "description": "The project-planner AgentProfile's persona (agents/project-planner/persona) as a persona image (a2a/Dockerfile.persona-project-planner): the manifest, instructions and skills (with the version-control skill's vcs.py) under /files, on Debian for the staging copy."
+      "description": "The project-planner AgentProfile's persona (agents/project-planner/persona) as a persona image (a2a/Dockerfile.persona-project-planner): the manifest, instructions and skills (with the version-control skill's vcs.py) under /files, on distroless static: the operator's kube-agents-stager copies them where image volumes are unavailable."
     },
     {
       "name": "a2a-authcallout",
@@ -395,7 +395,7 @@
       "tag": "nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5",
       "buildArg": "DISTROLESS_IMAGE",
       "pulledBy": "deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools, deploy/github-token-minter/Dockerfile and mocks/fleet/Dockerfile runtime stages, and the agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images, which carry files only: the operator's kube-agents-stager copies them where image volumes are unavailable, so they need no shell.",
-      "description": "Runtime base for the operator, kube-proxy and k8s-api-proxy images."
+      "description": "Runtime base for the operator, kube-proxy and k8s-api-proxy images, and the base of the persona and AgentPlugin images."
     },
     {
       "name": "debian",

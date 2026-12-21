@@ -1158,7 +1158,7 @@ class PublishGuardTests(PluginTreeMixin, unittest.TestCase):
         self.assertIn(ALREADY_PUBLISHED, result.stdout)
         self.assertNotIn(PUBLISHED_MAY_BE_CRANE_NOTE, result.stdout)
 
-    def test_a_failed_docker_build_names_what_the_upgrade_step_needs(self):
+    def test_a_failed_docker_build_names_what_a_run_step_needs(self):
         # A RUN step makes a docker build need what it fetches and, for a foreign
         # TARGET_PLATFORM, emulation. The failure names both and the builder that needs
         # neither; a failed crane build, which runs nothing, does not.

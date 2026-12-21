@@ -363,7 +363,7 @@ check_literal_from() {
 
 check_literal_from distroless-static agentplugins/pubsub-platform/Dockerfile files/platforms/pubsub/
 check_literal_from distroless-static agentplugins/gke-stockout-investigator/Dockerfile files/
-# A persona image has the same three-line shape, with the persona directory as
+# A persona image has the same two-line shape, with the persona directory as
 # its build context and the payload under /files, where profilepod mounts it.
 check_literal_from distroless-static a2a/Dockerfile.persona-cluster . /files/
 check_literal_from distroless-static a2a/Dockerfile.persona-tse . /files/
