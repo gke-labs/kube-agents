@@ -1468,6 +1468,48 @@ class A3AProjectTaskReachesNoCluster(unittest.TestCase):
         )
 
 
+class A3TheFleetAuditProfileIsPinnedToItsShape(unittest.TestCase):
+    """A3: the chart's fleet-audit profile keeps its chart shape (#10332).
+
+    The operator points the fleet-audit built-ins at the profile by name, so
+    each unattended run gets what the profile holds. The chart's admission
+    policy pins it: dry_run (and optionally report_only) and no other
+    parameter, no cluster pin, no repository reads, scripts or tools, no bus
+    topics or ServiceAccount of its own, the read and unattended tiers at
+    most, and the chart's images. delegates stays open: the profile
+    delegates by design.
+    """
+
+    def test_A3_the_fleet_audit_profiles_policy_pins_each_widening_field(self) -> None:
+        raw = h.text("chart_fleet_audit_policy")
+        text = " ".join(raw.split())
+        for clause in (
+            "object.metadata.name == 'fleet-audit'",
+            "variables.parameters.all(p, p.name in ['dry_run', 'report_only'] && (!has(p.required) || p.required == false))",
+            "variables.parameters.exists(p, p.name == 'dry_run')",
+            "!has(object.spec.clusterRef) && !has(object.spec.targetShape)",
+            "(!has(object.spec.yieldToPinned) || object.spec.yieldToPinned == false)",
+            "(!has(object.spec.repositoryReads) || object.spec.repositoryReads == false)",
+            "(!has(object.spec.scriptsOnly) || object.spec.scriptsOnly == false)",
+            "(!has(object.spec.tools) || size(object.spec.tools) == 0)",
+            "(!has(object.spec.scripts) || size(object.spec.scripts) == 0)",
+            "(!has(object.spec.bus.publishTopics) || size(object.spec.bus.publishTopics) == 0)",
+            "(!has(object.spec.bus.subscribeTopics) || size(object.spec.bus.subscribeTopics) == 0)",
+            "(!has(object.spec.identity) || !has(object.spec.identity.serviceAccountName) || object.spec.identity.serviceAccountName == '')",
+            "object.spec.allowedTiers.all(t, t in ['read', 'unattended'])",
+            "size(variables.harnessImage) > size(variables.harnessRepository) && variables.harnessImage.startsWith(variables.harnessRepository) && variables.harnessImage.substring(size(variables.harnessRepository)).matches(variables.imageSuffix)",
+            "size(variables.personaImage) > size(variables.personaRepository) && variables.personaImage.startsWith(variables.personaRepository) && variables.personaImage.substring(size(variables.personaRepository)).matches(variables.imageSuffix)",
+            "'^(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?$'",
+            "failurePolicy: Fail",
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, text, f"the fleet-audit policy no longer pins: {clause}")
+        body = raw.split("*/}}", 1)[1]
+        self.assertEqual(body.count("- expression:"), body.count("reason: Forbidden"),
+                         "a fleet-audit policy validation is missing its Forbidden reason")
+        self.assertNotIn("fail ", body, "the fleet-audit policy template must not fail the render: the profile ships without it")
+
+
 class A3ANamespaceAskRunsOnlyUnderItsOwnGrant(unittest.TestCase):
     """A3: an ask that names a namespace runs only under a grant with that scope (#3009).
 
@@ -4366,6 +4408,18 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
              "locations": {"us-east4": {"defaultClusterVersion": "1.31.1", "channels": [{"channel": "REGULAR", "defaultVersion": "1.31.1", "validVersions": ["1.31.1"]}]}}},
             body,
         )
+        # #10654: only the project's own disabled-API refusal reads as no clusters;
+        # another project's (a quota project's) is still a failed read.
+        self.assertTrue(cp.upgrade_readiness_watch_api_disabled(
+            "mgmt-proj", "Kubernetes Engine API has not been used in project mgmt-proj before. reason: SERVICE_DISABLED", None))
+        for refusal, number in (
+            ("Kubernetes Engine API has not been used in project quota-proj before. reason: SERVICE_DISABLED", None),
+            ("Kubernetes Engine API has not been used in project 999999999999 before. reason: SERVICE_DISABLED", "123456789012"),
+            ("Kubernetes Engine API has not been used in project 123456789012 before. reason: SERVICE_DISABLED", None),
+            ("PERMISSION_DENIED: the caller may not list clusters in project mgmt-proj", None),
+        ):
+            with self.subTest(refusal=refusal):
+                self.assertFalse(cp.upgrade_readiness_watch_api_disabled("mgmt-proj", refusal, number))
 
     def test_A3_the_listing_none_watch_read_admits_that_scripts_report_credential_alone(self) -> None:
         # #5622, I-1030: a report credential also reaches the broker's one

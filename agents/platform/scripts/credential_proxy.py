@@ -5458,7 +5458,13 @@ def helper_reader(run: Callable[[list[str], int], "ExecutionResult"], allowed: C
         if getattr(result, "abandoned", False):
             raise HelperReadAbandoned(SA_ROLE_WATCH_READ_FAILED)
         if result.exit_code != 0 or result.truncated:
-            raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
+            failed = HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
+            # The command's own refusal, for a caller that recognises one (the
+            # upgrade-readiness watch's disabled-API read); never answered.
+            # A cut answer, or a command a drain ended, has its stderr cut short.
+            cut = result.truncated or result.exit_code == DRAINED_COMMAND_EXIT_CODE
+            failed.refusal = "" if cut else str(result.stderr or "")
+            raise failed
         try:
             return json.loads(result.stdout or "null")
         except (ValueError, RecursionError) as exc:
@@ -5800,7 +5806,7 @@ def upgrade_readiness_watch_reader(run: Callable[[list[str], int], "ExecutionRes
     return helper_reader(run, allowed)
 
 
-def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any]) -> tuple[list[str], list[dict], str | None]:
+def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any], numbers: dict[str, str] | None = None) -> tuple[list[str], list[dict], str | None]:
     """(the projects the watch reads, the ones it can't and why, why the members can't be vouched for), derived here.
 
     The union, as the watch's own roster has it on an operator install: the
@@ -5858,6 +5864,8 @@ def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any]) -> tuple
             # them), and the answer says they may be out of date.
             if scope_file and document.get("memberHash") != declaration.member_hash:
                 members_gap = members_gap or UPGRADE_READINESS_WATCH_MEMBERS_STALE
+            if numbers is not None:
+                numbers.update(upgrade_readiness_watch_numbers(document.get(UPGRADE_READINESS_WATCH_DOC_NUMBERS_KEY)))
             for row in rows:
                 project = row.get("id") if isinstance(row, dict) else None
                 if not isinstance(project, str) or not project:
@@ -5867,6 +5875,12 @@ def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any]) -> tuple
         else:
             members_gap = UPGRADE_READINESS_WATCH_MEMBERS_UNREADABLE
     wanted = {management} | {p for p in (declared | members) if not policy._excluded_by(p, excludes)}
+    if numbers is not None:
+        # Numbers serve member projects alone: the publisher resolves a member's
+        # number with the member, and writes no row for the management project or
+        # a declared one, so a number its map gives either is not one it vouches for.
+        for project in [p for p in numbers if p == management or p in declared or p not in members]:
+            del numbers[project]
     projects, not_checked = [], []
     for project in sorted(wanted):
         if project.isascii() and project.isdigit():
@@ -5894,15 +5908,62 @@ class UpgradeReadinessWatchProjectRefused(Exception):
     """The versions route was asked for a project the derivation doesn't name."""
 
 
+# A refusal that says the Kubernetes Engine API is off, and how it names its
+# project: fleet_upgrade_report.API_DISABLED_MARKERS and REFUSED_PROJECT_NUMBER_RE,
+# held equal by test_upgrade_readiness_watch_routes.
+UPGRADE_READINESS_WATCH_API_DISABLED_MARKERS = ("SERVICE_DISABLED", "accessNotConfigured", "has not been used in project")
+UPGRADE_READINESS_WATCH_REFUSED_NUMBER_RE = re.compile(r"\bprojects?[ /](\d+)\b")
+UPGRADE_READINESS_WATCH_REFUSED_ID_PATTERN = r"\b(?i:projects?)[ /]['\"\[]?{project}(?![\w-])"
+# The resolved scope's map of project number to project id (scope_publisher.DOC_NUMBERS).
+# Its project rows carry no number.
+UPGRADE_READINESS_WATCH_DOC_NUMBERS_KEY = "numbers"
+
+
+def upgrade_readiness_watch_numbers(raw: Any) -> dict[str, str]:
+    """The resolved scope's numbers map (number -> project id), inverted to
+    project id -> number. A project the map gives more than one number is left
+    out, as is any entry that isn't a digit-only number to a non-empty id: a
+    refusal can match only the one number the scope holds for its project."""
+    seen: dict[str, set[str]] = {}
+    for number, project in (raw.items() if isinstance(raw, dict) else ()):
+        if isinstance(number, str) and number.isascii() and number.isdigit() and isinstance(project, str) and project:
+            seen.setdefault(project, set()).add(number)
+    return {project: next(iter(found)) for project, found in seen.items() if len(found) == 1}
+
+
+def upgrade_readiness_watch_api_disabled(project: str, refusal: str, number: str | None) -> bool:
+    """Whether ``refusal`` is ``project``'s own disabled-API refusal, as
+    fleet_upgrade_report.refusal_names_project decides it, with no read of its
+    own. One that names the project by id is; one that names projects by number
+    is only when its one number is ``number``, the resolved scope's for the
+    project. A number the broker doesn't hold stays unread: telling it from a
+    quota project's would need a describe the route doesn't run."""
+    if not refusal or not any(marker in refusal for marker in UPGRADE_READINESS_WATCH_API_DISABLED_MARKERS):
+        return False
+    named = set(UPGRADE_READINESS_WATCH_REFUSED_NUMBER_RE.findall(refusal))
+    if not named:
+        return re.search(UPGRADE_READINESS_WATCH_REFUSED_ID_PATTERN.format(project=re.escape(project)), refusal) is not None
+    return bool(number) and named == {number}
+
+
 def upgrade_readiness_watch_answer(route: str, project: str | None, ns: str, read: Callable[..., Any]) -> dict:
     """The body of one upgrade-readiness watch read (upgrade_readiness_watch_route's route and project)."""
-    projects, not_checked, members_gap = upgrade_readiness_watch_projects(ns, read)
+    numbers: dict[str, str] = {}
+    projects, not_checked, members_gap = upgrade_readiness_watch_projects(ns, read, numbers)
     if route == UPGRADE_READINESS_WATCH_PROJECTS_ROUTE:
         return {"projects": projects, "notChecked": not_checked, "membersNotRead": members_gap}
     if route == UPGRADE_READINESS_WATCH_VERSIONS_ROUTE and project:
         if project not in projects:
             raise UpgradeReadinessWatchProjectRefused(project)
-        listed = read(["gcloud", "container", "clusters", "list", f"--project={project}", "--format=json"])
+        try:
+            listed = read(["gcloud", "container", "clusters", "list", f"--project={project}", "--format=json"])
+        except HelperReadFailed as exc:
+            # A project whose own GKE API is off holds no cluster (#10654): the
+            # report script reads that refusal so on the sandbox path. Any other
+            # refusal, a timeout or a hang-up is the failure it was.
+            if type(exc) is HelperReadFailed and upgrade_readiness_watch_api_disabled(project, getattr(exc, "refusal", ""), numbers.get(project)):
+                return {"project": project, "clusters": [], "locations": {}, "apiDisabled": True}
+            raise
         # A list that isn't one (no output, an object) is a failed read, never a
         # project with no clusters: gcloud prints [] for that.
         if not isinstance(listed, list):
@@ -23647,8 +23708,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         fixed argvs (upgrade_readiness_watch_answer): a version table only for
         a project the derivation names (403 otherwise). A failed derivation or
         cluster-list read is a 502 with a plain text, never a command's
-        output; one location's failed server-config read is an error in that
-        location of a 200.
+        output, except the project's own disabled-API refusal, a 200 with no
+        clusters (#10654); one location's failed server-config read is an error
+        in that location of a 200.
         """
         principal = self.principal
         task = principal.task if principal is not None else None
