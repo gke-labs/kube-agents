@@ -557,8 +557,12 @@ class LedgerTokenRenewalTest(unittest.TestCase):
                   return 1
                 }
                 wait_until gone "${renewer}"
-                [ "${renewer_gone}" -eq 1 ] && echo "RENEWER=gone" || echo "RENEWER=alive"
-                kill "${renewer}" 2>/dev/null || true
+                if [ "${renewer_gone}" -eq 1 ]; then
+                  echo "RENEWER=gone"
+                else
+                  echo "RENEWER=alive"
+                  kill "${renewer}" 2>/dev/null || true
+                fi
                 """
             )
         )
