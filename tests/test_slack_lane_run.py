@@ -152,7 +152,7 @@ class SlackLaneRunTest(unittest.TestCase):
         self.assertEqual(0, proc.returncode, proc.stderr)
         for case_id, row in zip(_case_ids(), _summary_rows(files), strict=True):
             with self.subTest(case=case_id):
-                record = json.loads(files[f"artifacts/{case_id}/run_fake/results.json"])
+                record = json.loads(files[f"artifacts/{case_id}/results/run_fake/results.json"])
                 self.assertEqual(case_id, record[0]["folder"])
                 # grade.py found the record through the results line in the case's run.log.
                 self.assertEqual((case_id, True), (row["case"], row["passed"]), row)
@@ -164,18 +164,18 @@ class SlackLaneRunTest(unittest.TestCase):
         self.assertEqual(0, proc.returncode, proc.stderr)
         for case_id, row in zip(_case_ids(), _summary_rows(files), strict=True):
             with self.subTest(case=case_id):
-                self.assertIn(f"artifacts/{case_id}/run_fake/results.json", files)
+                self.assertIn(f"artifacts/{case_id}/results/run_fake/results.json", files)
                 self.assertEqual((1, False, "devops-bench exited 1"), (row["exit"], row["passed"], row["error"]))
 
     def test_a_run_that_writes_no_record_leaves_no_earlier_run_folder(self):
         # A configuration error exits 2 before devops-bench writes a record or its results line.
         ids = _case_ids()
-        seed = [(f"{c}/run_old/results.json", "[]") for c in ids] + [(f"{c}/keep.txt", "kept") for c in ids]
+        seed = [(f"{c}/results/run_old/results.json", "[]") for c in ids] + [(f"{c}/keep.txt", "kept") for c in ids]
         proc, _, files = _run_lane(record=True, env={"FAKE_UV_NO_RECORD": "1", "FAKE_UV_EXIT": "2"}, seed=seed)
         self.assertEqual(0, proc.returncode, proc.stderr)
         for case_id, row in zip(ids, _summary_rows(files), strict=True):
             with self.subTest(case=case_id):
-                self.assertNotIn(f"artifacts/{case_id}/run_old/results.json", files)
+                self.assertNotIn(f"artifacts/{case_id}/results/run_old/results.json", files)
                 self.assertEqual("kept", files.get(f"artifacts/{case_id}/keep.txt"))
                 self.assertEqual("devops-bench exited 2", row["error"])
 
@@ -223,6 +223,33 @@ class SlackLaneRunTest(unittest.TestCase):
         self.assertEqual(row["failed_checks"], [])
         self.assertIsNone(row["error"])
         self.assertEqual(row["timing"], {"slack_post_to_answer_s": 12.5})
+
+    def test_grade_run_reads_a_results_path_that_holds_a_space(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = pathlib.Path(tmp) / "slack runs" / "run_1"
+            run_dir.mkdir(parents=True)
+            results_file = run_dir / "results.json"
+            results_file.write_text(
+                json.dumps(
+                    [
+                        {
+                            "folder": "case-a",
+                            "status": "success",
+                            "error": None,
+                            "errors": [],
+                            "verification_status": "evaluated",
+                            "verification_report": [{"name": "ok", "success": True}],
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            log_file = pathlib.Path(tmp) / "run.log"
+            log_file.write_text(f"ran 1 task(s), 0 failed; results: {results_file}\n", encoding="utf-8")
+
+            row = grade.grade_run("case-a", 0, log_file)
+
+        self.assertTrue(row["passed"], row)
 
     def test_grade_run_fails_on_failed_check_or_infra_error_even_with_exit_zero(self):
         cases = [
