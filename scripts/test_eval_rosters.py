@@ -1447,12 +1447,13 @@ class PresubmitWallTimeTest(unittest.TestCase):
 
     def test_the_hint_parser_reads_what_the_shell_answers(self):
         """unit_cost_hint run by bash and read by the parser agree on every
-        registered case, the validated-capabilities suite's included (they are
-        in neither roster), and on an unknown one."""
+        registered case, the fleet-audit lane's and the validated-capabilities
+        suite's included (they are in neither roster), and on an unknown one."""
         src = SCRIPT.read_text(encoding="utf-8")
         function = re.search(r"^unit_cost_hint\(\) \{.*?^\}$", src, re.DOTALL | re.MULTILINE).group(0)
         suite = eval_rosters.validated_capabilities_cases()
-        cases = eval_rosters.presubmit_cases() + eval_rosters.nightly_cases() + suite + ["no-such-case"]
+        cases = (eval_rosters.presubmit_cases() + eval_rosters.nightly_cases()
+                 + eval_rosters.fleet_audit_lane_cases() + suite + ["no-such-case"])
         out = subprocess.run(["bash", "-c", function + '\nfor c in "$@"; do unit_cost_hint "$c"; done', "_", *cases],
                              check=True, capture_output=True, text=True).stdout.split()
         hints, default = eval_rosters.parse_cost_hints(src)
