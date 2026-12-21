@@ -183,7 +183,9 @@ func TestLiveAnEnvtestStartSurvivesATakenEtcdPort(t *testing.T) {
 	if cfg == nil {
 		t.Fatal("no config from a start that did not fail the test")
 	}
-	if attempts != 2 {
-		t.Errorf("start took %d Environments, want 2: one on the taken port, one on a new port", attempts)
+	// At least two: a later Environment may lose a port of its own to a
+	// neighbour, which is the case the helper is there to take.
+	if attempts < 2 {
+		t.Errorf("start took %d Environments, want at least 2: one on the taken port, then a new port", attempts)
 	}
 }
