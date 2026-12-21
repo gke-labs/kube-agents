@@ -1,0 +1,103 @@
+"""The console door's bench pieces (#10581): the [bench:console] directive,
+its routing, and the check that grades the turn's own reply."""
+
+from __future__ import annotations
+
+
+import pytest
+
+from kube_agents_bench import console_directive, harness, transcript
+from kube_agents_bench import console_transport as console
+from kube_agents_bench.verifiers import ReportContainsVerifier
+
+D = console_directive.DIRECTIVE + console_directive.DIRECTIVE_END
+
+
+class TestDirective:
+    def test_the_ask_after_the_directive_is_what_parse_returns(self):
+        assert console_directive.parse(f"{D}\nIn one reply, give me both values.") == "In one reply, give me both values."
+        assert console_directive.parse("no directive here") is None
+
+    @pytest.mark.parametrize("prompt,why", [
+        (f"{console_directive.DIRECTIVE} caller=x]\nask", "takes no fields"),
+        (f"{console_directive.DIRECTIVE}\nask", "no closing"),
+        (f"{D}   ", "nothing to ask"),
+        (f"{D}\n[bench:a2a-door caller=x]\nask", "another bench directive"),
+    ])
+    def test_a_malformed_directive_is_refused(self, prompt, why):
+        with pytest.raises(ValueError, match=why):
+            console_directive.parse(prompt)
+
+
+class TestRouting:
+    def test_a_console_ask_goes_to_the_console_whatever_the_lanes_transport_without_the_directive(self, monkeypatch):
+        # The lane's transport says inject; the console ask still goes to the
+        # console, and what it sends is the ask alone: the directive is the
+        # harness's and never reaches the agent.
+        monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)
+        sent: list[str] = []
+
+        def fake_console(prompt: str) -> harness.AgentResult:
+            sent.append(prompt)
+            return harness.AgentResult(output="ok", trajectory=[], tokens={}, errors=[], metadata={})
+
+        monkeypatch.setattr(harness, "_execute_console", fake_console)
+        monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject",
+                            lambda self, prompt, **kw: pytest.fail("the inject door was used"))
+        harness.KubeAgentsHarness()._execute(f"{D}\nIn one reply, give me both values.")
+        assert sent == ["In one reply, give me both values."]
+        assert console_directive.DIRECTIVE not in sent[0]
+
+    def test_a_malformed_console_ask_errors_and_sends_nothing(self, monkeypatch):
+        monkeypatch.setattr(harness, "_execute_console", lambda prompt: pytest.fail("sent"))
+        result = harness.KubeAgentsHarness()._execute(f"{console_directive.DIRECTIVE} x]\nask")
+        assert result.errors and "takes no fields" in result.errors[0]
+
+    def test_a_longer_directive_name_is_not_a_console_ask(self):
+        assert not console_directive.is_console_ask("[bench:console-x]\nask")
+        assert console_directive.is_console_ask(f"{D}\nask")
+
+    def test_a_console_ask_takes_a_fixed_path(self):
+        assert harness._skips_agent_transport(f"{D}\nask")
+
+
+def _snap(turn_reply: str | None, final: str) -> None:
+    transcript.set(final, [], final_message=final, turn_reply=turn_reply)
+
+
+class TestTurnScope:
+    def setup_method(self):
+        transcript.clear()
+
+    def test_markers_only_in_the_late_card_reports_fail_the_turn_scope(self):
+        # A broken card wait: the turn ends on its acknowledgement and the
+        # values arrive later as card reports. The final scope reads those
+        # and passes; the turn scope reads the turn alone and fails.
+        final = "I've opened two cards.\n\nResult of delegated task console-6:\nalpha-7341 and beta-9902"
+        _snap("I've opened two cards.", final)
+        markers = ["alpha-7341", "beta-9902"]
+        assert ReportContainsVerifier(type="report_contains", required_phrases=markers).verify(5).success
+        turn = ReportContainsVerifier(type="report_contains", required_phrases=markers, scope="turn").verify(5)
+        assert not turn.success and turn.status != "error"
+
+    def test_markers_in_the_turns_own_reply_pass_the_turn_scope(self):
+        _snap("Both: alpha-7341 and beta-9902.", "Both: alpha-7341 and beta-9902.")
+        v = ReportContainsVerifier(type="report_contains", required_phrases=["alpha-7341", "beta-9902"], scope="turn")
+        assert v.verify(5).success
+
+    @pytest.mark.parametrize("turn_reply", [None, "", "   "])
+    def test_a_run_with_no_turn_reply_is_an_error_under_the_turn_scope(self, turn_reply):
+        _snap(turn_reply, "alpha-7341 beta-9902")
+        got = ReportContainsVerifier(type="report_contains", required_phrases=["alpha-7341"], scope="turn").verify(5)
+        assert got.status == "error" and not got.success
+
+
+class TestTranscriptFields:
+    @pytest.mark.parametrize("metadata,want", [
+        ({"transport": harness.TRANSPORT_CONSOLE, "turn_reply": "both"}, {"turn_reply": "both"}),
+        ({"transport": harness.TRANSPORT_CONSOLE, "turn_reply": None}, {"turn_reply": ""}),
+        # Another transport carrying the same key isn't read: it can't say.
+        ({"transport": harness.TRANSPORT_INJECT, "turn_reply": "both"}, {"turn_reply": None}),
+    ])
+    def test_the_harness_takes_the_turn_reply_only_from_the_console(self, metadata, want):
+        assert harness._console_transcript_fields(metadata) == want

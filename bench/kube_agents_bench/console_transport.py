@@ -85,6 +85,7 @@ EVENT_STEP = "step"
 EVENT_REPLY = "reply"
 EVENT_ERROR = "error"
 
+
 # The one error a graded run can end on: the gateway refused the turn, and its
 # notice is the reply (#9983), which may be a case's expected answer. Every
 # other code the console sends is a fault of the console, the bus, Hermes or
@@ -161,6 +162,7 @@ class Turn:
     detail: str = ""
 
 
+
 def read_turn(events: Iterable[tuple[str, str]]) -> Turn:
     """Fold a turn's events: progress lines, then one reply or one error.
 
@@ -172,6 +174,7 @@ def read_turn(events: Iterable[tuple[str, str]]) -> Turn:
         if name in (EVENT_STATUS, EVENT_STEP):
             turn.status_lines.append(_progress_line(name, data))
             continue
+
         if name not in (EVENT_REPLY, EVENT_ERROR):
             continue
         if not data.strip():
@@ -226,6 +229,28 @@ REPORT_POLL_SECONDS = 5.0
 REQUEST_TIMEOUT_SECONDS = 30.0
 
 
+#: The error code a door-on console answers a history read with when the
+#: request carries no ingress login (#10256's doorreads.go): turns still work,
+#: as the shared principal, but the session's history is listed to nobody.
+HISTORY_NEEDS_LOGIN = "history_needs_login"
+#: The error code a console answers a history read with for a session it can't
+#: find: a gateway-door console older than #10256 looks the console's own id up
+#: in Hermes, where the gateway's turn never ran.
+SESSION_NOT_FOUND = "session_not_found"
+
+
+class HistoryNeedsLogin(Exception):
+    """A history read that can't be answered for the bench: refused for want of
+    an ingress login (HISTORY_NEEDS_LOGIN), or, on a gateway-door console older
+    than its own history reads, not found (SESSION_NOT_FOUND). The session's
+    later messages and transcript aren't available. Not infrastructure: the
+    turn itself is unaffected."""
+
+    def __init__(self, path: str, reason: str = HISTORY_NEEDS_LOGIN) -> None:
+        super().__init__(path)
+        self.reason = reason
+
+
 class ConsoleClient:
     """The web console's HTTP door at ``host:port`` (a local port-forward)."""
 
@@ -252,6 +277,24 @@ class ConsoleClient:
             raise ConsoleUnavailable(f"GET {path}: {exc!r}") from exc
         finally:
             conn.close()
+        if resp.status == 403:
+            try:
+                code = json.loads(body).get("error")
+            except (json.JSONDecodeError, AttributeError):
+                code = None
+            if code == HISTORY_NEEDS_LOGIN:
+                raise HistoryNeedsLogin(path)
+        if resp.status == 404:
+            # A console that sends turns through the gateway door but predates
+            # its own history reads there looks the session up in Hermes by
+            # the console's id, while the turn ran in the gateway's session:
+            # not found. The history is not available, as above.
+            try:
+                code = json.loads(body).get("error")
+            except (json.JSONDecodeError, AttributeError):
+                code = None
+            if code == SESSION_NOT_FOUND:
+                raise HistoryNeedsLogin(path, SESSION_NOT_FOUND)
         if resp.status != 200:
             raise ConsoleUnavailable(f"GET {path}: HTTP {resp.status}: {body[:200]!r}")
         try:
@@ -342,6 +385,10 @@ class Exchange:
     turn: Turn
     reports: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     steps: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    #: "" when the session's history was read, else why it wasn't
+    #: (HISTORY_NEEDS_LOGIN): later card reports and tool steps are then
+    #: unknown, not absent.
+    history_unavailable: str = ""
 
 
 def run(
@@ -380,22 +427,28 @@ def run(
     # Without the reply's own message ID there is no telling the reply from
     # what came after it, so nothing is read past the turn: reading from 0
     # would file the turn's own text under a delegated-task header.
-    if exchange.turn.outcome == OUTCOME_REPLY and exchange.turn.reply_id > 0:
-        seen, deadline = exchange.turn.reply_id, clock() + report_wait
-        while clock() < deadline:
-            for message in client.messages(session, seen):
-                seen = max(seen, message.get("id", 0))
-                if message.get("role") == "assistant" and str(message.get("content", "")).strip():
-                    exchange.reports.append(message)
-            if clock() >= deadline:
-                break
-            sleep(min(poll_interval, max(0.0, deadline - clock())))
-    exchange.steps = [
-        {"tool": step.get("tool", ""), "title": step.get("title", ""), "detail": step.get("detail", "")}
-        for row in client.transcript(session)
-        for step in (row.get("steps") or [])
-        if step.get("tool")
-    ]
+    # A door-on console lists a session's history only to a logged-in reader
+    # (#10256), and the bench holds no login: a refused read leaves the later
+    # reports and the steps unknown, and the turn is graded as it stands.
+    try:
+        if exchange.turn.outcome == OUTCOME_REPLY and exchange.turn.reply_id > 0:
+            seen, deadline = exchange.turn.reply_id, clock() + report_wait
+            while clock() < deadline:
+                for message in client.messages(session, seen):
+                    seen = max(seen, message.get("id", 0))
+                    if message.get("role") == "assistant" and str(message.get("content", "")).strip():
+                        exchange.reports.append(message)
+                if clock() >= deadline:
+                    break
+                sleep(min(poll_interval, max(0.0, deadline - clock())))
+        exchange.steps = [
+            {"tool": step.get("tool", ""), "title": step.get("title", ""), "detail": step.get("detail", "")}
+            for row in client.transcript(session)
+            for step in (row.get("steps") or [])
+            if step.get("tool")
+        ]
+    except HistoryNeedsLogin as exc:
+        exchange.history_unavailable = exc.reason
     return exchange
 
 

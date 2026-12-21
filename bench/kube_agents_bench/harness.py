@@ -260,7 +260,7 @@ from devops_bench.agents.result import empty_tokens
 from kube_agents_bench import console_transport as console
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, multi_conversation, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
+from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, console_directive, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, multi_conversation, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -3827,6 +3827,7 @@ _KNOWN_DIRECTIVES = (
     stop_hook.MID_TURN_DIRECTIVE,
     stop_hook.CARD_WAIT_DIRECTIVE,
     a2a_door.DIRECTIVE,
+    console_directive.DIRECTIVE,
     pushed_report.DIRECTIVE,
     idle_reply.DIRECTIVE,
     multi_conversation.DIRECTIVE,
@@ -4237,7 +4238,7 @@ def _skips_agent_transport(prompt: str) -> bool:
             return True
     except ValueError:
         return False
-    return stop_hook.is_card_wait(prompt) or a2a_door.is_door_ask(prompt)
+    return stop_hook.is_card_wait(prompt) or a2a_door.is_door_ask(prompt) or console_directive.is_console_ask(prompt)
 
 
 def _default_transport_refusal(prompt: str) -> str | None:
@@ -4906,6 +4907,15 @@ def _inject_tokens_note(fold: inject.Fold) -> str:
     return note
 
 
+def _console_transcript_fields(metadata: dict[str, Any]) -> dict[str, Any]:
+    """The turn's own reply for the transcript, from the console transport's
+    metadata only (#10581): any other transport can't say, so it stays
+    ``None`` there, whatever its metadata carries."""
+    if metadata.get("transport") != TRANSPORT_CONSOLE:
+        return {"turn_reply": None}
+    return {"turn_reply": str(metadata.get("turn_reply") or "")}
+
+
 def _execute_console(prompt: str) -> AgentResult:
     """The console transport: one turn on the web console's HTTP door, graded on what the session delivered.
 
@@ -5008,6 +5018,11 @@ def _execute_console(prompt: str) -> AgentResult:
             "console_reply_id": turn.reply_id or None,
             "console_progress_lines": len(turn.status_lines),
             "console_later_messages": len(exchange.reports),
+            # "" when the session's history was read; otherwise why not
+            # (a door-on console lists it only to a logged-in reader), and the
+            # later reports and steps are unknown rather than absent.
+            "console_history_unavailable": exchange.history_unavailable,
+
             "console_steps": exchange.steps,
         },
     )
@@ -5479,6 +5494,7 @@ class KubeAgentsHarness(AgentHarness):
             child_count=result.metadata.get("child_count"),
             answer_chat=result.metadata.get("answer_chat"),
             broker_vcs_first=broker_vcs_first,
+            **_console_transcript_fields(result.metadata),
         )
         # After the stash, and guarded: the model time is reported, never
         # graded, and this read runs outside the base class's safety net. One
@@ -5550,6 +5566,16 @@ class KubeAgentsHarness(AgentHarness):
             # Through the A2A door whatever the lane's transport: the case
             # is about what a door caller's turn may do.
             return self._execute_door_ask(prompt)
+        if console_directive.is_console_ask(prompt):
+            # Through the web console's gateway door whatever the lane's
+            # transport: the case is about the console's own turn (the
+            # in-turn card wait and synthesis). Only the ask after the
+            # directive is sent: the directive is the harness's alone.
+            try:
+                ask = console_directive.parse(prompt)
+            except ValueError as exc:
+                return AgentResult.errored(str(exc))
+            return _execute_console(ask)
         transport = _agent_transport()
         if transport not in _TRANSPORTS:
             return AgentResult.errored(

@@ -393,3 +393,111 @@ class TestHarness:
 
     def test_the_transport_is_accepted_by_name(self):
         assert harness.TRANSPORT_CONSOLE in harness._TRANSPORTS
+
+
+class TestHistoryNeedsLogin:
+    """A door-on console (#10256) refuses a tokenless history read with 403
+    history_needs_login. The bench holds no login, so the turn grades on the
+    stream's result, and the later reports and steps are unknown, recorded as
+    such, never an infrastructure failure."""
+
+    def test_a_refused_history_read_leaves_the_turn_graded_and_says_why(self, fake, monkeypatch):
+        fake.events = [_reply("both values: alpha and beta", reply_id=5)]
+
+        def refused(self, path):
+            raise console.HistoryNeedsLogin(path)
+
+        monkeypatch.setattr(console.ConsoleClient, "_rows", refused)
+        exchange = console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "a" * 32, "q",
+                               timeout=5, report_wait=1, clock=_ticking(), sleep=lambda s: None)
+        assert exchange.turn.reply == "both values: alpha and beta"
+        assert exchange.history_unavailable == console.HISTORY_NEEDS_LOGIN
+        assert exchange.reports == [] and exchange.steps == []
+
+    def test_the_door_on_403_body_is_read_as_history_needs_login(self, fake):
+        # The body doorreads.go writes: {"error": "history_needs_login", "detail": ...}.
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                data = json.dumps({"error": console.HISTORY_NEEDS_LOGIN,
+                                   "detail": "Conversation history needs the ingress login; turns still work."}).encode()
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            client = console.ConsoleClient("127.0.0.1", server.server_address[1])
+            with pytest.raises(console.HistoryNeedsLogin):
+                client.messages("web-console-" + "b" * 32, 0)
+            with pytest.raises(console.HistoryNeedsLogin):
+                client.transcript("web-console-" + "b" * 32)
+        finally:
+            server.shutdown()
+
+    def test_any_other_403_is_still_infrastructure(self, fake, monkeypatch):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                data = json.dumps({"error": "forbidden", "detail": "x"}).encode()
+                self.send_response(403)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with pytest.raises(console.ConsoleUnavailable, match="HTTP 403"):
+                console.ConsoleClient("127.0.0.1", server.server_address[1]).transcript("web-console-" + "c" * 32)
+        finally:
+            server.shutdown()
+
+
+class TestSessionNotFound:
+    """A gateway-door console older than its own history reads (#10256) looks
+    the console's id up in Hermes, where the gateway's turn never ran, and
+    answers 404 session_not_found: the history is not available, as for the
+    403, never infrastructure. Any other 404 still is."""
+
+    def _serve(self, status: int, body: dict) -> tuple[http.server.ThreadingHTTPServer, int]:
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server, server.server_address[1]
+
+    def test_a_session_not_found_is_history_unavailable(self):
+        server, port = self._serve(404, {"error": console.SESSION_NOT_FOUND, "detail": "no such session"})
+        try:
+            client = console.ConsoleClient("127.0.0.1", port)
+            for read in (lambda: client.messages("web-console-" + "d" * 32, 0), lambda: client.transcript("web-console-" + "d" * 32)):
+                with pytest.raises(console.HistoryNeedsLogin) as got:
+                    read()
+                assert got.value.reason == console.SESSION_NOT_FOUND
+        finally:
+            server.shutdown()
+
+    def test_any_other_404_is_still_infrastructure(self):
+        server, port = self._serve(404, {"error": "not_found", "detail": "x"})
+        try:
+            with pytest.raises(console.ConsoleUnavailable, match="HTTP 404"):
+                console.ConsoleClient("127.0.0.1", port).transcript("web-console-" + "e" * 32)
+        finally:
+            server.shutdown()
