@@ -520,6 +520,7 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 		kubeProxyAt bool // a kube-proxy pod exists (and is never read)
 		broker      func() (proxyGenerationReading, error)
 		rolledOut   bool
+		unowned     bool   // the broker pod has no controller, under a settled Deployment
 		owned       bool   // a ReplicaSet of the broker's Deployment controls its pod
 		foreignRS   bool   // a ReplicaSet of another Deployment controls its pod
 		brokerAfter bool   // the broker pod was created after the write
@@ -577,6 +578,10 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 			kubeProxy: kubeProxyHolds, broker: on("old"), foreignRS: true, now: written.Add(proxyProfileMapBound),
 			reason: reasonProxyProfileMapNotConfirmed, requeue: true, message: ": no ReplicaSet of its Deployment controls it, so it is left alone",
 		},
+		"past the bound, a broker pod with no controller is left": {
+			kubeProxy: kubeProxyHolds, broker: on("old"), unowned: true, now: written.Add(proxyProfileMapBound),
+			reason: reasonProxyProfileMapNotConfirmed, requeue: true, message: ": no ReplicaSet of its Deployment controls it, so it is left alone",
+		},
 		"an unreadable broker started after the write holds, but stays on the rollout record": {
 			kubeProxy: kubeProxyHolds, broker: unreachable, brokerAfter: true, was: "credential-proxy", now: written.Add(time.Minute),
 			reason: reasonProxyProfileMapAllReplicas, stamped: true, rollout: "credential-proxy",
@@ -621,6 +626,10 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 				objs = append(objs, dep, rs)
 			case tc.rolledOut:
 				dep := confirmTestDeployment(agent, want, 1, 1)
+				dep.Name = credentialProxyName(agent)
+				objs = append(objs, dep)
+			case tc.unowned:
+				dep := confirmTestDeployment(agent, "", 1, 1)
 				dep.Name = credentialProxyName(agent)
 				objs = append(objs, dep)
 			}

@@ -18,12 +18,16 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
@@ -103,6 +107,34 @@ func TestTheStragglerRestartEvictsThroughTheAPIServerEnvtest(t *testing.T) {
 		}
 		if left, event, why := restart(t, pod); !left || event || !strings.Contains(why, "disruption budget") {
 			t.Errorf("pod left %v, %s Event %v, refusal %q; want it left, with no Event, and the budget's refusal", left, reasonProxyProfileMapRestarted, event, why)
+		}
+	})
+	// A budget whose status lags its spec answers 429 with a Retry-After of
+	// 10 seconds, and client-go retries after it: the bound has to outlast
+	// that wait for the retry to land.
+	t.Run("a budget that catches up during the Retry-After: evicted by the retry", func(t *testing.T) {
+		labels := map[string]string{"replica": "lagging"}
+		pod := replica(t, "cp-lagging", labels)
+		pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: "cp-lagging", Namespace: agent.Namespace},
+			Spec: policyv1.PodDisruptionBudgetSpec{MaxUnavailable: ptr.To(intstr.FromInt32(1)), Selector: &metav1.LabelSelector{MatchLabels: labels}}}
+		mustCreate(ctx, t, cl, pdb)
+		caughtUp := make(chan error, 1)
+		go func() {
+			time.Sleep(3 * time.Second)
+			live := &policyv1.PodDisruptionBudget{}
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(pdb), live); err != nil {
+				caughtUp <- err
+				return
+			}
+			live.Status = policyv1.PodDisruptionBudgetStatus{ObservedGeneration: live.Generation, DisruptionsAllowed: 1, CurrentHealthy: 1, ExpectedPods: 1}
+			caughtUp <- cl.Status().Update(ctx, live)
+		}()
+		left, event, why := restart(t, pod)
+		if err := <-caughtUp; err != nil {
+			t.Fatalf("writing the budget's status: %v", err)
+		}
+		if left || !event || why != "" {
+			t.Errorf("pod left %v, %s Event %v, refusal %q; want it evicted by client-go's retry, with the Event", left, reasonProxyProfileMapRestarted, event, why)
 		}
 	})
 	t.Run("a stale UID: the live pod is left", func(t *testing.T) {
