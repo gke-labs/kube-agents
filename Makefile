@@ -187,13 +187,20 @@ SHELLCHECK_PATHSPEC := *.sh
 SHELLCHECK_SKIP_PATHSPEC := :!third_party/google-skills/*
 SHELLCHECK_SEVERITY := warning
 SHELLCHECK_EXCLUDE := SC1090,SC1091
+# Two workers, not nproc: install.sh alone peaks at ~3.1 GB RSS in shellcheck
+# 0.11.0 (because -x follows sourced installer_common.sh), so a low default
+# keeps peak memory safe on 16 GB CI runners. One file per invocation keeps two
+# large scripts from landing in the same batch and lets each process release its
+# heap after one file.
+SHELLCHECK_JOBS ?= 2
+SHELLCHECK_BATCH_SIZE ?= 1
 
 shellcheck: ## Run shellcheck over every tracked .sh file (the upstream copies in third_party/ excepted) at warning severity.
 	@command -v shellcheck >/dev/null 2>&1 || { \
 		echo "shellcheck needs the shellcheck binary; install the release .github/workflows/validate.yml pins (https://github.com/koalaman/shellcheck/releases) so local and CI findings match"; \
 		exit 1; \
 	}
-	@git ls-files -z '$(SHELLCHECK_PATHSPEC)' $(foreach p,$(SHELLCHECK_SKIP_PATHSPEC),'$(p)') | xargs -0 shellcheck -x -S $(SHELLCHECK_SEVERITY) -e $(SHELLCHECK_EXCLUDE)
+	@git ls-files -z '$(SHELLCHECK_PATHSPEC)' $(foreach p,$(SHELLCHECK_SKIP_PATHSPEC),'$(p)') | xargs -0 -P $(SHELLCHECK_JOBS) -n $(SHELLCHECK_BATCH_SIZE) shellcheck -x -S $(SHELLCHECK_SEVERITY) -e $(SHELLCHECK_EXCLUDE)
 
 # ruff's error-only rules: syntax errors (E9), comparisons that are always
 # wrong (F63), misplaced control flow (F7) and undefined names (F82) -- the
@@ -244,29 +251,33 @@ lint-python: ## Run ruff's error rules over every Python file (the set tests/tes
 # run rather than beside it. The one thing that costs: the injector seam shells out
 # to `go test`, so every job that expands this list needs a Go toolchain on
 # PATH or those tests skip themselves and the sweep reports green without them.
-PYTHON_TEST_FILES := $(sort \
-	$(wildcard admin_console/tests/test_*.py) \
-	$(wildcard agents/*/skills/*/scripts/test_*.py) \
-	$(wildcard agents/*/scripts/test_*.py) \
-	$(wildcard agents/platform/scripts/fix_recipes/*/test_*.py) \
-	$(wildcard agents/*/defaults/plugins/*/test_*.py) \
-	$(wildcard agents/*/plugins/*/test_*.py) \
-	$(wildcard agents/*/defaults/hooks/*/test_*.py) \
-	$(wildcard agentplugins/*/tests/test_*.py) \
-	$(wildcard agentplugins/lib/tests/test_*.py) \
-	$(wildcard deploy/docker/test_*.py) \
-	$(wildcard deploy/docker/patches/test_*.py) \
-	$(wildcard deploy/docker/plugins/*/test_*.py) \
-	$(wildcard deploy/sandbox/test_*.py) \
-	$(wildcard hack/litellm-tls-check/test_*.py) \
-	$(wildcard hack/replay-proxy/test_*.py) \
-	$(wildcard hack/test_*.py) \
-	$(wildcard k8s-operator/internal/controller/test_*.py) \
-	$(wildcard mocks/*/test_*.py) \
-	$(wildcard scripts/test_*.py) \
-	$(wildcard tests/integration/test_*.py) \
-	$(wildcard tests/test_*.py) \
-	$(wildcard tests/memory/test_*.py))
+PYTHON_TEST_GLOBS := \
+	admin_console/tests/test_*.py \
+	agents/*/skills/*/scripts/test_*.py \
+	agents/*/scripts/test_*.py \
+	agents/platform/scripts/fix_recipes/*/test_*.py \
+	agents/*/defaults/plugins/*/test_*.py \
+	agents/*/plugins/*/test_*.py \
+	agents/*/defaults/hooks/*/test_*.py \
+	agentplugins/*/tests/test_*.py \
+	deploy/docker/test_*.py \
+	deploy/docker/patches/test_*.py \
+	deploy/docker/plugins/*/test_*.py \
+	deploy/sandbox/test_*.py \
+	hack/litellm-tls-check/test_*.py \
+	hack/replay-proxy/test_*.py \
+	hack/test_*.py \
+	k8s-operator/internal/controller/test_*.py \
+	mocks/*/test_*.py \
+	scripts/test_*.py \
+	tests/integration/test_*.py \
+	tests/test_*.py \
+	tests/memory/test_*.py
+
+PYTHON_TEST_FILES := $(sort $(foreach g,$(PYTHON_TEST_GLOBS),$(wildcard $(g))))
+# Snapshot of the default expansion so python_test_emit_files can tell whether a
+# wrapper makefile reassigned PYTHON_TEST_FILES (whose origin stays `file`).
+PYTHON_TEST_FILES_DEFAULT := $(PYTHON_TEST_FILES)
 
 # The directories those files span. The rest of the repository -- AGENTS.md
 # "Where Tests Go", docs/testing-map.md, scripts/test_test_discovery.py --
@@ -349,12 +360,24 @@ unexport PYTHON_TEST_SHARD
 # that is not a file, so the shard fails rather than reading green having run
 # nothing. A script that cannot run prints it too.
 PYTHON_TEST_SHARD_BAD := invalid-PYTHON_TEST_SHARD
+# Non-empty only when PYTHON_TEST_FILES still holds its default value from this
+# file (not overridden on the command line, via `make -e`, with `override`, or
+# by a later assignment in a wrapper makefile). Both `subst` operands carry a
+# non-empty sentinel so empty values compare cleanly; `%` is literal to `subst`.
+python_test_files_is_default = $(if $(filter file,$(origin PYTHON_TEST_FILES)),$(if $(subst x$(PYTHON_TEST_FILES_DEFAULT)x,,x$(PYTHON_TEST_FILES)x),,$(if $(subst x$(PYTHON_TEST_FILES)x,,x$(PYTHON_TEST_FILES_DEFAULT)x),,1)))
+# Prints PYTHON_TEST_FILES one path per line without putting the expanded file
+# list into a `sh -c` argument (which Linux caps at MAX_ARG_STRLEN, 128 KiB).
+# In the default case the shell expands the short PYTHON_TEST_GLOBS list itself
+# and sorts with LC_ALL=C to match Make's `$(sort $(wildcard ...))`, avoiding
+# GNU Make 4+'s `$(file ...)` because macOS (installer-tests-bash-floor.yml)
+# ships GNU Make 3.81.
+python_test_emit_files = $(if $(python_test_files_is_default),for p in $(PYTHON_TEST_GLOBS); do if [ -e "$$p" ] || [ -L "$$p" ]; then printf '%s\n' "$$p"; fi; done | LC_ALL=C sort -u,printf '%s\n' $(PYTHON_TEST_FILES))
 # $(1) is `<k>/<n>`. PYTHON_TEST_FILES reaches the script as words on its
 # stdin and never as a make pattern, so a typed PYTHON_TEST_FILES='tests/%' is
 # the literal word, which fails the worker's regular-file check. The script
 # prints the files it was given and no others, so a run narrowed with
 # PYTHON_TEST_FILES="..." runs the files it names.
-python_test_shard_files = $(shell printf '%s\n' $(PYTHON_TEST_FILES) | python3 $(PYTHON_TEST_SHARDS_SCRIPT) assign $(PYTHON_TEST_DURATIONS) '$(1)' || echo $(PYTHON_TEST_SHARD_BAD))
+python_test_shard_files = $(shell $(python_test_emit_files) | python3 $(PYTHON_TEST_SHARDS_SCRIPT) assign $(PYTHON_TEST_DURATIONS) '$(1)' || echo $(PYTHON_TEST_SHARD_BAD))
 # The files this shard runs, in the order the workers take them: longest
 # first. Only the feed to xargs reads the order; the captured output is still
 # printed in PYTHON_TEST_FILES order, so the blocks read in path order
@@ -451,13 +474,13 @@ PYTHON_TEST_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 #
 # The whole macro reaches the shell as one `sh -c` argument, and Linux refuses
 # any single argument over 128 KiB (MAX_ARG_STRLEN) with "Argument list too
-# long" before the shell starts. Every file name in the sweep costs its length
-# once for each time the file list is written out here, so the output loop
-# asks shard.list whether a file is in the shard instead of matching it
-# against a third copy of the list: at 984 files the third copy put the macro
-# over the limit and `make test-python` stopped starting at all.
-# tests/test_python_test_sweep.py fails before the remaining two copies get
-# there.
+# long" before the shell starts. Neither PYTHON_TEST_FILES nor
+# PYTHON_TEST_SHARD_ORDER is interpolated here in the default run: instead the
+# recipe writes `all.list` via `python_test_emit_files`, runs
+# `PYTHON_TEST_SHARDS_SCRIPT assign` once into `shard.list`, and intersects the
+# two with `awk` to preserve PYTHON_TEST_FILES display order, keeping the recipe
+# line size independent of the number of test files.
+# tests/test_python_test_sweep.py keeps watching the recipe line budget.
 
 # How many recorded gcloud calls a file's block shows: REPORTED_CALLS of
 # tests/testing/no_live_gcloud.py, on purpose the same number.
@@ -479,8 +502,18 @@ define sweep_python_test_files
 work=$$(mktemp -d); \
 trap 'rm -rf "$$work"' EXIT INT TERM; \
 export work; \
-printf '%s\n' $(PYTHON_TEST_SHARD_ORDER) >"$$work/shard.list" \
-	&& [ "$$(wc -l <"$$work/shard.list")" -eq $(words $(PYTHON_TEST_SHARD_ORDER)) ] \
+{ $(python_test_emit_files); } >"$$work/all.list" \
+	&& [ "$$(wc -l <"$$work/all.list")" -$(if $(python_test_files_is_default),eq,ge) $(words $(PYTHON_TEST_FILES)) ] \
+	|| { echo "could not write the test file list"; exit 1; }; \
+if python3 $(PYTHON_TEST_SHARDS_SCRIPT) assign $(PYTHON_TEST_DURATIONS) '$(PYTHON_TEST_SHARD)' <"$$work/all.list" >"$$work/shard.list.tmp"; then \
+	mv "$$work/shard.list.tmp" "$$work/shard.list" \
+		|| { echo "could not write the shard's file list"; exit 1; }; \
+else \
+	rm -f "$$work/shard.list.tmp"; \
+	printf '%s\n' '$(PYTHON_TEST_SHARD_BAD)' >"$$work/shard.list" \
+		|| { echo "could not write the shard's file list"; exit 1; }; \
+fi; \
+[ -s "$$work/shard.list" ] \
 	|| { echo "could not write the shard's file list"; exit 1; }; \
 xargs -P $(PYTHON_TEST_JOBS) -I{} sh -c ' \
 	file="$$1"; \
@@ -511,9 +544,17 @@ xargs -P $(PYTHON_TEST_JOBS) -I{} sh -c ' \
 	echo "$$rc" >"$$stem.rc" \
 ' _ {} <"$$work/shard.list"; \
 echo; \
+awk 'NR==FNR{s[$$0]=1; next} $$0 in s' "$$work/shard.list" "$$work/all.list" >"$$work/report.list" \
+	|| { echo "could not build the shard's report list"; exit 1; }; \
+if grep -qxF -- '$(PYTHON_TEST_SHARD_BAD)' "$$work/shard.list" \
+	&& ! grep -qxF -- '$(PYTHON_TEST_SHARD_BAD)' "$$work/report.list"; then \
+	printf '%s\n' '$(PYTHON_TEST_SHARD_BAD)' >>"$$work/report.list" \
+		|| { echo "could not build the shard's report list"; exit 1; }; \
+fi; \
+[ "$$(wc -l <"$$work/report.list")" -ge "$$(wc -l <"$$work/shard.list")" ] \
+	|| { echo "could not build the shard's report list"; exit 1; }; \
 failed=""; \
-for file in $(PYTHON_TEST_FILES) $(filter $(PYTHON_TEST_SHARD_BAD),$(PYTHON_TEST_SHARD_ORDER)); do \
-	grep -qxF -- "$$file" "$$work/shard.list" || continue; \
+while IFS= read -r file; do \
 	echo "==> $$file"; \
 	stem="$$work/$$(printf "%s" "$$file" | tr "/" "_")"; \
 	if [ -f "$$stem.log" ]; then \
@@ -522,7 +563,7 @@ for file in $(PYTHON_TEST_FILES) $(filter $(PYTHON_TEST_SHARD_BAD),$(PYTHON_TEST
 		echo "no output captured -- this file never ran"; \
 	fi; \
 	[ "$$(cat "$$stem.rc" 2>/dev/null)" = "0" ] || failed="$$failed $$file"; \
-done; \
+done <"$$work/report.list"; \
 failed=$${failed# }
 endef
 
@@ -530,6 +571,22 @@ endef
 # that is what the preflight below can actually test for: python-dotenv imports
 # as `dotenv` and pyyaml as `yaml`.
 PYTHON_TEST_IMPORTS := croniter fastapi httpx jsonschema markdown_it mcp dotenv plotly pydantic streamlit uvicorn websockets yaml
+# Prints the space-separated names from PYTHON_TEST_IMPORTS that `python3`
+# cannot import, in one interpreter invocation (empty, with no fork, when
+# PYTHON_TEST_IMPORTS is empty). Imports run with fds 1 and 2 discarded while
+# the missing list writes to fd 3, matching the per-module `>/dev/null 2>&1`
+# probe even when a package prints on import.
+PYTHON_TEST_IMPORT_PROBE := \
+	'import importlib, os, sys' \
+	'bad = []' \
+	'for mod in sys.argv[1:]:' \
+	'    try:' \
+	'        importlib.import_module(mod)' \
+	'    except (Exception, SystemExit):' \
+	'        bad.append(mod)' \
+	'with os.fdopen(3, "w") as out:' \
+	'    out.write(" ".join(bad))'
+PYTHON_TEST_MISSING_IMPORTS = $(if $(strip $(PYTHON_TEST_IMPORTS)),"$$(printf '%s\n' $(PYTHON_TEST_IMPORT_PROBE) | python3 - $(PYTHON_TEST_IMPORTS) 3>&1 >/dev/null 2>&1)","")
 
 test-python-deps: ## Install the third-party imports `make test-python` needs.
 	@python3 -m pip install -r requirements-test.txt
@@ -583,7 +640,7 @@ python-test-durations-refresh: ## Re-record the Python test durations file from 
 	@echo "Wrote $(PYTHON_TEST_DURATIONS); 'make python-test-durations-compare' prints what it changes."
 
 python-test-durations-compare: ## Print each shard's predicted wall time before and after a re-record of the durations file, and whether the change is past the margin.
-	@printf '%s\n' $(PYTHON_TEST_FILES) | python3 $(PYTHON_TEST_DURATIONS_REFRESH_SCRIPT) compare '$(PYTHON_TEST_DURATIONS_REF)' $(PYTHON_TEST_DURATIONS) '$(PYTHON_TEST_CI_SHARDS)' '$(PYTHON_TEST_CI_JOBS)'
+	@$(python_test_emit_files) | python3 $(PYTHON_TEST_DURATIONS_REFRESH_SCRIPT) compare '$(PYTHON_TEST_DURATIONS_REF)' $(PYTHON_TEST_DURATIONS) '$(PYTHON_TEST_CI_SHARDS)' '$(PYTHON_TEST_CI_JOBS)'
 
 test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 	@python3 -m pip install -r tests/e2e/requirements.txt
@@ -621,6 +678,7 @@ gosec: ## Run gosec from k8s-operator/go.mod's pin over every Go module, the sca
 # editable, which pulls devops-bench from a pinned git SHA over the network.
 # verify stays offline-runnable; the bench suite gates in CI (bench-tests job)
 # and runs locally with `make test-bench`.
+.PHONY: verify
 verify: ## Run everything a PR must pass offline: go build, go vet, go test, python tests, the conformance suite, the Terraform module tests. gosec is separate (`make gosec`); the bench suite needs network; run `make test-bench` separately.
 	@echo "==> go build"; cd k8s-operator && go build ./...
 	@echo "==> go vet";   cd k8s-operator && go vet ./...
@@ -647,7 +705,7 @@ verify: ## Run everything a PR must pass offline: go build, go vet, go test, pyt
 	@echo "==> verify OK"
 
 test-python: ## Run every Python unit-test file in PYTHON_TEST_FILES, the operator's included.
-	@if [ -z "$(PYTHON_TEST_FILES)" ]; then \
+	@if [ "$(words $(PYTHON_TEST_FILES))" -eq 0 ]; then \
 		echo "Error: the PYTHON_TEST_FILES globs matched no test_*.py files."; \
 		echo "Either the tests moved or the globs are stale -- failing rather than reporting success."; \
 		exit 1; \
@@ -658,18 +716,10 @@ test-python: ## Run every Python unit-test file in PYTHON_TEST_FILES, the operat
 # machine that cannot install `mcp` can still run every other file, and
 # refusing to start would throw away that signal to report something the
 # developer already knows. The exit status below still fails, so CI cannot go
-# green on a suite whose modules never imported.
-	@missing=""; \
-	for mod in $(PYTHON_TEST_IMPORTS); do \
-		python3 -c "import $$mod" >/dev/null 2>&1 || missing="$$missing $$mod"; \
-	done; \
-	if [ -n "$$missing" ]; then \
-		echo "Warning: missing third-party imports:$$missing"; \
-		echo "         The agent scripts import these at module scope, so the test"; \
-		echo "         modules that import those scripts will fail to load."; \
-		echo "         Install them with:  make test-python-deps"; \
-		echo; \
-	fi
+# green on a suite whose modules never imported. Probed once before exporting
+# PYTHONPATH and reused in the failure footer so the sweep does not repeat the
+# import check.
+#
 # Every file runs even after one fails, and the failures are named again at
 # the end. This loop was `set -e` over a plain `for` of directories, which
 # stopped at the first failing one -- and since the list is sorted,
@@ -679,17 +729,21 @@ test-python: ## Run every Python unit-test file in PYTHON_TEST_FILES, the operat
 # directories is survivable; one that hides an untested directory is not.
 #
 # Both survive the move to concurrency; sweep_python_test_files says how.
-	@export PYTHONPATH="$(PYTHON_TEST_PATH):$${PYTHONPATH:-}"; \
+	@missing=$(PYTHON_TEST_MISSING_IMPORTS); \
+	if [ -n "$$missing" ]; then \
+		echo "Warning: missing third-party imports: $$missing"; \
+		echo "         The agent scripts import these at module scope, so the test"; \
+		echo "         modules that import those scripts will fail to load."; \
+		echo "         Install them with:  make test-python-deps"; \
+		echo; \
+	fi; \
+	export PYTHONPATH="$(PYTHON_TEST_PATH):$${PYTHONPATH:-}"; \
 	$(call sweep_python_test_files,python3 -m unittest discover); \
-	missing=""; \
-	for mod in $(PYTHON_TEST_IMPORTS); do \
-		python3 -c "import $$mod" >/dev/null 2>&1 || missing="$$missing $$mod"; \
-	done; \
 	if [ -n "$$failed" ]; then \
 		echo; \
 		echo "Failing test files: $$failed"; \
 		if [ -n "$$missing" ]; then \
-			echo "Missing third-party imports:$$missing -- run: make test-python-deps"; \
+			echo "Missing third-party imports: $$missing -- run: make test-python-deps"; \
 		fi; \
 		exit 1; \
 	fi
@@ -735,7 +789,7 @@ COVERAGE_GO_XML ?= coverage-go.xml
 coverage: ## Measure unit-test coverage; writes coverage.xml (and coverage-go.xml when tooling allows).
 	@rm -rf $(COVERAGE_DIR) $(COVERAGE_XML) $(COVERAGE_GO_XML)
 	@mkdir -p $(COVERAGE_DIR)
-	@if [ -z "$(strip $(PYTHON_TEST_FILES))" ]; then \
+	@if [ "$(words $(PYTHON_TEST_FILES))" -eq 0 ]; then \
 		echo "ERROR: PYTHON_TEST_FILES expanded to nothing; the globs above are stale."; \
 		exit 1; \
 	fi
@@ -749,21 +803,16 @@ coverage: ## Measure unit-test coverage; writes coverage.xml (and coverage-go.xm
 		*) echo "ERROR: COVERAGE_STRICT must be 0 or 1, got '$(COVERAGE_STRICT)'."; \
 		   exit 1;; \
 	esac
-# The same preflight test-python runs, and here for the same reason: a missing
-# package surfaces as an ImportError inside one file's discovery, where it
-# reads like a broken test rather than a missing install. Duplicated rather than
-# factored out because a `define` would have to be expanded by both targets and
-# the indirection costs more than the six lines. A warning, not a hard stop --
-# the sweep's own exit status is what fails the run. It also keeps
-# PYTHON_TEST_IMPORTS exercised by CI: this target is the one CI invokes, so
-# without this the list could drift out of step with requirements-test.txt and
-# nothing would notice.
-	@missing=""; \
-	for mod in $(PYTHON_TEST_IMPORTS); do \
-		python3 -c "import $$mod" >/dev/null 2>&1 || missing="$$missing $$mod"; \
-	done; \
+# The same single-process preflight test-python runs (PYTHON_TEST_MISSING_IMPORTS),
+# and here for the same reason: a missing package surfaces as an ImportError
+# inside one file's discovery, where it reads like a broken test rather than a
+# missing install. A warning, not a hard stop -- the sweep's own exit status is
+# what fails the run. It also keeps PYTHON_TEST_IMPORTS exercised by CI: this
+# target is the one CI invokes, so without this the list could drift out of step
+# with requirements-test.txt and nothing would notice.
+	@missing=$(PYTHON_TEST_MISSING_IMPORTS); \
 	if [ -n "$$missing" ]; then \
-		echo "Warning: missing third-party imports:$$missing"; \
+		echo "Warning: missing third-party imports: $$missing"; \
 		echo "         Install them with:  make test-python-deps"; \
 		echo; \
 	fi

@@ -1051,8 +1051,57 @@ class RecipeLengthTest(unittest.TestCase):
                     longest,
                     RECIPE_LINE_BUDGET,
                     f"a `make {target}` recipe line is {longest} bytes; Linux refuses one argument over "
-                    f"{EXEC_ARGUMENT_LIMIT}, so write the file list out fewer times in sweep_python_test_files",
+                    f"{EXEC_ARGUMENT_LIMIT}, so keep the expanded file list out of the recipe line",
                 )
+
+    def test_sweep_invokes_the_shard_script_once_and_dry_run_invokes_it_never(self):
+        with tempfile.TemporaryDirectory() as out, fixture_files() as (green, _):
+            calls_log = pathlib.Path(out, "calls")
+            stub = pathlib.Path(out, "shards.py")
+            real = REPO_ROOT / "scripts" / "python_test_shards.py"
+            stub.write_text(
+                "import os, sys\n"
+                f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                f"os.execv(sys.executable, [sys.executable, {str(real)!r}, *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            dry = _run_make(["-n", "test-python", f"PYTHON_TEST_SHARDS_SCRIPT={stub}"])
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertFalse(calls_log.exists(), calls_log.read_text() if calls_log.exists() else "")
+            live = _with_wrapper(
+                PROBE_MAKEFILE,
+                "sweep-probe",
+                [f"PYTHON_TEST_FILES={green}", "PYTHON_TEST_JOBS=1", f"PYTHON_TEST_SHARDS_SCRIPT={stub}"],
+            )
+            self.assertEqual(live.returncode, 0, live.stdout + live.stderr)
+            self.assertEqual(len(calls_log.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_default_glob_emission_matches_python_test_files(self):
+        emit = (
+            "include Makefile\n"
+            "emit:\n"
+            "\t@{ $(python_test_emit_files); }\n"
+        )
+        emitted = _with_wrapper(emit, "emit", [])
+        self.assertEqual(emitted.returncode, 0, emitted.stderr)
+        listed, _ = _order_lists()
+        self.assertEqual(emitted.stdout.splitlines(), listed)
+
+    def test_wrapper_reassignment_of_python_test_files_is_honored(self):
+        with fixture_files() as (green, red):
+            # Reverse order (`red green`) so unsorted list order is also exercised.
+            wrapper = (
+                "include Makefile\n"
+                f"PYTHON_TEST_FILES := {red} {green}\n"
+                "sweep-probe:\n"
+                f'\t@$(call sweep_python_test_files,true); echo "{FAILED_MARKER}[$$failed]"\n'
+            )
+            done = _with_wrapper(wrapper, "sweep-probe", ["PYTHON_TEST_JOBS=1"])
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual(_failed(done.stdout), "")
+            headers = [ln[len("==> ") :] for ln in done.stdout.splitlines() if ln.startswith("==> ")]
+            self.assertEqual(headers, [red, green])
 
 
 if __name__ == "__main__":
