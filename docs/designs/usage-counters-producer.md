@@ -690,10 +690,10 @@ whether the fields a writer wrote came back, and both writers call it.
 The schema has no field for an error, by design: static enums and integer counts only. An
 install that switched the watcher off is not a failure: the poller reads the same switch the
 reconciler does, scrapes no gateway pod while it is off, moves no counter, and writes once to
-clear the two cluster gauges if they were set. The first poll after a start
+clear the two cluster gauges and the five fleet-shape fields if they were set. The first poll after a start
 runs thirty seconds after election (`usageCountersFirstPollDelay`), after the initial reconcile
 pass on a running install has rendered the rules admitting the operator, and early enough that a
-CR under `spec.deployment.sizingProfile: auto` has its cluster count floor within a
+CR under `spec.deployment.sizingProfile: auto` has its fleet-shape floor within a
 minute of an operator restart (alongside 100-second utilization polling once pods settle); a CR the poll reaches before its rules are applied costs one failed
 poll, and a streak shorter than two polls records no event, so an upgrade leaves no Warning on a
 healthy CR.
