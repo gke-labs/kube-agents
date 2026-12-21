@@ -3165,10 +3165,19 @@ class WorkersTest(unittest.TestCase):
         finally:
             reconcile._TERMINATING.clear()
             signal.signal(signal.SIGINT, previous)
-        # The interrupt may land before the child installs its handler, in
-        # which case the default action ends it (-2); either way it ends now,
-        # not at the drain's kill.
-        self.assertIn(result.returncode, (130, -signal.SIGINT))
+        # The interrupt may land before the child installs its handler. Before
+        # Python has installed its own, the default action ends it (-2). Once
+        # Python has, but while the interpreter is still starting (importing
+        # site), the KeyboardInterrupt aborts the start with a fatal error and
+        # exit 1 (#10734). Either way it ends now, not at the drain's kill;
+        # the timing bound below is what catches a child the runner missed.
+        started_up = result.returncode in (130, -signal.SIGINT)
+        cut_short = (
+            result.returncode == 1
+            and "init_import_site" in result.stderr
+            and "KeyboardInterrupt" in result.stderr
+        )
+        self.assertTrue(started_up or cut_short, (result.returncode, result.stderr))
         self.assertLess(time.monotonic() - started, 10)
 
     def test_a_termination_reaches_the_live_tofu_children_of_the_workers(self):

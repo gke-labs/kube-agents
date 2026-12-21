@@ -44,19 +44,24 @@ SIGINT_HANDLED_MARK = "handled"
 SIGINT_SLEEP_STEP_SECONDS = 0.05
 SIGINT_HANDLED_SECONDS = 30.0
 # A command that survives Ctrl-C the way go test and pytest do: it handles
-# SIGINT and exits 0, so only the script's own trap can stop the loop. It
-# writes READY_FILE inside `try` once Python's default SIGINT handler is live
-# and sleeps in short steps, avoiding bash's foreground-sleep signal race.
+# SIGINT and exits 0, so only the script's own trap can stop the loop. Its
+# handler is installed before it writes READY_FILE, so the test signals no
+# earlier, and it sleeps in short steps, avoiding bash's foreground-sleep signal
+# race. It handles the signal with a handler, not by catching
+# KeyboardInterrupt: CPython 3.13 runs pending signal handlers at a loop's back
+# edge, and for `while <condition>:` it places that JUMP_BACKWARD past the
+# try's protected range, so a KeyboardInterrupt raised there escapes the
+# `except` (#10734). A handler runs wherever the signal is taken.
 SIGINT_HANDLED = (
-    "import sys, time\n"
-    "try:\n"
-    f'    open("{READY_FILE}", "w").close()\n'
-    f"    end = time.monotonic() + {SIGINT_HANDLED_SECONDS}\n"
-    "    while time.monotonic() < end:\n"
-    f"        time.sleep({SIGINT_SLEEP_STEP_SECONDS})\n"
-    "except KeyboardInterrupt:\n"
+    "import signal, sys, time\n"
+    "def handled(*_):\n"
     f'    print("{SIGINT_HANDLED_MARK}", flush=True)\n'
     "    sys.exit(0)\n"
+    "signal.signal(signal.SIGINT, handled)\n"
+    f'open("{READY_FILE}", "w").close()\n'
+    f"end = time.monotonic() + {SIGINT_HANDLED_SECONDS}\n"
+    "while time.monotonic() < end:\n"
+    f"    time.sleep({SIGINT_SLEEP_STEP_SECONDS})\n"
 )
 # A command whose arguments only re-run if the summary line quotes them.
 SPACED_ARGUMENT = "a b"
@@ -490,8 +495,8 @@ class RepeatUnderLoadTest(unittest.TestCase):
                 preexec_fn=sigint_at_its_default,
             )
             try:
-                # Wait until the first run's child has entered `try` with Python's
-                # default SIGINT handler live; the script armed its traps before run 1.
+                # Wait until the first run's child has its SIGINT handler
+                # installed; the script armed its traps before run 1.
                 self.assertTrue(
                     wait_until(lambda: (Path(tmp) / READY_FILE).exists()
                                and proc.poll() is None),
