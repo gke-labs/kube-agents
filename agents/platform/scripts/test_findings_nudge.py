@@ -1284,6 +1284,19 @@ class ScriptModeTests(NudgeHarness):
         self.assertEqual(self.out.getvalue(), "")
         self.assertIn(f"{nudge.broker.BROKER_URL_ENV} is unset", self.err.getvalue())
 
+    def test_a_broken_credential_or_connection_is_a_read_failure_not_a_crash(self):
+        self.script(dry="true")
+        for fault in (
+            nudge.broker.TokenUnavailable("the task credential file is unreadable"),
+            nudge.broker.BrokerDisconnected("the connection closed"),
+        ):
+            with self.subTest(fault=type(fault).__name__):
+                self.err.seek(0)
+                self.err.truncate()
+                self.assertEqual(self.run_at(at(6, 3), [], fail=fault, store=MemoryStore()), 1)
+                self.assertIn("could not read the queue", self.err.getvalue())
+                self.assertNotIn("Traceback", self.err.getvalue())
+
     def test_a_broker_refusal_says_its_status_and_rule_and_not_its_text(self):
         self.script(dry="true")
         refused = nudge.broker.FindingsReadRefused(403, {"rule": "findings-read-allowlist", "error": "secret-ish detail"})

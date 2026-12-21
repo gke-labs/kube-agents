@@ -1239,7 +1239,7 @@ def _run(clock, store: StateStore | None, dry: bool, out, scripted: bool) -> int
         added_today = _read(endpoint, ADDITIONS_ROUTE, {ADDITIONS_DAY_PARAM: today}, via_broker=scripted)
     except (
         urllib.error.URLError, http.client.HTTPException, OSError, ValueError, AttributeError,
-        broker.FindingsReadRefused, broker.BrokerDisconnected,
+        broker.FindingsReadRefused, broker.BrokerDisconnected, broker.TokenUnavailable,
     ) as exc:
         detail = _read_failure_detail(exc)
         # Nothing on stdout: a run that could not read the queue must not read
