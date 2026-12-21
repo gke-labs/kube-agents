@@ -78,8 +78,9 @@ myagent = "your_evals.harness:MyAgentHarness"
 [tool.hatch.metadata]
 allow-direct-references = true
 
-# Pin the index so that resolution uses public PyPI and not a machine-wide mirror.
-# UV_DEFAULT_INDEX and UV_INDEX in the environment still outrank it.
+# Pin the index so that resolution uses public PyPI and not a machine-wide default.
+# UV_DEFAULT_INDEX still outranks it, and so does any extra index (UV_INDEX,
+# UV_EXTRA_INDEX_URL, or a non-default index in a uv.toml).
 [[tool.uv.index]]
 name = "pypi"
 url = "https://pypi.org/simple"

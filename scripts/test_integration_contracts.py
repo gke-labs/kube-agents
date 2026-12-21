@@ -1095,10 +1095,11 @@ class WorkflowNameJoinTest(unittest.TestCase):
     def test_the_bench_job_checks_its_lock(self):
         """The bench job holds bench/uv.lock to bench/pyproject.toml and installs it.
 
-        The Prow eval jobs install the lock with plain `uv sync`, which resolves
-        again on a stale lock instead of failing. So this step is what fails a
-        pull request whose lock is stale (`uv lock --check`) or names no file a
-        Linux x86_64 runner on bench's Python can install (`uv sync --locked`).
+        The Prow eval jobs install the lock with plain `uv sync` and `uv run`,
+        which resolve again on a stale lock instead of failing. So this step is
+        what fails a pull request whose lock is stale (`uv lock --check`) or
+        names no file a Linux x86_64 runner on bench's Python can install
+        (`uv sync --locked`).
         The sync leaves out devops-bench, whose GitHub fetch uv does not retry;
         the install step fetches it with retries. The uv is the one
         deploy/docker/Dockerfile pins.
