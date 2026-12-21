@@ -1,8 +1,10 @@
 """hack/slack-lane/run.sh reads hack/slack-lane/cases.txt and hands each case to devops-bench.
 
-The lane is run here against a fake gcloud (which answers the three Secret Manager reads) and a
-fake uv (which records the case and the BENCH_SLACK_THEN it was given), so the cases file's
-grammar and the skip without secrets are pinned without Slack or a cluster.
+The lane is run here against a fake gcloud (which answers the three Secret Manager reads), a fake
+uv (which records the case and the BENCH_SLACK_THEN it was given, and can stand in for
+devops-bench's run folder) and a fake kubectl (which finds no gateway to scrape), so the cases
+file's grammar, the skip without secrets, where each case's record lands and the user token's
+reach are pinned without Slack or a cluster.
 
 Run: python3 -m unittest discover -s tests -p 'test_slack_lane_run.py' -v
 """
@@ -29,38 +31,101 @@ _TASKS = _REPO_ROOT / "bench" / "tasks"
 
 _FAKE_GCLOUD = """#!/usr/bin/env bash
 [ -n "${FAKE_GCLOUD_EMPTY:-}" ] && exit 1
-printf %s fake-value
+case "$*" in
+  *--secret=slack-eval-user-token*) printf %s "${FAKE_USER_TOKEN:-fake-value}" ;;
+  *) printf %s fake-value ;;
+esac
 """
-# Records one JSON line per run: the case directory devops-bench was given and the then text.
+# Records one JSON line per run: the case directory devops-bench was given and the then text; its
+# argv; and one line per run that got the user token in its environment. With
+# FAKE_UV_DEFAULT_ROOT set it also stands in for devops-bench's output: a run_fake/ folder with
+# the case's record under the --results-root it was given (under FAKE_UV_DEFAULT_ROOT, which
+# stands in for bench/results, without one), the results line that names it, then the exit
+# FAKE_UV_EXIT, where 1 is a failed record. FAKE_UV_NO_RECORD writes neither, as devops-bench
+# does on a configuration error.
 _FAKE_UV = """#!/usr/bin/env bash
 printf '{"task": "%s", "then": "%s"}\\n' "$3" "${BENCH_SLACK_THEN}" >>"${FAKE_UV_LOG}"
+printf '%s\\n' "$*" >>"${FAKE_UV_LOG}.argv"
+[ "${BENCH_SLACK_USER_TOKEN}" = "${FAKE_USER_TOKEN:-fake-value}" ] && echo got >>"${FAKE_UV_LOG}.token"
+[ -n "${FAKE_UV_DEFAULT_ROOT:-}" ] || exit 0
+case_id="${3#./tasks/}" root="${FAKE_UV_DEFAULT_ROOT}" failed=0 status=success
+while [ $# -gt 0 ]; do
+  if [ "$1" = --results-root ] && [ $# -gt 1 ]; then root="$2"; fi
+  shift
+done
+if [ "${FAKE_UV_EXIT:-0}" != 0 ]; then failed=1 status=failed; fi
+if [ -z "${FAKE_UV_NO_RECORD:-}" ]; then
+  mkdir -p "${root}/run_fake"
+  printf '[{"folder": "%s", "status": "%s", "error": null, "errors": [], "verification_status": "evaluated", "verification_report": [{"name": "ok", "success": true}]}]' "${case_id}" "${status}" >"${root}/run_fake/results.json"
+  echo "ran 1 task(s), ${failed} failed; results: ${root}/run_fake/results.json"
+fi
+exit "${FAKE_UV_EXIT:-0}"
+"""
+# Keeps the lane's gateway scrape off whatever cluster the caller's kubeconfig names.
+_FAKE_KUBECTL = """#!/usr/bin/env bash
+exit 1
 """
 
 
-def _run_lane(empty_secrets=False):
+def _run_lane(empty_secrets=False, record=False, env=None, seed=()):
+    """Run the lane against the fakes; return (proc, runs, files).
+
+    record=True has the fake uv stand in for devops-bench's run folder, env adds variables, and seed
+    lists (path under artifacts/, text) files written before the run. files maps each file the run
+    left beside the fakes, as a path relative to them, to its text.
+    """
     tmp = tempfile.TemporaryDirectory()
     root = pathlib.Path(tmp.name)
-    for name, body in (("gcloud", _FAKE_GCLOUD), ("uv", _FAKE_UV)):
-        path = root / name
+    fakes = root / "bin"
+    fakes.mkdir()
+    for name, body in (("gcloud", _FAKE_GCLOUD), ("uv", _FAKE_UV), ("kubectl", _FAKE_KUBECTL)):
+        path = fakes / name
         path.write_text(body)
         path.chmod(0o755)
     log = root / "uv.log"
-    env = {
-        "PATH": f"{root}:{os.environ['PATH']}",
+    artifacts = root / "artifacts"
+    for rel, text in seed:
+        path = artifacts / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    run_env = {
+        "PATH": f"{fakes}:{os.environ['PATH']}",
         "FAKE_UV_LOG": str(log),
-        "SLACK_LANE_ARTIFACTS": str(root / "artifacts"),
+        "SLACK_LANE_ARTIFACTS": str(artifacts),
     }
     if empty_secrets:
-        env["FAKE_GCLOUD_EMPTY"] = "1"
-    proc = subprocess.run(["bash", str(_RUN)], capture_output=True, text=True, env=env, check=False)
+        run_env["FAKE_GCLOUD_EMPTY"] = "1"
+    if record:
+        run_env["FAKE_UV_DEFAULT_ROOT"] = str(root / "default-results")
+    run_env.update(env or {})
+    proc = subprocess.run(["bash", str(_RUN)], capture_output=True, text=True, env=run_env, check=False)
     runs = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    files = {
+        str(path.relative_to(root)): path.read_text(errors="replace")
+        for path in root.rglob("*")
+        if path.is_file() and fakes not in path.parents
+    }
     tmp.cleanup()
-    return proc, runs
+    return proc, runs, files
+
+
+def _case_ids():
+    """The case ids of hack/slack-lane/cases.txt, in order."""
+    ids = []
+    for line in _CASES.read_text().splitlines():
+        line = line.split("#", 1)[0].split(" then: ", 1)[0].strip()
+        if line:
+            ids.append(line)
+    return ids
+
+
+def _summary_rows(files):
+    return [json.loads(line) for line in files["artifacts/summary.jsonl"].splitlines()]
 
 
 class SlackLaneRunTest(unittest.TestCase):
     def test_each_case_runs_once_with_its_then_text(self):
-        proc, runs = _run_lane()
+        proc, runs, _ = _run_lane()
         self.assertEqual(0, proc.returncode, proc.stderr)
         self.assertEqual(
             [
@@ -72,17 +137,59 @@ class SlackLaneRunTest(unittest.TestCase):
         )
 
     def test_every_case_exists(self):
-        for line in _CASES.read_text().splitlines():
-            line = line.split("#", 1)[0].split(" then: ", 1)[0].strip()
-            if line:
-                with self.subTest(case=line):
-                    self.assertTrue((_TASKS / line / "task.yaml").is_file())
+        for case_id in _case_ids():
+            with self.subTest(case=case_id):
+                self.assertTrue((_TASKS / case_id / "task.yaml").is_file())
 
     def test_without_secrets_the_lane_skips_and_runs_nothing(self):
-        proc, runs = _run_lane(empty_secrets=True)
+        proc, runs, _ = _run_lane(empty_secrets=True)
         self.assertEqual(0, proc.returncode, proc.stderr)
         self.assertEqual([], runs)
         self.assertIn("slack lane: skipped", proc.stdout)
+
+    def test_each_case_keeps_its_run_folder_in_its_case_folder(self):
+        proc, _, files = _run_lane(record=True)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        for case_id, row in zip(_case_ids(), _summary_rows(files), strict=True):
+            with self.subTest(case=case_id):
+                record = json.loads(files[f"artifacts/{case_id}/run_fake/results.json"])
+                self.assertEqual(case_id, record[0]["folder"])
+                # grade.py found the record through the results line in the case's run.log.
+                self.assertEqual((case_id, True), (row["case"], row["passed"]), row)
+        self.assertEqual([], [name for name in files if name.startswith("default-results/")])
+
+    def test_a_run_that_exits_non_zero_still_keeps_its_run_folder(self):
+        # devops-bench prints its results line, then exits 1 when a record failed.
+        proc, _, files = _run_lane(record=True, env={"FAKE_UV_EXIT": "1"})
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        for case_id, row in zip(_case_ids(), _summary_rows(files), strict=True):
+            with self.subTest(case=case_id):
+                self.assertIn(f"artifacts/{case_id}/run_fake/results.json", files)
+                self.assertEqual((1, False, "devops-bench exited 1"), (row["exit"], row["passed"], row["error"]))
+
+    def test_a_run_that_writes_no_record_leaves_no_earlier_run_folder(self):
+        # A configuration error exits 2 before devops-bench writes a record or its results line.
+        ids = _case_ids()
+        seed = [(f"{c}/run_old/results.json", "[]") for c in ids] + [(f"{c}/keep.txt", "kept") for c in ids]
+        proc, _, files = _run_lane(record=True, env={"FAKE_UV_NO_RECORD": "1", "FAKE_UV_EXIT": "2"}, seed=seed)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        for case_id, row in zip(ids, _summary_rows(files), strict=True):
+            with self.subTest(case=case_id):
+                self.assertNotIn(f"artifacts/{case_id}/run_old/results.json", files)
+                self.assertEqual("kept", files.get(f"artifacts/{case_id}/keep.txt"))
+                self.assertEqual("devops-bench exited 2", row["error"])
+
+    def test_the_lane_writes_the_user_token_to_no_output_and_no_file(self):
+        token = "xoxp-lane-test-token"
+        proc, _, files = _run_lane(record=True, env={"FAKE_USER_TOKEN": token})
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        # Each devops-bench run got the token, in its environment.
+        self.assertEqual(len(_case_ids()), files["uv.log.token"].count("got"))
+        self.assertNotIn(token, proc.stdout)
+        self.assertNotIn(token, proc.stderr)
+        for name, text in files.items():
+            with self.subTest(file=name):
+                self.assertNotIn(token, text)
 
     def test_grade_run_passes_only_when_verification_report_all_succeed(self):
         with tempfile.TemporaryDirectory() as tmp:

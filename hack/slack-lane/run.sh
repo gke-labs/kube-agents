@@ -19,7 +19,10 @@
 # ${SLACK_LANE_ARTIFACTS}, with the run's Slack overhead (delivery lag, a
 # post's time, the first ack's quantiles: what the gateway's metrics gained
 # between a scrape before the cases and one after) in slack-overhead.json
-# (hack/slack-lane/overhead.py).
+# (hack/slack-lane/overhead.py). Each case's folder also holds devops-bench's
+# run folder, <case>/run_<UTC timestamp>/, whatever devops-bench exits with:
+# its results.json holds the reply the checks graded and each check's verdict,
+# and the last line of the case's run.log names it.
 #
 # The test user's token, the channel and the bot's member id are read from
 # Secret Manager in ${SLACK_LANE_SECRETS_PROJECT}, the project the nightly
@@ -57,6 +60,8 @@ readonly SLACK_LANE_ARTIFACTS="${SLACK_LANE_ARTIFACTS:-${ARTIFACTS:-/tmp}/slack-
 readonly TIMING_FILE_NAME="timing.json"
 readonly SLACK_TIMING_FILE_NAME="slack-timing.json"
 readonly SUMMARY_FILE_NAME="summary.jsonl"
+# devops-bench names each run's folder run_<UTC timestamp>_<µs> under its --results-root.
+readonly RUN_DIR_PREFIX="run_"
 # The run's Slack overhead (hack/slack-lane/overhead.py), from the A2A
 # gateway's metrics listener scraped before the cases and after them: its pods
 # by name, its metrics port (a2aGatewayMetricsPort in the operator), and the
@@ -145,15 +150,16 @@ main() {
     log="${dir}/run.log"
     timing="${dir}/${SLACK_TIMING_FILE_NAME}"
     rc=0
-    # A run that fails before writing its timing must not report the last run's.
+    # A run that fails before writing its timing or its record must not report the last run's.
     rm -f -- "${dir}/${TIMING_FILE_NAME}" "${timing}"
+    rm -rf -- "${dir:?}/${RUN_DIR_PREFIX}"*/
     # The token reaches the child's environment only, never a file or argv.
     # The case's start, so a reply-under-home-post case finds only a post made
     # since (bench/kube_agents_bench/slack_transport.py, CASE_START_ENV).
     (cd "${BENCH_DIR}" && AGENT_TRANSPORT=slack BENCH_SLACK_THEN="${reply}" BENCH_SLACK_CASE_START="$(date +%s)" \
       BENCH_SLACK_USER_TOKEN="${token}" BENCH_SLACK_CHANNEL_ID="${channel}" BENCH_SLACK_BOT_USER_ID="${bot}" \
       KUBE_AGENTS_TIMING_FILE="${dir}/${TIMING_FILE_NAME}" BENCH_SLACK_TIMING_FILE="${timing}" \
-      uv run devops-bench "./tasks/${case_id}" --agent-type kubeagents >"${log}" 2>&1) || rc=$?
+      uv run devops-bench "./tasks/${case_id}" --agent-type kubeagents --results-root "${dir}" >"${log}" 2>&1) || rc=$?
     local row
     row="$(python3 "${SCRIPT_DIR}/grade.py" --case "${case_id}" --exit "${rc}" --log "${log}" --timing "${timing}" --base-dir "${BENCH_DIR}")" || \
       row="$(printf '{"case": "%s", "exit": %d, "passed": false, "verification_status": null, "failed_checks": [], "error": "grade.py failed", "timing": null}' "${case_id}" "${rc}")"
