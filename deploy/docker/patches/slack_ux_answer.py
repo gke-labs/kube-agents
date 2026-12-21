@@ -122,6 +122,8 @@ MESSAGE_BLOCKS_MAX = 50
 REPLY_BROADCAST = "reply_broadcast"
 #: The Slack adapter module's link-preview helper, read from the adapter's own module.
 UNFURL_KWARGS = "_slack_unfurl_kwargs"
+#: What goes between the text shown and a confirm marker put back as its last line (_with_marker).
+MARKER_BREAK = "\n\n"
 
 
 def enabled() -> bool:
@@ -137,6 +139,27 @@ def _not_prose(line: str) -> bool:
         or _presenter._opens_fence(line)
         or NOT_PROSE_LINE.match(line)
     )
+
+
+def _marker_aside(content: str) -> tuple[str, str]:
+    """``(content without its confirm marker, the marker line)``, or ``(content, "")``.
+
+    The marker is the one the gateway's finder takes (``slack_moments.posted_offer``). This path
+    posts straight to Slack: no gateway reads the marker here, so nothing draws a Confirm control,
+    and the person should see what the agent offered. The marker is set aside only so the step
+    and the layout are read as if it were not there, then put back as the last line shown.
+    """
+    _summary, posted, _rest, ok = _moments.posted_offer(content)
+    if not ok:
+        return content, ""
+    return _moments.without_posted_offer(content), posted.rstrip().rsplit("\n", 1)[-1].strip()
+
+
+def _with_marker(text: str, marker: str) -> str:
+    """``text`` with ``marker`` back as its last line, or ``text`` when there is none."""
+    if not marker:
+        return text
+    return f"{text}{MARKER_BREAK}{marker}" if text else marker
 
 
 def _refuse(reason: str) -> None:
@@ -342,10 +365,10 @@ class _AnswerFolder:
                     logger.warning("slack_ux_answer: could not post the answer folded, posting it whole: %s", exc)
             if posted is not None:
                 return posted
-            # Whatever posts it, the declared step's line is plumbing no one reads as text, and so
-            # is a confirm marker: this posts straight to Slack, where no gateway takes the offer.
-            unmarked = _moments.without_posted_offer(content)
-            content = _moments.visible_text(unmarked) or unmarked
+            # Whatever posts it, the declared step's line is plumbing no one reads as text. A confirm
+            # marker stays, as the last line (_marker_aside: nothing draws its control here).
+            unmarked, marker = _marker_aside(content)
+            content = _with_marker(_moments.visible_text(unmarked) or unmarked, marker)
         return await self._adapter.send(chat_id, content, metadata=metadata, **kwargs)
 
     async def _post(self, content: str, metadata: Any) -> Any:
@@ -362,13 +385,14 @@ class _AnswerFolder:
         # The declared next step is a button in a thread, where a click answers. Its line, and any
         # step-shaped line the parser refuses, is never shown as text: it is taken off before the
         # closing question is found, so the question still posts unfolded. This path posts
-        # straight to Slack: no gateway reads a confirm marker here or draws its Confirm control,
-        # so a marker is no offer and plumbing nothing acts on. It comes off first, from the
-        # blocks and the text alike (slack_moments.without_posted_offer, the gateway's finder),
-        # so a step line just above or below it is still the step.
-        unmarked = _moments.without_posted_offer(content)
+        # straight to Slack: no gateway reads a confirm marker here, so nothing draws a Confirm
+        # control, and the person should see what the agent offered. The marker is set aside while
+        # the step and the layout are read, so a step line just above or below it is still the
+        # step, and put back as the last line shown, in the blocks and the text alike.
+        unmarked, marker = _marker_aside(content)
         _shown, step = _moments.next_step(unmarked)
         shown_answer = _moments.visible_text(unmarked)
+        shown_text = _with_marker(shown_answer, marker)
         step_blocks = choice_blocks([(step, False)]) if step and in_thread else []
         parts = split(shown_answer)
         layout, offered, drawn = None, None, "folded"
@@ -388,6 +412,7 @@ class _AnswerFolder:
                 rest, question = trailing_question(rest)
                 detail_blocks, action_blocks = [], step_blocks
             fold_blocks = render_fold(rest, mrkdwn_fn) if rest else []
+            question = _with_marker(question, marker)
             question_blocks = render_fold(question, mrkdwn_fn) if question else []
             if fold_blocks is not None and question_blocks is not None and detail_blocks is not None:
                 layout = blocks_answer(headline, fold_blocks, question_blocks, detail_blocks, action_blocks)
@@ -397,7 +422,7 @@ class _AnswerFolder:
             # Options the answer asks the user to choose from win here too, as on the fold path.
             if not step_blocks or offered is not None or _moments.answer_choices(shown_answer) is not None:
                 return None
-            whole_blocks = render_whole(shown_answer, mrkdwn_fn)
+            whole_blocks = render_whole(shown_text, mrkdwn_fn)
             if whole_blocks is None or len(whole_blocks) >= MESSAGE_BLOCKS_MAX:
                 return None
             layout = [*whole_blocks, *step_blocks]
@@ -419,7 +444,7 @@ class _AnswerFolder:
                 kwargs[REPLY_BROADCAST] = True
         response = await adapter._client_for(channel, metadata).chat_postMessage(
             channel=channel,
-            text=mrkdwn_fn(shown_answer) if callable(mrkdwn_fn) else shown_answer,
+            text=mrkdwn_fn(shown_text) if callable(mrkdwn_fn) else shown_text,
             blocks=adapter._append_feedback_block(layout),
             **kwargs,
         )
