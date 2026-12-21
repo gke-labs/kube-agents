@@ -303,7 +303,9 @@ HELD_OUT_TO_NIGHTLY = [
 # roster-line step deletes the entry here and adds the name to
 # blocking-roster.txt. roster <= presubmit holds; presubmit == roster holds
 # less exactly this list.
-HELD_OUT_IN_PRESUBMIT: list[tuple[str, str]] = []
+HELD_OUT_IN_PRESUBMIT: list[tuple[str, str]] = [
+    ("remediation-triage-apply-under-relayed-report-opens-nothing", "oobe-first-run-audits"),  # TEMPORARY: removed before merge
+]
 # A held-out seat that took its roster line without ever leaving the
 # presubmit file, as (case, the presubmit line it follows): its line moved
 # up out of the held-out section and its name joined blocking-roster.txt in
