@@ -182,11 +182,11 @@ func TestTheDroppedJobsAreNotKept(t *testing.T) {
 
 // Kept-only records have a bound of their own (MaxKeptRecords): a jobs.json
 // of many small unrunnable entries makes at most that many objects, and the
-// rest are skipped with the reason. A run again counts the ones already
-// there.
+// rest are kept together in one record (OverBoundKey), with a notice
+// naming the count: none is lost. A run again keeps the same.
 func TestKeptOnlyRecordsHaveABoundOfTheirOwn(t *testing.T) {
 	var jobs []string
-	for i := 0; i < MaxKeptRecords+5; i++ {
+	for i := 0; i < 200; i++ {
 		jobs = append(jobs, fmt.Sprintf(`"not a job %d"`, i))
 	}
 	dir := t.TempDir()
@@ -194,14 +194,54 @@ func TestKeptOnlyRecordsHaveABoundOfTheirOwn(t *testing.T) {
 	cr := &fakeCreator{made: map[string]bool{}}
 	var out bytes.Buffer
 	_, res := Run(context.Background(), dir, inputs(0), "", cr, &out)
-	if res.Created != MaxKeptRecords || res.Skipped != 5 || !strings.Contains(out.String(), KeptCapReason) {
-		t.Fatalf("%+v, want %d kept and 5 skipped for the bound:\n%s", res, MaxKeptRecords, out.String()[:min(len(out.String()), 2000)])
+	if res.Created != MaxKeptRecords || res.Skipped != 0 || res.OverBound != 200-MaxKeptRecords {
+		t.Fatalf("%+v, want %d kept and %d together", res, MaxKeptRecords, 200-MaxKeptRecords)
+	}
+	got := overBoundOf(t, cr, "ops")
+	if len(got.Jobs) != 200-MaxKeptRecords || string(got.Jobs[0].Job) != fmt.Sprintf(`"not a job %d"`, MaxKeptRecords) {
+		t.Fatalf("the record past the bound holds %d jobs, want %d starting with job %d", len(got.Jobs), 200-MaxKeptRecords, MaxKeptRecords)
+	}
+	if !strings.Contains(out.String(), fmt.Sprintf("NOTICE: %d jobs past the bound", 200-MaxKeptRecords)) {
+		t.Errorf("no notice naming the count:\n%s", out.String()[max(0, len(out.String())-1500):])
 	}
 	var again bytes.Buffer
 	_, res = Run(context.Background(), dir, inputs(0), "", cr, &again)
-	if res.Created != 0 || res.Existed != MaxKeptRecords || res.Skipped != 5 {
-		t.Fatalf("a run again: %+v, want the kept ones there and the rest still skipped", res)
+	if res.Created != 0 || res.Existed != MaxKeptRecords || res.OverBound != 200-MaxKeptRecords || res.Failed != 0 {
+		t.Fatalf("a run again: %+v, want the kept ones there and the rest kept together again", res)
 	}
+}
+
+// overBoundOf reads the record of jobs past the bound, kept in profile's
+// originals Secret.
+func overBoundOf(t *testing.T, cr *fakeCreator, profile string) struct {
+	Jobs []struct {
+		Profile string
+		Job     json.RawMessage
+	}
+	Files []struct {
+		Profile string
+		Bytes   []byte
+	}
+} {
+	t.Helper()
+	var r struct {
+		Jobs []struct {
+			Profile string
+			Job     json.RawMessage
+		}
+		Files []struct {
+			Profile string
+			Bytes   []byte
+		}
+	}
+	data, ok := cr.kept[OriginalsSecretName(inputs(0).PlatformAgent, profile)][OverBoundKey]
+	if !ok {
+		t.Fatalf("no record past the bound in %s's Secret", profile)
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		t.Fatalf("the record past the bound: %v", err)
+	}
+	return r
 }
 
 // The API server refusing a job's schedule keeps the job as a record,
@@ -298,7 +338,8 @@ func TestAJobWhoseNameIsTakenIsKeptUnderItsOwn(t *testing.T) {
 }
 
 // Free-standing records count against the kept bound too: many profiles
-// with a broken jobs.json make at most MaxKeptRecords Secrets' records.
+// with a broken jobs.json keep at most MaxKeptRecords records of their own,
+// and the rest's bytes go in the one record past the bound.
 func TestUnreadableJobsFilesCountAgainstTheKeptBound(t *testing.T) {
 	dir := t.TempDir()
 	for i := 0; i < MaxKeptRecords+3; i++ {
@@ -307,8 +348,12 @@ func TestUnreadableJobsFilesCountAgainstTheKeptBound(t *testing.T) {
 	cr := &fakeCreator{made: map[string]bool{}}
 	var out bytes.Buffer
 	Run(context.Background(), dir, inputs(0), "", cr, &out)
-	if len(cr.kept) != MaxKeptRecords || !strings.Contains(out.String(), KeptCapReason) {
-		t.Fatalf("%d Secrets written, want %d and the bound logged", len(cr.kept), MaxKeptRecords)
+	if len(cr.kept) != MaxKeptRecords+1 {
+		t.Fatalf("%d Secrets written, want %d and one holding the rest", len(cr.kept), MaxKeptRecords+1)
+	}
+	got := overBoundOf(t, cr, fmt.Sprintf("p%03d", MaxKeptRecords))
+	if len(got.Files) != 3 || string(got.Files[0].Bytes) != `{"jobs": [` {
+		t.Fatalf("the record past the bound holds %d files, want 3", len(got.Files))
 	}
 }
 
@@ -331,9 +376,9 @@ func TestAHolderFromTheSameProfileWithAnotherJobIsNotTheJobsOwn(t *testing.T) {
 	}
 }
 
-// With the kept bound spent, a job whose name is taken is skipped with the
-// bound's reason, not logged as already there.
-func TestATakenNameWithTheKeptBoundSpentIsSkipped(t *testing.T) {
+// With the kept bound spent, a job whose name is taken goes in the record
+// past the bound, not logged as already there.
+func TestATakenNameWithTheKeptBoundSpentIsKeptPastTheBound(t *testing.T) {
 	var jobs []string
 	for i := 0; i < MaxKeptRecords; i++ {
 		jobs = append(jobs, fmt.Sprintf(`"not a job %d"`, i))
@@ -347,8 +392,8 @@ func TestATakenNameWithTheKeptBoundSpentIsSkipped(t *testing.T) {
 	cr := &fakeCreator{made: map[string]bool{}, foreign: map[string]*agentv1alpha1.AgentSchedule{name: foreign}}
 	var out bytes.Buffer
 	_, res := Run(context.Background(), dir, inputs(0), "", cr, &out)
-	if res.Existed != 0 || res.Skipped != 1 || !strings.Contains(out.String(), KeptCapReason) {
-		t.Fatalf("%+v, want the taken job skipped for the bound", res)
+	if res.Existed != 0 || res.Skipped != 0 || res.OverBound != 1 || len(overBoundOf(t, cr, "ops").Jobs) != 1 {
+		t.Fatalf("%+v, want the taken job kept past the bound", res)
 	}
 }
 
@@ -385,5 +430,26 @@ func TestNoRecordIsKeptUnderANameAnotherObjectHolds(t *testing.T) {
 	}
 	if res.Created != 1 || len(res.StoreOnly) != 1 {
 		t.Fatalf("%+v, want the job kept under its own name:\n%s", res, out.String())
+	}
+}
+
+// A record past the bound over OriginalMaxBytes keeps its first bytes, and
+// the notice gives the whole record's length and sha256.
+func TestABigRecordPastTheBoundIsTruncatedWithItsHash(t *testing.T) {
+	var jobs []string
+	for i := 0; i < MaxKeptRecords; i++ {
+		jobs = append(jobs, fmt.Sprintf(`"not a job %d"`, i))
+	}
+	for i := 0; i < 10; i++ {
+		jobs = append(jobs, fmt.Sprintf(`"%d%s"`, i, strings.Repeat("x", 10<<10)))
+	}
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(jobs...)))
+	cr := &fakeCreator{made: map[string]bool{}}
+	var out bytes.Buffer
+	_, res := Run(context.Background(), dir, inputs(0), "", cr, &out)
+	data := cr.kept[OriginalsSecretName(inputs(0).PlatformAgent, "ops")][OverBoundKey]
+	if res.OverBound != 10 || len(data) != OriginalMaxBytes || !strings.Contains(out.String(), "sha256 is") {
+		t.Fatalf("%+v, kept %d bytes, want the first %d and the whole hash noted", res, len(data), OriginalMaxBytes)
 	}
 }

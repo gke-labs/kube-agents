@@ -3,6 +3,8 @@ package cronmigrate
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -157,6 +159,10 @@ type Result struct {
 	StoreOnly []string `json:"storeOnly,omitempty"`
 	// StoreOnlyOmitted is how many names did not fit.
 	StoreOnlyOmitted int `json:"storeOnlyOmitted,omitempty"`
+	// OverBound is how many jobs (and unreadable files) past MaxKeptRecords
+	// were kept together in one record, OverBoundKey, rather than each as a
+	// record of its own (#10783): none is lost.
+	OverBound int `json:"overBound,omitempty"`
 }
 
 // JSON is the Result within resultMaxBytes: names are dropped from the end
@@ -309,6 +315,9 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		}
 		return true
 	}
+	// overBound gathers what is past MaxKeptRecords, to keep in one record
+	// after the loop.
+	var overBound overBoundRecord
 	// differing names a differing built-in in the result, on every branch,
 	// so an edit is never lost unseen.
 	differing := func(o Outcome) {
@@ -320,8 +329,9 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 	makeKept := func(k Outcome, where string) {
 		differing(k)
 		if keptRoom <= 0 {
-			res.Skipped++
-			fmt.Fprintf(w, "skipped %s: %q\n", where, KeptCapReason)
+			overBound.add(k.Profile, k.raw, nil)
+			res.OverBound++
+			fmt.Fprintf(w, "kept %s with the jobs past the bound: %q\n", where, KeptCapReason)
 			return
 		}
 		if k.Original != nil && !keep(&k, where) {
@@ -384,7 +394,9 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			}
 			fmt.Fprintf(w, "skipped %s: %q\n", where, o.Skipped)
 			if o.Original != nil && keptRoom <= 0 {
-				fmt.Fprintf(w, "  note %s: %q\n", where, "what was read of its jobs.json is not kept: "+KeptCapReason)
+				overBound.add(o.Profile, nil, o.Original.Record)
+				res.OverBound++
+				fmt.Fprintf(w, "  note %s: %q\n", where, "what was read of its jobs.json is kept with the jobs past the bound: "+KeptCapReason)
 			} else if o.Original != nil {
 				// A free-standing record: what was read of a file that isn't a
 				// jobs file, kept with no schedule (#10783). It counts against
@@ -483,6 +495,22 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			code = 1
 			res.Failed++
 			fmt.Fprintf(w, "failed %s from %s: %v\n", o.Schedule.Name, where, err)
+		}
+	}
+	if overBound.count > 0 {
+		data, sum, total := overBound.bytes()
+		name := OriginalsSecretName(in.PlatformAgent, overBound.first)
+		kept, err := cr.KeepOriginal(ctx, in.Namespace, name, OverBoundKey, data)
+		switch {
+		case err != nil && !errors.Is(err, ErrOriginalDiffers) && !errors.Is(err, ErrOriginalsNotOwned):
+			code = 1
+			res.Failed++
+			fmt.Fprintf(w, "failed keeping %d jobs past the bound in Secret %s: %v\n", overBound.count, name, err)
+		case err != nil || !kept:
+			fmt.Fprintf(w, "cron-migrate: NOTICE: %d jobs past the bound of %d kept records could not be kept in Secret %s; their sha256 is %s\n", overBound.count, MaxKeptRecords, name, sum)
+		default:
+			fmt.Fprintf(w, "cron-migrate: NOTICE: %d jobs past the bound of %d kept records are kept together in Secret %s under the key %s (%d of %d bytes; the whole record's sha256 is %s)\n",
+				overBound.count, MaxKeptRecords, name, OverBoundKey, len(data), total, sum)
 		}
 	}
 	fmt.Fprintf(w, "cron-migrate: %d created, %d already there, %d skipped, %d failed, %d built-ins not migrated though they differ, %d created store-only\n",
@@ -619,4 +647,54 @@ func sameImport(have, want *agentv1alpha1.AgentSchedule) bool {
 	return have.Labels[MigratedFromLabel] == MigratedFromHermesCron &&
 		have.Annotations[JobIDAnnotation] == want.Annotations[JobIDAnnotation] &&
 		have.Spec.ProfileRef.Name == want.Spec.ProfileRef.Name
+}
+
+// OverBoundKey is the key the jobs past MaxKeptRecords are kept under,
+// together, in the originals Secret of the first profile that had one: one
+// record for the whole run, so a store of many small entries across many
+// profiles still makes one object, not one per profile.
+const OverBoundKey = "jobs-over-bound.json"
+
+// overBoundRecord is the jobs (and unreadable files' bytes) past the bound,
+// by profile, kept as one record: {"jobs": [{"profile", "job"}], "files":
+// [{"profile", "bytes"}]}, its first OriginalMaxBytes kept and its whole
+// sha256 noted.
+type overBoundRecord struct {
+	first string
+	count int
+	jobs  []overBoundJob
+	files []overBoundFile
+}
+
+type overBoundJob struct {
+	Profile string          `json:"profile"`
+	Job     json.RawMessage `json:"job"`
+}
+
+type overBoundFile struct {
+	Profile string `json:"profile"`
+	Bytes   []byte `json:"bytes"`
+}
+
+func (r *overBoundRecord) add(profile string, job json.RawMessage, file []byte) {
+	if r.count == 0 {
+		r.first = profile
+	}
+	r.count++
+	if job != nil {
+		r.jobs = append(r.jobs, overBoundJob{Profile: profile, Job: job})
+	} else {
+		r.files = append(r.files, overBoundFile{Profile: profile, Bytes: file})
+	}
+}
+
+// bytes is the record to keep (at most OriginalMaxBytes), the whole
+// record's sha256, and its whole length.
+func (r *overBoundRecord) bytes() ([]byte, string, int) {
+	whole, _ := json.Marshal(struct {
+		Jobs  []overBoundJob  `json:"jobs,omitempty"`
+		Files []overBoundFile `json:"files,omitempty"`
+	}{r.jobs, r.files})
+	sum := sha256.Sum256(whole)
+	return whole[:min(len(whole), OriginalMaxBytes)], hex.EncodeToString(sum[:]), len(whole)
 }
