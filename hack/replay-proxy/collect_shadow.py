@@ -930,41 +930,54 @@ class Collector:
             self.fail("pod_ready_parse")
             return None
 
-    def wait_ready(self, pod: str) -> Union[bool, str]:
+    def stopping(self) -> bool:
+        """A SIGTERM or SIGINT has come: under --seed-once only the signal
+        handler sets the deadline, so its being set means stop now, not when it
+        passes (cut_short(final=False)'s rule)."""
+        return self.deadline is not None
+
+    def wait_ready(self, pod: str) -> Union[bool, str, None]:
         """Poll pod_ready until the pod is Ready (True), it is gone (POD_GONE),
         or SEED_RETRY_READY_SECONDS have passed (False); no read outlives the
-        bound. It stops (False) at once when the pod could not be read, or the
-        collector is past its deadline (a SIGTERM or SIGINT sets one)."""
+        bound. None when it stopped without a reading: the pod could not be
+        read, or a signal came (stopping)."""
         give_up = self.clock() + SEED_RETRY_READY_SECONDS
         while True:
-            if self.past_deadline():
-                return False
+            if self.stopping():
+                return None
             state = self.pod_ready(pod, timeout=max(1.0, min(KUBECTL_TIMEOUT_SECONDS, give_up - self.clock())))
-            if state is True or state == POD_GONE:
+            if state is None or state is True or state == POD_GONE:
                 return state
-            if state is None or self.clock() + SEED_RETRY_POLL_SECONDS > give_up:
+            if self.clock() + SEED_RETRY_POLL_SECONDS > give_up:
                 return False
             self.sleep(SEED_RETRY_POLL_SECONDS)
 
     def _retry_seeds(self, failed: List[str]) -> List[str]:
         """Seed the pods in `failed` again, up to seed_retries times, each once it
         reads Ready; the pods that still have not taken the cache. A pod read as
-        gone leaves the retries at once (seed_all's relisting counts it as vanished)."""
+        gone leaves the retries at once (seed_all's relisting counts it as
+        vanished). Once a signal comes (stopping), no further settle, poll or
+        seed: the pods left are returned as they are."""
         gone: List[str] = []
         for attempt in range(1, self.seed_retries + 1):
-            if not failed or self.past_deadline():
+            if not failed or self.stopping():
                 break
             self.emit({"event": "seed_retry", "attempt": attempt, "pods": len(failed)})
             self.sleep(SEED_RETRY_SETTLE_SECONDS)
-            if self.past_deadline():
+            if self.stopping():
                 break
             still = []
-            for pod in failed:
+            for index, pod in enumerate(failed):
+                if self.stopping():
+                    still.extend(failed[index:])
+                    break
                 state = self.wait_ready(pod)
                 if state == POD_GONE:
                     gone.append(pod)
                     continue
-                if state is not True:
+                if state is None:  # not read: no claim that it isn't Ready
+                    still.append(pod)
+                elif state is not True:
                     self.emit({"event": "seed_retry_not_ready", "attempt": attempt})
                     still.append(pod)
                 elif not self.seed(pod):

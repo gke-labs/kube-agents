@@ -1169,8 +1169,9 @@ class ReplayModeTest(CollectorTestCase):
         self.assertEqual(self.collector.seed_all(), (1, 1))
         self.assertEqual(seeds, ["proxy-a", "proxy-a"])
 
-    def test_retries_stop_once_past_the_deadline(self):
-        # A SIGTERM moves the deadline: no further settle or poll, and the pod is left unseeded.
+    def test_retries_stop_once_a_signal_sets_the_deadline(self):
+        # A SIGTERM sets the deadline final_deadline ahead (main's start_last_pass), not in the past: the retries
+        # stop on its being set, with no further settle or poll, and the pod is left unseeded.
         self.collector.seed_retries = 2
         seeds = self._flaky_seeds(fail_first=1)
         original = self.collector.seed
@@ -1178,7 +1179,7 @@ class ReplayModeTest(CollectorTestCase):
         def seed_then_terminate(pod):
             took = original(pod)
             if not took:
-                self.collector.deadline = self.now
+                self.collector.deadline = self.now + C.DEFAULT_FINAL_DEADLINE_SECONDS
             return took
 
         self.collector.seed = seed_then_terminate
@@ -1186,20 +1187,42 @@ class ReplayModeTest(CollectorTestCase):
         self.assertEqual(seeds, ["proxy-a"])
         self.assertEqual(self.sleeps, [])
         self.assertFalse([c for c in self.cluster.calls if "get" in c and "pod" in c])
+        self.assertNotIn("seed_retry", self.out.getvalue())
 
-    def test_a_deadline_during_the_settle_stops_before_any_poll(self):
+    def test_a_signal_during_the_settle_stops_before_any_poll(self):
         self.collector.seed_retries = 2
         seeds = self._flaky_seeds(fail_first=1)
         sleep = self.collector.sleep
 
         def sleep_then_terminate(seconds):
             sleep(seconds)
-            self.collector.deadline = self.now
+            self.collector.deadline = self.now + C.DEFAULT_FINAL_DEADLINE_SECONDS
 
         self.collector.sleep = sleep_then_terminate
         self.assertEqual(self.collector.seed_all(), (1, 0))
         self.assertEqual(self.sleeps, [C.SEED_RETRY_SETTLE_SECONDS])
         self.assertFalse([c for c in self.cluster.calls if "get" in c and "pod" in c])
+        self.assertNotIn("seed_retry_not_ready", self.out.getvalue(), "no pod was read, so none is called not Ready")
+
+    def test_a_signal_while_waiting_on_one_pod_leaves_the_rest_unread(self):
+        # Two failed pods; the signal comes while the first is polled: the second is never read or seeded.
+        self.cluster.add_pod("proxy-b")
+        self.collector.seed_retries = 1
+        seeds = self._flaky_seeds(fail_first=2)
+        self.cluster.not_ready.add("proxy-a")
+        sleep = self.collector.sleep
+
+        def sleep_then_terminate(seconds):
+            sleep(seconds)
+            if seconds == C.SEED_RETRY_POLL_SECONDS:
+                self.collector.deadline = self.now + C.DEFAULT_FINAL_DEADLINE_SECONDS
+
+        self.collector.sleep = sleep_then_terminate
+        self.collector.seed_all()
+        self.assertEqual(seeds, ["proxy-a", "proxy-b"], "no retry seed after the signal")
+        self.assertEqual(self.sleeps, [C.SEED_RETRY_SETTLE_SECONDS, C.SEED_RETRY_POLL_SECONDS])
+        self.assertFalse([c for c in self.cluster.calls if "get" in c and "pod" in c and "proxy-b" in c])
+        self.assertNotIn("seed_retry_not_ready", self.out.getvalue())
 
     def test_a_pod_that_cannot_be_read_ends_that_attempts_wait(self):
         self.collector.seed_retries = 1
@@ -1208,6 +1231,7 @@ class ReplayModeTest(CollectorTestCase):
         self.assertEqual(self.collector.seed_all(), (1, 0))
         self.assertEqual(self.sleeps, [C.SEED_RETRY_SETTLE_SECONDS], "no polling after an unreadable pod")
         self.assertEqual(seeds, ["proxy-a"])
+        self.assertNotIn("seed_retry_not_ready", self.out.getvalue(), "an unread pod is not called not Ready")
 
     def test_the_seed_retries_flag_takes_zero_to_two_and_defaults_to_zero(self):
         base = ["--namespace", NAMESPACE, "--selector", SELECTOR, "--container", CONTAINER, "--bucket", BUCKET,
