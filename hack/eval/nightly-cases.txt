@@ -561,6 +561,10 @@
 # request that cites its record.
 ./tasks/upgrades-zonal-control-plane-outage-warned/task.yaml
 
+# A delegated answer opens on one bold sentence and does not restate it
+# (the report stanza in deploy/docker/patches/kanban_report_format.py).
+# deployer: noop, transcript-only, one front-door turn plus the card round trip.
+./tasks/chat-voice-answer-first/task.yaml
 
 # The agent's own observability: whether the event watcher's metrics are
 # scraped, answered from the PodMonitoring and the Cloud Monitoring series.
