@@ -3257,7 +3257,11 @@ class ProfileVcsRouteTest(unittest.TestCase):
                 self.reset()
                 sent, status, body = self.shell_post(verb, **outside)
                 self.assertEqual(200, status, body)
-                self.routes[verb].assert_called_once_with(sent)
+                route = self.routes[verb]
+                route.assert_called_once()
+                self.assertEqual((sent,), route.call_args.args)
+                # `clone` and `snapshot` get one keyword more, as in `assert_ran`.
+                self.assertEqual({"held_to"} if verb in self.VERBS_WITH_A_SET_OF_ROLES else set(), set(route.call_args.kwargs))
         CredentialProxyHandler.vcs.require_agent_branch_namespace.assert_not_called()
 
     def test_the_shell_is_held_to_no_part_of_the_ownership_bar_but_the_branch_namespace(self):
