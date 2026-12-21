@@ -115,8 +115,9 @@ func (s *HindsightStore) requireClient() (*memory.HindsightClient, error) {
 
 func (s *HindsightStore) ensureBank(ctx context.Context) error {
 	s.ensureMu.Lock()
-	defer s.ensureMu.Unlock()
-	if s.bankProvisioned {
+	provisioned := s.bankProvisioned
+	s.ensureMu.Unlock()
+	if provisioned {
 		return nil
 	}
 	c, err := s.requireClient()
@@ -126,7 +127,9 @@ func (s *HindsightStore) ensureBank(ctx context.Context) error {
 	if err := c.EnsureBankConfig(ctx, s.bankID, hindsightBankMission, hindsightRetainStrategies(), hindsightStrategyPersonal); err != nil {
 		return err
 	}
+	s.ensureMu.Lock()
 	s.bankProvisioned = true
+	s.ensureMu.Unlock()
 	return nil
 }
 

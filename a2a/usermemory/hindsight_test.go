@@ -409,6 +409,61 @@ func TestHindsightStoreTagIsolationAnd404Recovery(t *testing.T) {
 	}
 }
 
+func TestHindsightStoreEnsureBankRespectsConcurrentContextCancel(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/config") {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			http.Error(w, "bank not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	store := NewHindsightStore(memory.NewHindsightClient(srv.URL, DefaultHindsightBankID))
+	alice := attributedScope("eval:eval-user-a")
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := store.Remember(context.Background(), alice, NoteScopePersonal, "first note")
+		firstDone <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first Remember did not reach GET /config")
+	}
+
+	// Second concurrent caller must honor its own context deadline instead of
+	// blocking on the first caller's in-flight EnsureBankConfig HTTP I/O.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := store.Remember(shortCtx, alice, NoteScopePersonal, "second note")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second Remember = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("second Remember blocked past its deadline: %v", elapsed)
+	}
+
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first Remember after release: %v", err)
+	}
+}
+
 func TestHindsightBankConfigMatchesHermesProviderGolden(t *testing.T) {
 	t.Parallel()
 	raw, err := os.ReadFile(goldenHindsightBankConfig)
