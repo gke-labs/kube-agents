@@ -133,6 +133,7 @@ fi
 EXTRA_HELM_ARGS=()
 [ -f "${CA_CERT}" ] && EXTRA_HELM_ARGS+=(--set "litellm.networkPolicy=false")
 [ -n "${EVAL_MAX_SESSIONS:-}" ] && EXTRA_HELM_ARGS+=(--set "platformAgent.harness.tuning.maxSessions=${EVAL_MAX_SESSIONS}")
+[ -n "${EVAL_DEFAULT_ROUTE:-}" ] && EXTRA_HELM_ARGS+=(--set "platformAgent.harness.tuning.defaultRoute=${EVAL_DEFAULT_ROUTE}")
 
 echo "==> [t=${SECONDS}s] installing kube-agents chart (registry=${EVAL_IMAGE_REGISTRY}/kube-agents, tag=${TAG})" | tee -a "${LOG_FILE}"
 helm --kube-context "${CTX}" upgrade --install kube-agents ./charts/kube-agents \

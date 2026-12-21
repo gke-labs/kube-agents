@@ -2211,6 +2211,124 @@ class TestValidation(unittest.TestCase):
         doc = make_doc(findings=[make_finding(cluster="project/acme-prod")])
         audit_report.validate_findings(doc, AUDIT)
 
+    def test_a_config_connector_spelling_of_the_cluster_object_is_refused(self):
+        # #10602: `ContainerCluster/<n>` where the collector writes `Cluster/<n>`
+        # derives a second id for the same control plane.
+        for check, obj, want in (
+            ("public-control-plane", "ContainerCluster/prod-us-east", "Cluster/prod-us-east"),
+            ("workload-identity-off", "ContainerCluster/prod-us-east", "Cluster/prod-us-east"),
+            ("legacy-metadata", "ContainerNodePool/default-pool", "NodePool/default-pool"),
+        ):
+            with self.subTest(check=check):
+                doc = make_doc(findings=[make_finding(check=check, namespace="", obj=obj)])
+                with self.assertRaises(audit_report.ValidationError) as exc:
+                    audit_report.validate_findings(doc, AUDIT)
+                self.assertIn("findings[0].object", str(exc.exception))
+                self.assertIn(want, str(exc.exception))
+
+    def test_the_collectors_spelling_of_the_cluster_object_passes(self):
+        for check, obj in (
+            ("public-control-plane", "Cluster/prod-us-east"),
+            ("legacy-metadata", "NodePool/default-pool"),
+            # 2.12 names a Config Connector object by its own kind.
+            ("kcc-object-wedged", "ContainerCluster/prod-us-east"),
+            ("kcc-object-wedged", "ContainerNodePool/default-pool"),
+            # 2.22 too (collect.py writes `ContainerNodePool/<name>`).
+            ("kcc-kubelet-cfs-quota-drift", "ContainerNodePool/default-pool"),
+        ):
+            with self.subTest(check=check, obj=obj):
+                audit_report.validate_findings(make_doc(findings=[make_finding(check=check, namespace="", obj=obj)]), AUDIT)
+
+    def test_a_per_workload_check_on_something_that_is_not_a_workload_is_refused(self):
+        for check in sorted(audit_report.WORKLOAD_OBJECT_CHECKS[AUDIT]):
+            for obj in ("Namespace/payments", "ServiceAccount/default"):
+                with self.subTest(check=check, obj=obj):
+                    doc = make_doc(findings=[make_finding(check=check, obj=obj)])
+                    with self.assertRaises(audit_report.ValidationError) as exc:
+                        audit_report.validate_findings(doc, AUDIT)
+                    self.assertIn("is not a workload", str(exc.exception))
+                    self.assertIn(repr(check), str(exc.exception))
+
+    def test_a_per_workload_check_on_a_workload_or_its_owner_passes(self):
+        for obj in ("Deployment/checkout", "StatefulSet/platform-agent-shell", "DaemonSet/node-agent",
+                    "CronJob/nightly", "Pod/debug", "PlatformAgent/platform-agent",
+                    # The SOP names an owned Pod's owning controller; CloudNativePG's is a `Cluster`.
+                    "Cluster/pg-main"):
+            with self.subTest(obj=obj):
+                audit_report.validate_findings(make_doc(findings=[make_finding(check="podsecurity-gaps", obj=obj)]), AUDIT)
+
+    def test_netpol_missing_still_files_the_namespace(self):
+        # 2.6 judges the namespace, so `Namespace/<ns>` is its collector's spelling.
+        audit_report.validate_findings(make_doc(findings=[make_finding(check="netpol-missing", obj="Namespace/payments")]), AUDIT)
+
+    def test_a_respelled_object_is_refused_in_any_letter_case(self):
+        # The id lowercases the kind, so `containercluster/x` is the same second id.
+        # ...and with any separator, as the id folds every one to `-`.
+        for check, obj in (("public-control-plane", "containercluster/prod-us-east"),
+                           ("public-control-plane", "ContainerCluster prod-us-east"),
+                           ("public-control-plane", "ContainerCluster:prod-us-east"),
+                           ("public-control-plane", "containercluster-prod-us-east"),
+                           ("public-control-plane", "/ContainerCluster/prod-us-east"),
+                           ("public-control-plane", "`ContainerCluster/prod-us-east`"),
+                           ("public-control-plane", "ContainerCluster"),
+                           ("public-control-plane", "ContainerClusters/prod-us-east"),
+                           ("workload-identity-off", "containerclusters/prod-us-east"),
+                           ("legacy-metadata", "ContainerNodePools/default-pool"),
+                           ("podsecurity-gaps", "ContainerCluster/prod-us-east"),
+                           ("privileged-container", "ContainerNodePools/default-pool"),
+                           ("podsecurity-gaps", " namespace/payments"),
+                           ("podsecurity-gaps", "Namespace payments"),
+                           ("podsecurity-gaps", "ns/payments"),
+                           ("podsecurity-gaps", "namespaces/payments"),
+                           ("podsecurity-gaps", "ServiceAccount:default"),
+                           ("podsecurity-gaps", "SERVICEACCOUNT/default")):
+            with self.subTest(obj=obj):
+                doc = make_doc(findings=[make_finding(check=check, namespace="" if check == "public-control-plane" else "payments", obj=obj)])
+                with self.assertRaises(audit_report.ValidationError):
+                    audit_report.validate_findings(doc, AUDIT)
+
+    def test_a_per_workload_check_on_a_node_pool_is_refused(self):
+        for obj in ("NodePool/default-pool", "nodepools/default-pool"):
+            with self.subTest(obj=obj):
+                doc = make_doc(findings=[make_finding(check="privileged-container", obj=obj)])
+                with self.assertRaisesRegex(audit_report.ValidationError, "is not a workload"):
+                    audit_report.validate_findings(doc, AUDIT)
+
+    def test_workload_identity_off_on_the_cluster_passes(self):
+        audit_report.validate_findings(make_doc(findings=[make_finding(check="workload-identity-off", namespace="", obj="Cluster/prod-us-east")]), AUDIT)
+
+    def test_a_respelled_object_under_resolved_because_is_refused(self):
+        # Same four-field identity as a finding, so the same spelling rule.
+        doc = make_doc(findings=[])
+        doc["resolved_because"] = [resolved_entry(check="public-control-plane", object="ContainerCluster/prod-us-east")]
+        with self.assertRaises(audit_report.ValidationError) as exc:
+            audit_report.validate_findings(doc, AUDIT)
+        self.assertIn("resolved_because[0].object", str(exc.exception))
+
+    def test_a_respelled_object_under_declared_is_refused(self):
+        doc = make_doc(findings=[])
+        # 2.7 is compliance's one declarable per-workload check today, and its
+        # own declaration rule already names the workload kinds. So the shared
+        # rule is tested on a check made declarable here, where nothing else
+        # would refuse the object.
+        doc["declared"] = [make_declared(check="podsecurity-gaps", obj="Namespace/payments")]
+        declarable = audit_report.audit_declarable_checks(AUDIT) | {"podsecurity-gaps"}
+        with patch.object(audit_report, "audit_declarable_checks", return_value=declarable):
+            with self.assertRaises(audit_report.ValidationError) as exc:
+                audit_report.validate_findings(doc, AUDIT)
+        self.assertIn("declared[0].object", str(exc.exception))
+        self.assertIn("is not a workload", str(exc.exception))
+
+    def test_another_streams_document_is_not_held_to_the_compliance_spellings(self):
+        # The gate is wired through the validator, not only the helper: an
+        # obtainability document with a Namespace object passes it.
+        doc = declaring_doc(findings=[make_finding(check="no-pdb", obj="Namespace/payments")])
+        audit_report.validate_findings(doc, DECLARING_AUDIT)
+
+    def test_the_respelling_rules_are_the_compliance_streams_alone(self):
+        self.assertIsNone(audit_report.object_respelling_error("obtainability-audit", "public-control-plane", "ContainerCluster/x"))
+        self.assertIsNone(audit_report.object_respelling_error("obtainability-audit", "podsecurity-gaps", "Namespace/x"))
+
     def test_bare_name_of_a_qualified_scope_entry_is_rejected_with_the_entry(self):
         # A collector's qualified scope beside its `Cluster/<bare>` objects:
         # stripping the prefix off `object` gives the bare name, whose id no
@@ -13564,6 +13682,23 @@ class TestOpenRemediationPr(HarnessTestCase):
         self.assertEqual(target, {"finding_id": self.group[0]["id"], "cluster": "prod-us-east",
                                   "namespace": "payments", "object": "Deployment/web"})
 
+    def test_create_forwards_snapshot_budget_on_proposal_target(self):
+        self.harness.replies = {"proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8")}
+        self.group = [dict(f, check=audit_report.GENERATED_FIX_CHECK, object="Deployment/web") for f in self.group]
+        self.snapshot = {
+            self.path: (
+                b"apiVersion: policy/v1\n"
+                b"kind: PodDisruptionBudget\n"
+                b"metadata:\n"
+                b"  name: web-pdb\n"
+                b"  namespace: payments\n"
+            ),
+        }
+        self.open_it()
+        [target] = [t for verb, t in self.harness.targets if verb == "proposal-create"]
+        self.assertEqual(target, {"finding_id": self.group[0]["id"], "cluster": "prod-us-east",
+                                  "namespace": "payments", "object": "Deployment/web", "budget": "web-pdb"})
+
     def test_create_names_no_target_for_another_check(self):
         self.harness.replies = {"proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8")}
         self.group = [dict(f, check="no-hpa") for f in self.group]
@@ -13573,9 +13708,103 @@ class TestOpenRemediationPr(HarnessTestCase):
     def test_remediation_target_only_for_one_no_pdb_finding(self):
         one = {"id": "no-pdb.c.ns.Deployment/x", "check": "no-pdb", "cluster": "c", "namespace": "ns", "object": "Deployment/x"}
         self.assertEqual(audit_report.remediation_target([one])["finding_id"], "no-pdb.c.ns.Deployment/x")
+        self.assertNotIn("budget", audit_report.remediation_target([one]))
         self.assertIsNone(audit_report.remediation_target([one, dict(one, id="no-pdb.c.ns.Deployment/y")]))
         self.assertIsNone(audit_report.remediation_target([dict(one, check="no-hpa")]))
         self.assertIsNone(audit_report.remediation_target([]))
+
+    def test_remediation_target_extracts_budget_from_snapshot(self):
+        one = {
+            "id": "no-pdb.c.ns.Deployment/x",
+            "check": "no-pdb",
+            "cluster": "c",
+            "namespace": "ns",
+            "object": "Deployment/x",
+            "remediation": {"kind": "manifest", "path": "apps/ns/x-pdb.yaml"},
+        }
+        pdb_yaml = (
+            b"apiVersion: policy/v1\n"
+            b"kind: PodDisruptionBudget\n"
+            b"metadata:\n"
+            b"  name: x-pdb\n"
+            b"  namespace: ns\n"
+        )
+        # Extracts matching PDB name and ignores other files in snapshot.
+        snapshot = {
+            "apps/ns/x-pdb.yaml": pdb_yaml,
+            "apps/ns/other-pdb.yaml": b"kind: PodDisruptionBudget\nmetadata:\n  name: other-pdb\n  namespace: ns\n",
+        }
+        self.assertEqual(audit_report.remediation_target([one], snapshot)["budget"], "x-pdb")
+        # Matches when PDB omits metadata.namespace (e.g. Kustomize sets namespace).
+        no_ns_pdb = b"apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: kustomize-pdb\n"
+        self.assertEqual(
+            audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": no_ns_pdb})["budget"],
+            "kustomize-pdb",
+        )
+        # Ignores PDB in a different namespace.
+        other_ns_pdb = b"kind: PodDisruptionBudget\nmetadata:\n  name: wrong-ns-pdb\n  namespace: other\n"
+        self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": other_ns_pdb}))
+        # Ignores non-PDB YAML.
+        deploy_yaml = b"apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: x\n  namespace: ns\n"
+        self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": deploy_yaml}))
+        # Leaves budget unset when multiple distinct PDBs appear in the same file.
+        two_pdbs = pdb_yaml + b"---\nkind: PodDisruptionBudget\nmetadata:\n  name: second-pdb\n  namespace: ns\n"
+        self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": two_pdbs}))
+        # Rejects Helm template expressions and other invalid Kubernetes names.
+        for bad_name in (b'"{{ .Release.Name }}-pdb"', b"Invalid_Name"):
+            bad_pdb = b"apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: " + bad_name + b"\n"
+            with self.subTest(bad_name=bad_name):
+                self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": bad_pdb}))
+        # Leaves budget unset when a valid PDB shares a file with an unusable PDB in the same namespace
+        # or a PDB whose metadata.namespace is templated or invalid.
+        for label, unusable in (
+            ("helm-template", b'kind: PodDisruptionBudget\nmetadata:\n  name: "{{ .Release.Name }}-pdb"\n  namespace: ns\n'),
+            ("generateName", b"kind: PodDisruptionBudget\nmetadata:\n  generateName: x-pdb-\n  namespace: ns\n"),
+            ("non-dict-metadata", b"kind: PodDisruptionBudget\nmetadata: null\n"),
+            (
+                "helm-template-namespace",
+                b'kind: PodDisruptionBudget\nmetadata:\n  name: templated-ns-pdb\n  namespace: "{{ .Release.Namespace }}"\n',
+            ),
+            (
+                "non-scalar-namespace",
+                b"kind: PodDisruptionBudget\nmetadata:\n  name: list-ns-pdb\n  namespace: [ns]\n",
+            ),
+            (
+                "null-name",
+                b"kind: PodDisruptionBudget\nmetadata:\n  name: null\n  namespace: ns\n",
+            ),
+            (
+                "invalid-namespace",
+                b"kind: PodDisruptionBudget\nmetadata:\n  name: bad-ns-pdb\n  namespace: Invalid_NS\n",
+            ),
+        ):
+            mixed = pdb_yaml + b"---\n" + unusable
+            with self.subTest(mixed=label):
+                self.assertNotIn("budget", audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": mixed}))
+        # Preserves valid Kubernetes namespaces and names that YAML 1.1 would coerce to bool/int.
+        for scalar_ns, scalar_name in (("on", "x-pdb"), ("no", "on"), ("123", "123"), ("0123", "0123")):
+            scalar_finding = {**one, "namespace": scalar_ns}
+            scalar_pdb = (
+                f"apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n"
+                f"  name: {scalar_name}\n  namespace: {scalar_ns}\n"
+            ).encode()
+            with self.subTest(scalar_ns=scalar_ns, scalar_name=scalar_name):
+                self.assertEqual(
+                    audit_report.remediation_target([scalar_finding], {"apps/ns/x-pdb.yaml": scalar_pdb})["budget"],
+                    scalar_name,
+                )
+        # PDB_NAME_RE and PDB_NAMESPACE_RE both anchor with \Z (no trailing newline match).
+        self.assertIsNone(audit_report.PDB_NAME_RE.match("x-pdb\n"))
+        self.assertIsNone(audit_report.PDB_NAMESPACE_RE.match("ns\n"))
+        # An unusable PDB in a different namespace does not mask a valid PDB in the finding's namespace.
+        other_ns_bad = (
+            pdb_yaml
+            + b'---\nkind: PodDisruptionBudget\nmetadata:\n  name: "{{ .Release.Name }}-pdb"\n  namespace: other\n'
+        )
+        self.assertEqual(
+            audit_report.remediation_target([one], {"apps/ns/x-pdb.yaml": other_ns_bad})["budget"],
+            "x-pdb",
+        )
 
     def test_create_carries_all_four_labels(self):
         self.harness.replies = {"proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8")}
@@ -14391,6 +14620,19 @@ class TestAutoPromotionInFinish(HarnessTestCase):
         self.assertEqual(self.run_finish(doc), 0, self.err)
         self.assertEqual(self.stdout_json()["prs_still_open"], [])
 
+    def test_a_respelled_object_is_refused_before_publishing_and_the_corrected_rerun_publishes(self):
+        # #10602: the refusal is a field rule like a duplicate identity. finish
+        # exits 2 with nothing published, and the same run finishes once the
+        # object is spelled as the collector does.
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        bad = make_doc(findings=[make_finding(check="public-control-plane", namespace="", obj="ContainerCluster/prod-us-east")])
+        self.assertEqual(self.run_finish(bad), 2, self.err)
+        self.assertIn("findings[0].object", self.err)
+        self.assertEqual(self.harness.bodies_for("issue-create"), [])
+        good = make_doc(findings=[make_finding(check="public-control-plane", namespace="", obj="Cluster/prod-us-east")])
+        self.assertEqual(self.run_finish(good), 0, self.err)
+        self.assertEqual(len(self.harness.bodies_for("issue-create")), 1)
+
     def settled_mixed_group(self, state, merged_at=None, labels=()):
         """A settled pull request that names `a`, and a new `b` on the same file.
 
@@ -14398,7 +14640,7 @@ class TestAutoPromotionInFinish(HarnessTestCase):
         """
         self.touch("clusters/prod-us-east/payments-netpol.yaml")
         a = make_finding(fid="a")
-        b = make_finding(fid="b", check="privileged-container", title="Privileged container")
+        b = make_finding(fid="b", check="privileged-container", title="Privileged container", obj="Deployment/b")
         doc = make_doc(findings=[a, b])
         a_id = audit_report.derive_finding_id(dict(a))
         b_id = audit_report.derive_finding_id(dict(b))

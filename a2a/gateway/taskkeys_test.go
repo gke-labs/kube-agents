@@ -518,6 +518,74 @@ func TestTheLineOfAFailedAcknowledgementEditCarriesTheTaskKeysOneTime(t *testing
 	}
 }
 
+// The line of a card stop answer whose edit does not land carries the id of
+// the control task and the correlation id that the gateway minted for it,
+// each one time, from each caller of answerCardStop: the control that cannot
+// start, its terminal, and its bound.
+func TestTheLineOfAFailedCardStopAnswerEditCarriesTheTaskKeysOneTime(t *testing.T) {
+	t.Parallel()
+	const started, failed = "card stop", "card stop answer edit failed; posting it"
+	failNextEdit := func(r *rig) {
+		r.adapter.mu.Lock()
+		r.adapter.failEdits = 1
+		r.adapter.mu.Unlock()
+	}
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration // the bound of the control; 0 is the default
+		// stop sends the stop on conv and brings the answer whose edit fails.
+		stop func(t *testing.T, r *rig, conv string)
+	}{
+		{name: "the control cannot start", stop: func(t *testing.T, r *rig, conv string) {
+			deleteTasksStream(t, r.url)
+			failNextEdit(r)
+			sayStop(r, conv, "keys-stop")
+		}},
+		{name: "the terminal of the control", stop: func(t *testing.T, r *rig, conv string) {
+			sayStop(r, conv, "keys-stop")
+			control := awaitSubmission(t, r, "platform", 1)
+			waitFor(t, "the placeholder", shown(r, cardStopPlaceholder))
+			failNextEdit(r)
+			answerControl(t, r, control, &lib.CardStopResult{Stopped: []lib.CardStopCard{{ID: "t_1", Title: "a"}}})
+		}},
+		{name: "the bound of the control", timeout: time.Second, stop: func(t *testing.T, r *rig, conv string) {
+			failNextEdit(r)
+			sayStop(r, conv, "keys-stop")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			logs := &syncBuffer{}
+			r := startRigWithLogger(t, func(c *Config) {
+				c.CardStop = true
+				c.CardStopTimeout = tc.timeout
+			}, slog.New(slog.NewJSONHandler(logs, nil)))
+			conv := "discord:g1/thread-cardstop-keys-" + strings.ReplaceAll(tc.name, " ", "-")
+			ranATurn(t, r, conv)
+			tc.stop(t, r, conv)
+			waitFor(t, "the line of the failed edit", func() bool { return strings.Contains(logs.String(), failed) })
+			byMsg := map[string][]map[string]any{}
+			for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+				keys := lineKeys(t, line)
+				msg, _ := keys["msg"].(string)
+				byMsg[msg] = append(byMsg[msg], keys)
+			}
+			if len(byMsg[started]) != 1 || len(byMsg[failed]) != 1 {
+				t.Fatalf("%d %q lines and %d %q lines, want one of each", len(byMsg[started]), started, len(byMsg[failed]), failed)
+			}
+			control, line := byMsg[started][0], byMsg[failed][0]
+			for _, key := range []string{lib.LogKeyTask, lib.LogKeyCorrelationID} {
+				if id, _ := control[key].(string); id == "" || line[key] != id {
+					t.Errorf("%s of the %q line = %v, want the control's (%q)", key, failed, line[key], id)
+				}
+			}
+			if line["conversation"] != conv {
+				t.Errorf("conversation of the %q line = %v, want %s", failed, line["conversation"], conv)
+			}
+		})
+	}
+}
+
 // logCall is one place of the package's source that passes log keys: a line
 // (Info, Warn, Error, Debug, Log), a logger made with With, a []any list of
 // keys and values, or an append to such a list.
@@ -1163,9 +1231,9 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		"handleDelegateRequest", "mintBatch", "withdrawCutShortBatch",
 		// The start, the steer and the cancel of a task.
 		"startTaskWith", "steerTask", "cancelTaskVoiced",
-		// The start and the end of a card stop's control task, and a Slack
-		// Stop that finds one running.
-		"stopCardsAs", "cardStopTimedOut", "expireCardStop", "slackStop",
+		// The start, the answer and the end of a card stop's control task,
+		// and a Slack Stop that finds one running.
+		"stopCardsAs", "answerCardStop", "cardStopTimedOut", "expireCardStop", "slackStop",
 		// The heal of the task that holds the conversation, and of its batch.
 		"healActiveTask", "healFanOut", "healProfileBatch", "healBatchChild",
 		// The end of a child, and the wake that it starts.

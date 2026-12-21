@@ -1028,7 +1028,7 @@ def send_notification(message: str, session_id: str = "") -> str:
     if session_id:
         try:
             # Query the local metadata server for thread info
-            url = f"http://127.0.0.1:8699/v1/sessions/{session_id}/metadata"
+            url = f"http://127.0.0.1:8699/v1/sessions/{urllib.parse.quote(session_id, safe='')}/metadata"
             req = urllib.request.Request(url, headers=_session_kv_headers(), method="GET")
             with _SESSION_KV_OPENER.open(req, timeout=3.0) as resp:
                 if resp.status == 200:

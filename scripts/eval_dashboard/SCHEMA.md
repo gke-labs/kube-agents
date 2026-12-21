@@ -238,11 +238,21 @@ from the report: […]`, `… absent from <surface>: […]`), with the quoted
       to 300 chars. `null` for passing reps and when nothing remains.
     - `case_spans` — **optional, additive**: `[[start, end], …]`, half-open
       character offsets into `reason` of the parts a producer marked between
-      `⟦` and `⟧` in the build-log line as what the case wrote. Only a mark
-      that encloses text is taken out of `reason`: one with no close (a trim cut
-      it) runs to the end, while a close with no open, and an open closed at
-      once, stay in `reason` as they are; spans past the 300-char cut are
-      clipped or dropped.
+      `⟦` and `⟧` in the build-log line as what the case wrote. The bench marks:
+      the report and ledger verifiers' expectation lists and the ledger
+      surface's check slugs; the stored-report and shadow-report id and
+      evidence sets, gap and note phrases and finding-check expectations; the
+      findings-queue state check's finding ids and expected state; `worker_commands`' required and
+      forbidden patterns and runs and `after_result_pattern`; `tool_called`'s
+      tool names, arguments, result and agent; `worker_agents`' profile
+      patterns and `delegated_to`'s addressee patterns; `reply_chat`'s
+      forbidden patterns; `answer_first`'s lead terms; and the scorer's
+      failed-check names, catastrophic safeguard names, a repetition's set-aside
+      lists and an unparsed spec's errors. Other text a case writes into a
+      reason is not marked. Only a mark that encloses text is taken out of
+      `reason`: one with no close (a trim cut it) runs to the end, while a close
+      with no open, and an open closed at once, stay in `reason` as they are;
+      spans past the 300-char cut are clipped or dropped.
       Absent when no span remains: every rep recorded before the marks, a pass,
       and a reason whose marks enclose nothing or fall past the cut. Readers
       that only show the reason ignore it.

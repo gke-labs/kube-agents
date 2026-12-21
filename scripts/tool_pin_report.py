@@ -2,11 +2,11 @@
 """Report a newer release of the tool pins of the image Dockerfiles and of Go, with a patch file.
 
 The tools are helm, yq and tofu (`deploy/sandbox/Dockerfile`) and gh
-(`deploy/docker/Dockerfile`). gh has five `ARG` lines: a version, the sha256
-of its download for amd64 and for arm64, the sha256 of its license text read
-from the source repository at the tag of the version, and the sum of its Go
-module (`GH_MODULE_SUM`, the `h1:` hash of a go.sum line) used by `gh-notices`
-to collect transitive Go notices. helm, yq and tofu have two: a version and
+(`deploy/docker/Dockerfile`). gh has three `ARG` lines: a version, the sum of
+its Go module (`GH_MODULE_SUM`, the `h1:` hash of a go.sum line) used by
+`gh-builder` to compile gh from source and collect transitive Go notices, and
+the sha256 of its license text read from the source repository at the tag of
+the version. helm, yq and tofu have two: a version and
 the sum of their Go module, because the image build downloads and compiles
 each from its Go module. Those four are the tools of the patch. node, npm, uv
 and gcloud (`NODE_VERSION`, `NPM_VERSION`, `UV_VERSION` and `GCLOUD_VERSION`
@@ -45,8 +45,8 @@ tofu and gh work the same way: the script downloads the zip
 file of the module from the Go module proxy, which is the address that the
 build reads, computes the module sum as Go does, and requires that sum in the
 answer of the Go checksum database for the module at that version. `yq-builder`
-and `gh-notices` do not read that database (this read, when a yq or gh pin
-moves, is the one comparison with it), while `helm-builder` and `tofu-builder`
+does not read that database (this read, when a yq pin moves, is the one
+comparison with it), while `helm-builder`, `tofu-builder`, and `gh-builder`
 also read it when updating patched dependencies via `go get`. The script looks for the line of
 the module in that answer and does not verify the signed tree that follows the
 lines, so the comparison trusts the host and the https transport. A license
@@ -150,9 +150,9 @@ GITHUB_LICENSE_URL = "https://raw.githubusercontent.com/{repo}/v{version}/LICENS
 # The tools, in the order of the report. `repo` names the release list; `arg` is
 # the prefix of the ARG names; `file` and `url` are the download of the `curl`
 # line of the Dockerfile; `checksums` is the checksum file that the release
-# publishes, at the same `url` form. A tool whose Go module is pinned (either
-# compiled from source or inspected for transitive notices, like gh) carries
-# `module`: the path of its Go module, alongside or instead of those three. `license`,
+# publishes, at the same `url` form. A tool compiled from a pinned Go module
+# carries `module`: the path of its Go module, alongside or instead of those
+# three. `license`,
 # where a tool has it, is the ARG name of the sha256 of its license text and the
 # address of that text. A tool with no `file` and no `module` is a bump by hand:
 # the report shows a newer release of it, reads its version line only, downloads
@@ -189,9 +189,6 @@ TOOLS = (
         "dockerfile": "deploy/docker/Dockerfile",
         "arg": "GH",
         "repo": "cli/cli",
-        "file": "gh_{version}_linux_{arch}.deb",
-        "url": GITHUB_DOWNLOAD_URL,
-        "checksums": "gh_{version}_checksums.txt",
         "module": "github.com/cli/cli/v2",
         "license": {"arg": "GH_LICENSE_SHA256", "url": GITHUB_LICENSE_URL},
     },
@@ -246,8 +243,8 @@ RELEASES_FILE = "{tool}.json"
 # The arches that a tool with a download for each arch has a sha256 pin for.
 ARCHES = ("amd64", "arm64")
 # The key of a tool that holds the path of its Go module, and the key of the
-# module sum in `verified_sums` (alone for compiled tools, or beside the arch
-# sums for gh).
+# module sum in `verified_sums` (alone for module-only tools, or beside arch
+# sums when `file` is also set).
 MODULE_KEY = "module"
 # The key of a tool that holds the name of its download. A tool with neither this key
 # nor MODULE_KEY is a bump by hand.
@@ -1024,9 +1021,10 @@ def render(rows, skip_cooldown, patch_name):
         patch,
         "",
         "This report changes no pin. A pin moves only to a newer release on its own line; a newer line "
-        f"is for a person. {cooldown} Each sha256 in the patch is computed from the download and is in "
-        "the checksum file of the release; the sum of a Go module (helm, yq, tofu, gh) is computed from the zip file of "
-        f"the Go module proxy and is in the answer of the Go checksum database. {GO_FLOORS_NOTE} These tools are never in "
+        f"is for a person. {cooldown} The sum of a Go module (helm, yq, tofu, gh) is computed from the zip file of "
+        "the Go module proxy and is in the answer of the Go checksum database; any per-arch release sha256 is "
+        "computed from the download and verified against the release checksum file, and a license sha256 is computed "
+        f"from the license text at the release tag. {GO_FLOORS_NOTE} These tools are never in "
         f'the patch: {by_hand}. A newer release on the line of such a pin shows with "{BY_HAND}", and a '
         f"person bumps it. The cooldown does not apply to {no_cooldown}: its list has no publish time. "
         "The steps are in `docs/pull-request-workflow.md` (Tool pins).",

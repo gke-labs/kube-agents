@@ -245,6 +245,11 @@ func IsInferenceKeySecretName(name string) bool {
 	return operatorSecretNameHasFamily(name, operatorSecretNameInference)
 }
 
+// CredentialProxyCloudAPIRelayCABundleEnv names the combined CA bundle file
+// rendered to the credential broker and its exec tier only when
+// spec.proxy.trustCABundleForCloudAPIRelay is true.
+const CredentialProxyCloudAPIRelayCABundleEnv = "CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE" // #nosec G101 -- Environment variable name, not hardcoded credentials
+
 // SensitiveEnvVars defines environment variables that are sensitive and cannot be
 // overridden by user Deployment specs or injected into the credential proxy.
 //
@@ -335,6 +340,13 @@ var SensitiveEnvVars = map[string]struct{}{
 	GoogleCloudUniverseDomainEnv: {},
 	CloudSDKUniverseDomainEnv:    {},
 	KubeProxyUniverseDomainEnv:   {},
+	// CredentialProxyCloudAPIRelayCABundleEnv opts the credential broker's
+	// Google API relays into verifying upstream Google API certificates against
+	// the outbound proxy's CA bundle instead of the public roots only. Only
+	// spec.proxy.trustCABundleForCloudAPIRelay may set it; a spec.deployment.env
+	// entry would widen the relay's TLS trust and expose its Google access
+	// token to a re-signing proxy without an explicit spec.proxy opt-in.
+	CredentialProxyCloudAPIRelayCABundleEnv: {},
 }
 
 // IsSensitiveEnvVar reports whether name is reserved in SensitiveEnvVars or
@@ -3127,6 +3139,7 @@ type AgentSpec struct {
 // neither the broker nor the gateway.
 // +kubebuilder:validation:XValidation:rule="has(self.httpProxy) || has(self.httpsProxy)",message="spec.proxy names no proxy: set httpsProxy, httpProxy or both"
 // +kubebuilder:validation:XValidation:rule="!has(self.caBundleRef) || has(self.httpsProxy)",message="spec.proxy.caBundleRef needs spec.proxy.httpsProxy: the bundle is for a proxy that re-signs HTTPS"
+// +kubebuilder:validation:XValidation:rule="!has(self.trustCABundleForCloudAPIRelay) || !self.trustCABundleForCloudAPIRelay || has(self.caBundleRef)",message="spec.proxy.trustCABundleForCloudAPIRelay needs spec.proxy.caBundleRef: there is no proxy CA bundle to trust"
 type ProxySpec struct {
 	// HTTPProxy is the proxy for plain HTTP requests, as HTTP_PROXY takes it:
 	// a URL with a host and no path, such as http://proxy.corp.example:3128.
@@ -3169,11 +3182,40 @@ type ProxySpec struct {
 	// CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
 	// The credential broker, the A2A gateway, the Teams inbound receiver and
 	// kube-proxy trust them beside the public CAs for every request they make
-	// out of the cluster, and the chart does the same for LiteLLM and the
-	// GitHub token minter. The agent container gets nothing. It needs
-	// httpsProxy.
+	// out of the cluster except the credential broker's Google API relays
+	// (Cloud API, remote MCP, watcher GCP, Pub/Sub platform, and fleet cluster
+	// endpoint discovery) and its fleet Kubernetes relay to a cluster reached
+	// by its DNS endpoint, which verify against the public roots only unless
+	// trustCABundleForCloudAPIRelay is true. The chart does the same for
+	// LiteLLM and the GitHub token minter. The agent container gets nothing.
+	// It needs httpsProxy.
 	// +optional
 	CABundleRef *ProxyCABundleRef `json:"caBundleRef,omitempty"`
+
+	// TrustCABundleForCloudAPIRelay lets the credential broker's Google API
+	// relays (Cloud API /v1/gcp/, remote MCP /v1/mcp/, watcher GCP
+	// /v1/watcher/gcp/, Pub/Sub platform /v1/pubsub/gcp/, and /v1/k8s/ endpoint
+	// discovery) verify upstream Google API certificates against CABundleRef
+	// beside the public CAs. Off by default: those relays verify against the
+	// public roots only, so a re-signing proxy must exempt *.googleapis.com
+	// (or the install's custom universe domain) from TLS inspection unless this
+	// field is true. Turning this on means the proxy terminates TLS for those
+	// relays and the relay's Google access token passes through the proxy.
+	// The fleet Kubernetes relay (/v1/k8s/) to a cluster reached by its DNS
+	// endpoint carries the same token and has no cluster CA to pin, so it
+	// follows this field too: public roots only when false, and exempt
+	// *.gke.goog at the proxy. A cluster reached by IP address keeps its own
+	// CA whatever this field says.
+	// This field governs the relays' own connections only. The broker's token
+	// refresh uses the Google auth library, which trusts CABundleRef and
+	// follows the proxy variables: with spec.security.workloadIdentityFederation
+	// set, the refresh goes through the proxy whatever this field says. With
+	// Workload Identity alone, the token comes from the metadata server, which
+	// never goes to the proxy. gcloud and kubectl that the broker runs for the
+	// agent trust CABundleRef by design.
+	// Needs caBundleRef.
+	// +optional
+	TrustCABundleForCloudAPIRelay bool `json:"trustCABundleForCloudAPIRelay,omitempty"`
 }
 
 // ProxyCABundleRef names the Secret key that holds the CA certificates of a
@@ -4546,19 +4588,30 @@ type HermesCronStatus struct {
 	// +optional
 	OffSinceGeneration int64 `json:"offSinceGeneration,omitempty"`
 
-	// Yielded is how many Hermes cron jobs yield to a built-in AgentSchedule.
+	// Yielded is how many Hermes cron jobs yield: to a built-in AgentSchedule,
+	// or a person's migrated job to the AgentSchedule the import made for it.
 	// +optional
 	Yielded int32 `json:"yielded,omitempty"`
 
 	// Remaining is how many Hermes cron jobs still run on Hermes cron for this
 	// agent: the larger of the agent's own count (its running and paused jobs,
-	// a person's included) and the operator's (roster jobs not yielded). While
+	// a person's included) and the operator's (roster jobs not yielded, and
+	// migrated jobs that keep running on Hermes cron). While
 	// the agent's count isn't read (the switch isn't in effect, or no Ready
 	// pod answers) it is the operator's count, a lower bound; unset when that is
 	// zero too, which the release that removes Hermes cron reads as not safe to
 	// remove.
 	// +optional
 	Remaining *int32 `json:"remaining,omitempty"`
+
+	// SuspendedMigrated is how many migrated AgentSchedules, among those the
+	// provenance policy lets the operator trust, wait for adoption because
+	// their Hermes time zone isn't UTC: they don't fire, so their jobs keep
+	// running on Hermes cron.
+	// Written while spec.schedules.hermesCron is Disabled; the HermesCron
+	// condition names them.
+	// +optional
+	SuspendedMigrated int32 `json:"suspendedMigrated,omitempty"`
 }
 
 // TierIdentityStatus is the per-tier identity switch's observed state.

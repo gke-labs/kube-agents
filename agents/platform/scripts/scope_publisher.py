@@ -36,6 +36,7 @@ import ssl
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,8 +50,8 @@ from credential_proxy_client import EXIT_SECURITY_POLICY_BLOCKED, RETRY_DEADLINE
 SCOPE_FILE_ENV = rec.SCOPE_FILE_ENV
 CONFIGMAP_ENV = "KUBEAGENTS_RESOLVED_SCOPE_CONFIGMAP"
 # The cluster listings' own ConfigMap (#9662), which the operator applies empty and names
-# here. Unset (an older operator) means no listing object: the document carries the map as
-# before.
+# here. Unset (an operator from before #9662) means no listing object: the run's listings are
+# not published, and it says so (#10680).
 CLUSTERS_CONFIGMAP_ENV = "KUBEAGENTS_SCOPE_CLUSTERS_CONFIGMAP"
 NAMESPACE_ENV = "POD_NAMESPACE"
 # spec.harness.projectId. The publisher writes no row for it (the gateway admits it
@@ -92,13 +93,14 @@ ROW_CONFIRMED_AT = "confirmedAt"
 # declared source still lists every member it admits.
 DOC_NUMBERS = rec.NUMBERS_KEY
 DOC_CARRIED = "carried"
-# A third optional key the operator does not read (#5621): the clusters of each **member
-# project** a probe listed. Its readers are the agent's helper scripts
+# The clusters of each **member project** a probe listed (#5621), built with the document and
+# written only to the listing object (attach_listing; see DOC_CLUSTERS_REF), never into the
+# document itself (#10680). Its readers are the agent's helper scripts
 # (`fleet_scope_targets.list_scope_clusters`) and the A2A gateway's scopeClusters page for a
 # delegating profile task (spec-a2a-payloads.md, "Scope clusters"); the gateway admits targets on
-# the rows alone, never on this map. It counts toward the document's budget, and goes
-# first when the document is over it (encode_document). It also holds the management project and
-# the explicit projects the reconcile keeps (not excluded, not over the cap), probed for this map
+# the rows alone, never on this map. It also
+# holds the management project and the explicit projects the reconcile keeps (not excluded,
+# not over the cap), probed for this map
 # alone: the broker's `scope` role runs `clusters list` for those directly
 # (scope_policy.MANAGEMENT_PROJECT_ENV, scope.json `projects` minus `exclude.projects`), and they
 # get no row. With no management project named to the Job, it has no entry. Keyed by project ID:
@@ -111,19 +113,48 @@ DOC_CARRIED = "carried"
 # `at` and completeness included, so a reader can tell its age; it never writes an empty list
 # for a project it could not read, and a project with no entry is unread.
 DOC_CLUSTERS = "clusters"
-# Set only on a document published without its clusters map for size (encode_document): how
-# many projects' listings were dropped. The operator's ScopeClustersListed condition reads it
-# (#9649); an ok document without the map and without this key simply has no listing.
-DOC_CLUSTERS_OMITTED = "clustersOmitted"
 # The listings' own object (#9662). The publisher writes the clusters map there as gzip JSON
 # under one binaryData key, then points to it from the document: `clustersRef` is
 # {"name": <ConfigMap>, "resolvedAt": <this run's>, "sha256": <hex digest of the gzip bytes>}.
-# A reader trusts the object's bytes only when their digest and the run match the pointer,
-# and otherwise falls back to the document's own map, which this release still writes while
-# it fits. `clustersListingOverflow` (the number of projects) is set instead of a pointer when
-# the gzip listing would pass LISTING_BUDGET: no object is written, and the rows still are.
+# A reader trusts the object's bytes only when their digest and the run match the pointer;
+# otherwise the run's listings read unread. The document no longer carries the map itself
+# (#10680): the map above is built in memory and goes only to the listing object.
+# `clustersListingOverflow` (the number of projects) is set instead of a pointer when the gzip
+# listing would pass LISTING_BUDGET: no object is written, and the rows still are.
+# `clustersListingUnwritten` is set instead of a pointer when the listing object's write was
+# refused: {"code": one of LISTING_UNWRITTEN_CODES, "projects": <count>}. A fixed code, never
+# the API's error text, which can carry names. The next run that writes clears it.
 DOC_CLUSTERS_REF = "clustersRef"
 DOC_CLUSTERS_OVERFLOW = "clustersListingOverflow"
+DOC_CLUSTERS_UNWRITTEN = "clustersListingUnwritten"
+UNWRITTEN_CODE = "code"
+UNWRITTEN_PROJECTS = "projects"
+UNWRITTEN_FORBIDDEN = "forbidden"
+UNWRITTEN_NOT_FOUND = "not-found"
+UNWRITTEN_API_ERROR = "api-error"
+LISTING_UNWRITTEN_CODES = (UNWRITTEN_FORBIDDEN, UNWRITTEN_NOT_FOUND, UNWRITTEN_API_ERROR)
+# For the web console's scope page on the gateway path (#10228), all optional, so every
+# reader that predates them ignores them and admits exactly as before:
+# - `containers`: each folder, organization, Shared VPC host or selector the declaration
+#   names, with this run's outcome and member count, in the reconcile's own shape
+#   ({"id", "outcome", "projects"}).
+# - `boundary`: whether a scope block was declared (true) or the declaration was read with
+#   none (false). An error document carries none: unknown.
+# - `retiring`: member projects that lost their row because the declaration no longer resolves
+#   them, [{"id", "via", "absentSince"}], kept for display until the next clean run. Only
+#   members with a row can retire: an explicit or management project, or a carried member,
+#   never had one. Never rows: a reader admits from `projects` rows alone, and a row reads as
+#   admissible to every reader that predates a state on rows, so a retiring project is listed
+#   only here, and an id is never in both.
+# - `retiringOmitted`: how many retiring entries encode_document dropped for size.
+DOC_CONTAINERS = "containers"
+DOC_BOUNDARY = "boundary"
+DOC_RETIRING = "retiring"
+DOC_RETIRING_OMITTED = "retiringOmitted"
+RETIRING_ABSENT_SINCE = "absentSince"
+CONTAINER_ID = "id"
+CONTAINER_OUTCOME = "outcome"
+CONTAINER_PROJECTS = "projects"
 REF_NAME = "name"
 REF_RESOLVED_AT = "resolvedAt"
 REF_SHA256 = "sha256"
@@ -276,23 +307,8 @@ _scope_argument_wait = _ScopeArgumentWait()
 
 
 def member_hash(declared: dict) -> str:
-    """The hash of a rendered `scope.json`'s membership fields.
-
-    The canonical object holds the five member lists and `exclude.projects`, each sorted
-    with duplicates removed (a missing or malformed list is `[]`), and `maxProjects` as the
-    reconcile reads it (100 when absent). Keys are sorted, separators carry no spaces, and
-    the bytes are UTF-8. `exclude.clusters` is left out on purpose: the gateway applies it
-    from `scope.json` directly, so an edit to it does not make the document stale.
-    """
-    def strings(value) -> list[str]:
-        return sorted({v for v in value if isinstance(v, str)}) if isinstance(value, list) else []
-
-    exclude = declared.get(EXCLUDE_KEY) if isinstance(declared.get(EXCLUDE_KEY), dict) else {}
-    canonical = {key: strings(declared.get(key)) for key in MEMBER_HASH_LIST_KEYS}
-    canonical[EXCLUDE_KEY] = {EXCLUDE_PROJECTS_KEY: strings(exclude.get(EXCLUDE_PROJECTS_KEY))}
-    canonical[rec.SCOPE_MAX_PROJECTS_KEY] = rec._cap_of(declared)
-    body = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return MEMBER_HASH_PREFIX + hashlib.sha256(body.encode("utf-8")).hexdigest()
+    """The hash of a rendered `scope.json`'s membership fields (scope_policy.member_hash)."""
+    return scope_policy.member_hash(declared)
 
 
 def broker_run(argv: list[str], *, check: bool, timeout: float) -> subprocess.CompletedProcess:
@@ -429,9 +445,13 @@ def parse_document(raw) -> dict | None:
     numbers = document.get(DOC_NUMBERS)
     clean[DOC_NUMBERS] = ({n: p for n, p in numbers.items() if isinstance(n, str) and isinstance(p, str)}
                           if isinstance(numbers, dict) else {})
-    clean[DOC_CLUSTERS] = _clean_clusters(document.get(DOC_CLUSTERS))
+    # The previous run's listings are read back from its listing object (main), never from
+    # a map left in the document by a publisher from before #10680.
+    clean[DOC_RETIRING] = [_clean_retiring(entry) for entry in (document.get(DOC_RETIRING)
+                                                                if isinstance(document.get(DOC_RETIRING), list) else [])
+                           if _clean_retiring(entry)]
     # The optional keys stay out when empty, as in the documents this program writes.
-    for key in (DOC_CARRIED, DOC_NUMBERS, DOC_CLUSTERS):
+    for key in (DOC_CARRIED, DOC_NUMBERS, DOC_RETIRING):
         if not clean[key]:
             del clean[key]
     return clean
@@ -445,6 +465,47 @@ def _clean_row(row) -> dict | None:
     clean = {key: row[key] for key in (ROW_ID, ROW_VIA, ROW_OUTCOME)}
     clean.update({key: row[key] for key in (ROW_CONFIRMED_AT, ROW_NUMBER) if isinstance(row.get(key), str)})
     return clean
+
+
+def _clean_retiring(entry) -> dict | None:
+    """A retiring entry with its known fields, or None when its id, via or absentSince is malformed."""
+    if not (isinstance(entry, dict) and isinstance(entry.get(ROW_ID), str) and entry[ROW_ID]
+            and isinstance(entry.get(ROW_VIA), list) and all(isinstance(v, str) for v in entry[ROW_VIA])
+            and isinstance(entry.get(RETIRING_ABSENT_SINCE), str)):
+        return None
+    return {ROW_ID: entry[ROW_ID], ROW_VIA: list(entry[ROW_VIA]), RETIRING_ABSENT_SINCE: entry[RETIRING_ABSENT_SINCE]}
+
+
+def retiring_entries(previous: dict | None, present: set, rows: list, clean: bool, now: str) -> list:
+    """This run's `retiring` list (#10228), sorted by id.
+
+    `present` is every project the declaration resolved this run, whatever its outcome (an
+    over-cap or unnamed member is still in the set); `rows` are this run's member rows. On a
+    clean run (a scope block declared, every source answered, every member placed), a
+    previous member row's project that is no longer present starts retiring, with this run's
+    time as `absentSince`, and a project the previous run already listed as retiring is
+    dropped. `absentSince` is the first clean run that found it gone, which can be later than
+    when it left. Unlike the reconcile, there is no hold for a lagging folder index: a project
+    moving between two declared folders can show as retiring for a run.
+    On a run that is not clean nothing new starts retiring and nothing is dropped, because a
+    member a failed source could not list is not known to have left. A project present again
+    leaves the list, whatever the run, so an id is never both a row and retiring.
+    """
+    row_ids = {row[ROW_ID] for row in rows}
+    before = [e for e in ((previous or {}).get(DOC_RETIRING) or []) if isinstance(e, dict)]
+    out = {}
+    if not clean:
+        for entry in before:
+            if entry[ROW_ID] not in present and entry[ROW_ID] not in row_ids:
+                out[entry[ROW_ID]] = entry
+        return [out[k] for k in sorted(out)]
+    already = {e[ROW_ID] for e in before}
+    for row in (previous or {}).get(DOC_PROJECTS) or []:
+        project = row.get(ROW_ID) if isinstance(row, dict) else None
+        if not isinstance(project, str) or project in present or project in row_ids or project in already:
+            continue
+        out[project] = {ROW_ID: project, ROW_VIA: list(row.get(ROW_VIA) or []), RETIRING_ABSENT_SINCE: now}
+    return [out[k] for k in sorted(out)]
 
 
 def _clean_clusters(value) -> dict:
@@ -523,27 +584,31 @@ def _clusters_map(projects: list, probes: dict, previous: dict | None, resolved_
     return out
 
 
-def read_previous(namespace: str, name: str) -> tuple[dict | None, str | None]:
-    """The ConfigMap's current document and its resourceVersion."""
+def read_previous(namespace: str, name: str, clusters_name: str | None = None
+                  ) -> tuple[dict | None, str | None, dict | None]:
+    """The ConfigMap's current document, its resourceVersion, and the document's pointer to
+    clusters_name (listing_ref), all from one read, so the pointer is the document's own."""
     configmap = _kube_request("GET", namespace, name)
     metadata = configmap.get("metadata") if isinstance(configmap.get("metadata"), dict) else {}
     data = configmap.get("data") if isinstance(configmap.get("data"), dict) else {}
-    return parse_document(data.get(DATA_KEY)), metadata.get("resourceVersion")
+    raw = data.get(DATA_KEY)
+    return parse_document(raw), metadata.get("resourceVersion"), listing_ref(raw, clusters_name)
 
 
-def previous_ref(namespace: str, name: str, clusters_name: str) -> dict | None:
-    """The current document's `clustersRef` when it names clusters_name and this document's
-    run, or None. parse_document keeps only the fields a new document is built from, so the
-    pointer is read from the raw document."""
-    try:
-        configmap = _kube_request("GET", namespace, name)
-        raw = json.loads(((configmap.get("data") or {}).get(DATA_KEY)) or "{}")
-    except Exception:  # noqa: BLE001 - no pointer to read is no pointer
+def listing_ref(raw, clusters_name: str | None) -> dict | None:
+    """The document's `clustersRef` when it names clusters_name and the document's run, or
+    None. parse_document keeps only the fields a new document is built from, so the pointer is
+    read from the raw text."""
+    if not clusters_name or not isinstance(raw, str):
         return None
-    ref = raw.get(DOC_CLUSTERS_REF) if isinstance(raw, dict) else None
+    try:
+        document = json.loads(raw)
+    except ValueError:
+        return None
+    ref = document.get(DOC_CLUSTERS_REF) if isinstance(document, dict) else None
     if not isinstance(ref, dict) or ref.get(REF_NAME) != clusters_name:
         return None
-    return ref if ref.get(REF_RESOLVED_AT) == raw.get(DOC_RESOLVED_AT) else None
+    return ref if ref.get(REF_RESOLVED_AT) == document.get(DOC_RESOLVED_AT) else None
 
 
 def write_document(namespace: str, name: str, text: str, resource_version: str | None) -> None:
@@ -619,20 +684,30 @@ def restore_listing(namespace: str, name: str, prior: bytes | None) -> None:
         return
     try:
         write_listing(namespace, name, prior)
-    except Exception as e:  # noqa: BLE001 - logged; readers fall back to the document's map
-        log(f"could not restore the cluster listing in ConfigMap {namespace}/{name} ({e}); readers use "
-            "the document's own map until the next run.")
+    except Exception as e:  # noqa: BLE001 - logged; the listings read unread until the next run
+        log(f"could not restore the cluster listing in ConfigMap {namespace}/{name} ({e}); the "
+            "cluster listings read unread until the next run.")
+
+
+def unwritten_code(error: BaseException) -> str:
+    """The fixed code for a refused listing write: the API's status, never its message."""
+    if isinstance(error, urllib.error.HTTPError):
+        if error.code == 403:
+            return UNWRITTEN_FORBIDDEN
+        if error.code == 404:
+            return UNWRITTEN_NOT_FOUND
+    return UNWRITTEN_API_ERROR
 
 
 def attach_listing(document: dict, namespace: str, name: str | None) -> None:
-    """Write the document's clusters map to its own object and point to it (#9662).
+    """Move the document's clusters map to its own object and point to it (#9662, #10680).
 
     Before the document is written, so a pointer never names bytes not yet stored. The map
-    stays in the document too (encode_document drops it first if it doesn't fit), so a reader
-    from before the listing object still finds it. Over LISTING_BUDGET, or with the write
-    refused, no pointer is set and the rows publish all the same.
+    always leaves the document. Over LISTING_BUDGET the document carries the overflow mark;
+    with the write refused, the unwritten mark; either way no pointer is set and the rows
+    publish all the same.
     """
-    clusters = document.get(DOC_CLUSTERS)
+    clusters = document.pop(DOC_CLUSTERS, None)
     if not name or not clusters or document.get(DOC_STATE) != STATE_OK:
         return
     text = listing_json(clusters)
@@ -645,9 +720,11 @@ def attach_listing(document: dict, namespace: str, name: str | None) -> None:
         return
     try:
         write_listing(namespace, name, data)
-    except Exception as e:  # noqa: BLE001 - a listing not written costs only the pointer
-        log(f"could not write the cluster listing to ConfigMap {namespace}/{name} ({e}); the document "
-            "keeps its own map where it fits.")
+    except Exception as e:  # noqa: BLE001 - a listing not written costs the run's listings, marked
+        code = unwritten_code(e)
+        log(f"could not write the cluster listing to ConfigMap {namespace}/{name} ({e}); the "
+            f"{len(clusters)} projects' cluster listings read unread until a run writes it ({code}).")
+        document[DOC_CLUSTERS_UNWRITTEN] = {UNWRITTEN_CODE: code, UNWRITTEN_PROJECTS: len(clusters)}
         return
     document[DOC_CLUSTERS_REF] = {REF_NAME: name, REF_RESOLVED_AT: document[DOC_RESOLVED_AT],
                                   REF_SHA256: hashlib.sha256(data).hexdigest()}
@@ -656,28 +733,23 @@ def attach_listing(document: dict, namespace: str, name: str | None) -> None:
 def encode_document(document: dict) -> str:
     """The document as compact JSON, or the `too-large` document when it is over the budget.
 
-    The `clusters` map goes first: it is for cluster listings (the helper scripts and the A2A
-    gateway's scopeClusters page), and the rows are what the gateway admits on, so a document
-    whose rows fit is published without the map rather than as `too-large` with no rows. With
-    a `clustersRef` (attach_listing wrote the listing object), readers still list from there.
-    Without one, a helper-script reader finds every member unread until a run fits, and the
-    gateway's page reads its cluster count as unknown.
+    The `retiring` list goes first (display only, #10228). The `clusters` map is never here:
+    attach_listing moved it to the listing object (#10680).
     """
     text = json.dumps(document, separators=(",", ":"), ensure_ascii=False)
     if len(text.encode("utf-8")) <= MAX_DOCUMENT_BYTES:
         return text
-    if DOC_CLUSTERS in document:
-        rows_only = {key: value for key, value in document.items() if key != DOC_CLUSTERS}
-        # The mark counts toward the budget too: a rows-only document within its few bytes of
-        # the budget goes `too-large`, which the operator reports as well.
-        rows_only[DOC_CLUSTERS_OMITTED] = len(document[DOC_CLUSTERS])
-        text = json.dumps(rows_only, separators=(",", ":"), ensure_ascii=False)
+    if DOC_RETIRING in document:
+        # Display only (#10228): it goes long before a row. The
+        # next run then has no retiring list to carry, so those projects leave the page a run
+        # early, which is all a drop costs.
+        omitted = len(document[DOC_RETIRING])
+        log(f"the resolved scope is over the {MAX_DOCUMENT_BYTES}-byte budget; leaving out its "
+            f"{omitted} retiring project(s).")
+        document = {key: value for key, value in document.items() if key != DOC_RETIRING}
+        document[DOC_RETIRING_OMITTED] = omitted
+        text = json.dumps(document, separators=(",", ":"), ensure_ascii=False)
         if len(text.encode("utf-8")) <= MAX_DOCUMENT_BYTES:
-            ref = document.get(DOC_CLUSTERS_REF)
-            where = (f"their listing object, ConfigMap {ref.get(REF_NAME)}, still carries them" if isinstance(ref, dict)
-                     else "and no listing object carries them, so every project's cluster list reads unread")
-            log(f"the resolved scope with the clusters map is over the {MAX_DOCUMENT_BYTES}-byte budget; "
-                f"publishing the rows without its {len(document[DOC_CLUSTERS])} projects' cluster listings; {where}.")
             return text
     log(f"the resolved scope is {len(text.encode('utf-8'))} bytes, over the {MAX_DOCUMENT_BYTES}-byte "
         f"budget; publishing {STATE_TOO_LARGE} with no rows.")
@@ -813,7 +885,7 @@ def build_document(declared: dict, management: str | None, previous: dict | None
     patterns = scope[EXCLUDE_KEY][EXCLUDE_PROJECTS_KEY]
     sources = rec._container_ids(scope) + rec._selector_ids(scope)
 
-    def place(groups: dict, earlier: dict | None = None) -> tuple[dict, dict, dict, list, list, list]:
+    def place(groups: dict, earlier: dict | None = None) -> tuple[dict, dict, dict, list, list, list, list, set, bool]:
         searches = {g: r for g, r in groups.items() if rec._is_container(g)}
         selector_reports = {g: r for g, r in groups.items() if rec._is_selector(g)}
         selections = rec._selector_members(selector_reports, looked_up, deadline, patterns, SCOPE_WORKERS, budget)
@@ -821,8 +893,8 @@ def build_document(declared: dict, management: str | None, previous: dict | None
             selections = _merge_selections(earlier, selections)
         # With no management project named, its slot is still reserved: the cap passed on is
         # one smaller, which is what `_resolve_projects` makes of a management project it counts.
-        entries, _, _, _ = rec._resolve_projects(management, scope, searches, looked_up, selections,
-                                                 cap if management else cap - 1)
+        entries, _, containers, _ = rec._resolve_projects(management, scope, searches, looked_up, selections,
+                                                          cap if management else cap - 1)
         counted = [e for e in entries if e[ROW_OUTCOME] != rec.OUTCOME_OVER_CAP]
         members = [e for e in counted
                    if not e[ROW_ID].isdigit() and not any(via in ROW_EXCLUDED_VIAS for via in e[ROW_VIA])]
@@ -839,7 +911,15 @@ def build_document(declared: dict, management: str | None, previous: dict | None
                     **({ROW_NUMBER: e[ROW_NUMBER]} if e.get(ROW_NUMBER) else {})}
                    for e in counted if e[ROW_ID] not in member_ids
                    and any(rec._is_container(via) or rec._is_selector(via) for via in e[ROW_VIA])]
-        return searches, selector_reports, selections, members, carried, direct
+        # Every project the declaration resolved this run, whatever its outcome: one over the
+        # cap or carried from a failed source has not left the scope (retiring_entries).
+        present = {e[ROW_ID] for e in entries}
+        # Whether this pass placed every member it could: no source short of `ok` (over the cap
+        # is an answer), no member left unnamed or unreachable. Only then does a project the
+        # rows lost count as gone (retiring_entries).
+        settled = (all(c["outcome"] in (rec.OUTCOME_OK, rec.OUTCOME_OVER_CAP) for c in containers)
+                   and not any(e.get("unnamed") or e.get(ROW_OUTCOME) == rec.OUTCOME_UNREACHABLE for e in entries))
+        return searches, selector_reports, selections, members, carried, direct, containers, present, settled
 
     def probe(members: list) -> dict:
         return rec._bounded_map(rec._list_project, [e[ROW_ID] for e in members if e[ROW_OUTCOME] in LISTED_OUTCOMES],
@@ -854,7 +934,7 @@ def build_document(declared: dict, management: str | None, previous: dict | None
         # source that answers again are recorded under the new one.
         log("the broker's scope.json changed during the run; resolving every source again")
         groups = _merge_pass(groups, rec._resolve_groups(sources, deadline, SCOPE_WORKERS, budget))
-    searches, selector_reports, selections, members, carried, direct = place(groups)
+    searches, selector_reports, selections, members, carried, direct, containers, present_ids, settled = place(groups)
     probes = probe(members)
     if ((_scope_argument_wait.probe_refused or _scope_argument_wait.gave_up)
             and deadline - time.monotonic() >= SCOPE_RECOVERY_MIN_SECONDS):
@@ -868,7 +948,7 @@ def build_document(declared: dict, management: str | None, previous: dict | None
         log(f"{reason}; resolving every source again and probing again")
         _scope_argument_wait.until = time.monotonic()
         groups = _merge_pass(groups, rec._resolve_groups(sources, deadline, SCOPE_WORKERS, budget))
-        searches, selector_reports, selections, members, carried, direct = place(groups, selections)
+        searches, selector_reports, selections, members, carried, direct, containers, present_ids, settled = place(groups, selections)
         probes.update(probe([e for e in members if probes.get(e[ROW_ID], (None, rec.OUTCOME_UNREACHABLE))[1]
                              == rec.OUTCOME_UNREACHABLE]))
     rows_before = {row[ROW_ID]: row for row in (previous or {}).get(DOC_PROJECTS, [])
@@ -925,6 +1005,17 @@ def build_document(declared: dict, management: str | None, previous: dict | None
         document[DOC_NUMBERS] = numbers
     if carried:
         document[DOC_CARRIED] = carried
+    # For the console's scope page (#10228); see DOC_CONTAINERS.
+    document[DOC_BOUNDARY] = present
+    if containers:
+        document[DOC_CONTAINERS] = [{CONTAINER_ID: c["id"], CONTAINER_OUTCOME: c["outcome"],
+                                     CONTAINER_PROJECTS: c["projects"]} for c in containers]
+    # A clean run: a scope block is declared (removing the block retires nothing, as in the
+    # reconcile), every source lookup answered, and every member was placed.
+    clean_run = present and not failed_sources and settled
+    retiring = retiring_entries(previous, present_ids | {e[ROW_ID] for e in carried}, rows, clean_run, resolved_at)
+    if retiring:
+        document[DOC_RETIRING] = retiring
     # Last, after every member row is decided: these listings decide no row, so neither their
     # budget nor a refusal of one (a broker without the management project's variable, or a
     # scope.json mount behind the Job's) may cost a member its probe or start a recovery pass.
@@ -959,7 +1050,7 @@ def error_document(declared: dict | None, previous: dict | None) -> dict:
                 DOC_MEMBER_HASH: member_hash(declared) if declared is not None else "",
                 DOC_STATE: STATE_ERROR, DOC_EXCLUDED: (previous or {}).get(DOC_EXCLUDED, []),
                 DOC_PROJECTS: (previous or {}).get(DOC_PROJECTS, [])}
-    for key in (DOC_NUMBERS, DOC_CARRIED):
+    for key in (DOC_NUMBERS, DOC_CARRIED, DOC_RETIRING):
         if (previous or {}).get(key):
             document[key] = previous[key]
     return document
@@ -972,16 +1063,19 @@ def main() -> int:
         log(f"{NAMESPACE_ENV} and {CONFIGMAP_ENV} must both be set; nothing written.")
         return EXIT_NOT_WRITTEN
     started = time.monotonic()
+    clusters_name = os.environ.get(CLUSTERS_CONFIGMAP_ENV, "").strip() or None
     try:
-        previous, resource_version = read_previous(namespace, name)
+        previous, resource_version, ref = read_previous(namespace, name, clusters_name)
     except Exception as e:  # noqa: BLE001 - any failure to read is "not read"
         log(f"could not read ConfigMap {namespace}/{name} ({e}); nothing written.")
         return EXIT_NOT_WRITTEN
-    clusters_name = os.environ.get(CLUSTERS_CONFIGMAP_ENV, "").strip() or None
-    if clusters_name and previous is not None and DOC_CLUSTERS not in previous:
-        # The previous document dropped its map for size: its listings, whose entries keep
-        # each project's last good probe, are in the listing object it pointed to.
-        listing = read_listing(namespace, clusters_name, previous_ref(namespace, name, clusters_name))
+    if not clusters_name:
+        log(f"{CLUSTERS_CONFIGMAP_ENV} is not set: no listing object to write, so this run's cluster "
+            "listings are not published and every member's clusters read unread.")
+    if clusters_name and previous is not None:
+        # The previous run's listings, whose entries keep each project's last good probe, are in
+        # the listing object its document pointed to: the only place this reads them from.
+        listing = read_listing(namespace, clusters_name, ref)
         if listing is not None:
             cleaned = _clean_clusters(listing)
             if cleaned:

@@ -1936,7 +1936,7 @@ class WalkingPollTest(ResolverTest):
         self.assertEqual(_listed(self.forge), ["org/a", "org/b", "org/c"])
         self.assertEqual(
             payload["walk"],
-            {"after": "org/c", "behind": {}, "finished": 3, "seen": 3, "of": 3, "stopped": "", "held_at": ""},
+            {"after": "org/c", "behind": {}, "finished": 3, "seen": 3, "of": 3, "stopped": "", "held_at": "", "combined": 0},
         )
         # The answer the gate branches on is the one it always was.
         self.assertEqual(payload["status"], "NO_ISSUES")
@@ -2012,7 +2012,7 @@ class WalkingPollTest(ResolverTest):
         self.assertEqual(_listed(forge), ["org/r00", "org/r01", "org/r02"])
         self.assertEqual(
             payload["walk"],
-            {"after": "org/r02", "behind": {}, "finished": 3, "seen": 3, "of": 8, "stopped": "time", "held_at": ""},
+            {"after": "org/r02", "behind": {}, "finished": 3, "seen": 3, "of": 8, "stopped": "time", "held_at": "", "combined": 0},
         )
         forge = self._ticking(clock, 100)
         payload, _ = self.walk(
@@ -2070,6 +2070,7 @@ class WalkingPollTest(ResolverTest):
                     "of": 3,
                     "stopped": "held",
                     "held_at": "org/r01",
+                    "combined": 0,
                 },
             },
         )
@@ -2108,6 +2109,7 @@ class WalkingPollTest(ResolverTest):
                 "of": 5,
                 "stopped": "held",
                 "held_at": "org/r02",
+                "combined": 0,
             },
         )
         self.assertEqual(_listed(forge), ["org/r00", "org/r01"])
@@ -2156,6 +2158,7 @@ class WalkingPollTest(ResolverTest):
                 "of": 8,
                 "stopped": "held",
                 "held_at": "org/r02",
+                "combined": 0,
             },
         )
         self.assertEqual((payload["repository"], payload["issue_number"]), ("org/r03", 9))
@@ -2195,6 +2198,7 @@ class WalkingPollTest(ResolverTest):
                 "of": 12,
                 "stopped": "held",
                 "held_at": "acme/r00",
+                "combined": 0,
             },
         )
         # Run after run the held owner costs one refused call, and the other is walked whole.
@@ -2574,6 +2578,7 @@ class WalkingPollTest(ResolverTest):
                 "of": 8,
                 "stopped": "time",
                 "held_at": "",
+                "combined": 0,
                 "unfinished": ["org/r02"],
             },
         )
@@ -3161,7 +3166,7 @@ class WalkingPollTest(ResolverTest):
         self.assertEqual(payload["unreachable_repos"], repos)
         self.assertEqual(
             payload["walk"],
-            {"after": "b/1", "behind": {}, "finished": 4, "seen": 4, "of": 4, "stopped": "", "held_at": "", "large": dict.fromkeys(repos, 0)},
+            {"after": "b/1", "behind": {}, "finished": 4, "seen": 4, "of": 4, "stopped": "", "held_at": "", "combined": 0, "large": dict.fromkeys(repos, 0)},
         )
         self.assertEqual(sorted(p["repository"] for p in forge.payloads("issue-list") if "labels" in p), repos)
         # No tracker anywhere: each repository named once.
@@ -3342,6 +3347,7 @@ class WalkingPollTest(ResolverTest):
                 "of": 5,
                 "stopped": "",
                 "held_at": "",
+                "combined": 0,
                 # Its one listing was refused: the two calls decide it, this run and the next.
                 "large": {"org/r01": 0},
             },
@@ -3902,7 +3908,7 @@ class PollPassThroughTest(ResolverTest):
                 self.assertEqual(
                     payload.pop("walk"),
                     {
-                        **{"after": repos[0], "behind": {}, "finished": 1, "seen": 1, "of": 1, "stopped": "", "held_at": ""},
+                        **{"after": repos[0], "behind": {}, "finished": 1, "seen": 1, "of": 1, "stopped": "", "held_at": "", "combined": 0},
                         **({"large": dict.fromkeys(repos, 0)} if refused else {}),
                     },
                 )

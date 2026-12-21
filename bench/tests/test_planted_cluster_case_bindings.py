@@ -252,6 +252,12 @@ def test_the_check_on_another_kind_with_the_same_name_fails(b, forge):
     ids=["config-connector-kind", "hashless", "longer-name"],
 )
 def test_the_check_on_an_object_that_only_contains_the_plants_text_fails(b, forge, shape):
-    body = _ledger(b, [_finding(b, b.check, shape.format(cluster=b.cluster, prefix=b.prefix))])
+    obj = shape.format(cluster=b.cluster, prefix=b.prefix)
+    if shape.startswith("ContainerCluster/") and b.check in audit_report.CLUSTER_OBJECT_CHECKS.get(b.audit, {}):
+        # finish refuses this spelling before anything is published, so it never reaches grading.
+        with pytest.raises(audit_report.ValidationError, match="Config Connector kind"):
+            _ledger(b, [_finding(b, b.check, obj)])
+        return
+    body = _ledger(b, [_finding(b, b.check, obj)])
     results = _grade_all(b, forge, body)
     assert all(res.status == "fail" for res in results.values()), _statuses(results)

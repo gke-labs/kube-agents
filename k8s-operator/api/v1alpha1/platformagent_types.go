@@ -427,14 +427,19 @@ type TierMember struct {
 	// one verified person. The a2a door's eval class isn't one: its callers
 	// name themselves under a shared token; its Google and Entra sign-in
 	// classes are.
-	// +kubebuilder:validation:Enum=gchat;slack;discord;a2a-google;a2a-entra
+	// +kubebuilder:validation:Enum=gchat;slack;teams;discord;a2a-google;a2a-entra
 	// +required
 	Backend string `json:"backend"`
 
 	// User is the person's id on that backend: their email on Google Chat
 	// (compared without case) and on a2a-google (as their Google token
 	// carries it), their Entra object id on a2a-entra (as their Entra token
-	// carries it), their user id on Slack or Discord.
+	// carries it) and on Microsoft Teams (compared without case), their user
+	// id on Slack or Discord. A Teams entry covers Teams chat only: a person
+	// who also calls the a2a door needs an a2a-entra entry too. It matches
+	// the id the Teams turn is attributed to: the Entra object id, unless
+	// the Teams allowlist names the person by Bot Framework user id. List
+	// the object id.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^[^,=\s\v\x85\p{Z}]+$`
