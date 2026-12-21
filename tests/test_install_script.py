@@ -14985,7 +14985,7 @@ class EventWatcherSummaryTest(unittest.TestCase):
         self.assertIn("does not go to chat, and no triage starts. The count resets at 00:00 UTC.", out)
         self.assertIn(
             "Change a ceiling with ALERT_DAILY_LIMIT_CRITICAL, ALERT_DAILY_LIMIT_WARNING or ALERT_DAILY_LIMIT_DRIFT "
-            "in install.env: https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling",
+            "in install.env: https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling",
             out,
         )
 

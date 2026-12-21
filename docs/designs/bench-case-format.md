@@ -120,6 +120,22 @@ One field is not a parameter: `intent=confirm` submits the ask as a structured c
 refuses any other; a directive without it sends a typed message. The door takes the confirm only
 where the gateway runs with `A2A_INJECT_CONFIRM=true` (an eval install) and answers 400 otherwise,
 which is infrastructure, since the agent never saw the ask.
+Another field, `then=confirm-offer`, grades a confirm offer (#4429): the ask goes as a typed message, never
+confirmed, and once its turn has completed the harness reads the conversation's live offer id off the door's
+read route (the probe's `offerId`, which the gateway records when the reply's last line is
+`[confirm: <summary>]`). It then sends a confirm naming that id (`"intent":"confirm"` with `"offerId"`) on the
+same conversation, to the same profile with the same parameters, and the confirm's turn is the deliverable.
+Between the two turns the harness writes `harness_offer_recorded`: `completed` with the offer id, or `error`
+when the read route showed no offer within 30 s of the first turn's end (or that turn did not complete), in
+which case no confirm goes. The confirm is a structured confirm, so like `intent=confirm` it needs
+`A2A_INJECT_CONFIRM=true`, and a door that refuses it is infrastructure. A case that uses the field must
+grade that entry, and the lint (scripts/validate_bench_cases.py) holds it to this: a `tool_called` check
+whose `tool_names` is `[harness_offer_recorded]` alone, with `require_success: true` and the default scope,
+as an entry's own check or under `all`, `sequence` or `parallel`. Under `none` or `any`, beside another
+tool name, or in the `workers` scope, a run with no offer could pass. The lint also refuses a `then` other
+than `confirm-offer`, and `then` beside `intent=confirm`.
+The offer id on the door comes with #10451's gateway: against an older one the read route shows no
+offer, so the entry is `error` and no confirm goes.
 A case with the directive can be side B of a permit pair: a second case puts the same ask and
 checks to the platform agent, `hack/eval/permit-pairs.txt` names the two, and the lint holds them
 equal ([permit-pairs.md](permit-pairs.md)).
@@ -175,6 +191,11 @@ door drops the key, and the click is then a typed turn, which is a steer while a
 report with no task running. Without `running:`, the click is the conversation's first turn, and its answer is the
 deliverable. Cards the conversation's session filed are then waited out before the checks run, as a first turn's
 are, and a click that starts no task is infrastructure.
+An optional `incident_source: a2a-alert` line plants the report as the post of an alert route's run: the gateway
+relays it with that incident source to a turn that the click opens, and the `harness_report_planted` entry names it
+(`incident_source`). The reader refuses any other value. A door from before the mark plants the report without it,
+and such a run is infrastructure. The line goes with `confirm:` and with `running:`; with `running:` the click opens
+no turn, so the mark shows on the entry alone.
 An optional `confirm:` line is one more message after the agent's answer to the click, as for a reply under a pushed
 report: the answer of that last turn is the deliverable, the wait for the cards comes after it, the harness writes
 `harness_confirm_sent` between the two turns, and a click turn that did not complete gets no `confirm:`. With
@@ -234,6 +255,8 @@ terminal states, submit and end times) as its arguments
 ([`bench/kube_agents_bench/burst_reads.py`](../../bench/kube_agents_bench/burst_reads.py)). A
 session cap below the highest level, a conversation queued or refused at submit or never started,
 and a door outage are infrastructure. Inject transport only.
+A first line of `[bench:multi-conversation]` with `opening:` and `reply:` lines sends `opening` as turn one on the opening conversation, then sends `reply` on a distinct second conversation (`<conv>-conv2`) for the same caller and grades that turn's answer, writing `harness_multi_conversation` (`completed` when both conversations differ)
+([`bench/kube_agents_bench/multi_conversation.py`](../../bench/kube_agents_bench/multi_conversation.py)). Inject transport only.
 
 A first line that opens with `[bench:` and names none of these directives is infrastructure: the
 harness does not send a directive it does not know to the agent as text. A pull request is graded
@@ -335,7 +358,7 @@ a bare YAML boolean, and devops-bench ignores it.
 `requires_route` is for a case that can only run on one front door: `session` for a case whose
 mechanics need a session pod, `platform` for one the session door can't isolate (its delegation
 hands the answer back into the session before the turn being graded, its setup plants state only
-the platform front door reads, or it grades the platform front door's own Kanban filing). On the inject lane the
+the platform front door reads, or it grades the platform front door's own Kanban filing or board read). On the inject lane the
 harness records the front door the door reported for each turn whose result it builds from the
 door's reads, a session-cap case's queued turn included. A burst-read run, a session-cap refusal
 (the cap started no task) and a delegation wait's status turns record none yet, so on those the key
@@ -776,6 +799,15 @@ names for the tool, with its arguments re-keyed: a leaf naming Claude Code's `Ba
 and the reverse (`kube_agents_bench/session_tools.py` holds the pairs and keys). An argument with
 no counterpart, such as `Grep`'s `glob`, rules the other harness's call out. Hermes calls are read
 as named, because Hermes has a `read_file` of its own.
+A session turn that delegated loses its own calls from the trace, which is then the wake's. For
+every session turn the harness writes `harness_session_opening` from the session pod's capture of
+the opening turn (`bench/kube_agents_bench/session_trajectory.py`): `calls_before_delegate` (every
+call, on a turn that did not delegate), `reads_before_delegate` (the shell calls among them,
+`session_tools.SHELL_TOOL_NAMES`) and `delegated`, each read by a `tool_called` leaf's `arguments`
+pattern as its string (`"True"`). A capture no pod holds whole, or a door that reported neither the
+front door nor a session pod, writes the entry with its arguments withheld, so such a leaf errors.
+The adapter keeps no capture of a turn that made no call, so a turn on the pod the door named that
+minted no child and whose door trace is whole and empty counts zero calls instead.
 And `report_contains` defaults to `scope: final`, the answer the user receives. `full`
 also matches a phrase the agent merely quoted in progress chatter, which passes a
 required phrase that was never reported and false-fails a forbidden one that only appears

@@ -7,7 +7,8 @@ records its metadata on the same hook, and counts each session it first sees
 on this plugin's registry (metrics.REGISTRY), so the listener below serves
 sessions beside messages. So an unlisted user's message counts, and a message
 Hermes never hands to the hook does not. The hook rewrites nothing and never
-raises: a count must not cost a turn.
+raises: a count must not cost a turn. Agent-API turns skip the hook and are
+counted on the same registry by deploy/docker/patches/apply_api_inbound_count.py.
 """
 
 from __future__ import annotations

@@ -30,4 +30,4 @@ The policy's binding refuses every AgentSchedule write in a namespace that has n
 
 Only the operator. Its namespaced Role, in the install and profiles namespaces, is the only role that may write the kind (its ClusterRole only reads it), and no aggregated role grants it, so a namespace's admin can't list another identity. The operator watches the list, so an edit or a deletion requeues the namespace's agents, and their pass puts it back. It owns the object through an owner reference to each PlatformAgent object in the namespace, a terminating one included, so the object goes when the last of them does.
 
-[ScheduleRunners fields](/kube-agents/operator/schedulerunners-fields/) lists the field and its limits.
+[ScheduleRunners fields](/operator/schedulerunners-fields/) lists the field and its limits.

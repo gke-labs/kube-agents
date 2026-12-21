@@ -7,7 +7,7 @@ sidebar:
 
 A **skill** is a Markdown-plus-metadata bundle that tells the Platform Agent how to accomplish a particular class of task. Skills follow the [Claude skills format](https://www.anthropic.com/news/skills) — a `SKILL.md` file with YAML frontmatter (`name`, `description`) followed by procedural guidance the model reads on demand.
 
-The full skill catalog is on the [Skill catalog](/kube-agents/skills/) page. This page covers how they work.
+The full skill catalog is on the [Skill catalog](/skills/) page. This page covers how they work.
 
 ## Where skills live
 
@@ -27,9 +27,9 @@ agents/
         └── SKILL.md
 ```
 
-Skills are placed by persona: fleet-wide, provisioning, and GitOps-write skills live in `agents/platform/skills/` (the Platform Agent); the read-only, single-cluster runtime-debugging skills live in `agents/cluster/skills/` and are scaffolded into every per-cluster [Cluster Agent](/kube-agents/concepts/cluster-agents/) profile. The [skill catalog](/kube-agents/skills/) lists each persona's skills.
+Skills are placed by persona: fleet-wide, provisioning, and GitOps-write skills live in `agents/platform/skills/` (the Platform Agent); the read-only, single-cluster runtime-debugging skills live in `agents/cluster/skills/` and are scaffolded into every per-cluster [Cluster Agent](/concepts/cluster-agents/) profile. The [skill catalog](/skills/) lists each persona's skills.
 
-The GKE Support Agent's skills live in `agents/tse/skills/` and reach a pod only when the optional `tse` profile is enabled. Applying the sample [`k8s-operator/examples/agentprofile-tse.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/examples/agentprofile-tse.yaml) makes the operator set `KUBE_AGENTS_ENABLED_PROFILES=tse` on the gateway Deployment, and the entrypoint scaffolds `$HERMES_HOME/profiles/tse` from the image's `/opt/tse-template` on the next start ([AgentProfile CRD](/kube-agents/operator/agentprofile-crd/)).
+The GKE Support Agent's skills live in `agents/tse/skills/` and reach a pod only when the optional `tse` profile is enabled. Applying the sample [`k8s-operator/examples/agentprofile-tse.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/examples/agentprofile-tse.yaml) makes the operator set `KUBE_AGENTS_ENABLED_PROFILES=tse` on the gateway Deployment, and the entrypoint scaffolds `$HERMES_HOME/profiles/tse` from the image's `/opt/tse-template` on the next start ([AgentProfile CRD](/operator/agentprofile-crd/)).
 
 Some skills are pure Markdown; others carry supporting files (helper scripts, YAML templates) in the same directory. The Hermes runtime discovers `SKILL.md` files automatically at startup.
 
@@ -106,7 +106,7 @@ The `gke-compute-classes` skill is a good example — it explicitly delineates w
 
 4. If the skill has safety-critical operations (destructive changes, wide-blast-radius commands), list explicit red lines the model must honor.
 5. Test locally: DM the agent in Chat with a prompt that should trigger the skill, and verify it loads and follows the procedure. (The DM lands at the Planning Agent front door; the skill itself loads in the delegated Platform Agent worker.)
-6. If the skill should also run on schedule, add an entry to `agents/platform/cron/jobs.json` — see [Adding a watchdog](/kube-agents/concepts/autonomous-watchdogs/#adding-a-watchdog).
+6. If the skill should also run on schedule, add an entry to `agents/platform/cron/jobs.json` — see [Adding a watchdog](/concepts/autonomous-watchdogs/#adding-a-watchdog).
 
 ## Importing external skills
 
@@ -114,7 +114,7 @@ The agent discovers skills from **two** locations at startup:
 
 - **Baked into the image** — [`deploy/docker/Dockerfile`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/Dockerfile) copies `agents/platform/skills/` to `/opt/platform-template/skills/` (`agents/cluster/skills/` to `/opt/cluster-template/skills/`, and `agents/tse/skills/` to `/opt/tse-template/skills/`). Those are overlaid into the matching profile's home when the profile is created and then **replaced from the template on every pod start**.
 
-  Skills are image-owned, and nothing durable lives under them. The agent's own tools refuse to write there: `skill_manage` refuses a skill the image ships for its profile, and the file tools refuse any path under the profile's `skills/` or `scripts/` ([`deploy/docker/patches/skill_manage_image_owned.py`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/patches/skill_manage_image_owned.py)). So an upgraded pod runs the image's skills, not whichever version first created its volume, and a skill deleted from the image disappears. (One mode-gated overlay rides that replace — see [`a2a/persona/README.md`](https://github.com/gke-labs/kube-agents/blob/main/a2a/persona/README.md).) The profile's own runtime state (`USER.md`, `memory/`, `sessions/`, `profile.yaml`) is untouched. A Cluster Agent's identity-stamped `config.yaml` is back-filled rather than replaced — see [how config reaches each profile](/kube-agents/operator/platformagent-crd/#how-config-reaches-each-profile).
+  Skills are image-owned, and nothing durable lives under them. The agent's own tools refuse to write there: `skill_manage` refuses a skill the image ships for its profile, and the file tools refuse any path under the profile's `skills/` or `scripts/` ([`deploy/docker/patches/skill_manage_image_owned.py`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/patches/skill_manage_image_owned.py)). So an upgraded pod runs the image's skills, not whichever version first created its volume, and a skill deleted from the image disappears. (One mode-gated overlay rides that replace — see [`a2a/persona/README.md`](https://github.com/gke-labs/kube-agents/blob/main/a2a/persona/README.md).) The profile's own runtime state (`USER.md`, `memory/`, `sessions/`, `profile.yaml`) is untouched. A Cluster Agent's identity-stamped `config.yaml` is back-filled rather than replaced — see [how config reaches each profile](/operator/platformagent-crd/#how-config-reaches-each-profile).
 
 - **The profile's runtime workspace** at `$HERMES_HOME/profiles/<profile>/skills` — `HERMES_HOME` defaults to `/opt/data`, so the Platform Agent's is `/opt/data/profiles/platform/skills`. This path is backed by the agent's persistent volume. Note it is _not_ `/opt/data/skills`: that is the `default` profile's home, which belongs to the Planning Agent, and [`agents/chat/config.yaml`](https://github.com/gke-labs/kube-agents/blob/main/agents/chat/config.yaml) disables the `skills` toolset there — a skill dropped in that directory is loaded by nothing.
 
@@ -185,6 +185,6 @@ Skills are on-demand tools; SOPs are the codified playbooks; cron jobs are the s
 
 ## Where to go next
 
-- [Skill catalog](/kube-agents/skills/) — every skill with description and source link.
-- [Governance SOPs](/kube-agents/concepts/governance-sops/) — the fleet-wide playbooks.
-- [Autonomous watchdogs](/kube-agents/concepts/autonomous-watchdogs/) — the cron jobs that invoke them.
+- [Skill catalog](/skills/) — every skill with description and source link.
+- [Governance SOPs](/concepts/governance-sops/) — the fleet-wide playbooks.
+- [Autonomous watchdogs](/concepts/autonomous-watchdogs/) — the cron jobs that invoke them.

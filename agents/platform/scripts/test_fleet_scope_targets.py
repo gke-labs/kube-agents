@@ -522,12 +522,20 @@ class ListScopeClustersTest(unittest.TestCase):
         os.environ[fst.SCOPE_FILE_ENV] = str(path)
 
     def _resolved_file(self, document):
+        # A fixture's `clusters` map goes where the publisher writes it (#10680): to the
+        # listing file, with the document pointing to it. A fixture that sets its own
+        # pointer is written as given.
+        if isinstance(document, dict) and "clusters" in document and "clustersRef" not in document:
+            document = dict(document)
+            data = self._listing(document.pop("clusters"))
+            document["clustersRef"] = {"name": "pa-scope-clusters", "resolvedAt": document.get("resolvedAt"),
+                                       "sha256": hashlib.sha256(data).hexdigest()}
         path = self.home / "resolved-scope.json"
         path.write_text(document if isinstance(document, str) else json.dumps(document), encoding="utf-8")
         os.environ[fst.RESOLVED_SCOPE_FILE_ENV] = str(path)
         return path
 
-    def _next(self, document, render=None, management="mgmt"):
+    def _next(self, document, render=None, management="mgmt", settle_seconds=0):
         render = render if render is not None else {"present": True, "projects": ["explicit-a"], "folders": ["1"]}
         self._render(render)
         if isinstance(document, dict) and document.get("memberHash") == "sha256:x":
@@ -535,7 +543,7 @@ class ListScopeClustersTest(unittest.TestCase):
             import scope_publisher
             document = {**document, "memberHash": scope_publisher.member_hash(render)}
         self._resolved_file(document)
-        return fst.list_scope_clusters(self.home, management_project=management)
+        return fst.list_scope_clusters(self.home, management_project=management, settle_seconds=settle_seconds)
 
     def test_members_come_from_the_clusters_map_and_live_projects_are_marked(self):
         got = self._next(_resolved([("member-a", "ok"), ("member-b", "ok")], clusters={
@@ -579,9 +587,10 @@ class ListScopeClustersTest(unittest.TestCase):
         self.assertEqual(by["member-a"].status, fst.STATUS_LISTED)
         self.assertEqual(by["member-a"].clusters, (("member-a", "us-central1", "from-listing"),))
 
-    def test_a_listing_file_it_cant_trust_falls_back_to_the_documents_map(self):
+    def test_a_listing_file_it_cant_trust_reads_unread(self):
         # Another run's bytes, another run's pointer, a file that isn't there, or no file
-        # named: the document's own map answers, never "no clusters".
+        # named: the member reads unread, never "no clusters". A map left in the document
+        # (a publisher from before #10680 wrote one) is not read (#10680).
         own = {"member-a": {"at": "2026-11-10T12:00:00Z", "clusters": [["us-central1", "from-document"]]}}
         listing = {"member-a": {"at": "2026-11-10T12:00:00Z", "clusters": [["us-central1", "from-listing"]]}}
         said = {"another run's bytes": "digest mismatch", "another run's pointer": "", "no file": "cannot be read",
@@ -610,11 +619,113 @@ class ListScopeClustersTest(unittest.TestCase):
                 stderr = io.StringIO()
                 with contextlib.redirect_stderr(stderr), mock.patch.object(fst, "LISTING_MAX_JSON_BYTES", bound):
                     by = self._next(document).by_project()
-                self.assertEqual(by["member-a"].clusters, (("member-a", "us-central1", "from-document"),))
+                self.assertEqual(by["member-a"].status, fst.STATUS_UNREAD)
+                self.assertIsNone(by["member-a"].clusters)
                 if said[case]:
                     self.assertIn(said[case], stderr.getvalue())
                 else:
                     self.assertEqual(stderr.getvalue(), "", "an older operator or another run's pointer isn't news")
+
+    def _settling(self, catch_up_after):
+        """A listing written by the next run while the document file still holds the old
+        run's: after `catch_up_after` sleeps the document volume catches up. Returns the
+        answer, the sleeps taken and stderr."""
+        import scope_publisher
+        render = {"present": True, "projects": ["explicit-a"], "folders": ["1"]}
+        self._render(render)
+        old = {"member-a": {"at": "2026-11-10T12:00:00Z", "clusters": [["us-central1", "old"]]}}
+        new = {"member-a": {"at": "2026-11-10T12:15:00Z", "clusters": [["us-central1", "new"]]}}
+        old_doc = _resolved([("member-a", "ok")])
+        old_doc["memberHash"] = scope_publisher.member_hash(render)
+        old_doc["clustersRef"] = {"name": "pa-scope-clusters", "resolvedAt": old_doc["resolvedAt"],
+                                  "sha256": hashlib.sha256(scope_publisher.encode_listing(old)).hexdigest()}
+        new_doc = dict(old_doc, resolvedAt="2026-11-10T12:15:00Z")
+        new_doc["clustersRef"] = {"name": "pa-scope-clusters", "resolvedAt": new_doc["resolvedAt"],
+                                  "sha256": hashlib.sha256(scope_publisher.encode_listing(new)).hexdigest()}
+        self._listing(new)
+        self._resolved_file(old_doc)
+        now = [0.0]
+        slept = []
+
+        def sleep(seconds):
+            slept.append(seconds)
+            now[0] += seconds
+            if len(slept) == catch_up_after:
+                self._resolved_file(new_doc)
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            got = fst._from_resolved(str(self.home / "resolved-scope.json"), "mgmt", fst.LISTING_SETTLE_SECONDS,
+                                     sleep=sleep, clock=lambda: now[0])
+        return got.by_project(), slept, stderr.getvalue()
+
+    def test_a_listing_ahead_of_its_document_is_read_once_the_document_catches_up(self):
+        # #10680: the kubelet refreshes the two volumes apart. A mismatch that resolves within
+        # the wait reads listed, with nothing said.
+        by, slept, said = self._settling(catch_up_after=3)
+        self.assertEqual(by["member-a"].status, fst.STATUS_LISTED)
+        self.assertEqual(by["member-a"].clusters, (("member-a", "us-central1", "new"),))
+        self.assertEqual(slept, [fst.LISTING_SETTLE_POLL_SECONDS] * 3)
+        self.assertEqual(said, "")
+
+    def test_a_mismatch_that_outlasts_the_wait_reads_unread_and_says_so(self):
+        by, slept, said = self._settling(catch_up_after=10**6)
+        self.assertEqual(by["member-a"].status, fst.STATUS_UNREAD)
+        self.assertIsNone(by["member-a"].clusters)
+        self.assertEqual(sum(slept), fst.LISTING_SETTLE_SECONDS, "the wait is bounded")
+        self.assertIn("digest mismatch", said)
+        self.assertEqual(said.count("\n"), 1, "said once, not once per read")
+
+    def test_only_a_mismatch_waits(self):
+        # A file that isn't there, or no file named, is not something a later read fixes.
+        os.environ[fst.SCOPE_CLUSTERS_FILE_ENV] = str(self.home / "absent.json.gz")
+        document = _resolved([("member-a", "ok")])
+        document["clustersRef"] = {"name": "pa-scope-clusters", "resolvedAt": document["resolvedAt"], "sha256": "x"}
+        self._render({"present": True, "projects": [], "folders": ["1"]})
+        import scope_publisher
+        document["memberHash"] = scope_publisher.member_hash({"present": True, "projects": [], "folders": ["1"]})
+        self._resolved_file(document)
+        slept = []
+        with contextlib.redirect_stderr(io.StringIO()):
+            fst._from_resolved(str(self.home / "resolved-scope.json"), "mgmt", 90, sleep=slept.append,
+                               clock=lambda: float(sum(slept)))
+        self.assertEqual(slept, [])
+
+    def test_a_pointer_with_no_digest_or_run_is_no_pointer(self):
+        # It can never match a file, so it neither waits nor says "digest mismatch"
+        # (#10686 review); the Go readers require a digest too.
+        import scope_publisher
+        render = {"present": True, "projects": [], "folders": ["1"]}
+        self._render(render)
+        self._listing({"member-a": {"at": "2026-11-10T12:00:00Z", "clusters": [["l", "c"]]}})
+        cases = {
+            "no sha256": lambda d: d["clustersRef"].pop("sha256"),
+            "empty sha256": lambda d: d["clustersRef"].update(sha256=""),
+            "no resolvedAt anywhere": lambda d: (d.pop("resolvedAt"), d["clustersRef"].pop("resolvedAt")),
+        }
+        for case, break_it in cases.items():
+            with self.subTest(case):
+                document = _resolved([("member-a", "ok")])
+                document["memberHash"] = scope_publisher.member_hash(render)
+                document["clustersRef"] = {"name": "pa-scope-clusters", "resolvedAt": document["resolvedAt"], "sha256": "ab"}
+                break_it(document)
+                self.assertEqual(fst._listing_map(document), (None, None, False))
+                self._resolved_file(document)
+                slept, stderr = [], io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    fst._from_resolved(str(self.home / "resolved-scope.json"), "mgmt", 90, sleep=slept.append,
+                                       clock=lambda: float(sum(slept)))
+                self.assertEqual(slept, [])
+                self.assertNotIn("digest mismatch", stderr.getvalue())
+
+    def test_the_wait_is_past_the_kubelets_sync_period(self):
+        self.assertGreater(fst.LISTING_SETTLE_SECONDS, 60)
+        self.assertLessEqual(fst.LISTING_SETTLE_POLL_SECONDS, fst.LISTING_SETTLE_SECONDS)
+
+    def test_the_home_tab_never_waits(self):
+        import board_snapshot
+        source = pathlib.Path(board_snapshot.__file__).read_text()
+        self.assertIn("settle_seconds=0", source)
 
     def test_the_helpers_inflate_bound_is_the_publishers(self):
         import scope_publisher
@@ -881,10 +992,16 @@ class NoCallerWalksProfilesTest(unittest.TestCase):
             directory.mkdir(parents=True)
             (directory / "config.yaml").write_text(_identity_config(project, cluster, "us-east1"), encoding="utf-8")
         (home / "scope.json").write_text(json.dumps(render), encoding="utf-8")
-        document = _resolved(list(rows), clusters=clusters or {})
+        document = _resolved(list(rows))
         document["memberHash"] = scope_publisher.member_hash(render)
+        # The listings go to their own file, as the publisher writes them (#10680).
+        listing = scope_publisher.encode_listing(clusters or {})
+        (home / "scope-clusters.json.gz").write_bytes(listing)
+        document["clustersRef"] = {"name": "pa-scope-clusters", "resolvedAt": document["resolvedAt"],
+                                   "sha256": hashlib.sha256(listing).hexdigest()}
         (home / "resolved-scope.json").write_text(json.dumps(document), encoding="utf-8")
-        env = {fst.SCOPE_FILE_ENV: str(home / "scope.json"), fst.RESOLVED_SCOPE_FILE_ENV: str(home / "resolved-scope.json")}
+        env = {fst.SCOPE_FILE_ENV: str(home / "scope.json"), fst.RESOLVED_SCOPE_FILE_ENV: str(home / "resolved-scope.json"),
+               fst.SCOPE_CLUSTERS_FILE_ENV: str(home / "scope-clusters.json.gz")}
         patched = mock.patch.dict(os.environ, env)
         patched.start()
         self.addCleanup(patched.stop)

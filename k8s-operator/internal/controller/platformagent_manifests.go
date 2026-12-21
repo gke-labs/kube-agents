@@ -242,10 +242,12 @@ const (
 	// refusal of a metrics port equal to it compares against the number the
 	// operator renders rather than the runtime's own default.
 	credentialProxyPortEnv = "CREDENTIAL_PROXY_PORT" // #nosec G101 -- Environment variable name, not hardcoded credentials
-	// credentialProxyPinnedBasesEnv carries every repositories[].baseBranch to
+	// credentialProxyPinnedBasesEnv carried every repositories[].baseBranch to
 	// the broker: a JSON array of {"repository": URL, "branch": base}. The
 	// broker refuses a pull request onto a listed repository targeting any
-	// other branch.
+	// other branch. The list is a mounted file now, and this is the copy a
+	// broker image from before the file reads
+	// (credential_proxy_pinned_bases.go).
 	credentialProxyPinnedBasesEnv = "CREDENTIAL_PROXY_PINNED_BASES" // #nosec G101 -- Environment variable name, not hardcoded credentials
 	// dashboardPort is the port `hermes dashboard` listens on. It is loopback-only
 	// (see the readiness probe in buildBaseContainers), so the container port, the
@@ -5476,7 +5478,7 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 	// Rendered here, in the broker's managed env and nowhere else: the broker
 	// is what enforces the base, and the agent and the shell sandbox get no
 	// copy they could be mistaken for the authority over.
-	envVars = append(envVars, credentialProxyBaseEnv(agent)...)
+	envVars = append(envVars, credentialProxyBaseEnv(pinnedBasesDocumentFor(agent, profiles))...)
 	// The install's tier table (#6091), for the report-credential rule to key
 	// on a tier's mode rather than its name. Declared in the managed set, so
 	// mergeCredentialProxyEnv reserves the name: a CR must not point the
@@ -5521,48 +5523,6 @@ func brokerGitHubOrg(agent *agentv1alpha1.PlatformAgent, held string) string {
 		return held
 	}
 	return org
-}
-
-// pinnedBase is one entry of CREDENTIAL_PROXY_PINNED_BASES.
-type pinnedBase struct {
-	Repository string `json:"repository"`
-	Branch     string `json:"branch"`
-}
-
-// credentialProxyBaseEnv is CREDENTIAL_PROXY_PINNED_BASES, naming each gitops
-// or managed repository that sets baseBranch by its URL, host included, sorted
-// by it so the pod template only changes when a base does. It is nothing when
-// no repository sets a base. Only an accepted repository counts, as for the
-// gitops-state seed: with the webhook off, a refused one would otherwise name
-// a repository the agent was never given.
-func credentialProxyBaseEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
-	if agent.Spec.Integration == nil {
-		return nil
-	}
-	resolved, err := agent.Spec.Integration.ResolveGit()
-	if err != nil || resolved == nil {
-		return nil
-	}
-	var pins []pinnedBase
-	for _, role := range []string{agentv1alpha1.RepositoryRoleGitOps, agentv1alpha1.RepositoryRoleManaged} {
-		for _, repo := range resolved.Accepted(role) {
-			if repo.BaseBranch == "" {
-				continue
-			}
-			ref, err := repo.Resolve()
-			if err != nil {
-				continue
-			}
-			pins = append(pins, pinnedBase{Repository: ref.URL(), Branch: repo.BaseBranch})
-		}
-	}
-	if len(pins) == 0 {
-		return nil
-	}
-	sort.Slice(pins, func(i, j int) bool { return pins[i].Repository < pins[j].Repository })
-	// A slice of string pairs, which json.Marshal cannot fail on.
-	document, _ := json.Marshal(pins)
-	return []corev1.EnvVar{{Name: credentialProxyPinnedBasesEnv, Value: string(document)}}
 }
 
 func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
@@ -5786,6 +5746,13 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// when a repository sets baseBranch, so on an install without one this
 		// line is the only thing reserving it.
 		credentialProxyPinnedBasesEnv,
+		// The file the broker reads them from: one that could set it would
+		// point the broker at a list of its own.
+		credentialProxyPinnedBasesFileEnv,
+		// The digest the broker holds that file to: one that could set it
+		// would make the broker refuse the operator's list, or accept
+		// another.
+		credentialProxyPinnedBasesDigestEnv,
 		"CREDENTIAL_PROXY_STATE_DIR",
 		"CREDENTIAL_PROXY_TIMEOUT_SECONDS",
 		"CREDENTIAL_PROXY_UNIX_SOCKET",
@@ -5821,6 +5788,10 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// in the render would fail to say so.
 		"KSA_TOKEN_FILE",
 		"TOKEN_BROKER_URL",
+		// Rendered only when spec.proxy.trustCABundleForCloudAPIRelay is true;
+		// reserved by name so spec.deployment.env cannot opt the Cloud API
+		// relay into trusting a non-public CA bundle.
+		agentv1alpha1.CredentialProxyCloudAPIRelayCABundleEnv,
 		agentv1alpha1.GoogleCloudUniverseDomainEnv,
 		agentv1alpha1.CloudSDKUniverseDomainEnv,
 		agentv1alpha1.KubeProxyUniverseDomainEnv,
@@ -6096,6 +6067,17 @@ func safeSandboxEnvOverrides(custom []corev1.EnvVar) []corev1.EnvVar {
 		// to 25, and anything else means the default, so it bounds how much
 		// one run reads and adds no job, path, destination or credential.
 		"POST_MERGE_READS_PER_TICK": {},
+
+		// Whether the pull request comment sweep reads the broker's kept
+		// listing of the install's open proposals before it asks a repository
+		// (PR_LISTING_ENV in github_scan_gate.py). "on" and "off", and the
+		// other spellings in PR_LISTING_ON_VALUES and PR_LISTING_OFF_VALUES
+		// there, decide it; unset, and any other value, leaves the choice to
+		// the count of managed repositories. Either way the sweep reads the same
+		// repositories with the same credential, so it changes how many
+		// forge calls a run makes and adds no job, path, destination or
+		// credential.
+		"PR_AGENT_SHARED_LISTING": {},
 	}
 	// KAGE_SLACK_UX also gates Slack's agent-view manifest text
 	// (`apply_slack_agent_view.py`), under the same

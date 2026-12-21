@@ -630,6 +630,22 @@ def _base_branch_missing(repo: str, base: str) -> WorkspaceError:
     )
 
 
+def _repository_lists_unavailable() -> WorkspaceError:
+    return WorkspaceError(
+        "the repository lists could not be read",
+        status=503,
+        code="REPOSITORY_LISTS_UNAVAILABLE",
+    )
+
+
+def _repository_not_managed() -> WorkspaceError:
+    return WorkspaceError(
+        "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
+        status=403,
+        code="REPOSITORY_NOT_MANAGED",
+    )
+
+
 #: What git prints when the server refused the credential it presented. With
 #: prompts off it asks for a username; older paths name the status.
 _GIT_CREDENTIAL_REFUSED = (
@@ -1994,7 +2010,7 @@ class VcsBroker:
             answer["writeModeDetail"] = detail
         return answer
 
-    def clone(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def clone(self, payload: dict[str, Any], held_to: frozenset[str] | None = None) -> dict[str, Any]:
         """The repository's history, as a bundle, with nothing left behind.
 
         The tree is removed before the response is composed rather than on a
@@ -2018,6 +2034,10 @@ class VcsBroker:
         will be accepted onto. A pinned base the remote does not have is
         refused by name, asked of the remote before anything is cloned.
         `baseBranch` in the answer is the pinned base, or None.
+
+        `held_to` is the set of repository roles that the dispatcher admits
+        the caller for. The role that is read here is held to that set
+        (`_clone_role`).
         """
         bound = self._bind(payload)
         base = self._pinned_base(bound.forge, bound.repo)
@@ -2029,7 +2049,7 @@ class VcsBroker:
                 "shallow boundary. Name a `branch` to fetch one line of "
                 "development instead."
             )
-        role = self._clone_role(bound)
+        role = self._clone_role(bound, held_to)
         if role == ROLE_PROJECT:
             # The HTTP layer admitted the planner (project_read_refusal); a
             # project repository is read on its read-only credential, and the
@@ -2102,7 +2122,7 @@ class VcsBroker:
             }
         )
 
-    def snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def snapshot(self, payload: dict[str, Any], held_to: frozenset[str] | None = None) -> dict[str, Any]:
         """One revision's files, as a tar, for a repository of any role.
 
         The read for a repository this install does not manage: a context
@@ -2120,6 +2140,13 @@ class VcsBroker:
         and then the remote's default branch. `paths` narrows the tar to
         literal repository-relative paths. `maxBytes` is the caller's own
         unpack bound (`_snapshot_max_bytes`).
+
+        With `held_to`, the set of repository roles that the dispatcher
+        admits the caller for, the role that is read here is held to that set
+        (`_snapshot_git`). A read outside the host table presents no
+        credential, as an unregistered repository does: a set that holds the
+        unregistered role serves it, and each other set refuses it as a
+        repository that is not managed.
         """
         ref = payload.get("ref")
         if ref is not None:
@@ -2132,6 +2159,8 @@ class VcsBroker:
         max_unpacked = _snapshot_max_bytes(payload.get("maxBytes"))
         repository, fallback = self.snapshot_source(payload.get("repository"))
         if fallback is not None:
+            if held_to is not None and ROLE_UNREGISTERED not in held_to:
+                raise _repository_not_managed()
             forge_name, repo, url = fallback
             base = None
             role = ROLE_UNREGISTERED
@@ -2143,7 +2172,7 @@ class VcsBroker:
             # but serves no credential for refuses here, by name.
             url = bound.forge.clone_url(repo)
             base = self._pinned_base(bound.forge, repo)
-            role, git = self._snapshot_git(bound)
+            role, git = self._snapshot_git(bound, held_to)
 
         try:
             return self._snapshot_read(git, forge_name, repo, url, base, role, ref, paths, max_unpacked)
@@ -2397,7 +2426,8 @@ class VcsBroker:
         resolved in its place, or `(forge label, repository, clone URL)` for a
         read with no credential that is not resolved at all. Asked by
         `snapshot` and by the HTTP layer, which resolves the first answer and
-        skips its resolve for the second.
+        skips its resolve for the second. With a `held_to` that does not hold
+        the unregistered role, `snapshot` refuses the second.
         """
         if self._bare_name_fallback is None:
             return repository, None
@@ -2406,7 +2436,9 @@ class VcsBroker:
             return answer, None
         return repository, answer
 
-    def _snapshot_git(self, bound: Binding) -> tuple[str, Callable[..., Any]]:
+    def _snapshot_git(
+        self, bound: Binding, held_to: frozenset[str] | None = None
+    ) -> tuple[str, Callable[..., Any]]:
         """The repository's role, and a git runner that presents its credential.
 
         - managed: the forge's managed credential, made current, as `clone`
@@ -2421,6 +2453,14 @@ class VcsBroker:
 
         The clear is added here because `NoCredential` presents an empty
         config, which leaves the ambient helper in place.
+
+        With `held_to` (see `snapshot`) the role read here is one of that
+        set, or the answer is one of the two refusals of `_clone_role`: a 503
+        for lists that cannot be read, and the refusal of an unregistered
+        repository for each other role. Lists that cannot be read are read
+        as unregistered, so a set that holds the unregistered role gets no
+        503: its read presents no credential. With no role reader wired the
+        role stays unregistered.
         """
         forge, repo = bound.forge, bound.repo
         allow_http = forge.scheme == "http"
@@ -2428,7 +2468,9 @@ class VcsBroker:
         if self._repository_role is not None:
             try:
                 role = self._repository_role(forge, repo)
-            except Exception as exc:  # noqa: BLE001 - read as unregistered
+            except Exception as exc:  # noqa: BLE001 - read as unregistered, or a 503 when `held_to` has no such role
+                if held_to is not None and ROLE_UNREGISTERED not in held_to:
+                    raise _repository_lists_unavailable() from exc
                 LOGGER.warning(
                     "snapshot repo=%s: the repository lists could not be read "
                     "type=%s; cloning without a credential",
@@ -2436,6 +2478,8 @@ class VcsBroker:
                     type(exc).__name__,
                 )
                 role = ROLE_UNREGISTERED
+        if held_to is not None and role not in held_to:
+            raise _repository_not_managed()
         LOGGER.info("snapshot credential forge=%s repo=%s role=%s", forge.name, repo, role)
         if role == ROLE_MANAGED:
             bound.ensure()
@@ -2455,7 +2499,7 @@ class VcsBroker:
             config = (HELPER_CLEARED, *config)
         return self._git_with(lambda: config, forge.scheme == "http")
 
-    def _clone_role(self, bound: Binding) -> str | None:
+    def _clone_role(self, bound: Binding, held_to: frozenset[str] | None = None) -> str | None:
         """The role `clone` picks its credential by, read again here.
 
         The HTTP layer admitted the caller on its own read of the lists: a
@@ -2467,23 +2511,20 @@ class VcsBroker:
         project nor managed is refused as unregistered. With no role reader
         wired (a broker with no gitops state), every clone is managed, as
         before.
+
+        With `held_to` (see `clone`) the role read here is one of that set
+        too, or the answer is the refusal of an unregistered repository.
         """
         if self._repository_role is None:
             return None
         try:
             role = self._repository_role(bound.forge, bound.repo)
         except Exception as exc:  # noqa: BLE001 - any failure to read the lists fails closed
-            raise WorkspaceError(
-                "the repository lists could not be read",
-                status=503,
-                code="REPOSITORY_LISTS_UNAVAILABLE",
-            ) from exc
+            raise _repository_lists_unavailable() from exc
         if role not in (ROLE_PROJECT, ROLE_MANAGED):
-            raise WorkspaceError(
-                "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
-                status=403,
-                code="REPOSITORY_NOT_MANAGED",
-            )
+            raise _repository_not_managed()
+        if held_to is not None and role not in held_to:
+            raise _repository_not_managed()
         return role
 
     @staticmethod
@@ -7404,6 +7445,8 @@ def batch_repositories(payload: Mapping[str, Any]) -> list[str]:
 # host allowlist holds, but does not ask the managed list. `snapshot` presents
 # the managed credential for a managed repository, the forge's read-only one
 # for a context repository, and none for any other (`VcsBroker._snapshot_git`).
+# With the roles that the HTTP layer admits the caller for (`held_to`), the
+# verb refuses each other role.
 # Never a write: a write is what the managed list exists for.
 ROLE_SELECTED_VERBS = frozenset({"snapshot"})
 

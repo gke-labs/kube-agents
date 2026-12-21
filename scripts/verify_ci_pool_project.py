@@ -1119,12 +1119,14 @@ PULL_SWEEP_MEMBER = "serviceAccount:eval-pull-sweeper@kube-agents-prow.iam.gserv
 
 # The Compute plant sweep (hack/ci_sweep_compute_plants.py, the periodic
 # ci-kube-agents-compute-sweep on main) lists and deletes the plant clusters,
-# forwarding rules, service attachments, backend services, health checks,
-# networks, subnets, addresses and alert policies that a killed run left in a
+# instances, forwarding rules, service attachments, backend services, security
+# policies, health checks, routers, addresses, subnets, network peerings,
+# networks and alert policies that a killed run left in a
 # free project. It holds one project-level custom role with exactly
 # COMPUTE_SWEEP_PERMISSIONS, and nothing else on the project.
-# roles/compute.networkAdmin also covers the sweep, but it holds almost a
-# thousand permissions. A project without the grant fails every
+# No predefined role fits: roles/compute.networkAdmin holds about a
+# thousand permissions and still lacks the cluster, instance, security-policy
+# and alert-policy deletes. A project without the grant fails every
 # sweep there, so the check names the commands that add it -- the provisioning
 # script must not be re-run on a registered project (docs/ci-pool-projects.md
 # sections 5.7 and 8). Kept equal to scripts/provision_ci_pool_project.sh and
@@ -1149,7 +1151,8 @@ COMPUTE_SWEEP_PERMISSIONS = frozenset({
     # `addresses delete --region` (a regional operation). The plant's addresses
     # are INTERNAL, and GCP checks deleteInternal to delete one; delete covers
     # an external address. deleteInternal is at the TESTING support level for
-    # custom roles: a role may hold it, and gcloud warns when it does.
+    # custom roles: a role may hold it, and gcloud asks for confirmation when
+    # a role is created or updated with it.
     "compute.addresses.list",
     "compute.addresses.delete",
     "compute.addresses.deleteInternal",
@@ -1200,6 +1203,29 @@ COMPUTE_SWEEP_PERMISSIONS = frozenset({
     "compute.healthChecks.delete",
     "compute.regionHealthChecks.list",
     "compute.regionHealthChecks.delete",
+    # The kinds the sweep takes so that a stack which plants one can be applied:
+    # a VM, a Cloud Router (its NAT goes with it), a security policy a plant
+    # backend service names, and a network peering.
+    # `gcloud compute instances list` (aggregated), and `instances delete --zone`
+    # (a zonal operation).
+    "compute.instances.list",
+    "compute.instances.delete",
+    "compute.zoneOperations.get",
+    # `gcloud compute routers list` (aggregated), and `routers delete --region`.
+    "compute.routers.list",
+    "compute.routers.delete",
+    # `gcloud compute security-policies list` (aggregated; both scopes held, as
+    # for backend services), and `security-policies delete --global` or
+    # `--region`. The global pair is at the TESTING support level for custom
+    # roles, as deleteInternal is.
+    "compute.securityPolicies.list",
+    "compute.securityPolicies.delete",
+    "compute.regionSecurityPolicies.list",
+    "compute.regionSecurityPolicies.delete",
+    # `gcloud compute networks peerings delete --network`: a peered network is
+    # refused its delete, and the half another network holds towards a plant
+    # network goes by the same call. At the TESTING support level too.
+    "compute.networks.removePeering",
 })
 
 # Every identity that leases a pool project and runs hack/ci-eval-pr.sh in it,
@@ -1216,8 +1242,8 @@ RUNNER_SLUGS = {PROW_RUNNER_MEMBER: "prow-runner", NIGHTLY_RUNNER_MEMBER: "night
 
 # What a stack case needs to plant its own VPC network, subnetwork and internal
 # address in the leased project (bench/tf/prebuilt/subnet-range-exhaustion), and
-# the Cloud Router the planned Cloud NAT stack adds; that stack brings
-# routers.update. Both runners hold it as one project-level custom role. It is
+# the Cloud Router and NAT of bench/tf/prebuilt/networking-cloud-nat-no-ip.
+# Both runners hold it as one project-level custom role. It is
 # custom because roles/compute.networkAdmin holds almost a thousand
 # permissions. What it creates the plant sweep deletes (COMPUTE_SWEEP_PERMISSIONS,
 # below), by the plant description prefix; a project gets this role only
@@ -1246,6 +1272,9 @@ RUNNER_NETWORK_PERMISSIONS = frozenset({
     "compute.routers.create",
     "compute.routers.delete",
     "compute.routers.get",
+    # A NAT is a field of its router: creating, changing or deleting one is a
+    # router update.
+    "compute.routers.update",
     "compute.routers.use",
     # The plant's addresses are INTERNAL: GCP checks createInternal to create
     # one, and addresses.delete accepts delete or deleteInternal, which is what
