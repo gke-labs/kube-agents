@@ -213,6 +213,11 @@ func (k *KubeJobs) forget(name string) {
 // ErrJobRefusedByPolicy marks a Launch the dispatcher Job admission policy
 // refused: the Job, built from the operator's template, didn't match the
 // policy's copy of it.
+// ErrJobTerminating marks a Launch that found the task's Job still being
+// deleted: not adopted, and no failure. The task stays queued until the Job
+// is gone.
+var ErrJobTerminating = errors.New("the task's Job is still being deleted")
+
 var ErrJobRefusedByPolicy = errors.New("the dispatcher Job admission policy refused the Job")
 
 // jobPolicyName is the dispatcher Job admission policy's name, as its
@@ -250,6 +255,14 @@ func (k *KubeJobs) Launch(ctx context.Context, profile, tier, kind, taskID strin
 		found, err := k.kube.BatchV1().Jobs(cfg.ProfileNamespace).Get(ctx, job.Name, metav1.GetOptions{})
 		if err != nil {
 			return time.Time{}, fmt.Errorf("read the task's existing Job: %w", err)
+		}
+		// A Job being deleted (its pod ended and the dispatcher deleted it, as
+		// runJob does for a pod told to drop a held permit task) is never
+		// adopted: Pod would read it as failed and the task would fail
+		// no-worker. Until it is gone the submission stays queued, and a
+		// later pass creates the task a new one.
+		if found.DeletionTimestamp != nil {
+			return time.Time{}, fmt.Errorf("%w: %s", ErrJobTerminating, job.Name)
 		}
 		// Found by name only: adopted only if it is the Job this task's
 		// would be, so no permit is minted for a pod someone else shaped.

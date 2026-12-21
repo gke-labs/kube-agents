@@ -204,7 +204,9 @@ func (d *Dispatcher) runJob(ctx context.Context, log *slog.Logger, del lib.Deliv
 		// the task, and a Job's pod ends on that, so its Job would never
 		// take the task again (a later pass would find it finished and
 		// fail the task no-worker). The Job goes and the submission stays
-		// queued, not failed: the next pass launches the task a new one.
+		// queued, not failed: the next pass launches the task a new one
+		// (a pass while the old Job is still being deleted is requeued too:
+		// Launch refuses it, ErrJobTerminating).
 		if err := d.jobs.Delete(ctx, h.profile, h.tier, h.kind, h.taskID); err != nil {
 			log.Warn("delete the task's Job", "err", err)
 		}

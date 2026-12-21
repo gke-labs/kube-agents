@@ -1,11 +1,23 @@
 package dispatch
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
@@ -198,5 +210,189 @@ func TestOnlyAPermitCredentialIsHeldAtTheMint(t *testing.T) {
 		case !c.held && proxy == "":
 			t.Errorf("%s: no proxy token", c.name)
 		}
+	}
+}
+
+// A Launch that finds the task's Job being deleted doesn't adopt it (Pod
+// would read it as failed, and the task would fail no-worker): it says the
+// Job is terminating, and the submission stays queued.
+func TestAKubeJobBeingDeletedIsNotAdopted(t *testing.T) {
+	t.Parallel()
+	cfg := kubeJobsConfig(t)
+	existing, err := buildJob(cfg, &cfg.Profiles[0], kubeJobsTemplateRaw(t), "unattended", lib.SubmitKindTop, "task-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := metav1.Now()
+	existing.DeletionTimestamp = &gone
+	kube := fake.NewClientset(existing)
+	k := newKubeJobsWithParam(t, kube, &cfg)
+	if _, err := k.Launch(context.Background(), "inv", "unattended", lib.SubmitKindTop, "task-1"); !errors.Is(err, ErrJobTerminating) {
+		t.Fatalf("Launch err %v, want ErrJobTerminating", err)
+	}
+	if _, ok := k.launchedAs(existing.Name); ok {
+		t.Error("the Job being deleted was adopted")
+	}
+}
+
+// lingeringKubeJobs is KubeJobs on a fake clientset, with what the cluster
+// does around it: a Launch's Job gets a UID and a Ready pod of its own, and a
+// Delete marks the Job deleted at once (its pod goes) but removes it only
+// linger later, as the API server does while the Job's pods terminate.
+type lingeringKubeJobs struct {
+	*KubeJobs
+	t       *testing.T
+	kube    *fake.Clientset
+	ns, pod string
+	linger  time.Duration
+
+	mu          sync.Mutex
+	uids        int
+	terminating int
+	launchUIDs  []types.UID
+}
+
+func (l *lingeringKubeJobs) Launch(ctx context.Context, profile, tier, kind, taskID string) (time.Time, error) {
+	created, err := l.KubeJobs.Launch(ctx, profile, tier, kind, taskID)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if errors.Is(err, ErrJobTerminating) {
+		l.terminating++
+	}
+	if err != nil {
+		return created, err
+	}
+	jobs := l.kube.BatchV1().Jobs(l.ns)
+	job, err := jobs.Get(ctx, JobName(profile, tier, kind, taskID), metav1.GetOptions{})
+	if err != nil {
+		return time.Time{}, err
+	}
+	if job.UID == "" {
+		l.uids++
+		job.UID = types.UID(fmt.Sprintf("job-uid-%d", l.uids))
+		if job, err = jobs.Update(ctx, job, metav1.UpdateOptions{}); err != nil {
+			return time.Time{}, err
+		}
+	}
+	l.launchUIDs = append(l.launchUIDs, job.UID)
+	pods := l.kube.CoreV1().Pods(l.ns)
+	if _, err := pods.Get(ctx, l.pod, metav1.GetOptions{}); apierrors.IsNotFound(err) {
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: l.pod, Namespace: l.ns, Labels: map[string]string{jobNameLabel: job.Name},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))}},
+			Spec: corev1.PodSpec{ServiceAccountName: job.Spec.Template.Spec.ServiceAccountName},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+		}
+		if _, err := pods.Create(ctx, p, metav1.CreateOptions{}); err != nil {
+			return time.Time{}, err
+		}
+	}
+	return created, nil
+}
+
+func (l *lingeringKubeJobs) Delete(ctx context.Context, profile, tier, kind, taskID string) error {
+	name := JobName(profile, tier, kind, taskID)
+	jobs := l.kube.BatchV1().Jobs(l.ns)
+	job, err := jobs.Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if job.DeletionTimestamp != nil {
+		return nil
+	}
+	now := metav1.Now()
+	job.DeletionTimestamp = &now
+	if _, err := jobs.Update(ctx, job, metav1.UpdateOptions{}); err != nil {
+		return err
+	}
+	l.KubeJobs.forget(name)
+	_ = l.kube.CoreV1().Pods(l.ns).Delete(ctx, l.pod, metav1.DeleteOptions{})
+	time.AfterFunc(l.linger, func() {
+		_ = jobs.Delete(context.Background(), name, metav1.DeleteOptions{})
+	})
+	return nil
+}
+
+func (l *lingeringKubeJobs) terminatingLaunches() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.terminating
+}
+
+func (l *lingeringKubeJobs) uidsLaunched() []types.UID {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.launchUIDs)
+}
+
+// The hold catches the mint after the accept, so the Job's pod is told to
+// drop the task and its Job is deleted; the next pass, once the hold is
+// over, runs while that Job is still being deleted. It is not adopted (and
+// read as failed): the task is requeued, not failed, and completes on a new
+// Job once the old one is gone.
+func TestAPassWhileTheHeldTasksJobIsBeingDeletedIsRequeued(t *testing.T) {
+	t.Parallel()
+	b := newBus(t, "job-task-1")
+	b.ensure("tse", 2, 0, "read")
+	job := b.worker("tse", "read", "job-task-1", answerAccept, time.Second)
+	job.acceptDelay = 400 * time.Millisecond
+	ti := readPermitInstall(2)
+	ti.pool.Set("tse", "read", "job-task-1")
+	ti.pool.SetUID("tse", "read", "job-task-1", "uid-1")
+	cfg := ti.src.Config()
+	tmpl := kubeJobsTemplate()
+	tmpl.Labels[lib.ProfileNameLabel], tmpl.Labels[lib.ProfileTierLabel] = "tse", "read"
+	tmpl.Spec.ServiceAccountName = "agentprofile-tse-read"
+	raw, err := json.Marshal(tmpl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kube := fake.NewClientset()
+	k := NewKubeJobs(kube, ti.src.Config)
+	k.getTemplate = func(context.Context, string, string) ([]byte, error) {
+		return []byte(`{"metadata":{"annotations":{"` + lib.DispatchJobTemplateHashAnnotation + `":"` + cfg.Profiles[0].JobTemplateRef.Hash + `"}},"spec":{"template":` + string(raw) + `}}`), nil
+	}
+	// The old Job outlasts the hold by a few passes.
+	jobs := &lingeringKubeJobs{KubeJobs: k, t: t, kube: kube, ns: cfg.ProfileNamespace, pod: "job-task-1", linger: mintHoldTest + 2*time.Second}
+	var out syncBuffer
+	kp, pub := signingKey(t)
+	d, _, _ := b.runKeyedWith(ti, kp, 0, &fakeVerifier{}, func(d *Dispatcher) {
+		d.UseJobs(jobs)
+		d.permitHold = mintHoldTest
+		d.log = slog.New(slog.NewTextHandler(&out, nil))
+	})
+	waitFor(t, 5*time.Second, "the first heartbeat", func() bool { return d.firstBeat.Load() != 0 })
+	d.firstBeat.Store(time.Now().Add(-time.Minute).UnixNano())
+
+	b.submitChange("tse", "read", lib.SubmitKindTop, "task-1", clusterParams)
+	waitFor(t, 5*time.Second, "the offer sent", func() bool { return len(offersOf(job)) > 0 })
+	anchor := time.Now()
+	d.firstBeat.Store(anchor.UnixNano())
+	waitFor(t, 5*time.Second, "the accepted offer abandoned", func() bool { return len(abandonsOf(job)) > 0 })
+	if got := abandonsOf(job)[0].Reason; got != abandonPermitHeld {
+		t.Fatalf("abandon reason %q, want %q", got, abandonPermitHeld)
+	}
+
+	waitFor(t, mintHoldTest+15*time.Second, "the permit task confirmed", func() bool { return len(confirmsOf(job)) > 0 })
+	if jobs.terminatingLaunches() == 0 {
+		t.Error("no pass ran while the old Job was being deleted; the test proves nothing")
+	}
+	uids := jobs.uidsLaunched()
+	if len(uids) < 2 || uids[0] == uids[len(uids)-1] {
+		t.Errorf("Job UIDs launched %v, want the task confirmed on a new Job", uids)
+	}
+	proxy := verifyAs(t, confirmsOf(job)[0].ProxyToken, pub, taskcred.AudienceCredentialProxy)
+	if want := anchor.Add(mintHoldTest).Truncate(time.Second); proxy.IssuedAt.Before(want) {
+		t.Errorf("minted at %s, inside the hold that ended at %s", proxy.IssuedAt, want)
+	}
+	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
+		t.Errorf("terminal %+v", ts)
+	}
+	if logs := out.String(); !strings.Contains(logs, ErrJobTerminating.Error()) {
+		t.Errorf("the pass on the old Job was not requeued as terminating: %s", logs)
 	}
 }
