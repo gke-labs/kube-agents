@@ -6803,7 +6803,7 @@ FINDINGS_LISTENER_URL_ENV = "FINDINGS_LISTENER_URL"
 FINDINGS_LISTENER_PORT = 8701
 _FINDINGS_DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 FINDINGS_LISTENER_URL_RE = re.compile(
-    rf"http://(?P<host>{_FINDINGS_DNS_LABEL}\.(?P<namespace>{_FINDINGS_DNS_LABEL})\.svc):{FINDINGS_LISTENER_PORT}"
+    rf"http://(?P<host>{_FINDINGS_DNS_LABEL}\.(?P<namespace>{_FINDINGS_DNS_LABEL})\.svc\.cluster\.local):{FINDINGS_LISTENER_PORT}"
 )
 # The namespace of the broker's own pod, which is the namespace of the
 # install: the file of the pod's ServiceAccount volume.
@@ -6900,7 +6900,7 @@ def token_audiences(token: str) -> tuple[str, ...] | None:
 def findings_listener_address(url: str, namespace: str) -> tuple[str, int] | None:
     """The (host, port) of ``url`` when it has the one form of the listener's address, else None.
 
-    The form is ``http://<service>.<namespace>.svc:8701`` and nothing else: no
+    The form is ``http://<service>.<namespace>.svc.cluster.local:8701`` and nothing else: no
     path, no query, no user. ``namespace`` is the namespace of the broker's
     own pod; a URL in another namespace does not have the form.
     """

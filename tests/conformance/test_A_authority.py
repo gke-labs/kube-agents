@@ -6044,26 +6044,27 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             # the environment gives the address and nothing else.
             namespace_file = Path(folder) / "namespace"
             namespace_file.write_text("kubeagents-system\n", encoding="utf-8")
-            url = "http://platform-agent-findings-listener.kubeagents-system.svc:8701"
+            url = "http://platform-agent-findings-listener.kubeagents-system.svc.cluster.local:8701"
             with mock.patch.object(cp, "BROKER_NAMESPACE_FILE", str(namespace_file)), mock.patch.dict(os.environ):
                 os.environ[cp.FINDINGS_LISTENER_URL_ENV] = url
                 for name in ("FINDINGS_LISTENER_TOKEN_FILE", "FINDINGS_LISTENER_TOKEN_PATH", "AUDIT_REPORT_STORE_TOKEN_FILE"):
                     os.environ[name] = str(Path(folder) / "another-token")
                 built = cp.findings_relay_from_env(cp.ROLE_COMBINED)
                 self.assertEqual(
-                    ("platform-agent-findings-listener.kubeagents-system.svc", 8701, cp.FINDINGS_LISTENER_TOKEN_FILE),
+                    ("platform-agent-findings-listener.kubeagents-system.svc.cluster.local", 8701, cp.FINDINGS_LISTENER_TOKEN_FILE),
                     (built.host, built.port, built.token_file),
                 )
                 # An exec pod gets no relay.
                 self.assertIsNone(cp.findings_relay_from_env(cp.EXEC_ROLE))
                 # Rule 3. An address of another form is not used.
                 for other in (
-                    "https://listener.kubeagents-system.svc:8701",
-                    "http://listener.kubeagents-system.svc:8700",
-                    "http://listener.kubeagents-system.svc:8701/v1",
-                    "http://listener.another-namespace.svc:8701",
+                    "https://listener.kubeagents-system.svc.cluster.local:8701",
+                    "http://listener.kubeagents-system.svc.cluster.local:8700",
+                    "http://listener.kubeagents-system.svc.cluster.local:8701/v1",
+                    "http://listener.another-namespace.svc.cluster.local:8701",
+                    "http://listener.kubeagents-system.svc:8701",
                     "http://listener.kubeagents-system.svc.example.com:8701",
-                    "http://user@listener.kubeagents-system.svc:8701",
+                    "http://user@listener.kubeagents-system.svc.cluster.local:8701",
                     "http://127.0.0.1:8701",
                     "",
                 ):

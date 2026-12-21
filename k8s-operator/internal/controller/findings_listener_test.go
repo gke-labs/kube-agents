@@ -40,12 +40,12 @@ const findingsListenerTestPort = int32(8701)
 // operator's side alone fails these tests.
 const (
 	findingsListenerTestTokenPath = "/var/run/secrets/kubeagents/findings-listener/token"
-	findingsListenerTestURL       = "http://test-agent-findings.test-ns.svc:8701"
+	findingsListenerTestURL       = "http://test-agent-findings.test-ns.svc.cluster.local:8701"
 )
 
 // findingsListenerTestURLForm is the address form the relay takes: http, one
-// DNS label, the namespace, .svc, the port written out, and nothing behind it.
-var findingsListenerTestURLForm = regexp.MustCompile(`^http://[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.test-ns\.svc:8701$`)
+// DNS label, the namespace, .svc.cluster.local, the port written out, and nothing behind it.
+var findingsListenerTestURLForm = regexp.MustCompile(`^http://[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.test-ns\.svc\.cluster\.local:8701$`)
 
 // The settings that name no pair: unset is the empty value here, since
 // the operator reads the name with os.Getenv.

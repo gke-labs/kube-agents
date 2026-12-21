@@ -54,7 +54,7 @@ ANSWER = json.dumps({"findings": []}).encode()
 # A synthetic token of a shape credential_shapes redacts.
 TOKEN_SHAPE = "ghp_" + "Z" * 36
 NAMESPACE = "kubeagents-system"
-LISTENER_URL = f"http://platform-agent-findings-listener.{NAMESPACE}.svc:8701"
+LISTENER_URL = f"http://platform-agent-findings-listener.{NAMESPACE}.svc.cluster.local:8701"
 # The profile and the stream of the REPORT fixture: one pair of the read allowlist.
 REPORT_PROFILE = REPORT["claims"]["profile"]
 REPORT_STREAM = REPORT["claims"]["trigger"]["stream"]
@@ -604,7 +604,7 @@ class RelayRulesTest(FindingsTestCase):
             with mock.patch.dict(os.environ, {credential_proxy.FINDINGS_LISTENER_URL_ENV: LISTENER_URL}):
                 relay = credential_proxy.findings_relay_from_env(credential_proxy.ROLE_COMBINED)
                 self.assertEqual(
-                    (f"platform-agent-findings-listener.{NAMESPACE}.svc", 8701, credential_proxy.FINDINGS_LISTENER_TOKEN_FILE),
+                    (f"platform-agent-findings-listener.{NAMESPACE}.svc.cluster.local", 8701, credential_proxy.FINDINGS_LISTENER_TOKEN_FILE),
                     (relay.host, relay.port, relay.token_file),
                 )
                 self.assertIsNone(credential_proxy.findings_relay_from_env(credential_proxy.EXEC_ROLE))
@@ -624,26 +624,27 @@ class RelayRulesTest(FindingsTestCase):
 
     def test_an_address_of_another_form_is_not_used(self):
         address = credential_proxy.findings_listener_address
-        self.assertEqual((f"platform-agent-findings-listener.{NAMESPACE}.svc", 8701), address(LISTENER_URL, NAMESPACE))
+        self.assertEqual((f"platform-agent-findings-listener.{NAMESPACE}.svc.cluster.local", 8701), address(LISTENER_URL, NAMESPACE))
         for url in (
             "",
-            f"https://listener.{NAMESPACE}.svc:8701",
-            f"http://listener.{NAMESPACE}.svc:8700",
-            f"http://listener.{NAMESPACE}.svc",
-            f"http://listener.{NAMESPACE}.svc:8701/",
-            f"http://listener.{NAMESPACE}.svc:8701/v1",
-            f"http://listener.{NAMESPACE}.svc:8701?x=1",
-            f"http://listener.{NAMESPACE}.svc:8701#x",
-            f"http://user@listener.{NAMESPACE}.svc:8701",
-            f"http://listener.{NAMESPACE}.svc.cluster.local:8701",
+            f"https://listener.{NAMESPACE}.svc.cluster.local:8701",
+            f"http://listener.{NAMESPACE}.svc.cluster.local:8700",
+            f"http://listener.{NAMESPACE}.svc.cluster.local",
+            f"http://listener.{NAMESPACE}.svc.cluster.local:8701/",
+            f"http://listener.{NAMESPACE}.svc.cluster.local:8701/v1",
+            f"http://listener.{NAMESPACE}.svc.cluster.local:8701?x=1",
+            f"http://listener.{NAMESPACE}.svc.cluster.local:8701#x",
+            f"http://user@listener.{NAMESPACE}.svc.cluster.local:8701",
+            f"http://listener.{NAMESPACE}.svc:8701",
             f"http://listener.{NAMESPACE}.svc.example.com:8701",
-            f"http://{NAMESPACE}.svc:8701",
-            "http://listener.another-namespace.svc:8701",
+            f"http://listener.{NAMESPACE}.svc.cluster.local.example.com:8701",
+            f"http://{NAMESPACE}.svc.cluster.local:8701",
+            "http://listener.another-namespace.svc.cluster.local:8701",
             "http://127.0.0.1:8701",
             "http://listener:8701",
-            f"http://Listener.{NAMESPACE}.svc:8701",
-            f"http://listener.{NAMESPACE}.svc:8701\n",
-            f" http://listener.{NAMESPACE}.svc:8701",
+            f"http://Listener.{NAMESPACE}.svc.cluster.local:8701",
+            f"http://listener.{NAMESPACE}.svc.cluster.local:8701\n",
+            f" http://listener.{NAMESPACE}.svc.cluster.local:8701",
         ):
             with self.subTest(url=url):
                 self.assertIsNone(address(url, NAMESPACE))

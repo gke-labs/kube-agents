@@ -87,7 +87,7 @@ spec:
       containers:
         - env:
             - name: FINDINGS_LISTENER_URL
-              value: http://test-agent-findings.test-ns.svc:8701
+              value: http://test-agent-findings.test-ns.svc.cluster.local:8701
             - name: CREDENTIAL_PROXY_FINDINGS_READ_PAIRS
               value: fleet-audit:weekly-brief,platform:weekly-brief
           name: envoy-credential-proxy

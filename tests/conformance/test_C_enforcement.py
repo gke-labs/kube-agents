@@ -1870,7 +1870,7 @@ class C1IsolationIsStructural(unittest.TestCase):
                 ("env", gateway, "agent-api-auth", "FINDINGS_LISTENER_ENABLED", "1"),
                 ("env", gateway, "agent-api-auth", "FINDINGS_LISTENER_ALLOWED_SUBJECT", "system:serviceaccount:test-ns:test-agent"),
                 ("env", gateway, "agent-api-auth", "FINDINGS_LISTENER_ALLOWED_POD_PREFIX", broker + "-"),
-                ("env", broker, broker_container[0], self._FINDINGS_LISTENER_URL_ENV, "http://test-agent-findings.test-ns.svc:8701"),
+                ("env", broker, broker_container[0], self._FINDINGS_LISTENER_URL_ENV, "http://test-agent-findings.test-ns.svc.cluster.local:8701"),
                 ("env", broker, broker_container[0], self._FINDINGS_READ_PAIRS_ENV, ",".join(valid)),
             ]),
             "the listener's names or the allowlist are on another container, or carry another value",

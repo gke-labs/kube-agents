@@ -109,8 +109,10 @@ const (
 	// address, the one findingsListenerURL renders.
 	findingsListenerURLEnv = "FINDINGS_LISTENER_URL"
 	// findingsListenerURLFormat is that form: the Service's name, the
-	// namespace and the port.
-	findingsListenerURLFormat = "http://%s.%s.svc:%d"
+	// namespace and the port. Fully qualified, in the form
+	// auditReportStoreURLFormat has, so the broker's pod resolves it as
+	// written (publicAPICallerPodNdots).
+	findingsListenerURLFormat = "http://%s.%s.svc.cluster.local:%d"
 	// findingsListenerPodNameSeparator ends the broker Deployment's name in
 	// the name of each of its pods.
 	findingsListenerPodNameSeparator = "-"
