@@ -1792,13 +1792,14 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						if answerscrub.OpensWithUnstructuredReasoning(ev.Text) {
 							break
 						}
-						// The step line is the result's button, not prose: the
-						// last text block repeats on progress, where a reader
-						// takes its last line, so it goes there without it
-						// (chatanswer.VisibleText), as the result's text does.
-						// A streamed piece can end partway into a step line
-						// that the next piece finishes, so an open one at its end
-						// waits for it.
+						// The step line is the result's button, not prose, and a
+						// confirm marker is plumbing the gateway reads off the
+						// result: the last text block repeats on progress, where a
+						// reader takes its last line, so it goes there without
+						// either (chatanswer.ProgressText). A streamed piece can
+						// end partway into a step or marker line that the next
+						// piece finishes, so an open one at its end waits for it,
+						// with the step lines above it (chatanswer.HeldStepTail).
 						// A whole block publishes a tail an earlier piece held
 						// first, so the two go out in order.
 						piece := ev.Text
@@ -2424,22 +2425,23 @@ func (a *adapter) publishArtifactChunk(ctx context.Context, name string, part li
 }
 
 // publishProgress publishes a piece of the model's prose as progress,
-// scrubbed and without a step line at its end (chatanswer.VisibleText), as
-// the result's text is: the step line is the result's button, and a reader
-// of progress takes its last line.
+// scrubbed and without a step line or a confirm marker at its end
+// (chatanswer.ProgressText): the step line is the result's button, the
+// marker the gateway's Confirm control, and a reader of progress takes its
+// last line.
 func (a *adapter) publishProgress(ctx context.Context, piece string) {
 	if piece == "" {
 		return
 	}
-	if text := chatanswer.VisibleText(a.scrub(piece)); text != "" {
+	if text := chatanswer.ProgressText(a.scrub(piece)); text != "" {
 		a.publishArtifactChunks(ctx, lib.ArtifactProgress, progressParts(text, a.askKind), false)
 	}
 }
 
 // flushProgressTail publishes a held progress tail on its own, at the turn's
-// next tool call or result, or when the stream ends: a step line held whole
-// comes off there (chatanswer.VisibleText), since nothing followed it, and
-// any other line goes out as it was written.
+// next tool call or result, or when the stream ends: a step line or a
+// marker held whole comes off there (chatanswer.ProgressText), since nothing
+// followed it, and any other line goes out as it was written.
 func (a *adapter) flushProgressTail(ctx context.Context) {
 	tail := a.progressTail
 	a.progressTail = ""
