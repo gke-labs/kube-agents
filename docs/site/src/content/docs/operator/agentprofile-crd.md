@@ -214,7 +214,9 @@ It also waits for the credential proxy, and for `<agent>-kube-proxy` where it ru
 
 Binding or removing a profile, or changing its tiers, restarts neither proxy. Each replica reloads the map from a mounted Secret, usually within a minute, and its open requests carry on. The PlatformAgent's `ProxyProfileMapLoaded` condition names a replica still on the older map.
 
-If a replica still reports the older map three minutes after the change, the operator restarts that pod and records a `ProxyReplicaRestarted` Warning on the PlatformAgent. It restarts one pod at a time, only once the proxy has finished any roll and its other replicas have been Ready for 30 seconds. A request in flight on that pod fails, as on any restart. The credential broker runs one pod, so restarting it takes its routes down for that time, as a roll did.
+If a replica still reports the older map three minutes after the change, the operator restarts that pod through the Eviction API and records a `ProxyReplicaRestarted` Warning on the PlatformAgent. It restarts one pod at a time, only once the proxy has finished any roll and its other replicas have been Ready for 30 seconds. A request in flight on that pod fails, as on any restart. The credential broker runs one pod, so restarting it takes its routes down for that time, as a roll did.
+
+The proxy's PodDisruptionBudget applies to that eviction. While the budget refuses it, `ProxyProfileMapLoaded` stays `ReplicaNotConfirmed`, no `ProxyReplicaRestarted` Warning is recorded, and the operator tries again at its next check, within 15 seconds.
 
 Some proxies can't report the map: one on an older image, or one the operator can't reach on its metrics port. Such a proxy falls back to rolling on each change, as before, and the operator waits for its Deployment to roll onto the map instead.
 

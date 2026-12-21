@@ -5538,6 +5538,7 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         ("", "events"),
         ("", "persistentvolumeclaims"),
         ("", "pods"),
+        ("", "pods/eviction"),
         ("", "podtemplates"),
         ("", "resourcequotas"),
         ("", "secrets"),
