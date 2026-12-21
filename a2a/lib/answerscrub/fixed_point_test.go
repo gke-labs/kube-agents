@@ -186,6 +186,9 @@ func TestTheBracketStepSettlesInLinearTime(t *testing.T) {
 		"markers each with a chain":        func(n int) string { return repeat("", "token=[redacted]]a1b2c3d4e5]f6g7h8i9j0 ", n) },
 		"punctuation before glued markers": func(n int) string { return repeat("", `{"token":"][redacted]]a1b2c3d4e5f6"} `, n) },
 		"runs ending in a glued key":       func(n int) string { return repeat("", "a: [redacted]]a1B2c3D4e5F6token-> v ", n) },
+		// Each glued key's value scan runs to the closing quote at the end:
+		// a scan that read a stretch once doesn't read it again.
+		"glued keys whose values run on to a quote": func(n int) string { return repeat("", "[redacted]]Ab12Cd34Eftoken->", n) + "\"" },
 	}
 	best := func(s string) time.Duration {
 		d := time.Duration(1 << 62)

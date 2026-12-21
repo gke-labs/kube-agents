@@ -912,6 +912,7 @@ const markerBracketRounds = 8
 
 func scrubMarkerBracketRunsOnce(out string) string {
 	var b strings.Builder
+	var scanned tokenScan
 	last := 0
 	for i := 0; i < len(out); {
 		j := strings.Index(out[i:], markerWithBracket)
@@ -945,7 +946,7 @@ func scrubMarkerBracketRunsOnce(out string) string {
 		// (key->, key: , key=) hid that key's value from the rules: the
 		// value after the separator is taken with the run. No byte of the
 		// run is given back.
-		end = gluedKeyValueEnd(out, bracket, end)
+		end = gluedKeyValueEnd(out, bracket, end, &scanned)
 		b.WriteString(out[last:bracket])
 		last = end
 		i = end
@@ -956,6 +957,10 @@ func scrubMarkerBracketRunsOnce(out string) string {
 	b.WriteString(out[last:])
 	return b.String()
 }
+
+// tokenScan is the stretch [from, to) of token bytes a gluedKeyValueEnd scan
+// read, so a later scan that starts inside it reuses where it stopped.
+type tokenScan struct{ from, to int }
 
 // gluedKeys are the credential key words gluedKeyValueEnd reads for. A run
 // holds letters and digits only, so a key with an underscore can't end one.
@@ -970,11 +975,13 @@ var gluedKeys = []string{"password", "passwd", "passphrase", "apikey", "secret",
 // short, is not taken, so the next pair, or another quoted value, stays for
 // the rules to read; nor is a quoted value, whose opening and closing quotes
 // a forward read can't tell apart, or a value on another line. The token has
-// no length bound, so a long word (a URL, a path) after a glued key is
-// masked whole. It reads
-// only the run's last bytes and the token, so each run costs time linear in
-// what it reads.
-func gluedKeyValueEnd(out string, bracket, end int) int {
+// no length bound, so a long word without a colon or an equals sign (a path)
+// is masked whole. A URL with a scheme or a value ending in "=" holds a
+// separator, so it reads as a key and is left for the rules. It reads only
+// the run's last bytes and the token; scanned holds the last stretch a token
+// scan read in this pass, and a scan that starts inside it ends where that
+// one did without reading it again, so the step stays linear in the text.
+func gluedKeyValueEnd(out string, bracket, end int, scanned *tokenScan) int {
 	key := false
 	for _, k := range gluedKeys {
 		if end-len(k) > bracket+1 && strings.EqualFold(out[end-len(k):end], k) {
@@ -992,8 +999,17 @@ func gluedKeyValueEnd(out string, bracket, end int) int {
 	}
 	j := skipBlanks(out, i+n)
 	v := j
-	for v < len(out) && !strings.ContainsRune(" \t\r\n\"'`:=\\", rune(out[v])) {
-		v++
+	if scanned != nil && j >= scanned.from && j < scanned.to {
+		// Every byte from j to scanned.to is a token byte, so this scan
+		// would stop where that one did.
+		v = scanned.to
+	} else {
+		for v < len(out) && !strings.ContainsRune(" \t\r\n\"'`:=\\", rune(out[v])) {
+			v++
+		}
+		if scanned != nil {
+			scanned.from, scanned.to = j, v
+		}
 	}
 	// A token cut short by a quote or a backslash may be part of another
 	// quoted value, whose quotes only the rules can pair: it is left alone.
