@@ -49,6 +49,9 @@ BOSKOS = "http://boskos.test"
 OWNER = "test-owner"
 P7 = "kube-agents-evals-7"
 P8 = "kube-agents-evals-8"
+# Bounded wait for worker-synchronization events in multi-worker tests so a
+# broken stop path fails an assertion instead of hanging the suite.
+WORKER_SYNC_TIMEOUT_SECONDS = 5.0
 
 
 def _http_error(code, url):
@@ -3257,14 +3260,88 @@ class WorkersTest(unittest.TestCase):
         p9 = "kube-agents-evals-9"
         boskos = _Boskos_failing_one(free=[P7, P8, p9])
         slow = _Tofu({P7: UPDATE_ONLY, P8: UPDATE_ONLY, p9: UPDATE_ONLY})
+        run = reconcile.Run(workers=2)
+        stopped = threading.Event()
+        real_stop = run.stop
+
+        def record_stop(reason):
+            try:
+                real_stop(reason)
+            finally:
+                stopped.set()
+
+        run.stop = record_stop
+
+        def synced_tofu(argv, **kwargs):
+            if argv[1] == "apply":
+                stopped.wait(timeout=WORKER_SYNC_TIMEOUT_SECONDS)
+            return slow(argv, **kwargs)
+
         outcomes = {}
         with mock.patch.object(boskos_pool.urllib.request, "urlopen", boskos), mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
             with self.assertRaises(urllib.error.HTTPError):
-                reconcile.reconcile_pool(BOSKOS, OWNER, runner=slow, known=KNOWN | {p9}, run=reconcile.Run(workers=2), outcomes=outcomes)
+                reconcile.reconcile_pool(BOSKOS, OWNER, runner=synced_tofu, known=KNOWN | {p9}, run=run, outcomes=outcomes)
+        self.assertTrue(stopped.is_set(), "the Boskos fault stopped the run before P7 finished")
         self.assertEqual(outcomes[P8][0], reconcile.OUTCOME_FAILED)
         self.assertIn("500", outcomes[P8][1])
         self.assertEqual(outcomes[p9][0], reconcile.OUTCOME_NOT_REACHED, "the other worker stopped rather than leasing on under a failing Boskos")
         self.assertIn("error", outcomes[p9][1])
+        self.assertEqual(sorted(boskos.released), [P7])
+
+    def test_a_stop_recorded_between_stop_reason_and_the_queue_lock_still_drains_pending(self):
+        # Regression: worker() checks run.stop_reason() outside run.lock; if a
+        # sibling calls run.stop() before worker() acquires run.lock, the
+        # re-check under the lock must drain pending instead of leasing p9.
+        p9 = "kube-agents-evals-9"
+        entered_window = threading.Event()
+        sibling_stopped = threading.Event()
+
+        class _Boskos_failing_after_window(_Boskos):
+            def __call__(self, request, timeout=None):
+                if "/acquirebystate?" in request.full_url and "names=%s" % P8 in request.full_url:
+                    entered_window.wait(timeout=WORKER_SYNC_TIMEOUT_SECONDS)
+                    raise _http_error(500, request.full_url)
+                return super().__call__(request, timeout)
+
+        boskos = _Boskos_failing_after_window(free=[P7, P8, p9])
+        tofu = _Tofu({P7: UPDATE_ONLY, P8: UPDATE_ONLY, p9: UPDATE_ONLY})
+        run = reconcile.Run(workers=2)
+        real_stop = run.stop
+        real_stop_reason = run.stop_reason
+        count_lock = threading.Lock()
+        stop_calls = [0]
+        window_result = []
+
+        def record_stop(reason):
+            try:
+                real_stop(reason)
+            finally:
+                sibling_stopped.set()
+
+        def paused_stop_reason():
+            result = real_stop_reason()
+            with count_lock:
+                stop_calls[0] += 1
+                call_no = stop_calls[0]
+            if call_no == 3:
+                window_result.append(result)
+                entered_window.set()
+                sibling_stopped.wait(timeout=WORKER_SYNC_TIMEOUT_SECONDS)
+            return result
+
+        run.stop = record_stop
+        run.stop_reason = paused_stop_reason
+
+        outcomes = {}
+        with mock.patch.object(boskos_pool.urllib.request, "urlopen", boskos), mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(urllib.error.HTTPError):
+                reconcile.reconcile_pool(BOSKOS, OWNER, runner=tofu, known=KNOWN | {p9}, run=run, outcomes=outcomes)
+        self.assertEqual(window_result, [None], "worker saw None from stop_reason() before the sibling stopped the run")
+        self.assertTrue(sibling_stopped.is_set(), "sibling recorded the stop before the paused worker acquired run.lock")
+        self.assertEqual(outcomes[P8][0], reconcile.OUTCOME_FAILED)
+        self.assertEqual(outcomes[p9][0], reconcile.OUTCOME_NOT_REACHED)
+        self.assertIn("error", outcomes[p9][1])
+        self.assertNotIn(p9, boskos.acquired)
         self.assertEqual(sorted(boskos.released), [P7])
 
     def test_a_termination_inside_the_stop_check_still_lists_the_rest_on_the_named_path(self):
