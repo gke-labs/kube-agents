@@ -301,6 +301,14 @@ func hermesCronReplacingRow(row builtinSchedule) bool {
 func hermesCronLiveRowProblems(rows []builtinSchedule) []string {
 	var problems []string
 	for _, row := range rows {
+		if row.ReplacesHermes && !slices.Contains(hermesCronShippedRoster, row.Name) {
+			// A replacing row takes its Hermes job's name, which is also the
+			// name spec.schedules.overrides suspends both by: a row named for
+			// no shipped job would replace nothing and take no suspension
+			// meant for the job (#10784).
+			problems = append(problems, row.Name+": it sets ReplacesHermes, but the Platform Agent's roster ships no Hermes cron job of that name")
+			continue
+		}
 		if row.Canary || !slices.Contains(hermesCronShippedRoster, row.Name) {
 			continue
 		}
