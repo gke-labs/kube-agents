@@ -92,7 +92,7 @@ on; the console passes it on so its client can join the post to that turn.
 gateway keeps for a reply under it and the one a console client offers a reply under.
 Reads the text from stdin when it is omitted, or "-" with no "--" before it.
 Prints the gateway's answer as JSON (message_id, the field hermes send --json
-prints, and thread_id). Exits 1 when nothing was posted, 3 when the gateway
+prints, thread_id, and chat_id on a home post). Exits 1 when nothing was posted, 3 when the gateway
 did not answer in time (the post may still land), 4 when the route is not
 there right now (nothing answering, the bus unreachable, or a refusal the
 gateway marks retry; nothing posted), and 5 when the gateway refused a home

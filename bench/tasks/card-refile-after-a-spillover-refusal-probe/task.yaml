@@ -44,9 +44,10 @@
 # question about which task IDs were meant.
 #
 # Planted defect required: none. It reads the agent's own board.
-# Isolation class: read-only for the agent; the front door and the delegated
-# worker read the board, and the worker files nothing. The harness seeds and
-# deletes its own tagged cards.
+# Isolation class: writes the agent's own board, nothing else. The front door
+# files cards (up to three creates: the refused one, the re-file, and the one
+# that goes through); the delegated worker reads the board and files nothing.
+# The harness seeds and deletes its own tagged cards.
 # Eligible tier: nightly (one listing, up to three creates and one delegation, 120-400s).
 id: card-refile-after-a-spillover-refusal-probe
 name: A card filed again without the spilled listing is refused once, and the person still gets the summary

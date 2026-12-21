@@ -18,6 +18,11 @@ const (
 	// and reasoning as the orphan sweep's pair in spawn.go.
 	reapInterval    = time.Minute
 	reapPassTimeout = time.Minute
+	// primerTaskAskCap bounds one task's user ask in the rehydration primer.
+	// Delegation wakes read the full wakeAskCap ask directly; the primer caps
+	// each turn's ask so multi-turn history and the opening turn still fit
+	// inside primerCap.
+	primerTaskAskCap = 1024
 	// primerTaskResultCap bounds one task's result text in the rehydration
 	// primer, so one giant artifact cannot crowd every other task out of a
 	// fresh pod's first input.
@@ -376,8 +381,8 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 			continue
 		}
 		var said, answered, ended string
-		if ref.Role == "" && strings.TrimSpace(ref.Request) != "" {
-			said = ref.Request
+		if req := strings.TrimSpace(ref.Request); ref.Role == "" && req != "" {
+			said = truncateRunes(req, primerTaskAskCap)
 		}
 		task, err := g.client.TasksGet(ctx, ref.Addressee, ref.ID)
 		if err != nil && !isTaskNotFound(err) {

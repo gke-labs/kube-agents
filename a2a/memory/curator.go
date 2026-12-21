@@ -444,8 +444,10 @@ func (c *Curator) Start(ctx context.Context) error {
 	c.sub = sub
 
 	// Subscribe to the dedicated Curator outcome subject (a2a.topics.agent.platform.curator-outcomes,
-	// reserved to the agent principal by NATS auth callout so worker/session pods
-	// cannot forge approved, resolved-merged, modified-merged, or refused outcomes).
+	// granted by the NATS auth callout to the agent principal and, while the
+	// curator is rendered, to helpers-profile pods on the unattended tier; no
+	// other profile or session pod can send approved, resolved-merged,
+	// modified-merged, or refused outcomes, and this handler does not check the sender).
 	outcomeSubjects := []string{SubjectCuratorOutcomes}
 	if extraOut := strings.TrimSpace(os.Getenv("CURATOR_OUTCOMES_SUBJECT")); extraOut != "" && extraOut != SubjectCuratorOutcomes {
 		outcomeSubjects = append(outcomeSubjects, extraOut)

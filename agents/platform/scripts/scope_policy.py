@@ -183,6 +183,10 @@ class Declaration(NamedTuple):
     metrics_scopes: frozenset[str]
     projects: frozenset[str] = frozenset()
     exclude_projects: tuple[str, ...] = ()
+    # The resolved scope's memberHash for this declaration (member_hash), from
+    # the same parse, so a reader compares a document against the revision it
+    # filtered with.
+    member_hash: str = ""
 
 
 def _string_set(document: dict[str, Any], key: str, label: str | None = None) -> frozenset[str]:
@@ -223,6 +227,44 @@ def _excluded_by(project: str, patterns: list[str] | tuple[str, ...]) -> str | N
     return None
 
 
+# The resolved scope's memberHash (#7584): the hash of a rendered scope.json's
+# membership fields, which the scope publisher writes beside the members it
+# resolved and every reader compares with the mounted declaration. It lives here,
+# beside the declaration's reader, so the broker can check a document without
+# importing the publisher (and the reconcile it pulls in). The selector kinds,
+# the cap's key and its default are the reconcile's
+# (cluster_agent_reconcile.SELECTOR_KIND_*, SCOPE_MAX_PROJECTS_KEY,
+# RESOLVED_SET_CAP); test_scope_publisher holds them equal.
+MEMBER_HASH_PREFIX = "sha256:"
+MEMBER_HASH_LIST_KEYS = ("projects", "folders", "organizations", "sharedVpcHosts", "metricsScopes")
+MEMBER_HASH_EXCLUDE_KEY = "exclude"
+MEMBER_HASH_EXCLUDE_PROJECTS_KEY = "projects"
+MEMBER_HASH_CAP_KEY = "maxProjects"
+MEMBER_HASH_DEFAULT_CAP = 100
+
+
+def member_hash(declared: dict) -> str:
+    """The hash of a rendered `scope.json`'s membership fields.
+
+    The canonical object holds the five member lists and `exclude.projects`, each sorted
+    with duplicates removed (a missing or malformed list is `[]`), and `maxProjects` as the
+    reconcile reads it (100 when absent). Keys are sorted, separators carry no spaces, and
+    the bytes are UTF-8. `exclude.clusters` is left out on purpose: the gateway applies it
+    from `scope.json` directly, so an edit to it does not make the document stale.
+    """
+
+    def strings(value: Any) -> list[str]:
+        return sorted({v for v in value if isinstance(v, str)}) if isinstance(value, list) else []
+
+    exclude = declared.get(MEMBER_HASH_EXCLUDE_KEY) if isinstance(declared.get(MEMBER_HASH_EXCLUDE_KEY), dict) else {}
+    canonical: dict[str, Any] = {key: strings(declared.get(key)) for key in MEMBER_HASH_LIST_KEYS}
+    canonical[MEMBER_HASH_EXCLUDE_KEY] = {MEMBER_HASH_EXCLUDE_PROJECTS_KEY: strings(exclude.get(MEMBER_HASH_EXCLUDE_PROJECTS_KEY))}
+    cap = declared.get(MEMBER_HASH_CAP_KEY)
+    canonical[MEMBER_HASH_CAP_KEY] = cap if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0 else MEMBER_HASH_DEFAULT_CAP
+    body = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return MEMBER_HASH_PREFIX + hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
 def load_declaration(path: str) -> Declaration:
     """Read `scope.json`; raises on a missing, unreadable or malformed file.
 
@@ -241,6 +283,7 @@ def load_declaration(path: str) -> Declaration:
         metrics_scopes=_string_set(document, DECLARATION_METRICS_SCOPES),
         projects=_string_set(document, DECLARATION_PROJECTS),
         exclude_projects=_exclude_projects(document),
+        member_hash=member_hash(document),
     )
 
 
