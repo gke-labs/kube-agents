@@ -17,6 +17,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -530,7 +531,7 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 		rollout     string // the rollout record after the pass
 		restarted   bool
 		refusal     error  // the API server's answer to the restart's eviction
-		message     string // a part of the verdict's message
+		message     string // a part of the verdict's message, and of its Event's where it is ReplicaNotConfirmed
 	}{
 		"every replica on the map": {
 			kubeProxy: kubeProxyHolds, broker: on(want), now: written.Add(time.Minute),
@@ -567,9 +568,14 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 			refusal: apierrors.NewForbidden(corev1.Resource("pods"), "cp-a", errors.New(`cannot create resource "pods/eviction"`)),
 			reason:  reasonProxyProfileMapNotConfirmed, requeue: true, message: `: its eviction is refused (pods "cp-a" is forbidden`,
 		},
+		"past the bound, a broker replica whose eviction runs out of time is left for a later pass": {
+			kubeProxy: kubeProxyHolds, broker: on("old"), owned: true, now: written.Add(proxyProfileMapBound),
+			refusal: fmt.Errorf("Post \"https://api/v1/namespaces/ns/pods/cp-a/eviction\": %w", context.DeadlineExceeded),
+			reason:  reasonProxyProfileMapNotConfirmed, requeue: true, message: ": its eviction did not complete within 15s; trying again",
+		},
 		"past the bound, a broker pod no ReplicaSet of its Deployment controls is left": {
 			kubeProxy: kubeProxyHolds, broker: on("old"), foreignRS: true, now: written.Add(proxyProfileMapBound),
-			reason: reasonProxyProfileMapNotConfirmed, requeue: true,
+			reason: reasonProxyProfileMapNotConfirmed, requeue: true, message: ": no ReplicaSet of its Deployment controls it, so it is left alone",
 		},
 		"an unreadable broker started after the write holds, but stays on the rollout record": {
 			kubeProxy: kubeProxyHolds, broker: unreachable, brokerAfter: true, was: "credential-proxy", now: written.Add(time.Minute),
@@ -638,8 +644,10 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 					return c.Delete(ctx, obj, opts...)
 				}, SubResourceCreate: func(ctx context.Context, c client.Client, sub string, obj, subResource client.Object, opts ...client.SubResourceCreateOption) error {
 					evictions = append(evictions, sub)
-					if _, ok := ctx.Deadline(); !ok {
-						t.Error("the eviction call has no deadline")
+					// Past the 10s Retry-After of a budget whose status lags its
+					// spec, so that client-go's first retry lands.
+					if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) <= 10*time.Second {
+						t.Errorf("the eviction call's deadline is %v away (set: %v); want one more than 10s away", time.Until(deadline), ok)
 					}
 					// Checked step by step: a nil dereference here would panic
 					// the package's test binary and name no assertion.
@@ -711,8 +719,48 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 			if len(evictions) != wantEvictions || (wantEvictions > 0 && (evictions[0] != "eviction" || evictedUID != string(broker.UID))) {
 				t.Errorf("evictions %v, with UID %q; want %d on eviction, with the pod's UID %q", evictions, evictedUID, wantEvictions, broker.UID)
 			}
-			if got := strings.Contains(strings.Join(drainEvents(recorder), "\n"), reasonProxyProfileMapRestarted); got != tc.restarted {
+			events := drainEvents(recorder)
+			if got := strings.Contains(strings.Join(events, "\n"), reasonProxyProfileMapRestarted); got != tc.restarted {
 				t.Errorf("%s Event recorded: %v, want %v", reasonProxyProfileMapRestarted, got, tc.restarted)
+			}
+			// The Event is recorded after the restarts, so it says what the
+			// condition says.
+			if tc.reason == reasonProxyProfileMapNotConfirmed {
+				i := slices.IndexFunc(events, func(e string) bool { return strings.Contains(e, " "+reasonProxyProfileMapNotConfirmed+" ") })
+				if i < 0 || !strings.HasSuffix(events[i], pass.verdict.Message) {
+					t.Errorf("events %q; want a %s Event with the message %q", events, reasonProxyProfileMapNotConfirmed, pass.verdict.Message)
+				}
+			}
+		})
+	}
+}
+
+// The words a restart's eviction that did not go through puts in the
+// verdict: the API server's answer, quoted, or the bound for a call that ran
+// out of time, whose error client-go words differently from call to call.
+func TestProxyEvictionRefusal(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err      error
+		timedOut bool
+		want     string
+	}{
+		"the budget's refusal is quoted": {
+			err:  apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 0),
+			want: "its eviction is refused (Cannot evict pod as it would violate the pod's disruption budget); trying again",
+		},
+		"an error with no API status is quoted": {
+			err:  errors.New("dial tcp 10.0.0.1:443: connect: connection refused"),
+			want: "its eviction did not complete (dial tcp 10.0.0.1:443: connect: connection refused); trying again",
+		},
+		"a call that ran out of time names the bound, not the error": {
+			err:      errors.New("client rate limiter Wait returned an error: rate: Wait(n=1) would exceed context deadline"),
+			timedOut: true,
+			want:     "its eviction did not complete within 15s; trying again",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := proxyEvictionRefusal(tc.err, tc.timedOut); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
 			}
 		})
 	}
