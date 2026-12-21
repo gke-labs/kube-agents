@@ -217,8 +217,9 @@ type reportHit struct {
 type pushedReport struct {
 	root, message, text string
 	// incidentSource is the incident source of the run that posted the
-	// report (lib.PushedReport.IncidentSource), or the card relay's source
-	// for a kanban card's report (lib.CardReportSource,
+	// report (lib.PushedReport.IncidentSource), for the post of an alert
+	// route's run or a plant that the plant route marked as one; or the card
+	// relay's source for a kanban card's report (lib.CardReportSource,
 	// lib.PushedReport.CardSource); "" for each other report.
 	incidentSource string
 	seq            uint64
@@ -1073,7 +1074,8 @@ func (p *pushedReports) byRoot(conversation, root string) (string, bool) {
 	return report.text, ok
 }
 
-// keptByRoot is the newest report kept for conversation on root's behalf.
+// keptByRoot is the newest report kept for conversation on root's behalf,
+// with the source it was kept with, read in the same step as its text.
 func (p *pushedReports) keptByRoot(conversation, root string) (keptReport, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1151,7 +1153,12 @@ func (p *pushedReports) keptByRootOrStored(conversation, root string) (keptRepor
 // runs' own for the post of an alert route's run
 // (lib.PushedReport.IncidentSource), and the card relay's for a kanban
 // card's report, in a chat thread or on a console task
-// (lib.PushedReport.CardSource, keptReport.pushed). A plant has none.
+// (lib.PushedReport.CardSource, keptReport.pushed). A console report has no
+// incident source: the post of a run is kept under a thread's key with no
+// root. A plant has none,
+// unless the plant route marked it as the post of an alert route's run
+// (plantReportRequest.AlertRun): it then goes out with the alert runs'
+// source.
 //
 // A thread on the session-pod route (rec.SessionRouted) is under its newest
 // report within reportRetention on every typed turn (current), and the
@@ -1183,8 +1190,8 @@ func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string, click bool, 
 	// eval's test plant and must not outlive the run, so it is never written
 	// to, or read from, the durable store.
 	if strings.HasPrefix(root, plantRootPrefix) {
-		text, ok := g.planted.byRoot(rec.Key, root)
-		return lib.PushedReport{TaskID: root, Text: text}, 0, ok
+		report, ok := g.planted.keptByRoot(rec.Key, root)
+		return lib.PushedReport{TaskID: root, Text: report.text, IncidentSource: report.incidentSource}, 0, ok
 	}
 	report, ok := g.reports.keptByRootOrStored(rec.Key, root)
 	return report.pushed(root), 0, ok

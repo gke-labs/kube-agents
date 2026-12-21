@@ -279,7 +279,7 @@ RUN HELM_MODULE=helm.sh/helm/v3 && \
         go mod init build && \
         awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${HELM_MODULE}@v${HELM_VERSION}/go.mod" >> go.mod && \
         go-fetch-retry go get "${HELM_MODULE}/cmd/helm@v${HELM_VERSION}" && \
-        for req in golang.org/x/net@v0.65.0 oras.land/oras-go/v2@v2.6.4; do \
+        for req in golang.org/x/net@v0.65.0 oras.land/oras-go/v2@v2.7.1 github.com/go-openapi/swag/yamlutils@v0.30.1; do \
             pkg="${req%@*}"; floor="${req#*@}"; \
             cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
             if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
@@ -326,7 +326,7 @@ RUN LEEWAY_MODULE=github.com/go-steer/leeway && \
         go mod init build && \
         awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${LEEWAY_MODULE}@v${LEEWAY_VERSION}/go.mod" >> go.mod && \
         go-fetch-retry go get "${LEEWAY_MODULE}/cmd/leeway@v${LEEWAY_VERSION}" && \
-        for req in golang.org/x/net@v0.65.0; do \
+        for req in golang.org/x/net@v0.65.0 github.com/go-openapi/swag/yamlutils@v0.30.1; do \
             pkg="${req%@*}"; floor="${req#*@}"; \
             cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
             if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
@@ -373,7 +373,7 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
         go mod init build && \
         awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}/go.mod" >> go.mod && \
         go-fetch-retry go get "${OPENTOFU_MODULE}/cmd/tofu@v${OPENTOFU_VERSION}" && \
-        for req in golang.org/x/net@v0.65.0 golang.org/x/mod@v0.43.0 github.com/go-jose/go-jose/v4@v4.1.9 github.com/klauspost/compress@v1.20.5 google.golang.org/grpc@v1.85.0 oras.land/oras-go/v2@v2.6.4; do \
+        for req in golang.org/x/net@v0.65.0 golang.org/x/mod@v0.43.0 github.com/go-jose/go-jose/v4@v4.1.9 github.com/klauspost/compress@v1.20.5 google.golang.org/grpc@v1.85.0 oras.land/oras-go/v2@v2.7.1; do \
             pkg="${req%@*}"; floor="${req#*@}"; \
             cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
             if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \

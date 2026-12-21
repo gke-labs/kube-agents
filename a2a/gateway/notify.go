@@ -1826,12 +1826,20 @@ func (c gatewayConversations) KeepReportMemory(conversation, root, message, text
 
 // KeepPlantedReport keeps a report the inject door's plant route planted,
 // under the root it minted, in the plant route's own cache (ReportKeeper).
-func (c gatewayConversations) KeepPlantedReport(conversation, root, text string) {
+// A plant that the door marked as the post of an alert route's run
+// (alertRun) is kept with the alert runs' incident source, and each other
+// plant with none. That cache has no stored rows, so the source of a plant
+// stays in memory with its text.
+func (c gatewayConversations) KeepPlantedReport(conversation, root, text string, alertRun bool) {
+	incidentSource := ""
+	if alertRun {
+		incidentSource = lib.IncidentSourceAlert
+	}
 	// A planted report is kept with no message id. A click through the inject
 	// door names the clicked message in its request, and the door sets the
 	// root of that report as the turn's replyTo (InjectAdapter.clickedRoot):
 	// the gateway reads the report by the root.
-	c.g.planted.put(conversation, root, "", text)
+	c.g.planted.putAs(conversation, root, "", text, incidentSource)
 }
 
 func (c gatewayConversations) Post(conversation, text string) (string, error) {
