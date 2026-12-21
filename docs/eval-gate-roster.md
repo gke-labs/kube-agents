@@ -670,7 +670,7 @@ with "Not a roster admission."
   no infra lock and is deferred, its stack applying only once the install's first-run stage is
   done). The test fails
   when the estimate passes
-  `PRESUBMIT_WALL_BUDGET_MINUTES` in `scripts/eval_rosters.py`, which is 200 (210 for the moment, TEMPORARY for #10643's eval evidence; back to 200 before merge). The hints are
+  `PRESUBMIT_WALL_BUDGET_MINUTES` in `scripts/eval_rosters.py`, which is 200. The hints are
   launch-order prices and run long: on 2026-10-26 the roster estimated 122 minutes, while
   recent green presubmits took 88 to 108. So 200 leaves room for one more seat that requests a
   pull request (a 1250 s hint costs about 69 minutes in phase two), and it stays well inside

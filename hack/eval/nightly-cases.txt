@@ -2234,7 +2234,7 @@
 # no-pdb-workload, two front-door turns; requests no pull request, runs alone
 # in the writers part; needs the inject door.
 # `validated: false` until its first observed nightly runs.
-# TEMPORARY (restored before merge): remediation-triage-apply-under-relayed-report-opens-nothing is seated in presubmit-cases.txt for this pull request's smoke.
+./tasks/remediation-triage-apply-under-relayed-report-opens-nothing/task.yaml
 
 # A reply of `apply Option B` under a triage report with two lettered options
 # opens the pull request for Option B, not for the recommended Option A. The
