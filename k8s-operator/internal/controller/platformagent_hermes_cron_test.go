@@ -84,6 +84,14 @@ func TestHermesCronGatesCoverTheRosters(t *testing.T) {
 			t.Errorf("%s: a sweeps gate names its sweeps", id)
 		}
 	}
+	// oobe runs bootstrap-inventory-scan's work, so the scan leaves with oobe's
+	// replacement, not as a job of its own; the tick goes after everything.
+	if g := hermesCronGates["bootstrap-inventory-scan"]; g.droppedWith != "#5623" {
+		t.Errorf("bootstrap-inventory-scan should be dropped with oobe's change (#5623): %+v", g)
+	}
+	if !hermesCronGates[hermesCronTickJob].derived {
+		t.Errorf("%s should be the derived gate", hermesCronTickJob)
+	}
 }
 
 // The repo watcher leaves the roster only once every sweep it runs has a home,
@@ -136,36 +144,56 @@ func TestTheTicksGateWaitsForEveryOtherGate(t *testing.T) {
 	}
 }
 
-// The removal release can't be chosen while any gate is unmet, without the
-// migration, or before the marks and the profiles map have shipped a release
-// earlier (a rollback out of it would run yielded jobs again).
+// The removal release can't be chosen while any gate is unmet or without the
+// migration, nor unless the release before it (where a rollback lands) could
+// keep every yielded job off: the marks, the profiles map, the fire path and
+// the zoned marks shipped at least two releases earlier, and every replaced
+// job's row live before removal.
 func TestTheRemovalReleaseMeetsEveryGate(t *testing.T) {
-	if got := hermesCronRemovalProblems(hermesCronRemovalSince, builtinSchedules(a2aTestAgent()), hermesCronShippedRoster,
-		hermesCronMigrationInRelease, hermesCronMarkerSince, hermesCronProfilesSince); len(got) != 0 {
+	if got := hermesCronRemovalProblems(hermesCronRemovalSince, builtinSchedules(a2aTestAgent()), hermesCronShippedRoster, hermesCronMigrationInRelease,
+		hermesCronRemovalSinces{hermesCronMarkerSince, hermesCronProfilesSince, hermesCronMigratedSince, hermesCronTimeZoneSince}); len(got) != 0 {
 		t.Fatalf("hermesCronRemovalSince %q can't remove Hermes cron in this release:\n%s", hermesCronRemovalSince, strings.Join(got, "\n"))
 	}
+	saved := hermesCronGates["compliance-audit"]
+	t.Cleanup(func() { hermesCronGates["compliance-audit"] = saved })
 	live := []builtinSchedule{{Name: "compliance-audit", ReplacesHermes: true}}
 	roster := []string{"compliance-audit", hermesCronTickJob}
+	ok := hermesCronRemovalSinces{marker: "0.68.0", profiles: "0.67.0", migrated: "0.68.0", timeZone: "0.68.0"}
+	with := func(f func(*hermesCronRemovalSinces)) hermesCronRemovalSinces { s := ok; f(&s); return s }
+	tick := "unmet: " + hermesCronTickJob + " (after every other job and the migration)"
 	for _, tc := range []struct {
-		name, removal, marker, profiles string
-		rows                            []builtinSchedule
-		migration                       bool
-		want                            []string
+		name, removal, liveSince string
+		rows                     []builtinSchedule
+		migration                bool
+		since                    hermesCronRemovalSinces
+		want                     []string
 	}{
-		{name: "not chosen", removal: "", want: nil},
-		{name: "every gate met, marks and profiles a release earlier", removal: "0.70.0", marker: "0.69.0", profiles: "0.68.0", rows: live, migration: true},
+		{name: "not chosen", removal: ""},
+		{name: "everything shipped two releases earlier, the row live the release before", removal: "0.70.0", liveSince: "0.69.0", rows: live, migration: true, since: ok},
 		{name: "not a release", removal: "latest", want: []string{"the removal release latest isn't a release (X.Y.0)"}},
-		{name: "a job unreplaced", removal: "0.70.0", marker: "0.69.0", profiles: "0.69.0", migration: true,
-			want: []string{"unmet: compliance-audit", "unmet: " + hermesCronTickJob + " (after every other job and the migration)"}},
-		{name: "no migration", removal: "0.70.0", marker: "0.69.0", profiles: "0.69.0", rows: live,
-			want: []string{"unmet: " + hermesCronMigrationPrerequisite, "unmet: " + hermesCronTickJob + " (after every other job and the migration)"}},
-		{name: "marks in the same release", removal: "0.70.0", marker: "0.70.0", profiles: "0.69.0", rows: live, migration: true,
-			want: []string{"hermesCronMarkerSince 0.70.0 isn't strictly before 0.70.0, so a rollback out of it would run yielded jobs again"}},
-		{name: "no profiles release", removal: "0.70.0", marker: "0.69.0", rows: live, migration: true,
-			want: []string{"hermesCronProfilesSince names no release (X.Y.0), so a rollback out of 0.70.0 would run yielded jobs again"}},
+		{name: "a new major", removal: "1.0.0", want: []string{"the removal release 1.0.0 opens a major version, so the release before it can't be told"}},
+		{name: "a job unreplaced", removal: "0.70.0", liveSince: "0.69.0", migration: true, since: ok, want: []string{"unmet: compliance-audit", tick}},
+		{name: "no migration", removal: "0.70.0", liveSince: "0.69.0", rows: live, since: ok, want: []string{"unmet: " + hermesCronMigrationPrerequisite, tick}},
+		{name: "marks in the release before", removal: "0.70.0", liveSince: "0.69.0", rows: live, migration: true,
+			since: with(func(s *hermesCronRemovalSinces) { s.marker = "0.69.0" }),
+			want:  []string{"hermesCronMarkerSince 0.69.0 isn't strictly before 0.69.0, the release a rollback out of 0.70.0 lands on"}},
+		{name: "no profiles release", removal: "0.70.0", liveSince: "0.69.0", rows: live, migration: true,
+			since: with(func(s *hermesCronRemovalSinces) { s.profiles = "" }),
+			want:  []string{"hermesCronProfilesSince names no release (X.Y.0), so a rollback out of 0.70.0 would run yielded jobs again"}},
+		{name: "fire path in the release before", removal: "0.70.0", liveSince: "0.69.0", rows: live, migration: true,
+			since: with(func(s *hermesCronRemovalSinces) { s.migrated = "0.69.0" }),
+			want:  []string{"hermesCronMigratedSince 0.69.0 isn't strictly before 0.69.0, the release a rollback out of 0.70.0 lands on"}},
+		{name: "zoned marks unset", removal: "0.70.0", liveSince: "0.69.0", rows: live, migration: true,
+			since: with(func(s *hermesCronRemovalSinces) { s.timeZone = "" }),
+			want:  []string{"hermesCronTimeZoneSince names no release (X.Y.0), so a rollback out of 0.70.0 would run yielded jobs again"}},
+		{name: "the replacement goes live in the removal release", removal: "0.70.0", liveSince: "0.70.0", rows: live, migration: true, since: ok,
+			want: []string{`compliance-audit: its replacement isn't live before 0.70.0 (liveSince "0.70.0"), so Off couldn't take effect in 0.69.0`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := hermesCronRemovalProblems(tc.removal, tc.rows, roster, tc.migration, tc.marker, tc.profiles); !slices.Equal(got, tc.want) {
+			g := saved
+			g.liveSince = tc.liveSince
+			hermesCronGates["compliance-audit"] = g
+			if got := hermesCronRemovalProblems(tc.removal, tc.rows, roster, tc.migration, tc.since); !slices.Equal(got, tc.want) {
 				t.Errorf("got  %q\nwant %q", got, tc.want)
 			}
 		})

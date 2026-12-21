@@ -102,7 +102,9 @@ const (
 //   - sweeps: the job leaves the roster once each of its sweeps has a home
 //     (sweep name to the change that moves it);
 //   - derived: met when every other roster job's gate is met and the release
-//     carries the migration (the tick, which every other job depends on).
+//     carries the migration (the tick, which every named profile's jobs need,
+//     the platform roster's included). It never yields: a met derived gate
+//     only lets Off take effect, and the tick keeps ticking until removal.
 type hermesCronGate struct {
 	replaced    bool
 	droppedWith string
@@ -210,11 +212,11 @@ var hermesCronMarkerSince = ""
 
 // hermesCronRemovalSince is the release that removes Hermes cron from the
 // image, "" until it is known. TestTheRemovalReleaseMeetsEveryGate refuses a
-// value while any roster job's gate is unmet, while the release lacks the
-// migration, or unless the yield marks (hermesCronMarkerSince) and the
-// profiles map (hermesCronProfilesSince) shipped in a strictly earlier
-// release, so a rollback out of it lands on an agent that keeps yielded jobs
-// off.
+// value while any roster job's gate is unmet or the release lacks the
+// migration, and unless the release before it could keep every yielded job off
+// (hermesCronRemovalProblems). A person's job the import doesn't carry still
+// runs only through profile-cron-tick until then; #10783 makes the import carry
+// every job.
 var hermesCronRemovalSince = ""
 
 // hermesCronThisRelease is this operator's release: the tag of OPERATOR_IMAGE,
@@ -415,11 +417,24 @@ func hermesCronUnmet(rows []builtinSchedule, roster []string, migration bool) []
 	return unmet
 }
 
+// hermesCronRemovalSinces are the releases a removal release depends on: the
+// ones whose operator first writes the yield marks, the profiles map, fires
+// migrated schedules and marks time-zoned jobs.
+type hermesCronRemovalSinces struct {
+	marker, profiles, migrated, timeZone string
+}
+
 // hermesCronRemovalProblems is why removal can't be the release that removes
-// Hermes cron, given this release's built-in rows, roster, migration and the
-// releases the marks and the profiles map shipped in; nil when removal is ""
-// (not yet chosen) or nothing stands in the way.
-func hermesCronRemovalProblems(removal string, rows []builtinSchedule, roster []string, migration bool, markerSince, profilesSince string) []string {
+// Hermes cron, given this release's built-in rows, roster and migration; nil
+// when removal is "" (not yet chosen) or nothing stands in the way.
+//
+// A rollback out of removal lands on the release before it, which must be able
+// to keep every yielded job off: its operator writes the marks and the
+// profiles map, fires migrated schedules and marks zoned jobs only when each
+// of those releases is strictly before its own, so each must be at least two
+// releases before removal. And Off must have been able to take effect there,
+// so every replaced job's row must have gone live before removal.
+func hermesCronRemovalProblems(removal string, rows []builtinSchedule, roster []string, migration bool, since hermesCronRemovalSinces) []string {
 	if removal == "" {
 		return nil
 	}
@@ -427,18 +442,35 @@ func hermesCronRemovalProblems(removal string, rows []builtinSchedule, roster []
 	if !ok {
 		return []string{"the removal release " + removal + " isn't a release (X.Y.0)"}
 	}
-	unmet := hermesCronUnmet(rows, roster, migration)
+	if rMinor == 0 {
+		return []string{"the removal release " + removal + " opens a major version, so the release before it can't be told"}
+	}
+	pMajor, pMinor := rMajor, rMinor-1
+	prior := fmt.Sprintf("%d.%d.0", pMajor, pMinor)
 	var problems []string
-	for _, u := range unmet {
+	for _, u := range hermesCronUnmet(rows, roster, migration) {
 		problems = append(problems, "unmet: "+u)
 	}
-	for _, since := range []struct{ name, value string }{{"hermesCronMarkerSince", markerSince}, {"hermesCronProfilesSince", profilesSince}} {
-		major, minor, ok := hermesCronRowRelease(since.value)
+	for _, s := range []struct{ name, value string }{
+		{"hermesCronMarkerSince", since.marker}, {"hermesCronProfilesSince", since.profiles},
+		{"hermesCronMigratedSince", since.migrated}, {"hermesCronTimeZoneSince", since.timeZone},
+	} {
+		major, minor, ok := hermesCronRowRelease(s.value)
 		switch {
 		case !ok:
-			problems = append(problems, since.name+" names no release (X.Y.0), so a rollback out of "+removal+" would run yielded jobs again")
-		case !hermesCronBefore(major, minor, rMajor, rMinor):
-			problems = append(problems, since.name+" "+since.value+" isn't strictly before "+removal+", so a rollback out of it would run yielded jobs again")
+			problems = append(problems, s.name+" names no release (X.Y.0), so a rollback out of "+removal+" would run yielded jobs again")
+		case !hermesCronBefore(major, minor, pMajor, pMinor):
+			problems = append(problems, s.name+" "+s.value+" isn't strictly before "+prior+", the release a rollback out of "+removal+" lands on")
+		}
+	}
+	for _, id := range roster {
+		gate := hermesCronGates[id]
+		if !gate.replaced {
+			continue
+		}
+		major, minor, ok := hermesCronRowRelease(gate.liveSince)
+		if !ok || !hermesCronBefore(major, minor, rMajor, rMinor) {
+			problems = append(problems, id+": its replacement isn't live before "+removal+" (liveSince "+strconv.Quote(gate.liveSince)+"), so Off couldn't take effect in "+prior)
 		}
 	}
 	return problems
