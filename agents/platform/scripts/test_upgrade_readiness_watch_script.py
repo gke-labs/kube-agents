@@ -394,6 +394,16 @@ class TheScriptRun(unittest.TestCase):
             self.assertEqual(0, watch.main([]))
         ran.assert_called_once_with(dry_run=False)
 
+    def test_script_mode_ignores_the_dry_run_parameter(self):
+        # A canary row passes dry_run=true, and its only writes are its own report-store
+        # stream; read as a dry run, it would write no ledger and store no report.
+        for value in ("true", "1", "on"):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {watch.DRY_RUN_PARAMETER: value}), \
+                    mock.patch.object(watch, "run_script", return_value=0) as ran, \
+                    mock.patch.object(watch, "tick", side_effect=AssertionError("the Hermes tick ran")):
+                self.assertEqual(0, watch.main([]))
+                ran.assert_called_once_with(dry_run=False)
+
 
 if __name__ == "__main__":
     unittest.main()
