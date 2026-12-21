@@ -249,8 +249,9 @@ CI enforcement: `make docs-check` runs the same checks as
   ([format](upgrade-pending/README.md)); a table row labelled `pending` fails on
   every run. The site build shows each fragment as a `pending` row on top of
   the table. Once a release is tagged, the release job opens a pull request
-  that moves the fragments it contains into the table under that release
-  (`scripts/release/open_upgrade_relabel_pr.sh`). A fragment a release contains
+  that moves the fragments it contains into the table under that release, and
+  records the release's date in `scripts/release/release-dates.txt` for
+  `upgrade.sh`'s upgrade window (`scripts/release/open_upgrade_relabel_pr.sh`). A fragment a release contains
   fails; while that release is under 48 hours old, a push to `main` or a local
   run with no base prints it as a warning, and fails it after. For a reworded
   shipped row, a moved fragment, or a missing or wrong row of a shipped change

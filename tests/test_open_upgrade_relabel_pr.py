@@ -326,6 +326,13 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         self.assertIn(f"- 1.0.0: {self.tag_date('1.0.0')}", body)
         self.assertFalse(any("This change also records" in line for line in body), body)
         self.assertTrue(any(line.startswith("This change records the publish date of 1.0.0") for line in body), body)
+        # Each section speaks of what this run changed: no prettier run, no table row.
+        text = "\n".join(body)
+        self.assertNotIn("prettier", text)
+        self.assertNotIn("from `pending`", text)
+        self.assertNotIn("Documentation only", text)
+        self.assertIn("a wrong date can refuse an upgrade", text)
+        self.assertIn("Not live-tested: a dates file", text)
         wanted = [heading for heading, _ in template_sections(TEMPLATE.read_text(encoding="utf-8"))]
         written = {m.group(2): i for i, line in enumerate(body) if (m := HEADING_RE.match(line))}
         for heading in wanted:
@@ -361,6 +368,28 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         self.assertTrue(self.pushed(DATES).startswith(DATES_HEADER))
         create = next(c for c in self.calls() if c.startswith("gh pr create"))
         self.assertIn("record the publish date of 0.9.0, 0.10.0, 1.0.0", create)
+
+    def test_an_empty_dates_file_dates_every_release(self):
+        (self.repo.root / DATES).write_text("", encoding="utf-8")
+        self.repo.commit("chore: empty dates", code=False)
+        self.repo.tag("1.0.0")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        listed = [line.split()[0] for line in self.pushed(DATES).splitlines()]
+        self.assertEqual(listed, ["0.9.0", "1.0.0"])
+
+    def test_a_relabel_with_no_date_to_record_says_nothing_of_dates(self):
+        self.repo.tag("1.0.0", "HEAD")
+        self.write_dates(f"0.9.0 {self.tag_date('0.9.0')}", f"1.0.0 {self.tag_date('1.0.0')}")
+        self.add_fragment("feat: shipped", "a shipped change")
+        self.repo.tag("1.1.0")
+        self.write_dates(f"0.9.0 {self.tag_date('0.9.0')}", f"1.0.0 {self.tag_date('1.0.0')}", f"1.1.0 {self.tag_date('1.1.0')}")
+        result = self.run_script("1.1.0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = "\n".join(self.opened_body())
+        self.assertNotIn("dates file", text)
+        self.assertNotIn("records the publish date", text)
+        self.assertIn("Documentation only", text)
 
     def test_every_release_dated_and_nothing_to_relabel_opens_nothing(self):
         self.repo.tag("1.0.0")

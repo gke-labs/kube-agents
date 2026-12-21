@@ -4947,7 +4947,12 @@ class UpgradeWindowCheckTest(unittest.TestCase):
         published = (self.today - datetime.timedelta(days=31)).isoformat()
         self.assertIn(f"runs 0.61.0, published {published}, 31 days ago", out)
         self.assertIn("outside the 30-day upgrade window", out)
-        self.assertIn("Upgrade to 0.63.0 first (--image-tag 0.63.0), then to 0.70.0.", out)
+        self.assertIn(
+            "Upgrade to 0.63.0 first with that release's own upgrade.sh "
+            "(https://raw.githubusercontent.com/gke-labs/kube-agents/0.63.0/upgrade.sh, or the 0.63.0 release bundle), "
+            "then run 0.70.0's again.",
+            out,
+        )
         self.assertIn("https://kubeagents.dev/install/upgrade/", out)
         self.assertNotIn("CONTINUED", out)
 
@@ -4986,6 +4991,13 @@ class UpgradeWindowCheckTest(unittest.TestCase):
         proc, out = self._check("0.70.0", "0.40.0")
         self.assertEqual(proc.returncode, 0, out)
         self.assertIn("gives no publish date for 0.40.0", out)
+
+    def test_a_last_line_without_a_newline_is_read(self):
+        dates = self.sources / "scripts" / "release" / "release-dates.txt"
+        dates.write_text(f"0.40.0 {(self.today - datetime.timedelta(days=200)).isoformat()}")
+        proc, out = self._check("0.70.0", "0.40.0")
+        self.assertEqual(proc.returncode, 1, out)
+        self.assertIn("outside the 30-day upgrade window", out)
 
     def test_a_malformed_date_is_not_checked(self):
         (self.sources / "scripts" / "release" / "release-dates.txt").write_text("0.40.0 2026-13-01\n0.41.0 soon\n")

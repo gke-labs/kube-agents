@@ -53,7 +53,7 @@ dated=""
 if [ -f "${RELEASE_DATES_FILE}" ]; then
   dated="$(TZ=UTC git for-each-ref --format='%(refname:short) %(creatordate:format-local:%Y-%m-%d)' refs/tags |
     grep -E '^[0-9]+\.[0-9]+\.[0-9]+ ' |
-    awk 'NR == FNR { if ($0 !~ /^#/) listed[$1] = 1; next } !($1 in listed)' "${RELEASE_DATES_FILE}" - |
+    awk 'FILENAME != "-" { if ($0 !~ /^#/) listed[$1] = 1; next } !($1 in listed)' "${RELEASE_DATES_FILE}" - |
     sort -t. -k1,1n -k2,2n -k3,3n || true)"
   if [ -n "${dated}" ]; then
     {
@@ -145,6 +145,25 @@ if [ -n "${dated}" ]; then
 ${dated_rows}"
 fi
 
+testing=""
+live="Not live-tested: a documentation table, with no runtime effect."
+ux=""
+risk="Documentation only. Revert by reverting the commit."
+if [ -n "${relabelled}" ]; then
+  testing="The release job ran \`scripts/relabel_upgrade_table_pending.py\` and then \`prettier@${PRETTIER_VERSION}\` on the page. Documentation Checks on this pull request run \`make docs-check-upgrade-releases\` on the result."
+  ux="The page keeps its structure. In the breaking-changes table, the rows above change from \`pending\` to a release number, and rows can move to keep the table newest first."
+fi
+if [ -n "${dated}" ]; then
+  testing="${testing:+${testing} }The release job read each release's date from its tag (UTC). \`tests/test_upgrade_script.py\` checks the dates file's format and order."
+  ux="${ux:+${ux} }\`upgrade.sh\` from a release that ships this dates file checks an upgrade from each release above against the 30-day upgrade window."
+  if [ -n "${relabelled}" ]; then
+    live="Not live-tested: a documentation table and a dates file, neither read by a running installation."
+  else
+    live="Not live-tested: a dates file, which no running installation reads."
+  fi
+  risk="A dates file that \`upgrade.sh\` reads: a wrong date can refuse an upgrade from that release, or let one through. Each date is the release tag's own. ${risk/Documentation only. /}"
+fi
+
 # The body answers every section of .github/PULL_REQUEST_TEMPLATE.md: the review bot holds a
 # description to each heading, and a section left out opens a thread that keeps the pull request out
 # of the merge queue. tests/test_open_upgrade_relabel_pr.py reads this body against the template.
@@ -172,17 +191,17 @@ Not a bug fix. The relabel is the routine step after a release.
 
 ## Testing
 
-The release job ran \`scripts/relabel_upgrade_table_pending.py\` and then \`prettier@${PRETTIER_VERSION}\` on the page, and read each release's date from its tag. Documentation Checks on this pull request run \`make docs-check-upgrade-releases\` on the result, and \`tests/test_upgrade_script.py\` checks the dates file's format.
+${testing}
 
 ### Live validation
 
-Not live-tested: a documentation table and a dates file, with no runtime effect until a later release ships the dates file.
+${live}
 
 ### UX change
 
 - [x] No user-visible change
 
-The page keeps its structure. In the breaking-changes table, the rows above change from \`pending\` to a release number, and rows can move to keep the table newest first.
+${ux}
 
 ## Self-Review
 
@@ -194,7 +213,7 @@ Not a roster admission.
 
 ## Risk & Rollout
 
-Documentation only. Revert by reverting the commit.
+${risk}
 EOF
 
 existing="$(gh pr list --base "${BASE_BRANCH}" --head "${RELABEL_BRANCH}" --state open --json number --jq '.[0].number // empty')"

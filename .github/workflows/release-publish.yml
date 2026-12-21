@@ -410,7 +410,9 @@ jobs:
   # A new release can contain upgrade-table fragments (docs/upgrade-pending/), and
   # `make docs-check-upgrade-releases` then fails pushes to main once the
   # release is PENDING_GRACE_HOURS (48 h) old, until they are moved into the table. This job opens the pull request that moves them,
-  # by the rule that check uses, minutes after the tag. It writes no commit to
+  # by the rule that check uses, minutes after the tag, and records the release's
+  # date in scripts/release/release-dates.txt, which upgrade.sh reads to hold an
+  # upgrade to the 30-day window. It writes no commit to
   # main: the pull request goes through review and the merge queue like any
   # other. Its own job, so the publish job's token keeps its permissions and a
   # failure here leaves the published release alone.

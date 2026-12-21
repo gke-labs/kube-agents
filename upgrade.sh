@@ -115,6 +115,9 @@ readonly UPGRADE_DOC="https://kubeagents.dev/install/upgrade/"
 # window was first enforced. An install older than it and outside the window
 # upgrades to it first.
 readonly UPGRADE_STEPPING_STONE="0.63.0"
+# A release's own script, which upgrades to that release: the stone's is the
+# step a refusal names, since this script refuses sources of another release.
+readonly UPGRADE_RELEASE_SCRIPT_URL_BASE="https://raw.githubusercontent.com/gke-labs/kube-agents"
 # Admission budget defaults matching the operator (platformagent_manifests.go);
 # used to flag live CRs whose overrides put memoryBudgetMiB below workerRssCapMiB.
 readonly ADMISSION_DEFAULT_MEMORY_BUDGET_MIB=4096
@@ -1408,7 +1411,8 @@ civil_day_number() {
 release_published_date() {
   local file="$1/${UPGRADE_RELEASE_DATES_FILE}" version="" date="" rest=""
   [ -f "$file" ] || return 0
-  while read -r version date rest; do
+  # The `||` reads a last line that lost its newline to a hand edit.
+  while read -r version date rest || [ -n "$version" ]; do
     if [ "$version" = "$2" ]; then
       printf '%s\n' "$date"
       return 0
@@ -1440,11 +1444,11 @@ check_upgrade_window() {
   [ "$age" -gt "$UPGRADE_WINDOW_DAYS" ] || return 0
   if [ "$PARAM_PLAN" = "true" ]; then
     print_warning "${component} runs ${installed}, published ${published}, ${age} days ago: outside the ${UPGRADE_WINDOW_DAYS}-day upgrade window."
-    print_info "A real run refuses to move it to ${target}. Upgrade to ${UPGRADE_STEPPING_STONE} first, then to ${target}."
+    print_info "A real run refuses to move it to ${target}. Upgrade to ${UPGRADE_STEPPING_STONE} first with that release's own upgrade.sh, then to ${target}."
     return 0
   fi
   print_error "${component} runs ${installed}, published ${published}, ${age} days ago. That is outside the ${UPGRADE_WINDOW_DAYS}-day upgrade window, so it cannot move straight to ${target}."
-  print_info "Upgrade to ${UPGRADE_STEPPING_STONE} first (--image-tag ${UPGRADE_STEPPING_STONE}), then to ${target}. ${UPGRADE_DOC} has the steps."
+  print_info "Upgrade to ${UPGRADE_STEPPING_STONE} first with that release's own upgrade.sh (${UPGRADE_RELEASE_SCRIPT_URL_BASE}/${UPGRADE_STEPPING_STONE}/upgrade.sh, or the ${UPGRADE_STEPPING_STONE} release bundle), then run ${target}'s again. ${UPGRADE_DOC} has the steps."
   exit 1
 }
 
