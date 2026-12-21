@@ -241,8 +241,9 @@ RUN YQ_MODULE=github.com/mikefarah/yq/v4 && \
 # patched dependency pins (`go get`) so their binaries carry the builder's
 # Go standard library and zero fixable Go module CVEs. Upstream's prebuilt
 # release archives ship older Go stdlib and unpatched indirect dependencies
-# (CVE-2026-78663 in tofu, golang.org/x/net and oras-go/v2 advisories in
-# helm and leeway). Each stage checks the upstream module's `go.mod` and zip
+# (CVE-2026-78663 and the go.opentelemetry.io/otel advisories in tofu,
+# golang.org/x/net and oras-go/v2 advisories in helm and leeway). Each stage
+# checks the upstream module's `go.mod` and zip
 # against its pinned `h1:` sum with `GOSUMDB=off`, then builds `<module>/cmd/<tool>`
 # from a temporary wrapper module (preserving any `replace` directives from the
 # checked `go.mod`) with floor-guarded `go get` bumps verified via
@@ -348,6 +349,12 @@ RUN LEEWAY_MODULE=github.com/go-steer/leeway && \
         exit 1; \
     fi
 
+# The go.opentelemetry.io/otel floors stay at v1.47.0, which has the security
+# corrections. OpenTofu 1.13 makes its telemetry resource with semconv v1.43.0.
+# From v1.48.0, otel/sdk makes its own resource with semconv v1.45.0, and tofu
+# then fails at start with "conflicting Schema URL" when OTEL_TRACES_EXPORTER
+# is set. Raise the floors above v1.47.0 only with an OpenTofu that uses the
+# semconv version of that otel/sdk.
 FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS tofu-builder
 COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 ENV GOTOOLCHAIN=local
@@ -373,7 +380,7 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
         go mod init build && \
         awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}/go.mod" >> go.mod && \
         go-fetch-retry go get "${OPENTOFU_MODULE}/cmd/tofu@v${OPENTOFU_VERSION}" && \
-        for req in golang.org/x/net@v0.65.0 golang.org/x/mod@v0.43.0 github.com/go-jose/go-jose/v4@v4.1.9 github.com/klauspost/compress@v1.20.5 google.golang.org/grpc@v1.85.0 oras.land/oras-go/v2@v2.7.1; do \
+        for req in golang.org/x/net@v0.65.0 golang.org/x/mod@v0.43.0 github.com/go-jose/go-jose/v4@v4.1.9 github.com/klauspost/compress@v1.20.5 google.golang.org/grpc@v1.85.0 oras.land/oras-go/v2@v2.7.1 go.opentelemetry.io/otel@v1.47.0 go.opentelemetry.io/otel/sdk@v1.47.0 go.opentelemetry.io/otel/sdk/log@v1.47.0 go.opentelemetry.io/otel/trace@v1.47.0; do \
             pkg="${req%@*}"; floor="${req#*@}"; \
             cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
             if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
