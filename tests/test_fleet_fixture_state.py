@@ -63,6 +63,13 @@ _CATALOG = _REPO / "bench" / "tf" / "fleet" / "fixtures.json"
 # project's GitOps repository, which the script's repository subject reads
 # through (#5827).
 _VERIFIER = _REPO / "scripts" / "verify_ci_pool_project.py"
+_STUB_WORLD_ENV = "STUB_WORLD"
+# Namespace key injected into in-process stubs by `run_stub` so they reuse the
+# `world` dict decoded once per `run_script` call instead of re-reading and
+# parsing `STUB_WORLD` on every command. Real subprocesses on PATH lack it and
+# read `STUB_WORLD` from disk; keep the name aligned with the four `_STUB_*`
+# headers below.
+_STUB_WORLD_GLOBAL = "_STUB_WORLD_DATA"
 
 
 def _load_module(path=_SCRIPT, name="fleet_fixture_state"):
@@ -73,6 +80,11 @@ def _load_module(path=_SCRIPT, name="fleet_fixture_state"):
 
 
 ffs = _load_module()
+# Cached instance for `run_script`, separate from `ffs` so patching attributes
+# on `ffs` cannot affect full-script runs. `_VERIFIER` is the script's only
+# module-level mutable global (populated once by `_verifier()`); per-pass state
+# lives in `Reader` and locals.
+_SCRIPT_MODULE = _load_module()
 verifier = _load_module(_VERIFIER, "verify_ci_pool_project")
 
 # The declared-intent note as the fixture gate reads it: its path in the pool
@@ -122,8 +134,10 @@ import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write("kubectl " + " ".join(args) + "\n")
-with open(os.environ["STUB_WORLD"]) as fh:
-    world = json.load(fh)
+world = globals().get("_STUB_WORLD_DATA")
+if world is None:
+    with open(os.environ["STUB_WORLD"]) as fh:
+        world = json.load(fh)
 i = args.index("get")
 kind = args[i + 1]
 # Real kubectl refuses a resource type it does not serve; a subject split on
@@ -200,8 +214,10 @@ import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write("gcloud " + " ".join(args) + "\n")
-with open(os.environ["STUB_WORLD"]) as fh:
-    world = json.load(fh)
+world = globals().get("_STUB_WORLD_DATA")
+if world is None:
+    with open(os.environ["STUB_WORLD"]) as fh:
+        world = json.load(fh)
 if args[:3] == ["container", "clusters", "describe"]:
     doc = world.get("describe", {}).get(args[3])
     if isinstance(doc, list):
@@ -285,8 +301,10 @@ import json, os, re, sys
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write("curl " + " ".join(args) + "\n")
-with open(os.environ["STUB_WORLD"]) as fh:
-    world = json.load(fh)
+world = globals().get("_STUB_WORLD_DATA")
+if world is None:
+    with open(os.environ["STUB_WORLD"]) as fh:
+        world = json.load(fh)
 match = re.fullmatch(r"https://bigquery\.googleapis\.com/bigquery/v2/projects/[^/]+/datasets/([^/]+)/tables/([^/?]+)", args[-1])
 if not match or "-K" not in args:
     print("unexpected curl call: " + " ".join(args), file=sys.stderr)
@@ -310,8 +328,10 @@ import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write("gh " + " ".join(args) + "\n")
-with open(os.environ["STUB_WORLD"]) as fh:
-    world = json.load(fh)
+world = globals().get("_STUB_WORLD_DATA")
+if world is None:
+    with open(os.environ["STUB_WORLD"]) as fh:
+        world = json.load(fh)
 github = world.get("github")
 if github is None:
     print("To get started with GitHub CLI, please run:  gh auth login", file=sys.stderr)
@@ -1016,6 +1036,7 @@ class _Harness(unittest.TestCase):
         self.log = self.tmp / "calls.log"
         self.log.write_text("")
         self.world = self.tmp / "world.json"
+        self._world_data: dict | None = None
         self.fleet = self.tmp / "fleet"
         self.catalog = json.loads(_CATALOG.read_text(encoding="utf-8"))
         self.provision()
@@ -1060,14 +1081,22 @@ class _Harness(unittest.TestCase):
         with the traceback and 1, as a process ends."""
         out, err = io.StringIO(), io.StringIO()
         code = 0
+        # The four stubs only read `os.environ` (`STUB_LOG`, `STUB_WORLD`), and
+        # `_run_in_process` restores `os.environ` around the run. When `env` is
+        # `None`, inherit it directly instead of clearing and re-populating
+        # every variable twice per stub call.
+        env_ctx = contextlib.nullcontext() if env is None else mock.patch.dict(os.environ, env, clear=True)
         with (
-            mock.patch.dict(os.environ, dict(os.environ) if env is None else env, clear=True),
+            env_ctx,
             mock.patch.object(sys, "argv", [str(self.bin / cmd[0]), *cmd[1:]]),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
+            namespace: dict[str, object] = {"__name__": "__main__"}
+            if self._world_data is not None and os.environ.get(_STUB_WORLD_ENV) == str(self.world):
+                namespace[_STUB_WORLD_GLOBAL] = self._world_data
             try:
-                exec(self.stub_code[cmd[0]], {"__name__": "__main__"})
+                exec(self.stub_code[cmd[0]], namespace)
             except SystemExit as exit:
                 code = _exit_code(exit.code, err)
             except Exception as error:
@@ -1075,15 +1104,7 @@ class _Harness(unittest.TestCase):
                 code = 1
         return code, out.getvalue(), err.getvalue()
 
-    def run_script(self, world: dict, *args: str, catalog: pathlib.Path = _CATALOG) -> subprocess.CompletedProcess:
-        """One run of the script in the test process. A new process for each run,
-        and one more for each command the script sends, cost this file most of its
-        time; run_script_process is the same run across the real boundary.
-
-        The script module is loaded anew for the run. Each `subprocess.run` of
-        `kubectl`, `gcloud` or `gh`, by the script or by the pool verifier, runs
-        that stub's code; the timeout is not used. Any other command is run."""
-        self.world.write_text(json.dumps(world))
+    def _patch_stubs(self):
         real_run = subprocess.run
 
         def run(cmd, **kwargs):
@@ -1091,8 +1112,28 @@ class _Harness(unittest.TestCase):
                 return real_run(cmd, **kwargs)
             return subprocess.CompletedProcess(cmd, *self.run_stub(cmd, kwargs.get("env")))
 
-        with mock.patch.object(subprocess, "run", run):
-            return _run_in_process(_load_module().main, ["--dir", str(self.fleet), "--catalog", str(catalog), *args], self.script_env())
+        return mock.patch.object(subprocess, "run", run)
+
+    def run_script(self, world: dict, *args: str, catalog: pathlib.Path = _CATALOG) -> subprocess.CompletedProcess:
+        """One run of the script in the test process. A new process for each run,
+        and one more for each command the script sends, cost this file most of its
+        time; run_script_process is the same run across the real boundary.
+
+        The script runs against `_SCRIPT_MODULE` (cached once and separate from
+        `ffs`; its only module-level mutable global is the lazy verifier import,
+        and each pass builds a fresh `Reader`). Each `subprocess.run` of `kubectl`,
+        `gcloud`, `gh` or `curl`, by the script or by the pool verifier, runs that
+        stub's code with the JSON-round-tripped `world`; the timeout is not used.
+        Any other command is run."""
+        payload = json.dumps(world)
+        self.world.write_text(payload)
+        previous_world = self._world_data
+        self._world_data = json.loads(payload)
+        try:
+            with self._patch_stubs():
+                return _run_in_process(_SCRIPT_MODULE.main, ["--dir", str(self.fleet), "--catalog", str(catalog), *args], self.script_env())
+        finally:
+            self._world_data = previous_world
 
     def run_script_process(self, world: dict, *args: str, catalog: pathlib.Path = _CATALOG) -> subprocess.CompletedProcess:
         """One run of the script as a new process, with the stubs as programs on its
@@ -1173,7 +1214,9 @@ class RunInTheTestProcessTest(_Harness):
         run_stub = self.run_stub
 
         def recorded(cmd, env=None):
+            before_env = dict(os.environ)
             answers.append((list(cmd), run_stub(cmd, env)))
+            assert dict(os.environ) == before_env, f"stub mutated os.environ on {cmd}"
             return answers[-1][1]
 
         self.run_stub = recorded
@@ -1188,6 +1231,33 @@ class RunInTheTestProcessTest(_Harness):
             with self.subTest(cmd=cmd):
                 program = subprocess.run([str(self.bin / cmd[0]), *cmd[1:]], capture_output=True, text=True, env=self.script_env(), check=False)
                 assert answer == (program.returncode, program.stdout, program.stderr)
+
+    def test_a_stub_with_an_explicit_env_is_isolated_and_reads_its_own_world(self):
+        other = self.tmp / "other-world.json"
+        other.write_text(json.dumps({"kubectl": {"configmap/from-other": {"data": {"k": "v"}}}}))
+        self.world.write_text(json.dumps({}))
+        self._world_data = {}
+        try:
+            with mock.patch.dict(os.environ, self.script_env(), clear=True):
+                before_env = dict(os.environ)
+                code, out, err = self.run_stub(
+                    ["kubectl", "get", "configmap", "from-other", "-o", "json"],
+                    env={"STUB_LOG": str(self.log), "STUB_WORLD": str(other)},
+                )
+                assert dict(os.environ) == before_env
+                assert code == 0 and json.loads(out) == {"data": {"k": "v"}}, err
+                # An empty env or one missing STUB_WORLD is still isolated and
+                # must not inherit `os.environ` or the cached `_world_data`.
+                empty_code, _, empty_err = self.run_stub(["kubectl", "get", "configmap", "from-other", "-o", "json"], env={})
+                assert empty_code == 1 and "KeyError" in empty_err, (empty_code, empty_err)
+                no_world_code, _, no_world_err = self.run_stub(
+                    ["kubectl", "get", "configmap", "from-other", "-o", "json"],
+                    env={"STUB_LOG": str(self.log)},
+                )
+                assert no_world_code == 1 and "KeyError" in no_world_err and _STUB_WORLD_ENV in no_world_err, (no_world_code, no_world_err)
+                assert dict(os.environ) == before_env
+        finally:
+            self._world_data = None
 
 
 class CatalogTest(unittest.TestCase):
@@ -1634,7 +1704,7 @@ class PassTest(_Harness):
         self.world.write_text(json.dumps(world))
         env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "STUB_LOG": str(self.log), "STUB_WORLD": str(self.world)}
         stderr = io.StringIO()
-        with mock.patch.object(ffs, "time", clock), mock.patch.dict(os.environ, env), contextlib.redirect_stderr(stderr):
+        with mock.patch.object(ffs, "time", clock), mock.patch.dict(os.environ, env), contextlib.redirect_stderr(stderr), self._patch_stubs():
             assert ffs.run(self.fleet, _CATALOG, None, wait=1.125, interval=0.25) == 0, stderr.getvalue()
         assert clock.sleeps == [0.25] * 4 + [0.125], stderr.getvalue()
         assert set(self.drift_files()) == {"crashloop-workload"}, stderr.getvalue()
