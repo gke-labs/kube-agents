@@ -83,7 +83,8 @@ type AgentProfileSpec struct {
 
 	// Tools are OCI images of command-line tools for the profile's pods. Each
 	// is mounted read-only at /opt/tools/<name> and its bin/ directory is put
-	// on PATH, in list order, so one tools image serves every harness. A tools
+	// at the end of PATH, in list order, so one tools image serves every
+	// harness. A tools
 	// image holds no credentials: a tool that needs them (kubectl or gcloud
 	// against the fleet, a forge CLI) gets them from the broker, per task.
 	// +listType=map
@@ -292,6 +293,19 @@ type AgentProfileScript struct {
 	// +kubebuilder:validation:Minimum=1
 	// +required
 	TimeoutSeconds int32 `json:"timeoutSeconds"`
+
+	// Bus, true, hands the script its worker's own bus connection settings:
+	// the bus URL and CA, the pod's bus token path, and the pod name as the
+	// bus user (#9951), so the curator client in the worker image can
+	// connect as the pod. It is honoured only on the helpers profile's
+	// unattended tier, whose pods the auth callout grants the decision-memory
+	// curator's subjects while the curator is rendered; elsewhere it is
+	// ignored. It is a convenience, not a boundary: a script runs as the
+	// worker's user and can read the pod's bus token either way, and what the
+	// pod's connection may do is the callout's grant. Unrelated to spec.bus,
+	// the profile's topic grants.
+	// +optional
+	Bus bool `json:"bus,omitempty"`
 }
 
 // AgentProfilePersona is the persona artifact.

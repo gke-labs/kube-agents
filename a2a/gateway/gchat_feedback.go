@@ -633,7 +633,7 @@ func (a *GoogleChatAdapter) askForNote(ev *gchatEvent, task string, askKept bool
 	card := gchatNoteCard(task, recorder.KeptDays(), askKept)
 	_, err := a.createCard(ev.Space.Name, thread, viewer, card)
 	if errors.Is(gchatLayoutError(err, false), ErrLayoutRefused) && viewer != "" && thread != "" {
-		a.log.Info("gchat: a private note card in the thread was refused; posting it at the top level", "space", ev.Space.Name, "err", err)
+		a.log.Info("gchat: a private note card in the thread was refused; posting it at the top level", "space", ev.Space.Name, ratedLogKey(task), task, "err", err)
 		_, err = a.createCard(ev.Space.Name, "", viewer, card)
 	}
 	if err != nil {

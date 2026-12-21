@@ -329,7 +329,7 @@ class TheChartRendersTheInstallsTeamBindings(unittest.TestCase):
             "no name": _changed(PAYMENTS, ("name",), None),
             "a name that is no DNS name": _changed(PAYMENTS, ("name",), "Payments"),
             "a key that the kind does not have": _changed(PAYMENTS, ("tier",), "read"),
-            "a backend that the kind does not have": _changed(PAYMENTS, (*member, "backend"), "teams"),
+            "a backend that the kind does not have": _changed(PAYMENTS, (*member, "backend"), "console"),
             "a user with a comma": _changed(PAYMENTS, (*member, "user"), "ana,ben"),
             "a user with a space": _changed(PAYMENTS, (*member, "user"), "ana ben"),
             "a user with a no-break space": _changed(PAYMENTS, (*member, "user"), "ana\u00a0ben"),

@@ -86,7 +86,7 @@ readonly BREAKING_CHANGE_SUBJECT_REGEX='^[a-z]+(\([^)]+\))?!:'
 readonly BREAKING_CHANGE_FOOTER_REGEX='^[[:space:]]*BREAKING[ -]CHANGE:[[:space:]]+'
 # The site's rollback page, which a refused downgrade names: it has the steps a
 # breaking change asks for.
-readonly ROLLBACK_DOC="https://gke-labs.github.io/kube-agents/deploy/rollback/"
+readonly ROLLBACK_DOC="https://kubeagents.dev/deploy/rollback/"
 # The downgrade check reads commit messages and ancestry only, so a history it
 # has to fetch carries commits and no trees or file contents.
 readonly DOWNGRADE_HISTORY_FETCH_FILTER="--filter=tree:0"
@@ -126,6 +126,10 @@ PARAM_DRY_RUN="false"
 # environment has drifted from the composition on main.
 PARAM_PLAN="false"
 PARAM_KEEP_IMAGE_TAG="false"
+# Off by default: the run asks the registry for the target's images before its
+# first write (check_target_images_exist). The flag is the way through for a
+# registry that answers "not found" for an image the cluster can still pull.
+PARAM_SKIP_IMAGE_CHECK="false"
 # Off by default: a key the target chart no longer declares is as often a
 # renamed setting as a newer release's addition, and dropping it silently would
 # take the setting off the release. A rollback to an older release passes it.
@@ -395,6 +399,10 @@ Options:
                            baked release version already has one, and refuses it,
                            unless it runs from a release-line checkout past that
                            release, which carries no version of its own to keep.
+  --skip-image-check       Do not ask the registry for the target's images
+                           before the first write. By default an image the
+                           registry does not hold, and this install uses,
+                           stops the upgrade with nothing changed.
   --drop-undeclared-values With --upgrade-mode=operator or harness, drop the
                            release's recorded values the target chart's schema
                            does not declare, instead of refusing the upgrade
@@ -1778,6 +1786,7 @@ parse_args() {
       --non-interactive|-y) PARAM_NON_INTERACTIVE="true"; shift ;;
       --plan) PARAM_PLAN="true"; shift ;;
       --keep-image-tag) PARAM_KEEP_IMAGE_TAG="true"; shift ;;
+      --skip-image-check) PARAM_SKIP_IMAGE_CHECK="true"; shift ;;
       --drop-undeclared-values) PARAM_DROP_UNDECLARED_VALUES="true"; shift ;;
       --allow-breaking-downgrade) PARAM_ALLOW_BREAKING_DOWNGRADE="true"; shift ;;
       --allow-node-pool-destroy) PARAM_ALLOW_NODE_POOL_DESTROY="true"; shift ;;
@@ -2430,6 +2439,31 @@ main() {
     check_downgrade_for_mode "$target_namespace" "$PARAM_UPGRADE_MODE" "$PARAM_IMAGE_TAG" "$repo_dir"
   fi
 
+  # And the image check, on every run: a kept tag moves no tag, but a full
+  # apply renders the registry from the configuration, and that can move. A
+  # plan and a full apply render REGISTRY_PREFIX; operator and harness keep the
+  # registry the install serves for the image they move, and move the tag. A plan applies nothing, so
+  # the check speaks there and does not refuse. Guarded: an older target's
+  # installer_common.sh lacks it.
+  if [ "$PARAM_SKIP_IMAGE_CHECK" = "true" ]; then
+    print_warning "--skip-image-check: not asking the registry whether it holds the images at ${PARAM_IMAGE_TAG}."
+  elif declare -F check_target_images_exist >/dev/null; then
+    local image_check_registry="${REGISTRY_PREFIX:-$DEFAULT_REGISTRY_PREFIX}" image_check_mode="$IMAGE_CHECK_MODE_REFUSE" image_check_source=""
+    if [ "$PARAM_PLAN" = "true" ]; then
+      image_check_mode="$IMAGE_CHECK_MODE_WARN"
+    elif [ "$PARAM_UPGRADE_MODE" != "full" ]; then
+      local served_registry=""
+      served_registry="$(running_image_registry "$target_namespace" "$PARAM_UPGRADE_MODE")"
+      # A retag keeps the install's registry, so the refusal must not point at
+      # REGISTRY_PREFIX: the check is told whose registry it asks.
+      if [ -n "$served_registry" ]; then
+        image_check_registry="$served_registry"
+        image_check_source="${IMAGE_CHECK_REGISTRY_SERVED:-}"
+      fi
+    fi
+    check_target_images_exist "$repo_dir" "$image_check_registry" "$PARAM_IMAGE_TAG" "$target_namespace" "$image_check_mode" ${image_check_source:+"$image_check_source"} || exit 1
+  fi
+
   if [ "$PARAM_PLAN" = "true" ]; then
     # Both backfills PATCH a live Secret when a key is absent, which a plan may
     # not do. Skipping them costs the plan nothing: what they would add is not
@@ -2600,6 +2634,9 @@ main() {
     esac
     if declare -F print_gateway_home_channel_unset_summary >/dev/null; then
       print_gateway_home_channel_unset_summary
+    fi
+    if declare -F print_target_image_check_summary >/dev/null; then
+      print_target_image_check_summary
     fi
     exit "$plan_status"
   fi
