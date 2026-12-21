@@ -212,7 +212,7 @@ func TestARefusedScheduleIsKept(t *testing.T) {
 	cr := &fakeCreator{made: map[string]bool{}, invalidRunning: true}
 	var out bytes.Buffer
 	_, res := Run(context.Background(), dir, inputs(0), "", cr, &out)
-	if res.Created != 1 || len(res.StoreOnly) != 1 || !strings.Contains(out.String(), "the API server refused it") {
+	if res.Created != 1 || len(res.StoreOnly) != 1 || !strings.Contains(out.String(), "the API server refused the schedule it would make") {
 		t.Fatalf("%+v, want the job kept after the refusal:\n%s", res, out.String())
 	}
 }
@@ -309,5 +309,81 @@ func TestUnreadableJobsFilesCountAgainstTheKeptBound(t *testing.T) {
 	Run(context.Background(), dir, inputs(0), "", cr, &out)
 	if len(cr.kept) != MaxKeptRecords || !strings.Contains(out.String(), KeptCapReason) {
 		t.Fatalf("%d Secrets written, want %d and the bound logged", len(cr.kept), MaxKeptRecords)
+	}
+}
+
+// A holder of the job's name from the same profile but another job is not
+// this job's record: the job is kept under its own name.
+func TestAHolderFromTheSameProfileWithAnotherJobIsNotTheJobsOwn(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(userJob)))
+	name := scheduleName("ops", "nightly-drift")
+	other := &agentv1alpha1.AgentSchedule{}
+	other.Name, other.UID = name, "uid-2"
+	other.Labels = map[string]string{MigratedFromLabel: MigratedFromHermesCron}
+	other.Annotations = map[string]string{JobIDAnnotation: "another-job"}
+	other.Spec.ProfileRef.Name = "ops"
+	cr := &fakeCreator{made: map[string]bool{}, foreign: map[string]*agentv1alpha1.AgentSchedule{name: other}}
+	var out bytes.Buffer
+	_, res := Run(context.Background(), dir, inputs(0), "", cr, &out)
+	if res.Created != 1 || res.Existed != 0 || len(res.StoreOnly) != 1 {
+		t.Fatalf("%+v, want the job kept under its own name:\n%s", res, out.String())
+	}
+}
+
+// With the kept bound spent, a job whose name is taken is skipped with the
+// bound's reason, not logged as already there.
+func TestATakenNameWithTheKeptBoundSpentIsSkipped(t *testing.T) {
+	var jobs []string
+	for i := 0; i < MaxKeptRecords; i++ {
+		jobs = append(jobs, fmt.Sprintf(`"not a job %d"`, i))
+	}
+	jobs = append(jobs, userJob)
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(jobs...)))
+	name := scheduleName("ops", "nightly-drift")
+	foreign := &agentv1alpha1.AgentSchedule{}
+	foreign.Name, foreign.UID = name, "uid-3"
+	cr := &fakeCreator{made: map[string]bool{}, foreign: map[string]*agentv1alpha1.AgentSchedule{name: foreign}}
+	var out bytes.Buffer
+	_, res := Run(context.Background(), dir, inputs(0), "", cr, &out)
+	if res.Existed != 0 || res.Skipped != 1 || !strings.Contains(out.String(), KeptCapReason) {
+		t.Fatalf("%+v, want the taken job skipped for the bound", res)
+	}
+}
+
+// An over-cap record holds the job's own name; a later run with room finds
+// it, says it is kept, and leaves it so: a person re-creates it to run it.
+func TestAnOverCapRecordFoundLaterIsLeftKept(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(userJob)))
+	cr := &fakeCreator{made: map[string]bool{}}
+	Run(context.Background(), dir, inputs(controller.MaxUserSchedules), "", cr, &bytes.Buffer{})
+	var out bytes.Buffer
+	_, res := Run(context.Background(), dir, inputs(0), "", cr, &out)
+	if res.Existed != 1 || res.Created != 0 || !strings.Contains(out.String(), "kept, never run, as over-cap") {
+		t.Fatalf("%+v, want the kept record found and named:\n%s", res, out.String())
+	}
+}
+
+// A job carrying an uncarried delivery keeps its record under its
+// schedule's name; with that name another object's, nothing is kept under
+// it, and the job is kept under a name of its own.
+func TestNoRecordIsKeptUnderANameAnotherObjectHolds(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(withField(userJob, "deliver", `"telegram:123"`))))
+	name := scheduleName("ops", "nightly-drift")
+	foreign := &agentv1alpha1.AgentSchedule{}
+	foreign.Name, foreign.UID = name, "uid-4"
+	cr := &fakeCreator{made: map[string]bool{}, foreign: map[string]*agentv1alpha1.AgentSchedule{name: foreign}}
+	var out bytes.Buffer
+	_, res := Run(context.Background(), dir, inputs(0), "", cr, &out)
+	for _, records := range cr.kept {
+		if _, ok := records[name]; ok {
+			t.Fatalf("a record was kept under %s, another object's name", name)
+		}
+	}
+	if res.Created != 1 || len(res.StoreOnly) != 1 {
+		t.Fatalf("%+v, want the job kept under its own name:\n%s", res, out.String())
 	}
 }

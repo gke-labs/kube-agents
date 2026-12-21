@@ -309,6 +309,67 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		}
 		return true
 	}
+	// differing names a differing built-in in the result, on every branch,
+	// so an edit is never lost unseen.
+	differing := func(o Outcome) {
+		if o.DifferingBuiltin {
+			res.DifferingBuiltins = append(res.DifferingBuiltins, o.Profile+"/"+o.JobID)
+		}
+	}
+	// makeKept makes kept-only record k (#10783), within the kept bound.
+	makeKept := func(k Outcome, where string) {
+		differing(k)
+		if keptRoom <= 0 {
+			res.Skipped++
+			fmt.Fprintf(w, "skipped %s: %q\n", where, KeptCapReason)
+			return
+		}
+		if k.Original != nil && !keep(&k, where) {
+			return
+		}
+		switch err := cr.Create(ctx, k.Schedule); {
+		case err == nil:
+			keptRoom--
+			res.Created++
+			res.StoreOnly = append(res.StoreOnly, k.Profile+"/"+k.JobID)
+			fmt.Fprintf(w, "created %s from %s (kept, never run: see its notes)\n", k.Schedule.Name, where)
+			for _, n := range k.Notes {
+				fmt.Fprintf(w, "  note %s: %q\n", k.Schedule.Name, n)
+			}
+		case apierrors.IsAlreadyExists(err):
+			keptRoom--
+			res.Existed++
+			fmt.Fprintf(w, "exists %s from %s (kept, never run; left as it is)\n", k.Schedule.Name, where)
+		case apierrors.IsInvalid(err):
+			res.Skipped++
+			fmt.Fprintf(w, "skipped %s: %q\n", where, "the API server refused even its kept record: "+err.Error())
+		default:
+			code = 1
+			res.Failed++
+			fmt.Fprintf(w, "failed %s from %s: %v\n", k.Schedule.Name, where, err)
+		}
+	}
+	// foundExisting handles o, a job that would run, whose name have holds.
+	// This job's own record from a run before is left as it is: a kept one
+	// (over the cap then, say) stays kept, and the log says so. Anything else
+	// holds the name for another reason, and the job is kept, never run,
+	// under a name of its own (path 21).
+	foundExisting := func(o Outcome, have *agentv1alpha1.AgentSchedule, where string) {
+		switch {
+		case !sameImport(have, o.Schedule):
+			makeKept(o.takenElsewhere(have), where)
+		case keptOnlyCode(have) != "":
+			differing(o)
+			keptRoom--
+			res.Existed++
+			fmt.Fprintf(w, "exists %s from %s (kept, never run, as %s: re-create it as your own schedule to run it)\n", have.Name, where, keptOnlyCode(have))
+		default:
+			differing(o)
+			room--
+			res.Existed++
+			fmt.Fprintf(w, "exists %s from %s (left as it is)\n", o.Schedule.Name, where)
+		}
+	}
 	for _, o := range Plan(files, in) {
 		// The profile and job id are the agent's to write: quoted, so a
 		// newline in one cannot forge a line of this log.
@@ -347,37 +408,42 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		}
 		// A kept-only record never runs, so it takes no place under the cap
 		// (the controller counts it out too: userScheduleAdmissible).
-		runs := keptOnlyCode(o.Schedule) == ""
-		if runs && room <= 0 {
+		if keptOnlyCode(o.Schedule) != "" {
+			makeKept(o, where)
+			continue
+		}
+		if room <= 0 {
 			// Past the cap a job that would run is kept, never run, so it
 			// isn't lost (#10783): a person re-creates it once there's room.
-			k, ok := o.kept(ReasonOverCap, CapReason)
-			if !ok {
+			if k, ok := o.kept(ReasonOverCap, CapReason); ok {
+				makeKept(k, where)
+			} else {
 				res.Skipped++
 				fmt.Fprintf(w, "skipped %s: %q\n", where, CapReason)
+			}
+			continue
+		}
+		if o.Original != nil {
+			// Its record is kept under its schedule's name, so first make sure
+			// the name isn't another object's: a record keyed to someone
+			// else's schedule would be found by name later.
+			if have, gerr := cr.Existing(ctx, in.Namespace, o.Schedule.Name); gerr == nil {
+				foundExisting(o, have, where)
+				continue
+			} else if !apierrors.IsNotFound(gerr) {
+				code = 1
+				res.Failed++
+				fmt.Fprintf(w, "failed %s from %s: reading the schedule of its name: %v\n", o.Schedule.Name, where, gerr)
 				continue
 			}
-			o, runs = k, false
-		}
-		if !runs && keptRoom <= 0 {
-			res.Skipped++
-			fmt.Fprintf(w, "skipped %s: %q\n", where, KeptCapReason)
-			continue
-		}
-		if o.Original != nil && !keep(&o, where) {
-			continue
+			if !keep(&o, where) {
+				continue
+			}
 		}
 		switch err := cr.Create(ctx, o.Schedule); {
 		case err == nil:
-			if runs {
-				room--
-			} else {
-				keptRoom--
-			}
+			room--
 			res.Created++
-			if o.DifferingBuiltin {
-				res.DifferingBuiltins = append(res.DifferingBuiltins, o.Profile+"/"+o.JobID)
-			}
 			if o.Schedule.Annotations[StoreOnlyAnnotation] != "" {
 				res.StoreOnly = append(res.StoreOnly, o.Profile+"/"+o.JobID)
 			}
@@ -386,79 +452,37 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			}
 			state := "runs at its profile's unattended tier"
 			switch {
-			case !runs:
-				state = "kept, never run: see its notes"
 			case o.Schedule.Spec.Suspend:
 				state = "suspended: see its notes"
 			case o.Schedule.Annotations[StoreOnlyAnnotation] != "":
 				state = "runs store-only: see its notes"
 			}
 			fmt.Fprintf(w, "created %s from %s (%s)\n", o.Schedule.Name, where, state)
+			for _, n := range o.Notes {
+				fmt.Fprintf(w, "  note %s: %q\n", o.Schedule.Name, n)
+			}
 		case apierrors.IsAlreadyExists(err):
-			if have, gerr := cr.Existing(ctx, in.Namespace, o.Schedule.Name); gerr == nil && !sameImport(have, o.Schedule) && keptRoom > 0 {
-				// Another object holds the name: this job is kept, never run,
-				// under a name of its own, so it isn't lost (#10783, path 21).
-				k := o.takenElsewhere(have)
-				if k.Original == nil || keep(&k, where) {
-					switch cerr := cr.Create(ctx, k.Schedule); {
-					case cerr == nil:
-						keptRoom--
-						res.Created++
-						res.StoreOnly = append(res.StoreOnly, k.Profile+"/"+k.JobID)
-						fmt.Fprintf(w, "created %s from %s (kept, never run: %q)\n", k.Schedule.Name, where, "its name "+o.Schedule.Name+" is held by another schedule")
-						continue
-					case apierrors.IsAlreadyExists(cerr):
-						keptRoom--
-						res.Existed++
-						fmt.Fprintf(w, "exists %s from %s (left as it is)\n", k.Schedule.Name, where)
-						continue
-					}
-				}
+			have, gerr := cr.Existing(ctx, in.Namespace, o.Schedule.Name)
+			if gerr != nil {
+				code = 1
+				res.Failed++
+				fmt.Fprintf(w, "failed %s from %s: reading the schedule of its name: %v\n", o.Schedule.Name, where, gerr)
+				continue
 			}
-			if runs {
-				room--
-			} else {
-				keptRoom--
-			}
-			res.Existed++
-			fmt.Fprintf(w, "exists %s from %s (left as it is)\n", o.Schedule.Name, where)
-			continue
+			foundExisting(o, have, where)
 		case apierrors.IsInvalid(err):
 			// The API server refused the object itself: it would refuse it on
-			// every run. A job that would run is kept instead, never run
-			// (#10783); a kept record it refuses too is a skip.
-			why := "the API server refused it: " + err.Error()
-			if k, ok := o.kept(ReasonRefused, "the API server refused the schedule it would make"); runs && ok && keptRoom > 0 {
-				if o.Original != nil || k.Original != nil {
-					if !keep(&k, where) {
-						continue
-					}
-				}
-				switch cerr := cr.Create(ctx, k.Schedule); {
-				case cerr == nil:
-					keptRoom--
-					res.Created++
-					res.StoreOnly = append(res.StoreOnly, k.Profile+"/"+k.JobID)
-					fmt.Fprintf(w, "created %s from %s (kept, never run: %q)\n", k.Schedule.Name, where, why)
-					continue
-				case apierrors.IsAlreadyExists(cerr):
-					keptRoom--
-					res.Existed++
-					fmt.Fprintf(w, "exists %s from %s (left as it is)\n", k.Schedule.Name, where)
-					continue
-				}
+			// every run, so the job is kept instead, never run (#10783).
+			if k, ok := o.kept(ReasonRefused, "the API server refused the schedule it would make: "+err.Error()); ok {
+				makeKept(k, where)
+			} else {
+				res.Skipped++
+				fmt.Fprintf(w, "skipped %s: %q\n", where, "the API server refused it: "+err.Error())
 			}
-			res.Skipped++
-			fmt.Fprintf(w, "skipped %s: %q\n", where, why)
-			continue
 		default:
 			code = 1
 			res.Failed++
 			fmt.Fprintf(w, "failed %s from %s: %v\n", o.Schedule.Name, where, err)
-			continue
-		}
-		for _, n := range o.Notes {
-			fmt.Fprintf(w, "  note %s: %q\n", o.Schedule.Name, n)
 		}
 	}
 	fmt.Fprintf(w, "cron-migrate: %d created, %d already there, %d skipped, %d failed, %d built-ins not migrated though they differ, %d created store-only\n",
