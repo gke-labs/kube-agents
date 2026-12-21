@@ -268,6 +268,17 @@ func (d *Dispatcher) permitHeld(permit bool, now time.Time) bool {
 	return now.Before(time.Unix(0, first).Add(hold))
 }
 
+// errPermitHeld is a permit-carrying credential permitHeld held after
+// admission: at the offer, or at the mint itself (#I-790).
+var errPermitHeld = errors.New("the task's permit-carrying credential is held: the task-end heartbeat is silent, or resumed within the hold")
+
+// mintsPermit reports whether h's credential-proxy credential is minted with
+// a permit: a permit task on a Job of its own (taskCredentials gives a pool
+// pod none).
+func mintsPermit(h *holding) bool {
+	return h.onJob && carriesPermit(h.changeRequested, h.cluster)
+}
+
 // notePermitHeld remembers a permit task held now, forgets those held
 // longer ago than a few retry delays, and, while no heartbeat has been
 // confirmed for permitHoldWarnAfter since Run started, logs the held tasks

@@ -195,6 +195,20 @@ func (d *Dispatcher) runJob(ctx context.Context, log *slog.Logger, del lib.Deliv
 		// Not the worker's failure: the submission stays queued, and the
 		// next pass finds this Job by its task.
 		return lib.LeaseRecord{}, "", false, fmt.Errorf("the offer to the task's Job worker %s was not sent", pod)
+	case offerPermitHeld:
+		// Held before the offer: the Job's pod never heard one and still
+		// waits, so the Job stays, and the next pass finds it by its task.
+		return lib.LeaseRecord{}, "", false, fmt.Errorf("the task's Job worker %s was not offered the task: %w", pod, errPermitHeld)
+	case offerPermitHeldAccepted:
+		// Held at the mint, after the pod accepted: it was told to drop
+		// the task, and a Job's pod ends on that, so its Job would never
+		// take the task again (a later pass would find it finished and
+		// fail the task no-worker). The Job goes and the submission stays
+		// queued, not failed: the next pass launches the task a new one.
+		if err := d.jobs.Delete(ctx, h.profile, h.tier, h.kind, h.taskID); err != nil {
+			log.Warn("delete the task's Job", "err", err)
+		}
+		return lib.LeaseRecord{}, "", false, fmt.Errorf("the task's Job worker %s accepted, and was told to drop the task: %w", pod, errPermitHeld)
 	}
 	if taken != offerTaken {
 		return noWorker(fmt.Sprintf("the task's Job worker %s did not take the task", pod))
