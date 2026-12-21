@@ -1830,7 +1830,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         port, or a rule that reaches its port. The row above holds the
         listener's own names and its container port on the goldens.
 
-        With two pairs and entries of another form, the fixture carries the
+        With two pairs and an entry of another form, the fixture carries the
         allowlist on the broker's container and on no other, as the entries
         that the broker's own parser reads as a pair, each once: the operator
         reads the entry form as the broker does. The switch,
@@ -1987,6 +1987,56 @@ class C1IsolationIsStructural(unittest.TestCase):
             self.assertNotEqual(selector, {k: deployments[name]["spec"]["template"]["metadata"]["labels"].get(k) for k in selector})
         on_exec = [t for t in self._findings_traces((deployments[exec_tier],))]
         self.assertEqual(on_exec, [], "the exec tier carries a part of the findings listener")
+
+    def test_C1_the_relay_path_and_address_of_the_broker_are_what_the_operator_renders(self) -> None:
+        """The broker's relay takes the address and the token file that the operator renders.
+
+        The relay has one address form and a constant path for its token
+        file. With an address of another form it is not configured, and with
+        no file at the path it sends nothing. The operator and the broker each
+        hold the two values, so the row puts the render to the broker's own
+        code.
+
+        The fixture is the render with the read allowlist on. The address on
+        the broker's container is one that findings_listener_address takes
+        for the namespace of the broker's Deployment: the host is the
+        fixture's Service in that namespace, and the port is the listener's.
+        And the one projected token of the listener's audience is mounted in
+        the broker's container at FINDINGS_LISTENER_TOKEN_FILE.
+        """
+        proxy = h.credential_proxy
+        documents = h.yaml_documents("findings_listener_on_fixture")
+        broker = "test-agent-credential-proxy"
+        deployment = [d for d in h.objects_of_kind(documents, "Deployment") if d["metadata"]["name"] == broker]
+        self.assertEqual(len(deployment), 1, "the fixture does not hold one broker Deployment")
+        namespace = deployment[0]["metadata"]["namespace"]
+        traces = self._findings_traces(documents)
+
+        urls = [t[4] for t in traces if t[0] == "env" and t[3] == self._FINDINGS_LISTENER_URL_ENV]
+        self.assertEqual(len(urls), 1, "the fixture does not render the listener's address one time")
+        self.assertEqual(self._FINDINGS_LISTENER_URL_ENV, proxy.FINDINGS_LISTENER_URL_ENV, "the broker reads the address from another name")
+        address = proxy.findings_listener_address(urls[0], namespace)
+        self.assertIsNotNone(address, f"the broker's relay does not take the address that the operator renders: {urls[0]}")
+        services = [s["metadata"] for s in h.objects_of_kind(documents, "Service")]
+        self.assertEqual([s["namespace"] for s in services], [namespace], "the fixture's Service is not one Service in the broker's namespace")
+        host, port = address
+        self.assertEqual(
+            (host.split(".")[:2], port), ([services[0]["name"], namespace], self._FINDINGS_LISTENER_PORT),
+            "the address is not the fixture's Service in the broker's namespace, on the listener's port",
+        )
+        self.assertIsNone(
+            proxy.findings_listener_address(urls[0], namespace + "-other"),
+            "the broker's relay takes the address for a broker in another namespace",
+        )
+
+        tokens = [t for t in traces if t[0] == "token"]
+        mounts = [t for t in traces if t[0] == "mount"]
+        self.assertEqual([t[1] for t in tokens], [broker], "the one token of the listener's audience is not the broker's")
+        self.assertEqual([m[1] for m in mounts], [broker], "the token is not mounted one time, in the broker's Deployment")
+        self.assertEqual(
+            mounts[0][3].rstrip("/") + "/" + tokens[0][3], proxy.FINDINGS_LISTENER_TOKEN_FILE,
+            "the operator mounts the token at another path than the one the broker's relay reads",
+        )
 
     def test_C1_the_findings_read_list_is_reserved_and_rendered(self) -> None:
         """A CR sets neither the read allowlist nor the listener's address.

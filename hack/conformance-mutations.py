@@ -8815,6 +8815,24 @@ Mutation(
         "its own values -- on an install with no allowlist a PlatformAgent then names the pairs that read findings",
     ),
     Mutation(
+        "C1-findings-relay-takes-another-address-form",
+        "agents/platform/scripts/credential_proxy.py",
+        ("(?P<namespace>{_FINDINGS_DNS_LABEL})\\.svc\\.cluster\\.local):{FINDINGS_LISTENER_PORT}",
+         "(?P<namespace>{_FINDINGS_DNS_LABEL})\\.svc):{FINDINGS_LISTENER_PORT}"),
+        "test_C1_the_relay_path_and_address_of_the_broker_are_what_the_operator_renders",
+        "let the relay take the address with the short Service name alone -- the operator renders the full "
+        "name, so the relay of each install is then not configured",
+    ),
+    Mutation(
+        "C1-findings-relay-reads-another-token-path",
+        "agents/platform/scripts/credential_proxy.py",
+        ('FINDINGS_LISTENER_TOKEN_FILE = "/var/run/secrets/kubeagents/findings-listener/token"',
+         'FINDINGS_LISTENER_TOKEN_FILE = "/var/run/secrets/kubeagents/findings/token"'),
+        "test_C1_the_relay_path_and_address_of_the_broker_are_what_the_operator_renders",
+        "read the relay's token from a shorter path -- the operator mounts the token at the path of today, so "
+        "the relay finds no file and sends nothing",
+    ),
+    Mutation(
         "C1-findings-listener-address-unreserved",
         "k8s-operator/internal/controller/findings_listener.go",
         ("var findingsReadEnvNames = []string{\n\tfindingsListenerURLEnv,\n", "var findingsReadEnvNames = []string{\n"),
