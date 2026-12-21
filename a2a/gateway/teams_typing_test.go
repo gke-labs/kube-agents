@@ -44,6 +44,15 @@ func teamsTypingSettled(t *testing.T, relay *fakeTeamsRelay) int {
 	return 0
 }
 
+// teamsTypingStopped waits for every typing loop to end and returns the
+// count of typing posts, which is then final: a loop posts from its own
+// goroutine and the relay records a post before it answers. The caller has
+// closed every ask, so no loop starts while this waits.
+func teamsTypingStopped(a *TeamsAdapter, relay *fakeTeamsRelay) int {
+	a.typingLoops.Wait()
+	return teamsTypingCount(relay)
+}
+
 // teamsTypingQuiet fails if a typing post arrives over several intervals.
 func teamsTypingQuiet(t *testing.T, relay *fakeTeamsRelay, when string) {
 	t.Helper()
@@ -202,10 +211,21 @@ func TestTeamsKeepsTypingWhileTheWorkShowsItself(t *testing.T) {
 	}
 	waitFor(t, "an edit after the bound turned the indicator on again", func() bool { return teamsTypingCount(relay) > settled })
 	a.MarkChanged(conversation, "", "")
+	// The stopped loop may have a post in flight. Count after it has ended,
+	// so that post is not taken for one the edit caused.
+	closed := teamsTypingStopped(a, relay)
 	if err := a.Edit(conversation, line, "done"); err != nil {
 		t.Fatal(err)
 	}
-	teamsTypingQuiet(t, relay, "after an edit with no ask open")
+	a.mu.Lock()
+	left := len(a.typing)
+	a.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d conversations remembered after an edit with no ask open, want none", left)
+	}
+	if now := teamsTypingStopped(a, relay); now != closed {
+		t.Fatalf("typing posts after an edit with no ask open: %d then %d", closed, now)
+	}
 }
 
 // An edit that starts an ended loop again waits one interval before its
