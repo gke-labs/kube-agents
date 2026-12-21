@@ -588,6 +588,32 @@ func TestFromTriageNamesAnOptionByItsButtonText(t *testing.T) {
 	}
 }
 
+// The headline line of the text fallback is on one line and holds no Unicode
+// format character; the option lines follow it. A headline that is empty
+// then gives no line. The limit of the headline counts the characters that
+// the line keeps.
+func TestFromTriageTextHeadlineHasNoFormatCharacter(t *testing.T) {
+	t.Parallel()
+	report := strings.Replace(triageReport(triageOptionA+triageOptionB), triageHeadlineOfTests, "The checkout \u200b service is \u202edown.", 1)
+	_, text, ok := FromTriage(report)
+	if !ok {
+		t.Fatal("the report gives no card")
+	}
+	head, _, _ := strings.Cut(text, "\n\n")
+	if want := triageHeadlineOfTests + "\n" + triageChoiceA.Text + triageOfferJoin + triageChoiceA.Reply + "\n" +
+		triageChoiceB.Text + triageOfferJoin + triageChoiceB.Reply; head != want {
+		t.Errorf("the head of the text fallback is %+q, want %+q", head, want)
+	}
+	parsed := triage{headline: "\u202e", choices: []triageChoice{{label: triageChoiceA.Text, reply: triageChoiceA.Reply}}}
+	if got, want := triageText(parsed, report), triageChoiceA.Text+triageOfferJoin+triageChoiceA.Reply+"\n\n"+report; got != want {
+		t.Errorf("the text fallback with no headline line is %+q, want %+q", got, want)
+	}
+	parsed.headline = strings.Repeat("\u200b", chatHeadlineMax) + "Checkout is down."
+	if got, want := triageText(parsed, report), "Checkout is down.\n"+triageChoiceA.Text+triageOfferJoin+triageChoiceA.Reply+"\n\n"+report; got != want {
+		t.Errorf("the text fallback of a long headline is %+q, want %+q", got, want)
+	}
+}
+
 // The search for the "To authorize" clause reads the report once: a report of
 // many label lines, or of many marker words outside a clause, costs time in
 // proportion to its length. The test has no time limit of its own; the limit
