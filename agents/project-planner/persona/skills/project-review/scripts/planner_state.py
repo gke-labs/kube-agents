@@ -262,6 +262,7 @@ _PLAN_INWORD_MARKUP_RE = re.compile(r"<[^<>]*>|[*_~`\\]")
 # marker (a) B. iv.), or a number before anything but a letter or digit (1. 1) #1 2026-12-14:).
 _PLAN_MARKUP_RE = re.compile(r"(?i)\A(?:(?:[a-z]|[ivx]{1,4})[.)]|[0-9]{1,9}(?=\W)|\W)")
 # Bidirectional overrides, embeddings and isolates: they can show a line in an order other than its text's.
+# The directional marks (U+200E, U+200F, U+061C) only place neutral characters, so they can't reverse a word.
 _BIDI_CONTROLS_RE = re.compile("[\u202a-\u202e\u2066-\u2069]")
 _PLAN_CLAIM_RE = re.compile(r"\A(?:plan|pln-[0-9]{4}-[0-9]+)(?![^\W_])")
 
@@ -315,7 +316,8 @@ def check_digest(digest: str) -> None:
         # and a saved digest nobody sees would still mark its items reported and its candidates named.
         raise Refused(f"the digest starts with its header line, {DIGEST_OPENING!r}: {digest.splitlines()[0][:80]!r}")
     for line in digest.splitlines():
-        if _BIDI_CONTROLS_RE.search(line):
+        # As written and as rendered: an entity can spell one too.
+        if _BIDI_CONTROLS_RE.search(line) or _BIDI_CONTROLS_RE.search(html.unescape(line)):
             raise Refused(f"a digest line carries a bidirectional override or isolate, which can show it reordered: {line[:120]!r}")
         if plan_claim(line):
             raise Refused(f"save writes the digest's plan lines itself; leave them out: {line[:120]!r}")

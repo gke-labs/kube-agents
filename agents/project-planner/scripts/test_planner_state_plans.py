@@ -1127,7 +1127,8 @@ class APlanClaimInAnySpelling(unittest.TestCase):
                 ps.check_digest(digest("- stalled: acme/gitops#7" + sep + "- plan: PLN-2026-014 met"))
 
     def test_a_bidirectional_override_is_refused(self):
-        for line in ("- \u202e:nalp PLN-2026-014 met", "- stalled: acme/gitops#7 \u2066x\u2069", "\u202d- stalled"):
+        for line in ("- \u202e:nalp PLN-2026-014 met", "- stalled: acme/gitops#7 \u2066x\u2069", "\u202d- stalled",
+                     "- &#8238;:nalp met", "- &#x2067;:nalp met"):
             with self.subTest(line=repr(line)), self.assertRaisesRegex(ps.Refused, "bidirectional"):
                 ps.check_digest(digest(line))
 
