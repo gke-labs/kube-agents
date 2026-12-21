@@ -693,8 +693,13 @@ type Gateway struct {
 	capTicket uint64
 	// capStopped, guarded by capMu, is set once the stop has refused the
 	// line (refuseParkedAtStop); no turn parks after it.
-	capStopped      bool
-	capAdmitted     map[uint64][]InboundMessage
+	capStopped  bool
+	capAdmitted map[uint64][]InboundMessage
+	// capEndedRetries, guarded by capMu, holds the tries in flight (by id)
+	// of console waiters the line let go of and ended the turns of (a stop
+	// in line, the gateway's stop), so the try's own return doesn't end the
+	// same turn again (capLineEndsRetry). The try's turn removes its id.
+	capEndedRetries map[uint64]bool
 	capKick         chan struct{}
 	capWaitOverride atomic.Int64
 	capPollOverride atomic.Int64
@@ -1679,9 +1684,19 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	// rather than as a guess about timing.
 	defer g.observeTurnFinished(msg.Conversation)
 	// The head of the session-cap line trying again: however this turn
-	// ends, the line must not stall behind it (capRetryDone).
+	// ends, the line must not stall behind it (capRetryDone). A console
+	// turn leaves the line before its end is posted (below), so the queued
+	// notice's last edit comes before the end frame; its follow-ups are
+	// replayed here either way, with the session lock released.
+	retryLeft := false
 	if msg.capRetry != 0 {
-		defer g.capRetryDone(msg)
+		defer func() {
+			g.forgetCapEndedRetry(msg.capRetry)
+			if !retryLeft {
+				g.capRetryLeave(msg)
+			}
+			g.replayFollowUps(msg)
+		}()
 	}
 
 	if g.droppedAtStop(msg) {
@@ -1753,7 +1768,17 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	}
 	ctx, cancel := context.WithTimeout(g.runCtx, g.turnBudget)
 	defer cancel()
-	g.routeTurn(withOptionClickVerdict(ctx, verdict), msg, backend, principal)
+	if backend != consoleBackend {
+		g.routeTurn(withOptionClickVerdict(ctx, verdict), msg, backend, principal)
+		return
+	}
+	turn := &consoleTurnEnd{messageID: msg.MessageID, replySubject: msg.ConsoleReplySubject}
+	g.routeTurn(withConsoleTurnEnd(withOptionClickVerdict(ctx, verdict), turn), msg, backend, principal)
+	if msg.capRetry != 0 {
+		g.capRetryLeave(msg)
+		retryLeft = true
+	}
+	g.endConsoleTurn(msg, turn)
 }
 
 // droppedAtStop drops a turn the gateway took but hasn't started once it is
@@ -1983,6 +2008,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	if id, confirm, ok := parseProposalAnswer(msg.Text); ok && msg.Intent == "" {
 		presser := TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}
 		g.answerProposal(ctx, msg.Conversation, presser, msg, backend, id, confirm)
+		markConsoleTurnAnswered(ctx)
 		return
 	}
 	rec, err := g.reg.Get(ctx, msg.Conversation)
@@ -2015,10 +2041,12 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	if backend == consoleBackend {
 		hadOwner := rec.Owner != nil
 		if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {
+			markConsoleTurnRefused(ctx)
 			g.postConsoleRefusal(msg, notice)
 			return
 		}
 		g.takeConsoleReply(rec, msg, !hadOwner && rec.Owner != nil)
+		markConsoleTurnAdmitted(ctx)
 	}
 	rec.LastActivity = time.Now().UTC()
 	rec.LastUserMessage = rec.LastActivity
@@ -2207,7 +2235,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	unreportedClick := !dropPress && !heldClick && !g.leftCapLine(rec.Key, msg) && g.unreportedOptionClick(rec, msg)
 	refusedClick := !dropPress && !heldClick && !unreportedClick && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
 		((active != nil && !active.Detached) || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
-	parked := !dropPress && !heldClick && !unreportedClick && !refusedClick && g.routeParked(rec, msg, backend, stopping)
+	parked := !dropPress && !heldClick && !unreportedClick && !refusedClick && g.routeParked(rec, msg, backend, stopping, consoleTurnEndFrom(ctx))
 	switch {
 	case dropPress:
 		g.log.Info("dropping a press on a gateway prompt it can't answer", "conversation", msg.Conversation, "backend", backend)
@@ -5111,6 +5139,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		ref.SubmissionKey = ts.SubmissionKey
 	}
 	rec.Tasks = append(rec.Tasks, ref)
+	if turn := consoleTurnEndFrom(ctx); turn != nil && ref.rootID() == taskID {
+		turn.started = true
+	}
 	if ts.LinkParent {
 		for i := range rec.Tasks {
 			if rec.Tasks[i].ID == ts.ParentTaskID {
@@ -5734,7 +5765,7 @@ func randHex(n int) string {
 // ConsoleRefusalPoster posts a refused console frame's notice to .out and to
 // that frame's own reply subject alone (ConsoleAdapter.PostRefusal).
 type ConsoleRefusalPoster interface {
-	PostRefusal(conversation, text, replySubject string) (string, error)
+	PostRefusal(conversation, text, replySubject, inReplyTo string) (string, error)
 }
 
 // ConsoleReplySink takes the reply subject an admitted console turn named
@@ -5779,7 +5810,7 @@ func (g *Gateway) takeConsoleReply(rec *SessionRecord, msg InboundMessage, claim
 // (ConsoleRefusalPoster). Any other backend takes a plain notice.
 func (g *Gateway) postConsoleRefusal(msg InboundMessage, notice string) {
 	if p, ok := g.adapter.(ConsoleRefusalPoster); ok && isConsoleConversation(msg.Conversation) {
-		_, _ = p.PostRefusal(msg.Conversation, notice, msg.ConsoleReplySubject)
+		_, _ = p.PostRefusal(msg.Conversation, notice, msg.ConsoleReplySubject, msg.MessageID)
 		return
 	}
 	g.post(msg.Conversation, notice)
@@ -5822,4 +5853,137 @@ func (g *Gateway) consoleOwnerCheck(rec *SessionRecord, msg InboundMessage) (str
 		rec.Owner = &owner
 	}
 	return "", true
+}
+
+// consoleTurnEnd is what routeTurn did with one console frame, read as it
+// returns (endConsoleTurn): whether the frame started a chain, whose
+// terminal frame names it, or was refused, whose notice names it.
+type consoleTurnEnd struct {
+	// messageID and replySubject are the frame's, for a turn ended later
+	// than routeTurn's return (a card stop's answer, endCardStop).
+	messageID, replySubject string
+	// admitted is set once the conversation's owner check admits the
+	// frame: only an admitted frame's turn is ended, so a frame that never
+	// reached the check can't end anyone else's turn. A session-cap retry
+	// is the frame the check admitted before it was parked, and is ended
+	// even if its retry returns before the check, unless the check refuses
+	// it this time (refused), whose notice names it.
+	admitted bool
+	refused  bool
+	// started: the frame started a chain, whose terminal frame names it.
+	started bool
+	// parked: the session cap's line holds the frame, as its waiting turn
+	// or a waiter's follow-up; it is ended where it leaves the line
+	// (endHeldConsoleTurns) or handled again.
+	parked bool
+	// deferred: the frame's answer comes later, and so does its end (a card
+	// stop's control, endCardStop).
+	deferred bool
+	// answered: the frame was a proposal's Confirm or Cancel, answered
+	// before the owner check (answerProposal). Its turn is ended on its own
+	// reply subject alone: unchecked, its id may be anyone's, the owner's
+	// included, so naming it on .out would let any token holder end the
+	// owner's turn there.
+	answered bool
+}
+
+type consoleTurnEndKey struct{}
+
+func withConsoleTurnEnd(ctx context.Context, turn *consoleTurnEnd) context.Context {
+	return context.WithValue(ctx, consoleTurnEndKey{}, turn)
+}
+
+func consoleTurnEndFrom(ctx context.Context) *consoleTurnEnd {
+	turn, _ := ctx.Value(consoleTurnEndKey{}).(*consoleTurnEnd)
+	return turn
+}
+
+// markConsoleTurnAdmitted records that the conversation's owner check
+// admitted the console frame.
+func markConsoleTurnAdmitted(ctx context.Context) {
+	if turn := consoleTurnEndFrom(ctx); turn != nil {
+		turn.admitted = true
+	}
+}
+
+// markConsoleTurnAnswered records that routeTurn answered the console frame
+// as a proposal's Confirm or Cancel, ahead of the owner check.
+func markConsoleTurnAnswered(ctx context.Context) {
+	if turn := consoleTurnEndFrom(ctx); turn != nil {
+		turn.answered = true
+	}
+}
+
+// markConsoleTurnRefused records that the owner check refused the frame.
+func markConsoleTurnRefused(ctx context.Context) {
+	if turn := consoleTurnEndFrom(ctx); turn != nil {
+		turn.refused = true
+	}
+}
+
+// markConsoleTurnParked records that the session cap's line holds the
+// console frame.
+func markConsoleTurnParked(ctx context.Context) {
+	if turn := consoleTurnEndFrom(ctx); turn != nil {
+		turn.parked = true
+	}
+}
+
+// ConsoleTurnEnder ends a console frame's turn that got no frame of its own
+// to end on (ConsoleAdapter.PostTurnEnd, #9982).
+type ConsoleTurnEnder interface {
+	PostTurnEnd(conversation, inReplyTo, replySubject string, onOut bool) error
+}
+
+// endConsoleTurn tells a console client its frame's turn is over when
+// routeTurn handled the frame without a chain or a refusal to say so: a
+// stop, a status ask, a command, a steer into the running task, a notice. The
+// frame (kind notice, naming the frame) follows the branch's own notices on
+// the same connection, so a client sees them first. It goes to .out and to
+// the frame's own reply subject, which an admitted turn's notices went to,
+// never to another turn's. Only a frame the owner check admitted is ended.
+// A frame that started a chain ends on its terminal frame; one the session
+// cap's line holds is ended where it leaves the line, or handled again; a
+// card stop's is ended with its answer. A session-cap retry whose waiter
+// the line itself let go, or will at the gateway's stop, is ended there
+// (capLineEndsRetry). A proposal's answer, which no owner check admits, is
+// ended on its own reply subject alone.
+func (g *Gateway) endConsoleTurn(msg InboundMessage, turn *consoleTurnEnd) {
+	if turn.started || turn.parked || turn.deferred {
+		return
+	}
+	if turn.answered {
+		g.postConsoleTurnEnd(msg.Conversation, msg.MessageID, msg.ConsoleReplySubject, false)
+		return
+	}
+	admitted := turn.admitted || (msg.capRetry != 0 && !turn.refused)
+	if !admitted || (msg.capRetry != 0 && g.capLineEndsRetry(msg)) {
+		return
+	}
+	g.postConsoleTurnEnd(msg.Conversation, msg.MessageID, msg.ConsoleReplySubject, true)
+}
+
+// endHeldConsoleTurns ends the turns of console frames the session cap's
+// line held and let go without handling them (a stop, the wait bound, the
+// gateway stopping), after the notice that says so. Each was admitted
+// before it was held.
+func (g *Gateway) endHeldConsoleTurns(msgs ...InboundMessage) {
+	for _, m := range msgs {
+		if isConsoleConversation(m.Conversation) {
+			g.postConsoleTurnEnd(m.Conversation, m.MessageID, m.ConsoleReplySubject, true)
+		}
+	}
+}
+
+func (g *Gateway) postConsoleTurnEnd(conversation, messageID, replySubject string, onOut bool) {
+	if messageID == "" {
+		return
+	}
+	e, ok := g.adapter.(ConsoleTurnEnder)
+	if !ok {
+		return
+	}
+	if err := e.PostTurnEnd(conversation, messageID, replySubject, onOut); err != nil {
+		g.log.Warn("console turn end not published", "conversation", conversation, "messageId", messageID, "err", err)
+	}
 }
