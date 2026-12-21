@@ -3500,7 +3500,8 @@ def _entry_problem(entry: object, claimed: str, project: str, location: str) -> 
         if key in entry and not isinstance(entry[key], bool):
             return f"the record's entry has a {key} that is not true or false"
     outcome = entry.get("outcome")
-    if outcome not in RECORD_OUTCOMES:
+    # A list or object isn't hashable, and "in" a set would raise.
+    if not (isinstance(outcome, str) and outcome in RECORD_OUTCOMES):
         return "the record's entry has an outcome the collector doesn't give"
     if outcome != OUTCOME_COLLECTED:
         if set(entry) - RECORD_NOT_COLLECTED_ENTRY_KEYS or not isinstance(entry.get("error"), str):
@@ -3512,7 +3513,7 @@ def _entry_problem(entry: object, claimed: str, project: str, location: str) -> 
     if not _dicts(candidates) or not _dicts(commands):
         return "the record's entry has candidates or commands that are not lists of objects"
     for c in candidates:
-        if c.get("check") not in IMPACT or set(c) - RECORD_CANDIDATE_KEYS:
+        if not (isinstance(c.get("check"), str) and c["check"] in IMPACT) or set(c) - RECORD_CANDIDATE_KEYS:
             return "the record's entry has a candidate for no check of this audit"
         if not all(isinstance(c.get(k), str) for k in ("namespace", "object", "severity", "excerpt")):
             return "the record's entry has a candidate whose fields are not text"

@@ -4855,6 +4855,34 @@ class ClusterRecordShapeTest(unittest.TestCase):
         self.assertIsNone(parsed)
         return why
 
+    def test_an_unhashable_outcome_or_check_is_refused_not_raised(self):
+        """A resealed record can carry a list or object where the collector
+        writes a string; a membership test on it would raise, and one bad
+        record must cost only its own cluster."""
+        cases = []
+        for value in ([], {}, [["x"]]):
+            body = json.loads(json.dumps(self.body))
+            body["entry"]["outcome"] = value
+            cases.append(("outcome", value, body))
+            body = json.loads(json.dumps(self.body))
+            body["entry"]["candidates"] = [dict(body["entry"]["candidates"][0], check=value)] if body["entry"].get("candidates") else [{"check": value}]
+            cases.append(("check", value, body))
+        for field, value, body in cases:
+            with self.subTest(field=field, value=value):
+                parsed, _, why = pr.parse_record(resealed_text(body))
+                self.assertIsNone(parsed)
+                self.assertTrue(why)
+
+    def test_one_unhashable_record_costs_only_its_cluster(self):
+        body = json.loads(json.dumps(self.body))
+        body["entry"]["outcome"] = []
+        # It used to raise TypeError out of merge_records; now the merge prints
+        # its manifest with that cluster gate-failed for its bad record.
+        merged = pr.merge_records([(self.TARGET, f"Done.\n{pr.CLUSTER_RECORD_PREFIX}{resealed_text(body)}\n")])
+        row = by_target(merged)[self.TARGET]
+        self.assertEqual(row["outcome"], pr.OUTCOME_GATE_FAILED)
+        self.assertIn("outcome", row["error"])
+
     def test_a_forged_topic_shape_is_refused(self):
         """3.10's note names the one topic the rest of the fleet publishes to,
         so one record's topic reaches other clusters' rows: it must be a
