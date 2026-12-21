@@ -371,6 +371,37 @@ func TestALaterRunNowDoesNotTakeOverTheFirstBootRecord(t *testing.T) {
 	}
 }
 
+// The schedule pass that settles the first-boot run can start a person's run-now in the same
+// pass, so LastTaskID names t2 before the PlatformAgent pass reads it: t1's end is read from
+// the recent runs, and t2's own outcome is never lent to it.
+func TestAFirstBootRunSettledInTheSamePassAsALaterRunNowStillEnds(t *testing.T) {
+	now := onboardingTestNow
+	ended := metav1.NewTime(now.Add(10 * time.Minute))
+	running := &agentv1alpha1.PlatformAgentOnboardingStatus{Phase: onboardingPhaseRunning, RequestedAt: metav1.NewTime(now), TaskID: "t1"}
+	for name, tc := range map[string]struct {
+		t1         agentv1alpha1.AgentScheduleRun
+		wantPhase  string
+		wantReason string
+	}{
+		"t1 succeeded": {agentv1alpha1.AgentScheduleRun{TaskID: "t1", Outcome: agentv1alpha1.AgentScheduleOutcomeSucceeded, CompletionTime: &ended}, onboardingPhaseSucceeded, ""},
+		"t1 failed":    {agentv1alpha1.AgentScheduleRun{TaskID: "t1", Outcome: agentv1alpha1.AgentScheduleOutcomeFailed, Reason: "worker_lost", CompletionTime: &ended}, onboardingPhaseFailed, "worker_lost"},
+		"t1 not ended": {agentv1alpha1.AgentScheduleRun{TaskID: "t1"}, onboardingPhaseRunning, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := onboardingStatusFor(running, onboardingSchedule("by-hand", agentv1alpha1.AgentScheduleStatus{
+				LastHandledRunNow: "by-hand", ActiveTaskID: "t2", LastTaskID: "t2",
+				RecentRuns: []agentv1alpha1.AgentScheduleRun{{TaskID: "t2"}, tc.t1},
+			}), now)
+			if got.Phase != tc.wantPhase || got.Reason != tc.wantReason || got.TaskID != "t1" {
+				t.Fatalf("got %+v, want phase %q reason %q on t1", got, tc.wantPhase, tc.wantReason)
+			}
+			if tc.wantPhase != onboardingPhaseRunning && (got.CompletedAt == nil || !got.CompletedAt.Equal(&ended)) {
+				t.Fatalf("CompletedAt = %v, want t1's completion %v", got.CompletedAt, ended)
+			}
+		})
+	}
+}
+
 // A refused read of the onboarding schedule leaves status.onboarding as it is and doesn't fail
 // the pass: the BuiltinSchedules condition shows a refused read.
 func TestARefusedOnboardingScheduleReadLeavesTheStatus(t *testing.T) {

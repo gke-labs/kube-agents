@@ -257,24 +257,39 @@ func onboardingStatusFor(have *agentv1alpha1.PlatformAgentOnboardingStatus, sche
 }
 
 // onboardingStatusOfTask is have, which names its task, after reading st: Running while that
-// task is the schedule's active one, ended once it is the schedule's last, else unchanged.
+// task is the schedule's active one, ended once it is the schedule's last or a settled entry in
+// its recent runs, else unchanged. The recent runs hold its end after a person's run-now starts
+// another run in the same schedule pass that settled it, when LastTaskID has already moved on.
 func onboardingStatusOfTask(have *agentv1alpha1.PlatformAgentOnboardingStatus, st agentv1alpha1.AgentScheduleStatus) *agentv1alpha1.PlatformAgentOnboardingStatus {
 	out := have.DeepCopy()
 	switch {
 	case st.ActiveTaskID == out.TaskID:
 		out.Phase = onboardingPhaseRunning
 	case st.LastTaskID == out.TaskID && st.LastOutcome != "" && st.LastCompletionTime != nil:
-		out.CompletedAt = st.LastCompletionTime.DeepCopy()
-		if st.LastOutcome == agentv1alpha1.AgentScheduleOutcomeSucceeded {
-			out.Phase = onboardingPhaseSucceeded
-		} else {
-			out.Phase, out.Reason = onboardingPhaseFailed, st.LastOutcome
-			if st.LastReason != "" {
-				out.Reason = st.LastReason
+		settleOnboardingStatus(out, st.LastOutcome, st.LastReason, st.LastCompletionTime)
+	default:
+		for _, run := range st.RecentRuns {
+			if run.TaskID == out.TaskID && run.Outcome != "" && run.CompletionTime != nil {
+				settleOnboardingStatus(out, run.Outcome, run.Reason, run.CompletionTime)
+				break
 			}
 		}
 	}
 	return out
+}
+
+// settleOnboardingStatus ends out with its run's outcome: Succeeded, or Failed with the run's
+// reason, falling back to its outcome.
+func settleOnboardingStatus(out *agentv1alpha1.PlatformAgentOnboardingStatus, outcome, reason string, completed *metav1.Time) {
+	out.CompletedAt = completed.DeepCopy()
+	if outcome == agentv1alpha1.AgentScheduleOutcomeSucceeded {
+		out.Phase = onboardingPhaseSucceeded
+		return
+	}
+	out.Phase, out.Reason = onboardingPhaseFailed, outcome
+	if reason != "" {
+		out.Reason = reason
+	}
 }
 
 // onboardingStatusCurrent reports whether status.onboarding needs no write: want is nil, the
