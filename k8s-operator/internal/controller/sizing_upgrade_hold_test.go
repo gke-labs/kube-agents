@@ -208,6 +208,71 @@ func TestAFailedClusterTypeReadEndsTheSizingPassAndKeepsTheHold(t *testing.T) {
 	}
 }
 
+// A step down while the upgrade is held renders the gateway and the shell at
+// the Standard rows, so a LimitRange is read for those rows. Here a Pod
+// ceiling admits the gateway pod with the held sidecar and not with the
+// medium Autopilot sidecar: the step down goes ahead and the hold stays.
+func TestAStepDownWhileHeldReadsALimitRangeAtTheHeldRows(t *testing.T) {
+	t.Parallel()
+	t0 := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	now := t0
+	agent := sizingAgent(sizingProfileAuto, sizingProfileFleet, ptr.To[int64](3), nil)
+	agent.Status.Sizing = &agentv1alpha1.SizingStatus{
+		ActiveTier:         sizingProfileFleet,
+		DesiredTier:        sizingProfileFleet,
+		Trigger:            sizingTriggerUtilization,
+		LastTransitionTime: ptr.To(metav1.NewTime(t0)),
+	}
+	proxy := sizedWorkloadsOn(agent, sizingTierFleet, true)[0]
+	standard := sizedWorkloadsOn(agent, sizingTierFleet, false)
+	gateway := standard[1].(*appsv1.Deployment)
+	agentMemory := corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("6656Mi")}
+	gateway.Spec.Template.Spec.Containers[0].Resources = corev1.ResourceRequirements{Requests: agentMemory, Limits: agentMemory.DeepCopy()}
+	// Limits follow requests, as on Autopilot without Pod bursting.
+	objs := autopilotClamped([]client.Object{proxy, gateway, standard[2]})
+	// 6656Mi and the held 384Mi sidecar fit under 8Gi; 6656Mi and the medium
+	// Autopilot sidecar's 2Gi do not.
+	ceiling := &corev1.LimitRange{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod-ceiling", Namespace: "kubeagents-system"},
+		Spec: corev1.LimitRangeSpec{Limits: []corev1.LimitRangeItem{{
+			Type: corev1.LimitTypePod,
+			Max:  corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")},
+		}}},
+	}
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(append([]client.Object{agent, ceiling}, objs...)...).
+		WithStatusSubresource(agent).Build()
+	r := &PlatformAgentReconciler{
+		Client:            cl,
+		APIReader:         cl,
+		Scheme:            scheme,
+		Recorder:          record.NewFakeRecorder(32),
+		autopilot:         true,
+		autopilotResolved: true,
+		nowFn:             func() time.Time { return now },
+		UtilizationReader: func(context.Context, *agentv1alpha1.PlatformAgent) (SizingUtilizationSample, error) {
+			return idleSample(now), nil
+		},
+	}
+	if err := r.resolveSizingTier(context.Background(), agent); err != nil {
+		t.Fatalf("first pass: %v", err)
+	}
+	if !r.isSizingUpgradeHeld(agent) {
+		t.Fatalf("isSizingUpgradeHeld = false after the first pass, want the ceiling to hold the upgrade at fleet")
+	}
+	now = t0.Add(sizingTransitionCooldown)
+	if err := r.resolveSizingTier(context.Background(), agent); err != nil {
+		t.Fatalf("second pass: %v", err)
+	}
+	if got := agent.Status.EffectiveSizingTier; got != sizingProfileMedium {
+		t.Errorf("EffectiveSizingTier = %q, want %q: the held rows fit under the ceiling", got, sizingProfileMedium)
+	}
+	if !r.isSizingUpgradeHeld(agent) {
+		t.Errorf("isSizingUpgradeHeld = false after the step down, want true: the medium Autopilot sidecar does not fit")
+	}
+}
+
 // Two steps that the namespace admits apart need the room of each: a
 // reduction in one does not pay for the other's increase.
 func TestSizingStepSumLeavesAReductionOut(t *testing.T) {

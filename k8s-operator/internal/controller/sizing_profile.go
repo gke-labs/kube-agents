@@ -136,7 +136,8 @@ const (
 	// holds its two emptyDir caps and is the most Autopilot admits per pod
 	// with headroom. The sidecar's memory limit goes to 8Gi and the shell's
 	// to 4Gi, for the fan-out of a fleet sweep; every other figure keeps the
-	// small row's.
+	// small row's, except their requests on GKE Autopilot (the Autopilot
+	// constants above).
 	credentialProxyFleetCPURequest            = "4"
 	credentialProxyFleetMemoryRequest         = "8Gi"
 	credentialProxyFleetCPULimit              = "8"
@@ -2576,7 +2577,7 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 							}
 						} else {
 							// Step-down: ensure Limits and credential-proxy surge fit quota/LimitRange before rolling.
-							if crossed := sizingLimitRangeBound(agent, autopilot, clamped, ranges, templates, desired); crossed != nil {
+							if crossed := sizingLimitRangeBoundFor(sizingStepDownContainers(agent, autopilot, held, desired), clamped, ranges, templates); crossed != nil {
 								bound = crossed
 							} else if shortfall := sizingQuotaShortfall(agent, autopilot, clamped, canSurge, quotas, classes, running, desired); shortfall != nil {
 								short = shortfall
@@ -2729,6 +2730,24 @@ func (r *PlatformAgentReconciler) checkSameTierAutopilotUpgrade(
 			tier, upShort.quota, upShort.key)}
 	}
 	return nil
+}
+
+// sizingStepDownContainers is the three sized containers as a step down to
+// tier renders them. While the same-tier upgrade is held, the gateway sidecar
+// and the shell render at the Standard rows, and the same-tier check that
+// follows the step down decides whether they take the Autopilot rows.
+func sizingStepDownContainers(agent *agentv1alpha1.PlatformAgent, autopilot, held bool, tier sizingTier) []sizedRender {
+	containers := renderedSizedContainersAt(agent, autopilot, tier)
+	if !held {
+		return containers
+	}
+	standard := renderedSizedContainersAt(agent, false, tier)
+	for i := range containers {
+		if containers[i].container != credentialProxyContainerName {
+			containers[i] = standard[i]
+		}
+	}
+	return containers
 }
 
 // sizingSameTierAutopilotUpgradeTargets is the two containers the same-tier
