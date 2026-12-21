@@ -3957,6 +3957,8 @@ class PlainStatusAndDryRunTests(unittest.TestCase):
             "An admin needs to fix this before it can run; the details are in the agent's log.",
         )
         self.assertEqual(code2, 0)
+        # A suppressed repeat says nothing (the roster's job; a script task
+        # says the marker instead, SilenceMarkerTests).
         self.assertEqual(buf2.getvalue(), "")
         self.assertIn("leeway watch: writing the ledger or the report failed: cannot write ledger: disk full", self.log_text())
 
@@ -4259,6 +4261,156 @@ class PlainStatusAndDryRunTests(unittest.TestCase):
                 "The topology skew check read every project cleanly again.",
             ],
         )
+
+
+class ScriptRunParameterTests(unittest.TestCase):
+    """A script run on the helpers profile (#5622) gets a cleared environment
+    and its schedule's parameters as KA_PARAM_<NAME>; the roster's run keeps
+    the container's environment."""
+
+    SETTINGS = (
+        ("REFRESH_DAYS", watch.refresh_days, "3", 3, "5", 5),
+        ("MIN_SEVERITY", watch.min_severity_rank, "critical", watch.SEVERITY_RANKS["critical"], "info", watch.SEVERITY_RANKS["info"]),
+        ("MIN_DRIFT", watch.min_drift, "0.5", 0.5, "0.25", 0.25),
+        ("MIN_MAX_DOMAIN_SHARE", watch.min_max_domain_share, "0.9", 0.9, "0.75", 0.75),
+        ("MIN_EXCESS_OVER_FLOOR", watch.min_excess_over_floor, "4", 4, "2", 2),
+    )
+
+    def setUp(self) -> None:
+        names = [f"{p}{n}" for n, *_ in self.SETTINGS for p in ("KA_PARAM_", "LEEWAY_WATCH_")]
+        names += ["KA_PARAM_MANAGEMENT_PROJECT", "GCP_PROJECT_ID"]
+        env = mock.patch.dict(os.environ, {})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in names:
+            os.environ.pop(name, None)
+
+    def test_each_setting_reads_its_parameter_before_the_container_variable(self) -> None:
+        for name, read, param, want_param, env, want_env in self.SETTINGS:
+            with self.subTest(setting=name):
+                with mock.patch.dict(os.environ, {f"LEEWAY_WATCH_{name}": env}):
+                    self.assertEqual(want_env, read())
+                    with mock.patch.dict(os.environ, {f"KA_PARAM_{name}": param}):
+                        self.assertEqual(want_param, read())
+
+    def test_a_parameter_out_of_range_falls_back_to_the_default_as_the_variable_does(self) -> None:
+        with mock.patch.dict(os.environ, {"KA_PARAM_REFRESH_DAYS": "-1", "KA_PARAM_MIN_DRIFT": "nan"}):
+            self.assertEqual(watch.REFRESH_DAYS_DEFAULT, watch.refresh_days())
+            self.assertEqual(watch.MIN_DRIFT_DEFAULT, watch.min_drift())
+
+    def test_every_parameter_name_fits_a_script_parameter(self) -> None:
+        # a2a/worker-adapter/script.go: upper case, at most 32 characters after KA_PARAM_.
+        for name, *_ in self.SETTINGS:
+            self.assertRegex(name, r"^[A-Z][A-Z0-9_]{0,31}$")
+
+    def test_the_management_project_reads_its_parameter_first(self) -> None:
+        self.assertEqual("", watch.management_project())
+        with mock.patch.dict(os.environ, {"GCP_PROJECT_ID": "env-proj"}):
+            self.assertEqual("env-proj", watch.management_project())
+            with mock.patch.dict(os.environ, {"KA_PARAM_MANAGEMENT_PROJECT": "param-proj"}):
+                self.assertEqual("param-proj", watch.management_project())
+
+    def test_a_bare_project_parameter_is_not_read(self) -> None:
+        # Admission refuses a lone `project` (a2a/dispatch/admission.go).
+        with mock.patch.dict(os.environ, {"KA_PARAM_PROJECT": "bare-proj"}):
+            self.assertEqual("", watch.management_project())
+
+    def test_a_project_that_would_read_as_a_flag_is_refused_naming_the_variable(self) -> None:
+        for name, value in (("KA_PARAM_MANAGEMENT_PROJECT", "--impersonate-service-account=x"), ("GCP_PROJECT_ID", "a b")):
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: value}):
+                with self.assertRaises(watch.NoProject) as caught:
+                    watch.management_project()
+                self.assertIn(name, str(caught.exception))
+                self.assertNotIn(value, str(caught.exception))
+
+    def test_the_sweep_uses_the_parameter_project_with_no_scope_and_no_profiles(self) -> None:
+        with mock.patch.dict(os.environ, {"KA_PARAM_MANAGEMENT_PROJECT": "param-proj"}), mock.patch.object(
+            watch, "roster_projects", return_value=set()
+        ), mock.patch.object(watch.sandbox_exec, "run", side_effect=AssertionError("no gcloud config read")):
+            self.assertEqual(["param-proj"], watch.projects(scope=None))
+
+
+class SilenceMarkerTests(unittest.TestCase):
+    """Run as a script task, only the exact marker is silent: an empty result
+    is posted (a2a/gateway/scheduled_reports.go). The roster's job is unchanged."""
+
+    def run_main(self, side_effect, env=None, argv=None) -> tuple[str, str, list]:
+        calls: list = []
+
+        def tick(dry_run):
+            calls.append(dry_run)
+            if isinstance(side_effect, BaseException):
+                raise side_effect
+            return side_effect(dry_run)
+
+        environ = {"CREDENTIAL_PROXY_TASK_TOKEN_FILE": "/run/token"} if env is None else env
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, environ, clear=False), mock.patch.object(
+            watch, "tick", side_effect=tick
+        ), redirect_stdout(out), redirect_stderr(err):
+            for name in ("CREDENTIAL_PROXY_TASK_TOKEN_FILE", "KA_PARAM_DRY_RUN"):
+                if name not in environ:
+                    os.environ.pop(name, None)
+            self.assertEqual(0, watch.main(argv or []))
+        return out.getvalue(), err.getvalue(), calls
+
+    def test_a_quiet_tick_prints_exactly_the_marker(self) -> None:
+        out, _, calls = self.run_main(lambda dry_run: 0)
+        self.assertEqual("[SILENT]\n", out)
+        self.assertEqual([False], calls)
+
+    def test_a_tick_that_says_something_prints_it_and_no_marker(self) -> None:
+        def says(dry_run):
+            print("one")
+            print("two")
+            return 0
+
+        self.assertEqual("one\ntwo\n", self.run_main(says)[0])
+
+    def test_a_failed_tick_still_prints_its_failure_line(self) -> None:
+        with mock.patch.object(watch, "record_tick_failure", return_value=["it failed"]), mock.patch.object(
+            watch, "watch_home", return_value=Path("/nonexistent")
+        ):
+            self.assertEqual("it failed\n", self.run_main(RuntimeError("boom"))[0])
+
+    def test_the_rosters_quiet_tick_prints_nothing(self) -> None:
+        for token in (None, "", "  "):
+            env = {} if token is None else {"CREDENTIAL_PROXY_TASK_TOKEN_FILE": token}
+            with self.subTest(token=token):
+                out, err, calls = self.run_main(lambda dry_run: 0, env=env)
+                self.assertEqual(("", ""), (out, err))
+                self.assertEqual([False], calls)
+
+    def test_the_roster_ignores_the_dry_run_parameter(self) -> None:
+        out, _, calls = self.run_main(lambda dry_run: 0, env={"KA_PARAM_DRY_RUN": "true"})
+        self.assertEqual("", out)
+        self.assertEqual([False], calls)
+
+    def test_a_dry_run_parameter_posts_only_the_marker_and_previews_on_stderr(self) -> None:
+        def says(dry_run):
+            print("would page")
+            return 0
+
+        for value in ("1", "true", "on", "TRUE", "yes", "ture"):
+            with self.subTest(value=value):
+                out, err, calls = self.run_main(
+                    says, env={"CREDENTIAL_PROXY_TASK_TOKEN_FILE": "/run/token", "KA_PARAM_DRY_RUN": value}
+                )
+                self.assertEqual("[SILENT]\n", out)
+                self.assertEqual("would page\n", err)
+                self.assertEqual([True], calls)
+
+    def test_only_an_explicit_false_makes_a_script_run_live(self) -> None:
+        for value in ("", "0", "false", "No", " off "):
+            with self.subTest(value=value):
+                _, _, calls = self.run_main(
+                    lambda dry_run: 0, env={"CREDENTIAL_PROXY_TASK_TOKEN_FILE": "/run/token", "KA_PARAM_DRY_RUN": value}
+                )
+                self.assertEqual([False], calls)
+
+    def test_the_dry_run_flag_still_works_in_a_script_run(self) -> None:
+        _, _, calls = self.run_main(lambda dry_run: 0, argv=["--dry-run"])
+        self.assertEqual([True], calls)
 
 
 if __name__ == "__main__":
