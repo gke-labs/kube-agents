@@ -14,6 +14,8 @@ var (
 	_ TaskLocatorSink     = (*A2ADoor)(nil)
 	_ SubmissionObserver  = (*A2ADoor)(nil)
 
+	_ UserMemoryResetSink = (*InjectAdapter)(nil)
+
 	_ TaskObserver        = (*sideDoorAdapter)(nil)
 	_ DeliverableObserver = (*sideDoorAdapter)(nil)
 	_ CardStopObserver    = (*sideDoorAdapter)(nil)
@@ -40,4 +42,5 @@ var (
 	_ SenderAdmissionSink   = (*sideDoorAdapter)(nil)
 	_ FeedbackSink          = (*sideDoorAdapter)(nil)
 	_ ConversationTasksSink = (*sideDoorAdapter)(nil)
+	_ UserMemoryResetSink   = (*sideDoorAdapter)(nil)
 )

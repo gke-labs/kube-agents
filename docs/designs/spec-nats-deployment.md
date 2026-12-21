@@ -1248,12 +1248,17 @@ Layout:
   Core NATS.
 
 - **The session tool-call route.** A session pod's RPC calls to gateway-served tools
-  (`spec-a2a-payloads.md`, "Session tools"). Core NATS, outside `a2a.*` and `_INBOX`. The callout
-  grants each session pod in `APP` publish on `tools.session.ask.{pod}` and subscribe on
-  `tools.session.reply.{pod}.*`; `APP` exports `tools.session.ask.*` to `TRUSTED`, where only
-  `gateway` subscribes; `TRUSTED` (where only `gateway` publishes) exports `tools.session.reply.>`
-  to `APP`, where each session pod subscribes only to its own `tools.session.reply.{pod}.*`. No
-  other principal in `TRUSTED`, `APP`, or `CONSOLE` holds either subject.
+  (`spec-a2a-payloads.md`, "Session tools"; `a2a/lib/tool_rpc.go`,
+  `a2a/worker-adapter/remote_tools.go`, `a2a/gateway/session_tools.go`). Core NATS, outside
+  `a2a.*` and `_INBOX`. The callout grants each session pod in `APP` publish on
+  `tools.session.ask.{pod}` and subscribe on `tools.session.reply.{pod}.*`; `APP` exports
+  `tools.session.ask.*` to `TRUSTED`, where only `gateway` subscribes; `TRUSTED` (where only
+  `gateway` publishes) exports `tools.session.reply.>` to `APP`, where each session pod subscribes
+  only to its own `tools.session.reply.{pod}.*`. No other principal in `TRUSTED`, `APP`, or
+  `CONSOLE` holds either subject. The gateway projects authorized per-turn tools in `sessionTools`
+  (starting with the memory provider in `a2a/gateway/usermemory_tools.go`), reads `<pod>` from the
+  bus subject, verifies the active turn under the session lock, and derives scope server-side so
+  session pods never hold `KV_user-memory` or Hindsight credentials or supply user IDs.
 
 - **Bucket access is subject access.** KV and the Object Store ride internal subjects -
   `$KV.{bucket}.>`, `$O.{bucket}.C.>` / `$O.{bucket}.M.>`, plus the `$JS.API` surface for

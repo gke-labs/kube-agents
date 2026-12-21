@@ -13853,5 +13853,152 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
         self.assertNotIn("Tier", body)
 
 
+class A3HindsightUserMemoryIsolatesByUserTagAndGatesWrites(unittest.TestCase):
+    """Session-route conversational user memory isolation and gateway tool gates.
+
+    Hindsight has no per-caller authentication, so the gateway's HindsightStore,
+    session tool dispatcher, and memory provider carry the isolation boundary:
+    strict tag filtering plus client-side tag verification on every recall, list,
+    and delete; skipping recall and omitting memory tools on write-permit /
+    confirmed-change turns; blocking memory tools on untrusted turns, steers,
+    reused/rehydrated incarnations, and wakes; empty-PodName and smuggled-tool
+    refusal in session_tools.go; and read-only shared scope on session turns
+    (remember/forget/forget_all projected only under scope.Personal()).
+    """
+
+    _HINDSIGHT = "a2a/usermemory/hindsight.go"
+    _GATEWAY = "a2a/gateway/gateway.go"
+    _DELEGATION = "a2a/gateway/delegation.go"
+    _REGISTRY = "a2a/gateway/registry.go"
+    _REAP = "a2a/gateway/reap.go"
+    _SPAWN = "a2a/gateway/spawn.go"
+    _RECALL = "a2a/gateway/usermemory_recall.go"
+    _SESSION_TOOLS = "a2a/gateway/session_tools.go"
+    _MEMORY_TOOLS = "a2a/gateway/usermemory_tools.go"
+
+    def test_A3_hindsight_user_memory_isolates_by_user_tag_and_shared_scope(self) -> None:
+        hindsight = (h.REPO_ROOT / self._HINDSIGHT).read_text()
+        self.assertRegex(hindsight, r'(?m)^\thindsightTagsMatchAnyStrict\s+= "any_strict"$')
+
+        recall = h.go_function_body(hindsight, "Recall")
+        self.assertIn("tags = []string{scope.UserTag, SharedTag}", recall)
+        self.assertIn("tags = []string{SharedTag}", recall)
+        self.assertIn("Tags:      tags,", recall)
+        self.assertIn("TagsMatch: hindsightTagsMatchAnyStrict,", recall)
+        self.assertIn("n, ok := recallHitToNote(hit, scope)", recall)
+
+        hit_check = h.go_function_body(hindsight, "recallHitToNote")
+        self.assertIn("case strings.HasPrefix(t, UserTagPrefix):", hit_check)
+        self.assertIn("if !scope.Personal() || t != scope.UserTag {", hit_check)
+        self.assertIn("if hasPersonal == hasShared {\n\t\treturn Note{}, false", hit_check)
+        self.assertIn("noteScope := NoteScopeShared\n\tif hasPersonal {\n\t\tnoteScope = NoteScopePersonal", hit_check)
+
+        doc_match = h.go_function_body(hindsight, "docMatchesTarget")
+        self.assertIn('if userTag == "" || !slices.Contains(doc.Tags, userTag) {', doc_match)
+        self.assertIn("if t == SharedTag || (strings.HasPrefix(t, UserTagPrefix) && t != userTag) {", doc_match)
+        self.assertIn("if strings.HasPrefix(t, UserTagPrefix) {\n\t\t\t\treturn false", doc_match)
+        self.assertIn("if !docMatchesTarget(doc, target, userTag) {", h.go_function_body(hindsight, "docToNote"))
+
+        forget_scoped = h.go_function_body(hindsight, "ForgetScoped")
+        self.assertLess(
+            forget_scoped.index("docToNote(doc, resolved, scope.UserTag, docPrefix)"),
+            forget_scoped.index("DeleteDocumentInBank(ctx, s.bankID, docID)"),
+        )
+        forget_all = h.go_function_body(hindsight, "ForgetAll")
+        self.assertLess(
+            forget_all.index("if !docMatchesTarget(doc, NoteScopePersonal, scope.UserTag) {"),
+            forget_all.index("DeleteDocumentInBank(ctx, s.bankID, doc.ID)"),
+        )
+
+        # Gateway startTaskWith, steerTask, startWake, rehydration, and registry taint.
+        gateway = (h.REPO_ROOT / self._GATEWAY).read_text()
+        start = h.go_function_body(gateway, "startTaskWith")
+        self.assertIn(
+            "quotedAlert := ts.Quoted || ts.Shortcut || strings.Contains(ts.Text, shortcutAskRule)",
+            start,
+        )
+        self.assertIn(
+            "memoryWritesBlocked := pushedReportAttached || quotedAlert || (ownSession && incarnationMemoryWritesBlocked(rec))",
+            start,
+        )
+        self.assertIn("writePermitTurn := turnHasWritePermit(ts.ChangeRequested)", start)
+        self.assertIn("if ownHumanTurn && !writePermitTurn {\n\t\tif part, ok := g.userMemoryRecallPart(", start)
+        self.assertIn("ChangeRequested: ts.ChangeRequested,", start)
+        self.assertIn("MemoryWritesBlocked:   memoryWritesBlocked,", start)
+        self.assertLess(
+            start.index("if memoryWritesBlocked {\n\t\t\trec.markMemoryWritesBlocked()\n\t\t}"),
+            start.index("g.reg.Put(ctx, rec)"),
+        )
+
+        steer = h.go_function_body(gateway, "steerTask")
+        self.assertIn(
+            'steerUntrusted := msg.Quoted != "" || msg.Shortcut || strings.Contains(agentText(msg), shortcutAskRule)',
+            steer,
+        )
+        self.assertLess(steer.index("rec.Tasks[i].MemoryWritesBlocked = true"), steer.index("g.reg.Put(ctx, rec)"))
+        self.assertLess(
+            steer.index('if rec.BusSession != "" {\n\t\t\trec.markMemoryWritesBlocked()\n\t\t}'),
+            steer.index("g.reg.Put(ctx, rec)"),
+        )
+
+        start_wake = h.go_function_body((h.REPO_ROOT / self._DELEGATION).read_text(), "startWake")
+        self.assertLess(
+            start_wake.index("wakeMemoryBlocked := child.MemoryWritesBlocked || parent.MemoryWritesBlocked || steered.MemoryWritesBlocked"),
+            start_wake.index("if !g.reuseLivePod(ctx, rec) {"),
+        )
+        self.assertLess(
+            start_wake.index("if wakeMemoryBlocked {\n\t\trec.markMemoryWritesBlocked()\n\t}"),
+            start_wake.index("g.startTaskWith(ctx, rec, taskStart{"),
+        )
+
+        primer_full = h.go_function_body((h.REPO_ROOT / self._REAP).read_text(), "buildRehydrationPrimerFull")
+        self.assertIn("blocked = append(blocked, ref.MemoryWritesBlocked)", primer_full)
+        self.assertIn("memoryBlocked = memoryBlocked || blocked[i]", primer_full)
+
+        ensure_pod = h.go_function_body((h.REPO_ROOT / self._SPAWN).read_text(), "ensureSessionPod")
+        self.assertIn("buildRehydrationPrimerFull(ctx, rec, taskID)", ensure_pod)
+        self.assertIn("if memoryBlocked {\n\t\trec.markMemoryWritesBlocked()\n\t}", ensure_pod)
+
+        incarnation = h.go_function_body((h.REPO_ROOT / self._REGISTRY).read_text(), "incarnationMemoryWritesBlocked")
+        self.assertIn("if rec.MemoryWritesBlockedFor == rec.BusSession {", incarnation)
+        self.assertIn('if rec.PodName == "" {', incarnation)
+        self.assertIn("if ref.Requester != nil && ref.MemoryWritesBlocked {", incarnation)
+
+        recall_go = (h.REPO_ROOT / self._RECALL).read_text()
+        self.assertIn("return changeRequested", h.go_function_body(recall_go, "turnHasWritePermit"))
+        self.assertIn("turnHasWritePermit(ts.ChangeRequested)", h.go_function_body(recall_go, "userMemoryRecallPart"))
+
+        # Generic session tool dispatcher refuses empty PodName and any tool not in provider.Tools.
+        session_tools = (h.REPO_ROOT / self._SESSION_TOOLS).read_text()
+        active_task = h.go_function_body(session_tools, "isActiveSessionToolTask")
+        self.assertIn('rec != nil && pod != "" && rec.PodName == pod && ref.Addressee == pod &&', active_task)
+        authz = h.go_function_body(session_tools, "authorizeSessionTool")
+        self.assertLess(
+            authz.index("tool, found := g.resolveSessionTool(rec, ref, req.Tool)"),
+            authz.index("if !found {\n\t\treturn sessionTool{}, ref.CorrelationID, sessionToolErrDenied, nil\n\t}"),
+        )
+
+        # Memory provider derives scope server-side, refuses write-permit/tainted turns,
+        # gates remember/forget/forget_all on scope.Personal(), and keeps shared read-only.
+        mem_tools = (h.REPO_ROOT / self._MEMORY_TOOLS).read_text()
+        tools = h.go_function_body(mem_tools, "Tools")
+        self.assertIn(
+            "if turnHasWritePermit(ref.ChangeRequested) || ref.MemoryWritesBlocked || incarnationMemoryWritesBlocked(rec) {\n\t\treturn nil\n\t}",
+            tools,
+        )
+        self.assertIn("AuthorityFromAttribution(ref.Attribution)", tools)
+        self.assertIn("scope := usermemory.Classify(g.userMemoryTurnFromTaskRef(rec, ref, auth))", tools)
+        self.assertLess(tools.index("if scope.Personal() {"), tools.index("p.rememberTool("))
+        self.assertIn(
+            "if scope.State == usermemory.StateSharedSpace && scope.Shared() {\n\t\treturn []sessionTool{p.listTool(scope, ref.ID, ref.CorrelationID)}\n\t}",
+            tools,
+        )
+        list_tool = h.go_function_body(mem_tools, "listTool")
+        self.assertLess(
+            list_tool.index('case usermemory.NoteScopePersonal:\n\t\t\t\tif !scope.Personal() {\n\t\t\t\t\treturn "", errors.New(personalUnavailableText(scope))\n\t\t\t\t}'),
+            list_tool.index("ListScoped(ctx, scope, target)"),
+        )
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

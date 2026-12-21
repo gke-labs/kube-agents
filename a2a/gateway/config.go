@@ -313,6 +313,18 @@ const defaultCardStopTimeout = 75 * time.Second
 // has to wait for the turn it just cancelled.
 const cardStopTimeoutFloor = 30 * time.Second
 
+// Conversational memory configuration (usermemory_recall.go, usermemory_tools.go).
+// The operator renders A2A_MEMORY_MODE from spec.harness.memory.provider
+// ("off", "file", or "hindsight") and HINDSIGHT_API_URL on Hindsight installs.
+// Unset defaults to "off".
+const (
+	envMemoryMode       = "A2A_MEMORY_MODE"
+	envHindsightAPIURL  = "HINDSIGHT_API_URL"
+	MemoryModeOff       = "off"
+	MemoryModeFile      = "file"
+	MemoryModeHindsight = "hindsight"
+)
+
 // Config is the gateway's runtime configuration. The env contract matches
 // what the W6 operator renders onto the a2a-gateway Deployment; everything
 // else has playground defaults.
@@ -1081,6 +1093,16 @@ type Config struct {
 	// Empty serves none.
 	ProjectPlannerProfile string
 
+	// MemoryMode selects the gateway's conversational memory store
+	// (A2A_MEMORY_MODE): MemoryModeOff (default when unset), MemoryModeFile
+	// (the gateway-only NATS KV bucket lib.UserMemoryBucket), or
+	// MemoryModeHindsight (Hindsight REST API at HindsightAPIURL).
+	MemoryMode string
+	// HindsightAPIURL is the Hindsight REST endpoint (HINDSIGHT_API_URL),
+	// rendered by the operator on Hindsight-backed installs and used by
+	// MemoryModeHindsight for pre-turn recall and session memory tools.
+	HindsightAPIURL string
+
 	// ScheduleCheck arms the schedule check (A2A_SCHEDULE_CHECK, which the
 	// operator sets with the Role's AgentSchedules read): the trigger
 	// ingress holds each schedule submission to the AgentSchedule it names,
@@ -1278,6 +1300,17 @@ func FromEnv() (*Config, error) {
 		ScheduleCheck:          strings.EqualFold(strings.TrimSpace(os.Getenv("A2A_SCHEDULE_CHECK")), "true"),
 	}
 	cfg.ProjectPlannerProfile = strings.TrimSpace(os.Getenv("A2A_PROJECT_PLANNER_PROFILE"))
+	memoryMode := strings.ToLower(strings.TrimSpace(os.Getenv(envMemoryMode)))
+	if memoryMode == "" {
+		memoryMode = MemoryModeOff
+	}
+	switch memoryMode {
+	case MemoryModeOff, MemoryModeFile, MemoryModeHindsight:
+		cfg.MemoryMode = memoryMode
+	default:
+		return nil, fmt.Errorf("%s %q: want %q, %q, or %q", envMemoryMode, memoryMode, MemoryModeOff, MemoryModeFile, MemoryModeHindsight)
+	}
+	cfg.HindsightAPIURL = strings.TrimSpace(os.Getenv(envHindsightAPIURL))
 	cfg.GchatRelayURL = os.Getenv("A2A_GCHAT_RELAY_URL")
 	cfg.GchatTokenPath = envOr("A2A_GCHAT_TOKEN_PATH", defaultGchatTokenPath)
 	for _, u := range strings.Split(os.Getenv("A2A_GCHAT_ALLOWED_USERS"), ",") {

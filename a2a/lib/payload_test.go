@@ -1557,3 +1557,66 @@ func TestChildWaitRoundTripsAndSkipsWhatIsNotOne(t *testing.T) {
 		}
 	}
 }
+
+func TestUserMemoryPartAndExtract(t *testing.T) {
+	t.Parallel()
+	want := UserMemoryPayload{
+		State: UserMemoryStateAttributed,
+		Entries: []UserMemoryEntry{
+			{ID: "n-1", Scope: UserMemoryScopePersonal, Text: "Default cluster is prod-west", UpdatedAt: "2026-12-20T10:00:00Z"},
+			{ID: "n-2", Scope: UserMemoryScopeShared, Text: "Staging deploys pause Fridays"},
+		},
+	}
+	part, err := UserMemoryPart(want)
+	if err != nil {
+		t.Fatalf("UserMemoryPart: %v", err)
+	}
+	payload, err := json.Marshal(Message{Role: "user", Parts: []Part{{Kind: "text", Text: "hi"}, part}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, found, err := ExtractUserMemory(payload)
+	if err != nil || !found || got.State != want.State || len(got.Entries) != 2 || got.Entries[0].Text != want.Entries[0].Text {
+		t.Fatalf("ExtractUserMemory = (%+v, %v, %v)", got, found, err)
+	}
+
+	// Validation rejections on UserMemoryPart.
+	tooMany := make([]UserMemoryEntry, UserMemoryMaxEntries+1)
+	for i := range tooMany {
+		tooMany[i] = UserMemoryEntry{Scope: UserMemoryScopeShared, Text: "x"}
+	}
+	for _, tc := range []struct {
+		name string
+		p    UserMemoryPayload
+	}{
+		{"unknown state", UserMemoryPayload{State: "bogus"}},
+		{"entries on off", UserMemoryPayload{State: UserMemoryStateOff, Entries: []UserMemoryEntry{{Scope: UserMemoryScopeShared, Text: "a"}}}},
+		{"personal in shared-space", UserMemoryPayload{State: UserMemoryStateSharedSpace, Entries: []UserMemoryEntry{{Scope: UserMemoryScopePersonal, Text: "a"}}}},
+		{"too many entries", UserMemoryPayload{State: UserMemoryStateAttributed, Entries: tooMany}},
+		{"entry too large", UserMemoryPayload{State: UserMemoryStateAttributed, Entries: []UserMemoryEntry{{Scope: UserMemoryScopePersonal, Text: strings.Repeat("a", UserMemoryMaxEntryBytes+1)}}}},
+		{"bad id", UserMemoryPayload{State: UserMemoryStateAttributed, Entries: []UserMemoryEntry{{ID: "bad id", Scope: UserMemoryScopePersonal, Text: "a"}}}},
+		{"bad updatedAt", UserMemoryPayload{State: UserMemoryStateAttributed, Entries: []UserMemoryEntry{{Scope: UserMemoryScopePersonal, Text: "a", UpdatedAt: "not-rfc3339"}}}},
+	} {
+		if _, err := UserMemoryPart(tc.p); err == nil {
+			t.Errorf("%s: expected error", tc.name)
+		}
+	}
+
+	// Pre-decode 32 KiB raw size cap, extra wrapper keys, unknown fields, and duplicates.
+	oversized := Part{Kind: "data", Data: []byte(`{"userMemory":{"state":"attributed","pad":"` + strings.Repeat("a", UserMemoryMaxEncodedBytes+1) + `"}}`)}
+	extraWrap := Part{Kind: "data", Data: []byte(`{"userMemory":{"state":"attributed"},"extra":1}`)}
+	unknownField := Part{Kind: "data", Data: []byte(`{"userMemory":{"state":"attributed","bogus":1}}`)}
+	for _, tc := range []struct {
+		name  string
+		parts []Part
+	}{
+		{"raw >32KiB", []Part{oversized}},
+		{"extra wrapper key", []Part{extraWrap}},
+		{"unknown field", []Part{unknownField}},
+		{"duplicate part", []Part{part, part}},
+	} {
+		if _, found, err := UserMemoryOf(tc.parts); !found || err == nil {
+			t.Errorf("%s: UserMemoryOf = (found=%v, err=%v), want (true, error)", tc.name, found, err)
+		}
+	}
+}
