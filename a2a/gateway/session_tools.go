@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -24,6 +25,16 @@ const (
 	sessionToolAskRetry    = 10 * time.Second
 	sessionToolCallTimeout = 10 * time.Second
 	sessionToolMaxInFlight = 16
+	sessionToolMaxPerPod   = 4
+
+	sessionToolOutcomeOK           = "ok"
+	sessionToolOutcomeBadRequest   = "bad_request"
+	sessionToolOutcomeUnauthorized = "unauthorized"
+	sessionToolOutcomeDenied       = "denied"
+	sessionToolOutcomeUnavailable  = "unavailable"
+	sessionToolOutcomeTimeout      = "timeout"
+	sessionToolOutcomeFailed       = "failed"
+	sessionToolOutcomeTooLarge     = "response_too_large"
 
 	sessionToolErrBusy             = "too many session tool calls in flight"
 	sessionToolErrBadRequest       = "malformed session tool request"
@@ -42,9 +53,12 @@ const (
 var errSessionToolAskRefused = errors.New("the server refused the session tool ask subscription (permissions violation)")
 
 // sessionTool is one gateway-executed tool authorized for a single session turn.
+// Any non-read-only tool must name its PermitCheck; collectSessionTools fails
+// closed when ReadOnly is false and PermitCheck is blank.
 type sessionTool struct {
-	Decl lib.SessionToolDecl
-	Call func(ctx context.Context, args json.RawMessage) (string, error)
+	Decl        lib.SessionToolDecl
+	PermitCheck string
+	Call        func(ctx context.Context, args json.RawMessage) (string, error)
 }
 
 // sessionToolProvider returns the tools authorized for one session turn.
@@ -74,6 +88,9 @@ func (g *Gateway) collectSessionTools(rec *SessionRecord, ref TaskRef) ([]sessio
 			}
 			if t.Call == nil {
 				return nil, fmt.Errorf("session tool %q has nil handler", t.Decl.Name)
+			}
+			if !t.Decl.ReadOnly && strings.TrimSpace(t.PermitCheck) == "" {
+				return nil, fmt.Errorf("non-read-only session tool %q requires a PermitCheck", t.Decl.Name)
 			}
 			seen[t.Decl.Name] = struct{}{}
 			out = append(out, t)
@@ -143,6 +160,8 @@ func (g *Gateway) startSessionToolAsks(ctx context.Context) {
 		return
 	}
 	sem := make(chan struct{}, sessionToolMaxInFlight)
+	var podMu sync.Mutex
+	perPod := map[string]int{}
 	denied := make(chan struct{}, 1)
 	remove := g.client.OnAsyncError(func(err error) {
 		if isSessionToolAskRefusal(err) {
@@ -168,15 +187,32 @@ func (g *Gateway) startSessionToolAsks(ctx context.Context) {
 					g.log.Info("session tool ask dropped: invalid subject or reply namespace", "subject", m.Subject)
 					return
 				}
+				podMu.Lock()
+				if perPod[pod] >= sessionToolMaxPerPod {
+					podMu.Unlock()
+					g.log.Info("session tool ask refused: per-pod concurrency cap reached", "pod", pod)
+					g.replySessionTool(m, lib.SessionToolResponse{Error: sessionToolErrBusy})
+					return
+				}
 				select {
 				case sem <- struct{}{}:
+					perPod[pod]++
+					podMu.Unlock()
 				default:
+					podMu.Unlock()
 					g.log.Info("session tool ask refused: concurrency cap reached", "pod", pod)
 					g.replySessionTool(m, lib.SessionToolResponse{Error: sessionToolErrBusy})
 					return
 				}
 				go func() {
-					defer func() { <-sem }()
+					defer func() {
+						<-sem
+						podMu.Lock()
+						if perPod[pod]--; perPod[pod] <= 0 {
+							delete(perPod, pod)
+						}
+						podMu.Unlock()
+					}()
 					g.dispatchSessionToolAsk(ctx, pod, m)
 				}()
 			})
@@ -213,26 +249,37 @@ func (g *Gateway) dispatchSessionToolAsk(ctx context.Context, pod string, msg *n
 	if ctx.Err() != nil {
 		return
 	}
+	var taskID, correlationID, toolName, outcome string
+	defer func() {
+		if outcome != "" {
+			g.log.Info("session tool call", "pod", pod, lib.LogKeyTask, taskID, correlationAttr(correlationID), "tool", toolName, "outcome", outcome)
+		}
+	}()
 	req, err := lib.ParseSessionToolRequest(msg.Data)
 	if err != nil {
+		outcome = sessionToolOutcomeBadRequest
 		g.replySessionTool(msg, lib.SessionToolResponse{Error: sessionToolErrBadRequest})
 		return
 	}
+	taskID, toolName = req.TaskID, req.Tool
 	callCtx, cancel := context.WithTimeout(ctx, sessionToolCallTimeout)
 	defer cancel()
 
-	tool, errMsg, authErr := g.authorizeSessionTool(callCtx, pod, req)
+	tool, corrID, errMsg, authErr := g.authorizeSessionTool(callCtx, pod, req)
+	correlationID = corrID
 	if ctx.Err() != nil {
 		return
 	}
 	if authErr != nil {
-		g.log.Warn("session tool ask refused: session state unavailable", "pod", pod, "err", authErr)
+		g.log.Warn("session tool ask refused: session state unavailable", "pod", pod, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", authErr)
 	}
 	if callCtx.Err() != nil {
+		outcome = sessionToolOutcomeTimeout
 		g.replySessionTool(msg, lib.SessionToolResponse{Error: sessionToolErrTimeout})
 		return
 	}
 	if errMsg != "" {
+		outcome = sessionToolOutcomeForErr(errMsg)
 		g.replySessionTool(msg, lib.SessionToolResponse{Error: errMsg})
 		return
 	}
@@ -243,9 +290,11 @@ func (g *Gateway) dispatchSessionToolAsk(ctx context.Context, pod string, msg *n
 	}
 	if callErr != nil {
 		if callCtx.Err() != nil {
+			outcome = sessionToolOutcomeTimeout
 			g.replySessionTool(msg, lib.SessionToolResponse{Error: sessionToolErrTimeout})
 			return
 		}
+		outcome = sessionToolOutcomeFailed
 		errText := strings.TrimSpace(callErr.Error())
 		if errText == "" {
 			errText = sessionToolErrFailed
@@ -254,21 +303,34 @@ func (g *Gateway) dispatchSessionToolAsk(ctx context.Context, pod string, msg *n
 		return
 	}
 	if len(result) > lib.SessionToolResponseMaxBytes {
+		outcome = sessionToolOutcomeTooLarge
 		g.replySessionTool(msg, lib.SessionToolResponse{Error: sessionToolErrResponseTooLarge})
 		return
 	}
+	outcome = sessionToolOutcomeOK
 	g.replySessionTool(msg, lib.SessionToolResponse{Result: result})
+}
+
+func sessionToolOutcomeForErr(errMsg string) string {
+	switch errMsg {
+	case sessionToolErrUnavailable:
+		return sessionToolOutcomeUnavailable
+	case sessionToolErrDenied:
+		return sessionToolOutcomeDenied
+	default:
+		return sessionToolOutcomeUnauthorized
+	}
 }
 
 // authorizeSessionTool verifies (pod, taskId) ownership and resolves the tool
 // under lockSession, releasing the lock before returning.
-func (g *Gateway) authorizeSessionTool(ctx context.Context, pod string, req lib.SessionToolRequest) (sessionTool, string, error) {
+func (g *Gateway) authorizeSessionTool(ctx context.Context, pod string, req lib.SessionToolRequest) (sessionTool, string, string, error) {
 	key, err := g.lookupTaskSession(ctx, req.TaskID)
 	if err != nil {
-		return sessionTool{}, sessionToolErrUnavailable, fmt.Errorf("task index lookup: %w", err)
+		return sessionTool{}, "", sessionToolErrUnavailable, fmt.Errorf("task index lookup: %w", err)
 	}
 	if key == "" {
-		return sessionTool{}, sessionToolErrUnauthorized, nil
+		return sessionTool{}, "", sessionToolErrUnauthorized, nil
 	}
 	l := g.lockSession(key)
 	l.Lock()
@@ -280,20 +342,20 @@ func (g *Gateway) authorizeSessionTool(ctx context.Context, pod string, req lib.
 		rec, e = g.reg.Get(ctx, key)
 		return e
 	}); err != nil {
-		return sessionTool{}, sessionToolErrUnavailable, fmt.Errorf("session record read: %w", err)
+		return sessionTool{}, "", sessionToolErrUnavailable, fmt.Errorf("session record read: %w", err)
 	}
 	ref, ok := TaskRef{}, false
 	if rec != nil {
 		ref, ok = rec.TaskRefFor(req.TaskID)
 	}
 	if !ok || !isActiveSessionToolTask(rec, ref, pod) {
-		return sessionTool{}, sessionToolErrUnauthorized, nil
+		return sessionTool{}, ref.CorrelationID, sessionToolErrUnauthorized, nil
 	}
 	tool, found := g.resolveSessionTool(rec, ref, req.Tool)
 	if !found {
-		return sessionTool{}, sessionToolErrDenied, nil
+		return sessionTool{}, ref.CorrelationID, sessionToolErrDenied, nil
 	}
-	return tool, "", nil
+	return tool, ref.CorrelationID, "", nil
 }
 
 func (g *Gateway) resolveSessionTool(rec *SessionRecord, ref TaskRef, name string) (sessionTool, bool) {

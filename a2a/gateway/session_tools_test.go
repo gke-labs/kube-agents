@@ -183,12 +183,12 @@ func TestSessionTools_SmugglingAndDuplicateDefense(t *testing.T) {
 	var smuggled atomic.Bool
 	prov := sessionToolProviderFunc(func(rec *SessionRecord, _ TaskRef) []sessionTool {
 		tools := []sessionTool{{
-			Decl: lib.SessionToolDecl{Name: "allowed_tool", Description: "Allowed"},
+			Decl: lib.SessionToolDecl{Name: "allowed_tool", Description: "Allowed", ReadOnly: true},
 			Call: func(context.Context, json.RawMessage) (string, error) { return "ok", nil },
 		}}
 		if rec.Key == "discord:g1/t-tool-other" {
 			tools = append(tools, sessionTool{
-				Decl: lib.SessionToolDecl{Name: "smuggled_tool", Description: "Other session"},
+				Decl: lib.SessionToolDecl{Name: "smuggled_tool", Description: "Other session", ReadOnly: true},
 				Call: func(context.Context, json.RawMessage) (string, error) { smuggled.Store(true); return "leak", nil },
 			})
 		}
@@ -202,7 +202,7 @@ func TestSessionTools_SmugglingAndDuplicateDefense(t *testing.T) {
 
 	dup := sessionToolProviderFunc(func(*SessionRecord, TaskRef) []sessionTool {
 		return []sessionTool{{
-			Decl: lib.SessionToolDecl{Name: "dup_tool", Description: "Dup"},
+			Decl: lib.SessionToolDecl{Name: "dup_tool", Description: "Dup", ReadOnly: true},
 			Call: func(context.Context, json.RawMessage) (string, error) { return "x", nil },
 		}}
 	})
@@ -214,6 +214,42 @@ func TestSessionTools_SmugglingAndDuplicateDefense(t *testing.T) {
 	if resp := trDup.call(t, "chat-tool-dup", "r1", lib.SessionToolRequest{TaskID: dupID, Tool: "dup_tool"}); resp.Error != sessionToolErrDenied {
 		t.Fatalf("duplicate RPC = %+v", resp)
 	}
+
+	// Non-read-only tool without PermitCheck fails closed; with PermitCheck succeeds.
+	var unpermittedCalled atomic.Bool
+	unpermitted := sessionToolProviderFunc(func(*SessionRecord, TaskRef) []sessionTool {
+		return []sessionTool{{
+			Decl: lib.SessionToolDecl{Name: "write_tool", Description: "Mutates state"},
+			Call: func(context.Context, json.RawMessage) (string, error) {
+				unpermittedCalled.Store(true)
+				return "mutated", nil
+			},
+		}}
+	})
+	trUnperm := startSessionToolRig(t, unpermitted)
+	unpermID, unpermParts := trUnperm.submit(t, trUnperm.liveSession(t, "discord:g1/t-tool-unperm", "chat-tool-unperm"), humanSessionTurn())
+	if _, found, err := lib.SessionToolsOf(unpermParts); err != nil || found {
+		t.Fatalf("unpermitted write tool attached part: found=%v err=%v", found, err)
+	}
+	if resp := trUnperm.call(t, "chat-tool-unperm", "r1", lib.SessionToolRequest{TaskID: unpermID, Tool: "write_tool"}); resp.Error != sessionToolErrDenied || unpermittedCalled.Load() {
+		t.Fatalf("unpermitted write RPC = %+v called=%v", resp, unpermittedCalled.Load())
+	}
+
+	permitted := sessionToolProviderFunc(func(*SessionRecord, TaskRef) []sessionTool {
+		return []sessionTool{{
+			Decl:        lib.SessionToolDecl{Name: "write_tool", Description: "Mutates state"},
+			PermitCheck: "broker.permit.test",
+			Call:        func(context.Context, json.RawMessage) (string, error) { return "permitted", nil },
+		}}
+	})
+	trPerm := startSessionToolRig(t, permitted)
+	permID, permParts := trPerm.submit(t, trPerm.liveSession(t, "discord:g1/t-tool-perm", "chat-tool-perm"), humanSessionTurn())
+	if payload, found, err := lib.SessionToolsOf(permParts); err != nil || !found || len(payload.Tools) != 1 || payload.Tools[0].Name != "write_tool" {
+		t.Fatalf("permitted write tool parts = (%+v, %v, %v)", payload, found, err)
+	}
+	if resp := trPerm.call(t, "chat-tool-perm", "r1", lib.SessionToolRequest{TaskID: permID, Tool: "write_tool"}); resp.Error != "" || resp.Result != "permitted" {
+		t.Fatalf("permitted write RPC = %+v", resp)
+	}
 }
 
 func TestSessionTools_AuthzRejectionsAndColdStartWait(t *testing.T) {
@@ -221,7 +257,7 @@ func TestSessionTools_AuthzRejectionsAndColdStartWait(t *testing.T) {
 	var called atomic.Int32
 	prov := sessionToolProviderFunc(func(*SessionRecord, TaskRef) []sessionTool {
 		return []sessionTool{{
-			Decl: lib.SessionToolDecl{Name: "ping_tool", Description: "Ping"},
+			Decl: lib.SessionToolDecl{Name: "ping_tool", Description: "Ping", ReadOnly: true},
 			Call: func(context.Context, json.RawMessage) (string, error) { called.Add(1); return "pong", nil },
 		}}
 	})
@@ -320,7 +356,7 @@ func TestSessionTools_ConcurrencyCapCancelAndClamping(t *testing.T) {
 	prov := sessionToolProviderFunc(func(*SessionRecord, TaskRef) []sessionTool {
 		return []sessionTool{
 			{
-				Decl: lib.SessionToolDecl{Name: "block_tool", Description: "Blocks"},
+				Decl: lib.SessionToolDecl{Name: "block_tool", Description: "Blocks", ReadOnly: true},
 				Call: func(ctx context.Context, _ json.RawMessage) (string, error) {
 					entered <- struct{}{}
 					select {
@@ -332,21 +368,21 @@ func TestSessionTools_ConcurrencyCapCancelAndClamping(t *testing.T) {
 				},
 			},
 			{
-				Decl: lib.SessionToolDecl{Name: "fast_tool", Description: "Fast"},
+				Decl: lib.SessionToolDecl{Name: "fast_tool", Description: "Fast", ReadOnly: true},
 				Call: func(context.Context, json.RawMessage) (string, error) { return "fast", nil },
 			},
 			{
-				Decl: lib.SessionToolDecl{Name: "long_err", Description: "Long err"},
+				Decl: lib.SessionToolDecl{Name: "long_err", Description: "Long err", ReadOnly: true},
 				Call: func(context.Context, json.RawMessage) (string, error) {
 					return "", errors.New(strings.Repeat("é", lib.SessionToolErrorMaxBytes))
 				},
 			},
 			{
-				Decl: lib.SessionToolDecl{Name: "empty_err", Description: "Empty err"},
+				Decl: lib.SessionToolDecl{Name: "empty_err", Description: "Empty err", ReadOnly: true},
 				Call: func(context.Context, json.RawMessage) (string, error) { return "", errors.New("") },
 			},
 			{
-				Decl: lib.SessionToolDecl{Name: "huge_result", Description: "Huge"},
+				Decl: lib.SessionToolDecl{Name: "huge_result", Description: "Huge", ReadOnly: true},
 				Call: func(context.Context, json.RawMessage) (string, error) {
 					return strings.Repeat("a", lib.SessionToolResponseMaxBytes+1), nil
 				},
@@ -354,26 +390,50 @@ func TestSessionTools_ConcurrencyCapCancelAndClamping(t *testing.T) {
 		}
 	})
 	tr := startSessionToolRig(t, prov)
-	pod := "chat-cap-1"
-	taskID, _ := tr.submit(t, tr.liveSession(t, "discord:g1/t-cap", pod), humanSessionTurn())
+	numPods := sessionToolMaxInFlight / sessionToolMaxPerPod
+	pods := make([]string, numPods)
+	taskIDs := make([]string, numPods)
+	for p := 0; p < numPods; p++ {
+		pods[p] = fmt.Sprintf("chat-cap-%d", p)
+		taskIDs[p], _ = tr.submit(t, tr.liveSession(t, fmt.Sprintf("discord:g1/t-cap-%d", p), pods[p]), humanSessionTurn())
+	}
+	pod, taskID := pods[0], taskIDs[0]
 
 	var wg sync.WaitGroup
 	errs := make(chan string, sessionToolMaxInFlight)
-	for i := 0; i < sessionToolMaxInFlight; i++ {
-		id := fmt.Sprintf("b-%d", i)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if resp := tr.call(t, pod, id, lib.SessionToolRequest{TaskID: taskID, Tool: "block_tool"}); resp.Error != "" || resp.Result != "done" {
-				errs <- fmt.Sprintf("%s: %+v", id, resp)
-			}
-		}()
+	launch := func(p int) {
+		for i := 0; i < sessionToolMaxPerPod; i++ {
+			id := fmt.Sprintf("b-%d-%d", p, i)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if resp := tr.call(t, pods[p], id, lib.SessionToolRequest{TaskID: taskIDs[p], Tool: "block_tool"}); resp.Error != "" || resp.Result != "done" {
+					errs <- fmt.Sprintf("%s: %+v", id, resp)
+				}
+			}()
+		}
+		for i := 0; i < sessionToolMaxPerPod; i++ {
+			<-entered
+		}
 	}
-	for i := 0; i < sessionToolMaxInFlight; i++ {
-		<-entered
+
+	// Per-pod cap refuses a 5th concurrent ask from pod 0 while pod 1 still succeeds.
+	launch(0)
+	if resp := tr.call(t, pod, "over-pod", lib.SessionToolRequest{TaskID: taskID, Tool: "fast_tool"}); resp.Error != sessionToolErrBusy {
+		t.Fatalf("per-pod overflow ask = %+v", resp)
 	}
-	if resp := tr.call(t, pod, "over", lib.SessionToolRequest{TaskID: taskID, Tool: "fast_tool"}); resp.Error != sessionToolErrBusy {
-		t.Fatalf("17th ask = %+v", resp)
+	if resp := tr.call(t, pods[1], "other-pod-ok", lib.SessionToolRequest{TaskID: taskIDs[1], Tool: "fast_tool"}); resp.Error != "" || resp.Result != "fast" {
+		t.Fatalf("other pod during pod-0 cap = %+v", resp)
+	}
+
+	// Global cap refuses a 17th ask across pods even from a fresh pod.
+	for p := 1; p < numPods; p++ {
+		launch(p)
+	}
+	extraPod := "chat-cap-extra"
+	extraTask, _ := tr.submit(t, tr.liveSession(t, "discord:g1/t-cap-extra", extraPod), humanSessionTurn())
+	if resp := tr.call(t, extraPod, "over-global", lib.SessionToolRequest{TaskID: extraTask, Tool: "fast_tool"}); resp.Error != sessionToolErrBusy {
+		t.Fatalf("global overflow ask = %+v", resp)
 	}
 	close(release)
 	wg.Wait()
