@@ -4703,6 +4703,11 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, 
 		if _, isDeployment := obj.(*appsv1.Deployment); isDeployment {
 			apply = r.applyCredentialProxyDeployment
 		}
+		// The pinned-bases ConfigMap's apply records a takeover of an object
+		// this PlatformAgent did not control.
+		if _, isConfigMap := obj.(*corev1.ConfigMap); isConfigMap && obj.GetName() == pinnedBasesConfigMapName(agent) {
+			apply = r.applyPinnedBasesConfigMap
+		}
 		// A hand-set minAvailable on the budget would make every apply merge
 		// to both fields and be refused, failing this step and the
 		// NetworkPolicy after it on every pass; the clear is the callout's.
