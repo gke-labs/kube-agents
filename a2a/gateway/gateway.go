@@ -753,7 +753,8 @@ type Gateway struct {
 	// bound instead (expireCardStop).
 	cardStopTimers map[string]*time.Timer
 	// consoleDeadlineTimers holds each console turn's client-deadline timer,
-	// by the turn's frame id (armConsoleDeadline, #10021). Guarded by mu.
+	// by its conversation and frame id (consoleDeadlineKey,
+	// armConsoleDeadline, #10021). Guarded by mu.
 	consoleDeadlineTimers map[string]*time.Timer
 	// steerNoticesFrom is each addressee this gateway has heard a steer
 	// notice from since it started, under mu: the relay's evidence that the

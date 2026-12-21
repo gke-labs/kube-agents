@@ -378,3 +378,38 @@ func TestAConsoleCancelWithdrawsNoProposals(t *testing.T) {
 		t.Fatal("a message that isn't a stop withdraws proposals")
 	}
 }
+
+// The deadline timers are keyed by conversation as well as frame id: the
+// client chooses the id, so a turn in conversation B that reuses A's id
+// must not stop A's backstop timer.
+func TestAConsoleDeadlineInAnotherConversationLeavesThisOnesTimer(t *testing.T) {
+	g := &Gateway{log: slog.Default(), consoleDeadlineTimers: map[string]*time.Timer{}}
+	t.Cleanup(func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		for _, tm := range g.consoleDeadlineTimers {
+			tm.Stop()
+		}
+	})
+	deadline := time.Now().Add(time.Hour)
+	g.armConsoleDeadline("console:"+crTokenA, "m-same", deadline, Authority{})
+	g.mu.Lock()
+	var timerA *time.Timer
+	for _, tm := range g.consoleDeadlineTimers {
+		timerA = tm
+	}
+	g.mu.Unlock()
+	if timerA == nil {
+		t.Fatal("A's timer wasn't armed")
+	}
+	g.armConsoleDeadline("console:"+crTokenB, "m-same", deadline, Authority{})
+	g.mu.Lock()
+	n := len(g.consoleDeadlineTimers)
+	g.mu.Unlock()
+	if n != 2 {
+		t.Fatalf("timers = %d, want one per conversation", n)
+	}
+	if !timerA.Stop() {
+		t.Fatal("B's turn stopped A's deadline timer")
+	}
+}

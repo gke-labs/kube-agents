@@ -124,12 +124,20 @@ func (g *Gateway) armConsoleDeadline(conversation, askID string, deadline time.T
 	t := time.AfterFunc(time.Until(deadline)+consoleDeadlineGrace, func() {
 		g.consoleDeadlinePassed(conversation, askID, authority)
 	})
+	key := consoleDeadlineKey(conversation, askID)
 	g.mu.Lock()
-	if old := g.consoleDeadlineTimers[askID]; old != nil {
+	if old := g.consoleDeadlineTimers[key]; old != nil {
 		old.Stop()
 	}
-	g.consoleDeadlineTimers[askID] = t
+	g.consoleDeadlineTimers[key] = t
 	g.mu.Unlock()
+}
+
+// consoleDeadlineKey is a console turn's key in consoleDeadlineTimers: its
+// conversation and its frame id, which the client chooses, so one
+// conversation's frame can't reuse another's id and stop its timer.
+func consoleDeadlineKey(conversation, askID string) string {
+	return conversation + "\x00" + askID
 }
 
 // consoleDeadlinePassed runs when a console turn's client deadline has
@@ -141,7 +149,7 @@ func (g *Gateway) armConsoleDeadline(conversation, askID string, deadline time.T
 // one from a client that sent none) is never cancelled here.
 func (g *Gateway) consoleDeadlinePassed(conversation, askID string, authority Authority) {
 	g.mu.Lock()
-	delete(g.consoleDeadlineTimers, askID)
+	delete(g.consoleDeadlineTimers, consoleDeadlineKey(conversation, askID))
 	g.mu.Unlock()
 	if g.runCtx == nil || g.runCtx.Err() != nil {
 		return
