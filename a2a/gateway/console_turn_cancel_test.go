@@ -413,3 +413,38 @@ func TestAConsoleDeadlineInAnotherConversationLeavesThisOnesTimer(t *testing.T) 
 		t.Fatal("B's turn stopped A's deadline timer")
 	}
 }
+
+// A console cancel that takes a waiter out of the line while its retry is in
+// flight ends the waiter's turn, and the retry, returning early, ends it no
+// second time: the cancel records that the line owns the end
+// (noteCapEndedRetryLocked), as a stop in line does.
+func TestAConsoleCancelOfAWaiterWithARetryInFlightEndsItOnce(t *testing.T) {
+	adapter := newFakeAdapter()
+	g := &Gateway{ps: crPS, log: slog.Default(), adapter: adapter, runCtx: context.Background()}
+	g.spawner = &fakeSpawner{}
+	key := "console:" + crTokenA
+	g.capMu.Lock()
+	w := g.parkLocked(key, InboundMessage{Conversation: key, Backend: consoleBackend, MessageID: "m1"})
+	g.capTicket++
+	w.retry = g.capTicket
+	retry := w.msg
+	retry.capRetry = w.retry
+	g.capMu.Unlock()
+	if !g.cancelParkedConsoleTurn(key, "m1") {
+		t.Fatal("the waiter wasn't found")
+	}
+	g.endConsoleTurn(retry, &consoleTurnEnd{})
+	g.forgetCapEndedRetry(retry.capRetry)
+	n := 0
+	for _, e := range adapter.ends() {
+		if e.InReplyTo == "m1" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("m1 ended %d times, want once: %+v", n, adapter.ends())
+	}
+	if len(g.capEndedRetries) != 0 {
+		t.Fatalf("a finished try's record was kept: %v", g.capEndedRetries)
+	}
+}
