@@ -618,7 +618,7 @@ func apply(ctx context.Context, files []File, timezones map[string]string, in In
 				makeKept(k, where)
 			} else {
 				res.Skipped++
-				fmt.Fprintf(w, "skipped %s: %q\n", where, "the API server refused it: "+err.Error())
+				fmt.Fprintf(w, "skipped %s: %q\n", where, "the API server refused it: "+invalidFields(err))
 			}
 		default:
 			code = 1
