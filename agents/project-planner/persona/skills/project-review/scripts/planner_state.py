@@ -231,34 +231,38 @@ def digest_candidates(digest: str) -> list[tuple[str, str]]:
 
 
 # A digest's plan lines are save's own (with_plan_lines): any line the run wrote that reads as one is
-# refused, however it's spelled. A line is a plan claim when, after NFKD (NFKC's compatibility folding,
-# decomposed), with format characters and combining marks dropped,
-# dash and letter look-alikes folded and leading list, quote, heading and emphasis markup stripped, its
-# first word is the plan keyword or a whole plan id. A plan id elsewhere in a line is a cross-reference,
-# and a repository name like acme/datapln-2 is never an id.
+# refused, however it's spelled. A line is a plan claim when its first word is the plan keyword or a whole
+# plan id, after: NFKD (NFKC's compatibility folding, decomposed); dropping format characters, combining
+# marks and blank fillers; stripping everything before the first letter or digit (list, quote, heading,
+# emphasis or any other markup, or a blank), and a list number; and folding dash and letter look-alikes,
+# then casefold. A plan id elsewhere in a line is a cross-reference, and a repository name like
+# acme/datapln-2 is never an id. The letter fold is a hand-picked set, not Unicode's full confusables table.
 _DASH_LOOKALIKES = "‐‑‒–—―⁃−⸺⸻﹘﹣"
-# Letters that pass for those of the keyword and an id's prefix (p, l, a, n): Cyrillic, Greek, Armenian and
-# others NFKC leaves alone. Folded before casefold, so their capitals count too.
+# Letters that pass for those of the keyword and an id's prefix (p, l, a, n): Cyrillic, Greek, Armenian,
+# small capitals and others NFKD leaves alone. Folded before casefold, so their capitals count too.
 _LETTER_LOOKALIKES = {
-    "p": "рРρΡ⍴",
-    "l": "I|ǀІӀӏΙ׀∣",
-    "a": "аАαΑɑ",
-    "n": "ηΝոп",
+    "p": "рРρΡ⍴ᴘ",
+    "l": "I|ǀІӀӏΙ׀∣ʟ",
+    "a": "аАαΑɑᴀ",
+    "n": "ηΝոпɴ",
 }
 _PLAN_FOLD = str.maketrans({**dict.fromkeys(_DASH_LOOKALIKES, "-"),
                             **{c: latin for latin, chars in _LETTER_LOOKALIKES.items() for c in chars}})
-# One leading piece of markup: blockquote, bullet, numbered item, heading, emphasis, code or link opener.
-_PLAN_MARKUP_RE = re.compile(r"\A(?:\s+|>|[-*+•‣◦·]|#+|[0-9]{1,9}[.)]|[*_~`\[(]+)")
+# Letters (Lo) that render as nothing: the Hangul fillers (NFKD folds the halfwidth one to U+3164).
+_BLANK_LETTERS = frozenset("\u115f\u1160\u3164")
+# What a line's first word follows: anything but a letter or digit, or a list number.
+_PLAN_MARKUP_RE = re.compile(r"\A(?:[0-9]{1,9}[.)]|[\W_])")
 _PLAN_CLAIM_RE = re.compile(r"\A(?:plan|pln-[0-9]{4}-[0-9]+)(?![^\W_])")
 
 
 def plan_claim(line: str) -> bool:
     """Whether a digest line reads as a plan line, however it's spelled."""
-    text = "".join(c for c in unicodedata.normalize("NFKD", line) if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
-    text = text.translate(_PLAN_FOLD).casefold()
+    text = "".join(c for c in unicodedata.normalize("NFKD", line)
+                   if unicodedata.category(c) not in ("Cf", "Mn", "Me") and c not in _BLANK_LETTERS)
+    # Stripped before the fold, which turns | into l.
     while (strip := _PLAN_MARKUP_RE.match(text)) is not None:
         text = text[strip.end():]
-    return _PLAN_CLAIM_RE.match(text) is not None
+    return _PLAN_CLAIM_RE.match(text.translate(_PLAN_FOLD).casefold()) is not None
 
 
 def with_plan_lines(digest: str, lines: list[str]) -> str:

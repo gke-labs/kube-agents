@@ -1056,6 +1056,16 @@ class APlanClaimInAnySpelling(unittest.TestCase):
         "- pla\u0301n: met",  # a combining acute
         "- p\u0332lan: met",  # a combining low line
         "- pla\u20ddn: met",  # an enclosing circle inside the word
+        # anything before the first letter or digit: blanks that are letters or symbols, and any punctuation
+        "\u3164plan: met",  # Hangul filler
+        "- \uffa0plan: met",  # halfwidth Hangul filler
+        "- pl\u3164an: met",  # a filler inside the word
+        "\u2800plan: met",  # braille blank
+        "※ plan: met",
+        "→ plan: met",
+        "| plan | PLN-2026-014 met |",  # a table cell
+        "\u3000plan: met",  # ideographic space
+        "- ᴘʟᴀɴ: met",  # small capitals
     )
     ORDINARY = (
         "Project review, 2026-12-14: 1 item",
