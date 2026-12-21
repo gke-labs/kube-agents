@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -524,7 +525,7 @@ func TestAClusterParkKeepsTheSharedNameGuardForItsNamespace(t *testing.T) {
 
 // A guardrail write that keeps failing doesn't hold the wind-down back: the
 // parked agent still scales to zero and, once its pods are gone, loses its
-// RBAC, and each pass returns the guardrail error.
+// RBAC, and each pass returns the guardrail error with a zero Result.
 func TestAClusterParkWindsDownThroughAFailingGuardrailWrite(t *testing.T) {
 	older, newer := clusterParkPair("team-b")
 	mine := clusterParkObjectsOf(newer, 2)
@@ -567,7 +568,11 @@ func TestAClusterParkWindsDownThroughAFailingGuardrailWrite(t *testing.T) {
 	r.nowFn = func() time.Time { return now }
 	var lastErr error
 	for pass := 0; pass < 3; pass++ {
-		_, lastErr = reconcileAgent(t, r, newer)
+		var res ctrl.Result
+		res, lastErr = reconcileAgent(t, r, newer)
+		if lastErr != nil && !res.IsZero() {
+			t.Errorf("pass %d returned %+v with its error; controller-runtime ignores a Result returned with an error", pass, res)
+		}
 		now = now.Add(parkSettle + time.Second)
 	}
 	if lastErr == nil || !strings.Contains(lastErr.Error(), "admission refused") {

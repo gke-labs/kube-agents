@@ -38,8 +38,9 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// The operator runs one PlatformAgent per namespace (#9261). A newer agent in
-// a namespace that already holds an older one is parked: it renders nothing,
+// The operator runs one PlatformAgent per cluster (active_agent.go), and the
+// namespace rule (#9261) parks first: a newer agent in a namespace that
+// already holds an older one is parked here: it renders nothing,
 // nothing else in the operator sees it (activeAgentOf), and it winds down what
 // it already runs, acting on its own objects alone. It never writes to, or
 // acts on, the active agent or its objects. When the older agent is gone, the
@@ -168,7 +169,7 @@ func parkedMessage(agent, active, clusterActive *agentv1alpha1.PlatformAgent) st
 		becomes = fmt.Sprintf("%s is itself parked behind the cluster's active agent %s, so this one stays parked when %s is deleted, unless no older agent remains.",
 			active.Name, platformAgentKey(clusterActive), active.Name)
 	}
-	msg := fmt.Sprintf("PlatformAgent %s is the oldest agent in namespace %s, created before this one; the operator runs one PlatformAgent per namespace, so this one renders nothing and scales what it already runs to zero. %s Deleting this one is also safe unless the two agents' namespace-and-name strings share their first 63 characters (#9512).",
+	msg := fmt.Sprintf("PlatformAgent %s is the oldest agent in namespace %s, created before this one; the operator runs one PlatformAgent per cluster and parks a newer one beside an older one in its namespace, so this one renders nothing and scales what it already runs to zero. %s Deleting this one is also safe unless the two agents' namespace-and-name strings share their first 63 characters (#9512).",
 		active.Name, agent.Namespace, becomes)
 	if !active.DeletionTimestamp.IsZero() {
 		msg += fmt.Sprintf(" %s is being deleted and is waiting on finalizers %s.", active.Name, strings.Join(active.Finalizers, ", "))

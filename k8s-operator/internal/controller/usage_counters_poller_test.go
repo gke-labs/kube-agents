@@ -52,8 +52,8 @@ import (
 
 const (
 	usageTestNamespace = "usage-test"
-	// usageTestNamespaceB holds a second CR: one PlatformAgent per namespace
-	// is polled (#9261), and "usage-testz/" sorts after "usage-test/".
+	// usageTestNamespaceB holds a second CR: only the cluster's active
+	// PlatformAgent is polled, and "usage-testz/" sorts after "usage-test/".
 	usageTestNamespaceB = "usage-testz"
 	usageTestAgentName  = "agent"
 	usageTestAgentUID   = "agent-uid-1"

@@ -179,7 +179,8 @@ func setSinglePlatformAgentCondition(agent *agentv1alpha1.PlatformAgent, p *plat
 
 // platformAgentPeerEvents are the PlatformAgent events that change another
 // agent's SinglePlatformAgent condition: a create, a delete, and the start of
-// a deletion, after which the agent no longer counts. A spec or status
+// a deletion, after which the agent drops out of the others' lists unless it
+// is the cluster's active agent, which counts until it is gone. A spec or status
 // change of one agent changes nothing for the others.
 var platformAgentPeerEvents = predicate.Funcs{
 	CreateFunc: func(event.CreateEvent) bool { return true },

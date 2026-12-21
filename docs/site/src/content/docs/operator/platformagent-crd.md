@@ -2480,7 +2480,7 @@ With the A2A gateway's election on, `Ready` follows the elected leader. That is 
 - **No current leader:** with no holder, a holder whose pod is gone, a holder that stopped renewing, or a failed read, the gateway counts by its ready replicas.
 - **Unchanged:** at one replica, or with the election off (the operator's `A2A_GATEWAY_ELECTION=false`), the gateway counts by its ready replicas.
 
-`AnotherPlatformAgentInNamespace` means the namespace holds an older PlatformAgent, and the operator runs one PlatformAgent per namespace. The oldest one (the earliest `metadata.creationTimestamp`, then the lowest name) is the active agent. Every newer one is parked:
+`AnotherPlatformAgentInNamespace` means the namespace holds an older PlatformAgent. One PlatformAgent per cluster is supported, and the namespace rule parks first. The namespace's oldest one (the earliest `metadata.creationTimestamp`, then the lowest name) is active unless an older agent elsewhere parks it too (`AnotherPlatformAgentInCluster`, below). Every newer one in the namespace is parked:
 
 - It renders nothing new, and the rest of the operator doesn't see it. AgentProfiles, schedules, inference gateway keys and the schedule runners list all follow the cluster's active agent.
 - About a minute after it is first parked, it scales the Deployments and StatefulSets it controls to zero, deletes the Jobs in its own namespace, and removes its profile namespace quota. Its PersistentVolumeClaims and Secrets stay, and so do its dispatcher's Jobs, budgets and templates in the profile namespace, which go when it is deleted. They take no new work while it is parked.

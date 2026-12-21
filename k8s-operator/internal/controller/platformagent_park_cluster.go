@@ -45,6 +45,10 @@ import (
 // by an older one in another namespace.
 const reasonAnotherPlatformAgentInCluster = "AnotherPlatformAgentInCluster"
 
+// parkedInClusterHolds is what a PlatformAgent parked in the cluster does
+// with what it already runs, as its status says it.
+const parkedInClusterHolds = "this one renders nothing new and scales what it already runs to zero, its warm pools included; once their pods are gone its RBAC is removed, and its namespace keeps its network fences and profile quota"
+
 // parkInCluster parks agent beside the cluster's active agent, active, in
 // another namespace, winds down what agent runs (holdParkedInCluster), and
 // says on its status which agent is active.
@@ -58,12 +62,14 @@ func (r *PlatformAgentReconciler) parkInCluster(ctx context.Context, agent, acti
 	if err := r.updateStatusDegraded(ctx, agent, reasonAnotherPlatformAgentInCluster, msg, brokerNotReconciled); err != nil {
 		return true, ctrl.Result{}, err
 	}
-	return true, res, holdErr
+	// controller-runtime ignores a Result returned with an error, and warns
+	// about the pair: a failing guardrail write requeues on the error's
+	// backoff instead.
+	if holdErr != nil {
+		return true, ctrl.Result{}, holdErr
+	}
+	return true, res, nil
 }
-
-// parkedInClusterHolds is what a PlatformAgent parked in the cluster does
-// with what it already runs, as its status says it.
-const parkedInClusterHolds = "this one renders nothing new and scales what it already runs to zero, its warm pools included; once their pods are gone its RBAC is removed, and its namespace keeps its network fences and profile quota"
 
 // holdParkedInCluster winds down a PlatformAgent parked by an older one in
 // another namespace, as a park in its own namespace does (parkIfNotActive):
@@ -85,8 +91,8 @@ const parkedInClusterHolds = "this one renders nothing new and scales what it al
 // own profile namespace, controlled by it, or a cluster-scoped name carrying
 // its namespace and name: none is the active agent's.
 func (r *PlatformAgentReconciler) holdParkedInCluster(ctx context.Context, agent *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) (ctrl.Result, int, error) {
-	// A guardrail error doesn't hold the wind-down back: it is returned with
-	// the pass's result, so a guardrail write that keeps failing never leaves
+	// A guardrail error doesn't hold the wind-down back: it is returned
+	// alongside the pass's result, so a guardrail write that keeps failing never leaves
 	// the parked agent's workloads and RBAC in place.
 	var guardErr error
 	if err := r.reconcileAgentNetworkGuardrails(ctx, agent); err != nil {

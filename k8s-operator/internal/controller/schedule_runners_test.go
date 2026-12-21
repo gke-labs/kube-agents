@@ -178,8 +178,8 @@ func agedAgent(agent *agentv1alpha1.PlatformAgent, after time.Duration) *agentv1
 }
 
 // The list names one gateway at most: the namespace's active agent's, the
-// oldest by creationTimestamp then name, a terminating one included (#9261,
-// one PlatformAgent per namespace). A newer agent's gateway is never listed,
+// oldest by creationTimestamp then name, a terminating one included (#9261;
+// the cluster rule parks a newer agent elsewhere too). A newer agent's gateway is never listed,
 // so no gateway can stamp, change or run another agent's schedules. While the
 // active agent is terminating the list names no one: a newer agent's gateway
 // waits until the older one is gone.

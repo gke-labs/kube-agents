@@ -90,7 +90,7 @@ func a2aGatewayRendered(ctx context.Context, reader client.Reader, agent *agentv
 // PlatformAgent, if its gateway is rendered (a2aGatewayRendered), read
 // uncached, and every PlatformAgent there, a terminating one included (the
 // list's owners). The active agent is the cluster's oldest (creationTimestamp,
-// then name, a terminating one included), and only when it is in this
+// then namespace/name, a terminating one included), and only when it is in this
 // namespace: a newer agent, in this namespace (#9261) or another, is parked
 // and its gateway is never listed,
 // so no gateway can stamp, change or run another agent's schedules. The list
