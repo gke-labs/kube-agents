@@ -67,6 +67,10 @@ const MigratedStoreOnlyUncarriedDelivery = "uncarried-delivery"
 // a confirm that brings one back makes a new schedule from its kept record.
 var migratedStoreOnlyRunnable = map[string]bool{MigratedStoreOnlyUncarriedDelivery: true}
 
+// MigratedStoreOnlyRuns is whether a store-only schedule with code runs
+// (migratedStoreOnlyRunnable): false for every kept-only record.
+func MigratedStoreOnlyRuns(code string) bool { return migratedStoreOnlyRunnable[code] }
+
 // MigratedKeptOnlyReason starts the reason a kept-only record never runs.
 const MigratedKeptOnlyReason = "it was kept from Hermes cron and never runs"
 
@@ -222,7 +226,7 @@ func migratedSchedule(sched *agentv1alpha1.AgentSchedule) bool {
 // unattended tier: so admission keys on the import's annotations, not on
 // spec.suspend.
 func migratedWaitsForAdoption(sched *agentv1alpha1.AgentSchedule) string {
-	if code, ok := sched.Annotations[MigratedStoreOnlyAnnotation]; ok && !migratedStoreOnlyRunnable[code] {
+	if code, ok := sched.Annotations[MigratedStoreOnlyAnnotation]; ok && !MigratedStoreOnlyRuns(code) {
 		// A record kept from Hermes cron, never run: no adoption lifts it
 		// (migratedStoreOnlyRunnable). The annotation is the operator's,
 		// set on create and immutable (the provenance policy's rule 5).

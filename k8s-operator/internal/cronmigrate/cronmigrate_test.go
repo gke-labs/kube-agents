@@ -148,7 +148,7 @@ func aBuiltinID(t *testing.T) string {
 }
 
 // Each job the import must not create is skipped with its reason.
-func TestJobsTheImportCannotCreateAreSkipped(t *testing.T) {
+func TestJobsTheImportCannotRunAreKeptOrSkipped(t *testing.T) {
 	builtinByID := withField(userJob, "id", fmt.Sprintf("%q", aBuiltinID(t)))
 	long := strings.Repeat("x", promptMaxBytes+1)
 	var manySkills []string
@@ -161,40 +161,48 @@ func TestJobsTheImportCannotCreateAreSkipped(t *testing.T) {
 		bigSkills = append(bigSkills, fmt.Sprintf("%02d", i)+strings.Repeat("k", 2000))
 	}
 	big, _ := json.Marshal(bigSkills)
+	// kept is the store-only code of a job now kept as a never-run record
+	// (#10783); "" is one the import still skips, until its path family
+	// keeps it too.
 	for name, tc := range map[string]struct {
 		job, profile, why string
+		kept              StoreOnlyReason
 	}{
-		"built-in id":          {builtinByID, "ops", "built-in"},
-		"retired built-in":     {withField(userJob, "id", `"blueprint-sync"`), "ops", "built-in"},
-		"duplicate skill":      {withField(userJob, "skills", `["x","y","x"]`), "ops", "twice"},
-		"never fires":          {withField(userJob, "schedule", `"0 0 30 2 *"`), "ops", "its schedule matches no date"},
-		"script":               {withField(userJob, "script", `"report.py"`), "ops", "script"},
-		"no agent":             {withField(userJob, "no_agent", `true`), "ops", "script"},
-		"one-shot that ran":    {withField(userJob, "state", `"completed"`), "ops", "already ran"},
-		"interval":             {withField(userJob, "schedule", `{"kind":"interval","minutes":30}`), "ops", "interval"},
-		"no schedule":          {withField(userJob, "schedule", ""), "ops", "no schedule"},
-		"six fields":           {withField(userJob, "schedule", `"0 0 3 * * *"`), "ops", "5-field"},
-		"time zone prefix":     {withField(userJob, "schedule", `"TZ=UTC 0 3 * *"`), "ops", "cron expression"},
-		"too often":            {withField(userJob, "schedule", `"*/1 * * * *"`), "ops", "more often"},
-		"unknown profile":      {userJob, "gone", "profile"},
-		"no prompt":            {withField(userJob, "prompt", `"   "`), "ops", "no prompt"},
-		"prompt too big":       {withField(userJob, "prompt", `"`+long+`"`), "ops", "prompt is over"},
-		"too many skills":      {withField(userJob, "skills", string(many)), "ops", "more than"},
-		"skills not names":     {withField(userJob, "skills", `{"a":1}`), "ops", "skills"},
-		"max_turns zero":       {withField(userJob, "max_turns", `0`), "ops", "max_turns"},
-		"max_turns fraction":   {withField(userJob, "max_turns", `1.5`), "ops", "max_turns"},
-		"max_turns over":       {withField(userJob, "max_turns", `1001`), "ops", "max_turns"},
-		"annotation too big":   {withField(userJob, "name", `"`+strings.Repeat("n", annotationValueMax+1)+`"`), "ops", "over"},
-		"object too big":       {withField(userJob, "skills", string(big)), "ops", "bytes"},
-		"no id":                {withField(userJob, "id", ""), "ops", "no id"},
-		"not an object":        {`"just a string"`, "ops", "not a job"},
-		"cron kind, bad field": {withField(userJob, "schedule", `{"kind":"once","at":"2026-12-25T00:00:00Z"}`), "ops", "\"once\""},
+		"built-in id":          {builtinByID, "ops", "built-in", ""},
+		"retired built-in":     {withField(userJob, "id", `"blueprint-sync"`), "ops", "built-in", ""},
+		"duplicate skill":      {withField(userJob, "skills", `["x","y","x"]`), "ops", "twice", ""},
+		"never fires":          {withField(userJob, "schedule", `"0 0 30 2 *"`), "ops", "its schedule matches no date", ""},
+		"script":               {withField(userJob, "script", `"report.py"`), "ops", "script", ReasonScript},
+		"no agent":             {withField(userJob, "no_agent", `true`), "ops", "script", ReasonScript},
+		"one-shot that ran":    {withField(userJob, "state", `"completed"`), "ops", "already ran", ""},
+		"interval":             {withField(userJob, "schedule", `{"kind":"interval","minutes":30}`), "ops", "interval", ReasonNotCron},
+		"no schedule":          {withField(userJob, "schedule", ""), "ops", "no schedule", ReasonNotCron},
+		"six fields":           {withField(userJob, "schedule", `"0 0 3 * * *"`), "ops", "5-field", ReasonNotCron},
+		"time zone prefix":     {withField(userJob, "schedule", `"TZ=UTC 0 3 * *"`), "ops", "cron expression", ""},
+		"too often":            {withField(userJob, "schedule", `"*/1 * * * *"`), "ops", "more often", ""},
+		"unknown profile":      {userJob, "gone", "profile", ""},
+		"no prompt":            {withField(userJob, "prompt", `"   "`), "ops", "no prompt", ""},
+		"prompt too big":       {withField(userJob, "prompt", `"`+long+`"`), "ops", "prompt is over", ""},
+		"too many skills":      {withField(userJob, "skills", string(many)), "ops", "more than", ""},
+		"skills not names":     {withField(userJob, "skills", `{"a":1}`), "ops", "skills", ReasonInvalid},
+		"max_turns zero":       {withField(userJob, "max_turns", `0`), "ops", "max_turns", ""},
+		"max_turns fraction":   {withField(userJob, "max_turns", `1.5`), "ops", "max_turns", ""},
+		"max_turns over":       {withField(userJob, "max_turns", `1001`), "ops", "max_turns", ""},
+		"annotation too big":   {withField(userJob, "name", `"`+strings.Repeat("n", annotationValueMax+1)+`"`), "ops", "over", ""},
+		"object too big":       {withField(userJob, "skills", string(big)), "ops", "bytes", ""},
+		"no id":                {withField(userJob, "id", ""), "ops", "no id", ReasonInvalid},
+		"not an object":        {`"just a string"`, "ops", "not a job", ReasonInvalid},
+		"cron kind, bad field": {withField(userJob, "schedule", `{"kind":"once","at":"2026-12-25T00:00:00Z"}`), "ops", "\"once\"", ReasonNotCron},
 	} {
 		t.Run(name, func(t *testing.T) {
 			o := onlyOutcome(t, []File{{Profile: tc.profile, Data: jobsFileOf(tc.job)}}, Inputs{Namespace: "ns", Profiles: []string{"ops"}})
-			if o.Schedule != nil || !strings.Contains(o.Skipped, tc.why) {
-				t.Errorf("outcome = %+v, want skipped for %q", o, tc.why)
+			if tc.kept == "" {
+				if o.Schedule != nil || !strings.Contains(o.Skipped, tc.why) {
+					t.Errorf("outcome = %+v, want skipped for %q", o, tc.why)
+				}
+				return
 			}
+			assertKeptOnly(t, o, tc.kept, tc.why)
 		})
 	}
 }
@@ -373,7 +381,9 @@ func TestFilesAndDuplicates(t *testing.T) {
 	var got []string
 	names := map[string]bool{}
 	for _, o := range out {
-		if o.Schedule != nil {
+		if o.Schedule != nil && o.Schedule.Annotations[StoreOnlyAnnotation] != "" {
+			got = append(got, "kept "+o.Profile+": "+o.Schedule.Annotations[StoreOnlyAnnotation])
+		} else if o.Schedule != nil {
 			got = append(got, "created "+o.Profile)
 			names[o.Schedule.Name] = true
 		} else {
@@ -384,12 +394,13 @@ func TestFilesAndDuplicates(t *testing.T) {
 		"skipped broken: the profile's cron/jobs.json is unreadable: not a jobs object or list",
 		"created cluster",
 		"created ops",
-		"skipped ops: a second job with this id in the same file (the first was taken)",
+		"kept ops: invalid",
 		"skipped unread: the profile's cron/jobs.json is unreadable: unread.json is not a regular file",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("outcomes:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
+	// The second job with ops' id is kept under a name of its own.
 	if len(names) != 2 {
 		t.Errorf("the same id in two profiles made %d names", len(names))
 	}

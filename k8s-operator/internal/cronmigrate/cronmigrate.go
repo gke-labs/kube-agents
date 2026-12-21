@@ -235,8 +235,98 @@ type Original struct {
 type StoreOnlyReason string
 
 // ReasonUncarriedDelivery is a job whose delivery target the schedule can't
-// post to yet (#10780).
-const ReasonUncarriedDelivery StoreOnlyReason = "uncarried-delivery"
+// post to yet (#10780). It is the one code whose schedule runs; every other
+// is a kept-only record that never runs (controller.migratedStoreOnlyRunnable).
+const ReasonUncarriedDelivery StoreOnlyReason = controller.MigratedStoreOnlyUncarriedDelivery
+
+// The kept-only codes (#10783): a job the import can't make a schedule that
+// runs from is kept as a record, suspended, store-only and never run, with
+// its original Hermes record in its profile's originals Secret.
+const (
+	// ReasonInvalid: not a job object, no id, a second job with its id, or
+	// skills that aren't a list of names.
+	ReasonInvalid StoreOnlyReason = "invalid"
+	// ReasonScript: it runs a script (or no agent), which a user schedule
+	// cannot.
+	ReasonScript StoreOnlyReason = "script"
+	// ReasonNotCron: no schedule, a one-shot or an interval, or an expression
+	// the import doesn't read.
+	ReasonNotCron StoreOnlyReason = "not-cron"
+)
+
+// keptOnlySchedule and keptOnlyPrompt stand in for a kept-only record's
+// schedule and prompt, which the CRD requires and the job may not have in a
+// form a schedule takes: a valid yearly expression and a prompt saying the
+// job is kept, not run. The record never runs (its code holds it), so
+// neither is ever used; the job's own fields are in its kept record.
+const keptOnlySchedule = "0 0 1 1 *"
+
+func keptOnlyPrompt(secret, key string) string {
+	return "This job was kept from Hermes cron and is not run. Its original Hermes record is kept in the Secret " + secret + " under the key " + key + "."
+}
+
+// keptOnly is the Outcome keeping a job the import can't make a schedule
+// that runs from: named from key (the job's id, or a stand-in for a job with
+// none usable), under profile, with why and that it is kept as its note.
+func keptOnly(profile, id, key string, raw json.RawMessage, in Inputs, reason StoreOnlyReason, why string) Outcome {
+	name := scheduleName(profile, key)
+	annotations := map[string]string{JobIDAnnotation: keptJobID(id, key)}
+	s := &agentv1alpha1.AgentSchedule{
+		TypeMeta: metav1.TypeMeta{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "AgentSchedule"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: in.Namespace,
+			Labels: map[string]string{
+				agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginUser,
+				MigratedFromLabel:                      MigratedFromHermesCron,
+			},
+			Annotations: annotations,
+		},
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:   keptOnlySchedule,
+			Suspend:    true,
+			ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: keptProfileRef(profile)},
+			Prompt:     keptOnlyPrompt(OriginalsSecretName(in.PlatformAgent, profile), name),
+		},
+	}
+	o := Outcome{Profile: profile, JobID: id, Schedule: s, Notes: []string{why + ", so it is kept, not run: its original Hermes record is kept in its profile's originals Secret"}}
+	o.storeOnly(raw, reason, false)
+	return o
+}
+
+// keptJobID is the job-id annotation of a kept record: its id, or for a job
+// with none usable (or one too long to annotate) a stand-in from key.
+func keptJobID(id, key string) string {
+	if id != "" && len(id) <= annotationValueMax {
+		return id
+	}
+	sum := sha256.Sum256([]byte(key))
+	return "kept-" + hex.EncodeToString(sum[:])[:nameHashLen]
+}
+
+// keptProfileRef is the profile a kept record names: its own, or a stand-in
+// from its hash where profileRef can't hold it (empty, or over 63
+// characters); the original is in the record and the note.
+func keptProfileRef(profile string) string {
+	if profile != "" && len(profile) <= 63 {
+		return profile
+	}
+	sum := sha256.Sum256([]byte(profile))
+	return "hermes-profile-" + hex.EncodeToString(sum[:])[:nameHashLen]
+}
+
+// rawKey and dupKey name a job that has no usable id, or a second job with
+// an id already taken, from its bytes: unchanged while the job is, so a run
+// again names the same record, and never a real id's name.
+func rawKey(raw json.RawMessage) string {
+	sum := sha256.Sum256(raw)
+	return "\x00raw:" + hex.EncodeToString(sum[:])
+}
+
+func dupKey(id string, raw json.RawMessage) string {
+	sum := sha256.Sum256(raw)
+	return "\x00dup:" + id + ":" + hex.EncodeToString(sum[:])
+}
 
 // keepOriginal records raw as the job's original: its sha256 on the
 // schedule, and the record itself for Run to store (nil past
@@ -350,19 +440,19 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 	skip := func(id, why string) Outcome { return Outcome{Profile: profile, JobID: id, Skipped: why} }
 	var j hermesJob
 	if err := json.Unmarshal(raw, &j); err != nil {
-		return skip("", fmt.Sprintf("job %d is not a job object", index))
+		return keptOnly(profile, "", rawKey(raw), raw, in, ReasonInvalid, fmt.Sprintf("job %d is not a job object", index))
 	}
 	id := strings.TrimSpace(j.ID)
 	if id == "" {
-		return skip("", fmt.Sprintf("job %d has no id", index))
+		return keptOnly(profile, "", rawKey(raw), raw, in, ReasonInvalid, fmt.Sprintf("job %d has no id", index))
 	}
 	if seen[id] {
-		return skip(id, "a second job with this id in the same file (the first was taken)")
+		return keptOnly(profile, id, dupKey(id, raw), raw, in, ReasonInvalid, "a second job with this id in the same file (the first was taken)")
 	}
 	seen[id] = true
 	skills, skillsOK := jobSkills(j)
 	if !skillsOK {
-		return skip(id, "its skills are not a list of names")
+		return keptOnly(profile, id, id, raw, in, ReasonInvalid, "its skills are not a list of names")
 	}
 	if entries, ok := builtins[id]; ok {
 		if entries != nil && !matchesTemplate(entries, j, skills) {
@@ -376,14 +466,14 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 		return skip(id, "a built-in job (built-ins are the operator's)")
 	}
 	if j.NoAgent || strings.TrimSpace(j.Script) != "" {
-		return skip(id, "it runs a script, which a user schedule cannot")
+		return keptOnly(profile, id, id, raw, in, ReasonScript, "it runs a script, which a user schedule cannot")
 	}
 	if strings.EqualFold(strings.TrimSpace(j.State), hermesStateCompleted) {
 		return skip(id, "a one-shot job that already ran")
 	}
 	expr, why := cronExpr(j.Schedule)
 	if why != "" {
-		return skip(id, why)
+		return keptOnly(profile, id, id, raw, in, ReasonNotCron, why)
 	}
 	if !profiles[profile] {
 		return skip(id, "its profile is not an AgentProfile a user schedule may name")

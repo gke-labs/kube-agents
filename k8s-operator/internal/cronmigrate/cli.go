@@ -304,7 +304,10 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			fmt.Fprintf(w, "skipped %s: %q\n", where, o.Skipped)
 			continue
 		}
-		if room <= 0 {
+		// A kept-only record never runs, so it takes no place under the cap
+		// (the controller counts it out too: userScheduleAdmissible).
+		runs := keptOnlyCode(o.Schedule) == ""
+		if runs && room <= 0 {
 			res.Skipped++
 			fmt.Fprintf(w, "skipped %s: %q\n", where, CapReason)
 			continue
@@ -314,7 +317,9 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		}
 		switch err := cr.Create(ctx, o.Schedule); {
 		case err == nil:
-			room--
+			if runs {
+				room--
+			}
 			res.Created++
 			if o.Schedule.Annotations[StoreOnlyAnnotation] != "" {
 				res.StoreOnly = append(res.StoreOnly, o.Profile+"/"+o.JobID)
@@ -324,6 +329,8 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			}
 			state := "runs at its profile's unattended tier"
 			switch {
+			case !runs:
+				state = "kept, never run: see its notes"
 			case o.Schedule.Spec.Suspend:
 				state = "suspended: see its notes"
 			case o.Schedule.Annotations[StoreOnlyAnnotation] != "":
@@ -331,7 +338,9 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			}
 			fmt.Fprintf(w, "created %s from %s (%s)\n", o.Schedule.Name, where, state)
 		case apierrors.IsAlreadyExists(err):
-			room--
+			if runs {
+				room--
+			}
 			res.Existed++
 			fmt.Fprintf(w, "exists %s from %s (left as it is)\n", o.Schedule.Name, where)
 			continue
@@ -453,4 +462,14 @@ func splitList(s string) []string {
 		}
 	}
 	return out
+}
+
+// keptOnlyCode is the store-only code of a kept-only record (one that never
+// runs, controller.MigratedStoreOnlyRuns), or "" for any other schedule.
+func keptOnlyCode(s *agentv1alpha1.AgentSchedule) string {
+	code, ok := s.Annotations[StoreOnlyAnnotation]
+	if !ok || controller.MigratedStoreOnlyRuns(code) {
+		return ""
+	}
+	return code
 }
