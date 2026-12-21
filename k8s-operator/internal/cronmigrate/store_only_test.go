@@ -69,6 +69,7 @@ func TestARecordNotKeptIsNotNamed(t *testing.T) {
 	}{
 		{"full", &fakeCreator{full: true}, "didn't fit in Secret " + secret},
 		{"differs", &fakeCreator{kept: map[string]map[string][]byte{secret: {name: []byte(`{"id":"nightly-drift"}`)}}}, "a different Hermes record"},
+		{"not owned", &fakeCreator{keepErr: ErrOriginalsNotOwned}, "isn't the PlatformAgent's"},
 	} {
 		tc.cr.made, tc.cr.objs = map[string]bool{}, map[string]*agentv1alpha1.AgentSchedule{}
 		code, res, out := storeOnlyRun(t, tc.cr, originJob)
@@ -150,5 +151,26 @@ func TestKeepOriginalFillsTheSecretWithinItsBudget(t *testing.T) {
 	var none corev1.Secret
 	if err := c.Get(ctx, client.ObjectKey{Namespace: "ns", Name: "fresh"}, &none); err == nil {
 		t.Error("a Secret was made for a record it can't hold")
+	}
+}
+
+// A Secret of the originals name that the PlatformAgent doesn't own was made
+// by someone else: nothing is added to it, and a key it already has is not
+// read as kept.
+func TestKeepOriginalLeavesASecretThePlatformAgentDoesntOwn(t *testing.T) {
+	ctx := context.Background()
+	for _, refs := range [][]metav1.OwnerReference{nil, {{APIVersion: "v1", Kind: "ConfigMap", Name: "x", UID: "uid-other"}}} {
+		planted := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "originals", OwnerReferences: refs}, Data: map[string][]byte{"a": []byte("A")}}
+		c := secretsClient(t, planted)
+		cc := clientCreator{c: c, owner: metav1.OwnerReference{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent", Name: "pa", UID: "uid-1"}}
+		for _, key := range []string{"a", "b"} {
+			if kept, err := cc.KeepOriginal(ctx, "ns", "originals", key, []byte("A")); kept || !errors.Is(err, ErrOriginalsNotOwned) {
+				t.Errorf("owners %v, key %s: %v %v", refs, key, kept, err)
+			}
+		}
+		var sec corev1.Secret
+		if err := c.Get(ctx, client.ObjectKey{Namespace: "ns", Name: "originals"}, &sec); err != nil || len(sec.Data) != 1 {
+			t.Errorf("owners %v: %d keys, %v", refs, len(sec.Data), err)
+		}
 	}
 }
