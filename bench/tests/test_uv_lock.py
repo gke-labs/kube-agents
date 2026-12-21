@@ -19,16 +19,18 @@ run installs the files that the lock names. It does not take the newest files
 on PyPI, where a release can be half uploaded. CI runs plain `uv sync` and
 `uv run`, with no `--locked`. While the lock agrees with pyproject.toml, uv
 installs the lock and resolves nothing. When they disagree, uv resolves again
-on each run. These tests find the disagreements that an edit of pyproject.toml
-makes. They model only part of the check that uv does.
+on each run. These tests find some of the disagreements that an edit of
+pyproject.toml makes: a changed dependency, dependency group, requires-python,
+version or devops-bench commit. `uv lock --check` finds all of them.
 
 To fix a failure, run `cd bench && uvx uv@<newest> lock` and commit uv.lock in
 the same change.
 
-.python-version holds 3.13, and the latest CPython is 3.15. The python3 of the
-CI image is 3.13. A newer pin makes uv download CPython on each Prow run, and
-the grader then runs on the Python whose wheels publish last. The hold lifts
-when the root .python-version moves.
+.python-version is held at the python3 of the image that the Prow eval jobs
+run in (GoogleCloudPlatform/oss-test-infra, prow/prowjobs/gke-labs/kube-agents/;
+docs/prow-jobs/README.md). A newer pin makes uv download CPython on each Prow
+run, and the grader then runs on the Python whose wheels publish last. The hold
+lifts when that image's python3 moves.
 """
 
 from __future__ import annotations
@@ -52,13 +54,16 @@ TOOL_UV = PYPROJECT.get("tool", {}).get("uv", {})
 HARNESS = "devops-bench"
 #: The index that pyproject.toml pins, as the lock records it.
 PYPI = "https://pypi.org/simple"
-#: The lock schema that the uv of each runner reads (0.11.7, 0.13.13, and the newest on Prow).
+#: The lock schema that the uv of each runner reads: UV_VERSION in deploy/docker/Dockerfile and
+#: hack/ci-scale-nightly.sh, and the uv of the Prow image.
 LOCK_SCHEMA = 1
 #: The platform where Prow runs the grader.
 CI_PLATFORM = {"sys_platform": "linux", "platform_machine": "x86_64"}
 #: Lock options that make each plain `uv sync` resolve again when [tool.uv] does not set them.
 CUTOFF_OPTIONS = ("exclude-newer", "exclude-newer-package")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
+#: uv marks the requires-dist entry of an optional dependency with its extra.
+EXTRA_MARKER_RE = re.compile(r"\bextra\s*==")
 RELOCK = "bench/uv.lock is stale: run `cd bench && uvx uv@<newest> lock` and commit uv.lock"
 
 
@@ -82,13 +87,22 @@ def _locked(entry: dict) -> tuple[str, object]:
     return canonicalize_name(entry["name"]), (_sha(pin) if pin else frozenset(SpecifierSet(entry.get("specifier", ""))))
 
 
+def _required(entries: list[dict]) -> set[tuple[str, object]]:
+    return {_locked(e) for e in entries if not EXTRA_MARKER_RE.search(e.get("marker", ""))}
+
+
 def _groups(groups: dict, read) -> dict:
     return {canonicalize_name(name): {read(item) for item in items} for name, items in groups.items()}
 
 
 def test_the_lock_holds_the_dependencies_of_pyproject():
-    locked = {_locked(e) for e in _package(PROJECT["name"])["metadata"]["requires-dist"]}
+    locked = _required(_package(PROJECT["name"])["metadata"]["requires-dist"])
     assert locked == {_declared(d) for d in PROJECT["dependencies"]}, RELOCK
+
+
+def test_an_optional_dependency_is_not_read_as_a_dependency():
+    entries = [{"name": "a", "specifier": ">=1"}, {"name": "b", "marker": "extra == 'dev'", "specifier": ">=2"}]
+    assert _required(entries) == {("a", frozenset(SpecifierSet(">=1")))}
 
 
 def test_the_lock_holds_the_dependency_groups_of_pyproject():
