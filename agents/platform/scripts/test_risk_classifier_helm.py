@@ -483,6 +483,59 @@ class HelmRendererServerSecurityTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_inline_comment_resets_field_adjacency(self) -> None:
+        from risk_classifier.go_template_audit import TemplateAuditError, audit_chart_templates
+
+        cases = {
+            "paren_release_isupgrade": (
+                "{{ print (.Values)/*c*/.Release.IsUpgrade }}",
+                ".Release",
+            ),
+            "paren_capabilities": (
+                "{{ print (.Values)/*c*/.Capabilities.KubeVersion }}",
+                ".Capabilities",
+            ),
+            "string_release_isupgrade": (
+                '{{ printf "%s"/*c*/.Release.IsUpgrade }}',
+                ".Release",
+            ),
+            "var_release_isupgrade": (
+                "{{ $x := .Values }}{{ $x/*c*/.Release.IsUpgrade }}",
+                ".Release",
+            ),
+            "root_dot_values": (
+                "{{ ./*c*/.Values.foo }}",
+                "dynamic root context",
+            ),
+            "dollar_values": (
+                "{{ $/*c*/.Values.foo }}",
+                "dynamic root context",
+            ),
+            "dollar_release_isupgrade": (
+                "{{ print $/*c*/.Release.IsUpgrade }}",
+                "dynamic root context",
+            ),
+            "paren_release_name_branch": (
+                '{{ if eq (print (.Values)/*c*/.Release.Name) "x" }}y{{ end }}',
+                ".Release",
+            ),
+        }
+        for name, (tmpl, expected_fragment) in cases.items():
+            chart = {f"templates/{name}.yaml": tmpl}
+            with self.subTest(case=name):
+                with self.assertRaises(hrs.RenderValidationError) as ctx_hrs:
+                    hrs.scan_chart_templates_for_offline_directives(chart)
+                with self.assertRaises(TemplateAuditError) as ctx_gta:
+                    audit_chart_templates(chart)
+                self.assertIsInstance(ctx_hrs.exception.__cause__, TemplateAuditError)
+                self.assertEqual(str(ctx_hrs.exception), str(ctx_gta.exception))
+                self.assertIn(expected_fragment, str(ctx_hrs.exception))
+
+        # Control: a genuinely adjacent chain onto `.Values` (no comment) stays accepted.
+        adjacent_chart = {"templates/adjacent.yaml": "{{ print (.Values).Release.IsUpgrade }}"}
+        hrs.scan_chart_templates_for_offline_directives(adjacent_chart)
+        audit_chart_templates(adjacent_chart)
+
 
 class HelmClassifierEndToEndTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -2034,10 +2087,11 @@ class HelmReviewRegressionAndMutantTests(unittest.TestCase):
         }
         for name, tmpl in bypasses.items():
             with self.subTest(bypass=name):
+                chart = {f"templates/{name}.yaml": tmpl}
                 with self.assertRaises(hrs.RenderValidationError):
-                    hrs.scan_template_for_offline_directives(tmpl, f"templates/{name}.yaml")
+                    hrs.scan_chart_templates_for_offline_directives(chart)
                 with self.assertRaises(TemplateAuditError):
-                    audit_chart_templates({f"templates/{name}.yaml": tmpl})
+                    audit_chart_templates(chart)
 
         # Idiomatic helm create helpers + with .Values.* + toYaml . must pass both scanners.
         idiomatic_chart = {
