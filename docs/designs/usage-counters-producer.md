@@ -182,7 +182,14 @@ answered below 400 on the `chat_metrics` registry, under `api`. A turn carrying 
 value of one of three marker headers is not counted: `X-Kube-Agents-Relay` (the hermes-bridge relaying a chat
 message the A2A gateway already counted, or a door's, which is not counted; the CI connectivity
 ping), `X-Kube-Agents-Wake-Turn` (the kanban wake self-post) and `X-Kube-Agents-Eval-Run` (an
-eval harness turn).
+eval harness turn). The session chat routes (`/api/sessions/{session_id}/chat` and its `/stream`)
+count the other way round: only a turn carrying `X-Kube-Agents-Person-Turn`, which the web console
+sets on a person's turns, under `api` as well. The triage daemon and the pubsub adapter post on the
+same routes without it, so a machine poster that forgets a marker never reads as a person. A
+script that sends a turn through the console itself, as the CI deploy's probe does, sends
+`X-Kube-Agents-Relay`; the console passes it on beside its person mark, and a turn carrying both
+is not counted. The header is self-asserted; the most a forged one does is keep an install's
+model-run cron jobs running.
 
 The same watcher body carries the data volume pair, which the poll projects outside
 `status.usage`, into `status.storageStatus.capacityBytes` and `freeBytes` and the

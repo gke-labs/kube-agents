@@ -28,6 +28,10 @@
 # header (requireLocalHost and requireConsoleRequest); the tunnel gives it
 # the first, web_console_request the second.
 readonly WEB_CONSOLE_HEADER="X-Kube-Agents-Console: 1"
+# The deploy's turn is not a person's: the console passes this relay mark on
+# (relayHeader in a2a/cmd/web-console/main.go), and the gateway leaves a marked
+# turn out of chatMessagesInboundTotal, as it does the connectivity ping.
+readonly WEB_CONSOLE_RELAY_HEADER="X-Kube-Agents-Relay: ci-deploy"
 readonly WEB_CONSOLE_HEALTH_PATH="/healthz"
 # The page itself, read for this marker.
 readonly WEB_CONSOLE_PAGE_PATH="/"
@@ -68,7 +72,7 @@ web_console_request() { # <base url> <method> <path> <max-time seconds> [JSON bo
   local url="$1" method="$2" path="$3" max_time="$4" body="${5:-}"
   local -a args=(-s -o "${WEB_CONSOLE_BODY_FILE}" -w '%{http_code}' --max-time "${max_time}" -X "${method}")
   if [ -n "${body}" ]; then
-    args+=(-H "${WEB_CONSOLE_HEADER}" -H "Content-Type: application/json" -d "${body}")
+    args+=(-H "${WEB_CONSOLE_HEADER}" -H "${WEB_CONSOLE_RELAY_HEADER}" -H "Content-Type: application/json" -d "${body}")
   fi
   : >"${WEB_CONSOLE_BODY_FILE}"
   WEB_CONSOLE_STATUS="$(curl "${args[@]}" "${url}${path}" 2>/dev/null || true)"

@@ -10,7 +10,9 @@ registry loader (which must define it),
 records an answered person's turn on each counted route under ``api_server``,
 and not a turn carrying any non-empty value of a marker header (the relay mark,
 a wake self-post, an eval run), an answer at or above 400, or any other route
-(whose handler it returns unchanged).
+(whose handler it returns unchanged). On the session chat routes, which the
+route table must still declare, it records a turn under ``api_server`` only
+when the person-turn header is present and non-empty.
 
 Usage::
 
@@ -43,7 +45,17 @@ PLATFORM = "api_server"
 MARKER_HEADERS = ("X-Kube-Agents-Relay", "X-Kube-Agents-Wake-Turn", "X-Kube-Agents-Eval-Run")
 MARKER_VALUES = ("hermes-bridge", "ci-deploy", "1", "run/case/0")
 COUNTED = (("POST", "/v1/chat/completions"), ("POST", "/v1/responses"), ("POST", "/v1/runs"))
-UNCOUNTED = (("GET", "/v1/responses/{response_id}"), ("POST", "/api/jobs"), ("GET", "/health"))
+UNCOUNTED = (
+    ("GET", "/v1/responses/{response_id}"),
+    ("POST", "/api/jobs"),
+    ("GET", "/health"),
+    ("POST", "/api/sessions"),
+    ("GET", "/api/sessions/{session_id}/messages"),
+)
+PERSON_TURN_HEADER = "X-Kube-Agents-Person-Turn"
+PERSON_TURN_VALUE = "web-console"
+PERSON_TURN_PLATFORM = PLATFORM
+PERSON_TURN_ROUTES = (("POST", "/api/sessions/{session_id}/chat"), ("POST", "/api/sessions/{session_id}/chat/stream"))
 OK_STATUS = 200
 ACCEPTED_STATUS = 202
 CLIENT_ERROR_STATUS = 400
@@ -142,6 +154,21 @@ def main() -> int:
               f"{method} {path}: a broken registry recorded a count")
         for status in (CLIENT_ERROR_STATUS, SERVER_ERROR_STATUS):
             check(not _fired(namespace, method, path, status, {}), f"{method} {path} {status}: an unanswered turn was counted")
+    for method, path in PERSON_TURN_ROUTES:
+        check(f'("{method}", "{path}",' in source,
+              f"the route table no longer declares {method} {path}; the web console's turns would not count")
+        person = {PERSON_TURN_HEADER: PERSON_TURN_VALUE}
+        for status in (OK_STATUS, ACCEPTED_STATUS):
+            calls = _fired(namespace, method, path, status, person)
+            check(calls == [PERSON_TURN_PLATFORM], f"{method} {path} {status}: recorded {calls}, want one {PERSON_TURN_PLATFORM}")
+        check(not _fired(namespace, method, path, OK_STATUS, {}), f"{method} {path}: an unmarked turn was counted")
+        check(not _fired(namespace, method, path, OK_STATUS, {PERSON_TURN_HEADER: "  "}),
+              f"{method} {path}: a blank {PERSON_TURN_HEADER} was taken as a person")
+        for header in MARKER_HEADERS:
+            check(not _fired(namespace, method, path, OK_STATUS, {**person, header: MARKER_VALUES[0]}),
+                  f"{method} {path}: a person turn also marked {header} was counted")
+        for status in (CLIENT_ERROR_STATUS, SERVER_ERROR_STATUS):
+            check(not _fired(namespace, method, path, status, person), f"{method} {path} {status}: an unanswered turn was counted")
     for method, path in UNCOUNTED:
         async def handler(request):
             return _Response(OK_STATUS)

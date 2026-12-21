@@ -212,14 +212,15 @@ func (s *server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	_ = out.rc.SetWriteDeadline(time.Now().Add(s.streamCeiling + streamWriteGrace))
 	out.send(eventStatus, statusEvent{Text: statusSending})
 
-	resp, err := s.openTurnStream(ctx, sid, msg)
+	relay := strings.TrimSpace(r.Header.Get(relayHeader))
+	resp, err := s.openTurnStream(ctx, sid, msg, relay)
 	if errors.Is(err, errSessionNotFound) && !agentSession {
 		// Same recovery as /api/chat: the agent pod lost the session. A
 		// session the cluster opened is never recreated here.
 		beforeID = 0
 		if err = s.createSession(ctx, sid); err == nil {
 			created = true
-			resp, err = s.openTurnStream(ctx, sid, msg)
+			resp, err = s.openTurnStream(ctx, sid, msg, relay)
 		}
 	}
 	if err != nil {
@@ -259,8 +260,8 @@ func (s *server) streamFailure(streamCtx context.Context, err error, sid string)
 
 // openTurnStream starts a streamed turn. An error status arrives before the
 // stream starts, as JSON, and maps to the same errors runTurn returns.
-func (s *server) openTurnStream(ctx context.Context, sid, msg string) (*http.Response, error) {
-	resp, err := s.hermes(ctx, http.MethodPost, "/api/sessions/"+url.PathEscape(sid)+"/chat/stream", map[string]string{"message": msg})
+func (s *server) openTurnStream(ctx context.Context, sid, msg, relay string) (*http.Response, error) {
+	resp, err := s.hermesPersonTurn(ctx, "/api/sessions/"+url.PathEscape(sid)+"/chat/stream", map[string]string{"message": msg}, relay)
 	if err != nil {
 		return nil, err
 	}
