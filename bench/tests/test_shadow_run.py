@@ -395,6 +395,13 @@ def test_the_miss_note_carries_no_finding_body(root):
         assert body not in json.dumps(result.raw)
 
 
+def test_a_gap_line_break_does_not_split_the_reason(root):
+    _store(root, CANARY, _gapped_envelope(["seeded-d: not audited \u2014 line one\n  line two"]))
+    note = _note(_shadow(required_finding_phrases=["poddisruptionbudget-pin"]).reason)
+    assert "\n" not in note
+    assert "line one line two" in note
+
+
 def test_a_miss_with_no_gaps_says_so(root):
     _store(root, CANARY, _gapped_envelope([], partial=False))
     result = _shadow(required_finding_phrases=["poddisruptionbudget-pin"])
@@ -452,6 +459,7 @@ def test_the_forbidden_hit_note_carries_no_finding_body(root):
     assert result.status == "fail"
     for body in (BODY_EXCERPT, "excerpt-body-marker", BODY_TITLE, BODY_SUMMARY):
         assert body not in result.reason
+        assert body not in json.dumps(result.raw)
 
 
 def test_the_forbidden_hit_ids_are_capped():
@@ -931,6 +939,7 @@ def test_this_trees_reader_keeps_what_the_miss_note_reads(root, monkeypatch):
     assert HELD_GAP in note and REFUSED_GAP in note
     for body in (BODY_EXCERPT, "excerpt-body-marker", BODY_TITLE, BODY_SUMMARY):
         assert body not in result.reason
+        assert body not in json.dumps(result.raw)
 
 
 def test_the_reader_path_is_in_the_image_beside_its_helpers():

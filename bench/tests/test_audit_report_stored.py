@@ -183,6 +183,9 @@ def test_a_forbidden_finding_in_the_report_fails_naming_it(root):
     result = _verify(forbidden_finding_phrases=["serviceentry-host-ledger-example"])
     assert result.status == "fail"
     assert "serviceentry-host-ledger-example" in result.reason
+    # The shared forbidden-hit note names the matching id, and only it.
+    assert result.reason.endswith(f"(the matching ids: {SCOPED_ID})")
+    assert BINDING_ID not in result.reason.rsplit("(the matching ids:", 1)[-1]
 
 
 def test_a_report_without_the_forbidden_finding_passes(root):

@@ -396,8 +396,11 @@ class FindingIdMatch(BaseModel):
 # collector's own rule (the upgrade retrospective's settle floor or an upgrade
 # in flight) or a child record its merge refused leaves one, so a miss names
 # its cause without a cluster read. Gap lines only: no finding id, title,
-# evidence or excerpt is read for it. Each line is cut and the list capped, so
-# a long limitation can't swamp the reason.
+# evidence or excerpt is read for it. Each line is cut, its line breaks made
+# spaces, and the list capped, so a long limitation can't swamp the reason or
+# split it. The two keys are also kept whole in the raw result (_extra_keys),
+# as the gap-phrase check already kept them: redacted by the writer
+# (audit_report's publishable_text) and one line a cluster.
 MISS_PARTIAL_KEY = "partial"
 MISS_GAP_LINES = 8
 MISS_GAP_CHARS = 200
@@ -406,7 +409,7 @@ MISS_GAP_CHARS = 200
 def coverage_note(envelope: dict[str, Any]) -> str:
     """The partial flag and coverage gaps of a stored envelope, as a reason's tail."""
     gaps = envelope.get(verifiers._COVERAGE_GAPS_KEY)
-    lines = [str(gap) for gap in gaps if isinstance(gap, str) and gap.strip()] if isinstance(gaps, list) else []
+    lines = [" ".join(gap.split()) for gap in gaps if isinstance(gap, str) and gap.strip()] if isinstance(gaps, list) else []
     partial = envelope.get(MISS_PARTIAL_KEY)
     if not lines:
         said = "lists no coverage gap" if isinstance(gaps, list) else "carries no coverage gaps"
@@ -459,6 +462,10 @@ class ShadowReportStoredVerifier(_StoredReportVerifier):
     without ``--include-shadow``), a truncated findings list, a state file
     that is unreadable or names no task, or a run with no start time is
     ``status="error"``.
+
+    A missing finding's reason ends with the envelope's ``partial`` flag and
+    its coverage gap lines (coverage_note), and a forbidden phrase's hit with
+    the ids that hold it, ids only: neither carries a finding's body.
     """
 
     type: Literal["shadow_report_stored"]

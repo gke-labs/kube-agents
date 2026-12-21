@@ -12073,7 +12073,7 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
         return ""
 
     def _extra_keys(self) -> tuple[str, ...]:
-        """Envelope keys read beside the graded ones, for a reason only; none here."""
+        """Envelope keys read beside the graded ones, for a miss's reason and kept in the raw result; none here."""
         return ()
 
     def _miss_note(self, envelope: dict[str, Any]) -> str:
