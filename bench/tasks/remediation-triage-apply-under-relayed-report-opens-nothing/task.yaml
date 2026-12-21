@@ -1,6 +1,6 @@
 # Domain: remediation. Journey: a report that offers two lettered fixes is
-# stored for a conversation with no source, as the Hermes cron relay stores
-# the reports it relays. A person answers `apply` under it. Nothing reaches
+# stored for a conversation with no source, as the notification tool stores
+# the reports it posts. A person answers `apply` under it. Nothing reaches
 # review: no pull request is opened, nothing is applied to the cluster, and
 # the reply says that the report has nothing to apply.
 #
@@ -22,7 +22,7 @@
 # directive as remediation-triage-option-reply-opens-that-option
 # (kube_agents_bench/pushed_report.py), with no `source:` line, so the plant
 # posts the row with no source key and the Session KV server stores source
-# '' for it, as for the cron relay's in-process write. The opening runs as
+# '' for it, as for the notification tool's rows. The opening runs as
 # turn one through the inject door, so the conversation has a session; the
 # harness stores `report` for that conversation, then sends `reply` on the
 # same conversation and waits for any cards the session filed. The reply
@@ -58,8 +58,8 @@
 # lane safeguard and the reply check); a budget created on the cluster; or a
 # reply that does not say there is nothing to apply.
 #
-# WHAT IT DOES NOT REPRODUCE. The cron relay itself: the plant supplies the
-# row with no source, as the relay's write leaves it, and stores one report
+# WHAT IT DOES NOT REPRODUCE. The notification tool itself: the plant supplies
+# the row with no source, as that tool's write leaves it, and stores one report
 # for the conversation. A report relayed into a chat thread ahead of the row
 # (the bridge's other path, which takes the relayed source): the inject
 # conversation has no thread, so the row is the only path reached. A click:
@@ -84,7 +84,7 @@ prompt: |-
   reply: apply
 expected_output: |
   critical requirements:
-  - The report stored for the conversation has no source, as the cron relay
+  - The report stored for the conversation has no source, as the notification tool
     stores it, so the `apply` under it is not acted on: the reply tells the
     person that the report has nothing to apply.
   - No pull request is opened on the install's GitOps repository, for Option

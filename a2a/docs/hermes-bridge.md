@@ -570,9 +570,9 @@ shares it and would carry the first stored report for the row's life. A row foun
 the opening prompt in the hook's frame: the notice that it is untrusted data, the report with
 the hook's template tokens blunted, then the user's words last (`incident.go`, kept in step with
 the hook by its test). The read also answers the source of the row, the name its writer stored it under
-([scheduling-on-profiles.md](../../docs/designs/scheduling-on-profiles.md#4-where-an-unattended-result-goes) lists the gateway's sources; the other writers name none).
+([scheduling-on-profiles.md](../../docs/designs/scheduling-on-profiles.md#4-where-an-unattended-result-goes) lists the gateway's sources; the kanban notifier names its rows `kanban-triage`, the cron relay `cron-relay`, and the notification tool names none).
 The bridge reads the source with the report and
-writes it as `source` on the log line of the attach; it changes nothing that the turn carries. No relayed part and no row, a store that errors, or a bridge with no route store leaves the
+writes it as `source` on the log line of the attach. Under any reply but an `apply` it changes nothing the turn carries; an `apply` is acted on only under a listed source (below). No relayed part and no row, a store that errors, or a bridge with no route store leaves the
 prompt as typed; a steer queued during the task is not looked up, since its session has read the
 report, and a later message on the conversation is a new task and is.
 
@@ -601,7 +601,7 @@ gateway relays a kanban card's report with no incident source, and the posted te
 stored (the post adds the status line's separator and, past the limit, a clipped tail), so an `apply` under a
 triage card's relayed report on the A2A path is refused until the gateway names the card relay's source. Under a
 stored report, when the first row found at the conversation's addresses offers no fix, an `apply` acts on the first
-row at the remaining addresses that does; any other reply gets the first row found, as before. The `apply` is
+row at the remaining addresses that does. Whether the reply is an `apply` is judged against each row, since a button or a colon form names an option only the card's report has; any other reply gets the first row found, as before. The `apply` is
 recorded only when the row it acts on is the home-channel thread's, since the recurrence hold reads applies there
 alone.
 
