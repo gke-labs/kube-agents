@@ -705,8 +705,8 @@ def _fm_uncomment(v: str | None) -> str | None:
     if m:
         rest = v[m.end():]
         return m.group(0) if re.fullmatch(r"(?: +#.*)?", rest) else v
-    if v.lstrip(" ").startswith("#"):
-        return None  # `key:  # note` is null, with any number of spaces before the comment
+    if not v.strip(" ") or v.lstrip(" ").startswith("#"):
+        return None  # `key: `, `key:  ` and `key:  # note` are null, with any number of spaces
     cut = v.find(" #")
     return v[:cut].rstrip(" ") if cut >= 0 else v
 

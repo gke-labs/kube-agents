@@ -490,15 +490,22 @@ class PlansReadThroughTheStrictForm(PlanCase):
         (found, complete), _ = self.read(plan_text(plan_id="PLN-2026-015"), path="docs/plan/PLN-2026-015.md")
         self.assertEqual((list(found), complete), (["PLN-2026-015"], True))
 
-    def test_a_key_with_only_a_comment_is_null_whatever_the_spaces(self):
-        # `paths:  # note` decodes as null, so the roots are knowledge, for sure; `phases:  # note` keeps its list.
+    def test_a_key_with_only_a_comment_or_spaces_is_null_whatever_the_spaces(self):
+        # `paths:  # note` and `paths: ` decode as null, so the roots are knowledge, for sure; `phases:  # note`
+        # and `phases: ` keep their list.
         for spaces in (" ", "  ", "    "):
-            with self.subTest(spaces=len(spaces)), tempfile.TemporaryDirectory() as tmp:
-                self.repo = Repo(Path(tmp))
-                self.repo.commit({".kube-agents/intent.yaml": f"paths:{spaces}# custom roots\n"}, NOW - timedelta(days=9))
-                (found, complete), _ = self.read(plan_text().replace("phases:\n", f"phases:{spaces}# rollout\n"))
-                self.assertEqual((list(found), complete), (["PLN-2026-014"], True))
-                self.assertEqual(ps.record_roots(ps.Git(self.repo.root)), (["knowledge"], False))
+            for tail in ("# note", ""):
+                with self.subTest(spaces=len(spaces), tail=tail), tempfile.TemporaryDirectory() as tmp:
+                    self.repo = Repo(Path(tmp))
+                    self.repo.commit({".kube-agents/intent.yaml": f"paths:{spaces}{tail}\n"}, NOW - timedelta(days=9))
+                    (found, complete), _ = self.read(plan_text().replace("phases:\n", f"phases:{spaces}{tail}\n"))
+                    self.assertEqual((list(found), complete), (["PLN-2026-014"], True))
+                    self.assertEqual(ps.record_roots(ps.Git(self.repo.root)), (["knowledge"], False))
+        # A trailing space before a block list keeps the list.
+        with tempfile.TemporaryDirectory() as tmp:
+            self.repo = Repo(Path(tmp))
+            self.repo.commit({".kube-agents/intent.yaml": "paths: \n- records/decisions\n"}, NOW - timedelta(days=9))
+            self.assertEqual(ps.record_roots(ps.Git(self.repo.root)), (["records/decisions"], False))
 
     def test_plan_files_are_in_the_curators_path_order(self):
         # LoadPlanRecords sorts by path, byte-wise: "-" (0x2D) sorts before "/" (0x2F), whatever intent.yaml's order.
