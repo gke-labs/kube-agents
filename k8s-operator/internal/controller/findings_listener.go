@@ -25,11 +25,12 @@ package controller
 // in agent-api-auth only when FINDINGS_LISTENER_ENABLED is 1.
 //
 // The read allowlist is a setting of the install: the operator reads
-// findingsReadProfilesOperatorEnv from its own environment (the chart value
-// operator.findingsReadProfiles, empty by default). Unset, empty, or with no
-// name that is a DNS-1123 label, the operator renders nothing for the
-// listener and no list on the broker. When the allowlist names a profile, it
-// renders, in the form of the audit-report store (audit_report_store.go):
+// findingsReadPairsOperatorEnv from its own environment (the chart value
+// operator.findingsReadPairs, empty by default). One entry has the form
+// <profile>:<stream>, each part a DNS-1123 label. Unset, empty, or with no
+// entry of that form, the operator renders nothing for the listener and no
+// list on the broker. When the allowlist names a pair, it renders, in the
+// form of the audit-report store (audit_report_store.go):
 //
 //   - on agent-api-auth, the switch, the subject the listener accepts, the
 //     name prefix of the broker's pods, and the port;
@@ -113,14 +114,18 @@ const (
 	// findingsListenerPodNameSeparator ends the broker Deployment's name in
 	// the name of each of its pods.
 	findingsListenerPodNameSeparator = "-"
-	// And the read allowlist the broker reads: the profiles whose tasks may
-	// read findings. Unset means no profile task reads findings.
-	findingsReadProfilesEnv = "CREDENTIAL_PROXY_FINDINGS_READ_PROFILES"
-	// findingsReadProfilesOperatorEnv is the setting of the install, read
-	// from the operator's own environment: a comma-separated list of profile
-	// names.
-	findingsReadProfilesOperatorEnv = "A2A_FINDINGS_READ_PROFILES"
-	findingsReadProfilesSeparator   = ","
+	// And the read allowlist the broker reads: the pairs of a profile and a
+	// stream whose runs may read findings. Unset means no profile task reads
+	// findings.
+	findingsReadPairsEnv = "CREDENTIAL_PROXY_FINDINGS_READ_PAIRS"
+	// findingsReadPairsOperatorEnv is the setting of the install, read
+	// from the operator's own environment: a comma-separated list of entries
+	// of the form <profile>:<stream>.
+	findingsReadPairsOperatorEnv = "A2A_FINDINGS_READ_PAIRS"
+	findingsReadPairsSeparator   = ","
+	// findingsReadPairPartSeparator stands between the profile and the stream
+	// of an entry. Neither part holds it.
+	findingsReadPairPartSeparator = ":"
 )
 
 // findingsListenerEnvNames are reserved in mergeCredentialProxyEnv:
@@ -137,36 +142,40 @@ var findingsListenerEnvNames = []string{
 // findingsReadEnvNames are the broker's two names, reserved in
 // mergeCredentialProxyEnv on every install: spec.deployment.env reaches the
 // broker and its exec tier, and a CR names neither the listener's address
-// nor the profiles that read findings.
+// nor the pairs that read findings.
 var findingsReadEnvNames = []string{
 	findingsListenerURLEnv,
-	findingsReadProfilesEnv,
+	findingsReadPairsEnv,
 }
 
-// findingsReadProfiles is the read allowlist of the install: the names of
-// findingsReadProfilesOperatorEnv, parsed as the broker parses its list. A
-// name that is not a DNS-1123 label is dropped; the result is sorted and
-// holds each name once, so the render does not change with the order typed.
-func findingsReadProfiles() []string {
+// findingsReadPairs is the read allowlist of the install: the entries of
+// findingsReadPairsOperatorEnv, parsed as the broker parses its list. An
+// entry that is not <profile>:<stream> of two DNS-1123 labels is dropped; the
+// result is sorted and holds each entry once, so the render does not change
+// with the order typed.
+func findingsReadPairs() []string {
 	seen := map[string]bool{}
-	var names []string
-	for _, raw := range strings.Split(os.Getenv(findingsReadProfilesOperatorEnv), findingsReadProfilesSeparator) {
-		name := strings.TrimSpace(raw)
-		if name == "" || seen[name] || len(validation.IsDNS1123Label(name)) > 0 {
+	var pairs []string
+	for _, raw := range strings.Split(os.Getenv(findingsReadPairsOperatorEnv), findingsReadPairsSeparator) {
+		entry := strings.TrimSpace(raw)
+		// With no separator the stream is empty; with a second one it is in
+		// the stream. Neither is a label.
+		profile, stream, _ := strings.Cut(entry, findingsReadPairPartSeparator)
+		if seen[entry] || len(validation.IsDNS1123Label(profile)) > 0 || len(validation.IsDNS1123Label(stream)) > 0 {
 			continue
 		}
-		seen[name] = true
-		names = append(names, name)
+		seen[entry] = true
+		pairs = append(pairs, entry)
 	}
-	sort.Strings(names)
-	return names
+	sort.Strings(pairs)
+	return pairs
 }
 
 // findingsListenerRendered reports whether the read allowlist names a
-// profile: the one case in which the operator renders the listener's switch,
+// pair: the one case in which the operator renders the listener's switch,
 // token, port, Service and policy rule, and the list on the broker.
 func findingsListenerRendered() bool {
-	return len(findingsReadProfiles()) > 0
+	return len(findingsReadPairs()) > 0
 }
 
 func findingsListenerName(agent *agentv1alpha1.PlatformAgent) string {
@@ -181,7 +190,7 @@ func findingsListenerURL(agent *agentv1alpha1.PlatformAgent) string {
 }
 
 // findingsListenerSidecarEnv is the listener's switch, subject and pod-name
-// prefix on agent-api-auth; nothing when the allowlist names no profile. The
+// prefix on agent-api-auth; nothing when the allowlist names no pair. The
 // subject and the prefix are the broker's, as for the report store.
 func findingsListenerSidecarEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	if !findingsListenerRendered() {
@@ -229,13 +238,13 @@ func findingsListenerBrokerMounts() []corev1.VolumeMount {
 // on the broker. No name gives the token's path: the broker holds it as a
 // constant.
 func findingsListenerBrokerEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
-	profiles := findingsReadProfiles()
-	if len(profiles) == 0 {
+	pairs := findingsReadPairs()
+	if len(pairs) == 0 {
 		return nil
 	}
 	return []corev1.EnvVar{
 		{Name: findingsListenerURLEnv, Value: findingsListenerURL(agent)},
-		{Name: findingsReadProfilesEnv, Value: strings.Join(profiles, findingsReadProfilesSeparator)},
+		{Name: findingsReadPairsEnv, Value: strings.Join(pairs, findingsReadPairsSeparator)},
 	}
 }
 
@@ -261,7 +270,7 @@ func buildFindingsListenerService(agent *agentv1alpha1.PlatformAgent) *corev1.Se
 }
 
 // findingsListenerIngressRules is the rule <agent>-gateway-netpol carries
-// when the allowlist names a profile: the broker's pods, by the selector its
+// when the allowlist names a pair: the broker's pods, by the selector its
 // Deployment's pods carry (credentialProxySelector), to the listener's port,
 // and nothing else to it. The exec tier's pods carry another app label and
 // are not admitted. The listener verifies the broker's token as well, which
@@ -279,7 +288,7 @@ func findingsListenerIngressRules(agent *agentv1alpha1.PlatformAgent) []networki
 }
 
 // reconcileFindingsListener applies the listener's Service when the
-// allowlist names a profile. Otherwise it deletes a Service this agent
+// allowlist names a pair. Otherwise it deletes a Service this agent
 // controls, so an install whose setting was taken back holds what an install
 // that never set it holds.
 func (r *PlatformAgentReconciler) reconcileFindingsListener(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
@@ -300,7 +309,7 @@ func (r *PlatformAgentReconciler) reconcileFindingsListener(ctx context.Context,
 // and deleted only when this agent controls it. The apply of
 // reconcileFindingsListener makes this agent the controller of a same-named
 // Service that has none, as the report store's apply does, so such a Service
-// that exists while the allowlist names a profile is deleted here too.
+// that exists while the allowlist names a pair is deleted here too.
 func (r *PlatformAgentReconciler) deleteFindingsListenerService(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
 	key := types.NamespacedName{Namespace: agent.Namespace, Name: findingsListenerName(agent)}
 	svc := &corev1.Service{}

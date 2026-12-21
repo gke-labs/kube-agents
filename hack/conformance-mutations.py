@@ -8812,7 +8812,7 @@ Mutation(
         ("\tfor _, name := range findingsReadEnvNames {\n\t\treserved[name] = struct{}{}\n\t}\n", ""),
         "test_C1_the_findings_read_list_is_reserved_and_rendered",
         "drop the loop that reserves the read allowlist and the listener's address, since the operator appends "
-        "its own values -- on an install with no allowlist a PlatformAgent then names the profiles that read findings",
+        "its own values -- on an install with no allowlist a PlatformAgent then names the pairs that read findings",
     ),
     Mutation(
         "C1-findings-listener-address-unreserved",
@@ -8823,29 +8823,30 @@ Mutation(
         "then names where the broker sends its token for the listener",
     ),
     Mutation(
-        "C1-findings-read-profiles-on-by-default",
+        "C1-findings-read-pairs-on-by-default",
         "charts/kube-agents/values.yaml",
-        ("  findingsReadProfiles: []\n", "  findingsReadProfiles: [fleet-audit]\n"),
+        ("  findingsReadPairs: []\n", "  findingsReadPairs: [\"fleet-audit:weekly-brief\"]\n"),
         "test_C1_the_findings_read_setting_is_empty_by_default_and_reaches_the_broker_alone",
-        "ship the chart with the fleet-audit profile on the read allowlist, so that its runs read findings at "
-        "once -- each install then runs the listener and admits a profile that its admin did not name",
+        "ship the chart with a pair of the fleet-audit profile on the read allowlist, so that its runs read findings at "
+        "once -- each install then runs the listener and admits a pair that its admin did not name",
     ),
     Mutation(
-        "C1-findings-read-bad-name-kept",
+        "C1-findings-read-bad-entry-kept",
         "k8s-operator/internal/testing/testdata/findings-listener/findings-listener-on.yaml",
-        ("              value: fleet-audit,platform\n", "              value: Bad_Name,fleet-audit,platform\n"),
+        ("              value: fleet-audit:weekly-brief,platform:weekly-brief\n",
+         "              value: Bad_Name:weekly-brief,fleet-audit:weekly-brief,platform:weekly-brief\n"),
         "test_C1_the_findings_read_setting_is_empty_by_default_and_reaches_the_broker_alone",
-        "render the setting on the broker as the admin typed it, bad names included -- the render then differs "
+        "render the setting on the broker as the admin typed it, bad entries included -- the render then differs "
         "from the list that the broker admits",
     ),
     Mutation(
-        "C1-findings-listener-on-for-bad-names",
-        "k8s-operator/internal/testing/testdata/findings-listener/findings-listener-bad-names.yaml",
+        "C1-findings-listener-on-for-bad-entries",
+        "k8s-operator/internal/testing/testdata/findings-listener/findings-listener-bad-entries.yaml",
         ("        - name: agent-api-auth\n",
          "        - env:\n            - name: FINDINGS_LISTENER_ENABLED\n              value: \"1\"\n          name: agent-api-auth\n"),
-        "test_C1_a_findings_read_setting_with_only_bad_names_keeps_the_listener_off",
-        "turn the listener on when the setting holds a name at all, valid or not -- the gateway pod then runs "
-        "a listener for an allowlist that names no profile",
+        "test_C1_a_findings_read_setting_with_only_bad_entries_keeps_the_listener_off",
+        "turn the listener on when the setting holds an entry at all, a pair or not -- the gateway pod then runs "
+        "a listener for an allowlist that names no pair",
     ),
     Mutation(
         "C1-findings-listener-reads-the-session-kv-key",

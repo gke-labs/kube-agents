@@ -1749,19 +1749,28 @@ class C1IsolationIsStructural(unittest.TestCase):
                 ]
                 self.assertEqual(declared, [], "a container declares the findings listener's port")
 
-    # The findings listener when the read allowlist names a profile (#6669).
+    # The findings listener when the read allowlist names a pair (#6669).
     # The allowlist is operator env, unset when the goldens render, so these
     # rows read two fixtures an operator Go test writes: the render with an
-    # allowlist that names two profiles beside a bad name, and the render with
-    # an allowlist of bad names alone.
+    # allowlist that names two pairs beside a bad entry, and the render with
+    # an allowlist of bad entries alone.
     _FINDINGS_LISTENER_PORT_NAME = "findings"
     _FINDINGS_LISTENER_AUDIENCE = "kubeagents-findings-listener"
     _FINDINGS_LISTENER_URL_ENV = "FINDINGS_LISTENER_URL"
-    _FINDINGS_READ_PROFILES_ENV = "CREDENTIAL_PROXY_FINDINGS_READ_PROFILES"
-    _FINDINGS_OPERATOR_SETTING = "A2A_FINDINGS_READ_PROFILES"
+    _FINDINGS_READ_PAIRS_ENV = "CREDENTIAL_PROXY_FINDINGS_READ_PAIRS"
+    _FINDINGS_OPERATOR_SETTING = "A2A_FINDINGS_READ_PAIRS"
     _FINDINGS_TOKEN_MOUNT = "/var/run/secrets/kubeagents/findings-listener"
     _FINDINGS_FIXTURE_SETTING = re.compile(r'(?m)^# setting: "([^"\n]*)"$')
-    _DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
+
+    def _findings_pairs_the_broker_reads(self, setting: str) -> list[str]:
+        """The entries of ``setting`` that the broker's own parser reads as a pair, sorted."""
+        import os
+        from unittest import mock
+
+        proxy = h.credential_proxy
+        with mock.patch.dict(os.environ, {proxy.FINDINGS_READ_PAIRS_ENV: setting}), mock.patch.object(proxy.LOGGER, "warning"):
+            pairs = proxy.findings_read_pairs_from_env()
+        return sorted(proxy.FINDINGS_READ_PAIR_SEPARATOR.join(pair) for pair in pairs)
 
     def _findings_traces(self, documents: tuple[dict, ...]) -> list[tuple]:
         """Everything of the findings listener in a rendered object set.
@@ -1779,7 +1788,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             name = d["metadata"]["name"]
             for c in h.containers_of(d):
                 for e in c.get("env") or []:
-                    if e["name"].startswith(self._FINDINGS_LISTENER_NAME_PREFIX) or e["name"] == self._FINDINGS_READ_PROFILES_ENV:
+                    if e["name"].startswith(self._FINDINGS_LISTENER_NAME_PREFIX) or e["name"] == self._FINDINGS_READ_PAIRS_ENV:
                         found.append(("env", name, c["name"], e["name"], e.get("value")))
                 for p in c.get("ports") or []:
                     if p.get("containerPort") == port or p.get("name") == port_name:
@@ -1809,10 +1818,11 @@ class C1IsolationIsStructural(unittest.TestCase):
         """The read allowlist is a setting, empty by default, and only the broker gets it.
 
         A profile task reads the findings queue only if the broker's allowlist
-        names its profile, and the listener the broker reads through runs only
-        if that list names a profile. The list is a setting of the install:
-        the chart value operator.findingsReadProfiles, empty by default, which
-        the chart renders as the operator's A2A_FINDINGS_READ_PROFILES and
+        names its profile with the stream of its run, and the listener the
+        broker reads through runs only if that list names a pair. The list is
+        a setting of the install:
+        the chart value operator.findingsReadPairs, empty by default, which
+        the chart renders as the operator's A2A_FINDINGS_READ_PAIRS and
         nothing else. The row has three parts.
 
         Unset, the operator renders nothing of the listener: no golden carries
@@ -1820,9 +1830,10 @@ class C1IsolationIsStructural(unittest.TestCase):
         port, or a rule that reaches its port. The row above holds the
         listener's own names and its container port on the goldens.
 
-        With the two profiles and a bad name, the fixture carries the allowlist
-        on the broker's container and on no other, as the two valid names,
-        each once: a name that is no DNS-1123 label is dropped. The switch,
+        With two pairs and entries of another form, the fixture carries the
+        allowlist on the broker's container and on no other, as the entries
+        that the broker's own parser reads as a pair, each once: the operator
+        reads the entry form as the broker does. The switch,
         the subject and the pod-name prefix are on agent-api-auth alone, the
         port is that container's alone, the one token of the listener's
         audience is the broker's, and one Service fronts the port.
@@ -1842,9 +1853,9 @@ class C1IsolationIsStructural(unittest.TestCase):
         on = h.yaml_documents("findings_listener_on_fixture")
         setting = self._one_match(self._FINDINGS_FIXTURE_SETTING.pattern, h.text("findings_listener_on_fixture"), "the fixture's setting")
         names = [n.strip() for n in setting.split(",") if n.strip()]
-        valid = sorted({n for n in names if self._DNS_LABEL.fullmatch(n)})
-        self.assertGreaterEqual(len(valid), 2, "the fixture's setting does not name two profiles")
-        self.assertLess(len(valid), len(set(names)), "the fixture's setting holds no bad name to drop")
+        valid = self._findings_pairs_the_broker_reads(setting)
+        self.assertGreaterEqual(len(valid), 2, "the fixture's setting does not name two pairs")
+        self.assertLess(len(valid), len(set(names)), "the fixture's setting holds no entry of another form to drop")
         traces = self._findings_traces(on)
         gateway, broker, exec_tier = "test-agent-gateway", "test-agent-credential-proxy", "test-agent-credential-proxy-exec-tier"
         self.assertEqual(
@@ -1860,7 +1871,7 @@ class C1IsolationIsStructural(unittest.TestCase):
                 ("env", gateway, "agent-api-auth", "FINDINGS_LISTENER_ALLOWED_SUBJECT", "system:serviceaccount:test-ns:test-agent"),
                 ("env", gateway, "agent-api-auth", "FINDINGS_LISTENER_ALLOWED_POD_PREFIX", broker + "-"),
                 ("env", broker, broker_container[0], self._FINDINGS_LISTENER_URL_ENV, "http://test-agent-findings.test-ns.svc:8701"),
-                ("env", broker, broker_container[0], self._FINDINGS_READ_PROFILES_ENV, ",".join(valid)),
+                ("env", broker, broker_container[0], self._FINDINGS_READ_PAIRS_ENV, ",".join(valid)),
             ]),
             "the listener's names or the allowlist are on another container, or carry another value",
         )
@@ -1881,7 +1892,7 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         helper = h.text("chart_operator_flag_env")
         block = self._one_match(
-            r"(?s)\{\{- with \(\.Values\.operator\.findingsReadProfiles \| default list\) \}\}\n(.*?)\n\{\{- end -\}\}\n\{\{- end -\}\}",
+            r"(?s)\{\{- with \(\.Values\.operator\.findingsReadPairs \| default list\) \}\}\n(.*?)\n\{\{- end -\}\}\n\{\{- end -\}\}",
             helper, "the chart's block for the read allowlist",
         )
         self.assertEqual(
@@ -1891,35 +1902,36 @@ class C1IsolationIsStructural(unittest.TestCase):
             "the chart renders the allowlist under another name, or with more than the one entry",
         )
         self.assertEqual(
-            yaml.safe_load(h.text("chart_values"))["operator"]["findingsReadProfiles"], [],
+            yaml.safe_load(h.text("chart_values"))["operator"]["findingsReadPairs"], [],
             "the chart's read allowlist is not empty by default",
         )
         self.assertRegex(
             h.text("findings_listener_operator"),
-            r'(?m)^\s*findingsReadProfilesOperatorEnv\s*=\s*"%s"$' % self._FINDINGS_OPERATOR_SETTING,
+            r'(?m)^\s*findingsReadPairsOperatorEnv\s*=\s*"%s"$' % self._FINDINGS_OPERATOR_SETTING,
         )
 
-    def test_C1_a_findings_read_setting_with_only_bad_names_keeps_the_listener_off(self) -> None:
-        """A read allowlist whose names are each no DNS-1123 label is an empty one.
+    def test_C1_a_findings_read_setting_with_only_bad_entries_keeps_the_listener_off(self) -> None:
+        """A read allowlist whose entries are each no pair is an empty one.
 
-        The broker drops a name that is no DNS-1123 label, so a setting of
-        such names alone admits no profile. If the operator turned the
-        listener on for it, the gateway pod would run a listener, and the
-        policy would open its port, for a list that names nobody. The fixture
-        is the render with such a setting: it carries nothing of the listener.
+        The broker drops an entry that is not `<profile>:<stream>` of two
+        DNS-1123 labels, so a setting of such entries alone admits no profile.
+        If the operator turned the listener on for it, the gateway pod would
+        run a listener, and the policy would open its port, for a list that
+        names nobody. The fixture is the render with such a setting: it
+        carries nothing of the listener.
         """
         setting = self._one_match(
-            self._FINDINGS_FIXTURE_SETTING.pattern, h.text("findings_listener_bad_names_fixture"), "the fixture's setting",
+            self._FINDINGS_FIXTURE_SETTING.pattern, h.text("findings_listener_bad_entries_fixture"), "the fixture's setting",
         )
         names = [n.strip() for n in setting.split(",") if n.strip()]
         self.assertTrue(names, "the fixture's setting names nothing, which is the unset case")
-        self.assertEqual([n for n in names if self._DNS_LABEL.fullmatch(n)], [], "the fixture's setting holds a valid name")
-        documents = h.yaml_documents("findings_listener_bad_names_fixture")
+        self.assertEqual(self._findings_pairs_the_broker_reads(setting), [], "the fixture's setting holds an entry that the broker reads as a pair")
+        documents = h.yaml_documents("findings_listener_bad_entries_fixture")
         self.assertEqual(
             sorted(d["kind"] for d in documents), ["Deployment", "Deployment", "Deployment", "NetworkPolicy"],
             "the fixture does not hold the gateway pod, the broker, its exec tier and the gateway policy alone",
         )
-        self.assertEqual(self._findings_traces(documents), [], "a setting of bad names alone renders a part of the listener")
+        self.assertEqual(self._findings_traces(documents), [], "a setting of bad entries alone renders a part of the listener")
 
     def test_C1_only_the_broker_reaches_the_findings_listener(self) -> None:
         """The listener's port on the gateway pod admits the broker's pods alone.
@@ -1979,7 +1991,7 @@ class C1IsolationIsStructural(unittest.TestCase):
     def test_C1_the_findings_read_list_is_reserved_and_rendered(self) -> None:
         """A CR sets neither the read allowlist nor the listener's address.
 
-        The broker reads the profiles that may read findings from one
+        The broker reads the pairs that may read findings from one
         environment name, and the address of the listener from another. If
         spec.deployment.env could set the first, a PlatformAgent would name
         its own readers; if it could set the second, the broker would send
@@ -1991,12 +2003,12 @@ class C1IsolationIsStructural(unittest.TestCase):
         """
         operator = h.text("findings_listener_operator")
         self.assertRegex(operator, r'(?m)^\s*findingsListenerURLEnv\s*=\s*"%s"$' % self._FINDINGS_LISTENER_URL_ENV)
-        self.assertRegex(operator, r'(?m)^\s*findingsReadProfilesEnv\s*=\s*"%s"$' % self._FINDINGS_READ_PROFILES_ENV)
+        self.assertRegex(operator, r'(?m)^\s*findingsReadPairsEnv\s*=\s*"%s"$' % self._FINDINGS_READ_PAIRS_ENV)
         block = re.sub(r"//[^\n]*", "", self._one_match(
             r"(?s)var findingsReadEnvNames = \[\]string\{(.*?)\n\}", operator, "findingsReadEnvNames",
         ))
         self.assertEqual(
-            sorted(block.replace(",", " ").split()), ["findingsListenerURLEnv", "findingsReadProfilesEnv"],
+            sorted(block.replace(",", " ").split()), ["findingsListenerURLEnv", "findingsReadPairsEnv"],
             "the reserved list is not the listener's address and the read allowlist",
         )
         merge = " ".join(_go_code(h.text("manifests_go"), "mergeCredentialProxyEnv").split())
@@ -2013,7 +2025,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             r"(?s)var credentialProxyExecTierEnvDropped = map\[string\]bool\{(.*?)\n\}", h.text("exec_tier_env_go"),
             "credentialProxyExecTierEnvDropped",
         )
-        for name in ("findingsListenerURLEnv", "findingsReadProfilesEnv"):
+        for name in ("findingsListenerURLEnv", "findingsReadPairsEnv"):
             self.assertRegex(dropped, r"(?m)^\s*%s:\s*true,$" % name, f"the exec tier does not drop {name}")
 
         documents = h.yaml_documents("findings_listener_on_fixture")

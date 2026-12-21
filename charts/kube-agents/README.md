@@ -1109,16 +1109,18 @@ when the gateway runs the Slack adapter. Empty by default, and an `operator.extr
 user still has to be on `integration.slack.allowedUsers`. Nothing but the value itself keeps it
 off a real install, and a listed member's posts through any app in the workspace read as theirs.
 
-### Findings read allowlist (`operator.findingsReadProfiles`)
+### Findings read allowlist (`operator.findingsReadPairs`)
 
-`operator.findingsReadProfiles` lists the AgentProfiles whose tasks may read the findings queue
-through the credential broker. It renders as `A2A_FINDINGS_READ_PROFILES` on the controller
-manager. Empty by default: no profile task reads findings, and the operator renders nothing for
-the findings listener. With a name in the list, the operator starts the listener on the gateway
-pod and renders its Service, the broker's token for it, and one ingress rule that admits the
-broker's pods to its port. A change between an empty list and a list with a name changes the pod
-templates of the gateway pod and of the broker, so their pods restart. A name that is not a
-DNS-1123 label is refused by the schema, and an `operator.extraEnv` entry of that name wins.
+`operator.findingsReadPairs` lists the pairs of an AgentProfile and a stream whose runs may read
+the findings queue through the credential broker. One entry has the form `<profile>:<stream>`:
+the name of an AgentProfile and the stream of a built-in schedule, each a DNS-1123 label. It
+renders as `A2A_FINDINGS_READ_PAIRS` on the controller manager. Empty by default: no profile task
+reads findings, and the operator renders nothing for the findings listener. With a pair in the
+list, the operator starts the listener on the gateway pod and renders its Service, the broker's
+token for it, and one ingress rule that admits the broker's pods to its port. A change between an
+empty list and a list with a pair changes the pod templates of the gateway pod and of the broker,
+so their pods restart. An entry of another form is refused by the schema, and an
+`operator.extraEnv` entry of that name wins.
 
 ### Delegation rounds (`operator.delegation.roundsMax`)
 

@@ -176,8 +176,8 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	auditReportProfilesEnv:       true,
 	// The findings listener's address and the read allowlist
 	// (findings_listener.go): the findings routes are the stateful broker's.
-	findingsListenerURLEnv:  true,
-	findingsReadProfilesEnv: true,
+	findingsListenerURLEnv: true,
+	findingsReadPairsEnv:   true,
 	// The A2A gateway's Chat relay settings: the exec tier runs no relay, and
 	// a subscription change must not roll every exec replica.
 	a2aGoogleChatSubscriptionEnvVar:      true,

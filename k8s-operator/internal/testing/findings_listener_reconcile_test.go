@@ -106,11 +106,11 @@ func readFindingsListenerObjects(t *testing.T, c client.Client, agent *agentv1al
 }
 
 // The whole reconcile, not one builder: with the read allowlist naming a
-// profile the cluster holds the listener's switch and port on agent-api-auth
+// pair the cluster holds the listener's switch and port on agent-api-auth
 // alone, the token on the broker alone, the rule in the gateway policy alone
 // and the Service; with the setting taken back it holds none of them.
-func TestTheReconcileRendersTheFindingsListenerOnlyWithAProfile(t *testing.T) {
-	const setting = "A2A_FINDINGS_READ_PROFILES"
+func TestTheReconcileRendersTheFindingsListenerOnlyWithAPair(t *testing.T) {
+	const setting = "A2A_FINDINGS_READ_PAIRS"
 	data, err := os.ReadFile(filepath.Join("..", "..", "examples", "platformagent.yaml"))
 	if err != nil {
 		t.Fatal(err)
@@ -143,7 +143,7 @@ func TestTheReconcileRendersTheFindingsListenerOnlyWithAProfile(t *testing.T) {
 	reconcileAll()
 	assertNone("with no setting")
 
-	t.Setenv(setting, "fleet-audit")
+	t.Setenv(setting, "fleet-audit:weekly-brief")
 	reconcileAll()
 	got := readFindingsListenerObjects(t, c, agent)
 	gateway, broker := "Deployment/"+agent.Name+"-gateway", "Deployment/"+agent.Name+"-credential-proxy"

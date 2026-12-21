@@ -284,9 +284,9 @@ true
   value: {{ join "," . | quote }}
 {{- end -}}
 {{- end -}}
-{{- with (.Values.operator.findingsReadProfiles | default list) }}
-{{- if not (hasKey $named "A2A_FINDINGS_READ_PROFILES") }}
-- name: A2A_FINDINGS_READ_PROFILES
+{{- with (.Values.operator.findingsReadPairs | default list) }}
+{{- if not (hasKey $named "A2A_FINDINGS_READ_PAIRS") }}
+- name: A2A_FINDINGS_READ_PAIRS
   value: {{ join "," . | quote }}
 {{- end -}}
 {{- end -}}

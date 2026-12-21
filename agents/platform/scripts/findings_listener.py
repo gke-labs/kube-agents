@@ -29,7 +29,7 @@ Session KV goes back as it is. That includes a 503, which Session KV gives
 when its key is unset and when the findings queue is busy.
 
 The operator sets the listener's switch (FINDINGS_LISTENER_ENABLED) only when
-the findings read allowlist of the install names a profile, and reserves its
+the findings read allowlist of the install names a pair, and reserves its
 name. Only the broker's pods then hold a token of the listener's audience.
 """
 

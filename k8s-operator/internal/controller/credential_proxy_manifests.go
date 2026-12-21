@@ -738,7 +738,7 @@ func buildCredentialProxyContainerForPlugins(agent *agentv1alpha1.PlatformAgent,
 	// the federation pair below is.
 	envVars = append(envVars, auditReportStoreBrokerEnv(agent)...)
 	// The findings listener's address and the read allowlist, when the
-	// allowlist names a profile (findings_listener.go). Both names are
+	// allowlist names a pair (findings_listener.go). Both names are
 	// reserved too.
 	envVars = append(envVars, findingsListenerBrokerEnv(agent)...)
 	// The project planner's name (spec.projectPlanner.profile), reserved too.

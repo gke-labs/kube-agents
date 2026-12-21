@@ -47,9 +47,12 @@ const (
 // DNS label, the namespace, .svc, the port written out, and nothing behind it.
 var findingsListenerTestURLForm = regexp.MustCompile(`^http://[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.test-ns\.svc:8701$`)
 
-// The settings that name no profile: unset is the empty value here, since
+// The settings that name no pair: unset is the empty value here, since
 // the operator reads the name with os.Getenv.
-var findingsListenerOffSettings = []string{"", " ", ",", " , ,", "Fleet-Audit", "fleet_audit,-x,x-, a b ,", strings.Repeat("a", 64)}
+var findingsListenerOffSettings = []string{
+	"", " ", ",", " , ,", "fleet-audit", "fleet-audit:", ":weekly-brief", "Fleet-Audit:weekly-brief", "fleet-audit:Weekly_Brief",
+	"fleet-audit:weekly-brief:more", "fleet_audit:x,-x:y,x-:y, a b :c,", strings.Repeat("a", 64) + ":weekly-brief", "fleet-audit:" + strings.Repeat("b", 64),
+}
 
 // findingsListenerPodContainers is each container of a pod, its init
 // containers first: agent-api-auth is an init container of the gateway pod.
@@ -79,42 +82,42 @@ func findingsListenerContainers(agent *agentv1alpha1.PlatformAgent) []corev1.Con
 	return containers
 }
 
-func TestFindingsReadProfilesParse(t *testing.T) {
+func TestFindingsReadPairsParse(t *testing.T) {
 	for _, tc := range []struct {
 		setting string
 		want    []string
 	}{
-		{"fleet-audit", []string{"fleet-audit"}},
-		{" platform , fleet-audit,platform,", []string{"fleet-audit", "platform"}},
-		{"Bad_Name,ok,-x,x-,0", []string{"0", "ok"}},
-		{strings.Repeat("a", 63) + "," + strings.Repeat("b", 64), []string{strings.Repeat("a", 63)}},
+		{"fleet-audit:weekly-brief", []string{"fleet-audit:weekly-brief"}},
+		{" platform:weekly-brief , fleet-audit:weekly-brief,platform:weekly-brief,", []string{"fleet-audit:weekly-brief", "platform:weekly-brief"}},
+		{"Bad_Name:ok,ok:ok,-x:y,x-:y,0:0,fleet-audit", []string{"0:0", "ok:ok"}},
+		{strings.Repeat("a", 63) + ":" + strings.Repeat("b", 63) + "," + strings.Repeat("a", 64) + ":ok,ok:" + strings.Repeat("b", 64), []string{strings.Repeat("a", 63) + ":" + strings.Repeat("b", 63)}},
 	} {
-		t.Setenv(findingsReadProfilesOperatorEnv, tc.setting)
-		if got := findingsReadProfiles(); !reflect.DeepEqual(got, tc.want) {
-			t.Errorf("setting %q: profiles %q, want %q", tc.setting, got, tc.want)
+		t.Setenv(findingsReadPairsOperatorEnv, tc.setting)
+		if got := findingsReadPairs(); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("setting %q: pairs %q, want %q", tc.setting, got, tc.want)
 		}
 	}
 	for _, setting := range findingsListenerOffSettings {
-		t.Setenv(findingsReadProfilesOperatorEnv, setting)
-		if got := findingsReadProfiles(); len(got) != 0 || findingsListenerRendered() {
-			t.Errorf("setting %q: profiles %q, want none and the listener off", setting, got)
+		t.Setenv(findingsReadPairsOperatorEnv, setting)
+		if got := findingsReadPairs(); len(got) != 0 || findingsListenerRendered() {
+			t.Errorf("setting %q: pairs %q, want none and the listener off", setting, got)
 		}
 	}
 }
 
-// With a setting that names no profile the operator renders nothing for the
+// With a setting that names no pair the operator renders nothing for the
 // listener: none of its names on a container of the gateway pod, of the
 // broker or of the exec tier, no container port, no token, no rule on the
 // port, and the render is the render of an unset setting.
-func TestFindingsListenerIsNotRenderedWithNoProfile(t *testing.T) {
+func TestFindingsListenerIsNotRenderedWithNoPair(t *testing.T) {
 	agent := reportStoreAgent("")
 	profile := netpolProfile{Generated: true, OperatorNamespace: "kubeagents-system"}
-	t.Setenv(findingsReadProfilesOperatorEnv, "")
+	t.Setenv(findingsReadPairsOperatorEnv, "")
 	unsetContainers := findingsListenerContainers(agent)
 	unsetBroker := buildCredentialProxyDeployment(agent, "hash")
 	unsetPolicy := buildNetworkPolicy(agent, nil, profile, false, "", false)
 	for _, setting := range findingsListenerOffSettings {
-		t.Setenv(findingsReadProfilesOperatorEnv, setting)
+		t.Setenv(findingsReadPairsOperatorEnv, setting)
 		containers := findingsListenerContainers(agent)
 		for _, c := range containers {
 			for _, name := range append(append([]string{}, findingsListenerEnvNames...), findingsReadEnvNames...) {
@@ -151,11 +154,11 @@ func TestFindingsListenerIsNotRenderedWithNoProfile(t *testing.T) {
 	}
 }
 
-// When the allowlist names a profile, agent-api-auth carries the switch, the
+// When the allowlist names a pair, agent-api-auth carries the switch, the
 // broker's subject, the broker's pod-name prefix and the port, and no other
 // container of the gateway pod does.
-func TestFindingsListenerSidecarRendersWhenTheAllowlistNamesAProfile(t *testing.T) {
-	t.Setenv(findingsReadProfilesOperatorEnv, "fleet-audit")
+func TestFindingsListenerSidecarRendersWhenTheAllowlistNamesAPair(t *testing.T) {
+	t.Setenv(findingsReadPairsOperatorEnv, "fleet-audit:weekly-brief")
 	agent := reportStoreAgent("")
 	var sidecars []corev1.Container
 	for _, c := range findingsListenerGatewayContainers(agent) {
@@ -215,7 +218,7 @@ func TestFindingsListenerSidecarRendersWhenTheAllowlistNamesAProfile(t *testing.
 // allowlist. No environment name gives the token's path. The exec tier
 // derived from it carries none of the three.
 func TestFindingsListenerBrokerTokenAddressAndExecTierDrop(t *testing.T) {
-	t.Setenv(findingsReadProfilesOperatorEnv, " platform ,fleet-audit,Bad_Name,platform")
+	t.Setenv(findingsReadPairsOperatorEnv, " platform:weekly-brief ,fleet-audit:weekly-brief,Bad_Name:weekly-brief,platform:weekly-brief")
 	agent := reportStoreAgent("")
 	broker := buildCredentialProxyDeployment(agent, "hash")
 	spec := broker.Spec.Template.Spec
@@ -253,8 +256,8 @@ func TestFindingsListenerBrokerTokenAddressAndExecTierDrop(t *testing.T) {
 	if url, _ := storeEnvValue(env, findingsListenerURLEnv); url != findingsListenerTestURL || !findingsListenerTestURLForm.MatchString(url) {
 		t.Errorf("address %q, want %q", url, findingsListenerTestURL)
 	}
-	if profiles, _ := storeEnvValue(env, findingsReadProfilesEnv); profiles != "fleet-audit,platform" {
-		t.Errorf("allowlist %q, want the valid names once each, sorted", profiles)
+	if pairs, _ := storeEnvValue(env, findingsReadPairsEnv); pairs != "fleet-audit:weekly-brief,platform:weekly-brief" {
+		t.Errorf("allowlist %q, want the entries of the pair form once each, sorted", pairs)
 	}
 	for _, e := range env {
 		if strings.Contains(e.Value, "/var/run/secrets/kubeagents/findings-listener") {
@@ -319,8 +322,8 @@ func TestFindingsListenerEnvIsReserved(t *testing.T) {
 		t.Fatalf("the reserved names are %q and %q, want the switch, the subject, the prefix and the key, then the address and the allowlist",
 			findingsListenerEnvNames, findingsReadEnvNames)
 	}
-	for _, setting := range []string{"", "fleet-audit"} {
-		t.Setenv(findingsReadProfilesOperatorEnv, setting)
+	for _, setting := range []string{"", "fleet-audit:weekly-brief"} {
+		t.Setenv(findingsReadPairsOperatorEnv, setting)
 		agent := reportStoreAgent("")
 		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{}
 		for _, name := range names {
@@ -336,11 +339,11 @@ func TestFindingsListenerEnvIsReserved(t *testing.T) {
 	}
 }
 
-// With the allowlist naming a profile, the gateway policy carries the
+// With the allowlist naming a pair, the gateway policy carries the
 // listener's rule, the broker's pods to 8701, exactly once, and nothing else
 // in it admits that port.
 func TestGatewayNetpolCarriesTheFindingsRule(t *testing.T) {
-	t.Setenv(findingsReadProfilesOperatorEnv, "fleet-audit")
+	t.Setenv(findingsReadPairsOperatorEnv, "fleet-audit:weekly-brief")
 	profile := netpolProfile{Generated: true, OperatorNamespace: "kubeagents-system"}
 	agent := reportStoreAgent("")
 	np := buildNetworkPolicy(agent, nil, profile, false, "", false)
@@ -373,7 +376,7 @@ func TestGatewayNetpolCarriesTheFindingsRule(t *testing.T) {
 	}
 }
 
-// The reconcile applies the Service only when the allowlist names a profile,
+// The reconcile applies the Service only when the allowlist names a pair,
 // deletes it when the setting is taken back, and never deletes a same-named
 // Service it does not control.
 func TestReconcileFindingsListener(t *testing.T) {
@@ -385,7 +388,7 @@ func TestReconcileFindingsListener(t *testing.T) {
 		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
 
-	t.Setenv(findingsReadProfilesOperatorEnv, "")
+	t.Setenv(findingsReadPairsOperatorEnv, "")
 	if err := r.reconcileFindingsListener(ctx, agent); err != nil {
 		t.Fatal(err)
 	}
@@ -393,7 +396,7 @@ func TestReconcileFindingsListener(t *testing.T) {
 		t.Fatalf("a Service is rendered with an unset allowlist")
 	}
 
-	t.Setenv(findingsReadProfilesOperatorEnv, "fleet-audit")
+	t.Setenv(findingsReadPairsOperatorEnv, "fleet-audit:weekly-brief")
 	if err := r.reconcileFindingsListener(ctx, agent); err != nil {
 		t.Fatal(err)
 	}
@@ -414,19 +417,19 @@ func TestReconcileFindingsListener(t *testing.T) {
 		t.Errorf("the Service has the type %q, want ClusterIP", svc.Spec.Type)
 	}
 
-	t.Setenv(findingsReadProfilesOperatorEnv, "Bad_Name")
+	t.Setenv(findingsReadPairsOperatorEnv, "fleet-audit")
 	if err := r.reconcileFindingsListener(ctx, agent); err != nil {
 		t.Fatal(err)
 	}
 	if err := cl.Get(ctx, key, &corev1.Service{}); err == nil {
-		t.Errorf("the Service survived a setting that names no profile")
+		t.Errorf("the Service survived a setting that names no pair")
 	}
 
 	foreign := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}
 	other := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, foreign).
 		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
 	r = &PlatformAgentReconciler{Client: other, Scheme: scheme}
-	t.Setenv(findingsReadProfilesOperatorEnv, "")
+	t.Setenv(findingsReadPairsOperatorEnv, "")
 	if err := r.reconcileFindingsListener(ctx, agent); err != nil {
 		t.Fatal(err)
 	}

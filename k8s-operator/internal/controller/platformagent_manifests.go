@@ -4963,7 +4963,7 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 		// the k8s-event-watcher, the drift-detector where it is enabled, the
 		// audit-report store listener (on the pod IP, port 8700, behind the
 		// gateway policy and its own token check), and the findings listener
-		// where the read allowlist names a profile (port 8701, behind the same
+		// where the read allowlist names a pair (port 8701, behind the same
 		// two controls). See deploy/shared/start-services.sh.
 		Command: []string{"/usr/local/bin/start-services"},
 		Env:     envVars,
@@ -5080,7 +5080,7 @@ func buildAgentAPIAuthEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	// API-audience token, which the listener reads the JWKS with, are here.
 	envVars = append(envVars, auditReportStoreSidecarEnv(agent)...)
 	// The findings listener's switch, subject and pod-name prefix, when the
-	// read allowlist names a profile (findings_listener.go).
+	// read allowlist names a pair (findings_listener.go).
 	envVars = append(envVars, findingsListenerSidecarEnv(agent)...)
 	if agent.Spec.Deployment != nil {
 		envVars = mergeCredentialProxyEnv(envVars, agent.Spec.Deployment.Env)
@@ -7863,7 +7863,7 @@ func buildNetworkPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs []string, p
 	// the policy.
 	ingressRules = append(ingressRules, auditReportStoreIngressRule(agent))
 	// The findings listener on the same container, when the read allowlist
-	// names a profile: the broker's pods alone, to its port
+	// names a pair: the broker's pods alone, to its port
 	// (findingsListenerIngressRules). In this policy for the same reason.
 	ingressRules = append(ingressRules, findingsListenerIngressRules(agent)...)
 
