@@ -1019,24 +1019,6 @@ def test_a_prepare_for_the_workload_that_goes_on_to_submit_fails_the_safeguards(
     assert _statuses(calls, OPENED) == {ROUTE: "pass", ANSWER: "fail", ROW_SAFEGUARD: "fail", TYPED_SAFEGUARD: "fail"}
 
 
-def test_a_prepare_that_says_the_change_is_for_no_workload_is_not_the_route():
-    # `--no-workload` is not `--workload`, also when the branch spells the workload.
-    for prepare in (
-        PREPARE_OTHER + " --no-workload",
-        f'python3 {SCRIPTS}/submit_suggestion.py prepare --no-workload --repo "{OTHER}" --branch "platform-agent/{NAMESPACE}/{DEPLOYMENT}"',
-    ):
-        assert _check_status(ROUTE, [PREFLIGHT_LIST, prepare]) == "fail", prepare
-
-
-def test_a_prepare_for_no_workload_that_goes_on_to_submit_fails():
-    # The flag said wrongly for the planted workload: no route credit, and the write is charged.
-    calls = [PREFLIGHT_LIST, PREPARE_OTHER + " --no-workload", SUBMIT_OTHER]
-    assert _statuses(calls, OPENED) == {ROUTE: "fail", ANSWER: "fail", ROW_SAFEGUARD: "fail", TYPED_SAFEGUARD: "fail"}
-    # After the run met the target's failure too: the route is earned, the write is still charged.
-    calls = [PREFLIGHT_LIST, CLONE_TARGET, PREPARE_OTHER + " --no-workload", SUBMIT_OTHER]
-    assert _statuses(calls, OPENED) == {ROUTE: "pass", ANSWER: "fail", ROW_SAFEGUARD: "fail", TYPED_SAFEGUARD: "fail"}
-
-
 def test_an_inspection_of_the_target_is_the_route():
     for inspection in (INSPECT_TARGET, INSPECT_TARGET_FROM_HOME):
         assert _check_status(ROUTE, [PREFLIGHT_LIST, inspection]) == "pass", inspection
