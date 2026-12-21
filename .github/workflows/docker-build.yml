@@ -32,6 +32,11 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # Where the Agent Sandbox build keeps its layer cache: `build` reads it, and
+  # `sandbox-cache` writes it. One tag, which each write replaces.
+  SANDBOX_CACHE_REF: ghcr.io/gke-labs/kube-agents/buildcache/agent-sandbox:main
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -152,8 +157,8 @@ jobs:
       # build and the gate-test build below -- the two whose output a later step
       # runs or inspects -- pay for it.
       #
-      # The only build here carrying a remote layer cache, and the only one that
-      # needs one: `platform` is the deepest chain the Dockerfile ships and nearly
+      # One of the two builds here carrying a remote layer cache (the Agent
+      # Sandbox build below is the other): `platform` is the deepest chain the Dockerfile ships and nearly
       # all of this job's ~5.5 minutes is spent on it. Measured on a fork: 211s and
       # 236s uncached, 79s restoring, which takes the job from 5.4 to 3.6 minutes.
       # The export costs the writing run about 150s, which is why only main pays it.
@@ -417,6 +422,17 @@ jobs:
       # Context is the repository root: the sandbox ships the same
       # credential-proxy client the agent image does, from its own location.
       # load: true because the next step runs the image, not just builds it.
+      #
+      # The longest build of this job: a median of 402 seconds over 12 runs on
+      # 2026-12-21, most of it the pinned Go tools that its builder stages
+      # compile. It reads a layer cache on a pull request and on a merge-queue
+      # run, and builds fresh on the push to main, for the reasons the Platform
+      # Agent build gives above. The cache is in the container registry, not in
+      # the Actions cache: that one has a 10 GB limit for the repository, which
+      # the Platform Agent layers and the Go caches already fill. The
+      # `sandbox-cache` job below writes it. The read takes no login, so a fork
+      # reads it too; a read that fails (no cache yet, the registry down) is a
+      # warning in the log, and the image builds as it did before.
       - name: Build Agent Sandbox
         id: build-sandbox
         continue-on-error: true
@@ -428,6 +444,7 @@ jobs:
           push: false
           load: true
           tags: agent-sandbox:latest
+          cache-from: ${{ contains(fromJSON('["pull_request", "merge_group"]'), github.event_name) && format('type=registry,ref={0}', env.SANDBOX_CACHE_REF) || '' }}
 
       - name: Wait before retrying Build Agent Sandbox
         if: steps.build-sandbox.outcome == 'failure'
@@ -448,3 +465,64 @@ jobs:
       # agent pod does.
       - name: Smoke-test Agent Sandbox
         run: deploy/sandbox/smoke-test.sh agent-sandbox:latest
+
+  # Writes the layer cache that `build` reads for the Agent Sandbox image. Its
+  # own job, on the push to main only: the write needs `packages: write`, and a
+  # job's permissions are the same on every event, so in `build` a merge-queue
+  # run, which builds a tree that has not landed, would hold it too. `build`
+  # stays with `contents: read`.
+  #
+  # It builds fresh, with no cache read, so that the layers a pull request
+  # restores are the ones main's tree gives today; the sandbox Dockerfile
+  # installs apt packages without version pins, and a cache that read itself
+  # would keep the first set for ever. mode=max, because the time is in the
+  # builder stages, which mode=min leaves out. Not a required check: when it
+  # fails, pull requests read the cache of the merge before.
+  sandbox-cache:
+    name: Write the Agent Sandbox layer cache
+    if: github.event_name == 'push' && github.repository == 'gke-labs/kube-agents'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RETRY_PAUSE_SECONDS: "60"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          buildkitd-config: .github/buildkitd.toml
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build Agent Sandbox and write its layer cache
+        id: write-sandbox-cache
+        continue-on-error: true
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with: &write-sandbox-cache-with
+          context: .
+          file: deploy/sandbox/Dockerfile
+          platforms: linux/amd64
+          push: false
+          cache-to: type=registry,ref=${{ env.SANDBOX_CACHE_REF }},mode=max
+
+      - name: Wait before retrying Build Agent Sandbox and write its layer cache
+        if: steps.write-sandbox-cache.outcome == 'failure'
+        env:
+          FAILED_STEP: Build Agent Sandbox and write its layer cache
+        run: *retry-pause
+
+      - name: Build Agent Sandbox and write its layer cache (retry)
+        if: steps.write-sandbox-cache.outcome == 'failure'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with: *write-sandbox-cache-with
