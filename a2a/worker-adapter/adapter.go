@@ -292,6 +292,13 @@ type Config struct {
 	// rendered without the mount: the adapter then touches no file.
 	TurnCredentialFile string
 
+	// RoomWorkspaceDir is where a session pod hydrates and flushes per-room
+	// persistent workspace files (lib.RoomWorkspaceDefaultDir, /scratch/room)
+	// when a submission carries lib.RoomWorkspacePart(). Empty disables room
+	// workspace hydration and flushing (profile workers and pods without a
+	// room workspace directory configured).
+	RoomWorkspaceDir string
+
 	// ActiveSkillFile is the per-task (profile worker) or per-session (session
 	// pod) file where core-agent-harness synchronously records the most
 	// recently loaded persona skill so mcp-relay, KubeProxyLoopback, and
@@ -561,12 +568,18 @@ type adapter struct {
 	// credFetcher fetches a due turn's credential (turnCredentialFetcherFor);
 	// nil is the bus's.
 	credFetcher turnCredentialFetcher
-	log         *slog.Logger
-	c           *lib.Client
-	nc          *nats.Conn
-	js          jetstream.JetStream
-	from        lib.Party
-	exec        *lib.TaskExecution
+	// roomClient hydrates and flushes per-room workspace archives
+	// (roomWorkspaceClientFor); nil is the bus's.
+	roomClient roomWorkspaceClient
+	// roomWS tracks the current turn's hydrated room workspace state; nil or
+	// !hydrated skips flushing when the turn finishes.
+	roomWS *roomWorkspaceState
+	log    *slog.Logger
+	c      *lib.Client
+	nc     *nats.Conn
+	js     jetstream.JetStream
+	from   lib.Party
+	exec   *lib.TaskExecution
 	// Identifiers bound from the originating message (assertions 14/15);
 	// the TaskExecution carries them too, but hand-built artifact and
 	// status payloads need them directly.
@@ -1239,6 +1252,14 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 			base = os.Environ()
 		}
 		env = append(slices.Clone(base), EnvActiveSkillFile+"="+cfg.ActiveSkillFile)
+	}
+
+	// Per-room persistent workspace: strip any inherited A2A_ROOM_DIR first,
+	// then hydrate after capability verification and before the harness starts
+	// when the submission carries lib.RoomWorkspacePart().
+	env = withoutEnv(env, lib.EnvRoomDir)
+	if roomDir := a.prepareRoomWorkspace(ctx, origin); roomDir != "" {
+		env = append(env, lib.EnvRoomDir+"="+roomDir)
 	}
 
 	// The listener is up before the harness starts, so the tool can never
@@ -2013,7 +2034,18 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					ask.reply <- delegateReply{Message: why}
 					continue
 				}
+				if !a.dispatched {
+					// Flush room workspace edits before publishing the
+					// delegation artifact: the harness is blocked inside its
+					// delegate tool call, and once published the gateway moves
+					// ActiveTask to the child (and a fast wake may evict this
+					// pod). If publishDelegate fails, allow a later flush.
+					a.flushRoomWorkspace(ctx)
+				}
 				if err := a.publishDelegate(ctx, ask.req); err != nil {
+					if !a.dispatched {
+						a.resetRoomWorkspaceFlushed()
+					}
 					log.Warn("delegate artifact publish failed", "err", err)
 					ask.reply <- delegateReply{Message: "could not publish the delegation; try again"}
 					continue
@@ -2142,6 +2174,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 				// inside KillGrace.
 				refuseHeld()
 				if delegated {
+					a.flushRoomWorkspaceBounded(context.WithoutCancel(ctx), roomWorkspaceEvictFlushTimeout)
 					return a.completeWith(resultText)
 				}
 				// Nor is it a failure of a task already stopped at a write
@@ -2282,6 +2315,9 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		state := lib.StateFailed
 		return Result{State: state}, a.finalize(state, unstructuredReasoningReason(a.harnessSession), "")
 	case sawResult && resultErr == "":
+		// Flush any room workspace changes after the harness exits cleanly and
+		// before publishing the completed deliverable/terminal.
+		a.flushRoomWorkspace(ctx)
 		// A child that ran an allowlisted collector command returns the
 		// record that command printed, at the head of its result.
 		return a.completeWith(a.verbatim.compose(resultText))

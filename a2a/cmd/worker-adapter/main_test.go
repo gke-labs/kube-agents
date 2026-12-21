@@ -654,3 +654,28 @@ func TestSessionActiveSkillFileFollowsTurnCredential(t *testing.T) {
 		t.Fatalf("profileModeConfig left ActiveSkillFile = %q, want empty", cfg.ActiveSkillFile)
 	}
 }
+
+func TestSessionRoomWorkspaceDirOnlyOnSessionPods(t *testing.T) {
+	noEnv := func(string) string { return "" }
+	profileEnv := func(k string) string {
+		if k == lib.EnvProfileWorker {
+			return "true"
+		}
+		return ""
+	}
+	if got := sessionRoomWorkspaceDir("chat-otter-1", "/scratch", noEnv); got != lib.RoomWorkspaceDefaultDir {
+		t.Fatalf("sessionRoomWorkspaceDir(session) = %q, want %q", got, lib.RoomWorkspaceDefaultDir)
+	}
+	if got := sessionRoomWorkspaceDir("", "/scratch", noEnv); got != "" {
+		t.Fatalf("sessionRoomWorkspaceDir(empty session) = %q, want empty", got)
+	}
+	if got := sessionRoomWorkspaceDir("chat-otter-1", "/scratch", profileEnv); got != "" {
+		t.Fatalf("sessionRoomWorkspaceDir(profile worker) = %q, want empty", got)
+	}
+	cfg := profileModeConfig(workeradapter.Config{
+		RoomWorkspaceDir: lib.RoomWorkspaceDefaultDir,
+	})
+	if cfg.RoomWorkspaceDir != "" {
+		t.Fatalf("profileModeConfig left RoomWorkspaceDir = %q, want empty", cfg.RoomWorkspaceDir)
+	}
+}

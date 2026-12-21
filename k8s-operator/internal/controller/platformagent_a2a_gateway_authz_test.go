@@ -392,6 +392,25 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 	_, err = userMem.Create(ctx, userMemKey, []byte(`{"version":1,"notes":[{"id":"n-2","scope":"personal","text":"after-purge"}]}`))
 	allowed("$KV.user-memory create after purge", err)
 
+	// Per-room persistent workspace archives: bound, read (absent), created,
+	// updated by revision, overwritten with put, and read back.
+	rooms, err := js.KeyValue(ctx, a2aRoomWorkspacesBucket)
+	allowed("STREAM.INFO KV_ROOM_WORKSPACES (bind)", err)
+	const roomKey = "room-0123456789abcdef"
+	_, err = rooms.Get(ctx, roomKey)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		err = nil
+	}
+	allowed("DIRECT.GET KV_ROOM_WORKSPACES (read absent)", err)
+	rrev, err := rooms.Create(ctx, roomKey, []byte("archive-v1"))
+	allowed("$KV.ROOM_WORKSPACES create", err)
+	rrev, err = rooms.Update(ctx, roomKey, []byte("archive-v2"), rrev)
+	allowed("$KV.ROOM_WORKSPACES update by revision", err)
+	_, err = rooms.Put(ctx, roomKey, []byte("archive-v3"))
+	allowed("$KV.ROOM_WORKSPACES force put", err)
+	_, err = rooms.Get(ctx, roomKey)
+	allowed("DIRECT.GET KV_ROOM_WORKSPACES (read back)", err)
+
 	// The console's report channels: a headers-only watch over each report
 	// bucket's keys, run to its end-of-records marker and stopped.
 	for _, bucket := range []string{a2aScheduledReportsBucket, a2aEventReportsBucket} {
@@ -459,6 +478,10 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 		// written through the data plane, never edited as a stream.
 		{"$JS.API.STREAM.PURGE." + a2aKVStreamPrefix + a2aSessionStateBucket, ""},
 		{"$JS.API.STREAM.DELETE." + a2aKVStreamPrefix + a2aSessionStateBucket, ""},
+		// ROOM_WORKSPACES holds the minimal 3-grant set: no purge, delete, or consumers.
+		{"$JS.API.STREAM.PURGE." + a2aKVStreamPrefix + a2aRoomWorkspacesBucket, ""},
+		{"$JS.API.STREAM.DELETE." + a2aKVStreamPrefix + a2aRoomWorkspacesBucket, ""},
+		{"$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aRoomWorkspacesBucket + ".peek", `{"stream_name":"KV_ROOM_WORKSPACES","config":{"name":"peek","deliver_subject":"_INBOX.gateway.peek"}}`},
 		// Account discovery and enumeration.
 		{"$JS.API.INFO", ""},
 		{"$JS.API.STREAM.NAMES", ""},

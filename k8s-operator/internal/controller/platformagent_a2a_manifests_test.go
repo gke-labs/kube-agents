@@ -3876,6 +3876,8 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"credential.session.turn.*",
 		// The broker's schedule tool asks (cron epic #4685, piece 4), read only.
 		"credential.schedule.ask.*",
+		// Session pods' room workspace hydrate/flush asks, read only.
+		"workspace.session.ask.*",
 		"_INBOX.gateway.>",
 	}; !reflect.DeepEqual(sub, want) {
 		t.Errorf("gateway subscribe allow-list changed.\n got: %q\nwant: %q", sub, want)
@@ -3903,6 +3905,8 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"$KV.EVENT_REPORTS.>",
 		// Per-user and shared conversational memory notes.
 		"$KV.user-memory.>",
+		// Per-room persistent workspace archives.
+		"$KV.ROOM_WORKSPACES.>",
 		"chat.console.*.out",
 		"chat.notify.reply.agent.>",
 		// The mint, and the whole of it: one token under `root`, which is
@@ -3924,6 +3928,9 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// The answer to the broker's schedule tool ask, in its own reply
 		// namespace; the gateway is its one writer.
 		"credential.schedule.reply.>",
+		// The answer to a session pod's room workspace hydrate/flush ask, in
+		// its own reply namespace; the gateway is its one writer.
+		"workspace.session.reply.>",
 	}
 	want = append(want, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read: the directory's subject list and a
@@ -4093,6 +4100,9 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// Per-user and shared conversational memory notes: bind and read by key.
 		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aUserMemoryBucket:       true,
 		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aUserMemoryBucket + ".>": true,
+		// Per-room persistent workspace archives: bind and direct get only.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aRoomWorkspacesBucket:       true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aRoomWorkspacesBucket + ".>": true,
 		// The bind on its own pre-created relay (#4173), by exact name.
 		"$JS.API.CONSUMER.INFO." + a2aTasksStream + ".gateway-relay": true,
 	}
@@ -4187,6 +4197,9 @@ func TestGatewayGrantCoversEveryJetStreamSubjectItsCallersEmit(t *testing.T) {
 		// a user's conversational memory record in user-memory, bound and read by key.
 		{"user memory js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aUserMemoryBucket},
 		{"user memory kv.Get", "$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aUserMemoryBucket + ".$KV." + a2aUserMemoryBucket + ".u.alice_0123456789ab"},
+		// a room's persistent workspace archive in ROOM_WORKSPACES, bound and read by key.
+		{"room workspaces js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aRoomWorkspacesBucket},
+		{"room workspaces kv.Get", "$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aRoomWorkspacesBucket + ".$KV." + a2aRoomWorkspacesBucket + ".room-0123456789abcdef"},
 		// The ack the relay's explicit-ack durable publishes, granted
 		// beside the API list rather than in it.
 		{"relay msg.Ack", "$JS.ACK." + a2aTasksStream + ".gateway-relay.1.1.1.1.1"},
@@ -4227,7 +4240,7 @@ func TestGatewayGrantNamesTheBucketItsDataPlaneWritesTo(t *testing.T) {
 	grants := a2aGrantSubjects(t, conf, "gateway", "publish")
 
 	known := []string{a2aTasksStream}
-	for _, bucket := range []string{a2aSessionStateBucket, a2aFeedbackBucket, a2aPeopleBucket, a2aScheduledReportsBucket, a2aScheduleThreadsBucket, a2aNotifyThreadsBucket, a2aScheduleProposalsBucket, a2aEventReportsBucket, a2aUserMemoryBucket} {
+	for _, bucket := range []string{a2aSessionStateBucket, a2aFeedbackBucket, a2aPeopleBucket, a2aScheduledReportsBucket, a2aScheduleThreadsBucket, a2aNotifyThreadsBucket, a2aScheduleProposalsBucket, a2aEventReportsBucket, a2aUserMemoryBucket, a2aRoomWorkspacesBucket} {
 		dataPlane := "$KV." + bucket + ".>"
 		if !slices.Contains(grants, dataPlane) {
 			t.Errorf("the gateway's publish list has no %q; its JetStream grants name bucket %q, so the two no longer describe one bucket",
@@ -4751,6 +4764,8 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 				a2aKVStreamPrefix + a2aEventReportsBucket: {"KV", "STREAM.INFO", "DIRECT.GET", "CONSUMER.CREATE", "CONSUMER.DELETE"},
 				// Per-user and shared conversational memory notes: bind, direct get, and writes.
 				a2aKVStreamPrefix + a2aUserMemoryBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
+				// Per-room persistent workspace archives: the minimal three.
+				a2aKVStreamPrefix + a2aRoomWorkspacesBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// Minting, and only minting. The grant is
 				// `$KV.cap.root.*` -- the root namespace, one token
 				// deep, so one request id and no reach into the hop
@@ -5144,6 +5159,11 @@ func grantNamespaceAllowed(g string) bool {
 	// The broker's schedule asks and the gateway's answers (cron epic #4685,
 	// piece 4), admitted as two exact subjects for the same reason.
 	if g == a2aScheduleAskWildcard || g == a2aScheduleReplyWildcard {
+		return true
+	}
+	// Session pods' room workspace asks and the gateway's answers, admitted as
+	// two exact subjects outside a2a.* for the same reason.
+	if g == a2aRoomWorkspaceAskWildcard || g == a2aRoomWorkspaceReplyWildcard {
 		return true
 	}
 	first, _, _ := strings.Cut(g, ".")
@@ -8076,5 +8096,31 @@ func TestBuildA2AGatewayDeploymentForwardsLiteralProxyEnv(t *testing.T) {
 		if a2aGatewayProxyEnvNames[ev.Name] {
 			t.Errorf("unexpected proxy env %s rendered without proxy settings", ev.Name)
 		}
+	}
+}
+
+func TestBuildA2AGatewayDeploymentForwardsRoomWorkspaceEnv(t *testing.T) {
+	findEnv := func(dep *appsv1.Deployment, name string) (string, bool) {
+		for _, ev := range dep.Spec.Template.Spec.Containers[0].Env {
+			if ev.Name == name {
+				return ev.Value, true
+			}
+		}
+		return "", false
+	}
+
+	t.Setenv(a2aRoomWorkspaceEnvVar, "")
+	if got, ok := findEnv(buildA2AGatewayDeployment(a2aTestAgent()), a2aRoomWorkspaceEnvVar); !ok || got != "false" {
+		t.Fatalf("unset %s rendered (%q, %v), want (\"false\", true)", a2aRoomWorkspaceEnvVar, got, ok)
+	}
+
+	t.Setenv(a2aRoomWorkspaceEnvVar, "true")
+	if got, ok := findEnv(buildA2AGatewayDeployment(a2aTestAgent()), a2aRoomWorkspaceEnvVar); !ok || got != "true" {
+		t.Fatalf("%s=true rendered (%q, %v), want (\"true\", true)", a2aRoomWorkspaceEnvVar, got, ok)
+	}
+
+	t.Setenv(a2aRoomWorkspaceEnvVar, "garbage")
+	if got, ok := findEnv(buildA2AGatewayDeployment(a2aTestAgent()), a2aRoomWorkspaceEnvVar); !ok || got != "false" {
+		t.Fatalf("invalid %s rendered (%q, %v), want (\"false\", true)", a2aRoomWorkspaceEnvVar, got, ok)
 	}
 }

@@ -161,6 +161,10 @@ const (
 	// same word as Slack's.
 	gchatHomePolicyManual = slackHomePolicyManual
 	envTrue               = "true"
+	envFalse              = "false"
+	// envRoomWorkspace arms opt-in per-room persistent workspace files backed
+	// by KV_ROOM_WORKSPACES (room_workspace.go).
+	envRoomWorkspace = "A2A_ROOM_WORKSPACE"
 )
 
 // The election (election.go): the Lease the gateway campaigns for, and its
@@ -761,6 +765,12 @@ type Config struct {
 	// control needs a hermes-bridge and an agent image that answer it, and an
 	// older bridge rejects it, which answers cardStopUnconfirmedNotice.
 	CardStop bool
+
+	// RoomWorkspace arms opt-in per-room persistent workspace files backed by
+	// central JetStream KV (ROOM_WORKSPACES) and hydrated/flushed by the
+	// gateway on behalf of attested session pods (A2A_ROOM_WORKSPACE, default
+	// false).
+	RoomWorkspace bool
 
 	// CardStopTimeout bounds the wait for a card-stop control's terminal
 	// (A2A_CARD_STOP_TIMEOUT, a Go duration, 75s by default and at least
@@ -1632,6 +1642,14 @@ func FromEnv() (*Config, error) {
 	cfg.FirstEventGrace = fg
 
 	cfg.CardStop = os.Getenv("A2A_CARD_STOP") == "true"
+	switch raw := strings.TrimSpace(os.Getenv(envRoomWorkspace)); raw {
+	case "", envFalse:
+		cfg.RoomWorkspace = false
+	case envTrue:
+		cfg.RoomWorkspace = true
+	default:
+		return nil, fmt.Errorf("%s %q: want %q or %q", envRoomWorkspace, raw, envTrue, envFalse)
+	}
 	cardStopTimeout := envOr("A2A_CARD_STOP_TIMEOUT", defaultCardStopTimeout.String())
 	cst, err := time.ParseDuration(cardStopTimeout)
 	if err != nil {

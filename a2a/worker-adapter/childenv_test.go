@@ -33,6 +33,7 @@ func TestToolChildrenGetOnlyTheAllowlistMinusCredentials(t *testing.T) {
 		"PROFILE_TASK_PROJECT", "PROFILE_TASK_DRY_RUN", "PROFILE_TRIGGER_STREAM", "PROFILE_TRIGGER_ORIGIN",
 		"KUBE_PROXY_URL", "KUBEAGENTS_SCOPE_DECLARED", "FLEET_AUDIT_REPORT_STORE", "KUBE_AGENTS_KUBECONFIG_DIR", "GKE_PROJECT_ID",
 		"GOOGLE_CLOUD_UNIVERSE_DOMAIN", "KUBE_AGENTS_VCS_ROOT", "KUBE_AGENTS_VCS_AUTHOR_EMAIL", "GIT_AUTHOR_NAME",
+		lib.EnvRoomDir,
 	}
 	var env []string
 	for _, n := range append(slices.Clone(never), keep...) {
@@ -79,6 +80,9 @@ func TestASecretSourcedVariableIsWithheld(t *testing.T) {
 	}
 	if w := WithheldFromToolChildren(env); !slices.Equal(w, []string{EnvToolWithheld, "GITOPS_STATE_PATH", "KUBE_PROXY_URL"}) {
 		t.Errorf("withheld %q", w)
+	}
+	if w := WithheldFromToolChildren([]string{lib.EnvRoomDir + "=" + lib.RoomWorkspaceDefaultDir}); len(w) != 0 {
+		t.Errorf("%s was withheld from tool children: %q", lib.EnvRoomDir, w)
 	}
 }
 

@@ -419,7 +419,9 @@ Every connection to the bus's client listener is TLS. The operator mints a CA an
 
 Every session pod shares that one KSA, so the KSA alone cannot tell two conversations apart. What can is the pod.
 
-The pod's bus credential is a [projected ServiceAccount token](https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#serviceaccount-token-volume-projection) with a dedicated audience, which the kubelet binds to the pod it mounts it into. When the pod presents it, the bus's auth callout runs a `TokenReview`, and the API server reports that pod's name and UID in fields the client cannot set. The gateway names each pod after the conversation it spawned it for, so the attested pod name is the addressee. The permissions minted for the connection are built from that name: its own task's events, its own three JetStream consumers, its own reply inbox. Nothing else on the bus, including the pods running beside it.
+The pod's bus credential is a [projected ServiceAccount token](https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#serviceaccount-token-volume-projection) with a dedicated audience, which the kubelet binds to the pod it mounts it into. When the pod presents it, the bus's auth callout runs a `TokenReview`, and the API server reports that pod's name and UID in fields the client cannot set. The gateway names each pod after the conversation it spawned it for, so the attested pod name is the addressee.
+
+The permissions minted for the connection are built from that name: its own task's events, its own three JetStream consumers, and its own reply inbox. It also gets pod-scoped core-NATS ask and reply subjects for capability verification, turn-credential fetch, and room-workspace hydrate and flush. Nothing else on the bus is granted, including other pods' subjects or direct access to `KV_ROOM_WORKSPACES`.
 
 Two consequences worth stating plainly:
 

@@ -3393,7 +3393,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "75b8642fb923a4a7",
+      "version": "43404746bf963720",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3428,6 +3428,7 @@ data:
               "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
               "$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
               "$JS.API.STREAM.CREATE.KV_user-memory",
+              "$JS.API.STREAM.CREATE.KV_ROOM_WORKSPACES",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -3446,6 +3447,7 @@ data:
               "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
               "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
               "$JS.API.STREAM.INFO.KV_user-memory",
+              "$JS.API.STREAM.INFO.KV_ROOM_WORKSPACES",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -3583,6 +3585,7 @@ data:
               "$KV.SCHEDULE_PROPOSALS.>",
               "$KV.EVENT_REPORTS.>",
               "$KV.user-memory.>",
+              "$KV.ROOM_WORKSPACES.>",
               "chat.console.*.out",
               "chat.notify.reply.agent.>",
               "$KV.cap.root.*",
@@ -3592,6 +3595,7 @@ data:
               "credential.session.turnend",
               "credential.session.turnreply.>",
               "credential.schedule.reply.>",
+              "workspace.session.reply.>",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.CONSUMER.CREATE.TASKS.>",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -3625,6 +3629,8 @@ data:
               "$JS.API.CONSUMER.DELETE.KV_EVENT_REPORTS.*",
               "$JS.API.STREAM.INFO.KV_user-memory",
               "$JS.API.DIRECT.GET.KV_user-memory.>",
+              "$JS.API.STREAM.INFO.KV_ROOM_WORKSPACES",
+              "$JS.API.DIRECT.GET.KV_ROOM_WORKSPACES.>",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
               "$JS.ACK.TASKS.>",
@@ -3655,6 +3661,7 @@ data:
               "chat.incident.reply.gateway.>",
               "credential.session.turn.*",
               "credential.schedule.ask.*",
+              "workspace.session.ask.*",
               "_INBOX.gateway.>"
             ],
             "denyPublish": [
@@ -3708,7 +3715,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 75b8642fb923a4a7
+    kubeagents.x-k8s.io/a2a-authmap-version: 43404746bf963720
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4252,6 +4259,7 @@ stringData:
           { stream: "a2a.dispatch.*.*.*", accounts: [ APP ] }
           { stream: "a2a.cap.reply.>", accounts: [ APP ] }
           { stream: "credential.session.turnreply.>", accounts: [ APP ] }
+          { stream: "workspace.session.reply.>", accounts: [ APP ] }
           { stream: "chat.notify.reply.agent.>", accounts: [ APP ] }
           { stream: "chat.board", accounts: [ APP ] }
           { stream: "chat.incident", accounts: [ APP ] }
@@ -4270,6 +4278,7 @@ stringData:
           { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
           { stream: { account: APP, subject: "a2a.cap.verify.*" } }
           { stream: { account: APP, subject: "credential.session.turn.*" } }
+          { stream: { account: APP, subject: "workspace.session.ask.*" } }
           { stream: { account: APP, subject: "chat.notify.gchat" } }
           { stream: { account: APP, subject: "chat.notify.slack" } }
           { stream: { account: APP, subject: "chat.notify.teams" } }
@@ -4293,9 +4302,10 @@ stringData:
           # KV_SCHEDULED_REPORTS and KV_EVENT_REPORTS, unattended runs' reports,
           # which the console's report channels list; INFO and DIRECT.GET on
           # KV_SCHEDULE_THREADS, a schedule's thread for the day, on
-          # KV_NOTIFY_THREADS, the threads its keyed notify posts opened, and on
-          # KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm, and on
-          # KV_user-memory, per-user and shared conversational memory notes.
+          # KV_NOTIFY_THREADS, the threads its keyed notify posts opened, on
+          # KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm, on
+          # KV_user-memory, per-user and shared conversational memory notes, and
+          # on KV_ROOM_WORKSPACES, per-room persistent workspace archives.
           # So no STREAM.DELETE, PURGE,
           # UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here
           # used to destroy every task's history and the five consumers on it -
@@ -4321,6 +4331,7 @@ stringData:
                   "$KV.SCHEDULE_PROPOSALS.>",
                   "$KV.EVENT_REPORTS.>",
                   "$KV.user-memory.>",
+                  "$KV.ROOM_WORKSPACES.>",
                   "chat.console.*.out",
                   "chat.notify.reply.agent.>",
                   "$KV.cap.root.*",
@@ -4330,6 +4341,7 @@ stringData:
                   "credential.session.turnend",
                   "credential.session.turnreply.>",
                   "credential.schedule.reply.>",
+                  "workspace.session.reply.>",
                   "$JS.API.STREAM.INFO.TASKS",
                   "$JS.API.CONSUMER.CREATE.TASKS.>",
                   "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -4363,6 +4375,8 @@ stringData:
                   "$JS.API.CONSUMER.DELETE.KV_EVENT_REPORTS.*",
                   "$JS.API.STREAM.INFO.KV_user-memory",
                   "$JS.API.DIRECT.GET.KV_user-memory.>",
+                  "$JS.API.STREAM.INFO.KV_ROOM_WORKSPACES",
+                  "$JS.API.DIRECT.GET.KV_ROOM_WORKSPACES.>",
                   "$JS.API.STREAM.INFO.DIRECTORY",
                   "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
                   "$JS.ACK.TASKS.>",
@@ -4409,6 +4423,7 @@ stringData:
                   "chat.incident.reply.gateway.>",
                   "credential.session.turn.*",
                   "credential.schedule.ask.*",
+                  "workspace.session.ask.*",
                   "_INBOX.gateway.>"
                 ]
                 deny = [
@@ -4480,6 +4495,8 @@ stringData:
                   "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
                   "$JS.API.STREAM.CREATE.KV_user-memory",
                   "$JS.API.STREAM.INFO.KV_user-memory",
+                  "$JS.API.STREAM.CREATE.KV_ROOM_WORKSPACES",
+                  "$JS.API.STREAM.INFO.KV_ROOM_WORKSPACES",
                   "_INBOX.seed.>"
                 ]
               }
@@ -4585,6 +4602,7 @@ stringData:
           { stream: "a2a.dispatch.*.*.*.lease", accounts: [ TRUSTED ] }
           { stream: "a2a.cap.verify.*", accounts: [ TRUSTED ] }
           { stream: "credential.session.turn.*", accounts: [ TRUSTED ] }
+          { stream: "workspace.session.ask.*", accounts: [ TRUSTED ] }
           { stream: "chat.notify.gchat", accounts: [ TRUSTED ] }
           { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
           { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
@@ -4616,6 +4634,7 @@ stringData:
           { stream: { account: TRUSTED, subject: "a2a.dispatch.*.*.*" } }
           { stream: { account: TRUSTED, subject: "a2a.cap.reply.>" } }
           { stream: { account: TRUSTED, subject: "credential.session.turnreply.>" } }
+          { stream: { account: TRUSTED, subject: "workspace.session.reply.>" } }
           { stream: { account: TRUSTED, subject: "chat.notify.reply.agent.>" } }
           { stream: { account: TRUSTED, subject: "chat.board" } }
           { stream: { account: TRUSTED, subject: "chat.incident" } }

@@ -155,6 +155,15 @@ func sessionGrants(pod string) (Grants, error) {
 	g.Publish = append(g.Publish, lib.SessionTurnCredentialAskSubject(pod))
 	g.Subscribe = append(g.Subscribe, lib.SessionTurnCredentialReplyPrefix+pod+".>")
 
+	// The room-workspace path: hydrate/flush over core NATS on the same
+	// ask-and-answer shape. The ask names this pod as its last token, so the
+	// gateway derives the room key server-side from the pod's active task and
+	// no pod asks in another pod's name; the answer rides this pod's own reply
+	// namespace, outside a2a.*. The pod holds no direct grant on
+	// KV_ROOM_WORKSPACES.
+	g.Publish = append(g.Publish, lib.RoomWorkspaceAskSubject(pod))
+	g.Subscribe = append(g.Subscribe, lib.RoomWorkspaceReplyPrefix+pod+".>")
+
 	g.Publish = append(g.Publish, inbox)
 	return g, nil
 }

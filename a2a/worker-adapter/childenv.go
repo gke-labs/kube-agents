@@ -135,6 +135,9 @@ var (
 		// (withDelegateTaskDirEnv): where a collector writes each child's
 		// task text for text_file, and the sign that the tool takes it
 		EnvDelegateTaskDir,
+		// per-room persistent workspace directory hydrated by the session
+		// adapter into /scratch/room when A2A_ROOM_WORKSPACE is enabled
+		lib.EnvRoomDir,
 		// read by credential_proxy_client.kubeconfig_dir and the fleet-audit
 		// collectors: the per-cluster kubeconfig directory, on a profile
 		// worker's scratch mount
