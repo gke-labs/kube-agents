@@ -54,6 +54,7 @@ func Main(ctx context.Context, args []string, w io.Writer) int {
 	profiles := fl.String("profiles", "", "comma-separated AgentProfiles a user schedule may name")
 	live := fl.Int("live-user-schedules", -1, "user schedules the install already has with a creator stamped (not migrated ones: this run counts each it creates or finds there, so a run again counts the same)")
 	tz := fl.String("default-timezone", "", "the agent's HERMES_TIMEZONE, if set")
+	platforms := fl.String("chat-platforms", "", "comma-separated chat platforms the install connects, in Hermes's names (slack, google_chat)")
 	resultFile := fl.String("result-file", "", "where to write the run's Result as JSON (the pod's termination message, say)")
 	if err := fl.Parse(args); err != nil {
 		return 2
@@ -75,7 +76,7 @@ func Main(ctx context.Context, args []string, w io.Writer) int {
 		fmt.Fprintln(w, "cron-migrate: client:", err)
 		return 1
 	}
-	in := Inputs{Namespace: *ns, Profiles: splitList(*profiles), LiveUserSchedules: *live}
+	in := Inputs{Namespace: *ns, Profiles: splitList(*profiles), LiveUserSchedules: *live, ChatPlatforms: splitList(*platforms)}
 	code, res := Run(ctx, *dir, in, *tz, clientCreator{c}, w)
 	if *resultFile != "" {
 		if err := os.WriteFile(*resultFile, res.JSON(), 0o600); err != nil {

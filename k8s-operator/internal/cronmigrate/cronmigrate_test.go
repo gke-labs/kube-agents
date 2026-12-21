@@ -202,14 +202,19 @@ func TestDeliveryMapsToTheCRDsTwoModes(t *testing.T) {
 		mode     string
 		lossless bool
 	}{
-		`"local"`:             {agentv1alpha1.AgentScheduleDeliveryLocal, true},
-		`"local, local"`:      {agentv1alpha1.AgentScheduleDeliveryLocal, true},
-		`"chat"`:              {agentv1alpha1.AgentScheduleDeliveryChat, true},
-		``:                    {agentv1alpha1.AgentScheduleDeliveryChat, true},
-		`"all"`:               {agentv1alpha1.AgentScheduleDeliveryChat, false},
-		`"origin"`:            {agentv1alpha1.AgentScheduleDeliveryChat, false},
-		`"slack:C123:T9"`:     {agentv1alpha1.AgentScheduleDeliveryChat, false},
-		`["local","chat"]`:    {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		`"local"`:         {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`"local, local"`:  {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`"chat"`:          {agentv1alpha1.AgentScheduleDeliveryChat, true},
+		``:                {agentv1alpha1.AgentScheduleDeliveryChat, true},
+		`"all"`:           {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		`"origin"`:        {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		`"slack:C123:T9"`: {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		// chat keeps the run's report as local does and also posts it, so
+		// local alongside chat adds nothing.
+		`["local","chat"]`: {agentv1alpha1.AgentScheduleDeliveryChat, true},
+		`"chat, local"`:    {agentv1alpha1.AgentScheduleDeliveryChat, true},
+		// With the install's platforms unknown, a platform named bare could
+		// be any of several, so it is noted.
 		`"google_chat,local"`: {agentv1alpha1.AgentScheduleDeliveryChat, false},
 	} {
 		o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(withField(userJob, "deliver", deliver))}}, inputs(0))
@@ -219,6 +224,42 @@ func TestDeliveryMapsToTheCRDsTwoModes(t *testing.T) {
 		_, noted := o.Schedule.Annotations[DeliverAnnotation]
 		if o.Schedule.Spec.Delivery.Mode != want.mode || noted == want.lossless {
 			t.Errorf("deliver %s: mode %s, annotated %v; want %s, annotated %v", deliver, o.Schedule.Spec.Delivery.Mode, noted, want.mode, !want.lossless)
+		}
+	}
+}
+
+// On an install with one chat platform, a job that delivered to that platform
+// by name delivered to its home channel, which `chat` posts to: nothing is
+// lost, nothing is noted and the schedule is not suspended. Any target the
+// CRD still can't name is noted and suspends it, and so does a bare platform
+// name on an install with two, where it could be either.
+func TestTheInstallsOnlyPlatformNamedBareIsTheHomeChannel(t *testing.T) {
+	for _, tc := range []struct {
+		platforms []string
+		deliver   string
+		lossless  bool
+	}{
+		{[]string{"google_chat"}, `"google_chat"`, true},
+		{[]string{"google_chat"}, `"google_chat,local"`, true},
+		{[]string{"google_chat"}, `["chat","google_chat"]`, true},
+		{[]string{"google_chat"}, `"slack"`, false},
+		{[]string{"google_chat"}, `"google_chat:spaces/AAA"`, false},
+		{[]string{"google_chat"}, `"all"`, false},
+		{[]string{"google_chat"}, `"origin"`, false},
+		{[]string{"google_chat"}, `"google_chat,origin"`, false},
+		{[]string{"slack", "google_chat"}, `"slack"`, false},
+		{nil, `"slack"`, false},
+	} {
+		in := inputs(0)
+		in.ChatPlatforms = tc.platforms
+		o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(withField(userJob, "deliver", tc.deliver))}}, in)
+		if o.Schedule == nil {
+			t.Fatalf("%v %s: skipped: %s", tc.platforms, tc.deliver, o.Skipped)
+		}
+		_, noted := o.Schedule.Annotations[DeliverAnnotation]
+		if mode := o.Schedule.Spec.Delivery.Mode; mode != agentv1alpha1.AgentScheduleDeliveryChat || noted == tc.lossless || o.Schedule.Spec.Suspend == tc.lossless {
+			t.Errorf("platforms %v, deliver %s: mode %s, annotated %v, suspended %v; want chat, annotated and suspended %v",
+				tc.platforms, tc.deliver, mode, noted, o.Schedule.Spec.Suspend, !tc.lossless)
 		}
 	}
 }

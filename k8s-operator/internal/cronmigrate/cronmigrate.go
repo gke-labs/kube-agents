@@ -167,6 +167,11 @@ type Inputs struct {
 	// Timezones is each profile's Hermes time zone, where it is not UTC
 	// (HERMES_TIMEZONE or the profile's config.yaml); recorded, not applied.
 	Timezones map[string]string
+	// ChatPlatforms are the install's connected chat platforms, in Hermes's
+	// names (slack, google_chat). With exactly one, a job that delivered to
+	// that platform by name delivered to its home channel, which is what
+	// `chat` posts to; with none or several, such a job is noted.
+	ChatPlatforms []string
 }
 
 // CapReason is the skip for a job past the install's cap.
@@ -345,7 +350,7 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 		notes = append(notes, "its schedule was read in "+tz+" and would now be read in UTC, so it is suspended and runs only once adopted, with its hours set in UTC")
 		suspend = true
 	}
-	mode, deliverNote, original := deliveryMode(j.Deliver)
+	mode, deliverNote, original := deliveryMode(j.Deliver, in.ChatPlatforms)
 	if deliverNote != "" {
 		annotations[DeliverAnnotation] = original
 		notes = append(notes, deliverNote+", so it is suspended and runs only once adopted, choosing where it reports")
@@ -477,7 +482,14 @@ func checkExpr(expr string) (string, string) {
 // deliveryMode maps Hermes's deliver (a string or list, comma-separated) to
 // the CRD's two modes: local when every target is local, chat otherwise.
 // note is "" when the mapping loses nothing; original is what the job said.
-func deliveryMode(raw json.RawMessage) (mode, note, original string) {
+//
+// It loses nothing when every target is one the CRD can say: `local`, `chat`
+// (the home channel), or the install's only chat platform named bare (its
+// home channel too, so the same as `chat`). A list of those is the same as
+// its parts: chat keeps the run's report as local does and also posts it, so
+// local alongside chat adds nothing. Any other target (origin, a channel, a
+// thread, all, another platform) the CRD cannot name, so it is noted.
+func deliveryMode(raw json.RawMessage, platforms []string) (mode, note, original string) {
 	var targets []string
 	if present(raw) {
 		var one string
@@ -495,7 +507,10 @@ func deliveryMode(raw json.RawMessage) (mode, note, original string) {
 	if len(targets) > 0 && !slices.ContainsFunc(targets, func(t string) bool { return t != deliverLocal }) {
 		return agentv1alpha1.AgentScheduleDeliveryLocal, "", original
 	}
-	if len(targets) == 0 || (len(targets) == 1 && targets[0] == agentv1alpha1.AgentScheduleDeliveryChat) {
+	homeChannel := func(t string) bool {
+		return t == agentv1alpha1.AgentScheduleDeliveryChat || (len(platforms) == 1 && t == platforms[0])
+	}
+	if !slices.ContainsFunc(targets, func(t string) bool { return t != deliverLocal && !homeChannel(t) }) {
 		return agentv1alpha1.AgentScheduleDeliveryChat, "", original
 	}
 	return agentv1alpha1.AgentScheduleDeliveryChat, "it delivered to " + original + " and now reports to the home channel", original
