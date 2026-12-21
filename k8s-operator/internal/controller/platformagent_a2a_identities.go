@@ -1782,8 +1782,9 @@ func webConsoleServiceAccountName(agent *agentv1alpha1.PlatformAgent) string {
 // JetStream or KV verb: the console reads conversations through the gateway,
 // which bounds each read by the asker, never off the bus itself.
 //
-// Inert until the console dials the bus (#9208 step 4): the chart mounts the
-// token, but nothing reads it yet.
+// The console reads the token when it dials the bus for console-door turns
+// (webConsole.gatewayTurns, a2a/cmd/web-console/consoledoor.go); with that
+// off the chart still mounts it, and nothing reads it.
 func webConsoleBusIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
 	return a2aIdentity{
 		user:    a2aWebConsoleBusUser,

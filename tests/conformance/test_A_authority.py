@@ -12871,6 +12871,44 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
 
 
+class A3TheWebConsoleReachesTheBusOnlyWithItsSwitchOn(unittest.TestCase):
+    """The web console's network path to the bus (#9346), read as source.
+
+    The bus NetworkPolicy admits the chart's web console pod only while
+    spec.integration.console.webConsoleBus is set, by its name and release
+    labels, in the agent's namespace, on the client port alone.
+    """
+
+    _MANIFESTS = "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
+
+    def test_A3_the_web_console_peer_exists_only_with_the_switch_and_only_on_the_client_port(self) -> None:
+        src = (h.REPO_ROOT / self._MANIFESTS).read_text()
+        peer = h.go_function_body(src, "webConsoleBusPeer")
+        self.assertIn("if in == nil || in.Console == nil || in.Console.WebConsoleBus == nil || in.Console.WebConsoleBus.Instance == \"\" {\n\t\treturn networkingv1.NetworkPolicyPeer{}, false", peer)
+        self.assertIn("labelName:     webConsolePodName,", peer)
+        self.assertIn("labelInstance: in.Console.WebConsoleBus.Instance,", peer)
+        self.assertNotIn("NamespaceSelector", peer)
+        policy = h.go_function_body(src, "buildA2ANATSNetworkPolicy")
+        self.assertIn("if peer, ok := webConsoleBusPeer(agent); ok {", policy)
+        rule = policy[policy.index("if peer, ok := webConsoleBusPeer(agent); ok {"):]
+        self.assertIn("{Protocol: &tcp, Port: ptr.To(intstr.FromInt32(a2aNATSClientPort))},\n\t\t\t},\n\t\t\tFrom: []networkingv1.NetworkPolicyPeer{peer},", rule)
+        self.assertEqual(policy.count("webConsoleBusPeer("), 1)
+
+    _DOOR = "a2a/cmd/web-console/consoledoor.go"
+
+    def test_A3_a_door_turn_ends_only_on_a_frame_that_names_its_own(self) -> None:
+        # The conversation's output is mirrored to the newest turn's reply
+        # subject, so a result, refusal or notice ends this turn only when it
+        # names this turn's frame: another turn's answer is never shown as
+        # this person's.
+        turn = h.go_function_body((h.REPO_ROOT / self._DOOR).read_text(), "turn")
+        self.assertIn("case f.Kind == consoleFrameKindResult && f.InReplyTo == messageID:", turn)
+        self.assertIn("case f.Kind == consoleFrameKindRefused && f.InReplyTo == messageID:", turn)
+        self.assertIn("case f.Kind == consoleFrameKindNotice && f.InReplyTo == messageID:", turn)
+        self.assertIn("case f.Kind == consoleFrameKindNotify && f.Report && cardsTask != \"\" && f.ReplyTo == cardsTask:", turn)
+        self.assertEqual(turn.count("return f.Text, nil"), 3)
+
+
 class A3AConsoleTurnsReplySubjectIsOnlyTheConsoleReplyNamespace(unittest.TestCase):
     """A console turn's caller-named reply subject (#9346), read as source.
 
