@@ -395,7 +395,7 @@ class TestHarness:
         assert harness.TRANSPORT_CONSOLE in harness._TRANSPORTS
 
 
-class TestHistoryNeedsLogin:
+class TestHistoryUnavailable:
     """A door-on console (#10256) refuses a tokenless history read with 403
     history_needs_login. The bench holds no login, so the turn grades on the
     stream's result, and the later reports and steps are unknown, recorded as
@@ -405,7 +405,7 @@ class TestHistoryNeedsLogin:
         fake.events = [_reply("both values: alpha and beta", reply_id=5)]
 
         def refused(self, path):
-            raise console.HistoryNeedsLogin(path)
+            raise console.HistoryUnavailable(path)
 
         monkeypatch.setattr(console.ConsoleClient, "_rows", refused)
         exchange = console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "a" * 32, "q",
@@ -433,9 +433,9 @@ class TestHistoryNeedsLogin:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             client = console.ConsoleClient("127.0.0.1", server.server_address[1])
-            with pytest.raises(console.HistoryNeedsLogin):
+            with pytest.raises(console.HistoryUnavailable):
                 client.messages("web-console-" + "b" * 32, 0)
-            with pytest.raises(console.HistoryNeedsLogin):
+            with pytest.raises(console.HistoryUnavailable):
                 client.transcript("web-console-" + "b" * 32)
         finally:
             server.shutdown()
@@ -488,7 +488,7 @@ class TestSessionNotFound:
         try:
             client = console.ConsoleClient("127.0.0.1", port)
             for read in (lambda: client.messages("web-console-" + "d" * 32, 0), lambda: client.transcript("web-console-" + "d" * 32)):
-                with pytest.raises(console.HistoryNeedsLogin) as got:
+                with pytest.raises(console.HistoryUnavailable) as got:
                     read()
                 assert got.value.reason == console.SESSION_NOT_FOUND
         finally:
@@ -501,3 +501,19 @@ class TestSessionNotFound:
                 console.ConsoleClient("127.0.0.1", port).transcript("web-console-" + "e" * 32)
         finally:
             server.shutdown()
+
+
+def test_reports_read_before_a_refused_transcript_are_kept(fake, monkeypatch):
+    """/messages answers, then /transcript is refused: the late reports read so
+    far are kept, and the reason says the rest (the steps) is unknown."""
+    fake.events = [_reply("turn reply", reply_id=5)]
+    fake.messages = [{"id": 6, "role": "assistant", "content": "a late card report"}]
+
+    def refused(self, session):
+        raise console.HistoryUnavailable(f"/api/sessions/{session}/transcript")
+
+    monkeypatch.setattr(console.ConsoleClient, "transcript", refused)
+    exchange = console.run(console.ConsoleClient("127.0.0.1", fake.port), "web-console-" + "f" * 32, "q",
+                           timeout=5, report_wait=1, clock=_ticking(), sleep=lambda s: None)
+    assert [m["content"] for m in exchange.reports] == ["a late card report"]
+    assert exchange.steps == [] and exchange.history_unavailable == console.HISTORY_NEEDS_LOGIN

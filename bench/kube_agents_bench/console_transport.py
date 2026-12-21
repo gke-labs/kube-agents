@@ -85,7 +85,6 @@ EVENT_STEP = "step"
 EVENT_REPLY = "reply"
 EVENT_ERROR = "error"
 
-
 # The one error a graded run can end on: the gateway refused the turn, and its
 # notice is the reply (#9983), which may be a case's expected answer. Every
 # other code the console sends is a fault of the console, the bus, Hermes or
@@ -173,7 +172,6 @@ def read_turn(events: Iterable[tuple[str, str]]) -> Turn:
         if name in (EVENT_STATUS, EVENT_STEP):
             turn.status_lines.append(_progress_line(name, data))
             continue
-
         if name not in (EVENT_REPLY, EVENT_ERROR):
             continue
         if not data.strip():
@@ -238,7 +236,7 @@ HISTORY_NEEDS_LOGIN = "history_needs_login"
 SESSION_NOT_FOUND = "session_not_found"
 
 
-class HistoryNeedsLogin(Exception):
+class HistoryUnavailable(Exception):
     """A history read that can't be answered for the bench: refused for want of
     an ingress login (HISTORY_NEEDS_LOGIN), or, on a gateway-door console older
     than its own history reads, not found (SESSION_NOT_FOUND). The session's
@@ -282,7 +280,7 @@ class ConsoleClient:
             except (json.JSONDecodeError, AttributeError):
                 code = None
             if code == HISTORY_NEEDS_LOGIN:
-                raise HistoryNeedsLogin(path)
+                raise HistoryUnavailable(path)
         if resp.status == 404:
             # A console that sends turns through the gateway door but predates
             # its own history reads there looks the session up in Hermes by
@@ -293,7 +291,7 @@ class ConsoleClient:
             except (json.JSONDecodeError, AttributeError):
                 code = None
             if code == SESSION_NOT_FOUND:
-                raise HistoryNeedsLogin(path, SESSION_NOT_FOUND)
+                raise HistoryUnavailable(path, SESSION_NOT_FOUND)
         if resp.status != 200:
             raise ConsoleUnavailable(f"GET {path}: HTTP {resp.status}: {body[:200]!r}")
         try:
@@ -446,7 +444,7 @@ def run(
             for step in (row.get("steps") or [])
             if step.get("tool")
         ]
-    except HistoryNeedsLogin as exc:
+    except HistoryUnavailable as exc:
         exchange.history_unavailable = exc.reason
     return exchange
 
