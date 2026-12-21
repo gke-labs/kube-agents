@@ -254,7 +254,15 @@ func base64Line(line string) bool {
 // piece whose last line opens a literal, the part that line became.
 func literalTail(out string) string {
 	for i := len(out) - 1; i >= 0; i-- {
-		if out[i] == '"' && (i == 0 || out[i-1] != '\\') {
+		if out[i] != '"' {
+			continue
+		}
+		// A quote is escaped only behind an odd run of backslashes.
+		k := i
+		for k > 0 && out[k-1] == '\\' {
+			k--
+		}
+		if (i-k)%2 == 0 {
 			return out[i+1:]
 		}
 	}

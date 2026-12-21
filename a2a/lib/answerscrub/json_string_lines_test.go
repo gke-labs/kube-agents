@@ -245,3 +245,20 @@ func TestTheChainMasksAKeyedStringOverItsLines(t *testing.T) {
 		`[{"apiToken":"Rk3vQ9mLp2Xr7Wn5\n[redacted]\nZq7kPx2mV9wL4tN8"},{"n":1}]`:               `[{"apiToken":"[redacted]"},{"n":1}]`,
 	})
 }
+
+// TestLiteralTailReadsAnEscapedBackslashBeforeAQuote: a quote after an
+// escaped backslash closes the literal, so the text after it is the tail.
+func TestLiteralTailReadsAnEscapedBackslashBeforeAQuote(t *testing.T) {
+	for in, want := range map[string]string{
+		// The last quote closes a literal that ends in an escaped backslash.
+		`{"a":"x\\"`:   "",
+		`{"a":"x\\" b`: " b",
+		// An escaped quote is not a closing quote.
+		`{"a":"x\"y`:     `x\"y`,
+		`no quotes here`: "no quotes here",
+	} {
+		if got := literalTail(in); got != want {
+			t.Errorf("literalTail(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
