@@ -24756,6 +24756,10 @@ def add_listing_unavailable(document: dict, projects: list[str], more: str | Non
     scope = document.setdefault("scope", {})
     clusters = scope.setdefault("clusters", [])
     named = {str(e.get("name")) for e in clusters if isinstance(e, dict)}
+    # A project the manifest gate-failed, or the parent's own record skipped,
+    # already names its gap in scope.skipped; a second entry would put it in
+    # both lists, which the document's validation refuses.
+    named |= {str(e.get("cluster")) for e in scope.get("skipped") or [] if isinstance(e, dict)}
     for project in projects:
         name = f"project/{project}"
         if name in named:

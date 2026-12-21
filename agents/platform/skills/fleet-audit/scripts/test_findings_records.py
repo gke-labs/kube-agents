@@ -714,6 +714,31 @@ class RecordsTest(unittest.TestCase):
         names = [c["name"] for c in json.loads(out.read_text())["scope"]["clusters"]]
         self.assertEqual(names, ["acme-prod/us-east1/prod-a", "project/acme-dev"])
 
+    def test_listing_unavailable_for_a_project_already_skipped_adds_no_second_entry(self):
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a")])
+        own = self.dir / "own.json"
+        self.record(own, "skipped", {"cluster": "project/acme-dev", "reason": "its project's listing failed: PERMISSION_DENIED"})
+        out = self.dir / "findings.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out), "--own-records", str(own),
+                                   "--record-file", f"acme-prod/us-east1/prod-a={a}", "--listing-unavailable", "acme-dev"])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(out.read_text())
+        self.assertEqual([c["name"] for c in document["scope"]["clusters"]], ["acme-prod/us-east1/prod-a"])
+        self.assertEqual([s["cluster"] for s in document["scope"]["skipped"]], ["project/acme-dev"])
+
+    def test_listing_unavailable_for_a_project_the_manifest_gate_failed_adds_no_second_entry(self):
+        path, _ = self.manifest_file()
+        manifest = json.loads(path.read_text())
+        manifest["clusters"].append({"name": "project/acme-dev", "outcome": "gate-failed", "error": "clusters list failed: PERMISSION_DENIED"})
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        out = self.dir / "findings.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--manifest-file", str(path), "--out", str(out),
+                                   "--listing-unavailable", "acme-dev"])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(out.read_text())
+        names = [c["name"] for c in document["scope"]["clusters"]] + [s["cluster"] for s in document["scope"].get("skipped") or []]
+        self.assertEqual(names.count("project/acme-dev"), 1, names)
+
     def test_the_folded_count_is_a_plain_positive_number_or_unknown(self):
         for more in ("0", "00005", "²", "١", "-3", "12345678901", "1" * 5000):
             with self.subTest(more=more[:12]):
