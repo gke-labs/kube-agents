@@ -723,6 +723,16 @@ class WatchHealthTest(unittest.TestCase):
         self.assertEqual(self.tick(2)["applied"], [f"{REPO}/pull/1"])
         self.assertTrue(self.row()["sync_state"].startswith("observed"), self.row()["sync_state"])
 
+    def test_direct_observation_requires_recorded_budget_name(self):
+        self.conn.execute("UPDATE post_merge_records SET budget = 'checkout-pdb' WHERE number = 1")
+        self.cluster.apps = [argo_app(namespace="elsewhere")]
+        self.cluster.budgets = [{"metadata": {"name": "handmade-pdb"}, "spec": {"selector": {"matchLabels": {"app": "checkout"}}}}]
+        self.assertEqual(self.tick(1)["waiting"], [f"{REPO}/pull/1"])
+        self.assertIn("no budget checkout-pdb selects the workload yet", self.row()["sync_state"])
+        self.cluster.budgets.append({"metadata": {"name": "checkout-pdb"}, "spec": {"selector": {"matchLabels": {"app": "checkout"}}}})
+        self.assertEqual(self.tick(2)["applied"], [f"{REPO}/pull/1"])
+        self.assertIn("budget checkout-pdb selects the workload", self.row()["sync_state"])
+
     def test_a_deleted_workload_fails_with_the_reason_and_is_not_read_again(self):
         self.cluster.apps = [argo_app()]
         self.tick(1)

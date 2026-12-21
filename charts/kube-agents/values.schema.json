@@ -2467,6 +2467,9 @@
                   "type": "string"
                 }
               }
+            },
+            "trustCABundleForCloudAPIRelay": {
+              "type": "boolean"
             }
           }
         },

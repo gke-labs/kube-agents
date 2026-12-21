@@ -61,6 +61,13 @@ import (
 	"k8s.io/client-go/tools/record"
 )
 
+const (
+	// JetStream dispatches RePublish asynchronously after the source publish
+	// ack; poll TASKS stream info with this cadence and ceiling.
+	a2aRePublishPollInterval = 20 * time.Millisecond
+	a2aRePublishPollTimeout  = 5 * time.Second
+)
+
 func a2aTestAgent() *agentv1alpha1.PlatformAgent {
 	return &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
@@ -3392,11 +3399,39 @@ func TestProvisionCannotUpdateTopicsStateOnARealServer(t *testing.T) {
 	if _, err := provisionJS.Publish(ctx, a2aSharedBlueprintSubject, []byte("via-republish")); err != nil {
 		t.Fatalf("publishing starter topic %s as provision: %v", a2aSharedBlueprintSubject, err)
 	}
-	tasksAfter, err := provisionJS.Stream(ctx, a2aTasksStream)
-	if err != nil {
-		t.Fatalf("reading %s info as provision: %v", a2aTasksStream, err)
+	var (
+		gotMsgs uint64
+		lastErr error
+	)
+	deadline := time.Now().Add(a2aRePublishPollTimeout)
+	ticker := time.NewTicker(a2aRePublishPollInterval)
+	defer ticker.Stop()
+poll:
+	for {
+		var tasksAfter jetstream.Stream
+		tasksAfter, lastErr = provisionJS.Stream(ctx, a2aTasksStream)
+		if lastErr == nil {
+			gotMsgs = tasksAfter.CachedInfo().State.Msgs
+			if gotMsgs >= 1 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break poll
+		case <-ticker.C:
+		}
 	}
-	if gotMsgs := tasksAfter.CachedInfo().State.Msgs; gotMsgs != 1 {
+	if lastErr != nil {
+		t.Fatalf("reading %s info as provision: %v", a2aTasksStream, lastErr)
+	}
+	if gotMsgs != 1 {
 		t.Errorf("%s message count after TOPICS-STATE RePublish = %d, want 1", a2aTasksStream, gotMsgs)
 	}
 }
