@@ -618,6 +618,8 @@ var (
 // PlatformAgentReconciler reconciles a PlatformAgent object
 type PlatformAgentReconciler struct {
 	client.Client
+	// self is the operator's own username, asked once (operatorUsername).
+	self            platformAgentSelf
 	Scheme          *runtime.Scheme
 	DiscoveryClient discovery.DiscoveryInterface
 
@@ -738,6 +740,14 @@ type PlatformAgentReconciler struct {
 	// clears it when an echo carries the pair. Under prunedNewerFieldsMu.
 	prunedNewerFieldsMu sync.Mutex
 	prunedNewerFields   map[string]map[string]time.Time
+	// HermesCronGauge reads the agent's kubeagents_hermes_cron_jobs gauge
+	// (platformagent_hermes_cron_gauge.go); nil uses the pod scrape. Tests set it.
+	HermesCronGauge hermesCronGaugeFunc
+	// hermesCronGauges holds each CR's last gauge reading for
+	// hermesCronGaugeMaxAge, so a burst of reconciles scrapes the pod once.
+	// Under hermesCronGaugesMu.
+	hermesCronGaugesMu sync.Mutex
+	hermesCronGauges   map[string]hermesCronGaugeReading
 	// prunedSizingTier records, per CR, the last write of
 	// status.effectiveSizingTier whose echo came back without the field: a
 	// served CRD that predates it. resolveSizingTier's write gate treats ""
@@ -1483,6 +1493,14 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return res, err
 	}
 
+	// Whether the provenance admission policy holds
+	// (platformagent_provenance_policy.go), before the Hermes cron step, which
+	// trusts the migration's marks only while it does. Here, ahead of every
+	// refusal and of steps 3-9, any of which may end the pass: the condition
+	// is documented as read fresh on every reconcile, and it depends on none
+	// of them, so a refused or failing pass must not leave it stale or unset.
+	r.reconcileProvenancePolicy(ctx, instance)
+
 	// 2z. Refuse an override that names one of the operator's own
 	// ServiceAccounts, before step 3 writes it with the broker's Workload
 	// Identity annotation. The webhook refuses it at admission, but the chart
@@ -1680,7 +1698,6 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err := r.resolveSizingTier(ctx, instance); err != nil {
 		return ctrl.Result{}, err
 	}
-
 	// The agent image's Hermes cron off-switch, before the render copy: the
 	// agent container's builder reads what it records
 	// (platformagent_hermes_cron.go).
@@ -2270,13 +2287,13 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 // pruned-status probe: the interval while a record is held for this CR, the
 // whole usage block's, status.busReplicas', status.inference's,
 // status.observedVersion's, status.universeDomain's, status.sizing's,
-// status.hermesCron's (hermesCronPruned), or, on the session route,
+// status.hermesCron's, its remaining's or its suspendedMigrated's (hermesCronPruned, hermesCronRemainingPruned, hermesCronSuspendedMigratedPruned), or, on the session route,
 // status.effectiveSessionCap's (sessionCapStatusPruned) or
 // status.effectiveWarmSessions' (sessionWarmStatusPruned). With no record it
 // returns the secret re-read's interval, the ceiling the caller already
 // applies, so the min it feeds leaves the caller's value alone.
 func (r *PlatformAgentReconciler) usageStatusRequeue(agent *agentv1alpha1.PlatformAgent) time.Duration {
-	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) {
+	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) || r.hermesCronRemainingPruned(agent) || r.hermesCronSuspendedMigratedPruned(agent) {
 		return usageStatusReprobeInterval
 	}
 	return secretEnvReprobeInterval
@@ -4561,6 +4578,15 @@ func (r *PlatformAgentReconciler) awaitStatefulSetGone(ctx context.Context, key 
 // (credentialProxyProfileConfigFor), which kube-proxy's gate rendered from too.
 // A failed reading is returned here, before the broker's Deployment renders.
 func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, agent *agentv1alpha1.PlatformAgent, policyHash string, agentPlugins []*agentv1alpha1.AgentPlugin, owned brokerCallerOwnership, profileRead credentialProxyProfileRead) (time.Duration, error) {
+	// A pinned-bases document no ConfigMap can hold is refused before this
+	// step writes any of its objects, so the running broker keeps the bases
+	// it started on (credential_proxy_pinned_bases.go). The steps of the
+	// pass before this one have run by then.
+	pinnedBasesDocument := pinnedBasesJSON(agent)
+	if msg := pinnedBasesOverLimit(agent, pinnedBasesDocument); msg != "" {
+		r.recordEvent(agent, corev1.EventTypeWarning, reasonPinnedBasesOverLimit, msg)
+		return 0, goerrors.New(msg)
+	}
 	// The control Secret, for standby's handoff where the operator can reach the
 	// broker, and whenever the tier-identity switch is set: the broker then
 	// mounts it (credentialProxyControlMounted), and the operator reads its
@@ -4570,7 +4596,13 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, 
 			return 0, fmt.Errorf("failed to ensure credential proxy control Secret: %w", err)
 		}
 	}
-	objs := []client.Object{buildCredentialProxyService(agent)}
+	var objs []client.Object
+	// The pinned bases go first: the Deployment below mounts them, and its
+	// pods must start on the list its template's hash was taken from.
+	if pinnedBasesDocument != "" {
+		objs = append(objs, buildPinnedBasesConfigMap(agent, pinnedBasesDocument))
+	}
+	objs = append(objs, buildCredentialProxyService(agent))
 	// The resources override is checked here as well as at admission, because
 	// the chart installs with the webhook off. Rendered, an override under the
 	// floor runs the broker with its budget off, and a request above its limit
@@ -4623,6 +4655,7 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, 
 		return 0, err
 	}
 	profiles.HeldGitHubOrg = heldOrg
+	profiles.PinnedBases = &pinnedBasesDocument
 	autopilot, recorded, err := r.credentialProxyAutopilot(ctx, agent)
 	if err != nil {
 		return 0, err
@@ -4670,6 +4703,11 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, 
 		if _, isDeployment := obj.(*appsv1.Deployment); isDeployment {
 			apply = r.applyCredentialProxyDeployment
 		}
+		// The pinned-bases ConfigMap's apply records a takeover of an object
+		// this PlatformAgent did not control.
+		if _, isConfigMap := obj.(*corev1.ConfigMap); isConfigMap && obj.GetName() == pinnedBasesConfigMapName(agent) {
+			apply = r.applyPinnedBasesConfigMap
+		}
 		// A hand-set minAvailable on the budget would make every apply merge
 		// to both fields and be refused, failing this step and the
 		// NetworkPolicy after it on every pass; the clear is the callout's.
@@ -4688,6 +4726,15 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, 
 	}
 	if err := r.reconcileCredentialProxyExecTier(ctx, agent, execBase, profiles); err != nil {
 		return 0, err
+	}
+	// With no base pinned neither Deployment applied above mounts the
+	// pinned-bases ConfigMap any more (the exec tier's is a copy of the
+	// broker's), and the one an earlier pass wrote goes, last.
+	if pinnedBasesDocument == "" {
+		stale := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: pinnedBasesConfigMapName(agent), Namespace: agent.Namespace}}
+		if err := r.deleteA2AObjectIfOwned(ctx, agent, stale, r.Client, nil); err != nil {
+			return 0, fmt.Errorf("failed to delete the pinned-bases ConfigMap %s/%s: %w", stale.Namespace, stale.Name, err)
+		}
 	}
 	return handoffRequeue, nil
 }
@@ -6831,6 +6878,7 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 		}
 		return true
 	})
+	r.forgetHermesCronGauge(agent)
 	r.prunedNewerFieldsMu.Lock()
 	delete(r.prunedNewerFields, usagePollKey(agent))
 	r.prunedNewerFieldsMu.Unlock()
@@ -7567,7 +7615,11 @@ func networkPolicyStatusUnchanged(status agentv1alpha1.NetworkPolicyStatus, prof
 // of its count (credentialProxyExecUnschedulablePod), and one Get of the bus
 // pod per reconcile while a bus replica is not on the StatefulSet's update
 // revision (replaceStuckA2ANATSPod), and one Get of the bus pod per reconcile
-// on a one-server bus with no migration in flight (noteA2ABusSingleServer). Each is namespace-scoped and label-selected
+// on a one-server bus with no migration in flight (noteA2ABusSingleServer), and
+// one list of the gateway's pods a minute while spec.schedules.hermesCron is in
+// effect (scrapeHermesCronGauge, cached per agent), and one list of the A2A
+// gateway's pods per reconcile while a migrated Hermes cron job would yield
+// (hermesCronGatewayImagesSettled). Each is namespace-scoped and label-selected
 // server-side, and controller-runtime leaves client-side rate limiting off
 // (cfg.QPS = -1, API Priority and Fairness instead), so they queue behind
 // nothing of the operator's own.
@@ -8362,6 +8414,16 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	} else if mgr != nil && mgr.GetRESTMapper() != nil {
 		if _, err := mgr.GetRESTMapper().RESTMapping(scheduleGVK.GroupKind(), scheduleGVK.Version); err == nil {
 			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+			// A migrated schedule (the Hermes cron import's, owned by no
+			// PlatformAgent) that stops firing must drop its job from the
+			// yield list at once, or the job runs nowhere until the next
+			// pass: requeue the namespace's agents on its create, delete,
+			// spec change, or Accepted change (migratedScheduleEventMatters).
+			bld = bld.Watches(&agentv1alpha1.AgentSchedule{},
+				handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+					return enqueueAgentsInNamespace(ctx, obj.GetNamespace())
+				}),
+				builder.WithPredicates(migratedSchedulePredicate()))
 		} else {
 			r.schedulesUnreadable = true
 			logf.Log.WithName("platformagent-controller").Info(

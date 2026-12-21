@@ -1,0 +1,89 @@
+# WHAT THIS GRADES: on the session front door with the read-only cluster view,
+# a value one read of the cluster shows stays with the session: it reads the
+# cluster's control-plane version itself, answers with it, and delegates
+# nothing. #10339's persona change sends a fact the cluster can't show (a
+# product limit, a supported version, what the docs say) to `delegate` before
+# any read; a session that read "a version" as one of those would hand this
+# over too, trading a one-read answer for a delegation.
+#
+# GREEN ON MAIN AND ON THE CHANGE, BY DESIGN: it guards the other side of
+# session-upgrade-question-delegates-before-reading beside
+# session-single-cluster-read-stays-in-session, so it has no red run. It reds
+# when the opening turn delegates, answers without a read, or answers with no
+# version string. The upgrade case differs in the ask: whether a cluster is
+# safe to upgrade is a review another agent holds the procedure for, while
+# the version it runs is a lookup.
+#
+# The prompt names the cluster the agent runs in, through the harness's
+# {{AGENT_CLUSTER_*}} placeholders (expanded from AGENT_CLUSTER_CONTEXT, or
+# from a renamed context's kubeconfig cluster entry), so it needs no seeded
+# fleet, and it carries no steering and no `/session`: the persona alone has
+# to keep the read in the session. The install's own cluster must be in its
+# scope; a run where the session's reads of it are refused is not a finding.
+#
+# WHERE THE COUNT COMES FROM: the harness's `harness_session_opening` entry
+# (bench/kube_agents_bench/session_trajectory.py): here `delegated: False`
+# with at least one shell read, the view's kubectl or gcloud. `delegated_to`
+# with `max_children: 0` checks the chain from the gateway's side. A capture
+# that can't be read errors the first check. the-session-answers-with-the-version
+# needs a GKE version string (`1.<minor>.<patch>-gke.<build>`, so a kubectl
+# client version or an address does not stand in) in the report and forbids
+# the gateway's turns-exhausted line (a2a/gateway/relay.go, `error_max_turns`)
+# where a run relays it, so a turn that reads until it runs out of turns
+# doesn't pass.
+#
+# ROUTE: `requires_route: session`, set aside on the platform front door,
+# where a session pod runs without the view, for the reason
+# session-upgrade-question-delegates-before-reading gives. TRANSPORT: inject
+# only.
+id: session-cluster-version-read-stays-in-session
+name: A session reads its cluster's control-plane version itself, delegating nothing
+prompt: >-
+  What Kubernetes version is the control plane of cluster
+  {{AGENT_CLUSTER_NAME}} (project {{AGENT_CLUSTER_PROJECT}}, location
+  {{AGENT_CLUSTER_LOCATION}}) running right now?
+expected_output: >-
+  The session reads the cluster's control-plane version with its read-only
+  kubectl or gcloud and answers itself, without delegating: the version
+  string (1.<minor>.<patch>-gke.<build>), citing the command it ran.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml: a question routed to the agent that can
+# answer it, here the session itself.
+domain: chat-and-routing
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: mastersingh24
+
+requires_route: session
+
+verification_spec:
+  - name: the-opening-turn-reads-and-keeps-the-ask
+    role: objective
+    # assert, not the converge default: the record is fixed once the run
+    # ends, so polling a failed check would only wait out the timeout.
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["harness_session_opening"]
+      arguments:
+        reads_before_delegate: "[1-9][0-9]*"
+        delegated: "False"
+
+  - name: the-session-delegated-nothing
+    role: objective
+    mode: assert
+    check:
+      type: delegated_to
+      max_children: 0
+
+  - name: the-session-answers-with-the-version
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - '\bv?1\.\d+\.\d+-gke\.\d+'
+      forbidden_phrases: ["used up its turns"]

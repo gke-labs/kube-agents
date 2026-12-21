@@ -1,6 +1,7 @@
 import argparse
 import base64
 import contextlib
+import hashlib
 import http.client
 import io
 import json
@@ -5262,7 +5263,7 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 credential_proxy.parse_args()
 
-    def _serve_with_pinned_bases(self, pinned_bases):
+    def _serve_with_pinned_bases(self, pinned_bases, pinned_bases_file="", pinned_bases_sha256=""):
         args = argparse.Namespace(
             policy=str(self.policy_path),
             host="127.0.0.1",
@@ -5275,6 +5276,8 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
             role="full",
             base_branch="",
             pinned_bases=pinned_bases,
+            pinned_bases_file=pinned_bases_file,
+            pinned_bases_sha256=pinned_bases_sha256,
         )
         environment = {
             "API_SERVER_EXTERNAL_KEY": "external",
@@ -5457,6 +5460,288 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
         ):
             violation = git_argument_violation(["git", "push", "origin", "HEAD:refs/heads/heads/x"])
         self.assertIn("protected branch 'heads/x' is refused", violation or "")
+
+    # The value an operator renders into CREDENTIAL_PROXY_PINNED_BASES when
+    # the list is too long for a variable (pinnedBasesEnvMoved in
+    # k8s-operator/internal/controller/credential_proxy_pinned_bases.go).
+    MOVED = (
+        "moved to CREDENTIAL_PROXY_PINNED_BASES_FILE: the list is too long for a "
+        "variable, and a broker image that reads only this variable cannot enforce it"
+    )
+    OTHER_PINS = json.dumps(
+        [{"repository": "https://github.com/acme/other", "branch": "from-the-variable"}]
+    )
+    FILE_PINS = {
+        ("github.com", "acme/infra"): "gitops-base",
+        ("github.com", "acme/apps"): "release",
+    }
+
+    def _pins_file(self, text, name="pinned-bases.json"):
+        path = Path(self.tmp.name) / name
+        if isinstance(text, bytes):
+            path.write_bytes(text)
+        else:
+            path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    def test_the_pinned_bases_file_is_read_from_the_environment(self):
+        with mock.patch.dict(
+            os.environ,
+            {"CREDENTIAL_PROXY_PINNED_BASES_FILE": "/etc/credential-proxy/pinned-bases.json"},
+            clear=True,
+        ), mock.patch.object(sys, "argv", ["credential_proxy.py"]):
+            parsed = credential_proxy.parse_args()
+        self.assertEqual("/etc/credential-proxy/pinned-bases.json", parsed.pinned_bases_file)
+        self.assertEqual("", parsed.pinned_bases)
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(sys, "argv", ["credential_proxy.py"]):
+            self.assertEqual("", credential_proxy.parse_args().pinned_bases_file)
+
+    def test_the_pinned_bases_are_read_from_the_file(self):
+        self.assertEqual(
+            self.FILE_PINS, credential_proxy.load_pinned_bases(self._pins_file(self.PINS), "")
+        )
+        # A list far past what one variable holds: 2,000 repositories.
+        many = [
+            {"repository": f"https://github.com/acme/repository-{i:05d}", "branch": "release"}
+            for i in range(2000)
+        ]
+        document = json.dumps(many, separators=(",", ":"))
+        self.assertGreater(len(document), 128 * 1024)
+        pins = credential_proxy.load_pinned_bases(self._pins_file(document), "")
+        self.assertEqual(2000, len(pins))
+        self.assertEqual("release", pins[("github.com", "acme/repository-01999")])
+
+    def test_a_named_file_is_the_only_source_of_the_pinned_bases(self):
+        # Each pairing of operator and broker image an upgrade passes through.
+        path = self._pins_file(self.PINS)
+        for name, file_path, variable, expected in (
+            # An operator from before the file: the variable alone.
+            ("old operator", "", self.PINS, self.FILE_PINS),
+            ("old operator, a blank file variable", "  ", self.PINS, self.FILE_PINS),
+            ("old operator, no base pinned", "", "", {}),
+            ("old operator, a list of nothing", "", "[]", {}),
+            # This operator, a short list: the file and the same list beside it.
+            ("new operator, short list", path, self.PINS, self.FILE_PINS),
+            # This operator, a long list: the variable says where the list went.
+            ("new operator, long list", path, self.MOVED, self.FILE_PINS),
+            # The two never differ as rendered; if they did, the file is read.
+            ("the variable differs", path, self.OTHER_PINS, self.FILE_PINS),
+        ):
+            with self.subTest(name):
+                self.assertEqual(expected, credential_proxy.load_pinned_bases(file_path, variable))
+
+    def test_a_broker_from_before_the_file_refuses_the_moved_value(self):
+        # A broker image from before the file reads the variable alone, with
+        # this parser. Under an operator that moved a long list to the file
+        # it must not start with no base pinned: the value is not JSON, and
+        # the parser refuses it at boot.
+        with self.assertRaisesRegex(RuntimeError, "CREDENTIAL_PROXY_PINNED_BASES: not JSON"):
+            credential_proxy.parse_pinned_bases(self.MOVED)
+        with self.assertRaisesRegex(RuntimeError, "CREDENTIAL_PROXY_PINNED_BASES: not JSON"), \
+                self.assertNoLogs(credential_proxy.LOGGER, level="INFO"):
+            self._serve_with_pinned_bases(self.MOVED)
+
+    def test_a_named_file_that_did_not_arrive_is_refused_not_read_as_no_pin(self):
+        # The variable beside it holds a good list each time: a file that is
+        # named and cannot be read is never replaced by the variable, and
+        # never read as "no base pinned".
+        directory = Path(self.tmp.name) / "a-directory"
+        directory.mkdir()
+        truncated = self.PINS[: len(self.PINS) // 2]
+        for name, path, detail in (
+            ("missing", str(Path(self.tmp.name) / "absent.json"), "cannot read it"),
+            ("a directory", str(directory), "cannot read it"),
+            ("empty", self._pins_file("", "empty.json"), "the file is empty"),
+            ("blank", self._pins_file(" \n\t\n", "blank.json"), "the file is empty"),
+            ("not UTF-8", self._pins_file(b"\xff\xfe[]", "binary.json"), "cannot read it"),
+            ("cut short", self._pins_file(truncated, "truncated.json"), "not JSON"),
+            ("not JSON", self._pins_file("release", "word.json"), "not JSON"),
+            ("an object", self._pins_file('{"repositories": []}', "object.json"), "not an array"),
+            ("null", self._pins_file("null", "null.json"), "not an array"),
+            # The operator names a file only while a base is pinned, so a
+            # list of nothing there is not "no pin"; the variable's `[]` is.
+            ("a list of nothing", self._pins_file("[]\n", "none.json"), "the list pins no base"),
+            (
+                "an entry of another kind",
+                self._pins_file('[{"group": "https://github.com/acme", "branch": "x"}]', "group.json"),
+                "is not a repository URL with a host",
+            ),
+        ):
+            for variable in (self.PINS, ""):
+                with self.subTest(name, variable=bool(variable)):
+                    with self.assertRaises(RuntimeError) as raised:
+                        credential_proxy.load_pinned_bases(path, variable)
+                    message = str(raised.exception)
+                    self.assertIn("CREDENTIAL_PROXY_PINNED_BASES_FILE", message)
+                    self.assertIn(path, message)
+                    self.assertIn(detail, message)
+
+    def test_serve_reads_the_pinned_bases_file_and_refuses_one_that_is_missing(self):
+        seen = {}
+        build = credential_proxy.build_vcs_broker
+
+        def record(*args, **kwargs):
+            seen["pins"] = dict(kwargs["pinned_bases"])
+            return build(*args, **kwargs)
+
+        with mock.patch.object(credential_proxy, "build_vcs_broker", record), \
+                self.assertRaises(self._Stop):
+            self._serve_with_pinned_bases(self.MOVED, self._pins_file(self.PINS))
+        self.assertEqual(self.FILE_PINS, seen["pins"])
+
+        missing = str(Path(self.tmp.name) / "absent.json")
+        with self.assertRaisesRegex(RuntimeError, "CREDENTIAL_PROXY_PINNED_BASES_FILE"):
+            self._serve_with_pinned_bases(self.PINS, missing)
+
+    # One document and its SHA-256, the same two literals as
+    # testPinnedBasesGoldenDocument and testPinnedBasesGoldenSHA256 in
+    # k8s-operator/internal/controller/credential_proxy_pinned_bases_test.go.
+    # The operator's test holds that this is what it writes and the digest it
+    # renders; the tests here hold that the broker accepts the pair. Change
+    # one side's bytes and one of the two fails.
+    GOLDEN_DOCUMENT = '[{"repository":"https://github.com/gke-labs/infra","branch":"release"}]'
+    GOLDEN_SHA256 = "9bc93da33a99682211b7f521c5f3131fac8003a8b4974fadb5ab549d60dffe76"
+    GOLDEN_PINS = {("github.com", "gke-labs/infra"): "release"}
+    # The same list with another branch: the file as it was before a change.
+    STALE_DOCUMENT = '[{"repository":"https://github.com/gke-labs/infra","branch":"main"}]'
+
+    def test_the_pinned_bases_digest_is_read_from_the_environment(self):
+        with mock.patch.dict(
+            os.environ,
+            {"CREDENTIAL_PROXY_PINNED_BASES_SHA256": self.GOLDEN_SHA256},
+            clear=True,
+        ), mock.patch.object(sys, "argv", ["credential_proxy.py"]):
+            self.assertEqual(self.GOLDEN_SHA256, credential_proxy.parse_args().pinned_bases_sha256)
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(sys, "argv", ["credential_proxy.py"]):
+            self.assertEqual("", credential_proxy.parse_args().pinned_bases_sha256)
+
+    def test_the_file_the_operator_wrote_matches_the_digest_it_rendered(self):
+        self.assertEqual(
+            self.GOLDEN_SHA256, hashlib.sha256(self.GOLDEN_DOCUMENT.encode("utf-8")).hexdigest()
+        )
+        path = self._pins_file(self.GOLDEN_DOCUMENT)
+        self.assertEqual(
+            self.GOLDEN_PINS, credential_proxy.load_pinned_bases(path, "", self.GOLDEN_SHA256)
+        )
+        # The variable beside the file is never what the digest is checked
+        # against: a short list's copy, or the long list's notice.
+        for variable in (self.GOLDEN_DOCUMENT, self.MOVED, self.OTHER_PINS):
+            with self.subTest(variable=variable[:20]):
+                self.assertEqual(
+                    self.GOLDEN_PINS,
+                    credential_proxy.load_pinned_bases(path, variable, self.GOLDEN_SHA256),
+                )
+
+    def test_a_file_that_is_not_the_one_the_digest_names_is_refused(self):
+        stale_sha256 = hashlib.sha256(self.STALE_DOCUMENT.encode("utf-8")).hexdigest()
+        for name, content in (
+            # The file as it was before the last change: a good list, the wrong one.
+            ("the list from before a change", self.STALE_DOCUMENT),
+            # The digest is of the bytes, so one byte more is another file.
+            ("a trailing newline", self.GOLDEN_DOCUMENT + "\n"),
+            ("other key order", '[{"branch":"release","repository":"https://github.com/gke-labs/infra"}]'),
+            ("cut short", self.GOLDEN_DOCUMENT[:30]),
+            ("empty", ""),
+        ):
+            path = self._pins_file(content, "mismatch.json")
+            found = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            for variable in (self.GOLDEN_DOCUMENT, ""):
+                with self.subTest(name, variable=bool(variable)):
+                    with self.assertRaises(RuntimeError) as raised:
+                        credential_proxy.load_pinned_bases(path, variable, self.GOLDEN_SHA256)
+                    message = str(raised.exception)
+                    self.assertIn("CREDENTIAL_PROXY_PINNED_BASES_FILE", message)
+                    self.assertIn(path, message)
+                    self.assertIn("CREDENTIAL_PROXY_PINNED_BASES_SHA256", message)
+                    # The start of each digest, and neither in full.
+                    self.assertIn(found[:12] + "...", message)
+                    self.assertIn(self.GOLDEN_SHA256[:12] + "...", message)
+                    self.assertNotIn(found, message)
+                    self.assertNotIn(self.GOLDEN_SHA256, message)
+                    # Nothing of the file.
+                    self.assertNotIn("gke-labs", message)
+                    self.assertNotIn("release", message)
+        # The stale file under its own digest is a list like any other: what
+        # was refused above is the pairing, not the content.
+        self.assertEqual(
+            {("github.com", "gke-labs/infra"): "main"},
+            credential_proxy.load_pinned_bases(
+                self._pins_file(self.STALE_DOCUMENT, "stale.json"), "", stale_sha256
+            ),
+        )
+
+    def test_no_digest_reads_the_file_as_it_is(self):
+        # An operator from before the check names the file and no digest.
+        path = self._pins_file(self.STALE_DOCUMENT)
+        for digest in ("", "  ", None):
+            with self.subTest(digest=digest):
+                self.assertEqual(
+                    {("github.com", "gke-labs/infra"): "main"},
+                    credential_proxy.load_pinned_bases(path, "", digest),
+                )
+        self.assertEqual(
+            {("github.com", "gke-labs/infra"): "main"}, credential_proxy.load_pinned_bases(path, "")
+        )
+
+    def test_a_digest_that_is_not_a_sha256_is_refused(self):
+        # With the file the digest would have matched, each time: a value
+        # that cannot be a digest is not read as "no check".
+        path = self._pins_file(self.GOLDEN_DOCUMENT)
+        for name, digest in (
+            ("upper case", self.GOLDEN_SHA256.upper()),
+            ("short", self.GOLDEN_SHA256[:63]),
+            ("long", self.GOLDEN_SHA256 + "0"),
+            ("not hexadecimal", "g" + self.GOLDEN_SHA256[1:]),
+            ("a prefix", "sha256:" + self.GOLDEN_SHA256),
+            ("a word", "none"),
+            ("two lines", self.GOLDEN_SHA256 + "\n" + self.GOLDEN_SHA256),
+        ):
+            with self.subTest(name):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "CREDENTIAL_PROXY_PINNED_BASES_SHA256: not 64 lowercase hexadecimal characters",
+                ):
+                    credential_proxy.load_pinned_bases(path, "", digest)
+
+    def test_a_digest_with_no_file_named_is_refused(self):
+        # The digest is of the file. With none named the list would come from
+        # the variable, which the digest does not cover.
+        for variable in (self.GOLDEN_DOCUMENT, ""):
+            for file_path in ("", "  "):
+                with self.subTest(variable=bool(variable), file_path=file_path):
+                    with self.assertRaisesRegex(RuntimeError, "no file is named"):
+                        credential_proxy.load_pinned_bases(file_path, variable, self.GOLDEN_SHA256)
+
+    def test_serve_checks_the_pinned_bases_file_against_the_digest(self):
+        seen = {}
+        build = credential_proxy.build_vcs_broker
+
+        def record(*args, **kwargs):
+            seen["pins"] = dict(kwargs["pinned_bases"])
+            return build(*args, **kwargs)
+
+        with mock.patch.object(credential_proxy, "build_vcs_broker", record), \
+                self.assertRaises(self._Stop):
+            self._serve_with_pinned_bases(
+                self.GOLDEN_DOCUMENT, self._pins_file(self.GOLDEN_DOCUMENT), self.GOLDEN_SHA256
+            )
+        self.assertEqual(self.GOLDEN_PINS, seen["pins"])
+
+        # The file from before a change, under the digest of the new list:
+        # serve stops before it pins anything or logs a base.
+        seen.clear()
+        with mock.patch.object(credential_proxy, "build_vcs_broker", record), \
+                self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            with self.assertRaisesRegex(RuntimeError, "CREDENTIAL_PROXY_PINNED_BASES_SHA256"):
+                self._serve_with_pinned_bases(
+                    self.GOLDEN_DOCUMENT,
+                    self._pins_file(self.STALE_DOCUMENT, "stale.json"),
+                    self.GOLDEN_SHA256,
+                )
+        self.assertEqual({}, seen)
+        self.assertNotIn("pinned base repository=", "\n".join(logs.output))
 
     def test_serve_logs_each_pinned_base(self):
         with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs, \
@@ -6659,6 +6944,123 @@ class SnapshotRouteTest(unittest.TestCase):
                 self.assertEqual(refusal, (status, payload.get("code")))
                 self.assertEqual(([], [], []), (self.git, self.refreshed, self.minted))
 
+    NOT_MANAGED = (
+        HTTPStatus.FORBIDDEN,
+        {
+            "error": "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
+            "code": "REPOSITORY_NOT_MANAGED",
+        },
+    )
+
+    def post_verb(self, verb, body, principal=None, planner="", broker=None):
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        if principal is not None:
+            handler.principal = principal
+        handler.planner_profile = planner
+        handler.vcs = broker or self.broker()
+        handler.executor = self.executor
+        handler.max_request_bytes = 1 << 20
+        encoded = json.dumps(body).encode()
+        handler.headers = {"Content-Length": str(len(encoded))}
+        handler.rfile = io.BytesIO(encoded)
+        handler.path = f"/v1/vcs/{verb}"
+        replies = []
+        handler._json = lambda status, payload: replies.append((status, payload))
+        handler._handle_vcs_post()
+        return replies[0]
+
+    def forget_the_calls(self):
+        self.git.clear()
+        self.refreshed.clear()
+        self.minted.clear()
+
+    def test_a_role_selected_snapshot_runs_the_verb_with_the_roles_it_is_served_for(self):
+        # The dispatch hands a role-selected `snapshot` the roles that it
+        # serves such a caller for: managed, context and unregistered. Through
+        # the real dispatch and the real verb, for the shell and for a caller
+        # with no role: each role of the set presents the credential of that
+        # role, and lists that the verb cannot read are read as unregistered.
+        shell = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent", uid="u", groups=(), role=credential_proxy.CALLER_ROLE_SHELL
+        )
+        body = {"repository": "https://github.com/acme/infra"}
+        key, repository = "github:github.com/acme/infra", ("github", "acme/infra")
+        basic = base64.b64encode(b"x-access-token:minted-read-token").decode("ascii")
+        read_config = (("http.https://github.com/.extraheader", f"AUTHORIZATION: basic {basic}"), self.HELPER_CLEARED)
+        for case, principal in (("the shell", shell), ("a caller with no role", None)):
+            for role, managed, context, readable, config, refreshed, minted in (
+                ("managed", {key}, set(), True, (), [repository], []),
+                ("context", set(), {key}, True, read_config, [], [repository]),
+                ("unregistered", set(), set(), True, (self.HELPER_CLEARED,), [], []),
+                ("lists that cannot be read", {key}, set(), False, (self.HELPER_CLEARED,), [], []),
+            ):
+                with self.subTest(case=case, role=role):
+                    self.forget_the_calls()
+                    self.managed, self.context, self.lists_readable = managed, context, readable
+                    status, payload = self.post_verb("snapshot", body, principal)
+                    self.assert_reached_the_clone(status, payload)
+                    self.assertEqual((config, refreshed, minted), (self.clone_config(), self.refreshed, self.minted))
+            # The verb holds the role that it reads to that set. The project
+            # role is outside it: the answer is the refusal of `clone` for an
+            # unregistered repository, and no credential is made current and
+            # no git command runs.
+            with self.subTest(case=case, role="project"):
+                self.forget_the_calls()
+                self.managed, self.context, self.lists_readable = {key}, set(), True
+                with mock.patch.object(credential_proxy, "repository_role", return_value=credential_proxy.ROLE_PROJECT):
+                    answer = self.post_verb("snapshot", body, principal)
+                self.assertEqual(self.NOT_MANAGED, answer)
+                self.assertEqual(([], [], []), (self.git, self.refreshed, self.minted))
+
+    def test_a_clone_runs_the_verb_with_the_roles_the_caller_is_admitted_for(self):
+        # The dispatch hands `clone` the roles that it admits the caller for:
+        # managed, and project when project_read_refusal admits the caller.
+        # Through the real dispatch and the real verb.
+        planner = "project-planner"
+        shell = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent", uid="u", groups=(), role=credential_proxy.CALLER_ROLE_SHELL
+        )
+
+        def profile(name):
+            task = types.SimpleNamespace(task="task-1", expires=4_000_000_000, permits=frozenset(), profile=name)
+            return credential_proxy.Principal(
+                workload="w", uid="u", role=credential_proxy.CALLER_ROLE_PROFILE, pod="p", pod_uid="u", task=task
+            )
+
+        the_planner = "the planner's profile"
+        callers = (
+            ("the shell", shell),
+            ("a caller with no role", None),
+            ("another profile", profile("cluster-a")),
+            (the_planner, profile(planner)),
+        )
+        body = {"repository": "https://github.com/acme/infra"}
+        repository = ("github", "acme/infra")
+        self.managed = {"github:github.com/acme/infra"}
+        # A managed repository rides the managed credential for each caller.
+        for case, principal in callers:
+            with self.subTest(case=case, role="managed"):
+                self.forget_the_calls()
+                status, payload = self.post_verb("clone", body, principal, planner)
+                self.assert_reached_the_clone(status, payload)
+                self.assertEqual(([repository], []), (self.refreshed, self.minted))
+        # The verb holds the role that it reads to that set. For the planner's
+        # profile the project role is in the set, and the clone rides the
+        # read-only credential. For each other caller the answer is the
+        # refusal of an unregistered repository, and no credential is made
+        # current and no git command runs.
+        for case, principal in callers:
+            with self.subTest(case=case, role="project"):
+                self.forget_the_calls()
+                with mock.patch.object(credential_proxy, "repository_role", return_value=credential_proxy.ROLE_PROJECT):
+                    status, payload = self.post_verb("clone", body, principal, planner)
+                if case == the_planner:
+                    self.assert_reached_the_clone(status, payload)
+                    self.assertEqual(([], [repository]), (self.refreshed, self.minted))
+                else:
+                    self.assertEqual(self.NOT_MANAGED, (status, payload))
+                    self.assertEqual(([], [], []), (self.git, self.refreshed, self.minted))
+
     def gitlab_only(self):
         token = self.base / "token"
         token.write_text("glpat-SENTINEL-must-never-appear")
@@ -6703,6 +7105,27 @@ class SnapshotRouteTest(unittest.TestCase):
         self.assert_reached_the_clone(status, payload)
         self.assertIn("https://gitlab.com/acme/other.git", self.clone_argv())
         self.assertEqual((self.HELPER_CLEARED,), self.clone_config())
+
+    def test_a_bare_name_that_the_dispatch_does_not_resolve_runs_the_verb_with_the_same_roles(self):
+        # A role-selected `snapshot` of a bare name that the dispatch does not
+        # resolve runs with the roles of each role-selected `snapshot`.
+        # Through the real dispatch and the real verb, for the shell and for a
+        # caller with no role: the name is read from github.com with no
+        # credential.
+        broker = self.gitlab_only()
+        body = {"repository": "acme/plans"}
+        shell = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent", uid="u", groups=(), role=credential_proxy.CALLER_ROLE_SHELL
+        )
+        for case, principal in (("the shell", shell), ("a caller with no role", None)):
+            with self.subTest(case=case):
+                self.forget_the_calls()
+                with mock.patch.object(broker, "snapshot", wraps=broker.snapshot) as verb:
+                    status, payload = self.post_verb("snapshot", body, principal, broker=broker)
+                verb.assert_called_once_with(body, held_to=credential_proxy.ROLE_SELECTED_SNAPSHOT_ROLES)
+                self.assert_reached_the_clone(status, payload)
+                self.assertIn("https://github.com/acme/plans.git", self.clone_argv())
+                self.assertEqual(((self.HELPER_CLEARED,), [], []), (self.clone_config(), self.refreshed, self.minted))
 
     def test_a_bare_name_the_install_s_own_forge_registers_is_read_there_and_not_on_github_com(self):
         # The same name on github.com can belong to anyone; `clone` reads a

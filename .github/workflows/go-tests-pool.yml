@@ -134,10 +134,22 @@ jobs:
             exit 1
           fi
 
+      # gosec hands golang.org/x/tools/go/packages one absolute path per
+      # file, and go/packages loads a list over 16383 bytes in separate
+      # chunks, so on the runner's long checkout path internal/controller
+      # is type-checked in two halves and reads as having undefined names
+      # (#10485). Run it from a short, unique symlink to the module: the same
+      # packages and files, a much shorter list. Its output maps the link
+      # back to k8s-operator/, and pipefail keeps gosec's exit status.
       - name: Run gosec
         if: steps.filter.outputs.operator == 'true'
-        working-directory: k8s-operator
-        run: go run github.com/securego/gosec/v2/cmd/gosec -exclude=G703,G706 ./...
+        run: |
+          set -o pipefail
+          link="$(mktemp -d /tmp/ko.XXXXXX)/m"
+          trap 'rm -rf "$(dirname "$link")"' EXIT
+          ln -s "$GITHUB_WORKSPACE/k8s-operator" "$link"
+          cd "$link"
+          go run github.com/securego/gosec/v2/cmd/gosec -exclude=G703,G706 ./... 2>&1 | sed -e "s#$link/#k8s-operator/#g" -e "s#$link\$#k8s-operator#"
 
       - name: Run Tests
         if: steps.filter.outputs.operator == 'true'
@@ -178,6 +190,8 @@ jobs:
               - "k8s-operator/go.sum"
               - "k8s-operator/api/v1alpha1/session_resources.go"
               - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
+              - "k8s-operator/internal/controller/agentprofile_pool.go"
+              - "agents/platform/scripts/delegate_client.py"
               - "charts/kube-agents/crds/kubeagents.x-k8s.io_platformagents.yaml"
               - "agents/cluster/skills/**"
               - "agents/tse/persona/**"
