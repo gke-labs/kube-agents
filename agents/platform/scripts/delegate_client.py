@@ -352,13 +352,15 @@ def sweep_plan(clusters: Sequence[Cluster], rounds: int, width: int, store: Curs
 
 
 def record_checks(results: Iterable[tuple[Cluster, str]], store: CursorStore,
-                  *, now: float | None = None) -> bool:
-    """Stamp each cluster whose child came back completed or failed
-    (CHECKED_STATES). A failed end can be a check that failed or a child that
-    never started, since the socket doesn't tell them apart; it is stamped all
-    the same, so a cluster that always fails doesn't hold the front of the
-    queue, and unchecked() still names it. Refused, unreported, not reached and
-    not listed keep their old stamp, so they go first next run.
+                  *, now: float | None = None, stamp: Iterable[str] = CHECKED_STATES) -> bool:
+    """Stamp each cluster whose child came back in one of ``stamp``: by default
+    completed or failed (CHECKED_STATES). A failed end can be a check that
+    failed or a child that never started, since the socket doesn't tell them
+    apart; by default it is stamped all the same, so a cluster that always
+    fails doesn't hold the front of the queue, and unchecked() still names it.
+    A caller for whom a failed child is an unread cluster passes
+    ``stamp=(COMPLETED_STATE,)``, so it goes first next run. Refused,
+    unreported, not reached and not listed keep their old stamp.
 
     Returns whether the store saved the record: a caller logs a False and still
     reports its sweep, since a lost stamp only brings that cluster round again
@@ -368,8 +370,9 @@ def record_checks(results: Iterable[tuple[Cluster, str]], store: CursorStore,
     checked, seen, writable = _load(store, now)
     if not writable:
         return False
+    stamped = frozenset(stamp)
     for c, state in results:
-        if state in CHECKED_STATES:
+        if state in stamped:
             k = cluster_key(tuple(c))
             checked[k] = now
             seen.setdefault(k, now)

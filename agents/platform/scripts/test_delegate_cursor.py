@@ -181,6 +181,22 @@ class RoundGateTest(unittest.TestCase):
             self.assertTrue(g.may_start())
 
 
+class StampStatesTest(unittest.TestCase):
+    def test_a_caller_can_stamp_completed_alone(self):
+        store = MemStore()
+        a, b = ("p0001", "us-central1", "c"), ("p0002", "us-central1", "c")
+        self.assertTrue(dc.record_checks([(a, "completed"), (b, "failed")], store, now=100.0, stamp=("completed",)))
+        rec = store.load()
+        self.assertIn(dc.cluster_key(a), rec["checked"])
+        self.assertNotIn(dc.cluster_key(b), rec["checked"])
+
+    def test_the_default_stamps_completed_and_failed(self):
+        store = MemStore()
+        a, b = ("p0001", "us-central1", "c"), ("p0002", "us-central1", "c")
+        dc.record_checks([(a, "completed"), (b, "failed")], store, now=100.0)
+        self.assertEqual(set(store.load()["checked"]), {dc.cluster_key(a), dc.cluster_key(b)})
+
+
 class UncheckedTest(unittest.TestCase):
     def test_every_listed_cluster_without_a_check_is_named(self):
         cs = clusters(6)
