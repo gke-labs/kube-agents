@@ -49,11 +49,14 @@ _NO_UPLOAD = "never"
 #: (`upload-sarif`) would upload under its own inputs.
 _CODEQL_ACTIONS = "github/codeql-action/"
 _CODEQL_ACTIONS_THE_COPY_RUNS = ("github/codeql-action/init", _ACTION_THAT_UPLOADS)
-#: The permission the upload needs, which the copy therefore does not hold.
+#: The scope the upload writes with. The copy holds it read-only, as the hosted
+#: job does on a pull request from a fork: the action reads its feature flags
+#: with it, and without it the copy would run another analysis than hosted.
 _UPLOAD_PERMISSION = "security-events"
-_COPY_PERMISSIONS = {"contents": "read"}
-#: The workflow keys the copy takes from the hosted workflow unchanged.
-_WORKFLOW_KEYS_HELD = ("env", "permissions", "concurrency")
+_READ_ONLY = "read"
+_COPY_PERMISSIONS = {"contents": "read", _UPLOAD_PERMISSION: _READ_ONLY}
+#: Every other workflow key (env, permissions, concurrency, defaults, ...) is the hosted one.
+_WORKFLOW_KEYS_THE_COPY_SETS = ("name", "on", True, "jobs")  # PyYAML reads the key `on` as True
 
 
 def _doc(path: pathlib.Path) -> dict:
@@ -101,8 +104,9 @@ class CodeqlPoolCopyTest(unittest.TestCase):
         self.assertEqual(self.copy["runs-on"], _POOL_LABEL)
         self.assertIn(self.hosted["runs-on"], _HOSTED_LABELS)
         self.assertEqual(self.copy["name"], self.hosted["name"] + _NAME_SUFFIX)
-        for key in _WORKFLOW_KEYS_HELD:
-            self.assertEqual(self.copy_doc.get(key), self.hosted_doc.get(key), key)
+        self.assertEqual(
+            _without(self.copy_doc, _WORKFLOW_KEYS_THE_COPY_SETS), _without(self.hosted_doc, _WORKFLOW_KEYS_THE_COPY_SETS)
+        )
 
     def test_the_copy_takes_its_legs_from_the_hosted_matrix(self) -> None:
         hosted_legs = {leg["language"]: leg for leg in self.hosted["strategy"]["matrix"]["include"]}
@@ -127,7 +131,7 @@ class CodeqlPoolCopyTest(unittest.TestCase):
 
     def test_the_copy_holds_no_permission_to_upload(self) -> None:
         self.assertEqual(self.copy["permissions"], _COPY_PERMISSIONS)
-        self.assertEqual(self.copy["permissions"], _without(self.hosted["permissions"], (_UPLOAD_PERMISSION,)))
+        self.assertEqual(self.copy["permissions"], {**self.hosted["permissions"], _UPLOAD_PERMISSION: _READ_ONLY})
         self.assertNotIn(_UPLOAD_PERMISSION, self.copy_doc["permissions"])
 
     def test_the_copy_turns_the_setup_go_cache_off(self) -> None:

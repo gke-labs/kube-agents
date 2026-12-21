@@ -36,6 +36,8 @@ _COPY_FILTER_PATH = f".github/workflows/{_COPY_FILE}"
 #: What every copy's name ends with, so a reader of a pull request's checks
 #: does not take a red copy for a red required check.
 _NAME_SUFFIX = " on the pool (not required)"
+#: Every other workflow key (env, permissions, concurrency, defaults, ...) is the hosted one.
+_WORKFLOW_KEYS_THE_COPY_SETS = ("name", "on", True, "jobs")  # PyYAML reads the key `on` as True
 #: A fork has no pool: without the guard its copies would queue for a runner
 #: that never comes.
 _REPOSITORY_GUARD = "github.repository == 'gke-labs/kube-agents'"
@@ -117,8 +119,10 @@ class BusNatsServerVersionsPoolCopyTest(unittest.TestCase):
                 self.assertEqual(copy["name"], hosted["name"] + _NAME_SUFFIX)
                 self.assertEqual(copy["if"], _REPOSITORY_GUARD)
                 self.assertNotIn("if", hosted)
-        for key in go_copy._WORKFLOW_KEYS_HELD:
-            self.assertEqual(self.copy.get(key), self.hosted.get(key), key)
+        self.assertEqual(
+            go_copy._without(self.copy, _WORKFLOW_KEYS_THE_COPY_SETS),
+            go_copy._without(self.hosted, _WORKFLOW_KEYS_THE_COPY_SETS),
+        )
         self.assertNotEqual(self.copy["name"], self.hosted["name"])
 
     def test_no_copy_writes_a_cache_or_asks_for_root(self) -> None:

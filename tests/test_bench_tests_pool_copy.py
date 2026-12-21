@@ -40,8 +40,8 @@ _JOB_KEYS_THE_COPY_SETS = ("name", "runs-on", "if", "steps")
 #: The steps the copy adds, in order, and the step they sit directly before.
 _POOL_STEPS = ("Key the pool's Python toolcache", "Restore the pool's Python toolcache")
 _STEP_AFTER_THE_POOL_STEPS = "Set up Python"
-#: The workflow keys the copy takes from the hosted workflow unchanged.
-_WORKFLOW_KEYS_HELD = ("env", "permissions", "concurrency")
+#: Every other workflow key (env, permissions, concurrency, defaults, ...) is the hosted one.
+_WORKFLOW_KEYS_THE_COPY_SETS = ("name", "on", True, "jobs")  # PyYAML reads the key `on` as True
 #: The actions the copy may use. None saves a cache: `setup-python` saves one
 #: only with a `cache` input, which the test below refuses.
 _ACTIONS_THAT_WRITE_NO_CACHE = ("actions/checkout", "actions/cache/restore", "actions/setup-python")
@@ -98,8 +98,9 @@ class BenchTestsPoolCopyTest(unittest.TestCase):
         self.assertNotIn("if", self.hosted)
         self.assertTrue(self.copy["name"].endswith(_COPY_NAME_SUFFIX), self.copy["name"])
         self.assertNotEqual(self.copy["name"], self.hosted["name"])
-        for key in _WORKFLOW_KEYS_HELD:
-            self.assertEqual(self.copy_doc.get(key), self.hosted_doc.get(key), key)
+        self.assertEqual(
+            _without(self.copy_doc, _WORKFLOW_KEYS_THE_COPY_SETS), _without(self.hosted_doc, _WORKFLOW_KEYS_THE_COPY_SETS)
+        )
 
     def test_no_step_of_the_copy_can_write_a_cache(self) -> None:
         for step in self.copy["steps"]:

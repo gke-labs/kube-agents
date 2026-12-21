@@ -11,7 +11,8 @@ name: CodeQL on the self-hosted pool
 # keeps the SARIF file on the runner, so the commit has one analysis per
 # category, the hosted one, and the alerts and the pull request's code
 # scanning annotations come from that alone. With no upload the job needs no
-# `security-events` permission, and it holds `contents: read` only.
+# write scope. It holds `security-events: read`, which the hosted job has on a
+# pull request from a fork: the action reads its feature flags with it.
 #
 # A pool job writes no cache that another check restores. `setup-go` saves its
 # cache after a job on any event, so the copy sets `cache: false` on it. The
@@ -27,7 +28,8 @@ name: CodeQL on the self-hosted pool
 # fails and a re-run passes is a report about the pool.
 # tests/test_codeql_pool_copy.py holds the copy to its hosted job. The
 # comments on the steps are in codeql.yml.
-# Remove this workflow when the hosted job moves to the pool.
+# When the hosted job moves to the pool, delete this file, that test and this
+# workflow's name in WATCHED_WORKFLOWS (scripts/notify_flaky_check.py).
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -66,6 +68,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      security-events: read
     strategy:
       fail-fast: false
       matrix:

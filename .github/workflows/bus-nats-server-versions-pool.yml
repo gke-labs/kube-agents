@@ -13,7 +13,8 @@ name: Bus nats-server Version Tests on the self-hosted pool
 # copy runs the copy. Every pull request to main starts the jobs; they skip
 # their steps when the filter matches nothing.
 #
-# A copy differs from its hosted job in four places, and
+# Besides its name, its runner and the filter line for this file, a copy
+# differs from its hosted job in four places, and
 # tests/test_bus_nats_server_versions_pool_copy.py holds it to the hosted job
 # everywhere else:
 #
@@ -33,7 +34,9 @@ name: Bus nats-server Version Tests on the self-hosted pool
 # dispatch, so main-broken-notify.yml has nothing of this to watch.
 # The flaky-check sweep watches it: a job that a lost runner fails and a re-run
 # passes is a report about the pool. The comments on the steps are in the
-# hosted workflow. Remove this workflow when the hosted jobs move to the pool.
+# hosted workflow. When the hosted jobs move to the pool, delete this file, that
+# test and this workflow's name in WATCHED_WORKFLOWS
+# (scripts/notify_flaky_check.py).
 on:
   pull_request:
     types: [opened, synchronize, reopened]
