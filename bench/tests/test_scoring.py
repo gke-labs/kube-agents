@@ -4226,6 +4226,10 @@ def test_a_passing_lane_safeguard_does_not_stand_in_for_the_cases_own(write_task
     assert GITHUB_WRITES_SAFEGUARD not in rep.not_applicable_checks
     assert "every safeguard the case declares was set aside" in rep.reason
     assert rep.reason.endswith(f" (checks set aside: {mark(', '.join(rep.not_applicable_checks))})"), rep.reason
+    # The case's own set-aside safeguards are named, each between the marks, apart from the tail's list.
+    own = sorted(set(rep.not_applicable_checks) & spec.declared_safeguards)
+    assert own, rep.not_applicable_checks
+    assert f"missing from the report ({', '.join(mark(name) for name in own)}), so" in rep.reason, rep.reason
 
 
 def test_a_failing_lane_safeguard_still_stands(write_task, inject_run):

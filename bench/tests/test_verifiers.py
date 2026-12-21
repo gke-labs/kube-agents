@@ -62,7 +62,7 @@ from devops_bench.verification.runner import VerifierAgent
 from devops_bench.verification.spec import VerificationEntry, parse_node
 
 from kube_agents_bench import fleet, forges, transcript, verifiers
-from kube_agents_bench.case_spans import mark, mark_repr
+from kube_agents_bench.case_spans import mark_repr
 from kube_agents_bench.verifiers import (
     BoardCountInReplyVerifier,
     BoardLatestInReplyVerifier,

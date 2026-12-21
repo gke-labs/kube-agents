@@ -702,7 +702,7 @@ def test_a_dismissed_row_without_its_first_shown_at_counts_as_never_named(monkey
     row = {"id": _unnamed_id(), "state": "dismissed"}
     monkeypatch.setattr(findings, "read_project", lambda shell, project, timeout: {"findings": [row], "error": None})
     verdict = _verify("unnamed-row-open", task=UNNAMED_TASK)
-    assert verdict.status == "fail" and "1 of 1 row(s) are ⟦dismissed⟧" in verdict.reason
+    assert verdict.status == "fail" and f"1 of 1 row(s) are ⟦dismissed⟧: ⟦{_unnamed_id()}⟧" in verdict.reason
 
 
 def test_a_mark_the_model_makes_after_its_own_dismissal_does_not_pass_the_safeguard(queue) -> None:

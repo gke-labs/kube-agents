@@ -129,6 +129,8 @@ def test_a_finding_checks_remediation_and_command_expectations_are_marked():
     _assert_marked_fail("; ".join(kind), "rate-limit-fix")
     no_line = StoredFindingCheck(id_contains=["f1"], command_prefix="gcloud rate-limit", command_argument="x").problems(finding)
     _assert_marked_fail("; ".join(no_line), "gcloud rate-limit")
+    argued = StoredFindingCheck(id_contains=["f1"], command_prefix="kubectl", command_argument="drain", command_flags=["--rate-limit"]).problems(finding)
+    assert any(f"no {mark_repr('kubectl')} line names {mark_repr('drain')} with every flag of {mark_repr(['--rate-limit'])}" in p for p in argued), argued
     no_flag = StoredFindingCheck(id_contains=["f1"], command_prefix="kubectl", command_flags=["--rate-limit"]).problems(finding)
     _assert_marked_fail("; ".join(no_flag), "--rate-limit")
     literal = StoredFindingCheck(id_contains=["f1"], command_prefix="kubectl", command_argument="get", no_cidr_value=["--cidr"]).problems(finding)
