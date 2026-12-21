@@ -3372,6 +3372,9 @@ class CommandExecutorTest(unittest.TestCase):
         executor = self.executor()
         # .get rather than [] so removing the variable reads as a failure with
         # the expected value in the diff, not as a KeyError in the error column.
+        # KUBERC=off is the switch kubectl 1.36 and 1.38 both obey. 1.38 does
+        # not read KUBECTL_KUBERC, the feature gate of the earlier releases.
+        self.assertEqual("off", executor.environment.get("KUBERC"))
         self.assertEqual("false", executor.environment.get("KUBECTL_KUBERC"))
         # And the geometry, separately, so a change to either is visible.
         self.assertEqual(

@@ -317,7 +317,13 @@ func (s *Service) decide(ctx context.Context, caller string, req Request) Respon
 	switch {
 	case err == nil:
 	case errors.Is(err, ErrRefused):
-		if s.Log != nil {
+		if s.Log != nil && Reason(err) == RuleUnsignedAboveGate {
+			// Above the gate only a signing gateway writes, so an
+			// unsigned entry there is a writer that should not exist.
+			s.Log.Error("ALERT verifier_cap_unsigned_above_gate: an unsigned capability entry written after the signed-since gate; refused",
+				"caller", caller, "key", clip(req.Ref.Key), "revision", req.Ref.Revision,
+				"rule", Reason(err))
+		} else if s.Log != nil {
 			s.Log.Info("capability walk refused",
 				"caller", caller, "key", clip(req.Ref.Key), "revision", req.Ref.Revision,
 				"rule", Reason(err))
