@@ -553,14 +553,6 @@ type DurableSpec struct {
 // how long the wait took, or an error naming what was still short when ctx
 // ended.
 func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int, lastSeq uint64, durables []DurableSpec) (time.Duration, error) {
-	took, _, err := waitRestored(ctx, nc, name, replicas, lastSeq, durables)
-	return took, err
-}
-
-// waitRestored is WaitRestored, also reporting whether the stream's elected
-// leader at replicas had LastSeq < lastSeq so terminal settle failures can
-// delete a wiped stream without probing STREAM.INFO again.
-func waitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int, lastSeq uint64, durables []DurableSpec) (time.Duration, bool, error) {
 	start := time.Now()
 	short := waitRestoredNoAnswerYet
 	pending := slices.Clone(durables)
@@ -575,7 +567,7 @@ func waitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int,
 		case info.Cluster == nil || info.Cluster.Leader == "":
 			why = "no stream leader"
 		case info.State.LastSeq < lastSeq:
-			return time.Since(start), true, fmt.Errorf(waitRestoredLostStateFmt, ErrLostRestoredState, info.State.LastSeq, lastSeq)
+			return time.Since(start), fmt.Errorf(waitRestoredLostStateFmt, ErrLostRestoredState, info.State.LastSeq, lastSeq)
 		case len(info.Cluster.Replicas) != replicas-1:
 			why = fmt.Sprintf("%d of %d followers known", len(info.Cluster.Replicas), replicas-1)
 		case !allCurrent(info.Cluster.Replicas):
@@ -583,7 +575,7 @@ func waitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int,
 		default:
 			pending, why = consumersNotSettled(ctx, nc, name, pending)
 			if len(pending) == 0 {
-				return time.Since(start), false, nil
+				return time.Since(start), nil
 			}
 		}
 		// A request cut off by ctx's end says only that; keep what was
@@ -593,7 +585,7 @@ func waitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int,
 		}
 		select {
 		case <-ctx.Done():
-			return time.Since(start), false, fmt.Errorf(waitRestoredTimeoutFmt, replicas, time.Since(start).Round(time.Second), short)
+			return time.Since(start), fmt.Errorf(waitRestoredTimeoutFmt, replicas, time.Since(start).Round(time.Second), short)
 		case <-time.After(restoreSettlePoll):
 		}
 	}
