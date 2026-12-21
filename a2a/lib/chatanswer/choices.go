@@ -946,7 +946,7 @@ func heldStepTail(text string) (string, string) {
 // step lines, marker-shaped lines and blank lines directly above it, so
 // they're held with it.
 // Left in the head, a step line at its end comes off when the head is
-// published (visibleText), and it's lost from progress if the held line
+// published (ProgressText), and it's lost from progress if the held line
 // then turns out not to end the answer. Blank lines move with it only when
 // a step line is above them, and the walk stops before the tail would pass
 // heldStepTailMax, so a long run of step lines isn't rescanned whole on

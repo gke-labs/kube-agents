@@ -540,9 +540,11 @@ class SendTest(unittest.TestCase):
         # No step line comes off, so the blank line above the marker stays as written: one
         # paragraph break, not two.
         marker = "[confirm: scale the pool to 6 nodes]"
-        adapter = _Adapter()
-        self.send(adapter, f"{ANSWER}\n\n{marker}")
-        self.assertEqual(adapter.log[0][1]["text"], f"mrkdwn({ANSWER}\n\n{marker})")
+        for gap in ("\n\n", "\r\n\r\n", "\n  \n"):
+            with self.subTest(gap=gap):
+                adapter = _Adapter()
+                self.send(adapter, f"{ANSWER}{gap}{marker}")
+                self.assertEqual(adapter.log[0][1]["text"], f"mrkdwn({ANSWER}\n\n{marker})")
 
     def test_the_text_fallback_is_visible_text(self):
         # Only a step line and a marker: the step line is plumbing, so the marker alone is posted.

@@ -159,7 +159,7 @@ def _with_marker(text: str, marker: str) -> str:
     """``text`` with ``marker`` back as its last line, or ``text`` when there is none."""
     if not marker:
         return text
-    text = text.rstrip("\n")
+    text = text.rstrip()
     return f"{text}{MARKER_BREAK}{marker}" if text else marker
 
 
