@@ -622,6 +622,8 @@ class UnsupportedUnknownAndGovernanceTests(unittest.TestCase):
             ".kube-agents/automation.yaml",
             ".github/workflows/automerge.yml",
             ".GitHub/Workflows/Deploy.YML",
+            ".github/minty.yaml",
+            ".GITHUB/Minty.YAML",
             "CODEOWNERS",
             ".sops.yaml",
             "renovate.json",

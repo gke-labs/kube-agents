@@ -37,8 +37,11 @@ const (
 // requester is one verified person. Not the console, whose principal
 // everyone on it shares (#5557); not inject, the eval transport; and not the
 // a2a door's eval class, whose caller names itself under a shared token. The
-// door's two sign-in classes count: each verifies one person.
-var tierMemberBackends = []string{gchatBackend, slackBackend, discordBackend, a2aGoogleBackend, a2aEntraBackend}
+// door's two sign-in classes count: each verifies one person. A Teams entry
+// matches the id the turn is attributed to (authorForLocked): the Entra
+// object id, unless the Teams allowlist names the person by Bot Framework
+// user id.
+var tierMemberBackends = []string{gchatBackend, slackBackend, teamsBackend, discordBackend, a2aGoogleBackend, a2aEntraBackend}
 
 // parseTierMembership reads A2A_TIER_MEMBERSHIP. An entry that isn't
 // backend:user=tier, names an unknown backend or a tier that isn't a subject
@@ -64,10 +67,11 @@ func parseTierMembership(raw string) ([]TierMember, error) {
 			return nil, fmt.Errorf("%s: entry %q names tier %q, which isn't a subject token", EnvTierMembership, entry, tier)
 		}
 		// The key a turn is matched on (requesterSubject): a Google Chat id
-		// is case-blind, and so is an Entra object id (a GUID), so two
-		// spellings of one person are a repeat.
+		// is case-blind, and so is an Entra object id (a GUID), on Teams as
+		// on the door's Entra class, so two spellings of one person are a
+		// repeat.
 		key := backend + ":" + strings.TrimSpace(user)
-		if backend == gchatBackend || backend == a2aEntraBackend {
+		if backend == gchatBackend || backend == teamsBackend || backend == a2aEntraBackend {
 			key = strings.ToLower(key)
 		}
 		if seen[key] {
@@ -161,6 +165,53 @@ func (g *Gateway) tierFor(authors []TaskRequester, unknown bool) (capability.Tie
 		return "", refused(noticeProfileTierCeiling, tier)
 	}
 	return tier, nil
+}
+
+// sessionPodTierFits reports whether a person's own turn by requester may
+// reuse the conversation's live pod, as far as tiers go: with the
+// tier-identity switch on, only when the incarnation is stamped with
+// exactly the tier the turn would run at (SessionRecord.SessionTier). A pod
+// keeps its working state from one turn to the next, so after a demotion
+// it holds a higher tier's state, and after a promotion a lower tier's
+// leftovers would run under the higher one; an unstamped incarnation's
+// tier isn't known. Either way the turn starts a fresh pod. A turn that
+// carries no session turn credential is handed no tier-scoped access, so
+// it has no tier to match: it stands as sessionTierUncredentialed, so it
+// doesn't run on a pod a tier's turns left state on, and a tier's turn
+// doesn't run on a pod it left state on.
+func (g *Gateway) sessionPodTierFits(rec *SessionRecord, requester TaskRequester) bool {
+	if !g.cfg.TierIdentity {
+		return true
+	}
+	return rec.BusSession != "" && rec.SessionTierFor == rec.BusSession &&
+		rec.SessionTier == g.sessionTurnStamp(requester, g.credentialsSessionTurn(taskStart{Requester: requester}, true))
+}
+
+// sessionTierUncredentialed is the stamp a turn without a session turn
+// credential leaves: not a tier name (tier names are DNS labels), so no
+// tier's turn matches it.
+const sessionTierUncredentialed = "(uncredentialed)" // #nosec G101 -- a pod-reuse stamp value, not a credential
+
+// sessionTurnStamp is what a person's turn by requester stamps: its tier
+// when it is credentialed, sessionTierUncredentialed otherwise.
+func (g *Gateway) sessionTurnStamp(requester TaskRequester, credentialed bool) string {
+	if !credentialed {
+		return sessionTierUncredentialed
+	}
+	return string(g.tierOf(requester))
+}
+
+// stampSessionTier records, for a person's own turn starting on the
+// conversation's own session pod, the tier the pod now holds state from:
+// with the switch on, every person's turn stamps (sessionTurnStamp); with
+// it off, every turn clears the stamp, since turns then share one identity
+// whatever their tier and the pod's state is no longer one tier's.
+func (g *Gateway) stampSessionTier(rec *SessionRecord, requester TaskRequester, credentialed bool) {
+	if !g.cfg.TierIdentity {
+		rec.SessionTier, rec.SessionTierFor = "", ""
+		return
+	}
+	rec.SessionTier, rec.SessionTierFor = g.sessionTurnStamp(requester, credentialed), rec.BusSession
 }
 
 // sessionTierRefusalAhead is sessionTierRefusal for a person's own turn,

@@ -489,7 +489,8 @@ So the verifier accepts only a minter's write, and reports any such route:
   it from revision 1.
 - **Reported.** `A2ACapBucketHealthy` turns `False` with `UnprovisionedRoute` when the bus's stream
   report shows the bucket sourcing, mirroring, rewriting subjects or republishing, or another stream republishing onto
-  its subjects or mirroring or sourcing from the bucket.
+  its subjects or mirroring or sourcing from the bucket, and with `SettingDrift`, naming each setting, when the
+  report shows the bucket has lost one of the fixed settings the provisioning Job gives it.
 
 An entry such a route writes over a minted one at the same key (the bucket keeps one value per key)
 is refused, and so are references to the minted one: that fails closed.
@@ -507,12 +508,56 @@ length-prefixed. The verifier cuts that exact suffix to recover the signed bytes
 re-marshal, and checks them against each listed key.
 
 - An entry with a valid signature from a listed key is accepted.
-- An entry with no signature is accepted, so entries an earlier gateway wrote stay valid.
+- An entry with no signature is accepted, unless it was written above the signed-since gate
+  (below), so entries an earlier gateway wrote stay valid.
 - An entry whose signature does not verify under a listed key, or that carries a `"sig"` member in
   any other place or spelling, is refused with "the entry's signature is not valid".
 
 A verifier from before signatures decodes the stored value with `json.Unmarshal`, which ignores the
-member, and resolves the same entry. Rotation is by deleting the Secret: the operator generates a new
+member, and resolves the same entry.
+
+**The signed-since gate.** Above a recorded sequence of the `cap` bucket, the verifier refuses an
+entry with no signature: "the entry is unsigned and was written after the bucket's signed-since
+sequence", with an `ALERT verifier_cap_unsigned_above_gate` log line. At or below it an unsigned
+entry is accepted, and ages out with the bucket. The verifier reads the gate from a file, the path
+in `A2A_CAP_GATE_FILE`, and re-reads it every 30 seconds, so a change reaches it without a restart.
+The file is either a gate, `{"bucketCreated": "<the bucket's created time>", "sequence": N, "gatewayTemplate": "..."}`,
+or a drop, `{"dropped": true, "reason": "..."}`.
+
+- With no file ever read, there is no gate, as before. A verifier started while the file is missing
+  starts with none.
+- Once it has read a valid file, it keeps what it read when the file goes missing, empty,
+  unreadable or not a valid record. While the kept record holds a gate it alerts on each re-read
+  (`ALERT verifier_cap_gate_unreadable`), and warns otherwise. Only a valid file
+  changes the gate. A drop is an explicit record, never a missing file.
+- A gate holds only while its `bucketCreated`, an RFC 3339 time, equals the created time the bucket's
+  config check last read, to the second. A recreated bucket voids it at once.
+- A file present but never valid holds no gate either, and the verifier logs that once per distinct
+  error.
+
+The verifier logs each change of the gate in force (set, moved, dropped with its reason, or voided)
+and serves it on `/metrics` of a listener of its own, which serves nothing else, on the port in
+`A2A_METRICS_PORT` (unset, no listener): `kubeagents_a2a_verifier_cap_gate_sequence` (0 when
+none holds), `kubeagents_a2a_verifier_cap_gate_changed_timestamp_seconds` and
+`kubeagents_a2a_verifier_cap_gate_file_missing`. The gateway serves
+`kubeagents_a2a_gateway_cap_entries_signed`: 1 when it has the signing seed, so every mint is signed
+or fails, and 0 when its mints are unsigned. No operator records a gate yet; the operator half comes
+in a later release, and records one only while every gateway replica reports 1.
+
+The gate rests on one claim: in production only the gateway writes capability entries. The module's
+own test, `TestOnlyTheGatewayBuildsAMinter`, holds that the gateway's `capMinter` is the one place a
+`Minter` is built. `Minter.Attenuate`, which a broker would use to write a hop entry, has no caller
+in production. One that wrote unsigned would have its hops refused above a gate, so it needs its own
+signing first.
+
+The verifier takes at most two keys, so a rotation can overlap the current key with the one it
+replaces. The operator lists a second key when the Secret holds one in its previous or next slot
+(`cap-signing-previous-public`, `cap-signing-next-public`), in the order previous, current, next.
+Nothing writes those slots yet; the rotation that does comes in a later release, so an operator
+rolled back from it still lists both keys. Repairing a Secret whose seed is corrupt replaces it
+whole and clears both slots, so the new key is then the only one listed, as after deleting it.
+
+Rotation today is by deleting the Secret: the operator generates a new
 key on its next pass, the verifier rolls with the new public half, and the gateway's mounted file
 follows the Secret. Until both hold the new key, an entry signed with one key and checked against the
 other is refused, and so is an entry the old key signed once the verifier has rolled.

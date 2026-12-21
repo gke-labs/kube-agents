@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
@@ -73,7 +74,8 @@ func TestTheProjectPlannerPersonaCopiesMatchTheirSources(t *testing.T) {
 
 // The instructions keep the rules the profile's answers depend on: read-only,
 // a citation for every finding, quoted text as data, and the bound stated as
-// what the install can see rather than what the asker can.
+// what the install can see rather than what the asker can, and a finding
+// held to the thing the question names (#9626).
 func TestTheProjectPlannerPersonaKeepsItsRules(t *testing.T) {
 	p := load(t, projectPlannerPersonaDir)
 	for _, rule := range []string{
@@ -85,6 +87,7 @@ func TestTheProjectPlannerPersonaKeepsItsRules(t *testing.T) {
 		"what you didn't check",
 		"**Your reply is the answer and nothing else.** Work silently",
 		"Never name a record or item you left out",
+		"When the question names a workload, a record or item about a different workload is not a finding",
 	} {
 		if !strings.Contains(p.Instructions, rule) {
 			t.Errorf("instructions no longer say %q", rule)
@@ -297,4 +300,26 @@ func TestTheProjectPlannerSkillsStateTheDeclaredOpenings(t *testing.T) {
 // personas share (assertPersonaFileReferencesResolve).
 func TestTheProjectPlannerPersonasFileReferencesResolveOnTheWorker(t *testing.T) {
 	assertPersonaFileReferencesResolve(t, projectPlannerPersonaDir)
+}
+
+// The profile's description reaches chat sessions through the gateway's
+// delegateTargets part, which cuts descriptions at
+// lib.DelegateTargetDescriptionMax bytes on a single line. Keeping
+// persona.yaml inside that cap ensures the exclusions never get truncated
+// off when the session reads the addressee list.
+func TestTheProjectPlannerDescriptionFitsTheDelegateTargetCap(t *testing.T) {
+	p := load(t, projectPlannerPersonaDir)
+	folded := strings.Join(strings.Fields(p.Manifest.Description), " ")
+	if len(folded) > lib.DelegateTargetDescriptionMax {
+		t.Fatalf("persona.yaml description is %d bytes, want at most %d: %q",
+			len(folded), lib.DelegateTargetDescriptionMax, folded)
+	}
+	if got := lib.DelegateTargetDescription(p.Manifest.Description); got != folded {
+		t.Fatalf("lib.DelegateTargetDescription truncated or altered persona.yaml description:\n got %q\nwant %q", got, folded)
+	}
+	for _, want := range []string{"managed repositories'", "alert history", "onboarding", "fleet-audit reports"} {
+		if !strings.Contains(folded, want) {
+			t.Errorf("persona.yaml description lacks %q: %q", want, folded)
+		}
+	}
 }

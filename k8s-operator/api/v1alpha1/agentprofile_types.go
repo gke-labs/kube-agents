@@ -83,7 +83,8 @@ type AgentProfileSpec struct {
 
 	// Tools are OCI images of command-line tools for the profile's pods. Each
 	// is mounted read-only at /opt/tools/<name> and its bin/ directory is put
-	// on PATH, in list order, so one tools image serves every harness. A tools
+	// at the end of PATH, in list order, so one tools image serves every
+	// harness. A tools
 	// image holds no credentials: a tool that needs them (kubectl or gcloud
 	// against the fleet, a forge CLI) gets them from the broker, per task.
 	// +listType=map
@@ -99,7 +100,8 @@ type AgentProfileSpec struct {
 
 	// Identity names the ServiceAccount the profile's pods run as. Absent, the
 	// operator creates one with zero RBAC bindings: the token exists to
-	// authenticate to the bus, not to talk to the API server.
+	// authenticate to the bus and the credential broker, not to talk to the
+	// API server.
 	// +optional
 	Identity AgentProfileIdentity `json:"identity,omitempty"`
 
@@ -119,10 +121,16 @@ type AgentProfileSpec struct {
 	YieldToPinned bool `json:"yieldToPinned,omitempty"`
 
 	// Delegates lets this profile's tasks hand tasks on to other profiles.
-	// With it set, the profile's worker offers each task a delegate tool,
-	// and a task that delegates stays open until its children report back
-	// (or its deadline nears), then answers from their reports. A task that
-	// is itself a delegated child gets no tool. The gateway refuses a
+	// With it set, the profile's worker offers its model tasks a delegate
+	// tool, and a task that delegates stays open until its children report
+	// back (or its deadline nears), then answers from their reports. On a
+	// profile that sets scriptsOnly, it lets a scheduled script run ask for
+	// script children instead: the worker serves the running script a socket of its
+	// own for that task (A2A_DELEGATE_SOCKET, with the run's targets in
+	// KA_DELEGATE_TARGETS_FILE), on which the script starts a round of
+	// children, each naming a script the target profile lists and carrying no
+	// prompt, and waits for their results. A task that is itself a delegated
+	// child gets neither the tool nor the socket. The gateway refuses a
 	// delegation from a task of a profile without it, and a child it starts
 	// is held to the gateway's delegation checks (tier, scope, chain, the
 	// target's allow-lists) whatever this says.
@@ -192,8 +200,8 @@ type AgentProfileSpec struct {
 	// the gateway and the dispatcher need them without reading the persona
 	// image: the gateway routes cluster work to a profile that declares
 	// project, location and cluster, and the dispatcher refuses a submission
-	// missing a required one. The worker checks this list against the
-	// persona's at start and refuses to run a task when they differ.
+	// missing a required one. Nothing compares this list with the persona's,
+	// so keep the two the same.
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=16
@@ -291,6 +299,19 @@ type AgentProfileScript struct {
 	// +kubebuilder:validation:Minimum=1
 	// +required
 	TimeoutSeconds int32 `json:"timeoutSeconds"`
+
+	// Bus, true, hands the script its worker's own bus connection settings:
+	// the bus URL and CA, the pod's bus token path, and the pod name as the
+	// bus user (#9951), so the curator client in the worker image can
+	// connect as the pod. It is honoured only on the helpers profile's
+	// unattended tier, whose pods the auth callout grants the decision-memory
+	// curator's subjects while the curator is rendered; elsewhere it is
+	// ignored. It is a convenience, not a boundary: a script runs as the
+	// worker's user and can read the pod's bus token either way, and what the
+	// pod's connection may do is the callout's grant. Unrelated to spec.bus,
+	// the profile's topic grants.
+	// +optional
+	Bus bool `json:"bus,omitempty"`
 }
 
 // AgentProfilePersona is the persona artifact.
@@ -391,8 +412,14 @@ type AgentProfileBus struct {
 type AgentProfileIdentity struct {
 	// ServiceAccountName is an existing ServiceAccount in the profile
 	// namespace (<namespace>-profiles), and it serves the profile's one
-	// allowed tier. Naming one hands this profile's pods whatever RBAC it
-	// holds; absent, the operator creates a ServiceAccount per tier with none.
+	// allowed tier; absent, the operator creates a ServiceAccount per tier
+	// with no RBAC bindings. The pods' token for it authenticates them to the
+	// bus and the credential broker. It never authorizes a cluster call:
+	// those go through the broker and kube-proxy on a per-task credential,
+	// as the broker's shared identity, or, with the PlatformAgent's
+	// spec.security.tierIdentity active, as the tier's own ServiceAccount on
+	// the target cluster. RBAC bound to this ServiceAccount is therefore not
+	// used for them.
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	// +kubebuilder:validation:XValidation:rule="!self.startsWith('agentprofile-')",message="serviceAccountName may not name an operator-created AgentProfile ServiceAccount (agentprofile-*): that ServiceAccount belongs to another profile"

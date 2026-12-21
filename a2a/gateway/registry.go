@@ -204,6 +204,18 @@ type SessionRecord struct {
 	SessionAuthorsFor     string          `json:"sessionAuthorsFor,omitempty"`
 	SessionAuthorsUnknown bool            `json:"sessionAuthorsUnknown,omitempty"`
 	SessionAuthorsSince   time.Time       `json:"sessionAuthorsSince,omitzero"`
+	// SessionTier is what the incarnation named by SessionTierFor holds
+	// working state from, stamped while the tier-identity switch is on
+	// (Config.TierIdentity, #9693): a person's turn stamps its tier, or
+	// sessionTierUncredentialed for a turn without a session turn
+	// credential, and a wake keeps its parent's (startWake carries it to a
+	// fresh incarnation). A pod keeps its working state from one turn to
+	// the next, so a turn that would stamp anything else, or one on an
+	// unstamped incarnation, starts a fresh pod rather than reuse it
+	// (sessionPodTierFits). A turn while the switch is off clears it.
+	// Older gateways ignore both fields.
+	SessionTier    string `json:"sessionTier,omitempty"`
+	SessionTierFor string `json:"sessionTierFor,omitempty"`
 	// CardStop is the card-stop control in flight on this conversation, nil
 	// when there is none (cardstop.go). Not ActiveTask and not in Tasks: the
 	// control is the gateway's own errand for a stop, not a turn, so it
@@ -480,6 +492,14 @@ type TaskRef struct {
 	// on a run recorded by a gateway from before the field, which then asks
 	// for no script child.
 	TriggerScript string `json:"triggerScript,omitempty"`
+	// ScopeListingUnavailable records, on a scheduled run, that the
+	// scopeClusters page its delegate tool was given at submit
+	// (publishTriggerRun) listed no cluster and said it couldn't list them
+	// all (scopeListingUnavailable, #9652). A run that then stores no report
+	// is failed with scheduledCauseScopeListingUnavailable. False on every
+	// other task, and on a run recorded or rewritten by a gateway from before
+	// the field, which then keeps scheduledCauseNoStoredReport.
+	ScopeListingUnavailable bool `json:"scopeListingUnavailable,omitempty"`
 	// SubmissionKey is the door's hash of the caller, the messageId and the
 	// text of the turn that started this task (InboundMessage.SubmissionKey),
 	// on a chain's root only. A repeat of it on the conversation is answered with
@@ -660,6 +680,11 @@ type TaskRef struct {
 	// no line to close at 🛑, so its terminal posts its one "🛑 canceled"
 	// (relayTerminal). Entries written before it read false, as before.
 	Lineless bool `json:"lineless,omitempty"`
+	// SessionLine marks a session turn that keeps its rolling line on a
+	// backend that shows task status itself (sessionTurnKeepsLine): the
+	// line shows the turn's state alone and ends on the end's glyph
+	// (fixedStatusLine). Recorded at start, so the relay never re-derives it.
+	SessionLine bool `json:"sessionLine,omitempty"`
 	// LineNote is the task's "(delegated to <addressee>)" note, kept on
 	// the entry so a batch child, an ending parent (relayTerminal), or a
 	// profile parent restored after its child ends (deliverChildResult)
@@ -1021,7 +1046,7 @@ func (rec *SessionRecord) takeCardsPending(rootID string) bool {
 // child's end and the root carries the chain's mark. Nor the active task's
 // entry, nor a stopped task not yet seen to end (CancelUnsent, or Canceled
 // with StopPending), which may still run. A history whose live nodes alone
-// pass the cap keeps them all; a batch holds at most lib.DelegateBatchMax
+// pass the cap keeps them all; a batch holds at most lib.DelegateBatchReadMax
 // children, so that is bounded. It returns the ids it dropped, whose door
 // task entries go with them (doorTaskPrefix).
 func (rec *SessionRecord) trimHistory() []string {
@@ -1254,6 +1279,31 @@ func (rec *SessionRecord) TaskRefFor(taskID string) (TaskRef, bool) {
 		}
 	}
 	return TaskRef{}, false
+}
+
+// correlationFor is the correlation id the record holds for taskID, for a
+// log line: the card-stop control's, the active task's or the history
+// entry's. It is "" for a task the record does not hold, and for an entry
+// written before the id was recorded. The value is the gateway's own, never
+// one an inbound envelope carried.
+func (rec *SessionRecord) correlationFor(taskID string) string {
+	if run := rec.CardStop; run != nil && run.TaskID == taskID {
+		return run.CorrelationID
+	}
+	if active := rec.ActiveTask; active != nil && active.TaskID == taskID {
+		return active.CorrelationID
+	}
+	return correlationIn(rec.Tasks, taskID)
+}
+
+// correlationIn is the correlation id entries holds for taskID, or "".
+func correlationIn(entries []TaskRef, taskID string) string {
+	for _, ref := range entries {
+		if ref.ID == taskID {
+			return ref.CorrelationID
+		}
+	}
+	return ""
 }
 
 // observedAs is the task id the adapter's observers know taskID by, and

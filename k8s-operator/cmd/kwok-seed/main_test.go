@@ -37,7 +37,7 @@ import (
 	metadatafake "k8s.io/client-go/metadata/fake"
 	k8stesting "k8s.io/client-go/testing"
 
-	"github.com/gke-labs/kube-agents/k8s-operator/internal/testing/fakeapiserver"
+	"github.com/gke-labs/kube-agents/k8s-operator/pkg/fakeapiserver"
 )
 
 // quietLog keeps the phases' progress lines out of the test output.

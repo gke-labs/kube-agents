@@ -327,6 +327,12 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/config/rbac/leader_election_role.yaml",
         ("kind: Role", "leader-election-role"),
     ),
+    # The AgentSchedule creator admission policy and its binding, the source
+    # the chart's copy is generated from (make chart-sync).
+    "agentschedule_creator_policy": Source(
+        "k8s-operator/config/admission/agentschedule-creator-policy.yaml",
+        ("kind: ValidatingAdmissionPolicyBinding", "parameterNotFoundAction", "kind: ScheduleRunners"),
+    ),
     "operator_schedule_runners": Source(
         "k8s-operator/internal/controller/schedule_runners.go",
         ("func scheduleRunnersUsername", "func a2aGatewayRendered"),
@@ -356,6 +362,12 @@ SOURCES: dict[str, Source] = {
     "chart_gateway_pod_policy": Source(
         "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml",
         ("kube-agents.a2aGatewayPodPolicyEnabled", "policyName"),
+    ),
+    # The fleet-audit profile's content pin (#10332): a chart
+    # ValidatingAdmissionPolicy in the shape of the helpers profile's.
+    "chart_fleet_audit_policy": Source(
+        "charts/kube-agents/templates/fleet-audit-admission-policy.yaml",
+        ("name: kube-agents-fleet-audit-shape", "validationActions: [\"Deny\"]"),
     ),
     # C3 reads the AgentProfile CRD's rule holding the chart's helper
     # profiles to scriptsOnly when they list unattended, in the generated CRD
@@ -879,6 +891,10 @@ SOURCES: dict[str, Source] = {
     # authenticates through the callout, so it is in no served config, and
     # its publish list is appended to a per-profile slice that the identity
     # reader above can't parse; the writer tests read its body directly.
+    "a2a_sessionrevoke_server_go": Source(
+        "a2a/sessionrevoke/server.go",
+        ("const BusUser =", "func InboxOwner("),
+    ),
     "a2a_identities": Source(
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         (
@@ -891,14 +907,17 @@ SOURCES: dict[str, Source] = {
             "a2aBridgeUser",
         ),
     ),
-    # The broker's one bus identity is built in its own file too: the session
-    # revocation process and the schedule relay (cron epic #4685, piece 4)
-    # share it, since the callout allows one identity per ServiceAccount.
+    # The broker's one bus identity, `broker` (#9149), is built in its own file
+    # too: the session revocation process and the schedule relay (cron epic
+    # #4685, piece 4) share it, since the callout allows one identity per
+    # ServiceAccount. The broker container carries the identity's user in
+    # A2A_BUS_USER, its inbox owner.
     "a2a_session_revocations": Source(
         "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
         (
-            "func sessionRevocationsIdentity(",
-            "a2aSessionRevocationsUser",
+            "func brokerBusIdentity(",
+            "func credentialProxySessionRevocationsEnv(",
+            "a2aBrokerBusUser",
             "a2aScheduleAskWildcard",
             "a2aScheduleReplyWildcard",
         ),
@@ -948,13 +967,24 @@ SOURCES: dict[str, Source] = {
         ),
     ),
     # Where the callout picks the grant set of a profile pod's connection: the
-    # pod connection gets what profileGrants derived, and nothing is added.
+    # pod connection gets what profileGrants derived, plus, on the helpers
+    # profile while the curator is rendered, helpersCuratorGrants (#9951).
     "a2a_callout_service": Source(
         "a2a/authcallout/service.go",
         (
             ") authorize(",
             'if taskToken == "" {',
             "profileGrants(id.Profile, id.Tier, att.PodName, topics)",
+            "helpersCuratorGrants(m, id.Profile, id.Tier, att.PodName)",
+        ),
+    ),
+    # The helpers profile's curator subjects (#9951, Brian's I-879 decision):
+    # the one addition the pod connection may carry, under its conditions.
+    "a2a_helpers_curator": Source(
+        "a2a/authcallout/helpers_curator.go",
+        (
+            "func helpersCuratorGrants",
+            "func mapServesCurator",
         ),
     ),
     # What the server actually loads, as opposed to what the Go builders say.
@@ -1070,6 +1100,23 @@ SOURCES: dict[str, Source] = {
     "a2a_worker_adapter_delegate": Source(
         "a2a/worker-adapter/delegate.go",
         ("func validateDelegate(", "text is too long for a delegation"),
+    ),
+    # A script run's delegate socket: the wire spelled once in a2a/lib,
+    # the worker's side, and the helper scripts' Python client. Go and Python
+    # share no constant, so only a conformance test can hold the request kind,
+    # the reply's fields and the environment names equal across the two.
+    "a2a_lib_scriptdelegate": Source(
+        "a2a/lib/scriptdelegate.go",
+        ('const ScriptDelegateKindWait = ', "type ScriptDelegateReply struct {", "type ScriptChildResult struct {",
+         'const EnvScriptDelegateTargetsFile = '),
+    ),
+    "a2a_worker_adapter_scriptdelegate": Source(
+        "a2a/worker-adapter/scriptdelegate.go",
+        ("func (s *scriptDelegator) take(", "func serveScriptDelegateConn(", "func (a *adapter) startScriptDelegate("),
+    ),
+    "delegate_client_py": Source(
+        "agents/platform/scripts/delegate_client.py",
+        ("WAIT_KIND = ", "SOCKET_ENV = ", "TARGETS_FILE_ENV = ", "def wait("),
     ),
     # The MCP tool schema the session's harness is actually handed. It cannot
     # reference lib.DelegateRequest's json tags -- it is a map[string]any

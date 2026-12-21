@@ -1,0 +1,20 @@
+{
+  "tiers": [
+    {
+      "name": "auditor",
+      "mode": "interactive"
+    },
+    {
+      "name": "nightly",
+      "mode": "unattended"
+    },
+    {
+      "name": "oncall",
+      "mode": "interactive"
+    },
+    {
+      "name": "sre",
+      "mode": "interactive"
+    }
+  ]
+}

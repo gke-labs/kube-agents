@@ -150,7 +150,7 @@ func (b *Bridge) keepIncident(data []byte) error {
 	}
 	source := incidentStoreSource
 	if keep.Source != "" {
-		if !lib.ValidIncidentSource(keep.Source) {
+		if !lib.ValidKeptIncidentSource(keep.Source) {
 			return fmt.Errorf("incident source %q is not one of the gateway's (a2a- and up to 28 of a-z, 0-9 and -)", keep.Source)
 		}
 		source = keep.Source

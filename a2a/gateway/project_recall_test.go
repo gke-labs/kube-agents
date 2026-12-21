@@ -161,7 +161,7 @@ func startPlannerRig(t *testing.T, fake *fakeProjectQuery) *rig {
 	// One role per repository, as an install lists them: the records come
 	// from the project repository acme/plans, and acme/app is managed.
 	r.g.managedReposFn = func() ([]string, error) { return []string{"https://github.com/acme/app"}, nil }
-	r.g.projectReposFn = func() ([]string, error) { return []string{"https://github.com/acme/plans"}, nil }
+	r.g.projectReposFn = func() ([]string, error) { return []string{"acme/plans"}, nil }
 	return r
 }
 
@@ -424,7 +424,7 @@ func testProjectRecallMissPausesTheRecall(t *testing.T, miss error) {
 	fake := &fakeProjectQuery{err: miss}
 	r := startPlannerRig(t, fake)
 	ask := func() {
-		r.g.projectRecallParts(context.Background(), "task-1", "planner", "", capability.TierRead, "q", true, false)
+		r.g.projectRecallParts(context.Background(), "task-1", "corr-1", "planner", "", capability.TierRead, "q", true, false)
 	}
 	ask()
 	ask()
@@ -488,7 +488,7 @@ func TestAPlannerQuestionOfMarkupIsAskedFitted(t *testing.T) {
 	fake := &fakeProjectQuery{resp: plannerReply()}
 	r := startPlannerRig(t, fake)
 	question := strings.Repeat("<a&b>", 1000)
-	r.g.projectRecallParts(context.Background(), "task-1", "planner", "", capability.TierRead, question, true, false)
+	r.g.projectRecallParts(context.Background(), "task-1", "corr-1", "planner", "", capability.TierRead, question, true, false)
 	calls := fake.calls()
 	if len(calls) != 1 || calls[0].Query != fitProjectQuery(question) || len(calls[0].Query) >= projectQueryTextCap {
 		t.Fatalf("requests = %d, query length %d; want one, fitted below %d bytes", len(calls), len(calls[0].Query), projectQueryTextCap)
@@ -528,6 +528,45 @@ func TestAnUnreadableRepositoryListRefusesTheRecordsItWouldPass(t *testing.T) {
 				t.Fatalf("refusal = %q, want %q", got, projectSourceRepoListUnreadable)
 			}
 		})
+	}
+}
+
+// The project list the gateway reads from disk is the broker's shape or
+// nothing: a hand-edited list of bare names reads as unreadable, so a record
+// citing a repository on it is refused as repo-list-unreadable rather than
+// counted visible on a list the broker would let the planner read none of.
+func TestAProjectListOutsideTheBrokersShapeIsUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GITOPS_STATE_PATH", dir)
+	r := startPlannerRig(t, &fakeProjectQuery{resp: plannerReply()})
+	r.g.projectReposFn = nil
+	own := srcs(memory.RecordSource{Type: memory.SourceTypePR, Ref: "acme/plans#7"})
+	for name, c := range map[string]struct{ list, want string }{
+		"the broker's shape": {`[{"type":"github","url":"https://github.com/acme/plans"}]`, ""},
+		"bare names":         {`["acme/plans"]`, projectSourceRepoListUnreadable},
+		"one a line":         {"acme/plans\n", projectSourceRepoListUnreadable},
+		// In the broker's shape, but keyed where the planner's github.com read
+		// never asks.
+		"typed gitlab":         {`[{"type":"gitlab","url":"https://github.com/acme/plans"}]`, projectSourceRepoNotListed},
+		"a www.github.com url": {`[{"type":"github","url":"https://www.github.com/acme/plans"}]`, projectSourceRepoNotListed},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "project_repos"), []byte(c.list), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := projectRecordRefusal(own, r.g.projectRecallAsker("planner", "", capability.TierRead)); got != c.want {
+			t.Errorf("%s: refusal = %q, want %q", name, got, c.want)
+		}
+	}
+	// A GitHub Enterprise install: the broker keys no github.com repository,
+	// so the operator-rendered entry no longer counts.
+	if err := os.WriteFile(filepath.Join(dir, "project_repos"), []byte(`[{"type":"github","url":"https://github.com/acme/plans"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "github_host"), []byte("ghe.example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := projectRecordRefusal(own, r.g.projectRecallAsker("planner", "", capability.TierRead)); got != projectSourceRepoNotListed {
+		t.Errorf("on an enterprise install: refusal = %q, want %q", got, projectSourceRepoNotListed)
 	}
 }
 
@@ -618,6 +657,29 @@ func TestAScheduledChildHasAParentBelowASchedule(t *testing.T) {
 	for _, c := range cases {
 		if got := c.ts.scheduledChild(); got != c.want {
 			t.Errorf("%s: scheduledChild = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// A project list entry is matched as the broker keys it, never
+// canonicalised again: acme/plans.git.git is keyed acme/plans.git, which no
+// read asks for, so a citation of acme/plans is refused, not counted.
+func TestAProjectListEntryIsNotCanonicalisedAgain(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GITOPS_STATE_PATH", dir)
+	r := startPlannerRig(t, &fakeProjectQuery{resp: plannerReply()})
+	r.g.projectReposFn = nil
+	plans := srcs(memory.RecordSource{Type: memory.SourceTypePR, Ref: "acme/plans#7"})
+	for name, c := range map[string]struct{ list, want string }{
+		"the broker's spelling": {`[{"type":"github","url":"https://github.com/acme/plans.git"}]`, ""},
+		"a doubled .git":        {`[{"type":"github","url":"https://github.com/acme/plans.git.git"}]`, projectSourceRepoNotListed},
+		"a bare doubled .git":   {`[{"type":"github","url":"acme/plans.git.git"}]`, projectSourceRepoNotListed},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "project_repos"), []byte(c.list), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := projectRecordRefusal(plans, r.g.projectRecallAsker("planner", "", capability.TierRead)); got != c.want {
+			t.Errorf("%s: refusal = %q, want %q", name, got, c.want)
 		}
 	}
 }

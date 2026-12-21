@@ -120,7 +120,11 @@ const (
 	// it; the tool's own schema (mcp.go) covers how to call it. Only session
 	// pods carry it (an AgentProfile pool sets A2A_DELEGATE_TOOL=off for a
 	// profile that does not delegate, and profileModeConfig gives a profile
-	// that delegates the tool with no prompt). Its
+	// that delegates the tool with no prompt). Its sentence on when to
+	// delegate puts the hand-off before the session's own reads and skill
+	// loads, which on the cluster view ran ten or more calls ahead of a
+	// delegation the agent then repeated (#10339); the next one names what
+	// a session answers itself with or without the view. Its
 	// last two sentences are for a session with the cluster view: its own
 	// reads pull it toward reading first, and an ask that also needs a change
 	// then splits into read delegations whose change never reaches platform
@@ -132,7 +136,8 @@ const (
 	delegatePrompt = "You can hand a task to another agent with the `delegate` tool. Its addressee field lists the agents you may use this turn: usually `platform`, the platform agent, which can read and act on the fleet, and any agent profile this conversation can reach. If it says no agent is available, don't call it. " +
 		"When the person asks for one of those agents by name, delegate to it under that name. " +
 		"The gateway checks that the user may reach that agent before anything runs. Calling `delegate` ends your turn; the agent's result arrives as your next turn, so say what you are delegating and why in one line first. " +
-		"Delegate when the ask needs the fleet, a cluster or privileges you do not have; answer yourself when you can. " +
+		"Delegate when the ask needs the fleet, a cluster or privileges you do not have, a fact the cluster can't show (a product limit, a supported version, what the documentation says), or a review another agent holds the procedure for (whether a cluster is safe to upgrade, an audit, a capacity or cost review), and make that `delegate` your first tool call, before any read or skill load of your own. " +
+		"Answer yourself when what you have settles the ask: output the person pasted, a question one of your own skills covers, a conceptual question, or, with the cluster view, a few reads of one cluster, a value it shows such as its version or a replica count included. " +
 		"When the person wants a change made, applied or opened as a pull request, and `platform` is listed, hand the whole ask to `platform` in the turn it arrives, with the reads it depends on, unless they named another agent: one handoff is the shorter path, and `platform` makes those reads itself. " +
 		"A fix you are only asked to propose is not a change: write it in your reply."
 )
@@ -140,6 +145,10 @@ const (
 // warmReadyPoll paces warmReady's asks of the status endpoint, and bounds
 // each one.
 const warmReadyPoll = 250 * time.Millisecond
+
+// envTaskID names the task that a session pod is started for (the env
+// contract above).
+const envTaskID = "TASK_ID"
 
 // warmStatusHost is the loopback address the warm status endpoint binds.
 const warmStatusHost = "127.0.0.1"
@@ -216,6 +225,9 @@ func run() int {
 		return renderPersonaMain(os.Args[2:], os.Getenv)
 	}
 
+	// The lines that main writes before Run in a pod that starts with a
+	// task are the work of that task, so they carry its id.
+	startLog := startLogger(log, os.Getenv(envTaskID))
 	cfg, ok := configFromEnv(log)
 	if !ok {
 		return 1
@@ -231,7 +243,7 @@ func run() int {
 		workdir = defaultWorkdir
 	}
 	if err := os.Chdir(workdir); err != nil {
-		log.Warn("workdir unavailable; staying put", "workdir", workdir, "err", err)
+		startLog.Warn("workdir unavailable; staying put", "workdir", workdir, "err", err)
 	}
 	cfg.WriteRefusalDir = sessionWriteRefusalDir(cfg.Session, workdir)
 	cfg.TurnCredentialFile = sessionTurnCredentialFile(cfg.Session, os.Getenv)
@@ -248,9 +260,10 @@ func run() int {
 	// proxy, started once and closed when the worker exits
 	// (startHarnessGateway). A proxy that can't start refuses the worker:
 	// the harness never runs pointed at anything else.
-	gatewayProxy, err := applyHarnessGateway(&cfg, os.Getenv, gatewayProxyStarterFromEnv(os.Getenv, log), log)
+	gatewayProxy, err := applyHarnessGateway(&cfg, os.Getenv,
+		withProxyLogger(gatewayProxyStarterFromEnv(os.Getenv, startLog), log), startLog)
 	if err != nil {
-		log.Error("worker refused", "err", err)
+		startLog.Error("worker refused", "err", err)
 		return 1
 	}
 	if gatewayProxy != nil {
@@ -266,6 +279,9 @@ func run() int {
 		// collectors read (#8359), on the scratch mount the worker empties
 		// after every task.
 		cfg.DelegationResultDir = envOrDefault(workeradapter.EnvDelegationResultDir, workeradapter.DefaultDelegationResultDir)
+		// A script run's delegate directory goes on the workdir, the scratch
+		// mount only the worker container has.
+		cfg.ScriptDelegateRoot = workdir
 		// The collector commands whose record a child returns verbatim: the
 		// image's allowlist, beside the collector scripts. One that is there
 		// but fails its check stops the worker, like a persona that fails
@@ -298,6 +314,8 @@ func run() int {
 			TaskTokenFile: os.Getenv("CREDENTIAL_PROXY_TASK_TOKEN_FILE"),
 			// The persona's MCP servers through the broker's relay (#5495).
 			Relay: workeradapter.ProfileRelay(selfPath(), os.Getenv),
+			// The broker MCP servers that are off for this profile.
+			MCPServersOff: mcpServersOff(os.Getenv(lib.EnvProfileMCPServersOff)),
 			// The emptyDirs reset after each task.
 			ResetPaths: resetPaths(os.Getenv(lib.EnvProfileResetPaths)),
 			// The warm pool of a profile with the mark: the worker ends
@@ -325,8 +343,8 @@ func run() int {
 	// The session's shipped persona and skills, checked against their
 	// build-time manifest before the harness first runs.
 	if dir := harnessConfigDir(); dir != "" {
-		if err := checkSessionPersona(activeHarness, dir, log); err != nil {
-			log.Error("session worker failed", "err", err)
+		if err := checkSessionPersona(activeHarness, dir, startLog); err != nil {
+			startLog.Error("session worker failed", "err", err)
 			return 1
 		}
 	}
@@ -338,20 +356,20 @@ func run() int {
 	// down. Not dumpable, so the agent's processes (same uid) can't reach
 	// the capture through this process's /proc entries.
 	if err := workeradapter.HideFromSameUID(); err != nil {
-		log.Warn("trajectory capture: couldn't mark the adapter not dumpable", "err", err)
+		startLog.Warn("trajectory capture: couldn't mark the adapter not dumpable", "err", err)
 	}
 	trajCtx, trajStop := context.WithCancel(context.Background())
 	defer trajStop()
 	traj := workeradapter.NewTrajectoryStore()
 	if _, err := workeradapter.ServeTrajectory(trajCtx, traj, workeradapter.TrajectoryAddr, log); err != nil {
-		log.Warn("trajectory capture: the read port couldn't be bound; the session runs without it", "addr", workeradapter.TrajectoryAddr, "err", err)
+		startLog.Warn("trajectory capture: the read port couldn't be bound; the session runs without it", "addr", workeradapter.TrajectoryAddr, "err", err)
 	} else {
 		cfg.Trajectory = traj
 	}
 
 	res, err := workeradapter.Run(ctx, cfg)
 	if err != nil {
-		log.Error("adapter run failed", "task", cfg.TaskID, "state", string(res.State), "err", err)
+		log.Error("adapter run failed", lib.LogKeyTask, cfg.TaskID, "state", string(res.State), "err", err)
 	}
 	switch {
 	case res.Evicted:
@@ -383,6 +401,17 @@ func resetPaths(v string) []string {
 	return out
 }
 
+// mcpServersOff splits lib.EnvProfileMCPServersOff, dropping empty entries.
+func mcpServersOff(v string) []string {
+	var out []string
+	for _, name := range strings.Split(v, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 // profileModeConfig is cfg for a profile worker. The persona supplies the
 // tool flags, so the base argv carries none. Only a profile that delegates
 // (profileDelegates) gets the delegate tool; for any other no delegate socket
@@ -396,6 +425,10 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	if !profileDelegates() {
 		cfg.DelegateSocket = ""
 	}
+	// A scriptsOnly profile's worker: with delegates on, its script runs may
+	// ask for script children over a socket of their own (scriptdelegate.go
+	// in workeradapter). Only the operator's literal "true" is on.
+	cfg.ProfileScriptsOnly = workeradapter.ProfileScriptsOnly(os.Getenv)
 	// A core-agent harness takes its MCP servers in each turn's envelope, so
 	// a delegating profile's delegate tool comes from the same per-turn
 	// server a session's does (sessionDelegateMCP): the adapter adds it, with
@@ -423,6 +456,20 @@ func profileDelegates() bool {
 	return os.Getenv(lib.EnvProfileDelegates) == "true" && delegateToolEnabled()
 }
 
+// startLogger is the logger of the lines that main writes before Run. A pod
+// that the gateway starts for one task has that task's id from its start,
+// so those lines carry it (docs/designs/profile-pod-telemetry.md, "The task
+// keys"). A profile worker and a warm session pod start with no task and
+// get log itself. main has no envelope, so the logger has no correlationId.
+// The pod's logger keeps no task key: each task's logger is made from it
+// (workeradapter's tasklog.go), and would carry the key two times.
+func startLogger(log *slog.Logger, taskID string) *slog.Logger {
+	if taskID == "" {
+		return log
+	}
+	return log.With(lib.LogKeyTask, taskID)
+}
+
 // configFromEnv is the whole environment contract in one place, split out of
 // run so a test can reach it: run's next move is to chdir and dial, so every
 // assertion about what the environment maps to had to be made against a
@@ -431,7 +478,10 @@ func profileDelegates() bool {
 // The bool is false when the required trio is missing or A2A_AUTHORITY_SCOPE
 // is malformed, which run reports as exit 1.
 func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
-	taskID := os.Getenv("TASK_ID")
+	taskID := os.Getenv(envTaskID)
+	// start is the logger of this function's own lines (startLogger). The
+	// Config gets log, the pod's logger, with no task key.
+	start := startLogger(log, taskID)
 	profile := os.Getenv("PROFILE")
 	natsURL := os.Getenv("NATS_URL")
 	// A profile worker learns each task from the dispatcher's offer, and a
@@ -440,7 +490,7 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 	profileWorker := os.Getenv(lib.EnvProfileWorker) == "true"
 	warm := os.Getenv(lib.EnvSessionWarm) == "true"
 	if (taskID == "" && !profileWorker && !warm) || profile == "" || natsURL == "" {
-		log.Error("TASK_ID, PROFILE, and NATS_URL are required (spec-subagent-profiles.md env contract); a profile worker or a warm session pod needs no TASK_ID")
+		start.Error("TASK_ID, PROFILE, and NATS_URL are required (spec-subagent-profiles.md env contract); a profile worker or a warm session pod needs no TASK_ID")
 		return workeradapter.Config{}, false
 	}
 	warmStatusAddr := ""
@@ -459,7 +509,7 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 	scope := capability.Scope(os.Getenv("A2A_AUTHORITY_SCOPE"))
 	if scope != "" {
 		if err := scope.Validate(); err != nil {
-			log.Error("A2A_AUTHORITY_SCOPE is not a well-formed scope; it is kind/name pairs, e.g. namespace/kubeagents-system",
+			start.Error("A2A_AUTHORITY_SCOPE is not a well-formed scope; it is kind/name pairs, e.g. namespace/kubeagents-system",
 				"scope", string(scope), "err", err)
 			return workeradapter.Config{}, false
 		}
@@ -478,7 +528,7 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 	// capability.ValidateNamespace.
 	namespace := os.Getenv("POD_NAMESPACE")
 	if err := capability.ValidateNamespace(namespace); err != nil {
-		log.Error("POD_NAMESPACE is not a namespace name", "namespace", namespace, "err", err)
+		start.Error("POD_NAMESPACE is not a namespace name", "namespace", namespace, "err", err)
 		return workeradapter.Config{}, false
 	}
 
@@ -493,7 +543,7 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 		if errors.As(err, &grantErr) {
 			msg = "the worker's tool grant is refused"
 		}
-		log.Error(msg,
+		start.Error(msg,
 			lib.EnvHarness, os.Getenv(lib.EnvHarness), lib.EnvProfileHarness, os.Getenv(lib.EnvProfileHarness), "err", err)
 		return workeradapter.Config{}, false
 	}
@@ -505,7 +555,7 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 	driver = workeradapter.WithInstructions(driver, sessionPrompts(os.Getenv))
 	// Chosen before anything below builds an argv or env from it.
 	activeHarness = builder
-	log.Info("harness selected", "harness", string(harness))
+	start.Info("harness selected", "harness", string(harness))
 	// Every harness runs its tools as the adapter's user, so the adapter is
 	// made non-dumpable before any turn: those processes then can't read its
 	// environment or memory, open its /proc fds (the harness's pipes, where a
@@ -513,11 +563,11 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 	// process is unaffected: exec makes it dumpable again. Where it fails,
 	// the harness is refused: every harness the worker runs depends on it.
 	if err := protectAdapter(); err != nil {
-		log.Error("the adapter could not be made non-dumpable; refusing the harness", "harness", string(harness), "err", err)
+		start.Error("the adapter could not be made non-dumpable; refusing the harness", "harness", string(harness), "err", err)
 		return workeradapter.Config{}, false
 	}
 
-	originSeq, originSeqStated := originSeq(log)
+	originSeq, originSeqStated := originSeq(start)
 	// delegateSocket feeds Config.DelegateSocket (commented in adapter.go):
 	// it answers only the tool's own switch and knows nothing of
 	// A2A_HARNESS_CMD, so with that override set the listener can start
@@ -535,7 +585,7 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 		TaskID:       taskID,
 		Profile:      profile,
 		Session:      os.Getenv("A2A_SESSION"),
-		Primer:       readPrimer(log),
+		Primer:       readPrimer(start),
 		// Literal "true" only, like EnvClusterView.
 		ProfileExecutor: os.Getenv(lib.EnvProfileExecutor) == "true",
 		Namespace:       namespace,
@@ -948,19 +998,19 @@ func selectHarness(getenv func(string) string) (persona.Harness, workeradapter.D
 		return "", nil, nil, err
 	}
 	// Antigravity runs without the per-task HOME locking and workspace scrub
-	// it needs (#6710), so only a pod that says it accepts that may select
+	// it needs, so only a pod that says it accepts that may select
 	// it: a test, or a deliberate dev run. Nothing in the operator or chart
 	// sets it to allow. Where the operator renders A2A_HARNESS, it renders
 	// this one empty beside it, so the worker image's own ENV can't set it
 	// there: on a profile worker whose profile names spec.harness.type
-	// (#6832), and later on session pods (#6716). Elsewhere only the pod
+	// (#6832), and on session pods. Elsewhere only the pod
 	// spec or the image's ENV can set it; a profile with no type gets
 	// neither variable, by design, since its image is already trusted code.
 	// core-agent needs no waiver: it runs one turn per process, behind the
 	// turn-boundary check, with the adapter non-dumpable and its tool
-	// children's environment allowlisted (#6710).
+	// children's environment allowlisted.
 	if driver.Harness() == persona.Antigravity && getenv(lib.EnvHarnessUnisolated) != lib.HarnessUnisolatedAllow {
-		return "", nil, nil, fmt.Errorf("harness %q runs without its isolation until #6710 lands; set %s=%s to run it anyway",
+		return "", nil, nil, fmt.Errorf("harness %q is experimental and runs without its isolation; set %s=%s to run it anyway",
 			driver.Harness(), lib.EnvHarnessUnisolated, lib.HarnessUnisolatedAllow)
 	}
 	builder, err := builderFor(driver.Harness())

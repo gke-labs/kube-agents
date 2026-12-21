@@ -182,7 +182,16 @@ func newScheduleFixtureWith(t *testing.T, mutate func(*agentv1alpha1.AgentSchedu
 		CreatorPolicySignalled: func() bool { return true },
 		OperatorUsername:       func(context.Context) (string, error) { return testOperatorUsername, nil }}
 	policy, binding := shippedCreatorPolicy(t)
-	f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(policy, binding).Build()
+	// The policy takes the namespace's ScheduleRunners as its param (#9233),
+	// so that list is in place too: this reader holds no PlatformAgent, so the
+	// list it expects is empty.
+	// The provenance policy in place too, installed before any schedule, so
+	// a migrated schedule that passes everything else is admitted.
+	prov, provBinding := shippedProvenancePolicy(t)
+	prov.UID = testProvenancePolicyUID
+	prov.CreationTimestamp = metav1.NewTime(provenancePolicyCreated)
+	provBinding.CreationTimestamp = metav1.NewTime(provenancePolicyCreated)
+	f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(policy, binding, prov, provBinding, testRunners(sched.Namespace)).Build()
 	return f
 }
 

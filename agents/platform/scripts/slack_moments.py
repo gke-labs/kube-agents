@@ -3,8 +3,8 @@
 Pure functions only, like ``slack_presenter``, whose layout this reuses.
 ``gateway/slack_ux_moments.py`` decides when to post them.
 
-* A pull request the work opened (:func:`pr_opened`), or a GitLab merge
-  request: a bold headline naming it, the worker's own line below it as evidence, and "Open PR"
+* A pull request the work opened (:func:`pr_opened`) on GitHub or Bitbucket
+  Cloud, or a GitLab merge request: a bold headline naming it, the worker's own line below it as evidence, and "Open PR"
   ("Open MR" for a merge request; the primary button) and "Files changed" url buttons, beside a green side bar
   (:data:`PR_SIDE_BAR`). :func:`proposal_ref` reads one from the url the forge
   answered with when the work opened it, which no wording decides, and
@@ -67,6 +67,11 @@ MR_URL = re.compile(r"https://([^\s/<>|:@]+)(?::\d+)?/(?:[^\s/<>|]+/)+([^\s/<>|]
 #: ``repo_ref.GITLAB_CANONICAL_HOST``, spelt out: this module imports nothing but
 #: ``slack_presenter``, and the image-build check stages no ``repo_ref`` beside it.
 GITLAB_HOST = "gitlab.com"
+#: A Bitbucket Cloud pull request url over https: workspace, repository and
+#: number as groups 1 to 3, where :data:`PR_URL` has owner, repo and number; a
+#: tail (``/diff``, ``#comment-1``) is left out of the match. bitbucket.org and
+#: no other host, for :data:`PR_URL`'s reason.
+BITBUCKET_PR_URL = re.compile(r"https://bitbucket\.org/([^\s/<>|?#]+)/([^\s/<>|?#]+)/pull-requests/(\d+)")
 
 
 _PR_URLS: dict[str, re.Pattern] = {}
@@ -235,6 +240,9 @@ A_BEFORE_MR = re.compile(r"\b([Aa])(?=\s+[*_`]*MR !)")
 #: button's label and the files path.
 PR_LAYOUT = (PR_HEADLINE, PR_REF, PR_LEAD, OPEN_PR, FILES_PATH)
 MR_LAYOUT = (MR_HEADLINE, MR_REF, MR_LEAD, OPEN_MR, DIFFS_PATH)
+#: A Bitbucket Cloud pull request reads as a PR; its files are at ``/diff``.
+BITBUCKET_DIFF_PATH = "/diff"
+BITBUCKET_LAYOUT = (PR_HEADLINE, PR_REF, PR_LEAD, OPEN_PR, BITBUCKET_DIFF_PATH)
 PR_ACTION_PREFIX = "kage_pr"
 #: A line naming a PR or merge request by its number alone ("PR #99", "MR !12"), as
 #: :func:`evidence_line` finds the worker's line about one it opened.
@@ -364,12 +372,12 @@ def proposal_ref(
     """``(url, repo, number)`` for the PR or merge request at ``url``, else None.
 
     For a url a forge answered with when the work opened it, so no wording is
-    read: a PR on github.com or ``github_host``, or a merge request on
+    read: a PR on github.com, ``github_host`` or Bitbucket Cloud, or a merge request on
     :data:`GITLAB_HOST` or one of ``gitlab_hosts``, the hosts :func:`opened_prs`
     would announce, with any tail left out as it leaves it out.
     """
     text = str(url or "").strip()
-    match = _pr_url(github_host or "github.com").match(text)
+    match = _pr_url(github_host or "github.com").match(text) or BITBUCKET_PR_URL.match(text)
     if match is None:
         match = MR_URL.match(text)
         hosts = {GITLAB_HOST, *(host.lower() for host in gitlab_hosts)}
@@ -391,9 +399,10 @@ def evidence_line(text: str, url: str, number: str) -> str:
 def _proposals(
     line: str, gitlab_hosts: Collection[str], pr_url: re.Pattern = PR_URL
 ) -> list[tuple[re.Match, tuple]]:
-    """Each PR url (on the hosts ``pr_url`` matches) and merge request url on
-    ``gitlab_hosts`` in ``line``, in order, with its rules."""
+    """Each PR url (on the hosts ``pr_url`` matches, and on Bitbucket Cloud) and
+    merge request url on ``gitlab_hosts`` in ``line``, in order, with its rules."""
     found = [(match, PR_RULES) for match in pr_url.finditer(line)]
+    found += [(match, PR_RULES) for match in BITBUCKET_PR_URL.finditer(line)]
     found += [(match, MR_RULES) for match in MR_URL.finditer(line) if match.group(1).lower() in gitlab_hosts]
     return sorted(found, key=lambda item: item[0].start())
 
@@ -525,6 +534,14 @@ def _ref_markup(match: re.Match) -> str:
     return before[: -len(close)] if close and before.endswith(close) else before + close
 
 
+def pr_layout(url: str) -> tuple[str, str, str, str, str]:
+    """:data:`MR_LAYOUT` for a GitLab merge request url, :data:`BITBUCKET_LAYOUT` for a
+    Bitbucket Cloud pull request url, else :data:`PR_LAYOUT`."""
+    if MR_URL.match(url):
+        return MR_LAYOUT
+    return BITBUCKET_LAYOUT if BITBUCKET_PR_URL.match(url) else PR_LAYOUT
+
+
 def pr_headline(url: str, repo: str, number: str, state: str = "", draft: bool = False) -> str:
     """Headline for a PR or merge request; notes auto-merge when ``state`` is
     :data:`MERGED_STATE`, else a draft when ``draft`` is true."""
@@ -544,7 +561,7 @@ def pr_opened(
     """Blocks and fallback text for an opened PR or merge request; ``line`` is the
     worker's, the url shortened."""
     merge_request = MR_URL.match(url) is not None
-    _, ref_format, lead, open_label, files_path = MR_LAYOUT if merge_request else PR_LAYOUT
+    _, ref_format, lead, open_label, files_path = pr_layout(url)
     headline = pr_headline(url, repo, number, state=state, draft=draft)
     ref = PR_REF_URL.format(url=re.escape(url), tail=PR_URL_TAIL)
     span = re.compile(PR_REF_SPAN.format(lead=lead.format(number=number), ref=ref), re.IGNORECASE)

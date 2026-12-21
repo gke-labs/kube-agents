@@ -36,6 +36,12 @@ from credential_proxy import (
 # a pass returns at the first status that reports nothing in flight.
 IDLE_WAIT_SECONDS = 10.0
 IDLE_POLL_SECONDS = 0.01
+# Upper bound for waiting on the background SIGTERM shutdown thread to call
+# server.shutdown() and exit. The BROKER_STATE_DRAINED fast path skips both
+# settle_seconds and drain_seconds, so this bound only absorbs CI thread
+# scheduling stalls; the fast-path log assertion verifies it did not fall
+# through to the settle sleep.
+SHUTDOWN_WAIT_SECONDS = 15.0
 
 
 def _free_port() -> int:
@@ -104,6 +110,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
             "broker_role",
             "slack_relay",
             "readings_sweep",
+            "proposal_listings",
             "policy",
             "enforce_read_only",
             "profile_task_writes",
@@ -121,6 +128,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         CredentialProxyHandler.shutting_down.clear()
         CredentialProxyHandler.slack_relay = None
         CredentialProxyHandler.readings_sweep = None
+        CredentialProxyHandler.proposal_listings = None
         CredentialProxyHandler.metrics = ProxyMetrics()
         CredentialProxyHandler.profile_task_writes = credential_proxy.ProfileTaskWrites()
         CredentialProxyHandler.broker_role = credential_proxy.ROLE_BROKER
@@ -161,6 +169,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         fake_slack = mock.Mock()
         fake_slack.undelivered.return_value = 0
         fake_sweep = mock.Mock()
+        fake_listing = mock.Mock()
         fake_relay = _FakeRelay(unsettled=0)
 
         lifecycle = BrokerLifecycle(
@@ -174,6 +183,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
                 activated.append(True),
                 setattr(CredentialProxyHandler, "slack_relay", fake_slack),
                 setattr(CredentialProxyHandler, "readings_sweep", fake_sweep),
+                setattr(CredentialProxyHandler, "proposal_listings", fake_listing),
             )
         )
 
@@ -229,6 +239,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         self.assertEqual(BROKER_STATE_DRAINED, drain_resp["state"])
         fake_slack.stop_intake.assert_called_once_with()
         fake_sweep.stop.assert_called_once_with()
+        fake_listing.stop.assert_called_once_with()
         self.assertEqual((200, credential_proxy.HEALTHZ_PAYLOAD), _request(proxy_port, "GET", "/healthz"))
         self.assertEqual((200, credential_proxy.HEALTHZ_PAYLOAD), _request(health_port, "GET", "/healthz"))
         conflict_status, _ = _request(metrics_port, "POST", "/control/activate", auth)
@@ -375,25 +386,47 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         self.assertTrue(fake_slack.stopped)
 
         fake_slack._count = 0
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + IDLE_WAIT_SECONDS
         while time.monotonic() < deadline and lifecycle.state != BROKER_STATE_DRAINED:
-            time.sleep(0.02)
+            time.sleep(IDLE_POLL_SECONDS)
         self.assertEqual(BROKER_STATE_DRAINED, lifecycle.state)
 
         # Late Pub/Sub Chat receipt pulled on an open long poll after BROKER_STATE_DRAINED
         # is still released when SIGTERM triggers shutdown.
         fake_chat._unsettled = 1
         fake_server = mock.Mock()
+        shutdown_called = threading.Event()
+        fake_server.shutdown.side_effect = shutdown_called.set
         handlers = {}
         orig_signal = credential_proxy.signal.getsignal(credential_proxy.signal.SIGTERM)
         self.addCleanup(credential_proxy.signal.signal, credential_proxy.signal.SIGTERM, orig_signal)
+
+        def _join_shutdown_threads() -> None:
+            for thread in threading.enumerate():
+                if thread.name == credential_proxy.SHUTDOWN_THREAD_NAME:
+                    thread.join(timeout=SHUTDOWN_WAIT_SECONDS)
+
+        self.addCleanup(_join_shutdown_threads)
         with mock.patch.object(credential_proxy.signal, "signal", side_effect=lambda sig, fn: handlers.setdefault(sig, fn)):
             credential_proxy.install_shutdown_handler(fake_server, [fake_chat], settle_seconds=5.0, drain_seconds=5.0)
         sigterm = handlers[credential_proxy.signal.SIGTERM]
-        sigterm(credential_proxy.signal.SIGTERM, None)
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and not fake_server.shutdown.called:
-            time.sleep(0.02)
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as shutdown_logs:
+            sigterm(credential_proxy.signal.SIGTERM, None)
+            self.assertTrue(
+                shutdown_called.wait(timeout=SHUTDOWN_WAIT_SECONDS),
+                f"waited {SHUTDOWN_WAIT_SECONDS}s for SIGTERM shutdown handler to call server.shutdown()",
+            )
+            for thread in threading.enumerate():
+                if thread.name == credential_proxy.SHUTDOWN_THREAD_NAME:
+                    thread.join(timeout=SHUTDOWN_WAIT_SECONDS)
+                    self.assertFalse(
+                        thread.is_alive(),
+                        f"shutdown thread {thread.name!r} still alive after {SHUTDOWN_WAIT_SECONDS}s",
+                    )
+        self.assertTrue(
+            any("shutdown: handoff drain already complete" in entry for entry in shutdown_logs.output),
+            f"expected BROKER_STATE_DRAINED fast-path log, got: {shutdown_logs.output}",
+        )
         fake_server.shutdown.assert_called_once_with()
         self.assertEqual(1, fake_chat.released)
 

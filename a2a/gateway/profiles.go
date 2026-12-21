@@ -130,6 +130,24 @@ const (
 	// The one source of these words: the queued notice of a retry from the
 	// session cap's line carries them too (session_cap_queue.go).
 	noticeOptionClickNoReport = "this button does not work in this thread; say what to apply in your own words"
+	// noticeOptionClickNewerReport refuses a click on an incident option
+	// that carries the mark of a card held to its thread's newest report
+	// (InboundMessage.NewestOnly) when a newer report is in the thread
+	// (heldClickRefusal): the click starts nothing. The message of a direct
+	// click keeps its buttons; a retry from the session cap's line lost its
+	// buttons when the click took its place in the line. The newest report
+	// may have no buttons left, or none at all, so the line also names the
+	// way of each refused click: the person's own words. The one source of
+	// these words: the queued notice of a retry from the session cap's line
+	// carries them too (session_cap_queue.go).
+	noticeOptionClickNewerReport = "the card you clicked is from an earlier report and a newer report is in this thread; use the buttons of the newest report, or say what to apply in your own words"
+	// noticeOptionClickCardUntied refuses the same marked click when the
+	// gateway can tie it to no report: it holds none as the clicked message,
+	// and the thread's stored row is gone, names no message or could not be
+	// read, or the gateway has no bucket. The age of the card is one cause
+	// among these, so the line names none. The buttons are as for the line
+	// above.
+	noticeOptionClickCardUntied = "the card you clicked can no longer be acted on; say what to apply in your own words"
 	// noticeProfileNoCapability refuses a profile task whose grant couldn't
 	// be minted: its grant carries the tier and target the dispatcher checks.
 	noticeProfileNoCapability = "⚠️ not started: could not mint this task's capability"
@@ -896,7 +914,7 @@ func (g *Gateway) handChildResult(ctx context.Context, rec *SessionRecord, child
 	if !ok || parent.Tier == "" {
 		return false, false
 	}
-	if !g.profileParentListens(ctx, &parent, child.ID) {
+	if !g.profileParentListens(ctx, &parent, child) {
 		// Restoring it would hand the conversation a task the user already
 		// saw end, or steer the next message into one they stopped.
 		// Handled, so no session is woken.
@@ -918,21 +936,23 @@ func (g *Gateway) handChildResult(ctx context.Context, rec *SessionRecord, child
 
 // profileParentListens reports whether a profile parent still reads its .in:
 // not when a stop cancelled it with its child, or it has ended. It logs a
-// result it won't deliver.
-func (g *Gateway) profileParentListens(ctx context.Context, parent *TaskRef, child string) bool {
+// result it won't deliver. child is the child whose result it is, or the
+// empty entry for a caller that has none.
+func (g *Gateway) profileParentListens(ctx context.Context, parent *TaskRef, child TaskRef) bool {
+	ref := childLineTask(child, *parent)
 	if parent.endedUnread {
 		g.log.Info("child result not delivered: the parent has ended (its terminal is on the stream, not yet handled)",
-			"child", child, "parent", parent.ID)
+			lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "child", child.ID, "parent", parent.ID)
 		return false
 	}
-	if !parent.Canceled && !parent.TerminalObserved && g.parentEnded(ctx, parent.ID) {
+	if !parent.Canceled && !parent.TerminalObserved && g.parentEnded(ctx, *parent) {
 		// The relay retires a task's index entry on its terminal and sets
 		// no flag on the history entry.
 		parent.TerminalObserved = true
 	}
 	if parent.Canceled || parent.TerminalObserved {
 		g.log.Info("child result not delivered: the parent is cancelled or has ended",
-			"child", child, "parent", parent.ID, "canceled", parent.Canceled, "ended", parent.TerminalObserved)
+			lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "child", child.ID, "parent", parent.ID, "canceled", parent.Canceled, "ended", parent.TerminalObserved)
 		return false
 	}
 	return true
@@ -955,17 +975,18 @@ func (g *Gateway) profileParentWaitsOn(ctx context.Context, rec *SessionRecord, 
 	if parent.WaitClosedRound > 0 && roundOf(ref.BatchRound) <= parent.WaitClosedRound {
 		return false
 	}
-	return !g.parentEnded(ctx, parent.ID)
+	return !g.parentEnded(ctx, parent)
 }
 
 // sendChildResult publishes a child's end to its profile parent, logs how
 // that went, and reports whether it was published.
 func (g *Gateway) sendChildResult(ctx context.Context, rec *SessionRecord, parent, child TaskRef, state lib.TaskState, result, reason string) bool {
+	ref := childLineTask(child, parent)
 	if err := g.publishChildResult(ctx, rec, parent, child, state, result, reason); err != nil {
-		g.log.Error("child result not delivered", "child", child.ID, "entry", child.BatchIndex, "parent", parent.ID, "err", err)
+		g.log.Error("child result not delivered", lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "child", child.ID, "entry", child.BatchIndex, "parent", parent.ID, "err", err)
 		return false
 	}
-	g.log.Info("child result delivered", "child", child.ID, "entry", child.BatchIndex, "parent", parent.ID, "state", state)
+	g.log.Info("child result delivered", lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "child", child.ID, "entry", child.BatchIndex, "parent", parent.ID, "state", state)
 	return true
 }
 
@@ -977,7 +998,7 @@ func (g *Gateway) sendChildResult(ctx context.Context, rec *SessionRecord, paren
 // failed, which the caller records Unsent for the heal to send again
 // (healProfileBatch).
 func (g *Gateway) profileBatchChildEnded(ctx context.Context, rec *SessionRecord, parent, child TaskRef, end BatchEnd) bool {
-	if parent.DelegationEnd != "" || !g.profileParentListens(ctx, &parent, child.ID) {
+	if parent.DelegationEnd != "" || !g.profileParentListens(ctx, &parent, child) {
 		return true
 	}
 	state := profileBatchEndState(end)
@@ -1019,7 +1040,7 @@ func wireRound(r int) int {
 // nothing for a batch that minted nothing.
 func (g *Gateway) endWithdrawnProfileBatch(ctx context.Context, rec *SessionRecord, taskID string, size int, why string, ended map[int]TaskRef) {
 	parent, ok := rec.TaskRefFor(taskID)
-	if !ok || parent.Tier == "" || !g.profileParentListens(ctx, &parent, "") {
+	if !ok || parent.Tier == "" || !g.profileParentListens(ctx, &parent, TaskRef{}) {
 		return
 	}
 	kept := map[int]TaskRef{}
@@ -1058,8 +1079,9 @@ func (g *Gateway) sendWithdrawnEnd(ctx context.Context, rec *SessionRecord, pare
 		return errWithdrawnEndUnsent
 	})
 	if err != nil {
+		ref := childLineTask(child, parent)
 		g.log.Error("a withdrawn batch's end was not delivered after retries; the parent's deadline bounds its wait",
-			"parent", parent.ID, "entry", child.BatchIndex, "child", child.ID)
+			lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "parent", parent.ID, "entry", child.BatchIndex, "child", child.ID)
 	}
 }
 
@@ -1068,10 +1090,10 @@ var errWithdrawnEndUnsent = errors.New("withdrawn batch end not sent")
 // parentEnded reports whether a task's index entry is gone, which the relay
 // does on the task's terminal. A failed read reports false: the delivery
 // goes ahead, as it did before the check.
-func (g *Gateway) parentEnded(ctx context.Context, taskID string) bool {
-	key, err := g.reg.SessionForTask(ctx, taskID)
+func (g *Gateway) parentEnded(ctx context.Context, parent TaskRef) bool {
+	key, err := g.reg.SessionForTask(ctx, parent.ID)
 	if err != nil {
-		g.log.Warn("parent task index unreadable", "parent", taskID, "err", err)
+		g.log.Warn("parent task index unreadable", lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "parent", parent.ID, "err", err)
 		return false
 	}
 	return key == ""
@@ -1150,7 +1172,7 @@ func (g *Gateway) publishDispatchStop(ctx context.Context, ref TaskRef) {
 	ctx, cancel := context.WithTimeout(ctx, dispatchStopWait)
 	defer cancel()
 	if err := g.client.PublishDispatchStop(ctx, ref.Addressee, ref.ID); err != nil {
-		g.log.Error("dispatch stop record failed", "taskId", ref.ID, "profile", ref.Addressee, "err", err)
+		g.log.Error("dispatch stop record failed", lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), lib.LogKeyProfile, ref.Addressee, "err", err)
 	}
 }
 
@@ -1169,7 +1191,7 @@ func (g *Gateway) cancelWaitingProfileParents(ctx context.Context, rec *SessionR
 	}
 	for steps := 0; ok && ref.ParentTaskID != "" && steps <= taskHistoryCap; steps++ {
 		parent, held := rec.TaskRefFor(ref.ParentTaskID)
-		if !held || parent.Tier == "" || parent.TerminalObserved || g.parentEnded(ctx, parent.ID) {
+		if !held || parent.Tier == "" || parent.TerminalObserved || g.parentEnded(ctx, parent) {
 			return
 		}
 		if !parent.Canceled && parent.CorrelationID != "" {
@@ -1180,7 +1202,7 @@ func (g *Gateway) cancelWaitingProfileParents(ctx context.Context, rec *SessionR
 				err = g.client.Publish(ctx, lib.TaskInSubject(parent.Addressee, parent.ID), env)
 			}
 			if err != nil {
-				g.log.Error("cancel of a waiting profile parent failed", "taskId", parent.ID, "child", ref.ID, "err", err)
+				g.log.Error("cancel of a waiting profile parent failed", lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "child", ref.ID, "err", err)
 				return
 			}
 			rec.MarkCanceled(parent.ID)

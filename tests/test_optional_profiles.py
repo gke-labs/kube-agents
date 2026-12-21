@@ -17,9 +17,27 @@ _HERE = pathlib.Path(__file__).resolve().parent
 _REPO_ROOT = _HERE.parent
 _CHART = _REPO_ROOT / "charts" / "kube-agents"
 _ENTRYPOINT = _REPO_ROOT / "deploy" / "shared" / "docker-entrypoint.sh"
+_PROJECT_PLANNER_PERSONA = (
+    _REPO_ROOT / "agents" / "project-planner" / "persona" / "persona.yaml"
+)
+_A2A_PAYLOAD_GO = _REPO_ROOT / "a2a" / "lib" / "payload.go"
+_DELEGATE_TARGET_DESCRIPTION_MAX_RE = re.compile(
+    r"^\s*DelegateTargetDescriptionMax\s*=\s*(\d+)\b",
+    re.MULTILINE,
+)
 
 sys.path.insert(0, str(_HERE))
 from _lift_shell import lift_constant, lift_function  # noqa: E402
+
+
+def _delegate_target_description_max() -> int:
+    text = _A2A_PAYLOAD_GO.read_text(encoding="utf-8")
+    match = _DELEGATE_TARGET_DESCRIPTION_MAX_RE.search(text)
+    if match is None:
+        raise AssertionError(
+            f"DelegateTargetDescriptionMax not found in {_A2A_PAYLOAD_GO}"
+        )
+    return int(match.group(1))
 
 
 class EntrypointOptionalProfilesTest(unittest.TestCase):
@@ -462,9 +480,9 @@ class HelmClusterProfileTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_parameters_are_the_personas(self):
-        # The design has the worker refuse a task when the CR's parameters and
-        # the persona's differ, so the chart's fixed list has to be the
-        # persona's own, in its order: nothing says the comparison ignores it.
+        # Nothing compares the CR's parameters with the persona's at run time,
+        # so this holds the chart's fixed list to the persona's own, in its
+        # order.
         persona = yaml.safe_load(_CLUSTER_PERSONA.read_text(encoding="utf-8"))
         want = [(p["name"], bool(p.get("required", False))) for p in persona["parameters"]]
         self.assertTrue(want, "the cluster persona declares no parameters")
@@ -533,6 +551,14 @@ class AgentProfileFieldGuardTest(unittest.TestCase):
             r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.helpers.enabled" "field" "scriptsOnly"\) \}\}\n\s*scriptsOnly: true',
         )
 
+    def test_the_helpers_profile_guards_scripts(self):
+        # An older CRD would prune spec.scripts and the profile would run no
+        # scripts, so its built-in script rows would be refused; the render fails there instead.
+        self.assertRegex(
+            self.template,
+            r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.helpers.enabled" "field" "scripts"\) \}\}\n\s*scripts:\n',
+        )
+
     def test_the_guard_reads_the_installed_agentprofile_crd(self):
         self.assertIn('lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "agentprofiles.kubeagents.x-k8s.io"', self.guard)
         self.assertIn("{{- if .storage -}}", self.guard)
@@ -586,9 +612,9 @@ class HelmFleetAuditProfileTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_its_parameters_are_the_personas(self):
-        # The design has the worker refuse a task whose CR parameters and
-        # persona parameters differ; no code does that yet, so this test holds
-        # the chart's list to the persona's own (dry_run alone) until it does.
+        # Nothing compares the CR's parameters with the persona's at run time,
+        # so this test holds the chart's list to the persona's own (dry_run
+        # alone).
         persona = yaml.safe_load(_FLEET_AUDIT_PERSONA.read_text(encoding="utf-8"))
         want = [(p["name"], bool(p.get("required", False))) for p in persona["parameters"]]
         self.assertEqual(want, [("dry_run", False)])
@@ -720,7 +746,7 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertEqual(found, [])
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
-    def test_enabled_renders_the_persona_mirrored_at_unattended_with_no_scripts(self):
+    def test_enabled_renders_the_persona_mirrored_at_unattended_with_its_scripts(self):
         proc = self._render(
             "--set", "profiles.helpers.enabled=true",
             "--set", "global.imageRegistry=us-docker.pkg.dev/my-proj/my-mirror",
@@ -731,9 +757,19 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertEqual(spec["harness"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/a2a-worker:v2026.12.04")
         # Unattended alone: a read tier would make it a chat session's delegate target.
         self.assertEqual(spec["allowedTiers"], ["unattended"])
-        # It ships with an empty allowlist, so a script run has nothing to run;
-        # each helper adds its entry with the schedule that runs it.
-        self.assertNotIn("scripts", spec)
+        # Its allowlist is each ported helper's entry, which a built-in
+        # schedule runs, at the path a2a/Dockerfile.worker copies it to
+        # (tests/test_worker_helper_scripts.py holds sa-role-watch's copy and
+        # the admission policy's pin).
+        self.assertEqual(spec["scripts"], [
+            {"name": "feedback-prompt", "path": "/opt/kube-agents/scripts/helpers/feedback_prompt_row.py", "timeoutSeconds": 300},
+            {"name": "memory-dream", "path": "/opt/kube-agents/scripts/helpers/memory_dream_row.py", "timeoutSeconds": 300},
+            {"name": "sa-role-watch", "path": "/opt/kube-agents/scripts/helpers/sa_role_watch.py", "timeoutSeconds": 600},
+        ])
+        dockerfile = (_REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
+        for script in spec["scripts"]:
+            self.assertIn(f"COPY --chmod=0755 agents/platform/scripts/{pathlib.PurePosixPath(script['path']).name} {pathlib.PurePosixPath(script['path']).parent}/", dockerfile)
+            self.assertLessEqual(script["timeoutSeconds"], spec["lifecycle"]["activeDeadlineSeconds"])
         # No target, and the persona's non-target parameters, all optional, in
         # its order: the gateway refuses a parameter the card doesn't declare.
         persona = yaml.safe_load(_HELPERS_PERSONA.read_text(encoding="utf-8"))
@@ -742,6 +778,16 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertFalse(names & {"project", "location", "cluster"}, "a helper task takes no target, and a lone project is half of one")
         self.assertNotIn("delegates", spec)
         self.assertNotIn("clusterRef", spec)
+
+    def test_the_worker_image_ships_the_curator_client_for_bus_scripts(self):
+        # A helpers script whose entry opts in to the bus (spec.scripts[].bus,
+        # #9951) runs the curator client from the worker's PATH: the tools
+        # image's a2a/cmd/curator, built in the worker's build stage, copied
+        # root-owned, and covered by the image's license notices.
+        dockerfile = (_REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
+        self.assertIn('go build -trimpath -ldflags="-w -s" -o /out/curator ./cmd/curator', dockerfile)
+        self.assertIn("COPY --from=build /out/curator /usr/local/bin/curator\n", dockerfile)
+        self.assertRegex(dockerfile, r"notices\.sh save \. /out/licenses [^\n]*\./cmd/curator")
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_enabled_sets_scripts_only_and_no_value_turns_it_off(self):
@@ -858,8 +904,8 @@ class HelmHelpersClusterProfileTest(unittest.TestCase):
         self.assertIs(spec["scriptsOnly"], True)
         # It ships with an empty allowlist.
         self.assertNotIn("scripts", spec)
-        # The cluster target, all required, in the persona's order: the worker
-        # refuses a profile whose parameters differ from its persona's.
+        # The cluster target, all required, in the persona's order: nothing at
+        # run time compares the profile's parameters with its persona's.
         persona = yaml.safe_load(_HELPERS_CLUSTER_PERSONA.read_text(encoding="utf-8"))
         self.assertEqual(spec["parameters"], [{"name": p["name"], "required": True} for p in persona["parameters"]])
         self.assertEqual([p["name"] for p in spec["parameters"]], ["project", "cluster", "location"])
@@ -919,8 +965,8 @@ class HelmHelpersClusterProfileReuseValuesTest(unittest.TestCase):
 
 
 class HelmProjectPlannerProfileTest(unittest.TestCase):
-    """The project planner's AgentProfile (#8279): read-only answers about the
-    install's own history, with repository reads and no cluster."""
+    """The project planner's AgentProfile (#8279): read-only repository and
+    reviewed decision/lesson history, with repository reads and no cluster."""
 
     def _render(self, *extra: str) -> subprocess.CompletedProcess:
         cmd = ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS, *extra]
@@ -980,6 +1026,29 @@ class HelmProjectPlannerProfileTest(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn('the name "project-planner" is reserved', proc.stderr)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_description_fits_delegate_target_cap_and_matches_persona(self):
+        persona = yaml.safe_load(_PROJECT_PLANNER_PERSONA.read_text(encoding="utf-8"))
+        values = yaml.safe_load((_CHART / "values.yaml").read_text(encoding="utf-8"))
+        rendered = self._profile(
+            self._render("--set", "profiles.projectPlanner.enabled=true").stdout
+        )["spec"]["description"]
+
+        persona_desc = " ".join(persona["description"].split())
+        values_desc = " ".join(values["profiles"]["projectPlanner"]["description"].split())
+        rendered_desc = " ".join(rendered.split())
+
+        max_bytes = _delegate_target_description_max()
+        self.assertEqual(values_desc, persona_desc)
+        self.assertEqual(rendered_desc, persona_desc)
+        self.assertLessEqual(
+            len(rendered_desc.encode("utf-8")),
+            max_bytes,
+            f"project-planner description exceeds {max_bytes} bytes: {rendered_desc!r}",
+        )
+        for required in ("managed repositories'", "alert history", "onboarding", "fleet-audit reports"):
+            self.assertIn(required, rendered_desc)
 
 
 class HelmProjectPlannerProfileReuseValuesTest(unittest.TestCase):

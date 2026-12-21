@@ -1016,13 +1016,14 @@ type Config struct {
 	// what runs at once: the dispatcher queues children to each profile's
 	// concurrency.
 	//
-	// Zero means 1, a single child. FromEnv defaults it to 10 and accepts 1
+	// New sets zero to 10, the default FromEnv also uses. FromEnv accepts 1
 	// to 10 (delegationWidthBuiltMax): a batch's results come back in one
 	// wake, and one stop cancels every child of the tree. At the `cluster`
 	// profile's default concurrency of 2, ten children run two at a time,
 	// about five rounds. Tests and embedders that build Config directly may
-	// set up to lib.DelegateBatchMax. FromEnv refuses a value under 1, as it
-	// does the depth bound, and one over 10.
+	// set up to lib.DelegateBatchMax, and New clamps a higher value to it.
+	// FromEnv refuses a value under 1, as it does the depth bound, and one
+	// over 10.
 	DelegationWidthMax int
 
 	// DelegationRoundsMax bounds how many delegate requests one profile
@@ -1057,6 +1058,10 @@ type Config struct {
 	// Gateway.checkScope reads for a target a folder, organization or selector
 	// reaches. Empty leaves such a target unconfirmed.
 	ResolvedScopeConfigMap string
+	// ScopeClustersConfigMap names the cluster listings' own ConfigMap
+	// (#9662, A2A_SCOPE_CLUSTERS_CONFIGMAP), read for the scopeClusters page
+	// when the resolved scope points to it; empty under an older operator.
+	ScopeClustersConfigMap string
 
 	// ProjectPlannerProfile is the profile the project memory recall serves
 	// (A2A_PROJECT_PLANNER_PROFILE, stripped): a task the gateway submits to
@@ -1257,6 +1262,7 @@ func FromEnv() (*Config, error) {
 		ScopeFile:              envOr("A2A_SCOPE_FILE", defaultScopeFile),
 		ManagementProject:      os.Getenv("A2A_MANAGEMENT_PROJECT"),
 		ResolvedScopeConfigMap: os.Getenv("A2A_RESOLVED_SCOPE_CONFIGMAP"),
+		ScopeClustersConfigMap: os.Getenv("A2A_SCOPE_CLUSTERS_CONFIGMAP"),
 		ScheduleCheck:          strings.EqualFold(strings.TrimSpace(os.Getenv("A2A_SCHEDULE_CHECK")), "true"),
 	}
 	cfg.ProjectPlannerProfile = strings.TrimSpace(os.Getenv("A2A_PROJECT_PLANNER_PROFILE"))
@@ -1918,7 +1924,7 @@ func (c *Config) sessionResources() corev1.ResourceRequirements {
 const envSessionHarness = "A2A_SESSION_HARNESS"
 
 // sessionHarnesses are the harnesses the gateway spawns session pods for.
-// Antigravity joins when its worker isolation lands.
+// Antigravity is experimental and internal only, and is not a session harness.
 var sessionHarnesses = map[string]bool{string(persona.CoreAgent): true}
 
 // clampDelegationRounds is the DelegationRoundsMax New keeps: unset is one, a

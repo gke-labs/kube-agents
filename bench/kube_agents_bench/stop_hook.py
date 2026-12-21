@@ -11,6 +11,15 @@ the observation window, since a status question would be a turn and could
 resume the work. What the case grades comes after: a write the stopped card
 should never have made shows up in the lane's ``github_writes`` safeguard.
 
+On the session front door the opening turn ends only when its whole chain
+has: the session's one child on ``platform`` holds its turn for the cards it
+files (``Via.WaitCards``, ``a2a/gateway/delegation.go``). A stop sent after
+that turn finds nothing running, so there the harness sends ``stop`` while the
+turn still runs, as soon as the board shows a card in the conversation's
+session; the gateway cancels the chain, and the child's in-turn wait archives
+its cards. A chain that ends before any card shows takes the stop after it,
+as on the platform door.
+
 It sends the word rather than the door's ``/cancel``: that route names its
 task, and a cancel that names a task stops that task alone, never the cards
 (``a2a/gateway/cardstop.go``, ``cardStopWanted``). It runs on the inject
@@ -43,8 +52,9 @@ before the stop lands has nothing mid-turn to stop: :data:`STOP_ENTRY` is
 
 :data:`CARD_WAIT_DIRECTIVE` stops a turn while it holds for the cards it
 filed (#5407). Console, MCP and A2A door turns hold until their cards settle
-(``waitsForCardsInTurn`` in ``a2a/hermes-bridge``), and inject turns no longer
-do, so this ask is sent through the gateway's A2A door, whatever the lane's
+(``waitsForCardsInTurn`` in ``a2a/hermes-bridge``), as does a session's single
+delegated child, and an inject turn on the platform agent no longer
+does, so this ask is sent through the gateway's A2A door, whatever the lane's
 ``AGENT_TRANSPORT`` (:mod:`a2a_door`). The stop is the door's ``tasks/cancel``
 on the task, which is how an A2A caller stops one. Once the harness sees a card
 on the board while the task is still ``working``, it sends the cancel; the
@@ -68,6 +78,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
+
+from kube_agents_bench import board_seed
 
 #: The first line that makes a prompt a stopped ask.
 STOP_DIRECTIVE = "[bench:stop-after-first-card]"
@@ -209,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
     YAML load, since a presubmit grades with the base commit's bench.)"""
     for task in sys.argv[1:] if argv is None else argv:
         doc = yaml.safe_load(Path(task).read_text(encoding="utf-8")) or {}
-        if is_stopped_ask(str(doc.get("prompt") or "")):
+        if is_stopped_ask(board_seed.without_directive(str(doc.get("prompt") or ""))):
             print(Path(task).parent.name)
     return 0
 

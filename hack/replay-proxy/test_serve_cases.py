@@ -63,11 +63,12 @@ class ServeCasesTest(ProxyTestCase):
         _, port, out = self.start_proxy(mode="replay", allow_serve=True, job_build="99", serve_cases=serve_cases)
         return port, out
 
-    def send(self, port, out, tag=None):
-        """One replayed request; (served, its line, model calls it made)."""
+    def send(self, port, out, tag=None, body=None):
+        """One replayed request (by default one the recording serves); (served, its line, model calls it made)."""
         calls = len(FakeLiteLLM.calls)
         done = len(out.getvalue().splitlines())
-        status, headers, _ = self.request("POST", COMPLETIONS, chat("t_22222222", stream=False), port=port,
+        body = body if body is not None else chat("t_22222222", stream=False)
+        status, headers, _ = self.request("POST", COMPLETIONS, body, port=port,
                                           headers={EVAL_RUN: tag} if tag is not None else None)
         self.assertEqual(status, 200)
         line = self.lines(done + 1, out)[done]
@@ -86,6 +87,26 @@ class ServeCasesTest(ProxyTestCase):
                 served, line, calls = self.send(port, out, tag)
                 self.assertEqual((served, line["served"], calls), (False, False, 1))
                 self.assertEqual(line["miss"], {"role": "case_not_served"})
+
+    def test_a_case_is_served_only_on_an_exact_case_sensitive_match_of_its_case_segment(self):
+        port, out = self.replay(("case-a",))
+        for tag in (
+            "night-1/case-a-long/1",  # a listed id is not a prefix
+            "night-1/Case-A/1",  # nor case-insensitive
+            "case-a/case-b/1",  # only the case segment counts, not a run segment named like a listed case
+        ):
+            with self.subTest(tag=tag):
+                served, line, calls = self.send(port, out, tag)
+                self.assertEqual((served, line["served"], calls), (False, False, 1))
+                self.assertEqual(line["miss"], {"role": "case_not_served"})
+
+    def test_a_listed_cases_real_miss_keeps_the_usual_miss_block(self):
+        port, out = self.replay(("case-a",))
+        unrecorded = chat("t_22222222", stream=False, extra_messages=[{"role": "user", "content": "never recorded"}])
+        served, line, calls = self.send(port, out, "night-1/case-a/1", body=unrecorded)
+        self.assertEqual((served, line["served"], calls), (False, False, 1))
+        self.assertNotEqual(line["miss"]["role"], "case_not_served")
+        self.assertIn("matched_messages", line["miss"])
 
     def test_an_empty_list_serves_every_request_as_before(self):
         port, out = self.replay(())
@@ -131,6 +152,19 @@ class ServeCasesLookupTest(SlotCacheCase):
         for tag in ("night-1/case-b/1", None):
             with self.subTest(tag=tag):
                 self.assertEqual(proxy.lookup(body, time.time(), eval_run=tag), (None, None))
+
+    def test_an_unlisted_request_still_notes_when_its_messages_and_prefixes_were_first_seen(self):
+        # A later listed request's answer-slot check normalizes its prefixes as
+        # of when they first arrived, whichever case sent them first.
+        body = {"model": "m", "messages": [{"role": "user", "content": "work kanban task t_bbbbbbbb"},
+                                           {"role": "user", "content": "and then"}]}
+        proxy = self.listing(("case-a",))
+        first = time.time()
+        self.assertEqual(proxy.lookup(body, first, eval_run="night-1/case-b/1"), (None, None))
+        later = first + 3600
+        digests, message_seen = proxy.diagnosis.first_seen_with_digests(body["messages"], later)
+        self.assertEqual(message_seen, [first, first])
+        self.assertEqual(proxy.prefix_first_seen(body, digests, later), [first, first, first])
 
     def test_an_answer_slot_serves_only_a_listed_case(self):
         def body(arguments, ticket):

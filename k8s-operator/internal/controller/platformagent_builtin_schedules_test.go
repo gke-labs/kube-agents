@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -64,7 +66,10 @@ func newBuiltinRig(t *testing.T, agent *agentv1alpha1.PlatformAgent, rows []buil
 			base = append(base, &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace}})
 		}
 	}
-	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(append(base, objs...)...).Build()
+	// The status subresource: the pass stores the operator's record of the unattended writes
+	// list with a status update (unattendedWritesOfThisPass).
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(append(base, objs...)...).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).Build()
 	rec := record.NewFakeRecorder(16)
 	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), Recorder: rec,
 		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return rows }}
@@ -820,7 +825,7 @@ func TestABuiltinWhoseProfileIsNotInstalledIsNotRendered(t *testing.T) {
 // The shipped table holds the fleet-audit canaries: each a shadow run on the fleet-audit
 // profile, local delivery and dry_run=true forced, at its Hermes job's time
 // (agents/platform/cron/jobs.json).
-func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
+func TestTheShippedTableIsTheCanaries(t *testing.T) {
 	want := map[string]string{
 		"compliance-audit-canary":        "20 6 * * *",
 		"fleet-consistency-drift-canary": "20 8 * * 1",
@@ -829,10 +834,18 @@ func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
 		"obtainability-audit-canary":     "50 6 * * *",
 	}
 	rows := builtinSchedules(builtinTestAgent())
-	if len(rows) != len(want) {
-		t.Fatalf("shipped rows %d, want %d", len(rows), len(want))
+	// The fleet-audit canaries, and the helpers profile's canaries: feedback-prompt
+	// and memory-dream (TestFeedbackPromptCanaryRow and TestMemoryDreamCanaryRow
+	// hold their shapes).
+	helpers := []string{feedbackPromptCanaryName, memoryDreamCanaryName}
+	if len(rows) != len(want)+len(helpers) || !slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == feedbackPromptCanaryName }) ||
+		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == memoryDreamCanaryName }) {
+		t.Fatalf("shipped rows %v, want %d fleet-audit canaries and %v", builtinScheduleNames(rows), len(want), helpers)
 	}
 	for _, row := range rows {
+		if slices.Contains(helpers, row.Name) {
+			continue
+		}
 		schedule, ok := want[row.Name]
 		if !ok || !row.Canary || row.RunNowOnly || !row.StoredReport {
 			t.Errorf("row %+v, want one of the fleet-audit canaries, storing its report, not run-now-only", row)
@@ -915,10 +928,121 @@ func TestTheRetrospectiveCanaryPromptNamesTheSlicesNextStepLine(t *testing.T) {
 // The drift canary's prompt names the two collector modes the split runs on, and a collector
 // path the worker image carries.
 func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {
-	for _, part := range []string{"--cluster-record", "--vote-records", "=<that child's file>", "FLEET_DRIFT_RECORD", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/fleet_drift.py"} {
+	for _, part := range []string{"--cluster-record", "--vote-records", "=<that child's saved path>", "Saved verbatim to", "Never copy a child's quoted text", "FLEET_DRIFT_RECORD", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/fleet_drift.py"} {
 		if !strings.Contains(fleetDriftCanaryPrompt, part) {
 			t.Errorf("the drift canary's prompt doesn't name %q", part)
 		}
+	}
+	// A cluster with no saved file is named with an empty one, so the vote reports it rather
+	// than the parent dropping it, and the vote runs once over what the children returned.
+	for _, part := range []string{"each child's report has a line `Saved verbatim to <path>`", "name an empty file for it", "Run that vote once", "never edit a record file or run the vote again"} {
+		if !strings.Contains(fleetDriftCanaryPrompt, part) {
+			t.Errorf("the drift canary's prompt doesn't say %q", part)
+		}
+	}
+	// The parent never writes a child's result into a file itself (#8365 saves it).
+	if strings.Contains(fleetDriftCanaryPrompt, "write each child's result text") {
+		t.Error("the drift canary's prompt still tells the parent to write each child's result into a file")
+	}
+	assertTheRecordRoute(t, "drift", fleetDriftCanaryPrompt, "fleet-consistency-drift", "--manifest-file <that manifest>", "--manifest-file <that manifest>")
+}
+
+// The parent builds its document on the record route (#9572): one assemble from the source
+// its prompt names, a fill per finding, and finish --assembled, on one absolute findings path,
+// after the vote or merge that writes the manifest, and never by composing the document itself.
+func assertTheRecordRoute(t *testing.T, label, prompt, audit, source, finishFlag string) {
+	t.Helper()
+	path := "/tmp/findings-" + audit + ".json"
+	for _, part := range []string{
+		path,
+		"`assemble --audit " + audit + " --out <that path> " + source + "` once",
+		"`--listing-unavailable <project id>` for each project the delegate tool names among the projects whose clusters are listed elsewhere",
+		"`fill --audit " + audit + " --findings-file <that path> --finding <id>",
+		"once for each finding it lists",
+		"`finish --audit " + audit + " --findings-file <that path> --assembled " + finishFlag + " --store-only`",
+		"Never write the document by hand",
+	} {
+		if !strings.Contains(prompt, part) {
+			t.Errorf("the %s canary's prompt doesn't say %q", label, part)
+		}
+	}
+	for _, stale := range []string{"Compose the findings document", "findings.json"} {
+		if strings.Contains(prompt, stale) {
+			t.Errorf("the %s canary's prompt still says %q", label, stale)
+		}
+	}
+	if a, f := strings.Index(prompt, "`assemble "), strings.Index(prompt, "`finish "); a < 0 || f < a {
+		t.Errorf("the %s canary's prompt doesn't put assemble before finish", label)
+	}
+}
+
+// The retrospective assembles from the merge's manifest, after the merge.
+func TestTheRetrospectiveCanaryAssemblesFromTheMergesManifest(t *testing.T) {
+	assertTheRecordRoute(t, "retrospective", upgradeRetroCanaryPrompt, "upgrade-retrospective", "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>")
+	if m, a := strings.Index(upgradeRetroCanaryPrompt, "--merge-reviews"), strings.Index(upgradeRetroCanaryPrompt, "`assemble "); m < 0 || a < m {
+		t.Error("the retrospective canary's prompt doesn't put assemble after the merge")
+	}
+}
+
+// The collector canaries' children collect their own cluster and return a sealed record built
+// from the collector's manifest, so neither prompt carries the check roster; the parent merges
+// the records by saved path, each bound to its delegated cluster, and finishes with the waiver,
+// since it holds no collector manifest of its own.
+// The seal a cluster child runs, placeholders filled, qualifies under the shipped verbatim
+// allowlist (agents/platform/skills/fleet-audit/scripts/verbatim-results.json) as the worker
+// matches it: python3, the entry's script, its flag, and its args pattern anchored whole.
+// Changing the prompt or the allowlist without the other takes the record off the verbatim
+// route, and this test reads the allowlist itself, so it fails either way.
+func TestTheChildsSealCommandIsTheOneTheWorkerReturnsVerbatim(t *testing.T) {
+	const rel = "../../../agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
+	raw, err := os.ReadFile(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allow struct {
+		Commands []struct {
+			Script, Flag, Prefix, Args string
+		} `json:"commands"`
+	}
+	if err := json.Unmarshal(raw, &allow); err != nil {
+		t.Fatalf("the shipped allowlist doesn't decode: %v", err)
+	}
+	var entries int
+	for _, c := range allow.Commands {
+		if !strings.HasSuffix(c.Script, "/audit_report.py") {
+			continue
+		}
+		entries++
+		args := regexp.MustCompile(`^(?:` + c.Args + `)$`)
+		for _, audit := range []string{"compliance-audit", "ai-security-audit"} {
+			filled := strings.NewReplacer("<project>", "p1", "<location>", "us-central1", "<cluster>", "c1").Replace(collectorChildSealCommand(audit))
+			fields := strings.Fields(filled)
+			if len(fields) < 3 || fields[0] != "python3" || fields[1] != c.Script || !slices.Contains(fields[2:], c.Flag) || !args.MatchString(strings.Join(fields[2:], " ")) {
+				t.Errorf("%s: the child's seal command %q doesn't qualify under the allowlist's entry for %s (flag %s, args %s)", audit, filled, c.Script, c.Flag, c.Args)
+			}
+		}
+	}
+	if entries != 1 {
+		t.Fatalf("the shipped allowlist has %d entries for audit_report.py, want 1", entries)
+	}
+}
+
+func TestTheCollectorCanariesRunTheRecordRoute(t *testing.T) {
+	for audit, prompt := range map[string]string{"compliance-audit": complianceAuditCanaryPrompt, "ai-security-audit": aiSecurityAuditCanaryPrompt} {
+		for _, part := range []string{
+			"/opt/kube-agents/scripts/fleet-audit/collect.py " + audit + " --project <project> --cluster <location>/<cluster> --scope-projects <project> --out /tmp/fleet-audit-manifest.json`",
+			"then, as its own command, exactly `python3 /opt/kube-agents/scripts/fleet-audit/audit_report.py record --audit " + audit + " --file /tmp/fleet-audit-record.json --from-manifest /tmp/fleet-audit-manifest.json --cluster <project>/<location>/<cluster> --seal`",
+			"the worker returns the record that command prints, so never copy it into your reply",
+			"each child's report has a line `Saved verbatim to <path>`",
+			"Never copy a child's quoted text",
+			"gets its pair with nothing after the `=`",
+			"never edit a saved file or run `assemble` again",
+		} {
+			if !strings.Contains(prompt, part) {
+				t.Errorf("the %s canary's prompt doesn't say %q", audit, part)
+			}
+		}
+		assertTheRecordRoute(t, audit, prompt, audit, "--record-file <project>/<location>/<cluster>=<that child's saved path> ...", collectorRecordWaiver)
 	}
 }
 
@@ -1107,33 +1231,71 @@ func TestAStoredReportRowIsNotRewrittenOncePut(t *testing.T) {
 	}
 }
 
-// With the shipped table and no fleet-audit profile (it's off by default), no built-in renders.
-func TestNoShippedBuiltinRendersWithoutTheFleetAuditProfile(t *testing.T) {
+// With the shipped table and none of its profiles (each is off by default), no built-in renders,
+// and a row renders once its own profile is installed and not before.
+func TestNoShippedBuiltinRendersWithoutItsProfile(t *testing.T) {
 	agent := builtinTestAgent()
 	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).Build()
 	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules}
-	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
-		t.Fatal(err)
-	}
-	var list agentv1alpha1.AgentScheduleList
-	if err := c.List(context.Background(), &list, client.InNamespace(agent.Namespace)); err != nil {
-		t.Fatal(err)
-	}
-	if len(list.Items) != 0 {
-		t.Fatalf("with no fleet-audit profile, schedules %v were rendered", list.Items)
-	}
-	// The control: with the profile installed, every shipped row renders.
-	profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit", Namespace: agent.Namespace}}
-	if err := c.Create(context.Background(), profile); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range builtinScheduleNames(builtinSchedules(agent)) {
-		var sched agentv1alpha1.AgentSchedule
-		if err := c.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: name}, &sched); err != nil {
-			t.Errorf("with the fleet-audit profile installed, %s wasn't rendered: %v", name, err)
+	rendered := func() map[string]bool {
+		t.Helper()
+		if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+			t.Fatal(err)
 		}
+		var list agentv1alpha1.AgentScheduleList
+		if err := c.List(context.Background(), &list, client.InNamespace(agent.Namespace)); err != nil {
+			t.Fatal(err)
+		}
+		names := map[string]bool{}
+		for _, s := range list.Items {
+			names[s.Name] = true
+		}
+		return names
+	}
+	if got := rendered(); len(got) != 0 {
+		t.Fatalf("with no profiles, schedules %v were rendered", got)
+	}
+	var profiles []string
+	for _, row := range builtinSchedules(agent) {
+		if !slices.Contains(profiles, row.Spec.ProfileRef.Name) {
+			profiles = append(profiles, row.Spec.ProfileRef.Name)
+		}
+	}
+	if len(profiles) < 2 {
+		t.Fatalf("the shipped table runs on profiles %v; this test means to install them one at a time", profiles)
+	}
+	installed := map[string]bool{}
+	for _, name := range profiles {
+		profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace}}
+		if err := c.Create(context.Background(), profile); err != nil {
+			t.Fatal(err)
+		}
+		installed[name] = true
+		got := rendered()
+		for _, row := range builtinSchedules(agent) {
+			if want := installed[row.Spec.ProfileRef.Name]; got[row.Name] != want {
+				t.Errorf("with profiles %v installed, %s (on %s) rendered: %v, want %v", installed, row.Name, row.Spec.ProfileRef.Name, got[row.Name], want)
+			}
+		}
+	}
+}
+
+// Every fleet-audit canary says what each cluster task's text is, so the fleet-audit persona,
+// which adds the item route's record steps only to a request that doesn't
+// (TestTheFleetAuditPersonaGivesChildrenTheRecordStepsOnlyWhenTheRequestDoesNot in
+// a2a/lib/persona/coreagent), sends a canary's child one route, never two.
+func TestEveryFleetAuditCanaryGivesEachClusterTasksText(t *testing.T) {
+	seen := 0
+	for _, row := range builtinSchedules(builtinTestAgent()) {
+		if row.Spec.ProfileRef.Name != fleetAuditProfileName {
+			continue
+		}
+		seen++
+		if !strings.Contains(row.Spec.Prompt, "cluster task's text: ") {
+			t.Errorf("%s's prompt doesn't say what each cluster task's text is, so the persona would add its own record steps", row.Name)
+		}
+	}
+	if seen == 0 {
+		t.Fatal("no built-in schedule runs on the fleet-audit profile")
 	}
 }

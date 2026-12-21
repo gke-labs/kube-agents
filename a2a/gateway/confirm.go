@@ -329,7 +329,7 @@ func (g *Gateway) Propose(ctx context.Context, kind ProposalKind, requester Task
 	if replaced != nil && replaced.MessageID != "" {
 		g.editLine(conversation, replaced.MessageID, proposalReplacedLine, "")
 	}
-	g.log.Info("proposal recorded", "kind", kind, "proposal", id, "conversation", conversation, "task", taskID, "hash", p.Hash)
+	g.log.Info("proposal recorded", "kind", kind, "proposal", id, "conversation", conversation, lib.LogKeyTask, taskID, "hash", p.Hash)
 	return p.Hash, nil
 }
 
@@ -467,12 +467,12 @@ func (g *Gateway) answerProposal(ctx context.Context, conversation string, press
 		// typed copy of its reply, or a button on another message whose
 		// reply looks like it (one a model could have drawn), is refused.
 		g.tellAboutProposal(conversation, msg, presser, p, proposalPressTheCardNotice)
-		g.log.Info("proposal answer refused: not a press on its card", "proposal", id, "conversation", conversation)
+		g.log.Info("proposal answer refused: not a press on its card", "proposal", id, "conversation", conversation, taskAttr(p.TaskID))
 		return
 	}
 	if presser != p.Requester {
 		g.tellPresserOnly(conversation, msg, proposalNotYoursNotice)
-		g.log.Info("proposal answer refused: not the requester", "proposal", id, "conversation", conversation)
+		g.log.Info("proposal answer refused: not the requester", "proposal", id, "conversation", conversation, taskAttr(p.TaskID))
 		return
 	}
 	if !g.proposalNow().Before(p.Expires) {
@@ -501,12 +501,12 @@ func (g *Gateway) answerProposal(ctx context.Context, conversation string, press
 	}
 	if !confirm {
 		g.settleProposal(conversation, p, proposalCancelledLine)
-		g.log.Info("proposal cancelled", "proposal", id, "conversation", conversation)
+		g.log.Info("proposal cancelled", "proposal", id, "conversation", conversation, taskAttr(p.TaskID))
 		return
 	}
 	sum := sha256.Sum256(p.Canonical)
 	if hex.EncodeToString(sum[:]) != p.Hash {
-		g.log.Error("proposal refused: stored change does not match its hash", "proposal", id, "conversation", conversation)
+		g.log.Error("proposal refused: stored change does not match its hash", "proposal", id, "conversation", conversation, taskAttr(p.TaskID))
 		g.settleProposal(conversation, p, proposalFailedLine)
 		return
 	}
@@ -520,7 +520,7 @@ func (g *Gateway) answerProposal(ctx context.Context, conversation string, press
 		}
 	}
 	g.settleProposal(conversation, p, line)
-	g.log.Info("proposal confirmed", "proposal", id, "conversation", conversation, "applied", out.Done, "hash", p.Hash)
+	g.log.Info("proposal confirmed", "proposal", id, "conversation", conversation, taskAttr(p.TaskID), "applied", out.Done, "hash", p.Hash)
 }
 
 // settleProposal edits the card to its outcome line. A text card's answer
@@ -547,7 +547,7 @@ func (g *Gateway) putProposal(ctx context.Context, kv jetstream.KeyValue, key st
 		if isRevisionConflict(err) {
 			return false, nil
 		}
-		g.log.Warn("proposal write failed", "proposal", p.ID, "err", err)
+		g.log.Warn("proposal write failed", "proposal", p.ID, taskAttr(p.TaskID), "err", err)
 		return false, err
 	}
 	return true, nil
@@ -621,7 +621,7 @@ func (g *Gateway) voidProposals(ctx context.Context, conversation string, by *Ta
 		next.State = proposalVoided
 		won, err := g.putProposal(ctx, kv, key, next, rev)
 		if err != nil {
-			g.log.Warn("proposal void: write failed", "proposal", p.ID, "conversation", conversation, "err", err)
+			g.log.Warn("proposal void: write failed", "proposal", p.ID, "conversation", conversation, taskAttr(p.TaskID), "err", err)
 		}
 		if won && p.MessageID != "" {
 			g.editLine(conversation, p.MessageID, proposalVoidedLine, "")

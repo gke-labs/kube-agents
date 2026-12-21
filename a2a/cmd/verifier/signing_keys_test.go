@@ -56,7 +56,8 @@ func TestRunResolvesAnEntryTheListedKeySigned(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		listed bool
-	}{{"the signing key listed", true}, {"another key listed", false}} {
+		both   bool
+	}{{"the signing key listed", true, false}, {"another key listed", false, false}, {"both listed, as while a rotation overlaps them", true, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
@@ -84,6 +85,9 @@ func TestRunResolvesAnEntryTheListedKeySigned(t *testing.T) {
 			listed := other
 			if tc.listed {
 				listed = signer
+			}
+			if tc.both {
+				listed = other + "," + signer
 			}
 			const delegate = "chat-aaaa11"
 			ref, err := capability.NewMinter(js).WithSigner(capability.SeedFileSigner(seedPath)).Mint(ctx, "signed-task",

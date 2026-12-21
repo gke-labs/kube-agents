@@ -333,7 +333,7 @@ const (
 	// a2aConsoleReadSubjects is the gateway's console read route (#9208):
 	// asks the web console publishes and the gateway answers on
 	// a2aConsoleReplySubjects, the reply namespace the ask names.
-	a2aConsoleReadSubjects = "a2a.console.read.>"
+	a2aConsoleReadSubjects  = "a2a.console.read.>"
 	a2aConsoleReplySubjects = "a2a.console.reply.>"
 	// a2aConsoleSubjects covers both: an ask carries a person's login
 	// token, and an answer that person's conversations, so no principal
@@ -637,7 +637,7 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 	// The broker's session-credential revocation process
 	// (credential_proxy_session_revocations.go), unless the broker's
 	// ServiceAccount is another principal's.
-	if id, ok := sessionRevocationsIdentityFor(agent, ns); ok {
+	if id, ok := brokerBusIdentityFor(agent, ns); ok {
 		ids = append(ids, id)
 	}
 	// The operator, when the manager was deployed knowing its own
@@ -725,6 +725,14 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// An event trigger's finished runs (a2a/gateway/event_reports.go),
 		// the bucket's data plane; its JetStream grants are a2aGatewayJetStreamGrants'.
 		"$KV.EVENT_REPORTS.>",
+		// A schedule's and an event trigger's finished runs' steps, kept as
+		// long as their reports, the buckets' data plane; their JetStream
+		// grants are a2aGatewayJetStreamGrants'.
+		"$KV.SCHEDULED_RUN_STEPS.>",
+		"$KV.EVENT_RUN_STEPS.>",
+		// Per-user and shared conversational memory notes (a2a/usermemory),
+		// the bucket's data plane; its JetStream grants are a2aGatewayJetStreamGrants'.
+		"$KV.user-memory.>",
 		// The console adapter's notices (spec-chatops-gateway.md, "The
 		// console adapter"): core NATS, one subject per conversation.
 		"chat.console.*.out",
@@ -769,7 +777,7 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		a2aIncidentSubject,
 		// A session turn's end (a2a/gateway/session_credential.go,
 		// publishSessionTurnEnd): core NATS, outside a2a.*, read by the
-		// broker's revocation process alone (sessionRevocationsIdentity).
+		// broker's revocation process alone (brokerBusIdentity).
 		// The gateway is its one writer, which is what makes an end on it
 		// the gateway's.
 		a2aSessionTurnEndSubject,
@@ -780,7 +788,7 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		a2aSessionTurnCredentialReplyWildcard,
 		// The answer to the broker's schedule tool ask (cron epic #4685,
 		// piece 4): the gateway is the one writer, and the broker identity
-		// the one reader (sessionRevocationsIdentity).
+		// the one reader (brokerBusIdentity).
 		a2aScheduleReplyWildcard,
 	}
 	publish = append(publish, a2aGatewayJetStreamGrants()...)
@@ -831,7 +839,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			"which the console's report channels list; INFO and DIRECT.GET on\n" +
 			"KV_SCHEDULE_THREADS, a schedule's thread for the day, on\n" +
 			"KV_NOTIFY_THREADS, the threads its keyed notify posts opened, and on\n" +
-			"KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm.\n" +
+			"KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm,\n" +
+			"on KV_SCHEDULED_RUN_STEPS and KV_EVENT_RUN_STEPS, unattended\n" +
+			"runs' steps, and on KV_user-memory, per-user and shared\n" +
+			"conversational memory notes.\n" +
 			"So no STREAM.DELETE, PURGE,\n" +
 			"UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here\n" +
 			"used to destroy every task's history and the five consumers on it -\n" +
@@ -896,7 +907,7 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			a2aSessionTurnCredentialAskWildcard,
 			// The broker's schedule tool asks (cron epic #4685, piece 4),
 			// one subject per calling pod. The broker identity is the one
-			// writer (sessionRevocationsIdentity).
+			// writer (brokerBusIdentity).
 			a2aScheduleAskWildcard,
 			"_INBOX.gateway.>",
 		},
@@ -965,7 +976,7 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 		// principal create a
 		// consumer that delivers TASKS into its own inbox, and delete any
 		// stream on the bus. It provisions - it creates the six streams
-		// and eleven buckets, idempotently, with an info-then-add - so it
+		// and twelve buckets, idempotently, with an info-then-add - so it
 		// needs CREATE and INFO on exactly those and nothing else. A KV
 		// bucket is a stream named KV_<bucket>, which is why those appear
 		// in stream form.
@@ -1009,6 +1020,9 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
 			"$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
 			"$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
+			"$JS.API.STREAM.CREATE.KV_SCHEDULED_RUN_STEPS",
+			"$JS.API.STREAM.CREATE.KV_EVENT_RUN_STEPS",
+			"$JS.API.STREAM.CREATE.KV_user-memory",
 			"$JS.API.STREAM.INFO.TASKS",
 			"$JS.API.STREAM.INFO.DIRECTORY",
 			"$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -1026,6 +1040,9 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
 			"$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
 			"$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+			"$JS.API.STREAM.INFO.KV_SCHEDULED_RUN_STEPS",
+			"$JS.API.STREAM.INFO.KV_EVENT_RUN_STEPS",
+			"$JS.API.STREAM.INFO.KV_user-memory",
 			// The two TASKS durables it makes (#4173), as natscli's consumer
 			// add asks for them, 0.1.5 and 0.5.1 alike: INFO, then CREATE with
 			// the filter token for one filter and without it for two. CREATE is
@@ -1321,13 +1338,14 @@ func curatorIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 // again under a better name. A static password is what keeps them two
 // principals.
 //
-// Not an absolute about tokens -- an absolute about THIS callout. It keys its
-// map on the ServiceAccount alone (a2a/authcallout/service.go) and derives
-// Narrowing from the pod, so neither field distinguishes two containers that
-// share one. A map keyed on (ServiceAccount, audience) would, since a container
-// cannot read a volume projected into its neighbour; that is the shape to reach
-// for if the bridge ever needs a token before it leaves the pod, and it is
-// unbuilt because the bridge is the only workload that would use it.
+// Not an absolute about tokens -- an absolute about the bus audience. The
+// callout derives Narrowing from the pod, and a token for A2ABusTokenAudience
+// is the pod's, so neither distinguishes two containers that share one. The
+// callout's map is keyed on (ServiceAccount, audience), and an extra audience
+// mounted into one container alone would, since the token then resolves to an
+// entry of its own and no neighbour mounts its volume; that is the shape to reach for if the
+// bridge ever needs a token before it leaves the pod. Nothing renders one for
+// the bridge.
 //
 // Narrower than `worker` on the axis a subject grant can narrow, and NOT on the
 // other one. Publishing task events is scoped to the one addressee the bridge

@@ -37,7 +37,8 @@ const ScheduledReportsBucket = "SCHEDULED_REPORTS"
 // posts into for one UTC day, keyed <jobKey>.<YYYY-MM-DD> in the home channel
 // and, in a schedule's destination, the same with a digest of the platform
 // and channel after it
-// (docs/designs/scheduling-on-profiles.md section 4, item 3). Provisioned by
+// (docs/designs/scheduling-on-profiles.md section 4, item 3), and the thread
+// of an alert route's run, keyed <jobKey> alone (item 6). Provisioned by
 // the deployment with a 48-hour max age, so a day's entry outlives its day
 // and then goes; kept in the bucket rather than in memory so a gateway
 // failover keeps posting into the same thread. The gateway's user is the
@@ -63,9 +64,39 @@ const ScheduleProposalsBucket = "SCHEDULE_PROPOSALS"
 // <jobKey>.<taskID> like ScheduledReportsBucket and holding the same record
 // (a2a/gateway/event_reports.go). It is its own bucket so a burst of event
 // runs can fill it without refusing a schedule's record: both are
-// discard=new. Provisioned by the deployment with a 14-day max age; the
+// discard=new. The delivery record of an alert route's chat delivery is kept
+// here too, for the same reason, and the delivery updates it in place.
+// Provisioned by the deployment with a 14-day max age; the
 // gateway's user is the only reader and writer.
 const EventReportsBucket = "EVENT_REPORTS"
+
+// ScheduledRunStepsBucket is the KV bucket holding one record per finished
+// run of a schedule trigger: the run's steps (progress and tool titles, never
+// thinking) and its result, keyed <jobKey>.<taskID> like
+// ScheduledReportsBucket, so the console can show a run after TASKS has aged
+// its events out. Its own bucket so the steps never eat the reports' byte
+// budget, and an older gateway that re-puts a report it read back never drops
+// them. Provisioned by the deployment with ScheduledReportsBucket's 90-day
+// max age; the gateway's user is the only reader and writer.
+const ScheduledRunStepsBucket = "SCHEDULED_RUN_STEPS"
+
+// EventRunStepsBucket is ScheduledRunStepsBucket for an event trigger's
+// finished runs, keyed like EventReportsBucket and provisioned with its
+// 14-day max age, so a burst of event runs fills it and never refuses a
+// schedule's steps. The gateway's user is the only reader and writer.
+const EventRunStepsBucket = "EVENT_RUN_STEPS"
+
+// UserMemoryBucket is the KV bucket holding per-user and shared conversational
+// memory notes for the gateway's file-mode memory store (a2a/usermemory).
+// Provisioned by the deployment with no max age (memory persists until a user
+// forgets it), a 64KiB value cap and a 64MiB bucket cap. The gateway's user is
+// the only reader and writer; session pods and profile workers hold no grant on
+// it.
+const (
+	UserMemoryBucket         = "user-memory"
+	UserMemoryMaxBucketBytes = 64 * 1024 * 1024
+	UserMemoryMaxValueBytes  = 64 * 1024
+)
 
 // KV returns a handle to the named KV bucket on the client's current
 // connection. Handles bind to that connection and do not survive a terminal
