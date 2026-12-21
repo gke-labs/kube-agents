@@ -234,17 +234,26 @@ The request is the inject body with `session_id` beside it, and `X-Watcher-Featu
 `submit-triage`. The bearer is the same `SESSION_KV_API_KEY`, so the route gives a caller nothing
 the inject did not. It serves `k8s-event` and `gitops-drift` and answers `400` for every other kind,
 and for a payload field its replay fingerprint reads (`TRIAGE_GATE_TEXT_FIELDS`) that is not a string.
+A `session_id` here, and in the inject route's path, must be letters, digits, `.`, `_` or `-`,
+start with a letter or digit (`INJECT_SESSION_ID_RE`), and be at most 200 characters
+(`TRIAGE_GATE_SESSION_ID_MAX_CHARS`); any other id
+is answered `400`.
 
 It runs the inject path's gates in the same order and writes the same ledger row. Then it posts the
 alert of an admitted event, and starts no triage. A `200` is a decision: `decision` (`allow`,
 `folded`, `filtered` or `suppressed`), `reason`, `duplicate_of`, `pull_request`, `ledger_row_id`
-and `session_id`. An `allow` adds `alert`, with its `status`, `gateway_held` and `thread_id`. The
+and `session_id`. An `allow` adds `alert`, with its `status`, `gateway_held` and `thread_id`, and on a
+gateway-held `posted` alert on Slack or Google Chat its `platform` and `chat_id`. The
 answer carries nothing the task is built from: no prompt, profile, parameters or key.
 
 The alert's `status`:
 
 - `posted`: the alert reached a thread. `gateway_held` is true when the gateway's chat route posted
-  it and recorded the thread, so the watcher may deliver the result there.
+  it. On Slack and Google Chat the gateway also records the thread, so the watcher may deliver the
+  result there. The alert then also carries `platform` and `chat_id`, the chat the gateway named
+  for that thread and keeps on its record, so a delivery into the thread names all three. Both are
+  left out together on Teams, where the gateway records no thread and takes no delivery into one,
+  when the gateway named no chat (an older gateway), and whenever `gateway_held` is false.
 - `queued`: the alert goes to a platform the gateway does not route. `hermes send` there can take
   minutes, so the post runs after the answer, as the inject path's does. A post that later fails is
   this store's to log.
@@ -252,7 +261,10 @@ The alert's `status`:
   them. None of these, nor `queued`, has a thread.
 
 A routed send is bounded by what is left of an 8-second budget, under the watcher's 10, and isn't
-retried. A send with no answer reads as `sent_without_thread`, since it may have landed. When the
+retried. A send with no answer reads as `sent_without_thread`, since it may have landed. A send
+that finds the gateway's route not there (a gateway rollout) posted nothing: that platform is left
+untried, and when no other platform takes the alert it is `queued`, and the post after the answer
+waits the route out as the inject path's does. When the
 gates before it leave too little of the budget, the post is queued instead. A gate that fails
 answers `503` with `{"detail": {"reason": "failed"}}` and releases the row's fold anchor, so the
 watcher's retry is gated again rather than folded.
@@ -512,17 +524,19 @@ CREATE TABLE post_merge_records(    -- POST /v1/post-merge/records
   health_at TEXT, health_checked_at TEXT,
   human_edited INTEGER, reverted_at TEXT, outcome TEXT, outcome_at TEXT,
   outcome_detail TEXT, reported_at TEXT, followup_state TEXT, followup_attempts INTEGER,
-  followup_detail TEXT, changed_paths TEXT, risk_level TEXT, reason_codes TEXT
+  followup_detail TEXT, changed_paths TEXT, risk_level TEXT, reason_codes TEXT,
+  budget TEXT
 );
 ```
 
 One row per pull request the post-merge check follows, the first record of a url standing. The
 `pr_opened` plugin writes it when it claims a proposal while the install's `KUBEAGENTS_POST_MERGE_CHECK`
 switch is not `off`; with the switch off nothing is written. For a recipe fix whose record names the
-finding it fixes (the fleet audit sets it for a one-workload `no-pdb` fix), the server derives `kind`
+finding it fixes (the fleet audit sets it for a one-workload `no-pdb` fix, with `budget` set to the
+fix's `PodDisruptionBudget` name when parsed from the staged YAML), the server derives `kind`
 from the finding id's first segment (the kinds in `scripts/fix_recipes/`, which the server and the
 plugin both read) and ignores any kind the caller sends. For non-recipe proposals (`track_risk: true`),
-the server stores `kind = 'risk:pending'` and ignores any opener-supplied classification or target
+the server stores `kind = 'risk:pending'` and `budget = ''` and ignores any opener-supplied classification or target
 fields; `post_merge_check.py notice` classifies merged `risk:pending` rows through the credential
 broker's `proposal-classify-risk` and populates `kind = 'risk:<PRIMARY_REASON_CODE>'`, `risk_level`,
 `reason_codes`, and target coordinates (dropping non-trackable rows). `project` and `location` come from the Cluster Agent profile
@@ -556,7 +570,7 @@ path narrows the namespace matches and never empties them, and a diff it cannot 
 no file naming the workload, is said as `the workload's files unknown` in `sync_state`), asking the broker
 (`revision-contains`) whether a later applied commit contains the merge; with none, or when the broker cannot say, it looks for the
 object the fix adds, by the `applied` probe its kind's `recipe.yaml` declares (`fix_recipes/probes.py`; for
-`no-pdb`, `object_present`: a PodDisruptionBudget selecting the workload). The reading goes in
+`no-pdb`, `object_present`: a PodDisruptionBudget selecting the workload, matching `metadata.name == budget` when `budget` is recorded). The reading goes in
 `sync_state`. A kind whose recipe declares `health: none` holds no health window: its record passes on the run after it is applied, and a workload is read only when the record names one, for the `object_present` match. Once applied it records `applied_at` and the Ready pods' restart counts
 (`health_baseline`), with the counts of pods not Ready yet kept apart (`~`-prefixed keys) so a restart from
 before the apply is never counted. Every later run reads the workload again: the first reading that is not healthy fails it at once, and it passes only after `HEALTH_SAMPLES` (2) healthy readings, each on its own run, with the last one past the window, which is `HEALTH_WINDOW` (5 minutes for `no-pdb`) and never under `HEALTHY_AFTER_SYNC` (60 seconds) after the apply. Healthy means the rollout is complete, every pod of the workload (other than one being deleted, or one that has ended in phase `Failed` or `Succeeded`, such as an evicted pod) is Ready, and no container, sidecars and init containers included, restarted past its baseline or was OOMKilled since the apply. A workload scaled to zero replicas is healthy with no pods. A rollout or scale still under way, or a pod that was not Ready at the apply and is still starting, is not settled rather than red: the run waits and the count starts again. A pod that was Ready at the apply, or has been seen Ready since (it then joins `health_baseline`), and is not Ready fails it, even while another pod is starting. The count is kept in `health_detail` while sampling; the result goes in `health_result`, the reason in `health_detail` and the time in `health_at`. A workload that is gone, an unreadable restart baseline or an unreadable apply time fails at once with the reason. Any other read failure is kept, resets the count and is retried. From `HEALTH_SETTLE_LIMIT` (30 minutes) past the window, a run whose own reading is not settled, or fails, fails it as not settled; a healthy reading still counts.
@@ -574,7 +588,10 @@ starts with a fixed category (`apply`, `health`, `re-check`, `unreadable`, `out 
 `scope unknown`).
 
 - `verified_fixed`: the health window passed and the fleet audit's check (`recheck.py`, imported from
-  the image's copy of the skill) no longer fires (recipe fixes).
+  the image's copy of the skill) no longer fires (recipe fixes). When `budget` is recorded,
+  `post_merge_scope.sandbox_recheck` passes it as `recheck.Target.budget` so a `no-pdb` re-check
+  requires that specific `PodDisruptionBudget` rather than any covering PDB; if another PDB covers
+  the workload instead, `recheck.py` returns `unchecked` and the record ends as `applied_not_rechecked`.
 - `verified_healthy`: the reconciler applied a `risk:` change and its health window passed (no recipe
   audit re-check applies).
 - `still_broken`: the health window failed, including a workload whose own reading is still not

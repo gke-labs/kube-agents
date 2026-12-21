@@ -2160,6 +2160,13 @@ class TestSessionKvCallsRefuseAProxy(unittest.TestCase):
             self.server.seen,
         )
 
+    @patch('platform_mcp_server._run_env', return_value={})
+    @patch('platform_mcp_server.subprocess.run', return_value=MagicMock(stdout="posted"))
+    @patch.dict(os.environ, {**BLANK_CHAT_ENV})
+    def test_the_session_id_is_quoted_as_one_path_segment_of_the_metadata_url(self, _mock_run, _mock_env):
+        send_notification("rca report", session_id="a/b?c=1#d")
+        self.assertEqual(("GET", "/v1/sessions/a%2Fb%3Fc%3D1%23d/metadata", "Bearer kv-token"), self.server.seen[0])
+
 
 class TestClusterAgentRoster(unittest.TestCase):
     """The assignee lookup the sandbox cannot do: it reads the agent pod's profiles tree."""
