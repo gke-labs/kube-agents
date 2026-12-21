@@ -1,0 +1,197 @@
+name: Bus nats-server Version Tests on the self-hosted pool
+
+# Copies of the two jobs of bus-nats-server-versions.yml on the self-hosted
+# runner pool: the job that lists the versions and the matrix of test jobs it
+# feeds. They put the load of these jobs on the pool and find what fails or
+# skips only there, before a job moves (.agents/rules/github_actions.md, "What
+# may run on the self-hosted runner pool"). Not required checks: the hosted
+# workflow still decides, and a red here holds no merge.
+#
+# The list job is copied too, so the matrix here comes from this workflow's
+# own run and nothing here reads the hosted workflow's outputs. The copy keeps
+# the hosted change filter, and adds this file to it so that a change to a
+# copy runs the copy. Every pull request to main starts the jobs; they skip
+# their steps when the filter matches nothing.
+#
+# A copy differs from its hosted job in four places, and
+# tests/test_bus_nats_server_versions_pool_copy.py holds it to the hosted job
+# everywhere else:
+#
+#   - each job carries the repository guard: a fork has no pool;
+#   - `setup-go` runs with `cache: false`, since its post step saves a cache
+#     on any event and a pool job writes no cache that a hosted check restores;
+#   - the nats-server binary cache is read with `actions/cache/restore`, same
+#     key, where the hosted job's `actions/cache` also saves it, for the same
+#     reason. A pull request that changes a pin or hack/nats-server-bin.sh
+#     therefore fetches the binary from the registry in every copy;
+#   - crane goes into a directory under RUNNER_TEMP that the step adds to
+#     PATH, where the hosted job installs it into /usr/local/bin with `sudo`:
+#     the pool's pods do not run as root.
+#
+# Pull requests to main only: that is where the load is. Release branches,
+# the merge queue and pushes to main do not run it, and it has no manual
+# dispatch, so main-broken-notify.yml has nothing of this to watch.
+# The flaky-check sweep watches it: a job that a lost runner fails and a re-run
+# passes is a report about the pool. The comments on the steps are in the
+# hosted workflow. Remove this workflow when the hosted jobs move to the pool.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
+
+jobs:
+  versions:
+    name: List the bus nats-server versions on the pool (not required)
+    if: github.repository == 'gke-labs/kube-agents'
+    runs-on: kube-agents-ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      changed: ${{ steps.changed.outputs.changed == 'true' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Detect changes
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          token: ""
+          filters: |
+            bus:
+              - "k8s-operator/internal/bustest/**"
+              - "k8s-operator/internal/busmigrate/**"
+              - "k8s-operator/internal/controller/platformagent_a2a_*nats*"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_walk*"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_running.go"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_meta_repair.go"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_version.go"
+              - "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_migration.go"
+              - "k8s-operator/go.mod"
+              - "k8s-operator/go.sum"
+              - "a2a/internal/bustest/**"
+              - "a2a/lib/**"
+              - "a2a/gateway/people*.go"
+              - "a2a/gateway/gateway.go"
+              - "a2a/gateway/gateway_test.go"
+              - "a2a/gateway/console_test.go"
+              - "a2a/authcallout/schedule_relay_grant_test.go"
+              - "a2a/authcallout/harness_binary_test.go"
+              - "a2a/authcallout/testdata/rendered-nats.conf"
+              - "a2a/authcallout/testdata/rendered-identity-map-profiles.json"
+              - "a2a/authcallout/integration_test.go"
+              - "a2a/authcallout/scheduled_reports_grant_test.go"
+              - "a2a/go.mod"
+              - "a2a/go.sum"
+              - "hack/nats-server-bin.sh"
+              - "images.json"
+              - ".github/workflows/bus-nats-server-versions.yml"
+              - ".github/workflows/bus-nats-server-versions-pool.yml"
+
+      - name: Note that the bus changed
+        id: changed
+        if: steps.filter.outputs.bus == 'true' || github.event_name == 'workflow_dispatch'
+        run: echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: List the versions
+        id: matrix
+        run: |
+          matrix="$(hack/nats-server-bin.sh --matrix)"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Bus tests on nats-server ${{ matrix.label }} on the pool (not required)
+    if: github.repository == 'gke-labs/kube-agents'
+    needs: versions
+    runs-on: kube-agents-ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.versions.outputs.matrix) }}
+    env:
+      RUN: ${{ needs.versions.outputs.changed }}
+      NATS_SERVER_BIN_CACHE: ${{ github.workspace }}/.nats-server-cache
+      NATS_SERVER_BIN_REGISTRY: mirror.gcr.io
+    steps:
+      - name: Checkout code
+        if: env.RUN == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        if: env.RUN == 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "k8s-operator/go.mod"
+          cache: false
+
+      - name: Install crane
+        if: env.RUN == 'true'
+        env:
+          CRANE_VERSION: v0.22.1
+          CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+        run: |
+          archive="go-containerregistry_Linux_x86_64.tar.gz"
+          curl -sSfL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/${archive}"
+          echo "${CRANE_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" crane
+          install -D -m 0755 "$RUNNER_TEMP/crane" "$RUNNER_TEMP/bin/crane"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/crane" version
+
+      - name: Restore the nats-server binary
+        if: env.RUN == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .nats-server-cache
+          key: nats-server-${{ matrix.digest }}-linux-amd64-${{ hashFiles('hack/nats-server-bin.sh') }}
+
+      - name: Fetch nats-server ${{ matrix.version }}
+        id: fetch
+        if: env.RUN == 'true'
+        env:
+          REF: ${{ matrix.ref }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          bin="$(hack/nats-server-bin.sh "$REF")"
+          "$bin" --version
+          {
+            echo "A2A_BUS_NATS_SERVER_BIN=$bin"
+            echo "A2A_BUS_NATS_SERVER_VERSION=$VERSION"
+          } >> "$GITHUB_ENV"
+
+      - name: Run the operator's bus tests
+        if: env.RUN == 'true'
+        working-directory: k8s-operator
+        env:
+          A2A_BUS_REAL_SERVER_REQUIRED: "1"
+        run: |
+          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestKillSendsOneSIGKILLAndNoGracefulStop|TestAMaxConsumersChangeOnAnExistingStreamFollowsTheServerVersion|TestAMaxConsumersChangeOnAnR3StreamFollowsTheServerVersion|TestStartFormsAClusterWithOneMetaLeader|TestARestartedServerKeepsItsAddressAndItsStreams|TestOneToThreeKeepsTheBus|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken|TestTheGateReadsARealServerAtItsVersion|TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer|TestNoBrowserReadsAMemorySubjectOnTheShippedServer|TestNoBrowserReadsTheCuratorOutcomesOnTheShippedServer|TestTheAgeCheckAdmitsAStreamTheServerTrimsToItsMaxAge|TestARestoreRunAgainOverAStreamTheServerTrimmedEndsWhereTheFirstRunDid|TestASnapshotAnswersBeforeItsDataMoves|TestAStreamAThreeToOneRunDidNotCarryComesBackWithItsData)$' \
+            ./internal/bustest/ ./internal/busmigrate/ ./internal/controller/
+
+      - name: Run a2a's bus tests
+        if: env.RUN == 'true' && !cancelled() && steps.fetch.outcome == 'success'
+        working-directory: a2a
+        run: |
+          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestAnEphemeralCreateWithAPeerDownReturnsWithinItsWait|TestAssertion19_SurvivesServerRestart|TestAssertion20_ReconnectNoGapDedupHolds|TestHeldStopHandsBackAtOnceAcrossAClusterRoute|TestThePeopleMapFollowsTheBucketAcrossAServerRestart|TestTheBrokerAsksTheGatewayOnTheScheduleSubjectAlone)$' \
+            ./internal/bustest/ ./lib/ ./gateway/ ./authcallout/
+
+      - name: Nothing the bus tests cover changed
+        if: env.RUN != 'true'
+        run: echo "No bus test, bus package, nats pin or hop changed; skipped."

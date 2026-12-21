@@ -342,6 +342,7 @@ WATCHED_WORKFLOWS = (
     "Actionlint",
     "Bench Harness Tests on the self-hosted pool",
     "Bus nats-server Version Tests",
+    "Bus nats-server Version Tests on the self-hosted pool",
     "Chart Release Size Encoder Tests",
     "CodeQL",
     "Conformance",

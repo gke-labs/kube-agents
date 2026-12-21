@@ -205,6 +205,9 @@ its job and its row in that test; when the last one goes, delete the workflow, t
 `WATCHED_WORKFLOWS` (`scripts/notify_flaky_check.py`) and in `_POOL_COPY_WORKFLOWS`
 (`tests/test_gosec_in_module_checks.py`).
 `bench-tests-pool.yml` is the same for `bench-tests` in `python-tests.yml`, held by `tests/test_bench_tests_pool_copy.py`; its header says what to delete.
+`bus-nats-server-versions-pool.yml` holds copies of both jobs of `bus-nats-server-versions.yml`, and
+`tests/test_bus_nats_server_versions_pool_copy.py` holds them to the hosted jobs and names each
+difference: no `sudo`, no cache save.
 To take any other job off the pool, set its `runs-on` back to
 `ubuntu-latest`; nothing else names the pool.
 
