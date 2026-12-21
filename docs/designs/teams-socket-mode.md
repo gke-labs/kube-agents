@@ -2,7 +2,7 @@
 
 - **Author:** lapis2002
 - **Date:** 2026-12-03
-- **Status:** socket mode implemented; ships as [Preview](../site/src/content/docs/reference/preview-features.md) behind `spec.integration.teams.inbound.delivery: socket` with `inbound.enabled: true` (see [Without a public address](../site/src/content/docs/install/teams-app.md#without-a-public-address-preview)). Part of the Teams parity epic #7052, the line "Public address".
+- **Status:** implemented. Phase 0 (`scripts/installer/check_teams_endpoint.sh` and the HTTPS example in [Give Teams an address](../site/src/content/docs/install/teams-app.md#give-teams-an-address)) and socket mode shipped; socket mode is [Preview](../site/src/content/docs/reference/preview-features.md) behind `spec.integration.teams.inbound.delivery: socket` with `inbound.enabled: true` (see [Without a public address](../site/src/content/docs/install/teams-app.md#without-a-public-address-preview)). The operator receiver golden-file follow-up remains open, and the body below otherwise reflects the original proposal. Part of the Teams parity epic #7052, the line "Public address".
 - **Companions:** [the ChatOps gateway spec](spec-chatops-gateway.md#the-teams-adapter-added-1116), [the Teams guide](../chatops/microsoft-teams.md), [gateway replicas](gateway-replicas.md).
 
 ## 1. Purpose and scope

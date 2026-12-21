@@ -116,20 +116,40 @@ class ExtractionTest(SiteFixture):
 
     def test_mdx_generated_region_is_not_prose(self):
         body = "{/* BEGIN GENERATED: x */}\nsimply robust\n{/* END GENERATED: x */}\n"
-        self.assertEqual(self.kinds(body), [])
+        self.assertEqual(self.findings(body, name="page.mdx"), [])
 
-    def test_quoted_or_inline_generated_marker_does_not_blank_following_prose(self):
+    def test_non_marker_generated_text_does_not_blank_following_prose(self):
         cases = (
-            "Markers start with `BEGIN GENERATED`.\n\nThis is simply text.\n",
-            "`<!-- BEGIN GENERATED: x -->` marks a generated block.\n\nThis is simply text.\n",
-            "`{/* BEGIN GENERATED: x */}` marks an MDX block.\n\nThis is simply text.\n",
-            "Inline comment <!-- BEGIN GENERATED: x --> mid-line.\n\nThis is simply text.\n",
+            ("Markers start with `BEGIN GENERATED`.\n\nThis is simply text.\n", 3),
+            ("`<!-- BEGIN GENERATED: x -->` marks a generated block.\n\nThis is simply text.\n", 3),
+            ("`{/* BEGIN GENERATED: x */}` marks an MDX block.\n\nThis is simply text.\n", 3),
+            ("Inline comment <!-- BEGIN GENERATED: x --> mid-line.\n\nThis is simply text.\n", 3),
+            ("<!-- BEGIN GENERATED -->\n\nThis is simply text.\n", 3),
+            ("<!-- note about BEGIN GENERATED: x -->\n\nThis is simply text.\n", 3),
+            ("<!-- BEGIN GENERATED: note to editors about markers -->\n\nThis is simply text.\n", 3),
+            ("<!-- BEGIN GENERATED: explain this\nsecond line\n-->\n\nThis is simply text.\n", 5),
+            ("<!-- BEGIN GENERATED: x */}\n-->\n\nThis is simply text.\n", 4),
+            ("{/* BEGIN GENERATED: x -->\n*/}\n\nThis is simply text.\n", 4),
         )
-        for body in cases:
+        for body, offset in cases:
             with self.subTest(body=body):
                 findings = self.findings(body)
                 self.assertEqual([f.detail for f in findings], ["simply"])
-                self.assertEqual(findings[0].line, FRONTMATTER.count("\n") + 3)
+                self.assertEqual(findings[0].line, FRONTMATTER.count("\n") + offset)
+
+    def test_mismatched_generated_marker_closer_does_not_match_and_stays_open_comment(self):
+        self.assertIsNone(prose.GENERATED_BEGIN_RE.search("<!-- BEGIN GENERATED: x */}"))
+        self.assertIsNone(prose.GENERATED_BEGIN_RE.search("{/* BEGIN GENERATED: x -->"))
+        self.assertEqual(self.kinds("<!-- BEGIN GENERATED: x */}\n\nThis is simply text.\n"), [])
+
+    def test_bare_end_generated_inside_region_does_not_close_it_early(self):
+        body = (
+            "<!-- BEGIN GENERATED: x -->\n"
+            "Docs use `END GENERATED` to close.\n"
+            "This is simply robust.\n"
+            "<!-- END GENERATED: x -->\n"
+        )
+        self.assertEqual(self.kinds(body), [])
 
     def test_mdx_import_and_tag_lines_are_not_prose(self):
         body = 'import { Aside } from "@astrojs/starlight/components";\n\n<Aside type="note">\n  Fine text.\n</Aside>\n'

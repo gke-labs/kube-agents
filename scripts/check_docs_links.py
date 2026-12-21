@@ -78,9 +78,9 @@ Scope is deliberately narrow and offline:
   document linked only from documents no reader
   reaches is as unreachable as one linked from nowhere, and is reported the
   same way. The documents that were unreachable when the rule arrived are
-  named in ``UNLINKED_ALLOWLIST``; the list only shrinks -- an entry that
-  becomes reachable, becomes exempt by shape, or is deleted fails the check
-  until it is dropped.
+  named in ``UNLINKED_ALLOWLIST`` (currently empty); the list only shrinks --
+  an entry that becomes reachable, becomes exempt by shape, or is deleted
+  fails the check until it is dropped.
 
 Standard library only, so it runs in CI and in a bare clone.
 

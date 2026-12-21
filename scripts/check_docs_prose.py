@@ -206,14 +206,35 @@ HTML_COMMENT_OPEN = "<!--"
 HTML_COMMENT_CLOSE = "-->"
 MDX_COMMENT_OPEN = "{/*"
 MDX_COMMENT_CLOSE = "*/}"
-# Opening markers sit at line start inside an HTML or MDX comment (matching
-# `scripts/generate_docs.py`), so prose quoting `BEGIN GENERATED` cannot blank
-# the rest of the page. `GENERATED_END_RE` stays unanchored so a region opened
-# and closed on one line (`begin.end()` onward) still closes.
-GENERATED_BEGIN_RE = re.compile(
-    rf"^\s*(?:{re.escape(HTML_COMMENT_OPEN)}|{re.escape(MDX_COMMENT_OPEN)})\s*BEGIN GENERATED:"
+# Opening markers sit at line start inside a single-line HTML or MDX comment
+# with a single-token block id (matching the marker format in
+# `scripts/generate_docs.py`), so prose or ordinary comments containing
+# `BEGIN GENERATED` cannot blank the rest of the page. `GENERATED_END_RE`
+# matches the same paired comment form, left unanchored so a region opened and
+# closed on one line (`begin.end()` onward) still closes, while a bare
+# `END GENERATED` inside a generated region cannot close it early.
+GENERATED_BEGIN_LABEL = "BEGIN GENERATED:"
+GENERATED_END_LABEL = "END GENERATED:"
+GENERATED_COMMENT_DELIMITERS = (
+    (HTML_COMMENT_OPEN, HTML_COMMENT_CLOSE),
+    (MDX_COMMENT_OPEN, MDX_COMMENT_CLOSE),
 )
-GENERATED_END_RE = re.compile(r"END GENERATED")
+GENERATED_BEGIN_RE = re.compile(
+    r"^\s*(?:"
+    + "|".join(
+        rf"{re.escape(opener)}\s*{re.escape(GENERATED_BEGIN_LABEL)}\s*\S+?\s*{re.escape(closer)}"
+        for opener, closer in GENERATED_COMMENT_DELIMITERS
+    )
+    + ")"
+)
+GENERATED_END_RE = re.compile(
+    "(?:"
+    + "|".join(
+        rf"{re.escape(opener)}\s*{re.escape(GENERATED_END_LABEL)}\s*\S+?\s*{re.escape(closer)}"
+        for opener, closer in GENERATED_COMMENT_DELIMITERS
+    )
+    + ")"
+)
 
 # In-place replacements that keep the column roughly where it was. The code
 # placeholder is capitalised so a sentence that opens with an identifier still
