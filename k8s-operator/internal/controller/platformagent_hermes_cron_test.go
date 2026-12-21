@@ -106,9 +106,21 @@ func TestTheRepoWatcherGateNamesEverySweep(t *testing.T) {
 	if block == nil {
 		t.Fatal("github_scan_gate.py has no SWEEPS = { ... } block")
 	}
+	// Every line of the block is a sweep entry, a comment or blank: a line in
+	// any other spelling (a single-quoted or constant key) fails rather than
+	// being skipped, so no entry can slip past the gate.
+	entry := regexp.MustCompile(`^\s+"([a-z][a-z0-9_]*)":`)
 	var want []string
-	for _, m := range regexp.MustCompile(`(?m)^\s+"([a-z_]+)":`).FindAllSubmatch(block[1], -1) {
-		want = append(want, string(m[1]))
+	for _, line := range strings.Split(string(block[1]), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		m := entry.FindStringSubmatch(line)
+		if m == nil {
+			t.Fatalf("SWEEPS has a line this test can't read as a sweep entry: %q", line)
+		}
+		want = append(want, m[1])
 	}
 	slices.Sort(want)
 	var got []string
