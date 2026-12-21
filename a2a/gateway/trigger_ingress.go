@@ -669,7 +669,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	}
 	// A submission is the trigger's turn: it keeps the record alive for the
 	// reaper (sessionPruneDue) as an inbound message does a chat's.
-	rec.LastActivity = now.UTC()
+	rec.touch(now)
 	rec.LastTaskActivity = now.UTC()
 	if err := g.reg.Put(ctx, rec); err != nil {
 		g.log.Error("trigger record write failed", "conversation", rec.Key, lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID), "err", err)

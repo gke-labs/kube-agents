@@ -132,6 +132,17 @@ type SessionRecord struct {
 	Addressee    string    `json:"addressee"`
 	Kind         string    `json:"kind"`
 	LastActivity time.Time `json:"lastActivity"`
+	// PrevActivity is LastActivity as it stood before an update moved it
+	// into a later UTC hour (touch), zero before any such update and on a
+	// record written by a gateway without the field. With it the console
+	// read route's chats op knows a direct conversation's last activity
+	// before the current hour even once it is active again this hour
+	// (consoleChatBeforeHour).
+	PrevActivity time.Time `json:"prevActivity,omitzero"`
+	// CreatedAt is when the record was first written (mintSession), carried
+	// by "/new" (keepOptIn); zero on a record from before the field. The
+	// chats op counts a direct conversation only from the hour after it.
+	CreatedAt time.Time `json:"createdAt,omitzero"`
 	// LastUserMessage is when someone in the conversation last wrote to it:
 	// every verified turn, and nothing an executor or the gateway does. It
 	// is the idle clock the reap and the cap eviction read (idleSince),
@@ -187,6 +198,37 @@ type SessionRecord struct {
 	// on a console conversation opened without a verified login, which the
 	// read route lists to nobody.
 	Owner *TaskRequester `json:"owner,omitempty"`
+	// Title is a channel chat conversation's title (#10221): its first ask
+	// that started a task, through chatTitleOf (an ask the answer scrubber
+	// touches gives none), written once per record and
+	// not changed by later asks (titleChatConversation). A record "/new" or
+	// the reap removes takes its title again from the next qualifying ask,
+	// as does a conversation from before the field. Empty on a DM or group
+	// DM (Channel false), on a channel that may not carry one (chatTitled),
+	// on a console, trigger or door conversation, and on one whose asks so
+	// far sanitized to nothing. The console read route's chats op lists it;
+	// the record already keeps the ask itself (TaskRef.Request) for longer.
+	Title string `json:"title,omitempty"`
+	// Channel says a turn's adapter placed the conversation in a channel
+	// or space (InboundMessage.Channel). Set by such a turn and cleared
+	// only by a later turn that reads it as a group DM (noteChannel), which
+	// undoes a wrong guess; false on a DM, a group DM, a conversation no
+	// adapter placed, and a record from before the field. Open is the adapter's word, at the last turn that placed the
+	// conversation, that the channel is open (InboundMessage.Open). Which
+	// of them may be titled is chatTitled's.
+	// OpenAt is when a placing turn last set Open: the chats op takes the
+	// newest of a channel's records as that channel's state
+	// (chatChannelStates), so a channel made private, seen on a turn in any
+	// of its threads, hides every thread's title.
+	// GroupDM says a turn's adapter read the conversation as a group
+	// direct conversation (InboundMessage.GroupDM), set by such a turn and
+	// cleared by a later turn that reads it as a channel (noteChannel). A record with none of Channel, GroupDM and
+	// Kind "dm" is unplaced: the chats op lists it in no row and counts it
+	// in no aggregate until a turn places it.
+	Channel bool      `json:"channel,omitempty"`
+	Open    bool      `json:"open,omitempty"`
+	OpenAt  time.Time `json:"openAt,omitzero"`
+	GroupDM bool      `json:"groupDM,omitempty"`
 	// SessionAuthors is everyone whose text was published to the
 	// incarnation SessionAuthorsFor names: each turn's requester and each
 	// steer author, stored as TaskRequester (hashed, never the id),
@@ -350,6 +392,16 @@ func (r *TriggerRunRequest) apply(s lib.TriggerSubmit) lib.TriggerSubmit {
 	s.ActiveDeadlineSeconds, s.MaxTurns = r.ActiveDeadlineSeconds, r.MaxTurns
 	s.Trigger.Stream = r.Stream
 	return s
+}
+
+// touch sets LastActivity to now, keeping the old value in PrevActivity
+// when now is in a later UTC hour than it.
+func (rec *SessionRecord) touch(now time.Time) {
+	now = now.UTC()
+	if !rec.LastActivity.IsZero() && now.Truncate(time.Hour).After(rec.LastActivity.UTC().Truncate(time.Hour)) {
+		rec.PrevActivity = rec.LastActivity
+	}
+	rec.LastActivity = now
 }
 
 // idleSince is when the conversation went quiet: its last user message, or,
