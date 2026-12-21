@@ -718,7 +718,8 @@ class TheDigestStaysAChatMessage(unittest.TestCase):
         self.assertEqual(len(report["changed"]), ps.PLAN_LINES_MAX + 3)
         self.assertEqual(len(report["lines"]), ps.PLAN_LINES_MAX + 1)
         self.assertEqual(report["lines"][-1], "- plan: 3 more plans changed since the last review; ask me about them.")
-        ps.next_state({}, given(), digest(*report["lines"]), NOW, results)
+        ps.next_state({}, given(), digest(), NOW, results)
+        self.assertEqual(ps.with_plan_lines(digest(), report["lines"]), digest(*report["lines"]))
 
     def test_the_plan_lines_never_pass_their_byte_bound(self):
         wide = {f"PLN-2026-{n:03d}": {"phase": 1, "gate": "unknown", "shown": "1", "next": "2", "met": 0, "of": 1,
@@ -913,14 +914,15 @@ MET_LINE = "- plan: PLN-2026-014 phase 1: gate met (2/2). Phase 2 awaits approva
 
 class TheSaveRules(unittest.TestCase):
     def test_a_changed_plan_is_reported_by_its_line(self):
-        saved = ps.next_state({}, given(), digest(MET_LINE), NOW, found())
+        saved = ps.next_state({}, given(), digest(), NOW, found())
         self.assertEqual(saved["plans"], MET)
-        saved = ps.next_state({"plans": {"PLN-2026-014": {"phase": 1, "gate": "not-met"}}}, given(MET), digest(MET_LINE), NOW, found())
+        self.assertEqual(ps.plans_report(found(), {})["lines"], [MET_LINE])
+        saved = ps.next_state({"plans": {"PLN-2026-014": {"phase": 1, "gate": "not-met"}}}, given(MET), digest(), NOW, found())
         self.assertEqual(saved["plans"], MET)
 
     def test_the_saved_plans_are_what_save_read_not_what_the_run_wrote(self):
         with self.assertRaisesRegex(ps.Refused, "run plans again"):
-            ps.next_state({}, given({"PLN-2026-014": {"phase": 1, "gate": "not-met"}}), digest(MET_LINE), NOW, found())
+            ps.next_state({}, given({"PLN-2026-014": {"phase": 1, "gate": "not-met"}}), digest(), NOW, found())
         with self.assertRaisesRegex(ps.Refused, "run plans again"):
             ps.next_state({}, given(MET), None, NOW, {})
 
@@ -934,13 +936,19 @@ class TheSaveRules(unittest.TestCase):
     def test_a_phase_move_is_a_change(self):
         moved = found(phase=2, gate="not-met", shown="2", nxt=None, met=0, of=1)
         line = "- plan: PLN-2026-014 phase 2: gate not met (0/1)."
-        self.assertEqual(ps.next_state({"plans": MET}, given(), digest(line), NOW, moved)["plans"],
+        self.assertEqual(ps.next_state({"plans": MET}, given(), digest(), NOW, moved)["plans"],
                          {"PLN-2026-014": {"phase": 2, "gate": "not-met"}})
+        self.assertEqual(ps.plans_report(moved, MET)["lines"], [line])
 
-    def test_save_holds_no_digest_line_to_the_plans(self):
-        # The digest's lines are the model's; save records what it read itself, whatever they say.
-        for lines in ((MET_LINE,), (), ("- plan: PLN-2026-014 phase 1: gate not met (1/2).",), (MET_LINE, MET_LINE),
-                      ("- stalled: acme/datapln-2#7 (PLN-2026-014 names it).",)):
+    def test_the_runs_digest_carries_no_plan_line(self):
+        # The plan lines are save's: one the run wrote is refused, right or wrong, with or without the repository.
+        for lines in ((MET_LINE,), ("- plan: PLN-2026-014 phase 1: gate not met (1/2).",), (MET_LINE, MET_LINE)):
+            with self.subTest(lines=lines):
+                for plans in (found(), None):
+                    with self.assertRaisesRegex(ps.Refused, "plan lines itself"):
+                        ps.next_state({}, given(), digest(*lines), NOW, plans)
+        # A plan id inside another line is a cross-reference, and save records what it read itself.
+        for lines in ((), ("- stalled: acme/datapln-2#7 (PLN-2026-014 names it).",)):
             with self.subTest(lines=lines):
                 self.assertEqual(ps.next_state({}, given(), digest(*lines), NOW, found())["plans"], MET)
                 self.assertNotIn("plans", ps.next_state({}, given(), digest(*lines), NOW))
@@ -1000,6 +1008,105 @@ class TheSaveRules(unittest.TestCase):
         ps.check_state(given(MET))
         # A state from before plans has none.
         ps.check_state(given())
+
+
+class APlanClaimInAnySpelling(unittest.TestCase):
+    """The run's digest carries no plan line: save writes them. Each spelling below is one the issue (#9937) names."""
+
+    CLAIMS = (
+        MET_LINE,
+        "plan: PLN-2026-014 phase 1: gate met (2/2).",
+        "Plan: PLN-2026-014 is met.",
+        "PLAN PLN-2026-014 met",
+        # markup: list, quote, numbered, heading, emphasis, code, link, nested
+        "> - plan: PLN-2026-014 phase 1: gate met (2/2).",
+        "1. plan: PLN-2026-014 met",
+        "2) plan: PLN-2026-014 met",
+        "### plan: PLN-2026-014 met",
+        "**plan:** PLN-2026-014 met",
+        "__plan__: PLN-2026-014 met",
+        "_plan_: met",
+        "`plan:` PLN-2026-014 met",
+        "[plan](https://example.com): PLN-2026-014 met",
+        "  >  > * 10. ## ~~plan~~: met",
+        "• plan: met",
+        # a whole plan id first, with no keyword
+        "- PLN-2026-014 phase 1: gate met (2/2).",
+        "PLN-2026-14: met",
+        "> **PLN-2026-014** met",
+        # look-alike letters and dashes, fullwidth forms and format characters
+        "- рlan: PLN-2026-014 met",  # Cyrillic er
+        "- plаn: met",  # Cyrillic a
+        "- ΡLAN: met",  # Greek capital rho
+        "- pIan: met",  # Latin capital I for l
+        "- plαn: met",  # Greek alpha
+        "- plaη: met",  # Greek eta
+        "- ｐｌａｎ： met",  # fullwidth
+        "－ plan: met",  # fullwidth hyphen as the bullet
+        "‐ plan: met",  # U+2010 hyphen as the bullet
+        "− plan: met",  # U+2212 minus as the bullet
+        "- PLN‑2026‑014 phase 1: met",  # U+2011 non-breaking hyphens in the id
+        "- PLN−2026−014: met",  # U+2212 minus signs in the id
+        "- pl\u200ban: met",  # zero-width space inside the keyword
+        "- \u2060plan: met",  # word joiner before it
+        "\ufeff- plan: met",  # BOM at the start
+        "- p\u00adlan: met",  # soft hyphen
+        "- ＰＬＮ-２０２６-０１４: met",  # fullwidth id
+        "- plán: met",  # a precomposed accent
+        "- pla\u0301n: met",  # a combining acute
+        "- p\u0332lan: met",  # a combining low line
+        "- pla\u20ddn: met",  # an enclosing circle inside the word
+    )
+    ORDINARY = (
+        "Project review, 2026-12-14: 1 item",
+        "Plans: none changed.",
+        "- stalled: acme/gitops#7, a planned change, no activity.",
+        "- stalled: acme/datapln-2#7 (PLN-2026-014 names it).",
+        "- acme/datapln-2#7 stalled for 30 days",
+        "- pln-2026-x is not an id",
+        "acme/pln-2026-014#3 stalled",
+        "- planning doc acme/gitops#9 stalled",
+        "- planet-api crash-looped",
+        "What I didn't check: anything else.",
+        "",
+        "> - candidate (fact): https://github.com/acme/gitops/pull/3",
+        "- PLNX-2026-014: not a plan id",
+        "- plan9 notes",
+    )
+
+    def test_every_spelling_of_a_plan_line_is_a_claim(self):
+        for line in self.CLAIMS:
+            with self.subTest(line=line):
+                self.assertTrue(ps.plan_claim(line))
+                with self.assertRaisesRegex(ps.Refused, "plan lines itself"):
+                    ps.check_digest(digest(line))
+
+    def test_ordinary_lines_are_not_claims(self):
+        for line in self.ORDINARY:
+            with self.subTest(line=line):
+                self.assertFalse(ps.plan_claim(line))
+        ps.check_digest(digest(*self.ORDINARY[1:-1]))
+
+    def test_a_line_break_other_than_lf_cant_hide_a_claim(self):
+        for sep in ("\r", "\u2028", "\u2029", "\x85", "\x0b", "\x0c"):
+            with self.subTest(sep=repr(sep)), self.assertRaisesRegex(ps.Refused, "plan lines itself"):
+                ps.check_digest(digest("- stalled: acme/gitops#7" + sep + "- plan: PLN-2026-014 met"))
+
+    def test_save_puts_its_plan_lines_right_after_the_header(self):
+        lines = [MET_LINE, "- plan: 2 more plans changed since the last review; ask me about them."]
+        out = ps.with_plan_lines(digest("- stalled: acme/gitops#7"), lines)
+        self.assertEqual(out.splitlines(), ["Project review, 2026-12-14: 1 item", *lines, "- stalled: acme/gitops#7",
+                                            "What I didn't check: anything else."])
+        self.assertEqual(ps.with_plan_lines(digest(), []), digest())
+        # A header with nothing after it still gets its lines, and the saved digest is a whole message.
+        self.assertEqual(ps.with_plan_lines("Project review, 2026-12-14: 1 item", [MET_LINE]),
+                         "Project review, 2026-12-14: 1 item\n" + MET_LINE + "\n")
+
+    def test_the_digest_with_its_plan_lines_stays_a_chat_message(self):
+        near = digest("- stalled: " + "x" * (ps.DIGEST_MAX_BYTES - 200))
+        ps.check_digest(near)
+        with self.assertRaisesRegex(ps.Refused, "with its plan lines is over"):
+            ps.with_plan_lines(near, [MET_LINE, MET_LINE])
 
 
 class ThePlanDirectoriesAreTheCuratorsTable(unittest.TestCase):
@@ -1205,18 +1312,25 @@ class TheCommandLine(PlanCase):
         self.repo.commit({PLAN_PATH: plan_text(PR_ONLY)}, NOW - timedelta(days=8))
         tmp = Path(self._tmp.name)
         (tmp / "state.json").write_text(json.dumps(given()))
-        (tmp / "digest.md").write_text(digest(MET_LINE))
+        (tmp / "digest.md").write_text(digest())
         repo = ["--repo", str(self.repo.root)]
         store = FakeStore()
         code, out = self.run_cmd("save", "--file", str(tmp / "state.json"), "--digest", str(tmp / "digest.md"), *repo, store=store)
         self.assertEqual(code, 0, out)
         self.assertEqual(store.saved[0]["plans"], MET)
+        # The digest saved and printed for the run to answer with carries save's plan line after the header.
+        self.assertEqual((store.saved[1], out["digest"]), (digest(MET_LINE), digest(MET_LINE)))
+        # The last saved state already holds that result: the plan didn't change, so its line isn't added.
+        store = FakeStore(given(plans=MET))
+        code, out = self.run_cmd("save", "--file", str(tmp / "state.json"), "--digest", str(tmp / "digest.md"), *repo, store=store)
+        self.assertEqual((code, store.saved[1], out["digest"]), (0, digest(), digest()), out)
         # The gate PR read differently at save time: save records what it read, not what the digest says.
         store = FakeStore()
         code, out = self.run_cmd("save", "--file", str(tmp / "state.json"), "--digest", str(tmp / "digest.md"), *repo,
                                  store=store, forge=FakeForge())
         self.assertEqual(code, 0, out)
         self.assertEqual(store.saved[0]["plans"], {"PLN-2026-014": {"phase": 1, "gate": "unknown"}})
+        self.assertIn("gate unknown", out["digest"].splitlines()[1])
         # Without the repository, save reads no plans, calls no forge and writes no plans key; the digest is saved as before.
         forge = FakeForge(BOTH_DONE)
         store = FakeStore()
@@ -1225,6 +1339,12 @@ class TheCommandLine(PlanCase):
         self.assertEqual(code, 0, out)
         self.assertNotIn("plans", store.saved[0])
         self.assertEqual(forge.calls, [])
+        self.assertEqual((store.saved[1], out["digest"]), (digest(), digest()))
+        # A silent run prints no digest.
+        store = FakeStore()
+        code, out = self.run_cmd("save", "--file", str(tmp / "state.json"), store=store, forge=forge)
+        self.assertEqual((code, store.saved[1]), (0, None), out)
+        self.assertNotIn("digest", out)
 
     def test_an_incomplete_read_keeps_the_plans_through_the_command_line(self):
         # The run's completeness has to reach save and plans: a --repo that isn't a directory keeps the last plans.

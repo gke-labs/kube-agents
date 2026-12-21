@@ -18,7 +18,9 @@ broker's report routes. Nothing else writes that stream.
     planner_state.py save --file state.json [--digest digest.md] [--repo <project repo clone> --rev HEAD]
         Checks the state and the digest against the rules below, prunes
         `named`, reads the plans again as `plans` does, and writes `state-<task>`, the ring entry and `latest`. With
-        --digest it writes `report-<task>` too. A silent run passes no --digest.
+        --digest it writes `report-<task>` too, with the plan lines it computed
+        after the header, and prints that digest as `digest`: the run answers
+        with it. A silent run passes no --digest.
     planner_state.py plans [--repo <project repo clone>] [--rev HEAD] [--last last.json]
         Prints each active plan's open phase and gate result (the state's
         `plans`), the plans whose result changed since the last review, and
@@ -55,8 +57,10 @@ The rules `save` holds, so a run can't break them by wording:
   its ref in `closed`), or when it's older than REPORTED_MAX_AGE_DAYS.
 - `save` reads the plans itself, and the saved `plans` is what it read. A
   silent run has no plan whose phase or gate result changed from the last
-  saved state's `plans`. The digest's lines aren't checked against the plans
-  (#9937). Without --repo, `save` reads no plans.
+  saved state's `plans`. Without --repo, `save` reads no plans.
+- The digest's plan lines are `save`'s: the digest a run passes carries none,
+  and a line that reads as one, in any spelling (plan_claim), is refused.
+  `save` puts the changed plans' lines right after the header.
 
 Every subcommand prints one JSON object on stdout. Exit 0 on success, 2 on a
 refusal (the object's `error` says why), 1 on a store that can't answer.
@@ -226,6 +230,48 @@ def digest_candidates(digest: str) -> list[tuple[str, str]]:
     return found
 
 
+# A digest's plan lines are save's own (with_plan_lines): any line the run wrote that reads as one is
+# refused, however it's spelled. A line is a plan claim when, after NFKD (NFKC's compatibility folding,
+# decomposed), with format characters and combining marks dropped,
+# dash and letter look-alikes folded and leading list, quote, heading and emphasis markup stripped, its
+# first word is the plan keyword or a whole plan id. A plan id elsewhere in a line is a cross-reference,
+# and a repository name like acme/datapln-2 is never an id.
+_DASH_LOOKALIKES = "‐‑‒–—―⁃−⸺⸻﹘﹣"
+# Letters that pass for those of the keyword and an id's prefix (p, l, a, n): Cyrillic, Greek, Armenian and
+# others NFKC leaves alone. Folded before casefold, so their capitals count too.
+_LETTER_LOOKALIKES = {
+    "p": "рРρΡ⍴",
+    "l": "I|ǀІӀӏΙ׀∣",
+    "a": "аАαΑɑ",
+    "n": "ηΝոп",
+}
+_PLAN_FOLD = str.maketrans({**dict.fromkeys(_DASH_LOOKALIKES, "-"),
+                            **{c: latin for latin, chars in _LETTER_LOOKALIKES.items() for c in chars}})
+# One leading piece of markup: blockquote, bullet, numbered item, heading, emphasis, code or link opener.
+_PLAN_MARKUP_RE = re.compile(r"\A(?:\s+|>|[-*+•‣◦·]|#+|[0-9]{1,9}[.)]|[*_~`\[(]+)")
+_PLAN_CLAIM_RE = re.compile(r"\A(?:plan|pln-[0-9]{4}-[0-9]+)(?![^\W_])")
+
+
+def plan_claim(line: str) -> bool:
+    """Whether a digest line reads as a plan line, however it's spelled."""
+    text = "".join(c for c in unicodedata.normalize("NFKD", line) if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+    text = text.translate(_PLAN_FOLD).casefold()
+    while (strip := _PLAN_MARKUP_RE.match(text)) is not None:
+        text = text[strip.end():]
+    return _PLAN_CLAIM_RE.match(text) is not None
+
+
+def with_plan_lines(digest: str, lines: list[str]) -> str:
+    """The digest save keeps and the run answers with: the plan lines it computed, right after the header."""
+    if not lines:
+        return digest
+    header, _, rest = digest.partition("\n")
+    out = "\n".join([header, *lines]) + "\n" + rest
+    if len(out.encode("utf-8")) > DIGEST_MAX_BYTES:
+        raise Refused(f"the digest with its plan lines is over {DIGEST_MAX_BYTES} bytes; it's a chat message")
+    return out
+
+
 def check_digest(digest: str) -> None:
     if digest.strip() == SILENT:
         raise Refused("a silent run passes no --digest")
@@ -239,6 +285,9 @@ def check_digest(digest: str) -> None:
         # The persona's answer contract (persona.yaml answer.opensWith) withholds any other opening,
         # and a saved digest nobody sees would still mark its items reported and its candidates named.
         raise Refused(f"the digest starts with its header line, {DIGEST_OPENING!r}: {digest.splitlines()[0][:80]!r}")
+    for line in digest.splitlines():
+        if plan_claim(line):
+            raise Refused(f"save writes the digest's plan lines itself; leave them out: {line[:120]!r}")
 
 
 # --- the state --------------------------------------------------------------------
@@ -319,7 +368,7 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime, p
     for key in new:
         if parse_time(named[key]) is None or abs(parse_time(named[key]) - now) > timedelta(days=1):
             raise Refused(f"a newly named candidate is stamped with this run's time: {key[:120]!r}")
-    previous_plans = previous.get("plans") if isinstance(previous.get("plans"), dict) else {}
+    previous_plans = saved_plans(previous)
     # Without a project repository the plans weren't read: nothing about them changes, and a state that has
     # no plans key gets none, so a state saved here still loads in a script from before plans (rollback).
     report = plans_report(plans, previous_plans, plans_complete)
@@ -348,6 +397,10 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime, p
     if len(data) > STATE_MAX_BYTES:
         raise Refused(f"the state is over {STATE_MAX_BYTES} bytes")
     return out
+
+
+def saved_plans(previous: dict) -> dict:
+    return previous.get("plans") if isinstance(previous.get("plans"), dict) else {}
 
 
 def record_bytes(doc: dict) -> bytes:
@@ -2276,7 +2329,11 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now,
         previous = store.current()
         found, complete = read_plans(args, forge_factory) if args.repo else (None, True)
         state = next_state(previous, given, digest, when, found, complete)
-        return 0, {"saved": store.save(state, digest, when), "named": len(state["named"])}
+        out = {}
+        if digest is not None:
+            # The run answers with this: the digest it wrote, with the plan lines save computed.
+            digest = out["digest"] = with_plan_lines(digest, plans_report(found, saved_plans(previous), complete)["lines"])
+        return 0, {**out, "saved": store.save(state, digest, when), "named": len(state["named"])}
     except Refused as exc:
         return 2, {"error": str(exc)}
     except (StoreError, ManagedUnreadable) as exc:
