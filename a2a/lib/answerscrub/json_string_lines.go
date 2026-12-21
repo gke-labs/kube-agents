@@ -122,6 +122,18 @@ func stringLinePieces(s string, lits []jsonStringLit) (pieces, escapes []string)
 // the whole of s does not show (floorWords), so a split never shows a value
 // the whole text's scrub hides. A text with no such escape is core(s).
 //
+// Within one literal's lines (the text between its escapes; the first line
+// starts after the opening quote, the last ends before the closing one):
+//
+//   - a line that starts with "-----BEGIN " is masked with every line after
+//     it through one that starts with "-----END ";
+//   - a line of base64 bytes only, at least stringLineBase64Min of them,
+//     straight after a masked line (by the rules above, or by core) is
+//     masked too.
+//
+// Only a line's text inside the literal is masked: the quotes, and what
+// stands outside the literal, stay as they were.
+//
 // whole, when not nil, gives the floor's result over the whole text in
 // place of core: the first step of the chain floors its pieces with the
 // whole chain over the text (wholeChain), as a value one step hides can be
@@ -156,21 +168,128 @@ func scrubStringLinesOnce(s string, core, whole func(string) string) string {
 	if whole == nil {
 		whole = core
 	}
-	return floorWords(scrubStringLinePieces(s, lits, core), whole(s))
+	floor := whole(s)
+	if m := maskStringLineBlocks(s, lits); m != s {
+		s = m
+		if lits, split = stringLiterals(s); !split {
+			return floorWords(core(s), floor)
+		}
+	}
+	return floorWords(scrubStringLinePieces(s, lits, core), floor)
 }
 
 // scrubStringLinePieces runs core on each piece of s between the escapes of
-// lits, and joins the pieces again with the escapes as they were.
+// lits, and joins the pieces again with the escapes as they were. A base64
+// line straight after a line that came out masked is masked before core
+// reads it (scrubStringLines).
 func scrubStringLinePieces(s string, lits []jsonStringLit, core func(string) string) string {
+	// Each escape, in order, with the literal it stands in and the line of
+	// that literal it ends.
+	type escRef struct{ lit, line int }
+	var refs []escRef
+	for li, l := range lits {
+		for j := range l.escapes {
+			refs = append(refs, escRef{li, j})
+		}
+	}
 	pieces, escapes := stringLinePieces(s, lits)
+	starts := make([]int, len(pieces))
+	for i, at := 1, 0; i < len(pieces); i++ {
+		at += len(pieces[i-1]) + len(escapes[i-1])
+		starts[i] = at
+	}
 	var b strings.Builder
+	prevOut := ""
 	for i, p := range pieces {
-		b.WriteString(coreFramed(core, p, i > 0, i < len(escapes)))
+		if i > 0 {
+			// The line this piece opens follows the line the escape in front
+			// of it ends: a base64 line after a masked one is masked.
+			r := refs[i-1]
+			l := lits[r.lit]
+			lo, hi := l.escapes[r.line][1], l.close
+			if r.line+1 < len(l.escapes) {
+				hi = l.escapes[r.line+1][0]
+			}
+			prevLine := prevOut
+			if r.line == 0 {
+				prevLine = literalTail(prevOut)
+			}
+			if strings.Contains(prevLine, Redacted) && base64Line(s[lo:hi]) {
+				p = p[:lo-starts[i]] + Redacted + p[hi-starts[i]:]
+			}
+		}
+		prevOut = coreFramed(core, p, i > 0, i < len(escapes))
+		b.WriteString(prevOut)
 		if i < len(escapes) {
 			b.WriteString(escapes[i])
 		}
 	}
 	return b.String()
+}
+
+// stringLineBase64Min is the fewest bytes a base64 line after a masked line
+// holds for scrubStringLines to mask it.
+const stringLineBase64Min = 16
+
+// base64Line says whether line, blanks at its edges aside, is at least
+// stringLineBase64Min bytes of the base64 alphabet and nothing else.
+func base64Line(line string) bool {
+	line = strings.Trim(line, " \t")
+	if len(line) < stringLineBase64Min {
+		return false
+	}
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if !(c|0x20 >= 'a' && c|0x20 <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/' || c == '=') {
+			return false
+		}
+	}
+	return true
+}
+
+// literalTail is the text of out after its last unescaped quote: of a
+// piece whose last line opens a literal, the part that line became.
+func literalTail(out string) string {
+	for i := len(out) - 1; i >= 0; i-- {
+		if out[i] == '"' && (i == 0 || out[i-1] != '\\') {
+			return out[i+1:]
+		}
+	}
+	return out
+}
+
+// maskStringLineBlocks masks, in each literal of lits with a line or
+// control escape, each block of lines from a "-----BEGIN " line through the
+// next "-----END " line (scrubStringLines).
+func maskStringLineBlocks(s string, lits []jsonStringLit) string {
+	var spans [][2]int
+	for _, l := range lits {
+		if len(l.escapes) == 0 {
+			continue
+		}
+		lines := make([][2]int, 0, len(l.escapes)+1)
+		lo := l.open + 1
+		for _, e := range l.escapes {
+			lines = append(lines, [2]int{lo, e[0]})
+			lo = e[1]
+		}
+		lines = append(lines, [2]int{lo, l.close})
+		for j := 0; j < len(lines); j++ {
+			if !strings.HasPrefix(strings.TrimLeft(s[lines[j][0]:lines[j][1]], " \t"), "-----BEGIN ") {
+				continue
+			}
+			k := j
+			for k < len(lines)-1 && !strings.HasPrefix(strings.TrimLeft(s[lines[k][0]:lines[k][1]], " \t"), "-----END ") {
+				k++
+			}
+			spans = append(spans, [2]int{lines[j][0], lines[k][1]})
+			j = k
+		}
+	}
+	if len(spans) == 0 {
+		return s
+	}
+	return redactSpans(s, spans)
 }
 
 // hasStringLineEscape says whether s holds a line or control escape inside

@@ -211,3 +211,27 @@ func TestTheChainSettlesOnTextsWrittenAsJSONStrings(t *testing.T) {
 func gatewayScrubWhole(s string) string {
 	return scrubMarkerBracketRunsCore(scrubKeySeparatorFormsCore(scrubInlineCore(s)))
 }
+
+// chainGives holds both callers' chains to want over each input.
+func chainGives(t *testing.T, rows map[string]string) {
+	t.Helper()
+	for in, want := range rows {
+		for chain, scrub := range map[string]func(string) string{"inline": gatewayScrub, "scrub": executorScrub} {
+			if got := scrub(in); got != want {
+				t.Errorf("%s chain(%q) = %q, want %q", chain, in, got, want)
+			}
+		}
+	}
+}
+
+// Within a string, a block from a "-----BEGIN " line through its "-----END "
+// line is masked, and a base64 line straight after a masked line: only the
+// text inside the string, the quotes and what follows them kept.
+func TestTheChainMasksABlockOfStringLines(t *testing.T) {
+	chainGives(t, map[string]string{
+		`{"content":"-----BEGIN CERTIFICATE-----\nMIIDdzCCAl+gAwIBAgIEAgAAuTANBgkq\nhkiG9w0BAQUFADBaMQswCQYDVQQGEwJJ\n-----END CERTIFICATE-----","next":"kept"}`: `{"content":"[redacted]","next":"kept"}`,
+		`{"content":"cert:\n-----BEGIN CERTIFICATE-----\nMIIDdzCCAl+gAwIBAgIEAgAAuTANBgkq\n-----END CERTIFICATE-----\ndone","n":1}`:                              `{"content":"cert:\n[redacted]\ndone","n":1}`,
+		`{"content":"  -----BEGIN CERTIFICATE-----\n  MIIDdzCCAl+gAwIBAgIEAgAAuTANBgkq\n  hkiG9w0BAQUFADBaMQswCQYDVQQGEwJJ"}`:                                    `{"content":"[redacted]"}`,
+		`{"log":"password: [redacted]\nQUJDREVGR0hJSktMTU5PUFFSU1RV\nWFlaYWJjZGVmZ2hpamtsbW5vcHFy\nshort","n":1}`:                                                `{"log":"password: [redacted]\n[redacted]\n[redacted]\nshort","n":1}`,
+	})
+}
