@@ -226,7 +226,8 @@ store runs on each install.
 
 The broker reaches the listener through a relay with three rules. The path of the token file is
 a constant of the broker code. The relay sends only a token of the audience
-`kubeagents-findings-listener`. The address has one form: the Service of the listener in the
+`kubeagents-findings-listener`. The address has one form,
+`http://<service>.<namespace>.svc.cluster.local:8701`: the Service of the listener in the
 namespace of the install, on the port 8701. When one of the three does not hold, the relay is
 not configured and sends nothing. The operator renders the address on the broker as
 `FINDINGS_LISTENER_URL`, and it reserves that name and

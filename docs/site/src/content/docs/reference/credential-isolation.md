@@ -86,7 +86,7 @@ The thread cap is `CREDENTIAL_PROXY_MAX_THREADS`. By default it is the sum of En
 
 The PlatformAgent API door on 8643 shares the cap but has no Envoy in front of it, so nothing is derived for it: its cap is `CREDENTIAL_PROXY_MAX_THREADS` on the `agent-api-auth` container, 1024 when unset.
 
-With `spec.deployment.credentialProxy.exec.replicas` above 0, the operator also runs the broker's exec tier: `<name>-credential-proxy-exec-tier` pods from the same image, as the same Workload Identity ServiceAccount, that answer `/v1/exec` and `/v1/gcp/` only. They mount no forge credential, no chat token and not the broker's token for the minter or the audit-report store, and do not carry the label that opens the token minter. They mount the profile identity map, `<name>-profile-identities`, which names ServiceAccounts. When [`spec.proxy.caBundleRef`](/operator/platformagent-crd/#a-proxy-that-re-signs-https) is set they also mount the outbound proxy's CA bundle, which holds public certificates. Neither Secret is a credential.
+With `spec.deployment.credentialProxy.exec.replicas` above 0, the operator also runs the broker's exec tier: `<name>-credential-proxy-exec-tier` pods from the same image, as the same Workload Identity ServiceAccount, that answer `/v1/exec` and `/v1/gcp/` only. They mount no forge credential, no chat token and not the broker's token for the minter, the audit-report store or the findings listener, and do not carry the label that opens the token minter. They mount the profile identity map, `<name>-profile-identities`, which names ServiceAccounts. When [`spec.proxy.caBundleRef`](/operator/platformagent-crd/#a-proxy-that-re-signs-https) is set they also mount the outbound proxy's CA bundle, which holds public certificates. Neither Secret is a credential.
 
 Their NetworkPolicy admits the sandbox, the session pods under the cluster view and the profile namespace on 8765, and the same metrics readers on 8766. The sandbox, the profile workers and the session pods are given the tier's address; they send their commands there and fall back to the broker Service when they cannot connect to it.
 
@@ -277,6 +277,7 @@ Pod-wide `automountServiceAccountToken` is `false` on every pod (the A2A gateway
 | The A2A gateway            | Broker token, audience `kubeagents-credential-proxy-a2a-reports`   | `/var/run/secrets/a2a-reports/token` (`A2A_REPORT_STORE_TOKEN_FILE`), on every install.                                                                                       |
 | `agent-api-auth`           | A separate Kubernetes-API token projection for the event watcher   | The conventional in-cluster path. The audit-report store listener also reads the cluster JWKS with it.                                                                        |
 | The broker                 | Audience `kubeagents-audit-report-store`                           | `/var/run/secrets/kubeagents/audit-report-store/token`; what it presents to the audit-report store listener. Not in the exec tier.                                            |
+| The broker                 | Audience `kubeagents-findings-listener`                            | `/var/run/secrets/kubeagents/findings-listener/token`, only where `operator.findingsReadPairs` lists a pair (see below); for the findings listener. Not in the exec tier.     |
 | `agent-api-auth` alone     | Broker token, audience `kubeagents-credential-proxy-watcher`       | For the watchers' fleet and Pub/Sub calls.                                                                                                                                    |
 | The agent container        | Audience `a2a-bus`                                                 | `/var/run/secrets/a2a-bus/token`.                                                                                                                                             |
 | Each session pod           | Broker token, audience `kubeagents-credential-proxy-session`       | Under the session pods' [cluster view](/operator/platformagent-crd/#the-session-pods-cluster-view).                                                                           |
@@ -286,6 +287,17 @@ Pod-wide `automountServiceAccountToken` is `false` on every pod (the A2A gateway
 | The Teams inbound receiver | Broker token, audience `kubeagents-credential-proxy-teams-inbound` | `/var/run/secrets/kube-agents/teams-inbound/token`, with `spec.integration.teams.inbound` enabled.                                                                            |
 
 None is mounted in the dashboard.
+
+### Findings read allowlist (preview)
+
+:::caution[Preview]
+This feature is off unless you turn it on, and it can change or be removed in any release. See
+[Preview features](/reference/preview-features/).
+:::
+
+The chart value `operator.findingsReadPairs` lists the pairs of an AgentProfile and a stream whose runs may read the findings queue through the credential broker. One entry has the form `<profile>:<stream>`: the name of an AgentProfile and the stream of a built-in schedule. The list is empty by default: no profile task reads findings, and the operator renders nothing for the findings listener.
+
+With a pair in the list, the operator starts the findings listener in `agent-api-auth` on port `8701` and renders the `<name>-findings` Service. It also mounts the broker's token for the listener and adds one ingress rule that admits the broker's Pods to the port. A change between an empty list and a list with a pair restarts the gateway Pod and the broker's Pods.
 
 ## Request paths
 

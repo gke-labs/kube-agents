@@ -763,7 +763,27 @@ SOURCES: dict[str, Source] = {
     # reserves.
     "findings_listener_operator": Source(
         "k8s-operator/internal/controller/findings_listener.go",
-        ("findingsListenerEnvNames", "findingsListenerEnabledEnv"),
+        ("findingsListenerEnvNames", "findingsListenerEnabledEnv", "findingsReadEnvNames", "func findingsReadPairs("),
+    ),
+    # The findings listener's render with a read allowlist that names two
+    # pairs beside a bad entry, and with one of bad entries alone: written by
+    # an operator Go test (TestRenderedFindingsListenerMatchesTheConformanceFixtures),
+    # because the allowlist is operator env, unset when the goldens render.
+    # The anchors are the listener's switch and Service in the first, and the
+    # container that would carry the switch in the second.
+    "findings_listener_on_fixture": Source(
+        "k8s-operator/internal/testing/testdata/findings-listener/findings-listener-on.yaml",
+        ("kind: NetworkPolicy", "FINDINGS_LISTENER_ENABLED", "kind: Service"),
+    ),
+    "findings_listener_bad_entries_fixture": Source(
+        "k8s-operator/internal/testing/testdata/findings-listener/findings-listener-bad-entries.yaml",
+        ("kind: NetworkPolicy", "name: agent-api-auth"),
+    ),
+    # The chart helper that renders the operator's flags from first-class
+    # values: the read allowlist's is one of them.
+    "chart_operator_flag_env": Source(
+        "charts/kube-agents/templates/_helpers.tpl",
+        ('define "kube-agents.operatorFlagEnv"', "A2A_FINDINGS_READ_PAIRS"),
     ),
     # The listener itself, read as text: the suite does not import it (it
     # needs FastAPI and cryptography).

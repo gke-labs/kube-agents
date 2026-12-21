@@ -356,6 +356,11 @@
           "type": "array",
           "items": { "type": "string", "pattern": "^[A-Z0-9]+$" }
         },
+        "findingsReadPairs": {
+          "description": "Pairs of an AgentProfile name and a stream, as <profile>:<stream>, whose runs may read the findings queue through the credential broker. Empty: no profile task reads findings.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?:[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" }
+        },
         "delegation": {
           "type": "object",
           "additionalProperties": false,
