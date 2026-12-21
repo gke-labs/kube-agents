@@ -90,8 +90,8 @@ const (
 	// share the document's budget. Applied empty and owned like the resolved
 	// scope's, read by the gateway (A2A_SCOPE_CLUSTERS_CONFIGMAP) and mounted
 	// optional into the agent container for the helper scripts. A reader that
-	// can't read it, or whose bytes don't match the pointer, falls back to the
-	// document's own map, which the publisher keeps writing while it fits.
+	// can't read it, or whose bytes don't match the pointer, has no listing:
+	// the document carries no copy of its own (#10680).
 	scopeClustersConfigMapSuffix = "-scope-clusters"
 	scopeClustersDataKey         = "scope-clusters.json.gz"
 	scopeClustersVolumeName      = "platform-agent-scope-clusters-vol"
@@ -228,25 +228,25 @@ const (
 	scopeResolvedReasonBrokerNotReady = "ScopeBrokerNotReady"
 	// ScopeClustersListed says whether an ok resolved scope's cluster
 	// listings are available: in their own ConfigMap, which the document
-	// points to with clustersRef (#9662), or in the document's own clusters
-	// map (#9649). Past one ConfigMap the publisher writes no listing object
-	// and marks clustersListingOverflow (ListingTooLarge). Without a pointer,
-	// scope_publisher.py drops the in-document map when the document
-	// with it would exceed its budget (encode_document) and publishes the rows
-	// alone: admission is unchanged (ScopeResolved stays true), but the
-	// gateway's scopeClusters page then lists no cluster, so a delegating
-	// profile (the fleet-audit canaries) is offered none. The publisher marks
-	// the drop with clustersOmitted, the number of projects whose listings
-	// went. An ok document without the clusters key and without that mark is
-	// not a drop: the publisher leaves the key out when it has no listing at
-	// all, so the condition is absent then, as it is without an ok document.
-	scopeClustersListedConditionType  = "ScopeClustersListed"
-	scopeClustersListedReasonListed   = "Listed"
-	scopeClustersListedReasonTooLarge = "TooLarge"
+	// points to with clustersRef (#9662). The document carries no copy of
+	// its own any more (#10680), so with no pointer a reader has none:
+	// admission is unchanged (ScopeResolved stays true), but the gateway's
+	// scopeClusters page lists no cluster, so a delegating profile (the
+	// fleet-audit canaries) is offered none. Without a pointer the publisher
+	// marks why: clustersListingOverflow past one ConfigMap
+	// (ListingTooLarge), clustersListingUnwritten when its write was refused
+	// (ListingNotWritten). An ok document with neither a pointer nor a mark
+	// has no listing at all (the publisher had none to write), so the
+	// condition is absent then, as it is without an ok document.
+	scopeClustersListedConditionType = "ScopeClustersListed"
+	scopeClustersListedReasonListed  = "Listed"
 	// ListingTooLarge: even the gzip listing would pass one ConfigMap, so the
-	// publisher wrote no listing object (#9662); the document's own map, if it
-	// fit, is all a reader has.
+	// publisher wrote no listing object (#9662).
 	scopeClustersListedReasonListingTooLarge = "ListingTooLarge"
+	// ListingNotWritten: the publisher's write of the listing object was
+	// refused (#10680). The mark carries a fixed code, never the API's
+	// message; the next run that writes clears it.
+	scopeClustersListedReasonListingNotWritten = "ListingNotWritten"
 	// scopeDocumentQuoteLimit bounds a document value the condition message
 	// quotes: the publisher's ConfigMap is not trusted to keep the message
 	// under the CRD's limit, and a status write over it fails whole.
@@ -256,6 +256,11 @@ const (
 	// not fresh: a stamp in the future would hold Resolved past the bound.
 	scopeClockSkewAllowance = time.Minute
 )
+
+// scopeListingUnwrittenCodes are the fixed codes the publisher writes in
+// clustersListingUnwritten (scope_publisher.py LISTING_UNWRITTEN_CODES). Any
+// other value reads as unknown, so the condition never quotes the document.
+var scopeListingUnwrittenCodes = []string{"forbidden", "not-found", "api-error"}
 
 // scopeResolvedConfigMapName is the resolved-scope ConfigMap's name.
 func scopeResolvedConfigMapName(agent *agentv1alpha1.PlatformAgent) string {
@@ -818,38 +823,29 @@ func scopeResolvedCondition(agent *agentv1alpha1.PlatformAgent, data map[string]
 
 // scopeClustersListedCondition is the ScopeClustersListed condition for the
 // document in data, for an ok document: True when it points to this agent's
-// listing ConfigMap for its own run (clustersRef, #9662) or carries its
-// clusters map; False/ListingTooLarge when the publisher marked the listing
-// object as over budget (clustersListingOverflow); False/TooLarge when it
-// dropped the map for size (clustersOmitted) with no pointer (#9649); and nil
-// otherwise: no ok document this operator reads, or one with no listing.
+// listing ConfigMap for its own run (clustersRef, #9662);
+// False/ListingTooLarge when the publisher marked the listing object as over
+// budget (clustersListingOverflow); False/ListingNotWritten when it marked
+// the listing write as refused (clustersListingUnwritten, #10680); and nil
+// otherwise: no ok document this operator reads, or one with no listing. A
+// clusters map left in the document (a publisher from before #10680) is not
+// read: no reader reads it either.
 func scopeClustersListedCondition(agent *agentv1alpha1.PlatformAgent, data map[string]string) *metav1.Condition {
 	raw, ok := data[scopeResolvedDataKey]
 	if !ok {
 		return nil
 	}
-	// The mark is decoded on its own, so a malformed count costs only the
-	// mark, never the reading of the map beside it.
+	// Each mark is decoded on its own, so a malformed one costs only its
+	// detail, never the reading of the pointer beside it.
 	var doc struct {
 		resolvedScopeDocument
-		Clusters        json.RawMessage `json:"clusters"`
-		ClustersOmitted json.RawMessage `json:"clustersOmitted"`
-		// The listing object's pointer and the publisher's overflow mark
-		// (#9662), each decoded on its own as the count is.
 		ClustersRef     json.RawMessage `json:"clustersRef"`
 		ListingOverflow json.RawMessage `json:"clustersListingOverflow"`
+		Unwritten       json.RawMessage `json:"clustersListingUnwritten"`
 	}
 	if json.Unmarshal([]byte(raw), &doc) != nil || doc.V != scopeDocumentVersion || doc.State != scopeStateOK {
 		return nil
 	}
-	var omitted *int
-	if n := 0; len(doc.ClustersOmitted) > 0 && string(doc.ClustersOmitted) != "null" && json.Unmarshal(doc.ClustersOmitted, &n) == nil && n >= 0 {
-		omitted = &n
-	}
-	// A map is what the gateway reads as one (resolvedClustersOf): a JSON
-	// object. null, or any other value, is no map.
-	var entries map[string]json.RawMessage
-	hasMap := len(doc.Clusters) > 0 && json.Unmarshal(doc.Clusters, &entries) == nil && entries != nil
 	// A pointer counts only when it names this run (its resolvedAt is the
 	// document's) and the listing object: the operator doesn't read the
 	// listing's bytes, which each reader checks against the pointer's digest.
@@ -864,13 +860,14 @@ func scopeClustersListedCondition(agent *agentv1alpha1.PlatformAgent, data map[s
 	if n := 0; len(doc.ListingOverflow) > 0 && string(doc.ListingOverflow) != "null" && json.Unmarshal(doc.ListingOverflow, &n) == nil && n >= 0 {
 		overflow = &n
 	}
+	unwritten := len(doc.Unwritten) > 0 && string(doc.Unwritten) != "null"
 	condition := &metav1.Condition{
 		Type:               scopeClustersListedConditionType,
 		Status:             metav1.ConditionTrue,
 		Reason:             scopeClustersListedReasonListed,
-		Message:            "the resolved scope carries its clusters map",
 		ObservedGeneration: agent.Generation,
 	}
+	const offeredNone = ": a delegating profile (the fleet-audit canaries) is offered no cluster to delegate to"
 	switch {
 	case hasRef:
 		condition.Message = "the resolved scope's cluster listings are in the ConfigMap " + ref.Name
@@ -878,23 +875,33 @@ func scopeClustersListedCondition(agent *agentv1alpha1.PlatformAgent, data map[s
 	case overflow != nil:
 		condition.Status = metav1.ConditionFalse
 		condition.Reason = scopeClustersListedReasonListingTooLarge
-		condition.Message = fmt.Sprintf("the cluster listings of %d projects would not fit one ConfigMap even compressed, so the publisher wrote no listing object", *overflow)
-		if !hasMap {
-			condition.Message += ": a delegating profile (the fleet-audit canaries) is offered no cluster to delegate to"
-		}
+		condition.Message = fmt.Sprintf("the cluster listings of %d projects would not fit one ConfigMap even compressed, so the publisher wrote no listing object", *overflow) + offeredNone
 		return condition
-	case omitted != nil:
-	case hasMap:
+	case unwritten:
+		// Both fields are kept raw and read on their own, so a malformed one
+		// costs only its own detail.
+		var mark struct {
+			Code     json.RawMessage `json:"code"`
+			Projects json.RawMessage `json:"projects"`
+		}
+		code, projects := "unknown", "the"
+		if json.Unmarshal(doc.Unwritten, &mark) == nil {
+			var c string
+			if json.Unmarshal(mark.Code, &c) == nil && slices.Contains(scopeListingUnwrittenCodes, c) {
+				code = c
+			}
+			if n := 0; len(mark.Projects) > 0 && string(mark.Projects) != "null" && json.Unmarshal(mark.Projects, &n) == nil && n >= 0 {
+				projects = fmt.Sprintf("%d projects'", n)
+			}
+		}
+		condition.Status = metav1.ConditionFalse
+		condition.Reason = scopeClustersListedReasonListingNotWritten
+		condition.Message = fmt.Sprintf("the publisher could not write %s cluster listings to the ConfigMap %s (%s); the next run tries again",
+			projects, scopeClustersConfigMapName(agent), code) + offeredNone
 		return condition
 	default:
 		return nil
 	}
-	condition.Status = metav1.ConditionFalse
-	condition.Reason = scopeClustersListedReasonTooLarge
-	dropped := fmt.Sprintf("%d projects' cluster listings were dropped", *omitted)
-	condition.Message = "the resolved scope fit the ConfigMap only without its clusters map, so " + dropped +
-		": projects are still admitted, but a delegating profile (the fleet-audit canaries) is offered no cluster to delegate to"
-	return condition
 }
 
 // scopeClustersListedConditionCurrent and setScopeClustersListedCondition
