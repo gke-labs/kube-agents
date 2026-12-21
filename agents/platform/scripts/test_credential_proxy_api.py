@@ -2481,9 +2481,10 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual("application/jsonX-Injected: 1Set-Cookie: a=b", headers["Content-Type"])
 
     def test_the_tls_context_is_built_once_per_relay(self):
-        relay = credential_proxy.GoogleApiRelay()
-        first = relay.connection("monitoring.googleapis.com")
-        second = relay.connection("monitoring.googleapis.com")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            first = relay.connection("monitoring.googleapis.com")
+            second = relay.connection("monitoring.googleapis.com")
         self.assertIs(first._context, second._context)
 
     def test_a_credential_the_broker_cannot_obtain_is_503_and_names_only_the_type(self):
@@ -3296,7 +3297,8 @@ class GoogleApiRelayCredentialTest(unittest.TestCase):
                 relay.authorization_header()
 
     def test_the_upstream_connection_is_tls_on_443_with_a_bounded_connect(self):
-        connection = credential_proxy.GoogleApiRelay().connection("monitoring.googleapis.com")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            connection = credential_proxy.GoogleApiRelay().connection("monitoring.googleapis.com")
         self.assertIsInstance(connection, http.client.HTTPSConnection)
         self.assertEqual("monitoring.googleapis.com", connection.host)
         self.assertEqual(credential_proxy.API_RELAY_UPSTREAM_PORT, connection.port)
