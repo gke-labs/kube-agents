@@ -1765,18 +1765,20 @@ spec:
         ports: [{ protocol: TCP, port: 3128 }]
     caBundleRef:
       name: corp-proxy-ca
+    # trustCABundleForCloudAPIRelay: false
 ```
 
-- `httpsProxy`, `httpProxy` (string, at least one) — the proxy URL for HTTPS and for plain HTTP requests: a scheme, a host (a name, an IPv4 address or a bracketed IPv6 address) and an optional port, with no path. A URL carries no credentials, because it is written into pod specs.
+- `httpsProxy`, `httpProxy` (string, at least one) — the proxy URL for HTTPS and for plain HTTP requests: a scheme, a host (a name, an IPv4 address or a bracketed IPv6 address) and an optional port, with no path. A URL carries no credentials, because it is written into pod specs. The broker's Google API and fleet-Kubernetes relays require an `http://` `CONNECT` proxy URL; an `https://` proxy URL fails with `502` on those relays. Those relays send no proxy credentials, so a proxy that requires authentication is not supported for them. For either case, list the hosts in `noProxy` so that the relays connect directly.
 - `noProxy` ([]string, optional, max 64 items) — further hosts that bypass the proxy: a host name, a domain suffix with a leading dot, an IP address or a CIDR block. The credential broker's Google Chat API client matches a host name or a leading-dot suffix only.
 - `egress` ([]EgressRule, optional, max 8 items) — where the proxy listens, in the form `spec.networkPolicy.additionalEgress` takes and with the same checks.
 - `caBundleRef` (optional; needs `httpsProxy`) — the CA certificates of a proxy that re-signs HTTPS: `name` is a Secret in the agent's namespace, and `key` (default `ca.crt`) is the key that holds them in PEM.
+- `trustCABundleForCloudAPIRelay` (bool, optional, default `false`; needs `caBundleRef`) — lets the credential broker's Google API relays (`/v1/gcp/`, `/v1/mcp/`, `/v1/watcher/gcp/`, `/v1/pubsub/gcp/`, and `/v1/k8s/` endpoint discovery) trust `caBundleRef` beside the public CAs. When set to `true`, the proxy terminates TLS for those relays and the relay's Google access token passes through the proxy. The broker's fleet-Kubernetes relay (`/v1/k8s/`) to a cluster reached by its DNS endpoint follows this field too.
 
 The operator sets `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, each also in lowercase, on the credential broker, the A2A gateway, the Teams inbound receiver and `kube-proxy`. The chart sets them on LiteLLM and on the GitHub token minter. The agent container gets none.
 
 `NO_PROXY` always holds `localhost`, `127.0.0.1`, `::1`, `.svc`, `.cluster.local`, the metadata server (`metadata.google.internal`, `169.254.169.254`, `169.254.169.252`) and the Kubernetes API's Service address, so Workload Identity token requests and traffic to in-cluster names ending in `.svc` or `.cluster.local` never go to the proxy. `noProxy` adds to that list and cannot remove from it. An in-cluster host written as `<svc>` or `<svc>.<ns>` matches none of the defaults: list it in `noProxy`.
 
-List in `noProxy` a cluster's control plane too, the install's own cluster included, when it is on an address the proxy cannot reach, such as a private IP address: `kube-proxy` would otherwise send those requests to the proxy. `kube-proxy`'s traces follow the proxy variables too: a collector endpoint the install sets itself goes to the proxy set for its scheme (`httpProxy` for an `http://` endpoint) unless it matches `NO_PROXY`.
+List in `noProxy` a cluster's control plane too, the install's own cluster included, when it is on an address the proxy cannot reach, such as a private IP address. Otherwise `kube-proxy` and the broker's fleet-Kubernetes relay send those requests to the proxy. `kube-proxy`'s traces follow the proxy variables too: a collector endpoint the install sets itself goes to the proxy set for its scheme (`httpProxy` for an `http://` endpoint) unless it matches `NO_PROXY`.
 
 A NetworkPolicy cannot name a host. The egress policies of the A2A gateway, the Teams inbound receiver and LiteLLM admit public addresses on port 443, so a proxy on a private address, or on another port, is reachable from them only through `egress`. Each of those policies gains exactly the rules listed there. The policies of the broker and `kube-proxy` limit no egress, and the agent Pod's policy gains nothing.
 
@@ -1792,15 +1794,19 @@ Some proxies open each HTTPS request and answer it with a certificate their own 
 kubectl -n kubeagents-system create secret generic corp-proxy-ca --from-file=ca.crt=corp-proxy-ca.pem
 ```
 
-The credential broker with its exec tier, the A2A gateway, the Teams inbound receiver and `kube-proxy` then trust the bundle beside the public CAs, for every request they make out of the cluster. The chart value `platformAgent.proxy.caBundleRef` does the same for LiteLLM and the GitHub token minter. The agent container gets nothing. A host on `noProxy` that presents a public certificate keeps working.
+The credential broker with its exec tier, the A2A gateway, the Teams inbound receiver and `kube-proxy` then trust the bundle beside the public CAs for outbound requests (except the broker's Google API relays, described next). The chart value `platformAgent.proxy.caBundleRef` does the same for LiteLLM and the GitHub token minter. The agent container gets nothing. A host on `noProxy` that presents a public certificate keeps working.
 
-Whoever holds the private key of a CA in the bundle can answer for any host to those pods, and so read and change their requests, including the ones that carry credentials. Set it only to the CA of a proxy you run. The bundle is read from a Secret so that changing it needs the same rights as changing the token Secrets. Where the web console's [admission policy](/deploy/web-console/) is on, the console cannot set or change `caBundleRef`.
+The broker's Google API relays (`/v1/gcp/`, `/v1/mcp/`, `/v1/watcher/gcp/`, `/v1/pubsub/gcp/`, and `/v1/k8s/` endpoint discovery) connect through the proxy with `CONNECT`, but verify upstream certificates against the public roots only. They ignore `caBundleRef` by default. If the proxy re-signs Google API traffic, the relay fails with an error naming the host and asking you to exempt `*.googleapis.com` (or your custom universe domain) from TLS inspection. To trust `caBundleRef` for those relays instead, set `spec.proxy.trustCABundleForCloudAPIRelay: true`. With that field on, the proxy terminates TLS for those relays and the relay's Google access token passes through the proxy.
+
+The broker's fleet-Kubernetes relay (`/v1/k8s/`) follows the same rule for a cluster it reaches by its DNS endpoint. That request carries the same Google access token, and a DNS endpoint has no cluster CA to check against. Exempt `*.gke.goog` from TLS inspection, or set `spec.proxy.trustCABundleForCloudAPIRelay: true`.
+
+Whoever holds the private key of a CA in the bundle can answer for any host to those pods, and so read and change their requests, including the ones that carry credentials. Set it only to the CA of a proxy you run. The bundle is read from a Secret so that changing it needs the same rights as changing the token Secrets. Where the web console's [admission policy](/deploy/web-console/) is on, the console cannot set or change `spec.proxy`.
 
 Only the named key is mounted. The broker and LiteLLM each run an init container, `outbound-ca-trust`, that writes the image's own CA bundle followed by yours into one file, which the main container mounts read-only. A pod reads the bundle when it starts: after creating or changing the Secret, restart the credential broker and its exec tier, the A2A gateway, the Teams inbound receiver, `kube-proxy`, LiteLLM and the GitHub token minter. If the Secret or the key is missing, the pods start and their requests through the proxy fail on its certificate.
 
 A forge that sets its own [`caBundleRef`](#specintegrationforges) keeps that CA for git on its host. Reached through the re-signing proxy, such a forge needs the proxy's CA in its own bundle too, or no `caBundleRef` of its own.
 
-The same holds for any host a client checks against that host's own CA. `kubectl` and `kube-proxy` check a cluster's control plane, reached by IP address, against the cluster's CA; that includes the install's own cluster. LiteLLM checks an `openai_compatible` model server that has its own `caBundleSecretRef` against that bundle. List such a host in `noProxy`, or exempt it from re-signing at the proxy.
+The same holds for any host a client checks against that host's own CA. `kubectl`, `kube-proxy` and the broker's fleet-Kubernetes relay check a cluster's control plane, reached by IP address, against the cluster's CA; that includes the install's own cluster. LiteLLM checks an `openai_compatible` model server that has its own `caBundleSecretRef` against that bundle. List such a host in `noProxy`, or exempt it from re-signing at the proxy.
 
 ## `spec.projectPlanner`
 
