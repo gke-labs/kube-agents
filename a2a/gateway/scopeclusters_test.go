@@ -440,7 +440,7 @@ func TestTheLineOfAnUnreadableResolvedScopeCarriesTheTaskOfTheSubmission(t *test
 	requester := TaskRequester{Backend: consoleBackend, Subject: "hmac:00"}
 	// The ref as a turn builds it: no ID.
 	parent := TaskRef{Addressee: "chat", CorrelationID: "corr-1", Tier: string(capability.TierRead), Scope: installScope, Requester: &requester}
-	if parts := g.scopeClustersParts(parent, "task-1"); len(parts) != 1 {
+	if parts := g.scopeClustersParts(g.profileScopeClusters(parent, "task-1"), "task-1", parent.CorrelationID); len(parts) != 1 {
 		t.Fatalf("parts = %d, want the one page", len(parts))
 	}
 	line := lineKeys(t, strings.TrimSpace(logs.String()))
