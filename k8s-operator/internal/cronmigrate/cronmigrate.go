@@ -324,6 +324,7 @@ type hermesJob struct {
 	Enabled        *bool           `json:"enabled"`
 	Deliver        json.RawMessage `json:"deliver"`
 	Origin         json.RawMessage `json:"origin"`
+	FailureDeliver json.RawMessage `json:"failure_deliver"`
 	NoAgent        bool            `json:"no_agent"`
 	Script         string          `json:"script"`
 	State          string          `json:"state"`
@@ -494,6 +495,14 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 			o.keepOriginal(raw)
 		}
 	}
+	// A failure lane of its own is kept too, so a later release can carry
+	// it (#10800).
+	if note := failureLane(j.FailureDeliver, j.Deliver); note != "" {
+		o.Notes = append(o.Notes, note)
+		if o.Original == nil {
+			o.keepOriginal(raw)
+		}
+	}
 	if b, err := json.Marshal(s); err != nil || len(b) > objectMaxBytes {
 		return skip(id, fmt.Sprintf("the schedule it would make is over %d bytes", objectMaxBytes))
 	}
@@ -589,19 +598,7 @@ func checkExpr(expr string) (string, string) {
 // and the job posts only to the home channel when that was one of its
 // targets, or else runs store-only (local).
 func deliveryMode(raw, origin json.RawMessage, platforms []string) (mode, note, original string) {
-	var targets []string
-	if present(raw) {
-		var one string
-		var many []string
-		switch {
-		case json.Unmarshal(raw, &one) == nil:
-			targets = splitTargets([]string{one})
-		case json.Unmarshal(raw, &many) == nil:
-			targets = splitTargets(many)
-		default:
-			targets = []string{"(unreadable)"}
-		}
-	}
+	targets := deliverTargets(raw)
 	original = strings.Join(targets, ",")
 	if !slices.ContainsFunc(targets, func(t string) bool { return t != deliverLocal }) {
 		return agentv1alpha1.AgentScheduleDeliveryLocal, "", original
@@ -626,6 +623,38 @@ func deliveryMode(raw, origin json.RawMessage, platforms []string) (mode, note, 
 		return agentv1alpha1.AgentScheduleDeliveryChat, "it delivered to " + original + ", and a schedule can't post to all of that yet, so it reports to the home channel only", original
 	}
 	return agentv1alpha1.AgentScheduleDeliveryLocal, "it delivered to " + original + ", which a schedule can't post to yet, so it runs store-only: each run's report is kept, not posted", original
+}
+
+// deliverTargets is a Hermes delivery value's targets: a string or list,
+// comma-separated, blanks dropped; one that can't be read is one target
+// that no rule matches.
+func deliverTargets(raw json.RawMessage) []string {
+	if !present(raw) {
+		return nil
+	}
+	var one string
+	var many []string
+	switch {
+	case json.Unmarshal(raw, &one) == nil:
+		return splitTargets([]string{one})
+	case json.Unmarshal(raw, &many) == nil:
+		return splitTargets(many)
+	}
+	return []string{"(unreadable)"}
+}
+
+// failureLane is a note for a job whose failure notices went somewhere its
+// reports didn't, or "". Hermes sends a failed run's notices to
+// failure_deliver when it names any target, else to deliver. A schedule has
+// no failure route yet (#10800), so a failed run's report goes where its
+// other reports go, and the failure lane gets nothing until a later release
+// carries it from the job's kept record.
+func failureLane(failure, deliver json.RawMessage) string {
+	f := deliverTargets(failure)
+	if len(f) == 0 || slices.Equal(f, deliverTargets(deliver)) {
+		return ""
+	}
+	return "its failure notices went to " + strings.Join(f, ",") + ", which a schedule can't route yet, so a failed run's report goes where its other reports go"
 }
 
 // originOn is whether the job's origin may be on platform: Hermes posts a
