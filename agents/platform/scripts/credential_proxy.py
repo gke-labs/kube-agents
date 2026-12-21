@@ -1020,6 +1020,73 @@ API_RELAY_FIELDS_QUERY_SAFE_CHARS = ",/()"
 # two. Every header the caller sent is dropped.
 API_RELAY_ACCEPT = "application/json"
 API_RELAY_UPSTREAM_PORT = 443
+# Outbound HTTPS relay connections (Cloud API and watcher K8s) honor the
+# HTTPS_PROXY and NO_PROXY variables that spec.proxy sets on the broker
+# container. `mcp_external_transport.proxy_for` reads them: the broker has one
+# reader of the proxy URL and of NO_PROXY, with the rule of Go's `httpproxy`
+# that the gateway and kube-proxy use. What is here is the form of the tunnel
+# request for an IPv6 target, and the parts of the wildcard the 502 names.
+RELAY_HOST_LABEL_SEPARATOR = "."
+RELAY_EXEMPT_WILDCARD_PREFIX = "*."
+IPV6_HOST_BRACKETS = "[]"
+IPV6_HOST_OPEN = "["
+IPV6_HOST_CLOSE = "]"
+IPV6_HOST_MARK = ":"
+HTTPS_PROXY_TUNNEL_PORT_SEPARATOR = ":"
+HTTPS_PROXY_TUNNEL_HOST_HEADER = "Host"
+API_RELAY_PROXIED_ATTR = "_kube_agents_via_proxy"
+# The Cloud API relay verifies upstream Google API certificates against the
+# image's public roots only, never against SSL_CERT_FILE (spec.proxy.caBundleRef),
+# unless the operator explicitly opts it in via CLOUD_API_RELAY_CA_BUNDLE_ENV
+# (rendered only when spec.proxy.trustCABundleForCloudAPIRelay is true).
+SYSTEM_CA_BUNDLE_PATH = "/etc/ssl/certs/ca-certificates.crt"
+CLOUD_API_RELAY_CA_BUNDLE_ENV = "CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE"
+API_RELAY_TLS_VERIFY_FAILED_CODE = "UPSTREAM_TLS_VERIFY_FAILED"
+API_RELAY_OPT_IN_FIELD = "spec.proxy.trustCABundleForCloudAPIRelay"
+API_RELAY_EXEMPT_WILDCARD = "*.googleapis.com"
+# Suffixes whose hosts have more than one label in front, so the 502 names the
+# wildcard of the suffix and not of the parent of the host: a GKE DNS endpoint
+# is `gke-<id>.<location>.gke.goog`, and the field text, values.yaml and the
+# upgrade table tell the admin to exempt `*.gke.goog`.
+API_RELAY_EXEMPT_KNOWN_SUFFIXES = ("gke.goog",)
+# The text of the 502 UPSTREAM_TLS_VERIFY_FAILED: `{host}` is the upstream,
+# `{exempt}` the wildcard to exempt at the proxy, `{field}` the opt-in. It
+# names no proxy address. The first is for an install with the opt-in unset.
+# The second is for an install that set the opt-in and whose bundle did not
+# load: "set the field" is no remedy there.
+API_RELAY_TLS_INSPECTION_MESSAGE = (
+    "TLS certificate verification for {host} failed against the public roots "
+    "through the HTTPS proxy; the proxy appears to be re-signing TLS traffic. "
+    "Exempt {exempt} from TLS inspection at the proxy, or set "
+    "{field}: true to trust spec.proxy.caBundleRef for the "
+    "Cloud API relay (which lets the proxy read the relay's access token)."
+)
+API_RELAY_TLS_INSPECTION_BUNDLE_UNLOADABLE_MESSAGE = (
+    "TLS certificate verification for {host} failed against the public roots "
+    "through the HTTPS proxy; the proxy appears to be re-signing TLS traffic. "
+    "{field} is set, but the CA bundle of spec.proxy.caBundleRef could not be loaded, "
+    "so the relay verifies against the public roots only. Check that the Secret holds "
+    "PEM certificates and restart the credential broker, or exempt {exempt} from TLS "
+    "inspection at the proxy."
+)
+# OpenSSL X509_V_ERR_* verify codes indicating an unknown/rejected CA issuer
+# chain (distinct from hostname/IP mismatch 62/64 or certificate expiry 9/10).
+X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT = 2
+X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT = 18
+X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN = 19
+X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY = 20
+X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE = 21
+X509_V_ERR_CERT_UNTRUSTED = 27
+X509_V_ERR_CERT_REJECTED = 28
+API_RELAY_UNKNOWN_ISSUER_VERIFY_CODES = frozenset({
+    X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT,
+    X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT,
+    X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN,
+    X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY,
+    X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE,
+    X509_V_ERR_CERT_UNTRUSTED,
+    X509_V_ERR_CERT_REJECTED,
+})
 # The method the MCP relay forwards with, and the Cloud API relay for a route
 # with a body check (api_policy.API_BODY_METHOD).
 API_RELAY_POST = "POST"
@@ -6242,14 +6309,18 @@ RULE_FINDINGS_TASK_TARGET = "findings.task-target"
 RULE_FINDINGS_TRIGGER_ORIGIN = "findings.trigger-origin"
 # No stream, or a name that is not ``schedule/<stream>``.
 RULE_FINDINGS_TRIGGER_STREAM = "findings.trigger-stream"
-# A profile that the read allowlist does not name.
+# A pair of a profile and a stream that the read allowlist does not name.
 RULE_FINDINGS_PROFILE = "findings.profile"
-# The read allowlist: the AgentProfiles whose built-in scheduled runs read the
-# findings queue, comma-separated. A setting of the install: in the design the
-# operator renders it and reserves the name; the operator's part is a separate
-# change. Unset or empty: no profile task reads findings.
-FINDINGS_READ_PROFILES_ENV = "CREDENTIAL_PROXY_FINDINGS_READ_PROFILES"
-# The longest DNS-1123 label, which a profile name is.
+# The read allowlist: the pairs of an AgentProfile and the stream of a built-in
+# schedule whose runs read the findings queue. Entries of the form
+# ``<profile>:<stream>``, comma-separated. A setting of the install: in the
+# design the operator renders it and reserves the name; the operator's part is
+# a separate change. Unset or empty: no profile task reads findings.
+FINDINGS_READ_PAIRS_ENV = "CREDENTIAL_PROXY_FINDINGS_READ_PAIRS"
+# Between the profile and the stream of an entry. Neither part holds it.
+FINDINGS_READ_PAIR_SEPARATOR = ":"
+# The longest DNS-1123 label, which a profile name is. A stream is a schedule
+# name, with the limit UNATTENDED_WRITE_SCHEDULE_NAME_MAX.
 FINDINGS_PROFILE_NAME_MAX = 63
 
 
@@ -6271,7 +6342,7 @@ def findings_read_audit_subcommand(method: str, path: str) -> str:
     return LABEL_OTHER
 
 
-def findings_read_permitted(role: Any, task: Any, allowlist: frozenset[str]) -> str | None:
+def findings_read_permitted(role: Any, task: Any, allowlist: frozenset[tuple[str, str]]) -> str | None:
     """The rule a findings read breaks, or None for the full read.
 
     The full read, and no smaller read, when each of these holds:
@@ -6281,11 +6352,13 @@ def findings_read_permitted(role: Any, task: Any, allowlist: frozenset[str]) -> 
       credential, None for a caller with no task);
     - the trigger has the origin builtin, a stream, and the name
       ``schedule/<stream>``;
-    - the profile of the task is in ``allowlist`` (FINDINGS_READ_PROFILES_ENV).
+    - the pair of the profile of the task and that stream is in ``allowlist``
+      (FINDINGS_READ_PAIRS_ENV).
 
     A task with a target has no full read. An event trigger with a report
-    credential gets no read. A claim that cannot be read is refused, never
-    defaulted. No I/O.
+    credential gets no read. A profile of the allowlist on another stream gets
+    no read, and nor does another profile on a stream of the allowlist. A
+    claim that cannot be read is refused, never defaulted. No I/O.
     """
     if role != CALLER_ROLE_PROFILE:
         return RULE_FINDINGS_ROLE
@@ -6304,7 +6377,8 @@ def findings_read_permitted(role: Any, task: Any, allowlist: frozenset[str]) -> 
         or getattr(trigger, "name", None) != f"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}"
     ):
         return RULE_FINDINGS_TRIGGER_STREAM
-    if not _report_profile_permitted(getattr(task, "profile", None), allowlist):
+    profile = getattr(task, "profile", None)
+    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:
         return RULE_FINDINGS_PROFILE
     return None
 
@@ -6790,20 +6864,33 @@ def report_store_from_env(role: str) -> ReportStoreRelay | None:
     return relay
 
 
-def findings_read_profiles_from_env() -> frozenset[str]:
-    """FINDINGS_READ_PROFILES_ENV's profiles, parsed as the report list is: a name that is not a DNS-1123 label is dropped."""
-    names = set()
-    for raw in os.environ.get(FINDINGS_READ_PROFILES_ENV, "").split(","):
-        name = raw.strip()
-        if not name:
+def findings_read_pairs_from_env() -> frozenset[tuple[str, str]]:
+    """FINDINGS_READ_PAIRS_ENV's pairs of a profile and a stream.
+
+    An entry is ``<profile>:<stream>``, each part a DNS-1123 label. An entry
+    of another form is dropped: a plain profile name is one, so it names no
+    pair.
+    """
+    pairs = set()
+    for raw in os.environ.get(FINDINGS_READ_PAIRS_ENV, "").split(","):
+        entry = raw.strip()
+        if not entry:
             continue
-        if not re.fullmatch(_REPORT_AUDIT_ID, name) or len(name) > FINDINGS_PROFILE_NAME_MAX:
+        # With no separator the stream is empty; with a second one it is in the stream. Neither is a label.
+        profile, _, stream = entry.partition(FINDINGS_READ_PAIR_SEPARATOR)
+        if (
+            not re.fullmatch(_REPORT_AUDIT_ID, profile)
+            or len(profile) > FINDINGS_PROFILE_NAME_MAX
+            or not re.fullmatch(_REPORT_AUDIT_ID, stream)
+            or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX
+        ):
             LOGGER.warning(
-                "ignoring a findings read profile that is not a DNS-1123 label env=%s", FINDINGS_READ_PROFILES_ENV
+                "ignoring a findings read entry that is not <profile>:<stream> of DNS-1123 labels env=%s",
+                FINDINGS_READ_PAIRS_ENV,
             )
             continue
-        names.add(name)
-    return frozenset(names)
+        pairs.add((profile, stream))
+    return frozenset(pairs)
 
 
 # -- The findings relay --------------------------------------------------------
@@ -12151,6 +12238,103 @@ class ApiRelayConnectTimeout(OSError):
     """
 
 
+class ApiRelayProxyTLSInspectionError(ssl.SSLError):
+    """TLS verification failed against public roots inside an HTTPS proxy tunnel.
+
+    Raised when the Cloud API relay connects through an HTTPS proxy without the
+    explicit spec.proxy.trustCABundleForCloudAPIRelay opt-in and OpenSSL rejects
+    the certificate chain's issuer, which happens when the proxy re-signs TLS.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self._message = message
+
+    def __str__(self) -> str:
+        return self._message
+
+
+def _public_roots_ssl_context() -> ssl.SSLContext:
+    """Build a verified TLS client context using system public roots only.
+
+    OpenSSL's load_default_certs() reads SSL_CERT_FILE and SSL_CERT_DIR, which
+    carry spec.proxy.caBundleRef when a proxy CA bundle is configured. Loading
+    the compiled-in OpenSSL or OS public CA bundle directly keeps the Cloud API
+    relay verifying against public roots alone unless the admin opts in.
+    """
+    paths = ssl.get_default_verify_paths()
+    for candidate in (paths.openssl_cafile, SYSTEM_CA_BUNDLE_PATH):
+        if candidate and os.path.isfile(candidate):
+            return ssl.create_default_context(cafile=candidate)
+    if paths.openssl_capath and os.path.isdir(paths.openssl_capath):
+        return ssl.create_default_context(capath=paths.openssl_capath)
+    # Fail closed with an empty verified store rather than reading SSL_CERT_FILE.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.check_hostname = True
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
+    return context
+
+
+def _tls_inspection_exempt_pattern(host: str) -> str:
+    """Return the wildcard domain to exempt from TLS inspection for `host`.
+
+    A host under a suffix of API_RELAY_EXEMPT_KNOWN_SUFFIXES gets the wildcard
+    of that suffix. Any other host loses its first label.
+    """
+    cleaned = host.strip().rstrip(RELAY_HOST_LABEL_SEPARATOR).lower()
+    for suffix in API_RELAY_EXEMPT_KNOWN_SUFFIXES:
+        if cleaned == suffix or cleaned.endswith(f"{RELAY_HOST_LABEL_SEPARATOR}{suffix}"):
+            return f"{RELAY_EXEMPT_WILDCARD_PREFIX}{suffix}"
+    _, separator, parent = cleaned.partition(RELAY_HOST_LABEL_SEPARATOR)
+    if separator and parent:
+        return f"{RELAY_EXEMPT_WILDCARD_PREFIX}{parent}"
+    return cleaned or API_RELAY_EXEMPT_WILDCARD
+
+
+def _https_connection_via_proxy(
+    host: str,
+    port: int,
+    *,
+    timeout: float,
+    context: ssl.SSLContext,
+) -> http.client.HTTPSConnection:
+    """Open an HTTPSConnection to `host:port`, tunneling via HTTPS_PROXY when configured.
+
+    `mcp_external_transport.proxy_for` decides: it reads the proxy URL and
+    NO_PROXY of the broker's environment, as for an external MCP entry.
+    Raises `mcp_external_transport.ProxyRefused` (an `OSError`, with one word
+    and never the URL) for a proxy value in a form that module does not use:
+    an `https` URL, a URL with a user or a path, no scheme, a port out of
+    range. A direct connection never takes the place of such a proxy.
+    """
+    bare_host = host.strip(IPV6_HOST_BRACKETS)
+    proxy = mcp_external_transport.proxy_for(
+        bare_host.rstrip(RELAY_HOST_LABEL_SEPARATOR), port, os.environ
+    )
+    if proxy is not None:
+        proxy_host, proxy_port = proxy
+        conn = http.client.HTTPSConnection(
+            proxy_host,
+            proxy_port,
+            timeout=timeout,
+            context=context,
+        )
+        tunnel_headers: dict[str, str] | None = None
+        if IPV6_HOST_MARK in bare_host:
+            tunnel_headers = {
+                HTTPS_PROXY_TUNNEL_HOST_HEADER: (
+                    f"{IPV6_HOST_OPEN}{bare_host}{IPV6_HOST_CLOSE}{HTTPS_PROXY_TUNNEL_PORT_SEPARATOR}{port}"
+                )
+            }
+        conn.set_tunnel(host, port, headers=tunnel_headers)
+        setattr(conn, API_RELAY_PROXIED_ATTR, True)
+        return conn
+    conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=context)
+    setattr(conn, API_RELAY_PROXIED_ATTR, False)
+    return conn
+
+
 class GoogleApiRelay:
     """The broker's own credential and transport for the read-only Cloud API relay.
 
@@ -12178,9 +12362,49 @@ class GoogleApiRelay:
         self._credentials: Any = None
         self._project_id = ""
         self._lock = threading.Lock()
-        # Built once: create_default_context loads the CA bundle, and a
-        # context is safe to share across connections.
-        self._tls_context = ssl.create_default_context()
+        # Built once and shared across connections. By default, verify against
+        # the system public roots only (ignoring SSL_CERT_FILE so
+        # spec.proxy.caBundleRef never silently intercepts the Cloud API relay).
+        # Opt into the combined proxy CA bundle only when the operator renders
+        # CLOUD_API_RELAY_CA_BUNDLE_ENV from spec.proxy.trustCABundleForCloudAPIRelay.
+        resolved_ca_file = os.environ.get(CLOUD_API_RELAY_CA_BUNDLE_ENV, "").strip()
+        self._uses_proxy_ca_bundle = False
+        # The opt-in is set and its bundle did not load: the 502 then says so.
+        self._proxy_ca_bundle_unloadable = False
+        if resolved_ca_file:
+            try:
+                self._tls_context = ssl.create_default_context(cafile=resolved_ca_file)
+                self._uses_proxy_ca_bundle = True
+            except (OSError, ssl.SSLError) as exc:
+                # Never crash the broker at startup on a malformed or missing
+                # spec.proxy.caBundleRef Secret; fail closed to public roots
+                # only so other routes stay up while TLS-inspected Google calls
+                # fail closed.
+                LOGGER.warning(
+                    "Cloud API relay CA bundle could not be loaded (%s); falling back to public roots only",
+                    type(exc).__name__,
+                )
+                self._tls_context = _public_roots_ssl_context()
+                self._proxy_ca_bundle_unloadable = True
+        else:
+            self._tls_context = _public_roots_ssl_context()
+        # The context for an external MCP entry (`external_connection`). It is
+        # its own context because its decision is not the one above: row 21 of
+        # docs/designs/external-mcp-servers.md accepted that an external entry
+        # trusts spec.proxy.caBundleRef when the admin set it, and this default
+        # context reads that bundle from SSL_CERT_FILE. A call on it carries
+        # the vendor's key and never the Google token, so
+        # spec.proxy.trustCABundleForCloudAPIRelay does not reach it. Do not
+        # pass `_tls_context` to an external entry: behind a proxy that
+        # re-signs TLS the entry would then need the Cloud API opt-in, which
+        # also gives the proxy the Google token.
+        # Python's default already refuses TLS 1.0 and 1.1; this states the
+        # floor on the context itself. The floor is set on a local name and
+        # with the literal version, before the attribute holds the context:
+        # CodeQL's py/insecure-protocol reads no other form as a floor.
+        external_context = ssl.create_default_context()
+        external_context.minimum_version = ssl.TLSVersion.TLSv1_2
+        self._external_tls_context = external_context
 
     def authorization_header(self) -> str:
         """`Bearer <token>` for the broker's identity, refreshed if it has lapsed."""
@@ -12206,9 +12430,44 @@ class GoogleApiRelay:
         with self._lock:
             return self._project_id
 
+    def tls_context(self) -> ssl.SSLContext:
+        """The context for a connection that carries the broker's Google token.
+
+        The public roots only, or the opt-in bundle when the operator set
+        CLOUD_API_RELAY_CA_BUNDLE_ENV. The fleet Kubernetes relay uses it for
+        a DNS endpoint, which has no cluster CA to pin: that connection
+        carries the same token through the same proxy as a Cloud API call.
+        """
+        return self._tls_context
+
+    def proxy_tls_inspection_error(
+        self, connection: http.client.HTTPConnection, host: str, exc: ssl.SSLCertVerificationError
+    ) -> ApiRelayProxyTLSInspectionError | None:
+        """The clear error for `exc`, or None when `exc` is not a proxy that re-signs TLS.
+
+        It is one when the connection went through the proxy tunnel on this
+        relay's context, the relay does not trust the bundle of the proxy, and
+        OpenSSL refused the issuer of the chain. A wrong name, an expired
+        certificate and a direct connection stay the generic failure.
+        """
+        if (
+            not getattr(connection, API_RELAY_PROXIED_ATTR, False)
+            or self._uses_proxy_ca_bundle
+            or exc.verify_code not in API_RELAY_UNKNOWN_ISSUER_VERIFY_CODES
+        ):
+            return None
+        template = (
+            API_RELAY_TLS_INSPECTION_BUNDLE_UNLOADABLE_MESSAGE
+            if self._proxy_ca_bundle_unloadable
+            else API_RELAY_TLS_INSPECTION_MESSAGE
+        )
+        return ApiRelayProxyTLSInspectionError(
+            template.format(host=host, exempt=_tls_inspection_exempt_pattern(host), field=API_RELAY_OPT_IN_FIELD)
+        )
+
     def connection(self, host: str) -> http.client.HTTPConnection:
         """A fresh TLS connection to `host`, with the connect bounded."""
-        return http.client.HTTPSConnection(
+        return _https_connection_via_proxy(
             host,
             API_RELAY_UPSTREAM_PORT,
             timeout=API_RELAY_CONNECT_TIMEOUT_S,
@@ -12221,7 +12480,8 @@ class GoogleApiRelay:
         It goes through the proxy that the broker's environment names, or
         direct with the address check of `mcp_external_transport`. It is the
         seam a test replaces for an external host, as `connection` is for a
-        Google host.
+        Google host. TLS is made with `_external_tls_context`, not with the
+        context of the Google hosts: `__init__` says why.
 
         This call raises `mcp_external_transport.ProxyRefused` (an `OSError`)
         for a proxy value that the module does not use, and
@@ -12231,7 +12491,7 @@ class GoogleApiRelay:
         `AddressRefused` comes later, from the connect inside `fetch`.
         """
         return mcp_external_transport.connection_for(
-            entry, os.environ, context=self._tls_context, timeout=API_RELAY_CONNECT_TIMEOUT_S
+            entry, os.environ, context=self._external_tls_context, timeout=API_RELAY_CONNECT_TIMEOUT_S
         )
 
     @staticmethod
@@ -12291,6 +12551,11 @@ class GoogleApiRelay:
                 raise ApiRelayConnectTimeout(
                     f"connect to {host} did not complete in {API_RELAY_CONNECT_TIMEOUT_S}s"
                 ) from exc
+            except ssl.SSLCertVerificationError as exc:
+                inspection = self.proxy_tls_inspection_error(connection, host, exc)
+                if inspection is not None:
+                    raise inspection from exc
+                raise
             # http.client's timeout is per socket operation, not total. The
             # deadline is applied by re-arming the socket before each read
             # with whatever is left of it. The reference is taken once:
@@ -22580,9 +22845,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # a permitted findings read 503. An exec pod has none either, and answers
     # each findings path 404 ahead of this (exec_pod_serves).
     findings_relay: FindingsRelay | None = None
-    # FINDINGS_READ_PROFILES_ENV, set by serve(): the profiles whose built-in
-    # scheduled runs read the findings queue. Empty: no profile task reads it.
-    findings_read_profiles: frozenset[str] = frozenset()
+    # FINDINGS_READ_PAIRS_ENV, set by serve(): the pairs of a profile and the
+    # stream of a built-in schedule whose runs read the findings queue. Empty:
+    # no profile task reads it.
+    findings_read_pairs: frozenset[tuple[str, str]] = frozenset()
     # PLANNER_PROFILE_ENV, set by serve(): the one profile whose tasks read a
     # `project_repos` repository. Empty: none does.
     planner_profile: str = ""
@@ -24017,7 +24283,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         principal = self.principal
         role = getattr(principal, "role", None)
         task = getattr(principal, "task", None) if role == CALLER_ROLE_PROFILE else None
-        rule = findings_read_permitted(role, task, self.findings_read_profiles)
+        rule = findings_read_permitted(role, task, self.findings_read_pairs)
         if rule is not None:
             self._log_findings_read(HTTPStatus.FORBIDDEN, rule, rule=rule)
             self._json(
@@ -25109,6 +25375,20 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return None
+        except ApiRelayProxyTLSInspectionError as exc:
+            LOGGER.warning(
+                "%s upstream TLS verification failed request_id=%s host=%s reason=%s",
+                label,
+                request_id,
+                host,
+                exc,
+                extra=failed,
+            )
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": str(exc), "code": API_RELAY_TLS_VERIFY_FAILED_CODE},
+            )
+            return None
         except (OSError, http.client.HTTPException) as exc:
             LOGGER.warning(
                 "%s upstream unreachable request_id=%s host=%s type=%s",
@@ -25605,6 +25885,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         else {}
                     ),
                 )
+            except ApiRelayProxyTLSInspectionError:
+                raise
             except ApiRelayConnectTimeout as exc:
                 raise billing_export.UpstreamFailure(type(exc).__name__) from exc
             except TimeoutError as exc:
@@ -25618,10 +25900,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 parsed = None
             return billing_export.Response(upstream.status, parsed, upstream.over_cap)
 
-        if rule_id == api_policy.BILLING_QUERY_RULE:
-            finish(runner.run_query(json.loads(checked_body), call))
-        else:
-            finish(runner.read_results(segments[-1], results_query, call))
+        try:
+            if rule_id == api_policy.BILLING_QUERY_RULE:
+                finish(runner.run_query(json.loads(checked_body), call))
+            else:
+                finish(runner.read_results(segments[-1], results_query, call))
+        except ApiRelayProxyTLSInspectionError as exc:
+            refused(HTTPStatus.BAD_GATEWAY, API_RELAY_TLS_VERIFY_FAILED_CODE, str(exc))
 
     def _api_relay_body(
         self, request_id: str, rule_id: str, audit: Callable[..., dict[str, Any]]
@@ -26434,13 +26719,26 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     def _watcher_k8s_connection(self, host: str, ca_pem: str) -> http.client.HTTPConnection:
         """A TLS connection to a fleet control plane; the seam a test points at a fake.
 
-        Verified against the cluster's own CA for an IP endpoint, against the
-        system roots for a DNS endpoint. The connect is bounded like the Cloud
-        API relay's.
+        Verified against the cluster's own CA for an IP endpoint. A DNS
+        endpoint has no cluster CA, and its connection carries the broker's
+        Google token through the proxy, so it takes the Cloud API relay's
+        context: the public roots only, or the bundle of
+        spec.proxy.caBundleRef when spec.proxy.trustCABundleForCloudAPIRelay
+        is set. Never `ssl.create_default_context()` with no argument here: it
+        reads SSL_CERT_FILE, which holds that bundle with the opt-in unset, and
+        a proxy that re-signs TLS could then read the token. The connect is
+        bounded like the Cloud API relay's.
         """
-        context = ssl.create_default_context(cadata=ca_pem) if ca_pem else ssl.create_default_context()
-        return http.client.HTTPSConnection(
-            host, WATCHER_K8S_PORT, timeout=API_RELAY_CONNECT_TIMEOUT_S, context=context
+        if ca_pem:
+            context = ssl.create_default_context(cadata=ca_pem)
+        else:
+            relay = self.api_relay
+            context = relay.tls_context() if relay is not None else _public_roots_ssl_context()
+        return _https_connection_via_proxy(
+            host,
+            WATCHER_K8S_PORT,
+            timeout=API_RELAY_CONNECT_TIMEOUT_S,
+            context=context,
         )
 
     def _handle_watcher_k8s(self) -> None:
@@ -26563,6 +26861,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 raise ApiRelayConnectTimeout(
                     f"connect to {host} did not complete in {API_RELAY_CONNECT_TIMEOUT_S}s"
                 ) from exc
+            except ssl.SSLCertVerificationError as exc:
+                # A DNS endpoint (no cluster CA) is on the relay's context, so
+                # a proxy that re-signs TLS gets the relay's clear error. A
+                # pinned cluster CA does not: the opt-in is no remedy for it,
+                # and a rotated CA fails the same way.
+                relay = self.api_relay
+                inspection = (
+                    relay.proxy_tls_inspection_error(connection, host, exc)
+                    if relay is not None and not ca_pem
+                    else None
+                )
+                if inspection is not None:
+                    raise inspection from exc
+                raise
+            # The connect holds the tunnel request to the proxy, whose reads are
+            # bounded one by one and not as a whole. A watch arms no deadline
+            # below, so the time the connect took is checked here for each read.
+            GoogleApiRelay._remaining(deadline)
             sock = connection.sock
             sock.settimeout(
                 WATCHER_WATCH_READ_TIMEOUT_S if watching else GoogleApiRelay._remaining(deadline)
@@ -26739,6 +27055,25 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         HTTPStatus.GATEWAY_TIMEOUT,
                         {"error": WATCHER_K8S_TIMEOUT_ERROR, "code": WATCHER_K8S_TIMEOUT_CODE},
                     )
+        except ApiRelayProxyTLSInspectionError as exc:
+            # Raised by the connect, so nothing is answered yet and the API
+            # server sent nothing. The text is the broker's own: it names the
+            # host and the field, never the proxy. The cached address is
+            # forgotten as for any failed connect.
+            LOGGER.warning(
+                "watcher k8s upstream TLS verification failed request_id=%s host=%s reason=%s",
+                request_id,
+                host,
+                exc,
+            )
+            key = (target["project"], target["location"], target["cluster"])
+            with self.watcher_endpoints_lock:
+                self.watcher_endpoints.pop(key, None)
+            with contextlib.suppress(OSError):
+                self._json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {"error": str(exc), "code": API_RELAY_TLS_VERIFY_FAILED_CODE},
+                )
         except (OSError, http.client.HTTPException) as exc:
             # Before our status line, an answer, and the cached address is
             # forgotten in case it is what failed: only when the API server's
@@ -28843,7 +29178,7 @@ def serve(args: argparse.Namespace) -> None:
     # The findings read: no relay on an exec pod, with no address, or with an
     # address of another form; an unset or empty allowlist admits no read.
     CredentialProxyHandler.findings_relay = findings_relay_from_env(role)
-    CredentialProxyHandler.findings_read_profiles = findings_read_profiles_from_env()
+    CredentialProxyHandler.findings_read_pairs = findings_read_pairs_from_env()
     CredentialProxyHandler.planner_profile = planner_profile_from_env()
     if reachable_off_pod(args) and not CredentialProxyHandler.authenticator.authenticates:
         # A listener the cluster can reach, with no authentication, hands the

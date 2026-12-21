@@ -1183,6 +1183,12 @@ spec:
   {{- end }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.proxy.caBundleRef" "path" (list "proxy") "field" "caBundleRef") }}
   {{- end }}
+  {{- if $proxy.trustCABundleForCloudAPIRelay }}
+  {{- if not $proxy.caBundleRef }}
+  {{- fail "platformAgent.proxy.trustCABundleForCloudAPIRelay is true but platformAgent.proxy.caBundleRef is not set: there is no proxy CA bundle to trust. Set caBundleRef, or leave trustCABundleForCloudAPIRelay false" }}
+  {{- end }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.proxy.trustCABundleForCloudAPIRelay" "path" (list "proxy") "field" "trustCABundleForCloudAPIRelay") }}
+  {{- end }}
   {{- with $proxy }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.proxy" "path" (list) "field" "proxy") }}
   proxy:
