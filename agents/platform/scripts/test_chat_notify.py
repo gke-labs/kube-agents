@@ -780,8 +780,9 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 #: A file that builds an `a2a notify` argv: the subcommand as a string literal,
 #: or the command line spelled out.
 _NOTIFY_ARGV_RE = re.compile(r"""["']notify["']|a2a notify""")
-#: The flag, as a literal or by the card relay's constant for it.
-_SOURCE_FLAG_RE = re.compile(r"""["']--source["']|\bSOURCE_FLAG\b""")
+#: The flag in any spelling Go's flag package parses (`--source`, `-source`,
+#: either with `=value`, quoted or bare), or the card relay's constant for it.
+_SOURCE_FLAG_RE = re.compile(r"""(?<![\w-])--?source(?![\w-])|\bSOURCE_FLAG\b""")
 #: The one sender of `a2a notify --source`: the kanban notifier's card relay.
 CARD_RELAY = REPO_ROOT / "deploy" / "docker" / "patches" / "kanban_chat_notify.py"
 #: Where the agent images' scripts, skills and persona documents come from.
@@ -848,6 +849,13 @@ class CardSourceCallersTest(unittest.TestCase):
     tool that reaches this module.
     """
 
+    def test_the_source_flag_pattern(self):
+        for text in ('"--source"', "'--source'", "a2a notify --source x", "--source=x", "-source x", "-source=x",
+                     "SOURCE_FLAG"):
+            self.assertTrue(_SOURCE_FLAG_RE.search(text), text)
+        for text in ("--source-dir x", "--sources", "resource", "--source_x", "datasource"):
+            self.assertFalse(_SOURCE_FLAG_RE.search(text), text)
+
     def test_only_the_card_relay_passes_source(self):
         # Scripts by file (an argv builder and the flag anywhere in it); a
         # skill or persona document by line, since one names many commands.
@@ -858,7 +866,9 @@ class CardSourceCallersTest(unittest.TestCase):
                     continue
                 text = path.read_text(encoding="utf-8", errors="replace")
                 if path.suffix == ".md":
-                    hit = any("a2a notify" in line and "--source" in line for line in text.splitlines())
+                    # A command continued over lines with a trailing backslash is one line here.
+                    joined = re.sub(r"\\\n[ \t]*", " ", text)
+                    hit = any("a2a notify" in line and _SOURCE_FLAG_RE.search(line) for line in joined.splitlines())
                 else:
                     hit = bool(_NOTIFY_ARGV_RE.search(text) and _SOURCE_FLAG_RE.search(text))
                 if hit:

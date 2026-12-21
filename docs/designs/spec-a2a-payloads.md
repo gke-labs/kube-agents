@@ -1221,7 +1221,7 @@ reader reads a value off the list as absent (`lib.PushedReportOf`), and `lib.Pus
 `incidentSource`, else `cardSource`. It is a field of its own, not `incidentSource`: a reader from before it
 refuses an `incidentSource` without the `a2a-` prefix and drops the whole part, while it ignores a key it does not
 know, so an older reader takes the report with no source. A reader frames the text the same
-way with or without either; the hermes-bridge writes `incidentSource` on the log line of the attach. A click on a choice button that
+way with or without either; the hermes-bridge writes `lib.PushedReport.Source` as `source` on the log line of the attach. A click on a choice button that
 opens a turn in a chat thread carries the report kept as the message the click was made on, or no
 part, whatever the thread's newest is, on either route; the gateway reads its memory alone for
 the report of such a click. A stored report names the message of its post, and the gateway reads
