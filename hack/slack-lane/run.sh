@@ -19,13 +19,13 @@
 # ${SLACK_LANE_ARTIFACTS}, with the run's Slack overhead (delivery lag, a
 # post's time, the first ack's quantiles: what the gateway's metrics gained
 # between a scrape before the cases and one after) in slack-overhead.json
-# (hack/slack-lane/overhead.py). Each case's folder also holds results/run_*/,
-# the run folder devops-bench makes once the run starts. When devops-bench
-# completes, whatever the verdict, the "results:" line of the case's run.log
-# names the folder's results.json. That file holds the reply the checks graded
-# and each check's verdict, or the error when the task raised (exit 1). A run
-# that stops before that line can leave no run folder, or one whose
-# results.json is missing or cut short.
+# (hack/slack-lane/overhead.py). The lane gives devops-bench each case's
+# results/ folder as its --results-root and clears it before each run, so the
+# record of the case's last run (results.json: the reply the checks graded,
+# each check's verdict, and the error in place of the reply when the task
+# raised) stays in the case's folder. grade.py reads it from the last
+# "results:" line of the case's run.log; devops-bench's cli.py main() says when
+# that line is printed.
 #
 # The test user's token, the channel and the bot's member id are read from
 # Secret Manager in ${SLACK_LANE_SECRETS_PROJECT}, the project the nightly
