@@ -35,12 +35,13 @@ PUBLISH_KEY = "acme%2Ffleet"
 TOKEN = helper_state.report_status.FAILURE_TOKEN_RE
 
 
-def task_token(task: str, stream: str) -> str:
+def task_token(task: str, stream: str | None) -> str:
     def segment(value: dict) -> str:
         return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
 
-    nats = {"type": "task", "task": task, "tier": "unattended",
-            "trigger": {"name": f"schedule/{stream}", "origin": "builtin", "stream": stream}}
+    nats = {"type": "task", "task": task, "tier": "unattended"}
+    if stream is not None:
+        nats["trigger"] = {"name": f"schedule/{stream}", "origin": "builtin", "stream": stream}
     return f"{segment({'typ': 'JWT'})}.{segment({'jti': 'J', 'nats': nats})}.c2ln"
 
 
@@ -58,6 +59,8 @@ class FakeBroker:
         self.latest: dict[str, tuple[bytes, str]] = {}
         self.refusals: list[tuple[str, str, str]] = []
         self.unavailable = False
+        # Answer a state record's PUT 409 as the listener does for a store path it can't use.
+        self.path_conflict = False
         broker = self
         prefix = "/v1/audit-reports/"
 
@@ -127,6 +130,8 @@ class FakeBroker:
                     return self.answer(204)
                 name = rest[1]
                 if name.startswith("state-"):
+                    if broker.path_conflict:
+                        return self.answer(409, {"error": "a symlink or a non-directory is on the store path"})
                     if name != f"state-{task}":
                         broker.refusals.append(("PUT", name, "audit-report.run-record"))
                         return self.answer(403, {"rule": "audit-report.run-record"})
@@ -182,7 +187,7 @@ class HelperStateTestCase(unittest.TestCase):
         self.addCleanup(quiet.stop)
         self.as_task("task-1")
 
-    def as_task(self, task: str, stream: str = STREAM) -> None:
+    def as_task(self, task: str, stream: str | None = STREAM) -> None:
         self.token_file.write_text(task_token(task, stream))
 
     def failure(self, **extra) -> dict:
@@ -258,10 +263,55 @@ class LoadTest(HelperStateTestCase):
             helper_state.load(STREAM)
 
     def test_a_refused_read_fails_closed(self):
+        with mock.patch.object(helper_state.gitops_workspace, "report_publish_repository", return_value="acme/other"):
+            with self.assertRaises(report_status.ReportStoreError):
+                helper_state.load(STREAM)
+        self.assertEqual("audit-report.repository-key", self.broker.refusals[-1][2])
+
+    def test_a_stream_that_is_not_the_triggers_is_refused_before_any_request(self):
         self.as_task("task-1", "other-stream")
-        with self.assertRaises(report_status.ReportStoreError):
+        with self.assertRaises(ValueError) as caught:
             helper_state.load(STREAM)
+        self.assertIn("'stall-watch'", str(caught.exception))
+        self.assertIn("'other-stream'", str(caught.exception))
+        self.assertEqual([], self.broker.refusals)
+        # The canary's stream on a live row's credential is the same mistake.
+        self.as_task("task-1", STREAM)
+        with self.assertRaises(ValueError):
+            helper_state.load(STREAM + "-canary")
+
+    def test_a_credential_with_no_trigger_is_left_to_the_broker(self):
+        self.as_task("task-1", None)
+        with self.assertRaises(report_status.ReportStoreError) as caught:
+            helper_state.load(STREAM)
+        self.assertNotIsInstance(caught.exception, ValueError)
         self.assertEqual("audit-report.trigger-stream", self.broker.refusals[-1][2])
+
+    def test_a_foreign_record_fails_closed(self):
+        foreign = {
+            "sa_role_watch's": {"identities": {}, "project_errors": {}, "updated_at": "x", "run_id": "task-1"},
+            "a bare seed state": {"episodes": {}},
+            "another version": {"run_id": "task-1", "v": 2, "state": {}, "failure": None},
+            "no version": {"run_id": "task-1", "state": {}, "failure": None},
+            "a boolean version": {"run_id": "task-1", "v": True, "state": {}, "failure": None},
+            "a string version": {"run_id": "task-1", "v": "1", "state": {}, "failure": None},
+            "no state": {"run_id": "task-1", "v": 1, "failure": None},
+        }
+        self.run_ok("task-1", {})
+        self.as_task("task-2")
+        for name, record in foreign.items():
+            with self.subTest(name):
+                self.broker.records[(STREAM, "state-task-1")] = json.dumps(record).encode()
+                with self.assertRaises(ValueError):
+                    helper_state.load(STREAM)
+        self.broker.records[(STREAM, "state-task-1")] = json.dumps(
+            {"run_id": "task-1", "v": 1, "state": None, "failure": None}).encode()
+        self.assertIsNone(helper_state.load(STREAM)[1]["state"])
+
+    def test_a_record_shaped_seed_loads(self):
+        seed = {"run_id": "seed", "v": 1, "state": {"n": 0}, "failure": None}
+        self.broker.records[(STREAM, "state-seed")] = json.dumps(seed).encode()
+        self.assertEqual(("seed", seed), helper_state.load(STREAM))
 
     def test_a_publish_key_that_cannot_be_read_fails_closed(self):
         with mock.patch.object(helper_state.gitops_workspace, "report_publish_repository", side_effect=RuntimeError("bad list")):
@@ -429,9 +479,42 @@ class SaveOkTest(HelperStateTestCase):
     def test_a_retry_of_the_same_run_rewrites_the_same_record(self):
         helper_state.save_ok(STREAM, {"n": 1}, {})
         helper_state.save_ok(STREAM, {"n": 1}, {})
-        with self.assertRaises(report_status.ReportStoreError) as caught:
+        self.assertEqual({"n": 1}, self.broker.record(STREAM, "task-1")["state"])
+
+    def test_a_retry_with_another_state_is_run_already_saved_and_publishes_nothing(self):
+        helper_state.save_ok(STREAM, {"n": 1}, {})
+        ring, latest = dict(self.broker.ring), dict(self.broker.latest)
+        with self.assertRaises(helper_state.RunAlreadySaved) as caught:
             helper_state.save_ok(STREAM, {"n": 2}, {})
+        self.assertIsInstance(caught.exception, report_status.ReportStoreError)
+        self.assertNotIsInstance(caught.exception, report_status.ReportStoreUnavailable)
         self.assertEqual(409, caught.exception.status)
+        with self.assertRaises(helper_state.RunAlreadySaved):
+            helper_state.save_failed(STREAM, None, helper_state.classify(None, self.failure()).failure)
+        self.assertEqual((ring, latest), (self.broker.ring, self.broker.latest))
+        self.assertEqual({"n": 1}, self.broker.record(STREAM, "task-1")["state"])
+
+    def test_a_409_with_no_record_there_is_not_run_already_saved(self):
+        self.broker.path_conflict = True
+        with self.assertRaises(report_status.ReportStoreError) as caught:
+            helper_state.save_ok(STREAM, {"n": 1}, {})
+        self.assertNotIsInstance(caught.exception, helper_state.RunAlreadySaved)
+        self.assertEqual(409, caught.exception.status)
+        self.assertEqual(({}, {}), (self.broker.ring, self.broker.latest))
+
+    def test_an_outage_is_not_run_already_saved(self):
+        self.broker.unavailable = True
+        with self.assertRaises(report_status.ReportStoreUnavailable) as caught:
+            helper_state.save_ok(STREAM, {"n": 1}, {})
+        self.assertNotIsInstance(caught.exception, helper_state.RunAlreadySaved)
+
+    def test_a_body_over_the_listeners_cap_writes_nothing(self):
+        import audit_report_store  # noqa: PLC0415 - the listener, for its cap
+
+        self.assertEqual(audit_report_store.REPORT_MAX_BYTES, helper_state.REPORT_MAX_BYTES)
+        with self.assertRaises(ValueError):
+            helper_state.save_ok(STREAM, {"n": 1}, {"lines": ["z" * helper_state.REPORT_MAX_BYTES]})
+        self.assertEqual(({}, {}, {}), (self.broker.records, self.broker.ring, self.broker.latest))
 
     def test_the_next_run_loads_it(self):
         self.run_ok("task-1", {"n": 1})
@@ -510,12 +593,19 @@ class SaveFailedTest(HelperStateTestCase):
                          self.broker.record(STREAM, "task-1"))
         self.assertIsNone(self.broker.latest_body(STREAM)["last_good_run"])
 
-    def test_a_seeds_run_is_a_last_good_run(self):
+    def test_a_seed_is_not_a_last_good_run(self):
         seed = {"run_id": "seed", "v": 1, "state": {"n": 0}, "failure": None}
         self.broker.records[(STREAM, "state-seed")] = json.dumps(seed).encode()
         self.run_failed("task-1")
-        self.assertEqual("seed", self.broker.latest_body(STREAM)["last_good_run"])
+        self.assertIsNone(self.broker.latest_body(STREAM)["last_good_run"])
+        self.assertIsNone(self.broker.record(STREAM, "task-1")["last_good_run"])
         self.assertEqual({"n": 0}, self.broker.record(STREAM, "task-1")["state"])
+        # Standing on, it stays null; the first good run after it is one.
+        self.run_failed("task-2")
+        self.assertIsNone(self.broker.latest_body(STREAM)["last_good_run"])
+        self.run_ok("task-3", {"n": 3})
+        self.run_failed("task-4")
+        self.assertEqual("task-3", self.broker.latest_body(STREAM)["last_good_run"])
 
     def test_only_a_classified_failure_with_a_token_stage(self):
         for bad in (None, {"stage": "tick", "detail": "x"}, {"stage": "a b", "fingerprint": "ab"}):

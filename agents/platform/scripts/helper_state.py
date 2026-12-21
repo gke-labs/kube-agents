@@ -6,8 +6,7 @@ broker's variables and the task's ``KA_PARAM_*`` values
 (a2a/worker-adapter/script.go). Whatever it carries from one run to the next
 lives in the audit-report store, on the stream its built-in schedule names,
 through the fleet-audit store client (report_status.BrokerReportStore). This
-module is that client's one use for helpers, so every port keeps its state the
-same way:
+module is the shared wrapper new helper ports use:
 
     stream = helper_state.stream_name(STREAM)
     loaded = helper_state.load(stream)               # None on a first run
@@ -22,9 +21,19 @@ same way:
 Each run writes three things, under the install's publish key: its state
 record ``runs/state-<task id>`` (written once: the store answers 409 to other
 bytes under that name), then a ring entry ``runs/<stamp>`` and ``latest``, one
-body for both. The broker stamps the ring entry's writer
-``builtin-schedule:<stream>:<task id>``, and the next run's ``load`` finds the
-newest published run's record by that stamp (report_status.current_run_record).
+body for both. The broker stamps each writer
+``builtin-schedule:<stream>:<task id>``, and the next run's ``load`` reads the
+record of the run ``latest`` names, then the ring's runs newest first, then the
+seed (report_status.current_run_record's rule, which sa_role_watch shares).
+A known limit of that rule: when a run wrote its ring entry and its ``latest``
+write failed, the next ``load`` returns the run ``latest`` still names, the
+one before it, not the newer ring entry.
+
+The order is the pin's: a port prints what it says, then saves, so a save that
+fails repeats an announcement on the next run rather than losing it. A run
+retried under the same task id whose state differs from what the first
+attempt saved gets RunAlreadySaved from the save, and publishes nothing; one
+whose state is the same rewrites the same record and publishes again.
 
 The broker admits these reads and writes for a profile outside its report
 allowlist only on the task's own schedule stream (credential_proxy's
@@ -69,6 +78,11 @@ DRY_RUN_TRUE = "true"
 #: A canary schedule's name, and so its stream, ends in this (the operator's
 #: builtinCanarySuffix).
 CANARY_SUFFIX = "-canary"
+#: The store listener's cap on one ring entry or latest body
+#: (audit_report_store.REPORT_MAX_BYTES; a test holds them equal).
+REPORT_MAX_BYTES = 1 << 20
+#: The store's answer to a second, different write of a write-once record.
+CONFLICT_STATUS = 409
 #: The store key an install that registers no repository writes under
 #: (audit_report.NO_FORGE_REPO).
 NO_FORGE_REPO = "no_forge/local"
@@ -126,6 +140,15 @@ _HEX_LETTERS_RE = re.compile(r"\b[a-fA-F]{8,}\b")
 _DETAIL_NOISE = (_ISO_TIMESTAMP_RE, _RUN_STAMP_RE, _UUID_RE, _WORD_WITH_DIGIT_RE, _HEX_LETTERS_RE)
 
 
+class RunAlreadySaved(report_status.ReportStoreError):
+    """This run's state record is in the store already, with other bytes.
+
+    A retried run under the same task id whose state is not the one the first
+    attempt saved: nothing more is published. Not an outage, which a port tells
+    apart by this type (report_status.ReportStoreUnavailable is the outage).
+    """
+
+
 class Transition(NamedTuple):
     """What this run's outcome is, against the run it loaded (`classify`).
 
@@ -165,12 +188,27 @@ def task_id() -> str:
 def load(stream: str) -> tuple[str, dict] | None:
     """``(run, record)`` of the newest published run of ``stream`` that saved one; None on a first run.
 
-    report_status.current_run_record's answer, the record parsed. A stream
-    whose runs published and none saved a record, with no seed, raises
-    report_status.ReportStoreError, as does a store that can't answer, and a
-    record that is not a JSON object raises ValueError: the run fails closed
-    rather than start from an empty state.
+    report_status.current_run_record's answer, the record parsed: the record
+    of the run ``latest`` names, else the ring's runs newest first, else the
+    seed. So when a run's ``latest`` write failed after its ring entry landed,
+    this returns the run ``latest`` still names (a known limit of that rule).
+
+    Fails closed rather than start from an empty state. A stream whose runs
+    published and none saved a record, with no seed, raises
+    report_status.ReportStoreError, as does a store that can't answer. A
+    record that is not this module's (not a JSON object, a ``v`` other than
+    RECORD_VERSION, or no ``state`` key, as sa_role_watch's records are)
+    raises ValueError. So does a ``stream`` other than the one the task
+    credential's schedule trigger names, when it names one: the broker would
+    refuse it.
+
+    The caller's part: a seed (``state-seed``, written by the shell) must be
+    record-shaped, ``{"run_id": "seed", "v": 1, "state": ..., "failure":
+    null}``; a bare state is refused as foreign.
     """
+    trigger = report_status.task_trigger_stream()
+    if trigger is not None and trigger != stream:
+        raise ValueError(f"stream {stream!r} is not this task's: its schedule trigger names stream {trigger!r}")
     store, repo = _store()
     current = report_status.current_run_record(store, STATE_PREFIX, stream, repo)
     if current is None:
@@ -179,16 +217,24 @@ def load(stream: str) -> tuple[str, dict] | None:
     record = json.loads(data.decode("utf-8"))
     if not isinstance(record, dict):
         raise ValueError(f"{STATE_PREFIX}{run} on {stream} is not a JSON object")
+    version = record.get(VERSION_KEY)
+    if type(version) is not int or version != RECORD_VERSION or STATE_KEY not in record:
+        raise ValueError(
+            f"{STATE_PREFIX}{run} on {stream} is not a version-{RECORD_VERSION} helper_state record "
+            f"(v={version!r}, {'a' if STATE_KEY in record else 'no'} {STATE_KEY} key)"
+        )
     return run, record
 
 
 def classify(loaded: tuple[str, dict] | None, failure: dict | None) -> Transition:
     """This run's outcome against the loaded run's. Reads no store and writes nothing.
 
-    ``failure`` is None for a good run, else ``{"stage", "detail",
-    "error_class"}`` with an optional ``signature``: ``stage`` a plain token
-    (report_status.FAILURE_TOKEN_RE, ValueError otherwise), ``signature`` at
-    most FAILURE_SIGNATURE_MAX characters. The failure is standing when the
+    ``failure`` is None for a good run, else ``{"stage", "detail"}`` with an
+    optional ``error_class`` and an optional ``signature``: ``stage`` a plain
+    token (report_status.FAILURE_TOKEN_RE, ValueError otherwise),
+    ``signature`` at most FAILURE_SIGNATURE_MAX characters. A failure reads
+    the task credential for its first run (`task_id`), and raises
+    RuntimeError when there is none. The failure is standing when the
     loaded run failed with the same fingerprint (`fingerprint`): it keeps that
     failure's first run and counts this one. ``detail`` is kept to
     FAILURE_DETAIL_RECORD_MAX characters.
@@ -254,10 +300,15 @@ def normalise_detail(detail: str) -> str:
 def save_ok(stream: str, state: dict, summary: dict) -> None:
     """Store a good run: its record of ``state``, then ``{"outcome": "ok", **summary}`` as its ring entry and latest.
 
-    Call it once, last, after the run printed what it says. ``summary`` may
-    not set the body's own keys (RESERVED_SUMMARY_KEYS). Raises what the
-    store raises (report_status.ReportStoreError, ValueError for a record over
-    the store's cap): nothing is published then past what was written.
+    Call it once, last, after the run printed what it says. The body is
+    ``summary`` plus ``outcome``, ``run_id`` (this task), ``finished_at``
+    (the time the ring entry is named for) and, on a canary,
+    ``"shadow": true``; ``summary`` may not set any of those
+    (RESERVED_SUMMARY_KEYS). A record or body over the store's caps raises
+    ValueError before anything is written. RunAlreadySaved when this run's
+    record is in the store already with other bytes (a retried run); any
+    other store failure raises report_status.ReportStoreError. Nothing is
+    published then past what was written.
     """
     if not isinstance(summary, dict):
         raise ValueError("a summary is a dict")
@@ -278,7 +329,7 @@ def save_failed(stream: str, loaded: tuple[str, dict] | None, failure: dict) -> 
     and the last good run; the ring entry and latest are ``{"outcome":
     "failed", "failure", "last_good_run", "run_id", "finished_at"}``, the
     failure as report_status projects it, and ``"shadow": true`` on a
-    canary. Raises as `save_ok`.
+    canary. Raises as `save_ok`, RunAlreadySaved included.
     """
     if not isinstance(failure, dict) or not isinstance(failure.get(FINGERPRINT_KEY), str):
         raise ValueError("save_failed takes classify(...).failure")
@@ -349,7 +400,8 @@ def _last_good_run(loaded: tuple[str, dict] | None) -> str | None:
         return None
     run, record = loaded
     if _record_failure(loaded) is None:
-        return run
+        # The shell's seed is a starting state, not a run.
+        return None if run == report_status.SEED_RUN else run
     last_good = record.get(LAST_GOOD_RUN_KEY)
     return last_good if isinstance(last_good, str) else None
 
@@ -367,7 +419,10 @@ def _store() -> tuple[report_status.BrokerReportStore, str]:
 
 
 def _publish(stream: str, run: str, record: dict, body: dict) -> None:
-    """The record (written once), then the ring entry, then latest: one body for both."""
+    """The record (written once), then the ring entry, then latest: one body for both.
+
+    Both sizes are checked first, so nothing write-once lands before a refusal.
+    """
     data = _json_bytes(record)
     if len(data) > report_status.STATE_MAX_BYTES:
         raise ValueError(
@@ -378,8 +433,22 @@ def _publish(stream: str, run: str, record: dict, body: dict) -> None:
     if _canary():
         body[report_status.SHADOW_KEY] = True
     envelope = _json_bytes(body)
+    if len(envelope) > REPORT_MAX_BYTES:
+        raise ValueError(f"the run's body is {len(envelope)} bytes, over the store's {REPORT_MAX_BYTES}")
     store, repo = _store()
-    store.write_run_record(STATE_PREFIX, stream, repo, run, data)
+    try:
+        store.write_run_record(STATE_PREFIX, stream, repo, run, data)
+    except report_status.ReportStoreError as exc:
+        # The listener's 409 is also its answer for a store path it can't
+        # use, so the record is read back: only a record that is there is this run's.
+        if exc.status != CONFLICT_STATUS or isinstance(exc, report_status.ReportStoreUnavailable):
+            raise
+        if store.read_run_record(STATE_PREFIX, stream, repo, run) is None:
+            raise
+        raise RunAlreadySaved(
+            f"{STATE_PREFIX}{run} on {stream} is saved already with another state: this run was saved before",
+            exc.status,
+        ) from None
     store.write_run(stream, repo, now.strftime(report_status.RUN_STAMP_FORMAT) + RUN_NAME_SUFFIX, envelope)
     store.write_latest(stream, repo, envelope)
 
