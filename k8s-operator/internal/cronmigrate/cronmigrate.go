@@ -418,7 +418,16 @@ func Plan(files []File, in Inputs) []Outcome {
 			err = f.Err
 		}
 		if err != nil {
-			out = append(out, Outcome{Profile: f.Profile, Skipped: "the profile's cron/jobs.json is unreadable: " + err.Error()})
+			o := Outcome{Profile: f.Profile, Skipped: "the profile's cron/jobs.json is unreadable: " + err.Error()}
+			if f.Err == nil && len(f.Data) > 0 {
+				// Read but not a jobs file: what was read is kept (#10783),
+				// so no job in it is lost unseen; nothing in it runs.
+				o.Original = fileOriginal(f.Data)
+				sum := sha256.Sum256(f.Data)
+				o.Notes = append(o.Notes, fmt.Sprintf("its first %d of %d bytes are kept under the key %s in its profile's originals Secret (the whole file's sha256 is %s)",
+					len(o.Original.Record), len(f.Data), FileOriginalKey, hex.EncodeToString(sum[:])))
+			}
+			out = append(out, o)
 			continue
 		}
 		seen := map[string]bool{}
@@ -814,4 +823,15 @@ func (o Outcome) kept(reason StoreOnlyReason, why string) (Outcome, bool) {
 	k := keptOnly(o.Profile, o.JobID, o.JobID, o.raw, o.in, reason, why)
 	k.raw, k.in = o.raw, o.in
 	return k, true
+}
+
+// FileOriginalKey is the key a profile's unreadable jobs.json is kept
+// under in its originals Secret: never a schedule's name, which starts
+// "user-".
+const FileOriginalKey = "jobs.json"
+
+// fileOriginal is a jobs.json that was read but isn't a jobs file, kept as a
+// free-standing record with no schedule: its first OriginalMaxBytes.
+func fileOriginal(data []byte) *Original {
+	return &Original{Key: FileOriginalKey, Record: slices.Clone(data[:min(len(data), OriginalMaxBytes)])}
 }

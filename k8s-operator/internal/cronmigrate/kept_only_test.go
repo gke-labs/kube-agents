@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -212,5 +214,43 @@ func TestARefusedScheduleIsKept(t *testing.T) {
 	_, res := Run(context.Background(), dir, inputs(0), "", cr, &out)
 	if res.Created != 1 || len(res.StoreOnly) != 1 || !strings.Contains(out.String(), "the API server refused it") {
 		t.Fatalf("%+v, want the job kept after the refusal:\n%s", res, out.String())
+	}
+}
+
+// A jobs.json read but not a jobs file is kept as a free-standing record:
+// its first bytes, under FileOriginalKey, with no schedule, and the log says
+// so. A file that couldn't be read keeps nothing and says that.
+func TestAnUnreadableJobsFileIsKeptWithNoSchedule(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", `{"jobs": [`)
+	cr := &fakeCreator{made: map[string]bool{}}
+	var out bytes.Buffer
+	code, res := Run(context.Background(), dir, inputs(0), "", cr, &out)
+	secret := OriginalsSecretName(inputs(0).PlatformAgent, "ops")
+	if code != 0 || res.Skipped != 1 || res.Created != 0 || string(cr.kept[secret][FileOriginalKey]) != `{"jobs": [` {
+		t.Fatalf("code %d, %+v, kept %v, want the file's bytes kept with no schedule:\n%s", code, res, cr.kept, out.String())
+	}
+	if !strings.Contains(out.String(), FileOriginalKey) || !strings.Contains(out.String(), "sha256") {
+		t.Errorf("the log doesn't say where it is kept:\n%s", out.String())
+	}
+	big := `"` + strings.Repeat("x", OriginalMaxBytes+10) + `"`
+	o := Plan([]File{{Profile: "ops", Data: []byte(`{"jobs": ` + big)}}, inputs(0))
+	if len(o) != 1 || o[0].Original == nil || len(o[0].Original.Record) != OriginalMaxBytes {
+		t.Fatalf("a big unreadable file: %+v, want its first %d bytes", o, OriginalMaxBytes)
+	}
+	none := Plan([]File{{Profile: "ops", Err: errors.New("jobs.json is not a regular file")}}, inputs(0))
+	if len(none) != 1 || none[0].Original != nil || none[0].Skipped == "" {
+		t.Fatalf("a file not read: %+v, want a skip and nothing kept", none)
+	}
+}
+
+// The one refusal: the profiles directory itself can't be read. The run
+// fails and names the fix; nothing is planned or made.
+func TestAnUnreadableProfilesDirFailsAndNamesTheFix(t *testing.T) {
+	cr := &fakeCreator{made: map[string]bool{}}
+	var out bytes.Buffer
+	code, res := Run(context.Background(), filepath.Join(t.TempDir(), "missing"), inputs(0), "", cr, &out)
+	if code != 1 || res.Created != 0 || len(cr.made) != 0 || !strings.Contains(out.String(), ProfilesDirFix) {
+		t.Fatalf("code %d, %+v, want a failure naming the fix:\n%s", code, res, out.String())
 	}
 }

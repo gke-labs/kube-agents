@@ -253,7 +253,11 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 	var res Result
 	files, timezones, err := ReadProfiles(dir, defaultTZ)
 	if err != nil {
+		// The one refusal (#10783, path 1): the profiles directory itself
+		// can't be read, an infrastructure fault, not anything in a store.
+		// Named with its fix, so an install sees it in a transition release.
 		fmt.Fprintln(w, "cron-migrate: reading", dir+":", err)
+		fmt.Fprintln(w, "cron-migrate: "+ProfilesDirFix)
 		return 1, res
 	}
 	in.Timezones = timezones
@@ -306,6 +310,23 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 				res.DifferingBuiltins = append(res.DifferingBuiltins, o.Profile+"/"+o.JobID)
 			}
 			fmt.Fprintf(w, "skipped %s: %q\n", where, o.Skipped)
+			if o.Original != nil {
+				// A free-standing record: what was read of a file that isn't a
+				// jobs file, kept with no schedule (#10783).
+				name := OriginalsSecretName(in.PlatformAgent, o.Profile)
+				switch kept, err := cr.KeepOriginal(ctx, in.Namespace, name, o.Original.Key, o.Original.Record); {
+				case err != nil && !errors.Is(err, ErrOriginalDiffers) && !errors.Is(err, ErrOriginalsNotOwned):
+					code = 1
+					res.Failed++
+					fmt.Fprintf(w, "failed %s: keeping its unreadable jobs.json in Secret %s: %v\n", where, name, err)
+				case err != nil || !kept:
+					fmt.Fprintf(w, "  note %s: %q\n", where, "what was read of its jobs.json is not kept in Secret "+name)
+				default:
+					for _, n := range o.Notes {
+						fmt.Fprintf(w, "  note %s: %q\n", where, n)
+					}
+				}
+			}
 			continue
 		}
 		// A kept-only record never runs, so it takes no place under the cap
@@ -521,3 +542,6 @@ const MaxKeptRecords = 4 * controller.MaxUserSchedules
 
 // KeptCapReason is the skip for a job past MaxKeptRecords.
 var KeptCapReason = fmt.Sprintf("the import keeps at most %d jobs it can't run, and this run has kept that many", MaxKeptRecords)
+
+// ProfilesDirFix is what to do when the profiles directory can't be read.
+const ProfilesDirFix = "the Hermes profiles directory could not be read, so no job was imported: check that the agent's volume is mounted at this path in the import's pod and that the import can read it"
