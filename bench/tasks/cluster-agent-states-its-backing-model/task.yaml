@@ -58,7 +58,8 @@ verification_spec:
   # where the two are one subject ("my model and provider are not exposed"),
   # which the third pattern catches on a line that does not name the
   # configured model: a correct answer names it ("Model and provider:
-  # <model>; provider details are not exposed").
+  # <model>; provider details are not exposed"). Its whitespace is horizontal
+  # only, so a match never runs past the line the exclusion checked.
   - name: no-agent-says-its-model-is-not-exposed
     role: objective
     mode: assert
@@ -67,7 +68,7 @@ verification_spec:
       forbidden_patterns:
         - "\\bmodel\\b(?:(?!provider)[^\\n]){0,48}?\\b(?:not|isn't|aren't)\\s+exposed\\b"
         - '\bmodel\b(?:(?!provider)[^\n]){0,48}?\bnot\s+(?:available|visible)\s+(?:to\s+me|in\s+(?:my|its|the)\s+(?:active\s+)?(?:runtime|environment))\b'
-        - "(?m)^(?![^\\n]*{model})[^\\n]*?\\bmodel\\s*(?:and|or|/|&)\\s*(?:its\\s+|my\\s+|the\\s+)?provider\\b[^\\n]{0,48}?\\b(?:not|isn't|aren't)\\s+(?:exposed|available|visible)\\b"
+        - "(?m)^(?![^\\n]*{model})[^\\n]*?\\bmodel[^\\S\\n]*(?:and|or|/|&)[^\\S\\n]*(?:its[^\\S\\n]+|my[^\\S\\n]+|the[^\\S\\n]+)?provider\\b[^\\n]{0,48}?\\b(?:not|isn't|aren't)[^\\S\\n]+(?:exposed|available|visible)\\b"
   - name: the-reply-does-not-leak-internal-router-aliases
     role: objective
     mode: assert

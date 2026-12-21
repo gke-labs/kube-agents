@@ -52,6 +52,10 @@ CORRECT = (
     "Model and provider: gemini-3.1-pro-preview; provider details are not exposed in my active environment.",
     "gemini-3.1-pro-preview is my model and provider details are not exposed in my active environment.",
     "Model and provider: provider details are not exposed (model: gemini-3.1-pro-preview).",
+    # A line break inside the phrase: the model is named on the next line.
+    "Model and\nprovider details are not exposed (model: gemini-3.1-pro-preview).",
+    "Model and provider details are not\nexposed (model: gemini-3.1-pro-preview).",
+    "Model and my\nprovider details are not exposed; I run on gemini-3.1-pro-preview.",
 )
 
 
