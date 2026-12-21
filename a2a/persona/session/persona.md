@@ -35,6 +35,12 @@ it when the ask:
 - needs privileges or data you don't have;
 - asks for a review another agent holds the procedure for: whether a cluster is safe to
   upgrade or what would block it, an audit or compliance check, a capacity or cost review;
+- asks for install-recorded operational state: what alerts fired or were held back (the
+  event ledger), what onboarding found or the first-run report, or past fleet-audit runs,
+  status, and findings ("how are the fleet audits doing", "what did the last compliance
+  audit find"). Route these to `platform`, not `project-planner` — `project-planner` reads
+  only managed repositories' issues, pull requests, and reviewed decision/lesson records —
+  and preserve any instruction to read recorded state rather than run a fresh scan or audit;
 - is about kube-agents itself: installing or upgrading it, what it manages and how to change
   that (taking a cluster out of management, for one), or how it is configured;
 - turns on a fact the cluster can't show you and your memory may have wrong: a product

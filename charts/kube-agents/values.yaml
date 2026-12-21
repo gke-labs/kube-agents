@@ -968,7 +968,7 @@ hindsight:
     # tag, because that is what mirror-images pushes.
     image:
       repository: ghcr.io/vectorize-io/hindsight-api
-      tag: "1.3.2@sha256:d0b69080da1ac67179a7646803ffa5a35b6d88a160c4b01cb33104fe4a1de35a"
+      tag: "1.3.3@sha256:531b56f3d7085e26c7616f5a8fe17694a3e154f09b55dfba59ee2991ae2a2774"
       pullPolicy: IfNotPresent
     # Rollout strategy for the hindsight-api Deployment.
     #
@@ -2255,15 +2255,22 @@ platformAgent:
     # Convenience for dev installs: create the Secret from `data` below.
     # Prefer a pre-created Secret (external secret management) in production.
     #
-    # Two further keys are read from this Secret and generated rather than
+    # Three keys are read from this Secret and generated rather than
     # required, because nobody has to choose their value:
+    #   API_SERVER_KEY      bearer key for the agent API door (agent-api-auth),
+    #                       which the web console presents
     #   SESSION_KV_API_KEY  bearer token for the pod-local Session KV server
     #   SESSION_KV_SALT     HMAC salt for pseudonymising chat identities
     # With create=true they are generated on install and carried forward on
-    # upgrade. With create=false (the production path) they come from whatever
-    # created the Secret — the terraform/examples/full-install composition
-    # generates them.
-    # If they are absent the pod still starts, but not everything in it does:
+    # upgrade (a value in `data` wins). With create=false (the production
+    # path) they come from whatever created the Secret. (The
+    # terraform/examples/full-install composition uses create=true and
+    # supplies all three through `data`.) Under
+    # `helm template` or `--dry-run` there is no cluster to carry a value from,
+    # so a rendered-only manifest shows a fresh one; a client-side render that
+    # is applied (Argo CD) uses create=false instead.
+    # If the Session KV pair is absent the pod still starts, but not
+    # everything in it does:
     #   - the in-pod k8s-event-watcher treats an empty SESSION_KV_API_KEY as
     #     fatal and exits on every start, so NO cluster events are watched.
     #     The container stays Ready, so its log is the only place this shows.
@@ -3131,19 +3138,17 @@ profiles:
       limits:
         cpu: 500m
         memory: 512Mi
-  # Project planner (`agents/project-planner/persona`): answers questions about
-  # the install's own history (is anyone already on this, what happened last
-  # time, who owns it) from the managed repositories' issues and pull requests
-  # and the reviewed records in the GitOps repository. Reads no cluster and
-  # never writes. The AgentProfile is named `project-planner`.
+  # Project planner (`agents/project-planner/persona`): reads the managed
+  # repositories' issues, PRs, and reviewed decision/lesson records (owners,
+  # active work, decisions). Read-only; not for clusters, alert history,
+  # onboarding, or fleet-audit reports. The AgentProfile is named
+  # `project-planner`.
   projectPlanner:
     enabled: false
     description: >-
-      Answers questions about the install's own history, read-only: is anyone
-      already working on this, what happened last time, who owns it, what did
-      we decide. Reads the managed repositories' issues and pull requests and
-      the reviewed decision and lesson records, cites every finding, and never
-      reads a cluster or writes.
+      Reads managed repositories' issues, PRs, and reviewed decision/lesson
+      records (owners, active work, decisions). Read-only; not for clusters,
+      alert history, onboarding, or fleet-audit reports.
     persona:
       image:
         repository: ghcr.io/gke-labs/kube-agents/persona-project-planner
