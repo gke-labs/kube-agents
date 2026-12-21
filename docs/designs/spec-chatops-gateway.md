@@ -570,8 +570,8 @@ one, and a wake inherits its child's) - `FromEnv` refuses a configured value und
 rather than read it as "off", which is the worker's own `A2A_DELEGATE_TOOL` switch, a different
 knob. Width, the number of children one request may ask for, is bounded by
 `A2A_DELEGATION_WIDTH_MAX`, 10 by default and at most 10: `FromEnv` refuses anything wider at
-boot, naming the variable. Every reader holds a batch to `lib.DelegateBatchMax` (16) whatever the
-setting. A batch wider than the setting is refused whole,
+boot, naming the variable. A batch reader takes up to `lib.DelegateBatchReadMax` (32) whatever the
+setting, past `lib.DelegateBatchMax` (16), the most any gateway may offer. A batch wider than the setting is refused whole,
 with a notice naming the cap, so the session can split it or choose (`delegation.width`). An absent `AllowedUsers`, or one that renders as `[""]`, admits every authenticated user, the
 same as today's ingress door; a list present but blank once its entries are trimmed and split
 admits nobody, the rule #2207 already holds for the Chat ingress list. The A2A door (backend
@@ -1826,7 +1826,7 @@ terminal status message the bridge and the worker adapter write as `reason: <tok
 because a failed terminal is not always the persona's failure: the harness reads the token and
 classifies the executors' own reasons (`bridge-shutdown`, `bridge-queue-overflow`,
 `bus-publish-failed`, `spawn-failed`, `bridge-died-without-terminal-event`, `hermes-rate-limited`,
-`hermes-provider-error`, `hermes-api-unreachable`, `hermes-api-refused`, `session-busy`, `internal-panic`, `worker-evicted`, `bus-subscribe-failed`), a `rejected` terminal and a `canceled-before-start` as infrastructure,
+`hermes-provider-error`, `hermes-api-unreachable`, `hermes-api-refused`, `session-busy`, `internal-panic`, `worker-evicted`, `bus-subscribe-failed`), a `rejected` terminal and a `canceled-before-start` as infrastructure (except a `canceled-before-start` that follows the harness's own stop for a session chain, which the stop hook grades),
 and grades the persona's (`hermes-exited-nonzero`, `deadline-exceeded`, `hermes-api-failed`,
 `hermes-api-unreadable`, `hermes-api-read-failed`, `hermes-api-oversize`, `hermes-cli-oversize`, `hermes-unstructured-reasoning`) and any reason it does not
 know; a `canceled` after the harness's own cancel is the graded timeout. An eval install's bridge
