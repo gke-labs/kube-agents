@@ -311,7 +311,7 @@ KUBECTL_TIMEOUT_FLAGS = ("--request-timeout", "--timeout")
 # object (a kind in a namespace, a name prefix, several names) unless
 # `--show-events` is on the command line; 1.35 printed them. The sandbox and
 # worker images restore the default with a preferences file, which cannot help
-# here: this kubectl runs with preferences off (KUBECTL_KUBERC=false, below).
+# here: this kubectl runs with preferences off (KUBERC=off, below).
 # So the executor adds the flag to a `describe` whose caller gave no form of
 # it. See `_kubectl_with_describe_events`.
 KUBECTL_DESCRIBE_VERB = "describe"
@@ -16001,6 +16001,7 @@ _GIT_PROBE_ENVIRONMENT = {
     "GIT_ALLOW_PROTOCOL": "https",
     "GIT_CONFIG_NOSYSTEM": "1",
     "KUBECTL_KUBERC": "false",
+    "KUBERC": "off",
 }
 
 
@@ -16916,6 +16917,10 @@ class CommandExecutor:
             # the shared PVC, which is deployment geometry and not a control.
             # This turns the feature off outright so the property survives
             # someone rearranging the mounts. Nothing here needs kuberc.
+            # KUBERC=off is the switch: kubectl 1.36 and 1.38 both obey it.
+            # KUBECTL_KUBERC=false is the feature gate of kubectl before 1.38,
+            # which 1.38 no longer reads; it stays for an older binary.
+            "KUBERC": "off",
             "KUBECTL_KUBERC": "false",
             # git is the one allowed executable that takes both its transport
             # and its hook programs from configuration, and two of the three

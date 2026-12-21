@@ -111,9 +111,9 @@ WORKDIR /app
 # broker's session role refuses them anyway, and the forge is reached through
 # the version-control verbs. The forwarder itself lives under libexec, off
 # PATH, so the only shim on PATH is gcloud.
-ARG KUBECTL_VERSION=1.36.8
-ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
-ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
+ARG KUBECTL_VERSION=1.38.0
+ARG KUBECTL_SHA256_AMD64=1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd
+ARG KUBECTL_SHA256_ARM64=221b7e17e75568a6b65f8c73e8c2db5392784c0083328b83e9c80e603817eee0
 # kubectl's license files, to /usr/share/licenses/kubectl: the LICENSES tree of
 # kubernetes.tar.gz, the small archive of the same release on dl.k8s.io, which
 # holds Kubernetes' own LICENSE and the license of each module it vendors. The
@@ -121,7 +121,7 @@ ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c30
 # architecture, and it moves with every kubectl version. The shell sandbox and
 # credential-proxy ship the same tree, and tests/test_image_tool_notices.py
 # holds the three digests equal.
-ARG KUBERNETES_TAR_SHA256=bb8a1a397e444de470f559a0e4089bd73f0357ae2bf89331d34878133d3e007e
+ARG KUBERNETES_TAR_SHA256=b6ce0b9ed3e26ef809c057b5397e43370cf163d0d2f042d5e0790042d3a98b76
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 COPY deploy/sandbox/kubectl_session_fastpath.py /tmp/kubectl_session_fastpath.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.

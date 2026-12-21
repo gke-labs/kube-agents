@@ -490,13 +490,16 @@ FROM base
 # replaced that path with the raw path (client-go's `Request.RequestURI` set
 # `pathPrefix = locator.Path`; since v0.34.0 it goes through `AbsPath`). On 1.32
 # every --raw read reached the proxy with no cluster in it (#4739), which the
-# proxy now refuses. The pin is 1.36 rather than the floor because the fleet runs
-# GKE 1.35 and 1.36 (REGULAR's default), RAPID's default is 1.37, and kubectl
-# is supported within one minor of the server: 1.36 is the one minor inside
-# that for all three. Keep it within one minor of the fleet. A version change
+# proxy now refuses. The pin is 1.38 for its security corrections: 1.38.0 is
+# compiled with Go 1.27.5, and no release of the 1.36 or 1.37 line is compiled
+# with a Go that has those corrections. kubectl is supported within one minor
+# of the server, so 1.38 is outside the supported version skew of a cluster on
+# 1.35 or 1.36 (the defaults of GKE's STABLE and REGULAR channels) and inside
+# it for 1.37 (RAPID's default). Move the pin to a minor within one of the
+# fleet when a release of that minor has the corrections. A version change
 # re-profiles kubectl-costs.json (.agents/skills/update-kubectl-cost-table),
 # and test_kubectl_admit.py holds the table's recorded kubectl equal to this
-# pin. 1.36.8 is ahead of the table: its figures are still the 1.35.10
+# pin. 1.38.0 is ahead of the table: its figures are still the 1.35.10
 # measurements, because neither tier's reference cluster existed to measure on
 # when the pin moved. That test admits this one pair (PIN_AHEAD_OF_TABLE) until
 # the table is measured again (#8113), so the admission charges 1.35.10's
@@ -504,9 +507,9 @@ FROM base
 # kubectl that drops the path, smoke-test.sh section 5 proves it against the
 # running image, and tests/test_sandbox_kubectl_pin.py holds the pin at or above
 # the floor.
-ARG KUBECTL_VERSION=1.36.8
-ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
-ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
+ARG KUBECTL_VERSION=1.38.0
+ARG KUBECTL_SHA256_AMD64=1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd
+ARG KUBECTL_SHA256_ARM64=221b7e17e75568a6b65f8c73e8c2db5392784c0083328b83e9c80e603817eee0
 # helm and yq have no download here: they are the binaries the helm-builder and
 # yq-builder stages compiled, copied in below at the paths, owner (root), and
 # mode (0755) the release binaries had. Their pins are in those builder stages.
@@ -529,7 +532,7 @@ COPY --from=helm-builder --chmod=0644 /out/LICENSE /usr/share/licenses/helm/LICE
 # KUBERNETES_TAR_SHA256 moves with every kubectl version. helm, yq, leeway and
 # tofu publish no license files for the Go modules they link: the tool-notices
 # stage collects them, and a COPY below, after tofu, brings them.
-ARG KUBERNETES_TAR_SHA256=bb8a1a397e444de470f559a0e4089bd73f0357ae2bf89331d34878133d3e007e
+ARG KUBERNETES_TAR_SHA256=b6ce0b9ed3e26ef809c057b5397e43370cf163d0d2f042d5e0790042d3a98b76
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
 # It then unsets the session pod's admission settings (session-kubectl.sh), so a sandbox session
@@ -538,13 +541,13 @@ COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # installed with the cost table below): kubectl 1.36 prints no Events for a describe that
 # matches more than one object, and that file's one entry defaults `describe` to
 # --show-events=true. The wrapper sets the variable on every call (and unsets KUBECTL_KUBERC,
-# which switches preferences off when false and is read first), so a value the session
+# which switches preferences off in a kubectl before 1.38 when false), so a value the session
 # exported, or a ~/.kube/kuberc the session wrote, is not what kubectl reads; the file is
 # root-owned, so a session cannot change it. It does not refuse --kuberc on the command
 # line, which kubectl takes ahead of the variable, as before this file existed: a session
 # here can already put any flag on its own command line, and the cluster credential is held
 # at kube-proxy, not in this image. The brokered path is separate and unchanged: the
-# credential proxy refuses --kuberc and runs kubectl with KUBECTL_KUBERC=false.
+# credential proxy refuses --kuberc and runs kubectl with preferences off.
 COPY --chmod=0755 deploy/sandbox/kubectl_context_registered.sh /usr/local/libexec/kubectl-context-registered
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
