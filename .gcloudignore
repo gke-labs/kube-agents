@@ -33,7 +33,11 @@ k8s-operator/bin/
 
 # The test modules and testdata of the trees the images copy whole, matching
 # .dockerignore (anchored at the repository root so staged paths such as
-# .replay-proxy-base/ are unaffected).
+# .replay-proxy-base/ are unaffected). Because gcloud filters the upload
+# before any build step runs, these patterns also filter non-root sub-contexts
+# under agents/ (such as agents/*/persona/) built by
+# deploy/docker/cloudbuild-ci.yaml; tests/test_gcloudignore.py keeps every
+# tracked persona file included.
 /agents/**/test_*.py
 /agents/**/conftest.py
 /agents/**/tests
