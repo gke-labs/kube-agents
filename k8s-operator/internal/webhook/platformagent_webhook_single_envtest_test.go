@@ -407,8 +407,10 @@ func TestAdmissionEnvtestStartsAgainWhenTheWebhookPortIsTakenEnvtest(t *testing.
 		}
 		t.Cleanup(func() { _ = held.Close() })
 	})
-	if attempts != 2 {
-		t.Fatalf("started on attempt %d, want 2: the first attempt's port was held", attempts)
+	// At least the second: a later attempt may lose its own port to a
+	// neighbour, which is the case the helper is there to take.
+	if attempts < 2 {
+		t.Fatalf("started on attempt %d, want a later one: the first attempt's port was held", attempts)
 	}
 	refused := envtestAgent("port-taken", "agent")
 	refused.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
