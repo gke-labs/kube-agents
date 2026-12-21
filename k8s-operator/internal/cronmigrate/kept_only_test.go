@@ -452,4 +452,8 @@ func TestABigRecordPastTheBoundIsTruncatedWithItsHash(t *testing.T) {
 	if res.OverBound != 10 || len(data) != OriginalMaxBytes || !strings.Contains(out.String(), "sha256 is") {
 		t.Fatalf("%+v, kept %d bytes, want the first %d and the whole hash noted", res, len(data), OriginalMaxBytes)
 	}
+	// Each job is about 10 KiB, so 6 fit whole in 64 KiB: the notice says so.
+	if !strings.Contains(out.String(), "so only 6 of the 10 are kept whole") {
+		t.Errorf("the notice doesn't say how many are kept whole:\n%s", out.String()[max(0, len(out.String())-800):])
+	}
 }

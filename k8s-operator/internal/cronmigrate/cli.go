@@ -498,7 +498,7 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		}
 	}
 	if overBound.count > 0 {
-		data, sum, total := overBound.bytes()
+		data, sum, total, whole := overBound.bytes()
 		name := OriginalsSecretName(in.PlatformAgent, overBound.first)
 		kept, err := cr.KeepOriginal(ctx, in.Namespace, name, OverBoundKey, data)
 		switch {
@@ -508,9 +508,12 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			fmt.Fprintf(w, "failed keeping %d jobs past the bound in Secret %s: %v\n", overBound.count, name, err)
 		case err != nil || !kept:
 			fmt.Fprintf(w, "cron-migrate: NOTICE: %d jobs past the bound of %d kept records could not be kept in Secret %s; their sha256 is %s\n", overBound.count, MaxKeptRecords, name, sum)
+		case whole < overBound.count:
+			fmt.Fprintf(w, "cron-migrate: NOTICE: %d jobs past the bound of %d kept records went into one record, but it was cut at %d bytes, so only %d of the %d are kept whole, in Secret %s under the key %s (%d of %d bytes kept; the whole record's sha256 is %s)\n",
+				overBound.count, MaxKeptRecords, OriginalMaxBytes, whole, overBound.count, name, OverBoundKey, len(data), total, sum)
 		default:
-			fmt.Fprintf(w, "cron-migrate: NOTICE: %d jobs past the bound of %d kept records are kept together in Secret %s under the key %s (%d of %d bytes; the whole record's sha256 is %s)\n",
-				overBound.count, MaxKeptRecords, name, OverBoundKey, len(data), total, sum)
+			fmt.Fprintf(w, "cron-migrate: NOTICE: %d jobs past the bound of %d kept records are kept together in Secret %s under the key %s (%d bytes; its sha256 is %s)\n",
+				overBound.count, MaxKeptRecords, name, OverBoundKey, total, sum)
 		}
 	}
 	fmt.Fprintf(w, "cron-migrate: %d created, %d already there, %d skipped, %d failed, %d built-ins not migrated though they differ, %d created store-only\n",
@@ -689,12 +692,44 @@ func (r *overBoundRecord) add(profile string, job json.RawMessage, file []byte) 
 }
 
 // bytes is the record to keep (at most OriginalMaxBytes), the whole
-// record's sha256, and its whole length.
-func (r *overBoundRecord) bytes() ([]byte, string, int) {
-	whole, _ := json.Marshal(struct {
-		Jobs  []overBoundJob  `json:"jobs,omitempty"`
-		Files []overBoundFile `json:"files,omitempty"`
-	}{r.jobs, r.files})
-	sum := sha256.Sum256(whole)
-	return whole[:min(len(whole), OriginalMaxBytes)], hex.EncodeToString(sum[:]), len(whole)
+// record's sha256 and length, and how many entries the kept bytes hold
+// whole: fewer than count when the cap cut the record.
+func (r *overBoundRecord) bytes() ([]byte, string, int, int) {
+	var b bytes.Buffer
+	whole := 0
+	section := func(name string, entries []any, first bool) {
+		if len(entries) == 0 {
+			return
+		}
+		if !first {
+			b.WriteByte(',')
+		}
+		b.WriteString(`"` + name + `":[`)
+		for i, e := range entries {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			one, _ := json.Marshal(e)
+			b.Write(one)
+			if b.Len() <= OriginalMaxBytes {
+				whole++
+			}
+		}
+		b.WriteByte(']')
+	}
+	b.WriteByte('{')
+	jobs := make([]any, len(r.jobs))
+	for i, j := range r.jobs {
+		jobs[i] = j
+	}
+	files := make([]any, len(r.files))
+	for i, f := range r.files {
+		files[i] = f
+	}
+	section("jobs", jobs, true)
+	section("files", files, len(jobs) == 0)
+	b.WriteByte('}')
+	all := b.Bytes()
+	sum := sha256.Sum256(all)
+	return all[:min(len(all), OriginalMaxBytes)], hex.EncodeToString(sum[:]), len(all), whole
 }
