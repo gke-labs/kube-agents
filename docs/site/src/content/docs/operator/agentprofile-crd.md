@@ -37,8 +37,8 @@ spec:
     maxTurns: 50
     # type: core-agent # optional; absent is core-agent, the harness the worker image carries
   tools: # optional
-    - name: jq # at most 24 characters
-      image: registry.example.com/kube-agents/tools-jq:1.7
+    - name: helm # at most 24 characters
+      image: registry.example.com/kube-agents/tools-helm:3.17
       # imagePullPolicy: IfNotPresent
   bus:
     publishTopics:
@@ -67,7 +67,9 @@ spec:
 
 The type is pod configuration only. It isn't on the profile's card, and no bus subject or permission depends on it. If a profile's type is one this operator doesn't render (an older, newer or edited CRD let it in), the operator refuses the profile: `IdentityReady` is False with reason `HarnessNotSupported`, and nothing is rendered for it.
 
-The persona image and each tools image keep their content under a `/files` directory. The persona mounts read-only at `/persona`. Each tool mounts read-only at `/opt/tools/<name>`, and its `/opt/tools/<name>/bin` goes on `PATH` in list order, so put a tool's binaries in `/files/bin`. Where the cluster can't mount image volumes (GKE Autopilot, Kubernetes below 1.35), an init container copies `/files` into an emptyDir instead, with a static copier the operator supplies from its own image, so these images need no shell. If the operator can't read its own image digest at startup, the copy is a `/bin/sh` script, and then they do. A tools image holds no credentials: a tool that needs them gets them from the broker, per task.
+The persona image and each tools image keep their content under a `/files` directory. The persona mounts read-only at `/persona`. Each tool mounts read-only at `/opt/tools/<name>`, and its `/opt/tools/<name>/bin` goes at the end of `PATH`, in list order, so put a tool's binaries in `/files/bin`.
+
+Where the cluster can't mount image volumes (GKE Autopilot, Kubernetes below 1.35), an init container copies `/files` into an emptyDir instead, with a static copier the operator supplies from its own image, so these images need no shell. If the operator can't read its own image digest at startup, the copy is a `/bin/sh` script, and then they do. A tools image holds no credentials: a tool that needs them gets them from the broker, per task.
 
 Where an init container copies them, the persona's `/files` and each tool's must fit in 512Mi, and a profile can carry up to 10 tools. More would push a worker pod's ephemeral-storage request past Autopilot's 10Gi per pod, where the pod wouldn't schedule. So on an install without image volumes, the operator renders no warm pool for a profile with more than 10 tools, and writes a `ProfileNamespaceFailed` Warning event on the PlatformAgent that names the profile.
 
@@ -142,7 +144,9 @@ The operator decides what each listed name renders, and reports it in the `Tiers
 
 `yieldToPinned` hands a task addressed to this profile to the profile pinned (`clusterRef`) to its target cluster, when there is one that doesn't set `scriptsOnly`. Set it on a generic profile whose pinned profiles are its per-cluster variants, as the chart does for `cluster`. A specialist leaves it unset and keeps the tasks addressed to it by name, pinned cluster or not. It has no effect on a pinned profile, or on one that takes no target.
 
-`delegates` lets this profile's tasks hand tasks on to other profiles. With it set, the profile's worker offers each task a delegate tool. A task that delegates stays open until its children report back, or until its deadline is near, and then answers from their reports, which it reads as quoted data rather than instructions. A task that is itself a delegated child gets no tool. The gateway refuses a delegation from a task of a profile without it, and a child it starts is still held to the gateway's delegation checks: tier, scope, chain and the target's allow-lists. Leave it unset unless the profile is meant to fan work out.
+`delegates` lets this profile's tasks hand tasks on to other profiles. With it set, the profile's worker offers its model tasks a delegate tool. A task that delegates stays open until its children report back, or until its deadline is near, and then answers from their reports, which it reads as quoted data rather than instructions. A task that is itself a delegated child gets no tool. The gateway refuses a delegation from a task of a profile without it, and a child it starts is still held to the gateway's delegation checks: tier, scope, chain and the target's allow-lists. Leave it unset unless the profile is meant to fan work out.
+
+On a profile that sets `scriptsOnly`, `delegates` lets a scheduled script run ask for script children instead. The worker serves the running script a socket of its own for that task (`A2A_DELEGATE_SOCKET`, with the run's targets in `KA_DELEGATE_TARGETS_FILE`). The worker image carries the client at `/opt/kube-agents/scripts/lib/delegate_client.py` (source: `agents/platform/scripts/delegate_client.py`). On it the script starts a round of children, each naming a script the target profile lists and carrying no prompt, and waits for their results, one round at a time up to the rounds the gateway allows. A script run that is itself a delegated child gets no socket. Which profiles accept such a child is the scheduled-script-run paragraph below.
 
 After a rollback to a release before the field, that release's operator doesn't render it onto the card, so the gateway refuses the profile's delegations, which fails safe. The field stays on the profile unless the older CRD is applied too, so it takes effect again on the next upgrade.
 
@@ -163,6 +167,8 @@ Before `yieldToPinned`, every profile that takes a target handed off to a pinned
 There are at most 16, each with a unique `name` that is a DNS-1123 label. Each `path` lies under `/opt/kube-agents/scripts/`, the one place helper scripts ship in the worker image. Its segments start with a letter, digit or underscore and hold only those, dots and hyphens, so a path has no `..`, no empty segment and no shell metacharacter.
 
 `timeoutSeconds` may not exceed `lifecycle.activeDeadlineSeconds`, and the operator lowers it to the install's task-deadline cap when that is lower. The dispatcher refuses a task naming a script the list doesn't hold, as `script-not-allowed`. The path comes from this list, never from the task.
+
+An entry's `bus`, set to `true`, hands that script its worker's own bus settings (`NATS_URL`, `NATS_CA_FILE`, `A2A_BUS_TOKEN_FILE`, and the pod name as `A2A_BUS_USER`), so it can run the curator client the worker image ships at `/usr/local/bin/curator`. It's honoured only on the `helpers` profile's unattended tier, which the auth callout grants the decision-memory curator's subjects while the curator is rendered, and ignored elsewhere. It's a convenience, not a boundary: a script runs as the worker's user and can read the pod's bus token either way. It's unrelated to the profile's top-level `bus` topic grants.
 
 `scriptsOnly`, set to `true`, makes the profile take script-run tasks alone. It's an opt-in, never inferred from `scripts`, so a profile with no scripts listed yet can still refuse model turns. Absent or `false`, the profile takes both.
 

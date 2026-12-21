@@ -5788,6 +5788,10 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// in the render would fail to say so.
 		"KSA_TOKEN_FILE",
 		"TOKEN_BROKER_URL",
+		// Rendered only when spec.proxy.trustCABundleForCloudAPIRelay is true;
+		// reserved by name so spec.deployment.env cannot opt the Cloud API
+		// relay into trusting a non-public CA bundle.
+		agentv1alpha1.CredentialProxyCloudAPIRelayCABundleEnv,
 		agentv1alpha1.GoogleCloudUniverseDomainEnv,
 		agentv1alpha1.CloudSDKUniverseDomainEnv,
 		agentv1alpha1.KubeProxyUniverseDomainEnv,
@@ -6063,6 +6067,17 @@ func safeSandboxEnvOverrides(custom []corev1.EnvVar) []corev1.EnvVar {
 		// to 25, and anything else means the default, so it bounds how much
 		// one run reads and adds no job, path, destination or credential.
 		"POST_MERGE_READS_PER_TICK": {},
+
+		// Whether the pull request comment sweep reads the broker's kept
+		// listing of the install's open proposals before it asks a repository
+		// (PR_LISTING_ENV in github_scan_gate.py). "on" and "off", and the
+		// other spellings in PR_LISTING_ON_VALUES and PR_LISTING_OFF_VALUES
+		// there, decide it; unset, and any other value, leaves the choice to
+		// the count of managed repositories. Either way the sweep reads the same
+		// repositories with the same credential, so it changes how many
+		// forge calls a run makes and adds no job, path, destination or
+		// credential.
+		"PR_AGENT_SHARED_LISTING": {},
 	}
 	// KAGE_SLACK_UX also gates Slack's agent-view manifest text
 	// (`apply_slack_agent_view.py`), under the same

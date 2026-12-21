@@ -344,6 +344,7 @@ WATCHED_WORKFLOWS = (
     "Chart Release Size Encoder Tests",
     "CodeQL",
     "Conformance",
+    "Core-agent Harness Isolation Canary",
     "Docker Build",
     "Docs Build",
     "Documentation Checks",

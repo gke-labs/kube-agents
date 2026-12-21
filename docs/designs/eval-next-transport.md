@@ -99,7 +99,7 @@ Service, off by default, rendered by the operator only under the eval flag. Its 
 the gateway spec's "The inject backend" section; this document records what the harness does
 with it. The direct-bus transport survives as a diagnostic, below.
 
-Selected by `AGENT_TRANSPORT=inject`; unset, or `api`, is the agent API transport byte for byte (a developer's door; no CI lane uses it). The exchange:
+Selected by `AGENT_TRANSPORT=inject`, which is also the harness's default when the variable is unset (#10235); `api`, set explicitly, is the agent API transport byte for byte (a legacy door kept until the card-wake replay, the scale tooling and the gitops pilot move off it; no CI lane uses it). The exchange:
 
 1. Port-forward the adapter's Service on `AGENT_CLUSTER_CONTEXT`, through the harness's existing
    forward machinery and its retry classes.
@@ -192,7 +192,9 @@ Selected by `AGENT_TRANSPORT=inject`; unset, or `api`, is the agent API transpor
 `[bench:click-on-planted-report]` ([bench-case-format.md](bench-case-format.md)) sends a click in
 place of a typed message ([inject-door-click.md](inject-door-click.md)). Before step 2 the harness
 plants a triage report on the fresh key (`POST /conversations/<key>/plant-report`). The door keeps
-the report under a root that it mints. The harness then reads the conversation and takes the
+the report under a root that it mints. With `incident_source: a2a-alert` in the directive, the plant
+carries `"alertRun": true`, and the harness ends the run as infrastructure when the door's answer
+has no such mark. The harness then reads the conversation and takes the
 `messageId` of the entry that carries that root. The `POST /inject` of step 2 has a fixed option
 reply as its text (`apply`, or `apply Option <letter>`) and that id as `clicked`. Its backend
 message id is `<run>/<case>/<rep>/click`. It has no
@@ -363,7 +365,8 @@ unparseable, broken-off or oversize answers (`hermes-api-failed`, `hermes-api-un
 reasoning (`hermes-unstructured-reasoning`), and any reason the harness does not know, are graded failures. A `rejected` terminal, which both executors publish for a
 submission with no text parts, is infrastructure and never graded, because it is the harness's
 own defect. A `canceled` terminal after the harness's own cancel is the graded timeout above, and
-`canceled-before-start` the infrastructure outcome above. The rule is the same on both
+`canceled-before-start` the infrastructure outcome above, except after the harness's own stop for
+a session chain, where the stop hook grades what the stop left. The rule is the same on both
 transports: the diagnostic transport below folds the same terminals and classifies them the same
 way.
 
@@ -402,7 +405,13 @@ its own input keeps it; a count or name that disagrees, or a pod with no capture
 entry's args empty. A pod claimed from the warm pool carries no session-key annotation, so the
 harness then asks the live unannotated session pods and takes the capture from the one holding the
 task. A turn that delegated isn't filled: the door reads the wake turn's trace under the root
-task's id, and the capture for that id is another turn's. `worker_commands` reads
+task's id, and the capture for that id is another turn's. That capture is the opening turn's, so
+for every session turn the harness writes it as one entry, `harness_session_opening`: how many
+calls, and how many shell calls (the cluster view's reads), came before the first `delegate` (all
+of them on a turn that did not delegate), or the entry with its arguments withheld when no pod
+holds the capture whole or the door reported neither the front door nor a session pod. A turn
+that made no call has no capture (the adapter keeps a task from its first call), so when the door
+named the pod, minted no child and showed a whole, empty trace, the entry counts zero calls. `worker_commands` reads
 the kanban worker logs by card id (for the required checks, for the forbidden runs where a `terminal` entry holds no heredoc, for a card with no log line, and for every check with `after_result_pattern`, also the tagged `terminal` and `execute_code` entries
 the harness appends to the trajectory from the workers' sessions as well, present when the
 wait found the cards and the door showed the trace; a check with `after_result_pattern` and a forbidden set reads those entries alone); on

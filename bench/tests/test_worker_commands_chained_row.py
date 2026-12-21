@@ -151,7 +151,7 @@ def test_a_chain_with_no_monitoring_read_still_fails_the_route_objective():
     command = 'printenv GKE_PROJECT_ID; gcloud logging read "protoPayload.serviceName=monitoring.googleapis.com" --limit 5'
     result = _grade(ROUTE, "t_1", "s_1", 100.0, command)
     assert result.status == "fail" and not result.success
-    assert "no worker command ran gcloud across 2 command(s)" in result.reason
+    assert "no worker command ran ⟦gcloud⟧ across 2 command(s)" in result.reason
     assert "forbidden pattern(s) matched worker commands" not in result.reason
 
 

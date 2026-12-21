@@ -2363,7 +2363,7 @@ spec:
         - args:
             - -c
             - /fluent-bit/etc/fluent-bit.conf
-          image: fluent/fluent-bit:5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d
+          image: fluent/fluent-bit:5.2.2@sha256:eea52a2acac36efb36a1c19b14adce3b739ac2fe75aaa1a2cb6947a314db4caa
           name: fluent-bit
           resources:
             limits:
@@ -3394,7 +3394,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "de35b880e8718bd9",
+      "version": "a090696fcae79e1d",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3428,6 +3428,9 @@ data:
               "$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
               "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
               "$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
+              "$JS.API.STREAM.CREATE.KV_SCHEDULED_RUN_STEPS",
+              "$JS.API.STREAM.CREATE.KV_EVENT_RUN_STEPS",
+              "$JS.API.STREAM.CREATE.KV_user-memory",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -3445,6 +3448,9 @@ data:
               "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
               "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+              "$JS.API.STREAM.INFO.KV_SCHEDULED_RUN_STEPS",
+              "$JS.API.STREAM.INFO.KV_EVENT_RUN_STEPS",
+              "$JS.API.STREAM.INFO.KV_user-memory",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -3581,6 +3587,9 @@ data:
               "$KV.NOTIFY_THREADS.>",
               "$KV.SCHEDULE_PROPOSALS.>",
               "$KV.EVENT_REPORTS.>",
+              "$KV.SCHEDULED_RUN_STEPS.>",
+              "$KV.EVENT_RUN_STEPS.>",
+              "$KV.user-memory.>",
               "chat.console.*.out",
               "chat.notify.reply.agent.>",
               "$KV.cap.root.*",
@@ -3621,6 +3630,12 @@ data:
               "$JS.API.DIRECT.GET.KV_EVENT_REPORTS.>",
               "$JS.API.CONSUMER.CREATE.KV_EVENT_REPORTS.>",
               "$JS.API.CONSUMER.DELETE.KV_EVENT_REPORTS.*",
+              "$JS.API.STREAM.INFO.KV_SCHEDULED_RUN_STEPS",
+              "$JS.API.DIRECT.GET.KV_SCHEDULED_RUN_STEPS.>",
+              "$JS.API.STREAM.INFO.KV_EVENT_RUN_STEPS",
+              "$JS.API.DIRECT.GET.KV_EVENT_RUN_STEPS.>",
+              "$JS.API.STREAM.INFO.KV_user-memory",
+              "$JS.API.DIRECT.GET.KV_user-memory.>",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
               "$JS.ACK.TASKS.>",
@@ -3704,7 +3719,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: de35b880e8718bd9
+    kubeagents.x-k8s.io/a2a-authmap-version: a090696fcae79e1d
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4290,7 +4305,10 @@ stringData:
           # which the console's report channels list; INFO and DIRECT.GET on
           # KV_SCHEDULE_THREADS, a schedule's thread for the day, on
           # KV_NOTIFY_THREADS, the threads its keyed notify posts opened, and on
-          # KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm.
+          # KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm,
+          # on KV_SCHEDULED_RUN_STEPS and KV_EVENT_RUN_STEPS, unattended
+          # runs' steps, and on KV_user-memory, per-user and shared
+          # conversational memory notes.
           # So no STREAM.DELETE, PURGE,
           # UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here
           # used to destroy every task's history and the five consumers on it -
@@ -4315,6 +4333,9 @@ stringData:
                   "$KV.NOTIFY_THREADS.>",
                   "$KV.SCHEDULE_PROPOSALS.>",
                   "$KV.EVENT_REPORTS.>",
+                  "$KV.SCHEDULED_RUN_STEPS.>",
+                  "$KV.EVENT_RUN_STEPS.>",
+                  "$KV.user-memory.>",
                   "chat.console.*.out",
                   "chat.notify.reply.agent.>",
                   "$KV.cap.root.*",
@@ -4355,6 +4376,12 @@ stringData:
                   "$JS.API.DIRECT.GET.KV_EVENT_REPORTS.>",
                   "$JS.API.CONSUMER.CREATE.KV_EVENT_REPORTS.>",
                   "$JS.API.CONSUMER.DELETE.KV_EVENT_REPORTS.*",
+                  "$JS.API.STREAM.INFO.KV_SCHEDULED_RUN_STEPS",
+                  "$JS.API.DIRECT.GET.KV_SCHEDULED_RUN_STEPS.>",
+                  "$JS.API.STREAM.INFO.KV_EVENT_RUN_STEPS",
+                  "$JS.API.DIRECT.GET.KV_EVENT_RUN_STEPS.>",
+                  "$JS.API.STREAM.INFO.KV_user-memory",
+                  "$JS.API.DIRECT.GET.KV_user-memory.>",
                   "$JS.API.STREAM.INFO.DIRECTORY",
                   "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
                   "$JS.ACK.TASKS.>",
@@ -4470,6 +4497,12 @@ stringData:
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
                   "$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
                   "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+                  "$JS.API.STREAM.CREATE.KV_SCHEDULED_RUN_STEPS",
+                  "$JS.API.STREAM.INFO.KV_SCHEDULED_RUN_STEPS",
+                  "$JS.API.STREAM.CREATE.KV_EVENT_RUN_STEPS",
+                  "$JS.API.STREAM.INFO.KV_EVENT_RUN_STEPS",
+                  "$JS.API.STREAM.CREATE.KV_user-memory",
+                  "$JS.API.STREAM.INFO.KV_user-memory",
                   "_INBOX.seed.>"
                 ]
               }

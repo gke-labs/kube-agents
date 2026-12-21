@@ -36,8 +36,15 @@ var fleetAuditReferenceEdits = map[string][]tseSkillEdit{
 		{"collector stream ([finish.md](finish.md#step-3--finish))", "collector stream (one that takes a collector manifest)", 1},
 		{"(see [The clean run](clean-run.md#the-clean-run))", "(the platform skill's clean-run reference)", 1},
 		{"see the answers list under [Remediation pull requests](remediation.md#remediation-pull-requests).", "see the platform skill's remediation reference.", 1},
+		// The profile parent writes no part of the document but each finding's
+		// recommendation and remediation, through fill (#9572).
+		{"which says when to open this file.\n", "which says when to open this file.\n\n" + fleetAuditAssembledNote + "\n", 1},
 	},
 }
+
+// fleetAuditAssembledNote is the line the persona's copy of the findings
+// document reference adds: on the profile route, assemble writes the document.
+const fleetAuditAssembledNote = "`audit_report.py assemble` writes the document's scope, findings and `checks_run` from the children's records; you write only each finding's `recommendation` and `remediation`, through `fill`. The rules below say what those fields hold and what the scripts refuse, for when a refusal names one."
 
 // The persona loads and renders for core-agent, with its
 // one skill, no MCP server, and one optional parameter, dry_run, a name the
@@ -184,7 +191,78 @@ func TestTheFleetAuditPersonaDelegatesBeforeItReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(skill), "once every child's result is in: delegating needs nothing in it, so don't open it before you delegate.") {
+	if !strings.Contains(string(skill), "You don't need it before you delegate, so don't open it before then.") {
 		t.Errorf("the skill doesn't say its findings reference is for after the children's results")
+	}
+}
+
+// The parent builds its document on the record route (#9572): `assemble` from the children's
+// saved results, each bound to the cluster it delegated (or from a collector manifest), `fill`
+// once per finding, and `finish --assembled`, on one absolute findings path. A parent that
+// typed the document, or a block of its findings, into one tool call was cut short by the
+// model's output limit and stored nothing (#9466); a relative `findings.json` could name a
+// different file from one call to the next.
+func TestTheFleetAuditPersonaBuildsItsDocumentByAssembleAndFill(t *testing.T) {
+	skill, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "skills", "fleet-audit", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	instructions, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "instructions.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{
+		"/tmp/findings-<audit id>.json",
+		"pass that same path to all three steps",
+		"--record-file <project>/<location>/<cluster>=<saved path>",
+		"`Saved verbatim to <path>`",
+		"with nothing after the `=`",
+		"assemble --audit <audit id> --out <path> --manifest-file <manifest path>",
+		"never run `assemble` again to get round a refusal",
+		"`--listing-unavailable <project id>` for each project the delegate tool names among the \"Projects in scope whose clusters are listed elsewhere\"",
+		"fill --audit <audit id> --findings-file <path> --finding <id>",
+		"one call per finding",
+		"finish --audit <audit id> --findings-file <path> --assembled --store-only",
+		"never pass a child's text, or a block of findings, through a tool call yourself",
+	} {
+		if !strings.Contains(string(skill), part) {
+			t.Errorf("the skill doesn't say %q", part)
+		}
+	}
+	for _, stale := range []string{"findings.json", "12,000 characters", "Write `findings.json`"} {
+		if strings.Contains(string(skill), stale) || strings.Contains(string(instructions), stale) {
+			t.Errorf("the persona still says %q", stale)
+		}
+	}
+	for _, part := range []string{"`assemble` once, `fill` once per finding it lists, then `finish --assembled`", "give its cluster to `assemble` all the same", "End the run only after `finish` succeeds (exit status 0)", "end with a reply that says the run stored no report and why"} {
+		if !strings.Contains(string(instructions), part) {
+			t.Errorf("the instructions don't say %q", part)
+		}
+	}
+}
+
+// A request that gives no cluster task's text (a direct submission, onboarding's
+// first inventory) still gets records: the persona has the parent end each
+// cluster task's text with the item route's record steps, and adds nothing when
+// the request gives that text (the canaries; the operator's
+// TestEveryFleetAuditCanaryGivesEachClusterTasksText), so a child never gets
+// two routes.
+func TestTheFleetAuditPersonaGivesChildrenTheRecordStepsOnlyWhenTheRequestDoesNot(t *testing.T) {
+	instructions, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "instructions.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{
+		"If your task's request says what each cluster task's text is, send exactly that and add nothing.",
+		"Otherwise end each cluster task's text with its record steps",
+		"`python3 /opt/kube-agents/scripts/fleet-audit/audit_report.py record --audit <audit id> --file /tmp/fleet-audit-record.json`",
+		"first `--scope`",
+		"then `--finding` once per problem",
+		"`--seal` as its only other flag",
+		"start your reply with the one line it prints",
+	} {
+		if !strings.Contains(string(instructions), part) {
+			t.Errorf("the instructions don't say %q", part)
+		}
 	}
 }

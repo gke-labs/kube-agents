@@ -1,8 +1,8 @@
 """Relay a local TCP port to a pod-loopback listener through `kubectl exec`.
 
 This module is the canonical home for that mechanism and for why it is needed;
-`scripts/hermes-dashboard-tunnel.py` and the `port_forward_agent` fixture in
-`tests/e2e/conftest.py` both use it rather than restating it.
+`scripts/hermes-dashboard-tunnel.py` uses it rather than restating it. (The
+e2e suite's agent check used it too until it moved to the MCP server, #10236.)
 
 `kubectl port-forward` is the obvious way to reach a listener bound to
 127.0.0.1 inside a pod, and on an ordinary node pool it works: the kubelet sets
