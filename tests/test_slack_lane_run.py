@@ -41,22 +41,22 @@ esac
 # FAKE_UV_DEFAULT_ROOT set it also stands in for devops-bench's output: a run_fake/ folder with
 # the case's record under the --results-root it was given (under FAKE_UV_DEFAULT_ROOT, which
 # stands in for bench/results, without one), the results line that names it, then the exit
-# FAKE_UV_EXIT, where 1 is a failed record. FAKE_UV_NO_RECORD writes neither, as devops-bench
-# does on a configuration error.
+# FAKE_UV_EXIT, where 1 is a task that raised: a failed record that holds the error.
+# FAKE_UV_NO_RECORD writes neither, as devops-bench does on a configuration error.
 _FAKE_UV = """#!/usr/bin/env bash
 printf '{"task": "%s", "then": "%s"}\\n' "$3" "${BENCH_SLACK_THEN}" >>"${FAKE_UV_LOG}"
 printf '%s\\n' "$*" >>"${FAKE_UV_LOG}.argv"
 [ "${BENCH_SLACK_USER_TOKEN}" = "${FAKE_USER_TOKEN:-fake-value}" ] && echo got >>"${FAKE_UV_LOG}.token"
 [ -n "${FAKE_UV_DEFAULT_ROOT:-}" ] || exit 0
-case_id="${3#./tasks/}" root="${FAKE_UV_DEFAULT_ROOT}" failed=0 status=success
+case_id="${3#./tasks/}" root="${FAKE_UV_DEFAULT_ROOT}" failed=0 status=success error=null errors=[]
 while [ $# -gt 0 ]; do
   if [ "$1" = --results-root ] && [ $# -gt 1 ]; then root="$2"; fi
   shift
 done
-if [ "${FAKE_UV_EXIT:-0}" != 0 ]; then failed=1 status=failed; fi
+if [ "${FAKE_UV_EXIT:-0}" != 0 ]; then failed=1 status=failed error='"the task raised"' errors='["the task raised"]'; fi
 if [ -z "${FAKE_UV_NO_RECORD:-}" ]; then
   mkdir -p "${root}/run_fake"
-  printf '[{"folder": "%s", "status": "%s", "error": null, "errors": [], "verification_status": "evaluated", "verification_report": [{"name": "ok", "success": true}]}]' "${case_id}" "${status}" >"${root}/run_fake/results.json"
+  printf '[{"folder": "%s", "status": "%s", "error": %s, "errors": %s, "verification_status": "evaluated", "verification_report": [{"name": "ok", "success": true}]}]' "${case_id}" "${status}" "${error}" "${errors}" >"${root}/run_fake/results.json"
   echo "ran 1 task(s), ${failed} failed; results: ${root}/run_fake/results.json"
 fi
 exit "${FAKE_UV_EXIT:-0}"
@@ -73,7 +73,8 @@ def _run_lane(empty_secrets=False, record=False, env=None, seed=(), relative=Fal
     record=True has the fake uv stand in for devops-bench's run folder, env adds variables, seed
     lists (path under artifacts/, text) files written before the run, and relative=True names the
     artifacts folder relative to the directory the lane starts in. files maps each file the run left
-    beside the fakes, as a path relative to them, to its text.
+    in the temporary directory, outside the fakes' bin/, by its path relative to that directory, to
+    its text.
     """
     tmp = tempfile.TemporaryDirectory()
     root = pathlib.Path(tmp.name)
@@ -235,32 +236,34 @@ class SlackLaneRunTest(unittest.TestCase):
         self.assertIsNone(row["error"])
         self.assertEqual(row["timing"], {"slack_post_to_answer_s": 12.5})
 
-    def test_grade_run_reads_a_results_path_that_holds_a_space(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run_dir = pathlib.Path(tmp) / "slack runs" / "run_1"
-            run_dir.mkdir(parents=True)
-            results_file = run_dir / "results.json"
-            results_file.write_text(
-                json.dumps(
-                    [
-                        {
-                            "folder": "case-a",
-                            "status": "success",
-                            "error": None,
-                            "errors": [],
-                            "verification_status": "evaluated",
-                            "verification_report": [{"name": "ok", "success": True}],
-                        }
-                    ]
-                ),
-                encoding="utf-8",
-            )
-            log_file = pathlib.Path(tmp) / "run.log"
-            log_file.write_text(f"ran 1 task(s), 0 failed; results: {results_file}\n", encoding="utf-8")
+    def test_grade_run_reads_the_whole_results_path(self):
+        # The path starts with the caller's artifacts folder, whose name the lane does not choose.
+        for folder in ("slack runs", "results.json-archive"):
+            with self.subTest(folder=folder), tempfile.TemporaryDirectory() as tmp:
+                run_dir = pathlib.Path(tmp) / folder / "run_1"
+                run_dir.mkdir(parents=True)
+                results_file = run_dir / "results.json"
+                results_file.write_text(
+                    json.dumps(
+                        [
+                            {
+                                "folder": "case-a",
+                                "status": "success",
+                                "error": None,
+                                "errors": [],
+                                "verification_status": "evaluated",
+                                "verification_report": [{"name": "ok", "success": True}],
+                            }
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                log_file = pathlib.Path(tmp) / "run.log"
+                log_file.write_text(f"ran 1 task(s), 0 failed; results: {results_file}\n", encoding="utf-8")
 
-            row = grade.grade_run("case-a", 0, log_file)
+                row = grade.grade_run("case-a", 0, log_file)
 
-        self.assertTrue(row["passed"], row)
+                self.assertTrue(row["passed"], row)
 
     def test_grade_run_fails_on_failed_check_or_infra_error_even_with_exit_zero(self):
         cases = [

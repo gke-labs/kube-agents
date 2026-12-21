@@ -20,11 +20,11 @@
 # post's time, the first ack's quantiles: what the gateway's metrics gained
 # between a scrape before the cases and one after) in slack-overhead.json
 # (hack/slack-lane/overhead.py). Each case's folder also holds results/run_*/,
-# the run folder devops-bench writes once the run starts, whatever the verdict,
-# and the last line of the case's run.log names it. Its results.json holds the
-# reply the checks graded and each check's verdict, or the error when the task
-# raised (exit 1). A configuration error (exit 2) or a crash before the run
-# starts writes no run folder.
+# the run folder devops-bench makes once the run starts, whatever the verdict;
+# the "results:" line of the case's run.log names it. Its results.json holds
+# the reply the checks graded and each check's verdict, with the error in place
+# of the reply when the task raised (exit 1). A configuration error (exit 2) or
+# a crash before the run starts (exit 1) writes no run folder.
 #
 # The test user's token, the channel and the bot's member id are read from
 # Secret Manager in ${SLACK_LANE_SECRETS_PROJECT}, the project the nightly
