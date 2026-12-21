@@ -27,24 +27,24 @@ func TestAHeartbeatAfterASilenceReanchorsTheHold(t *testing.T) {
 	t.Parallel()
 	d := &Dispatcher{mint: func(taskcred.Claims) (string, error) { return "", nil }}
 	t0 := time.Unix(1_800_000_000, 0)
-	d.noteBeat(t0)
+	d.noteBeat(t0, t0)
 	if got := d.firstBeat.Load(); got != t0.UnixNano() {
 		t.Fatalf("anchor %d, want the first beat", got)
 	}
 	t1 := t0.Add(permitHoldAfterFirstBeat)
 	for at := t0.Add(lib.SessionTurnEndHeartbeatInterval); !at.After(t1); at = at.Add(lib.SessionTurnEndHeartbeatInterval) {
-		d.noteBeat(at)
+		d.noteBeat(at, at)
 	}
 	if d.firstBeat.Load() != t0.UnixNano() || d.permitHeld(true, t1) {
 		t.Fatal("beats on time moved the anchor")
 	}
-	t2 := t1.Add(lib.SessionTurnEndHeartbeatStale)
-	d.noteBeat(t2)
+	t2 := t1.Add(permitSilenceBound)
+	d.noteBeat(t2, t2)
 	if d.firstBeat.Load() != t0.UnixNano() {
 		t.Fatal("a beat at the stale bound moved the anchor")
 	}
-	t3 := t2.Add(lib.SessionTurnEndHeartbeatStale + time.Second)
-	d.noteBeat(t3)
+	t3 := t2.Add(permitSilenceBound + time.Second)
+	d.noteBeat(t3, t3)
 	if d.firstBeat.Load() != t3.UnixNano() {
 		t.Fatal("a beat after a silence did not anchor the hold again")
 	}
@@ -62,7 +62,7 @@ func TestAHeartbeatAfterASilenceReanchorsTheHold(t *testing.T) {
 // including to.
 func beatUntil(d *Dispatcher, from, to time.Time) {
 	for at := from.Add(lib.SessionTurnEndHeartbeatInterval); !at.After(to); at = at.Add(lib.SessionTurnEndHeartbeatInterval) {
-		d.noteBeat(at)
+		d.noteBeat(at, at)
 	}
 }
 
@@ -74,24 +74,24 @@ func TestAPermitTaskIsHeldWhileTheHeartbeatIsSilent(t *testing.T) {
 	t.Parallel()
 	d := &Dispatcher{mint: func(taskcred.Claims) (string, error) { return "", nil }}
 	t0 := time.Unix(1_800_000_000, 0)
-	d.noteBeat(t0)
+	d.noteBeat(t0, t0)
 	past := t0.Add(permitHoldAfterFirstBeat)
 	beatUntil(d, t0, past)
 	if d.firstBeat.Load() != t0.UnixNano() || d.permitHeld(true, past) {
 		t.Fatal("held past the hold with heartbeats on time")
 	}
 	past = time.Unix(0, d.lastBeat.Load())
-	if d.permitHeld(true, past.Add(lib.SessionTurnEndHeartbeatStale)) {
+	if d.permitHeld(true, past.Add(permitSilenceBound)) {
 		t.Fatal("held at the stale bound")
 	}
-	if !d.permitHeld(true, past.Add(lib.SessionTurnEndHeartbeatStale+time.Second)) {
+	if !d.permitHeld(true, past.Add(permitSilenceBound+time.Second)) {
 		t.Fatal("not held during a silence past the stale bound")
 	}
 	if d.permitHeld(false, past.Add(time.Hour)) {
 		t.Fatal("a task with no permit was held during a silence")
 	}
 	back := past.Add(lib.SessionTurnEndHeartbeatStale + time.Minute)
-	d.noteBeat(back)
+	d.noteBeat(back, back)
 	if !d.permitHeld(true, back.Add(time.Second)) {
 		t.Fatal("after the silence the hold does not run from the new anchor")
 	}
@@ -248,7 +248,7 @@ func TestAPermitTaskIsHeldAsAHeartbeatEndsASilence(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			<-start
-			d.noteBeat(back)
+			d.noteBeat(back, back)
 			close(done)
 		}()
 		close(start)

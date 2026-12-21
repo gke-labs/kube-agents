@@ -173,9 +173,14 @@ func (d *Dispatcher) taskEndHeartbeatLoop(ctx context.Context) {
 		if !d.retryTaskEnds() {
 			err = errTaskEndsPending
 		} else {
-			err = d.sendTaskEndHeartbeat(source, d.taskEndTerm, d.now())
+			// The send time, taken before the publish, is what the silence
+			// is measured from (noteBeat): the revocation process measures
+			// from each heartbeat's arrival, which a slow confirm can put
+			// before this side's confirmed time.
+			sent := d.now()
+			err = d.sendTaskEndHeartbeat(source, d.taskEndTerm, sent)
 			if err == nil {
-				d.noteBeat(d.now())
+				d.noteBeat(sent, d.now())
 			}
 		}
 		switch {
@@ -209,12 +214,13 @@ const waitPermitHold = "permit-hold"
 // the server confirms it, and a few seconds of the broker's clock running
 // ahead of this one. A larger offset is refused by the broker, not passed,
 // and shows as task credentials refused after the hold.
+// It also takes the silence the dispatcher reads as a gap below the
+// revocation process's (permitSilenceBound), for the delivery delays.
 const permitHoldMargin = 5 * time.Second
 
 // permitHoldAfterFirstBeat is how long after the hold's anchor (this term's
 // first confirmed heartbeat, or the first after a silence longer than
-// lib.SessionTurnEndHeartbeatStale) a permit-carrying credential may be
-// minted.
+// permitSilenceBound) a permit-carrying credential may be minted.
 const permitHoldAfterFirstBeat = taskcred.Skew + permitHoldMargin
 
 // permitHoldWarnAfter is how long permit tasks may wait with no confirmed
@@ -225,16 +231,28 @@ const (
 	permitHoldWarnEvery = time.Minute
 )
 
-// noteBeat records a heartbeat the server confirmed at now. The first one,
-// and the first after a silence longer than lib.SessionTurnEndHeartbeatStale
-// (the revocation process takes either as a gap and moves its mark), anchors
-// the hold again.
-func (d *Dispatcher) noteBeat(now time.Time) {
+// permitSilenceBound is the heartbeat silence, between send times, past
+// which the dispatcher takes the revocation process to have gapped: its
+// lib.SessionTurnEndHeartbeatStale less permitHoldMargin. The revocation
+// process measures the silence between arrivals, and each arrival lags its
+// send by a delivery delay that varies; measured between sends, against the
+// bound less the margin, the silence here is a gap whenever it is one there
+// while the delays of two heartbeats differ by less than the margin.
+const permitSilenceBound = lib.SessionTurnEndHeartbeatStale - permitHoldMargin
+
+// noteBeat records a heartbeat sent at sent (before its publish) and
+// confirmed by the server at confirmed. The first one, and the first after a
+// silence between sends longer than permitSilenceBound (the revocation
+// process takes either as a gap and moves its mark), anchors the hold again,
+// at the confirmed time: the mark is at the heartbeat's arrival, which is no
+// earlier than its send, and permitHoldMargin covers its delivery after the
+// confirm.
+func (d *Dispatcher) noteBeat(sent, confirmed time.Time) {
 	d.beatMu.Lock()
 	defer d.beatMu.Unlock()
-	last := d.lastBeat.Swap(now.UnixNano())
-	if last == 0 || now.Sub(time.Unix(0, last)) > lib.SessionTurnEndHeartbeatStale {
-		d.firstBeat.Store(now.UnixNano())
+	last := d.lastBeat.Swap(sent.UnixNano())
+	if last == 0 || sent.Sub(time.Unix(0, last)) > permitSilenceBound {
+		d.firstBeat.Store(confirmed.UnixNano())
 	}
 }
 
@@ -243,9 +261,9 @@ func (d *Dispatcher) noteBeat(now time.Time) {
 // heartbeat silence, until permitHoldAfterFirstBeat past the anchor
 // (noteBeat), so the credential's iat clears the revocation process's mark.
 // It also waits while the silence lasts: once the last confirmed heartbeat
-// is older than lib.SessionTurnEndHeartbeatStale, the revocation process
-// takes the silence as a gap and will refuse a credential minted in it for
-// its life, so nothing is minted until a heartbeat anchors the hold again.
+// was sent longer than permitSilenceBound ago, the revocation process may
+// take the silence as a gap and refuse a credential minted in it for its
+// life, so nothing is minted until a heartbeat anchors the hold again.
 // Without a signing key nothing is minted and nothing waits; a task with no
 // permit never waits.
 func (d *Dispatcher) permitHeld(permit bool, now time.Time) bool {
@@ -258,7 +276,7 @@ func (d *Dispatcher) permitHeld(permit bool, now time.Time) bool {
 	if first == 0 {
 		return true
 	}
-	if now.Sub(time.Unix(0, last)) > lib.SessionTurnEndHeartbeatStale {
+	if now.Sub(time.Unix(0, last)) > permitSilenceBound {
 		return true
 	}
 	hold := d.permitHold

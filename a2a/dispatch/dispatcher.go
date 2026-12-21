@@ -378,14 +378,15 @@ type Dispatcher struct {
 	publishTaskEndHeartbeat func(source string, term uint64, now time.Time) error
 	taskEndHeartbeatEvery   time.Duration
 	taskEndTerm             uint64
-	// firstBeat is when this term's first heartbeat reached the server
+	// firstBeat is when this term's first heartbeat reached the server, or
+	// the first after a silence (noteBeat)
 	// (Unix nanoseconds, 0 before), and permitHold how long after it a
 	// permit-carrying task waits (permitHeld; zero is
 	// permitHoldAfterFirstBeat; tests shorten it).
 	firstBeat  atomic.Int64
 	permitHold time.Duration
-	// lastBeat is when the latest heartbeat reached the server (Unix
-	// nanoseconds), for noteBeat's silence. permitHeldTasks are the permit
+	// lastBeat is when the latest confirmed heartbeat was sent, taken
+	// before its publish (Unix nanoseconds), for noteBeat's silence. permitHeldTasks are the permit
 	// tasks held lately, by task id, and permitHeldWarned when they were
 	// last logged at Warn (notePermitHeld); guarded by mu.
 	lastBeat atomic.Int64
