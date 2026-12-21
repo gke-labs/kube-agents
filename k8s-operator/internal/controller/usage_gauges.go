@@ -296,8 +296,8 @@ func usageExportFieldSet(extra []string) map[string]bool {
 // to the exported fields it covers: the cluster gauges share one record, the
 // six proposal readings another, the two people readings a third, the nine
 // origin readings a fourth, the four stockout proposal readings a fifth, the
-// three inference totals a sixth, and every other record is named for its
-// field.
+// three inference totals a sixth, the five fleet-shape readings a seventh,
+// and every other record is named for its field.
 func usageExportFieldsOfRecord(record string) []string {
 	switch record {
 	case usageNewerFieldInference:

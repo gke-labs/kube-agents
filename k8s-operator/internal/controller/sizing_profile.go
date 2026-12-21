@@ -117,7 +117,8 @@ const (
 	// unchanged). The sidecar's memory limit doubles to 4Gi for the event
 	// watcher's informers; its requests, CPU limit and ephemeral-storage
 	// limit keep the small row's figures, and the shell keeps the small row
-	// entirely.
+	// entirely. On GKE Autopilot the sidecar and the shell take the
+	// requests of the Autopilot constants above.
 	credentialProxyMediumCPURequest            = "1"
 	credentialProxyMediumMemoryRequest         = "4Gi"
 	credentialProxyMediumAutopilotCPURequest   = "2"
@@ -1356,6 +1357,20 @@ func (r *PlatformAgentReconciler) sizingAutopilot(ctx context.Context, agent *ag
 	return autopilot
 }
 
+// sizingAutopilotForTier is the cluster type resolveSizingTier decides the
+// tier and the same-tier upgrade hold at, or the error of the read. The pass
+// renders the gateway and the shell later and reads the type again there. A
+// failed read here that answered Standard would clear the hold, and a read
+// that then succeeds would render the Autopilot rows with no check, so the
+// pass ends on the error.
+func (r *PlatformAgentReconciler) sizingAutopilotForTier(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (bool, error) {
+	autopilot, _, err := r.credentialProxyAutopilot(ctx, agent)
+	if err != nil {
+		return false, fmt.Errorf("sizing could not read the cluster type: %w", err)
+	}
+	return autopilot, nil
+}
+
 // sizingTierUnsettledWorkload is "" when the three sized workloads have
 // settled at tier, or names the first that has not (its kind and name, for the
 // log line the hold writes): settled means each carries tier's render, its
@@ -2348,7 +2363,14 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 				nextSizing.Trigger = sizingTriggerClusterCount
 			}
 			r.sizingNextRequeue.Delete(client.ObjectKeyFromObject(agent))
-			if tier > sizingTierSmall && r.sizingAutopilot(ctx, agent) {
+			rollbackAutopilot := false
+			if tier > sizingTierSmall {
+				var typeErr error
+				if rollbackAutopilot, typeErr = r.sizingAutopilotForTier(ctx, agent); typeErr != nil {
+					return typeErr
+				}
+			}
+			if rollbackAutopilot {
 				if err := r.checkSameTierAutopilotUpgrade(ctx, agent, true, r.sizingRunningLimitsClamped(ctx, agent), tier, sizingStep{}, &capped, &short, &bound); err != nil {
 					return err
 				}
@@ -2378,7 +2400,14 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 					nextSizing.Trigger = sizingTriggerUtilization
 				}
 				r.sizingNextRequeue.Delete(client.ObjectKeyFromObject(agent))
-				if tier > sizingTierSmall && r.sizingAutopilot(ctx, agent) {
+				rollbackAutopilot := false
+				if tier > sizingTierSmall {
+					var typeErr error
+					if rollbackAutopilot, typeErr = r.sizingAutopilotForTier(ctx, agent); typeErr != nil {
+						return typeErr
+					}
+				}
+				if rollbackAutopilot {
 					if err := r.checkSameTierAutopilotUpgrade(ctx, agent, true, r.sizingRunningLimitsClamped(ctx, agent), tier, sizingStep{}, &capped, &short, &bound); err != nil {
 						return err
 					}
@@ -2391,7 +2420,10 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 					count = observed
 				}
 				floor, floorKnown := observedSizingFloor(agent, running)
-				autopilot := r.sizingAutopilot(ctx, agent)
+				autopilot, typeErr := r.sizingAutopilotForTier(ctx, agent)
+				if typeErr != nil {
+					return typeErr
+				}
 				clamped := r.sizingRunningLimitsClamped(ctx, agent)
 				brokerMismatched := r.hasActiveBrokerAtOtherTier(ctx, agent, autopilot, clamped, running)
 				var sample SizingUtilizationSample
@@ -2725,7 +2757,11 @@ func sizingSameTierAutopilotUpgradeStep(agent *agentv1alpha1.PlatformAgent, clam
 		if live == nil {
 			continue
 		}
-		addRenderStep(&step, live.Resources, target.resources, clamped)
+		// The gateway and the shell are admitted apart, so a reduction on
+		// one does not pay for the other's increase.
+		containerStep := sizingStep{requests: corev1.ResourceList{}, limits: corev1.ResourceList{}}
+		addRenderStep(&containerStep, live.Resources, target.resources, clamped)
+		step = sizingStepSum(step, containerStep)
 	}
 	for _, q := range step.requests {
 		if q.Sign() > 0 {

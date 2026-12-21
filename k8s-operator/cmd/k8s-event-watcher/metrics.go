@@ -144,7 +144,7 @@ type metrics struct {
 	// per-cluster series would be one more family that grows with the
 	// fleet. fleetShapeClusters{outcome} says how many clusters the totals
 	// hold (counted) and how many they leave out (failed), so a total read
-	// beside a failed count above zero is read as partial. All six are 0
+	// beside a failed count above zero is read as partial. All of them are 0
 	// until the first probe finishes, which counted=0 says.
 	fleetNodes           prometheus.Gauge
 	fleetNodePools       prometheus.Gauge

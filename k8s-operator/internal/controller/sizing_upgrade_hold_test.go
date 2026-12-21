@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -148,6 +149,62 @@ func TestSameTierAutopilotUpgradeReadsALimitRangeForItsOwnContainers(t *testing.
 	}
 	if crossed := sizingLimitRangeBoundFor(sizingSameTierAutopilotUpgradeTargets(agent, sizingTierMedium), true, ranges, nil); crossed != nil {
 		t.Errorf("the upgrade's containers cross the ceiling on %s, want none", crossed.container)
+	}
+}
+
+// The gateway and the shell are admitted apart. A gateway that runs above its
+// row (an override the administrator removed) rolls down, and that reduction
+// does not pay for the shell's increase in the upgrade's step.
+func TestSameTierUpgradeStepDoesNotNetTheGatewayAgainstTheShell(t *testing.T) {
+	t.Parallel()
+	agent := sizingAgent(sizingProfileAuto, sizingProfileMedium, ptr.To[int64](12), nil)
+	template := func(name string, cpu, memory string) corev1.PodTemplateSpec {
+		requests := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu), corev1.ResourceMemory: resource.MustParse(memory)}
+		return corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name:      name,
+			Resources: corev1.ResourceRequirements{Requests: requests, Limits: requests.DeepCopy()},
+		}}}}
+	}
+	shellRow := renderedShellSandboxResourcesAt(agent, true, sizingTierMedium).Requests
+	templates := map[string]corev1.PodTemplateSpec{
+		// Above the medium row on both names: its roll is a reduction.
+		agentAPIAuthContainerName: template(agentAPIAuthContainerName, "4", "16Gi"),
+		shellSandboxContainerName: template(shellSandboxContainerName, "200m", "512Mi"),
+	}
+	step, hasIncrease := sizingSameTierAutopilotUpgradeStep(agent, false, templates, sizingTierMedium)
+	if !hasIncrease {
+		t.Fatalf("hasIncrease = false, want true: the shell rolls up to its row")
+	}
+	want := shellRow[corev1.ResourceMemory].DeepCopy()
+	want.Sub(resource.MustParse("512Mi"))
+	if got := step.requests[corev1.ResourceMemory]; got.Cmp(want) != 0 {
+		t.Errorf("requests.memory = %s, want %s: the shell's increase alone", got.String(), want.String())
+	}
+}
+
+// The pass reads the cluster type for the hold and again for the renders. A
+// failed read in the sizing step must end the pass: an answer of Standard
+// would clear the hold, and a later read that succeeds would then render the
+// Autopilot rows with no check.
+func TestAFailedClusterTypeReadEndsTheSizingPassAndKeepsTheHold(t *testing.T) {
+	t.Parallel()
+	rig := newHeldTierStepRig(t, sizingProfileMedium, 12, "")
+	proxyName := credentialBrokerName(rig.agent)
+	rig.r.autopilotResolved = false
+	rig.r.DiscoveryClient = &mockAutopilotDiscovery{serverGroupsErr: fmt.Errorf("connection refused")}
+	rig.r.Client = interceptor.NewClient(rig.cl.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, isDeployment := obj.(*appsv1.Deployment); isDeployment && key.Name == proxyName {
+				return fmt.Errorf("the API server did not answer")
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+	})
+	if err := rig.r.resolveSizingTier(context.Background(), rig.agent); err == nil {
+		t.Errorf("resolveSizingTier = nil with the cluster type unreadable, want the error")
+	}
+	if !rig.r.isSizingUpgradeHeld(rig.agent) {
+		t.Errorf("isSizingUpgradeHeld = false after a failed cluster type read, want the hold kept")
 	}
 }
 
