@@ -2519,6 +2519,139 @@ func TestTheWakesAskStaysWithinItsCapAfterRunsAreBroken(t *testing.T) {
 	}
 }
 
+// TestTheWakeKeepsLongAskTrailingInstructions: prompts longer than 1 KiB
+// frequently place output-format instructions at the end; wakeAskCap must keep
+// them intact through capAsk and wakeText instead of truncating the tail.
+func TestTheWakeKeepsLongAskTrailingInstructions(t *testing.T) {
+	trailing := "Answer with one line starting VERDICT: READY or VERDICT: BLOCKED."
+	ask := strings.Repeat("Check upgrade readiness across the fleet. ", 32) + "\n" + trailing
+	if len(ask) <= 1024 || len(ask) > wakeAskCap {
+		t.Fatalf("fixture assumption broken: len(ask) = %d, want in (1024, %d]", len(ask), wakeAskCap)
+	}
+	if capped := capAsk(ask); capped != ask {
+		t.Fatalf("capAsk truncated a %d-byte ask: len=%d suffix=%q", len(ask), len(capped), capped[max(0, len(capped)-80):])
+	}
+	text := wakeText(lib.StateCompleted, "task-1", ask, nil, "cluster-a uses legacy dataplane", "", wakeSawResult, false, false)
+	got, _, ok := splitWakeAsk(text)
+	if !ok {
+		t.Fatalf("no ask block in %q", text)
+	}
+	if got != ask {
+		t.Fatalf("wakeText altered a %d-byte ask: got len=%d suffix=%q", len(ask), len(got), got[max(0, len(got)-80):])
+	}
+	if !strings.HasSuffix(got, trailing) || strings.HasSuffix(got, wakeAskTruncatedNote) {
+		t.Fatalf("trailing format instruction was lost: suffix=%q", got[max(0, len(got)-80):])
+	}
+}
+
+// TestCapAskBoundsJSONEncodedBytes: Registry.Put serializes SessionRecord with
+// json.Marshal, where HTML-escaped and control characters grow up to 6×.
+// capAsk must bound the JSON-encoded content to wakeAskCap so a full
+// taskHistoryCap history of worst-case asks stays well under NATS's 1 MiB
+// max_payload.
+func TestCapAskBoundsJSONEncodedBytes(t *testing.T) {
+	// Verify jsonStringLen never underestimates encoding/json.Marshal on any
+	// ASCII byte or invalid UTF-8 byte, and matches it exactly on printable
+	// ASCII, standard whitespace, and valid multi-byte Unicode.
+	for b := 0; b < utf8.RuneSelf; b++ {
+		s := string([]byte{byte(b)})
+		raw, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, want := jsonStringLen(s), len(raw)-2
+		if got < want {
+			t.Fatalf("byte 0x%02x: jsonStringLen = %d < json.Marshal %d (%s)", b, got, want, raw)
+		}
+		if b != '\b' && b != '\f' && got != want {
+			t.Fatalf("byte 0x%02x: jsonStringLen = %d, json.Marshal wrote %d (%s)", b, got, want, raw)
+		}
+	}
+	for _, s := range []string{"\u0080", "\u0085", "\u00a0", "\u200b", "…", "\u2028", "\u2029", "\ufffd", "é", "計", "😀"} {
+		raw, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := jsonStringLen(s), len(raw)-2; got != want {
+			t.Fatalf("sample %q: jsonStringLen = %d, json.Marshal wrote %d (%s)", s, got, want, raw)
+		}
+	}
+	if raw, err := json.Marshal("\xff"); err != nil {
+		t.Fatal(err)
+	} else if got, want := jsonStringLen("\xff"), len(raw)-2; got < want {
+		t.Fatalf("invalid UTF-8: jsonStringLen = %d < json.Marshal %d (%s)", got, want, raw)
+	}
+
+	// Exact boundary: 666 × 6 + 4 = 4000 JSON bytes survives unchanged; +1 cuts.
+	exact := strings.Repeat("<", 666) + "abcd"
+	if got := capAsk(exact); got != exact {
+		t.Fatalf("exact %d JSON-byte ask was truncated: len=%d", wakeAskCap, len(got))
+	}
+	over := capAsk(exact + "e")
+	if !strings.HasSuffix(over, wakeAskTruncatedNote) {
+		t.Fatalf("ask one byte past JSON cap was not marked truncated")
+	}
+	rawOver, err := json.Marshal(over)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(rawOver) - 2; n > wakeAskCap {
+		t.Fatalf("over-cap ask marshaled to %d JSON bytes, over wakeAskCap %d", n, wakeAskCap)
+	}
+
+	// Worst-case 6× inputs (<>&\x00, U+2028/U+2029, and invalid UTF-8) stay
+	// strictly within wakeAskCap after json.Marshal.
+	for name, worst := range map[string]string{
+		"html-and-nul": strings.Repeat("<>&\x00", wakeAskCap),
+		"line-seps":    strings.Repeat("\u2028\u2029", wakeAskCap),
+		"invalid-utf8": strings.Repeat("\xff", wakeAskCap),
+	} {
+		capped := capAsk(worst)
+		raw, err := json.Marshal(capped)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := len(raw) - 2; n > wakeAskCap {
+			t.Errorf("%s: marshaled content is %d JSON bytes, over wakeAskCap %d", name, n, wakeAskCap)
+		}
+		if !strings.HasSuffix(capped, wakeAskTruncatedNote) {
+			t.Errorf("%s: capped ask lacks truncation marker", name)
+		}
+		if name != "invalid-utf8" && !utf8.ValidString(capped) {
+			t.Errorf("%s: capped ask is not valid UTF-8", name)
+		}
+	}
+
+	// A full taskHistoryCap (50) history of worst-case capped asks marshals
+	// well under NATS's 1 MiB max_payload.
+	worstAsk := capAsk(strings.Repeat("<>&\x00", wakeAskCap))
+	now := time.Now().UTC()
+	someone := &TaskRequester{Backend: "slack", Subject: "person-hash-0123456789abcdef"}
+	rec := SessionRecord{
+		Key:       "slack:T1/C1/1700000000.000100",
+		ContextID: "ctx-0123456789abcdef",
+		Addressee: "chat-otter-01234567",
+		Tasks:     make([]TaskRef, 0, taskHistoryCap),
+	}
+	for i := range taskHistoryCap {
+		rec.Tasks = append(rec.Tasks, TaskRef{
+			ID:         fmt.Sprintf("task-%016d", i),
+			RootTaskID: fmt.Sprintf("task-%016d", i),
+			Addressee:  "chat-otter-01234567",
+			StartedAt:  now,
+			Requester:  someone,
+			Request:    worstAsk,
+		})
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) >= 300*1024 {
+		t.Fatalf("%d worst-case TaskRefs marshaled to %d bytes, want < 300 KiB (well under 1 MiB max_payload)", taskHistoryCap, len(data))
+	}
+}
+
 // TestAConsoleWakeCarriesTheResultAfterRenderStateIsLost: the console never
 // posts a deliverable, but a child's result also feeds its wake. With the
 // child's result relayed before a restart and its terminal after it, the

@@ -709,9 +709,10 @@ order, the first being the delegated request's, then the result, each follow-up'
 `(follow-up N answer)`; one that answered turns and then failed or was rejected wakes with those
 answers, then its reason under `(then it failed)` (or `was rejected`). Over the cap the earlier
 answers are cut first, so the newest answer or the reason arrives whole unless it alone is over
-the cap. The request is stored on the turn's history entry capped at 1 KiB
+the cap. The request is stored on the turn's history entry capped at 4000 JSON-encoded bytes
 (each of up to fifty entries carries one, and 16 KiB each would put a full record near the KV's
-message ceiling). It is user content at rest under the same posture as the active task's ask copy,
+1 MiB message ceiling; bounding JSON-encoded length keeps fifty entries around 200 KB even with
+JSON escaping while preserving long asks and their trailing instructions). It is user content at rest under the same posture as the active task's ask copy,
 cleared with the requester copy at `A2A_ASK_TTL`. An entry with none, written before the field,
 wakes with the outcome header alone. A heal that finds the child's terminal already on the stream, undelivered by
 the relay, wakes the session exactly as the relay would have, with the same guards, cap and fence; a
@@ -1267,7 +1268,8 @@ a new delegation in its conversation (above) until its own terminal, or a heal, 
 gateway replays the context's tasks from JetStream - `tasks/get`, which folds each
 task's `…events` and `…supervisor` together - into a transcript primer, and hands it to
 the new pod as its first input. The primer carries both sides of each earlier turn: what
-the user asked (the copy session-state keeps until `AskTTL`) and each result, labelled by
+the user asked (the copy session-state keeps until `AskTTL`, capped at 1 KiB per turn in the
+primer) and each result, labelled by
 who answered, and how a turn that didn't finish ended (failed, stopped or rejected, with the
 executor's reason), each fenced so a user's text can't pass for an earlier answer. A turn past
 `A2A_ASK_TTL` is left out. When the turns don't all fit 8 KiB, it keeps the opening turn and the
@@ -3364,8 +3366,8 @@ their question and the answer are kept, read from the bucket's max age, or, when
 holds no ask (past `AskTTL`, a reaped session), how long the answer is kept: "This answer is kept on
 your install for 30 days so an operator can turn it into a test."); a write that fails opens
 nothing. The gateway takes the ask from the session record: the human message that started the
-rated chain (`TaskRef.Request` on the root entry, as written and held to its 1 KiB cap, until
-`AskTTL` clears it), so a later message in the thread, or another person's, is never taken for
+rated chain (`TaskRef.Request` on the root entry, as written and held to its 4000-byte JSON-encoded
+cap, until `AskTTL` clears it), so a later message in the thread, or another person's, is never taken for
 it, and the adapter reads nothing of the thread; a draft whose ask was no longer on record says so
 in its `prompt` rather than shipping an empty one. The answer is the rated message's text, which for a text answer longer than one chunk is
 its last chunk. Send writes the note into the kept 👎 and posts "Thanks. I kept this answer for
