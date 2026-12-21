@@ -825,7 +825,18 @@ fewer, the gateway's cap, the session quota and the provision Job's check follow
 with no room for one session sends plain conversations to `platform`. On an existing install, until
 the width has been read once, the provision Job waits. The operator's `A2A_SESSION_CLUSTER_VIEW`
 doesn't change the route: with the session pods' cluster view on, plain turns still go to session
-pods (#6538, 2026-11-20). On `platform` none of this runs. The Delegate flow covers one task; the
+pods (#6538, 2026-11-20). On `platform` none of this runs. On the session route the `cluster`
+AgentProfile is where a session's `delegate` tool sends a task for one cluster, so a fleet fan-out
+sends it one child per cluster. A session doesn't carry the list of clusters it may name yet, so
+today it delegates to `cluster` only when the person asks for that agent. The profile keeps its own
+default, off in the chart (`profiles.cluster.enabled`): the route neither turns it on nor refuses to
+become the default without it, because the profile's warm pool costs pods that an install sending
+fleet questions to `platform` doesn't need (#10227, 2026-12-19). The operator reports the gap
+instead: on the session route the PlatformAgent's `ClusterProfileAvailable` condition is `False`
+while no `cluster` profile has a published card. With no profile (`NoClusterProfile`, with a Warning
+event) its message names the refusal a session meets and the fix; with a profile that isn't ready
+(`ClusterProfileNotReady`) it points to that profile's `CardPublished` condition. The Delegate flow
+covers one task; the
 per-conversation opt-in is `/session`: deterministic, resolved before status, stop and steer,
 naming a route rather than a handle. A bare `/session` marks the conversation session-routed
 and the next message opens the pod; `/session <text>` marks it and runs the text as the first
