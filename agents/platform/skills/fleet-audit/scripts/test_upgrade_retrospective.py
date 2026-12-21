@@ -6068,6 +6068,25 @@ class ManifestTest(unittest.TestCase):
         return {"audit": ur.AUDIT_ID, "scope": {"clusters": clusters, "skipped": skipped}, "findings": findings}
 
 
+    def test_assemble_takes_the_collectors_manifest_as_draft_does(self):
+        # The persona's one-step route for this audit: `assemble --manifest-file`
+        # on what the collector wrote gives draft's document and passes
+        # `finish --assembled`'s check.
+        result, _ = self.collect()
+        path = Path(result["manifest_path"])
+        manifest = json.loads(path.read_text())
+        self.assertTrue(any(e.get("candidates") for e in manifest["clusters"]), "no candidate to carry")
+        out = self.home / "findings.json"
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            rc = self.audit_report.main(["assemble", "--audit", ur.AUDIT_ID, "--manifest-file", str(path), "--out", str(out)])
+        self.assertEqual(rc, 0, err.getvalue())
+        document = json.loads(out.read_text())
+        drafted = self.audit_report.draft_findings(manifest, ur.AUDIT_ID)
+        self.assertEqual({k: v for k, v in document.items() if k in drafted}, drafted)
+        self.assertTrue(document["findings"])
+        self.audit_report.check_assembled(str(out))
+
     def test_manifest_is_the_finish_contract(self):
         result, _ = self.collect()
         path = Path(result["manifest_path"])
