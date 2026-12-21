@@ -4185,6 +4185,19 @@ COPY --chown=root:root --chmod=0755 \
      deploy/shared/terminal_env_pin.py \
      /opt/defaults/scripts/
 
+# The command policy above knows each global flag of the kubectl proxy-tools
+# installs. The broker reads every kubectl command line with the tables of
+# command_policy.py: a global flag in none of them is one it cannot read, and
+# one that changes where the request goes (`--proxy-url`, new in kubectl 1.37)
+# would not be refused. deploy/sandbox/check_kubectl_global_flags.py runs
+# `kubectl options` on the installed binary and fails the build, with the names
+# of the flags, for one no table has, so a kubectl version change that brings a
+# flag stops here. -B, so the check writes no bytecode into
+# /opt/defaults/scripts; the script is mounted for the RUN and is in no layer,
+# which the RUN leaves empty.
+RUN --mount=type=bind,source=deploy/sandbox/check_kubectl_global_flags.py,target=/tmp/check_kubectl_global_flags.py \
+    python3 -I -B /tmp/check_kubectl_global_flags.py /usr/local/bin/kubectl /opt/defaults/scripts/command_policy.py
+
 # No lockfile ships, and no test of this repository or test/`requirements*.txt`
 # of gsutil, as in the agent image (the comment above hermes-cleaned says why).
 # .dockerignore keeps this repository's tests out of the COPY above, and

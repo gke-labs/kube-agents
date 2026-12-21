@@ -424,6 +424,8 @@ row of gcloud reads the package index of the apt source that the image build ins
 `google-cloud-cli` from. That index has no publish time, so the cooldown does not apply to this
 row, and its line holds no number, because the first number moves with each release. kubectl
 has a copy in each Dockerfile that installs it, and a version change measures its cost table again.
+The image builds fail for a kubectl with a global flag that the tables of `command_policy.py` do not
+have (`deploy/sandbox/check_kubectl_global_flags.py`); add the flag to the table that fits it.
 The report reads the copy in `deploy/sandbox/Dockerfile` only. A Node bump moves `NODE_VERSION` and
 the two `NODE_SHA256_*` lines below it, with the digests from the `SHASUMS256.txt` of the release.
 A uv bump moves `UV_VERSION` and the two `UV_SHA256_*` lines below it; an npm bump moves

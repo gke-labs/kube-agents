@@ -1333,6 +1333,15 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/cloud_billing_pricing.py \
      agents/platform/scripts/billing_export_queries.py \
      /opt/defaults/scripts/
+# The command policy above knows each global flag of the kubectl this image
+# installs: check_kubectl_global_flags.py runs `kubectl options` and fails the
+# build, with the names of the flags, for one that no table of command_policy.py
+# has. The same check runs in the credential-proxy image, where the broker reads
+# every kubectl command line with those tables, and in the worker image; the
+# three pin one kubectl. -B, so the check writes no bytecode into
+# /opt/defaults/scripts. The script is mounted for the RUN and is in no layer.
+RUN --mount=type=bind,source=deploy/sandbox/check_kubectl_global_flags.py,target=/tmp/check_kubectl_global_flags.py \
+    python3 -I -B /tmp/check_kubectl_global_flags.py /usr/local/libexec/kubectl /opt/defaults/scripts/command_policy.py
 # automation_rules.py reads the kinds of fix from the fix-recipe registry, a
 # package with one directory per kind, so it is its own COPY: a directory in the
 # list above would land flattened into /opt/defaults/scripts.
