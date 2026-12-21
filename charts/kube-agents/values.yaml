@@ -3102,8 +3102,13 @@ profiles:
     lifecycle:
       activeDeadlineSeconds: 600
       ttlSecondsAfterFinished: 600
-    # Tasks for different clusters run side by side.
-    concurrency: 4
+    # Tasks for different clusters run side by side, up to 10 at once (a
+    # round of a helper's children). The install's ceiling binds first: a
+    # helper's children count against it, so a default install runs at most 3
+    # at a time (platformAgent.harness.tuning.profiles.ceiling and
+    # childReserve set that). Lower this to cap the helpers-cluster pods a
+    # sweep starts.
+    concurrency: 10
     resources:
       requests:
         cpu: 100m
