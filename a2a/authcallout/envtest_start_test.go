@@ -1,6 +1,7 @@
 package authcallout
 
 import (
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -17,10 +18,10 @@ import (
 // envtest picks the etcd client port and the API server port by binding port 0,
 // closing the listener, and handing the number to the child process. Its port
 // cache keeps two envtest users off the same number; it does not keep anyone
-// else off it. Every test in this package that starts a control plane also
-// starts a NATS server and an HTTP server on port 0, in parallel with the
-// others, and `go test ./...` runs other packages' listeners beside them, so a
-// number can be taken between the close and the child's bind. etcd then exits
+// else off it. The tests in this package that start a control plane run in
+// parallel with each other, some of them beside a NATS server and an HTTP
+// server on port 0, and `go test ./...` runs other packages' listeners beside
+// them, so a number can be taken between the close and the child's bind. etcd then exits
 // with "bind: address already in use".
 //
 // envtest retries that five times, but keeps the URL it chose on the first try,
@@ -46,7 +47,32 @@ const (
 	loopbackAnyPort = "127.0.0.1:0"
 	// etcdClientScheme is the scheme envtest gives the etcd client URL.
 	etcdClientScheme = "http"
+	// attachOutputEnv is envtest's switch for copying the control plane's
+	// output to the test's own, and attachOutputOn the value that turns it on.
+	attachOutputEnv = "KUBEBUILDER_ATTACH_CONTROL_PLANE_OUTPUT"
+	attachOutputOn  = "true"
 )
+
+// keepEtcdStderr points etcd's stderr at buf. envtest attaches the test's own
+// stderr only when no writer is set, so with its switch on this keeps both.
+func keepEtcdStderr(etcd *envtest.Etcd, buf *lockedBuffer) {
+	if os.Getenv(attachOutputEnv) == attachOutputOn {
+		etcd.Err = io.MultiWriter(os.Stderr, buf)
+		return
+	}
+	etcd.Err = buf
+}
+
+// stopFailedEnvtest stops what a failed start left running and removes etcd's
+// data directory. envtest removes that directory only for the try that made
+// it, and a start that failed has been through more than one try, so Stop
+// alone leaves it in the temp directory. A directory the caller chose stays.
+func stopFailedEnvtest(env *envtest.Environment, callerDataDir string) {
+	_ = env.Stop()
+	if dir := env.ControlPlane.Etcd.DataDir; dir != "" && dir != callerDataDir {
+		_ = os.RemoveAll(dir)
+	}
+}
 
 // stderrTail is the last n bytes a child process wrote to stderr. The buffer
 // is pool_test.go's locked one because os/exec writes from its own goroutine,
@@ -84,16 +110,15 @@ func startEnvtestFrom(t *testing.T, newEnv func(attempt int) *envtest.Environmen
 			env.ControlPlane.Etcd = &envtest.Etcd{}
 		}
 		etcdStderr := &lockedBuffer{}
-		env.ControlPlane.Etcd.Err = etcdStderr
+		keepEtcdStderr(env.ControlPlane.Etcd, etcdStderr)
+		callerDataDir := env.ControlPlane.Etcd.DataDir
 
 		cfg, err := env.Start()
 		if err == nil {
 			t.Cleanup(func() { _ = env.Stop() })
 			return cfg
 		}
-		// A failed start leaves whichever child did come up, and the data
-		// directory, behind.
-		_ = env.Stop()
+		stopFailedEnvtest(env, callerDataDir)
 		lastErr, lastStderr = err, stderrTail(etcdStderr, etcdStderrTailBytes)
 		t.Logf("starting the API server, attempt %d of %d: %v\netcd stderr, last %d bytes:\n%s",
 			attempt+1, envtestStartAttempts, err, etcdStderrTailBytes, lastStderr)
@@ -118,23 +143,28 @@ func TestLiveAnEnvtestStartSurvivesATakenEtcdPort(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = taken.Close() })
 
-	// Control: on the taken port alone, envtest fails, and with the message
-	// the pool runner logged. Without this the test below could pass because
-	// the port was never in etcd's way.
+	// Control: on the taken port alone, envtest fails, and etcd's stderr
+	// names the port. Without this the test below could pass because the
+	// port was never in etcd's way.
 	blocked := &envtest.Environment{}
 	blockedStderr := &lockedBuffer{}
 	blocked.ControlPlane.Etcd = &envtest.Etcd{
 		URL: &url.URL{Scheme: etcdClientScheme, Host: taken.Addr().String()},
-		Err: blockedStderr,
 	}
+	keepEtcdStderr(blocked.ControlPlane.Etcd, blockedStderr)
 	_, err = blocked.Start()
-	_ = blocked.Stop()
+	blockedDataDir := blocked.ControlPlane.Etcd.DataDir
+	stopFailedEnvtest(blocked, "")
+	if blockedDataDir == "" {
+		t.Error("envtest recorded no etcd data directory for the failed start")
+	} else if _, statErr := os.Stat(blockedDataDir); !os.IsNotExist(statErr) {
+		t.Errorf("etcd's data directory %s is still there after the failed start was stopped (stat: %v)", blockedDataDir, statErr)
+	}
 	if err == nil {
 		t.Fatal("envtest started etcd on a port that was already taken")
 	}
-	if !strings.Contains(err.Error(), "timeout waiting for process etcd to start successfully") {
-		t.Errorf("envtest's error on a taken port = %q, want the one the pool runner logged", err)
-	}
+	// The wording is controller-runtime's own, so it is logged, not asserted.
+	t.Logf("envtest's error on a taken port: %v", err)
 	if got := stderrTail(blockedStderr, etcdStderrTailBytes); !strings.Contains(got, "address already in use") {
 		t.Errorf("etcd's stderr does not name the taken port:\n%s", got)
 	}
