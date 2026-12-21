@@ -12,6 +12,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -468,5 +469,48 @@ func TestAPrunedOnboardingStatusAloneShortensTheRequeue(t *testing.T) {
 	r.prunedOnboardingStatus.Store(client.ObjectKeyFromObject(agent), time.Now().Add(-2*usageStatusReprobeInterval))
 	if got := r.usageStatusRequeue(agent); got != secretEnvReprobeInterval {
 		t.Errorf("usageStatusRequeue after the record expired = %s, want %s", got, secretEnvReprobeInterval)
+	}
+}
+
+// The owned AgentSchedule watch admits the onboarding canary's run-now and run-status moves, which
+// change no generation, so status.onboarding follows the run without waiting for the steady-state
+// requeue; any other schedule's status still doesn't enqueue the PlatformAgent.
+func TestTheOnboardingScheduleStatusMovesEnqueueThePlatformAgent(t *testing.T) {
+	p := onboardingScheduleStatusChanged()
+	base := func(name string) *agentv1alpha1.AgentSchedule {
+		s := &agentv1alpha1.AgentSchedule{}
+		s.Name = name
+		s.Annotations = map[string]string{agentv1alpha1.AgentScheduleRunNowAnnotation: onboardingFirstBootToken}
+		return s
+	}
+	now := metav1.Now()
+	for _, tc := range []struct {
+		name string
+		edit func(*agentv1alpha1.AgentSchedule)
+		want bool
+	}{
+		{"nothing moved", func(*agentv1alpha1.AgentSchedule) {}, false},
+		{"a by-hand run-now", func(s *agentv1alpha1.AgentSchedule) {
+			s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "by-hand"
+		}, true},
+		{"the run-now handled", func(s *agentv1alpha1.AgentSchedule) { s.Status.LastHandledRunNow = onboardingFirstBootToken }, true},
+		{"a run in flight", func(s *agentv1alpha1.AgentSchedule) { s.Status.ActiveTaskID = "t1" }, true},
+		{"a run finished", func(s *agentv1alpha1.AgentSchedule) {
+			s.Status.LastTaskID, s.Status.LastOutcome, s.Status.LastCompletionTime = "t1", "Succeeded", &now
+		}, true},
+		{"a slot claimed", func(s *agentv1alpha1.AgentSchedule) { s.Status.PendingSlot = &agentv1alpha1.AgentSchedulePendingSlot{} }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old, updated := base(onboardingCanaryName), base(onboardingCanaryName)
+			tc.edit(updated)
+			if got := p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: updated}); got != tc.want {
+				t.Errorf("onboarding canary: admitted = %v, want %v", got, tc.want)
+			}
+			other, otherUpdated := base("compliance-audit-canary"), base("compliance-audit-canary")
+			tc.edit(otherUpdated)
+			if p.Update(event.UpdateEvent{ObjectOld: other, ObjectNew: otherUpdated}) {
+				t.Error("another schedule's status move enqueued the PlatformAgent")
+			}
+		})
 	}
 }

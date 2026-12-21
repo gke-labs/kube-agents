@@ -8349,9 +8349,11 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	// The built-in AgentSchedules (reconcileBuiltinSchedules), so an edit to
-	// one, or its deletion, is put back. Spec and deletion only: a schedule's
-	// status moves at every slot, and the PlatformAgent pass needn't follow
-	// it. Registered only when the CRD is installed and the role reads
+	// one, or its deletion, is put back. Spec and deletion, and for the
+	// onboarding canary alone its run-now and run status too
+	// (onboardingScheduleStatusChanged): status.onboarding follows that run.
+	// Any other schedule's status moves at every slot, and the PlatformAgent
+	// pass needn't follow it. Registered only when the CRD is installed and the role reads
 	// schedules: an operator image ahead of its CRD or ClusterRole would
 	// otherwise never sync the informer, and the manager would stop. Without
 	// it the renderer reads and writes no schedule (schedulesUnreadable).
@@ -8363,7 +8365,7 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			"denied", denied)
 	} else if mgr != nil && mgr.GetRESTMapper() != nil {
 		if _, err := mgr.GetRESTMapper().RESTMapping(scheduleGVK.GroupKind(), scheduleGVK.Version); err == nil {
-			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, onboardingScheduleStatusChanged())))
 		} else {
 			r.schedulesUnreadable = true
 			logf.Log.WithName("platformagent-controller").Info(

@@ -8,7 +8,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -284,4 +286,32 @@ func (r *PlatformAgentReconciler) noteOnboardingEcho(agent *agentv1alpha1.Platfo
 		return
 	}
 	r.prunedOnboardingStatus.Store(key, time.Now())
+}
+
+// onboardingScheduleStatusChanged admits an update to the onboarding canary's schedule that moves
+// its run-now annotation or the run status status.onboarding reads (onboardingStatusFor). The
+// schedule controller writes those through /status and an annotation, neither of which moves the
+// generation, so without it status.onboarding would wait for the steady-state requeue, and a
+// by-hand run-now set before the pass saw the first-boot run would leave the record at Requested.
+func onboardingScheduleStatusChanged() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldSchedule, okOld := e.ObjectOld.(*agentv1alpha1.AgentSchedule)
+			newSchedule, okNew := e.ObjectNew.(*agentv1alpha1.AgentSchedule)
+			if !okOld || !okNew || newSchedule.Name != onboardingCanaryName {
+				return false
+			}
+			if oldSchedule.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] != newSchedule.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] {
+				return true
+			}
+			was, is := oldSchedule.Status, newSchedule.Status
+			return was.LastHandledRunNow != is.LastHandledRunNow || was.ActiveTaskID != is.ActiveTaskID ||
+				was.LastTaskID != is.LastTaskID || was.LastOutcome != is.LastOutcome ||
+				!equality.Semantic.DeepEqual(was.LastCompletionTime, is.LastCompletionTime) ||
+				!equality.Semantic.DeepEqual(was.PendingSlot, is.PendingSlot)
+		},
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
 }
