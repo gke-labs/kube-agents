@@ -562,6 +562,21 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		if !profilesWritable {
 			migrated.clear()
 		}
+		if !hermesCronMigratedFiringSettled() {
+			// The upgrade into the release that first fires migrated
+			// schedules can leave gateway pods that refuse their runs while
+			// the schedules read Accepted: stand nothing migrated down yet.
+			migrated.clear()
+			migrated.fireUnsettled = true
+		} else if migrated.yielded > 0 {
+			// An upgrade that skipped a release can leave gateway pods from
+			// before the fire path: while any pod runs another image,
+			// nothing migrated stands down.
+			if ok, why := r.hermesCronGatewayImagesSettled(ctx, agent); !ok {
+				migrated.clear()
+				migrated.gatewayMixed = why
+			}
+		}
 		runClaimsOn := runClaimsDecide(agent).on
 		if !runClaimsOn {
 			// Off requires run claims, and their check is also what verifies

@@ -993,7 +993,10 @@ dispatcher also needs its Job runner and a Job template at `read`, which the car
 mode, the operator renders a template at each live tier with an identity of a profile it admits, unless the profile's
 worker would never schedule, so the gateway
 keeps listing such scripts and the dispatcher's refusal names Job mode when it can't run one. Every rule above applies to it
-as to a model child, and it mints the script into that child's grant and authority block alone. A scriptsOnly profile
+as to a model child, and it mints the script into that child's grant and authority block alone. On a
+scriptsOnly profile with delegates on, the script asks through a unix socket its worker serves for that one task, and its wait returns each child's
+end as JSON, held to the same per-child cap, scrub and deadline reserve as a profile parent's
+([the script's delegate socket](profile-worker-hooks.md)). A scriptsOnly profile
 takes a script child and refuses a model child. A child's
 end reaches a profile parent as a `childResult` message on the parent's `.in`, and a refusal as a
 `delegationRefused` one (#4860), which the parent reads while it waits open. Every request the gateway handles
@@ -1826,7 +1829,7 @@ terminal status message the bridge and the worker adapter write as `reason: <tok
 because a failed terminal is not always the persona's failure: the harness reads the token and
 classifies the executors' own reasons (`bridge-shutdown`, `bridge-queue-overflow`,
 `bus-publish-failed`, `spawn-failed`, `bridge-died-without-terminal-event`, `hermes-rate-limited`,
-`hermes-provider-error`, `hermes-api-unreachable`, `hermes-api-refused`, `session-busy`, `internal-panic`, `worker-evicted`, `bus-subscribe-failed`), a `rejected` terminal and a `canceled-before-start` as infrastructure,
+`hermes-provider-error`, `hermes-api-unreachable`, `hermes-api-refused`, `session-busy`, `internal-panic`, `worker-evicted`, `bus-subscribe-failed`), a `rejected` terminal and a `canceled-before-start` as infrastructure (except a `canceled-before-start` that follows the harness's own stop for a session chain, which the stop hook grades),
 and grades the persona's (`hermes-exited-nonzero`, `deadline-exceeded`, `hermes-api-failed`,
 `hermes-api-unreadable`, `hermes-api-read-failed`, `hermes-api-oversize`, `hermes-cli-oversize`, `hermes-unstructured-reasoning`) and any reason it does not
 know; a `canceled` after the harness's own cancel is the graded timeout. An eval install's bridge
