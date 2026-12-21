@@ -145,15 +145,17 @@ epic needs one before the retirement step.
 The queue gets one route group in the form of the report route. The trigger's stream decides what
 a task may store, as today. A new table of streams adds what that stream may write to the queue.
 
-**Who may read.** A profile task with a credential whose profile is on an allowlist, as for a
-report read. That list is a list of its own (question 4). A task with a cluster target reads the
+**Who may read.** A profile task with a credential that an allowlist admits. That list is a
+list of its own (question 4). A task with a cluster target reads the
 findings of that cluster only. A task with no cluster target keeps the full read only as a run
-of a built-in schedule that holds the report credential. Each other task with no cluster target
-gets no findings read. Question 4 has the words of the two answers on that read and the point to
-revisit. A
+of a built-in schedule that holds the report credential, and only when the allowlist names its
+profile and its stream together ("How the broker holds a read"). Each other task with no
+cluster target gets no findings read. Question 4 has the words of the two answers on that read
+and the point to revisit. A
 read of a task with a cluster target needs no trigger (question 4, decided on 2026-12-16). It
 never crosses installs.
-A shadow run reads as a live run does: the four read routes change nothing.
+A shadow run reads as a live run does, with an entry of its own for its stream ("How the broker
+holds a read"): the four read routes change nothing.
 The read of a task with a cluster target uses the list route, with the project and the cluster of
 the task's target; the ranked list, the day's additions and a publisher's record stay with the
 tasks that keep the full read (a recommendation with no answer).
@@ -162,6 +164,9 @@ has no answer: the table `findings` has the columns `project` and `cluster` and 
 location.
 What a task with a cluster target and a namespace reads of the findings queue has no answer: the
 table `findings` has a column `namespace`, and the list route takes no namespace filter.
+How the read allowlist admits a read of a task with a cluster target has no answer: the list
+holds pairs of a profile and a stream, and a task with a cluster target needs no trigger, so it
+has no stream. That read is not built.
 
 **How the broker holds a read.** The names in this part are new with this design. The broker
 admits the full read only when each of these holds:
@@ -169,7 +174,7 @@ admits the full read only when each of these holds:
 - the caller has the profile role;
 - the task holds a report credential;
 - its trigger has the origin `builtin`, a stream, and the name `schedule/<stream>`;
-- its profile is on the read allowlist.
+- its profile and the stream of its trigger are, together, on the read allowlist.
 
 After the weekly review and the weekly brief move off the Hermes cron
 ([#5622](https://github.com/gke-labs/kube-agents/issues/5622)), the pre-run step of the weekly
@@ -180,25 +185,43 @@ brief is a run of a built-in schedule, as the weekly review is. Decided on 2026-
 The answer is on the trigger and the credential of that step. It leaves the read allowlist for the
 profile of the brief to a separate question.
 
+The key of the read allowlist is the pair of a profile and a stream. Decided on 2026-12-18
+([the ask](https://github.com/gke-labs/kube-agents/issues/6669#issuecomment-7849009540),
+[the answer](https://github.com/gke-labs/kube-agents/issues/6669#issuecomment-7849505069)).
+The ask:
+"Only the brief's own built-in run on `fleet-audit` may read the queue. Any other built-in row on that profile gets no findings read, even though its profile is on the list."
+The answer:
+"The fourth condition becomes: the profile and the stream of its trigger are, together, on the read allowlist. The entries have the form `<profile>:<stream>`. The other three conditions stay, and a read of a task with a cluster target does not change."
+So a profile of the list gets no read on a stream that the list does not name for it, and a
+stream of the list gives no read to another profile. The canary of the weekly brief gets an
+entry of its own, with its own stream:
+"The canary: yes, a second entry for the stream of the canary, as you propose."
+The entries themselves are values of an install.
+
 An event trigger with a report credential gets no read, and each other credential form with no
 cluster target gets none. Each condition of the full read has a rule id of its own for the case
 that it does not hold, in the form of the ids of a report read: `findings.role`,
 `findings.no-task-credential`, `findings.task-target` (a task with a target has no full read),
 `findings.trigger-origin`, `findings.trigger-stream` (no stream, or a name that is not
-`schedule/<stream>`) and `findings.profile` (a profile that the allowlist does not name). The
+`schedule/<stream>`) and `findings.profile` (a pair of a profile and a stream that the allowlist
+does not name). The
 gate refuses a repository-read credential and a namespace credential before this rule, with the
 ids that it has for them. The role entry of the findings prefix matches the path part of a
 request, also for the list route with a query. The broker admits only the query parameters of
 the route, each one time.
 
 The read allowlist is one environment name of the broker,
-`CREDENTIAL_PROXY_FINDINGS_READ_PROFILES`, which the broker reads once at its start and parses in
-the way of the report list. Its value is a setting of the install: the operator reads
-`A2A_FINDINGS_READ_PROFILES` from its own environment, and the chart renders that name from the
-value `operator.findingsReadProfiles`, which is empty by default. The report list is a constant
-of the operator; this list is a setting, so that an install names its own profiles. Unset or
+`CREDENTIAL_PROXY_FINDINGS_READ_PAIRS`, which the broker reads once at its start. One entry has
+the form `<profile>:<stream>`: the name of an AgentProfile and the stream of a built-in
+schedule, each a DNS-1123 label. The entries are comma-separated, as in the report list. One
+entry holds one pair. A plain profile name names no stream, so it is no entry and gives no read.
+The broker drops an entry of another form, with a warning that names the environment name and
+not the entry. Its value is a setting of the install: the operator reads
+`A2A_FINDINGS_READ_PAIRS` from its own environment, and the chart renders that name from the
+value `operator.findingsReadPairs`, which is empty by default. The report list is a constant
+of the operator; this list is a setting, so that an install names its own pairs. Unset or
 empty, no profile task reads findings. The operator renders the listener's switch, token, port,
-Service and policy rule only when the allowlist names a profile; the listener of the report
+Service and policy rule only when the allowlist names a pair; the listener of the report
 store runs on each install.
 
 The broker reaches the listener through a relay with three rules. The path of the token file is
@@ -207,7 +230,7 @@ a constant of the broker code. The relay sends only a token of the audience
 namespace of the install, on the port 8701. When one of the three does not hold, the relay is
 not configured and sends nothing. The operator renders the address on the broker as
 `FINDINGS_LISTENER_URL`, and it reserves that name and
-`CREDENTIAL_PROXY_FINDINGS_READ_PROFILES`. A pod of the broker's exec tier gets no relay.
+`CREDENTIAL_PROXY_FINDINGS_READ_PAIRS`. A pod of the broker's exec tier gets no relay.
 
 **Who may write.** A profile task writes the queue only when each of these holds:
 
@@ -273,7 +296,7 @@ by verb. Question 3 has the verbs of a script run with no model turn.
 | Broker route table      | A prefix for the profile role, default deny, with the checks above. The six write routes also join `REPORT_CREDENTIAL_ROUTES` by name: the weekly review and the nudge have no cluster target, so as scheduled runs they hold a report credential. Decided on 2026-12-15 for the four read routes, in the place of entries of that tuple: "Own route list with its own permit function, at the same gate" ([the answer](https://github.com/gke-labs/kube-agents/pull/9804#issuecomment-7743542489)). Reason: the tuple is also the 404 test of the report store's handler; its entries take no query string, and two read routes take one; a conformance row holds each entry to the store's prefix.                 |
 | The table of streams    | New. One row for each built-in schedule that may write the queue: its verbs, its source, its check family, and the publisher that it may act as. The stream rows are no columns of the first version of the table that the write-permit design ([#6672](https://github.com/gke-labs/kube-agents/issues/6672)) renders. They are a table of their own, or columns that are rendered only one release after both readers know them. Question 4 has the answer, and that choice is open. The rules are those of that table: a version; an absent table, an unknown version or an unknown column means no queue write; the rows come from the PlatformAgent and the operator's table, not from the AgentSchedule object. |
 | Listener                | It forwards each named route to Session KV on the pod's loopback, with the findings key, which is derived from the Session KV key (question 2). Two facts: the Session KV key, which its container already holds for the watcher, admits each Session KV route, and the findings key admits the findings routes alone; and the container outlives the agent's container, so these routes fail while Session KV is down, which the report routes do not. The other form, in which the listener opens the database file, needs a new mount in `agent-api-auth`: that container does not mount the `system-metadata` volume.                                                                                            |
-| Operator and chart      | The setting of the read allowlist (`A2A_FINDINGS_READ_PROFILES`, `operator.findingsReadProfiles`) and its render on the broker. When the allowlist names a profile: the switch, the token, the port, the Service and the policy rule of the listener.                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Operator and chart      | The setting of the read allowlist (`A2A_FINDINGS_READ_PAIRS`, `operator.findingsReadPairs`) and its render on the broker. When the allowlist names a pair: the switch, the token, the port, the Service and the policy rule of the listener.                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | The report store design | [`fleet-audit-report-store.md`](fleet-audit-report-store.md) says that the listener serves the store routes and nothing else. The queue gets a second listener of the same form (question 2), so that sentence does not change. This document does not edit it.                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | The scripts of a job    | A script reaches the queue through the broker when it runs on a profile, in the way that the report scripts reach the store. In a shadow run it skips each queue write, as the `dry_run` parameter says.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | The platform's tools    | The inventory plans a home for the findings tools of `platform_control` on the broker relay. Those tools then call these verbs, under the same rule. This design adds no second path. One result needs a decision. Today the tool `update_finding` is the only writer of a person's decision (accept, snooze, dismiss), in a turn that the person started. Such a task has no trigger, so the proposed rule refuses it. See question 6.                                                                                                                                                                                                                                                                              |
@@ -401,6 +424,8 @@ For the security approver:
 
    A row for each built-in schedule is the bind for a queue write. The read allowlist is a list of
    its own. A task with a cluster target reads the findings of that cluster only. Decided: yes.
+   For the full read, the key of that list is the pair of a profile and a stream, decided on
+   2026-12-18 ("How the broker holds a read").
 
    Two clauses are decided in another way than the recommendation
    ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)):

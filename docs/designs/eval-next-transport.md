@@ -192,7 +192,9 @@ Selected by `AGENT_TRANSPORT=inject`, which is also the harness's default when t
 `[bench:click-on-planted-report]` ([bench-case-format.md](bench-case-format.md)) sends a click in
 place of a typed message ([inject-door-click.md](inject-door-click.md)). Before step 2 the harness
 plants a triage report on the fresh key (`POST /conversations/<key>/plant-report`). The door keeps
-the report under a root that it mints. The harness then reads the conversation and takes the
+the report under a root that it mints. With `incident_source: a2a-alert` in the directive, the plant
+carries `"alertRun": true`, and the harness ends the run as infrastructure when the door's answer
+has no such mark. The harness then reads the conversation and takes the
 `messageId` of the entry that carries that root. The `POST /inject` of step 2 has a fixed option
 reply as its text (`apply`, or `apply Option <letter>`) and that id as `clicked`. Its backend
 message id is `<run>/<case>/<rep>/click`. It has no
