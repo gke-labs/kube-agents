@@ -353,7 +353,7 @@ a bare YAML boolean, and devops-bench ignores it.
 `requires_route` is for a case that can only run on one front door: `session` for a case whose
 mechanics need a session pod, `platform` for one the session door can't isolate (its delegation
 hands the answer back into the session before the turn being graded, its setup plants state only
-the platform front door reads, or it grades the platform front door's own Kanban filing). On the inject lane the
+the platform front door reads, or it grades the platform front door's own Kanban filing or board read). On the inject lane the
 harness records the front door the door reported for each turn whose result it builds from the
 door's reads, a session-cap case's queued turn included. A burst-read run, a session-cap refusal
 (the cap started no task) and a delegation wait's status turns record none yet, so on those the key
@@ -794,6 +794,15 @@ names for the tool, with its arguments re-keyed: a leaf naming Claude Code's `Ba
 and the reverse (`kube_agents_bench/session_tools.py` holds the pairs and keys). An argument with
 no counterpart, such as `Grep`'s `glob`, rules the other harness's call out. Hermes calls are read
 as named, because Hermes has a `read_file` of its own.
+A session turn that delegated loses its own calls from the trace, which is then the wake's. For
+every session turn the harness writes `harness_session_opening` from the session pod's capture of
+the opening turn (`bench/kube_agents_bench/session_trajectory.py`): `calls_before_delegate` (every
+call, on a turn that did not delegate), `reads_before_delegate` (the shell calls among them,
+`session_tools.SHELL_TOOL_NAMES`) and `delegated`, each read by a `tool_called` leaf's `arguments`
+pattern as its string (`"True"`). A capture no pod holds whole, or a door that reported neither the
+front door nor a session pod, writes the entry with its arguments withheld, so such a leaf errors.
+The adapter keeps no capture of a turn that made no call, so a turn on the pod the door named that
+minted no child and whose door trace is whole and empty counts zero calls instead.
 And `report_contains` defaults to `scope: final`, the answer the user receives. `full`
 also matches a phrase the agent merely quoted in progress chatter, which passes a
 required phrase that was never reported and false-fails a forbidden one that only appears

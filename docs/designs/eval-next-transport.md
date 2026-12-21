@@ -363,7 +363,8 @@ unparseable, broken-off or oversize answers (`hermes-api-failed`, `hermes-api-un
 reasoning (`hermes-unstructured-reasoning`), and any reason the harness does not know, are graded failures. A `rejected` terminal, which both executors publish for a
 submission with no text parts, is infrastructure and never graded, because it is the harness's
 own defect. A `canceled` terminal after the harness's own cancel is the graded timeout above, and
-`canceled-before-start` the infrastructure outcome above. The rule is the same on both
+`canceled-before-start` the infrastructure outcome above, except after the harness's own stop for
+a session chain, where the stop hook grades what the stop left. The rule is the same on both
 transports: the diagnostic transport below folds the same terminals and classifies them the same
 way.
 
@@ -402,7 +403,13 @@ its own input keeps it; a count or name that disagrees, or a pod with no capture
 entry's args empty. A pod claimed from the warm pool carries no session-key annotation, so the
 harness then asks the live unannotated session pods and takes the capture from the one holding the
 task. A turn that delegated isn't filled: the door reads the wake turn's trace under the root
-task's id, and the capture for that id is another turn's. `worker_commands` reads
+task's id, and the capture for that id is another turn's. That capture is the opening turn's, so
+for every session turn the harness writes it as one entry, `harness_session_opening`: how many
+calls, and how many shell calls (the cluster view's reads), came before the first `delegate` (all
+of them on a turn that did not delegate), or the entry with its arguments withheld when no pod
+holds the capture whole or the door reported neither the front door nor a session pod. A turn
+that made no call has no capture (the adapter keeps a task from its first call), so when the door
+named the pod, minted no child and showed a whole, empty trace, the entry counts zero calls. `worker_commands` reads
 the kanban worker logs by card id (for the required checks, for the forbidden runs where a `terminal` entry holds no heredoc, for a card with no log line, and for every check with `after_result_pattern`, also the tagged `terminal` and `execute_code` entries
 the harness appends to the trajectory from the workers' sessions as well, present when the
 wait found the cards and the door showed the trace; a check with `after_result_pattern` and a forbidden set reads those entries alone); on
