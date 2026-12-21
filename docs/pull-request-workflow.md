@@ -417,7 +417,7 @@ uv (`UV_VERSION` in `deploy/docker/Dockerfile`), gcloud (`GCLOUD_VERSION` in
 `deploy/docker/Dockerfile`) and kubectl (`KUBECTL_VERSION` in `deploy/sandbox/Dockerfile`), and the
 patch never holds them. A newer release on the line of such a pin shows with the words `by hand`,
 and the cooldown applies to Node, npm, uv and kubectl. The line of Node and of npm is its major
-(`26`, `11`); the line of uv and of kubectl is its minor (`0.13`, `1.36`), and a newer minor shows
+(`26`, `11`); the line of uv and of kubectl is its minor (`0.13`, `1.38`), and a newer minor shows
 as a newer line. npm and uv are a bump by hand because each pin is a floor: the image build
 installs the pin only when the tool of the base image is older, so a person decides the move. The
 row of gcloud reads the package index of the apt source that the image build installs

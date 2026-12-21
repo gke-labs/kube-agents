@@ -311,7 +311,7 @@ KUBECTL_TIMEOUT_FLAGS = ("--request-timeout", "--timeout")
 # object (a kind in a namespace, a name prefix, several names) unless
 # `--show-events` is on the command line; 1.35 printed them. The sandbox and
 # worker images restore the default with a preferences file, which cannot help
-# here: this kubectl runs with preferences off (KUBECTL_KUBERC=false, below).
+# here: this kubectl runs with preferences off (KUBERC=off, below).
 # So the executor adds the flag to a `describe` whose caller gave no form of
 # it. See `_kubectl_with_describe_events`.
 KUBECTL_DESCRIBE_VERB = "describe"
@@ -1301,6 +1301,9 @@ MCP_RELAY_REPLY_CODED = (
 # own with the exception type, never its message.
 MCP_RELAY_REPLY_UNREADABLE = ("UPSTREAM_UNREADABLE", "the upstream reply could not be read")
 MCP_RELAY_REPLY_UNREADABLE_LOG = "mcp reply unreadable request_id=%s type=%s"
+# The `error` text of the MCP relay's answer to a request whose body is shorter
+# than its Content-Length. The Cloud API relay answers the same text.
+MCP_RELAY_BODY_NOT_ARRIVED = "the request body did not arrive"
 # The audit-report routes' lines for a redacted answer, and their refusal for
 # an answer that `redact_reply_body` cannot process: a 502 with no content of
 # the store, and a line with the exception type, never its message.
@@ -16467,6 +16470,7 @@ _GIT_PROBE_ENVIRONMENT = {
     "GIT_ALLOW_PROTOCOL": "https",
     "GIT_CONFIG_NOSYSTEM": "1",
     "KUBECTL_KUBERC": "false",
+    "KUBERC": "off",
 }
 
 
@@ -17382,6 +17386,10 @@ class CommandExecutor:
             # the shared PVC, which is deployment geometry and not a control.
             # This turns the feature off outright so the property survives
             # someone rearranging the mounts. Nothing here needs kuberc.
+            # KUBERC=off is the switch: kubectl 1.36 and 1.38 both obey it.
+            # KUBECTL_KUBERC=false is the feature gate of kubectl before 1.38,
+            # which 1.38 no longer reads; it stays for an older binary.
+            "KUBERC": "off",
             "KUBECTL_KUBERC": "false",
             # git is the one allowed executable that takes both its transport
             # and its hook programs from configuration, and two of the three
@@ -26191,7 +26199,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         The agent's `mcp-remote` children point here instead of at Google, so
         every `mcp__gke__*` call reaches the upstream on the broker's
         credential, after `mcp_policy` has read it. In order: the body, bounded
-        by `max_request_bytes`; the decision; for a refusal, a reply the model
+        by `max_request_bytes`, with a 400 for one that is shorter than its
+        Content-Length; the decision; for a refusal, a reply the model
         can read; otherwise the upstream POST of the broker's re-serialisation
         of the message, and the passthrough of status and body, with
         `tools/list` cut down to the table. Two audit lines per request, as the
@@ -26264,6 +26273,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 extra=audit(AUDIT_STATUS_ABANDONED),
             )
             raise
+        if len(raw) < content_length:
+            # The read ended before the announced length. The bytes that
+            # arrived are not parsed.
+            LOGGER.warning(
+                "mcp rejected request_id=%s reason=body", request_id,
+                extra=audit(AUDIT_STATUS_REJECTED),
+            )
+            self._json(HTTPStatus.BAD_REQUEST, {"error": MCP_RELAY_BODY_NOT_ARRIVED})
+            return
         message = mcp_policy.parse(raw)
         decision, offered = mcp_relay_decision(principal, server_name, message)
         if decision.allowed:
