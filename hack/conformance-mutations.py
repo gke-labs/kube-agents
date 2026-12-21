@@ -4732,8 +4732,8 @@ MUTATIONS: list[Mutation] = [
         # Indented to pin the sandbox environment the test reads. The
         # unindented spelling occurs first, in `_GIT_PROBE_ENVIRONMENT`,
         # and a one-shot replace aimed there proves nothing.
-        ('            "KUBECTL_KUBERC": "false",',
-         '            "KUBECTL_KUBERC_UNUSED": "false",'),
+        ('            "KUBERC": "off",',
+         '            "KUBERC_UNUSED": "off",'),
         "test_A3_default_path_kuberc_is_disabled",
         "rename the env var while 'tidying', leaving the default-path kuberc "
         "feature on and the protection resting on mount geometry alone",

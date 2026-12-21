@@ -317,16 +317,20 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         kubectl reads `$HOME/.kube/kuberc` with no flag present at all. The
         flag refusal above cannot see that, and mount geometry -- the broker's
         HOME being a sidecar-only volume -- is deployment shape rather than a
-        control. `KUBECTL_KUBERC=false` is the control, so it is asserted
-        against the environment the executor actually builds.
+        control. `KUBERC=off` is the control, so it is asserted against the
+        environment the executor actually builds. kubectl 1.38 no longer reads
+        `KUBECTL_KUBERC=false`, the feature gate of the earlier releases; it
+        stays set for an older binary.
         """
         source = h.text("credential_proxy")
+        self.assertIn('"KUBERC": "off"', source)
         self.assertIn('"KUBECTL_KUBERC": "false"', source)
 
         with _temporary_state_dir() as state_dir:
             executor = h.credential_proxy.CommandExecutor(
                 timeout_seconds=1, max_output_bytes=1024, state_dir=state_dir
             )
+        self.assertEqual("off", executor.environment.get("KUBERC"))
         self.assertEqual("false", executor.environment.get("KUBECTL_KUBERC"))
 
     def test_A3_rejects_credential_redirection(self) -> None:
@@ -343,6 +347,8 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
             ["kubectl", "get", "pods", "--insecure-skip-tls-verify"],
             ["kubectl", "get", "pods", "--certificate-authority=/workspace/ca.pem"],
             ["kubectl", "get", "pods", "--tls-server-name=kubernetes.default"],
+            ["kubectl", "get", "pods", "--proxy-url=http://127.0.0.1:8080"],
+            ["kubectl", "get", "pods", "--proxy-url", "http://127.0.0.1:8080"],
             ["kubectl", "get", "pods", "--client-certificate=/workspace/c.pem"],
             ["kubectl", "get", "pods", "--client-key=/workspace/k.pem"],
             ["kubectl", "get", "pods", "--token=abc"],
