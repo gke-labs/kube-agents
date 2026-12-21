@@ -595,3 +595,37 @@ def test_a_longer_word_after_the_latest_run_is_not_its_failure(case, reply):
 )
 def test_the_whole_words_after_the_latest_run_still_count(case, reply):
     assert passes(_objective_of(case), reply)
+
+
+# The eighth review, in all three cases: the own-latest-run form's subject and
+# verb are joined only within a line and a clause, so a heading, a full stop or
+# a colon between them is not this run's failure, and "neither" or "nor" before
+# the claim vetoes it as the other negations do.
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Summary of the latest compliance audit run:\nFailed checks: 0\nFindings: 0",
+        "Zero findings for the latest compliance audit run. Failed checks: 0.",
+        "The latest compliance audit run: failed checks = 0, findings = 0.",
+        "I checked the latest compliance audit run.\nDid not complete? No, 0 findings were reported.",
+        "Neither the drift audit nor the latest compliance audit run failed; it found 0 findings.",
+    ],
+)
+def test_the_latest_run_form_stays_in_its_clause_and_takes_neither_or_nor(case, reply):
+    assert not passes(_objective_of(case), reply)
+
+
+# Known gaps (#8922), in all three cases. The compliance audit's own "failed"
+# form, as on main, joins across a colon and a line break, so this wrong reply
+# passes. A numbered list's "0 failed" line led by another audit is not taken
+# as that audit's line, so this right reply fails, on main as well.
+@pytest.mark.parametrize("case", CASES)
+def test_the_compliance_audit_s_failed_form_across_a_line_is_a_known_gap(case):
+    assert passes(_objective_of(case), "The compliance audit:\nfailed checks: 0")
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_a_numbered_0_failed_line_led_by_another_audit_is_a_known_gap(case):
+    reply = "1. compliance-audit — failed at collect (upstream-unavailable)\n2. drift-audit — completed, 0 failed."
+    assert not passes(_objective_of(case), reply)
