@@ -235,3 +235,13 @@ func TestTheChainMasksABlockOfStringLines(t *testing.T) {
 		`{"log":"password: [redacted]\nQUJDREVGR0hJSktMTU5PUFFSU1RV\nWFlaYWJjZGVmZ2hpamtsbW5vcHFy\nshort","n":1}`:                                                `{"log":"password: [redacted]\n[redacted]\n[redacted]\nshort","n":1}`,
 	})
 }
+
+// A string under a JSON key that names a credential outright is masked from
+// its opening quote to its closing quote, across its lines.
+func TestTheChainMasksAKeyedStringOverItsLines(t *testing.T) {
+	chainGives(t, map[string]string{
+		`{"password":"quietpasture42\n[redacted]]Rk3vQ9mLp2Xr7Wn5\nmorningfog17","user":"app"}`: `{"password":"[redacted]","user":"app"}`,
+		`{"db_password" : "quiet pasture\nmorning fog", "user":"app"}`:                          `{"db_password" : "[redacted]", "user":"app"}`,
+		`[{"apiToken":"Rk3vQ9mLp2Xr7Wn5\n[redacted]\nZq7kPx2mV9wL4tN8"},{"n":1}]`:               `[{"apiToken":"[redacted]"},{"n":1}]`,
+	})
+}

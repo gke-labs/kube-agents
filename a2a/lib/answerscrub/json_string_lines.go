@@ -125,6 +125,9 @@ func stringLinePieces(s string, lits []jsonStringLit) (pieces, escapes []string)
 // Within one literal's lines (the text between its escapes; the first line
 // starts after the opening quote, the last ends before the closing one):
 //
+//   - a literal under a JSON key that names a credential outright
+//     (keyClearlyNamesSecret) is masked whole, from its opening quote to its
+//     closing quote;
 //   - a line that starts with "-----BEGIN " is masked with every line after
 //     it through one that starts with "-----END ";
 //   - a line of base64 bytes only, at least stringLineBase64Min of them,
@@ -259,12 +262,17 @@ func literalTail(out string) string {
 }
 
 // maskStringLineBlocks masks, in each literal of lits with a line or
-// control escape, each block of lines from a "-----BEGIN " line through the
-// next "-----END " line (scrubStringLines).
+// control escape, the whole literal when the key in front of it names a
+// credential outright, and each block of lines from a "-----BEGIN " line
+// through the next "-----END " line (scrubStringLines).
 func maskStringLineBlocks(s string, lits []jsonStringLit) string {
 	var spans [][2]int
-	for _, l := range lits {
+	for li, l := range lits {
 		if len(l.escapes) == 0 {
+			continue
+		}
+		if li > 0 && stringLineKeyNamesSecret(s, lits[li-1], l) {
+			spans = append(spans, [2]int{l.open + 1, l.close})
 			continue
 		}
 		lines := make([][2]int, 0, len(l.escapes)+1)
@@ -318,6 +326,20 @@ func lastStepTextsOfPieces(s string, read func(string) lastStepTexts) lastStepTe
 		t.gluedAuth = t.gluedAuth || pt.gluedAuth
 	}
 	return t
+}
+
+// stringLineKeyNamesSecret says whether key is the JSON key of the literal
+// l: a closed literal followed by blanks, a colon and blanks up to l's
+// opening quote, whose text names a credential outright
+// (keyClearlyNamesSecret).
+func stringLineKeyNamesSecret(s string, key, l jsonStringLit) bool {
+	if key.close >= len(s) || s[key.close] != '"' || len(key.escapes) > 0 {
+		return false
+	}
+	if strings.Trim(s[key.close+1:l.open], " \t") != ":" {
+		return false
+	}
+	return keyClearlyNamesSecret(s[key.open+1 : key.close])
 }
 
 // coreFramed runs core on p, a piece that starts (lead) or ends (trail)
