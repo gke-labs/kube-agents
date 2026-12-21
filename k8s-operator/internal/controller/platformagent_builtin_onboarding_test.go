@@ -451,3 +451,22 @@ func TestAPrunedOnboardingStatusIsNotWrittenAgain(t *testing.T) {
 		t.Fatal("nil cleared the record")
 	}
 }
+
+// A pruned status.onboarding alone brings the steady-state requeue down to the
+// pruned-status reprobe, as its field comment says, so a CRD applied later takes
+// the record on time rather than at the secret re-read's interval.
+func TestAPrunedOnboardingStatusAloneShortensTheRequeue(t *testing.T) {
+	agent := sessionRouteTestAgent()
+	r := &PlatformAgentReconciler{}
+	if got := r.usageStatusRequeue(agent); got != secretEnvReprobeInterval {
+		t.Fatalf("precondition: usageStatusRequeue with no record = %s, want %s", got, secretEnvReprobeInterval)
+	}
+	r.prunedOnboardingStatus.Store(client.ObjectKeyFromObject(agent), time.Now())
+	if got := r.usageStatusRequeue(agent); got != usageStatusReprobeInterval {
+		t.Errorf("usageStatusRequeue with only status.onboarding pruned = %s, want %s", got, usageStatusReprobeInterval)
+	}
+	r.prunedOnboardingStatus.Store(client.ObjectKeyFromObject(agent), time.Now().Add(-2*usageStatusReprobeInterval))
+	if got := r.usageStatusRequeue(agent); got != secretEnvReprobeInterval {
+		t.Errorf("usageStatusRequeue after the record expired = %s, want %s", got, secretEnvReprobeInterval)
+	}
+}
