@@ -25,6 +25,8 @@ ScopeRefusal = Callable[[dict], "str | None"]
 Recheck = Callable[[dict], dict]
 #: recheck.py's reasons for an ``unchecked`` answer whose read did not happen.
 RECHECK_UNREAD_REASONS = ("the read failed its gate", "get-credentials for")
+#: The post_merge_records column naming the fix's own PodDisruptionBudget, when recorded.
+BUDGET_FIELD = "budget"
 
 
 class RecheckUnread(RuntimeError):
@@ -130,7 +132,8 @@ def sandbox_recheck(scope, kubeconfigs: dict[tuple[str, str, str], str] | None =
             return collector_run.Run(list(argv), done.returncode, done.stdout or "", done.stderr or "", 0.0)
 
         target = recheck.Target(check=record["kind"], cluster=f"{project}/{location}/{name}",
-                                namespace=record["namespace"], object=record["object"])
+                                namespace=record["namespace"], object=record["object"],
+                                budget=str(record.get(BUDGET_FIELD) or ""))
         answer = recheck.recheck(target, run=run, kubeconfig=kubeconfig, scope=scope)
         if answer.get("outcome") == "unchecked" and str(answer.get("reason") or "").startswith(RECHECK_UNREAD_REASONS):
             raise RecheckUnread(answer["reason"])

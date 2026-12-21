@@ -103,7 +103,7 @@ type Result struct {
 	DifferingBuiltinsOmitted int `json:"differingBuiltinsOmitted,omitempty"`
 	// SuspendedNonUTC are the schedules created suspended because their
 	// Hermes time zone isn't UTC, as profile/job id: each waits for a person
-	// to adopt it (AgentSchedule has no time zone, #10035), so the operator
+	// to adopt it (until the import sets spec.timeZone, #10035), so the operator
 	// names them where an admin looks for what still holds Hermes cron.
 	SuspendedNonUTC []string `json:"suspendedNonUTC,omitempty"`
 	// SuspendedNonUTCOmitted is how many names did not fit.

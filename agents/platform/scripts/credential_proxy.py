@@ -1711,6 +1711,22 @@ VCS_RESOURCE_LABEL = "resource"
 # jobs that report one), and the age of the oldest kept listing, absent until
 # a repository has one.
 VCS_FORGE_JOB_LAG_METRIC = "kubeagents_vcs_forge_job_lag_seconds"
+# The pace series (`forge_budget.Pace`), for a forge that reports no request
+# quota and is paced at the assumed figure: the figure and where it came from,
+# the managed repositories on the forge and the figure they need, the forge's
+# rate-limit refusals in the last hour, and the two warnings as 0 or 1. By
+# provider, of its hosts the one with a warning raised, then the one that
+# needs most. The watched gauge has no label: how long the budget has watched,
+# under an hour of which a warning that is absent is not yet known to be over.
+# The operator sets its ForgePaceBehind and ForgePaceRefused conditions from them.
+VCS_FORGE_PACE_WATCHED_METRIC = "kubeagents_vcs_forge_pace_watched_seconds"
+VCS_FORGE_PACE_CALLS_METRIC = "kubeagents_vcs_forge_pace_calls_per_hour"
+VCS_FORGE_PACE_REPOSITORIES_METRIC = "kubeagents_vcs_forge_pace_repositories"
+VCS_FORGE_PACE_NEEDED_METRIC = "kubeagents_vcs_forge_pace_needed_calls_per_hour"
+VCS_FORGE_PACE_REFUSALS_METRIC = "kubeagents_vcs_forge_pace_refusals"
+VCS_FORGE_PACE_WARNING_METRIC = "kubeagents_vcs_forge_pace_warning"
+VCS_PACE_SOURCE_LABEL = "source"
+VCS_PACE_WARNING_LABEL = "warning"
 VCS_FORGE_PROPOSAL_LISTING_AGE_METRIC = "kubeagents_vcs_forge_proposal_listing_oldest_age_seconds"
 VCS_JOB_LABEL = "job"
 # The managed repositories that have no listing and would be counted at the
@@ -3522,6 +3538,8 @@ SNAPSHOT_MANAGED_ONLY_REFUSALS: Mapping[str, str] = types.MappingProxyType({
     CALLER_ROLE_CURATOR: "the curator caller may snapshot only managed repositories",
     CALLER_ROLE_PROFILE: "a profile caller may snapshot only managed repositories",
 })
+# The verb that `_dispatch_vcs_post` hands the roles of `_clone_roles`.
+CLONE_VERB = "clone"
 
 
 def vcs_snapshot_is_managed_only(role: str, verb: str) -> bool:
@@ -7044,6 +7062,12 @@ ROLE_MANAGED = vcs_broker.ROLE_MANAGED
 ROLE_CONTEXT = vcs_broker.ROLE_CONTEXT
 ROLE_PROJECT = vcs_broker.ROLE_PROJECT
 ROLE_UNREGISTERED = vcs_broker.ROLE_UNREGISTERED
+# The repository roles that `_dispatch_vcs_post` admits a role-selected
+# `snapshot` for: each role but project. The project gate answers for a
+# project repository, and `project_read_refusal` admits no caller of a
+# role-selected `snapshot` for one. Where the dispatch hands the verb this
+# set, the verb holds its own role read to it (`VcsBroker.snapshot`).
+ROLE_SELECTED_SNAPSHOT_ROLES = frozenset({ROLE_MANAGED, ROLE_CONTEXT, ROLE_UNREGISTERED})
 
 _managed_repository_cache: tuple[float, frozenset[str]] | None = None
 _managed_repository_lock = threading.Lock()
@@ -7256,6 +7280,45 @@ def sweep_repositories() -> frozenset[str]:
     return managed_repositories() - project_repositories()
 
 
+_pace_repository_cache: tuple[float, dict[tuple[str, str], int]] | None = None
+
+
+def forge_pace_repositories(registry: Any) -> dict[tuple[str, str], int]:
+    """The repositories the walking jobs visit, counted by the (host, scope) the budget keeps their quota under.
+
+    The scope is the repository's owner on GitHub, whose quota is per owner,
+    and empty elsewhere, where the count is the whole host's.
+
+    `sweep_repositories()`, each resolved as the readings sweep resolves a
+    key; one that does not resolve is not counted. For the pace warnings'
+    "needed" figure alone, and cached as the list is: the budget asks only
+    while a forge that reports no quota is paced. Raises when the list cannot
+    be read, which the budget reports as a count it does not have.
+    """
+    global _pace_repository_cache
+    now = time.monotonic()
+    with _managed_repository_lock:
+        cached = _pace_repository_cache
+        if cached is not None and cached[0] > now:
+            return dict(cached[1])
+    counts: dict[tuple[str, str], int] = {}
+    for key in sweep_repositories():
+        provider, separator, locator = key.partition(vcs_readings.MANAGED_KEY_SEPARATOR)
+        if not separator:
+            provider, locator = "", key
+        try:
+            forge, path = registry.resolve(locator)
+        except providers.WorkspaceError:
+            continue
+        if provider and forge.name != provider:
+            continue
+        quota = forge_budget.quota_key(forge, path)
+        counts[(quota.host, quota.scope)] = counts.get((quota.host, quota.scope), 0) + 1
+    with _managed_repository_lock:
+        _pace_repository_cache = (now + MANAGED_REPOSITORY_CACHE_SECONDS, counts)
+    return dict(counts)
+
+
 def repository_role(repository: str, forge: providers.Forge | None = None) -> str:
     """Which list ``repository`` is registered in: project, managed, context, or neither.
 
@@ -7263,7 +7326,7 @@ def repository_role(repository: str, forge: providers.Forge | None = None) -> st
     project_read_refusal, whatever else lists it. Then managed wins. A repository in both lists is one the install writes to, and
     the write path must see it exactly as it would without the second entry.
     Consulted by the vcs `snapshot` verb to decide what credential a clone
-    gets (and, for a caller that the dispatch holds the verb for, whether
+    gets (and, with the roles that the dispatch hands the verb, whether
     the verb serves the repository), and by nothing that gates a write:
     `repository_is_managed` stays the only question `commit`, `push`, the API
     routes and the refresh route ask, and `ROLE_CONTEXT` is not an answer any
@@ -19869,7 +19932,10 @@ def build_vcs_broker(
     # One count for every API call this process sends to a forge: the request
     # path's two transports, the readings sweep's, and the identity lookups
     # each makes. The metrics endpoint reports it.
-    budget = forge_budget.ForgeBudget(calls_per_window=forge_budget.calls_per_hour_setting())
+    budget = forge_budget.ForgeBudget(
+        calls_per_window=forge_budget.calls_per_hour_setting(),
+        calls_configured=forge_budget.calls_per_hour_configured(),
+    )
     if metrics is not None:
         metrics.forge_budget = budget
     broker = vcs_broker.VcsBroker(
@@ -19907,6 +19973,7 @@ def build_vcs_broker(
             os.environ.get(vcs_readings.GITHUB_APP_ID_ENV, "").strip() or None,
         ),
     )
+    budget.repositories = lambda: forge_pace_repositories(broker.registry)
     LOGGER.info(
         "version control enabled root=%s forges=%s",
         executor.vcs_root,
@@ -21264,6 +21331,77 @@ class ProxyMetrics:
                     f'{metric}{{{VCS_PROVIDER_LABEL}="{_escape_label_value(provider)}",'
                     f'{VCS_RESOURCE_LABEL}="{_escape_label_value(resource)}"}} {reading[index]}'
                 )
+        return lines + self._forge_pace_lines(budget, provider_label)
+
+    @staticmethod
+    def _forge_pace_lines(budget: forge_budget.ForgeBudget, provider_label: Callable[[str], str]) -> list[str]:
+        """The pace series: one entry a provider that has a host paced at the assumed figure."""
+        lines = [
+            f"# HELP {VCS_FORGE_PACE_WATCHED_METRIC} Seconds the broker's forge-call budget has watched. Under an hour, a pace warning that is absent is not yet known to be over.",
+            f"# TYPE {VCS_FORGE_PACE_WATCHED_METRIC} gauge",
+            f"{VCS_FORGE_PACE_WATCHED_METRIC} {budget.watched_seconds():.3f}",
+        ]
+        # Of a provider's hosts, the one that refuses, then the one behind,
+        # then the one that needs the largest figure: the label set stays
+        # closed, and a refusing host is never hidden by one that is behind.
+        shown: dict[str, forge_budget.Pace] = {}
+        for pace in budget.pace():
+            label = provider_label(pace.provider)
+            known = shown.get(label)
+            rank = (pace.refused, pace.behind, pace.needed or 0)
+            if known is None or rank > (known.refused, known.behind, known.needed or 0):
+                shown[label] = pace
+        entries = sorted(shown.items())
+
+        def family(metric: str, text: str, rows: list[str]) -> None:
+            lines.extend([f"# HELP {metric} {text}", f"# TYPE {metric} gauge", *rows])
+
+        def row(metric: str, provider: str, value: int, extra: str = "") -> str:
+            return f'{metric}{{{VCS_PROVIDER_LABEL}="{_escape_label_value(provider)}"{extra}}} {value}'
+
+        family(
+            VCS_FORGE_PACE_CALLS_METRIC,
+            f"The calls an hour the broker assumes of a provider's forge that reports no request quota, by provider and by where the figure came from (source): default, or configured in {forge_budget.CALLS_PER_HOUR_ENV}. Absent for a forge that reports its quota.",
+            [
+                row(VCS_FORGE_PACE_CALLS_METRIC, provider, pace.calls_per_hour, f',{VCS_PACE_SOURCE_LABEL}="{pace.source}"')
+                for provider, pace in entries
+            ],
+        )
+        family(
+            VCS_FORGE_PACE_REPOSITORIES_METRIC,
+            "The managed repositories that spend one request quota of that forge: the whole host's, or on a forge that keeps a quota per repository owner (GitHub) those of the owner that needs the largest figure. Absent when the list could not be read.",
+            [
+                row(VCS_FORGE_PACE_REPOSITORIES_METRIC, provider, pace.repositories)
+                for provider, pace in entries
+                if pace.repositories is not None
+            ],
+        )
+        family(
+            VCS_FORGE_PACE_NEEDED_METRIC,
+            "The calls an hour those repositories need of the assumed figure for the jobs that walk the list to keep their timer: arithmetic from the list's length, not a measurement. Absent when the repositories are not counted, when no job with a known cost has asked, or when the forge counts its limit over a window too short for an hourly figure to hold (GitLab's minute).",
+            [
+                row(VCS_FORGE_PACE_NEEDED_METRIC, provider, pace.needed)
+                for provider, pace in entries
+                if pace.needed is not None
+            ],
+        )
+        family(
+            VCS_FORGE_PACE_REFUSALS_METRIC,
+            "Calls that forge refused for rate limit in the last hour while the broker paced it at the assumed figure.",
+            [row(VCS_FORGE_PACE_REFUSALS_METRIC, provider, pace.refusals) for provider, pace in entries],
+        )
+        family(
+            VCS_FORGE_PACE_WARNING_METRIC,
+            "1 while a warning on the assumed figure is raised, else 0, by provider and warning: behind (the jobs that walk the list are held at the figure) or refused (the forge refuses calls at it).",
+            [
+                row(
+                    VCS_FORGE_PACE_WARNING_METRIC, provider, int(raised),
+                    f',{VCS_PACE_WARNING_LABEL}="{warning}"',
+                )
+                for provider, pace in entries
+                for warning, raised in ((forge_budget.PACE_BEHIND, pace.behind), (forge_budget.PACE_REFUSED, pace.refused))
+            ],
+        )
         return lines
 
     def _proposal_listing_lines(self) -> list[str]:
@@ -22691,6 +22829,19 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         the role again to choose its credential, and it is held there to this
         set (`VcsBroker.snapshot`).
         """
+        return self._managed_and_project_roles(verb, role)
+
+    def _clone_roles(self, verb: str, role: Any) -> frozenset[str]:
+        """The repository roles that the dispatch admits a `clone` for.
+
+        Managed, and project when project_read_refusal admits the caller. The
+        verb reads the role again to choose its credential, and it is held
+        there to this set (`VcsBroker.clone`).
+        """
+        return self._managed_and_project_roles(verb, role)
+
+    def _managed_and_project_roles(self, verb: str, role: Any) -> frozenset[str]:
+        """Managed, and project when project_read_refusal admits this request's caller."""
         if self._project_read_rule(verb, role) is None:
             return frozenset({ROLE_MANAGED, ROLE_PROJECT})
         return frozenset({ROLE_MANAGED})
@@ -22705,10 +22856,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         An unreadable project list on a gated verb is left to the managed
         list's gate, which reads the project list first (repository_is_managed)
         and so answers its own 503, whatever the managed list holds. On a
-        role-selected verb it is a 503 here: that verb's broker call
-        reads the lists again to choose its credential, and a read that
-        succeeds there would pick the project's credential for a caller this
-        gate never admitted.
+        role-selected verb it is a 503 here: no later gate asks the lists
+        for that verb, and its broker call reads lists that cannot be read as
+        unregistered.
 
         A refused caller gets the answer an unregistered repository gets, so
         the refusal does not say which names are project repositories; the
@@ -27062,6 +27212,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 named, outside = payload.get("repository"), None
                 if role_selected:
                     named, outside = self.vcs.snapshot_source(named)
+                    # The verb reads the role again to choose its credential: it
+                    # holds that read to the roles a role-selected caller is
+                    # admitted for.
+                    route = functools.partial(route, held_to=ROLE_SELECTED_SNAPSHOT_ROLES)
                 elif managed_only:
                     named, outside = self.vcs.snapshot_source(named)
                     if outside is not None:
@@ -27076,6 +27230,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     # The verb reads the role again to choose its credential:
                     # it holds that read to the roles this caller is admitted for.
                     route = functools.partial(route, held_to=self._held_snapshot_roles(verb, role))
+                if verb == CLONE_VERB:
+                    # The verb reads the role again to choose its credential:
+                    # it holds that read to the roles this caller is admitted for.
+                    route = functools.partial(route, held_to=self._clone_roles(verb, role))
                 # `proposal-listing` with no repository answers every managed
                 # repository's kept listing from memory: the names are the
                 # broker's own managed list, no repository is resolved and no

@@ -162,6 +162,23 @@ def completed_json(payload: dict, returncode: int = 0) -> subprocess.CompletedPr
         stderr="",
     )
 
+def write_resolved_scope(directory, document):
+    """Write a resolved scope as the publisher does (#10680): its `clusters` map goes to the
+    listing file, and the document points to it. Returns the env naming both files."""
+    import hashlib
+    import scope_publisher
+
+    document = dict(document)
+    clusters = document.pop("clusters", None) or {}
+    listing = scope_publisher.encode_listing(clusters)
+    (directory / "scope-clusters.json.gz").write_bytes(listing)
+    document["clustersRef"] = {"name": "pa-scope-clusters", "resolvedAt": document["resolvedAt"],
+                               "sha256": hashlib.sha256(listing).hexdigest()}
+    (directory / "resolved-scope.json").write_text(json.dumps(document), encoding="utf-8")
+    return {"KUBEAGENTS_RESOLVED_SCOPE_FILE": str(directory / "resolved-scope.json"),
+            "KUBEAGENTS_SCOPE_CLUSTERS_FILE": str(directory / "scope-clusters.json.gz")}
+
+
 
 class GateAndReportingTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -3487,17 +3504,17 @@ class ResolvedScopeTests(unittest.TestCase):
                 "present": True, "projects": [], "folders": ["1"],
                 "exclude": {"clusters": [{"projectId": "mgmt", "location": "us-east1", "clusterName": "m-old"}]},
             }), encoding="utf-8")
-            (root / "resolved-scope.json").write_text(json.dumps({
+            scope_env = write_resolved_scope(root, {
                 "v": 1, "resolvedAt": "2026-11-10T12:00:00Z", "state": "ok", "memberHash": __import__("scope_publisher").member_hash(json.loads((root / "scope.json").read_text())), "excludedProjects": [],
                 "projects": [{"id": p, "via": ["folders/1"], "outcome": o} for p, o in (("member-a", "ok"), ("member-b", "denied"), ("member-empty", "ok"))],
                 "clusters": {"member-a": {"at": "2026-11-10T12:00:00Z", "clusters": [["us-central1", "a1"]]},
                              "member-empty": {"at": "2026-11-10T12:00:00Z", "clusters": []}},
-            }), encoding="utf-8")
+            })
             env = {
                 watch.WATCH_HOME_ENV: str(root / "leeway"), watch.CLUSTERS_ENV: "", watch.PROJECTS_ENV: "",
                 watch.MANAGEMENT_PROJECT_ENV: "mgmt", "PLATFORM_AGENT_HOME": tmp,
                 watch.fleet_scope_targets.SCOPE_FILE_ENV: str(root / "scope.json"),
-                watch.fleet_scope_targets.RESOLVED_SCOPE_FILE_ENV: str(root / "resolved-scope.json"),
+                **scope_env,
             }
             with mock.patch.dict(os.environ, env), mock.patch.object(
                 watch, "roster_clusters_by_project", side_effect=AssertionError("walked the profiles")

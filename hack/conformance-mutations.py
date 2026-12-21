@@ -1107,6 +1107,84 @@ MUTATIONS: list[Mutation] = [
         "credential by the role that it reads, with no set to hold it to",
     ),
     Mutation(
+        "A3-clone-runs-with-no-set-of-roles",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                    route = functools.partial(route, held_to=self._clone_roles(verb, role))\n',
+         '                    route = functools.partial(route)\n'),
+        "test_A3_clone_and_snapshot_hold_the_role_they_read_to_the_roles_of_the_caller",
+        "call `clone` with the payload alone, since the dispatch has asked the "
+        "lists before the verb -- the verb then chooses its credential by the "
+        "role that it reads, with no set to hold it to",
+    ),
+    Mutation(
+        "A3-role-selected-snapshot-runs-with-no-set-of-roles",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                    route = functools.partial(route, held_to=ROLE_SELECTED_SNAPSHOT_ROLES)\n',
+         '                    route = functools.partial(route)\n'),
+        "test_A3_clone_and_snapshot_hold_the_role_they_read_to_the_roles_of_the_caller",
+        "call a role-selected `snapshot` with the payload alone, since the "
+        "dispatch has asked the project gate before the verb -- the verb then "
+        "chooses its credential by the role that it reads, with no set to hold it to. "
+        "NOISY by construction against the row of the `snapshot` hold, which "
+        "reads the same set",
+    ),
+    Mutation(
+        "A3-snapshot-outside-the-host-table-runs-with-no-set-of-roles",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                    route = functools.partial(route, held_to=ROLE_SELECTED_SNAPSHOT_ROLES)\n',
+         '                    route = functools.partial(route, held_to=ROLE_SELECTED_SNAPSHOT_ROLES) if outside is None else route\n'),
+        "test_A3_a_profile_callers_snapshot_is_held_to_a_managed_repository",
+        "hand the set only for a name that the dispatch resolves -- the verb then "
+        "chooses its credential by the role that it reads, with no set to hold it to",
+    ),
+    Mutation(
+        "A3-role-selected-snapshot-set-holds-the-project-role",
+        "agents/platform/scripts/credential_proxy.py",
+        ('ROLE_SELECTED_SNAPSHOT_ROLES = frozenset({ROLE_MANAGED, ROLE_CONTEXT, ROLE_UNREGISTERED})\n',
+         'ROLE_SELECTED_SNAPSHOT_ROLES = frozenset({ROLE_MANAGED, ROLE_CONTEXT, ROLE_UNREGISTERED, ROLE_PROJECT})\n'),
+        "test_A3_clone_and_snapshot_hold_the_role_they_read_to_the_roles_of_the_caller",
+        "name each role in the set for a role-selected `snapshot`, since the "
+        "project gate answers for a project repository before the verb -- the "
+        "set then holds a role that the gate admits no such caller for",
+    ),
+    Mutation(
+        "A3-set-of-roles-holds-project-for-each-caller",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if self._project_read_rule(verb, role) is None:\n'
+         '            return frozenset({ROLE_MANAGED, ROLE_PROJECT})\n',
+         '        if True:\n'
+         '            return frozenset({ROLE_MANAGED, ROLE_PROJECT})\n'),
+        "test_A3_clone_and_snapshot_hold_the_role_they_read_to_the_roles_of_the_caller",
+        "hand each caller the managed and the project role, since the project "
+        "gate has answered before the verb -- the set then does not follow "
+        "project_read_refusal. NOISY by construction against the row of the "
+        "`snapshot` hold, which reads the same set for a held `snapshot`",
+    ),
+    Mutation(
+        "A3-clone-takes-a-role-outside-its-set",
+        "agents/platform/scripts/vcs_broker.py",
+        ('        if held_to is not None and role not in held_to:\n'
+         '            raise _repository_not_managed()\n'
+         '        return role\n',
+         '        return role\n'),
+        "test_A3_clone_and_snapshot_hold_the_role_they_read_to_the_roles_of_the_caller",
+        "return the role that `clone` reads with no look at the set, since the "
+        "role is one of project and managed there -- the verb then takes a "
+        "role that the dispatch did not hand it",
+    ),
+    Mutation(
+        "A3-snapshot-takes-a-role-outside-its-set",
+        "agents/platform/scripts/vcs_broker.py",
+        ('        if held_to is not None and role not in held_to:\n'
+         '            raise _repository_not_managed()\n'
+         '        LOGGER.info("snapshot credential forge=%s repo=%s role=%s", forge.name, repo, role)\n',
+         '        LOGGER.info("snapshot credential forge=%s repo=%s role=%s", forge.name, repo, role)\n'),
+        "test_A3_clone_and_snapshot_hold_the_role_they_read_to_the_roles_of_the_caller",
+        "choose the credential of `snapshot` by the role that it reads with no "
+        "look at the set -- the verb then takes a role that the dispatch did "
+        "not hand it",
+    ),
+    Mutation(
         "A3-route-roles-as-a-string",
         "agents/platform/scripts/credential_proxy.py",
         ('        if not isinstance(roles, tuple):\n            raise TypeError(\n',
@@ -2247,8 +2325,9 @@ MUTATIONS: list[Mutation] = [
          "                    project = None\n"),
         "test_A3_the_vcs_dispatch_asks_the_project_gate_before_any_snapshot",
         "drop the project question from the dispatch, since the rule has its own "
-        "tests -- the shell's snapshot of a project repository then clones it on "
-        "the read-only credential",
+        "tests -- the dispatch then asks no project question, and a role-selected "
+        "snapshot of a project repository goes on to the verb, which holds the "
+        "role that it reads to its set",
     ),
     Mutation(
         "A3-project-unreadable-list-passes",
@@ -2257,8 +2336,9 @@ MUTATIONS: list[Mutation] = [
          "            if True:\n                return None\n"),
         "test_A3_the_vcs_dispatch_asks_the_project_gate_before_any_snapshot",
         "leave an unreadable project list to the later gates on every verb, as "
-        "the managed list's gate answers it -- a snapshot then re-reads the list "
-        "and can clone a project repository on its credential unadmitted",
+        "the managed list's gate answers it -- a role-selected snapshot then runs "
+        "on a project list that cannot be read, and the verb reads such lists as "
+        "unregistered",
     ),
     Mutation(
         "A3-project-counts-as-managed",
@@ -2366,8 +2446,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-index-skips-validation",
         "a2a/memory/curator.go",
-        ("\t\t\tif r.Meta.Type == RecordTypePlan || len(ValidateRecord(r)) != 0 {\n\t\t\t\tc.log.Info(\"curator: project record not indexed\"",
-         "\t\t\tif r.Meta.Type == RecordTypePlan || false {\n\t\t\t\tc.log.Info(\"curator: project record not indexed\""),
+        ("\t\t\tif r.Meta.Type == RecordTypePlan || len(ValidateRecord(r)) != 0 {\n\t\t\t\tlogf(loggableRecordID(r), \"the record is not valid\")",
+         "\t\t\tif r.Meta.Type == RecordTypePlan || false {\n\t\t\t\tlogf(loggableRecordID(r), \"the record is not valid\")"),
         "test_A3_project_memory_lives_in_its_own_bank",
         "trust the snapshot's records as the shared loader does -- an invalid "
         "role: project record, kept there for the shared delete, then sits "
@@ -9288,6 +9368,15 @@ Mutation(
         "test_C1_the_rendered_bridge_is_not_the_agent_principal",
         "let the rendered bridge inherit A2A_BUS_USER=agent, the agent "
         "principal's name and inbox prefix",
+    ),
+    Mutation(
+        "A3-revocation-fallback-keeps-the-old-user",
+        "a2a/sessionrevoke/server.go",
+        ('const BusUser = "broker"', 'const BusUser = "session-revocations"'),
+        "test_A3_the_broker_carries_its_identitys_user_and_the_exec_tier_does_not",
+        "leave the revocation process's fallback inbox owner on the user the "
+        "bus no longer issues, so a broker started without A2A_BUS_USER takes "
+        "an inbox prefix its grant does not cover",
     ),
     Mutation(
         "A3-session-writes-its-own-supervisor-subject",

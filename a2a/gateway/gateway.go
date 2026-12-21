@@ -562,10 +562,10 @@ type Gateway struct {
 	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
 	// nil when none is configured.
 	resolvedScope resolvedScopeSource
-	// clustersOmittedWarned is the resolvedAt of the last resolved scope
-	// warnClustersOmitted warned about, so it warns once per document.
-	clustersOmittedMu     sync.Mutex
-	clustersOmittedWarned string
+	// noListingWarned is the resolvedAt of the last resolved scope
+	// warnNoListing warned about, so it warns once per document.
+	noListingMu     sync.Mutex
+	noListingWarned string
 	// projectQueryFn, managedReposFn and projectReposFn stand in for the
 	// curator round trip and the two repository lists in tests
 	// (project_recall.go); nil uses the bus, /etc/gitops/managed_repos and
@@ -595,8 +595,8 @@ type Gateway struct {
 	// consoleReplies takes an admitted console turn's reply subject
 	// (SetConsoleReplySink); nil sends console output to .out alone.
 	consoleReplies ConsoleReplySink
-	log             *slog.Logger
-	spawner         spawner // nil until SpawnSessions arms (W4)
+	log            *slog.Logger
+	spawner        spawner // nil until SpawnSessions arms (W4)
 	// usage reads what "/feedback summary" prints (feedback_summary.go);
 	// nil where the gateway has no cluster credentials, and the command then
 	// answers that the summary is unavailable.
