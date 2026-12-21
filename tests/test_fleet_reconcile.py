@@ -3344,6 +3344,40 @@ class WorkersTest(unittest.TestCase):
         self.assertNotIn(p9, boskos.acquired)
         self.assertEqual(sorted(boskos.released), [P7])
 
+    def test_a_termination_between_stop_reason_and_the_queue_lock_drains_without_leasing(self):
+        # Regression: if a termination lands (_TERMINATING set, run._stop still
+        # None) after stop_reason() returns None and before worker() acquires
+        # run.lock, the under-lock terminating() check drains pending without
+        # acquiring another Boskos lease.
+        boskos = _Boskos(free=[P7, P8])
+        tofu = _Tofu({P7: UPDATE_ONLY, P8: UPDATE_ONLY})
+        run = reconcile.Run()
+        real_stop_reason = run.stop_reason
+        stop_calls = [0]
+        window_result = []
+
+        def terminating_after_stop_reason():
+            result = real_stop_reason()
+            stop_calls[0] += 1
+            if stop_calls[0] == 2:
+                window_result.append(result)
+                reconcile._TERMINATING.set()
+            return result
+
+        run.stop_reason = terminating_after_stop_reason
+        outcomes = {}
+        try:
+            with mock.patch.object(boskos_pool.urllib.request, "urlopen", boskos), mock.patch("sys.stdout", io.StringIO()):
+                reconcile.reconcile_pool(BOSKOS, OWNER, runner=tofu, known=KNOWN, run=run, outcomes=outcomes)
+        finally:
+            reconcile._TERMINATING.clear()
+        self.assertEqual(window_result, [None])
+        self.assertIsNone(run._stop)
+        self.assertEqual(outcomes[P7][0], reconcile.OUTCOME_APPLIED)
+        self.assertEqual(outcomes[P8], (reconcile.OUTCOME_NOT_REACHED, reconcile.REASON_NOT_REACHED_TERMINATED))
+        self.assertEqual(boskos.acquired, [P7], "P8 was not leased once termination landed")
+        self.assertEqual(boskos.released, [P7])
+
     def test_a_termination_inside_the_stop_check_still_lists_the_rest_on_the_named_path(self):
         run = reconcile.Run()
         calls = []
