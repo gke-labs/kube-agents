@@ -353,11 +353,16 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/report_status.py \
      agents/platform/scripts/gitops_workspace.py \
      agents/platform/scripts/repo_ref.py \
      /opt/kube-agents/scripts/helpers/
+# helper_state.py (#5622): the run record a helper keeps in the audit-report
+# store between its runs, which a helper's port imports from beside it. Its
+# closure is report_status, gitops_workspace and repo_ref, copied above; the
+# import below fails the build if that stops being true.
+COPY --chmod=0644 agents/platform/scripts/helper_state.py /opt/kube-agents/scripts/helpers/
 RUN cd /opt/kube-agents/scripts/helpers \
     && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' sa_role_watch.py \
     && test "$(head -n 1 sa_role_watch.py)" = '#!/usr/bin/python3 -sE' \
     && test "$(stat -c '%U %a' sa_role_watch.py)" = 'root 755' \
-    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import sa_role_watch, report_status, credential_proxy_client, gitops_workspace, repo_ref" \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import sa_role_watch, report_status, credential_proxy_client, gitops_workspace, repo_ref, helper_state" \
     && PYTHONDONTWRITEBYTECODE=1 ./sa_role_watch.py --help | grep -q -- --dry-run
 # git for that skill's local half: the working copy `clone` unpacks from a
 # bundle, and `commit` and `publish` on it. It holds no credential; the profile
