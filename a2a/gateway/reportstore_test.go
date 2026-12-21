@@ -196,10 +196,13 @@ func TestAPlantedReportIsNeverStoredAndDoesNotOutliveARestart(t *testing.T) {
 	r, _ := startRigWithSpawnerCap(t, "platform", 0, nil)
 	const conv = injectKeyPrefix + "eval-plant-durable"
 	const planted = plantRootPrefix + "0a1b2c3d"
-	gatewayConversations{g: r.g}.KeepPlantedReport(conv, planted, "a planted report: np-quartz-7 is at 92%")
+	// The plant has the alert-run mark: the source of a plant is in the same
+	// cache as its text, so it is never stored either.
+	gatewayConversations{g: r.g}.KeepPlantedReport(conv, planted, "a planted report: np-quartz-7 is at 92%", true)
 	rec := &SessionRecord{Key: conv}
-	if got, _, ok := r.g.relayedReport(rec, planted, false, ""); !ok || got.Text != "a planted report: np-quartz-7 is at 92%" {
-		t.Fatalf("the plant before the restart: %+v %v", got, ok)
+	want := lib.PushedReport{TaskID: planted, Text: "a planted report: np-quartz-7 is at 92%", IncidentSource: lib.IncidentSourceAlert}
+	if got, _, ok := r.g.relayedReport(rec, planted, false, ""); !ok || got != want {
+		t.Fatalf("the plant before the restart: %+v %v, want %+v", got, ok, want)
 	}
 	addr := lib.ReportAddress{ChatID: conv, ThreadID: conv + lib.ReportReplyTaskSep + planted}
 	if row, ok := readReportRow(t, reportKV(t, r), addr.Key()); ok {
