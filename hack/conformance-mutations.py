@@ -1107,6 +1107,84 @@ MUTATIONS: list[Mutation] = [
         "credential by the role that it reads, with no set to hold it to",
     ),
     Mutation(
+        "A3-clone-runs-with-no-set-of-roles",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                    route = functools.partial(route, held_to=self._clone_roles(verb, role))\n',
+         '                    route = functools.partial(route)\n'),
+        "test_A3_clone_and_snapshot_hold_the_role_they_read_to_the_roles_of_the_caller",
+        "call `clone` with the payload alone, since the dispatch has asked the "
+        "lists before the verb -- the verb then chooses its credential by the "
+        "role that it reads, with no set to hold it to",
+    ),
+    Mutation(
+        "A3-role-selected-snapshot-runs-with-no-set-of-roles",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                    route = functools.partial(route, held_to=ROLE_SELECTED_SNAPSHOT_ROLES)\n',
+         '                    route = functools.partial(route)\n'),
+        "test_A3_clone_and_snapshot_hold_the_role_they_read_to_the_roles_of_the_caller",
+        "call a role-selected `snapshot` with the payload alone, since the "
+        "dispatch has asked the project gate before the verb -- the verb then "
+        "chooses its credential by the role that it reads, with no set to hold it to. "
+        "NOISY by construction against the row of the `snapshot` hold, which "
+        "reads the same set",
+    ),
+    Mutation(
+        "A3-snapshot-outside-the-host-table-runs-with-no-set-of-roles",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                    route = functools.partial(route, held_to=ROLE_SELECTED_SNAPSHOT_ROLES)\n',
+         '                    route = functools.partial(route, held_to=ROLE_SELECTED_SNAPSHOT_ROLES) if outside is None else route\n'),
+        "test_A3_a_profile_callers_snapshot_is_held_to_a_managed_repository",
+        "hand the set only for a name that the dispatch resolves -- the verb then "
+        "chooses its credential by the role that it reads, with no set to hold it to",
+    ),
+    Mutation(
+        "A3-role-selected-snapshot-set-holds-the-project-role",
+        "agents/platform/scripts/credential_proxy.py",
+        ('ROLE_SELECTED_SNAPSHOT_ROLES = frozenset({ROLE_MANAGED, ROLE_CONTEXT, ROLE_UNREGISTERED})\n',
+         'ROLE_SELECTED_SNAPSHOT_ROLES = frozenset({ROLE_MANAGED, ROLE_CONTEXT, ROLE_UNREGISTERED, ROLE_PROJECT})\n'),
+        "test_A3_clone_and_snapshot_hold_the_role_they_read_to_the_roles_of_the_caller",
+        "name each role in the set for a role-selected `snapshot`, since the "
+        "project gate answers for a project repository before the verb -- the "
+        "set then holds a role that the gate admits no such caller for",
+    ),
+    Mutation(
+        "A3-set-of-roles-holds-project-for-each-caller",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if self._project_read_rule(verb, role) is None:\n'
+         '            return frozenset({ROLE_MANAGED, ROLE_PROJECT})\n',
+         '        if True:\n'
+         '            return frozenset({ROLE_MANAGED, ROLE_PROJECT})\n'),
+        "test_A3_clone_and_snapshot_hold_the_role_they_read_to_the_roles_of_the_caller",
+        "hand each caller the managed and the project role, since the project "
+        "gate has answered before the verb -- the set then does not follow "
+        "project_read_refusal. NOISY by construction against the row of the "
+        "`snapshot` hold, which reads the same set for a held `snapshot`",
+    ),
+    Mutation(
+        "A3-clone-takes-a-role-outside-its-set",
+        "agents/platform/scripts/vcs_broker.py",
+        ('        if held_to is not None and role not in held_to:\n'
+         '            raise _repository_not_managed()\n'
+         '        return role\n',
+         '        return role\n'),
+        "test_A3_clone_and_snapshot_hold_the_role_they_read_to_the_roles_of_the_caller",
+        "return the role that `clone` reads with no look at the set, since the "
+        "role is one of project and managed there -- the verb then takes a "
+        "role that the dispatch did not hand it",
+    ),
+    Mutation(
+        "A3-snapshot-takes-a-role-outside-its-set",
+        "agents/platform/scripts/vcs_broker.py",
+        ('        if held_to is not None and role not in held_to:\n'
+         '            raise _repository_not_managed()\n'
+         '        LOGGER.info("snapshot credential forge=%s repo=%s role=%s", forge.name, repo, role)\n',
+         '        LOGGER.info("snapshot credential forge=%s repo=%s role=%s", forge.name, repo, role)\n'),
+        "test_A3_clone_and_snapshot_hold_the_role_they_read_to_the_roles_of_the_caller",
+        "choose the credential of `snapshot` by the role that it reads with no "
+        "look at the set -- the verb then takes a role that the dispatch did "
+        "not hand it",
+    ),
+    Mutation(
         "A3-route-roles-as-a-string",
         "agents/platform/scripts/credential_proxy.py",
         ('        if not isinstance(roles, tuple):\n            raise TypeError(\n',
@@ -2247,8 +2325,9 @@ MUTATIONS: list[Mutation] = [
          "                    project = None\n"),
         "test_A3_the_vcs_dispatch_asks_the_project_gate_before_any_snapshot",
         "drop the project question from the dispatch, since the rule has its own "
-        "tests -- the shell's snapshot of a project repository then clones it on "
-        "the read-only credential",
+        "tests -- the dispatch then asks no project question, and a role-selected "
+        "snapshot of a project repository goes on to the verb, which holds the "
+        "role that it reads to its set",
     ),
     Mutation(
         "A3-project-unreadable-list-passes",
@@ -2257,8 +2336,9 @@ MUTATIONS: list[Mutation] = [
          "            if True:\n                return None\n"),
         "test_A3_the_vcs_dispatch_asks_the_project_gate_before_any_snapshot",
         "leave an unreadable project list to the later gates on every verb, as "
-        "the managed list's gate answers it -- a snapshot then re-reads the list "
-        "and can clone a project repository on its credential unadmitted",
+        "the managed list's gate answers it -- a role-selected snapshot then runs "
+        "on a project list that cannot be read, and the verb reads such lists as "
+        "unregistered",
     ),
     Mutation(
         "A3-project-counts-as-managed",
@@ -9149,6 +9229,55 @@ Mutation(
         "lib.DelegateRequest: the model calls the tool exactly as the schema "
         "says, the adapter decodes straight into DelegateRequest, and the "
         "addressee it reads is always empty",
+    ),
+    Mutation(
+        "C1-script-delegate-wait-kind-renamed-in-lib",
+        "a2a/lib/scriptdelegate.go",
+        ('ScriptDelegateKindWait = "wait"', 'ScriptDelegateKindWait = "await"'),
+        "test_C1_the_script_delegate_wire_is_spelled_once_across_go_and_python",
+        "rename the script socket's wait kind in lib alone: the worker follows "
+        "the constant, the Python client still sends `wait`, and every script's "
+        "wait is refused as an unknown kind",
+    ),
+    Mutation(
+        "C1-script-delegate-wait-kind-hand-spelled-in-worker",
+        "a2a/worker-adapter/scriptdelegate.go",
+        ("\tcase lib.ScriptDelegateKindWait:\n", '\tcase "wait":\n'),
+        "test_C1_the_script_delegate_wire_is_spelled_once_across_go_and_python",
+        "hand-type the wait kind in the worker's switch instead of reading lib's "
+        "constant -- agrees today and silently stops the day lib's changes",
+    ),
+    Mutation(
+        "C1-script-delegate-wait-kind-drifts-in-the-client",
+        "agents/platform/scripts/delegate_client.py",
+        ('WAIT_KIND = "wait"', 'WAIT_KIND = "await"'),
+        "test_C1_the_script_delegate_wire_is_spelled_once_across_go_and_python",
+        "rename the Python client's wait kind alone: the worker refuses every "
+        "wait as an unknown kind",
+    ),
+    Mutation(
+        "C1-script-delegate-result-target-tag-renamed",
+        "a2a/lib/scriptdelegate.go",
+        ('Target string `json:"target"`', 'Target string `json:"addressee"`'),
+        "test_C1_the_script_delegate_wire_is_spelled_once_across_go_and_python",
+        "rename a wait result's target field on the Go side alone: the client "
+        "reads `target` and every result names no agent",
+    ),
+    Mutation(
+        "C1-script-delegate-targets-env-drifts-in-the-client",
+        "agents/platform/scripts/delegate_client.py",
+        ('TARGETS_FILE_ENV = "KA_DELEGATE_TARGETS_FILE"', 'TARGETS_FILE_ENV = "KA_TARGETS_FILE"'),
+        "test_C1_the_script_delegate_wire_is_spelled_once_across_go_and_python",
+        "shorten the targets file's variable in the client alone: every "
+        "delegate() fails as naming no targets file",
+    ),
+    Mutation(
+        "C1-script-delegate-socket-env-hand-spelled-in-worker",
+        "a2a/worker-adapter/scriptdelegate.go",
+        ('EnvDelegateSocket+"="+d.socket', '"A2A_DELEGATE_SOCKET="+d.socket'),
+        "test_C1_the_script_delegate_wire_is_spelled_once_across_go_and_python",
+        "hand-type the socket's variable where the worker sets it, so a rename "
+        "of EnvDelegateSocket leaves scripts dialing a name nothing sets",
     ),
     Mutation(
         "C1-cluster-view-env-renamed-on-the-gateway-side",

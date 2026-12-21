@@ -1073,7 +1073,7 @@ when the task ends, however it ends. A warm or restarted worker removes a file l
 it waits. A task with neither the part nor a fetched credential runs with no file, and its harness
 isn't told the variable, so it runs exactly as before. Today's broker client sends a credential with no target only on the
 audit-report routes, or on the version-control read verbs when it claims `repo_read` or is a
-report credential (the `unattended` tier with a trigger), or on the verbs of an unattended write when it is a report credential. So it sends none of these yet; the route that reads one will make it.
+report credential (the `unattended` tier with a trigger), or on the verbs of an unattended write or the four read routes of the findings queue when it is a report credential. So it sends none of these yet; the route that reads one will make it.
 
 - The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
   ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that
@@ -1200,8 +1200,10 @@ pod, where every opening typed turn carries the newest; a report the gateway sto
 bucket outlives a gateway restart
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). `incidentSource` is the incident
 source of the run that posted the report: `a2a-alert` (`lib.IncidentSourceAlert`) on the post of an
-alert route's run, and absent on each other report, from a gateway from before the field, and on a
-report that the gateway reads back from a row stored before the field (a row lives 14 days). The
+alert route's run, and on a report that the inject door planted with the mark of such a post
+(`alertRun`, `spec-chatops-gateway.md`). It is absent on each other report, from a gateway from
+before the field, and on a report that the gateway reads back from a row stored before the field
+(a row lives 14 days). The
 gateway keeps it with the report, in memory and on the stored row, so each turn that carries the
 report carries it. It is the word that the stored incident row of a new alert thread has, and the two
 can differ: a reply of an alert run in a thread recorded with no source, and a thread delivery of an

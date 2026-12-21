@@ -228,11 +228,11 @@ it, because that stage may take no file but its pins (`tests/test_sandbox_yq_fro
 module proxy fetches stay exposed. `python3 -m unittest tests.test_go_fetch_retry` holds the helper's
 behaviour and checks that every other module fetch in those builds goes through it.
 
-`deploy/docker/Dockerfile` uses the same helper in `watcher-builder` and `a2a-builder`, because a
-failed `RUN` keeps no module and the step retry starts the download again. Each stage downloads its
-modules ahead of the sources and then sets `GOPROXY=off`, so the build and the notices read the
-module cache only; `tests.test_go_fetch_retry` holds the helper and that order in both stages. Its
-`gh-notices` stage goes without the helper, so its module proxy fetches stay exposed.
+`deploy/docker/Dockerfile` uses the same helper in `watcher-builder`, `a2a-builder`, and
+`gh-builder`, because a failed `RUN` keeps no module and the step retry starts the download again.
+`watcher-builder` and `a2a-builder` each download their modules ahead of the sources and then set
+`GOPROXY=off`, so the build and the notices read the module cache only; `tests.test_go_fetch_retry`
+holds the helper in all three stages and that download-before-build order in the first two.
 
 `docs-deploy.yml` retries its `actions/deploy-pages` step with the same pause and retry steps,
 because the Pages service now and then refuses or times out a deployment that a later attempt
@@ -365,23 +365,20 @@ Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy
 The report also has a row for Node, npm, uv, gcloud and kubectl, which stay a bump by hand, and a
 row `go` for the Go patch bump; later paragraphs have their rules, and the rest of this one is
 about the four tools above.
-gh pins a version, the sha256 of its `.deb` download for amd64 and for arm64, the sha256 of its
-license text (`GH_LICENSE_SHA256`, read from the source repository at the tag of the version), and
-its Go module sum (`GH_MODULE_SUM`, verified against `proxy.golang.org` and `sum.golang.org` for
-the `gh-notices` stage that collects transitive Go notices). helm, yq and tofu are compiled from
-their Go modules in builder stages, so each pins a version and one module sum (`HELM_MODULE_SUM`,
-`YQ_MODULE_SUM`, `OPENTOFU_MODULE_SUM`).
+helm, yq, tofu, and gh are compiled from their Go modules in builder stages, so each pins a version
+and one module sum (`HELM_MODULE_SUM`, `YQ_MODULE_SUM`, `OPENTOFU_MODULE_SUM`, `GH_MODULE_SUM`). gh
+also pins the sha256 of its license text (`GH_LICENSE_SHA256`, read from the source repository at
+the tag of the version).
 That sum is the `h1:` hash of the module in a `go.sum` line. Each builder stage stops unless the
-module it downloads has that sum, and the image ships the license text of that same module.
+module it downloads has that sum.
 [`scripts/tool_pin_report.py`](../scripts/tool_pin_report.py) holds the rules. The job changes no
 pin and opens no pull request: its report is the job summary, with one row for each tool. A pin
 moves only to a patch release on the line of the pin (`3.22.1` to `3.22.2`). A newer line (`4.3.3`)
 is in the table for a person, who decides that bump. The cooldown is 7 days: a pin moves to a
 release only when its publish time on GitHub is 7 days old or more. That is the same number as the
 `cooldown` of Dependabot in `.github/dependabot.yml`; `scripts/test_tool_pin_report.py` holds the
-two equal. A younger release is in the table with the day on which it leaves the cooldown. Before a pin moves for gh, the job downloads the release file of each arch, computes its sha256, and
-requires that sum in the checksum file of the release; a tool with a failed read shows as not
-checked. For helm, yq, tofu and gh, the job also downloads the zip file of the module from `proxy.golang.org`,
+two equal. A younger release is in the table with the day on which it leaves the cooldown. Before a pin moves
+for helm, yq, tofu, or gh, the job downloads the zip file of the module from `proxy.golang.org`,
 computes the module sum, and requires that sum in the answer of the Go checksum database
 (`sum.golang.org`). The job does not verify the signed tree of that answer: the comparison trusts
 that host and the HTTPS transport. To get the sum by hand, run
@@ -435,9 +432,10 @@ pin of npm that is far behind can be absent from the list that the report reads;
 as not checked. leeway is not in the
 report.
 
-The Go that compiles yq, helm, leeway and tofu is not
-a tool pin: it is the Go builder image (`GOLANG_VERSION`), and `*_MIN_GO_VERSION` in the Dockerfile
-(`YQ_MIN_GO_VERSION`, `HELM_MIN_GO_VERSION`, `LEEWAY_MIN_GO_VERSION`, `OPENTOFU_MIN_GO_VERSION`)
+The Go that compiles yq, helm, leeway, tofu, and gh is not
+a tool pin: it is the Go builder image (`GOLANG_VERSION`), and `*_MIN_GO_VERSION` in the Dockerfiles
+(`YQ_MIN_GO_VERSION`, `HELM_MIN_GO_VERSION`, `LEEWAY_MIN_GO_VERSION`, `OPENTOFU_MIN_GO_VERSION` in
+`deploy/sandbox/Dockerfile`, and `GH_MIN_GO_VERSION` in `deploy/docker/Dockerfile`)
 is the lowest Go each build accepts. The builder tag names a Go patch, so the images do not take a
 new Go patch by themselves. On each Go patch release, move the `toolchain` line of every `go.mod`,
 the `golang` tag of `images.json` and each `GOLANG_VERSION` default together in one change;

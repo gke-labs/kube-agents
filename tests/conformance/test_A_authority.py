@@ -2740,7 +2740,10 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             status, answer = ask(shell, bare_name)
             self.assertEqual(200, status, answer)
             self.assertEqual(([bare_name], [], []), (ran, resolved, asked))
-            self.assertEqual([None], holds, "the shell's snapshot must run as before")
+            # A role-selected `snapshot` runs with its set of roles.
+            self.assertEqual(
+                [cp.ROLE_SELECTED_SNAPSHOT_ROLES], holds, "the shell's snapshot ran with no set of roles, or another one"
+            )
             reset()
             status, answer = ask(curator, url(managed))
             self.assertEqual(200, status, answer)
@@ -9840,14 +9843,117 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
             snapshot(cp.CALLER_ROLE_SHELL, "acme/infra")
             self.assertEqual(["https://github.com/acme/infra"], ran, "a repository that is not a project one is served")
         # An unreadable project list never lets a role-selected snapshot through:
-        # its broker call would read the list again and could pick the
-        # project's credential for a caller the gate never admitted.
+        # no later gate asks the lists for it, and its broker call reads
+        # lists that cannot be read as unregistered.
         ran.clear()
         with mock.patch.object(cp, "_project_repository_cache", None), \
                 mock.patch("gitops_workspace.get_project_repo_keys", side_effect=RuntimeError("kubectl exited 1")), \
                 self.assertLogs(cp.LOGGER, level="WARNING"):
             self.assertEqual(503, snapshot(cp.CALLER_ROLE_SHELL, "acme/plans"))
         self.assertEqual([], ran, "a snapshot ran on an unreadable project list")
+
+    def test_A3_clone_and_snapshot_hold_the_role_they_read_to_the_roles_of_the_caller(self) -> None:
+        # `clone` and `snapshot` read the repository's role again to choose
+        # their credential. The dispatch hands each of them the roles that it
+        # admits the caller for, and the verb holds the role that it reads to
+        # that set. Driven through the handler's own dispatch, which hands the
+        # set to a stand-in of the verb, and then through the verb's own role
+        # read (VcsBroker._clone_role, VcsBroker._snapshot_git) with that set.
+        cp = h.credential_proxy
+        vb = cp.vcs_broker
+        managed = "acme/infra"
+
+        class Forge:
+            name, hosts, scheme = "github", ("github.com",), "https"
+
+        holds: list = []
+
+        class Vcs(types.SimpleNamespace):
+            def __getattr__(self, name):
+                return lambda payload: {}
+
+        def verb_stand_in(payload: dict, held_to: object = None) -> dict:
+            holds.append(held_to)
+            return {}
+
+        vcs = Vcs(
+            registry=types.SimpleNamespace(resolve=lambda named: (Forge(), named.rsplit("github.com/", 1)[-1])),
+            snapshot_source=lambda named: (named, None),
+            snapshot=verb_stand_in,
+            clone=verb_stand_in,
+        )
+
+        def handed(verb: str, principal: object, planner: str = self.PLANNER) -> object:
+            """The set of roles that the dispatch hands ``verb`` for a managed repository."""
+            holds.clear()
+            body = json.dumps({"repository": f"https://github.com/{managed}"}).encode()
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal, handler.vcs, handler.planner_profile = principal, vcs, planner
+            handler.headers = email.message.Message()
+            handler.headers["Content-Length"] = str(len(body))
+            handler.rfile = io.BytesIO(body)
+            handler.max_request_bytes = 1 << 20
+            handler._session_slot = lambda role: contextlib.nullcontext()
+            handler._request_slot = lambda klass=None: contextlib.nullcontext()
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            with mock.patch.object(cp, "repository_is_managed", lambda name, forge=None: name == managed), \
+                    mock.patch.object(cp, "repository_is_project", lambda name, forge=None: False):
+                handler._dispatch_vcs_post(verb)
+            self.assertEqual(200, replies[0][0], replies)
+            self.assertEqual(1, len(holds), "the verb ran more than one time, or not at all")
+            return holds[0]
+
+        def role_read(read: object, held_to: object, role: str) -> object:
+            """The role that the verb's own read gives with ``held_to``, or its refusal."""
+            broker = types.SimpleNamespace(
+                _repository_role=lambda forge, repo: role, _read_only_git=lambda bound, verb: None
+            )
+            bound = types.SimpleNamespace(forge=Forge(), repo=managed)
+            try:
+                return read(broker, bound, held_to)
+            except cp.providers.WorkspaceError as exc:
+                return exc.status, exc.fields.get("code")
+
+        def profile(name: str) -> object:
+            task = types.SimpleNamespace(task="task-1", expires=4_000_000_000, permits=frozenset(), profile=name)
+            return cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u", task=task)
+
+        shell = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_SHELL)
+        not_managed = (403, "REPOSITORY_NOT_MANAGED")
+        managed_alone = frozenset({cp.ROLE_MANAGED})
+        with_project = frozenset({cp.ROLE_MANAGED, cp.ROLE_PROJECT})
+        # `clone`: managed, and project where the project gate admits the caller.
+        for case, principal, planner, want in (
+            ("the planner's profile", profile(self.PLANNER), self.PLANNER, with_project),
+            ("another profile", profile("fleet-audit"), self.PLANNER, managed_alone),
+            ("a profile, no planner named", profile(self.PLANNER), "", managed_alone),
+            ("the shell", shell, self.PLANNER, managed_alone),
+            ("a caller with no role", None, self.PLANNER, managed_alone),
+        ):
+            with self.subTest(verb="clone", case=case):
+                held_to = handed("clone", principal, planner)
+                self.assertEqual(want, held_to, "clone ran with no set of roles, or another one")
+                self.assertEqual(cp.ROLE_MANAGED, role_read(vb.VcsBroker._clone_role, held_to, cp.ROLE_MANAGED))
+                self.assertEqual(
+                    cp.ROLE_PROJECT if want == with_project else not_managed,
+                    role_read(vb.VcsBroker._clone_role, held_to, cp.ROLE_PROJECT),
+                )
+        # A role-selected `snapshot`: each role but project. The project gate
+        # admits no caller of a role-selected `snapshot`.
+        each_but_project = frozenset({cp.ROLE_MANAGED, cp.ROLE_CONTEXT, cp.ROLE_UNREGISTERED})
+        self.assertEqual(each_but_project, cp.ROLE_SELECTED_SNAPSHOT_ROLES)
+        for case, principal in (("the shell", shell), ("a caller with no role", None)):
+            with self.subTest(verb="snapshot", case=case):
+                held_to = handed("snapshot", principal)
+                self.assertEqual(each_but_project, held_to, "a role-selected snapshot ran with no set of roles, or another one")
+                self.assertEqual(not_managed, role_read(vb.VcsBroker._snapshot_git, held_to, cp.ROLE_PROJECT))
+        for role in (*cp.required_roles("/v1/vcs/snapshot"), ""):
+            role_selected = role != cp.CALLER_ROLE_CURATOR and not cp.vcs_snapshot_is_managed_only(role, "snapshot")
+            for name in (None, self.PLANNER):
+                with self.subTest(role=role, profile=name):
+                    if role_selected:
+                        self.assertIsNotNone(cp.project_read_refusal(role, name, self.PLANNER, "snapshot"))
 
     def test_A3_a_project_repository_is_never_a_managed_one(self) -> None:
         # Every write gate asks repository_is_managed; a repository that

@@ -363,6 +363,8 @@ The chart loads a call log on every install, which writes two kinds of JSON line
 
 A `content_filter` line also carries the provider's own reason, where LiteLLM kept it. `nativeFinishReason` is the provider's word, such as Gemini's `SAFETY` or `OTHER` or Anthropic's `refusal`. `blockReason` names a Gemini prompt block, and `safetyRatings` lists up to eight Gemini safety ratings that are blocked or rated medium or high. LiteLLM keeps no finish or block reason for a blocked Gemini answer that streamed, so that line carries at most its ratings.
 
+The agent pod's `platform-agent` container sends a call that ended `content_filter` with no reply text once more, so the log shows a second call after that line; a second such answer ends that turn as failed. A worker that runs `core-agent` does not send the call again. A block by a guardrail you configured, or a refusal with no text, ends the same way and gets the same one retry. The same filter runs again, the cost is one extra call, and a second block shows the same failure.
+
 Each line carries LiteLLM's call ID as `callId`, logged only as LiteLLM's own UUID, and an agent worker's `gateway proxy: model call` line logs the same ID as `gatewayCallId`. No line carries a prompt, an answer, a model name, a header, a key or an error message. On the Gemini-native streaming route LiteLLM records the first chunk only at the end, so the line leaves `firstChunkMs` out there; a disconnect before the first chunk leaves it out too. A streamed call that stalls has `started` lines and no `finished` line, so the two logs together show which side lost the end. The kustomize dev copy does not load the call log.
 
 ### Pass-through trajectory logging
