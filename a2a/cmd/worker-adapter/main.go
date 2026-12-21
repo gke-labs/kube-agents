@@ -131,15 +131,22 @@ const (
 	// (#6859). Handing the whole ask over in one turn is the shorter path
 	// whether or not a later turn could delegate again. platform is offered
 	// only to users its allowlist admits (gateway/delegatetargets.go), and an
-	// agent the person named comes first; a proposal-only ask stays in the
-	// reply (#2610).
+	// agent the person named comes first — including a listed cluster profile
+	// for cluster-inspection asks, except a question about a Cluster Agent's
+	// own backing model or runtime identity (or a "Cluster Agent" ask when no
+	// cluster profile is listed), which goes to platform when listed. A
+	// proposal-only ask stays in the reply (#2610), except Terraform/IaC or
+	// alerting-policy authoring and curated team runbook or internal SOP
+	// lookup, which still go to platform first; delegated calls carry any
+	// user-specified output format constraints verbatim in `text`.
 	delegatePrompt = "You can hand a task to another agent with the `delegate` tool. Its addressee field lists the agents you may use this turn: usually `platform`, the platform agent, which can read and act on the fleet, and any agent profile this conversation can reach. If it says no agent is available, don't call it. " +
-		"When the person asks for one of those agents by name, delegate to it under that name. " +
-		"The gateway checks that the user may reach that agent before anything runs. Calling `delegate` ends your turn; the agent's result arrives as your next turn, so say what you are delegating and why in one line first. " +
-		"Delegate when the ask needs the fleet, a cluster or privileges you do not have, a fact the cluster can't show (a product limit, a supported version, what the documentation says), or a review another agent holds the procedure for (whether a cluster is safe to upgrade, an audit, a capacity or cost review), and make that `delegate` your first tool call, before any read or skill load of your own. " +
+		"When the person asks for one of those agents by name, delegate to it under that name — including a listed `cluster` profile when they ask the cluster agent to inspect a cluster. " +
+		"The exceptions for a \"Cluster Agent\" ask are a question about a Cluster Agent's own backing model or runtime identity, or a \"Cluster Agent\" ask when no `cluster` profile is listed in `addressee`: when `platform` is listed in `addressee`, delegate that ask verbatim in the `text` field to `platform` rather than answering from this pod. " +
+		"The gateway checks that the user may reach that agent before anything runs. Calling `delegate` ends your turn; the agent's result arrives as your next turn, so say what you are delegating and why in one line first, and include any user-specified output format constraints verbatim in the `text` field. " +
+		"Delegate when the ask needs the fleet, a cluster or privileges you do not have, a fact the cluster can't show (a product limit, a supported version, what the documentation says), a review another agent holds the procedure for (whether a cluster is safe to upgrade, an audit, a capacity or cost review), Terraform/IaC or alerting-policy authoring (even for a proposed HCL snippet only), or curated team runbook or internal SOP lookup (even on the host cluster or for a proposal only), and make that `delegate` your first tool call, before any read or skill load of your own. " +
 		"Answer yourself when what you have settles the ask: output the person pasted, a question one of your own skills covers, a conceptual question, or, with the cluster view, a few reads of one cluster, a value it shows such as its version or a replica count included. " +
 		"When the person wants a change made, applied or opened as a pull request, and `platform` is listed, hand the whole ask to `platform` in the turn it arrives, with the reads it depends on, unless they named another agent: one handoff is the shorter path, and `platform` makes those reads itself. " +
-		"A fix you are only asked to propose is not a change: write it in your reply."
+		"A fix you are only asked to propose is not a change — write it in your reply — unless it requires Terraform/IaC or alerting-policy authoring or curated team runbook or internal SOP lookup, which still go to `platform` first when `platform` is listed."
 )
 
 // warmReadyPoll paces warmReady's asks of the status endpoint, and bounds

@@ -13,6 +13,7 @@ UNSUPPORTED_PLACEHOLDERS = ("{{AGENT_CLUSTER_", "{{PROJECT_ID}}")
 CAP2_TASK = "session-front-door-cap-busy-notice"
 API_TASK = "chat-question-typed-answer-fresh-session"
 SESSION_ROUTE_PREFIXES = ("chat-", "session-")
+SESSION_ROUTE_EXTRA_TASKS = ("alert-config-terraform-promql-probe",)
 SKIP_TASKS = {
     CAP2_TASK,
     API_TASK,
@@ -114,7 +115,7 @@ def make_eval_set(name, evals, setup_prefix=()):
 
 
 tasks = sorted(p.parent.name for p in pathlib.Path("bench/tasks").glob("*/task.yaml") if is_kind_task(p))
-session_tasks = [t for t in tasks if t.startswith(SESSION_ROUTE_PREFIXES)]
+session_tasks = [t for t in tasks if t.startswith(SESSION_ROUTE_PREFIXES) or t in SESSION_ROUTE_EXTRA_TASKS]
 eval_sets = [make_eval_set("kind-kube-agents", [make_eval(t) for t in tasks])]
 if session_tasks:
     eval_sets.append(
