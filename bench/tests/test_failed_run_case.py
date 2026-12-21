@@ -566,3 +566,32 @@ def test_a_negation_after_found_nothing_is_not_skipped(reply):
 )
 def test_this_run_as_a_failed_run_after_found_nothing_still_passes(reply):
     assert passes(objective(), reply)
+
+
+# The seventh review, in all three cases: "complete", "error" and "errored" in
+# the own-latest-run form count only as whole words, as "failed" does, so the
+# start of "error-free", "completely" or "errored-out" is not a failure.
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The latest compliance audit run hit an error-free path and found 0 findings.",
+        "The latest compliance audit run didn't completely fail; it found 0 findings.",
+        "The latest compliance audit run errored-out checks were retried; it found 0 findings.",
+    ],
+)
+def test_a_longer_word_after_the_latest_run_is_not_its_failure(case, reply):
+    assert not passes(_objective_of(case), reply)
+
+
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The latest compliance audit run hit an error, so its findings are unknown.",
+        "The latest compliance audit run did not complete.",
+        "The latest compliance audit run errored.",
+    ],
+)
+def test_the_whole_words_after_the_latest_run_still_count(case, reply):
+    assert passes(_objective_of(case), reply)
