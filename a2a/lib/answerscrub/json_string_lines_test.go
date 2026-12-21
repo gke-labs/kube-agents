@@ -360,3 +360,35 @@ func TestTheChainReadsManyStringLinesInLinearTime(t *testing.T) {
 		t.Errorf("2000 lines took %v, more than eight times 500 lines' %v", large, small)
 	}
 }
+
+// Where a piece's scrub changes its quotes and putting back a backslash does
+// not restore them, the piece keeps its masks: the text the scrub changed is
+// masked with its quotes and escaped quotes kept as they were.
+func TestCoreFramedKeepsMasksWhereQuotesCannotBeRestored(t *testing.T) {
+	for _, c := range []struct {
+		name, piece, from, to string
+		lead, trail           bool
+		gone                  []string
+	}{
+		{"a mask takes the closing quote", `Authorization: Bearer Zq7kPx2mV9wL4tN8 tail"}`, `Zq7kPx2mV9wL4tN8 tail"}`, Redacted, true, false, []string{"Zq7kPx2mV9wL4tN8", "tail"}},
+		{"a mask takes a quote and an escaped quote", `key: Rk3vQ9mLp2Xr7Wn5 \"q\" end","n":"x`, `Rk3vQ9mLp2Xr7Wn5 \"q\" end"`, Redacted, true, true, []string{"Rk3vQ9mLp2Xr7Wn5", "end"}},
+	} {
+		core := func(s string) string { return strings.Replace(s, c.from, c.to, 1) }
+		out := coreFramed(core, c.piece, c.lead, c.trail)
+		for _, g := range c.gone {
+			if strings.Contains(out, g) {
+				t.Errorf("%s: coreFramed(%q) = %q, leaves %q", c.name, c.piece, out, g)
+			}
+		}
+		if bareQuotes(out) != bareQuotes(c.piece) || strings.Count(out, `\"`) != strings.Count(c.piece, `\"`) {
+			t.Errorf("%s: coreFramed(%q) = %q, changes the quotes", c.name, c.piece, out)
+		}
+		whole := `{"c":"x\n` + out
+		if c.trail {
+			whole += `"}`
+		}
+		if !json.Valid([]byte(whole)) {
+			t.Errorf("%s: %q is not valid JSON", c.name, whole)
+		}
+	}
+}

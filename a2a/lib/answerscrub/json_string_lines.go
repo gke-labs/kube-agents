@@ -356,8 +356,9 @@ func stringLineKeyNamesSecret(s string, key, l jsonStringLit) bool {
 // ends; a quote core leaves at an edge it was added to is taken off again.
 // Where core leaves other bare quotes than p held, it took an escaped
 // quote's backslash, which is put back after the marker
-// (restoreEscapedQuotes), or a quote; failing the repair, the piece is kept
-// as it was for the floor to mask.
+// (restoreEscapedQuotes), or a quote; failing the repair, the text core
+// changed is masked with p's quotes and escaped quotes kept
+// (maskKeepingQuotes).
 func coreFramed(core func(string) string, p string, lead, trail bool) string {
 	if lead {
 		p = `"` + p
@@ -370,11 +371,11 @@ func coreFramed(core func(string) string, p string, lead, trail bool) string {
 		// A mask took the backslash of an escaped quote and left the quote
 		// bare, or took a quote that closes a literal. A backslash taken
 		// goes back after the marker; where the quotes are still not as
-		// they were, the piece stays as it was, and the floor masks what the
-		// whole text's scrub hides in it.
-		out = restoreEscapedQuotes(p, out, want)
-		if bareQuotes(out) != want {
-			out = p
+		// they were, the text core changed is masked with its quotes kept.
+		if r := restoreEscapedQuotes(p, out, want); bareQuotes(r) == want {
+			out = r
+		} else {
+			out = maskKeepingQuotes(p, out)
 		}
 	}
 	if lead && strings.HasPrefix(out, `"`) {
@@ -384,6 +385,73 @@ func coreFramed(core func(string) string, p string, lead, trail bool) string {
 		out = out[:len(out)-1]
 	}
 	return out
+}
+
+// maskKeepingQuotes masks the text of p that out, core's result over p,
+// changed: from where the two first differ to where they last do. Each run
+// of that text inside a literal, between quotes and escaped quotes or
+// backslashes, becomes a marker; those quotes and escapes, and the text
+// outside literals, stay as p had them, so out's masks inside literals stay
+// and p's JSON structure is as it was.
+func maskKeepingQuotes(p, out string) string {
+	lo := 0
+	for lo < len(p) && lo < len(out) && p[lo] == out[lo] {
+		lo++
+	}
+	hi := 0
+	for hi < len(p)-lo && hi < len(out)-lo && p[len(p)-1-hi] == out[len(out)-1-hi] {
+		hi++
+	}
+	hi = len(p) - hi
+	// Neither edge cuts an escape apart.
+	for lo > 0 && oddBackslashesBefore(p, lo) {
+		lo--
+	}
+	if hi > lo && hi < len(p) && oddBackslashesBefore(p, hi) {
+		hi++
+	}
+	// Whether p[lo] stands inside a literal.
+	in := false
+	for i := 0; i < lo; i++ {
+		switch p[i] {
+		case '\\':
+			i++
+		case '"':
+			in = !in
+		}
+	}
+	var b strings.Builder
+	b.WriteString(p[:lo])
+	run := false
+	for i := lo; i < hi; {
+		keep, n := !in, 1
+		switch {
+		case p[i] == '"':
+			keep, in = true, !in
+		case p[i] == '\\' && i+1 < len(p):
+			keep, n = p[i+1] == '"' || p[i+1] == '\\', 2
+		}
+		if keep {
+			b.WriteString(p[i : i+n])
+			run = false
+		} else if !run {
+			b.WriteString(Redacted)
+			run = true
+		}
+		i += n
+	}
+	b.WriteString(p[hi:])
+	return b.String()
+}
+
+// oddBackslashesBefore says whether an odd run of backslashes ends at
+// s[at-1], so s[at] is the escaped byte of an escape.
+func oddBackslashesBefore(s string, at int) bool {
+	n := 0
+	for at-1-n >= 0 && s[at-1-n] == '\\' {
+		n++
+	}
+	return n%2 == 1
 }
 
 // restoreEscapedQuotes puts a backslash in front of each bare quote that
