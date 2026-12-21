@@ -22,6 +22,7 @@
 # the lane on.
 ./tasks/fleet-drift-canary-votes-over-child-records/task.yaml
 # The onboarding canary's case (#5623, #10424): its children's sealed records
-# merged, a child's finding stored, nothing delivered. Not run on the lane yet:
-# #10424's leased-lane runs record its red on main and its greens.
+# merged, a child's finding stored, nothing delivered. Not run on the lane yet.
+# Its red on main holds by construction (main has no onboarding row to fire);
+# its greens come from main-c nights after #10424 merges.
 ./tasks/onboarding-canary-merges-sealed-child-records/task.yaml
