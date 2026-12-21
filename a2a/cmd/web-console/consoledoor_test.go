@@ -571,11 +571,46 @@ func TestADoorCancelNobodyAnswersEndsAtTheBound(t *testing.T) {
 	t.Cleanup(nc.Close)
 	d := testDoor(t, s.ClientURL())
 	start := time.Now()
-	if out := d.cancelTurn("0123456789abcdef0123456789abcdef", "m-1", ""); out != "" {
-		t.Fatalf("outcome = %q, want none", out)
+	if out, ended := d.cancelTurn("0123456789abcdef0123456789abcdef", "m-1", ""); out != "" || ended {
+		t.Fatalf("outcome = %q, ended = %v, want none", out, ended)
 	}
 	if el := time.Since(start); el < consoleDoorCancelWait-time.Second || el > consoleDoorCancelWait+5*time.Second {
 		t.Fatalf("waited %s, want about %s", el, consoleDoorCancelWait)
+	}
+	// With no end at all, the page says the turn may still be running.
+	msg := (&consoleTurnGaveUp{cause: context.DeadlineExceeded}).Error()
+	if !strings.Contains(msg, "heard nothing back") || strings.Contains(msg, "took the cancel") {
+		t.Fatalf("no-answer message = %q", msg)
+	}
+}
+
+// A cancel whose own turn ends with no line before it was still taken: on an
+// unowned conversation, a turn taken out of the session cap's line gets its
+// "won't run" line on that turn's reply subject, so the cancel's subject sees
+// only the bare end. The page says the gateway took the cancel, not that it
+// heard nothing back.
+func TestADoorCancelAnsweredWithABareEndWasTaken(t *testing.T) {
+	s := startDoorServer(t)
+	fakeDoorGateway(t, s.ClientURL(), func(in consoleInFrame) []consoleOutFrame {
+		if in.Kind == "cancel" {
+			return []consoleOutFrame{{MessageID: "e-2", Kind: "notice", InReplyTo: in.MessageID}}
+		}
+		return []consoleOutFrame{{MessageID: "c-1", Text: "⏳ waiting for a free session"}}
+	})
+	d := testDoor(t, s.ClientURL())
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "", func(string) {}, nil)
+	var gaveUp *consoleTurnGaveUp
+	if !errors.As(err, &gaveUp) || gaveUp.outcome != "" || !gaveUp.ended {
+		t.Fatalf("turn err = %v (%+v)", err, gaveUp)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "the gateway took the cancel") || !strings.Contains(msg, "check the conversation for the outcome") || strings.Contains(msg, "heard nothing back") {
+		t.Fatalf("message = %q", msg)
+	}
+	if el := time.Since(start); el > consoleDoorCancelWait/2 {
+		t.Fatalf("waited %s: the end should release the tab, not the bound", el)
 	}
 }
 

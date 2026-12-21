@@ -100,13 +100,21 @@ const consoleDoorCancelWait = 10 * time.Second
 
 // consoleTurnGaveUp is a turn the console stopped waiting for: it asked the
 // gateway to cancel it, and outcome says what the gateway answered (a line
-// it posted), or "" when no answer came within consoleDoorCancelWait.
+// it posted), or "" when no line came. ended is whether the cancel's own
+// turn ended within consoleDoorCancelWait: an end with no line before it is
+// still the gateway taking the cancel, whose outcome went elsewhere (on an
+// unowned conversation, a turn taken out of the session cap's line gets its
+// "won't run" line on that turn's reply subject, not the cancel's).
 type consoleTurnGaveUp struct {
 	cause   error
 	outcome string
+	ended   bool
 }
 
 func (e *consoleTurnGaveUp) Error() string {
+	if e.outcome == "" && e.ended {
+		return "the console stopped waiting for the agent and asked it to stop; the gateway took the cancel, so check the conversation for the outcome"
+	}
 	if e.outcome == "" {
 		return "the console stopped waiting for the agent and asked it to stop, but heard nothing back, so it may still be running; check the conversation before sending again"
 	}
@@ -299,7 +307,8 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 				// a closed tab included. The gateway is told, so the
 				// task doesn't run on and take the next message as a
 				// steer (#10021).
-				return "", &consoleTurnGaveUp{cause: ctx.Err(), outcome: d.cancelTurn(conversation, messageID, loginToken)}
+				outcome, ended := d.cancelTurn(conversation, messageID, loginToken)
+				return "", &consoleTurnGaveUp{cause: ctx.Err(), outcome: outcome, ended: ended}
 			}
 			// Only a wait that ran out is the gateway's silence; a closed
 			// connection or a bad subscription is the door's own failure.
@@ -362,36 +371,39 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 }
 
 // cancelTurn tells the gateway this console gave up on the turn messageID,
-// and returns the line the gateway answered with: that the task was stopped,
-// or had already ended. It waits at most consoleDoorCancelWait, on its own
-// clock: the turn's context has already ended. "" when nothing came back.
-func (d *consoleDoor) cancelTurn(conversation, messageID, loginToken string) string {
+// and returns the line the gateway answered with (that the task was stopped,
+// or had already ended) and whether the cancel's own turn ended. It waits at
+// most consoleDoorCancelWait, on its own clock: the turn's context has
+// already ended. An end with no line before it is the gateway taking the
+// cancel with its outcome posted elsewhere: "", true. Nothing at all within
+// the wait is "", false.
+func (d *consoleDoor) cancelTurn(conversation, messageID, loginToken string) (string, bool) {
 	if !d.nc.IsConnected() {
-		return ""
+		return "", false
 	}
 	cancelID, err := randomHex(16)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	replyToken, err := randomHex(16)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	replySubject := lib.ConsoleReadReplyPrefix + replyToken
 	sub, err := d.nc.SubscribeSync(replySubject)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	defer func() { _ = sub.Unsubscribe() }()
 	if err := d.nc.FlushTimeout(consoleDoorFlushTimeout); err != nil {
-		return ""
+		return "", false
 	}
 	frame, err := json.Marshal(consoleInFrame{MessageID: cancelID, Kind: "cancel", Cancel: messageID, Token: loginToken, ReplySubject: replySubject})
 	if err != nil {
-		return ""
+		return "", false
 	}
 	if err := d.nc.Publish("chat.console."+conversation+".in", frame); err != nil {
-		return ""
+		return "", false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), consoleDoorCancelWait)
 	defer cancel()
@@ -399,7 +411,7 @@ func (d *consoleDoor) cancelTurn(conversation, messageID, loginToken string) str
 	for {
 		m, err := sub.NextMsgWithContext(ctx)
 		if err != nil {
-			return last
+			return last, false
 		}
 		var f consoleOutFrame
 		if json.Unmarshal(m.Data, &f) != nil {
@@ -410,9 +422,9 @@ func (d *consoleDoor) cancelTurn(conversation, messageID, loginToken string) str
 			// The cancel's turn is over; a notice that carries text is
 			// the answer itself.
 			if f.Text != "" {
-				return f.Text
+				return f.Text, true
 			}
-			return last
+			return last, true
 		case f.Kind == "" && f.Text != "" && (f.InReplyTo == "" || f.InReplyTo == cancelID):
 			last = f.Text
 		}
