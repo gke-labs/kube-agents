@@ -1747,19 +1747,22 @@ def _forge_write_calls() -> list[tuple[str, str, int, tuple[str, ...], str]]:
 
 # The findings read rows (docs/designs/platform-as-profile-state-homes.md, "How
 # the broker holds a read"). A stand-in for the claims of a report credential
-# whose trigger is a built-in schedule's, on the profile `fleet-audit`.
+# whose trigger is a built-in schedule's, on the profile `fleet-audit` and the
+# stream `findings-nudge`: the one pair of the read allowlist.
 _FINDINGS_READS = ("/v1/findings/ranked", "/v1/findings", "/v1/findings/additions", "/v1/findings/publication/findings-nudge")
-_FINDINGS_ALLOWLIST = frozenset({"fleet-audit"})
+_FINDINGS_PROFILE = "fleet-audit"
+_FINDINGS_STREAM = "findings-nudge"
+_FINDINGS_ALLOWLIST = frozenset({(_FINDINGS_PROFILE, _FINDINGS_STREAM)})
 
 
-def _findings_trigger(stream: str = "findings-nudge", origin: str = "builtin", name: str | None = None):
+def _findings_trigger(stream: str = _FINDINGS_STREAM, origin: str = "builtin", name: str | None = None):
     return types.SimpleNamespace(origin=origin, stream=stream, name=f"schedule/{stream}" if name is None else name)
 
 
 def _findings_claims(**changes):
     claims = {
         "report_only": True, "repo_read_only": False, "claims_only": False, "target": None,
-        "profile": "fleet-audit", "trigger": _findings_trigger(),
+        "profile": _FINDINGS_PROFILE, "trigger": _findings_trigger(),
     }
     claims.update(changes)
     return types.SimpleNamespace(**claims)
@@ -1812,7 +1815,7 @@ def _findings_request(method: str, path: str, *, role: str | None = None, gate=N
     handler.profile_gate = _FindingsGate(task=_findings_claims(), task_target=None) if gate is None else gate
     handler.session_gate = None
     handler.findings_relay = _FindingsRelayStandIn() if relay is _FINDINGS_STAND_IN else relay
-    handler.findings_read_profiles = allowlist
+    handler.findings_read_pairs = allowlist
     handler.report_profiles = allowlist if report_profiles is None else report_profiles
     if broker_role is not None:
         handler.broker_role = broker_role
@@ -1826,6 +1829,17 @@ def _findings_request(method: str, path: str, *, role: str | None = None, gate=N
     else:
         getattr(handler, "do_" + method)()
     return replies, handler.findings_relay
+
+
+def _findings_pairs_from_env(value: str | None) -> frozenset:
+    """The read allowlist as the broker parses it from its setting; None is the setting unset. No warning is printed."""
+    cp = h.credential_proxy
+    with mock.patch.dict(os.environ):
+        os.environ.pop(cp.FINDINGS_READ_PAIRS_ENV, None)
+        if value is not None:
+            os.environ[cp.FINDINGS_READ_PAIRS_ENV] = value
+        with mock.patch.object(cp.LOGGER, "warning"):
+            return cp.findings_read_pairs_from_env()
 
 
 class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
@@ -5596,23 +5610,32 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             with self.subTest(name):
                 self.assertIsNotNone(rule)
 
-    def test_A3_a_builtin_scheduled_run_on_a_listed_profile_reads_the_whole_findings_queue(self) -> None:
+    def test_A3_a_builtin_scheduled_run_of_a_listed_pair_reads_the_whole_findings_queue(self) -> None:
         # The full read (docs/designs/platform-as-profile-state-homes.md, "How
         # the broker holds a read"): a report credential, the trigger of a
-        # built-in schedule, a profile on the read allowlist. The gate of a
-        # report credential and the rule admit each of the four read routes,
-        # and the relay gets the read.
+        # built-in schedule, and the pair of the profile and the stream on
+        # the read allowlist. The gate of a report credential and the rule
+        # admit each of the four read routes, and the relay gets the read.
         cp = h.credential_proxy
         self.assertIsNone(cp.findings_read_permitted(cp.CALLER_ROLE_PROFILE, _findings_claims(), _FINDINGS_ALLOWLIST))
-        for stream in ("findings-nudge", "weekly-review"):
-            with self.subTest(stream=stream):
-                claims = _findings_claims(trigger=_findings_trigger(stream))
-                self.assertIsNone(cp.findings_read_permitted(cp.CALLER_ROLE_PROFILE, claims, _FINDINGS_ALLOWLIST))
+        # Each pair of the list reads: a canary has an entry of its own.
+        pairs = frozenset({(_FINDINGS_PROFILE, "weekly-brief"), (_FINDINGS_PROFILE, "weekly-brief-canary"), ("auditor", "weekly-review")})
+        for profile, stream in sorted(pairs):
+            with self.subTest(profile=profile, stream=stream):
+                claims = _findings_claims(profile=profile, trigger=_findings_trigger(stream))
+                self.assertIsNone(cp.findings_read_permitted(cp.CALLER_ROLE_PROFILE, claims, pairs))
         for path in _FINDINGS_READS + ("/v1/findings?cluster=cluster-a",):
             with self.subTest(path=path):
                 replies, relay = _findings_request("GET", path)
                 self.assertEqual([(200, b'{"findings":[]}')], replies)
                 self.assertEqual([path], relay.calls)
+        # The report list holds plain profile names, and it is another list:
+        # the read goes by the pairs alone.
+        replies, relay = _findings_request(
+            "GET", "/v1/findings/ranked", report_profiles=frozenset({_FINDINGS_PROFILE}), route_alone=True
+        )
+        self.assertEqual([(200, b'{"findings":[]}')], replies)
+        self.assertEqual(["/v1/findings/ranked"], relay.calls)
 
     def test_A3_a_report_credential_without_a_builtin_schedule_trigger_reads_no_findings(self) -> None:
         # A report credential can carry a trigger that is no built-in
@@ -5700,10 +5723,14 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
     def test_A3_a_profile_off_the_findings_read_list_reads_no_findings(self) -> None:
         # The read allowlist is a list of its own: a full-read credential on a
-        # profile that it does not name is refused, also when the report list
-        # names that profile.
+        # profile that it does not name is refused, also when the list names
+        # the stream of the task for another profile, and also when the
+        # report list names that profile.
         cp = h.credential_proxy
-        for name, profile in (("another profile", "auditor"), ("no profile", None), ("an empty profile", ""), ("no text", 7)):
+        for name, profile in (
+            ("another profile", "auditor"), ("no profile", None), ("an empty profile", ""), ("no text", 7),
+            ("a list", [_FINDINGS_PROFILE]),
+        ):
             with self.subTest(name):
                 claims = _findings_claims(profile=profile)
                 self.assertEqual(
@@ -5718,28 +5745,101 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual(cp.RULE_FINDINGS_PROFILE, replies[0][1]["rule"])
         self.assertEqual([], relay.calls)
 
+    def test_A3_a_listed_profile_on_another_stream_reads_no_findings(self) -> None:
+        # The key of the read allowlist is the pair. A profile of the list
+        # gets no read on a stream that the list does not name for it: not on
+        # another built-in schedule of the profile, not on the canary of a
+        # listed stream, and not when two entries hold the profile and the
+        # stream apart.
+        cp = h.credential_proxy
+        apart = frozenset({(_FINDINGS_PROFILE, "weekly-review"), ("auditor", _FINDINGS_STREAM)})
+        for name, stream, allowlist in (
+            ("another stream of the profile", "weekly-review", _FINDINGS_ALLOWLIST),
+            ("the canary of the listed stream", _FINDINGS_STREAM + "-canary", _FINDINGS_ALLOWLIST),
+            ("the profile and the stream in two entries", _FINDINGS_STREAM, apart),
+            ("a list of plain profile names", _FINDINGS_STREAM, frozenset({_FINDINGS_PROFILE})),
+        ):
+            with self.subTest(name):
+                claims = _findings_claims(trigger=_findings_trigger(stream))
+                self.assertEqual(
+                    cp.RULE_FINDINGS_PROFILE, cp.findings_read_permitted(cp.CALLER_ROLE_PROFILE, claims, allowlist)
+                )
+                gate = _FindingsGate(task=claims, task_target=None)
+                for path in _FINDINGS_READS + ("/v1/findings?cluster=cluster-a",):
+                    replies, relay = _findings_request("GET", path, gate=gate, allowlist=allowlist, route_alone=True)
+                    self.assertEqual([403], [status for status, _ in replies])
+                    self.assertEqual(cp.RULE_FINDINGS_PROFILE, replies[0][1]["rule"])
+                    self.assertEqual([], relay.calls)
+
     def test_A3_an_unset_or_empty_findings_read_list_admits_no_read(self) -> None:
-        # Unset or empty, no profile task reads findings. The parse is the
-        # parse of the report list: a name that is no DNS-1123 label is
-        # dropped, so a list of only such names is empty.
+        # Unset or empty, no profile task reads findings. An entry whose
+        # profile or stream is no DNS-1123 label is dropped, so a list of
+        # only such entries is empty.
         cp = h.credential_proxy
         self.assertEqual(
             cp.RULE_FINDINGS_PROFILE, cp.findings_read_permitted(cp.CALLER_ROLE_PROFILE, _findings_claims(), frozenset())
         )
-
-        def parse(value: str | None) -> frozenset:
-            with mock.patch.dict(os.environ):
-                os.environ.pop(cp.FINDINGS_READ_PROFILES_ENV, None)
-                if value is not None:
-                    os.environ[cp.FINDINGS_READ_PROFILES_ENV] = value
-                with mock.patch.object(cp.LOGGER, "warning"):
-                    return cp.findings_read_profiles_from_env()
-
-        for value in (None, "", " , ", "Fleet_Audit", "-fleet-audit,fleet-audit-," + "a" * 64):
+        for value in (
+            None, "", " , ", "Fleet_Audit:findings-nudge", "fleet-audit:Findings_Nudge",
+            "Fleet-Audit:findings-nudge", "fleet-audit:Findings-Nudge",
+            "-fleet-audit:findings-nudge,fleet-audit-:findings-nudge," + "a" * 64 + ":findings-nudge",
+            "fleet-audit:-findings-nudge,fleet-audit:findings-nudge-,fleet-audit:" + "a" * 64,
+        ):
             with self.subTest(value=value):
-                self.assertEqual(frozenset(), parse(value))
-        self.assertEqual(frozenset({"fleet-audit", "platform"}), parse(" fleet-audit,Not_A_Label, platform ,"))
-        self.assertEqual("CREDENTIAL_PROXY_FINDINGS_READ_PROFILES", cp.FINDINGS_READ_PROFILES_ENV)
+                self.assertEqual(frozenset(), _findings_pairs_from_env(value))
+        self.assertEqual(
+            frozenset({("fleet-audit", "findings-nudge"), ("platform", "weekly-review")}),
+            _findings_pairs_from_env(" fleet-audit:findings-nudge,Not_A_Label:findings-nudge, platform:weekly-review ,"),
+        )
+        self.assertEqual("CREDENTIAL_PROXY_FINDINGS_READ_PAIRS", cp.FINDINGS_READ_PAIRS_ENV)
+
+    def test_A3_a_findings_read_list_entry_that_is_no_pair_gives_no_read(self) -> None:
+        # An entry is `<profile>:<stream>`. A plain profile name names no
+        # stream, so it is no entry: it gives no read to any run of that
+        # profile. Each entry of another form is dropped, and the warning
+        # names the setting and no text of the entry. The name that the
+        # setting had for a list of plain profile names is not read.
+        cp = h.credential_proxy
+        entry = f"{_FINDINGS_PROFILE}:{_FINDINGS_STREAM}"
+        self.assertEqual(_FINDINGS_ALLOWLIST, _findings_pairs_from_env(entry))
+        for name, value in (
+            ("a plain profile name", _FINDINGS_PROFILE),
+            ("a plain stream name", _FINDINGS_STREAM),
+            ("no stream", _FINDINGS_PROFILE + ":"),
+            ("no profile", ":" + _FINDINGS_STREAM),
+            ("the separator alone", ":"),
+            ("two separators", entry + ":more"),
+            ("two separators with nothing between them", f"{_FINDINGS_PROFILE}::{_FINDINGS_STREAM}"),
+            ("a separator at the end of a pair", entry + ":"),
+            ("each stream", _FINDINGS_PROFILE + ":*"),
+            ("a stream with its source", f"{_FINDINGS_PROFILE}:schedule/{_FINDINGS_STREAM}"),
+            ("a space after the separator", f"{_FINDINGS_PROFILE}: {_FINDINGS_STREAM}"),
+            ("another separator", f"{_FINDINGS_PROFILE}={_FINDINGS_STREAM}"),
+        ):
+            with self.subTest(name):
+                with self.assertLogs(cp.LOGGER, level="WARNING") as logs:
+                    with mock.patch.dict(os.environ):
+                        os.environ[cp.FINDINGS_READ_PAIRS_ENV] = value
+                        pairs = cp.findings_read_pairs_from_env()
+                self.assertEqual(frozenset(), pairs)
+                self.assertEqual(
+                    [f"ignoring a findings read entry that is not <profile>:<stream> of DNS-1123 labels env={cp.FINDINGS_READ_PAIRS_ENV}"],
+                    [record.getMessage() for record in logs.records],
+                )
+                # The list as the broker parsed it, at the route: no read.
+                replies, relay = _findings_request("GET", "/v1/findings/ranked", allowlist=pairs, route_alone=True)
+                self.assertEqual([403], [status for status, _ in replies])
+                self.assertEqual(cp.RULE_FINDINGS_PROFILE, replies[0][1]["rule"])
+                self.assertEqual([], relay.calls)
+        # An entry of another form beside a pair: the pair stays.
+        self.assertEqual(_FINDINGS_ALLOWLIST, _findings_pairs_from_env(f"{_FINDINGS_PROFILE},{entry},{entry}:more"))
+        old_name = "CREDENTIAL_PROXY_FINDINGS_READ_PROFILES"
+        for value in (_FINDINGS_PROFILE, entry):
+            with self.subTest(old_name=value), mock.patch.dict(os.environ):
+                os.environ.pop(cp.FINDINGS_READ_PAIRS_ENV, None)
+                os.environ[old_name] = value
+                self.assertEqual(frozenset(), cp.findings_read_pairs_from_env())
+        self.assertNotIn(old_name, h.text("credential_proxy"))
 
     def test_A3_a_task_with_a_cluster_target_reads_no_findings(self) -> None:
         # A task with a cluster target passes the gate with no route list and
