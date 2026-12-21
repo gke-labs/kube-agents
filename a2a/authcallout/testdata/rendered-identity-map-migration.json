@@ -1,5 +1,5 @@
 {
-  "version": "786096638b393c61",
+  "version": "3db7d67c36d0a0dc",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -59,7 +59,10 @@
           "$JS.SNAPSHOT.ACK.KV_SCHEDULE_PROPOSALS.>",
           "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
           "$JS.API.STREAM.SNAPSHOT.KV_EVENT_REPORTS",
-          "$JS.SNAPSHOT.ACK.KV_EVENT_REPORTS.>"
+          "$JS.SNAPSHOT.ACK.KV_EVENT_REPORTS.>",
+          "$JS.API.STREAM.INFO.KV_user-memory",
+          "$JS.API.STREAM.SNAPSHOT.KV_user-memory",
+          "$JS.SNAPSHOT.ACK.KV_user-memory.>"
         ],
         "subscribe": [
           "_INBOX.migrate-stream-3-1.>"

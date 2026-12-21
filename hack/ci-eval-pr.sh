@@ -3803,7 +3803,11 @@ export PLATFORM_AGENT_TOKEN
 # The deploy armed the inject door and declared the bridge; the matrix goes
 # through the door. The agent token above is still fetched: the transport
 # changes how a prompt reaches the agent, not what else the run reads from
-# the install. Everything about the door the harness needs beyond these two
+# the install. Its one remaining reader is the bench's card-wake replay, which
+# self-posts the wake through the agent API door on the unit's api port
+# (AGENT_LOCAL_PORT); the token and that port go once the bench re-homes the
+# wake (#10235), and with them this run's last call on the door #9209 retires
+# (#10236). Everything about the door the harness needs beyond these two
 # it derives from AGENT_SERVICE_NAME and AGENT_NAMESPACE, exported above.
 EVAL_INJECT_TOKEN_SECRET="${AGENT_SERVICE_NAME}${EVAL_INJECT_TOKEN_SECRET_SUFFIX}"
 # --ignore-not-found: an absent Secret is then a read that succeeded with no
