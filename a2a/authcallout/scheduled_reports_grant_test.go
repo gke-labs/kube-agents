@@ -133,6 +133,14 @@ func TestTheEventReportsBucketIsTheGatewaysAlone(t *testing.T) {
 	assertGatewayOnlyBucket(t, lib.EventReportsBucket, "k8s-event.task-0123456789abcdef")
 }
 
+// TestTheUserMemoryBucketIsTheGatewaysAlone is the same measurement for
+// user-memory: session pods, profile workers, and every other principal must
+// hold no read or write access to personal conversational memory.
+func TestTheUserMemoryBucketIsTheGatewaysAlone(t *testing.T) {
+	t.Parallel()
+	assertGatewayOnlyBucket(t, lib.UserMemoryBucket, "u.alice_0123456789ab")
+}
+
 // assertGatewayOnlyBucket holds bucket, at key, to the gateway alone: see
 // TestTheScheduledReportsBucketIsTheGatewaysAlone.
 func assertGatewayOnlyBucket(t *testing.T, bucket, key string) {

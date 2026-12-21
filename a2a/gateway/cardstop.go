@@ -277,7 +277,7 @@ func (g *Gateway) stopCardsAs(ctx context.Context, rec *SessionRecord, authority
 		notStarted("publish failed", err)
 		rec.CardStop = nil
 		g.retireTaskRoute(ctx, taskID, correlationID)
-		g.answerCardStop(rec.Key, statusMsgID, unconfirmed)
+		g.answerCardStop(rec.Key, statusMsgID, unconfirmed, taskID, correlationID)
 		return
 	}
 	// Only a stop's own turn tells a door its cancel went out. A quiet
@@ -300,14 +300,15 @@ func (g *Gateway) logCardStopEnded(conversation, taskID, correlationID string, s
 }
 
 // answerCardStop puts the control's answer where its placeholder is, or posts
-// it when there is none or the edit fails.
-func (g *Gateway) answerCardStop(conversation, statusMsgID, text string) {
+// it when there is none or the edit fails. taskID and correlationID are the
+// control task's, for the log line.
+func (g *Gateway) answerCardStop(conversation, statusMsgID, text, taskID, correlationID string) {
 	if statusMsgID != "" {
 		err := g.adapter.Edit(conversation, statusMsgID, text)
 		if err == nil {
 			return
 		}
-		g.log.Warn("card stop answer edit failed; posting it", "conversation", conversation, "err", err)
+		g.log.Warn("card stop answer edit failed; posting it", "conversation", conversation, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	}
 	g.post(conversation, text)
 }
@@ -388,7 +389,7 @@ func (g *Gateway) finishCardStop(ctx context.Context, rec *SessionRecord, rs *re
 		}
 	}
 	if post {
-		g.answerCardStop(rec.Key, run.StatusMsgID, answer)
+		g.answerCardStop(rec.Key, run.StatusMsgID, answer, taskID, run.CorrelationID)
 	}
 	g.logCardStopEnded(rec.Key, taskID, run.CorrelationID, s.Status.State, reason, outcome, "stopped", stopped, "source", source, "followUp", run.Quiet)
 	g.endCardStop(ctx, rec)
@@ -568,7 +569,7 @@ func (g *Gateway) abandonCardStop(ctx context.Context, rec *SessionRecord, autho
 	if err != nil {
 		g.log.Warn("card stop cancel not sent", lib.LogKeyTask, run.TaskID, correlationAttr(run.CorrelationID), "err", err)
 	}
-	g.answerCardStop(rec.Key, run.StatusMsgID, run.unconfirmed())
+	g.answerCardStop(rec.Key, run.StatusMsgID, run.unconfirmed(), run.TaskID, run.CorrelationID)
 	g.logCardStopEnded(rec.Key, run.TaskID, run.CorrelationID, "", "", outcome, "followUp", run.Quiet)
 	g.endCardStop(ctx, rec)
 }

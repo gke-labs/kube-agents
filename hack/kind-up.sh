@@ -157,11 +157,13 @@ wait_for statefulset platform-agent-shell "kind.local/agent-sandbox:${SANDBOX_TA
 # liveness this script needs. It no longer probes the agent API door
 # (/v1/models on 8642), which #9209 retires (#10236).
 
+# The hint names the agent API door: this install does not arm the inject
+# door (A2A_INJECT_BACKEND), which is the harness's default transport (#10235).
 cat <<EOF
 
 kube-agents is up in kind cluster '${CLUSTER_NAME}' (context ${CONTEXT}). To run a bench case:
 
-  export AGENT_CLUSTER_CONTEXT=${CONTEXT} PLATFORM_AGENT_TOKEN=${API_SERVER_KEY}
+  export AGENT_TRANSPORT=api AGENT_CLUSTER_CONTEXT=${CONTEXT} PLATFORM_AGENT_TOKEN=${API_SERVER_KEY}
   export JUDGE_PROVIDER=gemini JUDGE_MODEL=gemini-3.7-flash AGENT_API_KEY="\${GEMINI_API_KEY}"
   export BENCH_TF_ROOT=./tf PROJECT_ID=kind CLUSTER_NAME=${CLUSTER_NAME}
   cd bench && uv sync && uv run devops-bench ./tasks/chat-routing-own-cluster-namespaces --agent-type kubeagents
