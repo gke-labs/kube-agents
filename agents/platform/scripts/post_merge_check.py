@@ -480,13 +480,13 @@ OBSERVED = "observed"
 
 #: Merged records the step has not judged, least recently read first.
 HEALTH_SQL = (
-    f"SELECT url, repo, number, kind, project, location, cluster, namespace, object, merge_commit, applied_at, "
+    f"SELECT url, repo, number, kind, project, location, cluster, namespace, object, budget, merge_commit, applied_at, "
     f"health_baseline, health_detail, changed_paths FROM {RECORDS_TABLE} WHERE outcome IS NULL "
     "AND merged_at IS NOT NULL AND merge_commit IS NOT NULL AND health_result IS NULL "
     "ORDER BY health_checked_at IS NOT NULL, health_checked_at, merged_at LIMIT ?"
 )
 HEALTH_COLUMNS = ("url", "repo", "number", "kind", "project", "location", "cluster", "namespace", "object",
-                  "merge_commit", "applied_at", "health_baseline", "health_detail", "changed_paths")
+                  "budget", "merge_commit", "applied_at", "health_baseline", "health_detail", "changed_paths")
 
 
 class ClusterReadError(RuntimeError):

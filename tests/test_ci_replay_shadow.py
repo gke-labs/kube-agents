@@ -164,6 +164,11 @@ def _resolve(**overrides):
     return values, proc.stderr
 
 
+# The flags a presubmit's collect_shadow.py --seed-once call carries, as before the lane's seed retries: pinned so
+# the presubmit seed path stays byte-identical (test_it_fetches_the_listed_cases_with_the_bases_scripts_then_seeds).
+PRESUBMIT_SEED_FLAGS = ("--namespace", "--selector", "--container", "--bucket", "--kind", "--build", "--mode",
+                        "--keep-dir", "--cache-subdir", "--seed-dir", "--seed-once", "--context")
+
 class ResolveTest(unittest.TestCase):
     def test_false_turns_it_off_anywhere(self):
         for job_type in (None, "presubmit", "periodic"):
@@ -1276,6 +1281,9 @@ class PrepareLaneCacheTest(_LifecycleBase):
         self.assertIn(f"--night-out {night.group(1)} ", calls[0])
         self.assertIn("--seed-once", calls[1])
         self.assertIn("--mode replay", calls[1])
+        # The lane retries a pod whose seed failed (collect_shadow.py --seed-retries); a presubmit never does.
+        self.assertIn("--seed-retries 2", calls[1])
+        self.assertEqual(calls[1].split().count("--seed-retries"), 1)
 
     def test_a_proxy_not_installed_in_replay_mode_stops_the_lane(self):
         for overrides in ({"FAKE_DEPLOYED": "shadow"}, {"FAKE_DEPLOYED": ""}, {"FAKE_KUBECTL_FAIL": "1"}):
@@ -1923,6 +1931,10 @@ class PreparePresubmitCacheTest(_PresubmitScriptsBase):
         self.assertEqual((seed_pairs["--kind"], seed_pairs["--mode"], seed_pairs["--seed-dir"]),
                          ("presubmit", "replay", pairs["--dest"]))
         self.assertIn("--seed-once", seed)
+        # The presubmit seed is what it was before the lane's retries: the same flags, no --seed-retries, so a
+        # failed seed warns and the run goes on as before (the collector seeds the pod at its next pass).
+        self.assertNotIn("--seed-retries", seed)
+        self.assertEqual(sorted(t for t in seed if t.startswith("--")), sorted(PRESUBMIT_SEED_FLAGS), seed)
         self.assertEqual((values["seed-dir"], values["keep-dir"]), (pairs["--dest"], seed_pairs["--keep-dir"]))
         self.assertTrue(values["collector"].endswith("/base/hack/replay-proxy/collect_shadow.py"), values["collector"])
         self.assertNotIn("WARNING", proc.stderr)

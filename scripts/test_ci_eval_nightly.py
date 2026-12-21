@@ -92,7 +92,6 @@ ROSTER_WRITERS = (
     "fleet-audit-scheduled-networking-run-files-the-finding",
     "fleet-audit-scheduled-obtainability-run-files-the-finding",
     "fleet-audit-scheduled-patch-run-files-the-finding",
-    "fleet-audit-scheduled-run-files-the-finding",
     "fleet-audit-scheduled-stockout-prevention-run-files-the-finding",
     "fleet-audit-unchanged-manifest-skips-synthesis",
     "oobe-first-run-audits",
