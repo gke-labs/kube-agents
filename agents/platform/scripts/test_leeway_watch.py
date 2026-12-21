@@ -4945,6 +4945,147 @@ class ChildPartTests(unittest.TestCase):
                 self.assertEqual(want, watch.round_width(delegate_targets([C1], width=width)))
 
 
+# A stand-in kubectl for the observer tests. It prints FAKE_OUT to stdout and
+# FAKE_ERR to stderr, then exits FAKE_CODE; it notes that it ran in
+# FAKE_MARK when that is set.
+FAKE_KUBECTL = """#!/bin/sh
+[ -n "$FAKE_MARK" ] && printf '%s\\n' "$0" >> "$FAKE_MARK"
+printf '%s' "$FAKE_OUT"
+printf '%s' "$FAKE_ERR" >&2
+exit "${FAKE_CODE:-0}"
+"""
+CTX1 = "gke_p1_us-central1_c1"
+CTX2 = "gke_p1_us-central1_c2"
+
+
+class KubectlObserverTests(unittest.TestCase):
+    """The child's kubectl shim: a refused read errors its cluster, it runs
+    the kubectl the child's PATH resolved, and it fails closed."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="lw-shim-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = self.fake_dir("bin")
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.observer = watch.install_kubectl_observer(self.home, str(self.bin))
+
+    def fake_dir(self, name: str) -> Path:
+        d = self.tmp / name
+        d.mkdir()
+        fake = d / "kubectl"
+        fake.write_text(FAKE_KUBECTL)
+        fake.chmod(0o755)
+        return d
+
+    def kubectl(self, *args: str, code: int = 0, out: str = "", err: str = "", path: str | None = None,
+                mark: Path | None = None) -> subprocess.CompletedProcess[bytes]:
+        env = {"PATH": path or self.observer.path, "FAKE_CODE": str(code), "FAKE_OUT": out, "FAKE_ERR": err}
+        if mark is not None:
+            env["FAKE_MARK"] = str(mark)
+        # As leeway runs it: the name, resolved on PATH.
+        return subprocess.run(["kubectl", *args], env=env, capture_output=True, check=False, timeout=60)
+
+    def refusals(self, clusters: list[str] | None = None) -> dict[str, str]:
+        return watch.kubectl_refusals(self.observer.record, clusters or [C1, C2])
+
+    def test_a_refused_policy_read_errors_its_cluster_only(self) -> None:
+        for code in (3, 75, 126):
+            with self.subTest(code=code):
+                self.observer.record.write_bytes(b"")
+                done = self.kubectl(f"--context={CTX1}", "get", "leewaypolicies.x", "-A", "-o", "json", code=code)
+                self.assertEqual(code, done.returncode)
+                self.assertEqual({C1: watch.KUBECTL_REFUSED_ERROR.format(code=code)}, self.refusals())
+
+    def test_the_refused_cluster_prints_an_error_part_over_an_ok_row(self) -> None:
+        self.kubectl("--context", CTX1, "get", "leewaypolicies.x", "-A", code=3)
+        refused = self.refusals([C1])
+        report = {"clusters": [{"cluster": C1, "status": "ok", "topology_findings": [], "rank_findings": []}]}
+        part = json.loads(watch.part_to_child_text(report, C1, refused.get(C1)))
+        self.assertEqual({"v": 1, "status": "error", "error": watch.KUBECTL_REFUSED_ERROR.format(code=3)}, part)
+        self.assertEqual("error", watch.part_from_child(C1, json.dumps(part))["status"])
+
+    def test_notfound_stays_clean_and_forbidden_is_noted(self) -> None:
+        self.kubectl(f"--context={CTX1}", "get", "leewaypolicies.x", "-A", code=1,
+                     err='error: the server doesn\'t have a resource type "leewaypolicies"\nError from server (NotFound): x\n')
+        self.assertEqual({}, self.refusals())
+        self.kubectl(f"--context={CTX2}", "get", "computeclasses", code=1, err="Error from server (Forbidden): no\n")
+        self.assertEqual({C2: watch.KUBECTL_REFUSED_ERROR.format(code=403)}, self.refusals())
+
+    def test_a_forbidden_marker_split_across_reads_is_seen(self) -> None:
+        self.kubectl(f"--context={CTX1}", "get", "x", code=1, err="e" * 65530 + "(Forbidden)\n")
+        self.assertEqual({C1: watch.KUBECTL_REFUSED_ERROR.format(code=403)}, self.refusals())
+
+    def test_a_forbidden_marker_on_success_is_not_a_refusal(self) -> None:
+        self.kubectl(f"--context={CTX1}", "get", "x", code=0, err="Warning (Forbidden)\n")
+        self.assertEqual({}, self.refusals())
+
+    def test_stdout_stderr_and_the_code_pass_through_and_nothing_is_stored(self) -> None:
+        done = self.kubectl(f"--context={CTX1}", "get", "ns", code=3, out='{"items":[]}', err="refused: why\n")
+        self.assertEqual((3, b'{"items":[]}', b"refused: why\n"), (done.returncode, done.stdout, done.stderr))
+        self.assertEqual(f"3 {CTX1}\n", self.observer.record.read_text())
+
+    def test_a_refusal_with_no_context_or_another_context_errors_every_cluster(self) -> None:
+        self.kubectl("get", "ns", code=3)
+        self.assertEqual({C1, C2}, set(self.refusals()))
+        self.observer.record.write_bytes(b"")
+        self.kubectl("--context=gke_p9_us-east1_z", "get", "ns", code=126)
+        self.assertEqual({C1, C2}, set(self.refusals()))
+        self.observer.record.write_bytes(b"")
+        self.kubectl("--context=bad/ctx", "get", "ns", code=126)
+        self.assertEqual(f"126 {watch.KUBECTL_NO_CONTEXT}\n", self.observer.record.read_text())
+
+    def test_a_context_after_the_argument_end_is_not_the_call_s_context(self) -> None:
+        self.kubectl("exec", "--", "--context=" + CTX1, code=3)
+        self.assertEqual({C1, C2}, set(self.refusals()))
+
+    def test_a_missing_oversized_or_malformed_record_errors_every_cluster(self) -> None:
+        unreadable = dict.fromkeys([C1, C2], watch.KUBECTL_RECORD_UNREADABLE_ERROR)
+        self.observer.record.unlink()
+        self.assertEqual(unreadable, self.refusals())
+        self.observer.record.write_bytes(b"x" * (watch.KUBECTL_RECORD_MAX_BYTES + 1))
+        self.assertEqual(unreadable, self.refusals())
+        self.observer.record.write_text(f"3 {CTX1}\n1 {CTX2}\n")
+        self.assertEqual(unreadable, self.refusals())
+        self.observer.record.write_text(f"3 {CTX1}")
+        self.assertEqual([C1], list(self.refusals()))
+
+    def test_a_refusal_the_shim_cannot_note_errors_every_cluster(self) -> None:
+        self.observer.record.chmod(0o400)
+        self.kubectl(f"--context={CTX1}", "get", "x", code=3)
+        self.assertFalse(self.observer.record.exists())
+        self.assertEqual({C1, C2}, set(self.refusals()))
+
+    def test_the_shim_runs_the_kubectl_the_child_s_path_resolved_first(self) -> None:
+        # A wrapper earlier on the child's PATH (the sandbox's session-kubectl)
+        # is the one run, never a later kubectl or a fixed path.
+        wrapper = self.fake_dir("wrapper")
+        home = self.tmp / "home2"
+        home.mkdir()
+        observer = watch.install_kubectl_observer(home, os.pathsep.join([str(wrapper), str(self.bin)]))
+        mark = self.tmp / "ran"
+        self.kubectl("get", "ns", path=observer.path, mark=mark)
+        self.assertEqual([str(wrapper / "kubectl")], mark.read_text().splitlines())
+
+    def test_no_kubectl_or_the_shim_itself_fails_closed(self) -> None:
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        with self.assertRaises(watch.KubectlShimUnavailable):
+            watch.install_kubectl_observer(self.tmp / "h3", str(empty))
+        with self.assertRaises(watch.KubectlShimUnavailable):
+            watch.install_kubectl_observer(self.tmp / "h4", "")
+        # The child's PATH already starts with this home's shim.
+        with self.assertRaises(watch.KubectlShimUnavailable):
+            watch.install_kubectl_observer(self.home, self.observer.path)
+
+    def test_the_shim_and_its_record_are_the_child_s_own(self) -> None:
+        shim = self.home / watch.KUBECTL_SHIM_DIR / "kubectl"
+        self.assertEqual(0o700, shim.stat().st_mode & 0o777)
+        self.assertEqual(0o700, shim.parent.stat().st_mode & 0o777)
+        self.assertTrue(shim.read_text().startswith(f"#!{sys.executable} -I\n"))
+        self.assertEqual(b"", self.observer.record.read_bytes())
+
+
 class FakeTransition(typing.NamedTuple):
     new_failure: bool
     standing: bool

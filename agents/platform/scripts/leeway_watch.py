@@ -969,6 +969,34 @@ CHILD_ENDED_CAUSE = "its leeway child ended {state}"
 CHILD_CUT_CAUSE = "its leeway child's output was cut"
 CHILD_UNREADABLE_CAUSE = "its leeway child printed no readable report"
 CHILD_NO_ROW_ERROR = "leeway returned no row for the cluster"
+# The child's kubectl observer. leeway v0.1.9 drops a failed LeewayPolicy or
+# ComputeClass read (pkg/report/collector.go keeps only err == nil), so a
+# refused read would leave a row that reads clean with the declared intent
+# missing. The child puts a one-file `kubectl` first on leeway's PATH. It runs
+# the kubectl the child's own PATH resolved before the shim was added, so the
+# admission and routing in front of kubectl are the same, and it adds no
+# authority: it only notes, per call, a refusal's code and the call's
+# `--context`. It keeps no argv, stdout or stderr; stderr passes through as
+# it comes and is only scanned for the server's Forbidden marker.
+# The codes: the worker's kubectl admission refusing a read (3), the
+# admission or the broker busy (75), a broker policy refusal (126), and a
+# server-side Forbidden, which kubectl exits 1 with as it does for NotFound
+# (noted as 403). NotFound stays clean: no CRD is no policy.
+KUBECTL_EXECUTABLE = "kubectl"
+KUBECTL_SHIM_DIR = "leeway-kubectl"
+KUBECTL_SHIM_RECORD = "refusals"
+KUBECTL_REFUSED_CODES = (3, 75, 126)
+KUBECTL_FORBIDDEN_CODE = 403
+KUBECTL_FORBIDDEN_MARKER = b"(Forbidden)"
+KUBECTL_CONTEXT_FLAG = "--context"
+# A recorded context that is none of the child's clusters, or a call with no
+# context at all: every cluster of the child errors.
+KUBECTL_NO_CONTEXT = "other"
+KUBECTL_RECORD_LINE = re.compile(r"^(3|75|126|403) ([A-Za-z0-9._:-]{1,512})$")
+KUBECTL_RECORD_MAX_BYTES = 64 << 10
+KUBECTL_REFUSED_ERROR = "a kubectl read was refused in the sandbox (code {code})"
+KUBECTL_RECORD_UNREADABLE_ERROR = "the kubectl refusal record could not be read"
+KUBECTL_SHIM_UNAVAILABLE_ERROR = "no kubectl to observe: {why}"
 
 
 class SandboxTimedOut(RuntimeError):
@@ -3055,7 +3083,7 @@ def part_from_child(cluster: str, text: object) -> dict[str, Any]:
     return row
 
 
-def part_to_child_text(report: dict[str, Any], cluster: str) -> str:
+def part_to_child_text(report: dict[str, Any], cluster: str, refused: str | None = None) -> str:
     """What a leeway-cluster child prints for its one cluster: the row its
     `leeway report` returned for `cluster` (matched as `batch_rows` matches,
     an error row over an ok one), as a compact versioned part for
@@ -3063,6 +3091,11 @@ def part_to_child_text(report: dict[str, Any], cluster: str) -> str:
     in; thresholds and filtering stay with the parent. A report with no row
     for the cluster is an error part, so it is never read clean."""
     part: dict[str, Any] = {CHILD_PART_VERSION_KEY: CHILD_PART_VERSION, STATUS_FIELD: STATUS_ERROR, ERROR_FIELD: CHILD_NO_ROW_ERROR}
+    if refused is not None:
+        # A kubectl read the shim saw refused (kubectl_refusals): leeway may
+        # have dropped it and still returned an ok row, so the row is not read.
+        part[ERROR_FIELD] = refused
+        return json.dumps(part, separators=COMPACT_JSON_SEPARATORS, sort_keys=True)
     rows = report.get(CLUSTERS_FIELD) if isinstance(report, dict) else None
     ok_row: dict[str, Any] | None = None
     for row in rows if isinstance(rows, list) else []:
@@ -3091,6 +3124,144 @@ def part_to_child_text(report: dict[str, Any], cluster: str) -> str:
             sort_keys=True,
         )
     return text
+
+
+# The shim's source; the fields other than {python_path} are repr()s. The
+# child's own Python by absolute path, isolated (-I: one shebang argument,
+# which implies -E and -s), so nothing on PATH or in the environment picks the
+# interpreter or its imports.
+KUBECTL_SHIM_SOURCE = """#!{python_path} -I
+import os, re, subprocess, sys
+REAL = {kubectl}
+RECORD = {record}
+REFUSED = {refused}
+MARKER = {marker}
+FORBIDDEN = {forbidden}
+NO_CONTEXT = {no_context}
+FLAG = {flag}
+SAFE = re.compile(r"^[A-Za-z0-9._:-]{{1,512}}$")
+args = sys.argv[1:]
+context = NO_CONTEXT
+for i, arg in enumerate(args):
+    if arg == "--":
+        break
+    if arg == FLAG and i + 1 < len(args):
+        context = args[i + 1]
+        break
+    if arg.startswith(FLAG + "="):
+        context = arg[len(FLAG) + 1:]
+        break
+if not SAFE.match(context):
+    context = NO_CONTEXT
+proc = subprocess.Popen([REAL] + args, stderr=subprocess.PIPE)
+tail = b""
+seen = False
+while True:
+    chunk = os.read(proc.stderr.fileno(), 65536)
+    if not chunk:
+        break
+    os.write(2, chunk)
+    window = tail + chunk
+    seen = seen or MARKER in window
+    tail = window[-(len(MARKER) - 1):]
+code = proc.wait()
+note = code if code in REFUSED else (FORBIDDEN if code != 0 and seen else None)
+if note is not None:
+    try:
+        with open(RECORD, "a", encoding="utf-8") as fh:
+            fh.write("%d %s\\n" % (note, context))
+    except OSError:
+        # A refusal that can't be noted must not read clean: no record is
+        # an unreadable record, which errors every cluster.
+        try:
+            os.unlink(RECORD)
+        except OSError:
+            pass
+sys.exit(code if code >= 0 else 128 - code)
+"""
+
+
+class KubectlShimUnavailable(RuntimeError):
+    """The child has no kubectl to observe, or would observe itself."""
+
+
+@dataclass(frozen=True)
+class KubectlObserver:
+    """The PATH leeway runs with, and the record its shim appends to."""
+
+    path: str
+    record: Path
+
+
+def install_kubectl_observer(home: Path, path: str | None) -> KubectlObserver:
+    """Write the kubectl shim under `home` and return the PATH that puts it
+    first, with an empty refusal record. `path` is the PATH the child runs
+    with: its kubectl, resolved here before the shim is added, is the one the
+    shim runs. Raises KubectlShimUnavailable when that PATH has no kubectl or
+    resolves to the shim itself, so the child errors every cluster rather
+    than reading any clean unobserved."""
+    shim_dir = home / KUBECTL_SHIM_DIR
+    shim = shim_dir / KUBECTL_EXECUTABLE
+    real = shutil.which(KUBECTL_EXECUTABLE, path=path or "")
+    if real is None:
+        raise KubectlShimUnavailable(KUBECTL_SHIM_UNAVAILABLE_ERROR.format(why="none on PATH"))
+    real_resolved = os.path.realpath(real)
+    if real_resolved == os.path.realpath(shim) or Path(real_resolved).parent == Path(os.path.realpath(shim_dir)):
+        raise KubectlShimUnavailable(KUBECTL_SHIM_UNAVAILABLE_ERROR.format(why="PATH resolves to the shim"))
+    shim_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    record = shim_dir / KUBECTL_SHIM_RECORD
+    record.write_bytes(b"")
+    shim.write_text(
+        KUBECTL_SHIM_SOURCE.format(
+            python_path=sys.executable,
+            kubectl=repr(real),
+            record=repr(str(record)),
+            refused=repr(KUBECTL_REFUSED_CODES),
+            marker=repr(KUBECTL_FORBIDDEN_MARKER),
+            forbidden=repr(KUBECTL_FORBIDDEN_CODE),
+            no_context=repr(KUBECTL_NO_CONTEXT),
+            flag=repr(KUBECTL_CONTEXT_FLAG),
+        ),
+        encoding=UTF8,
+    )
+    shim.chmod(0o700)
+    return KubectlObserver(path=os.pathsep.join([str(shim_dir), path] if path else [str(shim_dir)]), record=record)
+
+
+def kubectl_refusals(record: Path, clusters: list[str]) -> dict[str, str]:
+    """Each of `clusters` (`<project>/<location>/<cluster>`) that the shim saw
+    refused, with its error. A refusal of a context that is none of
+    `clusters`, or of a call with no context, errors all of them; so does a
+    record that is missing, too large, or has a line that isn't a note."""
+    contexts: dict[str, str] = {}
+    for triple in clusters:
+        parts = triple.split(CLUSTER_KEY_SEPARATOR)
+        if len(parts) == TRIPLE_PART_COUNT:
+            project, location, cluster = parts
+            contexts[GKE_CONTEXT_FORMAT.format(project=project, location=location, cluster=cluster)] = triple
+    everyone = dict.fromkeys(clusters, KUBECTL_RECORD_UNREADABLE_ERROR)
+    try:
+        with record.open("rb") as fh:
+            data = fh.read(KUBECTL_RECORD_MAX_BYTES + 1)
+    except OSError:
+        return everyone
+    if len(data) > KUBECTL_RECORD_MAX_BYTES:
+        return everyone
+    try:
+        lines = data.decode(UTF8).splitlines()
+    except UnicodeDecodeError:
+        return everyone
+    refused: dict[str, str] = {}
+    for line in lines:
+        match = KUBECTL_RECORD_LINE.match(line)
+        if match is None:
+            return everyone
+        error = KUBECTL_REFUSED_ERROR.format(code=match.group(1))
+        triple = contexts.get(match.group(2))
+        if triple is None:
+            return dict.fromkeys(clusters, error)
+        refused.setdefault(triple, error)
+    return refused
 
 
 def advance_cutover(ledger: dict[str, Any], listed: list[str], clean: set[str], width: int, now: datetime) -> None:
