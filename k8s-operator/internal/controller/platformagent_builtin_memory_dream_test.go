@@ -140,3 +140,80 @@ func TestMemoryDreamIntervalBoundsAreTheSweeps(t *testing.T) {
 		}
 	}
 }
+
+// memoryDreamAgentOn is a PlatformAgent pinned to agentImage, under an
+// operator whose verified image is ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0.
+func memoryDreamAgentOn(t *testing.T, agentImage, agentTag string) *agentv1alpha1.PlatformAgent {
+	t.Helper()
+	saved := runningOperatorImageRef()
+	t.Cleanup(func() { SetRunningOperatorImage(saved) })
+	t.Setenv(operatorImageEnvVar, "ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0")
+	SetRunningOperatorImage("ghcr.io/gke-labs/kube-agents/k8s-operator:0.70.0")
+	return &agentv1alpha1.PlatformAgent{Spec: agentv1alpha1.PlatformAgentSpec{
+		Deployment: &agentv1alpha1.DeploymentSpec{Image: agentImage, Tag: &agentTag}}}
+}
+
+// withoutTheWatcher stands for the release whose image no longer ships the
+// Hermes github-repo-watcher job in its cron roster.
+func withoutTheWatcher(t *testing.T) {
+	t.Helper()
+	saved := imageCronJobIDs
+	t.Cleanup(func() { imageCronJobIDs = saved })
+	var kept []string
+	for _, id := range saved {
+		if id != repoWatcherJob {
+			kept = append(kept, id)
+		}
+	}
+	imageCronJobIDs = kept
+}
+
+// TestMemoryDreamStaysACanaryWhileTheWatcherShips (#9951, I-1020): while this
+// release's image still ships the watcher, whose memory_dream sweep does the
+// work, the row is the canary, whatever the agent image.
+func TestMemoryDreamStaysACanaryWhileTheWatcherShips(t *testing.T) {
+	if !imageCronJob(repoWatcherJob) {
+		t.Fatal("this release's roster no longer ships the watcher: the live row is due, so this test's premise and the docs need updating")
+	}
+	agent := memoryDreamAgentOn(t, "ghcr.io/gke-labs/kube-agents/platform-agent", "0.70.0")
+	if r := memoryDreamRow(agent); r.Name != memoryDreamCanaryName || !r.Canary {
+		t.Fatalf("row = %q (canary %v), want the canary while the watcher ships", r.Name, r.Canary)
+	}
+}
+
+// TestMemoryDreamGoesLiveOnceTheWatcherIsRetired: in the release whose roster
+// no longer ships the watcher, with the agent image this operator ships, the
+// row is live: its own name, not a canary (so chat delivery and no dry_run
+// once rendered), the same script and parameters.
+func TestMemoryDreamGoesLiveOnceTheWatcherIsRetired(t *testing.T) {
+	withoutTheWatcher(t)
+	agent := memoryDreamAgentOn(t, "ghcr.io/gke-labs/kube-agents/platform-agent", "0.70.0")
+	agent.Spec.Deployment.Env = []corev1.EnvVar{{Name: memoryDreamIntervalHoursEnv, Value: "6"}}
+	r := memoryDreamRow(agent)
+	if r.Name != memoryDreamName || r.Canary {
+		t.Fatalf("row = %q (canary %v), want the live row %q", r.Name, r.Canary, memoryDreamName)
+	}
+	if r.Spec.ProfileRef.Name != helpersProfileName || r.Spec.Script != memoryDreamScript || r.Spec.Parameters[memoryDreamIntervalHoursParameter] != "6" {
+		t.Fatalf("spec = %+v, want helpers running memory-dream with the agent's interval", r.Spec)
+	}
+	spec, _ := desiredBuiltinSpec(agent, r, nil)
+	if spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryChat {
+		t.Fatalf("delivery = %q, want chat (the diary)", spec.Delivery.Mode)
+	}
+	if _, dry := spec.Parameters[builtinDryRunParameter]; dry {
+		t.Fatalf("parameters %v carry dry_run, want a live run", spec.Parameters)
+	}
+}
+
+// TestMemoryDreamStaysACanaryUnderAnOlderAgentImage: with the watcher retired
+// from this release but an older or custom agent image pinned, that image may
+// still run the watcher's sweep, so the row stays the canary.
+func TestMemoryDreamStaysACanaryUnderAnOlderAgentImage(t *testing.T) {
+	withoutTheWatcher(t)
+	for _, img := range [][2]string{{"ghcr.io/gke-labs/kube-agents/platform-agent", "0.65.0"}, {"example.com/me/agent", "dev"}} {
+		agent := memoryDreamAgentOn(t, img[0], img[1])
+		if r := memoryDreamRow(agent); r.Name != memoryDreamCanaryName || !r.Canary {
+			t.Fatalf("agent image %s:%s: row = %q (canary %v), want the canary", img[0], img[1], r.Name, r.Canary)
+		}
+	}
+}
