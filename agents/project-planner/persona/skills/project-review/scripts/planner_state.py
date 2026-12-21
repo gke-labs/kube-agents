@@ -71,6 +71,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import json
 import os
 import posixpath
@@ -233,11 +234,15 @@ def digest_candidates(digest: str) -> list[tuple[str, str]]:
 
 # A digest's plan lines are save's own (with_plan_lines): any line the run wrote that reads as one is
 # refused, however it's spelled. A line is a plan claim when its first word is the plan keyword or a whole
-# plan id, after: NFKD (NFKC's compatibility folding, decomposed); dropping format characters, combining
-# marks and blank fillers; stripping everything before the first letter or digit (list, quote, heading,
-# emphasis or any other markup, or a blank), and a list number; and folding dash and letter look-alikes,
-# then casefold. A plan id elsewhere in a line is a cross-reference, and a repository name like
-# acme/datapln-2 is never an id. The letter fold is a hand-picked set, not Unicode's full confusables table.
+# plan id, after:
+# - HTML entities unescaped, then NFKD (NFKC's compatibility folding, decomposed);
+# - format characters, combining marks and blank fillers dropped, and emphasis, code, escape and tag
+#   markup anywhere in the line;
+# - everything before the first letter or digit stripped (list, quote, heading or any other markup, or a
+#   blank), and list markers and leading numbers with it;
+# - dash and letter look-alikes folded, then casefold.
+# A plan id elsewhere in a line is a cross-reference, and a repository name like acme/datapln-2 is never
+# an id. The letter fold is a hand-picked set, not Unicode's full confusables table.
 _DASH_LOOKALIKES = "‐‑‒–—―⁃−⸺⸻﹘﹣"
 # Letters that pass for those of the keyword and an id's prefix (p, l, a, n): Cyrillic, Greek, Armenian,
 # small capitals and others NFKD leaves alone. Folded before casefold, so their capitals count too.
@@ -251,30 +256,39 @@ _PLAN_FOLD = str.maketrans({**dict.fromkeys(_DASH_LOOKALIKES, "-"),
                             **{c: latin for latin, chars in _LETTER_LOOKALIKES.items() for c in chars}})
 # Letters (Lo) that render as nothing: the Hangul fillers (NFKD folds the halfwidth one to U+3164).
 _BLANK_LETTERS = frozenset("\u115f\u1160\u3164")
-# What a line's first word follows: anything but a letter or digit, or a list number.
-_PLAN_MARKUP_RE = re.compile(r"\A(?:[0-9]{1,9}[.)]|[\W_])")
+# Markup that can split a word and still render it whole: emphasis, code, escapes and HTML tags.
+_PLAN_INWORD_MARKUP_RE = re.compile(r"<[^<>]*>|[*_~`\\]")
+# What a line's first word follows: anything but a letter or digit (_ is gone already), a lettered list
+# marker (a) B. iv.), or a number before anything but a letter or digit (1. 1) #1 2026-12-14:).
+_PLAN_MARKUP_RE = re.compile(r"(?i)\A(?:(?:[a-z]|[ivx]{1,4})[.)]|[0-9]{1,9}(?=\W)|\W)")
+# Bidirectional overrides, embeddings and isolates: they can show a line in an order other than its text's.
+_BIDI_CONTROLS_RE = re.compile("[\u202a-\u202e\u2066-\u2069]")
 _PLAN_CLAIM_RE = re.compile(r"\A(?:plan|pln-[0-9]{4}-[0-9]+)(?![^\W_])")
 
 
 def plan_claim(line: str) -> bool:
     """Whether a digest line reads as a plan line, however it's spelled."""
-    text = "".join(c for c in unicodedata.normalize("NFKD", line)
+    text = "".join(c for c in unicodedata.normalize("NFKD", html.unescape(line))
                    if unicodedata.category(c) not in ("Cf", "Mn", "Me") and c not in _BLANK_LETTERS)
+    text = _PLAN_INWORD_MARKUP_RE.sub("", text)
     # Stripped before the fold, which turns | into l.
     while (strip := _PLAN_MARKUP_RE.match(text)) is not None:
         text = text[strip.end():]
     return _PLAN_CLAIM_RE.match(text.translate(_PLAN_FOLD).casefold()) is not None
 
 
-def with_plan_lines(digest: str, lines: list[str]) -> str:
-    """The digest save keeps and the run answers with: the plan lines it computed, right after the header."""
+def with_plan_lines(digest: str, lines: list[str], changed: int = 0) -> str:
+    """The digest save keeps and the run answers with: the plan lines it computed, right after the header.
+    Past the digest's bound, one line counts the ``changed`` plans instead, since the run can't know how
+    long save's lines are."""
     if not lines:
         return digest
     header, _, rest = digest.partition("\n")
-    out = "\n".join([header, *lines]) + "\n" + rest
-    if len(out.encode("utf-8")) > DIGEST_MAX_BYTES:
-        raise Refused(f"the digest with its plan lines is over {DIGEST_MAX_BYTES} bytes; it's a chat message")
-    return out
+    for plan_lines in (lines, [f"- plan: {changed} plans changed since the last review; ask me about them."]):
+        out = "\n".join([header, *plan_lines]) + "\n" + rest
+        if len(out.encode("utf-8")) <= DIGEST_MAX_BYTES:
+            return out
+    raise Refused(f"the digest with its plan lines is over {DIGEST_MAX_BYTES} bytes; it's a chat message")
 
 
 def run_digest(saved: str) -> str:
@@ -301,6 +315,8 @@ def check_digest(digest: str) -> None:
         # and a saved digest nobody sees would still mark its items reported and its candidates named.
         raise Refused(f"the digest starts with its header line, {DIGEST_OPENING!r}: {digest.splitlines()[0][:80]!r}")
     for line in digest.splitlines():
+        if _BIDI_CONTROLS_RE.search(line):
+            raise Refused(f"a digest line carries a bidirectional override or isolate, which can show it reordered: {line[:120]!r}")
         if plan_claim(line):
             raise Refused(f"save writes the digest's plan lines itself; leave them out: {line[:120]!r}")
 
@@ -2348,7 +2364,8 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now,
         out = {}
         if digest is not None:
             # The run answers with this: the digest it wrote, with the plan lines save computed.
-            digest = out["digest"] = with_plan_lines(digest, plans_report(found, saved_plans(previous), complete)["lines"])
+            report = plans_report(found, saved_plans(previous), complete)
+            digest = out["digest"] = with_plan_lines(digest, report["lines"], len(report["changed"]))
         return 0, {**out, "saved": store.save(state, digest, when), "named": len(state["named"])}
     except Refused as exc:
         return 2, {"error": str(exc)}

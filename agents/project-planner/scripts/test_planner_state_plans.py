@@ -1066,6 +1066,26 @@ class APlanClaimInAnySpelling(unittest.TestCase):
         "| plan | PLN-2026-014 met |",  # a table cell
         "\u3000plan: met",  # ideographic space
         "- ᴘʟᴀɴ: met",  # small capitals
+        # markup inside the word, which renders it whole
+        "- **P**lan: PLN-2026-014 phase 1: gate met (2/2).",
+        "- pl*an*: met",
+        "- pl＊an＊: met",  # fullwidth asterisks
+        "- p~~l~~an: met",
+        "- `pl`an: met",
+        "- PLN\\-2026-014 phase 1: gate met (2/2).",  # a CommonMark escape
+        "1\\. plan: PLN-2026-014 met",
+        "- <b>plan</b>: met",
+        "- &#112;lan: met",  # an HTML entity
+        "- PLN&#45;2026-014 met",
+        # list markers and numbers before the word
+        "1️⃣ plan: met",
+        "① plan: met",
+        "1: plan: met",
+        "#1 plan: met",
+        "a) plan: met",
+        "B. plan: met",
+        "iv. plan: met",
+        "- 2026-12-14: plan: met",
     )
     ORDINARY = (
         "Project review, 2026-12-14: 1 item",
@@ -1082,6 +1102,10 @@ class APlanClaimInAnySpelling(unittest.TestCase):
         "> - candidate (fact): https://github.com/acme/gitops/pull/3",
         "- PLNX-2026-014: not a plan id",
         "- plan9 notes",
+        "- 3 plans changed",
+        "- 2026-12-01 planned rollout of acme/gitops#4",
+        "- drift: acme/gitops#4 (2026-12-02) contradicts DEC-2026-007.",
+        "- repeated: acme/infra#52 and acme/infra#55, no lesson covers them.",
     )
 
     def test_every_spelling_of_a_plan_line_is_a_claim(self):
@@ -1102,6 +1126,11 @@ class APlanClaimInAnySpelling(unittest.TestCase):
             with self.subTest(sep=repr(sep)), self.assertRaisesRegex(ps.Refused, "plan lines itself"):
                 ps.check_digest(digest("- stalled: acme/gitops#7" + sep + "- plan: PLN-2026-014 met"))
 
+    def test_a_bidirectional_override_is_refused(self):
+        for line in ("- \u202e:nalp PLN-2026-014 met", "- stalled: acme/gitops#7 \u2066x\u2069", "\u202d- stalled"):
+            with self.subTest(line=repr(line)), self.assertRaisesRegex(ps.Refused, "bidirectional"):
+                ps.check_digest(digest(line))
+
     def test_save_puts_its_plan_lines_right_after_the_header(self):
         lines = [MET_LINE, "- plan: 2 more plans changed since the last review; ask me about them."]
         out = ps.with_plan_lines(digest("- stalled: acme/gitops#7"), lines)
@@ -1121,10 +1150,20 @@ class APlanClaimInAnySpelling(unittest.TestCase):
                 ps.check_digest(ps.run_digest(ps.with_plan_lines(run, lines)))
 
     def test_the_digest_with_its_plan_lines_stays_a_chat_message(self):
+        # Past the bound, one line counts the changed plans: the run can't know how long save's lines are.
         near = digest("- stalled: " + "x" * (ps.DIGEST_MAX_BYTES - 200))
         ps.check_digest(near)
+        out = ps.with_plan_lines(near, [MET_LINE, MET_LINE], 2)
+        self.assertEqual(out.splitlines()[1], "- plan: 2 plans changed since the last review; ask me about them.")
+        self.assertLessEqual(len(out.encode()), ps.DIGEST_MAX_BYTES)
+        self.assertEqual(ps.run_digest(out), near)
+        # Under it, the lines themselves.
+        self.assertEqual(ps.with_plan_lines(digest(), [MET_LINE, MET_LINE], 2), digest(MET_LINE, MET_LINE))
+        # A digest with no room even for that is refused.
+        full = digest("- stalled: " + "x" * (ps.DIGEST_MAX_BYTES - 100))
+        ps.check_digest(full)
         with self.assertRaisesRegex(ps.Refused, "with its plan lines is over"):
-            ps.with_plan_lines(near, [MET_LINE, MET_LINE])
+            ps.with_plan_lines(full, [MET_LINE], 1)
 
 
 class ThePlanDirectoriesAreTheCuratorsTable(unittest.TestCase):
@@ -1342,6 +1381,11 @@ class TheCommandLine(PlanCase):
         store = FakeStore(given(plans=MET))
         code, out = self.run_cmd("save", "--file", str(tmp / "state.json"), "--digest", str(tmp / "digest.md"), *repo, store=store)
         self.assertEqual((code, store.saved[1], out["digest"]), (0, digest(), digest()), out)
+        # A digest with no room for the plan's line gets one that counts the changed plans.
+        (tmp / "long.md").write_text(digest("- stalled: " + "x" * (ps.DIGEST_MAX_BYTES - 150)))
+        store = FakeStore()
+        code, out = self.run_cmd("save", "--file", str(tmp / "state.json"), "--digest", str(tmp / "long.md"), *repo, store=store)
+        self.assertEqual((code, out["digest"].splitlines()[1]), (0, "- plan: 1 plans changed since the last review; ask me about them."), out)
         # The gate PR read differently at save time: save records what it read, not what the digest says.
         store = FakeStore()
         code, out = self.run_cmd("save", "--file", str(tmp / "state.json"), "--digest", str(tmp / "digest.md"), *repo,
