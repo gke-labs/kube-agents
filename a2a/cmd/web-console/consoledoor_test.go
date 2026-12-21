@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -129,6 +131,53 @@ func TestADoorTurnThatFiledCardsWaitsForTheReport(t *testing.T) {
 	}
 }
 
+// In a delegated chain the gateway can post the cards' report before the
+// turn's own result frame. The turn keeps it and answers with it as soon as
+// the result names that task, rather than waiting out its deadline; a report
+// naming another chain's task, early or late, is still not its answer.
+func TestADoorTurnTakesACardReportThatCameBeforeItsResult(t *testing.T) {
+	s := startDoorServer(t)
+	fakeDoorGateway(t, s.ClientURL(), func(in consoleInFrame) []consoleOutFrame {
+		switch in.Text {
+		case "report first":
+			return []consoleOutFrame{
+				{MessageID: "n-0", Kind: "notify", ReplyTo: "task-9", Report: true, Text: "another chain's report"},
+				{MessageID: "n-1", Kind: "notify", ReplyTo: "task-1", Report: true, Text: "the cards' report"},
+				{MessageID: "n-2", Kind: "notify", ReplyTo: "task-1", Report: true, Text: "a later post on the same chain"},
+				{MessageID: "r-task-1", Kind: "result", TaskID: "task-1", InReplyTo: in.MessageID, CardsPending: true, Text: "filed two cards"},
+			}
+		default:
+			// Only another chain's report came early: the turn still
+			// waits for its own.
+			return []consoleOutFrame{
+				{MessageID: "n-0", Kind: "notify", ReplyTo: "task-9", Report: true, Text: "another chain's report"},
+				{MessageID: "r-task-1", Kind: "result", TaskID: "task-1", InReplyTo: in.MessageID, CardsPending: true, Text: "filed two cards"},
+				{MessageID: "n-3", Kind: "notify", ReplyTo: "task-9", Report: true, Text: "another chain's late report"},
+			}
+		}
+	})
+	d := testDoor(t, s.ClientURL())
+	d.keepaliveEvery = 50 * time.Millisecond
+	// A turn that dropped the early report would wait out this bound.
+	first, cancelFirst := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelFirst()
+	var lines []string
+	reply, err := d.turn(first, "0123456789abcdef0123456789abcdef", "report first", "", func(l string) { lines = append(lines, l) }, nil)
+	if err != nil || reply != "the cards' report" {
+		t.Fatalf("turn = %q, %v; want the report heard before the result, at once", reply, err)
+	}
+	if strings.Join(lines, "|") != "filed two cards" {
+		t.Fatalf("status lines = %q", lines)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	reply, err = d.turn(ctx, "0123456789abcdef0123456789abcdef", "someone else's report first", "", func(string) {}, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("turn = %q, %v; want it to keep waiting for its own report", reply, err)
+	}
+}
+
 // An older gateway, which mirrors nothing to the reply subject, leaves the
 // turn with a clear error after the first-frame bound, not a hang.
 func TestADoorTurnToASilentGatewayEndsWithAClearError(t *testing.T) {
@@ -141,6 +190,30 @@ func TestADoorTurnToASilentGatewayEndsWithAClearError(t *testing.T) {
 	}
 	if took := time.Since(start); took > 5*time.Second {
 		t.Fatalf("the silent turn took %v", took)
+	}
+}
+
+// A connection closed before the first frame (the door drained at
+// shutdown) is the door's failure, not a silent gateway: the page must not
+// blame an older or stopped gateway for it.
+func TestADoorTurnWhoseConnectionClosesIsNotASilentGateway(t *testing.T) {
+	s := startDoorServer(t)
+	d := testDoor(t, s.ClientURL())
+	d.firstFrame = 10 * time.Second
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		d.nc.Close()
+	}()
+	start := time.Now()
+	_, err := d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil)
+	if err == nil || errors.Is(err, errConsoleDoorSilent) {
+		t.Fatalf("err = %v, want the connection's own error, not errConsoleDoorSilent", err)
+	}
+	if !errors.Is(err, nats.ErrConnectionClosed) {
+		t.Errorf("err = %v, want it to wrap nats.ErrConnectionClosed", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("the closed turn took %v, want it to end when the connection closed", took)
 	}
 }
 
@@ -303,6 +376,86 @@ func TestADoorTurnWithTheBusDownIsNotSent(t *testing.T) {
 	_, err = d.turn(context.Background(), "0123456789abcdef0123456789abcdef", "hello", "", func(string) {}, nil)
 	if !errors.Is(err, errConsoleDoorDown) || doorErrorCode(err) != "bus_not_connected" {
 		t.Fatalf("err = %v, want errConsoleDoorDown", err)
+	}
+}
+
+// The door keeps dialing a bus that refuses its credential: nats.go would
+// otherwise close the connection for good after the same authorization
+// error twice running, and a closed connection never comes back, so every
+// turn would fail errConsoleDoorDown until the pod restarted. Serial: it
+// frees a port and binds it again.
+func TestTheDoorKeepsDialingABusThatRefusesItsCredential(t *testing.T) {
+	const good = "the-token-the-pod-holds"
+	probe := startDoorServer(t)
+	port := probe.Addr().(*net.TCPAddr).Port
+	probe.Shutdown()
+	start := func(token string) *natsserver.Server {
+		s, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: port, NoLog: true, NoSigs: true, Authorization: token})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go s.Start()
+		if !s.ReadyForConnections(10 * time.Second) {
+			t.Fatal("nats-server not ready")
+		}
+		return s
+	}
+	srv := start(good)
+	var closed atomic.Int32
+	var refusals atomic.Int32
+	d := &consoleDoor{firstFrame: time.Second}
+	opts := append(d.connOptions(func(error) { closed.Add(1) }), nats.Token(good),
+		nats.ReconnectWait(10*time.Millisecond), nats.ReconnectJitter(0, 0),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			if errors.Is(err, nats.ErrAuthorization) {
+				refusals.Add(1)
+			}
+		}))
+	nc, err := nats.Connect(srv.ClientURL(), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.nc = nc
+	t.Cleanup(d.close)
+
+	srv.Shutdown()
+	other := start("a-token-the-pod-does-not-have")
+	waitFor(t, "the bus to refuse the door several times", func() bool { return refusals.Load() >= 3 || nc.IsClosed() })
+	other.Shutdown()
+	if nc.IsClosed() || closed.Load() != 0 {
+		t.Fatalf("the door closed after the bus refused its credential (closed handler ran %d times)", closed.Load())
+	}
+	back := start(good)
+	t.Cleanup(back.Shutdown)
+	waitFor(t, "the door to reconnect", nc.IsConnected)
+}
+
+// A door connection closed for good, other than by the console's own close,
+// runs onClosed (the console exits so the pod restarts); the console's own
+// drain at shutdown does not.
+func TestADoorClosedForGoodRunsItsClosedHandler(t *testing.T) {
+	s := startDoorServer(t)
+	connect := func(onClosed func(error)) *consoleDoor {
+		d := &consoleDoor{firstFrame: time.Second}
+		nc, err := nats.Connect(s.ClientURL(), d.connOptions(onClosed)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.nc = nc
+		return d
+	}
+	var closed atomic.Int32
+	d := connect(func(error) { closed.Add(1) })
+	d.nc.Close()
+	waitFor(t, "the closed handler", func() bool { return closed.Load() == 1 })
+
+	var drained atomic.Int32
+	d2 := connect(func(error) { drained.Add(1) })
+	d2.close()
+	waitFor(t, "the drain to close the connection", d2.nc.IsClosed)
+	time.Sleep(100 * time.Millisecond)
+	if drained.Load() != 0 {
+		t.Fatalf("the console's own close ran the closed handler")
 	}
 }
 

@@ -96,9 +96,9 @@ func buildConsoleScope(decl *scopeDeclaration, doc *resolvedScope, listing map[s
 	trusted := doc != nil && doc.V == resolvedScopeVersion && doc.State == resolvedScopeStateOK && doc.MemberHash == memberHash(decl)
 	if !trusted {
 		listing = nil
-	} else if n, ok := clustersOmittedCount(doc); ok && n > 0 {
-		// The publisher left some projects' listings out for size: the list
-		// is short, so say so.
+	} else if listingLeftOut(doc) {
+		// The run wrote no cluster listing (it wouldn't fit one, or the write
+		// was refused): the projects show no clusters, so say the list is short.
 		out.ClustersTruncated = true
 	}
 
@@ -186,4 +186,13 @@ func boundConsoleScope(sc *lib.ConsoleScope) {
 			return
 		}
 	}
+}
+
+// listingLeftOut is whether doc's run wrote no cluster listing: the listing
+// would not fit its ConfigMap (clustersListingOverflow), or its write was
+// refused (clustersListingUnwritten). Either mark, well formed or not, means
+// no listing stands behind the rows.
+func listingLeftOut(doc *resolvedScope) bool {
+	present := func(r json.RawMessage) bool { return len(r) > 0 && string(r) != "null" }
+	return present(doc.ClustersListingOverflow) || present(doc.ClustersListingUnwritten)
 }

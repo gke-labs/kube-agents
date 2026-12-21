@@ -235,7 +235,7 @@ KUBECTL_REFUSED_SUBCOMMANDS: frozenset[tuple[str, ...]] = frozenset(
 )
 
 # kubectl's global options that consume the following argument. This is
-# enumerated exhaustively (via `kubectl options` on v1.36.3) rather than
+# enumerated exhaustively (via `kubectl options` on v1.38.0) rather than
 # enumerating unknowns: the next release adds a new flag, and under an allowlist
 # that would cause a silent bypass nobody sees. Under this denylist of
 # value-taking flags, an unknown flag that takes a value becomes unreadable --
@@ -255,7 +255,7 @@ _KUBECTL_FLAGS_WITH_VALUE = frozenset(
         "--cache-dir", "--certificate-authority", "--client-certificate",
         "--client-key", "--tls-server-name", "--username", "--password",
         "--kuberc", "--profile", "--profile-output", "--log-flush-frequency",
-        "-v", "--v", "--vmodule",
+        "-v", "--v", "--vmodule", "--proxy-url",
     }
 )
 
@@ -325,6 +325,10 @@ _GCLOUD_IDENTITY_FLAGS = frozenset(
 #    and --tls-server-name are here for the same reason -- they are how a
 #    redirected --server is made to look legitimate to TLS.
 #
+#    --proxy-url (a global flag since kubectl 1.37) is here for the same
+#    reason as --server: kubectl sends each API request, with its credential,
+#    through the proxy the flag names.
+#
 # --kuberc is a member so that removing the dedicated check below still leaves
 # it refused. See _kubectl_has_kuberc.
 #
@@ -343,7 +347,7 @@ _KUBECTL_IDENTITY_FLAGS = frozenset(
         "--token", "--user", "--username", "--password",
         "--client-certificate", "--client-key",
         "--certificate-authority", "--tls-server-name",
-        "--insecure-skip-tls-verify",
+        "--insecure-skip-tls-verify", "--proxy-url",
         "--kuberc",
     }
 )
@@ -582,12 +586,12 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("compute", "project-info", "describe"),
         ("compute", "routers", "describe"),
         ("compute", "routers", "get-nat-mapping-info"),
-        # `routers get-status` carries result.natStatus[].autoAllocatedNatIps,
-        # which neither `routers list` nor `get-nat-mapping-info` -- the two
-        # reads the networking SOP's 2.2 (cloud-nat-exhaustion) spells today --
-        # returns, so a NAT-IP exhaustion read has no other source. A pure
-        # read; `routers create`/`update`/`delete`/`add-interface` stay refused,
-        # and the tests assert it.
+        # `routers get-status` carries result.natStatus[].autoAllocatedNatIps
+        # and numVmEndpointsWithNatMappings, which neither `routers list` nor
+        # `get-nat-mapping-info`, the other two reads of the networking SOP's
+        # 2.2 (cloud-nat-exhaustion), returns, so a NAT-IP exhaustion read has
+        # no other source. A pure read; `routers create`/`update`/`delete`/
+        # `add-interface` stay refused, and the tests assert it.
         ("compute", "routers", "get-status"),
         ("compute", "routers", "list"),
         ("compute", "security-policies", "list"),
@@ -1581,9 +1585,10 @@ def _kubectl_has_kuberc(argv: list[str]) -> str | None:
     function sees nothing wrong with. Nothing in argv can express that, so it
     cannot be closed here. It is closed twice over in credential_proxy.py: the
     subprocess `HOME` is the sidecar-only state dir rather than the shared PVC,
-    so the agent cannot write the default path, and `KUBECTL_KUBERC=false` is
+    so the agent cannot write the default path, and `KUBERC=off` is
     set in `CommandExecutor.environment` so the feature is off regardless of
-    what appears there. The second of those exists because the first is
+    what appears there (kubectl 1.38 no longer reads `KUBECTL_KUBERC=false`,
+    which is set beside it for an older binary). The second of those exists because the first is
     deployment geometry, and geometry changes without anyone thinking to
     re-check this file.
     """

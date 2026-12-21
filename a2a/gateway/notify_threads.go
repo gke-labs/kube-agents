@@ -205,7 +205,12 @@ func (g *Gateway) postThreadDelivery(ctx context.Context, reporter homeReporter,
 	if !ok {
 		return homePost{}, errors.New("the thread delivery's thread is not a thread of the home channel")
 	}
-	post, err := reporter.postHomeReport(ctx, home, thread, report.Text, report.Chat)
+	// The post is kept for the relay with the incident source of the run
+	// that posted report, as a chat delivery's is (reportRoute.post): the
+	// alert runs' own for an alert route's run. Its stored incident row has
+	// the delivery's own source below, which is never the alert runs'
+	// (lib.ValidIncidentSource).
+	post, err := reporter.postHomeReport(ctx, home, thread, report.Text, report.Chat, postedIncidentSource(report))
 	if err != nil {
 		return homePost{}, err
 	}

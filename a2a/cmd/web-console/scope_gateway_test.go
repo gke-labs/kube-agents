@@ -40,7 +40,7 @@ func gatewayServer(t *testing.T, answer func(op string, ask lib.ConsoleReadAsk) 
 	return srv
 }
 
-func getJSON[T any](t *testing.T, srv *server, path, token string) T {
+func getConsoleJSON[T any](t *testing.T, srv *server, path, token string) T {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "http://localhost:8080"+path, nil)
 	if token != "" {
@@ -60,7 +60,7 @@ func TestTheStatusOnTheGatewayIsTheBusAndAPing(t *testing.T) {
 		}
 		return lib.ConsoleReadAnswer{}
 	})
-	got := getJSON[statusResponse](t, srv, "/api/status", "Bearer tok")
+	got := getConsoleJSON[statusResponse](t, srv, "/api/status", "Bearer tok")
 	if !got.Agent.Healthy || got.Agent.Detail != gatewayHealthyDetail || got.Door != doorGateway {
 		t.Fatalf("answered ping: %+v", got)
 	}
@@ -70,7 +70,7 @@ func TestTheStatusOnTheGatewayIsTheBusAndAPing(t *testing.T) {
 
 	silent := gatewayServer(t, nil)
 	start := time.Now()
-	got = getJSON[statusResponse](t, silent, "/api/status", "")
+	got = getConsoleJSON[statusResponse](t, silent, "/api/status", "")
 	if got.Agent.Healthy || got.Agent.Detail != errConsoleReadSilent.Error() {
 		t.Fatalf("silent route: %+v", got)
 	}
@@ -91,7 +91,7 @@ func TestTheStatusOnTheGatewayIsTheBusAndAPing(t *testing.T) {
 	}
 	_ = mnc.Flush()
 	start = time.Now()
-	got = getJSON[statusResponse](t, mute, "/api/status", "")
+	got = getConsoleJSON[statusResponse](t, mute, "/api/status", "")
 	took := time.Since(start)
 	if got.Agent.Healthy || got.Agent.Detail != errConsoleReadSilent.Error() || took < consolePingTimeout || took > consolePingTimeout+2*time.Second {
 		t.Fatalf("mute route: %+v after %v, want silent after about %v", got.Agent, took, consolePingTimeout)
@@ -99,7 +99,7 @@ func TestTheStatusOnTheGatewayIsTheBusAndAPing(t *testing.T) {
 
 	down := gatewayServer(t, nil)
 	down.door.nc.Close()
-	got = getJSON[statusResponse](t, down, "/api/status", "")
+	got = getConsoleJSON[statusResponse](t, down, "/api/status", "")
 	if got.Agent.Healthy || got.Agent.Detail != gatewayBusDownDetail {
 		t.Fatalf("bus down: %+v", got)
 	}
@@ -132,7 +132,7 @@ func TestTheScopeOnTheGatewayIsTheRoutesAnswerInThePagesShape(t *testing.T) {
 			Retiring:   []lib.ConsoleScopeRetiring{{ID: "old", Via: []string{"folders/1"}, AbsentSince: "2026-12-16T00:00:00Z"}},
 		}}
 	})
-	got := getJSON[scopeResponse](t, srv, "/api/scope", "Bearer tok")
+	got := getConsoleJSON[scopeResponse](t, srv, "/api/scope", "Bearer tok")
 	if gotToken != "Bearer tok" {
 		t.Fatalf("the scope ask carried token %q, want the request's", gotToken)
 	}
@@ -177,11 +177,11 @@ func TestTheScopeOnTheGatewayWithoutAScope(t *testing.T) {
 		}
 		return lib.ConsoleReadAnswer{}
 	})
-	got := getJSON[scopeResponse](t, srv, "/api/scope", "")
+	got := getConsoleJSON[scopeResponse](t, srv, "/api/scope", "")
 	if got.Notice != scopeNeedsLoginNotice || scopeAsks != 0 || got.EventWatcher.Status != watcherStatusUnknown {
 		t.Fatalf("no token: notice %q, scope asks %d, watcher %+v", got.Notice, scopeAsks, got.EventWatcher)
 	}
-	got = getJSON[scopeResponse](t, srv, "/api/scope", "Bearer bad")
+	got = getConsoleJSON[scopeResponse](t, srv, "/api/scope", "Bearer bad")
 	if !strings.Contains(got.Notice, "your login was refused") || scopeAsks != 1 {
 		t.Fatalf("refused: notice %q", got.Notice)
 	}
@@ -191,7 +191,7 @@ func TestTheScopeOnTheGatewayWithoutAScope(t *testing.T) {
 		t.Fatalf("refused: watcher %+v, want unknown", got.EventWatcher)
 	}
 	silent := gatewayServer(t, nil)
-	got = getJSON[scopeResponse](t, silent, "/api/scope", "Bearer tok")
+	got = getConsoleJSON[scopeResponse](t, silent, "/api/scope", "Bearer tok")
 	if got.EventWatcher.Status != watcherStatusUnreachable || got.EventWatcher.Detail != errConsoleReadSilent.Error() {
 		t.Fatalf("silent: watcher %+v", got.EventWatcher)
 	}
@@ -308,18 +308,18 @@ func TestTheScopeOnTheGatewaySaysWhatIsMissing(t *testing.T) {
 
 	answer = lib.ConsoleReadAnswer{Scope: &lib.ConsoleScope{Present: true, ProjectsTruncated: true,
 		Projects: []lib.ConsoleScopeProject{{ID: "p1", Via: []string{"explicit"}}}}}
-	if got := getJSON[scopeResponse](t, srv, "/api/scope", "Bearer tok"); got.Notice != scopeTruncatedNotice {
+	if got := getConsoleJSON[scopeResponse](t, srv, "/api/scope", "Bearer tok"); got.Notice != scopeTruncatedNotice {
 		t.Fatalf("truncated: notice %q", got.Notice)
 	}
 
 	answer = lib.ConsoleReadAnswer{Scope: &lib.ConsoleScope{Present: false, Projects: []lib.ConsoleScopeProject{}}}
-	got := getJSON[scopeResponse](t, srv, "/api/scope", "Bearer tok")
+	got := getConsoleJSON[scopeResponse](t, srv, "/api/scope", "Bearer tok")
 	if len(got.Projects) != 1 || got.Projects[0].ID != "home-proj" || len(got.Clusters) != 1 || got.Clusters[0].Name != "home" {
 		t.Fatalf("no projects: %+v, want the install's own cluster", got.Projects)
 	}
 
 	answer = lib.ConsoleReadAnswer{}
-	got = getJSON[scopeResponse](t, srv, "/api/scope", "Bearer tok")
+	got = getConsoleJSON[scopeResponse](t, srv, "/api/scope", "Bearer tok")
 	if got.Notice != scopeMissingNotice || got.EventWatcher.Status != watcherStatusUnknown {
 		t.Fatalf("no scope: notice %q, watcher %+v", got.Notice, got.EventWatcher)
 	}

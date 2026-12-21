@@ -81,16 +81,20 @@ func onlyOutcome(t *testing.T, files []File, in Inputs) Outcome {
 	return out[0]
 }
 
-// A hand-made job becomes a suspended origin: user schedule with no creator:
-// the reconciler reads it NeedsAdoption and it never runs until adopted.
-func TestAJobBecomesASuspendedCreatorlessUserSchedule(t *testing.T) {
+// A hand-made job becomes an unsuspended origin: user schedule with no
+// creator and the migration's marks: the reconciler admits it while the
+// provenance policy holds, to run at its profile's unattended tier.
+func TestAJobBecomesAnUnsuspendedMigratedUserSchedule(t *testing.T) {
 	o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(userJob)}}, inputs(0))
 	s := o.Schedule
 	if s == nil {
 		t.Fatalf("skipped: %s", o.Skipped)
 	}
-	if !s.Spec.Suspend {
-		t.Error("a migrated schedule is not suspended")
+	if s.Spec.Suspend {
+		t.Errorf("a running job's migrated schedule is suspended (notes %v)", o.Notes)
+	}
+	if s.Labels[controller.MigratedFromLabel] != controller.MigratedFromHermesCron || s.Annotations[controller.MigratedJobIDAnnotation] != "nightly-drift" {
+		t.Errorf("the marks the reconciler keys on are missing: labels %v, annotations %v", s.Labels, s.Annotations)
 	}
 	if s.Labels[agentv1alpha1.AgentScheduleOriginLabel] != agentv1alpha1.AgentScheduleOriginUser || s.Labels[MigratedFromLabel] != MigratedFromHermesCron {
 		t.Errorf("labels = %v", s.Labels)
@@ -219,7 +223,7 @@ func TestDeliveryMapsToTheCRDsTwoModes(t *testing.T) {
 	}
 }
 
-// What the CRD cannot hold is kept for the person adopting it.
+// What the CRD cannot hold is kept for the person reading or adopting it.
 func TestWhatTheCRDCannotHoldIsAnnotated(t *testing.T) {
 	job := withField(withField(withField(userJob, "enabled", `false`), "model", `"big-model"`), "risk", `"low"`)
 	in := inputs(0)
@@ -233,6 +237,41 @@ func TestWhatTheCRDCannotHoldIsAnnotated(t *testing.T) {
 		if o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(pausedJob)}}, inputs(0)); o.Schedule.Annotations[PausedAnnotation] != "true" {
 			t.Errorf("%s is not read as paused", pausedJob)
 		}
+	}
+}
+
+// A paused job stays paused, and a job whose schedule was read in another
+// time zone is suspended rather than fire at another hour (a schedule is read
+// in UTC, and only adopting it changes its schedule). A job in UTC runs.
+func TestAPausedOrOtherTimeZoneJobIsSuspended(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		job     string
+		tz      string
+		suspend bool
+	}{
+		{"running, UTC", userJob, "", false},
+		{"running, UTC named", userJob, "UTC", false},
+		{"disabled", withField(userJob, "enabled", `false`), "", true},
+		{"state paused", withField(userJob, "state", `"paused"`), "", true},
+		{"paused_at set", withField(userJob, "paused_at", `"2026-12-01T00:00:00Z"`), "", true},
+		{"another time zone", userJob, "America/Toronto", true},
+		{"a delivery the CRD can't carry", withField(userJob, "deliver", `"telegram:12345"`), "", true},
+		{"delivery to the home channel", withField(userJob, "deliver", `"chat"`), "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := inputs(0)
+			if tc.tz != "" {
+				in.Timezones = map[string]string{"ops": tc.tz}
+			}
+			o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(tc.job)}}, in)
+			if o.Schedule.Spec.Suspend != tc.suspend {
+				t.Fatalf("suspend = %v, want %v (notes %v)", o.Schedule.Spec.Suspend, tc.suspend, o.Notes)
+			}
+			if tc.suspend && !strings.Contains(strings.Join(o.Notes, "; "), "suspended") {
+				t.Errorf("no note says why it is suspended: %v", o.Notes)
+			}
+		})
 	}
 }
 
@@ -454,7 +493,7 @@ func TestAnObjectTheAPIServerRefusesIsSkippedNotRetried(t *testing.T) {
 // the Job's log, which is how an operator audits what was imported.
 func TestAgentWrittenNamesCannotForgeLogLines(t *testing.T) {
 	dir := t.TempDir()
-	forged := "x\ncreated user-forged from \"ops\"/\"y\" (suspended, needs adoption)"
+	forged := "x\ncreated user-forged from \"ops\"/\"y\" (runs at its profile's unattended tier)"
 	id, _ := json.Marshal(forged)
 	writeProfile(t, dir, "ops", string(jobsFileOf(withField(userJob, "id", string(id)), withField(withField(userJob, "id", `"z\nfake"`), "script", `"s.py"`))))
 	// A profile directory name can hold a newline too.
@@ -526,5 +565,48 @@ func TestTheResultFitsATerminationMessage(t *testing.T) {
 	}
 	if back.Created != 1 || back.DifferingBuiltinsOmitted == 0 || len(back.DifferingBuiltins)+back.DifferingBuiltinsOmitted != 400 {
 		t.Errorf("result %d names, %d omitted", len(back.DifferingBuiltins), back.DifferingBuiltinsOmitted)
+	}
+}
+
+// A job created suspended for its time zone is named in the result, so the
+// operator can show it as waiting for adoption; one paused in UTC, or one
+// that was already there, is not.
+func TestTheResultNamesJobsSuspendedForTheirTimeZone(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(userJob, withField(withField(userJob, "id", `"paused-one"`), "enabled", `false`))))
+	cr := &fakeCreator{made: map[string]bool{}}
+	var out bytes.Buffer
+	code, res := Run(context.Background(), dir, inputs(0), "America/Toronto", cr, &out)
+	if code != 0 || res.Created != 2 {
+		t.Fatalf("code %d, result %+v:\n%s", code, res, out.String())
+	}
+	if len(res.SuspendedNonUTC) != 2 || res.SuspendedNonUTC[0] != "ops/nightly-drift" {
+		t.Fatalf("suspendedNonUTC = %v, want both jobs read in America/Toronto", res.SuspendedNonUTC)
+	}
+	if _, res = Run(context.Background(), dir, inputs(0), "America/Toronto", cr, &out); res.Existed != 2 || len(res.SuspendedNonUTC) != 0 {
+		t.Fatalf("a second run: %+v; nothing was created, so nothing is named", res)
+	}
+	utc := t.TempDir()
+	writeProfile(t, utc, "ops", string(jobsFileOf(withField(userJob, "enabled", `false`))))
+	if _, res = Run(context.Background(), utc, inputs(0), "", &fakeCreator{made: map[string]bool{}}, &out); res.Created != 1 || len(res.SuspendedNonUTC) != 0 {
+		t.Fatalf("a job paused in UTC: %+v", res)
+	}
+}
+
+// Both name lists shrink to fit, the longer first, and count what they drop.
+func TestTheResultFitsWithBothLists(t *testing.T) {
+	r := Result{Created: 1}
+	for i := 0; i < 300; i++ {
+		r.DifferingBuiltins = append(r.DifferingBuiltins, fmt.Sprintf("profile-%03d/some-long-built-in-job-id", i))
+		r.SuspendedNonUTC = append(r.SuspendedNonUTC, fmt.Sprintf("profile-%03d/some-long-local-job-id", i))
+	}
+	b := r.JSON()
+	var back Result
+	if err := json.Unmarshal(b, &back); err != nil || len(b) > resultMaxBytes {
+		t.Fatalf("%d bytes: %v", len(b), err)
+	}
+	if len(back.DifferingBuiltins)+back.DifferingBuiltinsOmitted != 300 || len(back.SuspendedNonUTC)+back.SuspendedNonUTCOmitted != 300 ||
+		len(back.SuspendedNonUTC) == 0 || len(back.DifferingBuiltins) == 0 {
+		t.Errorf("result: %d+%d differing, %d+%d suspended", len(back.DifferingBuiltins), back.DifferingBuiltinsOmitted, len(back.SuspendedNonUTC), back.SuspendedNonUTCOmitted)
 	}
 }

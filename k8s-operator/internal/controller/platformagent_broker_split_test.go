@@ -729,6 +729,12 @@ func TestARefusalStillReconcilesTheAgentsNetworkPolicies(t *testing.T) {
 			if ready == nil || ready.Reason != testCase.reason {
 				t.Fatalf("expected Ready=False/%s, got %+v", testCase.reason, ready)
 			}
+			// ProvenancePolicy is read fresh on every pass, refused or not:
+			// with no policy seeded here, a refusal still records it False
+			// rather than leaving it unset (or stale from an earlier pass).
+			if c := meta.FindStatusCondition(updated.Status.Conditions, platformAgentConditionProvenancePolicy); c == nil || c.Reason != provenancePolicyReasonMissing {
+				t.Errorf("the refusal left ProvenancePolicy %+v, want False/%s", c, provenancePolicyReasonMissing)
+			}
 
 			policy := &networkingv1.NetworkPolicy{}
 			key := types.NamespacedName{Name: agent.Name + "-gateway-netpol", Namespace: agent.Namespace}

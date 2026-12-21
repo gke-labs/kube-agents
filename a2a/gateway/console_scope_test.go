@@ -182,13 +182,22 @@ func TestTheConsoleScopeStaysUnderTheBusBound(t *testing.T) {
 // cluster list read as short.
 func TestTheConsoleScopeSaysWhenThePublisherLeftListingsOut(t *testing.T) {
 	decl := csDecl(t, `{"present":true,"projects":["e1"]}`)
-	doc := &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, MemberHash: memberHash(decl), ClustersOmitted: json.RawMessage(`3`)}
-	if sc := buildConsoleScope(decl, doc, nil, ""); !sc.ClustersTruncated {
-		t.Fatalf("clustersOmitted 3: %+v, want ClustersTruncated", sc)
+	// A run that wrote no cluster listing: too big for its ConfigMap, or its
+	// write refused. A malformed mark counts too.
+	for name, mark := range map[string]func(*resolvedScope){
+		"overflow":  func(d *resolvedScope) { d.ClustersListingOverflow = json.RawMessage(`3`) },
+		"unwritten": func(d *resolvedScope) { d.ClustersListingUnwritten = json.RawMessage(`{"code":"forbidden","projects":3}`) },
+		"malformed": func(d *resolvedScope) { d.ClustersListingOverflow = json.RawMessage(`"x"`) },
+	} {
+		doc := &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, MemberHash: memberHash(decl)}
+		mark(doc)
+		if sc := buildConsoleScope(decl, doc, nil, ""); !sc.ClustersTruncated {
+			t.Fatalf("%s: %+v, want ClustersTruncated", name, sc)
+		}
 	}
-	doc.ClustersOmitted = nil
+	doc := &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, MemberHash: memberHash(decl)}
 	if sc := buildConsoleScope(decl, doc, nil, ""); sc.ClustersTruncated {
-		t.Fatalf("no omission: %+v", sc)
+		t.Fatalf("no mark: %+v", sc)
 	}
 }
 

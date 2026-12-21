@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import fetch_cache as FC
 
@@ -41,7 +42,7 @@ class FakeBucket:
     def put(self, key, content, created=NOW):
         path = os.path.join(self.root, key)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as handle:
+        with open(path, "wb" if isinstance(content, bytes) else "w") as handle:
             handle.write(content)
         self.created[key] = created
 
@@ -91,7 +92,7 @@ class FetchTest(unittest.TestCase):
     NEXT_GITHUB = {"name": "ci-kube-agents-eval-nightly", "mode": "next", "forge": "github"}
 
     def record(self, build, ms, objects, runs=GRADED, created=NOW, job=NEXT_GITHUB, produced=None, counts=None,
-               roots=None):
+               roots=None, bundle=None):
         """A publish record; `objects` maps a version to names, or to (name, bytes, target) entries."""
         described = {}
         for version, names in objects.items():
@@ -108,7 +109,8 @@ class FetchTest(unittest.TestCase):
                                     **({"job": job} if job is not None else {}),
                                     **({"produced": produced} if produced is not None else {}),
                                     **({"produced_counts": counts} if counts is not None else {}),
-                                    **({"root_counts": roots} if roots is not None else {})}), created)
+                                    **({"root_counts": roots} if roots is not None else {}),
+                                    **({"bundle": bundle} if bundle is not None else {})}), created)
 
     def objects(self, version, *names, content=None):
         for name in names:
@@ -276,7 +278,7 @@ class FetchTest(unittest.TestCase):
         try:
             with contextlib.redirect_stdout(out):
                 status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION,
-                                  "--max-bytes", str(room), "--max-message-bytes", "0"])
+                                  "--max-bytes", str(room), "--max-message-bytes", "0"], clock=lambda: NOW)
         finally:
             FC.default_run = original
         summary = json.loads(out.getvalue())
@@ -507,7 +509,8 @@ class FetchTest(unittest.TestCase):
         try:
             with contextlib.redirect_stdout(out):
                 status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION,
-                                  "--max-bytes", str(2 * each), "--max-message-bytes", str(2 * each)])
+                                  "--max-bytes", str(2 * each), "--max-message-bytes", str(2 * each)],
+                                 clock=lambda: NOW)
         finally:
             FC.default_run = original
         summary = json.loads(out.getvalue())
@@ -591,7 +594,7 @@ class FetchTest(unittest.TestCase):
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
-                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION])
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION], clock=lambda: NOW)
         finally:
             FC.default_run = original
         summary = json.loads(out.getvalue())
@@ -657,7 +660,7 @@ class FetchTest(unittest.TestCase):
         FC.Fetcher, FC.default_run = Capturing, self.bucket
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION])
+                FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION], clock=lambda: NOW)
         finally:
             FC.Fetcher, FC.default_run = original_fetcher, original_run
         self.assertEqual(seen["max_message_bytes"], FC.DEFAULT_MAX_MESSAGE_BYTES)
@@ -741,7 +744,8 @@ class FetchTest(unittest.TestCase):
                 out = io.StringIO()
                 try:
                     with contextlib.redirect_stdout(out):
-                        status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION])
+                        status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION],
+                                         clock=lambda: NOW)
                 finally:
                     FC.default_run = original
                 summary = json.loads(out.getvalue())
@@ -818,7 +822,8 @@ class CasesFilterTest(FetchTest):
         out, err = io.StringIO(), io.StringIO()
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION, *extra])
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION, *extra],
+                                 clock=lambda: NOW)
         except SystemExit as exc:
             status = exc.code
         finally:
@@ -918,7 +923,7 @@ class PrintCommitTest(FetchTest):
         FC.default_run = self.bucket
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                status = FC.main(["--bucket", BUCKET, "--print-commit", *extra])
+                status = FC.main(["--bucket", BUCKET, "--print-commit", *extra], clock=lambda: NOW)
         finally:
             FC.default_run = original
         return status, out.getvalue(), err.getvalue()
@@ -1360,7 +1365,7 @@ class PrintCommitTest(FetchTest):
         import contextlib
         import io
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            FC.main(["--bucket", BUCKET])
+            FC.main(["--bucket", BUCKET], clock=lambda: NOW)
         status, out, _ = self.main("--version", "bad")
         self.assertEqual((status, out), (1, ""), "a bad argument keeps stdout empty too")
 
@@ -1832,6 +1837,42 @@ class PreferAnchorTest(unittest.TestCase):
         self.assertEqual((result.restored, result.skipped, result.night_rules[0].left_out), (2, {}, 0))
         self.assertEqual((result.objects, result.downloaded), (4, 3), "the restored alternates count as objects")
 
+    def test_a_restored_alternate_comes_out_of_its_nights_bundle(self):
+        # As above, and the older night's record has a bundle: the alternates
+        # restored for key 1 come out of it with the key-2 answer it gives,
+        # not as single downloads.
+        import gzip
+        import hashlib
+        import tarfile
+        self.night(OLDER, NOW - 24 * HOUR, {1: {7: 3, 8: 5, 12: 2}, 2: {9: 2}}, {WORKER_ROOT: MANY})
+        self.night(ANCHOR, NOW, {1: {7: 4}, 2: {9: 1}}, {CHANGED_WORKER_ROOT: MANY})
+        os.remove(os.path.join(self.bucket.root, "replay-cache", VERSION, f"alts/{fp(1)}-{fp(7)}.json"))
+        names = [f"alts/{fp(k)}-{fp(a)}.json" for k, a in ((1, 8), (1, 12), (2, 9))]
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
+            for name in names:
+                with open(os.path.join(self.bucket.root, "replay-cache", VERSION, name), "rb") as handle:
+                    data = handle.read()
+                info = tarfile.TarInfo(f"{VERSION}/{name}")
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        body = gzip.compress(raw.getvalue(), mtime=0)
+        self.bucket.put(f"replay-cache/bundles/{OLDER}/bundle-1.tar.gz", body)
+        key = os.path.join(self.bucket.root, f"replay-cache/builds/{OLDER}/publish-1.json")
+        with open(key) as handle:
+            record = json.load(handle)
+        record["bundle"] = {"name": "bundle-1.tar.gz", "sha256": hashlib.sha256(body).hexdigest(),
+                            "bytes": len(body), "members": sorted(f"{VERSION}/{n}" for n in names)}
+        with open(key, "w") as handle:
+            json.dump(record, handle)
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.arrived(1), [8, 12])
+        self.assertEqual(result.restored, 2)
+        single = [k for k in self.bucket.copied if k.startswith(f"replay-cache/{VERSION}/")]
+        self.assertFalse([k for k in single if f"{fp(1)}-{fp(8)}" in k or f"{fp(1)}-{fp(12)}" in k],
+                         "the restored alternates came out of the bundle")
+        self.assertEqual((result.bundles_fetched, result.bundled_objects), (1, 3))
+
     def test_a_restored_alternate_left_out_for_room_is_counted_once(self):
         # The anchor's answer is gone and no room is left: the restored 8 arrives
         # and is removed for room, so it leaves `skipped` and counts as removed.
@@ -1928,7 +1969,7 @@ class PreferAnchorTest(unittest.TestCase):
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
-                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION])
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION], clock=lambda: NOW)
         finally:
             FC.default_run = original
         summary = json.loads(out.getvalue())
@@ -1943,6 +1984,764 @@ class PreferAnchorTest(unittest.TestCase):
         self.assertEqual(summary["skipped"], {FC.ANCHOR_PREFERRED: 1})
         self.assertEqual(summary[FC.SUMMARY_ANCHOR_MISSING_RESTORED], 0)
 
+
+
+def tar_member(name, data=b"", kind=None, link="", pax=None):
+    """A TarInfo for a crafted bundle: a regular file unless `kind` says otherwise."""
+    import tarfile
+    info = tarfile.TarInfo(name)
+    info.size = len(data) if kind is None else 0
+    if kind is not None:
+        info.type = kind
+        info.linkname = link
+    if pax:
+        info.pax_headers = dict(pax)
+    return info, data
+
+
+class BundleFetchTest(unittest.TestCase):
+    """A fetch takes what a record's bundle (publish_cache.RECORD_BUNDLE) holds, and refuses one it can't trust."""
+
+    NEXT_GITHUB = FetchTest.NEXT_GITHUB
+    setUp = FetchTest.setUp
+    fetcher = FetchTest.fetcher
+    record = FetchTest.record
+    objects = FetchTest.objects
+
+    ALT, SLOT, VARIANT = f"alts/{fp(1)}-{fp(7)}.json", f"slots/{fp(2)}.json", f"variants/{fp(3)}-{'a' * 16}.json"
+    MESSAGE = f"messages/{'b' * 16}.json"
+    PRODUCED = {VERSION: {fp(1): [fp(7)]}}
+
+    def served(self):
+        self.targets[self.SLOT] = fp(1)
+        self.objects(VERSION, self.ALT, self.SLOT, self.VARIANT, self.MESSAGE)
+        return [self.ALT, self.SLOT, self.VARIANT]
+
+    def tar_bytes(self, members):
+        import tarfile
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
+            for info, data in members:
+                tar.addfile(info, io.BytesIO(data) if info.isreg() else None)
+        return raw.getvalue()
+
+    def bundle(self, members, build="101", ms=1, listed=None, sha=None, size=None, tar=None):
+        """Put a bundle of `members` ((TarInfo, bytes) pairs), or of raw `tar` bytes, in the bucket; returns its record field."""
+        import gzip
+        import hashlib
+        body = gzip.compress(tar if tar is not None else self.tar_bytes(members), mtime=0)
+        name = f"bundle-{ms}.tar.gz"
+        self.bucket.put(f"replay-cache/bundles/{build}/{name}", body)
+        return {"name": name, "sha256": sha or hashlib.sha256(body).hexdigest(),
+                "bytes": len(body) if size is None else size,
+                "members": sorted(listed if listed is not None else [i.name for i, _ in members])}
+
+    def member(self, name, version=VERSION):
+        with open(os.path.join(self.bucket.root, f"replay-cache/{version}/{name}"), "rb") as handle:
+            return tar_member(f"{version}/{name}", handle.read())
+
+    def single(self):
+        """The objects downloaded one by one, by name under the version."""
+        return sorted(key.split("/", 2)[2] for key in self.bucket.copied if key.startswith(f"replay-cache/{VERSION}/"))
+
+    def bundles_copied(self):
+        return sorted(key for key in self.bucket.copied if key.startswith("replay-cache/bundles/"))
+
+    def counts(self, result):
+        return {"fetched": result.bundles_fetched, "objects": result.bundled_objects,
+                "fallback": result.fallback_objects, "missing": result.bundles_missing,
+                "unusable": result.bundles_unusable}
+
+    def test_a_bundle_brings_every_served_object_and_messages_still_come_one_by_one(self):
+        served = self.served()
+        self.record("101", 1, {VERSION: served + [self.MESSAGE]}, produced=self.PRODUCED,
+                    bundle=self.bundle([self.member(n) for n in served]))
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.single(), [self.MESSAGE], "nothing a bundle held was downloaded on its own")
+        self.assertEqual(result.by_kind, {"alts": 1, "slots": 1, "variants": 1, "messages": 1})
+        self.assertTrue(os.path.isfile(os.path.join(self.dest, "alts", fp(1), f"{fp(7)}.json")))
+        self.assertTrue(os.path.isfile(os.path.join(self.dest, "variants", fp(3), f"{'a' * 16}.json")))
+        self.assertEqual(self.counts(result), {"fetched": 1, "objects": 3, "fallback": 0, "missing": 0, "unusable": 0})
+        self.assertGreater(result.bundle_bytes, 0)
+
+    def test_an_object_no_bundle_holds_is_downloaded_on_its_own(self):
+        served = self.served()
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED, bundle=self.bundle([self.member(self.ALT)]))
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.single(), sorted([self.SLOT, self.VARIANT]))
+        self.assertEqual(result.by_kind, {"alts": 1, "slots": 1, "variants": 1})
+        self.assertEqual((result.bundled_objects, result.fallback_objects), (1, 2))
+
+    def test_a_record_written_before_bundles_is_fetched_one_by_one(self):
+        served = self.served()
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED)
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.single(), sorted(served))
+        self.assertEqual(result.by_kind, {"alts": 1, "slots": 1, "variants": 1})
+        self.assertEqual((result.bundles_fetched, result.fallback_objects), (0, 3))
+
+    def test_a_bundle_that_did_not_arrive_leaves_its_objects_to_single_downloads(self):
+        served = self.served()
+        bundle = self.bundle([self.member(n) for n in served])
+        os.remove(os.path.join(self.bucket.root, "replay-cache/bundles/101/bundle-1.tar.gz"))
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED, bundle=bundle)
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.single(), sorted(served))
+        self.assertEqual(self.counts(result), {"fetched": 0, "objects": 0, "fallback": 3, "missing": 1, "unusable": 0})
+
+    def test_a_bundle_not_the_size_or_sha256_its_record_gives_is_unusable_and_its_objects_come_one_by_one(self):
+        # Innocent cause: a write-once copy found the name taken, so the record describes the recorder's own file.
+        for field, value in (("sha", "0" * 64), ("size", 1)):
+            with self.subTest(field=field):
+                self.setUp()
+                served = self.served()
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                            bundle=self.bundle([self.member(n) for n in served], **{field: value}))
+                result = self.fetcher().fetch(self.dest)
+                self.assertEqual(result.by_kind, {"alts": 1, "slots": 1, "variants": 1})
+                self.assertEqual(self.single(), sorted(served))
+                self.assertEqual(self.counts(result),
+                                 {"fetched": 0, "objects": 0, "fallback": 3, "missing": 0, "unusable": 1})
+
+    def test_each_member_a_bundle_must_not_hold_refuses_the_download(self):
+        import tarfile
+        alt = f"{VERSION}/{self.ALT}"
+        sparse = {"GNU.sparse.map": "0,2", "GNU.sparse.size": "2"}
+        never = "tar header type publishing never writes"
+        cases = {
+            # The header scan refuses what write_bundle never emits before tarfile reads it.
+            "a link": ([tar_member(alt, kind=tarfile.SYMTYPE, link="/etc/passwd")], never),
+            "a hard link": ([tar_member(alt, kind=tarfile.LNKTYPE, link="x")], never),
+            "a directory": ([tar_member(alt, kind=tarfile.DIRTYPE)], never),
+            "a fifo": ([tar_member(alt, kind=tarfile.FIFOTYPE)], never),
+            "sparse": ([tar_member(f"{VERSION}/{self.SLOT}", b"{}", pax=sparse)], "PAX header carries a key other"),
+            "another pax key": ([tar_member(f"{VERSION}/{self.SLOT}", b"{}", pax={"comment": "x"})],
+                                "PAX header carries a key other"),
+            "absolute": ([tar_member(f"/{alt}", b"{}")], "absolute path"),
+            "climbs": ([tar_member(f"{VERSION}/alts/../{self.ALT}", b"{}")], "climbs out"),
+            "outside the layout": ([tar_member(f"{VERSION}/weights/{fp(1)}.json", b"{}")], "outside the cache layout"),
+            "no version": ([tar_member(self.ALT, b"{}")], "outside the cache layout"),
+            "unlisted": ([tar_member(f"{VERSION}/alts/{fp(1)}-{fp(8)}.json", b"{}")], "not in its record's list"),
+            "twice": (None, "in the bundle twice"),
+            "wrong size": (None, "not the size its record gives"),
+        }
+        for case, (bad, reason) in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                served = self.served()
+                good = self.member(self.ALT)
+                members = {"twice": [good, good], "wrong size": [tar_member(alt, b"{}")]}.get(case) or [good, *bad]
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                            bundle=self.bundle(members, listed=[f"{VERSION}/{n}" for n in served]))
+                with self.assertRaisesRegex(FC.Refused, reason):
+                    self.fetcher().fetch(self.dest)
+                self.assertFalse(FC.answers_arrived(self.dest), "nothing of the cache is written")
+
+    def test_a_member_tarfile_reads_is_checked_whatever_the_header_scan_let_through(self):
+        import tarfile
+        alt = f"{VERSION}/{self.ALT}"
+        listed = {alt: (10, "")}
+
+        def info(kind=None, size=10, sparse=None, pax=None):
+            member = tarfile.TarInfo(alt)
+            member.size = size
+            if kind is not None:
+                member.type = kind
+            member.sparse = sparse
+            member.pax_headers = pax or {}
+            return member
+
+        cases = {
+            "a link": (info(tarfile.SYMTYPE), "is a link"),
+            "a hard link": (info(tarfile.LNKTYPE), "is a link"),
+            "a directory": (info(tarfile.DIRTYPE), "not a regular file"),
+            "a fifo": (info(tarfile.FIFOTYPE), "not a regular file"),
+            "sparse": (info(sparse=[(0, 2)]), "sparse file"),
+            "a size key": (info(pax={"path": alt, "size": "10"}), "PAX key other than path"),
+            "another pax key": (info(pax={"path": alt, "comment": "x"}), "PAX key other than path"),
+        }
+        for case, (member, reason) in cases.items():
+            with self.subTest(case=case):
+                self.assertIn(reason, FC.bundle_member_problem(member, listed, set()))
+        self.assertEqual(FC.bundle_member_problem(info(pax={"path": alt}), listed, set()), "")
+
+    def test_a_pax_size_or_any_header_type_publishing_never_writes_refuses_the_download(self):
+        import tarfile
+        alt = f"{VERSION}/{self.ALT}"
+        listed = [f"{VERSION}/{n}" for n in (self.ALT, self.SLOT, self.VARIANT)]
+        end = b"\0" * (2 * tarfile.BLOCKSIZE)
+
+        def pax(headers, kind=tarfile.XHDTYPE):
+            return tarfile.TarInfo._create_pax_generic_header(headers, kind, "utf-8")
+
+        def ustar(name="x", size=0, kind=tarfile.REGTYPE):
+            member = tarfile.TarInfo(name)
+            member.size, member.type = size, kind
+            return member.tobuf(tarfile.USTAR_FORMAT)
+
+        def raw_pax(payload):
+            member = tarfile.TarInfo("p")
+            member.size, member.type = len(payload), tarfile.XHDTYPE
+            pad = -len(payload) % tarfile.BLOCKSIZE
+            return member.tobuf(tarfile.USTAR_FORMAT) + payload + b"\0" * pad
+
+        def pad_record(name):
+            record = f"path={name}\n"
+            record = f"{len(record) + 4} {record}"
+            assert len(record) == int(record.split()[0])
+            payload = record.encode()
+            member = tarfile.TarInfo("p")
+            member.size, member.type = len(payload), tarfile.XHDTYPE
+            hidden = b"15 size=1024\n"
+            return (member.tobuf(tarfile.USTAR_FORMAT) + payload + hidden
+                    + b"\0" * (tarfile.BLOCKSIZE - len(payload) - len(hidden)))
+
+        def with_type(block, kind):
+            block = bytearray(block)
+            block[156:157] = kind
+            return bytes(block)
+
+        def long_name():
+            member = tarfile.TarInfo(alt)
+            member.size = 0
+            return member.tobuf(tarfile.GNU_FORMAT)
+
+        def long_link():
+            member = tarfile.TarInfo("x")
+            member.type, member.linkname = tarfile.SYMTYPE, "y" * 200
+            return member.tobuf(tarfile.GNU_FORMAT)
+
+        cases = {
+            # The reviewer's reproduction: a PAX size makes tarfile read 1024 bytes the header calls 0.
+            "pax size": (pax({"path": alt, "size": "1024"}) + ustar() + b"\0" * 1024
+                         + pax({"comment": "y" * 2000}) + ustar("z") + end, "key other than path"),
+            # A record in the PAX block's padding, which tarfile would apply and the scan would not read.
+            "pax padding": (pad_record(alt) + ustar() + b"\0" * 1024 + pax({"comment": "y" * 2000})
+                            + ustar("z") + end, "more than NUL after its records"),
+            "global pax": (pax({"path": alt}, tarfile.XGLTYPE) + ustar() + end, "never writes"),
+            "gnu long name": (long_name() + end, "never writes"),
+            "gnu long link": (long_link() + end, "never writes"),
+            "gnu sparse": (with_type(ustar(), tarfile.GNUTYPE_SPARSE) + end, "never writes"),
+            "pax record out of format": (raw_pax(b"garbage\n") + ustar() + end, "not in the format"),
+            "pax record length wrong": (raw_pax(b"99 path=x\n") + ustar() + end, "not in the format"),
+            "pax record without a key": (raw_pax(b"9 =value\n") + ustar() + end, "not in the format"),
+            "pax record without its newline": (raw_pax(b"9 path=xy") + ustar() + end, "not in the format"),
+            "pax record without =": (raw_pax(b"9 pathxy\n") + ustar() + end, "not in the format"),
+        }
+        for case, (raw, reason) in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                served = self.served()
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                            bundle=self.bundle([], listed=listed, tar=raw))
+                with self.assertRaisesRegex(FC.Refused, reason):
+                    self.fetcher().fetch(self.dest)
+        self.assertEqual(FC.pax_keys(b"12 path=abc\n"), {"path"})
+        # As reproduced, with a 64 KiB header after it: the decompression bound stops it before
+        # anything parses it, and the bundle is set aside rather than the fetch refused.
+        self.setUp()
+        served = self.served()
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                    bundle=self.bundle([], listed=listed, tar=pax({"path": alt, "size": "1024"}) + ustar()
+                                       + b"\0" * 1024 + pax({"comment": "y" * 65536}) + ustar("z") + end))
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual((result.bundles_unusable, result.fallback_objects), (1, 3))
+
+    def test_a_bundle_decompressing_past_its_records_bound_is_set_aside_before_anything_parses_it(self):
+        served = self.served()
+        listed = [f"{VERSION}/{n}" for n in served]
+        cap = FC.decompressed_cap([self.sizes[n] for n in served])
+        alt = f"{VERSION}/{self.ALT}"
+        raw = self.tar_bytes([tar_member(alt, b"x" * cap)])
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED, bundle=self.bundle([], listed=listed, tar=raw))
+        written = []
+        real = FC.decompress_bounded
+
+        def spy(path, into, limit):
+            done = real(path, into, limit)
+            written.append(os.path.getsize(into))
+            return done
+
+        with mock.patch.object(FC, "scan_bundle_headers", side_effect=AssertionError("parsed")), \
+                mock.patch.object(FC, "decompress_bounded", spy):
+            result = self.fetcher().fetch(self.dest)
+        self.assertLessEqual(written[0], cap, "decompression stops at the bound")
+        self.assertEqual(self.counts(result), {"fetched": 0, "objects": 0, "fallback": 3, "missing": 0, "unusable": 1})
+        self.assertEqual(result.by_kind, {"alts": 1, "slots": 1, "variants": 1})
+
+    def test_the_bound_fits_write_bundle_output_for_the_longest_name_the_layout_allows(self):
+        # Format drift (a writer or Python change emitting another block) shows here, not as unusable bundles.
+        import gzip
+        import re
+        longest = re.sub(r"\{16,64\}", "{64}", FC.P.OBJECT_NAME_RE.pattern)
+        name = f"alts/{'f' * 64}-{'e' * 64}.json"
+        self.assertTrue(FC.P.OBJECT_NAME_RE.match(name) and re.match(longest, name))
+        self.assertIsNone(re.match(longest, f"alts/{'f' * 65}-{'e' * 64}.json"), "no longer name is in the layout")
+        stage = self.dest + "-stage"
+        os.makedirs(stage)
+        for size in (0, 1, 511, 512, 513, FC.TAR_RECORD_BYTES - FC.TAR_PAX_HEADER_BYTES - FC.TAR_BLOCK_BYTES
+                     - FC.TAR_END_BYTES, 100_000):
+            with self.subTest(size=size):
+                local = os.path.join(stage, f"m{size}")
+                with open(local, "wb") as handle:
+                    handle.write(b"x" * size)
+                built = os.path.join(stage, f"b{size}.tar.gz")
+                members = [(f"{'f' * 16}/{name}", local, size), (f"{'f' * 16}/{name.replace('alts', 'variants')}",
+                                                                   local, size)]
+                self.assertEqual(len(FC.P.write_bundle(built, members)), 2)
+                with gzip.open(built, "rb") as handle:
+                    decompressed = len(handle.read())
+                cap = FC.decompressed_cap([size, size])
+                self.assertLessEqual(decompressed, cap)
+                self.assertGreater(decompressed, cap - FC.TAR_RECORD_BYTES, "the bound is no looser than a record")
+
+    def test_staging_holds_one_decompressed_bundle_at_a_time_and_none_after(self):
+        served = self.served()
+        self.record("101", 1, {VERSION: [self.ALT, self.VARIANT]}, created=NOW - HOUR, produced=self.PRODUCED,
+                    bundle=self.bundle([self.member(self.ALT), self.member(self.VARIANT)], ms=1))
+        self.record("101", 2, {VERSION: [self.ALT, self.SLOT]}, produced=self.PRODUCED,
+                    bundle=self.bundle([self.member(self.ALT), self.member(self.SLOT)], ms=2))
+        stage = self.dest + "-stage"
+        seen = []
+        real = FC.decompress_bounded
+
+        def staged():
+            return sorted(os.path.relpath(os.path.join(d, f), stage) for d, _, fs in os.walk(stage) for f in fs
+                          if f.endswith(FC.DECOMPRESSED_SUFFIX))
+
+        def spy(path, into, limit):
+            seen.append(staged())
+            return real(path, into, limit)
+
+        bundles = [self.fetcher()._bundle(json.loads(self.read_record(ms)), "101") for ms in (2, 1)]
+        planned = {n: (self.sizes[n], self.targets.get(n, "")) for n in served}
+        with mock.patch.object(FC, "decompress_bounded", spy):
+            out = self.fetcher()._fetch_bundles(bundles, planned, {}, {"101"}, stage, FC.Fetched())
+        self.assertEqual(sorted(out), sorted(served))
+        self.assertEqual(seen, [[], []], "the first bundle's decompressed copy is gone before the second's")
+        left = sorted(f for _, _, fs in os.walk(stage) for f in fs if f.endswith((".tar", ".tar.gz")))
+        self.assertEqual(left, [], "no download or decompressed copy is left")
+
+    def read_record(self, ms):
+        with open(os.path.join(self.bucket.root, f"replay-cache/builds/101/publish-{ms}.json")) as handle:
+            return handle.read()
+
+    def test_a_bundle_exactly_as_large_as_its_bound_is_taken(self):
+        # One member whose PAX header, header, data and end blocks fill one tar record exactly.
+        size = FC.TAR_RECORD_BYTES - FC.TAR_PAX_HEADER_BYTES - FC.TAR_BLOCK_BYTES - FC.TAR_END_BYTES
+        self.objects(VERSION, self.ALT, content="x" * size)
+        self.assertEqual(FC.decompressed_cap([size]), FC.TAR_RECORD_BYTES)
+        stage = self.dest + "-stage"
+        os.makedirs(stage)
+        built = os.path.join(stage, "bundle-1.tar.gz")
+        local = os.path.join(self.bucket.root, f"replay-cache/{VERSION}/{self.ALT}")
+        self.assertEqual(FC.P.write_bundle(built, [(f"{VERSION}/{self.ALT}", local, size)]), [f"{VERSION}/{self.ALT}"])
+        import gzip
+        with gzip.open(built, "rb") as handle:
+            self.assertEqual(len(handle.read()), FC.TAR_RECORD_BYTES, "write_bundle fills the bound exactly")
+        with open(built, "rb") as handle:
+            body = handle.read()
+        self.bucket.put("replay-cache/bundles/101/bundle-1.tar.gz", body)
+        import hashlib
+        self.record("101", 1, {VERSION: [self.ALT]}, produced=self.PRODUCED,
+                    bundle={"name": "bundle-1.tar.gz", "sha256": hashlib.sha256(body).hexdigest(),
+                            "bytes": len(body), "members": [f"{VERSION}/{self.ALT}"]})
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.counts(result), {"fetched": 1, "objects": 1, "fallback": 0, "missing": 0, "unusable": 0})
+
+    def test_the_scan_and_tarfile_read_only_the_bounded_decompressed_file(self):
+        import tarfile
+        opened, scanned = [], []
+        real_open, real_scan = tarfile.open, FC.scan_bundle_headers
+
+        def spy_open(name=None, mode="r", *args, **kwargs):
+            opened.append((name, mode))
+            return real_open(name, mode, *args, **kwargs)
+
+        def spy_scan(path, *args):
+            scanned.append(path)
+            return real_scan(path, *args)
+
+        with mock.patch.object(FC.tarfile, "open", spy_open), mock.patch.object(FC, "scan_bundle_headers", spy_scan):
+            self.assertIsNotNone(self.open_bundle([self.ALT], self.dest + "-out"))
+        opened = [(name, mode) for name, mode in opened if mode.startswith("r")]  # the test's own writes aside
+        self.assertEqual([mode for _, mode in opened], ["r:"])
+        self.assertTrue(opened[0][0].endswith(FC.DECOMPRESSED_SUFFIX))
+        self.assertEqual(scanned, [opened[0][0]])
+
+    def test_the_bound_counts_every_members_header_and_whole_blocks(self):
+        # Five one-byte members: each takes a PAX header, a header and a whole
+        # data block, so the archive passes one tar record by two blocks and the
+        # bound is two records; a bound short by any member's header or partial
+        # block would be one.
+        stage = self.dest + "-stage"
+        os.makedirs(stage)
+        names = [f"alts/{fp(1)}-{fp(n)}.json" for n in range(10, 15)]
+        members = []
+        for name in names:
+            local = os.path.join(stage, os.path.basename(name))
+            with open(local, "w") as handle:
+                handle.write("x")
+            members.append((f"{VERSION}/{name}", local, 1))
+        built = os.path.join(stage, "bundle-1.tar.gz")
+        self.assertEqual(len(FC.P.write_bundle(built, members)), 5)
+        import gzip
+        with gzip.open(built, "rb") as handle:
+            self.assertEqual(len(handle.read()), 2 * FC.TAR_RECORD_BYTES)
+        self.assertEqual(FC.decompressed_cap([1] * 5), 2 * FC.TAR_RECORD_BYTES)
+        bundle = FC.Bundle(key="bundles/101/bundle-1.tar.gz", build="101", sha256=FC.P.file_sha256(built),
+                           bytes=os.path.getsize(built), members={m: (1, "") for m, _, _ in members})
+        out = self.fetcher()._open_bundle(built, bundle, {m for m, _, _ in members}, self.dest + "-out")
+        self.assertEqual(sorted(out), sorted(m for m, _, _ in members))
+
+    def test_a_size_field_is_read_as_tarfile_reads_it(self):
+        import tarfile
+        alt = f"{VERSION}/{self.ALT}"
+        listed = [f"{VERSION}/{n}" for n in (self.ALT, self.SLOT, self.VARIANT)]
+        end = b"\0" * (2 * tarfile.BLOCKSIZE)
+
+        def with_size(field):
+            member = tarfile.TarInfo("x")
+            block = bytearray(member.tobuf(tarfile.USTAR_FORMAT))
+            block[124:136] = field
+            return bytes(block)
+
+        hidden = tarfile.TarInfo("y")
+        hidden.type, hidden.linkname = tarfile.SYMTYPE, "/etc/passwd"
+        cases = {
+            # tarfile cuts at the first NUL and reads size 0, so the next block is a header it parses.
+            "a NUL before the digits": (with_size(b"\x000000011000\x00") + hidden.tobuf(tarfile.USTAR_FORMAT)
+                                        + b"\0" * (8 * tarfile.BLOCKSIZE) + end, "never writes"),
+            "a signed size": (with_size(b"-0000001000\x00") + end, "size is negative"),
+        }
+        for case, (raw, reason) in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                served = self.served()
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                            bundle=self.bundle([], listed=listed, tar=raw))
+                with self.assertRaisesRegex(FC.Refused, reason):
+                    self.fetcher().fetch(self.dest)
+        self.assertEqual(FC.tar_size(b"0000011000\x00 "), 0o11000)
+        self.assertEqual(FC.tar_size(b"0\x0000001000\x00"), 0, "digits past the first NUL are not read")
+        self.assertEqual(FC.tar_size(b"   11000 \x00\x00"), 0o11000)
+        self.assertEqual(FC.tar_size(b"\x00" * 12), 0)
+
+    def test_a_pax_header_must_be_followed_by_its_member(self):
+        import tarfile
+        alt = f"{VERSION}/{self.ALT}"
+        listed = [f"{VERSION}/{n}" for n in (self.ALT, self.SLOT, self.VARIANT)]
+        end = b"\0" * (2 * tarfile.BLOCKSIZE)
+        pax = tarfile.TarInfo._create_pax_generic_header({"path": alt}, tarfile.XHDTYPE, "utf-8")
+        for case in ("two in a row", "one before the end"):
+            with self.subTest(case=case):
+                self.setUp()
+                served = self.served()
+                # The member's own PAX header, header and one data block, without tar's record padding, which
+                # would take the archive past its decompression bound.
+                member = self.tar_bytes([self.member(self.ALT)])[:4 * tarfile.BLOCKSIZE] + end
+                raw = pax + (member if case == "two in a row" else end)
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                            bundle=self.bundle([], listed=listed, tar=raw))
+                with self.assertRaisesRegex(FC.Refused, "PAX header is not followed by a member"):
+                    self.fetcher().fetch(self.dest)
+
+    def test_what_tarfile_cannot_parse_refuses_rather_than_crashing_the_fetch(self):
+        for error in (RecursionError("deep"), MemoryError(), ValueError("bad")):
+            with self.subTest(error=type(error).__name__):
+                self.setUp()
+                served = self.served()
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                            bundle=self.bundle([self.member(n) for n in served]))
+                with mock.patch.object(FC.tarfile, "open", side_effect=error), \
+                        self.assertRaisesRegex(FC.Refused, "could not be read"):
+                    self.fetcher().fetch(self.dest)
+
+    def test_a_type_nul_header_publishing_never_writes_refuses_the_download(self):
+        # The reviewer's shape: tarfile reads a type-NUL header named `d/` as a directory with no data, so it
+        # would parse the block the scan skips: a GNU long-name header whose base-256 size makes tarfile ask
+        # to read 2**62 bytes (MemoryError).
+        import tarfile
+        directory = tarfile.TarInfo("d/")
+        directory.size, directory.type = tarfile.BLOCKSIZE, tarfile.AREGTYPE
+        block = bytearray(directory.tobuf(tarfile.USTAR_FORMAT))
+        block[156:157] = tarfile.AREGTYPE
+        long_name = bytearray(tarfile.TarInfo("././@LongLink").tobuf(tarfile.USTAR_FORMAT))
+        long_name[156:157] = tarfile.GNUTYPE_LONGNAME
+        long_name[124:136] = b"\x80" + (2 ** 62).to_bytes(11, "big")
+        for header in (block, long_name):
+            # A valid checksum, so tarfile reads the patched headers rather than stopping at them.
+            header[148:156] = b" " * 8
+            header[148:156] = b"%06o\0 " % sum(header)
+        raw = bytes(block) + bytes(long_name) + b"\0" * (2 * tarfile.BLOCKSIZE)
+        with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+            self.assertEqual(archive.next().type, tarfile.DIRTYPE, "tarfile reads `d/` as a directory with no data")
+        member = f"alts/{fp(1)}-{fp(7)}.json"
+        self.record("101", 1, {VERSION: [(member, tarfile.BLOCKSIZE, "")]}, produced=self.PRODUCED,
+                    bundle=self.bundle([], listed=[f"{VERSION}/{member}"], tar=raw))
+        with self.assertRaisesRegex(FC.Refused, "tar header type publishing never writes"):
+            self.fetcher().fetch(self.dest)
+
+    def test_a_bundled_records_objects_at_another_version_must_be_a_list(self):
+        served = self.served()
+        for entry in (5, "x", {"a": 1}):
+            with self.subTest(entry=entry):
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                            bundle=self.bundle([self.member(n) for n in served]))
+                path = os.path.join(self.bucket.root, "replay-cache/builds/101/publish-1.json")
+                with open(path) as handle:
+                    record = json.load(handle)
+                record["objects"][OTHER_VERSION] = entry
+                with open(path, "w") as handle:
+                    json.dump(record, handle)
+                with self.assertRaises(FC.Refused):
+                    self.fetcher().fetch(self.dest)
+
+    def test_a_local_read_error_on_a_downloaded_bundle_leaves_it_unusable(self):
+        with mock.patch.object(FC.P, "file_sha256", side_effect=OSError("io")):
+            self.assertIsNone(self.open_bundle([self.ALT], self.dest + "-out"))
+        with mock.patch.object(FC.os.path, "getsize", side_effect=OSError("io")):
+            self.assertIsNone(self.open_bundle([self.ALT], self.dest + "-out2"))
+
+    def test_a_bundle_whose_raw_headers_tarfile_should_not_read_refuses_the_download(self):
+        alt = f"{VERSION}/{self.ALT}"
+        listed = [f"{VERSION}/{n}" for n in (self.ALT, self.SLOT, self.VARIANT)]
+
+        def base256(raw):
+            raw = bytearray(raw)
+            raw[124] = 0x80
+            return bytes(raw)
+
+        cases = {
+            "metadata header": (lambda good: self.tar_bytes([tar_member(alt, good[1], pax={"x" * 8: "y" * 5000})]),
+                                "metadata header is too large"),
+            "more members": (lambda good: self.tar_bytes([good] + [tar_member(f"{VERSION}/{self.SLOT}", b"")] * 3),
+                             "more members than its record lists"),
+            # Within the decompression bound (its slack for PAX headers and padding), past the record's sizes.
+            "more data": (lambda good: self.tar_bytes([tar_member(alt, b"x" * 3000)]),
+                          "more data than its record gives"),
+            "base-256 size": (lambda good: base256(self.tar_bytes([good])), "size is in base-256"),
+            "not octal": (lambda good: b"9" * 124 + b"9" * 12 + self.tar_bytes([good])[136:], "size is not octal"),
+            "cut inside a PAX header's data": (lambda good: self.tar_bytes([good])[:FC.TAR_BLOCK_BYTES + 1],
+                                               "ends inside a member"),
+            "cut inside a PAX header's padding": (
+                lambda good: self.tar_bytes([good])[:FC.TAR_BLOCK_BYTES + len(f"000 path={alt}\n") + 5],
+                "ends inside a member"),
+            "cut inside a member": (lambda good: self.tar_bytes([good])[:3 * FC.TAR_BLOCK_BYTES + 10],
+                                    "ends inside a member"),
+            "cut inside a header": (lambda good: self.tar_bytes([good])[:2 * FC.TAR_BLOCK_BYTES + 100],
+                                    "ends inside a tar header"),
+        }
+        for case, (make, reason) in cases.items():
+            with self.subTest(case=case):
+                self.setUp()
+                served = self.served()
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                            bundle=self.bundle([], listed=listed, tar=make(self.member(self.ALT))))
+                with self.assertRaisesRegex(FC.Refused, reason):
+                    self.fetcher().fetch(self.dest)
+
+    def test_an_archive_that_matches_its_sha256_but_does_not_decompress_refuses_the_download(self):
+        import hashlib
+        served = self.served()
+        body = b"not gzip at all"
+        self.bucket.put("replay-cache/bundles/101/bundle-1.tar.gz", body)
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                    bundle={"name": "bundle-1.tar.gz", "sha256": hashlib.sha256(body).hexdigest(),
+                            "bytes": len(body), "members": [f"{VERSION}/{self.ALT}"]})
+        with self.assertRaisesRegex(FC.Refused, "could not be read"):
+            self.fetcher().fetch(self.dest)
+
+    def test_a_record_whose_bundle_lists_an_object_it_does_not_confirm_is_refused(self):
+        served = self.served()
+        bundle = self.bundle([self.member(n) for n in served])
+        self.record("101", 1, {VERSION: served[:1]}, produced=self.PRODUCED, bundle=bundle)
+        with self.assertRaisesRegex(FC.Refused, "does not confirm"):
+            self.fetcher().fetch(self.dest)
+
+    def test_a_record_whose_bundle_is_not_in_its_shape_is_refused(self):
+        served = self.served()
+        good = self.bundle([self.member(n) for n in served])
+        for field, value in (("name", "../bundle-1.tar.gz"), ("name", "bundle-1.tar.gz/x"), ("sha256", "z" * 64),
+                             ("bytes", -1), ("bytes", True), ("members", "x")):
+            with self.subTest(field=field, value=value):
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED, bundle={**good, field: value})
+                with self.assertRaisesRegex(FC.Refused, "bundle is not in its shape"):
+                    self.fetcher().fetch(self.dest)
+
+    def test_only_planned_members_come_out_and_each_is_costed_on_its_own(self):
+        served = self.served()
+        other = f"answers/{fp(9)}.json"
+        self.objects(OTHER_VERSION, other)
+        self.record("101", 1, {VERSION: served, OTHER_VERSION: [other]}, produced=self.PRODUCED,
+                    bundle=self.bundle([self.member(n) for n in served] + [self.member(other, OTHER_VERSION)]))
+        # Room for the alternate and its key's directory, not the slot or variant after it.
+        result = self.fetcher(max_bytes=FC.disk_cost(self.sizes[self.ALT]) + FC.DISK_BLOCK_BYTES).fetch(self.dest)
+        self.assertEqual(result.by_kind, {"alts": 1})
+        self.assertFalse(os.path.exists(os.path.join(self.dest, "answers")), "another version's member stays in")
+        self.assertEqual(self.single(), [], "what the plan left out is not downloaded either")
+
+    def open_bundle(self, wanted, into):
+        served = self.served()
+        field = self.bundle([self.member(n) for n in served])
+        bundle = FC.Bundle(key="bundles/101/bundle-1.tar.gz", build="101", sha256=field["sha256"],
+                           bytes=field["bytes"], members={f"{VERSION}/{n}": (self.sizes[n], self.targets.get(n, ""))
+                                                          for n in served})
+        return self.fetcher()._open_bundle(os.path.join(self.bucket.root, "replay-cache", bundle.key), bundle,
+                                           {f"{VERSION}/{n}" for n in wanted}, into)
+
+    def test_a_checked_bundle_gives_up_only_the_members_asked_for(self):
+        into = self.dest + "-out"
+        out = self.open_bundle([self.ALT], into)
+        self.assertEqual(list(out), [f"{VERSION}/{self.ALT}"])
+        on_disk = sorted(os.path.relpath(os.path.join(d, f), into) for d, _, fs in os.walk(into) for f in fs)
+        self.assertEqual(on_disk, [f"{VERSION}/{self.ALT}"], "no other member is written")
+
+    def test_a_member_is_never_written_over_an_existing_file_or_through_a_link(self):
+        for case in ("file", "link"):
+            with self.subTest(case=case):
+                self.setUp()
+                into = self.dest + "-out"
+                outside = self.dest + "-outside"
+                with open(outside, "w") as handle:
+                    handle.write("untouched")
+                # The variant sorts after the alternate: the alternate is written, then the variant can't be.
+                target = os.path.join(into, VERSION, self.VARIANT)
+                os.makedirs(os.path.dirname(target))
+                if case == "file":
+                    shutil.copyfile(outside, target)
+                else:
+                    os.symlink(outside, target)
+                self.assertIsNone(self.open_bundle([self.ALT, self.VARIANT], into),
+                                  "a local write that fails leaves the bundle unusable, not the fetch refused")
+                with open(outside) as handle:
+                    self.assertEqual(handle.read(), "untouched")
+                self.assertFalse(os.path.exists(os.path.join(into, VERSION, self.ALT)), "what it wrote is removed")
+
+    def test_a_slot_comes_from_no_bundle_of_a_build_the_plan_did_not_take_it_from(self):
+        # 101 graded the case and gives the slot; 102, newer, graded nothing, and
+        # its bundle holds the slot pointing elsewhere, or even at the same answer.
+        for target in (fp(5), fp(1)):
+            with self.subTest(target=target):
+                self.setUp()
+                served = self.served()
+                self.record("101", 1, {VERSION: served}, produced=self.PRODUCED, created=NOW - HOUR)
+                other = tar_member(f"{VERSION}/{self.SLOT}", json.dumps(target).encode())
+                self.record("102", 1, {VERSION: [(self.SLOT, len(other[1]), target)]}, runs=[],
+                            bundle=self.bundle([other], build="102"))
+                result = self.fetcher().fetch(self.dest)
+                self.assertEqual(self.bundles_copied(), [])
+                self.assertEqual(result.by_kind, {"alts": 1, "slots": 1, "variants": 1})
+                with open(os.path.join(self.dest, self.SLOT)) as handle:
+                    self.assertEqual(json.load(handle), fp(1))
+
+    def test_a_bundle_gives_an_object_only_at_the_size_and_target_the_plan_took_it_at(self):
+        served = self.served()
+        other = tar_member(f"{VERSION}/{self.SLOT}", json.dumps(fp(5)).encode())
+        # The older record's bundle points the slot elsewhere; the newer, which the plan takes it from, has no bundle.
+        self.record("101", 1, {VERSION: [(self.SLOT, len(other[1]), fp(5))]}, created=NOW - HOUR,
+                    bundle=self.bundle([other]))
+        self.record("101", 2, {VERSION: served}, produced=self.PRODUCED)
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.bundles_copied(), [])
+        with open(os.path.join(self.dest, self.SLOT)) as handle:
+            self.assertEqual(json.load(handle), fp(1))
+        self.assertEqual(result.removed, {})
+
+    def test_a_bundled_slot_naming_another_answer_is_downloaded_on_its_own(self):
+        served = self.served()
+        wrong = tar_member(f"{VERSION}/{self.SLOT}", json.dumps(fp(5)).encode())
+        self.assertEqual(len(wrong[1]), self.sizes[self.SLOT], "the same size as the record gives")
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                    bundle=self.bundle([self.member(self.ALT), wrong, self.member(self.VARIANT)]))
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(result.removed, {})
+        self.assertEqual(result.by_kind, {"alts": 1, "slots": 1, "variants": 1})
+        with open(os.path.join(self.dest, self.SLOT)) as handle:
+            self.assertEqual(json.load(handle), fp(1))
+        self.assertEqual(self.single(), [self.SLOT])
+        self.assertEqual((result.bundled_objects, result.fallback_objects), (2, 1))
+
+    def test_the_newest_bundle_that_covers_an_object_is_the_one_downloaded(self):
+        served = self.served()
+        self.record("101", 1, {VERSION: [self.ALT]}, created=NOW - HOUR, produced=self.PRODUCED,
+                    bundle=self.bundle([self.member(self.ALT)], ms=1))
+        self.record("101", 2, {VERSION: served}, produced=self.PRODUCED,
+                    bundle=self.bundle([self.member(n) for n in served], ms=2))
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(self.bundles_copied(), ["replay-cache/bundles/101/bundle-2.tar.gz"],
+                         "the older bundle holds nothing the newer does not")
+        self.assertEqual(self.counts(result), {"fetched": 1, "objects": 3, "fallback": 0, "missing": 0, "unusable": 0})
+
+    def test_two_bundles_holding_one_object_each_give_what_the_other_does_not(self):
+        served = self.served()
+        self.record("101", 1, {VERSION: [self.ALT, self.VARIANT]}, created=NOW - HOUR, produced=self.PRODUCED,
+                    bundle=self.bundle([self.member(self.ALT), self.member(self.VARIANT)], ms=1))
+        self.record("101", 2, {VERSION: [self.ALT, self.SLOT]}, produced=self.PRODUCED,
+                    bundle=self.bundle([self.member(self.ALT), self.member(self.SLOT)], ms=2))
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(len(self.bundles_copied()), 2)
+        self.assertEqual(self.counts(result), {"fetched": 2, "objects": 3, "fallback": 0, "missing": 0, "unusable": 0})
+        self.assertEqual(self.single(), [])
+
+    def test_a_left_out_alternate_comes_out_of_a_chosen_bundle_for_its_restore(self):
+        served = self.served()
+        left_out = f"alts/{fp(1)}-{fp(8)}.json"
+        self.objects(VERSION, left_out)
+        self.record("101", 1, {VERSION: served + [left_out]}, produced={VERSION: {fp(1): [fp(7), fp(8)]}},
+                    bundle=self.bundle([self.member(n) for n in served + [left_out]]))
+        bundle = self.fetcher()._bundle(json.loads(self.bundle_record()), "101")
+        out = self.fetcher()._fetch_bundles([bundle], {self.SLOT: (self.sizes[self.SLOT], fp(1))},
+                                            {left_out: (self.sizes[left_out], "")}, {"101"},
+                                            self.dest + "-stage", FC.Fetched())
+        self.assertEqual(sorted(out), sorted([self.SLOT, left_out]))
+
+    def test_a_build_the_case_filter_leaves_out_brings_no_bundle(self):
+        served = self.served()
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                    runs=[{"case": "other", "rep": 1, "outcome": "pass"}],
+                    bundle=self.bundle([self.member(n) for n in served]))
+        self.record("102", 1, {VERSION: served}, produced=self.PRODUCED,
+                    runs=[{"case": "a", "rep": 1, "outcome": "pass"}])
+        result = self.fetcher(cases=["a"]).fetch(self.dest)
+        self.assertEqual(self.bundles_copied(), [])
+        self.assertEqual((result.bundles_fetched, result.fallback_objects), (0, 3))
+
+    def test_the_summary_reports_bundles(self):
+        served = self.served()
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED,
+                    bundle=self.bundle([self.member(n) for n in served[:2]]))
+        out = io.StringIO()
+        original = FC.default_run
+        FC.default_run = self.bucket
+        try:
+            with contextlib.redirect_stdout(out):
+                # The records' clock, not the wall clock: the window is 30 hours from NOW.
+                self.assertEqual(FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION],
+                                         clock=lambda: NOW), 0)
+        finally:
+            FC.default_run = original
+        self.assertEqual(json.loads(out.getvalue())["bundles"],
+                         {"fetched": 1, "bytes": json.loads(self.bundle_record())["bundle"]["bytes"], "objects": 2,
+                          "fallback_objects": 1, "missing": 0, "unusable": 0})
+
+    def test_main_reads_the_window_from_the_clock_it_is_given(self):
+        # A record 40 hours before NOW is outside the 30-hour window on NOW's clock, whatever the date today.
+        served = self.served()
+        self.record("101", 1, {VERSION: served}, produced=self.PRODUCED, created=NOW - 40 * HOUR,
+                    bundle=self.bundle([self.member(n) for n in served]))
+        out = io.StringIO()
+        original = FC.default_run
+        FC.default_run = self.bucket
+        try:
+            with contextlib.redirect_stdout(out):
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION], clock=lambda: NOW)
+        finally:
+            FC.default_run = original
+        self.assertEqual((status, json.loads(out.getvalue())["records"]), (1, 0))
+
+    def bundle_record(self):
+        return self.read_record(1)
 
 
 class RerecordBuildTest(unittest.TestCase):
