@@ -35,9 +35,11 @@ import (
 //
 // Who can send one: only the gateway publishes on a2a.tasks.*.*.in, and it
 // builds every other payload from text (messagePayload), so no one can type
-// the control. Where it goes: the default addressee only, on a conversation
-// not on the session route, because only the bridge answers it and only the
-// bridge's session holds the conversation's cards (cardStopWanted).
+// the control. Where it goes: the platform bridge's addressee
+// (cardStopAddressee), on a conversation routed to the default addressee or on
+// the session route (cardStopRoute), because only the bridge answers it and a
+// session-routed conversation's delegated work on the bridge can file cards
+// under the conversation's context.
 //
 // It is answered or given up, never claimed: a rejected control (a bridge
 // older than the part answers no-text-parts), a failed or canceled one, one
@@ -142,6 +144,11 @@ type CardStopRun struct {
 	// (cardStopAlreadyNotice) marked this control, so it answers in full
 	// even when Quiet.
 	Promised bool `json:"promised,omitempty"`
+	// TurnMessageID and TurnReplySubject are the console frame whose stop
+	// started this control, whose turn ends with the control's answer
+	// (endCardStop, #9982). Empty on every other control.
+	TurnMessageID    string `json:"turnMessageId,omitempty"`
+	TurnReplySubject string `json:"turnReplySubject,omitempty"`
 	// Again is set by a stop that arrived while this control was in flight:
 	// that stop's authority, which the follow-up carries. Nil when none did.
 	Again *Authority `json:"again,omitempty"`
@@ -150,17 +157,38 @@ type CardStopRun struct {
 // cardStopWanted reports whether this stop sends a card-stop control: armed,
 // a stop that names no task (a program's cancel of a named task stays a
 // cancel of that task alone), not one that roots its own conversation (it has
-// no cards), and on a conversation whose addressee is the default one, the
-// bridge. Never on the session route: a session pod answers no control.
+// no cards), and on a conversation whose route can reach the platform bridge
+// (cardStopRoute).
 func (g *Gateway) cardStopWanted(rec *SessionRecord, msg InboundMessage) bool {
 	return g.cfg.CardStop && msg.TaskID == "" && !msg.TopLevel && g.cardStopRoute(rec)
 }
 
-// cardStopRoute reports whether rec's tasks go where a control is answered:
-// the default addressee, off the session route.
+// cardStopRoute reports whether rec's conversation may have cards on the
+// platform bridge: either on the session route (where delegated work on the
+// platform bridge can file cards under rec.ContextID), on the default addressee
+// when not RouteSession, or directly addressed to the platform bridge.
 func (g *Gateway) cardStopRoute(rec *SessionRecord) bool {
-	return g.cfg.DefaultAddressee != RouteSession && !rec.SessionRouted &&
-		rec.Addressee == g.cfg.DefaultAddressee
+	if rec.SessionRouted {
+		return true
+	}
+	if g.cfg.DefaultAddressee != RouteSession && rec.Addressee == g.cfg.DefaultAddressee {
+		return true
+	}
+	return rec.Addressee == targetPlatform
+}
+
+// cardStopAddressee returns the addressee that holds the platform bridge's
+// session for rec's context: rec.Addressee when not session-routed, or the
+// platform bridge's addressee when session-routed (DefaultAddressee when it is
+// not RouteSession, otherwise targetPlatform).
+func (g *Gateway) cardStopAddressee(rec *SessionRecord) string {
+	if !rec.SessionRouted {
+		return rec.Addressee
+	}
+	if g.cfg.DefaultAddressee != "" && g.cfg.DefaultAddressee != RouteSession {
+		return g.cfg.DefaultAddressee
+	}
+	return targetPlatform
 }
 
 // markCardStopAgain records a stop that arrived while rec's control is in
@@ -213,7 +241,7 @@ func (g *Gateway) stopCardsAs(ctx context.Context, rec *SessionRecord, authority
 	unconfirmed, final := voice.unconfirmed(), voice.unconfirmedFinal()
 	taskID := "task-" + randHex(taskIDHexWidth)
 	correlationID := "corr-" + randHex(correlationIDHexWidth)
-	addressee := rec.Addressee
+	addressee := g.cardStopAddressee(rec)
 	g.log.Info("card stop", correlationAttr(correlationID), lib.LogKeyTask, taskID,
 		"conversation", rec.Key, "addressee", addressee, "followUp", quiet)
 	notStarted := func(why string, err error) {
@@ -263,6 +291,10 @@ func (g *Gateway) stopCardsAs(ctx context.Context, rec *SessionRecord, authority
 	rec.CardStop = &CardStopRun{TaskID: taskID, CorrelationID: correlationID, Addressee: addressee,
 		Capability: capRef, StatusMsgID: statusMsgID, StartedAt: time.Now().UTC(), Quiet: quiet,
 		SlackStop: voice.SlackStop, TurnCancelled: voice.TurnCancelled, Promised: voice.Promised}
+	turn := consoleTurnEndFrom(ctx)
+	if turn != nil && !quiet {
+		rec.CardStop.TurnMessageID, rec.CardStop.TurnReplySubject = turn.messageID, turn.replySubject
+	}
 	g.mu.Lock()
 	g.taskSessions[taskID] = rec.Key
 	g.relays[taskID] = &relayState{local: true}
@@ -286,6 +318,10 @@ func (g *Gateway) stopCardsAs(ctx context.Context, rec *SessionRecord, authority
 	// own.
 	if !quiet {
 		g.observeCancelPublished(rec.Key, taskID)
+	}
+	// The stop's console turn ends with the control's answer, not now.
+	if turn != nil && !quiet {
+		turn.deferred = true
 	}
 	g.armCardStopTimer(rec.Key, taskID, authority)
 }
@@ -413,6 +449,8 @@ func (g *Gateway) endCardStop(ctx context.Context, rec *SessionRecord) {
 	}
 	g.stopCardStopTimer(run.TaskID)
 	g.retireTaskRoute(ctx, run.TaskID, run.CorrelationID)
+	// The stop's console turn ends after the answer the caller just put up.
+	g.postConsoleTurnEnd(rec.Key, run.TurnMessageID, run.TurnReplySubject, true)
 	if run.Again != nil {
 		// A Slack Stop's follow-up answers its press in full: the press
 		// cancelled a turn, and its reply is that follow-up's.

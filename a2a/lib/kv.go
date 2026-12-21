@@ -70,6 +70,22 @@ const ScheduleProposalsBucket = "SCHEDULE_PROPOSALS"
 // gateway's user is the only reader and writer.
 const EventReportsBucket = "EVENT_REPORTS"
 
+// ScheduledRunStepsBucket is the KV bucket holding one record per finished
+// run of a schedule trigger: the run's steps (progress and tool titles, never
+// thinking) and its result, keyed <jobKey>.<taskID> like
+// ScheduledReportsBucket, so the console can show a run after TASKS has aged
+// its events out. Its own bucket so the steps never eat the reports' byte
+// budget, and an older gateway that re-puts a report it read back never drops
+// them. Provisioned by the deployment with ScheduledReportsBucket's 90-day
+// max age; the gateway's user is the only reader and writer.
+const ScheduledRunStepsBucket = "SCHEDULED_RUN_STEPS"
+
+// EventRunStepsBucket is ScheduledRunStepsBucket for an event trigger's
+// finished runs, keyed like EventReportsBucket and provisioned with its
+// 14-day max age, so a burst of event runs fills it and never refuses a
+// schedule's steps. The gateway's user is the only reader and writer.
+const EventRunStepsBucket = "EVENT_RUN_STEPS"
+
 // UserMemoryBucket is the KV bucket holding per-user and shared conversational
 // memory notes for the gateway's file-mode memory store (a2a/usermemory).
 // Provisioned by the deployment with no max age (memory persists until a user

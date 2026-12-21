@@ -397,6 +397,21 @@ class ChoicesTest(unittest.TestCase):
             cm.TRIAGE_OFFER.format(label="Scale", reply="apply Option B"),
         ]))
 
+    def test_a_triage_fallback_has_its_headline_and_its_detail_on_one_line_each_with_no_format_character(self):
+        # A zero-width space between two spaces and a right-to-left override, by their code points.
+        mark, override = chr(0x200B), chr(0x202E)
+        offer = cm.TRIAGE_OFFER.format(label="Roll back", reply="apply Option A")
+        triage = {"headline": "Down " + mark + " since " + override + "noon.", "detail": "Changed " + mark + " by a person." + override,
+                  "fold_title": "why", "links": [], "choices": [("Roll back", "apply Option A", True)]}
+        head = cm.triage_text(triage, "report").split("\n\n", 1)[0]
+        self.assertEqual(head, "\n".join(["Down since noon.", "Changed by a person.", offer]))
+        # A headline or a detail that holds nothing else gives no line.
+        bare = dict(triage, headline=override, detail=mark)
+        self.assertEqual(cm.triage_text(bare, "report").split("\n\n", 1)[0], offer)
+        # The limit of the headline counts the characters that the line keeps.
+        long = dict(triage, headline=mark * cm._presenter.HEADLINE_MAX + "Checkout is down.", detail="")
+        self.assertEqual(cm.triage_text(long, "report").split("\n\n", 1)[0], "\n".join(["Checkout is down.", offer]))
+
     def test_a_triage_reply_that_is_not_a_fixed_option_reply_makes_no_message(self):
         # A triage choice whose reply is not a fixed option reply makes no message: the alert keeps the threaded reply.
         for reply in (
