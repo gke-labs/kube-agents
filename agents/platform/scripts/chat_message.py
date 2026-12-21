@@ -737,8 +737,11 @@ def _triage_button_text(label: Any) -> str:
 
 
 def triage_text(triage: Mapping[str, Any], report: str) -> str:
-    """The alert edit's fallback: the headline, each option by its button's text with the reply
-    that asks for it, then the report."""
+    """The alert edit's fallback: the headline, the detail, each option by its button's text
+    with the reply that asks for it, then the report. The headline and the detail are read
+    without their Unicode format characters (``_button_text``) and are on one line each; a
+    line that is empty then is left out."""
     offers = [TRIAGE_OFFER.format(label=_triage_button_text(label), reply=reply) for label, reply, _rec in triage["choices"]]
-    head = "\n".join([_headline(triage["headline"]), *([triage["detail"]] if triage.get("detail") else []), *offers])
+    lines = [_headline(_button_text(triage["headline"])), _line(_button_text(triage.get("detail")))]
+    head = "\n".join([*(line for line in lines if line), *offers])
     return f"{head}\n\n{report}"
