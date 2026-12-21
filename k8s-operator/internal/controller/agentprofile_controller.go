@@ -398,9 +398,10 @@ func (r *AgentProfileReconciler) busResult(busErr error) (ctrl.Result, error) {
 	return ctrl.Result{RequeueAfter: agentProfileResync}, nil
 }
 
-// boundAgent finds the profile's PlatformAgent: the active one in its
-// namespace (activeAgentOf). A newer agent in the same namespace is parked and
-// never binds a profile, so its existence changes nothing here.
+// boundAgent finds the profile's PlatformAgent: the cluster's active one, when
+// it is in this namespace (activeAgent). A newer agent, in this namespace or
+// another, is parked and never binds a profile, so its existence changes
+// nothing here.
 func (r *AgentProfileReconciler) boundAgent(ctx context.Context, namespace string) (*agentv1alpha1.PlatformAgent, string, string, error) {
 	active, err := activeAgent(ctx, r, namespace)
 	if err != nil {
