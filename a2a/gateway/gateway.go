@@ -532,8 +532,10 @@ type Gateway struct {
 	// the server stored it: time.Now, unless a test skews it.
 	claimClock func() time.Time
 	// scheduledKVHook, when a test sets it, runs before each scheduled
-	// record or thread operation, with the bucket's name: a slow store.
-	scheduledKVHook func(bucket string)
+	// record or thread operation, with the context the store works in and
+	// the bucket's name: a slow store, a read held until the store's time
+	// ends, or a look at the time a store has.
+	scheduledKVHook func(ctx context.Context, bucket string)
 	// reportIncidents keeps each posted report against the thread it
 	// landed in, for a reply there to be answered with it
 	// (schedule_threads.go); nil keeps nothing.
@@ -1033,6 +1035,13 @@ func New(o Options) (*Gateway, error) {
 	}
 	if o.Config.DelegationWidthMax <= 0 {
 		o.Config.DelegationWidthMax = defaultDelegationWidthMax
+	}
+	// FromEnv refuses a width past the writers' ceiling; a Config built
+	// directly is held to it here, so no part offers a batch the readers of
+	// the release before may refuse.
+	if o.Config.DelegationWidthMax > lib.DelegateBatchMax {
+		log.Warn("delegation width past the writers' ceiling; clamped", "set", o.Config.DelegationWidthMax, "using", lib.DelegateBatchMax)
+		o.Config.DelegationWidthMax = lib.DelegateBatchMax
 	}
 	o.Config.DelegationRoundsMax = clampDelegationRounds(o.Config.DelegationRoundsMax, log)
 	if o.Config.TaskDeadline <= 0 {
@@ -4029,6 +4038,27 @@ func otherTaskAttr(id string) slog.Attr {
 		return slog.Attr{}
 	}
 	return slog.String(logKeyOtherTask, id)
+}
+
+// taskAttr is the log attribute of the task of the line (lib.LogKeyTask),
+// for a place that holds the id only on a condition. As with
+// correlationAttr, an empty id gives the empty attribute, which leaves the
+// key off the line.
+func taskAttr(id string) slog.Attr {
+	if id == "" {
+		return slog.Attr{}
+	}
+	return slog.String(lib.LogKeyTask, id)
+}
+
+// ratedAttr is taskAttr for the id that a rating names. Its key is
+// ratedLogKey's: lib.LogKeyTask for a task, logKeyPost for a post the agent
+// made on its own.
+func ratedAttr(id string) slog.Attr {
+	if id == "" {
+		return slog.Attr{}
+	}
+	return slog.String(ratedLogKey(id), id)
 }
 
 // childLineTask is the task of a log line on a child's event: the child,

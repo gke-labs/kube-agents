@@ -570,8 +570,8 @@ one, and a wake inherits its child's) - `FromEnv` refuses a configured value und
 rather than read it as "off", which is the worker's own `A2A_DELEGATE_TOOL` switch, a different
 knob. Width, the number of children one request may ask for, is bounded by
 `A2A_DELEGATION_WIDTH_MAX`, 10 by default and at most 10: `FromEnv` refuses anything wider at
-boot, naming the variable. Every reader holds a batch to `lib.DelegateBatchMax` (16) whatever the
-setting. A batch wider than the setting is refused whole,
+boot, naming the variable. A batch reader takes up to `lib.DelegateBatchReadMax` (32) whatever the
+setting, past `lib.DelegateBatchMax` (16), the most any gateway may offer. A batch wider than the setting is refused whole,
 with a notice naming the cap, so the session can split it or choose (`delegation.width`). An absent `AllowedUsers`, or one that renders as `[""]`, admits every authenticated user, the
 same as today's ingress door; a list present but blank once its entries are trimmed and split
 admits nobody, the rule #2207 already holds for the Chat ingress list. The A2A door (backend
@@ -993,7 +993,10 @@ dispatcher also needs its Job runner and a Job template at `read`, which the car
 mode, the operator renders a template at each live tier with an identity of a profile it admits, unless the profile's
 worker would never schedule, so the gateway
 keeps listing such scripts and the dispatcher's refusal names Job mode when it can't run one. Every rule above applies to it
-as to a model child, and it mints the script into that child's grant and authority block alone. A scriptsOnly profile
+as to a model child, and it mints the script into that child's grant and authority block alone. On a
+scriptsOnly profile with delegates on, the script asks through a unix socket its worker serves for that one task, and its wait returns each child's
+end as JSON, held to the same per-child cap, scrub and deadline reserve as a profile parent's
+([the script's delegate socket](profile-worker-hooks.md)). A scriptsOnly profile
 takes a script child and refuses a model child. A child's
 end reaches a profile parent as a `childResult` message on the parent's `.in`, and a refusal as a
 `delegationRefused` one (#4860), which the parent reads while it waits open. Every request the gateway handles
@@ -1758,7 +1761,14 @@ not be silent about it.
   to a `pushedReport` part's cap. The door appends one relayed entry marked `report` and `kept`,
   keeps the text, in a cache of its own apart from the notify route's kept reports so a plant can never evict a real conversation's, under a root it mints (`planted-<hex>`, a task id's shape that names no task),
   and answers `{"conversation", "root", "messageId"}`; a turn whose `replyTo` names that root
-  carries the report as its `pushedReport` part, as a turn under a card's report does. The key
+  carries the report as its `pushedReport` part, as a turn under a card's report does. The body
+  may also carry `"alertRun": true`, which plants the report as the post of an alert route's run:
+  the part of a turn or a click under that root then names the incident source `a2a-alert`
+  (`incidentSource`, `spec-a2a-payloads.md`), and the answer has `"alertRun": true` too. The
+  gateway sets that one word and takes no source from the body. Only the value `true` sets the
+  mark: each other value reads as no mark, as an absent key does, so the route refuses no body
+  that it took before. The door reads the key with no regard to letter case, as it reads each key
+  of a body. A door from before the mark drops the key and answers without it. The key
   check is the other routes', so only an `inject:` conversation can be planted on. The route
   answers 404 unless the gateway handed the door its report keeper, which `realMain` does
   beside the inject notify route, for an armed door alone. No other door or route can produce
@@ -1826,7 +1836,7 @@ terminal status message the bridge and the worker adapter write as `reason: <tok
 because a failed terminal is not always the persona's failure: the harness reads the token and
 classifies the executors' own reasons (`bridge-shutdown`, `bridge-queue-overflow`,
 `bus-publish-failed`, `spawn-failed`, `bridge-died-without-terminal-event`, `hermes-rate-limited`,
-`hermes-provider-error`, `hermes-api-unreachable`, `hermes-api-refused`, `session-busy`, `internal-panic`, `worker-evicted`, `bus-subscribe-failed`), a `rejected` terminal and a `canceled-before-start` as infrastructure,
+`hermes-provider-error`, `hermes-api-unreachable`, `hermes-api-refused`, `session-busy`, `internal-panic`, `worker-evicted`, `bus-subscribe-failed`), a `rejected` terminal and a `canceled-before-start` as infrastructure (except a `canceled-before-start` that follows the harness's own stop for a session chain, which the stop hook grades),
 and grades the persona's (`hermes-exited-nonzero`, `deadline-exceeded`, `hermes-api-failed`,
 `hermes-api-unreadable`, `hermes-api-read-failed`, `hermes-api-oversize`, `hermes-cli-oversize`, `hermes-unstructured-reasoning`) and any reason it does not
 know; a `canceled` after the harness's own cancel is the graded timeout. An eval install's bridge
@@ -2167,7 +2177,8 @@ core NATS request on `chat.notify.gchat` carrying `{"text", "thread"?, "wait_ms"
 under `chat.notify.reply.agent.`; the gateway posts the text into the home space
 (`googleChat.homeChannel`, carried as `A2A_GCHAT_HOME_CHANNEL`, else the learned space), as a new thread or as a reply
 on a thread of that space, and answers with `message_id` (the field `hermes send --json`
-prints) and `thread_id`, the thread it landed in, or an `error` naming why nothing was
+prints), `thread_id`, the thread it landed in, and `chat_id`, the space it posted into
+(the one its thread record keeps; on a home post alone), or an `error` naming why nothing was
 posted. A home request on a gateway that has no home channel is refused that way and kept
 (`a2a/gateway/notify_refused.go`): the text goes into the session-state bucket under the
 gateway's `refused.<backend>.` keys, at most fifty per backend, each pruned past thirty days

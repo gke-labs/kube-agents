@@ -318,6 +318,17 @@ type Config struct {
 	// disables the listener, and the harness has no way to delegate.
 	DelegateSocket string
 
+	// ProfileScriptsOnly is a profile worker whose AgentProfile sets
+	// spec.scriptsOnly (lib.EnvProfileScriptsOnly, ProfileScriptsOnly). It is
+	// one of the gates on a script run's delegate socket (scriptdelegate.go):
+	// a profile whose pods may run model turns never opens one.
+	ProfileScriptsOnly bool
+	// ScriptDelegateRoot is the directory a script run's per-task delegate
+	// directory is made in: the worker's workdir (A2A_WORKDIR, /scratch in
+	// the pod, mounted by the worker container alone). Empty is the
+	// directory of DelegateSocket.
+	ScriptDelegateRoot string
+
 	// DelegationResultDir is where a dispatched task's delegated results
 	// are also written as files when its wait settles (#8359): one per
 	// child, named in the delivery turn. Empty writes none.
@@ -705,9 +716,16 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 		return Result{}, err
 	}
 	defer closeBus()
+	// A pod that starts with a task writes on that task's logger from here:
+	// it has the task id, and the keys of the envelope once the fetch has
+	// it. A warm pod has no task yet.
+	startLog := cfg.Logger
+	if !cfg.Warm {
+		startLog = withTaskKey(cfg.Logger, cfg.TaskID)
+	}
 	// A file an earlier process of this pod left goes before anything waits
 	// or runs.
-	removeTurnCredential(cfg.TurnCredentialFile, cfg.Logger)
+	removeTurnCredential(cfg.TurnCredentialFile, startLog)
 	ClearActiveSkill(cfg.ActiveSkillFile)
 	defer ClearActiveSkill(cfg.ActiveSkillFile)
 	if cfg.Warm {
@@ -717,10 +735,8 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	// The pod exists because the message is already durable, so the fetch
 	// cannot miss (spec ordering rule) - but consumer setup can race pod
 	// start, so poll briefly rather than trusting one shot.
-	// The task's logger has the task id from here, and the keys of the
-	// envelope once the fetch has it.
 	turn := cfg
-	turn.Logger = withTaskKey(cfg.Logger, cfg.TaskID)
+	turn.Logger = startLog
 	a := newTaskAdapter(turn, b)
 	origin, originSeq, err := a.fetchOrigin(ctx)
 	if err != nil {
