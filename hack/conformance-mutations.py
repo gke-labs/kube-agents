@@ -2446,8 +2446,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-index-skips-validation",
         "a2a/memory/curator.go",
-        ("\t\t\tif r.Meta.Type == RecordTypePlan || len(ValidateRecord(r)) != 0 {\n\t\t\t\tc.log.Info(\"curator: project record not indexed\"",
-         "\t\t\tif r.Meta.Type == RecordTypePlan || false {\n\t\t\t\tc.log.Info(\"curator: project record not indexed\""),
+        ("\t\t\tif r.Meta.Type == RecordTypePlan || len(ValidateRecord(r)) != 0 {\n\t\t\t\tlogf(loggableRecordID(r), \"the record is not valid\")",
+         "\t\t\tif r.Meta.Type == RecordTypePlan || false {\n\t\t\t\tlogf(loggableRecordID(r), \"the record is not valid\")"),
         "test_A3_project_memory_lives_in_its_own_bank",
         "trust the snapshot's records as the shared loader does -- an invalid "
         "role: project record, kept there for the shared delete, then sits "
@@ -2978,10 +2978,10 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         (" and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
          " and not report_upgrade_readiness_watch_permits(task, self.command, self.path):\n"),
-        "test_A3_a_builtin_scheduled_run_on_a_listed_profile_reads_the_whole_findings_queue",
+        "test_A3_a_builtin_scheduled_run_of_a_listed_pair_reads_the_whole_findings_queue",
         "hold a report credential to the audit-report routes and the listed "
-        "version-control reads again -- a built-in scheduled run on a listed "
-        "profile then gets no findings read",
+        "version-control reads again -- a built-in scheduled run of a listed "
+        "pair then gets no findings read",
     ),
     Mutation(
         "A3-findings-read-any-trigger-origin",
@@ -3015,8 +3015,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-rule-skipped-with-no-task",
         "agents/platform/scripts/credential_proxy.py",
-        ("        rule = findings_read_permitted(role, task, self.findings_read_profiles)\n",
-         "        rule = findings_read_permitted(role, task, self.findings_read_profiles) if task is not None else None\n"),
+        ("        rule = findings_read_permitted(role, task, self.findings_read_pairs)\n",
+         "        rule = findings_read_permitted(role, task, self.findings_read_pairs) if task is not None else None\n"),
         "test_A3_a_profile_caller_with_no_task_credential_reads_no_findings",
         "ask the rule only for a caller with a task, since the rule reads the "
         "task's claims -- a request with no credential header then goes to the "
@@ -3064,17 +3064,17 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-by-the-report-list",
         "agents/platform/scripts/credential_proxy.py",
-        ("        rule = findings_read_permitted(role, task, self.findings_read_profiles)\n",
+        ("        rule = findings_read_permitted(role, task, self.findings_read_pairs)\n",
          "        rule = findings_read_permitted(role, task, self.report_profiles)\n"),
-        "test_A3_a_profile_off_the_findings_read_list_reads_no_findings",
+        "test_A3_a_builtin_scheduled_run_of_a_listed_pair_reads_the_whole_findings_queue",
         "read the report list for the findings read too, since both name "
-        "profiles -- each profile of the report list then reads the queue on "
-        "an install that names no profile for it",
+        "profiles -- the pairs of the read allowlist are then not read, and "
+        "a list of plain profile names gives the listed pair no read",
     ),
     Mutation(
         "A3-findings-read-any-profile",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if not _report_profile_permitted(getattr(task, \"profile\", None), allowlist):\n        return RULE_FINDINGS_PROFILE\n",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n        return RULE_FINDINGS_PROFILE\n",
          ""),
         "test_A3_an_unset_or_empty_findings_read_list_admits_no_read",
         "let each built-in scheduled run read the queue, since its trigger is "
@@ -3082,14 +3082,54 @@ MUTATIONS: list[Mutation] = [
         "each profile",
     ),
     Mutation(
+        "A3-findings-read-by-the-profile-of-the-pair",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n",
+         "    if not isinstance(profile, str) or not profile or profile not in {listed for listed, _ in allowlist}:\n"),
+        "test_A3_a_listed_profile_on_another_stream_reads_no_findings",
+        "ask only for the profile of an entry, as the list of plain profile "
+        "names did -- each other built-in schedule of a listed profile, the "
+        "canary of a listed stream among them, then reads the whole queue",
+    ),
+    Mutation(
+        "A3-findings-read-by-the-stream-of-the-pair",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n",
+         "    if not isinstance(profile, str) or not profile or stream not in {listed for _, listed in allowlist}:\n"),
+        "test_A3_a_profile_off_the_findings_read_list_reads_no_findings",
+        "ask only for the stream of an entry, since a stream is the name of "
+        "one built-in schedule -- a run with that stream on a profile that "
+        "the list does not name then reads the whole queue",
+    ),
+    Mutation(
+        "A3-findings-read-by-the-two-parts-apart",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n",
+         "    if not isinstance(profile, str) or not profile or profile not in {listed for listed, _ in allowlist} or stream not in {listed for _, listed in allowlist}:\n"),
+        "test_A3_a_listed_profile_on_another_stream_reads_no_findings",
+        "ask for the profile in one entry and for the stream in one entry, "
+        "each alone -- a listed profile then reads on the stream that the "
+        "list names for another profile",
+    ),
+    Mutation(
         "A3-findings-read-list-keeps-a-bad-name",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if not re.fullmatch(_REPORT_AUDIT_ID, name) or len(name) > FINDINGS_PROFILE_NAME_MAX:\n",
+        ("        if (\n            not re.fullmatch(_REPORT_AUDIT_ID, profile)\n            or len(profile) > FINDINGS_PROFILE_NAME_MAX\n"
+         "            or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n            or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX\n        ):\n",
          "        if False:\n"),
         "test_A3_an_unset_or_empty_findings_read_list_admits_no_read",
-        "keep each name of the setting as it is -- the broker's parse is then "
-        "not the parse of the report list, and a name that is no DNS-1123 "
-        "label stays in the allowlist",
+        "keep each entry of the setting as it is -- a profile or a stream "
+        "that is no DNS-1123 label then stays in the allowlist",
+    ),
+    Mutation(
+        "A3-findings-read-list-takes-a-plain-profile-name",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n",
+         "            or (stream and not re.fullmatch(_REPORT_AUDIT_ID, stream))\n"),
+        "test_A3_a_findings_read_list_entry_that_is_no_pair_gives_no_read",
+        "take an entry with no stream, so that a list of plain profile names "
+        "still parses -- a plain profile name then stays in the allowlist as "
+        "an entry of its own, with no warning",
     ),
     Mutation(
         "A3-findings-read-for-a-namespace-credential",
@@ -9504,6 +9544,15 @@ Mutation(
         "test_C1_the_rendered_bridge_is_not_the_agent_principal",
         "let the rendered bridge inherit A2A_BUS_USER=agent, the agent "
         "principal's name and inbox prefix",
+    ),
+    Mutation(
+        "A3-revocation-fallback-keeps-the-old-user",
+        "a2a/sessionrevoke/server.go",
+        ('const BusUser = "broker"', 'const BusUser = "session-revocations"'),
+        "test_A3_the_broker_carries_its_identitys_user_and_the_exec_tier_does_not",
+        "leave the revocation process's fallback inbox owner on the user the "
+        "bus no longer issues, so a broker started without A2A_BUS_USER takes "
+        "an inbox prefix its grant does not cover",
     ),
     Mutation(
         "A3-session-writes-its-own-supervisor-subject",

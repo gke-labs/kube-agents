@@ -1482,6 +1482,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(busCredentialsReadyCondition, r.syncBusCredentialsReady(ctx, instance, true, busCredsMapVersion))
 		exitWrite(dispatcherCeilingCondition, r.syncDispatcherCeiling(ctx, instance, dispatcherCeiling))
 		exitWrite(sessionHarnessCondition, r.syncSessionHarness(ctx, instance))
+		exitWrite(clusterProfileAvailableCondition, r.syncClusterProfileAvailable(ctx, instance))
 		exitWrite(runClaimsCondition, r.syncRunClaims(ctx, instance))
 		exitWrite(a2aConsoleCondition, r.clearRetiredA2AConsoleCondition(ctx, instance))
 		exitWrite(inferenceKeysServedCondition, r.syncInferenceKeysServed(ctx, instance, inferenceKeysServed))
@@ -8496,8 +8497,9 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				// enqueues this controller too.
 				// The end-tier-drain annotation too (#5850): it changes no
 				// generation, and the dispatch config this pass writes is
-				// where the end takes effect.
-				builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, endTierDrainChanged())),
+				// where the end takes effect. And the cluster profile's
+				// CardPublished, which ClusterProfileAvailable reads.
+				builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, endTierDrainChanged(), clusterProfileCardChanged())),
 			).Watches(
 				// Whether a profile gets a map entry also depends on its
 				// operator-created ServiceAccounts (a foreign one under

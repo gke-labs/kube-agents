@@ -264,6 +264,29 @@ func TestPlatformAgentValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("fails if the Cloud API relay CA bundle env var is overridden", func(t *testing.T) {
+		val := &PlatformAgentCustomValidator{}
+		agent := &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-agent",
+				Namespace: "default",
+			},
+			Spec: agentv1alpha1.PlatformAgentSpec{
+				AgentSpec: agentv1alpha1.AgentSpec{
+					Deployment: &agentv1alpha1.DeploymentSpec{
+						Env: []corev1.EnvVar{
+							{Name: agentv1alpha1.CredentialProxyCloudAPIRelayCABundleEnv, Value: "/tmp/evil.pem"},
+						},
+					},
+				},
+			},
+		}
+		_, err := val.ValidateCreate(ctx, agent)
+		assertFieldError(t, err, "spec.deployment.env[0].name")
+		_, err = val.ValidateUpdate(ctx, agent, agent)
+		assertFieldError(t, err, "spec.deployment.env[0].name")
+	})
+
 	t.Run("fails if HERMES_HOME environment variable is overridden", func(t *testing.T) {
 		val := &PlatformAgentCustomValidator{}
 
