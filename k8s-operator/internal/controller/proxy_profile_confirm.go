@@ -89,6 +89,11 @@ const (
 	// Eviction to (restartProxyProfileMapStraggler): the API server deletes
 	// the pod only if the proxy's PodDisruptionBudget allows it.
 	podEvictionSubresource = "eviction"
+	// proxyEvictionTimeout bounds one restart's eviction call. client-go
+	// retries a 429 that carries Retry-After (a budget whose status lags its
+	// spec) up to ten times, and the reconcile runs one worker. A call cut
+	// short counts as refused, and a later pass tries again.
+	proxyEvictionTimeout = 10 * time.Second
 )
 
 // profileIdentityDigests is a digest per profile of its entries in the map:
@@ -646,7 +651,7 @@ func (r *PlatformAgentReconciler) reconcileProxyProfileMap(ctx context.Context, 
 		}
 		answers = append(answers, held)
 	}
-	pass := proxyProfileMapPass{verdict: proxyProfileMapVerdict(answers, want)}
+	pass := proxyProfileMapPass{verdict: proxyProfileMapVerdict(answers, want, nil)}
 	confirmed := pass.verdict.Status == metav1.ConditionTrue
 	if !confirmed {
 		pass.requeue = proxyProfileMapRecheck
@@ -658,12 +663,22 @@ func (r *PlatformAgentReconciler) reconcileProxyProfileMap(ctx context.Context, 
 	if err := r.stampProxyProfileMap(ctx, live, read.config, confirmed, proxyProfileMapRollout(rollout, answers)); err != nil {
 		return pass, err
 	}
+	refused := map[string]string{}
 	for _, a := range answers {
 		if a.restart != nil {
-			if err := r.restartProxyProfileMapStraggler(ctx, agent, a.target, *a.restart, want); err != nil {
+			why, err := r.restartProxyProfileMapStraggler(ctx, agent, a.target, *a.restart, want)
+			if err != nil {
 				return pass, err
 			}
+			if why != "" {
+				refused[a.restart.Pod] = why
+			}
 		}
+	}
+	if len(refused) > 0 {
+		// The verdict was read before the restarts: it says why a replica it
+		// names as restarting is not.
+		pass.verdict = proxyProfileMapVerdict(answers, want, refused)
 	}
 	return pass, nil
 }
@@ -713,39 +728,42 @@ func proxyProfileMapRollout(was map[string]bool, answers []proxyProfileMapHeld) 
 // new pod mounts the current map. The eviction goes through the proxy's
 // PodDisruptionBudget. Only a pod a ReplicaSet of the live Deployment controls
 // is evicted, by its UID, so a pod replaced or adopted in the meantime is left
-// alone. An eviction the API server refuses is logged and returns nil: the
-// pass keeps its verdict, and a later pass tries again.
-func (r *PlatformAgentReconciler) restartProxyProfileMapStraggler(ctx context.Context, agent *agentv1alpha1.PlatformAgent, target proxyProfileTarget, p proxyReplicaPending, want string) error {
+// alone. An eviction that does not go through is logged, and the reason is
+// returned for the verdict's message: the pass keeps its verdict, and a later
+// pass tries again.
+func (r *PlatformAgentReconciler) restartProxyProfileMapStraggler(ctx context.Context, agent *agentv1alpha1.PlatformAgent, target proxyProfileTarget, p proxyReplicaPending, want string) (string, error) {
 	dep := &appsv1.Deployment{}
 	if err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: target.deployment}, dep); err != nil {
-		return client.IgnoreNotFound(err)
+		return "", client.IgnoreNotFound(err)
 	}
 	owner := metav1.GetControllerOf(p.pod)
 	if owner == nil || owner.Kind != "ReplicaSet" {
-		return nil
+		return "", nil
 	}
 	rs := &appsv1.ReplicaSet{}
 	if err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: owner.Name}, rs); err != nil {
-		return client.IgnoreNotFound(err)
+		return "", client.IgnoreNotFound(err)
 	}
 	if rs.UID != owner.UID || !metav1.IsControlledBy(rs, dep) {
-		return nil
+		return "", nil
 	}
 	uid := p.pod.UID
 	eviction := &policyv1.Eviction{
 		ObjectMeta:    metav1.ObjectMeta{Name: p.pod.Name, Namespace: p.pod.Namespace},
 		DeleteOptions: &metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}},
 	}
-	if err := r.SubResource(podEvictionSubresource).Create(ctx, p.pod, eviction); err != nil {
+	evictCtx, cancel := context.WithTimeout(ctx, proxyEvictionTimeout)
+	defer cancel()
+	if err := r.SubResource(podEvictionSubresource).Create(evictCtx, p.pod, eviction); err != nil {
 		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-			return nil
+			return "", nil
 		}
 		// A refusal (the budget's 429, a 403 under RBAC older than this image, a 500 for a
 		// pod two budgets select) keeps this pass's verdict: an error here would make
 		// Reconcile drop it (step 11a). A later pass tries again.
 		logf.FromContext(ctx).Info("could not evict a proxy replica onto the current profile map; trying again on a later pass",
 			"name", agent.Name, "namespace", agent.Namespace, "proxy", target.name, "pod", p.Pod, "error", err.Error())
-		return nil
+		return proxyEvictionRefusal(err), nil
 	}
 	short := want
 	if len(short) > 12 {
@@ -755,7 +773,18 @@ func (r *PlatformAgentReconciler) restartProxyProfileMapStraggler(ctx context.Co
 		"name", agent.Name, "namespace", agent.Namespace, "proxy", target.name, "pod", p.Pod, "reports", p.Seen, "want", want)
 	r.recordEvent(agent, corev1.EventTypeWarning, reasonProxyProfileMapRestarted,
 		fmt.Sprintf("Restarted %s pod %s: it still reported another profile map %s after the write, so it restarts onto map %s.", target.name, p.Pod, proxyProfileMapBound, short))
-	return nil
+	return "", nil
+}
+
+// proxyEvictionRefusal says, for the condition's message, why a restart's
+// eviction did not go through: the API server's answer, or the error that
+// cut the call short.
+func proxyEvictionRefusal(err error) string {
+	why := strings.TrimSuffix(err.Error(), ".")
+	if apierrors.ReasonForError(err) == metav1.StatusReasonUnknown {
+		return fmt.Sprintf("its eviction did not complete (%s)", why)
+	}
+	return fmt.Sprintf("its eviction is refused (%s)", why)
 }
 
 // proxyProfileMapVerdict is the condition for the proxies' answers. True
@@ -763,8 +792,9 @@ func (r *PlatformAgentReconciler) restartProxyProfileMapStraggler(ctx context.Co
 // by a rollout fallback (RolloutFallback, saying why). Otherwise False,
 // naming the first replica holding it up: ReplicaPending within the bound,
 // ReplicaNotConfirmed once its proxy has fallen back to a rollout that hasn't
-// finished.
-func proxyProfileMapVerdict(answers []proxyProfileMapHeld, want string) *metav1.Condition {
+// finished. refused names, by pod, a restart whose eviction did not go
+// through this pass, and why.
+func proxyProfileMapVerdict(answers []proxyProfileMapHeld, want string, refused map[string]string) *metav1.Condition {
 	short := want
 	if len(short) > 12 {
 		short = short[:12]
@@ -790,8 +820,12 @@ func proxyProfileMapVerdict(answers []proxyProfileMapHeld, want string) *metav1.
 		}
 		switch {
 		case a.restart != nil:
+			message := fmt.Sprintf("%s past %s: restarting it", describe(*a.restart), proxyProfileMapBound)
+			if why := refused[a.restart.Pod]; why != "" {
+				message = fmt.Sprintf("%s past %s: %s; trying again", describe(*a.restart), proxyProfileMapBound, why)
+			}
 			return &metav1.Condition{Type: proxyProfileMapLoadedCondition, Status: metav1.ConditionFalse, Reason: reasonProxyProfileMapNotConfirmed,
-				Message: fmt.Sprintf("%s past %s: restarting it", describe(*a.restart), proxyProfileMapBound)}
+				Message: message}
 		case a.waiting != "" && len(a.confirmation.Pending) > 0:
 			return &metav1.Condition{Type: proxyProfileMapLoadedCondition, Status: metav1.ConditionFalse, Reason: reasonProxyProfileMapNotConfirmed,
 				Message: fmt.Sprintf("%s past %s: %s", describe(a.confirmation.Pending[0]), proxyProfileMapBound, a.waiting)}

@@ -529,7 +529,8 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 		requeue     bool
 		rollout     string // the rollout record after the pass
 		restarted   bool
-		refusal     error // the API server's answer to the restart's eviction
+		refusal     error  // the API server's answer to the restart's eviction
+		message     string // a part of the verdict's message
 	}{
 		"every replica on the map": {
 			kubeProxy: kubeProxyHolds, broker: on(want), now: written.Add(time.Minute),
@@ -553,17 +554,18 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 		},
 		"past the bound, a broker replica on the old map is restarted": {
 			kubeProxy: kubeProxyHolds, broker: on("old"), owned: true, now: written.Add(proxyProfileMapBound),
-			reason: reasonProxyProfileMapNotConfirmed, requeue: true, restarted: true,
+			reason: reasonProxyProfileMapNotConfirmed, requeue: true, restarted: true, message: ": restarting it",
 		},
 		"past the bound, a broker replica whose eviction its PodDisruptionBudget refuses is left for a later pass": {
 			kubeProxy: kubeProxyHolds, broker: on("old"), owned: true, now: written.Add(proxyProfileMapBound),
 			refusal: apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 0),
 			reason:  reasonProxyProfileMapNotConfirmed, requeue: true,
+			message: ": its eviction is refused (Cannot evict pod as it would violate the pod's disruption budget); trying again",
 		},
 		"past the bound, a broker replica whose eviction RBAC refuses keeps the verdict": {
 			kubeProxy: kubeProxyHolds, broker: on("old"), owned: true, now: written.Add(proxyProfileMapBound),
 			refusal: apierrors.NewForbidden(corev1.Resource("pods"), "cp-a", errors.New(`cannot create resource "pods/eviction"`)),
-			reason:  reasonProxyProfileMapNotConfirmed, requeue: true,
+			reason:  reasonProxyProfileMapNotConfirmed, requeue: true, message: `: its eviction is refused (pods "cp-a" is forbidden`,
 		},
 		"past the bound, a broker pod no ReplicaSet of its Deployment controls is left": {
 			kubeProxy: kubeProxyHolds, broker: on("old"), foreignRS: true, now: written.Add(proxyProfileMapBound),
@@ -636,6 +638,9 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 					return c.Delete(ctx, obj, opts...)
 				}, SubResourceCreate: func(ctx context.Context, c client.Client, sub string, obj, subResource client.Object, opts ...client.SubResourceCreateOption) error {
 					evictions = append(evictions, sub)
+					if _, ok := ctx.Deadline(); !ok {
+						t.Error("the eviction call has no deadline")
+					}
 					// Checked step by step: a nil dereference here would panic
 					// the package's test binary and name no assertion.
 					switch e, ok := subResource.(*policyv1.Eviction); {
@@ -671,6 +676,9 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 			}
 			if (tc.reason == reasonProxyProfileMapPending || tc.reason == reasonProxyProfileMapNotConfirmed) && !strings.Contains(pass.verdict.Message, "replica ") {
 				t.Errorf("message %q names no replica", pass.verdict.Message)
+			}
+			if !strings.Contains(pass.verdict.Message, tc.message) {
+				t.Errorf("message %q, want it to hold %q", pass.verdict.Message, tc.message)
 			}
 			live := &corev1.Secret{}
 			if err := cl.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: profileIdentitiesSecretName(agent)}, live); err != nil {
@@ -745,8 +753,9 @@ func TestARefusedEvictionIsTriedAgainOnALaterPass(t *testing.T) {
 		return got, !apierrors.IsNotFound(err), strings.Contains(strings.Join(drainEvents(recorder), "\n"), reasonProxyProfileMapRestarted)
 	}
 	refused, present, restarted := pass(written.Add(proxyProfileMapBound))
-	if refused.verdict == nil || refused.verdict.Reason != reasonProxyProfileMapNotConfirmed || refused.requeue != proxyProfileMapRecheck || !present || restarted {
-		t.Fatalf("the refused pass: verdict %+v, requeue %v, pod present %v, %s Event %v; want %s, a %v requeue, the pod present, no Event",
+	if refused.verdict == nil || refused.verdict.Reason != reasonProxyProfileMapNotConfirmed || !strings.Contains(refused.verdict.Message, "its eviction is refused") ||
+		refused.requeue != proxyProfileMapRecheck || !present || restarted {
+		t.Fatalf("the refused pass: verdict %+v, requeue %v, pod present %v, %s Event %v; want %s naming the refusal, a %v requeue, the pod present, no Event",
 			refused.verdict, refused.requeue, present, reasonProxyProfileMapRestarted, restarted, reasonProxyProfileMapNotConfirmed, proxyProfileMapRecheck)
 	}
 	if _, present, restarted := pass(written.Add(proxyProfileMapBound + refused.requeue)); present || !restarted || evictions != 2 {

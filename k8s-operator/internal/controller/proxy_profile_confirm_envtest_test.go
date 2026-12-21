@@ -68,25 +68,27 @@ func TestTheStragglerRestartEvictsThroughTheAPIServerEnvtest(t *testing.T) {
 		return pod
 	}
 	// restart restarts pod and reports whether the live pod named so is
-	// still there, and whether the restart's Event was recorded.
-	restart := func(t *testing.T, pod *corev1.Pod) (bool, bool) {
+	// still there, whether the restart's Event was recorded, and why the
+	// eviction did not go through.
+	restart := func(t *testing.T, pod *corev1.Pod) (bool, bool, string) {
 		t.Helper()
 		recorder := record.NewFakeRecorder(8)
 		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: recorder}
 		p := proxyReplicaPending{Proxy: target.name, Pod: pod.Name, Seen: "old", Reported: true, pod: pod}
-		if err := r.restartProxyProfileMapStraggler(ctx, agent, target, p, "want"); err != nil {
+		why, err := r.restartProxyProfileMapStraggler(ctx, agent, target, p, "want")
+		if err != nil {
 			t.Fatalf("restart: %v", err)
 		}
-		err := cl.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})
+		err = cl.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})
 		if err != nil && !apierrors.IsNotFound(err) {
 			t.Fatal(err)
 		}
-		return err == nil, strings.Contains(strings.Join(drainEvents(recorder), "\n"), reasonProxyProfileMapRestarted)
+		return err == nil, strings.Contains(strings.Join(drainEvents(recorder), "\n"), reasonProxyProfileMapRestarted), why
 	}
 
 	t.Run("no budget: evicted", func(t *testing.T) {
-		if left, event := restart(t, replica(t, "cp-free", map[string]string{"replica": "free"})); left || !event {
-			t.Errorf("pod left %v, %s Event %v; want it evicted, with the Event", left, reasonProxyProfileMapRestarted, event)
+		if left, event, why := restart(t, replica(t, "cp-free", map[string]string{"replica": "free"})); left || !event || why != "" {
+			t.Errorf("pod left %v, %s Event %v, refusal %q; want it evicted, with the Event", left, reasonProxyProfileMapRestarted, event, why)
 		}
 	})
 	t.Run("refused by its budget: left for a later pass", func(t *testing.T) {
@@ -99,15 +101,15 @@ func TestTheStragglerRestartEvictsThroughTheAPIServerEnvtest(t *testing.T) {
 		if err := cl.Status().Update(ctx, pdb); err != nil {
 			t.Fatal(err)
 		}
-		if left, event := restart(t, pod); !left || event {
-			t.Errorf("pod left %v, %s Event %v; want it left, with no Event", left, reasonProxyProfileMapRestarted, event)
+		if left, event, why := restart(t, pod); !left || event || !strings.Contains(why, "disruption budget") {
+			t.Errorf("pod left %v, %s Event %v, refusal %q; want it left, with no Event, and the budget's refusal", left, reasonProxyProfileMapRestarted, event, why)
 		}
 	})
 	t.Run("a stale UID: the live pod is left", func(t *testing.T) {
 		stale := replica(t, "cp-replaced", map[string]string{"replica": "replaced"}).DeepCopy()
 		stale.UID = "an-earlier-pod-under-this-name"
-		if left, event := restart(t, stale); !left || event {
-			t.Errorf("pod left %v, %s Event %v; want it left, with no Event", left, reasonProxyProfileMapRestarted, event)
+		if left, event, why := restart(t, stale); !left || event || why != "" {
+			t.Errorf("pod left %v, %s Event %v, refusal %q; want it left, with no Event and no refusal", left, reasonProxyProfileMapRestarted, event, why)
 		}
 	})
 }

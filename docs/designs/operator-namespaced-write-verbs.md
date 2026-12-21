@@ -13,8 +13,7 @@
 > ClusterRole as it was before the move.
 
 **Scope:** which verbs on the operator's ClusterRole (`k8s-operator/config/rbac/role.yaml`,
-rendered from the `+kubebuilder:rbac` markers in
-`k8s-operator/internal/controller/platformagent_controller.go`) can leave it, in what object, bound
+rendered from the `+kubebuilder:rbac` markers in `k8s-operator/internal/controller/`) can leave it, in what object, bound
 where, and what proves the shape on every pull request.
 **Owns:** the shape of the operator's own Kubernetes authority. The agent's RBAC
 (`buildMinimalPlatformRole` and the per-agent Roles) is the site's
@@ -100,7 +99,7 @@ Writes that stay cluster-scoped, and why:
 - `tokenreviews` `create` and `bind` on `system:auth-delegator`: cluster-scoped.
 
 Reads that stay cluster-wide: `get`, `list` and `watch` on every kind above that has them
-(`podtemplates` has no read verb at all); the informers hold the watched kinds' reads, escalation
+(`podtemplates` and `pods/eviction` have no read verb at all); the informers hold the watched kinds' reads, escalation
 prevention holds most of the rest, and the teardown walk holds `dispatchjobtemplates`' (§1); the
 escalation-prevention set `buildMinimalPlatformRole`
 grants (nodes, namespaces, pods, pod logs, services, endpoints, events, PersistentVolumes, PVCs,
