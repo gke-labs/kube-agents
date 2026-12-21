@@ -3167,16 +3167,16 @@ class WorkersTest(unittest.TestCase):
             signal.signal(signal.SIGINT, previous)
         # The interrupt may land before the child installs its handler. Before
         # Python has installed its own, the default action ends it (-2). Once
-        # Python has, but while the interpreter is still starting (importing
-        # site), the KeyboardInterrupt aborts the start with a fatal error and
-        # exit 1 (#10734). Either way it ends now, not at the drain's kill;
-        # the timing bound below is what catches a child the runner missed.
+        # Python has, but at any point while the interpreter is still starting
+        # (initialising its streams, importing site, importing the modules this
+        # script names), the KeyboardInterrupt ends the start with exit 1 and a
+        # KeyboardInterrupt on stderr, sometimes under a "Fatal Python error"
+        # header (#10734). Either way it ends now, not at the drain's kill. A
+        # KeyboardInterrupt on stderr means a SIGINT reached the child, so this
+        # can't pass for a runner that never interrupted it; the timing bound
+        # below catches that too.
         started_up = result.returncode in (130, -signal.SIGINT)
-        cut_short = (
-            result.returncode == 1
-            and "init_import_site" in result.stderr
-            and "KeyboardInterrupt" in result.stderr
-        )
+        cut_short = result.returncode == 1 and "KeyboardInterrupt" in result.stderr
         self.assertTrue(started_up or cut_short, (result.returncode, result.stderr))
         self.assertLess(time.monotonic() - started, 10)
 

@@ -46,8 +46,8 @@ SIGINT_HANDLED_SECONDS = 30.0
 # A command that survives Ctrl-C the way go test and pytest do: it handles
 # SIGINT and exits 0, so only the script's own trap can stop the loop. Its
 # handler is installed before it writes READY_FILE, so the test signals no
-# earlier, and it sleeps in short steps, avoiding bash's foreground-sleep signal
-# race. It handles the signal with a handler, not by catching
+# earlier, and it sleeps in short steps, so the signal is never held for a long
+# sleep. It handles the signal with a handler, not by catching
 # KeyboardInterrupt: CPython 3.13 runs pending signal handlers at a loop's back
 # edge, and for `while <condition>:` it places that JUMP_BACKWARD past the
 # try's protected range, so a KeyboardInterrupt raised there escapes the
