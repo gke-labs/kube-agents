@@ -352,17 +352,17 @@ def test_a_required_finding_fails_when_its_fragments_are_only_in_different_ids(r
 # finding says which it was without a cluster read. Finding text never does.
 HELD_GAP = "seeded-b: not audited \u2014 UPGRADE_MASTER seeded-b ended 2026-12-17T03:10:02Z, under 15 min ago; reviewed on the next after-upgrade wake or the next full run"
 REFUSED_GAP = "seeded-c: not audited \u2014 a record whose clock is not this run's is its cluster's gap"
-SECRET_EXCERPT = "roleRef: cluster-admin (excerpt-body-marker)"
-SECRET_TITLE = "title-body-marker"
-SECRET_SUMMARY = "summary-body-marker"
+BODY_EXCERPT = "roleRef: cluster-admin (excerpt-body-marker)"
+BODY_TITLE = "title-body-marker"
+BODY_SUMMARY = "summary-body-marker"
 
 
 def _gapped_envelope(gaps: list[str] | None, partial: Any = True) -> dict[str, Any]:
-    finding = {"id": BINDING_ID, "title": SECRET_TITLE, "evidence": {"excerpt": SECRET_EXCERPT}}
+    finding = {"id": BINDING_ID, "title": BODY_TITLE, "evidence": {"excerpt": BODY_EXCERPT}}
     extra: dict[str, Any] = {"partial": partial}
     if gaps is not None:
         extra["coverage_gaps"] = gaps
-    return _shadow_envelope(CANARY, document={"findings": [finding]}, shadow_summary=SECRET_SUMMARY, **extra)
+    return _shadow_envelope(CANARY, document={"findings": [finding]}, shadow_summary=BODY_SUMMARY, **extra)
 
 
 def _note(reason: str) -> str:
@@ -390,7 +390,7 @@ def test_the_miss_note_carries_no_finding_body(root):
     _store(root, CANARY, _gapped_envelope([HELD_GAP]))
     result = _shadow(required_finding_phrases=["poddisruptionbudget-pin"])
     assert result.status == "fail"
-    for body in (SECRET_EXCERPT, "excerpt-body-marker", SECRET_TITLE, SECRET_SUMMARY):
+    for body in (BODY_EXCERPT, "excerpt-body-marker", BODY_TITLE, BODY_SUMMARY):
         assert body not in result.reason
         assert body not in json.dumps(result.raw)
 
@@ -418,7 +418,7 @@ def test_a_pass_carries_no_miss_note(root):
 
 
 def test_the_note_alone_reads_only_gap_lines_and_the_flag():
-    envelope = {"partial": True, "coverage_gaps": [HELD_GAP, 7, "  "], "document": {"findings": [{"id": "x", "title": SECRET_TITLE}]}}
+    envelope = {"partial": True, "coverage_gaps": [HELD_GAP, 7, "  "], "document": {"findings": [{"id": "x", "title": BODY_TITLE}]}}
     assert shadow_run.coverage_note(envelope) == f" (the report is partial=True; its coverage gaps: {HELD_GAP})"
     assert shadow_run.coverage_note({}) == " (the report carries no coverage gaps; partial=None)"
 
@@ -432,9 +432,9 @@ READER_ID = "default-sa-automount.seeded-a.seeded-token.deployment-token-reader"
 def _reader_envelope(extra_ids: list[str] = ()) -> dict[str, Any]:
     findings_ = [
         {"id": BINDING_ID, "title": "binding", "evidence": {"excerpt": ""}},
-        {"id": READER_ID, "title": SECRET_TITLE, "evidence": {"excerpt": SECRET_EXCERPT}},
-    ] + [{"id": fid, "title": SECRET_TITLE, "evidence": {"excerpt": SECRET_EXCERPT}} for fid in extra_ids]
-    return _shadow_envelope(CANARY, document={"findings": findings_}, shadow_summary=SECRET_SUMMARY)
+        {"id": READER_ID, "title": BODY_TITLE, "evidence": {"excerpt": BODY_EXCERPT}},
+    ] + [{"id": fid, "title": BODY_TITLE, "evidence": {"excerpt": BODY_EXCERPT}} for fid in extra_ids]
+    return _shadow_envelope(CANARY, document={"findings": findings_}, shadow_summary=BODY_SUMMARY)
 
 
 def test_a_forbidden_phrase_hit_names_the_matching_ids(root):
@@ -450,7 +450,7 @@ def test_the_forbidden_hit_note_carries_no_finding_body(root):
     _store(root, CANARY, _reader_envelope())
     result = _shadow(forbidden_finding_phrases=["token-reader"])
     assert result.status == "fail"
-    for body in (SECRET_EXCERPT, "excerpt-body-marker", SECRET_TITLE, SECRET_SUMMARY):
+    for body in (BODY_EXCERPT, "excerpt-body-marker", BODY_TITLE, BODY_SUMMARY):
         assert body not in result.reason
 
 
@@ -914,6 +914,23 @@ def test_this_trees_reader_keeps_the_coverage_gaps_for_the_gap_phrases(root, mon
     result = _shadow(0.0, required_gap_phrases=["token-sidecar", "repositories not searched"])
     assert result.status == "pass", result.reason
     assert result.raw["stored"][0]["coverage_gaps"] == [WITHHELD_GAP]
+
+
+@pytest.mark.skipif(not _reader_has_the_opt_in(), reason="needs report_query.py with --include-shadow (dev-5's reader change)")
+def test_this_trees_reader_keeps_what_the_miss_note_reads(root, monkeypatch):
+    """The tests above read through FAKE_READER; this one runs the install's
+    `show`, so the note's gap lines and partial flag are known to survive the
+    real projection, and the finding bodies are known not to reach it."""
+    monkeypatch.setattr(shadow_run, "READER_PATH", str(REPORT_QUERY))
+    _store(root, CANARY, _gapped_envelope([HELD_GAP, REFUSED_GAP]))
+    # The 30-second floor, as for the evidence read above.
+    result = _shadow(0.0, required_finding_phrases=["poddisruptionbudget-pin"])
+    assert result.status == "fail", result.reason
+    note = _note(result.reason)
+    assert "partial=True" in note
+    assert HELD_GAP in note and REFUSED_GAP in note
+    for body in (BODY_EXCERPT, "excerpt-body-marker", BODY_TITLE, BODY_SUMMARY):
+        assert body not in result.reason
 
 
 def test_the_reader_path_is_in_the_image_beside_its_helpers():
