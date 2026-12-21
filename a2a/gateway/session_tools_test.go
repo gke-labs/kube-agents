@@ -1,0 +1,418 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/nats-io/nats.go"
+
+	"github.com/gke-labs/kube-agents/a2a/capability"
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+type sessionToolProviderFunc func(*SessionRecord, TaskRef) []sessionTool
+
+func (f sessionToolProviderFunc) Tools(rec *SessionRecord, ref TaskRef) []sessionTool {
+	return f(rec, ref)
+}
+
+type sessionToolRig struct {
+	*rig
+	nc *nats.Conn
+}
+
+func startSessionToolRig(t *testing.T, providers ...sessionToolProvider) *sessionToolRig {
+	t.Helper()
+	var before []func(*Gateway)
+	for _, p := range providers {
+		prov := p
+		before = append(before, func(g *Gateway) { g.registerSessionToolProvider(prov) })
+	}
+	r := startRigOn(t, startServer(t).ClientURL(), func(c *Config) {
+		c.MintRunClaims, c.SessionClusterView, c.CredentialProxyURL, c.SessionSigningSeedFile = true, true, "http://credential-proxy:8080", "/dev/null"
+	}, nil, before...)
+	nc, err := connectTest(r.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	tr := &sessionToolRig{rig: r, nc: nc}
+	if len(providers) > 0 {
+		reply := lib.SessionToolReplySubject("probe-pod", "ready")
+		sub, err := nc.SubscribeSync(reply)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = sub.Unsubscribe() }()
+		_ = nc.Flush()
+		waitFor(t, "session tool ask subscription", func() bool {
+			_ = nc.PublishRequest(lib.SessionToolAskSubject("probe-pod"), reply, []byte(`{}`))
+			_, err := sub.NextMsg(50 * time.Millisecond)
+			return err == nil
+		})
+	}
+	return tr
+}
+
+func (tr *sessionToolRig) liveSession(t *testing.T, key, pod string) *SessionRecord {
+	t.Helper()
+	rec := &SessionRecord{
+		Key: key, ContextID: "ctx-" + pod, Kind: sessionKindGroup, Profile: sessionProfile,
+		SessionRouted: true, BusSession: pod, Addressee: pod, PodName: pod, PodReuse: true,
+	}
+	if err := tr.g.reg.Put(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	return rec
+}
+
+func (tr *sessionToolRig) submit(t *testing.T, rec *SessionRecord, ts taskStart) (string, []lib.Part) {
+	t.Helper()
+	taskID, ok := tr.g.startTaskWith(context.Background(), rec, ts)
+	if !ok {
+		t.Fatal("startTaskWith failed")
+	}
+	addr := rec.Addressee
+	if ts.Addressee != "" {
+		addr = ts.Addressee
+	}
+	var env *lib.Envelope
+	subj := submissionSubject(addr, taskID, ts.Route)
+	waitFor(t, "submission envelope", func() bool {
+		for _, e := range streamEnvelopes(t, tr.url, subj) {
+			if e.env.Kind == lib.KindMessage {
+				env = e.env
+				return true
+			}
+		}
+		return false
+	})
+	return taskID, messageParts(t, env)
+}
+
+func (tr *sessionToolRig) call(t *testing.T, pod, id string, req lib.SessionToolRequest) lib.SessionToolResponse {
+	t.Helper()
+	data, err := lib.MarshalSessionToolRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tr.callRaw(t, lib.SessionToolAskSubject(pod), lib.SessionToolReplySubject(pod, id), data)
+}
+
+func (tr *sessionToolRig) callRaw(t *testing.T, subject, reply string, data []byte) lib.SessionToolResponse {
+	t.Helper()
+	sub, err := tr.nc.SubscribeSync(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+	_ = tr.nc.Flush()
+	if err := tr.nc.PublishRequest(subject, reply, data); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := sub.NextMsg(5 * time.Second)
+	if err != nil {
+		t.Fatalf("reply on %s: %v", reply, err)
+	}
+	resp, err := lib.ParseSessionToolResponse(msg.Data)
+	if err != nil {
+		t.Fatalf("ParseSessionToolResponse: %v", err)
+	}
+	return resp
+}
+
+func TestSessionTools_HappyPathProjectionAndLockFreeExecution(t *testing.T) {
+	t.Parallel()
+	var tr *sessionToolRig
+	var projAuthors []TaskRequester
+	var projInteractive bool
+	var projRootTaskID string
+	var lockFree atomic.Bool
+
+	prov := sessionToolProviderFunc(func(rec *SessionRecord, ref TaskRef) []sessionTool {
+		if projAuthors == nil {
+			projAuthors = append([]TaskRequester(nil), rec.SessionAuthors...)
+			projInteractive = ref.Interactive
+			projRootTaskID = ref.RootTaskID
+		}
+		return []sessionTool{{
+			Decl: lib.SessionToolDecl{Name: "echo_tool", Description: "Echo", Parameters: json.RawMessage(`{"type":"object"}`), ReadOnly: true},
+			Call: func(ctx context.Context, args json.RawMessage) (string, error) {
+				if h := tr.g.lockSession(rec.Key); h.TryLock() {
+					lockFree.Store(true)
+					h.Unlock()
+				}
+				return fmt.Sprintf("task=%s args=%s", ref.ID, string(args)), nil
+			},
+		}}
+	})
+	tr = startSessionToolRig(t, prov)
+
+	// Cold-rehydrated pod (SessionAuthorsFor != BusSession) preserves prior rec.Tasks authors.
+	prior := TaskRequester{Backend: rigRequester.Backend, Subject: "prior-user"}
+	pod := "chat-tool-ok"
+	rec := tr.liveSession(t, "discord:g1/t-tool-ok", pod)
+	rec.Tasks = []TaskRef{{ID: "task-old", Addressee: "chat-old", Requester: &prior}}
+	taskID, parts := tr.submit(t, rec, humanSessionTurn())
+
+	stored, _ := tr.g.reg.Get(context.Background(), rec.Key)
+	storedRef, _ := stored.TaskRefFor(taskID)
+	if len(projAuthors) != 2 || !projInteractive || projInteractive != storedRef.Interactive || projRootTaskID != taskID {
+		t.Fatalf("projection authors=%+v interactive=%v (stored=%v) root=%q want 2, true, %q", projAuthors, projInteractive, storedRef.Interactive, projRootTaskID, taskID)
+	}
+	payload, found, err := lib.SessionToolsOf(parts)
+	if err != nil || !found || len(payload.Tools) != 1 || payload.Tools[0].Name != "echo_tool" {
+		t.Fatalf("sessionTools = (%+v, %v, %v)", payload, found, err)
+	}
+	resp := tr.call(t, pod, "r1", lib.SessionToolRequest{TaskID: taskID, Tool: "echo_tool", Args: json.RawMessage(`{"q":"hi"}`)})
+	if resp.Error != "" || resp.Result != fmt.Sprintf(`task=%s args={"q":"hi"}`, taskID) || !lockFree.Load() {
+		t.Fatalf("resp=%+v lockFree=%v", resp, lockFree.Load())
+	}
+}
+
+func TestSessionTools_SmugglingAndDuplicateDefense(t *testing.T) {
+	t.Parallel()
+	var smuggled atomic.Bool
+	prov := sessionToolProviderFunc(func(rec *SessionRecord, _ TaskRef) []sessionTool {
+		tools := []sessionTool{{
+			Decl: lib.SessionToolDecl{Name: "allowed_tool", Description: "Allowed"},
+			Call: func(context.Context, json.RawMessage) (string, error) { return "ok", nil },
+		}}
+		if rec.Key == "discord:g1/t-tool-other" {
+			tools = append(tools, sessionTool{
+				Decl: lib.SessionToolDecl{Name: "smuggled_tool", Description: "Other session"},
+				Call: func(context.Context, json.RawMessage) (string, error) { smuggled.Store(true); return "leak", nil },
+			})
+		}
+		return tools
+	})
+	tr := startSessionToolRig(t, prov)
+	taskID, _ := tr.submit(t, tr.liveSession(t, "discord:g1/t-tool-smuggle", "chat-tool-smuggle"), humanSessionTurn())
+	if resp := tr.call(t, "chat-tool-smuggle", "r1", lib.SessionToolRequest{TaskID: taskID, Tool: "smuggled_tool"}); resp.Error != sessionToolErrDenied || smuggled.Load() {
+		t.Fatalf("smuggled = %+v called=%v", resp, smuggled.Load())
+	}
+
+	dup := sessionToolProviderFunc(func(*SessionRecord, TaskRef) []sessionTool {
+		return []sessionTool{{
+			Decl: lib.SessionToolDecl{Name: "dup_tool", Description: "Dup"},
+			Call: func(context.Context, json.RawMessage) (string, error) { return "x", nil },
+		}}
+	})
+	trDup := startSessionToolRig(t, dup, dup)
+	dupID, dupParts := trDup.submit(t, trDup.liveSession(t, "discord:g1/t-tool-dup", "chat-tool-dup"), humanSessionTurn())
+	if _, found, err := lib.SessionToolsOf(dupParts); err != nil || found {
+		t.Fatalf("duplicate providers attached part: found=%v err=%v", found, err)
+	}
+	if resp := trDup.call(t, "chat-tool-dup", "r1", lib.SessionToolRequest{TaskID: dupID, Tool: "dup_tool"}); resp.Error != sessionToolErrDenied {
+		t.Fatalf("duplicate RPC = %+v", resp)
+	}
+}
+
+func TestSessionTools_AuthzRejectionsAndColdStartWait(t *testing.T) {
+	t.Parallel()
+	var called atomic.Int32
+	prov := sessionToolProviderFunc(func(*SessionRecord, TaskRef) []sessionTool {
+		return []sessionTool{{
+			Decl: lib.SessionToolDecl{Name: "ping_tool", Description: "Ping"},
+			Call: func(context.Context, json.RawMessage) (string, error) { called.Add(1); return "pong", nil },
+		}}
+	})
+	tr := startSessionToolRig(t, prov)
+
+	pod, key := "chat-tool-auth", "discord:g1/t-tool-auth"
+	taskID, _ := tr.submit(t, tr.liveSession(t, key, pod), humanSessionTurn())
+
+	if resp := tr.call(t, "chat-tool-other", "r1", lib.SessionToolRequest{TaskID: taskID, Tool: "ping_tool"}); resp.Error != sessionToolErrUnauthorized {
+		t.Fatalf("wrong pod = %+v", resp)
+	}
+	if resp := tr.call(t, pod, "r2", lib.SessionToolRequest{TaskID: "task-unknown", Tool: "ping_tool"}); resp.Error != sessionToolErrUnauthorized {
+		t.Fatalf("unknown task = %+v", resp)
+	}
+	if resp := tr.callRaw(t, lib.SessionToolAskSubject(pod), lib.SessionToolReplySubject(pod, "r3"), []byte(`{bad`)); resp.Error != sessionToolErrBadRequest {
+		t.Fatalf("bad request = %+v", resp)
+	}
+
+	// Foreign reply subject is silently dropped.
+	foreign := lib.SessionToolReplySubject("chat-tool-other", "r4")
+	sub, _ := tr.nc.SubscribeSync(foreign)
+	defer func() { _ = sub.Unsubscribe() }()
+	_ = tr.nc.Flush()
+	raw, _ := lib.MarshalSessionToolRequest(lib.SessionToolRequest{TaskID: taskID, Tool: "ping_tool"})
+	_ = tr.nc.PublishRequest(lib.SessionToolAskSubject(pod), foreign, raw)
+	_ = tr.nc.Flush()
+	if m, err := sub.NextMsg(200 * time.Millisecond); err == nil {
+		t.Fatalf("published to foreign reply: %s", m.Data)
+	}
+
+	// Wake and profile tasks carry no projection and are rejected.
+	wakeTS := humanSessionTurn()
+	wakeTS.Role = taskRoleWake
+	wakeID, wakeParts := tr.submit(t, tr.liveSession(t, "discord:g1/t-tool-wake", "chat-tool-wake"), wakeTS)
+	if _, found, _ := lib.SessionToolsOf(wakeParts); found {
+		t.Fatal("wake carried sessionTools")
+	}
+	if resp := tr.call(t, "chat-tool-wake", "r5", lib.SessionToolRequest{TaskID: wakeID, Tool: "ping_tool"}); resp.Error != sessionToolErrUnauthorized {
+		t.Fatalf("wake RPC = %+v", resp)
+	}
+
+	profTS := humanSessionTurn()
+	profTS.Addressee = "investigator"
+	profTS.Route = &profileRoute{Profile: "investigator", Tier: capability.TierRead, Scope: "ns/default", Kind: lib.SubmitKindTop}
+	profID, profParts := tr.submit(t, tr.liveSession(t, "discord:g1/t-tool-prof", "chat-tool-prof"), profTS)
+	if _, found, _ := lib.SessionToolsOf(profParts); found {
+		t.Fatal("profile carried sessionTools")
+	}
+	if resp := tr.call(t, "chat-tool-prof", "r6", lib.SessionToolRequest{TaskID: profID, Tool: "ping_tool"}); resp.Error != sessionToolErrUnauthorized {
+		t.Fatalf("profile RPC = %+v", resp)
+	}
+
+	// Detached, canceled, fan-out parent (Children > 0), and ended tasks are rejected.
+	for name, mutate := range map[string]func(*SessionRecord){
+		"detached": func(r *SessionRecord) { r.ActiveTask.Detached = true },
+		"canceled": func(r *SessionRecord) { r.Tasks[0].Canceled = true },
+		"fanout":   func(r *SessionRecord) { r.Tasks[0].Children = []string{"task-child-1"} },
+		"ended":    func(r *SessionRecord) { r.MarkTerminalObserved(taskID); r.ActiveTask = nil },
+	} {
+		stored, _ := tr.g.reg.Get(context.Background(), key)
+		baseTasks, baseActive := append([]TaskRef(nil), stored.Tasks...), *stored.ActiveTask
+		mutate(stored)
+		_ = tr.g.reg.Put(context.Background(), stored)
+		if resp := tr.call(t, pod, "r-"+name, lib.SessionToolRequest{TaskID: taskID, Tool: "ping_tool"}); resp.Error != sessionToolErrUnauthorized {
+			t.Fatalf("%s RPC = %+v", name, resp)
+		}
+		stored.Tasks, stored.ActiveTask = baseTasks, &baseActive
+		_ = tr.g.reg.Put(context.Background(), stored)
+	}
+	if called.Load() != 0 {
+		t.Fatalf("rejected calls ran handler %d times", called.Load())
+	}
+
+	// Cold-start race: PodName == "" waits on lockSession until PodName lands.
+	coldPod, coldKey := "chat-tool-cold", "discord:g1/t-tool-cold"
+	coldRec := &SessionRecord{Key: coldKey, ContextID: "ctx-cold", Kind: sessionKindGroup, Profile: sessionProfile, SessionRouted: true, BusSession: coldPod, Addressee: coldPod}
+	coldID, _ := tr.submit(t, coldRec, humanSessionTurn())
+	h := tr.g.lockSession(coldKey)
+	h.Lock()
+	done := make(chan lib.SessionToolResponse, 1)
+	go func() { done <- tr.call(t, coldPod, "r8", lib.SessionToolRequest{TaskID: coldID, Tool: "ping_tool"}) }()
+	time.Sleep(50 * time.Millisecond)
+	coldStored, _ := tr.g.reg.Get(context.Background(), coldKey)
+	coldStored.PodName = coldPod
+	_ = tr.g.reg.Put(context.Background(), coldStored)
+	h.Unlock()
+	if resp := <-done; resp.Error != "" || resp.Result != "pong" {
+		t.Fatalf("cold-start RPC = %+v", resp)
+	}
+}
+
+func TestSessionTools_ConcurrencyCapCancelAndClamping(t *testing.T) {
+	t.Parallel()
+	entered := make(chan struct{}, sessionToolMaxInFlight+2)
+	release := make(chan struct{})
+	prov := sessionToolProviderFunc(func(*SessionRecord, TaskRef) []sessionTool {
+		return []sessionTool{
+			{
+				Decl: lib.SessionToolDecl{Name: "block_tool", Description: "Blocks"},
+				Call: func(ctx context.Context, _ json.RawMessage) (string, error) {
+					entered <- struct{}{}
+					select {
+					case <-release:
+						return "done", nil
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				},
+			},
+			{
+				Decl: lib.SessionToolDecl{Name: "fast_tool", Description: "Fast"},
+				Call: func(context.Context, json.RawMessage) (string, error) { return "fast", nil },
+			},
+			{
+				Decl: lib.SessionToolDecl{Name: "long_err", Description: "Long err"},
+				Call: func(context.Context, json.RawMessage) (string, error) {
+					return "", errors.New(strings.Repeat("é", lib.SessionToolErrorMaxBytes))
+				},
+			},
+			{
+				Decl: lib.SessionToolDecl{Name: "empty_err", Description: "Empty err"},
+				Call: func(context.Context, json.RawMessage) (string, error) { return "", errors.New("") },
+			},
+			{
+				Decl: lib.SessionToolDecl{Name: "huge_result", Description: "Huge"},
+				Call: func(context.Context, json.RawMessage) (string, error) {
+					return strings.Repeat("a", lib.SessionToolResponseMaxBytes+1), nil
+				},
+			},
+		}
+	})
+	tr := startSessionToolRig(t, prov)
+	pod := "chat-cap-1"
+	taskID, _ := tr.submit(t, tr.liveSession(t, "discord:g1/t-cap", pod), humanSessionTurn())
+
+	var wg sync.WaitGroup
+	errs := make(chan string, sessionToolMaxInFlight)
+	for i := 0; i < sessionToolMaxInFlight; i++ {
+		id := fmt.Sprintf("b-%d", i)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if resp := tr.call(t, pod, id, lib.SessionToolRequest{TaskID: taskID, Tool: "block_tool"}); resp.Error != "" || resp.Result != "done" {
+				errs <- fmt.Sprintf("%s: %+v", id, resp)
+			}
+		}()
+	}
+	for i := 0; i < sessionToolMaxInFlight; i++ {
+		<-entered
+	}
+	if resp := tr.call(t, pod, "over", lib.SessionToolRequest{TaskID: taskID, Tool: "fast_tool"}); resp.Error != sessionToolErrBusy {
+		t.Fatalf("17th ask = %+v", resp)
+	}
+	close(release)
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Error(e)
+	}
+
+	// Error/result clamping and HA ctx cancel silence.
+	if resp := tr.call(t, pod, "e1", lib.SessionToolRequest{TaskID: taskID, Tool: "long_err"}); len(resp.Error) == 0 || len(resp.Error) > lib.SessionToolErrorMaxBytes || !utf8.ValidString(resp.Error) || !strings.HasSuffix(resp.Error, sessionToolTruncatedSuffix) {
+		t.Fatalf("clamped err invalid: len=%d valid=%v", len(resp.Error), utf8.ValidString(resp.Error))
+	}
+	if resp := tr.call(t, pod, "e2", lib.SessionToolRequest{TaskID: taskID, Tool: "empty_err"}); resp.Error != sessionToolErrFailed {
+		t.Fatalf("empty err = %+v", resp)
+	}
+	if resp := tr.call(t, pod, "e3", lib.SessionToolRequest{TaskID: taskID, Tool: "huge_result"}); resp.Error != sessionToolErrResponseTooLarge {
+		t.Fatalf("huge result = %+v", resp)
+	}
+
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	reply := lib.SessionToolReplySubject(pod, "canceled")
+	sub, _ := tr.nc.SubscribeSync(reply)
+	defer func() { _ = sub.Unsubscribe() }()
+	_ = tr.nc.Flush()
+	raw, _ := lib.MarshalSessionToolRequest(lib.SessionToolRequest{TaskID: "task-unknown", Tool: "fast_tool"})
+	tr.g.dispatchSessionToolAsk(cctx, pod, &nats.Msg{Subject: lib.SessionToolAskSubject(pod), Reply: reply, Data: raw, Sub: sub})
+	tr.g.dispatchSessionToolAsk(cctx, pod, &nats.Msg{Subject: lib.SessionToolAskSubject(pod), Reply: reply, Data: []byte(`{bad`), Sub: sub})
+	if m, err := sub.NextMsg(150 * time.Millisecond); err == nil {
+		t.Fatalf("canceled parent ctx published stale reply: %s", m.Data)
+	}
+
+	// Zero-provider gateway stays inert.
+	inert := startSessionToolRig(t)
+	_, parts := inert.submit(t, inert.liveSession(t, "discord:g1/t-inert", "chat-inert"), humanSessionTurn())
+	if _, found, err := lib.SessionToolsOf(parts); err != nil || found {
+		t.Fatalf("zero-provider gateway attached part: found=%v err=%v", found, err)
+	}
+	if !isSessionToolAskRefusal(fmt.Errorf("%w for Subscription to %q", nats.ErrPermissionViolation, lib.SessionToolAskWildcard)) {
+		t.Fatal("isSessionToolAskRefusal did not match NATS permission violation")
+	}
+}
