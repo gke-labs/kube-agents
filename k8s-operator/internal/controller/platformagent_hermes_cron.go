@@ -306,7 +306,7 @@ func hermesCronLiveRowProblems(rows []builtinSchedule) []string {
 			// name spec.schedules.overrides suspends both by: a row named for
 			// no shipped job would replace nothing and take no suspension
 			// meant for the job (#10784).
-			problems = append(problems, row.Name+": it sets ReplacesHermes, but the Platform Agent's roster ships no Hermes cron job of that name")
+			problems = append(problems, row.Name+": it sets ReplacesHermes, but no Hermes cron roster the image ships has a job of that name")
 			continue
 		}
 		if row.Canary || !slices.Contains(hermesCronShippedRoster, row.Name) {

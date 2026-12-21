@@ -61,7 +61,7 @@ func TestAReplacingRowIsNamedForAShippedJob(t *testing.T) {
 		}
 	}
 	bad := builtinTestRow("compliance-audit-v2", func(r *builtinSchedule) { r.ReplacesHermes = true })
-	if got := strings.Join(hermesCronLiveRowProblems([]builtinSchedule{bad}), "; "); !strings.Contains(got, "ships no Hermes cron job of that name") {
+	if got := strings.Join(hermesCronLiveRowProblems([]builtinSchedule{bad}), "; "); !strings.Contains(got, "has a job of that name") {
 		t.Fatalf("a replacing row named for no shipped job: problems %q", got)
 	}
 	for _, row := range builtinSchedules(&agentv1alpha1.PlatformAgent{}) {
