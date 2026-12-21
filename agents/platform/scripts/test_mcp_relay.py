@@ -1417,6 +1417,7 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
             # of the design), and not the context of the Google hosts.
             self.assertIs(connection._context, relay._external_tls_context)
             self.assertIsNot(connection._context, relay._tls_context)
+            self.assertEqual(connection._context.minimum_version, ssl.TLSVersion.TLSv1_2)
         # An entry of the Google credential mode gets no external connection.
         with self.assertRaises(mcp_external_transport.NotExternalEntry):
             relay.external_connection(mcp_policy.server("gke"))
