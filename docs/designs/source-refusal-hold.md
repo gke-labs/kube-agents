@@ -305,7 +305,7 @@ side (§5.5).
 SourceRefusals(ttl_seconds, clock=time.monotonic, wall_clock=time.time, max_entries)
   _workloads: dict[(repository_key, cluster, group, kind, namespace, name)]
                   -> _Held(source_key, source_name, expires_at)
-  _branches:  dict[(repository_key, branch)] -> _HeldBranch(workload_key, expires_at)
+  _branches:  dict[(repository_key, branch)] -> _HeldBranch(workload_key)
   _lock:      threading.Lock
 
   hold(repository_key, workload, source_key, source_name) -> held_until
@@ -334,7 +334,9 @@ names none the install manages) removes it.
 
 The branch table is keyed by repository key and branch name. An entry is written in one case only:
 a `publish` of that branch to that repository was refused for its content (§6.1). It is read in one
-place only: `proposal-create` (§6.2). An entry expires with the workload entry it points at.
+place only: `proposal-create` (§6.2). An entry has no expiry of its own: it is live exactly while
+the workload entry it points at is live, so it ends when that entry expires and when a later check
+that is not refused removes that entry.
 
 ### 5.3 Expiry
 
@@ -486,7 +488,8 @@ repository. This refusal holds until <heldUntil>.
 
 The branch table is not read at `publish`. A second publish of the same branch to the same
 repository goes through the content match of §6.1 like any other publish: it is refused when its
-content still matches and admitted when it does not. A branch entry stays until it expires, so a
+content still matches and admitted when it does not. A branch entry stays while its workload entry
+is live (§5.2), so a
 `proposal-create` from that branch is refused even after a later publish of other content to it
 was admitted; the caller's way forward is another branch name.
 
