@@ -64,6 +64,8 @@ jobs:
               - "a2a/authcallout/testdata/**"
               - "images.json"
               - "agents/platform/skills/fleet-audit/scripts/collect.py"
+              # platformagent_builtin_schedules_test.go holds the child's seal command to this allowlist.
+              - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
               # platformagent_image_cron_test.go holds the operator's list of roster
               # job ids to this file.
               - "agents/platform/cron/jobs.json"
