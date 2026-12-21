@@ -474,6 +474,11 @@ type usageScrapedPod struct {
 	// pod but that broker's. Not folded either: the poll projects it into the
 	// ForgeConnected condition as it stands (usageForgesForPoll).
 	Forges *usageForgeReading
+	// Pace is the stateful broker's pace reading, nil for any other pod and
+	// for a broker that predates the series. Not folded either: a poll that
+	// reads none leaves the two pace conditions as they stand
+	// (usageForgePaceForPoll).
+	Pace *usageForgePaceReading
 	// SlackConnected is the A2A gateway's kubeagents_a2a_gateway_slack_connected
 	// gauge reading; nil when the body did not export the series.
 	SlackConnected *bool

@@ -36,6 +36,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "persona" / "skills" / "project-review" / "scripts" / "planner_state.py"
 PLAN_ROWS = HERE.parents[2] / "tests" / "data" / "plan_records.json"
+RECORD_SET_ROWS = HERE.parents[2] / "tests" / "data" / "project_record_set.json"
 
 _spec = importlib.util.spec_from_file_location("planner_state_plans", SCRIPT)
 ps = importlib.util.module_from_spec(_spec)
@@ -70,6 +71,12 @@ def plan_text(phases=None, status="active", plan_id="PLN-2026-014", intent="Stop
 def lesson_text(ref="acme/gitops#301", status="active", lesson_id="LES-2026-020", text="checkout-api crash-looped again."):
     return (f"---\ntype: lesson\nid: {lesson_id}\ntitle: t\nstatus: {status}\ndate: '2026-12-10'\n"
             f"scope:\n  resources:\n  - Deployment/shop/checkout-api\nsources:\n- type: issue\n  ref: {ref}\n---\n\n{text}\n")
+
+
+def active_lesson(lesson_id="LES-2026-020", status="active", extra=""):
+    """A lesson the curator indexes as a project record: typed source, scope, and evidence when active."""
+    return lesson_text(status=status, lesson_id=lesson_id).replace(
+        "\nsources:\n", f"\nevidence:\n  pull_request: acme/gitops#350\n{extra}sources:\n", 1)
 
 
 class Repo:
@@ -245,11 +252,12 @@ class TheOpenPhaseAndItsGate(PlanCase):
         self.repo.commit({PLAN_PATH: plan_text(phases)}, NOW - timedelta(days=7))
         self.assertEqual(self.one(forge=FakeForge({(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310): "merged"}))["gate"], "met")
 
-    def test_record_active_and_quiet_for_are_unknown_and_read_nothing(self):
+    def test_record_active_and_quiet_for_are_unknown_and_read_no_records_or_history(self):
+        # record-active waits for a curator-side listing (#10456): even an active lesson in the repository is not read.
         phases = [("staging", True, ["  - kind: pr-merged\n    ref: acme/gitops#310\n",
                                       "  - kind: record-active\n    ref: LES-2026-020\n",
                                       "  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n"])]
-        self.repo.commit({PLAN_PATH: plan_text(phases), "knowledge/lesson/LES-2026-020.md": lesson_text()}, NOW - timedelta(days=30))
+        self.repo.commit({PLAN_PATH: plan_text(phases), "knowledge/lesson/LES-2026-020.md": active_lesson()}, NOW - timedelta(days=30))
         reads = []
 
         class Spy(ps.Git):
@@ -261,7 +269,8 @@ class TheOpenPhaseAndItsGate(PlanCase):
         result = ps.plan_results(self.repo.root, MANAGED, forge, git_for=Spy)["PLN-2026-014"]
         self.assertEqual((result["gate"], result["met"], result["unknown"]), ("unknown", 1, ["LES-2026-020", "acme/gitops#301"]))
         self.assertEqual(forge.calls, [(ps.GATE_PR_MERGED, "github.com/acme/gitops", 310)])
-        self.assertFalse([a for a in reads if a[0] == "log" or any("lesson" in str(x) for x in a)], reads)
+        self.assertFalse([a for a in reads if a[0] == "log"], reads)
+        self.assertFalse([a for a in reads if any("lesson" in str(x) for x in a)], reads)
 
     def test_not_met_outranks_unknown(self):
         phases = [("staging", True, ["  - kind: pr-merged\n    ref: acme/gitops#310\n",
@@ -752,6 +761,7 @@ class TheValidatorAgrees(unittest.TestCase):
         tags = [re.fullmatch(r'[A-Z]\w* +[^`]+`json:"([a-z_]+)(?:,omitempty)?" yaml:"\1(?:,omitempty)?"`', field) for field in fields]
         self.assertTrue(all(tags), [field for field, tag in zip(fields, tags) if not tag])
         self.assertEqual(ps.RECORD_META_KEYS, tuple(tag.group(1) for tag in tags))
+        self.assertEqual(ps._FM_KNOWN, set(ps.RECORD_META_KEYS))
 
 
 def given(plans=None, **over):
@@ -835,9 +845,9 @@ class TheSaveRules(unittest.TestCase):
         report = ps.plans_report({}, {**MET, **other}, complete=False)
         self.assertEqual((report["changed"], report["lines"]), ([], []))
         # It saw one, now not met: that one is reported and saved as read; the unseen one is kept, never a line.
-        report = ps.plans_report(found(gate="not met", met=1), {**MET, **other}, complete=False)
+        report = ps.plans_report(found(gate="not-met", met=1), {**MET, **other}, complete=False)
         self.assertEqual(report["changed"], ["PLN-2026-014"])
-        self.assertEqual(report["plans"], {"PLN-2026-014": {"phase": 1, "gate": "not met"}, **other})
+        self.assertEqual(report["plans"], {"PLN-2026-014": {"phase": 1, "gate": "not-met"}, **other})
         self.assertEqual(len(report["lines"]), 1)
         self.assertNotIn("PLN-2026-015", report["lines"][0])
         # A complete read drops a plan it didn't see.
@@ -894,6 +904,16 @@ class AnIntentRootGitCantTakeIsLeftOut(unittest.TestCase):
                 files, left_out = ps.plan_files(ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60))
                 self.assertEqual(files, [PLAN_PATH])
                 self.assertGreaterEqual(left_out, 1)
+
+    def test_a_path_no_argv_can_carry_reads_as_unreadable(self):
+        # Git.read's own guard, held directly as well as through intent.yaml above.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp))
+            repo.commit({PLAN_PATH: plan_text()}, NOW)
+            git = ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60)
+            for bad in ("a\0b", "x\ud800"):
+                with self.subTest(path=bad):
+                    self.assertIsNone(git.read(bad))
 
 
 class TheGitReadsAreNotRepeated(unittest.TestCase):
@@ -1091,6 +1111,105 @@ class AnUnreadPlanIsNotReportedAgain(PlanCase):
         err = io.StringIO()
         with mock.patch.object(ps, "GIT_CALLS_MAX", 1), redirect_stderr(err):
             self.assertEqual(ps.plan_read(self.repo.root, MANAGED, FakeForge(MERGED_310)), ({}, False))
+
+
+class TheRecordSetMatchesTheCuratorsIndex(unittest.TestCase):
+    """tests/data/project_record_set.json: Go's TestProjectRecordsMatchTheSharedRows runs the same rows
+    through the snapshot unpack and projectRecords."""
+
+    def test_each_row_indexes_the_same_ids_and_statuses(self):
+        cases = json.loads(RECORD_SET_ROWS.read_text(encoding="utf-8"))["cases"]
+        self.assertGreaterEqual(len(cases), 20)
+        for case in cases:
+            with self.subTest(case["name"]), tempfile.TemporaryDirectory() as tmp:
+                repo = Repo(Path(tmp) / "repo")
+                files = dict(case["files"])
+                if case.get("intent") is not None:
+                    files[".kube-agents/intent.yaml"] = case["intent"]
+                for rel, target in case.get("links", {}).items():
+                    path = repo.root / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(target, path)
+                repo.commit(files, NOW - timedelta(days=1))
+                got = ps.record_set(ps.Git(repo.root))
+                if case.get("unknown"):
+                    self.assertTrue(got.unknown)
+                    continue
+                self.assertFalse(got.unknown)
+                uncertain = set(case.get("uncertain", []))
+                self.assertEqual(got.uncertain, uncertain)
+                self.assertEqual({k: v for k, v in got.statuses.items() if k not in uncertain},
+                                 {k: v for k, v in case["indexed"].items() if k not in uncertain})
+
+    def test_frontmatter_that_isnt_utf8_is_never_met(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp) / "repo")
+            path = repo.root / "knowledge" / "decision" / "DEC-2026-001.md"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(active_lesson(lesson_id="DEC-2026-001").replace("type: lesson", "type: decision")
+                             .replace("title: t", "title: t\xff").encode("latin-1"))
+            repo.git("add", "-A")
+            repo.git("commit", "-q", "-m", "x", when=NOW)
+            self.assertEqual(ps.record_set(ps.Git(repo.root)).active("DEC-2026-001"), ps.GATE_UNKNOWN)
+
+    def test_a_tree_that_may_not_fit_one_snapshot_is_unknown(self):
+        # Past the broker's ceiling or the curator's read bound the curator narrows the snapshot or fails, so
+        # nothing is told. The bound that binds first is the answer: the tar as base64 text, in JSON.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp) / "repo")
+            repo.commit({"knowledge/lesson/LES-2026-020.md": active_lesson(), "images/a.png": "x" * 3000}, NOW)
+            git = ps.Git(repo.root)
+            tar, _ = ps.snapshot_measure(git._run("ls-tree", "-r", "-t", "-z", "--format=%(objectmode) %(objectsize) %(path)", git.rev))
+            body = -(-tar // 3) * 4 + ps._SNAPSHOT_JSON_BYTES  # the answer: base64 text in JSON
+            for limit, want in ((body, ps.GATE_MET), (body - 1, ps.GATE_UNKNOWN)):
+                with self.subTest(limit=limit), mock.patch.object(ps, "SNAPSHOT_BYTES_MAX", limit):
+                    self.assertEqual(ps.record_set(ps.Git(repo.root)).active("LES-2026-020"), want)
+
+    def test_the_snapshot_measure_is_the_brokers(self):
+        sys.path.insert(0, str(HERE.parents[1] / "platform" / "scripts"))
+        write_bytecode, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        try:
+            import vcs_broker  # noqa: PLC0415
+        finally:
+            sys.path.pop(0)
+            sys.dont_write_bytecode = write_bytecode
+        long = "d/" + "n" * 140
+        listing = "\0".join([
+            "040000 - knowledge", "040000 - " + long, "040000 - " + "e" * 100, "040000 - " + "f" * 99, "100644 3000 knowledge/a.md", "100755 0 run.sh",
+            f"100644 511 {long}/x.md", "120000 150 knowledge/link", "120000 9 short-link", "160000 - vendor/sub",
+            "100644 513 \u00fcnicode-" + "\u00e9" * 60 + ".md"])
+        # The tar pads to a 10240-byte record, which can hide a difference: a filler file swept across a
+        # whole record makes any difference of a block cross a record boundary somewhere.
+        for filler in range(0, 10240 + 1, 128):
+            with self.subTest(filler=filler):
+                both = f"{listing}\x00100644 {filler} filler\x00"
+                self.assertEqual(ps.snapshot_measure(both), (vcs_broker._tar_bytes(both), vcs_broker._unpacked_bytes(both)))
+
+    def test_records_the_proposal_template_writes_are_plain_and_read_as_written(self):
+        # unknown has to stay the exception: a record record-proposal renders, once merged active, is in the
+        # plain form, whatever its title holds.
+        titles = ["checkout-api: start-up probe before liveness", "Don't scale prod below 3 replicas!", "Use ! sparingly",
+                  "ratio << 1", 'Use `kubectl rollout` - not "edit"', "50% of nodes # drained", "Ünïcode tïtle ✓",
+                  "a: b: c", "- leading dash", "[bracketed] {braced}", "Retire LES-2026-001's advice"]
+        scopes = [{"resources": ["Deployment/shop/checkout-api"]}, {"paths": ["apps/checkout/**"]}, {"checks": ["probe-order"]}]
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp) / "repo")
+            files, ids = {}, []
+            for n, title in enumerate(titles):
+                for kind, prefix in (("lesson", "LES"), ("decision", "DEC")):
+                    record_id = f"{prefix}-2026-{100 + 2 * n + (kind == 'decision'):03d}"
+                    out = ps.proposal(kind=kind, record_id=record_id, title=title, sources=[{"type": "pr", "ref": "acme/infra#56"}],
+                                      managed=["acme/infra"], project_repo="acme/records", branch="main", body="Body.\n",
+                                      today="2026-12-07", scope=scopes[n % 3])
+                    text = out["file"].replace("status: proposed", "status: active")
+                    if kind == "lesson":
+                        text = text.replace("\nsources:\n", "\nevidence:\n  pull_request: acme/infra#56\nsources:\n", 1)
+                    files[out["path"]] = text
+                    ids.append(record_id)
+            repo.commit(files, NOW)
+            got = ps.record_set(ps.Git(repo.root))
+            self.assertEqual((got.unknown, got.uncertain), (False, set()))
+            self.assertEqual({record_id: got.active(record_id) for record_id in ids}, dict.fromkeys(ids, ps.GATE_MET))
 
 
 if __name__ == "__main__":
