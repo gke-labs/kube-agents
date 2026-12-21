@@ -534,8 +534,10 @@ class ProfileRecord(unittest.TestCase):
         meta, _ = _collect()
         want = {k: v for k, v in json.loads(json.dumps(meta)).items() if k in cic.RECORD_INVENTORY_KEYS}
         rank = {sev: i for i, sev in enumerate(cic.SEVERITY_ORDER)}
+        grade = {sev: i for i, sev in enumerate((cic.DOCUMENT_CRITICAL, cic.DOCUMENT_MAJOR, cic.DOCUMENT_MINOR))}
         want["findings"] = sorted(
-            ({k: v for k, v in f.items() if k != "recommendation"} for f in want["findings"]), key=lambda f: rank[f["severity"]]
+            ({k: v for k, v in f.items() if k != "recommendation"} for f in want["findings"]),
+            key=lambda f: (grade[cic.candidate_severity(f)], rank[f["severity"]]),
         )
         coverage = inventory.pop("coverage")
         self.assertEqual(inventory, want)
@@ -598,6 +600,19 @@ class ProfileRecord(unittest.TestCase):
         self.assertEqual([f["workload"] for f in kept[:3]], ["high-0", "high-1", "high-2"])
         [gap] = [g for g in inventory["gaps"] if g.startswith("findings: ")]
         self.assertEqual(int(gap.split()[1]), len(low) + len(high) - len(kept))
+
+    def test_a_cut_record_keeps_a_critical_finding_ahead_of_major_ones(self):
+        meta, _ = _collect()
+        base = dict(meta["findings"][0])
+        major = [dict(base, check="added-capabilities", severity=cic.SEVERITY_HIGH, workload=f"cap-{i:05d}") for i in range(1500)]
+        critical = [dict(base, check=cic.CHECK_STATIC_SA_KEY, severity=cic.SEVERITY_HIGH, workload=f"key-{i}") for i in range(3)]
+        meta["workloads"] = []
+        meta["findings"] = major + critical  # static-key findings come after the workload findings
+        inventory, reason = cic.parse_record(cic.seal_record(cic.inventory_record(meta))[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+        kept = inventory["findings"]
+        self.assertLess(len(kept), len(major) + len(critical))
+        self.assertEqual([f["workload"] for f in kept[:3]], ["key-0", "key-1", "key-2"])
 
     def test_a_record_too_long_to_cut_prints_nothing_and_says_why(self):
         huge = dict(DESCRIBE, nodePools=[dict(DESCRIBE["nodePools"][0], name=f"pool-{i:05d}") for i in range(3000)])

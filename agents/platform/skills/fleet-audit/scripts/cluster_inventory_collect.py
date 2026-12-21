@@ -782,9 +782,17 @@ def inventory_record(metadata: dict, coverage: dict | None = None) -> dict:
     ]
     # The identity is the delegated one, as the argument guard took it.
     inventory.update(project=project, location=location, cluster=cluster)
+    # Cut least severe first on the findings document's scale (candidate_severity),
+    # so a critical static-key finding outranks a major one the collector also
+    # calls high; the collector's own severity breaks ties within a grade.
+    document_rank = {severity: i for i, severity in enumerate((DOCUMENT_CRITICAL, DOCUMENT_MAJOR, DOCUMENT_MINOR))}
     rank = {severity: i for i, severity in enumerate(SEVERITY_ORDER)}
     inventory["findings"] = sorted(
-        inventory["findings"], key=lambda f: rank.get(f.get("severity") if isinstance(f, dict) else None, len(rank))
+        inventory["findings"],
+        key=lambda f: (
+            (document_rank[candidate_severity(f)], rank.get(f.get("severity"), len(rank)))
+            if isinstance(f, dict) else (len(document_rank), len(rank))
+        ),
     )
     coverage = _publishable(coverage if coverage is not None else check_coverage({}))
     # The coverage repeats a read's command line per check it decided, so it
