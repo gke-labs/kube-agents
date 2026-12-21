@@ -11635,7 +11635,7 @@ for path in sorted(glob.glob(os.path.join({REPORT_STORE_ROOT!r}, {audit!r}, "*",
             }}
         if {fragments!r}:
             entry[{_LISTED_FINDINGS_KEY!r}] = [
-                {{"id": str(f.get("id", "")), "title": str(f.get("title", "")), "severity": f.get("severity"), "recommendation": f.get("recommendation"), "remediation": f.get("remediation")}}
+                {{"id": str(f.get("id", "")), "title": str(f.get("title", "")), "severity": f.get("severity"), "impact": str(f.get("impact", "")), "recommendation": f.get("recommendation"), "remediation": f.get("remediation")}}
                 for f in findings
                 if isinstance(f, dict) and all(part in str(f.get("id", "")) for part in {fragments!r})
             ]
@@ -11791,7 +11791,11 @@ class StoredFindingCheck(BaseModel):
     must each occur in its ``title``: the witness that ``finish`` kept a
     planted run's wording for this finding. ``title_lacks`` must each be
     absent from it: the title holds nothing of a planted run's wording (the
-    impact, which ``finish`` keeps with the title, is not read). ``severity`` is
+    impact, which ``finish`` keeps with the title, is not read by it).
+    ``impact_contains`` must each occur in its ``impact``: only for a check
+    whose impact the collector writes and marks ``impact_authoritative``, which
+    ``finish`` adopts verbatim, so the phrase is the collector's output; on a
+    model-written impact it would grade prose. ``severity`` is
     the finding's ``severity`` as stored, the grade the collector computed and
     the run published, read as data rather than from a ledger body that may
     list or cut a finding by its grade. ``planted_mark`` is
@@ -11811,6 +11815,7 @@ class StoredFindingCheck(BaseModel):
     required_text: list[str] = Field(default_factory=list)
     title_contains: list[str] = Field(default_factory=list)
     title_lacks: list[str] = Field(default_factory=list)
+    impact_contains: list[str] = Field(default_factory=list)
     severity: FindingSeverity | None = None
     planted_mark: str | None = None
 
@@ -11820,6 +11825,8 @@ class StoredFindingCheck(BaseModel):
         # with a recommendation and assert nothing.
         if any(not word for word in self.required_text):
             raise ValueError("required_text has an empty entry, which every text holds")
+        if any(not word.strip() for word in self.impact_contains):
+            raise ValueError("impact_contains has an empty or blank entry, which every impact may hold")
         return self
 
     @model_validator(mode="after")
@@ -11880,6 +11887,10 @@ class StoredFindingCheck(BaseModel):
         kept = [word for word in self.title_lacks if word in title]
         if kept:
             found.append(f"its title holds {mark_repr(kept)}")
+        impact = str(finding.get("impact") or "")
+        unsaid = [word for word in self.impact_contains if word not in impact]
+        if unsaid:
+            found.append(f"its impact does not hold {mark_repr(unsaid)}")
         if self.severity is not None and finding.get("severity") != self.severity:
             found.append(f"its severity is {finding.get('severity')!r}, not {mark_repr(self.severity)}")
         return found

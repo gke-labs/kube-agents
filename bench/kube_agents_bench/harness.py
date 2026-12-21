@@ -26,7 +26,10 @@ is followed by status turns on the same conversation until every card settles
 Registration is the ``devops_bench.agents`` entry point in ``pyproject.toml``,
 so importing this module has no side effects.
 
-Environment:
+Environment (the list down to ``PLATFORM_AGENT_TOKEN`` is written for the
+``api`` transport, which a run takes only when ``AGENT_TRANSPORT=api`` names
+it; the default transport is ``inject``, whose entry below says which of these
+it reads):
     AGENT_LOCAL_PORT: Local side of the port-forward (default ``8642``). The
         remote side is always the Service's 8642 and is not configurable. A
         listener already on the port that this process did not spawn is
@@ -112,15 +115,31 @@ Environment:
         #9236). Recorded, never scored.
     PLATFORM_AGENT_TOKEN: Bearer token for the endpoint.
 
-    AGENT_TRANSPORT: ``api`` (default; everything above), ``slack`` (advisory, for
+    AGENT_CONSOLE_URL: (``AGENT_TRANSPORT=console``) ``http://localhost:<port>``
+        for a console already forwarded; unset, the harness forwards
+        ``AGENT_CONSOLE_SERVICE`` (default ``svc/kube-agents-web-console``) to
+        ``AGENT_CONSOLE_PORT`` (default 18080), refusing a listener there that
+        this process did not spawn.
+    AGENT_CONSOLE_TIMEOUT: (console) The whole turn's budget, checked on every
+        line of the stream (default 600 s); a turn past it is infrastructure.
+    AGENT_CONSOLE_REPORT_WAIT: (console) How long after the turn's reply to
+        keep reading the agent's later messages on the session (default 120 s).
+    AGENT_TRANSPORT: ``inject`` (the default, below), ``api`` (everything above;
+        an explicit, legacy choice, kept for the card-wake replay, the scale
+        and sized-fleet tooling and the gitops pilot until they move to
+        inject (#10235), and removed with the API door (#9209)), ``slack`` (advisory, for
         the Slack lane: a test user's post in a CI channel, read back from the
         thread, :mod:`kube_agents_bench.slack_transport`; its whole-turn budget is
         ``AGENT_SLACK_TIMEOUT``, 600 s unset; a prompt opening with
         ``[bench:reply-under-home-post: <marker>]`` replies under a post the agent
         made on its own instead, its wait for the post,
         ``BENCH_SLACK_HOME_POST_WAIT``, coming before that budget, and only this
-        transport takes it) or ``inject``, which
-        hands the prompt to the agent through the A2A gateway's inject backend
+        transport takes it), ``console`` (one turn on the web console's own
+        HTTP door through a port-forward, the way a console user sends one, on
+        an install with ``webConsole.gatewayTurns`` on, graded on the
+        console-origin reply, :mod:`kube_agents_bench.console_transport`, #10581;
+        its variables are above) or ``inject``, the transport every CI lane
+        grades through, which hands the prompt to the agent through the A2A gateway's inject backend
         instead -- ``POST /inject`` with the prompt, then the conversation's
         transcript folded until the task's terminal, the way the gateway
         drives a customer conversation under ``spec.mode: next``
@@ -142,7 +161,12 @@ Environment:
         tunnel forwards to that pod rather than the Service, and finds the
         holder again on every respawn, so a standby's 503 is retried against
         the replica serving the door.
-    AGENT_INJECT_TOKEN: The door's bearer token, required. The operator
+    AGENT_INJECT_TOKEN: The door's bearer token, required. With
+        ``AGENT_TRANSPORT`` unset and this unset too, a run that would take
+        the default transport is refused as infrastructure before it contacts
+        the install, with a message naming both variables
+        (:func:`_default_transport_refusal`); a card-wake replay, a card-wait
+        ask and a door ask, which never use this token, are not. The operator
         renders it into the ``<agent>-a2a-inject`` Secret under its eval
         flag, and this is read the way the presubmit reads the agent's own
         key out of ``platform-agent-secrets``::
@@ -196,7 +220,8 @@ Environment:
     to the eval record, which stores the three beside the task id. Each
     status turn of the delegation wait carries its own id,
     ``<run>/<case>/<rep>/status-<n>``, so the dedupe does not fold it into
-    the opening task.
+    the opening task. So does the confirm a profile directive's
+    ``then=confirm-offer`` sends, ``<run>/<case>/<rep>/confirm-offer``.
 """
 
 from __future__ import annotations
@@ -231,9 +256,10 @@ from typing import Any
 from devops_bench.agents import AgentConfig, AgentHarness, AgentResult
 from devops_bench.agents.result import empty_tokens
 
+from kube_agents_bench import console_transport as console
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
+from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, multi_conversation, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, transcript, worker_memory, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -279,19 +305,36 @@ INFRA_FAILURE_MARKER = "KUBE_AGENTS_INFRA_FAILURE"
 # trend lives.
 SKIP_REPORT_ONLY_JUDGES_ENV = "KUBE_AGENTS_SKIP_REPORT_ONLY_JUDGES"
 
-# The doors ``AGENT_TRANSPORT`` selects between. ``api`` is the agent's own
-# HTTP endpoint, which is identical under both modes and therefore says nothing
-# about the next stack; ``inject`` goes through the A2A gateway, which is the
-# stack the mode renders.
+# The doors ``AGENT_TRANSPORT`` selects between. ``inject`` goes through the
+# A2A gateway, the path every CI lane and every user takes, and is the default
+# (:func:`_agent_transport`). ``api`` is the agent's own HTTP endpoint, which
+# is identical under both modes and therefore says nothing about the next
+# stack: an explicit, legacy choice, kept for the card-wake replay, the scale
+# and sized-fleet tooling and the gitops pilot until they move to inject
+# (#10235), and removed with the API door (#9209).
 TRANSPORT_API = "api"
 TRANSPORT_INJECT = "inject"
 # ``slack`` goes the way a person does: a test user's post in a CI channel, the
 # reply read back from the thread (slack_transport.py). Advisory, for the Slack
 # lane only (hack/slack-lane/run.sh).
 TRANSPORT_SLACK = "slack"
-_TRANSPORTS = frozenset({TRANSPORT_API, TRANSPORT_INJECT, TRANSPORT_SLACK})
+# ``console`` goes the way a web console user does: one turn on the console's
+# own HTTP door through a port-forward, which the console sends to the
+# gateway's console door with webConsole.gatewayTurns on (console_transport.py,
+# #10581). It grades the console-origin card wait and synthesis turn.
+TRANSPORT_CONSOLE = "console"
+_TRANSPORTS = frozenset({TRANSPORT_API, TRANSPORT_INJECT, TRANSPORT_SLACK, TRANSPORT_CONSOLE})
+# The transport a run takes when ``AGENT_TRANSPORT`` is unset.
+DEFAULT_TRANSPORT = TRANSPORT_INJECT
 # The Slack transport's whole-turn budget when AGENT_SLACK_TIMEOUT is unset.
 _SLACK_DEFAULT_TIMEOUT = "600"
+# The console transport's whole-turn budget, how long it then waits for the
+# agent's later messages, the local port it forwards the console to, and the
+# console Service (the chart's <release>-web-console, release kube-agents).
+_CONSOLE_DEFAULT_TIMEOUT = "600"
+_CONSOLE_DEFAULT_REPORT_WAIT = "120"
+_CONSOLE_DEFAULT_PORT = "18080"
+_CONSOLE_DEFAULT_SERVICE = console.SERVICE
 
 # Board management tools that do not count as substantive worker action or final answer generation.
 _BOARD_NON_ACTION_TOOLS = frozenset({
@@ -407,6 +450,9 @@ _TOKEN_PORTS = (
     ("AGENT_LOCAL_PORT", SERVICE_API_PORT, "AGENT_URL"),
     ("AGENT_INJECT_LOCAL_PORT", _INJECT_DEFAULT_LOCAL_PORT, "AGENT_INJECT_URL"),
     ("AGENT_A2A_DOOR_LOCAL_PORT", _A2A_DOOR_DEFAULT_LOCAL_PORT, "AGENT_A2A_DOOR_URL"),
+    # The console carries no token, but a listener this run didn't spawn could
+    # forward to another install, and its answers would be graded as this one's.
+    ("AGENT_CONSOLE_PORT", int(_CONSOLE_DEFAULT_PORT), "AGENT_CONSOLE_URL"),
 )
 #: The longest a door ask waits between reads of its task.
 _A2A_DOOR_ASK_POLL_CEILING = 5.0
@@ -493,11 +539,36 @@ _INJECT_STOP_SUFFIX = "/stop"
 # still to go (stop_hook.MID_TURN_DIRECTIVE), so the stop leaves within about
 # this much of its delay.
 _MID_TURN_POLL_SECONDS = 1.0
+# On the session front door a stop after the first card goes while the chain
+# still runs (the session's child on platform holds its turn for its cards, so
+# the opening turn ends only after them). Until it goes, each read of the
+# opening exchange blocks at most this long, and the board is read for the
+# conversation's first card at most this often: one exec per read.
+_CHAIN_STOP_POLL_SECONDS = 5.0
 # A pushed-report reply the door absorbed as a steer (the relay's record
 # still held the opening task) is sent again, under a fresh message id, this
 # many times in all, this long apart.
 _PUSHED_REPLY_ATTEMPTS = 3
 _PUSHED_REPLY_RETRY_SECONDS = 10.0
+# The words of a follow-up message's failure texts: what the message is, and
+# the turn whose record the relay holds while it absorbs the message.
+_MESSAGE_REPLY = "reply"
+_MESSAGE_CONFIRM = "confirm"
+_TURN_OPENING = "opening"
+_TURN_REPLY = "reply"
+_TURN_CLICK = "click"
+# A [bench:profile ... then=confirm-offer] run (profile_hook): the confirm's
+# message-id suffix, the text it carries (the gateway asks the offer's summary
+# whatever a confirm says, askForOffer), and how long, and how often, the
+# door's read route is read for the live offer after the offer's turn ended.
+# The gateway records the offer as the relay takes the turn's terminal, so the
+# read the exchange ended on can come a moment before it.
+_OFFER_CONFIRM_SUFFIX = "/confirm-offer"
+_OFFER_CONFIRM_TEXT = "confirm"
+_OFFER_READ_SECONDS = 30.0
+_OFFER_READ_POLL_SECONDS = 2.0
+# How a turn "ended" in an error text when its record names no terminal state and no outcome.
+_NO_TERMINAL = "without a terminal"
 # No wait for delegated cards: the default of a replay driven without a delegation budget.
 _NO_DELEGATION_WAIT = 0.0
 
@@ -524,6 +595,14 @@ class _InjectFollowUp:
     reply_to: str = ""
     opening: bool = False
     clicked: str = ""
+    # A confirm of a live offer (profile_hook's ``then=confirm-offer``): the
+    # profile and parameters of the turn that made the offer, sent again so
+    # the confirm takes the same route, the ``confirm`` intent, and the
+    # offer's id (inject.OFFER_ID_FIELD). Empty sends the message as before.
+    profile: str = ""
+    parameters: tuple[tuple[str, str], ...] = ()
+    intent: str = ""
+    offer_id: str = ""
 # The three budgets both transports share, named here rather than spelled at
 # each _numeric_env call: one default per knob, or the two doors disagree
 # about how long a case may take.
@@ -3717,6 +3796,7 @@ _KNOWN_DIRECTIVES = (
     a2a_door.DIRECTIVE,
     pushed_report.DIRECTIVE,
     idle_reply.DIRECTIVE,
+    multi_conversation.DIRECTIVE,
     profile_hook.PROFILE_DIRECTIVE,
     slack.HOME_POST_DIRECTIVE,
     session_cap.DIRECTIVE,
@@ -4072,6 +4152,69 @@ def _infra_failure(detail: str) -> AgentResult:
     )
 
 
+def _agent_transport() -> str:
+    """The transport ``AGENT_TRANSPORT`` names, :data:`DEFAULT_TRANSPORT` when it is unset.
+
+    Not validated here: each caller refuses a value outside :data:`_TRANSPORTS`
+    in its own words. A set but empty value is such a value, as before, so a
+    blanked variable is never read as a choice of door.
+    """
+    return os.environ.get("AGENT_TRANSPORT", DEFAULT_TRANSPORT)
+
+
+def _skips_agent_transport(prompt: str) -> bool:
+    """Whether :meth:`KubeAgentsHarness._execute` sends ``prompt`` by a fixed
+    path whatever ``AGENT_TRANSPORT`` says: a card-wake replay (the agent API,
+    ``PLATFORM_AGENT_TOKEN``), a card-wait stopped ask or a door ask (the A2A
+    door, ``AGENT_A2A_DOOR_TOKEN``). A seed directive is looked through to the
+    ask after it. A prompt whose directive does not parse is not one of these:
+    it errors on its own path, and no turn is sent.
+    """
+    if board_seed.is_seed_ask(prompt):
+        try:
+            ask = board_seed.parse(prompt)
+        except ValueError:
+            return False
+        if ask is None:
+            return False
+        prompt = ask.prompt
+    try:
+        if card_wake.parse(prompt) is not None:
+            return True
+    except ValueError:
+        return False
+    return stop_hook.is_card_wait(prompt) or a2a_door.is_door_ask(prompt)
+
+
+def _default_transport_refusal(prompt: str) -> str | None:
+    """Why ``prompt`` cannot start on the default transport, or ``None`` when it can.
+
+    Only when ``AGENT_TRANSPORT`` is unset (#10235) and the prompt takes that
+    transport: the default is the inject door, whose one setting without a
+    default is ``AGENT_INJECT_TOKEN``. A run that named its transport is left
+    to that transport's own checks, and a prompt sent by a fixed path
+    (:func:`_skips_agent_transport`) to the checks of that path. Without this,
+    a run that leaned on the old ``api`` default would contact the install
+    (the purge floor, a seeded board, a throwaway profile) before the inject
+    path refused it for the token.
+    """
+    if "AGENT_TRANSPORT" in os.environ or os.environ.get("AGENT_INJECT_TOKEN", "").strip():
+        return None
+    if _skips_agent_transport(prompt):
+        return None
+    # The Kubernetes object holding the token: its name only, never a value.
+    door_object = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME) + _INJECT_TOKEN_SECRET_SUFFIX
+    namespace = os.environ.get("AGENT_NAMESPACE", _DEFAULT_AGENT_NAMESPACE)
+    return (
+        f"AGENT_TRANSPORT is unset, so the run takes the default transport, {DEFAULT_TRANSPORT!r}, "
+        "and AGENT_INJECT_TOKEN is unset: the inject door authenticates every request. Read the token "
+        f"from the {door_object} Secret's `{_INJECT_TOKEN_SECRET_KEY}` key in {namespace} (the operator "
+        "renders the door only with A2A_INJECT_BACKEND=true in its own environment, as hack/ci-deploy.sh "
+        f"sets it), or set AGENT_TRANSPORT={TRANSPORT_API} to use the agent API door with "
+        "PLATFORM_AGENT_TOKEN, as before the default changed"
+    )
+
+
 def _with_context(result: AgentResult, context_id: str) -> AgentResult:
     """``result`` with the conversation's session record (``context_id``) in
     its metadata when one is known and it carries none. An infrastructure
@@ -4270,6 +4413,7 @@ def _inject_infrastructure(
     timeout: float,
     timed_out: bool,
     stop_pending: bool,
+    stopped_in_chain: bool = False,
 ) -> AgentResult | None:
     """The infrastructure result for an exchange nothing graded can come
     from, or ``None`` for one whose answer is graded. Run after
@@ -4277,6 +4421,9 @@ def _inject_infrastructure(
     task the deadline read could not classify, one no executor took, one
     queued or parked for the whole budget, a terminal the gateway or the
     supervisor declared, or an executor's own failure around the task.
+    ``stopped_in_chain`` says the door took this harness's stop while the
+    session's chain ran; a task the bridge then dropped from its queue is
+    the stop's result, not infrastructure.
     """
     if exchange.outcome == inject.OUTCOME_UNCLASSIFIED:
         # The read at the deadline could not say -- the gateway could not
@@ -4367,12 +4514,16 @@ def _inject_infrastructure(
         )
 
     infrastructure = exchange.fold.infrastructure_terminal
-    if infrastructure and not timed_out:
+    stopped_in_queue = stopped_in_chain and exchange.fold.reason_token == inject.REASON_CANCELED_BEFORE_START
+    if infrastructure and not timed_out and not stopped_in_queue:
         # The executor's own failure around the task, not the persona's:
         # the terminal's reason names the bridge or the worker adapter
         # breaking, or the executor refusing the submission. A canceled
         # terminal after this harness's own cancel is excluded -- that is
-        # the graded timeout, whatever the bridge's reason says.
+        # the graded timeout, whatever the bridge's reason says. So is a
+        # task the bridge dropped from its queue after the door took this
+        # harness's stop for the chain: the stop ended it, and the stop
+        # hook grades what the stop left.
         return _infra_failure(
             f"task {exchange.task_id} ended {exchange.fold.terminal}: {infrastructure} "
             f"(reason: {exchange.fold.terminal_reason or 'none given'})"
@@ -4627,6 +4778,113 @@ def _inject_tokens_note(fold: inject.Fold) -> str:
     if fold.usage_partial:
         note += _INJECT_TOKENS_PARTIAL_NOTE
     return note
+
+
+def _execute_console(prompt: str) -> AgentResult:
+    """The console transport: one turn on the web console's HTTP door, graded on what the session delivered.
+
+    The report is the turn's own reply, the answer a console user reads once
+    the hermes-bridge's console-origin card wait and synthesis turn are done,
+    then each later assistant message on the session (a card that outlived the
+    turn's wait reports that way) as a "Result of delegated task console-<id>"
+    section (:func:`_fold_sections`), as the Slack transport names its later
+    posts. The turn's own reply is also kept alone as ``turn_reply``. No
+    trajectory is recorded: the console's transcript carries only a tool's name
+    and an argument preview, kept in the metadata, so a case that checks a
+    worker's tool calls cannot pass here.
+
+    Only a ``turn_refused`` ends a graded run without a reply. A console that
+    isn't sending turns to the gateway, every other console, bus, Hermes or
+    request error, a turn past ``AGENT_CONSOLE_TIMEOUT`` and a missing
+    port-forward are infrastructure, never graded. ``AGENT_CONSOLE_URL``
+    (``http://localhost:<port>``) names a console already reachable;
+    otherwise ``AGENT_CONSOLE_SERVICE`` is port-forwarded to
+    ``AGENT_CONSOLE_PORT``, refused if a listener this run didn't spawn holds
+    the port, and forwarded afresh once if the first read fails.
+    """
+    try:
+        timeout = _numeric_env("AGENT_CONSOLE_TIMEOUT", _CONSOLE_DEFAULT_TIMEOUT, float)
+        report_wait = _numeric_env("AGENT_CONSOLE_REPORT_WAIT", _CONSOLE_DEFAULT_REPORT_WAIT, float)
+        for name, value in (("AGENT_CONSOLE_TIMEOUT", timeout), ("AGENT_CONSOLE_REPORT_WAIT", report_wait)):
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be a finite number of seconds, at least 0")
+        console.check_text(prompt)
+    except ValueError as exc:
+        return AgentResult.errored(str(exc))
+    url = os.environ.get("AGENT_CONSOLE_URL", "").strip()
+    service = os.environ.get("AGENT_CONSOLE_SERVICE", "").strip() or _CONSOLE_DEFAULT_SERVICE
+    forwarded = not url
+    if url:
+        # A bad value is the lane's configuration, not the agent's failure.
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            host, port = parsed.hostname, parsed.port
+            if port == 0:
+                raise ValueError("port 0 names no listener")
+            if port is None:
+                port = 80
+        except ValueError as exc:
+            return _infra_failure(f"console: AGENT_CONSOLE_URL {url!r}: {exc}")
+        if parsed.scheme != "http" or host not in ("localhost", "127.0.0.1", "::1"):
+            return _infra_failure("console: AGENT_CONSOLE_URL must be http://localhost:<port>; the console answers only on loopback")
+    else:
+        try:
+            port = _numeric_env("AGENT_CONSOLE_PORT", _CONSOLE_DEFAULT_PORT, int)
+        except ValueError as exc:
+            return _infra_failure(f"console: {exc}")
+        host = "127.0.0.1"
+        try:
+            _ensure_port_forward(port, service=service, remote_port=console.SERVICE_PORT)
+        except (RuntimeError, _ForeignListener) as exc:
+            return _infra_failure(f"console: port-forward to {service}: {exc}")
+    run_id, case_id, repetition = _inject_identity()
+    session = console.session_id(run_id, case_id, repetition)
+    client = console.ConsoleClient(host, port)
+    door: str | None = None
+    if forwarded:
+        # A forward whose pod went away still listens locally: the door read is
+        # the first call, so a refused or dropped connection there gets one
+        # fresh forward before the run is called infrastructure. Nothing has
+        # been sent yet, so the retry can't double a turn. A healthy read is
+        # handed to the run, so it isn't made twice.
+        try:
+            door = client.door()
+        except console.ConsoleUnavailable:
+            try:
+                _reset_port_forward(port, service=service, remote_port=console.SERVICE_PORT)
+            except (RuntimeError, _ForeignListener) as exc:
+                return _infra_failure(f"console: port-forward to {service}: {exc}")
+    try:
+        exchange = console.run(client, session, prompt, timeout=timeout, report_wait=report_wait, door=door)
+    except console.ConsoleUnavailable as exc:
+        return _infra_failure(f"console: {exc}")
+    turn = exchange.turn
+    if turn.outcome == console.OUTCOME_NO_REPLY:
+        return _infra_failure(f"console: no reply or refusal within {timeout:g}s")
+    sections = [
+        _RESULT_SECTION.format(tid=console.report_id(m), text=str(m.get("content", "")).strip())
+        for m in exchange.reports
+    ]
+    report = _fold_sections(turn.reply, sections)
+    errors: list[str] = []
+    return AgentResult(
+        output=report,
+        trajectory=[],
+        tokens={},
+        errors=errors,
+        metadata={
+            "transport": TRANSPORT_CONSOLE,
+            "final_message": report,
+            "turn_reply": turn.reply,
+            "outcome": turn.outcome,
+            "console_session": session,
+            "console_error": turn.error or None,
+            "console_reply_id": turn.reply_id or None,
+            "console_progress_lines": len(turn.status_lines),
+            "console_later_messages": len(exchange.reports),
+            "console_steps": exchange.steps,
+        },
+    )
 
 
 def _execute_slack(prompt: str) -> AgentResult:
@@ -4951,9 +5209,23 @@ class KubeAgentsHarness(AgentHarness):
         A prompt opening with ``[bench:seed-done-cards count=<n>]`` seeds the
         board first (:meth:`_run_with_seeded_board`). Before anything else,
         every run tears down the cards an earlier run in this process seeded,
-        which that run left on the board for its own grading.
+        which that run left on the board for its own grading. Then a prompt
+        that would take the default transport without the inject door's token
+        is refused as infrastructure (:func:`_default_transport_refusal`),
+        before anything reaches the install; a card-wake replay, a card-wait
+        ask and a door ask go by their own paths and are not refused.
         """
         board_seed.teardown_pending(_log.warning)
+        refusal = _default_transport_refusal(prompt)
+        if refusal is not None:
+            # Before anything reaches the install: no seeded board, profile or
+            # purge floor for a run that cannot send its prompt.
+            # The refusal names where the inject token lives; it goes in the
+            # run's result, and the log says only that the run was refused.
+            _log.error("the run was refused before it started: the default (inject) transport has no AGENT_INJECT_TOKEN; the run's result says where to read it")
+            transcript.clear()
+            transcript.set("", [], prompt=prompt, started_at=time.time())
+            return _infra_failure(refusal)
         if board_seed.is_seed_ask(prompt):
             return self._run_with_seeded_board(prompt, workspace_path)
         return self._run_prompt(prompt, workspace_path)
@@ -5014,7 +5286,7 @@ class KubeAgentsHarness(AgentHarness):
         run reaches it too); one it cannot confirm turns the run into an
         infrastructure failure, whatever the agent answered.
         """
-        transport = os.environ.get("AGENT_TRANSPORT", TRANSPORT_API)
+        transport = _agent_transport()
         if transport != TRANSPORT_INJECT:
             # Only the inject door addresses a profile ([bench:profile ...]).
             transcript.set("", [], prompt=prompt, started_at=started_at)
@@ -5152,7 +5424,7 @@ class KubeAgentsHarness(AgentHarness):
             # Through the A2A door whatever the lane's transport: the case
             # is about what a door caller's turn may do.
             return self._execute_door_ask(prompt)
-        transport = os.environ.get("AGENT_TRANSPORT", TRANSPORT_API)
+        transport = _agent_transport()
         if transport not in _TRANSPORTS:
             return AgentResult.errored(
                 f"AGENT_TRANSPORT must be one of {sorted(_TRANSPORTS)}, got {transport!r}"
@@ -5193,12 +5465,18 @@ class KubeAgentsHarness(AgentHarness):
             return AgentResult.errored(
                 f"{idle_reply.DIRECTIVE} needs AGENT_TRANSPORT={TRANSPORT_INJECT}, got {transport!r}"
             )
+        if multi_conversation.is_multi_conversation(prompt):
+            return AgentResult.errored(
+                f"{multi_conversation.DIRECTIVE} needs AGENT_TRANSPORT={TRANSPORT_INJECT}, got {transport!r}"
+            )
         if profile_hook.is_profile_ask(prompt):
             return AgentResult.errored(
                 f"{profile_hook.PROFILE_DIRECTIVE} ...] needs AGENT_TRANSPORT={TRANSPORT_INJECT}, got {transport!r}"
             )
         if transport == TRANSPORT_SLACK:
             return _execute_slack(prompt)
+        if transport == TRANSPORT_CONSOLE:
+            return _execute_console(prompt)
         return self._execute_api(prompt, workspace_path, opening_turn=opening_turn)
 
     def _execute_planted_report(self, prompt: str) -> AgentResult:
@@ -5211,10 +5489,10 @@ class KubeAgentsHarness(AgentHarness):
         except ValueError as exc:
             return AgentResult.errored(str(exc))
         assert planted is not None
-        if os.environ.get("AGENT_TRANSPORT", TRANSPORT_API) != TRANSPORT_INJECT:
+        if _agent_transport() != TRANSPORT_INJECT:
             return _infra_failure(
                 f"{planted_report.DIRECTIVE}: it runs on {TRANSPORT_INJECT!r}, not "
-                f"AGENT_TRANSPORT={os.environ.get('AGENT_TRANSPORT', TRANSPORT_API)!r}"
+                f"AGENT_TRANSPORT={_agent_transport()!r}"
             )
         run_id, case_id, repetition = _inject_identity()
         _write_eval_run(_eval_run_record(run_id, case_id, repetition))
@@ -5239,7 +5517,9 @@ class KubeAgentsHarness(AgentHarness):
 
         Without ``running:`` the click is the turn that the case grades. The
         harness follows it as an opening turn. Then it waits for the cards of
-        the session, as for a reply under a pushed report.
+        the session, as for a reply under a pushed report. With ``confirm:``
+        it sends that message after the click turn (:meth:`_send_confirm_turn`),
+        waits for the cards after it, and the case grades that last turn.
 
         With ``running:`` the harness sends that ask first and reads the door
         until its task is at work. Then it sends the click, follows the first
@@ -5277,10 +5557,10 @@ class KubeAgentsHarness(AgentHarness):
             return AgentResult.errored(str(exc))
         assert click is not None
         directive = option_click.DIRECTIVE
-        if os.environ.get("AGENT_TRANSPORT", TRANSPORT_API) != TRANSPORT_INJECT:
+        if _agent_transport() != TRANSPORT_INJECT:
             return _infra_failure(
                 f"{directive}: it runs on {TRANSPORT_INJECT!r}, not "
-                f"AGENT_TRANSPORT={os.environ.get('AGENT_TRANSPORT', TRANSPORT_API)!r}"
+                f"AGENT_TRANSPORT={_agent_transport()!r}"
             )
         run_id, case_id, repetition = _inject_identity()
         _write_eval_run(_eval_run_record(run_id, case_id, repetition))
@@ -5316,15 +5596,34 @@ class KubeAgentsHarness(AgentHarness):
                 # No task started: infrastructure, or the run's own error.
                 return result
             context_id = str(result.metadata.get("context_id") or "")
+            confirm: AgentResult | None = None
+            confirm_step: dict | None = None
+            if click.confirm:
+                confirm, failure, confirm_step = self._send_confirm_turn(
+                    result, result, conversation, context_id, click.confirm, directive,
+                    _TURN_CLICK, _PUSHED_REPLY_RETRY_SECONDS,
+                )
+                if failure is not None:
+                    return failure
+            last = result if confirm is None else confirm
             session_id = board.api_session_id(context_id) if context_id else ""
+            covered_session = False
             if session_id and delegation_timeout > _NO_DELEGATION_WAIT:
                 try:
-                    self._await_delegated_cards(
-                        result, session_id, delegation_timeout=delegation_timeout, poll_interval=poll_interval
+                    covered_session = self._await_delegated_cards(
+                        last, session_id, delegation_timeout=delegation_timeout, poll_interval=poll_interval
                     )
                 except _DelegationTransportExhausted as exc:
                     return _infra_failure(str(exc))
+            if confirm is not None:
+                return option_click.merge(
+                    result, confirm, planted, confirm_step, confirm_wait_covered_session=covered_session
+                )
             result.trajectory.insert(0, planted)
+            if confirm_step is not None:
+                # No confirm went: the entry says so in ``error``, behind the click turn's entries.
+                result.trajectory.append(confirm_step)
+                result.errors.append(confirm_step["result"])
             return result
 
         author = os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
@@ -6615,6 +6914,10 @@ class KubeAgentsHarness(AgentHarness):
         read it while they still ran. The wait reads the cards of the
         conversation's session, so a card the opening turn filed is waited on
         too; a session that filed none waits for nothing.
+
+        A replay with ``confirm`` gets one more message after the reply turn
+        (:meth:`_send_confirm_turn`); the card wait then follows that last
+        turn, and the run is graded on its answer.
         """
         if exchange.fold.terminal != inject.STATE_COMPLETED:
             opening.errors.append(
@@ -6636,32 +6939,113 @@ class KubeAgentsHarness(AgentHarness):
             )
         try:
             payload = pushed_report.plant(
-                _agent_shell, session_id, exchange.conversation, replay.report, _EXEC_TIMEOUT
+                _agent_shell, session_id, exchange.conversation, replay.report, _EXEC_TIMEOUT, replay.source
             )
         except pushed_report.PlantUnavailable as exc:
             return _infra_failure(str(exc))
         except pushed_report.PlantBroken as exc:
             return AgentResult.errored(str(exc))
-        entry = pushed_report.plant_entry(session_id, exchange.conversation, payload)
+        entry = pushed_report.plant_entry(session_id, exchange.conversation, payload, replay.source)
         reply, failure = self._send_reply_turn(
             opening, exchange, replay.reply, pushed_report.DIRECTIVE, pushed_report.REPLY_SUFFIX, retry_seconds
         )
         if failure is not None:
             return failure
+        confirm: AgentResult | None = None
+        confirm_step: dict | None = None
+        if replay.confirm:
+            confirm, failure, confirm_step = self._send_confirm_turn(
+                opening, reply, exchange.conversation, context_id, replay.confirm, pushed_report.DIRECTIVE,
+                _TURN_REPLY, retry_seconds,
+            )
+            if failure is not None:
+                return failure
+        last = reply if confirm is None else confirm
         # True once the wait found the session's cards and settled them: its
-        # no-worker-calls entry then speaks for the opening turn's cards too.
+        # no-worker-calls entry then speaks for the earlier turns' cards too.
         covered_session = False
         if delegation_timeout > _NO_DELEGATION_WAIT:
             try:
                 covered_session = self._await_delegated_cards(
-                    reply,
+                    last,
                     session_id,
                     delegation_timeout=delegation_timeout,
                     poll_interval=poll_interval,
                 )
             except _DelegationTransportExhausted as exc:
                 return _infra_failure(str(exc))
-        return pushed_report.merge(opening, reply, entry, reply_wait_covered_session=covered_session)
+        if confirm is not None:
+            return pushed_report.merge(
+                opening, reply, entry, reply_wait_covered_session=covered_session,
+                confirm=confirm, confirm_step=confirm_step,
+            )
+        merged = pushed_report.merge(opening, reply, entry, reply_wait_covered_session=covered_session)
+        if confirm_step is not None:
+            # No confirm went: the entry says so in ``error``, behind the reply turn's entries.
+            merged.trajectory.append(confirm_step)
+            merged.errors.append(confirm_step["result"])
+        return merged
+
+    def _send_confirm_turn(
+        self,
+        first: AgentResult,
+        answered: AgentResult,
+        conversation: str,
+        context_id: str,
+        text: str,
+        directive: str,
+        turn: str,
+        retry_seconds: float,
+    ) -> tuple[AgentResult | None, AgentResult | None, dict | None]:
+        """Send a directive's ``confirm`` message after ``answered``, the turn whose answer it answers.
+
+        ``first`` is the run's first turn on the conversation, whose identity
+        triple the message takes, as a reply does (:meth:`_send_reply_turn`).
+        ``turn`` names the answered turn in the texts (:data:`_TURN_REPLY` or
+        :data:`_TURN_CLICK`).
+
+        Returns ``(confirm, None, step)`` for the turn of the message, with
+        ``step`` the ``completed`` :data:`pushed_report.CONFIRM_ENTRY`;
+        ``(None, None, step)`` when the message was not sent because the
+        answered turn ended other than ``completed``, with ``step`` that entry
+        in ``error``: the run is then the turns so far; or ``(None, failure,
+        None)`` for the run's infrastructure failure. The gates are an idle
+        replay's for a middle turn (:meth:`_reply_after_idle`): a completed
+        turn that the harness read only off the stream, or at its budget, is
+        infrastructure, because the message cannot be sent on a record the
+        relay still holds.
+
+        The answered turn got no card wait, because that wait follows the
+        last turn. So before an infrastructure failure is returned, the cards
+        that the conversation's session filed are archived and purged
+        (:meth:`_clean_session_cards`), as the card wait does when it gives
+        up: they would else stay on the shared board behind a run that is not
+        graded.
+        """
+        answered_task = str(answered.metadata.get("task_id") or "")
+        terminal = answered.metadata.get("terminal_state")
+        if terminal != inject.STATE_COMPLETED:
+            ended = terminal or answered.metadata.get("outcome") or _NO_TERMINAL
+            why = f"{directive}: the {turn} turn ended {ended}, so no confirm was sent"
+            return None, None, pushed_report.confirm_entry(conversation, answered_task, why)
+        if answered.metadata.get("outcome") != inject.OUTCOME_TERMINAL:
+            self._clean_session_cards(context_id)
+            return (
+                None,
+                _infra_failure(
+                    f"{directive}: the {turn} turn on {conversation} completed but its exchange ended "
+                    f"{answered.metadata.get('outcome')}, so the confirm could not be sent on its record"
+                ),
+                None,
+            )
+        confirm, failure = self._send_follow_up_turn(
+            first, conversation, text, directive, pushed_report.CONFIRM_SUFFIX, retry_seconds,
+            what=_MESSAGE_CONFIRM, holder=turn,
+        )
+        if failure is not None:
+            self._clean_session_cards(context_id)
+            return None, failure, None
+        return confirm, None, pushed_report.confirm_entry(conversation, answered_task)
 
     def _send_reply_turn(
         self,
@@ -6684,16 +7068,52 @@ class KubeAgentsHarness(AgentHarness):
         a reply still refused after that is infrastructure, as is any other
         refusal and a reply whose exchange was lost in transport.
         """
+        return self._send_follow_up_turn(opening, exchange.conversation, text, directive, suffix_base, retry_seconds)
+
+    def _send_follow_up_turn(
+        self,
+        earlier: AgentResult,
+        conversation: str,
+        text: str,
+        directive: str,
+        suffix_base: str,
+        retry_seconds: float,
+        *,
+        what: str = _MESSAGE_REPLY,
+        holder: str = _TURN_OPENING,
+        confirm_offer: tuple[profile_hook.ProfileAsk, str] | None = None,
+    ) -> tuple[AgentResult | None, AgentResult | None]:
+        """Send one more message on ``conversation``, after a turn of this run that ended there.
+
+        The body of :meth:`_send_reply_turn`, for a caller that holds the
+        conversation's key and no exchange. ``earlier`` is a turn of the run
+        on that conversation; the message takes its identity triple. ``what``
+        names the message in the failure texts and ``holder`` the turn whose
+        record the relay holds; the defaults give a reply's texts.
+        ``confirm_offer``, the directive of the turn that made an offer and
+        the offer's id, sends the message as a confirm of it, to that turn's
+        profile with its parameters.
+        """
+        address: dict[str, Any] = {}
+        if confirm_offer is not None:
+            target, offer_id = confirm_offer
+            address = {
+                "profile": target.name,
+                "parameters": tuple(sorted(target.parameters.items())),
+                "intent": inject.INTENT_CONFIRM,
+                "offer_id": offer_id,
+            }
         for attempt in range(1, _PUSHED_REPLY_ATTEMPTS + 1):
             suffix = suffix_base if attempt == 1 else f"{suffix_base}-{attempt}"
             reply = self._execute_inject(
                 text,
                 follow_up=_InjectFollowUp(
-                    conversation=exchange.conversation,
-                    run_id=str(opening.metadata.get("run_id") or ""),
-                    case_id=str(opening.metadata.get("case_id") or ""),
-                    repetition=str(opening.metadata.get("repetition") or ""),
+                    conversation=conversation,
+                    run_id=str(earlier.metadata.get("run_id") or ""),
+                    case_id=str(earlier.metadata.get("case_id") or ""),
+                    repetition=str(earlier.metadata.get("repetition") or ""),
                     suffix=suffix,
+                    **address,
                 ),
             )
             absorbed = (
@@ -6703,9 +7123,10 @@ class KubeAgentsHarness(AgentHarness):
             if not absorbed:
                 break
             _log.warning(
-                "%s: the reply on %s was absorbed as a steer (attempt %d/%d)",
+                "%s: the %s on %s was absorbed as a steer (attempt %d/%d)",
                 directive,
-                exchange.conversation,
+                what,
+                conversation,
                 attempt,
                 _PUSHED_REPLY_ATTEMPTS,
             )
@@ -6713,12 +7134,12 @@ class KubeAgentsHarness(AgentHarness):
                 time.sleep(retry_seconds)
         else:
             return None, _infra_failure(
-                f"{directive}: the reply on {exchange.conversation} was absorbed as a "
-                f"steer {_PUSHED_REPLY_ATTEMPTS} times; the relay never released the opening task's record"
+                f"{directive}: the {what} on {conversation} was absorbed as a "
+                f"steer {_PUSHED_REPLY_ATTEMPTS} times; the relay never released the {holder} task's record"
             )
         if reply.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED:
             # Any other refusal: the door, not the agent.
-            return None, _infra_failure(f"{directive}: {'; '.join(reply.errors) or 'the reply was refused'}")
+            return None, _infra_failure(f"{directive}: {'; '.join(reply.errors) or f'the {what} was refused'}")
         if reply.metadata.get("infra_failure") is not None:
             # The reply's exchange was lost in transport or classified as
             # infrastructure by the door's read: the run is that failure, as
@@ -6727,6 +7148,111 @@ class KubeAgentsHarness(AgentHarness):
             # beside an infrastructure failure.
             return None, reply
         return reply, None
+
+    def _confirm_live_offer(
+        self,
+        opening: AgentResult,
+        exchange: inject.Exchange,
+        task: inject.InjectTask,
+        target: profile_hook.ProfileAsk,
+        *,
+        retry_seconds: float = _PUSHED_REPLY_RETRY_SECONDS,
+        read_seconds: float | None = None,
+        poll_seconds: float | None = None,
+    ) -> AgentResult:
+        """Confirm the offer the opening turn's reply made (``then=confirm-offer``, #4429).
+
+        Runs after the opening turn, an unconfirmed ask to ``target``'s
+        profile, has been classified and graded into ``opening``. The door's
+        read route is read for the conversation's live offer
+        (:meth:`inject.InjectTask.live_offer`) until it shows one or
+        ``read_seconds`` pass (:data:`_OFFER_READ_SECONDS`, read every
+        ``poll_seconds``, :data:`_OFFER_READ_POLL_SECONDS`, when not given); then a confirm naming it goes on the same
+        conversation, to the same profile with the same parameters
+        (:meth:`_send_follow_up_turn`), and the run is graded on the
+        confirm's turn, with :data:`profile_hook.OFFER_ENTRY` between the two
+        turns' trajectories.
+
+        No offer is the agent's: its reply ended without the marker, so the
+        run is the opening as it stands, with that entry in ``error`` and an
+        error that says so, and no confirm goes. So is an opening an executor
+        ended other than ``completed``. A completed opening the harness read
+        only off the stream, or at its budget, is infrastructure, as a reply
+        after a pushed report is: the confirm can't be sent on a record the
+        relay still holds. So is a read the door never answered, and a last
+        read that carried no probe or whose probe could not look.
+        """
+        conversation = exchange.conversation
+        opening_task = str(opening.metadata.get("task_id") or "")
+
+        def _no_offer(why: str) -> AgentResult:
+            opening.trajectory.append(profile_hook.offer_entry(conversation, opening_task, not_found=why))
+            opening.errors.append(why)
+            return opening
+
+        if exchange.fold.terminal != inject.STATE_COMPLETED:
+            ended = exchange.fold.terminal or exchange.outcome or _NO_TERMINAL
+            return _no_offer(
+                f"{profile_hook.PROFILE_DIRECTIVE} {profile_hook.THEN_FIELD}={profile_hook.THEN_CONFIRM_OFFER}: "
+                f"the opening turn ended {ended}, so no offer was read and no confirm sent"
+            )
+        if exchange.outcome != inject.OUTCOME_TERMINAL:
+            return _infra_failure(
+                f"{profile_hook.PROFILE_DIRECTIVE} {profile_hook.THEN_FIELD}={profile_hook.THEN_CONFIRM_OFFER}: "
+                f"the opening turn on {conversation} completed but its exchange ended {exchange.outcome}, "
+                "so the confirm could not be sent on its record"
+            )
+        try:
+            _, _, respawn = _inject_door_access()
+        except planted_report.PlantUnavailable as exc:
+            return _infra_failure(str(exc))
+        read_seconds = _OFFER_READ_SECONDS if read_seconds is None else read_seconds
+        poll_seconds = _OFFER_READ_POLL_SECONDS if poll_seconds is None else poll_seconds
+        deadline = time.monotonic() + read_seconds
+        while True:
+            try:
+                probe = _transport_retrying(task.live_offer, what="the live offer read", respawn=respawn)
+            except inject.InjectUnavailable as exc:
+                return _infra_failure(f"the live offer on {conversation} could not be read: {exc}")
+            # A read that carried no probe, or whose probe could not look,
+            # saw nothing: it doesn't say the reply made no offer.
+            looked = probe is not None and probe.could_look
+            offer_id = probe.offer_id if looked and probe is not None else ""
+            if offer_id or time.monotonic() >= deadline:
+                break
+            time.sleep(poll_seconds)
+        if not looked:
+            why = "its answer carried no probe" if probe is None else f"its probe could not look: {probe.error}"
+            return _infra_failure(
+                f"{profile_hook.PROFILE_DIRECTIVE} {profile_hook.THEN_FIELD}={profile_hook.THEN_CONFIRM_OFFER}: "
+                f"the read route could not show the live offer on {conversation} ({why}), so no confirm was sent"
+            )
+        if not offer_id:
+            return _no_offer(
+                f"{profile_hook.PROFILE_DIRECTIVE} {profile_hook.THEN_FIELD}={profile_hook.THEN_CONFIRM_OFFER}: "
+                f"the read route showed no live offer on {conversation} within {read_seconds:g}s of the opening "
+                "turn's end, so no confirm was sent (the reply made no offer)"
+            )
+        entry = profile_hook.offer_entry(conversation, opening_task, offer_id)
+        confirm, failure = self._send_follow_up_turn(
+            opening,
+            conversation,
+            _OFFER_CONFIRM_TEXT,
+            profile_hook.PROFILE_DIRECTIVE,
+            _OFFER_CONFIRM_SUFFIX,
+            retry_seconds,
+            what=_MESSAGE_CONFIRM,
+            confirm_offer=(target, offer_id),
+        )
+        if failure is not None:
+            return failure
+        merged = pushed_report.fold_turns(opening, confirm, [entry])
+        merged.metadata["offer_confirm"] = {
+            "opening_final_message": str(opening.metadata.get("final_message") or opening.output),
+            "opening_task_id": opening_task or None,
+            "offer_id": offer_id,
+        }
+        return merged
 
     def _reply_after_idle(
         self,
@@ -6856,6 +7382,43 @@ class KubeAgentsHarness(AgentHarness):
         )
         return idle_reply.merge(opening, reply, entry, middles=middles, hops=hops)
 
+    def _reply_in_new_conversation(
+        self,
+        opening: AgentResult,
+        exchange: inject.Exchange,
+        replay: multi_conversation.Replay,
+    ) -> AgentResult:
+        """Send ``replay.reply`` in a distinct conversation after ``opening`` completes."""
+        if exchange.fold.terminal != inject.STATE_COMPLETED:
+            opening.errors.append(
+                f"{multi_conversation.DIRECTIVE}: the opening turn ended "
+                f"{exchange.fold.terminal or exchange.outcome}, so no second conversation was started"
+            )
+            return opening
+        if exchange.outcome != inject.OUTCOME_TERMINAL:
+            return _infra_failure(
+                f"{multi_conversation.DIRECTIVE}: the opening turn on {exchange.conversation} completed but its "
+                f"exchange ended {exchange.outcome}, so the second conversation was not started"
+            )
+        reply_conv = exchange.conversation + multi_conversation.CONVERSATION_SUFFIX
+        reply = self._execute_inject(
+            replay.reply,
+            follow_up=_InjectFollowUp(
+                conversation=reply_conv,
+                run_id=str(opening.metadata.get("run_id") or ""),
+                case_id=str(opening.metadata.get("case_id") or ""),
+                repetition=str(opening.metadata.get("repetition") or ""),
+                suffix=multi_conversation.REPLY_SUFFIX,
+                opening=True,
+            ),
+        )
+        if reply.metadata.get("infra_failure") is not None:
+            return reply
+        if reply.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED:
+            return reply
+        traj_entry = multi_conversation.entry(exchange.conversation, reply_conv)
+        return multi_conversation.merge(opening, reply, traj_entry)
+
     def _execute_card_wake(self, replay: card_wake.Replay, workspace_path: Path | None) -> AgentResult:
         """Send a planted card's wake and the user's answer, or only the wake for a block replay.
 
@@ -6871,7 +7434,7 @@ class KubeAgentsHarness(AgentHarness):
         and archived whatever the turns did, so a blocked card does not outlive
         the run.
         """
-        transport = os.environ.get("AGENT_TRANSPORT", TRANSPORT_API)
+        transport = _agent_transport()
         if transport not in _TRANSPORTS:
             return AgentResult.errored(
                 f"AGENT_TRANSPORT must be one of {sorted(_TRANSPORTS)}, got {transport!r}"
@@ -7009,7 +7572,9 @@ class KubeAgentsHarness(AgentHarness):
         and classified as any other); a failed
         terminal carrying one of the executors' own reasons (bridge-shutdown,
         spawn-failed and the rest of :data:`inject.INFRASTRUCTURE_REASONS`),
-        a rejected one, or a canceled-before-start; and a deadline the read
+        a rejected one, or a canceled-before-start (except one that follows
+        this harness's own stop for a session chain, which the stop hook
+        grades); and a deadline the read
         cannot classify. Graded, in front of the judge with the terminal on
         ``errors``: a task an executor took and ended ``failed`` or
         ``canceled`` for any other reason, a task still ``working`` at the
@@ -7045,6 +7610,7 @@ class KubeAgentsHarness(AgentHarness):
             stop = None if follow_up else stop_hook.parse(prompt)
             pushed = None if follow_up else pushed_report.parse(prompt)
             idle = None if follow_up else idle_reply.parse(prompt)
+            multi = None if follow_up else multi_conversation.parse(prompt)
         except ValueError as exc:
             return AgentResult.errored(str(exc))
         if stop is not None:
@@ -7053,6 +7619,8 @@ class KubeAgentsHarness(AgentHarness):
             prompt = pushed.opening
         if idle is not None:
             prompt = idle.opening
+        if multi is not None:
+            prompt = multi.opening
 
         agent_service = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME)
         service = os.environ.get("AGENT_INJECT_SERVICE") or (agent_service + _INJECT_SERVICE_SUFFIX)
@@ -7314,6 +7882,13 @@ class KubeAgentsHarness(AgentHarness):
             addressed["reply_to"] = follow_up.reply_to
         if follow_up is not None and follow_up.clicked:
             addressed["clicked"] = follow_up.clicked
+        if follow_up is not None and follow_up.profile:
+            addressed["profile"] = follow_up.profile
+            addressed["parameters"] = dict(follow_up.parameters)
+        if follow_up is not None and follow_up.intent:
+            addressed["intent"] = follow_up.intent
+        if follow_up is not None and follow_up.offer_id:
+            addressed["offer_id"] = follow_up.offer_id
         task = inject.InjectTask(
             base_url=base_url,
             conversation=conversation,
@@ -7327,7 +7902,8 @@ class KubeAgentsHarness(AgentHarness):
             tasks.append(task)
 
         # A stopped ask waits on nothing it filed: the stop is the point. Sent
-        # after the opening turn ends, or, for a mid-turn stop, while it runs,
+        # after the opening turn ends, or, for a mid-turn stop and on the
+        # session front door, while it runs,
         # on the door's own key for the conversation, which the opening task
         # holds once its POST is answered.
         def _send_stop() -> tuple[bool, str]:
@@ -7406,13 +7982,59 @@ class KubeAgentsHarness(AgentHarness):
             mid_turn_sent.append((sent, detail, None))
             return None
 
+        # A stop after the first card, on the session front door: the opening
+        # turn there ends only when the whole chain has, the cards its child
+        # on platform waits for included, so a stop sent after it finds
+        # nothing running (gke-labs#8120). It goes from the opening exchange's
+        # polls instead, once the board shows a card in the conversation's
+        # session, and the cancel reaches the child while it holds its turn.
+        # On the platform door the route never reads session, and the stop
+        # goes after the turn as before; so does one on this door whose chain
+        # ended before any card showed.
+        chain_sent: list[tuple[bool, str, _TransportError | None]] = []
+        chain_read_at: list[float] = []
+
+        def _stop_in_chain(fold: inject.Fold) -> float | None:
+            if stop is None or stop.mid_turn_after is not None or chain_sent or fold.final:
+                return None
+            if not fold.route:
+                # The door has not said which route yet; its first read does.
+                return _CHAIN_STOP_POLL_SECONDS
+            if fold.route != inject.ROUTE_SESSION:
+                return None
+            session_id = board.api_session_id(task.last_context_id) if task.last_context_id else ""
+            if not session_id:
+                return _CHAIN_STOP_POLL_SECONDS
+            if chain_read_at and time.monotonic() - chain_read_at[0] < _CHAIN_STOP_POLL_SECONDS:
+                return _CHAIN_STOP_POLL_SECONDS
+            chain_read_at[:] = [time.monotonic()]
+            got = board.read_session_cards(_agent_shell, session_id, _EXEC_TIMEOUT)
+            if got is None or not got.session_found or not got.card_ids:
+                return _CHAIN_STOP_POLL_SECONDS
+            try:
+                sent, detail = _send_stop()
+            except _TransportError as exc:
+                if _refused_listener(exc):
+                    raise
+                chain_sent.append((False, str(exc), exc))
+                return None
+            _log.info("inject: stop sent while the session's chain ran, with card(s) %s on the board",
+                      ", ".join(got.card_ids))
+            chain_sent.append((sent, detail, None))
+            return None
+
+        def _stop_on_poll(fold: inject.Fold) -> float | None:
+            if stop is not None and stop.mid_turn_after is not None:
+                return _stop_mid_turn(fold)
+            return _stop_in_chain(fold)
+
         # An opening sent as a follow-up (``_InjectFollowUp.opening``) is
         # still the conversation's opening turn.
         opening_turn = follow_up is None or follow_up.opening
         try:
             # A follow-up is a status turn's kind of exchange: a door that
             # absorbs it as a steer answers no-task, which the caller retries.
-            exchange = _exchange(task, timeout, opening=opening_turn, on_poll=_stop_mid_turn)
+            exchange = _exchange(task, timeout, opening=opening_turn, on_poll=_stop_on_poll)
             opening_ended = time.monotonic()
         except inject.BudgetBelowFloor as exc:
             # Configuration, refused before the POST: the same class as a
@@ -7430,7 +8052,9 @@ class KubeAgentsHarness(AgentHarness):
 
         timed_out, stop_pending = _bound_stray(task, exchange)
 
-        infrastructure = _inject_infrastructure(task, exchange, timeout, timed_out, stop_pending)
+        infrastructure = _inject_infrastructure(
+            task, exchange, timeout, timed_out, stop_pending, stopped_in_chain=bool(chain_sent and chain_sent[0][0])
+        )
         if infrastructure is not None:
             # The planted-report run cleans up by the conversation's session,
             # which a fresh infrastructure result would otherwise drop.
@@ -7470,7 +8094,19 @@ class KubeAgentsHarness(AgentHarness):
                     raise unreachable
                 return sent, detail
 
-            send = _send_stop if stop.mid_turn_after is None else _sent_mid_turn
+            def _sent_in_chain() -> tuple[bool, str]:
+                """What the stop said, sent while the session's chain ran."""
+                sent, detail, unreachable = chain_sent[0]
+                if unreachable is not None:
+                    raise unreachable
+                return sent, detail
+
+            if stop.mid_turn_after is not None:
+                send = _sent_mid_turn
+            elif chain_sent:
+                send = _sent_in_chain
+            else:
+                send = _send_stop
             context_id = exchange.probe.context_id if exchange.probe else ""
             try:
                 self._stop_after_first_card(
@@ -7492,6 +8128,8 @@ class KubeAgentsHarness(AgentHarness):
                 )
             return result
 
+        if target is not None and target.confirm_offer:
+            return self._confirm_live_offer(result, exchange, task, target)
         if pushed is not None:
             return self._reply_under_pushed_report(
                 result,
@@ -7502,6 +8140,8 @@ class KubeAgentsHarness(AgentHarness):
             )
         if idle is not None:
             return self._reply_after_idle(result, exchange, idle)
+        if multi is not None:
+            return self._reply_in_new_conversation(result, exchange, multi)
 
         if delegation_timeout > 0:
             # The seam for delegated work, and it is the case runner's rather
@@ -7650,8 +8290,9 @@ class KubeAgentsHarness(AgentHarness):
         """Stop the work a stopped ask filed, then watch it for the window (:mod:`stop_hook`).
 
         The opening turn has ended. ``send_stop`` sends ``stop`` on the
-        conversation first, or, for a mid-turn stop, reports the ``stop``
-        already sent while that turn ran: the gateway finds the conversation's cards
+        conversation first, or, for a mid-turn stop or a stop sent while the
+        session door's chain ran, reports the ``stop`` already sent while that
+        turn ran: the gateway finds the conversation's cards
         itself, so the stop needs no card ids and reaches a card the turn
         saved a moment late. A stop the gateway took is then watched for the
         observation window with no further turn, polling the board, and graded

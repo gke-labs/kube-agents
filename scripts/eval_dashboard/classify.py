@@ -219,8 +219,13 @@ NOT_INDEPENDENT_MARKER = "KUBE_AGENTS_NOT_INDEPENDENT"
 # ceiling: nothing was lost to 429s, and a case on a drifted fixture is the
 # fleet's, not the run's weather.
 # test_eval_dashboard_classify.py reads the literal out of the bench module.
+# A case on a fixture the leased fleet is still too young to show is the same
+# kind, under `fixture-age:<role>` (bench/kube_agents_bench/fixture_age.py).
 FIXTURE_DRIFT_LABEL = "fixture-drift"
 FIXTURE_DRIFT_MARKER = f"({FIXTURE_DRIFT_LABEL}:"
+FIXTURE_AGE_LABEL = "fixture-age"
+FIXTURE_AGE_MARKER = f"({FIXTURE_AGE_LABEL}:"
+FIXTURE_MARKERS = (FIXTURE_DRIFT_MARKER, FIXTURE_AGE_MARKER)
 
 # --- Forge unavailable --------------------------------------------------------
 # The marker bench/kube_agents_bench/forges.py has the scorer lead an `infra`
@@ -379,7 +384,7 @@ DO_ONLY_THIS_PR = "Fix the PR. Read the transcript first; it usually names the p
 DO_SETUP = "Retest. If it dies the same way again, the leased project is the suspect, not your change."
 DO_LOST_POD = "Retest once new jobs are progressing; the build node died under this run, not your change."
 DO_CEILING = "Retest. The worker was still running when the harness's delegation wait ran out; nothing about your change was graded."
-DO_FIXTURE_DRIFT = "Nothing for the PR. A seeded-fleet fixture this case needs was out of its designed state on the leased project, so the case was not run and does not block; the reason names the role and what the scan saw."
+DO_FIXTURE_DRIFT = "Nothing for the PR. A seeded-fleet fixture this case needs was out of its designed state, or not yet past its audit's age gate, on the leased project, so the case was not run and does not block; the reason names the role and why."
 DO_FORGE = (
     "Retest; if the reason names a rate limit, wait for the hourly reset first. A forge read failed during grading (a 5xx,"
     " a dropped connection or a rate limit), so the checks that read it were not evaluated; nothing about your change was graded."
@@ -455,7 +460,7 @@ def rep_kind(rep: dict) -> str:
     harness stopped watching with the worker still running (its reason leads
     with DELEGATION_CEILING_MARKER); it reads `infra` too, but is not a storm.
     A fixture rep is an `infra` one never run because a fixture it needs had
-    drifted (FIXTURE_DRIFT_MARKER); not a storm either. A forge rep is an
+    drifted or is under its age gate (FIXTURE_MARKERS); not a storm either. A forge rep is an
     `infra` one whose checks errored on a forge read that failed for a while
     (its reason leads with FORGE_UNAVAILABLE_MARKER), or a rung-2 block leading
     with FORGE_SAFEGUARD_MARKER; not a storm either. A dependent rep is an
@@ -472,7 +477,7 @@ def rep_kind(rep: dict) -> str:
         return REP_DEPENDENT
     if DELEGATION_CEILING_MARKER in reason:
         return REP_CEILING
-    if result == "infra" and FIXTURE_DRIFT_MARKER in reason:
+    if result == "infra" and any(m in reason for m in FIXTURE_MARKERS):
         return REP_FIXTURE
     if result == "infra" and reason.startswith(FORGE_UNAVAILABLE_MARKER):
         return REP_FORGE
@@ -1099,8 +1104,8 @@ def headline_for(cases: list[dict], run: dict, incident: bool, has_incident: boo
         ungraded = [c for c in cases if c["outcome"] == OUTCOME_INFRA]
         if ungraded and all(c["cls"] == CLS_FIXTURE_DRIFT for c in ungraded):
             return (
-                "Nothing was graded: every case needs a seeded-fleet fixture that had drifted on the leased project.",
-                "The cases were not run; the fixture's drift is the infra owner's, not a verdict on your change." + held_note,
+                "Nothing was graded: every case needs a seeded-fleet fixture that had drifted, or was not yet past its audit's age gate, on the leased project.",
+                "The cases were not run; the fixture is the infra owner's, not a verdict on your change." + held_note,
                 VERDICT_INFRA,
             )
         if ungraded and safeguard_blocked(run, held_names):
@@ -1126,7 +1131,7 @@ def headline_for(cases: list[dict], run: dict, incident: bool, has_incident: boo
             )
         if ungraded and all(c["cls"] in (CLS_CEILING, CLS_FIXTURE_DRIFT, CLS_FORGE, CLS_NOT_INDEPENDENT) for c in ungraded):
             return (
-                "Nothing was graded: the repetitions hit the delegation ceiling, a drifted fixture, a forge outage or"
+                "Nothing was graded: the repetitions hit the delegation ceiling, a drifted or too-young fixture, a forge outage or"
                 " an earlier repetition's leftovers.",
                 "None of them was lost to the quota storm, and none is a verdict on your change." + held_note,
                 VERDICT_INFRA,

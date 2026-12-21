@@ -308,9 +308,16 @@ check_base_image distroless-static a2a/Dockerfile.hermes-bridge DISTROLESS_IMAGE
 # deployed by hand or by an eval lane, never by an install.
 check_base_image golang hack/ghes-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static hack/ghes-proxy/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
+# The mock fleet, a scale-test fixture (mocks/fleet/README.md): built and
+# deployed by hand, never by an install.
+check_base_image golang mocks/fleet/Dockerfile GOLANG_IMAGE GOLANG_VERSION
+check_base_image distroless-static mocks/fleet/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
 # The shadow-mode replay proxy, an eval fixture (hack/replay-proxy/README.md):
 # built by hand or by an eval lane, never by an install.
 check_base_image python hack/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
+# The scripted mock LLM, a scale-test fixture (mocks/llm/README.md): built and
+# loaded by hand for a scale run, never by an install.
+check_base_image python mocks/llm/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 
 # The agent plugin images pin their base with a literal `FROM repo:tag@digest`
 # rather than an ARG pair, so the ARG check above never reaches them. This
@@ -473,6 +480,7 @@ check_go_directive a2a/Dockerfile.hermes-bridge GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.tools GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.teams-inbound GOLANG_VERSION a2a/go.mod
 check_go_directive hack/ghes-proxy/Dockerfile GOLANG_VERSION hack/ghes-proxy/go.mod
+check_go_directive mocks/fleet/Dockerfile GOLANG_VERSION mocks/fleet/go.mod
 check_go_directive a2a/Dockerfile.web-console GOLANG_VERSION a2a/go.mod
 
 # hermes-agent is the one base image whose tag lives outside the Dockerfile —

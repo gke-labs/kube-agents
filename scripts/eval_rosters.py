@@ -12,7 +12,7 @@ The files under hack/eval/ hold what the eval gate runs and what blocks (#1546, 
   ``BOOTSTRAP_ADMITTED``;
 - the validated-capabilities suite has no file: ``EVAL_TIER=validated-capabilities`` runs every
   task file under ``bench/tasks/`` carrying the bare line ``suite: validated-capabilities``,
-  in sections by its ``suite_part: N`` line, one periodic each;
+  in sections by its ``suite_part: N`` line, which ``EVAL_VALIDATED_CAPABILITIES_PART`` can select;
 - ``hack/eval/replay-lane-cases.txt`` -- the registered cases ``EVAL_REPLAY_LANE=true``
   replays beyond the presubmit's, which it always replays, gating nothing;
 - ``hack/eval/replay-presubmit-cases.txt`` -- one case id per line, the presubmit
@@ -61,8 +61,8 @@ GITLAB_CASES_FILE = EVAL_DIR / "gitlab-cases.txt"
 GHES_CASES_FILE = EVAL_DIR / "ghes-cases.txt"
 # The validated-capabilities suite has no roster file: a case is on its lane when its
 # task file carries the bare line `suite: validated-capabilities`, and in section N
-# (one ci-kube-agents-validated-capabilities periodic each) when it carries
-# `suite_part: N`; no line is part 1. The two patterns are the
+# (selectable with EVAL_VALIDATED_CAPABILITIES_PART; the lane's jobs all run every
+# section) when it carries `suite_part: N`; no line is part 1. The two patterns are the
 # whole grammar, the twins of VALIDATED_CAPABILITIES_SUITE_LINE_RE and
 # VALIDATED_CAPABILITIES_PART_LINE_RE in hack/ci-eval-pr.sh; the validator refuses a
 # task file whose YAML says the suite or the part in any other spelling, so

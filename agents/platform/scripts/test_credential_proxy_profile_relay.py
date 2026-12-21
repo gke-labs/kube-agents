@@ -13,10 +13,16 @@ gets the clause that leaves out the container logs of the profile namespace
 and of the platform namespace, and a filter that can't take it is refused.
 That step also refuses the read, with a scope rule, when the broker can't
 read the scope file.
+Two tests hold the task keys on the relay's audit record: each record of a
+profile task has them, and a caller with no task gets none.
 The last tests hold the answer: for a caller of REDACTED_OUTPUT_ROLES the
 handler relays a body of the JSON type alone, passes it through
 redact_reply_body and sends its own `Content-Type` with it, and the shell
 role gets the upstream's type and bytes.
+Two tests join the client and the handler: a read that the `ApiSession` of a
+profile worker sends, with the task credential file of the worker, is
+forwarded for each entry of the set, and the same read with no task
+credential file is refused.
 Each test runs on the shipped route table, which admits the profile role on
 the relay.
 """
@@ -35,18 +41,22 @@ import tempfile
 import threading
 import types
 import unittest
+import urllib.parse
 from http.server import ThreadingHTTPServer
 from unittest import mock
 
 import api_policy
 import credential_proxy
+import credential_proxy_client
 import instance_metadata
 import scope_exclude
 import task_confinement
 import task_credential
 from credential_proxy import CredentialProxyHandler, Policy
 from credential_proxy_client import ClusterTarget
-from test_credential_proxy_profile import DOC, POD, POD_UID, PROFILE_SA, TARGET, VALID
+from test_credential_proxy_profile import (
+    CLAIMS_ONLY, DOC, POD, POD_UID, PROFILE_SA, SCHEDULED, TARGET, VALID, expected_task_keys, task_keys_of,
+)
 
 OTHER_CLUSTER = ClusterTarget(project=TARGET.project, location=TARGET.location, cluster="cluster-b")
 OTHER_PROJECT = "proj-b"
@@ -487,6 +497,47 @@ class _RecordingRelay:
         return self.answer
 
 
+def _json_bytes(body) -> bytes:
+    return json.dumps(body).encode("utf-8")
+
+
+class _SocketHttp:
+    """Stands in for the `requests` session of `ApiSession`: it sends each request to its URL over a socket.
+
+    `requests` is not in requirements-test.txt, and a test that needs it is
+    skipped where the package is absent. This has the two calls that
+    `ApiSession` makes, keeps the headers that the session gave it, and
+    answers with `status_code`, `headers`, `content` and `json()`.
+    """
+
+    def __init__(self):
+        self.sent = []
+
+    def _send(self, method, url, headers, data=None):
+        parts = urllib.parse.urlsplit(url)
+        self.sent.append({"method": method, "url": url, "headers": dict(headers or {})})
+        connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=30)
+        try:
+            target = f"{parts.path}?{parts.query}" if parts.query else parts.path
+            connection.request(method, target, body=data, headers=dict(headers or {}))
+            response = connection.getresponse()
+            raw = response.read()
+            return types.SimpleNamespace(
+                status_code=response.status, headers=dict(response.getheaders()), content=raw,
+                json=lambda: json.loads(raw),
+            )
+        finally:
+            connection.close()
+
+    def get(self, url, *, params=None, headers=None, timeout=None):
+        if params:
+            url = f"{url}{'&' if '?' in url else '?'}{urllib.parse.urlencode(params, doseq=True)}"
+        return self._send("GET", url, headers)
+
+    def post(self, url, *, json=None, headers=None, timeout=None):
+        return self._send("POST", url, {**(headers or {}), "Content-Type": "application/json"}, _json_bytes(json))
+
+
 class ProfileApiRelayRouteTest(unittest.TestCase):
     """The relay handler over a socket, for a profile caller with a real task credential.
 
@@ -607,6 +658,95 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         host, target, kwargs = self.relay.fetches[0]
         self.assertEqual((LOGGING_HOST, f"/{LOGGING_PATH}"), (host, target))
         self.assertEqual([f"projects/{TARGET.project}"], json.loads(kwargs["body"])[api_policy.LOGGING_RESOURCE_NAMES])
+
+    # -- the client: the `ApiSession` of a profile worker against this handler --
+
+    def client_session(self, task_token=VALID["token"]):
+        """An `ApiSession` at this handler and its transport, with the two token files of a worker.
+
+        With `task_token` None the task credential file is absent, as it is
+        outside a task.
+        """
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        caller_file = os.path.join(folder.name, "caller-token")
+        task_file = os.path.join(folder.name, "task-token")
+        with open(caller_file, "w", encoding="utf-8") as stream:
+            stream.write("caller-token\n")
+        if task_token is not None:
+            with open(task_file, "w", encoding="utf-8") as stream:
+                stream.write(task_token + "\n")
+        environment = mock.patch.dict(os.environ, {
+            "CREDENTIAL_PROXY_TOKEN_FILE": caller_file,
+            credential_proxy_client.TASK_TOKEN_FILE_ENV: task_file,
+            # The handler is pinned to the default domain in `setUp`; the client reads these two names.
+            credential_proxy_client.GOOGLE_CLOUD_UNIVERSE_DOMAIN_ENV: "",
+            credential_proxy_client.CLOUDSDK_UNIVERSE_DOMAIN_ENV: "",
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+        transport = _SocketHttp()
+        session = credential_proxy_client.ApiSession(f"http://127.0.0.1:{self.server.server_port}", http=transport)
+        return session, transport
+
+    def recorded_profile_checks(self):
+        """Each answer that `profile_api_relay_refusal` gives the handler from here on."""
+        answers = []
+        check = credential_proxy.profile_api_relay_refusal
+
+        def recording(*args, **kwargs):
+            answer = check(*args, **kwargs)
+            answers.append(answer)
+            return answer
+
+        patcher = mock.patch.object(credential_proxy, "profile_api_relay_refusal", recording)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return answers
+
+    def test_each_entry_of_the_set_through_the_client_session_is_forwarded(self):
+        """The client and the handler together: `ApiSession` sends the task credential of the worker, the task
+        names the cluster, the read names the project of the task by its ID, and the install excludes no cluster.
+        The profile check refuses no entry of the set."""
+        session, transport = self.client_session()
+        checks = self.recorded_profile_checks()
+        reads = [(rule_id, host, path, None) for rule_id, (host, path) in get_paths(TARGET.project).items()]
+        reads.append((
+            api_policy.LOGGING_ENTRIES_LIST_RULE, LOGGING_HOST, LOGGING_PATH,
+            {api_policy.LOGGING_RESOURCE_NAMES: [f"projects/{TARGET.project}"], api_policy.LOGGING_FILTER: CALLER_FILTER},
+        ))
+        self.assertEqual(credential_proxy.PROFILE_API_RELAY_RULES, {rule_id for rule_id, *_ in reads})
+        # One read has a query, sent with `params=` as each caller of the session sends it.
+        params = {"filter": 'metric.type="a"', "interval.endTime": "2026-01-01T00:00:00Z", "pageSize": "5"}
+        query = "filter=metric.type%3D%22a%22&interval.endTime=2026-01-01T00%3A00%3A00Z&pageSize=5"
+        for rule_id, host, path, body in reads:
+            with self.subTest(rule=rule_id):
+                self.relay.fetches.clear()
+                transport.sent.clear()
+                checks.clear()
+                url = f"https://{host}/{path}"
+                with_query = rule_id == "gcp.api.monitoring.timeseries-list"
+                if body is not None:
+                    answer = session.post(url, json=body)
+                else:
+                    answer = session.get(url, params=params if with_query else None)
+                self.assertEqual(200, answer.status_code, answer.content)
+                [sent] = transport.sent
+                self.assertEqual("Bearer caller-token", sent["headers"].get("Authorization"))
+                self.assertEqual(VALID["token"], sent["headers"].get(credential_proxy_client.TASK_CREDENTIAL_HEADER))
+                self.assertEqual([None], checks, "the profile check did not run one time, or it refused the read")
+                [(to_host, target, _)] = self.relay.fetches
+                self.assertEqual((host, f"/{path}?{query}" if with_query else f"/{path}"), (to_host, target))
+
+    def test_a_read_through_the_client_session_with_no_task_credential_file_is_refused(self):
+        session, transport = self.client_session(task_token=None)
+        checks = self.recorded_profile_checks()
+        host, path = get_paths(TARGET.project)["gcp.api.monitoring.timeseries-list"]
+        answer = session.get(f"https://{host}/{path}")
+        [sent] = transport.sent
+        self.assertNotIn(credential_proxy_client.TASK_CREDENTIAL_HEADER, sent["headers"])
+        self.assert_refused((answer.status_code, answer.json()), task_confinement.RULE_TASK_TARGET)
+        self.assertEqual([(task_confinement.RULE_TASK_TARGET, credential_proxy.PROFILE_API_RELAY_NO_TASK)], checks)
 
     # -- the log rule: the container logs of the profile and platform namespaces stay out --
 
@@ -935,6 +1075,79 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         status, body = self.get("gcp.api.monitoring.timeseries-list", project=OTHER_PROJECT, token=None)
         self.assertEqual(200, status, body)
         self.assertEqual(1, len(self.relay.fetches))
+
+    # -- the task keys on the audit record (#6674) --
+
+    @staticmethod
+    def audits_of(logs):
+        """The tool-execution audit mapping of each record that carries one, in order."""
+        mappings = [getattr(record, credential_proxy.AUDIT_EXTRA_KEY, None) for record in logs.records]
+        return [m for m in mappings if m and m.get("event_type") == credential_proxy.TOOL_EXECUTION_AUDIT_EVENT]
+
+    def test_the_records_of_a_profile_task_carry_the_task_keys_of_its_credential(self):
+        monitoring = "gcp.api.monitoring.timeseries-list"
+
+        def an_answer_of_another_type(token):
+            answer = credential_proxy.ApiRelayResponse(status=200, content_type="text/plain", body=b"text")
+            with mock.patch.object(self.relay, "answer", answer):
+                return self.get(monitoring, token=token)
+
+        # Each status that the relay writes: `started` and one verdict.
+        reads = {
+            "a forwarded GET": (lambda token: self.get(monitoring, token=token), "completed"),
+            "a forwarded Logging read": (lambda token: self.logging_read(token=token), "completed"),
+            "a path that is not in normal form": (
+                lambda token: self.request("GET", MONITORING_HOST, f"v3/projects/{TARGET.project}/../x", token=token),
+                "rejected",
+            ),
+            "a read of another project, which the profile check refuses": (
+                lambda token: self.get(monitoring, project=OTHER_PROJECT, token=token), "blocked",
+            ),
+            "a Logging filter that the body step refuses": (
+                lambda token: self.logging_read(filter_text="(severity>=ERROR", token=token), "blocked",
+            ),
+            "an upstream answer of another type": (an_answer_of_another_type, "failed"),
+        }
+        for credential, case in (("a builtin schedule trigger", SCHEDULED), ("no trigger", VALID)):
+            for name, (read, verdict) in reads.items():
+                with self.subTest(name, credential=credential):
+                    with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                        read(case["token"])
+                    audits = self.audits_of(logs)
+                    self.assertEqual(["started", verdict], [audit["status"] for audit in audits])
+                    for audit in audits:
+                        self.assertEqual(expected_task_keys(case), task_keys_of(audit))
+                        self.assertEqual(credential_proxy.API_RELAY_AUDIT_TOOL, audit["tool"])
+                        self.assertEqual(POD, audit["pod"])
+        self.assertEqual(
+            {"task", "jti", "profile", "tier", "trigger", "triggerOrigin"}, set(expected_task_keys(SCHEDULED)),
+        )
+
+    def test_a_caller_with_no_task_gets_the_records_with_no_task_key(self):
+        monitoring = "gcp.api.monitoring.timeseries-list"
+
+        def as_the_profile(token):
+            return self.get(monitoring, token=token)
+
+        def as_the_shell(token):
+            self.as_the_shell()
+            return self.get(monitoring, token=token)
+
+        for name, read, token, verdict in (
+            ("a profile caller with no task credential", as_the_profile, None, "blocked"),
+            # The gate admits a claims-only credential as no task.
+            ("a profile caller with a claims-only credential", as_the_profile, CLAIMS_ONLY["token"], "blocked"),
+            # Last: it changes the caller of the server.
+            ("the shell role", as_the_shell, None, "completed"),
+        ):
+            with self.subTest(name):
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    read(token)
+                audits = self.audits_of(logs)
+                self.assertEqual(["started", verdict], [audit["status"] for audit in audits])
+                for audit in audits:
+                    self.assertEqual({}, task_keys_of(audit))
+                    self.assertEqual(credential_proxy.API_RELAY_AUDIT_TOOL, audit["tool"])
 
     # -- the answer: a caller of REDACTED_OUTPUT_ROLES gets it through redact_reply_body --
 

@@ -7,8 +7,8 @@ URL, and the second forge would be a second client rather than a second class.
 
 Kept apart from `forge.py` because the two answer different questions --
 `forge.py` says which call to make, this says what came back means -- and
-because the recorded responses under `testdata/providers/github/` are tested against
-this file alone.
+because the recorded GitHub responses the contract tests replay are tested
+against this file alone.
 """
 
 from __future__ import annotations

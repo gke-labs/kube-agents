@@ -239,7 +239,13 @@ def run_dirs(tmp_path_factory):
             if key not in cache:
                 _replaying[:] = [REPLAYS[replay]()]
                 out = io.StringIO()
-                with contextlib.redirect_stdout(out):
+                # The replay stands in for CI's transport, which the lane names:
+                # with AGENT_TRANSPORT unset the harness would refuse the run for
+                # the inject door's token before the replay is reached (#10235).
+                # Set here, not with the fixture's other variables, because the
+                # gate fixture clears PIPELINE_ENV before this runs.
+                with pytest.MonkeyPatch.context() as transport, contextlib.redirect_stdout(out):
+                    transport.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)
                     devops_bench_main(
                         [
                             str(task),

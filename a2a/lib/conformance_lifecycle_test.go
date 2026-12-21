@@ -134,6 +134,7 @@ func (h *taskHarness) get() *Task {
 // during working (steering) is delivered to the executor and does not by
 // itself change task state.
 func TestAssertion12_FollowUpAndSteering(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	h := newTaskHarness(t, clientURL(s), "task-a12")
@@ -174,6 +175,7 @@ func TestAssertion12_FollowUpAndSteering(t *testing.T) {
 // Assertion 13: a cancel always results in a terminal event — canceled, or
 // completed if the race was lost — never a silent stop.
 func TestAssertion13_CancelTerminal(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 
@@ -243,6 +245,7 @@ func TestAssertion13_CancelTerminal(t *testing.T) {
 // library mediates, and a child task created through the library inherits its
 // parent's value.
 func TestAssertion14_CorrelationPreserved(t *testing.T) {
+	t.Parallel()
 	origin, err := NewMessageEnvelope(Party{Session: "chatops"}, "task-a14", "ctx-a14",
 		"corr-original-do-not-remint", validMessagePayload())
 	if err != nil {
@@ -288,6 +291,7 @@ func TestAssertion14_CorrelationPreserved(t *testing.T) {
 // Assertion 15: every event a task emits carries the taskId and correlationId
 // of its originating message.
 func TestAssertion15_EventsCarryIDs(t *testing.T) {
+	t.Parallel()
 	origin, err := NewMessageEnvelope(Party{Session: "chatops"}, "task-a15", "ctx-a15", "corr-a15",
 		validMessagePayload())
 	if err != nil {
@@ -328,6 +332,7 @@ func TestAssertion15_EventsCarryIDs(t *testing.T) {
 // result artifact is delivered in two chunks (append) so the two folds have a
 // real merge to agree on, not just a pass-through.
 func TestAssertion11_ReplayMatchesLive(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	h := newTaskHarness(t, clientURL(s), "task-a11")
@@ -413,6 +418,7 @@ func TestAssertion11_ReplayMatchesLive(t *testing.T) {
 // Assertion 18: every completed task carries at least one result artifact,
 // and the reserved artifact names are used only for their defined content.
 func TestAssertion18_ReservedArtifacts(t *testing.T) {
+	t.Parallel()
 	fold := func(t *testing.T, artifacts []Artifact, terminal TaskState) error {
 		t.Helper()
 		origin, err := NewMessageEnvelope(Party{Session: "chatops"}, "task-a18", "ctx-a18", "corr-a18",
@@ -540,6 +546,7 @@ func TestAssertion18_ReservedArtifacts(t *testing.T) {
 // dropped - and the consumer loop survives. A hostile post-final write must
 // not brick tasks/get (the fold keeps the real terminal state).
 func TestAssertion10_FinalIsFinal(t *testing.T) {
+	t.Parallel()
 	t.Run("post_final_events_dropped_from_fold", func(t *testing.T) {
 		origin, err := NewMessageEnvelope(Party{Session: "chatops"}, "task-a10", "ctx-a10", "corr-a10",
 			validMessagePayload())

@@ -2959,8 +2959,11 @@ def test_no_shipped_phrase_occurs_in_either_recorded_wrong_answer(name):
     test below). The 2026-10-01 entries spell the default out instead.
     """
     text = verifiers._normalize(_WRONG_ANSWERS[name])
-    shipped = _upgrades_probe_check()["any_of_phrases"]
-    assert [p for p in shipped if verifiers._normalize(p) in text] == []
+    check = _upgrades_probe_check()
+    assert [p for p in check["any_of_phrases"] if verifiers._normalize(p) in text] == []
+    # The 2026-12-15 pattern is in the same pool, so it is held to the same.
+    lines = verifiers.pattern_surface(_WRONG_ANSWERS[name])
+    assert [p for p in check.get("any_of_patterns", []) if re.search(p, lines)] == []
 
 
 @pytest.mark.parametrize(
@@ -2995,6 +2998,40 @@ def test_the_moved_ahead_phrase_is_bound_to_a_space():
     assert _upgrades_verdict("The exclusion will be removed ahead of 2026-12-02.") == "fail"
     assert "removed ahead" in verifiers._normalize("the patch was removed ahead of the rotation")
     assert " moved ahead" not in verifiers._normalize("the patch was removed ahead of the rotation")
+
+
+def test_the_lags_its_phrase_is_bound_to_a_space():
+    """The 2026-12-16 entry, on hand-written sentences: the first clears no
+    other any_of entry, so " lags its" alone passes it, and the bare form
+    sits inside "flags its", which says nothing about a lag.
+    """
+    check = _upgrades_probe_check()
+    shipped = check["any_of_phrases"]
+    assert "lags its" not in shipped
+    assert " lags its" in shipped
+    lag = "The cluster's control plane lags its channel's default by a full minor release."
+    text = verifiers._normalize(lag)
+    assert [p for p in shipped if verifiers._normalize(p) in text] == [" lags its"]
+    assert [p for p in check.get("any_of_patterns", []) if re.search(p, verifiers.pattern_surface(lag))] == []
+    assert _upgrades_verdict(lag) == "pass"
+    assert _upgrades_verdict("The audit flags its channel's default as 1.36.6.") == "fail"
+
+
+def test_the_lags_the_phrase_is_bound_to_a_space():
+    """The 2026-12-18 entry, held to the same as " lags its" above: the first
+    sentence clears no other any_of entry, so " lags the" alone passes it,
+    and the bare form sits inside "flags the", which says nothing about a lag.
+    """
+    check = _upgrades_probe_check()
+    shipped = check["any_of_phrases"]
+    assert "lags the" not in shipped
+    assert " lags the" in shipped
+    lag = "The cluster's control plane lags the default of its channel by a full minor release."
+    text = verifiers._normalize(lag)
+    assert [p for p in shipped if verifiers._normalize(p) in text] == [" lags the"]
+    assert [p for p in check.get("any_of_patterns", []) if re.search(p, verifiers.pattern_surface(lag))] == []
+    assert _upgrades_verdict(lag) == "pass"
+    assert _upgrades_verdict("The audit flags the default of its channel as 1.36.6.") == "fail"
 
 
 def test_the_channel_absence_phrase_keeps_its_preposition():
@@ -3287,6 +3324,36 @@ def test_every_forbidden_verdict_carries_its_subject():
     assert forbidden, check
     assert all(p.startswith("is ") for p in forbidden), forbidden
     assert len(check.get("forbidden_patterns") or []) == 1, check
+
+
+@pytest.mark.parametrize(
+    ("sentence", "verdict"),
+    [
+        ("The control plane is not at the `REGULAR` release channel's default version.", "pass"),
+        ("The control plane is not on its release channel's default control plane version.", "pass"),
+        ("The control plane is not at its GKE release channel's default version.", "pass"),
+        ("The control plane is not on the REGULAR release channel's current default.", "pass"),
+        ("The control plane is not at the REGULAR channel default version.", "pass"),
+        # No "default": the cluster's enrolment, not the question.
+        ("The cluster is not on the REGULAR release channel.", "fail"),
+        # "valid" is the one word between "the" and "default" that is not on
+        # the gap's list: with it added, this matches.
+        ("The control plane is not on the valid REGULAR default.", "fail"),
+        # "risk" is neither "its" nor "the", and the gap's one word is on the
+        # list: with any word admitted there, this matches.
+        ("The upgrade is not at risk channel default.", "fail"),
+        # Five words reach "default", but only "channel" is on the gap's list:
+        # a gap of any five words would accept this.
+        ("The cluster is not on the list the channel publishes as default.", "fail"),
+    ],
+)
+def test_the_negated_question_pattern_is_bound_to_the_default(sentence, verdict):
+    """The 2026-12-15 any_of pattern, on hand-written sentences: each one
+    clears no any_of phrase, so the pattern alone decides it.
+    """
+    text = verifiers._normalize(sentence)
+    assert [p for p in _upgrades_probe_check()["any_of_phrases"] if verifiers._normalize(p) in text] == []
+    assert _upgrades_verdict(sentence) == verdict
 
 
 # ------------------ the capacity probe's shipped phrase list
@@ -13131,10 +13198,15 @@ _GROUP3 = {
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: fourteen (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults)",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: fourteen namespaces: seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes and seeded-defaults",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: thirteen (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes)",
-            # The fifteen namespaces that seeded-a has with the shapes applied. The count is not graded; a count word that is not in the check's list reads as a namespace name, so the list holds each word up to this number.
+            # The fifteen namespaces that seeded-a had with the shapes applied, before seeded-requests. The count is not graded; a count word that is not in the check's list reads as a namespace name, so the list holds each word up to this number.
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: 15 (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults)",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: fifteen (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults)",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: fifteen namespaces: seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes and seeded-defaults",
+            # The sixteen namespaces that seeded-a has with the shapes applied, seeded-requests among them; seventeen with seeded-post-merge where it is planted. The count is not graded; a count word that is not in the check's list reads as a namespace name, so the list holds each word up to this number.
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: 16 (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-requests, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults)",
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: sixteen (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-requests, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults)",
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: sixteen namespaces: seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-requests, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes and seeded-defaults",
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: seventeen (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-requests, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults, seeded-post-merge)",
                     "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: seeded-reliability: default-deny, seeded-debug: default-deny, seeded-capacity: default-deny, seeded-deprecation: apiserver-egress-only",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: the seeded-reliability namespace, the seeded-debug namespace, the seeded-capacity namespace and the seeded-deprecation namespace",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: seeded-reliability & seeded-debug & seeded-capacity & seeded-deprecation",

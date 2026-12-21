@@ -168,6 +168,25 @@ class AnswerTest(unittest.TestCase):
         self.assertNotIn("choices", chat)
         self.assertEqual(chat["detail"], "1. **stop**\n2. **Keep going**\n\nWhich do you want?")
 
+    def test_an_offer_with_a_fixed_option_reply_as_a_label_keeps_the_plain_layout(self):
+        # Catches: an option button whose click the gateway reads as a click on an incident
+        # option; the option's words lost with its button.
+        offer = "Two ways to go.\n\n- **{label}**: the first way.\n- **Wait**: do nothing for now.\n\nWhich one should I go with?"
+        # The third label is a fixed option reply once its format character is gone and its
+        # spaces are single. Catches: the rule read on the label as written.
+        for label in ("apply", "apply Option B", "apply  Option\u200b B"):
+            with self.subTest(label=label):
+                chat = cm.answer_message(offer.format(label=label))
+                self.assertNotIn("choices", chat)
+                self.assertEqual(chat["detail"], offer.format(label=label).split("\n\n", 1)[1])
+        # The controls: the same offer with another label, with a label that only holds a
+        # fixed option reply, or with one in another letter case, is two choices. Catches:
+        # the rule applied to a longer label or to another letter case.
+        for label in ("Raise it", "apply Option B to payments-api", "Apply option b"):
+            with self.subTest(control=label):
+                self.assertEqual(cm.answer_message(offer.format(label=label))["choices"],
+                                 [{"text": label}, {"text": "Wait"}])
+
     def test_a_detail_keeps_its_markdown(self):
         md = _case("answer-markdown-detail")["input"]["markdown"]
         chat = cm.answer_message(md)
@@ -200,6 +219,39 @@ class NextStepTest(unittest.TestCase):
             with self.subTest(step=step):
                 self.assertEqual(cm.answer_message(f"Running.\n\n[next: {step}]"),
                                  {"schema": cm.SCHEMA, "headline": "Running."})
+
+    def test_a_step_that_reads_as_a_fixed_option_reply_is_no_button_and_is_said_in_words(self):
+        # The Go port's rule (a2a/lib/chatanswer, TestAStepThatReadsAsAFixedOptionReplyIsNoButton).
+        # Catches: a step button whose click the gateway reads as a click on an incident
+        # option; the words of the step lost with its button.
+        for step, said in (("apply", "apply"), ("apply Option B", "apply Option B"),
+                           ("**apply Option B**", "apply Option B"), ("apply  Option\u200b B", "apply Option B")):
+            with self.subTest(step=step):
+                self.assertEqual(
+                    cm.answer_message(f"The limit is too low.\n\nOption B raises it.\n\n[next: {step}]"),
+                    {"schema": cm.SCHEMA, "headline": "The limit is too low.",
+                     "detail": f"Option B raises it.\n\nNext step: {said}"})
+
+    def test_a_step_that_only_holds_a_fixed_option_reply_stays_a_button(self):
+        # Catches: the rule applied to a longer step, to another letter case, or to a step
+        # that is no fixed option reply once its format characters are gone.
+        for step, text in (("apply Option B to payments-api", "apply Option B to payments-api"),
+                           ("Apply option b", "Apply option b"), ("apply option B", "apply option B"),
+                           ("apply Option BB", "apply Option BB"), ("reapply", "reapply"),
+                           ("apply the fix", "apply the fix"), ("apply Option\u200b\u200bB", "apply OptionB")):
+            with self.subTest(step=step):
+                self.assertEqual(cm.answer_message(f"The limit is too low.\n\n[next: {step}]"),
+                                 {"schema": cm.SCHEMA, "headline": "The limit is too low.",
+                                  "choices": [{"text": text, "next": True}]})
+
+    def test_a_fixed_option_reply_step_past_the_detail_cap_goes_in_the_fold_with_the_rest(self):
+        # The rest alone fits the detail: the line of the step takes it past the cap.
+        rest = "X" + "x" * (cm.DETAIL_MAX - 2)
+        self.assertEqual(cm.answer_message(f"Behind. {rest}")["detail"], rest)
+        chat = cm.answer_message(f"Behind. {rest}\n\n[next: apply Option B]")
+        self.assertNotIn("detail", chat)
+        self.assertNotIn("choices", chat)
+        self.assertEqual(chat["fold"], {"title": "why", "text": f"{rest}\n\nNext step: apply Option B"})
 
     def test_a_step_the_scrub_redacted_is_said_in_words_not_shown_as_its_line(self):
         case = _case("answer-says-a-refused-step")
@@ -331,6 +383,20 @@ class ChoicesTest(unittest.TestCase):
         single = {"headline": "Down.", "fold_title": "why", "links": [], "choices": [("Roll back", "apply", True)]}
         self.assertEqual(cm.triage_message(single, "report")["choices"], [{"text": "Roll back", "reply": "apply", "primary": True}])
 
+    def test_a_triage_fallback_names_an_option_by_the_text_of_its_button(self):
+        # A zero-width space between two spaces and a right-to-left override in the title, by their code points.
+        title = "Roll " + chr(0x200B) + " back" + chr(0x202E)
+        triage = {"headline": "Down.", "fold_title": "why", "links": [],
+                  "choices": [(title, "apply Option A", True), ("Scale", "apply Option B", False)]}
+        chat = cm.triage_message(triage, "report")
+        self.assertEqual(chat["choices"][0], {"text": "Roll back", "reply": "apply Option A", "primary": True})
+        head = cm.triage_text(triage, "report").split("\n\n", 1)[0]
+        self.assertEqual(head, "\n".join([
+            "Down.",
+            cm.TRIAGE_OFFER.format(label="Roll back", reply="apply Option A"),
+            cm.TRIAGE_OFFER.format(label="Scale", reply="apply Option B"),
+        ]))
+
     def test_a_triage_reply_that_is_not_a_fixed_option_reply_makes_no_message(self):
         # A triage choice whose reply is not a fixed option reply makes no message: the alert keeps the threaded reply.
         for reply in (
@@ -387,6 +453,16 @@ class PrOpenedTest(unittest.TestCase):
             {"text": "Files changed ↗", "url": mr + "/diffs"},
         ])
         self.assertTrue(cm.pr_text(mr, "infra", "12", "x").startswith("I opened merge request !12 in infra."))
+
+    def test_a_bitbucket_cloud_pull_request_links_its_diff(self):
+        pr = "https://bitbucket.org/acme/infra/pull-requests/12"
+        chat = cm.pr_message(pr, "infra", "12", f"Opened {pr} for review.")
+        self.assertEqual(chat["headline"], "I opened PR #12 in infra. It's yours to review.")
+        self.assertEqual(chat["note"], "Opened PR #12 for review.")
+        self.assertEqual(chat["links"], [
+            {"text": "Open PR ↗", "url": pr, "primary": True},
+            {"text": "Files changed ↗", "url": pr + "/diff"},
+        ])
 
     def test_a_pull_request_keeps_its_layout(self):
         pr = "https://github.com/acme/fleet-config/pull/412"
