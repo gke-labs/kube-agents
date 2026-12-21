@@ -222,7 +222,8 @@ of the `curator` rule. The hold added one mutation to the row of gap 3:
 the MCP role's set.
 
 The row of the `snapshot` hold also reads the set of roles that the dispatch hands to the verb,
-with one more mutation: `A3-held-snapshot-runs-with-no-set-of-roles`.
+with two more mutations: `A3-held-snapshot-runs-with-no-set-of-roles` and
+`A3-snapshot-outside-the-host-table-runs-with-no-set-of-roles`.
 
 One limit stays in gap 2: the mutation for the exec route keeps the handler's call to
 `task_confinement.confine` and drops the command that the call gives back. No mutation removes

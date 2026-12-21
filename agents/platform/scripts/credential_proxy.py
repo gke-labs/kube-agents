@@ -3522,6 +3522,8 @@ SNAPSHOT_MANAGED_ONLY_REFUSALS: Mapping[str, str] = types.MappingProxyType({
     CALLER_ROLE_CURATOR: "the curator caller may snapshot only managed repositories",
     CALLER_ROLE_PROFILE: "a profile caller may snapshot only managed repositories",
 })
+# The verb that `_dispatch_vcs_post` hands the roles of `_clone_roles`.
+CLONE_VERB = "clone"
 
 
 def vcs_snapshot_is_managed_only(role: str, verb: str) -> bool:
@@ -7044,6 +7046,12 @@ ROLE_MANAGED = vcs_broker.ROLE_MANAGED
 ROLE_CONTEXT = vcs_broker.ROLE_CONTEXT
 ROLE_PROJECT = vcs_broker.ROLE_PROJECT
 ROLE_UNREGISTERED = vcs_broker.ROLE_UNREGISTERED
+# The repository roles that `_dispatch_vcs_post` admits a role-selected
+# `snapshot` for: each role but project. The project gate answers for a
+# project repository, and `project_read_refusal` admits no caller of a
+# role-selected `snapshot` for one. Where the dispatch hands the verb this
+# set, the verb holds its own role read to it (`VcsBroker.snapshot`).
+ROLE_SELECTED_SNAPSHOT_ROLES = frozenset({ROLE_MANAGED, ROLE_CONTEXT, ROLE_UNREGISTERED})
 
 _managed_repository_cache: tuple[float, frozenset[str]] | None = None
 _managed_repository_lock = threading.Lock()
@@ -7263,7 +7271,7 @@ def repository_role(repository: str, forge: providers.Forge | None = None) -> st
     project_read_refusal, whatever else lists it. Then managed wins. A repository in both lists is one the install writes to, and
     the write path must see it exactly as it would without the second entry.
     Consulted by the vcs `snapshot` verb to decide what credential a clone
-    gets (and, for a caller that the dispatch holds the verb for, whether
+    gets (and, with the roles that the dispatch hands the verb, whether
     the verb serves the repository), and by nothing that gates a write:
     `repository_is_managed` stays the only question `commit`, `push`, the API
     routes and the refresh route ask, and `ROLE_CONTEXT` is not an answer any
@@ -22691,6 +22699,19 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         the role again to choose its credential, and it is held there to this
         set (`VcsBroker.snapshot`).
         """
+        return self._managed_and_project_roles(verb, role)
+
+    def _clone_roles(self, verb: str, role: Any) -> frozenset[str]:
+        """The repository roles that the dispatch admits a `clone` for.
+
+        Managed, and project when project_read_refusal admits the caller. The
+        verb reads the role again to choose its credential, and it is held
+        there to this set (`VcsBroker.clone`).
+        """
+        return self._managed_and_project_roles(verb, role)
+
+    def _managed_and_project_roles(self, verb: str, role: Any) -> frozenset[str]:
+        """Managed, and project when project_read_refusal admits this request's caller."""
         if self._project_read_rule(verb, role) is None:
             return frozenset({ROLE_MANAGED, ROLE_PROJECT})
         return frozenset({ROLE_MANAGED})
@@ -22705,10 +22726,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         An unreadable project list on a gated verb is left to the managed
         list's gate, which reads the project list first (repository_is_managed)
         and so answers its own 503, whatever the managed list holds. On a
-        role-selected verb it is a 503 here: that verb's broker call
-        reads the lists again to choose its credential, and a read that
-        succeeds there would pick the project's credential for a caller this
-        gate never admitted.
+        role-selected verb it is a 503 here: no later gate asks the lists
+        for that verb, and its broker call reads lists that cannot be read as
+        unregistered.
 
         A refused caller gets the answer an unregistered repository gets, so
         the refusal does not say which names are project repositories; the
@@ -27062,6 +27082,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 named, outside = payload.get("repository"), None
                 if role_selected:
                     named, outside = self.vcs.snapshot_source(named)
+                    # The verb reads the role again to choose its credential: it
+                    # holds that read to the roles a role-selected caller is
+                    # admitted for.
+                    route = functools.partial(route, held_to=ROLE_SELECTED_SNAPSHOT_ROLES)
                 elif managed_only:
                     named, outside = self.vcs.snapshot_source(named)
                     if outside is not None:
@@ -27076,6 +27100,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     # The verb reads the role again to choose its credential:
                     # it holds that read to the roles this caller is admitted for.
                     route = functools.partial(route, held_to=self._held_snapshot_roles(verb, role))
+                if verb == CLONE_VERB:
+                    # The verb reads the role again to choose its credential:
+                    # it holds that read to the roles this caller is admitted for.
+                    route = functools.partial(route, held_to=self._clone_roles(verb, role))
                 # `proposal-listing` with no repository answers every managed
                 # repository's kept listing from memory: the names are the
                 # broker's own managed list, no repository is resolved and no
