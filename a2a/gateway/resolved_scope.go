@@ -110,7 +110,8 @@ type resolvedClusters struct {
 
 // resolvedClustersOf is doc's `clusters` map, or false when the document
 // has none to give: no document, one whose state admits nothing, no map (the
-// publisher drops it first when the document is over its budget, and omits
+// publisher drops it, after the display-only `retiring` list, when the
+// document is over its budget, and omits
 // an empty one), or a value that isn't a map. Each entry is read on its own,
 // as the publisher's `_clean_clusters` reads a previous document's: one whose
 // `at` isn't the publisher's time format, or whose clusters aren't a list of

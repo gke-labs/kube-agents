@@ -88,6 +88,39 @@ class ForgeCallTest(unittest.TestCase):
             sent,
         )
 
+    def test_the_names_of_a_batch_listing_travel_as_one_name_does(self):
+        # The batch listing names its repositories in a list, and the broker
+        # holds each to the check a single name passes: a bare name registered
+        # as GitHub must reach a broker with two forges with its host too.
+        sent = []
+        entries = [
+            {"type": "github", "url": "https://github.com/acme/fleet"},
+            {"type": "gitlab", "url": "https://gitlab.com/acme/infra"},
+        ]
+        with mock.patch.dict(os.environ, {"CREDENTIAL_PROXY_URL": "http://127.0.0.1:1"}), \
+                mock.patch.object(vcs_client.credential_proxy_client, "vcs_call",
+                                  lambda endpoint, verb, payload: sent.append(payload) or {}), \
+                mock.patch("gitops_workspace.mounted_repo_entries",
+                           side_effect=lambda key: entries if key == "managed_repos" else []):
+            vcs_client._registered_urls.cache_clear()
+            asked = {"repositories": ["acme/fleet", "gitlab.com/acme/infra", "acme/unregistered"], "shape": "head-revision"}
+            vcs_client.call("batch-list", asked)
+            # A field of that name that is no list is sent as it is, for the broker to refuse.
+            vcs_client.call("batch-list", {"repositories": "acme/fleet"})
+        vcs_client._registered_urls.cache_clear()
+        self.assertEqual(
+            sent,
+            [
+                {
+                    "repositories": ["https://github.com/acme/fleet", "gitlab.com/acme/infra", "acme/unregistered"],
+                    "shape": "head-revision",
+                },
+                {"repositories": "acme/fleet"},
+            ],
+        )
+        # The caller's own payload is not rewritten.
+        self.assertEqual(asked["repositories"][0], "acme/fleet")
+
     def test_every_managed_name_reaches_a_two_forge_broker_with_a_host(self):
         # Review (#2437): `get_managed_repos` no longer qualifies every GitHub
         # name beside a second forge, so each name it hands out must leave

@@ -5151,6 +5151,77 @@ class SnapshotTest(unittest.TestCase):
                 self.assertEqual([], forge.read_ensured)
                 self.assertEqual([], self.calls)
 
+    def test_a_clone_is_served_for_each_role_of_its_set(self):
+        # `held_to` is the set of roles that the dispatcher admits the caller
+        # for. A role of the set is served on the credential of that role.
+        read_config = (("http.extraheader", "AUTHORIZATION: basic eA=="),)
+        for role, held_to in (
+            ("managed", frozenset({"managed"})),
+            ("managed", frozenset({"managed", "project"})),
+            ("project", frozenset({"managed", "project"})),
+        ):
+            with self.subTest(role=role, held_to=sorted(held_to)):
+                self.calls.clear()
+                self.refreshed.clear()
+                forge = ContextReadingForge(self.forges, self.refreshed, read_config=read_config)
+                forge.credential.config = (("credential.helper", "!managed"),)
+                broker = self.make_broker(forge, repository_role=lambda forge, repo, role=role: role)
+                answer = broker.clone({"repository": self.REPOSITORY}, held_to=held_to)
+                self.assertEqual(self.main_tip, answer["revision"])
+                if role == "managed":
+                    self.assertEqual((["acme/infra"], []), (self.refreshed, forge.read_ensured))
+                    self.assertEqual({(("credential.helper", "!managed"),)}, self.configs())
+                else:
+                    self.assertEqual(([], ["acme/infra"]), (self.refreshed, forge.read_ensured))
+                    self.assertEqual({(self.HELPER_CLEARED, *read_config)}, self.configs())
+
+    def test_a_clone_answers_for_a_role_outside_its_set_as_for_an_unregistered_repository(self):
+        # The role that `clone` reads is held to `held_to`. Outside the set
+        # the answer is the refusal that `clone` has for an unregistered
+        # repository, with the same status, code and text; no credential is
+        # made current and no git command runs. Lists that cannot be read are
+        # a 503 with each set.
+        def unreadable(forge, repo):
+            raise RuntimeError("kubectl exited 1")
+
+        managed, with_project = frozenset({"managed"}), frozenset({"managed", "project"})
+        lists_unavailable = (503, "REPOSITORY_LISTS_UNAVAILABLE", "the repository lists could not be read")
+        not_managed = (
+            403,
+            "REPOSITORY_NOT_MANAGED",
+            "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
+        )
+        cases = (
+            ("a project repository, project not in the set", lambda forge, repo: "project", managed, not_managed),
+            ("an unregistered repository", lambda forge, repo: "unregistered", with_project, not_managed),
+            ("a context repository", lambda forge, repo: "context", with_project, not_managed),
+            ("lists that cannot be read", unreadable, managed, lists_unavailable),
+            ("lists that cannot be read, project in the set", unreadable, with_project, lists_unavailable),
+        )
+        for case, role_of, held_to, want in cases:
+            with self.subTest(case=case):
+                self.calls.clear()
+                self.refreshed.clear()
+                forge = ContextReadingForge(self.forges, self.refreshed, read_config=(("http.extraheader", "x"),))
+                forge.credential.config = (("credential.helper", "!managed"),)
+                broker = self.make_broker(forge, repository_role=role_of)
+                with self.assertRaises(WorkspaceError) as caught:
+                    broker.clone({"repository": self.REPOSITORY}, held_to=held_to)
+                exc = caught.exception
+                self.assertEqual(want, (exc.status, exc.fields.get("code"), str(exc)))
+                self.assertEqual(([], [], []), (self.refreshed, forge.read_ensured, self.calls))
+
+    def test_a_clone_with_no_role_reader_rides_the_managed_credential_with_each_set(self):
+        # A broker with no role reader reads no role, so no set applies.
+        for held_to in (None, frozenset({"managed"}), frozenset({"managed", "project"})):
+            with self.subTest(held_to=held_to):
+                self.calls.clear()
+                self.refreshed.clear()
+                broker = self.make_broker(repository_role=None)
+                answer = broker.clone({"repository": self.REPOSITORY}, held_to=held_to)
+                self.assertEqual(self.main_tip, answer["revision"])
+                self.assertEqual(["acme/infra"], self.refreshed)
+
     def test_a_read_credential_that_clears_the_helper_itself_is_not_given_a_second_clear(self):
         config = (("http.extraheader", "x"), self.HELPER_CLEARED)
         forge = ContextReadingForge(self.forges, self.refreshed, read_config=config)
@@ -5299,6 +5370,74 @@ class SnapshotTest(unittest.TestCase):
             str(caught.exception),
         )
         self.assertEqual(([], []), (asked, self.calls))
+
+    # -- a set of roles that holds the unregistered role ----------------------
+
+    SERVED_WITH_NO_HOLD = frozenset({"managed", "context", "unregistered"})
+
+    def test_a_set_with_the_unregistered_role_serves_each_role_of_the_set_as_no_set_does(self):
+        # With `held_to`, a role of the set gets the answer and the credential
+        # that the verb gives with no set: the managed credential, the
+        # read-only one, or none.
+        def unreadable(forge, repo):
+            raise RuntimeError("kubectl exited 1")
+
+        read_config = (("http.extraheader", "AUTHORIZATION: basic eA=="),)
+        cases = (
+            ("a managed repository", lambda forge, repo: "managed"),
+            ("a context repository", lambda forge, repo: "context"),
+            ("an unregistered repository", lambda forge, repo: "unregistered"),
+            ("lists that cannot be read", unreadable),
+            ("no role reader", None),
+        )
+
+        def served(role_of, held_to) -> tuple:
+            self.calls.clear()
+            self.refreshed.clear()
+            forge = ContextReadingForge(self.forges, self.refreshed, read_config=read_config)
+            forge.credential.config = (("credential.helper", "!managed"),)
+            broker = self.make_broker(forge, repository_role=role_of)
+            answer = broker.snapshot({"repository": self.REPOSITORY}, held_to=held_to)
+            return answer["role"], answer["revision"], list(self.refreshed), list(forge.read_ensured), self.configs()
+
+        for case, role_of in cases:
+            with self.subTest(case=case):
+                self.assertEqual(served(role_of, None), served(role_of, self.SERVED_WITH_NO_HOLD))
+        # Lists that cannot be read are logged as with no set.
+        with self.assertLogs(vcs_broker.LOGGER, level="WARNING") as logs:
+            self.assertEqual("unregistered", served(unreadable, self.SERVED_WITH_NO_HOLD)[0])
+        self.assertIn("could not be read", "\n".join(logs.output))
+
+    def test_a_set_with_the_unregistered_role_reads_a_name_from_outside_the_host_table(self):
+        url = (self.forges / "acme/infra").as_uri()
+        broker = self.make_broker(
+            repository_role=lambda forge, repo: "managed",
+            bare_name_fallback=lambda repository, forges: ("elsewhere", "acme/infra", url),
+        )
+        answer = broker.snapshot({"repository": "acme/infra"}, held_to=self.SERVED_WITH_NO_HOLD)
+        self.assertEqual(("unregistered", self.main_tip), (answer["role"], answer["revision"]))
+        self.assertEqual([], self.refreshed)
+
+    def test_a_set_with_the_unregistered_role_and_no_project_role_refuses_a_project_repository(self):
+        # The role that the verb reads is held to the set: the project role is
+        # outside it, and the answer is the refusal of an unregistered
+        # repository. No credential is made current and no git command runs.
+        forge = ContextReadingForge(self.forges, self.refreshed, read_config=(("http.extraheader", "x"),))
+        forge.credential.config = (("credential.helper", "!managed"),)
+        broker = self.make_broker(forge, repository_role=lambda forge, repo: "project")
+        with self.assertNoLogs(vcs_broker.LOGGER, level="WARNING"):
+            with self.assertRaises(WorkspaceError) as caught:
+                broker.snapshot({"repository": self.REPOSITORY}, held_to=self.SERVED_WITH_NO_HOLD)
+        exc = caught.exception
+        self.assertEqual(
+            (
+                403,
+                "REPOSITORY_NOT_MANAGED",
+                "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
+            ),
+            (exc.status, exc.fields.get("code"), str(exc)),
+        )
+        self.assertEqual(([], [], []), (self.refreshed, forge.read_ensured, self.calls))
 
     def test_a_fallback_name_is_cloned_from_its_url_with_no_credential(self):
         url = (self.forges / "acme/infra").as_uri()

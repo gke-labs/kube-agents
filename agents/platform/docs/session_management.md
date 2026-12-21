@@ -223,6 +223,79 @@ kind fails closed against one. A kind goes on the list only when the dispatch ac
 `k8s-event` because the event path is a real answer for it rather than a fallback, and
 `k8s-event-followup` because it has a branch of its own (below).
 
+### The triage gate: `POST /v1/triage-gate`
+
+A watcher that submits the triage task itself, under its own bus principal, asks this route
+instead of `/sessions/{id}/inject`. Nothing calls it yet. A watcher uses it only when `/healthz`
+lists `triage-gate` under `features` and it is switched on to submit; otherwise it keeps the
+inject, whose answer and triage start are unchanged.
+
+The request is the inject body with `session_id` beside it, and `X-Watcher-Features` has to list
+`submit-triage`. The bearer is the same `SESSION_KV_API_KEY`, so the route gives a caller nothing
+the inject did not. It serves `k8s-event` and `gitops-drift` and answers `400` for every other kind,
+and for a payload field its replay fingerprint reads (`TRIAGE_GATE_TEXT_FIELDS`) that is not a string.
+A `session_id` here, and in the inject route's path, must be letters, digits, `.`, `_` or `-`,
+start with a letter or digit (`INJECT_SESSION_ID_RE`), and be at most 200 characters
+(`TRIAGE_GATE_SESSION_ID_MAX_CHARS`); any other id
+is answered `400`.
+It answers `413` for an event whose payload, as the row stores it, is over
+`GATE_MESSAGE_MAX_BYTES` (1 MiB) of UTF-8, and `400` for a payload nested deeper than
+`GATE_PAYLOAD_MAX_DEPTH` (64) objects and lists; the watchers send at most four.
+
+It runs the inject path's gates in the same order and writes the same ledger row. Then it posts the
+alert of an admitted event, and starts no triage. A `200` is a decision: `decision` (`allow`,
+`folded`, `filtered` or `suppressed`), `reason`, `duplicate_of`, `pull_request`, `ledger_row_id`
+and `session_id`. An `allow` adds `alert`, with its `status`, `gateway_held` and `thread_id`, and on a
+gateway-held `posted` alert on Slack or Google Chat its `platform` and `chat_id`. The
+answer carries nothing the task is built from: no prompt, profile, parameters or key.
+
+The alert's `status`:
+
+- `posted`: the alert reached a thread. `gateway_held` is true when the gateway's chat route posted
+  it. On Slack and Google Chat the gateway also records the thread, so the watcher may deliver the
+  result there. The alert then also carries `platform` and `chat_id`, the chat the gateway named
+  for that thread and keeps on its record, so a delivery into the thread names all three. Both are
+  left out together on Teams, where the gateway records no thread and takes no delivery into one,
+  when the gateway named no chat (an older gateway), and whenever `gateway_held` is false.
+- `queued`: the alert goes to a platform the gateway does not route. `hermes send` there can take
+  minutes, so the post runs after the answer, as the inject path's does. A post that later fails is
+  this store's to log.
+- `sent_without_thread`, `kept_for_digest`, `failed` and `headless`: as the inject path records
+  them. None of these, nor `queued`, has a thread.
+
+A routed send is bounded by what is left of an 8-second budget, under the watcher's 10, and isn't
+retried. A send with no answer reads as `sent_without_thread`, since it may have landed. A send
+that finds the gateway's route not there (a gateway rollout) posted nothing: that platform is left
+untried, and when no other platform takes the alert it is `queued`, and the post after the answer
+waits the route out as the inject path's does. When the
+gates before it leave too little of the budget, the post is queued instead. A gate that fails
+answers `503` with `{"detail": {"reason": "failed"}}` and releases the row's fold anchor, so the
+watcher's retry is gated again rather than folded.
+
+The gate writes an admitted row already allowed: its route, state and pending record go in the
+row's own insert, so no row is left with a fold anchor and no gate state. A retry of the same event
+then gets one of two answers:
+
+- while that call is still posting: `503` with `{"detail": {"reason": "deciding"}}` and a
+  `Retry-After`. It is not a failure, and the watcher asks again on its next sweep.
+- once it has answered: the stored answer again, with the same row and session and no second
+  alert.
+
+The match is on the event's workload as the fold names it, or the object's own name, with its
+cluster, namespace, kind and severity. For drift it is the `insert_id`.
+
+The watcher then reports one of two things:
+
+- `POST /v1/triage-gate/{row}/started` with its `task_id`, once the task is submitted;
+- `POST /v1/triage-gate/{row}/legacy`, which starts this store's own triage for the row without
+  posting the alert again.
+
+Each answers `404` for an unknown row and `409` for a row not waiting to start. A row neither
+reaches within 15 minutes is handed to that start by the store's one expiry sweep, which looks
+every 30 seconds and reads the ledger, so rows a restart left are handed on too. The sweep posts the
+alert first when the call that allowed the row died before answering. The ledger keeps the route in
+`triage_route`, the task in `triage_task_id`, and what a retry matches on in `gate_fingerprint`.
+
 ### The third producer: `controller-stall`
 
 `stall_watch.py`, the `stall-watch` cron script, sends `kind: controller-stall` for a namespace whose
@@ -454,17 +527,19 @@ CREATE TABLE post_merge_records(    -- POST /v1/post-merge/records
   health_at TEXT, health_checked_at TEXT,
   human_edited INTEGER, reverted_at TEXT, outcome TEXT, outcome_at TEXT,
   outcome_detail TEXT, reported_at TEXT, followup_state TEXT, followup_attempts INTEGER,
-  followup_detail TEXT, changed_paths TEXT, risk_level TEXT, reason_codes TEXT
+  followup_detail TEXT, changed_paths TEXT, risk_level TEXT, reason_codes TEXT,
+  budget TEXT
 );
 ```
 
 One row per pull request the post-merge check follows, the first record of a url standing. The
 `pr_opened` plugin writes it when it claims a proposal while the install's `KUBEAGENTS_POST_MERGE_CHECK`
 switch is not `off`; with the switch off nothing is written. For a recipe fix whose record names the
-finding it fixes (the fleet audit sets it for a one-workload `no-pdb` fix), the server derives `kind`
+finding it fixes (the fleet audit sets it for a one-workload `no-pdb` fix, with `budget` set to the
+fix's `PodDisruptionBudget` name when parsed from the staged YAML), the server derives `kind`
 from the finding id's first segment (the kinds in `scripts/fix_recipes/`, which the server and the
 plugin both read) and ignores any kind the caller sends. For non-recipe proposals (`track_risk: true`),
-the server stores `kind = 'risk:pending'` and ignores any opener-supplied classification or target
+the server stores `kind = 'risk:pending'` and `budget = ''` and ignores any opener-supplied classification or target
 fields; `post_merge_check.py notice` classifies merged `risk:pending` rows through the credential
 broker's `proposal-classify-risk` and populates `kind = 'risk:<PRIMARY_REASON_CODE>'`, `risk_level`,
 `reason_codes`, and target coordinates (dropping non-trackable rows). `project` and `location` come from the Cluster Agent profile
@@ -498,7 +573,7 @@ path narrows the namespace matches and never empties them, and a diff it cannot 
 no file naming the workload, is said as `the workload's files unknown` in `sync_state`), asking the broker
 (`revision-contains`) whether a later applied commit contains the merge; with none, or when the broker cannot say, it looks for the
 object the fix adds, by the `applied` probe its kind's `recipe.yaml` declares (`fix_recipes/probes.py`; for
-`no-pdb`, `object_present`: a PodDisruptionBudget selecting the workload). The reading goes in
+`no-pdb`, `object_present`: a PodDisruptionBudget selecting the workload, matching `metadata.name == budget` when `budget` is recorded). The reading goes in
 `sync_state`. A kind whose recipe declares `health: none` holds no health window: its record passes on the run after it is applied, and a workload is read only when the record names one, for the `object_present` match. Once applied it records `applied_at` and the Ready pods' restart counts
 (`health_baseline`), with the counts of pods not Ready yet kept apart (`~`-prefixed keys) so a restart from
 before the apply is never counted. Every later run reads the workload again: the first reading that is not healthy fails it at once, and it passes only after `HEALTH_SAMPLES` (2) healthy readings, each on its own run, with the last one past the window, which is `HEALTH_WINDOW` (5 minutes for `no-pdb`) and never under `HEALTHY_AFTER_SYNC` (60 seconds) after the apply. Healthy means the rollout is complete, every pod of the workload (other than one being deleted, or one that has ended in phase `Failed` or `Succeeded`, such as an evicted pod) is Ready, and no container, sidecars and init containers included, restarted past its baseline or was OOMKilled since the apply. A workload scaled to zero replicas is healthy with no pods. A rollout or scale still under way, or a pod that was not Ready at the apply and is still starting, is not settled rather than red: the run waits and the count starts again. A pod that was Ready at the apply, or has been seen Ready since (it then joins `health_baseline`), and is not Ready fails it, even while another pod is starting. The count is kept in `health_detail` while sampling; the result goes in `health_result`, the reason in `health_detail` and the time in `health_at`. A workload that is gone, an unreadable restart baseline or an unreadable apply time fails at once with the reason. Any other read failure is kept, resets the count and is retried. From `HEALTH_SETTLE_LIMIT` (30 minutes) past the window, a run whose own reading is not settled, or fails, fails it as not settled; a healthy reading still counts.
@@ -516,7 +591,10 @@ starts with a fixed category (`apply`, `health`, `re-check`, `unreadable`, `out 
 `scope unknown`).
 
 - `verified_fixed`: the health window passed and the fleet audit's check (`recheck.py`, imported from
-  the image's copy of the skill) no longer fires (recipe fixes).
+  the image's copy of the skill) no longer fires (recipe fixes). When `budget` is recorded,
+  `post_merge_scope.sandbox_recheck` passes it as `recheck.Target.budget` so a `no-pdb` re-check
+  requires that specific `PodDisruptionBudget` rather than any covering PDB; if another PDB covers
+  the workload instead, `recheck.py` returns `unchecked` and the record ends as `applied_not_rechecked`.
 - `verified_healthy`: the reconciler applied a `risk:` change and its health window passed (no recipe
   audit re-check applies).
 - `still_broken`: the health window failed, including a workload whose own reading is still not
@@ -683,15 +761,21 @@ CREATE TABLE intercepted_events(
   backlog     INTEGER NOT NULL DEFAULT 0,  -- drift backlog: 1 owed a digest, 2 digested, 3 filed as a board card (no chat platform), 4 carded
   principal   TEXT NOT NULL DEFAULT '',    -- written on drift backlog rows only, for the digest's count
   payload     TEXT NOT NULL DEFAULT '',    -- drift backlog rows only: the record, to decide its digest and to card it from
-  triage_state TEXT NOT NULL DEFAULT '',   -- pending when the triage start is queued, then started or aborted; '' when no start was queued (filtered, suppressed, or written before this column)
+  triage_state TEXT NOT NULL DEFAULT '',   -- pending when the triage start is queued, then started or aborted; gate-allowed while a row the triage gate allowed waits for the watcher's start or its hand-off; '' when no start was queued (filtered, suppressed, or written before this column)
   duplicate_of INTEGER,                    -- the admitted row this event was folded into; NULL otherwise
   fold_key    TEXT NOT NULL DEFAULT '',    -- what the row folds on: a pod's owning workload (context.controller_ref; a Deployment's as its bare name, others as <Kind>/<name>) or, without one, the workload of a pod named like a Deployment's; a non-Pod object's name; '' when it cannot fold or anchor, was released, or predates the last server start
   workload_key TEXT NOT NULL DEFAULT '',   -- the workload an incident's fix belongs to (_incident_branch_workload); never cleared
   pull_request TEXT NOT NULL DEFAULT '',   -- the open fix pull request a recurrence was held for; '' otherwise
-  excluded    INTEGER NOT NULL DEFAULT 0   -- 1 on a row an alert-exclude rule held back in the watcher (POST /v1/excluded-events); 0 otherwise
+  excluded    INTEGER NOT NULL DEFAULT 0,  -- 1 on a row an alert-exclude rule held back in the watcher (POST /v1/excluded-events); 0 otherwise
+  triage_route TEXT NOT NULL DEFAULT '',   -- who starts the row's triage: '' (the inject path), watcher (the triage gate allowed it) or legacy (handed back to the store's own start)
+  triage_task_id TEXT NOT NULL DEFAULT '', -- the watcher's task id, once POST /v1/triage-gate/{row}/started reports it
+  gate_record TEXT NOT NULL DEFAULT '',    -- the triage gate's answer, payload, notice and alert (JSON), which a retry replays and /legacy starts from
+  gate_fingerprint TEXT NOT NULL DEFAULT '' -- what a retry of the gate's event matches on; never cleared at start-up, unlike fold_key
 );
 CREATE INDEX IF NOT EXISTS idx_intercepted_events_session_id
   ON intercepted_events (session_id);
+CREATE INDEX IF NOT EXISTS idx_intercepted_events_gate
+  ON intercepted_events (triage_route, triage_state, id DESC) WHERE triage_route != '';
 ```
 
 ##### When a triage cannot start
@@ -754,9 +838,9 @@ time and bounds nothing on disk; 512 keeps more than it shows, which leaves room
 ##### Which columns are migrated, and which are not
 
 `init_db` runs `ALTER TABLE intercepted_events ADD COLUMN ...` for `session_id`, `backlog`,
-`principal`, `payload`, `triage_state`, `duplicate_of`, `fold_key`, `dispatched_at`, `workload_key`, `pull_request` and `excluded` (which arrived after the table first shipped in 0.2.0, so released 0.2.0+
+`principal`, `payload`, `triage_state`, `duplicate_of`, `fold_key`, `dispatched_at`, `workload_key`, `pull_request`, `excluded`, `triage_route`, `triage_task_id`, `gate_record` and `gate_fingerprint` (which arrived after the table first shipped in 0.2.0, so released 0.2.0+
 databases carry `cluster`, `object_uid` and `delivery_error` and gain `session_id`, `backlog`,
-`principal`, `payload`, `triage_state`, `duplicate_of`, `fold_key`, `dispatched_at`, `workload_key`, `pull_request`, `excluded` and `idx_intercepted_events_session_id` in place on startup), and runs `CREATE TABLE IF NOT EXISTS` for everything else: there is no `ALTER TABLE` for
+`principal`, `payload`, `triage_state`, `duplicate_of`, `fold_key`, `dispatched_at`, `workload_key`, `pull_request`, `excluded`, `triage_route`, `triage_task_id`, `gate_record`, `gate_fingerprint` and `idx_intercepted_events_session_id` in place on startup), and runs `CREATE TABLE IF NOT EXISTS` for everything else: there is no `ALTER TABLE` for
 `cluster`, `object_uid` or `delivery_error` anywhere in the tree. Those three columns landed
 before the table ever shipped in a release, so the only databases carrying an earlier shape
 without them are pre-0.2.0 dev installs that ran an intermediate commit of the change that

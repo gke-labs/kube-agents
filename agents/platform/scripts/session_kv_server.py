@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -103,6 +104,7 @@ PROPOSAL_OPENED_AT_MAX_CHARS = 64
 # pr_opened plugin read the kinds from fix_recipes/registry.py.
 POST_MERGE_KINDS = tuple(sorted(fix_recipes_registry.kinds()))
 POST_MERGE_RISK_PENDING_KIND = "risk:pending"
+POST_MERGE_BUDGET_FIELD = "budget"
 POST_MERGE_FIELD_MAX_CHARS = 256
 # The upward compression walk `_session_origin` takes, as
 # deploy/docker/patches/kanban_event_routing.py `_compression_ancestors` takes it.
@@ -189,6 +191,8 @@ async def _lifespan(_app: FastAPI):
     # The autonomy dial's level, reported to the broker every minute while
     # KUBEAGENTS_DIAL is on; the thread reads the switch each minute.
     dial_state.start_reporter()
+    # The triage gate's one expiry sweep; it also hands on the rows a restart left.
+    threading.Thread(target=_gate_expiry_loop, name="triage-gate-expiry", daemon=True).start()
     yield
 
 
@@ -363,6 +367,14 @@ NOTIFIED_HEADLESS = 2
 TRIAGE_STATE_PENDING = "pending"
 TRIAGE_STATE_STARTED = "started"
 TRIAGE_STATE_ABORTED = "aborted"
+# A row the triage gate (`triage_gate`) allowed, waiting for the watcher's
+# /started or /legacy, or for the expiry that hands it to legacy.
+TRIAGE_STATE_GATE_ALLOWED = "gate-allowed"
+# Who started a row's triage (`triage_route`): '' for the inject path's own
+# start, `watcher` for a row the gate allowed, `legacy` for one the gate
+# allowed and the watcher (or the expiry) handed back to that start.
+TRIAGE_ROUTE_WATCHER = "watcher"
+TRIAGE_ROUTE_LEGACY = "legacy"
 
 # Triage starts (session create, then `/chat`) run on their own pool of this
 # many threads. Every `/chat` turn holds a worker of the gateway's default
@@ -1569,7 +1581,13 @@ ALERT_EXCLUDED_FEATURE = "alert-excluded"
 # to the digest route, only when it reads this feature: a daemon without it
 # digests by count alone and would word such a row as late.
 DRIFT_OWN_RELEASE_FEATURE = "drift-own-release"
-DAEMON_FEATURES = [DRIFT_BACKLOG_FEATURE, INJECT_FEATURE_FOLLOWUP, ALERT_EXCLUDED_FEATURE, DRIFT_OWN_RELEASE_FEATURE]
+# Advertised in `/healthz` `features` once `POST /v1/triage-gate` is served: a
+# watcher that finds it may ask the gate and submit the triage itself; one that
+# does not keeps `/inject`, whose answer and triage start are unchanged.
+TRIAGE_GATE_FEATURE = "triage-gate"
+DAEMON_FEATURES = [
+    DRIFT_BACKLOG_FEATURE, INJECT_FEATURE_FOLLOWUP, ALERT_EXCLUDED_FEATURE, DRIFT_OWN_RELEASE_FEATURE, TRIAGE_GATE_FEATURE,
+]
 # How far back POST /v1/excluded-events looks for the object's row to add to.
 # An hour, not a day: the daily recap selects rows by `created_at`, so a row
 # that kept collecting for a day after it was created would carry sightings
@@ -2006,6 +2024,18 @@ def init_db() -> None:
                 # 1 on a row an alert-exclude rule held back in the watcher
                 # (POST /v1/excluded-events); 0 on every other row.
                 ("excluded", "excluded INTEGER NOT NULL DEFAULT 0"),
+                # The triage gate's (`triage_gate`): who starts the row's
+                # triage (TRIAGE_ROUTE_*), the watcher's task id once it has
+                # one, and the gate's record of its answer (JSON), which a
+                # retry replays and /legacy starts from. '' on every row the
+                # gate did not allow; a release without them ignores them.
+                ("triage_route", "triage_route TEXT NOT NULL DEFAULT ''"),
+                ("triage_task_id", "triage_task_id TEXT NOT NULL DEFAULT ''"),
+                ("gate_record", "gate_record TEXT NOT NULL DEFAULT ''"),
+                # What a retry of the gate's event matches on (_gate_fingerprint),
+                # kept apart from fold_key, which start-up clears and which a
+                # pod that does not fold never has.
+                ("gate_fingerprint", "gate_fingerprint TEXT NOT NULL DEFAULT ''"),
             ):
                 if column in ledger_columns:
                     continue
@@ -2078,6 +2108,15 @@ def init_db() -> None:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_intercepted_events_session_id "
                 "ON intercepted_events (session_id)"
+            )
+            # The triage gate's rows (`triage_gate`): its replay looks for an
+            # allowed row on every gate call, and the expiry sweep walks
+            # the waiting ones. Partial, so it holds only the rows the gate allowed;
+            # the queries spell `triage_route != ''` beside their parameters
+            # for the reason given for the fold's indexes below.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_intercepted_events_gate "
+                "ON intercepted_events (triage_route, triage_state, id DESC) WHERE triage_route != ''"
             )
             # The workload fold's lookups, both on the inject route and the
             # first under _WORKLOAD_FOLD_LOCK, so every event waited on them.
@@ -2308,7 +2347,8 @@ def init_db() -> None:
                     followup_detail TEXT,
                     changed_paths   TEXT,
                     risk_level      TEXT,
-                    reason_codes    TEXT
+                    reason_codes    TEXT,
+                    budget          TEXT
                 )
                 """
             )
@@ -2333,6 +2373,12 @@ def init_db() -> None:
             if "reason_codes" not in existing_pm_cols:
                 try:
                     conn.execute("ALTER TABLE post_merge_records ADD COLUMN reason_codes TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if POST_MERGE_BUDGET_FIELD not in existing_pm_cols:
+                try:
+                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN budget TEXT")
                 except sqlite3.OperationalError as exc:
                     if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
                         raise
@@ -2427,6 +2473,22 @@ def cleanup_old_records(conn: sqlite3.Connection) -> None:
         logger.error(f"Failed to clean up old DB records: {exc}")
 
 
+_INSERT_INTERCEPTED_EVENT = (
+    "INSERT INTO intercepted_events "
+    "(cluster, namespace, workload, object_uid, object_kind, reason, message, severity, "
+    "occurrences, notified, session_id, duplicate_of, fold_key, workload_key, pull_request) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+# The triage gate's admitted row: the same columns and its gate state, in one write.
+_INSERT_GATE_ADMITTED_EVENT = (
+    "INSERT INTO intercepted_events "
+    "(cluster, namespace, workload, object_uid, object_kind, reason, message, severity, "
+    "occurrences, notified, session_id, duplicate_of, fold_key, workload_key, pull_request, "
+    "triage_route, triage_state, gate_fingerprint, gate_record) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+
 def record_intercepted_event(
     cluster: str,
     namespace: str,
@@ -2443,6 +2505,7 @@ def record_intercepted_event(
     fold_key: str = "",
     workload_key: str = "",
     pull_request: str = "",
+    gate: Optional["_GateColumns"] = None,
 ) -> Optional[int]:
     """Append one forwarded event to the ledger the daily recap reads.
 
@@ -2477,37 +2540,45 @@ def record_intercepted_event(
     rows that look alike. Only the UID separates those two cases, and it is the
     watcher's own dedup key.
 
+    `gate` is the triage gate's, for a row it admits (`_GateColumns`): the row
+    is written already allowed by the gate, its route, state, fingerprint and
+    pending record in the same INSERT as its fold anchor. So the row is either
+    never written or written where the gate's replay and expiry sweep find it;
+    no later write can fail and leave an anchor neither reaches. Every other
+    caller leaves it None and writes the row as before.
+
     `message` is truncated to `LEDGER_MESSAGE_MAX_CHARS` on the way in rather
     than on the way out. The reader's 120-character cut is a display choice and
     leaves the row itself unbounded, and the row is what the shared session PVC
     has to hold once a storm is writing one per sighting.
     """
     try:
+        values = (
+            cluster,
+            namespace,
+            workload,
+            object_uid,
+            object_kind,
+            reason,
+            message[:LEDGER_MESSAGE_MAX_CHARS],
+            severity,
+            int(occurrences),
+            1 if notified else 0,
+            session_id,
+            duplicate_of,
+            fold_key,
+            workload_key,
+            pull_request,
+        )
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
             with conn:
-                cursor = conn.execute(
-                    "INSERT INTO intercepted_events "
-                    "(cluster, namespace, workload, object_uid, object_kind, reason, message, severity, "
-                    "occurrences, notified, session_id, duplicate_of, fold_key, workload_key, pull_request) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        cluster,
-                        namespace,
-                        workload,
-                        object_uid,
-                        object_kind,
-                        reason,
-                        message[:LEDGER_MESSAGE_MAX_CHARS],
-                        severity,
-                        int(occurrences),
-                        1 if notified else 0,
-                        session_id,
-                        duplicate_of,
-                        fold_key,
-                        workload_key,
-                        pull_request,
-                    ),
-                )
+                if gate is None:
+                    cursor = conn.execute(_INSERT_INTERCEPTED_EVENT, values)
+                else:
+                    cursor = conn.execute(
+                        _INSERT_GATE_ADMITTED_EVENT,
+                        (*values, TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, gate.fingerprint, gate.record),
+                    )
                 return cursor.lastrowid
     except Exception as exc:
         logger.error(f"Failed to record intercepted event for {namespace}/{workload}: {exc}")
@@ -2993,6 +3064,27 @@ def mark_triage_not_started(event_row_id: Optional[int]) -> None:
                 conn.execute("UPDATE intercepted_events SET fold_key = '' WHERE id = ?", (int(event_row_id),))
     except Exception as exc:
         logger.error(f"Failed to release the fold anchor on ledger row {event_row_id}: {exc}")
+
+
+def abandon_gate_row(event_row_id: Optional[int]) -> None:
+    """Release a gate row's fold anchor and mark its triage aborted, in one write.
+
+    One statement, so the row never ends up aborted with its anchor still set,
+    which would fold every retry into a triage nobody starts: either both
+    columns change, or neither does and the row stays where the expiry sweep
+    finds it. Best-effort, as the other ledger corrections.
+    """
+    if not event_row_id:
+        return
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE intercepted_events SET fold_key = '', triage_state = ? WHERE id = ?",
+                    (TRIAGE_STATE_ABORTED, int(event_row_id)),
+                )
+    except Exception as exc:
+        logger.error(f"Failed to abandon the triage of gate row {event_row_id}: {exc}")
 
 
 def _payload_controller_ref(payload: Dict[str, Any]) -> str:
@@ -3552,6 +3644,23 @@ ALERT_SENT_WITHOUT_THREAD = "\x00alert-sent-without-thread"
 # of a home channel and kept it for the digest it posts once one is set
 # (chat_notify.kept). Nothing posted now; the caller must not re-send.
 ALERT_KEPT_FOR_DIGEST = "\x00alert-kept-for-digest"
+# `_post_initial_alert`'s fifth outcome, on a bounded send alone (the triage
+# gate's): the gateway's chat route was not there (chat_notify.route_unavailable,
+# a gateway rollout or its bind retry). Nothing was posted, and the bound left no
+# time to wait the route out, so the caller counts the platform as untried and
+# the gate's unbounded walk posts it, retrying the route as `/inject` does.
+ALERT_ROUTE_UNAVAILABLE = "\x00alert-route-unavailable"
+# What became of a row's alert, as `_post_alert_for_row` reports it and the
+# triage gate answers it (`alert.status`).
+ALERT_STATUS_POSTED = "posted"
+ALERT_STATUS_SENT_WITHOUT_THREAD = "sent_without_thread"
+ALERT_STATUS_KEPT_FOR_DIGEST = "kept_for_digest"
+ALERT_STATUS_FAILED = "failed"
+ALERT_STATUS_HEADLESS = "headless"
+# The gate's alone: the alert goes to a platform the gateway does not route,
+# whose send (`hermes send`) can take minutes, so it is posted in the
+# background, as the inject path posts every alert, and the gate answers first.
+ALERT_STATUS_QUEUED = "queued"
 # How long a chat send may run before it is killed, when its caller sets no
 # shorter deadline: the initial alert, and every _send_to_chat call that passes
 # no timeout. `hermes send` under gVisor spends over a minute on Python startup
@@ -3561,7 +3670,9 @@ ALERT_KEPT_FOR_DIGEST = "\x00alert-kept-for-digest"
 CHAT_SEND_TIMEOUT_SECONDS = 600
 
 
-def _run_alert_send(active_platform: str, alert_msg: str, session_id: str = "") -> subprocess.CompletedProcess:
+def _run_alert_send(
+    active_platform: str, alert_msg: str, session_id: str = "", wait_seconds: Optional[float] = None,
+) -> subprocess.CompletedProcess:
     """Run the alert's send, waiting out a gateway route that is briefly not there.
 
     The alert has one shot, so `a2a notify`'s "route unavailable" (a gateway
@@ -3570,18 +3681,32 @@ def _run_alert_send(active_platform: str, alert_msg: str, session_id: str = "") 
     next the post carries the update key of ``session_id``'s alert, so the
     gateway can edit it in place into the triage when the report lands
     (slack_ux_incident).
+
+    ``wait_seconds`` is the triage gate's deadline for a routed send
+    (`_gate_post_alert`): `a2a notify` waits that long for the gateway, the
+    child is killed at it, and the route is not retried, since the retries are
+    longer than the gate's whole budget: `_post_initial_alert` answers
+    `ALERT_ROUTE_UNAVAILABLE` and the gate's unbounded walk retries it. A kill
+    reads as sent, unconfirmed, as any timed-out send does
+    (`_post_initial_alert`).
     """
-    delays = chat_notify.NOTIFY_ROUTE_RETRY_DELAYS_SECONDS if chat_notify.routes(active_platform) else ()
+    bounded = wait_seconds is not None and chat_notify.routes(active_platform)
+    delays = chat_notify.NOTIFY_ROUTE_RETRY_DELAYS_SECONDS if chat_notify.routes(active_platform) and not bounded else ()
     for delay in (*delays, None):
         try:
             return subprocess.run(
-                chat_notify.command(active_platform, alert_msg, update=chat_notify.alert_update_key(session_id)),
+                chat_notify.command(
+                    active_platform, alert_msg, update=chat_notify.alert_update_key(session_id),
+                    # A second under the kill, so the CLI answers its own
+                    # no-answer exit before the child is killed.
+                    wait_seconds=max(1.0, wait_seconds - 1.0) if bounded else None,
+                ),
                 check=True,
                 capture_output=True,
                 text=True,
                 stdin=subprocess.DEVNULL,
                 env=_run_env(),
-                timeout=chat_notify.subprocess_timeout(active_platform, CHAT_SEND_TIMEOUT_SECONDS),
+                timeout=wait_seconds if bounded else chat_notify.subprocess_timeout(active_platform, CHAT_SEND_TIMEOUT_SECONDS),
             )
         except subprocess.CalledProcessError as exc:
             if delay is None or not chat_notify.route_unavailable(exc.returncode):
@@ -3591,23 +3716,52 @@ def _run_alert_send(active_platform: str, alert_msg: str, session_id: str = "") 
     raise AssertionError("unreachable: the last attempt returns or raises")
 
 
-def _post_initial_alert(active_platform: str, alert_msg: str, session_id: str = "") -> str | None:
+class _AlertThread(str):
+    """A thread id with the chat it is in, when the poster named one.
+
+    The gateway's answer names the chat a home post landed in (``chat_id``),
+    the chat its thread record keeps; `hermes send` names none. A plain
+    ``str`` thread reads as one with no chat (`_alert_chat`).
+    """
+
+    chat_id: str = ""
+
+    def __new__(cls, thread: str, chat_id: str = "") -> "_AlertThread":
+        made = super().__new__(cls, thread)
+        made.chat_id = chat_id
+        return made
+
+
+def _alert_chat(thread: Optional[str]) -> str:
+    """The chat a `_post_initial_alert` thread is in, or "" when unnamed."""
+    return getattr(thread, "chat_id", "") or ""
+
+
+def _post_initial_alert(
+    active_platform: str, alert_msg: str, session_id: str = "", wait_seconds: Optional[float] = None,
+) -> str | None:
     """Send the initial warning alert and return the thread/message ID.
 
     Posts with `hermes send`, or with `a2a notify` for the platform the A2A
-    gateway holds (chat_notify.py). Four outcomes, not two: a thread
+    gateway holds (chat_notify.py). Five outcomes, not two: a thread
     id, `None` when the send failed, :data:`ALERT_SENT_WITHOUT_THREAD` when
     it succeeded (or may have) and the id could not be read, and
     :data:`ALERT_KEPT_FOR_DIGEST` when the gateway kept it for want of a home
     channel (the caller records it as kept and does not re-send). The route's own docstring names that third case as one that has
     happened here, and it is the one where a retry does damage rather than good.
+    On a bounded send (``wait_seconds``) alone, :data:`ALERT_ROUTE_UNAVAILABLE`
+    when the gateway's route was not there: nothing posted, and untried.
+    A thread id the gateway answered with carries the chat it named
+    (`_AlertThread`, read with `_alert_chat`).
     """
     try:
-        res = _run_alert_send(active_platform, alert_msg, session_id)
+        res = _run_alert_send(active_platform, alert_msg, session_id, wait_seconds=wait_seconds)
         resp = json.loads(res.stdout)
         msg_id = resp.get("message_id", "")
         if msg_id:
-            return chat_notify.thread_from_response(active_platform, resp)
+            thread = chat_notify.thread_from_response(active_platform, resp)
+            chat_id = resp.get("chat_id") or ""
+            return _AlertThread(thread, chat_id if isinstance(chat_id, str) else "") if thread else thread
         # Sent, but unaddressable. Say which, so the caller does not re-send.
         logger.error(
             f"Alert posted to '{active_platform}' but its response carried no message id; "
@@ -3623,6 +3777,12 @@ def _post_initial_alert(active_platform: str, alert_msg: str, session_id: str = 
         if chat_notify.kept(exc.returncode):
             logger.warning(f"Alert to '{active_platform}' was refused for want of a home channel and kept by the gateway for its digest")
             return ALERT_KEPT_FOR_DIGEST
+        if wait_seconds is not None and chat_notify.route_unavailable(exc.returncode):
+            logger.warning(
+                f"Alert to '{active_platform}': the gateway's route is not there within the gate's bound; "
+                "leaving it to the unbounded send"
+            )
+            return ALERT_ROUTE_UNAVAILABLE
         logger.error(f"Failed to post warning alert. Stdout: {exc.stdout}. Stderr: {exc.stderr}. Exc: {exc}")
     except subprocess.TimeoutExpired as exc:
         # Killed mid-send: the post may have landed before the hang, so like
@@ -5416,10 +5576,14 @@ def _stall_agent_query(payload: Dict[str, Any]) -> str:
 
 
 def _start_agent_turn(api_url: str, session_id: str, query: str, headers: Dict[str, str]) -> _GatewayAttempt:
-    """Post the agent query request to execute the diagnostic reasoning loop."""
+    """Post the agent query request to execute the diagnostic reasoning loop.
+
+    The session id is quoted as one path segment; an id of the shape the store
+    issues has no character the quoting changes.
+    """
     try:
         req = urllib.request.Request(
-            f"{api_url}/api/sessions/{session_id}/chat",
+            f"{api_url}/api/sessions/{urllib.parse.quote(session_id, safe='')}/chat",
             data=json.dumps({"message": query}).encode("utf-8"),
             headers=headers,
             method="POST"
@@ -5671,6 +5835,65 @@ def _trigger_agent_troubleshooter(
     alert_kind: str = "",
 ) -> None:
     """trigger_agent_troubleshooter's work, without the release on an exception."""
+    outcome = _post_alert_for_row(
+        session_id, alert_msg, event_row_id, slack_alert_msg=slack_alert_msg, alert_title=alert_title,
+        alert_kind=alert_kind,
+    )
+    _arm_card_watchdog(session_id, outcome)
+    _queue_triage_start(session_id, payload, event_row_id, outcome.notice)
+
+
+class _AlertArgs(NamedTuple):
+    """An admitted row's alert, as the inject paths hand it to the post (`_post_alert_for_row`)."""
+
+    alert_msg: str
+    slack_alert_msg: Optional[str]
+    alert_title: Optional[str]
+    alert_kind: str
+    event_row_id: Optional[int]
+
+
+class _AlertOutcome(NamedTuple):
+    """What became of a row's alert post (`_post_alert_for_row`).
+
+    ``status`` is one of the ``ALERT_STATUS_*`` values the triage gate answers.
+    ``thread_id`` is set on ``posted`` alone. ``gateway_held`` says the post went
+    through the gateway's chat.notify route, which records the thread, so the
+    gateway will deliver into it. ``chat_id`` is the chat the gateway named for
+    that thread, the one its record keeps; "" when it named none. ``notice`` is where a "triage did not start"
+    line goes, as `_queue_triage_start` takes it.
+    """
+
+    status: str
+    platform: str
+    thread_id: str
+    gateway_held: bool
+    notice: Optional["_TriageNotice"]
+    chat_id: str = ""
+
+
+def _post_alert_for_row(
+    session_id: str,
+    alert_msg: str,
+    event_row_id: Optional[int] = None,
+    slack_alert_msg: Optional[str] = None,
+    alert_title: Optional[str] = None,
+    alert_kind: str = "",
+    candidates: Optional[list[str]] = None,
+    deadline: Optional[float] = None,
+    record_failure: bool = True,
+    left_out: Optional[list[str]] = None,
+) -> _AlertOutcome:
+    """Post a ledger row's alert and register its thread: steps 1 and 2 of `_trigger_agent_troubleshooter`.
+
+    The triage gate (`_gate_post_alert`) narrows the walk: ``candidates`` is the
+    platforms to try, in order, after it has ruled out a headless install;
+    ``deadline`` (``time.monotonic()``) bounds each send and ends the walk once
+    it passes; ``record_failure=False`` leaves the row's delivery to a later
+    walk over the platforms it left out; and ``left_out``, when given, gets the
+    candidates left untried, by the deadline or by a route that was not there
+    (`ALERT_ROUTE_UNAVAILABLE`), whose walk records the delivery then.
+    """
     # 1. Post initial warning notification to Google Chat or Slack.
     #
     #    One destination, but the first one is not the only one tried. This path
@@ -5698,14 +5921,32 @@ def _trigger_agent_troubleshooter(
     # platform alone (with the alert quoted) when the alert has no thread. None
     # when no alert reached chat, since a notice about it would refer to nothing.
     notice: Optional[_TriageNotice] = None
-    if platforms == [DEFAULT_CHAT_PLATFORM] and _chat_platforms_disabled():
+    headless = candidates is None and platforms == [DEFAULT_CHAT_PLATFORM] and _chat_platforms_disabled()
+    if headless:
         mark_delivery_headless(event_row_id)
     else:
-        active_platform = get_active_platform(platforms)
+        if candidates is None:
+            active_platform = get_active_platform(platforms)
+            walk = [active_platform] + [p for p in platforms if p != active_platform]
+        else:
+            platforms, walk = candidates, candidates
+            active_platform = walk[0]
         thread_id = None
         kept = False
-        for candidate in [active_platform] + [p for p in platforms if p != active_platform]:
-            thread_id = _post_initial_alert(candidate, _alert_for(candidate, alert_msg, slack_alert_msg), session_id)
+        untried: list[str] = []
+        for index, candidate in enumerate(walk):
+            wait_seconds = None
+            if deadline is not None:
+                wait_seconds = deadline - time.monotonic()
+                if wait_seconds < TRIAGE_GATE_MIN_SEND_S:
+                    untried.extend(walk[index:])
+                    break
+            message = _alert_for(candidate, alert_msg, slack_alert_msg)
+            thread_id = (
+                _post_initial_alert(candidate, message, session_id)
+                if wait_seconds is None
+                else _post_initial_alert(candidate, message, session_id, wait_seconds=wait_seconds)
+            )
             if thread_id == ALERT_KEPT_FOR_DIGEST:
                 # Refused for want of a home channel and kept by the gateway for
                 # the digest it posts once one is set. Stop: the next platform
@@ -5720,6 +5961,14 @@ def _trigger_agent_troubleshooter(
                 active_platform, thread_id = candidate, None
                 notice = _TriageNotice(candidate, "", _alert_for(candidate, alert_msg, slack_alert_msg))
                 break
+            if thread_id == ALERT_ROUTE_UNAVAILABLE:
+                # A bounded send found the gateway's route not there: nothing
+                # posted, and no time to wait it out. Untried, like a platform
+                # the budget never reached, so the gate's unbounded walk posts
+                # it; the next platform may still take it now.
+                untried.append(candidate)
+                thread_id = None
+                continue
             if thread_id:
                 active_platform = candidate
                 break
@@ -5740,12 +5989,6 @@ def _trigger_agent_troubleshooter(
                 # The title heads the plan the cards draw: on Slack, and on the
                 # platform the gateway lays the plan out for.
                 _record_alert_title(session_id, alert_title, alert_kind)
-            # Armed here, before the gateway is contacted: an alert whose turn
-            # never starts (session creation refused, the turn's POST failing)
-            # is the case the watchdog exists for, and the steps below return
-            # early on exactly those failures.
-            routed_platform, routed_chat, routed_thread = _lookup_session_routing(session_id)
-            _schedule_triage_watchdog(session_id, routed_platform, routed_chat, routed_thread)
         else:
             # The ledger row already says this alert was announced; it was written
             # before the post was attempted. Correct it now, or the daily recap
@@ -5760,17 +6003,53 @@ def _trigger_agent_troubleshooter(
             # says the delivery is unconfirmed rather than certainly lost — the
             # honest reading, and the safe direction for a report whose failure
             # mode is false reassurance.
-            mark_delivery_failed(
-                event_row_id,
-                f"kept by the gateway for its digest: no home channel on {active_platform!r}"
-                if kept
-                else f"no message id from {' or '.join(repr(p) for p in platforms)}; see the session server log",
-            )
-            logger.error(
-                f"Alert for session {session_id} was not delivered to any enabled platform "
-                f"({', '.join(platforms)}); the daily recap will report it as undelivered"
-            )
+            # A kept alert is final; a failure the gate will hand to a walk
+            # over the platforms it left out is that walk's to record.
+            # A send without a thread ends the walk, so no later walk records it.
+            if left_out is not None:
+                left_out.extend(untried)
+            if (record_failure and not untried) or kept or notice is not None:
+                mark_delivery_failed(
+                    event_row_id,
+                    f"kept by the gateway for its digest: no home channel on {active_platform!r}"
+                    if kept
+                    else f"no message id from {' or '.join(repr(p) for p in platforms)}; see the session server log",
+                )
+                logger.error(
+                    f"Alert for session {session_id} was not delivered to any enabled platform "
+                    f"({', '.join(platforms)}); the daily recap will report it as undelivered"
+                )
 
+    if headless:
+        return _AlertOutcome(ALERT_STATUS_HEADLESS, "", "", False, None)
+    if thread_id:
+        return _AlertOutcome(
+            ALERT_STATUS_POSTED, active_platform, thread_id, chat_notify.routes(active_platform), notice, _alert_chat(thread_id)
+        )
+    if kept:
+        return _AlertOutcome(ALERT_STATUS_KEPT_FOR_DIGEST, active_platform, "", False, None)
+    if notice is not None:
+        return _AlertOutcome(ALERT_STATUS_SENT_WITHOUT_THREAD, active_platform, "", False, notice)
+    return _AlertOutcome(ALERT_STATUS_FAILED, active_platform, "", False, None)
+
+
+def _arm_card_watchdog(session_id: str, outcome: _AlertOutcome) -> None:
+    """Arm the card watchdog for an alert that reached a thread.
+
+    Armed before the start is queued: an alert whose turn never starts (session
+    creation refused, the turn's POST failing) is the case the watchdog exists
+    for, and the start returns early on exactly those failures.
+    """
+    if not outcome.thread_id:
+        return
+    routed_platform, routed_chat, routed_thread = _lookup_session_routing(session_id)
+    _schedule_triage_watchdog(session_id, routed_platform, routed_chat, routed_thread)
+
+
+def _queue_triage_start(
+    session_id: str, payload: Dict[str, Any], event_row_id: Optional[int], notice: Optional["_TriageNotice"],
+) -> None:
+    """Queue a row's triage start: step 3 of `_trigger_agent_troubleshooter`."""
     # 3. Queue the start (session create, then the turn) on the triage pool and
     #    return; this task runs on Starlette's request pool and must not wait.
     #    The marker comes first, so a start a restart loses stays `pending`.
@@ -7460,7 +7739,9 @@ def _inject_drift(
     session_id: str,
     payload: Dict[str, Any],
     background_tasks: BackgroundTasks,
-) -> Dict[str, str]:
+    on_admit: Optional[Callable[["_AlertArgs"], Dict[str, Any]]] = None,
+    gate: Optional["_GateAdmission"] = None,
+) -> Dict[str, Any]:
     """The `gitops-drift` half of `inject_message`.
 
     Same three steps as the event path below — claim the ceiling, write the
@@ -7498,6 +7779,7 @@ def _inject_drift(
     cluster = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "")
 
     allowed, suppressed_today = _claim_alert_quota(DRIFT_QUOTA_KEY)
+    alert_fields = (_drift_alert_message(summary), None, _drift_session_title(payload), _drift_alert_kind())
 
     event_row_id = record_intercepted_event(
         cluster=cluster,
@@ -7520,6 +7802,7 @@ def _inject_drift(
         occurrences=1,
         notified=allowed,
         session_id=session_id,
+        gate=gate.columns(alert_fields) if gate is not None and allowed else None,
     )
 
     if not allowed:
@@ -7537,14 +7820,19 @@ def _inject_drift(
             "suppressed_today": str(suppressed_today),
         }
 
+    alert = _AlertArgs(*alert_fields, event_row_id)
+    if on_admit is not None:
+        # The triage gate's; see _dispatch_inject.
+        return on_admit(alert)
+
     background_tasks.add_task(
         trigger_agent_troubleshooter,
         session_id,
-        _drift_alert_message(summary),
+        alert.alert_msg,
         payload,
-        event_row_id,
-        alert_title=_drift_session_title(payload),
-        alert_kind=_drift_alert_kind(),
+        alert.event_row_id,
+        alert_title=alert.alert_title,
+        alert_kind=alert.alert_kind,
     )
 
     return {"status": "injected"}
@@ -8703,6 +8991,605 @@ def _inject_stall_update(
     return {"status": STALL_UPDATED_STATUS}
 
 
+# --------------------------------------------------------------------------
+# The triage gate: the inject path's gates, answered, for a watcher that
+# submits the triage itself.
+#
+# `POST /v1/triage-gate` runs the same gates as `/inject`, for the two kinds a
+# watcher submits (`k8s-event`, `gitops-drift`), and on an admitted event posts
+# the alert before it answers. It starts no triage: the watcher submits the
+# task under its own bus principal and reports the task id to
+# `/v1/triage-gate/<row>/started`, or hands the row back to this store's own
+# start with `/v1/triage-gate/<row>/legacy`. A row neither reaches within
+# TRIAGE_GATE_EXPIRY_SECONDS is handed back by the store's one sweep, once.
+#
+# The answer is the decision and where the alert went, and nothing the task is
+# built from: no prompt, profile, parameters or idempotency key. The bearer is
+# the inject route's, so the route gives a caller nothing `/inject` did not.
+# Nothing calls it until a watcher finds `triage-gate` in `/healthz` and is
+# switched on to submit; `/inject` is unchanged by it.
+# --------------------------------------------------------------------------
+
+# The `X-Watcher-Features` value a gate caller sends: it submits the triage
+# itself, so this store must not start one.
+WATCHER_FEATURE_SUBMIT_TRIAGE = "submit-triage"
+# The gate's answers. The three that admit nothing are the inject path's own
+# statuses, so a watcher reads them as it reads `/inject`'s.
+TRIAGE_DECISION_ALLOW = "allow"
+TRIAGE_GATE_DECISIONS = (TRIAGE_DECISION_ALLOW, FEED_STATUS_FOLDED, "filtered", "suppressed")
+# The whole gate, alert post included, answers inside this many seconds, under
+# the watcher's 10 s timeout on the call. A gate that cannot answers 503 and
+# releases the row's fold anchor, so the watcher's retry is gated again rather
+# than folded into a row whose triage nobody starts.
+TRIAGE_GATE_BUDGET_S = 8.0
+# The `detail.reason` of the gate's 503s: still deciding (a retry while the
+# call it repeats is posting the alert; ask again after Retry-After), or failed.
+TRIAGE_GATE_DECIDING = "deciding"
+TRIAGE_GATE_FAILED = "failed"
+TRIAGE_GATE_DECIDING_RETRY_AFTER_S = 30
+# A routed send is not started with less than this left of the budget.
+TRIAGE_GATE_MIN_SEND_S = 2.0
+# How long an allowed row waits for /started or /legacy before the store hands
+# it to its own triage start. Past the watcher's worst submit (three tries and
+# its breaker's longest cooldown, 300 s), and inside the card watchdog's hour.
+TRIAGE_GATE_EXPIRY_SECONDS = 15 * SECONDS_PER_MINUTE
+# How often the one expiry sweep (`_gate_expiry_loop`) looks, so a row is
+# handed on at most this long after its expiry.
+TRIAGE_GATE_SWEEP_SECONDS = 30
+# A task id is the gateway's run id; this bounds what is stored for it.
+TRIAGE_TASK_ID_MAX_CHARS = 200
+TRIAGE_GATE_SESSION_ID_MAX_CHARS = 200
+# The shape of a session id the gate and the inject route accept: what
+# `create_session` issues (`k8s-evt-<hex>`) and what the event watcher sends,
+# including an operator-set shared-mode id (its `sessionIDPattern`, which
+# matches this one): letters, digits, dot, underscore and hyphen, starting
+# with a letter or digit.
+INJECT_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _refuse_unshaped_session_id(session_id: str) -> None:
+    """Refuse, with a 400, a session id outside `INJECT_SESSION_ID_RE` or over the length bound."""
+    if len(session_id) > TRIAGE_GATE_SESSION_ID_MAX_CHARS or not INJECT_SESSION_ID_RE.fullmatch(session_id):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "session_id must be letters, digits, '.', '_' or '-', "
+                f"starting with a letter or digit, and at most {TRIAGE_GATE_SESSION_ID_MAX_CHARS} characters"
+            ),
+        )
+
+
+# The largest event payload the gate takes, in UTF-8 bytes of its JSON as the
+# row's gate record keeps it. The record also keeps the alert built from the
+# payload, which repeats its message, so a record stays within about twice this.
+# The store's chat-report bound, named here so the two can part later.
+GATE_MESSAGE_MAX_BYTES = CHAT_REPORT_MAX_BYTES
+# The deepest nesting of objects and lists the gate takes in an event's payload,
+# the payload itself counting as one. The watchers send at most four (a drift
+# record's owners, each owner's paths; an event's context labels are three), so
+# this leaves headroom, and stays far below the depth at which the record the
+# gate stores could not be read back when the row is handed on.
+GATE_PAYLOAD_MAX_DEPTH = 64
+
+
+def _gate_payload_depth(payload: Any) -> int:
+    """The deepest nesting of objects and lists in ``payload``, walked without recursion.
+
+    The payload itself counts as one; a scalar counts as none.
+    """
+    deepest = 0
+    stack = [(payload, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if isinstance(value, dict):
+            children = value.values()
+        elif isinstance(value, list):
+            children = value
+        else:
+            continue
+        deepest = max(deepest, depth)
+        stack.extend((child, depth + 1) for child in children)
+    return deepest
+
+
+def _gate_message_bytes(payload: Dict[str, Any]) -> int:
+    """UTF-8 bytes of the payload's JSON, as the gate's record keeps it."""
+    return len(json.dumps(payload).encode("utf-8"))
+
+
+def _parse_inject_body(request_data: Dict[str, Any]) -> Dict[str, Any]:
+    """The inner payload of an inject body (`{"message": "<json>"}`), as `inject_message` reads it."""
+    raw_message = request_data.get("message", "")
+    if not raw_message:
+        raise HTTPException(status_code=400, detail="message field is required")
+    try:
+        payload = json.loads(raw_message)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to parse inner payload JSON: {exc}")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="inner payload must be a JSON object")
+    return payload
+
+
+# The replay's lookup (`_gate_replay`), a literal for check_sqlite_query_plans.py,
+# with `triage_route != ''` for the gate's partial index.
+_GATE_REPLAY_SQL = (
+    "SELECT gate_record FROM intercepted_events WHERE triage_route != '' AND triage_route = ? "
+    "AND triage_state = ? AND gate_fingerprint = ? ORDER BY id DESC LIMIT 1"
+)
+
+
+class _GateInFlight(Exception):
+    """A retry reached the gate while the call it repeats is still posting the alert."""
+
+
+# The payload fields the gate's fingerprint and its ledger row read, by kind;
+# each must be text when present (_gate_field_refusal).
+TRIAGE_GATE_TEXT_FIELDS = {
+    INJECT_KIND_EVENT: ("cluster", "namespace", "name", "kind_of_object", "kindOfObject", "type", "reason", "uid"),
+    INJECT_KIND_DRIFT: ("cluster", "insert_id"),
+}
+
+
+def _gate_field_refusal(payload: Dict[str, Any]) -> Optional[str]:
+    """Why the gate does not serve this payload's fields, or None.
+
+    A field its fingerprint or ledger row reads that is not text, or an event's
+    `count` that is not a whole number: refused before the quota is claimed, so
+    a retry of the same payload claims nothing.
+    """
+    for field in TRIAGE_GATE_TEXT_FIELDS.get(payload.get("kind"), ()):
+        value = payload.get(field)
+        if value is not None and not isinstance(value, str):
+            return f"{field} must be a string"
+    count = payload.get("count")
+    if payload.get("kind") == INJECT_KIND_EVENT and count is not None:
+        try:
+            int(count)
+        except (TypeError, ValueError):
+            return "count must be a whole number"
+        if isinstance(count, (bool, float)):
+            return "count must be a whole number"
+    return None
+
+
+def _gate_fingerprint(payload: Dict[str, Any]) -> str:
+    """What a retry of the same event matches on, or "" when the payload has no identity to match.
+
+    An event's is its workload as the fold names it, or the object's own name
+    for one that does not fold, with its cluster, namespace, kind and severity:
+    the fold holds an event only under an anchor of its own severity, and so
+    does the replay. A drift record's is its audit entry's `insert_id`. The
+    values are the ones the inject paths write, defaults included.
+    """
+    cluster = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "")
+    if payload.get("kind") == INJECT_KIND_DRIFT:
+        insert_id = payload.get("insert_id") or ""
+        return json.dumps(["drift", cluster, insert_id]) if insert_id else ""
+    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or "Pod"
+    object_name = payload.get("name") or ""
+    workload = _fold_key(object_kind, object_name, _payload_controller_ref(payload)) or object_name
+    if not workload:
+        return ""
+    _emoji, severity = get_severity_details(payload.get("type") or "Warning", payload.get("reason") or "Unknown")
+    return json.dumps(["event", cluster, payload.get("namespace") or "default", object_kind, workload, severity])
+
+
+def _gate_replay(fingerprint: str) -> Optional[Dict[str, Any]]:
+    """The stored answer of a row the gate allowed for this event and nobody has started, or None.
+
+    A watcher whose call timed out never saw the answer, so it retries with the
+    same payload; replaying the answer, rather than folding the retry into the
+    row, keeps the one alert and lets the triage start. Raises _GateInFlight
+    when that row's call has not finished posting, so the retry is told to come
+    back rather than folded.
+    """
+    if not fingerprint:
+        return None
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+        row = conn.execute(_GATE_REPLAY_SQL, (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, fingerprint)).fetchone()
+    if not row or not row[0]:
+        return None
+    answer = json.loads(row[0]).get("answer")
+    if answer is None:
+        raise _GateInFlight()
+    return answer
+
+
+def _post_alert_queued(session_id: str, alert: "_AlertArgs", candidates: Optional[list[str]]) -> None:
+    """The background post of a gate-allowed row's alert (ALERT_STATUS_QUEUED).
+
+    A failure is this store's to log, as the inject path's is: the watcher has
+    its answer and cannot see this post.
+    """
+    try:
+        _post_alert_for_row(
+            session_id, alert.alert_msg, alert.event_row_id, slack_alert_msg=alert.slack_alert_msg,
+            alert_title=alert.alert_title, alert_kind=alert.alert_kind, candidates=candidates,
+        )
+    except Exception as exc:
+        logger.error(f"Queued alert for gate-allowed session {session_id} failed: {exc}")
+
+
+def _gate_post_alert(
+    session_id: str, alert: "_AlertArgs", deadline: float, background_tasks: BackgroundTasks,
+) -> "_AlertOutcome":
+    """Post an allowed row's alert inside the gate's budget, or queue it.
+
+    A platform the gateway routes is posted to now, each send bounded by what is
+    left of the budget; a send with no answer reads as sent without a thread,
+    and the walk stops there, as the inject path's does. A walk that starts on
+    a platform the gateway does not route is queued whole, since its sends can
+    take minutes, and so is one the budget no longer has time for; so are the
+    platforms a failed routed walk left out, including one whose route was not
+    there (`ALERT_ROUTE_UNAVAILABLE`), which the queued walk waits out.
+    """
+    platforms = enabled_chat_platforms()
+    if platforms == [DEFAULT_CHAT_PLATFORM] and _chat_platforms_disabled():
+        mark_delivery_headless(alert.event_row_id)
+        return _AlertOutcome(ALERT_STATUS_HEADLESS, "", "", False, None)
+    active_platform = get_active_platform(platforms)
+    walk = [active_platform] + [p for p in platforms if p != active_platform]
+    routed = [p for p in walk if chat_notify.routes(p)]
+    unrouted = [p for p in walk if not chat_notify.routes(p)]
+    queued = _AlertOutcome(ALERT_STATUS_QUEUED, "", "", False, None)
+    if not chat_notify.routes(active_platform):
+        background_tasks.add_task(_post_alert_queued, session_id, alert, None)
+        return queued
+    if deadline - time.monotonic() < TRIAGE_GATE_MIN_SEND_S:
+        # The gates before the post (the fix-pull-request lookup can take its
+        # own 8 s) left too little for a send: queue it, as for an unrouted
+        # platform, rather than answer 503 for a row already written and a
+        # quota already claimed.
+        background_tasks.add_task(_post_alert_queued, session_id, alert, None)
+        return queued
+    left_out: list[str] = []
+    outcome = _post_alert_for_row(
+        session_id, alert.alert_msg, alert.event_row_id, slack_alert_msg=alert.slack_alert_msg,
+        alert_title=alert.alert_title, alert_kind=alert.alert_kind, candidates=routed, deadline=deadline,
+        record_failure=not unrouted, left_out=left_out,
+    )
+    if outcome.status == ALERT_STATUS_FAILED and (left_out or unrouted):
+        # The routed platforms the budget left untried, then the unrouted ones.
+        background_tasks.add_task(_post_alert_queued, session_id, alert, left_out + unrouted)
+        return queued
+    return outcome
+
+
+class _GateColumns(NamedTuple):
+    """The triage gate's columns on a row it admits, written with the row (`record_intercepted_event`)."""
+
+    fingerprint: str
+    record: str
+
+
+class _GateAdmission(NamedTuple):
+    """What the triage gate hands the inject path, so the row it admits is written allowed."""
+
+    fingerprint: str
+    payload: Dict[str, Any]
+
+    def columns(self, alert: tuple) -> _GateColumns:
+        """The row's gate columns, with its alert (`_AlertArgs` fields, no row id) as the pending record.
+
+        From the row's first write a retry is told to come back (_GateInFlight)
+        rather than folded, and the expiry sweep hands the row on even if the
+        call dies before it answers. The alert is kept beside it, so a hand-off
+        of a row with no answer can post it: no answer means the call never
+        finished the post (`_hand_gate_row_to_legacy`).
+        """
+        record = {"answer": None, "payload": self.payload, "notice": None, "alert": list(alert[:4])}
+        return _GateColumns(self.fingerprint, json.dumps(record))
+
+
+def _record_gate_allow(
+    row_id: int, answer: Dict[str, Any], payload: Dict[str, Any], notice: Optional["_TriageNotice"], alert: "_AlertArgs",
+) -> None:
+    """Store the answer a replay returns and the notice /legacy starts with. Raises on failure."""
+    record = {
+        "answer": answer, "payload": payload, "notice": list(notice) if notice is not None else None,
+        "alert": list(alert[:4]),
+    }
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+        with conn:
+            conn.execute("UPDATE intercepted_events SET gate_record = ? WHERE id = ?", (json.dumps(record), int(row_id)))
+
+
+def _expire_gate_row(row_id: int) -> None:
+    """Hand an allowed row to this store's triage start, unless the watcher already took it."""
+    try:
+        if _hand_gate_row_to_legacy(row_id) == "ok":
+            logger.warning(
+                f"Gate-allowed ledger row {row_id} saw no /started or /legacy in "
+                f"{TRIAGE_GATE_EXPIRY_SECONDS}s; started its triage here"
+            )
+    except Exception as exc:
+        logger.error(f"Could not hand gate-allowed ledger row {row_id} to its triage start: {exc}")
+
+
+# The sweep's lookup, a literal for check_sqlite_query_plans.py, with
+# `triage_route != ''` for the gate's partial index.
+_GATE_EXPIRED_SQL = (
+    "SELECT id FROM intercepted_events WHERE triage_route != '' AND triage_route = ? AND triage_state = ? "
+    "AND created_at <= datetime('now', ?) ORDER BY id"
+)
+
+
+def _expire_waiting_gate_rows() -> None:
+    """Hand every allowed row that has waited past TRIAGE_GATE_EXPIRY_SECONDS to this store's start.
+
+    Read from the ledger rather than kept in memory, so the rows a restart left
+    are handed on like the rest.
+    """
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+            rows = conn.execute(
+                _GATE_EXPIRED_SQL,
+                (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED, f"-{int(TRIAGE_GATE_EXPIRY_SECONDS)} seconds"),
+            ).fetchall()
+    except Exception as exc:
+        logger.error(f"Could not read the gate-allowed rows past their expiry: {exc}")
+        return
+    for (row_id,) in rows:
+        _expire_gate_row(int(row_id))
+
+
+def _gate_expiry_loop() -> None:
+    """The one thread that hands expired gate rows on, for the life of the server (`_lifespan`)."""
+    while True:
+        time.sleep(TRIAGE_GATE_SWEEP_SECONDS)
+        _expire_waiting_gate_rows()
+
+
+# The two ways an allowed row moves on (`_claim_gate_row`), as literals for
+# check_sqlite_query_plans.py: the watcher's task started, or the row handed
+# to this store's own start.
+_GATE_CLAIM_STARTED_SQL = (
+    "UPDATE intercepted_events SET triage_state = ?, triage_task_id = ? "
+    "WHERE id = ? AND triage_route = ? AND triage_state = ?"
+)
+_GATE_CLAIM_LEGACY_SQL = (
+    "UPDATE intercepted_events SET triage_route = ?, triage_state = ? WHERE id = ? AND triage_route = ? AND triage_state = ?"
+)
+
+
+def _claim_gate_row(row_id: int, task_id: Optional[str]) -> str:
+    """Move an allowed row on, once: to started with ``task_id``, or to legacy when it is None.
+
+    "ok", "missing" (no such row) or "conflict" (not an allowed row waiting to start).
+    """
+    waiting = (int(row_id), TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_GATE_ALLOWED)
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+        with conn:
+            if task_id is None:
+                cur = conn.execute(_GATE_CLAIM_LEGACY_SQL, (TRIAGE_ROUTE_LEGACY, TRIAGE_STATE_PENDING, *waiting))
+            else:
+                cur = conn.execute(_GATE_CLAIM_STARTED_SQL, (TRIAGE_STATE_STARTED, task_id, *waiting))
+            if cur.rowcount == 1:
+                return "ok"
+            exists = conn.execute("SELECT 1 FROM intercepted_events WHERE id = ?", (int(row_id),)).fetchone()
+    return "conflict" if exists else "missing"
+
+
+def _hand_gate_row_to_legacy(row_id: int) -> str:
+    """Start an allowed row's triage here, as the inject path would have: /legacy and the expiry.
+
+    The alert is not posted again when the gate answered: it was posted, or
+    queued, then. The card watchdog is armed as the inject path arms it.
+    """
+    claimed = _claim_gate_row(row_id, None)
+    if claimed != "ok":
+        return claimed
+    try:
+        return _start_claimed_gate_row(row_id)
+    except Exception:
+        # The claim moved the row out of the sweep's reach and a retry gets 409:
+        # release it, as trigger_agent_troubleshooter does, so the next sibling
+        # is admitted rather than folded into a triage that never started.
+        abandon_gate_row(row_id)
+        raise
+
+
+def _start_claimed_gate_row(row_id: int) -> str:
+    """The hand-off's steps after its claim: post the alert if the gate never answered, arm the watchdog, queue the start."""
+    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+        session_id, raw = conn.execute(
+            "SELECT session_id, gate_record FROM intercepted_events WHERE id = ?", (int(row_id),)
+        ).fetchone()
+    record = json.loads(raw)
+    if record.get("answer") is None and record.get("alert"):
+        # The call that allowed the row died before it answered, so whether its
+        # alert went out is unknown: post it, as the inject path would have. A
+        # duplicate alert is preferred to an incident nobody was told about.
+        alert = _AlertArgs(*record["alert"], row_id)
+        outcome = _post_alert_for_row(
+            session_id, alert.alert_msg, row_id, slack_alert_msg=alert.slack_alert_msg,
+            alert_title=alert.alert_title, alert_kind=alert.alert_kind,
+        )
+        _arm_card_watchdog(session_id, outcome)
+        _queue_triage_start(session_id, record["payload"], row_id, outcome.notice)
+        return "ok"
+    notice = _TriageNotice(*record["notice"]) if record.get("notice") else None
+    if notice is None:
+        # A queued alert's thread is known only once its post registered it.
+        platform, _chat, thread = _lookup_session_routing(session_id)
+        if thread:
+            notice = _TriageNotice(platform, thread, "")
+    _arm_card_watchdog(session_id, _AlertOutcome("", "", notice.thread_id if notice else "", False, notice))
+    _queue_triage_start(session_id, record["payload"], row_id, notice)
+    return "ok"
+
+
+def _gate_reason(gated: Dict[str, Any]) -> str:
+    """Why the gate decided as it did, from the inject path's answer: a word, not a sentence."""
+    status = gated.get("status")
+    if status == FEED_STATUS_FOLDED:
+        return "open_fix_pull_request" if gated.get("pull_request") else "workload_fold"
+    if status == "filtered":
+        return "info"
+    if status == "suppressed":
+        return "daily_limit"
+    return ""
+
+
+def _row_route_answer(claimed: str, row_id: int) -> Dict[str, str]:
+    if claimed == "missing":
+        raise HTTPException(status_code=404, detail=f"no ledger row {row_id}")
+    if claimed == "conflict":
+        raise HTTPException(status_code=409, detail=f"ledger row {row_id} is not a gate-allowed row waiting to start")
+    return {"status": "ok"}
+
+
+# The platforms whose alert threads the gateway records and takes a thread
+# delivery into (a2a/gateway/notify_threads.go, notifyThreadPlatform). Teams
+# has no thread form there, so a Teams alert names no thread target.
+GATEWAY_THREAD_PLATFORMS = frozenset({"slack", "google_chat"})
+
+
+def _gate_alert_answer(outcome: _AlertOutcome) -> Dict[str, Any]:
+    """The triage gate's ``alert``: status, gateway_held and thread_id always;
+    platform and chat_id together, and only when the gateway holds the thread,
+    all three name something, and the platform is one whose threads the gateway
+    records (GATEWAY_THREAD_PLATFORMS), since a thread delivery needs all three
+    and the gateway refuses one on any other platform."""
+    alert: Dict[str, Any] = {"status": outcome.status, "gateway_held": outcome.gateway_held, "thread_id": outcome.thread_id}
+    if (
+        outcome.gateway_held
+        and outcome.thread_id
+        and outcome.platform in GATEWAY_THREAD_PLATFORMS
+        and outcome.chat_id
+    ):
+        alert["platform"] = outcome.platform
+        alert["chat_id"] = outcome.chat_id
+    return alert
+
+
+@app.post("/v1/triage-gate", dependencies=[Depends(verify_api_key)])
+def triage_gate(
+    request_data: Dict[str, Any],
+    background_tasks: BackgroundTasks,
+    x_watcher_features: str = Header(default=""),
+) -> Dict[str, Any]:
+    """Run the inject path's gates for an event a watcher will submit itself, and post its alert.
+
+    The answer: ``decision`` (allow, folded, filtered or suppressed), ``reason``,
+    ``duplicate_of``, ``pull_request``, ``ledger_row_id`` and ``session_id``; on
+    allow, ``alert`` with its ``status``, ``gateway_held`` and ``thread_id``, and
+    its ``platform`` and ``chat_id`` too when the gateway holds the thread and
+    named its chat (`_gate_alert_answer`): what a thread delivery into it names.
+    A 200 is a decision. Anything else means the gate could not decide: 400 for
+    a request it does not serve, 503 for a gate that failed or ran out of time.
+    """
+    deadline = time.monotonic() + TRIAGE_GATE_BUDGET_S
+    features = _watcher_features(x_watcher_features)
+    if WATCHER_FEATURE_SUBMIT_TRIAGE not in features:
+        raise HTTPException(status_code=400, detail=f"X-Watcher-Features must list {WATCHER_FEATURE_SUBMIT_TRIAGE}")
+    session_id = request_data.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        raise HTTPException(status_code=400, detail="session_id is required")
+    _refuse_unshaped_session_id(session_id)
+    payload = _parse_inject_body(request_data)
+    if _gate_payload_depth(payload) > GATE_PAYLOAD_MAX_DEPTH:
+        raise HTTPException(status_code=400, detail=f"the event is nested deeper than {GATE_PAYLOAD_MAX_DEPTH}")
+    if _gate_message_bytes(payload) > GATE_MESSAGE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail=f"the event is over {GATE_MESSAGE_MAX_BYTES} bytes")
+    kind = payload.get("kind")
+    if kind not in (INJECT_KIND_EVENT, INJECT_KIND_DRIFT):
+        raise HTTPException(status_code=400, detail=f"kind {kind!r} is not one the gate serves")
+    refusal = _gate_field_refusal(payload)
+    if refusal is not None:
+        raise HTTPException(status_code=400, detail=refusal)
+
+    fingerprint = _gate_fingerprint(payload)
+    try:
+        replayed = _gate_replay(fingerprint)
+    except _GateInFlight:
+        # Not a failure: the watcher retries on its next sweep and does not
+        # count it against the store (its breaker counts every other 5xx).
+        raise HTTPException(
+            status_code=503, detail={"reason": TRIAGE_GATE_DECIDING},
+            headers={"Retry-After": str(TRIAGE_GATE_DECIDING_RETRY_AFTER_S)},
+        )
+    except Exception as exc:
+        logger.error(f"Triage gate could not check for a replay for session {session_id}: {exc}")
+        raise HTTPException(status_code=503, detail={"reason": TRIAGE_GATE_FAILED})
+    if replayed is not None:
+        logger.info(f"Triage gate replayed its answer for ledger row {replayed.get('ledger_row_id')}")
+        return replayed
+
+    admitted: list["_AlertArgs"] = []
+    admission = _GateAdmission(fingerprint, payload)
+
+    def on_admit(alert: "_AlertArgs") -> Dict[str, Any]:
+        admitted.append(alert)
+        return {"status": TRIAGE_DECISION_ALLOW}
+
+    try:
+        if kind == INJECT_KIND_DRIFT:
+            gated = _inject_drift(session_id, payload, background_tasks, on_admit=on_admit, gate=admission)
+        else:
+            # The gate's caller reads "filtered" (TRIAGE_GATE_DECISIONS), so the
+            # event path answers it as it would a watcher that claimed it.
+            gated = _dispatch_inject(
+                session_id, payload, background_tasks, x_watcher_features + ",policy-filtered", on_admit=on_admit,
+                gate=admission,
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error(f"Triage gate failed for session {session_id}: {exc}")
+        raise HTTPException(status_code=503, detail={"reason": TRIAGE_GATE_FAILED})
+
+    answer: Dict[str, Any] = {
+        "decision": gated.get("status"),
+        "reason": _gate_reason(gated),
+        "duplicate_of": gated.get("duplicate_of", ""),
+        "pull_request": gated.get("pull_request", ""),
+        "ledger_row_id": "",
+        "session_id": session_id,
+    }
+    if not admitted:
+        if answer["decision"] not in TRIAGE_GATE_DECISIONS:
+            logger.error(f"Triage gate got an answer it does not serve for session {session_id}: {gated}")
+            raise HTTPException(status_code=503, detail={"reason": TRIAGE_GATE_FAILED})
+        _stamp_watcher_session_origin(session_id, kind)
+        return answer
+
+    alert = admitted[0]
+    row_id = alert.event_row_id
+    try:
+        if not row_id:
+            raise RuntimeError("the admitted event has no ledger row")
+        outcome = _gate_post_alert(session_id, alert, deadline, background_tasks)
+        answer["ledger_row_id"] = str(row_id)
+        answer["alert"] = _gate_alert_answer(outcome)
+        _record_gate_allow(row_id, answer, payload, outcome.notice, alert)
+    except Exception as exc:
+        # Released before the 503, so the watcher's retry is gated again
+        # rather than folded into a row whose triage nobody will start.
+        abandon_gate_row(row_id)
+        logger.error(f"Triage gate could not finish allowing ledger row {row_id} for session {session_id}: {exc}")
+        raise HTTPException(status_code=503, detail={"reason": TRIAGE_GATE_FAILED})
+    _stamp_watcher_session_origin(session_id, kind)
+    return answer
+
+
+@app.post("/v1/triage-gate/{row_id}/started", dependencies=[Depends(verify_api_key)])
+def triage_gate_started(row_id: int, request_data: Dict[str, Any]) -> Dict[str, str]:
+    """Record the task a watcher submitted for a row the gate allowed. 404 unknown row, 409 not waiting."""
+    task_id = request_data.get("task_id")
+    if not isinstance(task_id, str) or not task_id or len(task_id) > TRIAGE_TASK_ID_MAX_CHARS:
+        raise HTTPException(status_code=400, detail="task_id is required")
+    claimed = _claim_gate_row(row_id, task_id)
+    return _row_route_answer(claimed, row_id)
+
+
+@app.post("/v1/triage-gate/{row_id}/legacy", dependencies=[Depends(verify_api_key)])
+def triage_gate_legacy(row_id: int) -> Dict[str, str]:
+    """Start a gate-allowed row's triage here, for a watcher whose submit was refused. Never re-posts the alert."""
+    return _row_route_answer(_hand_gate_row_to_legacy(row_id), row_id)
+
+
 @app.post("/sessions/{session_id}/inject", dependencies=[Depends(verify_api_key)])
 def inject_message(
     session_id: str,
@@ -8729,6 +9616,7 @@ def inject_message(
     would render a drifted ConfigMap as a Pod alert that names an object nobody
     touched.
     """
+    _refuse_unshaped_session_id(session_id)
     raw_message = request_data.get("message", "")
     if not raw_message:
         raise HTTPException(status_code=400, detail="message field is required")
@@ -8753,8 +9641,16 @@ def _dispatch_inject(
     payload: Dict[str, Any],
     background_tasks: BackgroundTasks,
     x_watcher_features: str,
+    on_admit: Optional[Callable[["_AlertArgs"], Dict[str, Any]]] = None,
+    gate: Optional["_GateAdmission"] = None,
 ) -> Dict[str, Any]:
-    """The kind dispatch and the event path of `inject_message`, on its parsed payload."""
+    """The kind dispatch and the event path of `inject_message`, on its parsed payload.
+
+    ``on_admit`` is the triage gate's (`triage_gate`): given, an admitted event's
+    alert is handed to it, and its answer returned, in place of the background
+    post and triage start. Every other answer is the same either way. ``gate``
+    is the gate's too: an admitted event's row is written allowed by it.
+    """
     if payload.get("kind") == INJECT_KIND_DRIFT:
         return _inject_drift(session_id, payload, background_tasks)
     if payload.get("kind") == INJECT_KIND_STALL:
@@ -8852,6 +9748,7 @@ def _dispatch_inject(
         # recap report a suppressed event as a number rather than lose it. A
         # cap-dropped alert is written here too: it is the case the recap most
         # needs to show, since nothing about it reaches chat at all.
+        notified = not (suppressed or quota_denied or anchor_id is not None)
         event_row_id = record_intercepted_event(
             cluster=event_cluster,
             namespace=namespace,
@@ -8862,12 +9759,18 @@ def _dispatch_inject(
             message=clean_msg,
             severity=severity_label,
             occurrences=count,
-            notified=not (suppressed or quota_denied or anchor_id is not None),
+            notified=notified,
             session_id=session_id,
             duplicate_of=anchor_id,
             fold_key=fold_key,
             workload_key=workload_key,
             pull_request=held_for.url if held_for is not None else "",
+            # A notified row is the one admitted: every other answer below is
+            # for a row written with notified 0.
+            gate=gate.columns(
+                _event_alert_fields(severity_emoji, severity_label, clean_reason, namespace, clean_name, clean_msg,
+                                    event_cluster, event_reason, message)
+            ) if gate is not None and notified else None,
         )
 
     if held_for is not None:
@@ -8948,29 +9851,53 @@ def _dispatch_inject(
         )
         return {"status": "suppressed", "severity": severity_label, "suppressed_today": str(suppressed_today)}
 
-    # Construct a pretty notification alert. Standard markdown, not Slack
-    # mrkdwn: SlackAdapter.format_message runs over everything on its way out,
-    # and it reads a single `*...*` as ITALIC. A label written `*Critical:*`
-    # therefore arrives italic, which is the opposite of the emphasis intended.
-    # `**Critical:**` is what becomes bold. (`_..._` is italic in both, so the
-    # second line needs no change.)
-    alert_msg = (
-        f"{severity_emoji} **{severity_label}:** {clean_reason} `{namespace}/{clean_name}` — {clean_msg}\n"
-        f"🌱 _Digging down to the root cause..._"
+    # Construct a pretty notification alert (_event_alert_fields).
+    alert = _AlertArgs(
+        *_event_alert_fields(
+            severity_emoji, severity_label, clean_reason, namespace, clean_name, clean_msg,
+            event_cluster, event_reason, message,
+        ),
+        event_row_id,
     )
+    if on_admit is not None:
+        return on_admit(alert)
 
     # Hand the alert post and the triage start to a FastAPI background task, so the answer is immediate
     background_tasks.add_task(
         trigger_agent_troubleshooter,
         session_id,
-        alert_msg,
+        alert.alert_msg,
         payload,
-        event_row_id,
-        slack_alert_msg=_slack_alert_message(clean_name, event_cluster, event_reason, message),
-        alert_title=_alert_session_title(clean_name, event_cluster, event_reason, message),
+        alert.event_row_id,
+        slack_alert_msg=alert.slack_alert_msg,
+        alert_title=alert.alert_title,
     )
 
     return {"status": "injected", "features": INJECT_RESPONSE_FEATURES}
+
+
+def _event_alert_fields(
+    severity_emoji: str, severity_label: str, clean_reason: str, namespace: str, clean_name: str, clean_msg: str,
+    event_cluster: str, event_reason: str, message: str,
+) -> tuple[str, Optional[str], str, str]:
+    """An event's alert, the `_AlertArgs` fields but its row id.
+
+    Standard markdown, not Slack mrkdwn: SlackAdapter.format_message runs over
+    everything on its way out, and it reads a single `*...*` as ITALIC. A
+    label written `*Critical:*` therefore arrives italic, which is the opposite
+    of the emphasis intended. `**Critical:**` is what becomes bold. (`_..._` is
+    italic in both, so the second line needs no change.)
+    """
+    alert_msg = (
+        f"{severity_emoji} **{severity_label}:** {clean_reason} `{namespace}/{clean_name}` — {clean_msg}\n"
+        f"🌱 _Digging down to the root cause..._"
+    )
+    return (
+        alert_msg,
+        _slack_alert_message(clean_name, event_cluster, event_reason, message),
+        _alert_session_title(clean_name, event_cluster, event_reason, message),
+        "",
+    )
 
 
 def _hhmm_utc(stamp: Any) -> str:
@@ -9720,6 +10647,7 @@ def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
         location = ""
         namespace = ""
         environment = None
+        budget = ""
     else:
         kind = finding_id.split(".", 1)[0]
         if kind not in POST_MERGE_KINDS:
@@ -9735,6 +10663,7 @@ def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
         # NULL when not sent, so post_merge_environment.py can tell "not read
         # yet" from a cluster read and found unlabelled, which it stores as "".
         environment = _bounded_text(request_data, "environment") or None
+        budget = _bounded_text(request_data, POST_MERGE_BUDGET_FIELD)
     origin, platform = _origin_fields(request_data)
     opened_at = request_data.get("opened_at") or datetime.now(timezone.utc).isoformat()
     if not isinstance(opened_at, str) or len(opened_at) > PROPOSAL_OPENED_AT_MAX_CHARS:
@@ -9760,13 +10689,15 @@ def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
         _bounded_text(request_data, "thread_platform"),
         _bounded_text(request_data, "thread_chat_id"),
         _bounded_text(request_data, "thread_id"),
+        budget,
     )
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:
         with conn:
             cursor = conn.execute(
                 "INSERT OR IGNORE INTO post_merge_records (url, repo, number, kind, finding_id, project, location, "
                 "cluster, namespace, object, environment, origin, origin_platform, opened_at, task_id, "
-                "thread_platform, thread_chat_id, thread_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "thread_platform, thread_chat_id, thread_id, budget) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 row,
             )
     return {"recorded": cursor.rowcount > 0}

@@ -426,8 +426,128 @@ def read_json(path: Path) -> object | None:
         return None
 
 
+# The Hermes cron off-switch's persistent mark (#5625), as the entrypoint's
+# hermes_cron_yield_mark.py writes it on a job whose built-in AgentSchedule
+# runs it (MARK_FIELD/MARK_VALUE in deploy/docker/patches/cron_off_gate.py;
+# tests hold the copies equal). merge_cron_store and suspend_cron_jobs keep a
+# job that carries it off, whatever the image ships, while the operator's list
+# still marks it (yield_mark_holds), so a rollback to an image without the
+# off-switch's gate doesn't run it beside its schedule. It only ever holds a
+# job off; clearing it returns the job to the image's value.
+YIELD_MARK_FIELD = "disabled_by"
+YIELD_MARK_VALUE = "kube-agents-hermes-cron"
+# Beside the mark: the job's enabled before the mark set it false, which the
+# lift gives back (MARK_PRIOR_FIELD in cron_off_gate.py). While a shipped job
+# stays marked, each sync refreshes it to the enabled it would write without
+# the mark, so a lift gives back today's value, not the one at first mark
+# (#10537).
+YIELD_MARK_PRIOR_FIELD = "enabled_before_yield_mark"
+
+# Where deploy/docker/Dockerfile installs the off-switch's gate, whose reader is
+# the one way the operator's yield list is read; the variable is for tests.
+YIELD_GATE_ENV = "KUBE_AGENTS_HERMES_CRON_GATE"
+DEFAULT_YIELD_GATE = "/opt/hermes/tools/cron_off_gate.py"
+_yield_gates: dict = {}
+
+
+def load_yield_gate(path: str | None = None):
+    """The installed tools/cron_off_gate.py as a module, or None when there is none."""
+    path = path or os.environ.get(YIELD_GATE_ENV) or DEFAULT_YIELD_GATE
+    if path not in _yield_gates:
+        module = None
+        try:
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("cron_off_gate", path)
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = module  # its dataclass looks the module up while it is defined
+                spec.loader.exec_module(module)
+        except Exception:  # noqa: BLE001 - no gate: nothing yields, so no mark holds
+            module = None
+        _yield_gates[path] = module
+    return _yield_gates[path]
+
+
+def yield_profile_for_home(home: Path | str | None, gate=None) -> str | None:
+    """The profile whose ids apply to the cron store under ``home``, by the gate's
+    own rule (cron_off_gate.profile_for_home): a named profile's home
+    ($HERMES_HOME/profiles/<name>) is that profile; the front door's home, or
+    any other, is None, which takes the operator's top-level ids alone. The
+    home is resolved first, as Hermes resolves its own before the gate reads
+    it, so a symlinked profile home is named by its target here too. ``gate``
+    is the gate module a caller already loaded (the mark step's ``--gate``);
+    without one, the image's own is loaded."""
+    if gate is None:
+        gate = load_yield_gate()
+    if gate is None or home is None:
+        return None
+    try:
+        return gate.profile_for_home(os.path.realpath(home))
+    except Exception:  # noqa: BLE001 - an older gate without profiles: top-level ids alone
+        return None
+
+
+def yield_profile_for_store(store: Path | str | None) -> str | None:
+    """As yield_profile_for_home, for the store's own path (<home>/cron/jobs.json)."""
+    if store is None:
+        return None
+    return yield_profile_for_home(Path(store).parent.parent)
+
+
+def yield_mark_holds(job_id: str, profile: str | None = None) -> bool:
+    """Whether a mark on ``job_id`` in ``profile``'s store still holds a job off.
+
+    ``profile`` is the store's profile (yield_profile_for_home); None is the
+    front door's store, which takes the operator's top-level ids alone, never
+    a profile's. Only while the operator's mounted list marks that id for that
+    store, or can't be read (an unreadable list fails towards no double run,
+    and is loud: the gate warns and the gauge reports it). With no list, or one
+    that doesn't mark the id there, a mark is not honoured: a ``disabled_by``
+    planted on the agent-writable volume then turns nothing off, and the
+    image's ``enabled`` stands.
+    """
+    gate = load_yield_gate()
+    if gate is None:
+        return False
+    try:
+        listed = gate.read_yield_list()
+        if listed.state == gate.STATE_UNREADABLE:
+            return True
+        return listed.active and job_id in listed.ids_for(profile).mark_ids
+    except Exception:  # noqa: BLE001 - the reader never raises; a sync must not either
+        return False
+
+
+def yield_mark_lift_pending(job_id: str, profile: str | None = None) -> bool:
+    """Whether a job carrying the mark in ``profile``'s store is due to have it
+    lifted in the running pod: the operator's list can be read and, for that
+    store, neither yields nor marks it. Exactly when the due scan's lift
+    (cron_off_gate._reenable_unmarked) acts, which only a job the list doesn't
+    yield reaches, so a tick spawned for it has work to do; an unreadable or
+    absent list never lifts, and a job still yielded keeps its mark until the
+    entrypoint's lift at the next start."""
+    gate = load_yield_gate()
+    if gate is None:
+        return False
+    try:
+        listed = gate.read_yield_list()
+        ids = listed.ids_for(profile)
+        return listed.active and job_id not in ids.yield_ids and job_id not in ids.mark_ids
+    except Exception:  # noqa: BLE001 - the reader never raises; a spawn filter must not either
+        return False
+
+
+def _yield_marked(job: object, profile: str | None = None) -> bool:
+    return (
+        isinstance(job, dict)
+        and job.get(YIELD_MARK_FIELD) == YIELD_MARK_VALUE
+        and yield_mark_holds(str(job.get("id", "")), profile)
+    )
+
+
 def merge_cron_store(
-    image: object, live: object, only_ids: tuple[str, ...] | None = None
+    image: object, live: object, only_ids: tuple[str, ...] | None = None, profile: str | None = None
 ) -> object:
     """Overlay the image's cron definitions onto the volume's cron store.
 
@@ -474,6 +594,9 @@ def merge_cron_store(
     Naming the ids keeps the force-merge to the entries whose definition the
     image genuinely owns; the platform profile passes nothing here and merges
     its whole roster as before.
+
+    `profile` is the store's profile for the Hermes cron off-switch's mark
+    (yield_profile_for_home; None for the front door's store).
     """
     if not isinstance(image, dict) or not isinstance(live, dict):
         return image
@@ -499,7 +622,13 @@ def merge_cron_store(
             continue
         # Image fields first so the file still reads in the shipped order; the
         # volume contributes only the keys the image is silent about.
-        out.append({**job, **{k: v for k, v in existing.items() if k not in job}})
+        refreshed = {**job, **{k: v for k, v in existing.items() if k not in job}}
+        if _yield_marked(existing, profile):
+            # What this merge would write without the mark: the image's value
+            # (suspend_cron_jobs, which runs next, applies the suspensions).
+            refreshed[YIELD_MARK_PRIOR_FIELD] = bool(job.get("enabled", True))
+            refreshed["enabled"] = False
+        out.append(refreshed)
 
     shipped = {str(j.get("id", "")) for j in image_jobs if isinstance(j, dict)}
     for j in live_jobs:
@@ -636,16 +765,25 @@ def parse_cron_suspend(text: str) -> dict | None:
     }
 
 
-def suspend_cron_jobs(store: object, image: object, setting: dict | None) -> object:
-    """Hold off the image's jobs the operator's setting suspends.
+def suspend_cron_jobs(
+    store: object, image: object, setting: dict | None, profile: str | None = None
+) -> object:
+    """Apply the operator's schedule setting to the image's cron jobs.
 
     The image decides `enabled` (`merge_cron_store`); this is the one thing an
-    install may say on top of it. A job the image ships runs only when the
+    install may say on top of it. For ordinary jobs, a job runs only when the
     image enables it and the setting doesn't suspend it: an override naming its
-    id decides, and with none, `suspendAll` does. So the setting can only hold a
-    job off, never start one the image ships disabled, and lifting it returns
-    the job to the image's value on the next start. Jobs the image doesn't ship
-    (an operator's own) are left alone, as is every key but `enabled`.
+    id decides, and with none, `suspendAll` does. A retired tombstone (`enabled:
+    false` without `opt_in: true`) can never be started by an override. An opt-in
+    job (`enabled: false`, `opt_in: true`) stays disabled by default (including
+    under `suspendAll: false`) and runs only when an override explicitly sets
+    `suspend: false` for its id. Lifting an override returns the job to the
+    image's value on the next start. Jobs the image doesn't ship (an operator's
+    own) are left alone, as is every key but `enabled`. A job carrying the
+    Hermes cron off-switch's mark (YIELD_MARK_FIELD) that the operator's list
+    still marks for this store (`profile`, as merge_cron_store takes it) stays
+    off, and the enabled the mark replaced (YIELD_MARK_PRIOR_FIELD) is set to
+    what this computes, so the lift gives back today's value.
     """
     if setting is None or not isinstance(store, dict) or not isinstance(image, dict):
         return store
@@ -660,8 +798,19 @@ def suspend_cron_jobs(store: object, image: object, setting: dict | None) -> obj
         if image_job is None:
             out.append(job)
             continue
-        suspended = overrides.get(str(job["id"]), setting[CRON_SUSPEND_ALL_KEY])
-        out.append({**job, "enabled": bool(image_job.get("enabled", True)) and not suspended})
+        job_id = str(job["id"])
+        if image_job.get("opt_in") is True:
+            enabled = job_id in overrides and overrides[job_id] is False
+        else:
+            suspended = overrides.get(job_id, setting[CRON_SUSPEND_ALL_KEY])
+            enabled = bool(image_job.get("enabled", True)) and not suspended
+        if _yield_marked(job, profile):
+            # Held off by the mark: refresh what it replaced to what this
+            # would write without it, the image's value with the setting
+            # applied, so the lift gives back today's value (#10537).
+            out.append({**job, YIELD_MARK_PRIOR_FIELD: enabled, "enabled": False})
+        else:
+            out.append({**job, "enabled": enabled})
     return {**store, "jobs": out}
 
 
@@ -675,11 +824,12 @@ def _suspend_after_overlay(home: Path, template_dir: Path, setting: dict | None)
     """
     if setting is None:
         return
+    profile = yield_profile_for_home(home)
     for relative in MERGE_PATHS:
         parts = relative.split("/")
         destination = home.joinpath(*parts)
         current = read_json(destination)
-        suspended = suspend_cron_jobs(current, read_json(template_dir.joinpath(*parts)), setting)
+        suspended = suspend_cron_jobs(current, read_json(template_dir.joinpath(*parts)), setting, profile)
         if current is None or suspended == current:
             continue
         try:
@@ -713,6 +863,7 @@ def _merge_after_overlay(
     has to be undone. The operator's suspend setting goes on in the same write
     (`suspend_cron_jobs`), so no file ever holds the merge without it.
     """
+    profile = yield_profile_for_home(home)
     for relative, previous in prior.items():
         parts = relative.split("/")
         if parts[0] not in names:
@@ -724,9 +875,10 @@ def _merge_after_overlay(
         with cron_jobs_lock(destination.parent) if parts[0] == "cron" else contextlib.nullcontext():
             image = read_json(source)
             merged = suspend_cron_jobs(
-                retire_cron_jobs(merge_cron_store(image, previous, cron_job_ids), cron_retire_ids),
+                retire_cron_jobs(merge_cron_store(image, previous, cron_job_ids, profile), cron_retire_ids),
                 image,
                 cron_suspend,
+                profile,
             )
             try:
                 # Temp file and os.replace, not a plain write: a torn jobs.json is

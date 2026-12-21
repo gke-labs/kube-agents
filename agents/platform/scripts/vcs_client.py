@@ -223,6 +223,9 @@ RETRY_AT_FIELD = "retry_at"
 #: caller that only wants a hint from the broker tells "no broker here" from a
 #: broker that refused.
 BROKER_ENDPOINT_VAR = "CREDENTIAL_PROXY_URL"
+# The field in which the batch listing names its repositories, where every
+# other verb has `repository` (`vcs_broker.BATCH_REPOSITORIES_FIELD`).
+BATCH_REPOSITORIES_FIELD = "repositories"
 
 #: What a caller reads for a 2xx answer that nests deeper than the broker
 #: client's bound (`credential_proxy_client.VcsAnswerTooDeep`). The verb's
@@ -392,6 +395,9 @@ def _say_opened(answer: object, claim: object = None, target: dict | None = None
 def _call(verb: str, payload: dict, job: str = "") -> dict:
     if "repository" in payload:
         payload = {**payload, "repository": _on_the_wire(payload["repository"])}
+    if isinstance(payload.get(BATCH_REPOSITORIES_FIELD), list):
+        # The batch listing names several, and each travels as one name does.
+        payload = {**payload, BATCH_REPOSITORIES_FIELD: [_on_the_wire(name) for name in payload[BATCH_REPOSITORIES_FIELD]]}
     endpoint = os.environ.get(BROKER_ENDPOINT_VAR, "").strip()
     if not endpoint:
         raise VcsError(

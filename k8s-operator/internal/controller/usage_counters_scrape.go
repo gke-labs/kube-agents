@@ -210,6 +210,28 @@ const (
 	vcsForgeCheckedAgeSeries   = "kubeagents_vcs_forge_checked_age_seconds"
 	// vcsProviderLabel names the forge on those three and on vcsRequestsSeries.
 	vcsProviderLabel = "provider"
+	// The broker's pace series (forge_budget.Pace), for a forge that reports
+	// no request quota and is paced at the figure the broker assumes: how long
+	// the budget has watched, the figure by where it came from, the managed
+	// repositories on the forge and the figure they need, the forge's
+	// rate-limit refusals in the last hour, and the two warnings as 0 or 1.
+	// They set the ForgePaceBehind and ForgePaceRefused conditions
+	// (usage_forge_pace.go) and project to no status.usage field.
+	vcsForgePaceWatchedSeries      = "kubeagents_vcs_forge_pace_watched_seconds"
+	vcsForgePaceCallsSeries        = "kubeagents_vcs_forge_pace_calls_per_hour"
+	vcsForgePaceRepositoriesSeries = "kubeagents_vcs_forge_pace_repositories"
+	vcsForgePaceNeededSeries       = "kubeagents_vcs_forge_pace_needed_calls_per_hour"
+	vcsForgePaceRefusalsSeries     = "kubeagents_vcs_forge_pace_refusals"
+	vcsForgePaceWarningSeries      = "kubeagents_vcs_forge_pace_warning"
+	// The labels of the figure's and the warning's series, and their values.
+	vcsPaceSourceLabel      = "source"
+	vcsPaceSourceDefault    = "default"
+	vcsPaceSourceConfigured = "configured"
+	vcsPaceWarningLabel     = "warning"
+	vcsPaceWarningBehind    = "behind"
+	vcsPaceWarningRefused   = "refused"
+	// vcsPaceWarningRaised is the warning gauge's value while it is raised.
+	vcsPaceWarningRaised = 1
 	// The connection states of vcsForgeRepositoriesSeries's state label
 	// (vcs_readings.CONNECTION_STATES), worst first as the broker orders them.
 	vcsConnectionUnauthorized = "unauthorized"
@@ -737,6 +759,10 @@ type usageReading struct {
 	// (no managed repository, no sweep yet, or a broker that predates the
 	// series).
 	Forges *usageForgeReading
+	// Pace is the stateful broker's pace reading, nil for any body that
+	// carries no watched gauge: another target's, or a broker that predates
+	// the series.
+	Pace *usageForgePaceReading
 	// SlackConnected is the A2A gateway's kubeagents_a2a_gateway_slack_connected
 	// gauge reading (true when >= a2aSlackConnectedUp, false when 0); nil when
 	// the body is not an A2A gateway's or does not export the series.
@@ -759,6 +785,31 @@ type usageForge struct {
 	// Repositories is the managed repositories by connection state, the states
 	// with none left out.
 	Repositories map[string]int64
+}
+
+// usageForgePaceReading is one broker body's pace series: how long its budget
+// has watched, and the providers it paces at the assumed figure, in provider
+// order.
+type usageForgePaceReading struct {
+	WatchedSeconds int64
+	Forges         []usageForgePace
+}
+
+// usageForgePace is one provider's forge that reports no request quota. A
+// field a body does not carry is zero, and the Has fields say which.
+type usageForgePace struct {
+	Provider string
+	// CallsPerHour is the figure the broker assumes, and Configured whether
+	// the install set it; HasCalls is false for an entry with no such series.
+	CallsPerHour int64
+	Configured   bool
+	HasCalls     bool
+	// Repositories and Needed are the managed repositories on the forge and
+	// the figure they need, zero when the broker could not say.
+	Repositories int64
+	Needed       int64
+	Behind       bool
+	Refused      bool
 }
 
 // vcsConnectionStates is the closed vocabulary of the repositories series's
@@ -997,6 +1048,10 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 	// forges collects the forge connection series by provider, for the
 	// stateful broker's body alone.
 	var forges map[string]*usageForge
+	// pace collects the pace series by provider, and paceWatched the watched
+	// gauge, for the same body.
+	var pace map[string]*usageForgePace
+	var paceWatched *int64
 	// slackConnected is the A2A gateway's Slack Socket Mode gauge when exported.
 	var slackConnected *bool
 	// readsOf is every (counter, filter) pair a family feeds, so a sibling
@@ -1033,6 +1088,8 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 		if family == vcsRequestsSeries && forges == nil {
 			forges = map[string]*usageForge{}
 			wanted = append(wanted, vcsForgeConnectedSeries, vcsForgeRepositoriesSeries, vcsForgeCheckedAgeSeries)
+			pace = map[string]*usageForgePace{}
+			wanted = append(wanted, usageForgePaceSeries...)
 		}
 		if family == a2aAnswerFeedbackSeries && !slices.Contains(wanted, a2aSlackConnectedSeries) {
 			wanted = append(wanted, a2aSlackConnectedSeries)
@@ -1163,6 +1220,28 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 						// report is over an hour old it has no other series.
 						continue
 					}
+					if slices.Contains(usageForgePaceSeries, name) {
+						// Bounded to what a time.Duration holds, as the ages are.
+						if value >= float64(math.MaxInt64/int64(time.Second)) {
+							return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+						}
+						if name == vcsForgePaceWatchedSeries {
+							watched := int64(value)
+							paceWatched = &watched
+							continue
+						}
+						provider := usageLabelValue(metric, vcsProviderLabel)
+						entry := pace[provider]
+						if entry == nil {
+							if len(pace) >= usageForgeProviderCeiling {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+							}
+							entry = &usageForgePace{Provider: provider}
+							pace[provider] = entry
+						}
+						usageFoldForgePace(entry, name, metric, value)
+						continue
+					}
 					if name == kanbanDispatcherFailedTicksSeries {
 						if len(dispatcher.Failing) >= usageDispatcherBoardCeiling || value >= float64(math.MaxInt64) {
 							return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
@@ -1263,6 +1342,12 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 		out.Forges = &usageForgeReading{}
 		for _, provider := range slices.Sorted(maps.Keys(forges)) {
 			out.Forges.Forges = append(out.Forges.Forges, *forges[provider])
+		}
+	}
+	if paceWatched != nil {
+		out.Pace = &usageForgePaceReading{WatchedSeconds: *paceWatched}
+		for _, provider := range slices.Sorted(maps.Keys(pace)) {
+			out.Pace.Forges = append(out.Pace.Forges, *pace[provider])
 		}
 	}
 	if readings != nil {
