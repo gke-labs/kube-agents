@@ -3876,6 +3876,8 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"credential.session.turn.*",
 		// The broker's schedule tool asks (cron epic #4685, piece 4), read only.
 		"credential.schedule.ask.*",
+		// Session pods' MCP-over-NATS asks, read only.
+		"mcp.session.ask.*",
 		"_INBOX.gateway.>",
 	}; !reflect.DeepEqual(sub, want) {
 		t.Errorf("gateway subscribe allow-list changed.\n got: %q\nwant: %q", sub, want)
@@ -3924,6 +3926,8 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// The answer to the broker's schedule tool ask, in its own reply
 		// namespace; the gateway is its one writer.
 		"credential.schedule.reply.>",
+		// The gateway's answer to a session pod's MCP-over-NATS ask.
+		"mcp.session.reply.>",
 	}
 	want = append(want, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read: the directory's subject list and a
@@ -5146,6 +5150,10 @@ func grantNamespaceAllowed(g string) bool {
 	if g == a2aScheduleAskWildcard || g == a2aScheduleReplyWildcard {
 		return true
 	}
+	// Session MCP-over-NATS RPC: admitted as two exact subjects, outside a2a.*.
+	if g == a2aSessionMCPAskWildcard || g == a2aSessionMCPReplyWildcard {
+		return true
+	}
 	first, _, _ := strings.Cut(g, ".")
 	return slices.Contains([]string{"a2a", "agents", "$JS", "$KV", "_INBOX"}, first)
 }
@@ -5193,6 +5201,13 @@ func TestGrantNamespaceCheckRefusesChatBeyondTheDoor(t *testing.T) {
 		{"credential.session.>", false},
 		{"credential.session.turn.>", false},
 		{"credential.session.turnreply.*", false},
+		// mcp.* admits the two exact session MCP RPC subjects alone.
+		{"mcp.session.ask.*", true},
+		{"mcp.session.reply.>", true},
+		{"mcp.>", false},
+		{"mcp.session.>", false},
+		{"mcp.session.ask.>", false},
+		{"mcp.session.reply.*", false},
 		{"chat.discord.*.in", false},
 		{"chat.console.*.status", false},
 		{"chat.console.*.in.x", false},
@@ -8075,6 +8090,38 @@ func TestBuildA2AGatewayDeploymentForwardsLiteralProxyEnv(t *testing.T) {
 	for _, ev := range buildA2AGatewayDeployment(plain).Spec.Template.Spec.Containers[0].Env {
 		if a2aGatewayProxyEnvNames[ev.Name] {
 			t.Errorf("unexpected proxy env %s rendered without proxy settings", ev.Name)
+		}
+	}
+}
+
+func TestRenderedNATSConfSessionMCPExportsAndGrants(t *testing.T) {
+	agent := a2aTestAgent()
+	conf := string(buildA2ANATSConfigSecret(agent, a2aTestCreds(), a2aTestCalloutKeys(t), nil).Data["nats.conf"])
+	sliceBetween := func(start, end string) string {
+		i, j := strings.Index(conf, start), strings.Index(conf, end)
+		if i < 0 || j <= i {
+			t.Fatalf("nats.conf missing block %q..%q", start, end)
+		}
+		return conf[i:j]
+	}
+	controlAccount, console, app := sliceBetween("  TRUSTED {\n", "  # CONSOLE:"), sliceBetween("  CONSOLE {\n", "  # APP:"), sliceBetween("  APP {\n", "  # $SYS:")
+	for name, pair := range map[string][2]string{
+		"TRUSTED export": {controlAccount, `{ stream: "mcp.session.reply.>", accounts: [ APP ] }`},
+		"TRUSTED import": {controlAccount, `{ stream: { account: APP, subject: "mcp.session.ask.*" } }`},
+		"APP export":     {app, `{ stream: "mcp.session.ask.*", accounts: [ TRUSTED ] }`},
+		"APP import":     {app, `{ stream: { account: TRUSTED, subject: "mcp.session.reply.>" } }`},
+	} {
+		if !strings.Contains(pair[0], pair[1]) {
+			t.Errorf("%s missing %s", name, pair[1])
+		}
+	}
+	if strings.Contains(console, "mcp.session.") {
+		t.Error("CONSOLE must neither export nor import mcp.session.* subjects")
+	}
+	for _, id := range a2aIdentities(agent) {
+		hasAsk, hasReply := slices.Contains(id.subscribe, a2aSessionMCPAskWildcard), slices.Contains(id.publish, a2aSessionMCPReplyWildcard)
+		if want := id.user == a2aGatewayUser; hasAsk != want || hasReply != want {
+			t.Errorf("identity %q: subscribeAsk=%v publishReply=%v, want %v", id.user, hasAsk, hasReply, want)
 		}
 	}
 }

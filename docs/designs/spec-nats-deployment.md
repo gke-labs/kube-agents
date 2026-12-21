@@ -1231,6 +1231,13 @@ Layout:
   the gateway posted in that thread, so within a served channel the gateway's word is taken.
   Core NATS.
 
+- **The session MCP RPC route.** Core NATS request/reply between session pods in `APP` and the
+  gateway in `TRUSTED` outside `a2a.*` and `_INBOX`. The callout grants each session pod publish on
+  `mcp.session.ask.{pod}` and subscribe on `mcp.session.reply.{pod}.>`. Only the gateway holds
+  subscribe on `mcp.session.ask.*` and publish on `mcp.session.reply.>`. `APP` exports
+  `mcp.session.ask.*` to `TRUSTED`, `TRUSTED` exports `mcp.session.reply.>` to `APP`, and `CONSOLE`
+  receives neither. Reserved and inert: no gateway handler subscribes and no worker publishes yet.
+
 - **Bucket access is subject access.** KV and the Object Store ride internal subjects -
   `$KV.{bucket}.>`, `$O.{bucket}.C.>` / `$O.{bucket}.M.>`, plus the `$JS.API` surface for
   their streams - and the deny-by-default map grants them explicitly per role: the

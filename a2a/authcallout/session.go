@@ -50,6 +50,10 @@ const (
 	// bound-object claim, never by the client.
 	extraPodName = "authentication.kubernetes.io/pod-name"
 	extraPodUID  = "authentication.kubernetes.io/pod-uid"
+
+	// sessionReplyWildcardSuffix closes a per-pod reply prefix (e.g.
+	// mcp.session.reply.<pod>.>).
+	sessionReplyWildcardSuffix = ".>"
 )
 
 // sessionGrants is what one session incarnation may do on the bus, derived
@@ -154,6 +158,11 @@ func sessionGrants(pod string) (Grants, error) {
 	// grant (web and console hold one), as credential.session.turnend is.
 	g.Publish = append(g.Publish, lib.SessionTurnCredentialAskSubject(pod))
 	g.Subscribe = append(g.Subscribe, lib.SessionTurnCredentialReplyPrefix+pod+".>")
+
+	// Generic session MCP-over-NATS RPC: exact per-pod ask and reply subjects,
+	// outside a2a.* so a2a.> readers never observe calls or responses.
+	g.Publish = append(g.Publish, lib.SessionMCPAskSubject(pod))
+	g.Subscribe = append(g.Subscribe, lib.SessionMCPReplyPrefix+pod+sessionReplyWildcardSuffix)
 
 	g.Publish = append(g.Publish, inbox)
 	return g, nil

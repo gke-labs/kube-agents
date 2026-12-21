@@ -200,6 +200,11 @@ var (
 	mcpName = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
 )
 
+// ValidMCPName reports whether name is a valid MCP server or tool identifier.
+func ValidMCPName(name string) bool {
+	return mcpName.MatchString(name)
+}
+
 // CoreAgent renders p for a worker whose workspace is the absolute path
 // workspace.
 func (p Policy) CoreAgent(workspace string) (CoreAgentGrant, error) {

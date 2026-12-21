@@ -384,6 +384,12 @@ const (
 	// publisher and subscriber land with #4457.
 	a2aConsoleConfirmSubject = "chat.console.*.confirm"
 
+	// Session MCP-over-NATS RPC (a2a/lib/mcp_rpc.go): each session pod asks on
+	// mcp.session.ask.<pod> (derived per pod by the callout) and the gateway
+	// answers on mcp.session.reply.<pod>.<id>, outside a2a.*.
+	a2aSessionMCPAskWildcard   = "mcp.session.ask.*"
+	a2aSessionMCPReplyWildcard = "mcp.session.reply.>"
+
 	// a2aBusUserEnv carries a2aAgentBusUser into the agent container. Not a
 	// credential: it selects the inbox prefix the client pins, and the grants
 	// come from the callout's answer about the ServiceAccount, not from this.
@@ -785,6 +791,9 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// piece 4): the gateway is the one writer, and the broker identity
 		// the one reader (brokerBusIdentity).
 		a2aScheduleReplyWildcard,
+		// The gateway's answer to a session pod's MCP-over-NATS ask; each pod
+		// reads only its own mcp.session.reply.<pod>.>.
+		a2aSessionMCPReplyWildcard,
 	}
 	publish = append(publish, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read (a2a/gateway/profiledir.go): the
@@ -902,6 +911,9 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			// one subject per calling pod. The broker identity is the one
 			// writer (brokerBusIdentity).
 			a2aScheduleAskWildcard,
+			// Session pods' MCP-over-NATS asks; the callout binds each pod to
+			// its own mcp.session.ask.<pod>.
+			a2aSessionMCPAskWildcard,
 			"_INBOX.gateway.>",
 		},
 		// Defence in depth rather than a live subtraction. This deny was

@@ -1,0 +1,2 @@
+change: "NATS bus reserves session MCP RPC subjects"
+meets: "Every install with the A2A bus. The rendered `nats.conf` adds `mcp.session.ask.*` and `mcp.session.reply.>` stream exports between `APP` and `TRUSTED`, and grants the gateway those subjects. The A2A NATS StatefulSet rolls once, one server at a time, on upgrade and again on rollback. The auth callout identity map updates for the gateway without restarting pods. These subjects are reserved and inert: no gateway handler subscribes and no worker publishes on them yet."
