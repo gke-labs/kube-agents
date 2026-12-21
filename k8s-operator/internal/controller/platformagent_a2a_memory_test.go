@@ -63,6 +63,44 @@ func TestTheGatewayAndThePlatformPodShareTheHindsightURL(t *testing.T) {
 
 func strPtr(s string) *string { return &s }
 
+// The gateway renders A2A_MEMORY_MODE explicitly for every PlatformAgent so
+// the gateway knows which conversational memory backend to arm: "off" when
+// memory is disabled ("none"), "hindsight" when Hindsight-backed, and "file"
+// otherwise (including the default "multiuser_memory").
+func TestTheGatewayMemoryModeMatchesTheResolvedProvider(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		provider *string
+		want     string
+	}{
+		{"unset spec (defaults to file)", nil, a2aMemoryModeFile},
+		{"empty provider (defaults to file)", strPtr(""), a2aMemoryModeFile},
+		{"explicit multiuser_memory", strPtr("multiuser_memory"), a2aMemoryModeFile},
+		{"other non-hindsight provider", strPtr("custom_file"), a2aMemoryModeFile},
+		{"disabled provider none", strPtr("none"), a2aMemoryModeOff},
+		{"disabled provider uppercase padded", strPtr("  NONE "), a2aMemoryModeOff},
+		{"kube_agents_memory (hindsight)", strPtr(kubeAgentsMemoryProvider), a2aMemoryModeHindsight},
+		{"kube_agents_memory mixed case padded", strPtr("  Kube_Agents_Memory "), a2aMemoryModeHindsight},
+		{"bare hindsight provider", strPtr("hindsight"), a2aMemoryModeHindsight},
+		{"bare hindsight uppercase", strPtr("HINDSIGHT"), a2aMemoryModeHindsight},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := a2aTestAgent()
+			if tc.provider != nil {
+				agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Memory: &agentv1alpha1.MemorySpec{Provider: *tc.provider}}
+			}
+			env := buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env
+			got, n := envValueCount(env, a2aMemoryModeEnvVar)
+			if n != 1 {
+				t.Fatalf("gateway carries %s %d times, want once", a2aMemoryModeEnvVar, n)
+			}
+			if got != tc.want {
+				t.Fatalf("%s = %q, want %q", a2aMemoryModeEnvVar, got, tc.want)
+			}
+		})
+	}
+}
+
 // The gateway's default-deny egress admits hindsight-api exactly where the
 // gateway is given its URL: on a Hindsight install the gateway's recall and
 // retain would otherwise be dropped by its own policy, and elsewhere the

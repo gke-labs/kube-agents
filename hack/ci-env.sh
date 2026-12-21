@@ -3041,8 +3041,8 @@ dump_prow_artifacts_on_failure() {
       kubectl config current-context 2>&1 || true
       echo "=== RECENT CLOUD BUILDS ==="
       gcloud builds list --project="${PROJECT_ID}" --limit=5 2>&1 || true
-      echo "=== PORT FORWARD LOG (/tmp/pf-8642.log) ==="
-      cat /tmp/pf-8642.log 2>&1 || true
+      echo "=== PORT FORWARD LOG (/tmp/pf-inject.log, the connectivity check) ==="
+      cat /tmp/pf-inject.log 2>&1 || true
     } > "${artifact_dir}/ci-failure-summary.txt" 2>&1 || true
 
     # 2. Current running & previous crashed pod logs (crucial for rollout deadline / CrashLoopBackOff failures).

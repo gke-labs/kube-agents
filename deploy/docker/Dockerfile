@@ -187,26 +187,32 @@ RUN GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICEN
     GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
     /licenses/notices.sh save . /workspace/licenses-a2a ./cmd/a2a
 
-# Transitive Go module license notices and reciprocal (MPL-2.0) module source
-# archives for the gh CLI binary shipped in credential-proxy. gh itself is
-# installed from upstream's .deb in proxy-tools; this stage resolves
-# github.com/cli/cli/v2 at the same GH_VERSION, checks its module zip and
-# go.mod against GH_MODULE_SUM with GOSUMDB=off, verifies every transitive
-# dependency against gh's checked go.sum, and runs hack/licenses/go_tool_notices.sh
-# over ./cmd/gh for the target platform.
-FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS gh-notices
+# Compile the gh CLI from its pinned Go module for credential-proxy and collect
+# its transitive Go module license notices and reciprocal (MPL-2.0) module
+# source archives in one stage. Mirrors the wrapper-module `go get` floor
+# pattern in deploy/sandbox/Dockerfile (helm-builder, leeway-builder,
+# tofu-builder): verifies github.com/cli/cli/v2@v${GH_VERSION} against
+# GH_MODULE_SUM and its proxy go.mod with GOSUMDB=off, then builds inside a
+# temporary wrapper module with floor-guarded `go get` bumps verified via
+# sum.golang.org (currently github.com/go-openapi/swag/yamlutils@v0.30.1 for
+# CVE-2026-85280). Building via the wrapper module records the pinned module
+# and its h1: sum in `go version -m` instead of (devel), and running
+# hack/licenses/go_tool_notices.sh against that wrapper module with GOPROXY=off
+# covers the exact linked dependency versions (including any bumped module).
+FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS gh-builder
 ENV GOTOOLCHAIN=local
-ENV GOSUMDB=off
 ARG TARGETOS
 ARG TARGETARCH
 ARG GH_VERSION
 ARG GH_MODULE_SUM=h1:/ED1Ho3Yoc5dLgV23Me8G4KSsFOhIp0wovLgR7GyAng=
+ARG GH_MIN_GO_VERSION=1.27.5
+COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 COPY --from=watcher-builder /usr/local/bin/go-licenses /usr/local/bin/identify_license /usr/local/bin/
 RUN --mount=type=bind,source=hack/licenses,target=/mnt \
     set -eu; \
     GH_MODULE=github.com/cli/cli/v2; \
     export CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}"; \
-    MODULE_SUM="$(go mod download -json "${GH_MODULE}@v${GH_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')"; \
+    MODULE_SUM="$(GOSUMDB=off go-fetch-retry go mod download -json "${GH_MODULE}@v${GH_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')"; \
     if [ -z "${MODULE_SUM}" ] || [ "${MODULE_SUM}" != "${GH_MODULE_SUM}" ]; then \
       echo "the module ${GH_MODULE}@v${GH_VERSION} has sum '${MODULE_SUM}', not GH_MODULE_SUM (${GH_MODULE_SUM})" >&2; \
       exit 1; \
@@ -216,11 +222,35 @@ RUN --mount=type=bind,source=hack/licenses,target=/mnt \
       echo "the proxy go.mod for ${GH_MODULE}@v${GH_VERSION} does not match the checked module zip" >&2; \
       exit 1; \
     fi; \
-    (cd "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}" && GOFLAGS=-mod=readonly go list -deps ./cmd/gh >/dev/null); \
-    GO_LICENSES_BIN=/usr/local/bin/go-licenses \
+    mkdir -p /tmp/gh-build /out; \
+    (cd /tmp/gh-build && \
+      go mod init build && \
+      awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}/go.mod" >> go.mod && \
+      go-fetch-retry go get "${GH_MODULE}/cmd/gh@v${GH_VERSION}" && \
+      for req in github.com/go-openapi/swag/yamlutils@v0.30.1; do \
+        pkg="${req%@*}"; floor="${req#*@}"; \
+        cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
+        if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
+          go-fetch-retry go get "${req}" || exit 1; \
+        fi; \
+      done && \
+      go build -trimpath -ldflags="-s -w -X github.com/cli/cli/v2/internal/build.Version=${GH_VERSION}" -o /out/gh "${GH_MODULE}/cmd/gh"); \
+    go version -m /out/gh; \
+    BUILT_MODULE="$(go version -m /out/gh | awk '$1 == "mod" { print $2 "@" $3 " " $4 }')"; \
+    if [ "${BUILT_MODULE}" != "${GH_MODULE}@v${GH_VERSION} ${GH_MODULE_SUM}" ]; then \
+      echo "the Go build information of gh names its module '${BUILT_MODULE}', not ${GH_MODULE}@v${GH_VERSION} ${GH_MODULE_SUM}" >&2; \
+      exit 1; \
+    fi; \
+    BUILT_GO="$(go version /out/gh | sed -n 's/^.*: go\([0-9][0-9.]*\)$/\1/p')"; \
+    if [ -z "${BUILT_GO}" ] || [ "$(printf '%s\n%s\n' "${GH_MIN_GO_VERSION}" "${BUILT_GO}" | sort -V | head -n1)" != "${GH_MIN_GO_VERSION}" ]; then \
+      echo "gh was built with Go '${BUILT_GO}', below the floor ${GH_MIN_GO_VERSION}: use a GOLANG_IMAGE and GOLANG_VERSION at or above it" >&2; \
+      exit 1; \
+    fi; \
+    GOPROXY=off GOSUMDB=off GO_LICENSES_BIN=/usr/local/bin/go-licenses \
       IDENTIFY_LICENSE_BIN=/usr/local/bin/identify_license \
-      /mnt/go_tool_notices.sh save "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}" /out/licenses /out/src gh "${GH_MODULE}" ./cmd/gh; \
-    test -s /out/licenses/README && test -s /out/licenses/third_party/go/LICENSE && test -s /out/src/README
+      /mnt/go_tool_notices.sh save /tmp/gh-build /out/licenses /out/src gh "${GH_MODULE}" "${GH_MODULE}/cmd/gh"; \
+    rm -rf /tmp/gh-build; \
+    test -x /out/gh && test -s /out/licenses/README && test -s /out/licenses/third_party/go/LICENSE && test -s /out/src/README
 
 # The Hermes image as published. Nothing ships FROM it: agent-base copies its
 # files instead, because the copy leaves things out: three packages for their
@@ -1158,7 +1188,7 @@ COPY deploy/docker/patches/apply_cron_off_gate.py \
 RUN /opt/hermes/.venv/bin/python3 /tmp/cron-off-gate/apply_cron_off_gate.py /opt/hermes && \
     grep -q "from tools import cron_off_gate as _cron_off_gate" /opt/hermes/cron/jobs.py && \
     grep -q "if _cron_off_gate.scan_job(" /opt/hermes/cron/jobs.py && \
-    grep -q "if _cron_off_gate.claim_refused(job):" /opt/hermes/cron/jobs.py && \
+    grep -q "if _cron_off_gate.claim_refused(job, store=_cron_off_gate_store()):" /opt/hermes/cron/jobs.py && \
     cd /opt/hermes && /opt/hermes/.venv/bin/python3 /tmp/cron-off-gate/verify_cron_off_gate.py && \
     rm -rf /tmp/cron-off-gate
 
@@ -3796,7 +3826,7 @@ ENV PYTHONUNBUFFERED=1 \
 # The credential-aware CLIs, each at a stated version. Dependabot maintains the
 # Python lock below and has no view of an ARG: gcloud and kubectl stay a bump by
 # hand in this block, while gh's pins (global GH_VERSION, GH_MODULE_SUM in
-# gh-notices, and the .deb/license digests below) are reported weekly by
+# gh-builder, and GH_LICENSE_SHA256 below) are reported weekly by
 # scripts/tool_pin_report.py.
 #
 # gcloud and its GKE auth plugin come from Google's apt repository at one
@@ -3810,12 +3840,13 @@ ENV PYTHONUNBUFFERED=1 \
 # every supported minor, about 400MB installed, at whatever version the day's
 # build resolved.
 #
-# gh is the release .deb, checked against the checksum its release publishes.
-# The broker passes `gh api` one flag an older gh rejects, on the read of a pull
-# request's diff (`cli_raw_read_args` on the forge in agents/platform/scripts/
-# providers/github/forge.py says why). The code and the binary ship in this one
-# image, so the check after the install is what keeps a pin moved back below
-# that flag from shipping: the build fails instead of every diff read.
+# gh is compiled from its pinned Go module in gh-builder and copied to
+# /usr/bin/gh below. The broker passes `gh api` one flag an older gh rejects,
+# on the read of a pull request's diff (`cli_raw_read_args` on the forge in
+# agents/platform/scripts/providers/github/forge.py says why). The code and the
+# binary ship in this one image, so the check after the COPY is what keeps a
+# pin moved back below that flag from shipping: the build fails instead of
+# every diff read.
 #
 # gsutil's tests come out of Google's package in the layer that installs it, so
 # no layer holds them: the tests of gsutil and of each library it vendors, about
@@ -3835,17 +3866,15 @@ ARG KUBECTL_VERSION=1.36.8
 ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
 ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
 ARG GH_VERSION
-ARG GH_SHA256_AMD64=76a64c047e63e296c7dc193ec56918dd852b6da8f1dbeeab5e60eb1faed01b7f
-ARG GH_SHA256_ARM64=dc79baf37de1cd59e48ea51176ab2e2f86822da14fc1f7aec7a9c5f6792843ac
 # The license files of the software here that no Debian package brings, under
 # /usr/share/licenses/<name>. kubectl's are the LICENSES tree of
 # kubernetes.tar.gz, the small archive of the same release on dl.k8s.io, as in
 # the shell sandbox (tests/test_image_tool_notices.py holds the images' digests
-# equal). gh's .deb has no copyright file and the envoy image has no license
+# equal). gh is copied from gh-builder and the envoy image has no license
 # file, so each project's own files come from its release tag checked against a
 # digest here (gh's LICENSE, Envoy's LICENSE and NOTICE). Transitive notices for
 # gh's Go modules (and the verified MPL-2.0 source zip for hashicorp/go-version)
-# are built in gh-notices; transitive notices for Envoy's compiled-in C++,
+# are built in gh-builder; transitive notices for Envoy's compiled-in C++,
 # API proto, and Rust standard library dependencies are generated by
 # hack/licenses/envoy_notices.py, committed under hack/licenses/envoy/, and
 # verified against ENVOY_VERSION and /usr/local/bin/envoy below. Rust crates
@@ -3904,18 +3933,13 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
     rm -rf "${scratch}" && \
     ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
-      amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}"; GH_SHA256="${GH_SHA256_AMD64}" ;; \
-      arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}"; GH_SHA256="${GH_SHA256_ARM64}" ;; \
-      *) echo "no kubectl or gh checksum pinned for ${ARCH}" >&2; exit 1 ;; \
+      amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}" ;; \
+      arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}" ;; \
+      *) echo "no kubectl checksum pinned for ${ARCH}" >&2; exit 1 ;; \
     esac && \
     curl -fsSL --retry 8 --retry-all-errors -o /usr/local/bin/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" && \
     echo "${KUBECTL_SHA256}  /usr/local/bin/kubectl" | sha256sum -c - && \
     chmod 0755 /usr/local/bin/kubectl && \
-    curl -fL --retry 8 --retry-all-errors -o /tmp/gh.deb "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${ARCH}.deb" && \
-    echo "${GH_SHA256}  /tmp/gh.deb" | sha256sum -c - && \
-    dpkg -i /tmp/gh.deb && \
-    rm -f /tmp/gh.deb && \
-    gh api --help | grep -q -- --allow-escape-sequences && \
     install -d -m 0755 /usr/share/licenses/kubectl /usr/share/licenses/gh /usr/share/licenses/envoy /usr/share/src /usr/share/src/gh && \
     curl -fsSL --retry 8 --retry-all-errors -o /tmp/kubernetes.tar.gz "https://dl.k8s.io/v${KUBECTL_VERSION}/kubernetes.tar.gz" && \
     echo "${KUBERNETES_TAR_SHA256}  /tmp/kubernetes.tar.gz" | sha256sum -c - && \
@@ -4039,11 +4063,13 @@ COPY --from=watcher-builder /workspace/licenses/ /usr/share/licenses/kube-agents
 # one here: its README names the one binary this image has.
 COPY --from=a2a-builder --chmod=0755 /workspace/bin/a2a /usr/local/bin/a2a
 COPY --from=a2a-builder /workspace/licenses-a2a/ /usr/share/licenses/kube-agents/a2a/
-COPY --from=gh-notices /out/licenses/ /usr/share/licenses/gh/
-COPY --from=gh-notices /out/src/ /usr/share/src/gh/
+COPY --from=gh-builder --chmod=0755 /out/gh /usr/bin/gh
+COPY --from=gh-builder /out/licenses/ /usr/share/licenses/gh/
+COPY --from=gh-builder /out/src/ /usr/share/src/gh/
 COPY hack/licenses/envoy/third_party/ /usr/share/licenses/envoy/third_party/
 COPY hack/licenses/envoy/README /usr/share/licenses/envoy/README
 RUN --mount=type=bind,source=hack/licenses,target=/mnt \
+    gh api --help | grep -q -- --allow-escape-sequences && \
     curl -fsSL --retry 8 --retry-all-errors -o /tmp/envoy-Cargo.lock "https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION%%@*}/Cargo.lock" && \
     echo "${ENVOY_CARGO_LOCK_SHA256}  /tmp/envoy-Cargo.lock" | sha256sum -c - && \
     python3 -B /mnt/cargo_notices.py save /tmp/envoy-Cargo.lock /usr/share/licenses/envoy/rust --root-package envoy-dynamic-modules-builtin-extensions --exceptions /mnt/envoy-cargo-notice-exceptions.txt --strict --reciprocal-src-dir /usr/share/src/envoy && \
