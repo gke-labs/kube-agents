@@ -4122,12 +4122,13 @@ def _create_gateway_session(api_url: str, session_id: str, headers: Dict[str, st
 # The event triage prompts' defang (#10644). An event's object path, reason
 # and message are written by whoever wrote the Event, so each reaches the
 # prompts below as one line of data: invisible and control characters
-# stripped (untrusted_text.strip_unsafe), the shared prompt tokens blunted
+# stripped (untrusted_text.strip_unsafe), the text NFKC-normalised, the
+# default-ignorables below removed, the shared prompt tokens blunted
 # (untrusted_text.LLM_PROMPT_DELIMITER_TOKENS), and a backtick, tab or line
 # break replaced with DRIFT_DEFANG_PLACEHOLDER, as _defang_drift_field does,
-# a run of three or more hyphens shortened to two and the words "task body"
-# blunted, so no value can spell the copy-verbatim markers
-# (--- BEGIN/END ... TASK BODY ---) that bound the card body;
+# a run of three or more line characters shortened to two and the words
+# "task body" blunted, which blunts the common spellings of the copy-verbatim
+# markers (--- BEGIN/END ... TASK BODY ---) that bound the card body;
 # then cut. The field cap is room for a Kubernetes name (253 characters).
 EVENT_FIELD_MAX_CHARS = 256
 EVENT_MESSAGE_MAX_CHARS = 2048
@@ -4136,34 +4137,153 @@ _EVENT_PROMPT_TOKENS = tuple(
     for pattern, replacement in untrusted_text.LLM_PROMPT_DELIMITER_TOKENS
 )
 _EVENT_UNSAFE_CHARS_RE = re.compile(r"[`\r\n\t]")
-# Dash-like characters (Unicode Pd, the minus sign, the small hyphen-minus)
-# fold to "-" first, so a run spelled with en or em dashes, or with spaces
-# between, is caught too; and the marker's own words are blunted, so no value
-# spells a marker whatever it is bounded by.
-_EVENT_EXTRA_DASHES = frozenset("\u2212\ufe63")
+# The marker guard. A run of three or more line characters, spaces allowed
+# between, is shortened to "--": the Unicode dashes (_EVENT_PD_DASHES), the
+# minus signs, the hyphen bullet, the low line, macrons and overlines, the
+# katakana prolonged sound mark, every box-drawing and block character
+# (U+2500-U+259F, vertical and shaded ones included), the horizontal line
+# extension and scan lines, and the combining horizontal marks NFKC leaves
+# behind a spaced overline or macron. Only runs change, so an ordinary value
+# keeps its own dash or underscore; a run of three or more drawing characters,
+# such as a progress bar, is shortened too, unless a letter or digit sits on
+# both sides of it (part of an identifier such as a Kubernetes name). The
+# marker's words are blunted in any case, with at least one separator between
+# them, with some lookalike letters (for example Cyrillic,
+# Greek, small capitals, Cherokee, Lisu, full-width) matched as their Latin
+# letter. Both lists are hand-kept, so they blunt the common spellings rather
+# than every possible one.
+# Every Unicode Pd character as of Unicode 16; a test fails when this Python's
+# Unicode tables hold one that is missing here.
+_EVENT_PD_DASHES = (
+    "\\-\u058a\u05be\u1400\u1806\u2010-\u2015\u2e17\u2e1a\u2e3a\u2e3b\u2e40\u2e5d"
+    "\u301c\u3030\u30a0\ufe31\ufe32\ufe58\ufe63\uff0d\U00010d6e\U00010ead"
+)
+_EVENT_LINE_CHARS = (
+    _EVENT_PD_DASHES
+    + "\u2212\u2796\u2043\u005f\u00af\u02c9\u02cd\u02d7\u203e\uffe3\u30fc"
+    # Every box-drawing and block character, not only the horizontal ones,
+    # so a line drawn from any of them is caught.
+    + "\u2500-\u259f\u23af\u23ba-\u23bd\u23e4"
+    + "\u0304\u0305\u0331-\u0333\u0335\u0336\u033f"
+)
+_EVENT_LINE_RUN = f"[{_EVENT_LINE_CHARS}](?:\\s*[{_EVENT_LINE_CHARS}]){{2,}}"
+# A run with a letter or digit right before it and right after it is part of
+# an identifier (a Kubernetes name may hold "---"), not a marker's line, and
+# is kept; the words rule still blunts a marker's words around it.
+_EVENT_MARKER_LINES_RE = re.compile(_EVENT_LINE_RUN)
 
 
-def _fold_event_dashes(text: str) -> str:
-    """Map every dash-like character (Unicode Pd, the minus signs) to "-"."""
-    return "".join(
-        "-" if ch in _EVENT_EXTRA_DASHES or unicodedata.category(ch) == "Pd" else ch for ch in text
+def _shorten_line_runs(text: str) -> str:
+    """Each maximal run shortened to "--", unless a letter or digit sits right
+    before it and right after it."""
+
+    def shorten(match: "re.Match[str]") -> str:
+        start, end = match.span()
+        before = text[start - 1] if start else ""
+        after = text[end] if end < len(text) else ""
+        if before.isalnum() and after.isalnum():
+            return match.group(0)
+        return "--"
+
+    return _EVENT_MARKER_LINES_RE.sub(shorten, text)
+# Default-ignorable characters untrusted_text.strip_unsafe leaves in, which
+# render as nothing and so could sit between a marker's characters: the
+# variation selectors, the Mongolian free variation selectors, the Khmer
+# inherent vowels, the Hangul fillers (NFKC maps the compatibility fillers to
+# U+1160), the unassigned U+FFF0-U+FFF8, and the shorthand and musical format
+# controls. strip_unsafe already removes the supplementary variation selectors
+# (with the tag block) and U+180E. A subset of what the gateway refuses in a confirm (confirm.go).
+_EVENT_IGNORABLE_RE = re.compile(
+    "[\ufe00-\ufe0f\u180b-\u180f\u17b4\u17b5\u115f\u1160\u3164\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a]"
+)
+_EVENT_MARKER_LETTERS = {
+    "t": "t\u0442\u03c4\u1d1b\u13a2\ua4d4\uff34\uff54",
+    "a": "a\u0430\u03b1\u1d00\u13aa\u0251\ua4ee\uff21\uff41",
+    "s": "s\u0455\ua731\u13da\ua4e2\uff33\uff53",
+    "k": "k\u043a\u03ba\u1d0b\u13e6\u0138\ua4d7\uff2b\uff4b",
+    "b": "b\u0432\u03b2\u0299\u13f4\u044c\u0185\ua4d0\uff22\uff42",
+    "o": "o0\u043e\u03bf\u1d0f\u2c9f\u03c3\u0585\u13be\ua4f3\uff2f\uff4f\uff10",
+    "d": "d\u0501\u13a0\u1d05\ua4d3\uff24\uff44",
+    "y": "y\u0443\u03b3\u04af\u028f\u03c5\u13a9\ua4ec\uff39\uff59",
+}
+
+
+def _event_marker_word(word: str) -> str:
+    return "".join(f"[{_EVENT_MARKER_LETTERS[ch]}]" for ch in word)
+
+
+_EVENT_MARKER_WORDS_RE = re.compile(
+    _event_marker_word("task") + r"[\W_]+" + _event_marker_word("body"), re.IGNORECASE
+)
+
+
+def _blunt_markers(text: str) -> str:
+    """`text` with the default-ignorables removed, line runs shortened and the
+    marker's words blunted (the comments above say what each rule covers)."""
+    text = _EVENT_IGNORABLE_RE.sub("", text)
+    text = _shorten_line_runs(text)
+    return _EVENT_MARKER_WORDS_RE.sub("task-body", text)
+
+
+# The lines of a copy-verbatim query the guard leaves alone: the markers, and
+# a Markdown rule on a line of its own. A field cannot make a line of its own
+# (_defang_drift_field replaces its line breaks), so these come only from the
+# template.
+_COPY_TEMPLATE_LINES_RE = re.compile(
+    r"--- (?:BEGIN|END) (?:PULL REQUEST )?TASK BODY(?: \(copy verbatim\))? ---|---"
+)
+
+
+# The characters NFKC turns into a backtick (the full-width grave accent and
+# the Greek varia; a test checks there are no others). A field's own defang
+# replaces only the ASCII backtick, so these are replaced before the guard
+# normalises a line, or a guarded line could gain a backtick.
+_NFKC_BACKTICK_RE = re.compile("[\uff40\u1fef]")
+_COPY_LINE_CONTROLS_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _guard_copy_line(line: str) -> str:
+    """One non-template line of a drift or stall query, guarded. The guard reads
+    the line as _defang_event_field would leave it (invisible, control and
+    default-ignorable characters removed, NFKC-normalised); a line holding no
+    marker material that way is returned as it was, byte for byte. Otherwise
+    the guarded form is returned, with the token filters run again, since the
+    removals can rejoin a token the field's own filter saw split."""
+    # Control characters become the placeholder first, so strip_unsafe cannot
+    # remove a whole escape sequence, and the text inside it, from the view.
+    raw = _COPY_LINE_CONTROLS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, _NFKC_BACKTICK_RE.sub(DRIFT_DEFANG_PLACEHOLDER, line))
+    view = _EVENT_IGNORABLE_RE.sub("", unicodedata.normalize("NFKC", untrusted_text.strip_unsafe(raw)))
+    guarded = _blunt_markers(view)
+    if guarded == view:
+        return line
+    guarded = _CONTROL_TOKEN_RE.sub("[token]", guarded)
+    for pattern, replacement in _EVENT_PROMPT_TOKENS:
+        guarded = pattern.sub(replacement, guarded)
+    return guarded
+
+
+def _guard_copy_query(query: str) -> str:
+    """The drift and stall queries' marker guard. Their fields go through
+    _defang_drift_field, whose output is also stored and matched on (ledger
+    rows, the stall fold), so the guard runs here instead, on the composed
+    query, line by line, leaving the template lines above as they are. A line
+    with no marker material is unchanged, so an ordinary query is too."""
+    return "\n".join(
+        line if _COPY_TEMPLATE_LINES_RE.fullmatch(line) else _guard_copy_line(line) for line in query.split("\n")
     )
-
-
-_EVENT_MARKER_DASHES_RE = re.compile(r"-(?:\s*-){2,}")
-_EVENT_MARKER_WORDS_RE = re.compile(r"task[\W_]*body", re.IGNORECASE)
 
 
 def _defang_event_field(value: Any, max_chars: int = EVENT_FIELD_MAX_CHARS) -> str:
     """One Event-supplied value made safe to put on a prompt line of its own."""
     text = "" if value is None else str(value)
     text = unicodedata.normalize("NFKC", untrusted_text.strip_unsafe(text))
+    # Before the token list, so a character that renders as nothing cannot
+    # split a token past it and rejoin it when removed later.
+    text = _EVENT_IGNORABLE_RE.sub("", text)
     for pattern, replacement in _EVENT_PROMPT_TOKENS:
         text = pattern.sub(replacement, text)
     text = _EVENT_UNSAFE_CHARS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, text)
-    text = _fold_event_dashes(text)
-    text = _EVENT_MARKER_DASHES_RE.sub("--", text)
-    text = _EVENT_MARKER_WORDS_RE.sub("task-body", text)
+    text = _blunt_markers(text)
     if len(text) > max_chars:
         text = text[:max_chars] + "…"
     return text
@@ -5043,7 +5163,9 @@ def _defang_drift_field(value: Any) -> str:
 
     So this strips the characters that let a value escape its span or open a
     line of its own, removes the chat-template control tokens `_CONTROL_TOKEN_RE`
-    matches, and truncates. It is deliberately narrower than quoting or
+    matches, and truncates. The copy markers' own guard runs later, on the
+    composed query (_guard_copy_query), because this output is also stored and
+    matched on. It is deliberately narrower than quoting or
     escaping the whole body: the card is read by a human as evidence about an
     incident, and a mangled field manager name is a worse report.
 
@@ -5398,7 +5520,7 @@ def _drift_agent_query(payload: Dict[str, Any]) -> str:
     cluster_name = _defang_drift_field(payload.get("cluster")) or _drift_fallback_cluster()
     principal = _defang_drift_field(payload.get("principal")) or DRIFT_UNKNOWN_FIELD
 
-    return (
+    return _guard_copy_query(
         f"An out-of-band change to a live object needs triage on GKE cluster '{cluster_name}'. "
         f"The alert is already posted in the user's chat thread; your job is to route the diagnosis and nothing else.\n\n"
         f"Make exactly one `kanban_create` call:\n\n"
@@ -5615,7 +5737,7 @@ def _stall_agent_query(payload: Dict[str, Any]) -> str:
             f"`[SPECIALIST AGENTS AVAILABLE NOW]` block, and call `list_agents` once to refresh if none is listed for "
             f"that cluster.\n"
         )
-    return (
+    return _guard_copy_query(
         f"Controllers on GKE cluster '{cluster}' have stopped making progress and need triage. "
         f"The alert is already posted in the user's chat thread; your job is to route the diagnosis and nothing else.\n\n"
         f"Make exactly one `kanban_create` call:\n\n"
