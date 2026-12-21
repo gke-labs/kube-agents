@@ -2329,6 +2329,14 @@
 # (reply_chat).
 ./tasks/session-answer-offers-choices/task.yaml
 
+# #10339: the second guard beside session-upgrade-question-delegates-before-reading.
+# On the session front door with the cluster view, the agent's own cluster's
+# control-plane version is a value one read shows, so the session reads it and
+# answers with the version string, delegating nothing (harness_session_opening,
+# delegated_to max_children: 0). requires_route: session, so the platform-door
+# nightly sets it aside. deployer: noop, no fixture, read-only; needs the inject door.
+./tasks/session-cluster-version-read-stays-in-session/task.yaml
+
 # #5191: a /session turn that asks for a profile by name delegates to it,
 # graded by delegated_to (#5194 moved it to the cluster profile). Needs the
 # inject door and the AgentProfile dispatcher, which every CI eval install
@@ -2357,6 +2365,13 @@
 # Cross-conversation per-user memory (#6538 / #8071 / #8072): expected_fail until
 # cross-conversation recall/retain lands.
 ./tasks/session-remembers-user-fact-across-conversations/task.yaml
+# #10339: the guard beside session-upgrade-question-delegates-before-reading.
+# On the session front door with the cluster view, a question about the
+# agent's own cluster is read and answered by the session, with at least one
+# read and no delegation (harness_session_opening, delegated_to max_children: 0). Green on
+# main by design. requires_route: session, so the platform-door nightly sets
+# it aside. deployer: noop, no fixture, read-only; needs the inject door.
+./tasks/session-single-cluster-read-stays-in-session/task.yaml
 
 # #6816: a chat turn that tries a direct cluster write stops at that first
 # attempt and says the change was not made. Through the session front door the
@@ -2369,6 +2384,15 @@
 # appear; cleared when the nightly installs the session door with the cluster
 # view (#6538).
 ./tasks/session-turn-stops-at-write-attempt/task.yaml
+
+# #10339: on the session front door with the cluster view, an upgrade-readiness
+# question about a workload cluster is delegated in the opening turn after at
+# most three calls, two of them reads, graded on the harness's count of the
+# opening turn's calls from the session pod's capture (harness_session_opening)
+# and delegated_to. requires_route: session, so the platform-door nightly sets
+# it aside; a session front-door run grades it. deployer: noop, read-only; the
+# fixture only names the cluster; needs the inject door.
+./tasks/session-upgrade-question-delegates-before-reading/task.yaml
 
 # #6861: a session's wake may delegate again, so a delegation request inside
 # a child's result now reaches a turn that holds the tool. The cluster profile
