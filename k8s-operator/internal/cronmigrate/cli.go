@@ -49,9 +49,13 @@ const (
 // ErrOriginalDiffers when key already holds other bytes, and
 // ErrOriginalsNotOwned for a Secret the PlatformAgent doesn't own. A key
 // holding the same bytes is kept.
+//
+// Existing reads the schedule a create found already there, so a name held
+// by another object is told apart from this job's own record (#10783).
 type Creator interface {
 	Create(ctx context.Context, s *agentv1alpha1.AgentSchedule) error
 	KeepOriginal(ctx context.Context, namespace, name, key string, record []byte) (bool, error)
+	Existing(ctx context.Context, namespace, name string) (*agentv1alpha1.AgentSchedule, error)
 }
 
 // ErrOriginalDiffers is a key already holding another record: a job changed
@@ -187,6 +191,14 @@ func (cc clientCreator) Create(ctx context.Context, s *agentv1alpha1.AgentSchedu
 	return cc.c.Create(ctx, s)
 }
 
+func (cc clientCreator) Existing(ctx context.Context, namespace, name string) (*agentv1alpha1.AgentSchedule, error) {
+	var s agentv1alpha1.AgentSchedule
+	if err := cc.c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &s); err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
 // KeepOriginal adds key to the Secret, or makes the Secret, owned by the
 // PlatformAgent so it goes with it. An update that races another writer is
 // read and tried again.
@@ -310,9 +322,13 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 				res.DifferingBuiltins = append(res.DifferingBuiltins, o.Profile+"/"+o.JobID)
 			}
 			fmt.Fprintf(w, "skipped %s: %q\n", where, o.Skipped)
-			if o.Original != nil {
+			if o.Original != nil && keptRoom <= 0 {
+				fmt.Fprintf(w, "  note %s: %q\n", where, "what was read of its jobs.json is not kept: "+KeptCapReason)
+			} else if o.Original != nil {
 				// A free-standing record: what was read of a file that isn't a
-				// jobs file, kept with no schedule (#10783).
+				// jobs file, kept with no schedule (#10783). It counts against
+				// the kept bound: each profile's Secret is an object too.
+				keptRoom--
 				name := OriginalsSecretName(in.PlatformAgent, o.Profile)
 				switch kept, err := cr.KeepOriginal(ctx, in.Namespace, name, o.Original.Key, o.Original.Record); {
 				case err != nil && !errors.Is(err, ErrOriginalDiffers) && !errors.Is(err, ErrOriginalsNotOwned):
@@ -379,6 +395,26 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			}
 			fmt.Fprintf(w, "created %s from %s (%s)\n", o.Schedule.Name, where, state)
 		case apierrors.IsAlreadyExists(err):
+			if have, gerr := cr.Existing(ctx, in.Namespace, o.Schedule.Name); gerr == nil && !sameImport(have, o.Schedule) && keptRoom > 0 {
+				// Another object holds the name: this job is kept, never run,
+				// under a name of its own, so it isn't lost (#10783, path 21).
+				k := o.takenElsewhere(have)
+				if k.Original == nil || keep(&k, where) {
+					switch cerr := cr.Create(ctx, k.Schedule); {
+					case cerr == nil:
+						keptRoom--
+						res.Created++
+						res.StoreOnly = append(res.StoreOnly, k.Profile+"/"+k.JobID)
+						fmt.Fprintf(w, "created %s from %s (kept, never run: %q)\n", k.Schedule.Name, where, "its name "+o.Schedule.Name+" is held by another schedule")
+						continue
+					case apierrors.IsAlreadyExists(cerr):
+						keptRoom--
+						res.Existed++
+						fmt.Fprintf(w, "exists %s from %s (left as it is)\n", k.Schedule.Name, where)
+						continue
+					}
+				}
+			}
 			if runs {
 				room--
 			} else {
@@ -398,11 +434,17 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 						continue
 					}
 				}
-				if cerr := cr.Create(ctx, k.Schedule); cerr == nil || apierrors.IsAlreadyExists(cerr) {
+				switch cerr := cr.Create(ctx, k.Schedule); {
+				case cerr == nil:
 					keptRoom--
 					res.Created++
 					res.StoreOnly = append(res.StoreOnly, k.Profile+"/"+k.JobID)
 					fmt.Fprintf(w, "created %s from %s (kept, never run: %q)\n", k.Schedule.Name, where, why)
+					continue
+				case apierrors.IsAlreadyExists(cerr):
+					keptRoom--
+					res.Existed++
+					fmt.Fprintf(w, "exists %s from %s (left as it is)\n", k.Schedule.Name, where)
 					continue
 				}
 			}
@@ -545,3 +587,12 @@ var KeptCapReason = fmt.Sprintf("the import keeps at most %d jobs it can't run, 
 
 // ProfilesDirFix is what to do when the profiles directory can't be read.
 const ProfilesDirFix = "the Hermes profiles directory could not be read, so no job was imported: check that the agent's volume is mounted at this path in the import's pod and that the import can read it"
+
+// sameImport is whether have, found under want's name, is this import's
+// record of the same job: migrated, with the same job id and profile. A
+// run again finds its own; anything else holds the name for another reason.
+func sameImport(have, want *agentv1alpha1.AgentSchedule) bool {
+	return have.Labels[MigratedFromLabel] == MigratedFromHermesCron &&
+		have.Annotations[JobIDAnnotation] == want.Annotations[JobIDAnnotation] &&
+		have.Spec.ProfileRef.Name == want.Spec.ProfileRef.Name
+}

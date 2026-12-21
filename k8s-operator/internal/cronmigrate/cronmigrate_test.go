@@ -474,6 +474,20 @@ type fakeCreator struct {
 	order   []string
 	// objs, when set, keeps each created schedule.
 	objs map[string]*agentv1alpha1.AgentSchedule
+	// all keeps every created schedule, for Existing; foreign is objects
+	// that hold names already, made by someone else.
+	all     map[string]*agentv1alpha1.AgentSchedule
+	foreign map[string]*agentv1alpha1.AgentSchedule
+}
+
+func (f *fakeCreator) Existing(_ context.Context, _, name string) (*agentv1alpha1.AgentSchedule, error) {
+	if s, ok := f.foreign[name]; ok {
+		return s.DeepCopy(), nil
+	}
+	if s, ok := f.all[name]; ok {
+		return s.DeepCopy(), nil
+	}
+	return nil, apierrors.NewNotFound(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, name)
 }
 
 func (f *fakeCreator) KeepOriginal(_ context.Context, _, name, key string, record []byte) (bool, error) {
@@ -508,10 +522,14 @@ func (f *fakeCreator) Create(_ context.Context, s *agentv1alpha1.AgentSchedule) 
 	if s.Name == f.invalid || (f.invalidRunning && keptOnlyCode(s) == "") {
 		return apierrors.NewInvalid(schema.GroupKind{Group: "kubeagents.x-k8s.io", Kind: "AgentSchedule"}, s.Name, nil)
 	}
-	if f.made[s.Name] {
+	if f.made[s.Name] || f.foreign[s.Name] != nil {
 		return apierrors.NewAlreadyExists(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, s.Name)
 	}
 	f.made[s.Name] = true
+	if f.all == nil {
+		f.all = map[string]*agentv1alpha1.AgentSchedule{}
+	}
+	f.all[s.Name] = s.DeepCopy()
 	if f.objs != nil {
 		f.objs[s.Name] = s.DeepCopy()
 	}

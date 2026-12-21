@@ -270,6 +270,9 @@ const (
 	ReasonOverCap StoreOnlyReason = "over-cap"
 	// ReasonRefused: the API server refused the schedule the job would make.
 	ReasonRefused StoreOnlyReason = "refused"
+	// ReasonNameTaken: another object holds the name the job's schedule
+	// would have. Kept under a name of its own.
+	ReasonNameTaken StoreOnlyReason = "name-taken"
 	// ReasonEditedBuiltin: a built-in's id whose content is not this
 	// release's template: the person's edited copy, kept so the edit isn't
 	// lost. An unedited copy is dropped: the built-in row covers it.
@@ -834,4 +837,13 @@ const FileOriginalKey = "jobs.json"
 // free-standing record with no schedule: its first OriginalMaxBytes.
 func fileOriginal(data []byte) *Original {
 	return &Original{Key: FileOriginalKey, Record: slices.Clone(data[:min(len(data), OriginalMaxBytes)])}
+}
+
+// takenElsewhere is o kept, never run, under a name of its own, since have
+// holds o's name: named from have's uid too, so a run again finds the same.
+func (o Outcome) takenElsewhere(have *agentv1alpha1.AgentSchedule) Outcome {
+	key := "\x00taken:" + o.JobID + ":" + string(have.UID)
+	k := keptOnly(o.Profile, o.JobID, key, o.raw, o.in, ReasonNameTaken, "its name "+o.Schedule.Name+" is held by another schedule")
+	k.raw, k.in = o.raw, o.in
+	return k
 }

@@ -254,3 +254,60 @@ func TestAnUnreadableProfilesDirFailsAndNamesTheFix(t *testing.T) {
 		t.Fatalf("code %d, %+v, want a failure naming the fix:\n%s", code, res, out.String())
 	}
 }
+
+// A name held by another object (not this job's own record from a run
+// before) keeps the job, never run, under a name of its own; a run again
+// finds the same. This job's own record found again is left as it is.
+func TestAJobWhoseNameIsTakenIsKeptUnderItsOwn(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(userJob)))
+	name := scheduleName("ops", "nightly-drift")
+	foreign := &agentv1alpha1.AgentSchedule{}
+	foreign.Name, foreign.UID = name, "uid-1"
+	foreign.Spec.ProfileRef.Name = "ops"
+	cr := &fakeCreator{made: map[string]bool{}, foreign: map[string]*agentv1alpha1.AgentSchedule{name: foreign}}
+	var out bytes.Buffer
+	_, res := Run(context.Background(), dir, inputs(0), "", cr, &out)
+	if res.Created != 1 || res.Existed != 0 || len(res.StoreOnly) != 1 || !strings.Contains(out.String(), "is held by another schedule") {
+		t.Fatalf("%+v, want the job kept under its own name:\n%s", res, out.String())
+	}
+	var kept *agentv1alpha1.AgentSchedule
+	for n, s := range cr.all {
+		if n != name {
+			kept = s
+		}
+	}
+	if kept == nil || kept.Annotations[StoreOnlyAnnotation] != string(ReasonNameTaken) || !kept.Spec.Suspend {
+		t.Fatalf("kept = %+v, want a name-taken record", kept)
+	}
+	var again bytes.Buffer
+	_, res = Run(context.Background(), dir, inputs(0), "", cr, &again)
+	if res.Created != 0 || res.Existed != 1 {
+		t.Fatalf("a run again: %+v, want the kept record found", res)
+	}
+
+	own := t.TempDir()
+	writeProfile(t, own, "ops", string(jobsFileOf(userJob)))
+	cr2 := &fakeCreator{made: map[string]bool{}}
+	Run(context.Background(), own, inputs(0), "", cr2, &bytes.Buffer{})
+	var third bytes.Buffer
+	_, res = Run(context.Background(), own, inputs(0), "", cr2, &third)
+	if res.Existed != 1 || res.Created != 0 || len(cr2.all) != 1 {
+		t.Fatalf("its own record found again: %+v, %d objects, want it left as it is", res, len(cr2.all))
+	}
+}
+
+// Free-standing records count against the kept bound too: many profiles
+// with a broken jobs.json make at most MaxKeptRecords Secrets' records.
+func TestUnreadableJobsFilesCountAgainstTheKeptBound(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < MaxKeptRecords+3; i++ {
+		writeProfile(t, dir, fmt.Sprintf("p%03d", i), `{"jobs": [`)
+	}
+	cr := &fakeCreator{made: map[string]bool{}}
+	var out bytes.Buffer
+	Run(context.Background(), dir, inputs(0), "", cr, &out)
+	if len(cr.kept) != MaxKeptRecords || !strings.Contains(out.String(), KeptCapReason) {
+		t.Fatalf("%d Secrets written, want %d and the bound logged", len(cr.kept), MaxKeptRecords)
+	}
+}
