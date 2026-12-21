@@ -36,27 +36,8 @@ IMAGES_WITH_THE_ARG = {
     # The yq-builder stage of deploy/sandbox/Dockerfile.
     f"{REGISTRY}/agent-sandbox:latest",
 }
-OPERATOR_DIR = REPO_ROOT / "k8s-operator"
-OPERATOR_DOCKERFILE = "k8s-operator/Dockerfile"
-OPERATOR_IMAGE = f"{REGISTRY}/k8s-operator:latest"
 # What the official golang image exports under the same name: a bare version.
 VERSION_OF_A_GOLANG_CONTAINER = "1.27.3"
-
-
-def operator_docker_builds(*args, extra_env=None):
-    """The `docker build` commands of a dry run of `k8s-operator`'s `docker-build`."""
-    proc = run_make(
-        ["-n", f"IMG={OPERATOR_IMAGE}", *args, "docker-build"],
-        timeout=MAKE_TIMEOUT_SECONDS,
-        cwd=OPERATOR_DIR,
-        drop_env=(VERSION_VAR,),
-        extra_env=extra_env,
-    )
-    if proc.returncode != 0:
-        raise AssertionError(
-            f"make -C k8s-operator -n docker-build {' '.join(args)} failed ({proc.returncode}):\n{proc.stderr}"
-        )
-    return [line.split() for line in proc.stdout.splitlines() if line.startswith("docker build")]
 
 
 def docker_builds(*args, extra_env=None):
@@ -112,26 +93,6 @@ class GolangVersionPassthroughTest(unittest.TestCase):
         # Under `make -e` a plain assignment in the makefile loses to the environment.
         for words in docker_builds("-e", extra_env={VERSION_VAR: VERSION_OF_A_GOLANG_CONTAINER}):
             self.assertFalse([word for word in words if word.startswith(f"{VERSION_VAR}=")], " ".join(words))
-
-
-class OperatorGolangVersionPassthroughTest(unittest.TestCase):
-    def test_the_pin_reaches_the_operator_build(self):
-        self.assertTrue(declares_the_arg(OPERATOR_DOCKERFILE))
-        [words] = operator_docker_builds(f"{VERSION_VAR}={PIN}")
-        self.assertIn(f"{VERSION_VAR}={PIN}", words)
-        self.assertEqual(words[words.index(f"{VERSION_VAR}={PIN}") - 1], "--build-arg")
-
-    def test_a_build_with_no_pin_passes_no_version(self):
-        [words] = operator_docker_builds()
-        self.assertFalse([word for word in words if word.startswith(f"{VERSION_VAR}=")], " ".join(words))
-
-    def test_the_variable_of_a_golang_container_is_not_a_pin(self):
-        [words] = operator_docker_builds(extra_env={VERSION_VAR: VERSION_OF_A_GOLANG_CONTAINER})
-        self.assertFalse([word for word in words if word.startswith(f"{VERSION_VAR}=")], " ".join(words))
-
-    def test_the_variable_of_a_golang_container_is_not_a_pin_under_make_e(self):
-        [words] = operator_docker_builds("-e", extra_env={VERSION_VAR: VERSION_OF_A_GOLANG_CONTAINER})
-        self.assertFalse([word for word in words if word.startswith(f"{VERSION_VAR}=")], " ".join(words))
 
 
 if __name__ == "__main__":

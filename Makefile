@@ -187,9 +187,10 @@ SHELLCHECK_PATHSPEC := *.sh
 SHELLCHECK_SKIP_PATHSPEC := :!third_party/google-skills/*
 SHELLCHECK_SEVERITY := warning
 SHELLCHECK_EXCLUDE := SC1090,SC1091
-# Two workers, not nproc: install.sh alone peaks at ~3.1 GB RSS in shellcheck
+# Two workers, not nproc: install.sh alone peaks at ~3.7 GiB RSS in shellcheck
 # 0.11.0 (because -x follows sourced installer_common.sh), so a low default
-# keeps peak memory safe on 16 GB CI runners. One file per invocation keeps two
+# keeps peak memory safe on 16 GB CI runners. Set SHELLCHECK_JOBS=1 to run
+# serially (0 means unbounded in xargs). One file per invocation keeps two
 # large scripts from landing in the same batch and lets each process release its
 # heap after one file.
 SHELLCHECK_JOBS ?= 2
@@ -372,16 +373,21 @@ python_test_files_is_default = $(if $(filter file,$(origin PYTHON_TEST_FILES)),$
 # GNU Make 4+'s `$(file ...)` because macOS (installer-tests-bash-floor.yml)
 # ships GNU Make 3.81.
 python_test_emit_files = $(if $(python_test_files_is_default),for p in $(PYTHON_TEST_GLOBS); do if [ -e "$$p" ] || [ -L "$$p" ]; then printf '%s\n' "$$p"; fi; done | LC_ALL=C sort -u,printf '%s\n' $(PYTHON_TEST_FILES))
+# Reads one test path per line on stdin and writes shard `$(1)` (longest first)
+# to `$(2)`, or PYTHON_TEST_SHARD_BAD on non-zero exit. Staged through
+# `$(2).tmp` so partial stdout from a failing run is discarded.
+python_test_write_shard = if python3 $(PYTHON_TEST_SHARDS_SCRIPT) assign $(PYTHON_TEST_DURATIONS) '$(1)' >"$(2).tmp"; then mv "$(2).tmp" "$(2)"; else rm -f "$(2).tmp"; printf '%s\n' '$(PYTHON_TEST_SHARD_BAD)' >"$(2)"; fi
 # $(1) is `<k>/<n>`. PYTHON_TEST_FILES reaches the script as words on its
 # stdin and never as a make pattern, so a typed PYTHON_TEST_FILES='tests/%' is
 # the literal word, which fails the worker's regular-file check. The script
 # prints the files it was given and no others, so a run narrowed with
 # PYTHON_TEST_FILES="..." runs the files it names.
-python_test_shard_files = $(shell $(python_test_emit_files) | python3 $(PYTHON_TEST_SHARDS_SCRIPT) assign $(PYTHON_TEST_DURATIONS) '$(1)' || echo $(PYTHON_TEST_SHARD_BAD))
+python_test_shard_files = $(shell out=$$(mktemp -d) || { echo $(PYTHON_TEST_SHARD_BAD); exit 0; }; trap 'rm -rf "$$out"' EXIT INT TERM; $(python_test_emit_files) | { $(call python_test_write_shard,$(1),$$out/shard.list); } && cat "$$out/shard.list" || echo $(PYTHON_TEST_SHARD_BAD))
 # The files this shard runs, in the order the workers take them: longest
-# first. Only the feed to xargs reads the order; the captured output is still
-# printed in PYTHON_TEST_FILES order, so the blocks read in path order
-# whatever order the files ran in.
+# first. Kept as a Make-level view for callers and tests (for example
+# tests/test_python_test_sweep.py); sweep_python_test_files invokes
+# python_test_write_shard directly inside its recipe so the expanded list stays
+# out of `sh -c` arguments, runs once per sweep, and does not run under `make -n`.
 PYTHON_TEST_SHARD_ORDER = $(call python_test_shard_files,$(PYTHON_TEST_SHARD))
 
 # How many of those files `test-python` and `coverage` run at once. They are
@@ -392,7 +398,7 @@ PYTHON_TEST_SHARD_ORDER = $(call python_test_shard_files,$(PYTHON_TEST_SHARD))
 # tests/ alone took ten of the job's twelve minutes while the other three sat
 # idle. Per file, the files spread across the workers and the sweep costs
 # about the total divided by this number, down to the slowest single file,
-# provided the long files start first (PYTHON_TEST_SHARD_ORDER above).
+# provided the long files start first (python_test_write_shard above).
 #
 # Set it to 1 to serialise. That is for reproducing a failure you suspect is
 # concurrency's doing, or for a machine you need the cores back on -- not for
@@ -423,7 +429,7 @@ PYTHON_TEST_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 # a variable assigned in a subprocess cannot come back to the parent. And each
 # file's output still arrives as a labelled block, because it is captured to
 # its own file and printed afterwards in PYTHON_TEST_FILES order, whatever
-# order PYTHON_TEST_SHARD_ORDER ran them in -- concurrent
+# order the shard assignment ran them in -- concurrent
 # writers to one stream interleave mid-line and the "==> file" headers stop
 # meaning anything. What that costs is progress, and a run killed mid-sweep (a
 # CI cancellation, a step timeout) loses the captured output entirely, so each
@@ -505,15 +511,8 @@ export work; \
 { $(python_test_emit_files); } >"$$work/all.list" \
 	&& [ "$$(wc -l <"$$work/all.list")" -$(if $(python_test_files_is_default),eq,ge) $(words $(PYTHON_TEST_FILES)) ] \
 	|| { echo "could not write the test file list"; exit 1; }; \
-if python3 $(PYTHON_TEST_SHARDS_SCRIPT) assign $(PYTHON_TEST_DURATIONS) '$(PYTHON_TEST_SHARD)' <"$$work/all.list" >"$$work/shard.list.tmp"; then \
-	mv "$$work/shard.list.tmp" "$$work/shard.list" \
-		|| { echo "could not write the shard's file list"; exit 1; }; \
-else \
-	rm -f "$$work/shard.list.tmp"; \
-	printf '%s\n' '$(PYTHON_TEST_SHARD_BAD)' >"$$work/shard.list" \
-		|| { echo "could not write the shard's file list"; exit 1; }; \
-fi; \
-[ -s "$$work/shard.list" ] \
+{ $(call python_test_write_shard,$(PYTHON_TEST_SHARD),$$work/shard.list); } <"$$work/all.list" \
+	&& [ -s "$$work/shard.list" ] \
 	|| { echo "could not write the shard's file list"; exit 1; }; \
 xargs -P $(PYTHON_TEST_JOBS) -I{} sh -c ' \
 	file="$$1"; \
@@ -544,14 +543,7 @@ xargs -P $(PYTHON_TEST_JOBS) -I{} sh -c ' \
 	echo "$$rc" >"$$stem.rc" \
 ' _ {} <"$$work/shard.list"; \
 echo; \
-awk 'NR==FNR{s[$$0]=1; next} $$0 in s' "$$work/shard.list" "$$work/all.list" >"$$work/report.list" \
-	|| { echo "could not build the shard's report list"; exit 1; }; \
-if grep -qxF -- '$(PYTHON_TEST_SHARD_BAD)' "$$work/shard.list" \
-	&& ! grep -qxF -- '$(PYTHON_TEST_SHARD_BAD)' "$$work/report.list"; then \
-	printf '%s\n' '$(PYTHON_TEST_SHARD_BAD)' >>"$$work/report.list" \
-		|| { echo "could not build the shard's report list"; exit 1; }; \
-fi; \
-[ "$$(wc -l <"$$work/report.list")" -ge "$$(wc -l <"$$work/shard.list")" ] \
+awk -v bad='$(PYTHON_TEST_SHARD_BAD)' 'NR==FNR{s[$$0]=1; next} $$0 in s{seen[$$0]=1; print} END{for (k in s) if (!(k in seen)) { if (k == bad) print k; else exit 1 }}' "$$work/shard.list" "$$work/all.list" >"$$work/report.list" \
 	|| { echo "could not build the shard's report list"; exit 1; }; \
 failed=""; \
 while IFS= read -r file; do \
@@ -571,22 +563,26 @@ endef
 # that is what the preflight below can actually test for: python-dotenv imports
 # as `dotenv` and pyyaml as `yaml`.
 PYTHON_TEST_IMPORTS := croniter fastapi httpx jsonschema markdown_it mcp dotenv plotly pydantic streamlit uvicorn websockets yaml
-# Prints the space-separated names from PYTHON_TEST_IMPORTS that `python3`
-# cannot import, in one interpreter invocation (empty, with no fork, when
-# PYTHON_TEST_IMPORTS is empty). Imports run with fds 1 and 2 discarded while
-# the missing list writes to fd 3, matching the per-module `>/dev/null 2>&1`
-# probe even when a package prints on import.
+# Probes every name in PYTHON_TEST_IMPORTS in one interpreter invocation,
+# setting `missing` (space-separated unimportable names) and `probe_rc` (the
+# interpreter's exit status; 0 with no fork when PYTHON_TEST_IMPORTS is empty).
+# Imports run with fds 1 and 2 discarded while the missing list writes to fd 3,
+# matching the per-module `>/dev/null 2>&1` probe even when a package prints on
+# import. `SystemExit` with code None or 0 matches a clean `python3 -c` exit.
 PYTHON_TEST_IMPORT_PROBE := \
 	'import importlib, os, sys' \
 	'bad = []' \
 	'for mod in sys.argv[1:]:' \
 	'    try:' \
 	'        importlib.import_module(mod)' \
-	'    except (Exception, SystemExit):' \
+	'    except SystemExit as exc:' \
+	'        if exc.code not in (None, 0):' \
+	'            bad.append(mod)' \
+	'    except Exception:' \
 	'        bad.append(mod)' \
 	'with os.fdopen(3, "w") as out:' \
 	'    out.write(" ".join(bad))'
-PYTHON_TEST_MISSING_IMPORTS = $(if $(strip $(PYTHON_TEST_IMPORTS)),"$$(printf '%s\n' $(PYTHON_TEST_IMPORT_PROBE) | python3 - $(PYTHON_TEST_IMPORTS) 3>&1 >/dev/null 2>&1)","")
+python_test_probe_imports = $(if $(strip $(PYTHON_TEST_IMPORTS)),missing="$$(printf '%s\n' $(PYTHON_TEST_IMPORT_PROBE) | python3 - $(PYTHON_TEST_IMPORTS) 3>&1 >/dev/null 2>&1)"; probe_rc=$$?,missing=""; probe_rc=0)
 
 test-python-deps: ## Install the third-party imports `make test-python` needs.
 	@python3 -m pip install -r requirements-test.txt
@@ -706,7 +702,7 @@ verify: ## Run everything a PR must pass offline: go build, go vet, go test, pyt
 
 test-python: ## Run every Python unit-test file in PYTHON_TEST_FILES, the operator's included.
 	@if [ "$(words $(PYTHON_TEST_FILES))" -eq 0 ]; then \
-		echo "Error: the PYTHON_TEST_FILES globs matched no test_*.py files."; \
+		echo "Error: PYTHON_TEST_FILES is empty (PYTHON_TEST_GLOBS matched no test_*.py files)."; \
 		echo "Either the tests moved or the globs are stale -- failing rather than reporting success."; \
 		exit 1; \
 	fi
@@ -729,8 +725,11 @@ test-python: ## Run every Python unit-test file in PYTHON_TEST_FILES, the operat
 # directories is survivable; one that hides an untested directory is not.
 #
 # Both survive the move to concurrency; sweep_python_test_files says how.
-	@missing=$(PYTHON_TEST_MISSING_IMPORTS); \
-	if [ -n "$$missing" ]; then \
+	@$(python_test_probe_imports); \
+	if [ "$$probe_rc" -ne 0 ]; then \
+		echo "Warning: import preflight exited abnormally (status $$probe_rc); missing third-party imports could not be checked."; \
+		echo; \
+	elif [ -n "$$missing" ]; then \
 		echo "Warning: missing third-party imports: $$missing"; \
 		echo "         The agent scripts import these at module scope, so the test"; \
 		echo "         modules that import those scripts will fail to load."; \
@@ -742,7 +741,9 @@ test-python: ## Run every Python unit-test file in PYTHON_TEST_FILES, the operat
 	if [ -n "$$failed" ]; then \
 		echo; \
 		echo "Failing test files: $$failed"; \
-		if [ -n "$$missing" ]; then \
+		if [ "$$probe_rc" -ne 0 ]; then \
+			echo "Import preflight exited abnormally (status $$probe_rc) -- run: make test-python-deps"; \
+		elif [ -n "$$missing" ]; then \
 			echo "Missing third-party imports: $$missing -- run: make test-python-deps"; \
 		fi; \
 		exit 1; \
@@ -803,15 +804,18 @@ coverage: ## Measure unit-test coverage; writes coverage.xml (and coverage-go.xm
 		*) echo "ERROR: COVERAGE_STRICT must be 0 or 1, got '$(COVERAGE_STRICT)'."; \
 		   exit 1;; \
 	esac
-# The same single-process preflight test-python runs (PYTHON_TEST_MISSING_IMPORTS),
+# The same single-process preflight test-python runs (python_test_probe_imports),
 # and here for the same reason: a missing package surfaces as an ImportError
 # inside one file's discovery, where it reads like a broken test rather than a
 # missing install. A warning, not a hard stop -- the sweep's own exit status is
 # what fails the run. It also keeps PYTHON_TEST_IMPORTS exercised by CI: this
 # target is the one CI invokes, so without this the list could drift out of step
 # with requirements-test.txt and nothing would notice.
-	@missing=$(PYTHON_TEST_MISSING_IMPORTS); \
-	if [ -n "$$missing" ]; then \
+	@$(python_test_probe_imports); \
+	if [ "$$probe_rc" -ne 0 ]; then \
+		echo "Warning: import preflight exited abnormally (status $$probe_rc); missing third-party imports could not be checked."; \
+		echo; \
+	elif [ -n "$$missing" ]; then \
 		echo "Warning: missing third-party imports: $$missing"; \
 		echo "         Install them with:  make test-python-deps"; \
 		echo; \

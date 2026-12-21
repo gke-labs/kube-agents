@@ -149,13 +149,8 @@ run: manifests generate fmt vet ## Run a controller from your host.
 
 # Base-image overrides for rebuilding where the public registries are
 # unreachable; unset ones are not passed, so an ordinary build is unchanged.
-# The root Makefile carries the same mechanism for the agent images, including
-# ignoring GOLANG_VERSION inherited from the environment (the official golang
-# image exports a bare version with no `-alpine` suffix).
-ifneq ($(filter environment%,$(origin GOLANG_VERSION)),)
-override GOLANG_VERSION :=
-endif
-BASE_IMAGE_VARS := GOLANG_IMAGE GOLANG_VERSION DISTROLESS_IMAGE
+# The root Makefile carries the same mechanism for the agent images.
+BASE_IMAGE_VARS := GOLANG_IMAGE DISTROLESS_IMAGE
 BASE_IMAGE_ARGS := $(foreach v,$(BASE_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
 .PHONY: docker-build
@@ -507,10 +502,8 @@ images-check: ## Verify images.json matches pins and the chart mirrors cleanly (
 
 ##@ Formatting
 
-.PHONY: prettier-check
 prettier-check: ## Check Markdown/YAML formatting.
 	$(PRETTIER) --check "**/*.{md,yaml,yml}"
 
-.PHONY: prettier-write
 prettier-write: ## Apply Markdown/YAML formatting.
 	$(PRETTIER) --write "**/*.{md,yaml,yml}"
