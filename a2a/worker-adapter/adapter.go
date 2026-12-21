@@ -210,6 +210,11 @@ type Config struct {
 	// DelegateInstructions are the system-prompt lines that tell the model of
 	// the delegate tool, added only on a turn that gets DelegateMCP.
 	DelegateInstructions []string
+	// SessionMCPCommand enables generic gateway MCP servers projected via the
+	// submission's sessionMCP part (session pods only; empty disables).
+	SessionMCPCommand string
+	// SessionMCPSocket overrides the per-turn session MCP socket base path.
+	SessionMCPSocket string
 	// HarnessCommand is the full argv of the harness. Tests point it at a
 	// stub; the pod's is the harness binary and its flags (cmd/worker-adapter).
 	HarnessCommand []string
@@ -1188,8 +1193,10 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 	// (a wake, or a pod with the tool off, gets none). The turn's driver
 	// stays local: a reused pod's next turn, or a wake, starts again from the
 	// pod's.
+	sessionMCP, stopSessionMCP := a.startTurnSessionMCP(ctx, origin, drv)
+	defer stopSessionMCP()
 	ds := turnDelegateServer(cfg.DelegateMCP, delegate, socket, taskDir, origin)
-	drv = turnDriver(drv, cfg.PersonaMCP, ds)
+	drv = turnDriver(drv, cfg.PersonaMCP, ds, sessionMCP...)
 	if ds != nil {
 		if drv, err = withDelegateGrant(drv, ds); err != nil {
 			state := lib.StateFailed
@@ -1197,6 +1204,16 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 			return broken(Result{State: state}, ferr)
 		}
 		drv = withTurnInstructions(drv, cfg.DelegateInstructions)
+	}
+	if len(sessionMCP) > 0 {
+		if granted, gerr := withMCPGrants(drv, sessionMCP); gerr != nil {
+			log.Warn("session MCP: tool grant failed; running without session MCP servers", "err", gerr)
+			stopSessionMCP()
+			stopSessionMCP = func() {}
+			drv = turnDriver(drv, cfg.PersonaMCP, ds)
+		} else {
+			drv = granted
+		}
 	}
 
 	if delegate {
@@ -1308,7 +1325,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		}
 	}
 
-	res, err := a.supervise(ctx, proc, steerCh, cancelCh, delegateCh, respawn)
+	res, err := a.supervise(ctx, proc, steerCh, cancelCh, delegateCh, respawn, stopSessionMCP)
 	// A later process that couldn't be prepared or started is the pod's
 	// fault, as it is before the first process: the pod ends (podBroken).
 	return turnOutcome{res: res, err: err, launched: true, harnessSession: a.harnessSession, turnCommitted: a.turnCommitted, podBroken: a.respawnRefused, reportFramed: a.reportFramed, harnessResult: a.harnessResult}
@@ -1388,7 +1405,7 @@ var supervisorStops = []supervisorStop{stopDecided, stopCanceled, stopDeadline, 
 // the next process the same way; between its hand-off turn's clean exit and
 // that delivery no process is alive, and the loop runs on
 // (waitingBetweenProcesses, #7894).
-func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-chan string, cancelCh <-chan struct{}, delegateCh <-chan delegateAsk, respawn *respawner) (Result, error) {
+func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-chan string, cancelCh <-chan struct{}, delegateCh <-chan delegateAsk, respawn *respawner, stopSessionMCP func()) (Result, error) {
 	log := a.log
 	started := time.Now()
 	deadline := time.NewTimer(a.cfg.TaskDeadline)
@@ -1489,8 +1506,14 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		deliveryAhead int
 	)
 
-	// halt records a stop. Every place below that stops the task calls it.
-	halt := func(s supervisorStop) { halted = append(halted, s) }
+	// halt records a stop and tears down any per-turn session MCP listener
+	// before KillGrace. Every place below that stops the task calls it.
+	halt := func(s supervisorStop) {
+		halted = append(halted, s)
+		if stopSessionMCP != nil {
+			stopSessionMCP()
+		}
+	}
 
 	// pendingStops takes, without waiting, a stop that is already waiting
 	// on one of the channels the loop selects on: what the loop's own arms

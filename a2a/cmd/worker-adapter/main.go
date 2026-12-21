@@ -146,7 +146,11 @@ const warmReadyPoll = 250 * time.Millisecond
 const envTaskID = "TASK_ID"
 
 // warmStatusHost is the loopback address the warm status endpoint binds.
-const warmStatusHost = "127.0.0.1"
+const (
+	warmStatusHost      = "127.0.0.1"
+	sessionMCPArgCount  = 3
+	sessionMCPUsageExit = 2
+)
 
 func main() {
 	os.Exit(run())
@@ -202,6 +206,19 @@ func run() int {
 	}
 	if len(os.Args) > 1 && os.Args[1] == lib.SessionWarmReadyCommand {
 		return warmReady(warmStatusURL(), lib.SessionWarmReadyWaitSeconds*time.Second)
+	}
+	// `worker-adapter mcp-nats <server>` relays stdio MCP JSON-RPC for one
+	// session-projected gateway MCP server over the turn's Unix socket.
+	if len(os.Args) > 1 && os.Args[1] == workeradapter.SessionMCPCommand {
+		if len(os.Args) != sessionMCPArgCount {
+			fmt.Fprintf(os.Stderr, "usage: worker-adapter %s <server>\n", workeradapter.SessionMCPCommand)
+			return sessionMCPUsageExit
+		}
+		if err := workeradapter.ServeSessionMCP(context.Background(), os.Stdin, os.Stdout, os.Getenv(workeradapter.EnvSessionMCPSocket), os.Args[2], log); err != nil && !errors.Is(err, io.EOF) {
+			fmt.Fprintln(os.Stderr, "mcp-nats:", err)
+			return 1
+		}
+		return 0
 	}
 	// `worker-adapter mcp` forwards the session's one delegate tool call to
 	// this adapter process over a unix socket (worker-adapter/mcp.go).
@@ -439,6 +456,8 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	// The profile worker writes its own task token and active-skill file.
 	cfg.TurnCredentialFile = ""
 	cfg.ActiveSkillFile = ""
+	cfg.SessionMCPCommand = ""
+	cfg.SessionMCPSocket = ""
 	return cfg
 }
 
@@ -571,6 +590,11 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 	if delegateToolEnabled() {
 		delegateSocket = workeradapter.DelegateSocketPath()
 	}
+	profileExecutor := os.Getenv(lib.EnvProfileExecutor) == "true"
+	sessionMCPCmd := ""
+	if driver != nil && driver.Harness() == persona.CoreAgent && !profileWorker && !profileExecutor {
+		sessionMCPCmd = selfPath()
+	}
 	return workeradapter.Config{
 		NATSURL:      natsURL,
 		NATSUser:     os.Getenv("NATS_USER"),
@@ -582,7 +606,7 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 		Session:      os.Getenv("A2A_SESSION"),
 		Primer:       readPrimer(start),
 		// Literal "true" only, like EnvClusterView.
-		ProfileExecutor: os.Getenv(lib.EnvProfileExecutor) == "true",
+		ProfileExecutor: profileExecutor,
 		Namespace:       namespace,
 		Scope:           scope,
 		DelegateSocket:  delegateSocket,
@@ -591,6 +615,7 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 		// instruction there, per turn, rather than in argv.
 		DelegateMCP:          sessionDelegateMCP(driver, delegateSocket),
 		DelegateInstructions: sessionDelegateInstructions(driver, delegateSocket),
+		SessionMCPCommand:    sessionMCPCmd,
 		// Unset means required: a submission with no capability is
 		// refused. "false" is the mixed-version window only — a gateway
 		// that predates the mint. It does not switch enforcement off; a

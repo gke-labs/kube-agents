@@ -1236,7 +1236,8 @@ Layout:
   `mcp.session.ask.{pod}` and subscribe on `mcp.session.reply.{pod}.>`. Only the gateway holds
   subscribe on `mcp.session.ask.*` and publish on `mcp.session.reply.>`. `APP` exports
   `mcp.session.ask.*` to `TRUSTED`, `TRUSTED` exports `mcp.session.reply.>` to `APP`, and `CONSOLE`
-  receives neither. Reserved and inert: no gateway handler subscribes and no worker publishes yet.
+  receives neither. `a2a/worker-adapter` consumes `sessionMCP` and publishes on
+  `mcp.session.ask.<pod>` when a session turn carries it; no gateway handler emits or subscribes yet.
 
 - **Bucket access is subject access.** KV and the Object Store ride internal subjects -
   `$KV.{bucket}.>`, `$O.{bucket}.C.>` / `$O.{bucket}.M.>`, plus the `$JS.API` surface for

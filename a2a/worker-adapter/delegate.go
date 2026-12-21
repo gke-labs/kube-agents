@@ -25,6 +25,7 @@ const (
 	delegateHandoffWait    = 10 * time.Second
 	delegatePublishTimeout = 3 * time.Second
 	delegateConnDeadline   = delegateHandoffWait + delegatePublishTimeout + time.Second
+	delegateSocketLabel    = "delegate"
 )
 
 // delegateAsk is one request handed from the listener to supervise, which
@@ -204,9 +205,13 @@ const taskSocketSuffixBytes = 8
 // reaching this turn, but not one running as the pod's user that lists the
 // directory.
 func taskDelegateSocket(base string) (string, error) {
+	return taskRandomSocket(base, delegateSocketLabel)
+}
+
+func taskRandomSocket(base, label string) (string, error) {
 	suffix := make([]byte, taskSocketSuffixBytes)
 	if _, err := rand.Read(suffix); err != nil {
-		return "", fmt.Errorf("delegate socket name: %w", err)
+		return "", fmt.Errorf("%s socket name: %w", label, err)
 	}
 	ext := filepath.Ext(base)
 	name := strings.TrimSuffix(filepath.Base(base), ext) + "-" + hex.EncodeToString(suffix) + ext

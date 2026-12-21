@@ -23,14 +23,19 @@ type mcpDriver interface {
 // coreAgentTurnMCP is a core-agent turn's MCP servers: the persona's (its
 // render's Output.MCPServers, each the worker's relay to the credential
 // broker with its tools listed), then the worker's own delegate server when
-// the turn may delegate. delegate is nil when it may not.
-func coreAgentTurnMCP(servers []persona.MCPServer, delegate *persona.MCPServer) []coreagentwire.MCPServer {
-	out := make([]coreagentwire.MCPServer, 0, len(servers)+1)
+// the turn may delegate, then any per-turn extra servers (e.g. session MCP).
+func coreAgentTurnMCP(servers []persona.MCPServer, delegate *persona.MCPServer, extra ...coreagentwire.MCPServer) []coreagentwire.MCPServer {
+	out := make([]coreagentwire.MCPServer, 0, len(servers)+1+len(extra))
 	for _, s := range servers {
 		out = append(out, wireServer(s))
 	}
 	if delegate != nil {
 		out = append(out, wireServer(*delegate))
+	}
+	for _, s := range extra {
+		out = append(out, coreagentwire.MCPServer{
+			Name: s.Name, Command: s.Command, Args: slices.Clone(s.Args), Env: maps.Clone(s.Env), URL: s.URL, Tools: slices.Clone(s.Tools),
+		})
 	}
 	return out
 }
@@ -42,9 +47,9 @@ func wireServer(s persona.MCPServer) coreagentwire.MCPServer {
 }
 
 // turnDriver is d with a turn's MCP servers (the persona's, then delegate
-// when non-nil) when d takes them in-process, else d unchanged.
-func turnDriver(d Driver, personaMCP []persona.MCPServer, delegate *persona.MCPServer) Driver {
-	return withTurnMCP(d, coreAgentTurnMCP(personaMCP, delegate))
+// when non-nil, then extra) when d takes them in-process, else d unchanged.
+func turnDriver(d Driver, personaMCP []persona.MCPServer, delegate *persona.MCPServer, extra ...coreagentwire.MCPServer) Driver {
+	return withTurnMCP(d, coreAgentTurnMCP(personaMCP, delegate, extra...))
 }
 
 // withTurnMCP is d with servers as its turn's MCP servers when d takes them
@@ -102,13 +107,31 @@ const mcpGrantWorkspace = "/workspace"
 // wider), rendered by toolgrant as any MCP grant is. A driver whose harness
 // has no such gate, or s nil, gives d unchanged.
 func withDelegateGrant(d Driver, s *persona.MCPServer) (Driver, error) {
-	a, ok := d.(allowDriver)
-	if !ok || s == nil {
+	if s == nil {
 		return d, nil
 	}
-	g, err := toolgrant.Policy{MCP: []toolgrant.MCPGrant{{Server: s.Name, Tools: s.Tools}}}.CoreAgent(mcpGrantWorkspace)
+	granted, err := withMCPGrants(d, []coreagentwire.MCPServer{wireServer(*s)})
 	if err != nil {
 		return d, fmt.Errorf("the delegate tool's grant: %w", err)
+	}
+	return granted, nil
+}
+
+// withMCPGrants is d with the gate's allow rules for every server's tools,
+// rendered by toolgrant. A driver without an allow gate, or no servers, gives
+// d unchanged.
+func withMCPGrants(d Driver, servers []coreagentwire.MCPServer) (Driver, error) {
+	a, ok := d.(allowDriver)
+	if !ok || len(servers) == 0 {
+		return d, nil
+	}
+	grants := make([]toolgrant.MCPGrant, 0, len(servers))
+	for _, s := range servers {
+		grants = append(grants, toolgrant.MCPGrant{Server: s.Name, Tools: s.Tools})
+	}
+	g, err := toolgrant.Policy{MCP: grants}.CoreAgent(mcpGrantWorkspace)
+	if err != nil {
+		return d, err
 	}
 	return a.WithAllow(g.Allow), nil
 }

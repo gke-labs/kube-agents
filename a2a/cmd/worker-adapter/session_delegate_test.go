@@ -1,6 +1,8 @@
 package main
 
 import (
+	"io"
+	"log/slog"
 	"slices"
 	"testing"
 
@@ -45,9 +47,14 @@ func TestSessionDelegateServerAndPromptComeTogether(t *testing.T) {
 		Driver:               ca,
 		DelegateMCP:          s,
 		DelegateInstructions: []string{delegatePrompt},
+		SessionMCPCommand:    selfPath(),
+		SessionMCPSocket:     "/run/mcp.sock",
 	})
 	if cfg.DelegateMCP != nil || cfg.DelegateInstructions != nil {
 		t.Errorf("a profile worker kept the session's delegate: %+v %q", cfg.DelegateMCP, cfg.DelegateInstructions)
+	}
+	if cfg.SessionMCPCommand != "" || cfg.SessionMCPSocket != "" {
+		t.Errorf("a profile worker kept session MCP: cmd=%q sock=%q", cfg.SessionMCPCommand, cfg.SessionMCPSocket)
 	}
 
 	t.Setenv(lib.EnvProfileDelegates, "true")
@@ -76,5 +83,36 @@ func TestSessionDelegateServerAndPromptComeTogether(t *testing.T) {
 			!slices.Equal(got.DelegateMCP.Tools, []string{workeradapter.DelegateToolName})) {
 			t.Errorf("%s: delegate server = %+v, want the reserved server at the profile's socket with the one delegate tool", name, got.DelegateMCP)
 		}
+	}
+}
+
+func TestSessionMCPConfigFromEnv(t *testing.T) {
+	keepActiveHarness(t)
+	t.Setenv("TASK_ID", "task-1")
+	t.Setenv("PROFILE", "chat")
+	t.Setenv("NATS_URL", "nats://127.0.0.1:1")
+	t.Setenv(lib.EnvHarness, "")
+	t.Setenv("A2A_HARNESS_PATH", "/bin/true")
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg, ok := configFromEnv(log)
+	if !ok || cfg.SessionMCPCommand == "" {
+		t.Fatalf("session configFromEnv = (ok=%v, cmd=%q), want SessionMCPCommand set", ok, cfg.SessionMCPCommand)
+	}
+	t.Setenv(lib.EnvProfileWorker, "true")
+	cfg, ok = configFromEnv(log)
+	if !ok || cfg.SessionMCPCommand != "" {
+		t.Fatalf("profile worker configFromEnv = (ok=%v, cmd=%q), want SessionMCPCommand empty", ok, cfg.SessionMCPCommand)
+	}
+	t.Setenv(lib.EnvProfileWorker, "")
+	t.Setenv(lib.EnvProfileExecutor, "true")
+	cfg, ok = configFromEnv(log)
+	if !ok || cfg.SessionMCPCommand != "" {
+		t.Fatalf("profile executor configFromEnv = (ok=%v, cmd=%q), want SessionMCPCommand empty", ok, cfg.SessionMCPCommand)
+	}
+	t.Setenv(lib.EnvProfileExecutor, "")
+	useTestHarness(t)
+	cfg, ok = configFromEnv(log)
+	if !ok || cfg.SessionMCPCommand != "" {
+		t.Fatalf("non-core-agent configFromEnv = (ok=%v, cmd=%q), want SessionMCPCommand empty", ok, cfg.SessionMCPCommand)
 	}
 }
