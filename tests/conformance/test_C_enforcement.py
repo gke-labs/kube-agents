@@ -2541,7 +2541,9 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertEqual(
             uses,
             [
-                "verbatim: newVerbatimCapture(cfg.VerbatimResults),",
+                # The match log (#10252): the capture writes one fixed-field line
+                # to the task's logger per collector call, and nothing else.
+                "verbatim: newVerbatimCapture(cfg.VerbatimResults).withLog(cfg.Logger),",
                 "a.verbatim.ended(ev)",
                 "a.verbatim.started(ev)",
                 "return a.completeWith(a.verbatim.compose(resultText))",
