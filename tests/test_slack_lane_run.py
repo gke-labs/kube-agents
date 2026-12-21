@@ -67,12 +67,13 @@ exit 1
 """
 
 
-def _run_lane(empty_secrets=False, record=False, env=None, seed=()):
+def _run_lane(empty_secrets=False, record=False, env=None, seed=(), relative=False):
     """Run the lane against the fakes; return (proc, runs, files).
 
-    record=True has the fake uv stand in for devops-bench's run folder, env adds variables, and seed
-    lists (path under artifacts/, text) files written before the run. files maps each file the run
-    left beside the fakes, as a path relative to them, to its text.
+    record=True has the fake uv stand in for devops-bench's run folder, env adds variables, seed
+    lists (path under artifacts/, text) files written before the run, and relative=True names the
+    artifacts folder relative to the directory the lane starts in. files maps each file the run left
+    beside the fakes, as a path relative to them, to its text.
     """
     tmp = tempfile.TemporaryDirectory()
     root = pathlib.Path(tmp.name)
@@ -91,14 +92,16 @@ def _run_lane(empty_secrets=False, record=False, env=None, seed=()):
     run_env = {
         "PATH": f"{fakes}:{os.environ['PATH']}",
         "FAKE_UV_LOG": str(log),
-        "SLACK_LANE_ARTIFACTS": str(artifacts),
+        "SLACK_LANE_ARTIFACTS": artifacts.name if relative else str(artifacts),
     }
     if empty_secrets:
         run_env["FAKE_GCLOUD_EMPTY"] = "1"
     if record:
         run_env["FAKE_UV_DEFAULT_ROOT"] = str(root / "default-results")
     run_env.update(env or {})
-    proc = subprocess.run(["bash", str(_RUN)], capture_output=True, text=True, env=run_env, check=False)
+    proc = subprocess.run(
+        ["bash", str(_RUN)], capture_output=True, text=True, env=run_env, cwd=root if relative else None, check=False
+    )
     runs = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
     files = {
         str(path.relative_to(root)): path.read_text(errors="replace")
@@ -158,14 +161,22 @@ class SlackLaneRunTest(unittest.TestCase):
                 self.assertEqual((case_id, True), (row["case"], row["passed"]), row)
         self.assertEqual([], [name for name in files if name.startswith("default-results/")])
 
-    def test_a_run_that_exits_non_zero_still_keeps_its_run_folder(self):
-        # devops-bench prints its results line, then exits 1 when a record failed.
+    def test_a_run_whose_task_raised_still_keeps_its_run_folder(self):
+        # devops-bench prints its results line, then exits 1 when a task raised.
         proc, _, files = _run_lane(record=True, env={"FAKE_UV_EXIT": "1"})
         self.assertEqual(0, proc.returncode, proc.stderr)
         for case_id, row in zip(_case_ids(), _summary_rows(files), strict=True):
             with self.subTest(case=case_id):
                 self.assertIn(f"artifacts/{case_id}/results/run_fake/results.json", files)
                 self.assertEqual((1, False, "devops-bench exited 1"), (row["exit"], row["passed"], row["error"]))
+
+    def test_a_relative_artifacts_path_is_read_from_where_the_lane_starts(self):
+        proc, _, files = _run_lane(record=True, relative=True)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        for case_id, row in zip(_case_ids(), _summary_rows(files), strict=True):
+            with self.subTest(case=case_id):
+                self.assertIn(f"artifacts/{case_id}/results/run_fake/results.json", files)
+                self.assertTrue(row["passed"], row)
 
     def test_a_run_that_writes_no_record_leaves_no_earlier_run_folder(self):
         # A configuration error exits 2 before devops-bench writes a record or its results line.

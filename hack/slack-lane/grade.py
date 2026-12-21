@@ -18,8 +18,8 @@ import re
 import sys
 from typing import Any
 
-# To the end of the line, so a path that holds a space is read whole.
-_RESULTS_LINE_RE = re.compile(r"results:\s*(\S.*results\.json)$")
+# Up to the first results.json, so a path that holds a space is read whole.
+_RESULTS_LINE_RE = re.compile(r"results:\s*(\S.*?results\.json)")
 
 
 def _find_results_path(log_path: pathlib.Path, base_dir: pathlib.Path | None = None) -> pathlib.Path | None:

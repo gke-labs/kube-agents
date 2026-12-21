@@ -20,10 +20,11 @@
 # post's time, the first ack's quantiles: what the gateway's metrics gained
 # between a scrape before the cases and one after) in slack-overhead.json
 # (hack/slack-lane/overhead.py). Each case's folder also holds results/run_*/,
-# the run folder devops-bench writes whether the case passes or fails (exit 0
-# or 1). Its results.json holds the reply the checks graded and each check's
-# verdict, and the last line of the case's run.log names it. A configuration
-# error (exit 2) or a crash before the run starts writes no run folder.
+# the run folder devops-bench writes once the run starts, whatever the verdict,
+# and the last line of the case's run.log names it. Its results.json holds the
+# reply the checks graded and each check's verdict, or the error when the task
+# raised (exit 1). A configuration error (exit 2) or a crash before the run
+# starts writes no run folder.
 #
 # The test user's token, the channel and the bot's member id are read from
 # Secret Manager in ${SLACK_LANE_SECRETS_PROJECT}, the project the nightly
@@ -57,7 +58,10 @@ readonly SLACK_LANE_SECRETS_PROJECT="${SLACK_LANE_SECRETS_PROJECT:-kube-agents-p
 readonly USER_TOKEN_SECRET="${SLACK_LANE_USER_TOKEN_SECRET:-slack-eval-user-token}"
 readonly CHANNEL_SECRET="${SLACK_LANE_CHANNEL_SECRET:-slack-eval-channel-id}"
 readonly BOT_USER_SECRET="${SLACK_LANE_BOT_USER_SECRET:-slack-eval-bot-user-id}"
-readonly SLACK_LANE_ARTIFACTS="${SLACK_LANE_ARTIFACTS:-${ARTIFACTS:-/tmp}/slack-lane}"
+SLACK_LANE_ARTIFACTS="${SLACK_LANE_ARTIFACTS:-${ARTIFACTS:-/tmp}/slack-lane}"
+# Absolute, so a path named before the cd into bench/ and one named after it agree.
+case "${SLACK_LANE_ARTIFACTS}" in /*) ;; *) SLACK_LANE_ARTIFACTS="${PWD}/${SLACK_LANE_ARTIFACTS}" ;; esac
+readonly SLACK_LANE_ARTIFACTS
 readonly TIMING_FILE_NAME="timing.json"
 readonly SLACK_TIMING_FILE_NAME="slack-timing.json"
 readonly SUMMARY_FILE_NAME="summary.jsonl"
