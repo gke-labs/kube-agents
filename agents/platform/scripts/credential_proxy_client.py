@@ -889,7 +889,8 @@ UPGRADE_READINESS_WATCH_ROUTES = frozenset({
 })
 # The one read the helpers profile's listing-none watch makes in script mode
 # (#5622, the repo watcher's listing_none sweep): the broker's kept proposal
-# listing, cut to the repositories it cannot list (no proposal rows). The
+# listing, cut to every managed repository's key, state and forge path and the
+# repositories it cannot list (no proposal rows). The
 # broker answers it from memory and calls no forge. Sent and admitted as the
 # sa-role-watch reads are, for a built-in run of that script on that profile
 # alone (credential_proxy.report_listing_none_watch_permits).

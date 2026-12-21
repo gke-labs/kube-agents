@@ -9,6 +9,7 @@ method and each test names the answer it gives.
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import email.message
 import json
@@ -126,6 +127,8 @@ def serve(task, broker, method="GET", path=ROUTE) -> tuple[int, dict]:
     handler.principal = dataclasses.replace(PRINCIPAL, task=task)
     handler.command, handler.path = method, path
     handler.vcs = broker
+    handler._session_slot = lambda role: contextlib.nullcontext()
+    handler._request_slot = lambda klass=None, charge=None: contextlib.nullcontext()
     replies: list = []
     handler._json = lambda status, body: replies.append((int(status), body))
     handler._handle_listing_none_watch()
@@ -351,6 +354,40 @@ class TheAnswer(unittest.TestCase):
         refusal = providers.WorkspaceError("refused", status=503, code="X", detail="d", other={"secret": "s"}, rows=[PROPOSAL])
         status, body = serve(tick(), FakeBroker(refusal=refusal))
         self.assertEqual((503, {"error": "refused", "code": "X", "detail": "d"}), (status, body))
+
+    def test_the_read_takes_the_profile_roles_slots_and_a_busy_one_is_busy(self):
+        taken: list = []
+        broker = FakeBroker(answer=LISTING)
+        handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+        handler.principal = dataclasses.replace(PRINCIPAL, task=tick())
+        handler.command, handler.path = "GET", ROUTE
+        handler.vcs = broker
+
+        @contextlib.contextmanager
+        def slot(name, value):
+            taken.append((name, value))
+            yield
+
+        handler._session_slot = lambda role: slot("session", role)
+        handler._request_slot = lambda klass=None, charge=None: slot("request", klass)
+        replies: list = []
+        handler._json = lambda status, body: replies.append((int(status), body))
+        handler._handle_listing_none_watch()
+        self.assertEqual(200, replies[0][0])
+        self.assertEqual([("session", cp.CALLER_ROLE_PROFILE), ("request", cp.admission_class(cp.CALLER_ROLE_PROFILE))], taken)
+
+        busy = FakeBroker(answer=LISTING)
+        handler.vcs = busy
+
+        def full(role):
+            raise cp.CommandSlotUnavailable("full")
+
+        handler._session_slot = full
+        answered: list = []
+        handler._busy = lambda exc, before_admission=False: answered.append(exc)
+        handler._handle_listing_none_watch()
+        self.assertEqual(1, len(answered))
+        self.assertEqual([], busy.calls, "a busy broker read the listing anyway")
 
     def test_no_broker_is_a_503_and_a_failure_a_502_with_a_plain_text(self):
         status, body = serve(tick(), None)

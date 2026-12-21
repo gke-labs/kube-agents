@@ -4358,8 +4358,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # listing-none watch read, but only for a built-in run whose script
         # claim is listing-none-watch, on the helpers profile, by GET on the
         # route matched whole, while the broker's switch is on. It answers the
-        # broker's kept proposal listing from memory, cut to the repositories
-        # it can't list: never a proposal row, a login or a failure's detail.
+        # broker's kept proposal listing from memory, cut to each repository's
+        # key, state and path and the counted-none entries: never a proposal
+        # row, a login or a failure's detail.
         cp = h.credential_proxy
         principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
         switch = mock.patch.dict("os.environ", {cp.LISTING_NONE_WATCH_ROUTES_ENV: cp.LISTING_NONE_WATCH_ROUTES_ON})
@@ -4445,6 +4446,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             handler.principal = dataclasses.replace(principal, task=task)
             handler.command, handler.path = "GET", route
             handler.vcs = Broker()
+            handler._session_slot = lambda role: contextlib.nullcontext()
+            handler._request_slot = lambda klass=None, charge=None: contextlib.nullcontext()
             replies: list = []
             handler._json = lambda status, body: replies.append((int(status), body))
             handler._handle_listing_none_watch()

@@ -5594,8 +5594,9 @@ def report_upgrade_readiness_watch_permits(task: Any, method: str, path: str) ->
 # The listing-none watch's read (#5622, the repo watcher's listing_none sweep
 # on the helpers profile, I-1030): the broker's kept listing of the install's
 # open proposals (vcs_broker.VcsBroker.proposal_listing), answered from memory
-# with no forge call and no command, and cut to the repositories the broker
-# cannot list (listing_none_watch_view): never a proposal row, a login or a
+# with no forge call and no command, and cut (listing_none_watch_view) to every
+# managed repository's key, state and forge path, and the repositories the
+# broker cannot list with why and since when: never a proposal row, a login or a
 # failure's detail. Admitted only by report_listing_none_watch_permits
 # (_handle_listing_none_watch).
 LISTING_NONE_WATCH_SCRIPT = "listing-none-watch"
@@ -23467,7 +23468,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": LISTING_NONE_WATCH_NO_LISTING})
             return
         try:
-            answer = broker.proposal_listing({})
+            # The proposal-listing verb's own admission: one session and one
+            # request slot of the profile role, so a caller can't hold the
+            # listing's lock in a loop.
+            with self._session_slot(CALLER_ROLE_PROFILE), self._request_slot(admission_class(CALLER_ROLE_PROFILE)):
+                answer = broker.proposal_listing({})
+        except CommandSlotUnavailable as exc:
+            LOGGER.warning("a listing-none watch read %s: %s", _busy_phrase(exc), exc)
+            self._busy(exc)
+            return
         except providers.WorkspaceError as refused:
             fields = getattr(refused, "fields", None) or {}
             body: dict[str, Any] = {"error": str(refused)}
