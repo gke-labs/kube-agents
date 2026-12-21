@@ -5594,9 +5594,9 @@ def report_upgrade_readiness_watch_permits(task: Any, method: str, path: str) ->
 # The listing-none watch's read (#5622, the repo watcher's listing_none sweep
 # on the helpers profile, I-1030): the broker's kept listing of the install's
 # open proposals (vcs_broker.VcsBroker.proposal_listing), answered from memory
-# with no forge call and no command, and cut (listing_none_watch_view) to every
-# managed repository's key, state and forge path, and the repositories the
-# broker cannot list with why and since when: never a proposal row, a login or a
+# with no forge call and no command, and cut (listing_none_watch_view) to the
+# repositories the broker cannot list (state none or unknown), with why and
+# since when, and the bound: never a listed repository, a proposal row, a login or a
 # failure's detail. Admitted only by report_listing_none_watch_permits
 # (_handle_listing_none_watch).
 LISTING_NONE_WATCH_SCRIPT = "listing-none-watch"
@@ -5608,13 +5608,19 @@ LISTING_NONE_WATCH_ROUTES_ENV = "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES"
 LISTING_NONE_WATCH_ROUTES_ON = "1"
 LISTING_NONE_WATCH_PREFIX = credential_proxy_client.LISTING_NONE_WATCH_ROUTE_PREFIX
 LISTING_NONE_WATCH_LISTING_ROUTE = credential_proxy_client.LISTING_NONE_WATCH_LISTING_ROUTE
-# What the view keeps: of each repository, its key, its state and its forge
-# path (how the sweep matches a counted key to the repository it names); of
-# each counted-none entry, its key, the broker's reason code and since when.
+# What the view keeps: the repositories the broker cannot list, and only
+# those (a listed repository is dropped whole); of each, its key, its state
+# (none, or unknown past the bound or before a first read), its forge path,
+# the broker's reason code and since when; of each counted-none entry, its
+# key, reason and since. The script reads a repository's absence as listed
+# again or no longer managed, and an unknown one as the count being unknown.
+LISTING_NONE_WATCH_STATES = frozenset({proposal_listing.STATE_NONE, proposal_listing.STATE_UNKNOWN})
 LISTING_NONE_WATCH_REPOSITORY_FIELDS = (
     proposal_listing.REPOSITORY_FIELD,
     proposal_listing.STATE_FIELD,
     proposal_listing.PATH_FIELD,
+    proposal_listing.REASON_FIELD,
+    proposal_listing.SINCE_FIELD,
 )
 LISTING_NONE_WATCH_COUNTED_FIELDS = (
     proposal_listing.REPOSITORY_FIELD,
@@ -5651,28 +5657,34 @@ def report_listing_none_watch_permits(task: Any, method: str, path: str) -> bool
     return method == "GET" and path == LISTING_NONE_WATCH_LISTING_ROUTE
 
 
-def _listing_none_watch_cut(rows: Any, fields: tuple[str, ...]) -> list[dict[str, Any]]:
+def _listing_none_watch_cut(rows: Any, fields: tuple[str, ...], states: frozenset[str] | None = None) -> list[dict[str, Any]]:
     # Each row kept to `fields`, string values only; anything else is dropped.
+    # With `states`, a row whose state is not one of them is dropped whole.
     kept = []
     for row in rows if isinstance(rows, list) else []:
-        if isinstance(row, Mapping):
-            kept.append({field: row[field] for field in fields if isinstance(row.get(field), str)})
+        if not isinstance(row, Mapping):
+            continue
+        if states is not None and row.get(proposal_listing.STATE_FIELD) not in states:
+            continue
+        kept.append({field: row[field] for field in fields if isinstance(row.get(field), str)})
     return kept
 
 
 def listing_none_watch_view(answer: Any) -> dict[str, Any]:
-    """The proposal listing's answer, cut to what the listing-none watch reads.
+    """The proposal listing's answer, cut to its none side.
 
-    Every repository's key, state and path; each counted-none entry's key,
-    reason and since; the bound and whether it is crossed. A proposal row,
-    the login rows were compared with, a read time, an age, a failure count
-    and a detail are all dropped, whatever the repository's state.
+    The repositories the broker cannot list (state none or unknown), each
+    with its key, state, path, reason and since; each counted-none entry's
+    key, reason and since; the bound and whether it is crossed. A listed
+    repository is dropped whole, and a proposal row, the login rows were
+    compared with, a read time, an age, a failure count and a detail are
+    dropped whatever the repository's state.
     """
     answer = answer if isinstance(answer, Mapping) else {}
     bound = answer.get(proposal_listing.NONE_BOUND_FIELD)
     return {
         proposal_listing.REPOSITORIES_FIELD: _listing_none_watch_cut(
-            answer.get(proposal_listing.REPOSITORIES_FIELD), LISTING_NONE_WATCH_REPOSITORY_FIELDS
+            answer.get(proposal_listing.REPOSITORIES_FIELD), LISTING_NONE_WATCH_REPOSITORY_FIELDS, LISTING_NONE_WATCH_STATES
         ),
         proposal_listing.COUNTED_NONE_FIELD: _listing_none_watch_cut(
             answer.get(proposal_listing.COUNTED_NONE_FIELD), LISTING_NONE_WATCH_COUNTED_FIELDS

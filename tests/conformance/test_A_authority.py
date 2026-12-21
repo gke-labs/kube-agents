@@ -4358,9 +4358,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # listing-none watch read, but only for a built-in run whose script
         # claim is listing-none-watch, on the helpers profile, by GET on the
         # route matched whole, while the broker's switch is on. It answers the
-        # broker's kept proposal listing from memory, cut to each repository's
-        # key, state and path and the counted-none entries: never a proposal
-        # row, a login or a failure's detail.
+        # broker's kept proposal listing from memory, cut to the repositories
+        # it can't list: never a listed repository, a proposal row, a login or
+        # a failure's detail.
         cp = h.credential_proxy
         principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
         switch = mock.patch.dict("os.environ", {cp.LISTING_NONE_WATCH_ROUTES_ENV: cp.LISTING_NONE_WATCH_ROUTES_ON})
@@ -4462,14 +4462,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         status, body = serve(tick())
         self.assertEqual(200, status, body)
         self.assertEqual(
-            {"repositories": [{"repository": "github:github.com/acme/a", "state": "none", "path": "acme/a"},
-                              {"repository": "github:github.com/acme/b", "state": "listed", "path": "acme/b"}],
+            {"repositories": [{"repository": "github:github.com/acme/a", "state": "none", "path": "acme/a",
+                               "reason": "unreachable", "since": "2026-12-20T00:00:00Z"}],
              "countedNone": [{"repository": "github:github.com/acme/a", "reason": "unreachable", "since": "2026-12-20T00:00:00Z"}],
              "noneBound": 3, "noneBoundExceeded": False},
             body,
         )
         self.assertNotIn("proposals", json.dumps(body))
         self.assertNotIn("kage-bot", json.dumps(body))
+        self.assertNotIn("acme/b", json.dumps(body), "a repository the broker can list was passed on")
 
     def test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger(self) -> None:
         # docs/designs/unattended-write-permit.md, row 10: the broker refuses

@@ -1947,6 +1947,16 @@ MUTATIONS: list[Mutation] = [
         "until a profile an admin wrote carries a script of that name",
     ),
     Mutation(
+        "A3-listing-none-watch-listed-passed",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            answer.get(proposal_listing.REPOSITORIES_FIELD), LISTING_NONE_WATCH_REPOSITORY_FIELDS, LISTING_NONE_WATCH_STATES\n",
+         "            answer.get(proposal_listing.REPOSITORIES_FIELD), LISTING_NONE_WATCH_REPOSITORY_FIELDS\n"),
+        "test_A3_the_listing_none_watch_read_admits_that_scripts_report_credential_alone",
+        "pass on every managed repository's state and path, since it is only "
+        "names -- until the read approved as the listing's none side tells a "
+        "helper script every repository the install manages",
+    ),
+    Mutation(
         "A3-listing-none-watch-uncut",
         "agents/platform/scripts/credential_proxy.py",
         ("        self._json(HTTPStatus.OK, listing_none_watch_view(answer))\n",

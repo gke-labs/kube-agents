@@ -63,12 +63,11 @@ LISTING = {
     "noneBoundExceeded": True,
 }
 
+# Only the repositories the broker can't list: a listed one is dropped whole.
 VIEW = {
     "repositories": [
-        {"repository": "github:github.com/acme/a", "state": "none", "path": "acme/a"},
-        {"repository": "github:github.com/acme/b", "state": "listed", "path": "acme/b"},
-        {"repository": "github:github.com/acme/c", "state": "listed", "path": "acme/c"},
-        {"repository": "gitlab:gitlab.example/team/d", "state": "unknown"},
+        {"repository": "github:github.com/acme/a", "state": "none", "path": "acme/a", "reason": "unreachable", "since": "2026-12-20T00:00:00Z"},
+        {"repository": "gitlab:gitlab.example/team/d", "state": "unknown", "reason": "never_read"},
     ],
     "countedNone": [{"repository": "github:github.com/acme/a", "reason": "unreachable", "since": "2026-12-20T00:00:00Z"}],
     "noneBound": 3,
@@ -300,7 +299,12 @@ class TheAnswer(unittest.TestCase):
             for field in NEVER:
                 self.assertNotIn(f'"{field}"', text, field)
             self.assertNotIn("kage/fix", text)
+            kept_keys = {row.get("repository") for row in view["repositories"]}
+            for row in rows:
+                if row.get("state") not in ("none", "unknown"):
+                    self.assertNotIn(row["repository"], kept_keys, "a repository the broker can list was passed on")
             for row in view["repositories"]:
+                self.assertIn(row.get("state"), ("none", "unknown"))
                 self.assertLessEqual(set(row), set(cp.LISTING_NONE_WATCH_REPOSITORY_FIELDS))
                 self.assertTrue(all(isinstance(v, str) for v in row.values()))
             for row in view["countedNone"]:
@@ -320,8 +324,8 @@ class TheAnswer(unittest.TestCase):
         # github_scan_gate.sweep_listing_none reads these fields and no others.
         import github_scan_gate as gate
 
-        self.assertEqual({gate.LISTING_REPOSITORY_FIELD, gate.LISTING_STATE_FIELD, gate.LISTING_PATH_FIELD},
-                         set(cp.LISTING_NONE_WATCH_REPOSITORY_FIELDS))
+        self.assertLessEqual({gate.LISTING_REPOSITORY_FIELD, gate.LISTING_STATE_FIELD, gate.LISTING_PATH_FIELD},
+                             set(cp.LISTING_NONE_WATCH_REPOSITORY_FIELDS))
         self.assertEqual({gate.LISTING_REPOSITORY_FIELD, gate.LISTING_REASON_FIELD, gate.LISTING_SINCE_FIELD},
                          set(cp.LISTING_NONE_WATCH_COUNTED_FIELDS))
         view = cp.listing_none_watch_view(LISTING)
@@ -329,6 +333,19 @@ class TheAnswer(unittest.TestCase):
         self.assertIn(gate.LISTING_BOUND_EXCEEDED_FIELD, view)
         self.assertIn(gate.LISTING_COUNTED_NONE_FIELD, view)
         self.assertIn(gate.LISTING_REPOSITORIES_FIELD, view)
+
+    def test_the_none_side_alone_answers_what_the_sweep_decides(self):
+        # The sweep keeps a notice only for a repository still on the answer
+        # and not listed, and ends a hold once no repository answers unknown.
+        # With listed repositories dropped, both read the same.
+        full = LISTING["repositories"]
+        cut = cp.listing_none_watch_view(LISTING)["repositories"]
+        not_listed = {r["repository"] for r in full if r["state"] != "listed"}
+        self.assertEqual(not_listed, {r["repository"] for r in cut})
+        self.assertEqual(any(r["state"] == "unknown" for r in full), any(r["state"] == "unknown" for r in cut))
+        for row in cut:
+            original = next(r for r in full if r["repository"] == row["repository"])
+            self.assertEqual(original.get("path"), row.get("path"))
 
     def test_the_listings_own_refusal_is_passed_on_so_off_reads_as_off(self):
         off = providers.WorkspaceError(
