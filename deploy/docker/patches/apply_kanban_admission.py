@@ -77,7 +77,7 @@ PRESSURE_PATCHED = (
     "    # from the container's own counters, fail closed when none can be read,\n"
     "    # and record on the result whether this tick is capacity-limited.\n"
     "    # See hermes_cli/kanban_admission.py.\n"
-    f"    pressure = {MODULE_ALIAS}.pressure_level_for_tick(result)\n"
+    f"    pressure = {MODULE_ALIAS}.pressure_level_for_tick(result, conn=conn)\n"
 )
 
 # --- 1b. _tick_spawn_budget: bound the tick's spawns by headroom -------------
@@ -87,7 +87,7 @@ PRESSURE_PATCHED = (
 # one tick; the cap is the budget's headroom at one worker reserve each.
 HEADROOM_ANCHOR = "    return True, spawn_budget\n"
 HEADROOM_PATCHED = (
-    f"    spawn_budget = {MODULE_ALIAS}.cap_spawn_budget(result, spawn_budget)\n"
+    f"    spawn_budget = {MODULE_ALIAS}.cap_spawn_budget(result, spawn_budget, conn=conn)\n"
     "    return True, spawn_budget\n"
 )
 
@@ -175,8 +175,8 @@ TRAILERS = ((DISPATCH_RELATIVE, TRAILER),)
 # The text the Dockerfile greps for after this applier runs. Named here so the
 # grep strings have one home; test_kanban_admission asserts the Dockerfile
 # still greps for each.
-PRESSURE_BUILD_MARKER = f"pressure = {MODULE_ALIAS}.pressure_level_for_tick(result)"
-HEADROOM_BUILD_MARKER = f"spawn_budget = {MODULE_ALIAS}.cap_spawn_budget(result, spawn_budget)"
+PRESSURE_BUILD_MARKER = f"pressure = {MODULE_ALIAS}.pressure_level_for_tick(result, conn=conn)"
+HEADROOM_BUILD_MARKER = f"spawn_budget = {MODULE_ALIAS}.cap_spawn_budget(result, spawn_budget, conn=conn)"
 RSS_CAP_BUILD_MARKER = f"result.auto_blocked.extend({MODULE_ALIAS}.enforce_worker_rss_caps(conn))"
 REFUSE_BUILD_MARKER = f"{MODULE_ALIAS}.refuse_overdue_ready("
 TRAILER_BUILD_MARKER = f"from hermes_cli import kanban_admission as {MODULE_ALIAS}"
