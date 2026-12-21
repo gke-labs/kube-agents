@@ -409,9 +409,20 @@ func TestGluedAuthorizationOutputCoversMain(t *testing.T) {
 	jwt := "eyJ" + strings.Repeat("A", 12) + "." + strings.Repeat("B", 12) + ".CC-eyJ" + strings.Repeat("R", 20) + "." + strings.Repeat("P", 20) + "." + strings.Repeat("S", 12)
 	pre := []string{"", "x ", "curl \"", "'", "{\"cmd\": \"", "`"}
 	suf := []string{"", " end", "\"", " and enabled 2024 true kubectl", "\n", "&q=1", " " + jwt, " K1234567zzzz", " K1234567zzzz end", " Xyzzzz1234Zz", " then 1234zzzzQ9", " K1234567Zq7k"}
+	// Main's result over a text with a line escape inside a string is read
+	// a piece at a time, as the scrub reads it (scrubStringLines).
 	mainScrub := func(text string, seen *Seen) string {
 		redacted := seen.Redact(text)
-		return scrubLastStepOf(scrubInlineJoinedJWTs(redacted), lastStepTexts{parts: jwtJoinedParts(text)})
+		core := func(p string) string {
+			return scrubLastStepOf(scrubInlineJoinedJWTs(p), lastStepTexts{parts: jwtJoinedParts(text)})
+		}
+		if !hasStringLineEscape(text) || !hasStringLineEscape(redacted) {
+			return core(redacted)
+		}
+		return scrubStringLines(redacted, core, func(s string) string { return wholeChain(core(s)) })
+	}
+	mainInline := func(text string) string {
+		return scrubStringLines(text, scrubInlineJoinedJWTs, func(s string) string { return wholeChain(scrubInlineJoinedJWTs(s)) })
 	}
 	var ins []string
 	for range 3000 {
@@ -427,7 +438,7 @@ func TestGluedAuthorizationOutputCoversMain(t *testing.T) {
 		var seen Seen
 		seen.CollectToolResult(stdoutResult(t, in))
 		pairs := [][2]string{
-			{ScrubInline(in), scrubInlineJoinedJWTs(in)},
+			{ScrubInline(in), mainInline(in)},
 			{Scrub(in, nil), mainScrub(in, nil)},
 			{Scrub("said "+in, &seen), mainScrub("said "+in, &seen)},
 		}

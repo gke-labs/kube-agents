@@ -59,15 +59,15 @@ func TestScrubProseSecretsRedactsThePairsValueUnderASecretKey(t *testing.T) {
 		`{"answer": "The password is db_password: \'` + prosePairValue + `\'"}`: `{"answer": "The password is [redacted]: \'[redacted]\'"}`,
 		// The key straight after the backslash escape of a line break or a
 		// tab, as a JSON string holds them, also escaped a second time.
-		`{"answer": "The password is:\npassword: ` + prosePairValue + `"}`:        `{"answer": "The password is:[redacted]: [redacted]"}`,
-		`{"answer": "The password is:\n\nDB_PASSWORD='` + prosePairValue + `'"}`:  `{"answer": "The password is:[redacted]'[redacted]'"}`,
-		`{"answer": "The password is:\tpassword: ` + prosePairValue + `"}`:        `{"answer": "The password is:[redacted]: [redacted]"}`,
+		`{"answer": "The password is:\npassword: ` + prosePairValue + `"}`:        `{"answer": "The password is:\npassword: [redacted]"}`,
+		`{"answer": "The password is:\n\nDB_PASSWORD='` + prosePairValue + `'"}`:  `{"answer": "The password is:\n\n[redacted]'[redacted]'"}`,
+		`{"answer": "The password is:\tpassword: ` + prosePairValue + `"}`:        `{"answer": "The password is:\tpassword: [redacted]"}`,
 		`"{\"answer\": \"The password is:\\npassword: ` + prosePairValue + `\"}"`: `"{\"answer\": \"The password is:[redacted]: [redacted]\"}"`,
 		// A pair of the first read in front of a pair of the second read,
 		// and behind it.
-		"API_KEY='" + prosePairValue + "-2' and " + `{"x": "The password is:\npassword: ` + prosePairValue + `"}`:                `API_KEY='[redacted]' and {"x": "The password is:[redacted]: [redacted]"}`,
-		`{"x": "The password is:\npassword: ` + prosePairValue + `"}` + " and the token is API_TOKEN='" + prosePairValue + "-2'": `{"x": "The password is:[redacted]: [redacted]"} and the token is [redacted]'[redacted]'`,
-		`{"x": "The password is:\npassword: ` + prosePairValue + `"}` + " and API_KEY='" + prosePairValue + "-2'":                `{"x": "The password is:[redacted]: [redacted]"} and API_KEY='[redacted]'`,
+		"API_KEY='" + prosePairValue + "-2' and " + `{"x": "The password is:\npassword: ` + prosePairValue + `"}`:                `API_KEY='[redacted]' and {"x": "The password is:\npassword: [redacted]"}`,
+		`{"x": "The password is:\npassword: ` + prosePairValue + `"}` + " and the token is API_TOKEN='" + prosePairValue + "-2'": `{"x": "The password is:\npassword: [redacted]"} and the token is [redacted]'[redacted]'`,
+		`{"x": "The password is:\npassword: ` + prosePairValue + `"}` + " and API_KEY='" + prosePairValue + "-2'":                `{"x": "The password is:\npassword: [redacted]"} and API_KEY='[redacted]'`,
 		// Two statements in one text.
 		"the token is API_TOKEN='" + prosePairValue + "' and the password is DB_PASSWORD='" + prosePairValue + "-2'": "the token is [redacted]'[redacted]' and the password is [redacted]'[redacted]'",
 		// A later pair inside the value of the pair, a pair behind it on the
@@ -98,7 +98,7 @@ func TestScrubProseSecretsRedactsASecondPairInThePairsValue(t *testing.T) {
 		"the token is API_TOKEN: token= " + prosePairValue:                        "the token is [redacted]: [redacted] [redacted]",
 		"the token is API_TOKEN: token: password: " + prosePairValue:              "the token is [redacted]: [redacted] [redacted] [redacted]",
 		"The password is:\npassword: token: " + prosePairValue:                    "The password is:\n[redacted]: [redacted]",
-		`{"answer": "The password is:\npassword: token: ` + prosePairValue + `"}`: `{"answer": "The password is:[redacted]: [redacted] [redacted]"}`,
+		`{"answer": "The password is:\npassword: token: ` + prosePairValue + `"}`: `{"answer": "The password is:\npassword: [redacted]"}`,
 		// The second pair's value is in quotes, behind the second key.
 		"the token is API_TOKEN: token='" + prosePairValue + "'":                               "the token is [redacted]: [redacted]'[redacted]'",
 		`the token is API_TOKEN: x,token="` + prosePairValue + ` more"`:                        `the token is [redacted]: [redacted],token="[redacted]"`,
@@ -141,8 +141,8 @@ func TestScrubProseSecretsRedactsATokenShapedValueUnderAnotherKey(t *testing.T) 
 		`{"answer": "The token is name: \"` + prosePairValue + `\""}`:    `{"answer": "The token is [redacted]: \"[redacted]\""}`,
 		`{"answer": "The token is name: \"` + prosePairValue + `"}`:      `{"answer": "The token is [redacted]: \"[redacted]"}`,
 		`"{\"answer\": \"The token is name: ` + prosePairValue + `\"}"`:  `"{\"answer\": \"The token is [redacted]: [redacted]\"}"`,
-		`{"answer": "The password is:\nname: ` + prosePairValue + `"}`:   `{"answer": "The password is:[redacted]: [redacted]"}`,
-		`{"answer": "The password is:\n\nname: ` + prosePairValue + `"}`: `{"answer": "The password is:[redacted]: [redacted]"}`,
+		`{"answer": "The password is:\nname: ` + prosePairValue + `"}`:   `{"answer": "The password is:\n[redacted]: [redacted]"}`,
+		`{"answer": "The password is:\n\nname: ` + prosePairValue + `"}`: `{"answer": "The password is:\n\n[redacted]: [redacted]"}`,
 		// A form feed ends the first word.
 		"The token is name: " + prosePairValue + "\fmore":                   "The token is [redacted]: [redacted]\fmore",
 		"The token is name: \"" + prosePairValue + "\fmore\"":               "The token is [redacted]: \"[redacted]\fmore\"",

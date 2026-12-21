@@ -42,7 +42,15 @@ var markerOpening = strings.TrimSuffix(Redacted, "]")
 // ScrubMarkerBracketRuns is: a caller that scrubs a text, changes it and
 // scrubs it again calls the step after its last scrub only. The rules of a
 // scrub then never read a marker of this step.
+//
+// A text with a line or control escape inside a JSON string is read a piece
+// between such escapes at a time (scrubStringLines).
 func ScrubKeySeparatorForms(out string) string {
+	return scrubStringLines(out, scrubKeySeparatorFormsCore, nil)
+}
+
+// scrubKeySeparatorFormsCore is ScrubKeySeparatorForms on a text read whole.
+func scrubKeySeparatorFormsCore(out string) string {
 	if !hasKeySeparatorForm(out) {
 		return out
 	}

@@ -1,0 +1,213 @@
+package answerscrub
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+// A JSON string holds its line breaks as backslash escapes. Each step of the
+// chain reads such a string a line at a time. Every value is synthetic.
+
+// stringLineShape is a text and the values the chain must mask in it.
+type stringLineShape struct {
+	name, in string
+	values   []string
+}
+
+var stringLineShapes = []stringLineShape{
+	{"a private key under tls.key",
+		`{"tls.key":"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\n-----END PRIVATE KEY-----\n","name":"web"}`,
+		[]string{"MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", "BKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj"}},
+	{"a private key under data",
+		`{"data":"-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAu1SU1LfVLPHCozMx\nH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun\n-----END RSA PRIVATE KEY-----"}`,
+		[]string{"MIIEpAIBAAKCAQEAu1SU1LfVLPHCozMx", "H2Mo4lgOEePzNm0tRgeLezV6ffAt0gun"}},
+	{"a chain of two certificates under ca.crt",
+		`{"ca.crt":"-----BEGIN CERTIFICATE-----\nMIIDdzCCAl+gAwIBAgIEAgAAuTANBgkq\nhkiG9w0BAQUFADBaMQswCQYDVQQGEwJJ\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nRTESMBAGA1UEChMJQmFsdGltb3JlMRMw\nEQYDVQQLEwpDeWJlclRydXN0MSIwIAYD\n-----END CERTIFICATE-----\n"}`,
+		[]string{"MIIDdzCCAl+gAwIBAgIEAgAAuTANBgkq", "hkiG9w0BAQUFADBaMQswCQYDVQQGEwJJ", "RTESMBAGA1UEChMJQmFsdGltb3JlMRMw", "EQYDVQQLEwpDeWJlclRydXN0MSIwIAYD"}},
+	{"a base64 value over three lines under token",
+		`{"token":"ZXlKaGJHY2lPaUpTVXpJMU5pSXNJbXRw\nWkNJNklqRTJOelE1TlRBM01qa3hNVEl3\nTnpRME1UTTNNREF3TmpVd01EZ3hPVEF6"}`,
+		[]string{"ZXlKaGJHY2lPaUpTVXpJMU5pSXNJbXRw", "WkNJNklqRTJOelE1TlRBM01qa3hNVEl3", "TnpRME1UTTNNREF3TmpVd01EZ3hPVEF6"}},
+	{"a password over two lines",
+		`{"password":"quietpasture42\nmorningfog17","user":"app"}`,
+		[]string{"quietpasture42", "morningfog17"}},
+	{"a password line in a ConfigMap value",
+		`{"config.yaml":"server:\n  port: 8080\ndb:\n  password: quietpasture42\n  user: app\n"}`,
+		[]string{"quietpasture42"}},
+	{"a kubeconfig client key on one line",
+		`{"stdout":"users:\n- name: admin\n  user:\n    client-key-data: LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQo=\n"}`,
+		[]string{"LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQo="}},
+	{"an Authorization line, then a marker with a run on the next line",
+		`{"c":"Authorization: Bearer Zq7kPx2mV9wL4tN8\n[redacted]]Rk3vQ9mLp2Xr7Wn5\nnext"}`,
+		[]string{"Zq7kPx2mV9wL4tN8", "Rk3vQ9mLp2Xr7Wn5"}},
+	{"an Authorization line, then another line",
+		`{"c":"Authorization: Bearer Vq8nW2cYq5Ld7Hs\nnext line"}`,
+		[]string{"Vq8nW2cYq5Ld7Hs"}},
+}
+
+// nestedStringShapes are JSON texts written inside a JSON string: their keys
+// and values stand between escaped quotes, which are no line escapes.
+var nestedStringShapes = []stringLineShape{
+	{"a password", `{"log":"{\"password\":\"quietpasture42\"}"}`, []string{"quietpasture42"}},
+	{"a token", `{"log":"{\"token\":\"Rk3vQ9mLp2Xr7Wn5\",\"n\":1}"}`, []string{"Rk3vQ9mLp2Xr7Wn5"}},
+	{"an Authorization header", `{"log":"{\"headers\":{\"Authorization\":\"Bearer Zq7kPx2mV9wL4tN8\"}}"}`, []string{"Zq7kPx2mV9wL4tN8"}},
+	{"a password, then a line", `{"log":"{\"password\":\"quietpasture42\"}\nnext"}`, []string{"quietpasture42"}},
+}
+
+// checkChainMasks runs both callers' chains over each shape: no value is
+// left, valid JSON stays valid, and the result is a fixed point of the
+// chain.
+func checkChainMasks(t *testing.T, shapes []stringLineShape) {
+	t.Helper()
+	for _, c := range shapes {
+		for chain, scrub := range map[string]func(string) string{"inline": gatewayScrub, "scrub": executorScrub} {
+			out := scrub(c.in)
+			for _, v := range c.values {
+				if strings.Contains(out, v) {
+					t.Errorf("%s (%s chain): %q is left in %q", c.name, chain, v, out)
+				}
+			}
+			if json.Valid([]byte(c.in)) && !json.Valid([]byte(out)) {
+				t.Errorf("%s (%s chain): the result is not valid JSON: %q", c.name, chain, out)
+			}
+			if again := gatewayScrub(out); again != out {
+				t.Errorf("%s (%s chain): the chain changes its own result:\n once %q\nagain %q", c.name, chain, out, again)
+			}
+		}
+	}
+}
+
+func TestTheChainReadsAJSONStringALineAtATime(t *testing.T) {
+	checkChainMasks(t, stringLineShapes)
+}
+
+func TestTheChainKeepsNestedEscapedJSONTogether(t *testing.T) {
+	checkChainMasks(t, nestedStringShapes)
+}
+
+// The marker after a line ends that line's value; the next line is read on
+// its own, and the closing quote and what follows it stay.
+func TestTheChainEndsAValueAtAStringLineEscape(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{`{"c":"Authorization: Bearer Zq7kPx2mV9wL4tN8\n[redacted]]Rk3vQ9mLp2Xr7Wn5\nnext"}`, `{"c":"Authorization: Bearer [redacted]\n[redacted]\nnext"}`},
+		{`{"c":"user: bob\ntoken: Rk3vQ9mLp2Xr7Wn5\nport: 5432","n":1}`, `{"c":"user: bob\ntoken: [redacted]\nport: 5432","n":1}`},
+	} {
+		for _, scrub := range []func(string) string{gatewayScrub, executorScrub} {
+			if got := scrub(c.in); got != c.want {
+				t.Errorf("chain(%q) = %q, want %q", c.in, got, c.want)
+			}
+		}
+	}
+}
+
+// The split points: line and control escapes inside a string literal, and
+// no other escape.
+func TestStringLiteralsSplitAtLineAndControlEscapesOnly(t *testing.T) {
+	for _, c := range []struct {
+		in    string
+		split bool
+	}{
+		{`{"c":"a\nb"}`, true},
+		{`{"c":"a\r\nb"}`, true},
+		{`{"c":"a\tb"}`, true},
+		{`{"c":"a\fb"}`, true},
+		{`{"c":"a` + bs + `u000ab"}`, true},
+		{`{"c":"a` + bs + `u2028b"}`, true},
+		{`{"c":"a\"b\"c"}`, false},
+		{`{"c":"a\\nb"}`, false},
+		{`{"c":"a\/b"}`, false},
+		{`{"c":"a` + bs + `u0026b"}`, false},
+		{`re.compile(r"\btoken=(\w+)")`, false},
+		{`a\nb outside a string`, false},
+		{"\"a\nb\\nc", false},
+	} {
+		if got := hasStringLineEscape(c.in); got != c.split {
+			t.Errorf("hasStringLineEscape(%q) = %v, want %v", c.in, got, c.split)
+		}
+	}
+}
+
+// todaysScrub is Scrub on a text read whole.
+func todaysScrub(text string) string {
+	out := scrubLastStepOf(scrubInlineJoinedJWTs(text), lastStepTexts{parts: jwtJoinedParts(text)})
+	given, glued := gluedAuthorizationCredentials(text)
+	return scrubGluedAuthorizationLast(out, lastStepTexts{creds: given, gluedAuth: glued})
+}
+
+// A text with no line or control escape inside a string literal takes each
+// step's path over the whole text, unchanged.
+func TestATextWithNoStringLineEscapeIsReadWhole(t *testing.T) {
+	texts := []string{
+		"token=Rk3vQ9mLp2Xr7Wn5",
+		`{"password":"quietpasture42","user":"app"}`,
+		`{"log":"{\"password\":\"quietpasture42\"}"}`,
+		"Authorization: Bearer Zq7kPx2mV9wL4tN8\n[redacted]]Rk3vQ9mLp2Xr7Wn5\nnext",
+		`HOST=db\nPASSWORD=quietpasture`,
+		`{"c":"a\\nb password=quietpasture42"}`,
+		`{"url":"https:\/\/u:quietpasture42@example.test\/x"}`,
+		`re.compile(r"\btoken=(\w+)")`,
+		"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----",
+	}
+	texts = append(texts, fixedPointCorpus(9847, 3000)...)
+	for _, x := range texts {
+		if hasStringLineEscape(x) {
+			continue
+		}
+		if got, want := ScrubInline(x), scrubInlineCore(x); got != want {
+			t.Errorf("ScrubInline(%q) = %q, want %q", x, got, want)
+		}
+		if got, want := Scrub(x, nil), todaysScrub(x); got != want {
+			t.Errorf("Scrub(%q) = %q, want %q", x, got, want)
+		}
+		in := ScrubInline(x)
+		if hasStringLineEscape(in) {
+			continue
+		}
+		if got, want := ScrubKeySeparatorForms(in), scrubKeySeparatorFormsCore(in); got != want {
+			t.Errorf("ScrubKeySeparatorForms(%q) = %q, want %q", in, got, want)
+		}
+		if got, want := ScrubMarkerBracketRuns(in), scrubMarkerBracketRunsCore(in); got != want {
+			t.Errorf("ScrubMarkerBracketRuns(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Over the fixed-point corpus written as JSON string values, the chain's
+// result is a fixed point of the chain, the gateway's pass changes nothing
+// in what an executor publishes, and no more results are invalid JSON than
+// the chain over each text read whole gives.
+func TestTheChainSettlesOnTextsWrittenAsJSONStrings(t *testing.T) {
+	split, broken, brokenWhole := 0, 0, 0
+	for i, x := range fixedPointCorpus(9847, 3000) {
+		b, _ := json.Marshal(map[string]string{"c": x})
+		in := string(b)
+		if hasStringLineEscape(in) {
+			split++
+		}
+		e := executorScrub(in)
+		if g := gatewayScrub(e); g != e {
+			t.Errorf("text %d: the gateway's pass changed the executor's output:\n executor %q\n  gateway %q", i, e, g)
+		}
+		once := gatewayScrub(in)
+		if twice := gatewayScrub(once); twice != once {
+			t.Errorf("text %d: the chain is not a fixed point:\n  once %q\n twice %q", i, once, twice)
+		}
+		if !json.Valid([]byte(once)) {
+			broken++
+		}
+		if !json.Valid([]byte(gatewayScrubWhole(in))) {
+			brokenWhole++
+		}
+	}
+	if broken > brokenWhole {
+		t.Errorf("%d results are not valid JSON, more than the %d of the chain over each text read whole", broken, brokenWhole)
+	}
+	if split < 1000 {
+		t.Fatalf("%d texts hold a string line escape, want at least 1000", split)
+	}
+}
+
+// gatewayScrubWhole is the gateway's chain over a text read whole.
+func gatewayScrubWhole(s string) string {
+	return scrubMarkerBracketRunsCore(scrubKeySeparatorFormsCore(scrubInlineCore(s)))
+}

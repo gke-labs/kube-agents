@@ -893,10 +893,20 @@ func scrubMarkerTails(s string) string {
 // a text, changes it and scrubs it again calls the step after its last
 // scrub only. Each round reads each byte a bounded number of times, and a
 // text that changes nothing costs one extra ScrubInline pass.
+//
+// A text with a line or control escape inside a JSON string is settled a
+// piece between such escapes at a time, each round reading the piece alone
+// (scrubStringLines).
 func ScrubMarkerBracketRuns(out string) string {
+	return scrubStringLines(out, scrubMarkerBracketRunsCore, nil)
+}
+
+// scrubMarkerBracketRunsCore is ScrubMarkerBracketRuns on a text read
+// whole: its rounds run the other steps' cores on that text.
+func scrubMarkerBracketRunsCore(out string) string {
 	out = scrubMarkerBracketRunsOnce(out)
 	for range markerBracketRounds {
-		next := scrubMarkerBracketRunsOnce(ScrubKeySeparatorForms(ScrubInline(out)))
+		next := scrubMarkerBracketRunsOnce(scrubKeySeparatorFormsCore(scrubInlineCore(out)))
 		if next == out {
 			break
 		}
@@ -1584,11 +1594,39 @@ func emitWholeTokenLine(sink secretSink, run string) {
 // error messages and model reasoning never reach the bus, because they are
 // not published at all (the executor note in the hermes-bridge's
 // activity.go); a scrubber is a net, not a contract.
+//
+// A text with a line or control escape inside a JSON string is scrubbed a
+// piece between such escapes at a time (scrubStringLines), the last step
+// reading what the whole text and each piece give it.
 func ScrubInline(s string) string {
 	if s == "" || s == Redacted {
 		return s
 	}
+	if !hasStringLineEscape(s) {
+		return scrubInlineCore(s)
+	}
+	t := lastStepTextsOfPieces(s, lastStepParts)
+	core := func(p string) string { return scrubInlineCoreWith(p, t) }
+	return scrubStringLines(s, core, func(s string) string { return wholeChain(core(s)) })
+}
+
+// scrubInlineCore is ScrubInline on a text read whole.
+func scrubInlineCore(s string) string {
+	if s == "" || s == Redacted {
+		return s
+	}
 	return scrubGluedAuthorizationLast(scrubInlineJoinedJWTs(s), lastStepParts(s))
+}
+
+// scrubInlineCoreWith is scrubInlineCore on a piece of a text, its last step
+// also redacting what the whole text gave it (t).
+func scrubInlineCoreWith(p string, t lastStepTexts) string {
+	if p == "" || p == Redacted {
+		return p
+	}
+	own := lastStepParts(p)
+	out := scrubLastStepOf(scrubInlineTo(p, nil), lastStepTexts{parts: append(own.parts, t.parts...)})
+	return scrubGluedAuthorizationLast(out, lastStepTexts{creds: append(own.creds, t.creds...), gluedAuth: own.gluedAuth || t.gluedAuth})
 }
 
 // scrubInlineJoinedJWTs is ScrubInline as it stands without the glued

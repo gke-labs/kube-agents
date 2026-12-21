@@ -1,0 +1,298 @@
+package answerscrub
+
+import "strings"
+
+// A record is a JSON line, so a line break inside one of its string fields
+// is the two bytes of a backslash escape, and the rules that read a value
+// to the end of its line would read on across it. Each public step of the
+// chain (ScrubInline, Scrub, ScrubKeySeparatorForms, ScrubMarkerBracketRuns)
+// therefore splits its text at each line or control escape that stands
+// inside a JSON string literal (lineEscapeLen), runs its own
+// core on each piece, and joins the pieces again with the escapes as they
+// were. An escaped quote or backslash is no split point: nested JSON
+// written inside a string keeps its escaped keys next to their escaped
+// values. A text with no such escape takes the core on the whole text.
+
+// jsonStringLit is one string literal stringLiterals found: the index of
+// its opening quote, the index of its closing quote (or where it was cut
+// off: a raw line break or the end of the text), and the line and control
+// escapes inside it, each as [start, end).
+type jsonStringLit struct {
+	open, close int
+	escapes     [][2]int
+}
+
+// stringLiterals scans s from left to right for string literals: outside
+// one an unescaped quote opens one; inside one a backslash and the byte
+// after it (six bytes for a \uXXXX escape) are an escape, and an unescaped
+// quote closes it. A raw line break also ends one, as a JSON string holds
+// none. It returns the literals in order, and whether any holds a line or
+// control escape. Text that is not JSON can read as holding literals; the
+// split at their escapes only keeps a rule from reading across them.
+func stringLiterals(s string) (lits []jsonStringLit, split bool) {
+	if strings.IndexByte(s, '\\') < 0 {
+		return nil, false
+	}
+	in := false
+	var cur jsonStringLit
+	for i := 0; i < len(s); {
+		c := s[i]
+		if !in {
+			if c == '"' {
+				in, cur = true, jsonStringLit{open: i}
+			}
+			i++
+			continue
+		}
+		switch c {
+		case '"', '\n':
+			cur.close = i
+			lits = append(lits, cur)
+			in = false
+			i++
+		case '\\':
+			if n := lineEscapeLen(s, i); n > 0 {
+				cur.escapes = append(cur.escapes, [2]int{i, i + n})
+				split = true
+				i += n
+			} else {
+				i = min(i+2, len(s))
+			}
+		default:
+			i++
+		}
+	}
+	if in {
+		cur.close = len(s)
+		lits = append(lits, cur)
+	}
+	return lits, split
+}
+
+// lineEscapeLen is the length of the line or control escape at s[i], a
+// backslash: two bytes for \n \r \t \f, six for a \u escape of a control
+// character (U+0000 to U+001F) or of a line or paragraph separator (U+2028,
+// U+2029), and 0 for any other escape. An escaped quote or backslash, an
+// escaped slash and a \u escape of a printable character stand inside a
+// value as part of it (JSON encoders write "&" as \u0026), and \b is also
+// how code writes a regular expression's word boundary.
+func lineEscapeLen(s string, i int) int {
+	if i+1 >= len(s) {
+		return 0
+	}
+	switch s[i+1] {
+	case 'r':
+		if strings.HasPrefix(s[i+2:], `\n`) {
+			return 4 // one line break
+		}
+		return 2
+	case 'n', 't', 'f':
+		return 2
+	case 'u':
+		if i+6 <= len(s) {
+			if h := strings.ToLower(s[i+2 : i+6]); h[:2] == "00" && (h[2] == '0' || h[2] == '1') && isHexByte(h[3]) || h == "2028" || h == "2029" {
+				return 6
+			}
+		}
+	}
+	return 0
+}
+
+func isHexByte(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f'
+}
+
+// stringLinePieces cuts s at the escapes of lits: the pieces between them,
+// and the escapes, so that pieces[0] + escapes[0] + pieces[1] + ... is s.
+func stringLinePieces(s string, lits []jsonStringLit) (pieces, escapes []string) {
+	last := 0
+	for _, l := range lits {
+		for _, e := range l.escapes {
+			pieces = append(pieces, s[last:e[0]])
+			escapes = append(escapes, s[e[0]:e[1]])
+			last = e[1]
+		}
+	}
+	return append(pieces, s[last:]), escapes
+}
+
+// scrubStringLines runs core on each piece of s between the line and
+// control escapes of its string literals, and joins the results with the
+// escapes as they were; then masks each word of that result that core over
+// the whole of s does not show (floorWords), so a split never shows a value
+// the whole text's scrub hides. A text with no such escape is core(s).
+//
+// whole, when not nil, gives the floor's result over the whole text in
+// place of core: the first step of the chain floors its pieces with the
+// whole chain over the text (wholeChain), as a value one step hides can be
+// one a later step would have hidden.
+//
+// It runs again over its own result, as that result can read other than s
+// did (a value whose end a mask moved), until nothing changes, at most
+// stringLineRounds times: a second scrub then changes nothing.
+func scrubStringLines(s string, core, whole func(string) string) string {
+	if !hasStringLineEscape(s) {
+		return core(s)
+	}
+	out := scrubStringLinesOnce(s, core, whole)
+	for range stringLineRounds {
+		if out == s {
+			break
+		}
+		s, out = out, scrubStringLinesOnce(out, core, whole)
+	}
+	return out
+}
+
+// stringLineRounds bounds scrubStringLines' rounds.
+const stringLineRounds = 4
+
+// scrubStringLinesOnce is one round of scrubStringLines.
+func scrubStringLinesOnce(s string, core, whole func(string) string) string {
+	lits, split := stringLiterals(s)
+	if !split {
+		return core(s)
+	}
+	if whole == nil {
+		whole = core
+	}
+	return floorWords(scrubStringLinePieces(s, lits, core), whole(s))
+}
+
+// scrubStringLinePieces runs core on each piece of s between the escapes of
+// lits, and joins the pieces again with the escapes as they were.
+func scrubStringLinePieces(s string, lits []jsonStringLit, core func(string) string) string {
+	pieces, escapes := stringLinePieces(s, lits)
+	var b strings.Builder
+	for i, p := range pieces {
+		b.WriteString(coreFramed(core, p, i > 0, i < len(escapes)))
+		if i < len(escapes) {
+			b.WriteString(escapes[i])
+		}
+	}
+	return b.String()
+}
+
+// hasStringLineEscape says whether s holds a line or control escape inside
+// a string literal (stringLiterals).
+func hasStringLineEscape(s string) bool {
+	_, split := stringLiterals(s)
+	return split
+}
+
+// lastStepTextsOfPieces is the union of what s, each of its pieces between
+// string line escapes, and s with those escapes read as line breaks yield
+// for a scrub's last step, read by read:
+// a split never leaves the last step with less to redact than the whole
+// text gives it.
+func lastStepTextsOfPieces(s string, read func(string) lastStepTexts) lastStepTexts {
+	t := read(s)
+	lits, split := stringLiterals(s)
+	if !split {
+		return t
+	}
+	pieces, _ := stringLinePieces(s, lits)
+	for _, p := range append(pieces, strings.Join(pieces, "\n")) {
+		pt := read(p)
+		t.parts = append(t.parts, pt.parts...)
+		t.creds = append(t.creds, pt.creds...)
+		t.gluedAuth = t.gluedAuth || pt.gluedAuth
+	}
+	return t
+}
+
+// coreFramed runs core on p, a piece that starts (lead) or ends (trail)
+// inside a string literal, with a quote at each such edge, so core reads the
+// piece's text there as a literal of its own line, closed where the line
+// ends; a quote core leaves at an edge it was added to is taken off again.
+func coreFramed(core func(string) string, p string, lead, trail bool) string {
+	if lead {
+		p = `"` + p
+	}
+	if trail {
+		p += `"`
+	}
+	out := core(p)
+	if lead && strings.HasPrefix(out, `"`) {
+		out = out[1:]
+	}
+	if trail && strings.HasSuffix(out, `"`) {
+		out = out[:len(out)-1]
+	}
+	return out
+}
+
+// floorWords masks each word of out that whole does not show: whole is the
+// same step's result over the text read whole, so out masks no less than
+// it. A word is a run of bytes up to a blank, a quote, a bracket or brace,
+// one of ,;: or a backslash escape (taken whole, so a mask never splits
+// one); a word whole holds anywhere, and a marker's own word in any letter
+// case, is left as it is. A word glued onto a marker's "]" is masked with
+// that marker.
+func floorWords(out, whole string) string {
+	if out == whole {
+		return out
+	}
+	shown := map[string]bool{}
+	eachFloorWord(whole, func(lo, hi int) { shown[whole[lo:hi]] = true })
+	var spans [][2]int
+	eachFloorWord(out, func(lo, hi int) {
+		if w := out[lo:hi]; !shown[w] && !strings.EqualFold(w, markerWord) {
+			// A word glued onto a marker's "]" goes into that marker.
+			k := lo
+			for k > 0 && out[k-1] == ']' {
+				k--
+			}
+			// The first "]" of the run closes the marker itself.
+			if m := k + 1 - len(Redacted); k+1 < lo && m >= 0 && markerPrefix(out[m:]) {
+				lo = m
+			}
+			spans = append(spans, [2]int{lo, hi})
+		}
+	})
+	return redactSpans(out, spans)
+}
+
+// markerWord is the word of the marker, which floorWords never masks.
+var markerWord = strings.Trim(Redacted, "[]")
+
+// floorWordStops are the bytes that end a word floorWords reads, a
+// backslash aside.
+const floorWordStops = " \t\r\n\f\v\"'`,;:{}[]()<>|"
+
+// eachFloorWord calls fn with the start and end of each word of s that
+// floorWords reads.
+func eachFloorWord(s string, fn func(lo, hi int)) {
+	lo := -1
+	for i := 0; i < len(s); {
+		c := s[i]
+		stop, n := strings.IndexByte(floorWordStops, c) >= 0, 1
+		if c == '\\' {
+			stop, n = true, 2
+			if i+1 < len(s) && s[i+1] == 'u' && i+6 <= len(s) {
+				n = 6
+			}
+		}
+		if stop {
+			if lo >= 0 {
+				fn(lo, i)
+				lo = -1
+			}
+			i = min(i+n, len(s))
+			continue
+		}
+		if lo < 0 {
+			lo = i
+		}
+		i++
+	}
+	if lo >= 0 {
+		fn(lo, len(s))
+	}
+}
+
+// wholeChain is the chain after a first step over a text read whole: the
+// separator step and the bracket step, each on the whole text.
+func wholeChain(first string) string {
+	return scrubMarkerBracketRunsCore(scrubKeySeparatorFormsCore(first))
+}
