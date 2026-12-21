@@ -758,6 +758,23 @@ class RecordsTest(unittest.TestCase):
         self.assertIn("plus an unknown number of more projects", added[0]["limitations"])
         self.assertNotIn("more projects", document["scope"]["skipped"][0]["reason"])
 
+    def test_the_folded_count_rides_on_a_scope_entry_when_every_listed_project_already_has_one(self):
+        path, _ = self.manifest_file()
+        manifest = json.loads(path.read_text())
+        manifest["clusters"].append({
+            "name": "project/acme-dev", "outcome": "collected", "candidates": [],
+            "commands": [{"check": c, "command": f"kubectl get {c} -A -o json", "rc": 0} for c in audit_report.audit_checks(AUDIT)],
+        })
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        out = self.dir / "findings.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--manifest-file", str(path), "--out", str(out),
+                                   "--listing-unavailable", "acme-dev", "--listing-unavailable-more", "7"])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(out.read_text())
+        entries = [c for c in document["scope"]["clusters"] if c["name"] == "project/acme-dev"]
+        self.assertEqual(len(entries), 1)
+        self.assertIn("plus 7 more projects not listed by name", entries[0]["limitations"])
+
     def test_listing_unavailable_for_a_project_the_manifest_gate_failed_adds_no_second_entry(self):
         path, _ = self.manifest_file()
         manifest = json.loads(path.read_text())
