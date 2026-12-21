@@ -132,6 +132,16 @@ const (
 	// on, and the worker needs both (the tool's switch not "off") before it
 	// offers the tool.
 	EnvProfileDelegates = "A2A_PROFILE_DELEGATES"
+	// EnvProfileScriptsOnly is "true" on a profile worker whose AgentProfile
+	// sets spec.scriptsOnly, and empty on every other profile worker: the
+	// operator renders it on every worker pod, after every entry built from
+	// the profile's own fields, so neither an image's ENV nor the profile
+	// sets it.
+	// Only the literal "true" is on. With EnvProfileDelegates, it is the
+	// worker's own gate on a script run's delegate socket
+	// (ScriptDelegateRequest): a profile whose pods may run model turns never
+	// opens one.
+	EnvProfileScriptsOnly = "A2A_PROFILE_SCRIPTS_ONLY"
 	// EnvSessionReuse is "true" on a session pod that serves every turn of
 	// its conversation rather than one task: after the task named by
 	// TASK_ID it takes each new task from its own `…in` subjects. The
@@ -226,3 +236,10 @@ const (
 // the next on a warm pod. The operator renders it from the pod's writable
 // mounts; the worker empties only what it names.
 const EnvProfileResetPaths = "A2A_PROFILE_RESET_PATHS"
+
+// EnvProfileMCPServersOff lists, comma-separated, the broker MCP servers
+// that are off for this profile. The operator renders it; the profile worker
+// takes the tools entries of a persona server with such a broker out of the
+// persona before it renders it, so the turn's envelope has no entry for the
+// server and no bridge starts for it.
+const EnvProfileMCPServersOff = "A2A_PROFILE_MCP_SERVERS_OFF"

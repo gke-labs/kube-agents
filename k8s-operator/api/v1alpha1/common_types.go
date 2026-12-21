@@ -32,13 +32,24 @@ import (
 const (
 	// A2ABusTokenAudience is the audience every A2A bus token is bound to. The
 	// operator projects a ServiceAccount token for it into the platform-agent
-	// container, and the auth callout accepts no other
-	// audience. It lives here rather than in the controller because the
+	// container, and it is the auth callout's primary audience: the one an
+	// identity map entry naming no audience matches. It lives here rather than in the controller because the
 	// validating webhook needs the same value: a user-authored volume that
 	// projects a token for this audience under any name is the bus credential
 	// by another route, and BusCredentialRoutes below is what both halves of
 	// that reservation key on.
 	A2ABusTokenAudience = "a2a-bus"
+
+	// A2AAgentAPIAuthBusTokenAudience is the bus audience reserved for the
+	// gateway's agent-api-auth container. The callout keys its identity map
+	// on (ServiceAccount, audience), so a token for this audience resolves to
+	// an entry of its own rather than to the gateway pod's
+	// A2ABusTokenAudience entry, which any container given a bus-audience
+	// token would resolve to; mounted into agent-api-auth alone, it makes
+	// that container a principal apart from its neighbours. Reserved like A2ABusTokenAudience
+	// (BusCredentialRoutes below) so no CR volume projects it into another
+	// container. Nothing projects or maps it yet.
+	A2AAgentAPIAuthBusTokenAudience = "a2a-bus-agent-api-auth" // #nosec G101 -- Token audience name, not a credential
 
 	// WatcherTokenAudience is the audience the gateway's watchers present to
 	// the credential proxy for the watcher role.
@@ -180,7 +191,8 @@ func A2ANATSCASecretName(agentName string) string {
 
 // A2ACredentialSecretNames is every Secret the operator renders with a bus
 // credential in it, for a PlatformAgent of that name. The endings of these
-// names are the bus half of IsOperatorCredentialSecretName, the rule that
+// names are the bus forms of OperatorSecretNameForms, which
+// IsOperatorCredentialSecretName reads, the rule that
 // BusCredentialRoutes refuses a user volume by; a Secret added to the bus
 // render that carries a credential belongs here, or the rule does not cover
 // it.
@@ -208,15 +220,11 @@ func A2ACredentialSecretNames(agentName string) []string {
 
 // IsA2ACredentialSecretName reports whether name has the form of a Secret the
 // operator renders with a bus credential in it, for a PlatformAgent of any
-// name: a name and one of the endings of A2ACredentialSecretNames. It is the
-// bus half of IsOperatorCredentialSecretName.
+// name: a name and one of the endings of A2ACredentialSecretNames. It reads
+// the bus forms of OperatorSecretNameForms, as IsOperatorCredentialSecretName
+// does.
 func IsA2ACredentialSecretName(name string) bool {
-	for _, ending := range A2ACredentialSecretNames("") {
-		if len(name) > len(ending) && strings.HasSuffix(name, ending) {
-			return true
-		}
-	}
-	return false
+	return operatorSecretNameHasFamily(name, operatorSecretNameBus)
 }
 
 // inferenceKeySecretInfix sits between the agent's name and the class in an
@@ -231,15 +239,16 @@ const InferenceCallerKeysSecretName = "litellm-caller-keys" // #nosec G101 -- Se
 // operator writes the inference gateway's caller keys into, for a
 // PlatformAgent of any name: <name>-inference-key-<class>, each class's key (a
 // probe key among them), or the caller-key map. A caller is given its own
-// class's key by the operator's render alone. It is the inference half of
-// IsOperatorCredentialSecretName.
+// class's key by the operator's render alone. It reads the inference forms
+// of OperatorSecretNameForms, as IsOperatorCredentialSecretName does.
 func IsInferenceKeySecretName(name string) bool {
-	if name == InferenceCallerKeysSecretName {
-		return true
-	}
-	agent, class, found := strings.Cut(name, inferenceKeySecretInfix)
-	return found && agent != "" && class != ""
+	return operatorSecretNameHasFamily(name, operatorSecretNameInference)
 }
+
+// CredentialProxyCloudAPIRelayCABundleEnv names the combined CA bundle file
+// rendered to the credential broker and its exec tier only when
+// spec.proxy.trustCABundleForCloudAPIRelay is true.
+const CredentialProxyCloudAPIRelayCABundleEnv = "CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE" // #nosec G101 -- Environment variable name, not hardcoded credentials
 
 // SensitiveEnvVars defines environment variables that are sensitive and cannot be
 // overridden by user Deployment specs or injected into the credential proxy.
@@ -331,6 +340,13 @@ var SensitiveEnvVars = map[string]struct{}{
 	GoogleCloudUniverseDomainEnv: {},
 	CloudSDKUniverseDomainEnv:    {},
 	KubeProxyUniverseDomainEnv:   {},
+	// CredentialProxyCloudAPIRelayCABundleEnv opts the credential broker's
+	// Google API relays into verifying upstream Google API certificates against
+	// the outbound proxy's CA bundle instead of the public roots only. Only
+	// spec.proxy.trustCABundleForCloudAPIRelay may set it; a spec.deployment.env
+	// entry would widen the relay's TLS trust and expose its Google access
+	// token to a re-signing proxy without an explicit spec.proxy opt-in.
+	CredentialProxyCloudAPIRelayCABundleEnv: {},
 }
 
 // IsSensitiveEnvVar reports whether name is reserved in SensitiveEnvVars or
@@ -476,6 +492,11 @@ const (
 	// whose audience is WatcherTokenAudience: a valid watcher-role token for the
 	// credential proxy, under whatever volume name the CR chose.
 	BusCredentialRouteWatcherAudience BusCredentialRouteKind = "watcher-audience"
+	// BusCredentialRouteAgentAPIAuthAudience is a projected
+	// serviceAccountToken source whose audience is
+	// A2AAgentAPIAuthBusTokenAudience: a bus token for the principal the
+	// callout maps to the agent-api-auth container alone.
+	BusCredentialRouteAgentAPIAuthAudience BusCredentialRouteKind = "agent-api-auth-audience" // #nosec G101 -- route kind name, not a credential
 	// BusCredentialRouteSecret is a volume that mounts a Secret with the name of
 	// one that the operator writes for its own workloads
 	// (IsOperatorCredentialSecretName: the bus credentials and the inference
@@ -507,7 +528,8 @@ const BusCredentialRouteVolumeSource = -1
 // while the render strips it (see a2aStripBusCredentialSources in the
 // controller).
 //
-// Two routes. A projected serviceAccountToken for A2ABusTokenAudience is the
+// Two routes. A projected serviceAccountToken for A2ABusTokenAudience (or
+// A2AAgentAPIAuthBusTokenAudience, the agent-api-auth container's own) is the
 // token the platform-agent container presents, minted for the pod's
 // ServiceAccount, so the name on the volume changes nothing about what the
 // callout sees. The Secrets in A2ACredentialSecretNames need no token minting
@@ -561,6 +583,8 @@ func BusCredentialRoutes(v corev1.Volume) []BusCredentialRoute {
 					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteAudience, Source: i})
 				case WatcherTokenAudience:
 					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteWatcherAudience, Source: i})
+				case A2AAgentAPIAuthBusTokenAudience:
+					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteAgentAPIAuthAudience, Source: i})
 				}
 			}
 			if src.Secret != nil && IsOperatorCredentialSecretName(src.Secret.Name) {
@@ -1809,8 +1833,8 @@ type DeploymentSpec struct {
 
 	// SidecarVolumes specifies custom volumes to mount for the sidecar containers.
 	// An entry is refused at admission if it takes a reserved volume name, or if
-	// its source is a ServiceAccount token projection for the "a2a-bus"
-	// audience, or a reference to a Secret with the name of one that the
+	// its source is a ServiceAccount token projection for the "a2a-bus" or
+	// "a2a-bus-agent-api-auth" audience, or a reference to a Secret with the name of one that the
 	// operator writes for its own workloads (the A2A bus credentials, the
 	// inference gateway's caller keys), as either a secret volume or a
 	// projected secret source. The
@@ -1833,8 +1857,8 @@ type DeploymentSpec struct {
 
 	// ExtraVolumes specifies custom volumes to mount for the main container.
 	// The same reserved names and reserved sources as SidecarVolumes are refused
-	// at admission -- a ServiceAccount token projection for the "a2a-bus"
-	// audience, or a reference to a Secret with the name of one that the
+	// at admission -- a ServiceAccount token projection for the "a2a-bus" or
+	// "a2a-bus-agent-api-auth" audience, or a reference to a Secret with the name of one that the
 	// operator writes for its own workloads (the A2A bus credentials, the
 	// inference gateway's caller keys) -- and dropped from the render on an
 	// install running the A2A surface.
@@ -3115,6 +3139,7 @@ type AgentSpec struct {
 // neither the broker nor the gateway.
 // +kubebuilder:validation:XValidation:rule="has(self.httpProxy) || has(self.httpsProxy)",message="spec.proxy names no proxy: set httpsProxy, httpProxy or both"
 // +kubebuilder:validation:XValidation:rule="!has(self.caBundleRef) || has(self.httpsProxy)",message="spec.proxy.caBundleRef needs spec.proxy.httpsProxy: the bundle is for a proxy that re-signs HTTPS"
+// +kubebuilder:validation:XValidation:rule="!has(self.trustCABundleForCloudAPIRelay) || !self.trustCABundleForCloudAPIRelay || has(self.caBundleRef)",message="spec.proxy.trustCABundleForCloudAPIRelay needs spec.proxy.caBundleRef: there is no proxy CA bundle to trust"
 type ProxySpec struct {
 	// HTTPProxy is the proxy for plain HTTP requests, as HTTP_PROXY takes it:
 	// a URL with a host and no path, such as http://proxy.corp.example:3128.
@@ -3157,11 +3182,40 @@ type ProxySpec struct {
 	// CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
 	// The credential broker, the A2A gateway, the Teams inbound receiver and
 	// kube-proxy trust them beside the public CAs for every request they make
-	// out of the cluster, and the chart does the same for LiteLLM and the
-	// GitHub token minter. The agent container gets nothing. It needs
-	// httpsProxy.
+	// out of the cluster except the credential broker's Google API relays
+	// (Cloud API, remote MCP, watcher GCP, Pub/Sub platform, and fleet cluster
+	// endpoint discovery) and its fleet Kubernetes relay to a cluster reached
+	// by its DNS endpoint, which verify against the public roots only unless
+	// trustCABundleForCloudAPIRelay is true. The chart does the same for
+	// LiteLLM and the GitHub token minter. The agent container gets nothing.
+	// It needs httpsProxy.
 	// +optional
 	CABundleRef *ProxyCABundleRef `json:"caBundleRef,omitempty"`
+
+	// TrustCABundleForCloudAPIRelay lets the credential broker's Google API
+	// relays (Cloud API /v1/gcp/, remote MCP /v1/mcp/, watcher GCP
+	// /v1/watcher/gcp/, Pub/Sub platform /v1/pubsub/gcp/, and /v1/k8s/ endpoint
+	// discovery) verify upstream Google API certificates against CABundleRef
+	// beside the public CAs. Off by default: those relays verify against the
+	// public roots only, so a re-signing proxy must exempt *.googleapis.com
+	// (or the install's custom universe domain) from TLS inspection unless this
+	// field is true. Turning this on means the proxy terminates TLS for those
+	// relays and the relay's Google access token passes through the proxy.
+	// The fleet Kubernetes relay (/v1/k8s/) to a cluster reached by its DNS
+	// endpoint carries the same token and has no cluster CA to pin, so it
+	// follows this field too: public roots only when false, and exempt
+	// *.gke.goog at the proxy. A cluster reached by IP address keeps its own
+	// CA whatever this field says.
+	// This field governs the relays' own connections only. The broker's token
+	// refresh uses the Google auth library, which trusts CABundleRef and
+	// follows the proxy variables: with spec.security.workloadIdentityFederation
+	// set, the refresh goes through the proxy whatever this field says. With
+	// Workload Identity alone, the token comes from the metadata server, which
+	// never goes to the proxy. gcloud and kubectl that the broker runs for the
+	// agent trust CABundleRef by design.
+	// Needs caBundleRef.
+	// +optional
+	TrustCABundleForCloudAPIRelay bool `json:"trustCABundleForCloudAPIRelay,omitempty"`
 }
 
 // ProxyCABundleRef names the Secret key that holds the CA certificates of a
@@ -3507,6 +3561,13 @@ type AgentStatus struct {
 	// the field, in which case the operator creates none.
 	// +optional
 	InferenceKeys *InferenceKeysStatus `json:"inferenceKeys,omitempty"`
+	// UnattendedWrites is the operator's record of
+	// spec.schedules.unattendedWrites: the version of the admission policy
+	// kube-agents-unattended-writes and of its binding that the operator
+	// read, and a mark for each entry of the list. The operator uses an entry
+	// only when its mark is checked. Only the operator writes this field.
+	// +optional
+	UnattendedWrites *UnattendedWritesStatus `json:"unattendedWrites,omitempty"`
 }
 
 // InferenceKeysStatus records the inference gateway caller-key Secrets, the
@@ -3638,11 +3699,10 @@ type BusMigrationStatus struct {
 	// +optional
 	Message string `json:"message,omitempty"`
 
-	// SettleTime is how long the one to three restore waited, from raising
-	// the last restored stream to three replicas, for every stream's replicas
-	// to be current and every restored durable consumer to answer from its
-	// leader, as a Go duration ("1.2s"). Set when a restore that succeeded
-	// reports it.
+	// SettleTime is the total post-raise wait across the one to three restore
+	// for each stream's replicas to be current at or above its snapshot's last
+	// sequence and its restored durable consumers to answer from their leaders,
+	// as a Go duration ("1.2s"). Set when a restore that succeeded reports it.
 	// +optional
 	SettleTime string `json:"settleTime,omitempty"`
 
@@ -3832,11 +3892,16 @@ type AgentUsageStatus struct {
 
 	// ChatMessagesInboundTotal is the cumulative count of chat messages that
 	// reached the gateway, from every platform it serves: Google Chat, Slack,
-	// Teams and its own API port alike. Counted at the gateway's dispatch
-	// hook, which Hermes runs after dropping its own internal events and
-	// before it checks the sender against the allowlist, so an unlisted
-	// user's message counts and nothing the gateway never hands to the hook
-	// does. Read every five minutes from the chat_metrics plugin's
+	// Teams and its own API port alike. A platform's message is counted at
+	// the gateway's dispatch hook, which Hermes runs after dropping its own
+	// internal events and before it checks the sender against the
+	// allowlist, so an unlisted user's message counts. A turn posted to the
+	// agent API's /v1/chat/completions, /v1/responses or /v1/runs counts
+	// once the server answers it below status 400, unless it carries a
+	// non-empty relay, wake or eval-run marker header, which turns a
+	// kube-agents component starts on its own, or relays after the A2A
+	// gateway counted them, carry. Other agent API routes do not count.
+	// Read every five minutes from the chat_metrics plugin's
 	// kubeagents_chat_messages_inbound_total on the platform-agent container
 	// of the gateway pod that runs Hermes (above one replica, the leader
 	// alone), summed across the pods that have led, and from the A2A
@@ -4523,9 +4588,30 @@ type HermesCronStatus struct {
 	// +optional
 	OffSinceGeneration int64 `json:"offSinceGeneration,omitempty"`
 
-	// Yielded is how many Hermes cron jobs yield to a built-in AgentSchedule.
+	// Yielded is how many Hermes cron jobs yield: to a built-in AgentSchedule,
+	// or a person's migrated job to the AgentSchedule the import made for it.
 	// +optional
 	Yielded int32 `json:"yielded,omitempty"`
+
+	// Remaining is how many Hermes cron jobs still run on Hermes cron for this
+	// agent: the larger of the agent's own count (its running and paused jobs,
+	// a person's included) and the operator's (roster jobs not yielded, and
+	// migrated jobs that keep running on Hermes cron). While
+	// the agent's count isn't read (the switch isn't in effect, or no Ready
+	// pod answers) it is the operator's count, a lower bound; unset when that is
+	// zero too, which the release that removes Hermes cron reads as not safe to
+	// remove.
+	// +optional
+	Remaining *int32 `json:"remaining,omitempty"`
+
+	// SuspendedMigrated is how many migrated AgentSchedules, among those the
+	// provenance policy lets the operator trust, wait for adoption because
+	// their Hermes time zone isn't UTC: they don't fire, so their jobs keep
+	// running on Hermes cron.
+	// Written while spec.schedules.hermesCron is Disabled; the HermesCron
+	// condition names them.
+	// +optional
+	SuspendedMigrated int32 `json:"suspendedMigrated,omitempty"`
 }
 
 // TierIdentityStatus is the per-tier identity switch's observed state.

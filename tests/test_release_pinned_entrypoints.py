@@ -23,8 +23,8 @@ import unittest
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
-# The three unpinned front doors served at the GitHub Pages root.
-_PAGES_SCRIPT_URL = re.compile(r"gke-labs\.github\.io/kube-agents/(?:install|upgrade|uninstall)\.sh")
+# The three unpinned front doors served at the GitHub Pages root (both custom domain and legacy subpath).
+_PAGES_SCRIPT_URL = re.compile(r"(?:kubeagents\.dev|gke-labs\.github\.io/kube-agents)/(?:install|upgrade|uninstall)\.sh")
 # Moving branch URLs carry no baked version on main (`BAKED_RELEASE_VERSION=""`).
 _MOVING_RAW_URL = re.compile(
     r"(?:raw\.githubusercontent\.com/gke-labs/kube-agents/(?:refs/heads/)?(?:main|HEAD)/|"
@@ -119,6 +119,8 @@ class ReleasePinnedEntryPointsTest(unittest.TestCase):
         rejects the published site, which several agent prompts link to.
         """
         for legitimate in (
+            "https://kubeagents.dev/feedback",
+            "https://kubeagents.dev/install/upgrade/",
             "https://gke-labs.github.io/kube-agents/feedback",
             "https://gke-labs.github.io/kube-agents/install/upgrade/",
         ):

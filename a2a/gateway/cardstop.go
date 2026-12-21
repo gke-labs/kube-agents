@@ -254,7 +254,7 @@ func (g *Gateway) stopCardsAs(ctx context.Context, rec *SessionRecord, authority
 	case quiet, voice.SlackStop:
 	case cardStopPlaceholderOn(backend):
 		if statusMsgID, err = g.adapter.Post(rec.Key, cardStopPlaceholder); err != nil {
-			g.log.Error("card stop placeholder post failed", "conversation", rec.Key, "err", err)
+			g.log.Error("card stop placeholder post failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 			statusMsgID = ""
 		}
 	default:
@@ -271,13 +271,13 @@ func (g *Gateway) stopCardsAs(ctx context.Context, rec *SessionRecord, authority
 		g.log.Error("task index write failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	}
 	if err := g.reg.Put(ctx, rec); err != nil {
-		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
+		g.log.Error("session record write failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	}
 	if err := g.client.Publish(ctx, lib.TaskInSubject(addressee, taskID), env); err != nil {
 		notStarted("publish failed", err)
 		rec.CardStop = nil
 		g.retireTaskRoute(ctx, taskID, correlationID)
-		g.answerCardStop(rec.Key, statusMsgID, unconfirmed)
+		g.answerCardStop(rec.Key, statusMsgID, unconfirmed, taskID, correlationID)
 		return
 	}
 	// Only a stop's own turn tells a door its cancel went out. A quiet
@@ -300,14 +300,15 @@ func (g *Gateway) logCardStopEnded(conversation, taskID, correlationID string, s
 }
 
 // answerCardStop puts the control's answer where its placeholder is, or posts
-// it when there is none or the edit fails.
-func (g *Gateway) answerCardStop(conversation, statusMsgID, text string) {
+// it when there is none or the edit fails. taskID and correlationID are the
+// control task's, for the log line.
+func (g *Gateway) answerCardStop(conversation, statusMsgID, text, taskID, correlationID string) {
 	if statusMsgID != "" {
 		err := g.adapter.Edit(conversation, statusMsgID, text)
 		if err == nil {
 			return
 		}
-		g.log.Warn("card stop answer edit failed; posting it", "conversation", conversation, "err", err)
+		g.log.Warn("card stop answer edit failed; posting it", "conversation", conversation, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	}
 	g.post(conversation, text)
 }
@@ -388,7 +389,7 @@ func (g *Gateway) finishCardStop(ctx context.Context, rec *SessionRecord, rs *re
 		}
 	}
 	if post {
-		g.answerCardStop(rec.Key, run.StatusMsgID, answer)
+		g.answerCardStop(rec.Key, run.StatusMsgID, answer, taskID, run.CorrelationID)
 	}
 	g.logCardStopEnded(rec.Key, taskID, run.CorrelationID, s.Status.State, reason, outcome, "stopped", stopped, "source", source, "followUp", run.Quiet)
 	g.endCardStop(ctx, rec)
@@ -432,17 +433,19 @@ func (g *Gateway) endCardStop(ctx context.Context, rec *SessionRecord) {
 // voice is the Slack Stop's when the button asked for the follow-up: it then
 // speaks with the button's replies, and a skip posts nothing.
 func (g *Gateway) followUpCardStop(ctx context.Context, rec *SessionRecord, authority Authority, voice CardStopRun) {
-	var why, notice string
+	// newer is the turn that runs when that is why: a task that is not the
+	// stop's, for the log line.
+	var why, notice, newer string
 	switch active := rec.ActiveTask; {
 	case !g.cfg.CardStop:
 		why, notice = "card stop off", cardStopOffNotice
 	case !g.cardStopRoute(rec):
 		why, notice = "route moved", cardStopMovedNotice
 	case active != nil && !active.Detached:
-		why, notice = "newer turn", cardStopSkippedNotice
+		why, notice, newer = "newer turn", cardStopSkippedNotice, active.TaskID
 	}
 	if notice != "" {
-		g.log.Info("card stop follow-up not sent", "conversation", rec.Key, "why", why)
+		g.log.Info("card stop follow-up not sent", "conversation", rec.Key, "why", why, otherTaskAttr(newer))
 		// A Slack Stop has no approved line for a skip, and "Press Stop
 		// again" would promise what a press cannot do here, so it posts
 		// nothing; the log line above says why.
@@ -511,9 +514,10 @@ func (g *Gateway) cardStopTimedOut(conversation, taskID string, authority Author
 	if rec == nil || rec.CardStop == nil || rec.CardStop.TaskID != taskID {
 		return
 	}
+	run := rec.CardStop
 	g.abandonCardStop(ctx, rec, authority, cardStopOutcomeTimedOut)
 	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
+		g.log.Error("session record write failed", "conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID), "err", err)
 	}
 }
 
@@ -537,7 +541,7 @@ func (g *Gateway) expireCardStop(ctx context.Context, rec *SessionRecord, author
 	// Written here as well as at the end of the turn: a turn that returns
 	// before its write would give the control up again on the next one.
 	if err := g.reg.Put(ctx, rec); err != nil {
-		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
+		g.log.Error("session record write failed", "conversation", rec.Key, lib.LogKeyTask, run.TaskID, correlationAttr(run.CorrelationID), "err", err)
 	}
 }
 
@@ -565,7 +569,7 @@ func (g *Gateway) abandonCardStop(ctx context.Context, rec *SessionRecord, autho
 	if err != nil {
 		g.log.Warn("card stop cancel not sent", lib.LogKeyTask, run.TaskID, correlationAttr(run.CorrelationID), "err", err)
 	}
-	g.answerCardStop(rec.Key, run.StatusMsgID, run.unconfirmed())
+	g.answerCardStop(rec.Key, run.StatusMsgID, run.unconfirmed(), run.TaskID, run.CorrelationID)
 	g.logCardStopEnded(rec.Key, run.TaskID, run.CorrelationID, "", "", outcome, "followUp", run.Quiet)
 	g.endCardStop(ctx, rec)
 }

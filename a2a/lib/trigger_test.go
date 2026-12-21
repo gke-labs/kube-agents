@@ -8,6 +8,7 @@ import (
 )
 
 func TestValidateTriggerAcceptsTheShapesAGrantBinds(t *testing.T) {
+	t.Parallel()
 	for _, c := range [][3]string{
 		{"schedule/compliance-audit", TriggerOriginBuiltin, "compliance-audit"},
 		{"schedule/compliance-audit", TriggerOriginBuiltin, ""},
@@ -20,6 +21,7 @@ func TestValidateTriggerAcceptsTheShapesAGrantBinds(t *testing.T) {
 }
 
 func TestValidateTriggerRefusesMalformedShapes(t *testing.T) {
+	t.Parallel()
 	long := strings.Repeat("a", 64)
 	for name, c := range map[string][3]string{
 		"an empty name":             {"", TriggerOriginBuiltin, ""},
@@ -48,6 +50,7 @@ func TestValidateTriggerRefusesMalformedShapes(t *testing.T) {
 // A built-in schedule's run may name a profile script (#5622): a DNS-1123
 // label, looked up in the profile's allowlist and never read as a path.
 func TestValidateTriggerHoldsAScriptToALabel(t *testing.T) {
+	t.Parallel()
 	if err := ValidateTrigger("schedule/compliance-audit", TriggerOriginBuiltin, "", "compliance-audit"); err != nil {
 		t.Errorf("a label script: %v", err)
 	}
@@ -82,6 +85,7 @@ type triggerScriptNames struct {
 }
 
 func TestValidateTriggerScriptNamesMatchTheCRD(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("testdata/trigger-script-names.json")
 	if err != nil {
 		t.Fatal(err)

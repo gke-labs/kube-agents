@@ -326,8 +326,15 @@
                 "value": "true"
               },
               {
+                "name": "A2A_PROFILE_MCP_SERVERS_OFF",
+                "value": "datadog"
+              },
+              {
                 "name": "A2A_PROFILE_RESET_PATHS",
                 "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+              },
+              {
+                "name": "A2A_PROFILE_SCRIPTS_ONLY"
               },
               {
                 "name": "A2A_TASK_SIGNING_PUBLIC_KEYS",

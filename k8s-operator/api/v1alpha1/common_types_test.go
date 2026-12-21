@@ -30,10 +30,14 @@ func TestSensitiveEnvVars(t *testing.T) {
 		"HERMES_HOME",
 		GoogleCloudUniverseDomainEnv,
 		CloudSDKUniverseDomainEnv,
+		CredentialProxyCloudAPIRelayCABundleEnv,
 	}
 	for _, v := range expectedVars {
 		if _, ok := SensitiveEnvVars[v]; !ok {
 			t.Errorf("expected sensitive env var %q to be present", v)
+		}
+		if !IsSensitiveEnvVar(v) {
+			t.Errorf("expected IsSensitiveEnvVar(%q) to be true", v)
 		}
 	}
 }
@@ -272,6 +276,9 @@ func TestBusCredentialRoutes(t *testing.T) {
 	if WatcherTokenAudience != "kubeagents-credential-proxy-watcher" {
 		t.Fatalf("WatcherTokenAudience = %q, want kubeagents-credential-proxy-watcher", WatcherTokenAudience)
 	}
+	if A2AAgentAPIAuthBusTokenAudience != "a2a-bus-agent-api-auth" {
+		t.Fatalf("A2AAgentAPIAuthBusTokenAudience = %q, want a2a-bus-agent-api-auth", A2AAgentAPIAuthBusTokenAudience)
+	}
 	if WatcherTokenVolumeName != "watcher-credential-proxy-token" {
 		t.Fatalf("WatcherTokenVolumeName = %q, want watcher-credential-proxy-token", WatcherTokenVolumeName)
 	}
@@ -293,6 +300,12 @@ func TestBusCredentialRoutes(t *testing.T) {
 			[]BusCredentialRoute{{Kind: BusCredentialRouteAudience, Source: 0}}},
 		{"watcher audience under another name", corev1.Volume{Name: "innocuous-watcher", VolumeSource: projected(tokenFor("kubeagents-credential-proxy-watcher"))},
 			[]BusCredentialRoute{{Kind: BusCredentialRouteWatcherAudience, Source: 0}}},
+		{"agent-api-auth's bus audience under another name", corev1.Volume{Name: "innocuous-cache", VolumeSource: projected(tokenFor("a2a-bus-agent-api-auth"))},
+			[]BusCredentialRoute{{Kind: BusCredentialRouteAgentAPIAuthAudience, Source: 0}}},
+		{"agent-api-auth's bus audience behind a configMap source", corev1.Volume{Name: "bundle", VolumeSource: projected(
+			corev1.VolumeProjection{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "ca"}}},
+			tokenFor("a2a-bus-agent-api-auth"))},
+			[]BusCredentialRoute{{Kind: BusCredentialRouteAgentAPIAuthAudience, Source: 1}}},
 		{"bus audience behind a configMap source", corev1.Volume{Name: "bundle", VolumeSource: projected(
 			corev1.VolumeProjection{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "ca"}}},
 			tokenFor("a2a-bus"))},

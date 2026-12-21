@@ -28,13 +28,15 @@ import (
 )
 
 const (
-	serverReadyTimeout    = 30 * time.Second
-	jetStreamOpTimeout    = 15 * time.Second
-	pollUntilTimeout      = 30 * time.Second
-	pollUntilInterval     = 20 * time.Millisecond
-	envPollUntilTimeout   = "A2A_TEST_POLL_TIMEOUT"
-	connectTestAttempts   = 3
-	connectTestRetryDelay = 100 * time.Millisecond
+	serverReadyTimeout        = 30 * time.Second
+	jetStreamOpTimeout        = 15 * time.Second
+	pollUntilTimeout          = 30 * time.Second
+	pollUntilInterval         = 20 * time.Millisecond
+	envPollUntilTimeout       = "A2A_TEST_POLL_TIMEOUT"
+	connectTestAttempts       = 3
+	connectTestRetryDelay     = 100 * time.Millisecond
+	tasksStreamSubjectPattern = "a2a.tasks.>"
+	tasksStreamMaxAge         = 72 * time.Hour
 )
 
 // pollUntilTimeoutFor returns the polling deadline for pollUntil, reading an
@@ -129,6 +131,23 @@ func connectClientTest(ctx context.Context, url string, opts ...lib.ClientOption
 	})
 }
 
+// provisionTasksStream creates only lib.TasksStream, shared by provision and
+// readiness tests that need the relay to bind without unrelated streams or
+// buckets.
+func provisionTasksStream(t *testing.T, js jetstream.JetStream) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), jetStreamOpTimeout)
+	defer cancel()
+	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		Name:      lib.TasksStream,
+		Subjects:  []string{tasksStreamSubjectPattern},
+		Retention: jetstream.LimitsPolicy,
+		MaxAge:    tasksStreamMaxAge,
+	}); err != nil {
+		t.Fatalf("create %s: %v", lib.TasksStream, err)
+	}
+}
+
 // provision creates the TASKS stream and the session-state and cap buckets
 // the way the W6 operator's provision Job does.
 func provision(t *testing.T, url string) {
@@ -142,16 +161,9 @@ func provision(t *testing.T, url string) {
 	if err != nil {
 		t.Fatalf("jetstream: %v", err)
 	}
+	provisionTasksStream(t, js)
 	ctx, cancel := context.WithTimeout(context.Background(), jetStreamOpTimeout)
 	defer cancel()
-	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-		Name:      lib.TasksStream,
-		Subjects:  []string{"a2a.tasks.>"},
-		Retention: jetstream.LimitsPolicy,
-		MaxAge:    72 * time.Hour,
-	}); err != nil {
-		t.Fatalf("create TASKS: %v", err)
-	}
 	// Profile submissions' own stream, as the provision Job makes it.
 	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
 		Name:      lib.ProfileSubmitStream,
@@ -332,6 +344,8 @@ type fakeAdapter struct {
 	// answers errNoTerminalFrames, as a chat backend would.
 	takesTerminals bool
 	terminals      []fakeTerminal
+	// refusalSubjects are the reply subjects PostRefusal was given.
+	refusalSubjects []string
 	// stopLines records every post and edit that carried OutMessage.Stop,
 	// a running task's live message; laidOut the messages whose current
 	// edit is a layout, so an edit back to text is recorded in chatEdits as
@@ -554,6 +568,16 @@ func (a *fakeAdapter) reactionCalls() []string {
 	return append([]string(nil), a.reactions...)
 }
 
+// PostRefusal records a refused console frame's notice like a post, and the
+// reply subject it was sent to.
+func (a *fakeAdapter) PostRefusal(conversation, text, replySubject string) (string, error) {
+	id, err := a.Post(conversation, text)
+	a.mu.Lock()
+	a.refusalSubjects = append(a.refusalSubjects, replySubject)
+	a.mu.Unlock()
+	return id, err
+}
+
 func (a *fakeAdapter) PostTerminal(conversation string, t ConsoleTerminal) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -724,6 +748,54 @@ func waitForRecord(t *testing.T, r *rig, conv, what string, cond func(*SessionRe
 		t.Fatalf("timed out waiting for %s: last record %+v, err %v", what, rec, err)
 	}
 	return rec
+}
+
+// relayedCount is how many of taskID's events the relay has recorded as
+// rendered on conv's record (TaskRef.RelayedSeqs), for waitForRelayed.
+func relayedCount(t *testing.T, r *rig, conv, taskID string) int {
+	t.Helper()
+	rec, err := r.g.reg.Get(context.Background(), conv)
+	if err != nil || rec == nil {
+		t.Fatalf("read the record of %s: %v", conv, err)
+	}
+	ref, _ := rec.TaskRefFor(taskID)
+	return len(ref.RelayedSeqs)
+}
+
+// waitForRelayed waits until the relay's write of a batch holding one more
+// of taskID's events has landed, and returns that record. The relay logs
+// while it applies a batch and writes the record once after it (#9971), so
+// a check for something the batch must not write is made on this record,
+// not on the log line (#9988).
+func waitForRelayed(t *testing.T, r *rig, conv, taskID string, before int, what string) *SessionRecord {
+	t.Helper()
+	return waitForRecord(t, r, conv, what, func(rec *SessionRecord) bool {
+		ref, _ := rec.TaskRefFor(taskID)
+		return len(ref.RelayedSeqs) > before
+	})
+}
+
+// lastUserMessage is conv's record's LastUserMessage, for waitForTurnWritten.
+func lastUserMessage(t *testing.T, r *rig, conv string) time.Time {
+	t.Helper()
+	rec, err := r.g.reg.Get(context.Background(), conv)
+	if err != nil || rec == nil {
+		t.Fatalf("read the record of %s: %v", conv, err)
+	}
+	return rec.LastUserMessage
+}
+
+// waitForTurnWritten waits for the first write of an inbound turn after
+// since: every verified turn stamps LastUserMessage, and the turn saves it
+// with what it changed by then, at the latest in its final write. A heal
+// that writes earlier in the turn would also satisfy it, so a test using it
+// has no heal that writes. A check for something a turn must not write is
+// made on this record, not on the turn's log line (#9988).
+func waitForTurnWritten(t *testing.T, r *rig, conv string, since time.Time, what string) *SessionRecord {
+	t.Helper()
+	return waitForRecord(t, r, conv, what, func(rec *SessionRecord) bool {
+		return rec.LastUserMessage.After(since)
+	})
 }
 
 // inSubjectEnvelopes replays everything on a task's in subject.
@@ -1497,11 +1569,13 @@ type fakeSpawner struct {
 	uidReads []string
 	// warm is what WarmPods lists; warmSpawns records SpawnWarm's names,
 	// each added to warm as a pod not yet Ready; warmSpawnErr fails
-	// SpawnWarm and warmErr fails WarmPods.
+	// SpawnWarm and warmErr fails WarmPods. warmLists counts WarmPods
+	// calls: one per pool pass, and one per claim tried.
 	warm         []warmPod
 	warmSpawns   []string
 	warmSpawnErr error
 	warmErr      error
+	warmLists    int
 	// liveSpawns makes each spawn count in live, as the pod it creates
 	// would in the cluster, and maxLive the most live has been since; the
 	// session-cap line's tests free a slot by lowering live.

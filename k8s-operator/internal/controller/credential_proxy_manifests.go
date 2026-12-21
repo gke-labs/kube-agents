@@ -569,6 +569,9 @@ func buildCredentialProxyDeployment(agent *agentv1alpha1.PlatformAgent, policyHa
 // (resolveCredentialProxyResourcesFor) and the value of
 // credentialProxyClusterTypeAnnotation.
 func buildCredentialProxyDeploymentForPlugins(agent *agentv1alpha1.PlatformAgent, policyHash string, agentPlugins []*agentv1alpha1.AgentPlugin, owned brokerCallerOwnership, profiles credentialProxyProfileConfig, autopilot bool) *appsv1.Deployment {
+	// Rendered once here, for the env and the mount below.
+	pinnedBasesDocument := pinnedBasesDocumentFor(agent, profiles)
+	profiles.PinnedBases = &pinnedBasesDocument
 	saName := agent.Name
 	if agent.Spec.Security != nil && agent.Spec.Security.ServiceAccountName != "" {
 		saName = agent.Spec.Security.ServiceAccountName
@@ -671,6 +674,9 @@ func buildCredentialProxyDeploymentForPlugins(agent *agentv1alpha1.PlatformAgent
 	if credentialProxySessionRevocationsEnabled(agent, profiles) {
 		withCredentialProxySessionRevocations(agent, &dep.Spec.Template.Spec)
 	}
+	// The pinned bases' file, and its digest: the broker reads the file
+	// once, at start, so a changed list has to change the pod template.
+	withPinnedBasesFile(agent, pinnedBasesDocument, &dep.Spec.Template)
 	withCommonLabels(dep, agent)
 	dep.Labels["app"] = credentialProxyName(agent)
 	stampCredentialProxyTemplateHash(&dep.Spec.Template)
@@ -968,10 +974,9 @@ func buildCredentialProxyFederationVolume(agent *agentv1alpha1.PlatformAgent) []
 //
 // The session-pod peer admitted under the session pods' cluster view is the bare
 // part-of/component pair, because the spawner stamps no instance label. The
-// webhook admits one PlatformAgent per cluster, so no other agent's session
-// pods share this namespace; were that rule relaxed, this fence would admit
-// them too, and what refuses them is the broker itself: TokenReview against
-// CREDENTIAL_PROXY_ALLOWED_CALLERS and the session-callers binding.
+// fence admits session pods by label; the broker authenticates each caller
+// with TokenReview against CREDENTIAL_PROXY_ALLOWED_CALLERS and the
+// session-callers binding, which is the gate.
 //
 // Inert on a cluster whose CNI does not implement NetworkPolicy. It is a control
 // where it is enforced and a statement of intent where it is not.

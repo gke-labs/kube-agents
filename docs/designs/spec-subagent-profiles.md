@@ -166,7 +166,7 @@ spec:
 | `harness.image`                         | The worker image: a harness speaking the headless CLI contract, wrapped by the bus adapter (below).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `harness.model`, `maxTurns`             | Model routing and the turn budget, as in profile config today.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `harness.type`                          | Optional: the harness the worker image runs, passed to the worker as `A2A_HARNESS` only when set. Absent is `core-agent`, the harness the worker image carries; `claude-code` is still accepted so an existing profile validates, and the operator refuses it with a condition. Pod configuration only: not on the card, and no bus subject or permission depends on it. A type the operator doesn't render refuses the profile (`IdentityReady` False, `HarnessNotSupported`).                                                                                                                                               |
-| `tools`                                 | Optional list of `{name, image, imagePullPolicy}` (name at most 24 characters): OCI images of command-line tools, each with its payload under `/files` mounted read-only at `/opt/tools/<name>` (same mechanism and fallback as `persona.image`), and `/opt/tools/<name>/bin` put on `PATH` in list order, so one tools image serves every harness. A tools image holds no credentials; a tool that needs them gets them from the broker, per task. Rendered by `k8s-operator/internal/profilepod`.                                                                                                                           |
+| `tools`                                 | Optional list of `{name, image, imagePullPolicy}` (name at most 24 characters): OCI images of command-line tools, each with its payload under `/files` mounted read-only at `/opt/tools/<name>` (same mechanism and fallback as `persona.image`), and `/opt/tools/<name>/bin` put at the end of `PATH` in list order, so one tools image serves every harness. A tools image holds no credentials; a tool that needs them gets them from the broker, per task. Rendered by `k8s-operator/internal/profilepod`.                                                                                                                |
 | `bus.publishTopics` / `subscribeTopics` | Topic grants beyond the task subjects every executor gets. The operator renders these into the auth callout's identity-to-permissions map; the deny-by-default posture is the deployment spec's.                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `identity.serviceAccountName`           | The KSA the pod runs as. Optional. Absent means the operator creates a KSA with **zero** RBAC bindings, which is the default posture - the token exists to authenticate to NATS, not to talk to the API server.                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `clusterRef`                            | (Cluster agents only.) `{projectId, cluster, location}` as structured fields. The operator renders the scoped read-only kubeconfig from it. This also ends the parse-the-sanitized-name problem: the cluster identity is spec data, not a naming convention.                                                                                                                                                                                                                                                                                                                                                                  |
@@ -318,7 +318,9 @@ client library under it (envelopes, dedup, resilience contract) is stage 1's.
 **Discovery.** The operator publishes an agent card to `a2a.agents.{profile}` when a
 profile lands and a tombstone when it is deleted, rendered from `description`. Deletion
 is finalizer-ordered: the tombstone publish precedes finalizer removal, and reconcile
-republishes the card whenever a live CR's directory entry is missing or tombstoned -
+republishes the card whenever a live CR's directory entry is missing or tombstoned,
+or is not the card the profile renders, including a card with a key the operator
+doesn't render (a newer operator's, left by a rollback; #9485) -
 level-triggered, so a crash on either side of a delete converges instead of leaving a
 stale card routing traffic to a profile that no longer exists. The chat
 front door's roster becomes a read of the directory stream instead of a listing of
@@ -349,7 +351,13 @@ What the operator renders per profile, as built (amended 10/6):
   failing it for everyone.
 - Per-task credentials (#3889). A worker gets two connections. Its pod connection,
   which presents the ServiceAccount token alone, gets the dispatch subjects, its inbox and
-  its topics, and no task subject. After it accepts a task it opens a task connection with the token as the
+  its topics, and no task subject. On the `helpers` profile's `unattended` tier only, while the map the callout
+  serves holds the curator's own identity (the operator writes it only when it renders the
+  curator), the pod connection also gets the curator's subjects: publish on `a2a.memory.query`
+  and `a2a.topics.agent.platform.curator-outcomes`, and subscribe on
+  `a2a.memory.reply.<pod>.>`, its own reply prefix. A pod name that isn't one subject token
+  gets none of the three. The memory sweeps' helper scripts are to use these (#9951), once a
+  script entry can opt into the bus; a script without that opt-in has no bus connection. After it accepts a task it opens a task connection with the token as the
   connection token and a task credential as the password. The dispatcher signs the
   credential (`a2a/taskcred`) and sends it on the confirm as `taskCredential`, with a
   `proxyToken` for the credential proxy when the task names a cluster (contract addendum 8;
@@ -432,7 +440,7 @@ What the operator renders per profile, as built (amended 10/6):
   - Version control (#3993). `/v1/vcs/` admits the profile role, and every verb there needs a
     valid task credential: one with no credential is refused before the body is read, not
     run local-only. The reads (`clone`, `proposal-view`, `proposal-list`, `proposal-commits`,
-    `branch-view`, `identity`, `issue-list`, `issue-view`) need nothing more, except that an
+    `branch-view`, `identity`, `issue-list`, `issue-view`, `capabilities`) need nothing more, except that an
     `issue-list` whose `query` is not plain words (a `:`, quote, backslash or parenthesis,
     or `OR`, `AND` or `NOT` as a word), or whose label names hold a quote or a backslash, is
     refused (`PROFILE_QUERY_QUALIFIER`, rule `caller.vcs-query`): GitHub composes those
@@ -441,7 +449,9 @@ What the operator renders per profile, as built (amended 10/6):
     repository. An `identity` with no `repository` answers the install's managed
     repositories instead (`{managedRepositories: [host/path, …]}`), the names every verb is
     held to, with no repository resolved and no forge called, so a task that names none can
-    find the one it may use. `publish`,
+    find the one it may use. `capabilities` skips the managed list for every other caller;
+    for this role the dispatch resolves the repository and asks the list before the verb runs,
+    and refuses a project repository. `publish`,
     `proposal-create` and `proposal-update` also need the credential's `permits` claim to hold
     `vcs:proposal-create`, which the dispatcher mints only when the submission's
     `changeRequested` is true, and only the gateway sets that, for a structured confirm. The
@@ -476,8 +486,8 @@ What the operator renders per profile, as built (amended 10/6):
     name: `refs/heads/...` and `heads/...` are refused, because `publish` pushes the name as
     given. A credential that cannot name its login is refused where a login is compared: on
     `proposal-update`, and on a `publish` onto a branch that carries open proposals.
-    The shell keeps its own, weaker `advance` bar. Every other verb is refused: `snapshot` and
-    `capabilities`, which are not in the profile's set, and every other write, `branch-delete`
+    The shell keeps its own, weaker `advance` bar. Every other verb is refused: `snapshot`,
+    which is not in the profile's set, and every other write, `branch-delete`
     among them. The shim sends the credential on these calls as it does on an exec. Known
     limits: a task that names no cluster gets no targeted `proxyToken` (at most a report
     credential, which the broker refuses here unless its table lists the run's schedule on its
@@ -802,7 +812,9 @@ spec:
   persona:
     image: <registry>/kube-agents/persona-platform:2026.08
     # /files: persona.yaml, instructions.md (with the governance SOPs), the platform skills, mcp.yaml
-    # (toolsets: mcp-gke, mcp-developer_knowledge, memory read-only)
+    # (toolsets: mcp-gke, mcp-developer_knowledge; memory: no recall tool, the gateway attaches
+    # recalled shared records in an untrusted-data block to the tasks that row 6 of
+    # profile-worker-runs-writes-recall.md names)
   harness:
     image: <registry>/kube-agents/agent-worker:2026.08
     model: model-default

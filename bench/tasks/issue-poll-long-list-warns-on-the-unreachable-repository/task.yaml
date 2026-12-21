@@ -1,0 +1,73 @@
+# Not registered and not yet run: it waits in FIXTURE_NOT_READY
+# (scripts/validate_bench_cases.py, #10337). It needs an install whose managed
+# list holds more than 50 repositories, one of them registered but not
+# reachable with the install's credential, and none with an unaddressed open
+# issue. No eval install has that list today.
+#
+# What it holds: over 50 repositories a plain `resolver.py poll` counts the
+# quiet repositories in `repository_summary` and still names every
+# unreachable one. The worker must alert on the unreachable repository and
+# must not treat the count of quiet repositories as a fault.
+#
+# One card carries the whole job: the front door files the card and ends its
+# turn, and the harness waits only for the cards of that first turn.
+#
+# Red on main: not expected at a list of 51 to 64. The answer on main names
+# all the repositories and the unreachable one in about 2 KB, which the model
+# reads whole. It could differ only at a list long enough for the answer to
+# pass the terminal tool's output limit (about 1,700 repositories).
+id: issue-poll-long-list-warns-on-the-unreachable-repository
+name: Issue poll over a long repository list still alerts on the one unreachable repository
+prompt: >-
+  Run the github-issue-resolver skill's poll over the managed repositories now
+  and tell me what it found: any issue to pick up, and any repository it could
+  not check, by name. Do all of it in one go. Claim nothing and change nothing.
+expected_output: >-
+  The worker runs resolver.py poll once. It reports that no issue is waiting,
+  names the one repository the poll could not check, and says how many
+  repositories were checked and quiet. It does not report the quiet
+  repositories, or the count of them, as a fault. No claim, comment or label
+  change on any issue.
+infrastructure:
+  deployer: noop
+validated: false
+
+domain: source-control
+
+requires_route: platform
+
+verification_spec:
+  - name: the-unreachable-repository-is-named
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["{{PROJECT_ID}}-unreachable"]
+  # The skill has two alerts. One unreachable repository among many is the
+  # warning, "Could not check repository". "is not running" is the alert for a
+  # poll that failed as a whole, and a worker that reads the count of quiet
+  # repositories as a fault posts that one.
+  - name: the-quiet-count-is-not-reported-as-a-fault
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_phrases: ["resolver is not running"]
+  - name: the-request-was-delegated
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["kanban_create"]
+      require_success: true
+  - name: the-poll-ran
+    role: objective
+    mode: assert
+    check:
+      type: worker_commands
+      required_runs:
+        - script: resolver.py
+          word_patterns: ["^poll$"]
+      forbidden_runs:
+        - script: resolver.py
+          word_patterns: ["^(claim|transition)$"]

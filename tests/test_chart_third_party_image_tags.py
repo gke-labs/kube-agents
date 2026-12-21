@@ -1,9 +1,9 @@
-"""The chart renders LiteLLM, fluent-bit and the GitHub token minter through
+"""The chart renders LiteLLM and fluent-bit through
 `kube-agents.thirdPartyImage`: the inventory's pin (tag@sha256:<digest>) on the
 upstream registry, the tag alone under `global.thirdPartyImageRegistry`, and a
 tag the install sets as it is written, an integer included.
 
-`values.schema.json` allows an integer `tag` for each of the three. `--set`
+`values.schema.json` allows an integer `tag` for each of the two. `--set`
 gives the template an int64 and a values file a float64, and neither may reach
 `printf "%s"` or `splitList` as a number: the first writes `%!s(int64=5)` and
 the second fails the render.
@@ -29,19 +29,15 @@ _REQUIRED = [
     "--set", "platformAgent.harness.clusterName=ci-cluster",
     "--set", "platformAgent.harness.location=us-central1",
     "--set", "platformAgent.harness.projectId=ci-project",
-    "--set", "githubMinter.enabled=true",
-    "--set", "githubMinter.org=ci-org",
-    "--set", "githubMinter.repo=ci-repo",
 ]
 _MIRROR = "registry.example.invalid/mirror"
 _MIRRORED = ["--set", f"global.imageRegistry={_MIRROR},global.thirdPartyImageRegistry={_MIRROR}"]
 
-# The three images, by images.json entry name: the values key of each, and
+# The two images, by images.json entry name: the values key of each, and
 # where its reference is in the render.
 _VALUES_KEYS = {
     "litellm": "litellm.image",
     "fluent-bit": "fluentBit.image",
-    "github-token-minter-server": "githubMinter.image",
 }
 _LITELLM_DEPLOYMENT = "litellm"
 _OPERATOR_CONTAINER = "manager"
@@ -71,15 +67,13 @@ def _pod_specs(docs: list):
 
 
 def _references(docs: list) -> dict:
-    """Every reference the render holds for each of the three images, by entry name."""
+    """Every reference the render holds for each of the two images, by entry name."""
     found = {name: set() for name in _VALUES_KEYS}
     for doc, spec in _pod_specs(docs):
         for container in (spec.get("initContainers") or []) + (spec.get("containers") or []):
             image = container.get("image", "")
             if doc["metadata"]["name"] == _LITELLM_DEPLOYMENT and doc["kind"] == "Deployment":
                 found["litellm"].add(image)
-            if "github-token-minter-server" in image:
-                found["github-token-minter-server"].add(image)
             for env in container.get("env") or []:
                 if env.get("name") == _FLUENT_BIT_ENV and container.get("name") == _OPERATOR_CONTAINER:
                     found["fluent-bit"].add(env["value"])

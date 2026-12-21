@@ -52,11 +52,18 @@ const busMigrationConvertDeadline = 15 * time.Minute
 // (busMigrationWorkloadName).
 const busMigrationNameHashLength = 10
 
+// busMigrationStepInfixFmt makes the part between the agent's name and the
+// run in the name of a step's objects (busMigrationWorkloadName). The run
+// Secret has its own infix, agentv1alpha1.BusRunSecretInfix.
+const busMigrationStepInfixFmt = "-bus-%s-"
+
 const (
-	errNoStreamPolicyFmt     = "no stream policy for %s"
-	errOperatorBusConnectFmt = "connecting to the bus at %s as the operator: %w"
-	operatorBusConnName      = "kubeagents-operator"
-	operatorInboxPrefix      = "_INBOX." + a2aOperatorBusUser
+	errNoStreamPolicyFmt        = "no stream policy for %s"
+	errOperatorBusConnectFmt    = "connecting to the bus at %s as the operator: %w"
+	operatorBusConnName         = "kubeagents-operator"
+	operatorInboxPrefix         = "_INBOX." + a2aOperatorBusUser
+	busMigrationSettledReason   = "BusMigrationSettled"
+	busMigrationSettledEventFmt = "the A2A bus migration's restored streams reached three replicas, every replica current at or above its snapshot's last sequence and every restored durable consumer answering from its leader, in %s of settle wait"
 )
 
 // busMigrationLeg is the direction of a run.
@@ -411,12 +418,18 @@ func busMigrationAttemptID(runID string, retry int) string {
 // A name that fits is unchanged, so a run under way keeps its objects
 // across an upgrade.
 func busMigrationWorkloadName(agent *agentv1alpha1.PlatformAgent, step, runID string) string {
-	name := fmt.Sprintf("%s-bus-%s-%s", agent.Name, step, runID)
+	return busMigrationInfixName(agent, fmt.Sprintf(busMigrationStepInfixFmt, step), runID)
+}
+
+// busMigrationInfixName is the agent's name, the infix of a step and the
+// run, shortened as busMigrationWorkloadName says.
+func busMigrationInfixName(agent *agentv1alpha1.PlatformAgent, infix, runID string) string {
+	name := agent.Name + infix + runID
 	if len(name) <= maxLabelValueLength {
 		return name
 	}
 	sum := sha256.Sum256([]byte(name))
-	suffix := fmt.Sprintf("-bus-%s-%s", step, hex.EncodeToString(sum[:])[:busMigrationNameHashLength])
+	suffix := infix + hex.EncodeToString(sum[:])[:busMigrationNameHashLength]
 	prefix := agent.Name[:min(len(agent.Name), max(maxLabelValueLength-len(suffix), 0))]
 	return strings.TrimRight(prefix, "-.") + suffix
 }
@@ -1024,7 +1037,7 @@ const (
 // busMigrationRunSecret is the run's Secret: the hashing pod's digests and
 // the operator's stream policies, which the restore pods read.
 func busMigrationRunSecret(agent *agentv1alpha1.PlatformAgent, runID string) string {
-	return busMigrationWorkloadName(agent, "run", runID)
+	return busMigrationInfixName(agent, agentv1alpha1.BusRunSecretInfix, runID)
 }
 
 // buildBusStreamPod is one of the one to three leg's pods, all holding the
@@ -1263,6 +1276,7 @@ func a2aStreamPolicies(agent *agentv1alpha1.PlatformAgent, replicas int) []busmi
 		kv(a2aNotifyThreadsBucket, 8388608, 7*day),
 		kv(a2aScheduleProposalsBucket, 8388608, time.Hour),
 		kv(a2aEventReportsBucket, 67108864, 14*day),
+		kv(a2aUserMemoryBucket, a2aUserMemoryMaxBucketBytes, 0),
 	}
 }
 
@@ -1446,8 +1460,8 @@ func (r *PlatformAgentReconciler) recordRestoreReport(ctx context.Context, agent
 		settled := time.Duration(report.SettleSeconds * float64(time.Second)).Round(time.Millisecond)
 		run.SettleTime = settled.String()
 		if r.Recorder != nil {
-			r.Recorder.Event(agent, corev1.EventTypeNormal, "BusMigrationSettled",
-				fmt.Sprintf("the A2A bus migration's restored streams reached three replicas, every replica current and every restored durable consumer answering from its leader, %s after the last raise", settled))
+			r.Recorder.Event(agent, corev1.EventTypeNormal, busMigrationSettledReason,
+				fmt.Sprintf(busMigrationSettledEventFmt, settled))
 		}
 	}
 	if len(report.Warnings) > 0 && run.Warnings == nil {

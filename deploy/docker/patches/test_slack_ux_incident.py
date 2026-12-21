@@ -407,7 +407,15 @@ class RuntimeTest(unittest.TestCase):
     def test_a_divider_in_an_indented_fence_does_not_cut_the_fold(self):
         # block_kit opens a fence at any indent, where CommonMark reads four spaces as a code block.
         adapter = _Adapter()
-        report = f"{REPORT}\n    ```\n---\n    ```\n"
+        report = REPORT.replace("## What to do", "    ```\n---\n    ```\n\n## What to do")
+        self.deliver(adapter, result=report)
+        fold = adapter.log[0][1]["blocks"][-1]
+        self.assertEqual(fold["child_blocks"], _render_blocks(report.strip()))
+
+    def test_a_divider_in_an_indented_fence_under_a_heading_does_not_cut_the_fold(self):
+        # The same block as the first lines under a heading.
+        adapter = _Adapter()
+        report = REPORT.replace("## Why\n\n", "## Why\n\n    ```\n---\n    ```\n\n")
         self.deliver(adapter, result=report)
         fold = adapter.log[0][1]["blocks"][-1]
         self.assertEqual(fold["child_blocks"], _render_blocks(report.strip()))
@@ -543,18 +551,52 @@ class RuntimeTest(unittest.TestCase):
                 report = REPORT.replace("- **Option B", cut + "- **Option B")
                 self.assertEqual([rec for _label, _reply, rec in runtime.parse_triage(report)["choices"]], [False, True])
 
-    def test_a_whats_wrong_opening_with_a_code_span_still_gives_the_headline(self):
+    def test_a_whats_wrong_opening_with_a_code_span_keeps_the_threaded_reply(self):
         lines = REPORT.split("\n")
         at = next(i for i, line in enumerate(lines) if "What's wrong" in line) + 1
         lines.insert(at, "```payments-api``` is crashlooping on OOM.\n")
+        self.assertIsNone(runtime.parse_triage("\n".join(lines)))
+
+    def test_a_whats_wrong_opening_with_a_code_span_gives_the_headline_when_the_option_part_reads_alike(self):
+        # A second line of that kind in "Why": the two fence rules read the option part alike, so
+        # the report has its card, and the headline is the sentence of the first line.
+        lines = REPORT.split("\n")
+        at = next(i for i, line in enumerate(lines) if "What's wrong" in line) + 1
+        lines.insert(at, "```payments-api``` is crashlooping on OOM.\n")
+        lines.insert(next(i for i, line in enumerate(lines) if "## Why" in line) + 1, "```kubectl logs``` shows the exit.")
         triage = runtime.parse_triage("\n".join(lines))
         self.assertEqual(triage["headline"], "payments-api is crashlooping on OOM.")
-
-    def test_a_line_opening_with_a_code_span_is_not_a_fence(self):
-        report = REPORT.replace("- ✅ **Recommended", "```kubectl rollout undo``` is the command.\n- ✅ **Recommended")
-        triage = runtime.parse_triage(report)
         self.assertEqual([rec for _label, _reply, rec in triage["choices"]], [False, True])
-        self.assertEqual([label for label, _url in triage["links"]], ["GKE Workloads", "Cloud Logs"])
+
+    def test_a_line_opening_with_a_code_span_in_the_option_part_keeps_the_threaded_reply(self):
+        report = REPORT.replace("- ✅ **Recommended", "```kubectl rollout undo``` is the command.\n- ✅ **Recommended")
+        self.assertIsNone(runtime.parse_triage(report))
+
+    def test_a_block_that_the_two_fence_rules_read_alike_keeps_the_card(self):
+        # Fails when the second reading refuses a report whose lines both rules mark alike.
+        report = REPORT.replace("- ✅ **Recommended", "```\nkubectl rollout undo\n```\n- ✅ **Recommended")
+        self.assertEqual(runtime.parse_triage(report), runtime.parse_triage(REPORT))
+
+    def test_a_link_line_that_one_fence_rule_reads_as_code_keeps_the_threaded_reply(self):
+        # Each report holds a links line that is code for one rule and prose for the other, so the
+        # two readings give two link lists. Fails when the two readings are not compared. In the
+        # last report the two readings differ in their links only: it fails when the links are
+        # not compared.
+        link = "🔗 [Runbook](https://example.com/runbook)"
+        blocks = {
+            "a line that starts with the opener inside a block": f"```\nkubectl get pods\n```text\nmore output\n```\n{link}\n```\n",
+            "a line that starts with a code span": f"```kubectl get pods``` shows it.\n{link}\n```\n",
+        }
+        reports = {name: REPORT.replace("- ✅ **Recommended", block + "- ✅ **Recommended", 1) for name, block in blocks.items()}
+        reports["only a links line behind a line that starts with a code span"] = f"{REPORT}\n```kubectl get pods``` shows it.\n{link}\n```\n"
+        for name, report in reports.items():
+            with self.subTest(name=name):
+                self.assertIsNone(runtime.parse_triage(report))
+
+    def test_a_code_span_line_in_front_of_the_first_heading_keeps_the_threaded_reply(self):
+        # The second reading starts at the first line of the report. Fails when it reads the
+        # fence rule of the plugin from the first heading on.
+        self.assertIsNone(runtime.parse_triage("```x``` intro\n" + REPORT))
 
     def test_an_option_named_only_in_a_heading_keeps_the_threaded_reply(self):
         report = REPORT.replace("- ✅ **Recommended", "### Option C (Drain the node)\nmoves the pods.\n- ✅ **Recommended")
@@ -662,6 +704,59 @@ class RuntimeTest(unittest.TestCase):
         )
         triage = runtime.parse_triage(quoted)
         self.assertEqual(triage["choices"][0][1], "apply Option A")
+
+    def test_an_indented_fence_line_in_the_option_part_keeps_the_threaded_reply(self):
+        # A marker behind four or more spaces, or behind a tab or another blank that is no space,
+        # is a fence line for ``BLOCK_KIT_FENCE`` and none for the presenter's rule. A report
+        # with such a line from the option part on keeps the threaded reply.
+        block = "{lead}```\n{lead}kubectl -n payments get pods\n{lead}```\n"
+        for lead in ("    ", "\t", "     ", "\u00a0"):
+            places = {
+                "first in the part": REPORT.replace("## What to do\n\n", "## What to do\n\n" + block.format(lead=lead)),
+                "behind a line of the part": REPORT.replace(
+                    "## What to do\n\n", "## What to do\n\nThe options:\n" + block.format(lead=lead)
+                ),
+                "behind the last option": REPORT.replace("- ✅ **Recommended", block.format(lead=lead) + "- ✅ **Recommended"),
+                "first in a later part": REPORT + "\n## Notes\n\n" + block.format(lead=lead),
+                "one line with no closing line": REPORT + f"\n{lead}~~~\n",
+            }
+            for place, report in places.items():
+                with self.subTest(lead=lead, place=place):
+                    self.assertNotEqual(report, REPORT)
+                    self.assertIsNone(runtime.parse_triage(report))
+
+    def test_the_choices_are_read_from_the_option_part_on(self):
+        # The choices are read from the "What to do" heading on. A marker behind at most three
+        # spaces is a fence by both rules.
+        plain = runtime.parse_triage(REPORT)
+        block = "{lead}```\n{lead}- **Option A (<Action Title>):** <what it does>\n{lead}```\n"
+        reports = {
+            "a block behind four spaces": REPORT.replace("## Why\n\n", "## Why\n\n" + block.format(lead="    ")),
+            "a block behind a tab": REPORT.replace("## What to do", block.format(lead="\t") + "\n## What to do"),
+            "a block behind three spaces": REPORT.replace(
+                "## What to do\n\n", "## What to do\n\n" + block.format(lead="   ")
+            ),
+        }
+        for name, report in reports.items():
+            with self.subTest(name):
+                self.assertNotEqual(report, REPORT)
+                triage = runtime.parse_triage(report)
+                self.assertEqual(triage["choices"], plain["choices"])
+                self.assertEqual(triage["titles"], plain["titles"])
+
+    def test_the_prose_of_a_part_is_its_body_without_the_fenced_lines(self):
+        report = "## One\n\n  first\n```\ninside\n    ```\n```\nlast  \n\n## Two\n\n## Three\n    ```\nkept\n"
+        parts = runtime._parts(report)
+        self.assertEqual([heading for heading, _body, _prose, _indented in parts], ["One", "Two", "Three"])
+        # The body has no blank line at its ends, no lead of its first line and no tail of its
+        # last. The prose is the same lines without the fence and what it holds; an indented
+        # marker inside a fence is none of them.
+        self.assertEqual(parts[0][1:], ("first\n```\ninside\n    ```\n```\nlast", ["first", "last"], False))
+        # A part with no line has one empty line of prose, as a body of no text has.
+        self.assertEqual(parts[1][1:], ("", [""], False))
+        # A marker behind four spaces opens no fence: the two lines are prose, and the part is marked.
+        self.assertEqual(parts[2][1:], ("```\nkept", ["```", "kept"], True))
+        self.assertEqual(runtime._sections(report), [(heading, body) for heading, body, _prose, _indented in parts])
 
     def test_a_link_with_userinfo_gets_no_button(self):
         spoofed = "https://console.cloud.google.com@evil.example/"

@@ -44,6 +44,9 @@ const (
 	// profileWorkerResetPathsEnv is lib.EnvProfileResetPaths: the
 	// directories the worker empties after every task.
 	profileWorkerResetPathsEnv = "A2A_PROFILE_RESET_PATHS"
+	// profileWorkerMCPServersOffEnv is lib.EnvProfileMCPServersOff: the
+	// broker MCP servers that are off for the profile, comma-separated.
+	profileWorkerMCPServersOffEnv = "A2A_PROFILE_MCP_SERVERS_OFF"
 	// profileWorkerDelegateToolEnv and profileWorkerDelegateToolOff are
 	// lib.EnvDelegateTool turned off, on the worker of a profile that
 	// doesn't delegate; profileWorkerDelegatesEnv is lib.EnvProfileDelegates,
@@ -51,6 +54,15 @@ const (
 	profileWorkerDelegateToolEnv = "A2A_DELEGATE_TOOL"
 	profileWorkerDelegateToolOff = "off"
 	profileWorkerDelegatesEnv    = "A2A_PROFILE_DELEGATES"
+	// profileWorkerScriptsOnlyEnv and profileWorkerScriptsOnlyOn are
+	// lib.EnvProfileScriptsOnly and its one "on" value in a2a (the modules
+	// share no constant; a2a/worker-adapter's
+	// TestTheOperatorRendersTheWorkersScriptsOnlyEntry holds the two
+	// spellings together). Rendered on every worker pod, "true" for a
+	// scriptsOnly profile and empty for every other, as the worker's gate on a
+	// script run's delegate socket.
+	profileWorkerScriptsOnlyEnv = "A2A_PROFILE_SCRIPTS_ONLY"
+	profileWorkerScriptsOnlyOn  = "true"
 	// profileWorkerRestartAfterTaskEnv and profileWorkerRestartAfterTaskOn
 	// are the worker adapter's EnvProfileRestartAfterTask turned on: a
 	// worker that reads the entry ends after each task that reached its
@@ -121,7 +133,7 @@ const (
 	profileWorkerBrokerTokenExpiry = 3600
 
 	// profileWorkerImagePath is the worker image's PATH, which the tools'
-	// bin directories go in front of.
+	// bin directories go behind.
 	// /opt/credential-proxy/bin comes first (gcloud shim), followed by
 	// /usr/local/bin/kubectl (a2a/Dockerfile.worker), which routes through
 	// <agent>-kube-proxy when KUBE_PROXY_URL is set (withProfileWorkerKubeProxy)
@@ -609,8 +621,8 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 			corev1.EnvVar{Name: "A2A_HARNESS_UNISOLATED", Value: ""},
 		)
 	}
-	if rendered.PathPrefix != "" {
-		env = append(env, corev1.EnvVar{Name: "PATH", Value: rendered.PathPrefix + ":" + profileWorkerImagePath})
+	if rendered.PathSuffix != "" {
+		env = append(env, corev1.EnvVar{Name: "PATH", Value: profileWorkerImagePath + ":" + rendered.PathSuffix})
 	}
 	restart := corev1.RestartPolicyAlways
 	if mode == profileWorkerOneShot {
@@ -689,10 +701,29 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 		env = append(env, corev1.EnvVar{Name: coreAgentPersonaRequiredEnv, Value: "true"})
 		initContainers = append(append([]corev1.Container(nil), initContainers...), coreAgentPersonaRenderContainer(agent, profile, rendered))
 	}
+	// The worker leaves a persona's server with one of these brokers out of
+	// its turns, so no bridge starts for a server that is off for the
+	// profile. No item of spec.integration.mcpServers names a profile, so
+	// each code entry is off for each profile, also an entry that an item
+	// turns on for the broker.
+	env = append(env, corev1.EnvVar{Name: profileWorkerMCPServersOffEnv, Value: strings.Join(agentv1alpha1.ExternalMCPServerNames(), ",")})
 	// Every writable mount is emptied by the worker after each task, so one
 	// task's files never reach the next on a warm pod. The list is derived
 	// from the mounts, so a writable mount added later is on it too.
 	env = append(env, corev1.EnvVar{Name: profileWorkerResetPathsEnv, Value: strings.Join(profileWorkerResetPaths(mounts, volumes), ":")})
+	// Whether the profile is scriptsOnly, which the worker reads as one of
+	// the gates on a script run's delegate socket (the env check is the
+	// gate; a script running only in a one-shot Job is the backstop under
+	// it). On every pod, empty for any other profile, so an image's ENV can't
+	// set it, as with A2A_HARNESS_UNISOLATED above; and after every entry
+	// built from the profile's own fields (PATH, A2A_MODEL, A2A_HARNESS), so
+	// the operator's value is the one that holds. The container takes no
+	// envFrom.
+	scriptsOnly := ""
+	if profile.Spec.ScriptsOnly {
+		scriptsOnly = profileWorkerScriptsOnlyOn
+	}
+	env = append(env, corev1.EnvVar{Name: profileWorkerScriptsOnlyEnv, Value: scriptsOnly})
 
 	res := profile.Spec.Resources
 	ephemeral := profileWorkerEphemeralStorage(volumes)

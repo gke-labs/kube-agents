@@ -465,6 +465,8 @@ data:
     STALL_WATCH_EXCLUDE_NAMESPACES=
     STALL_WATCH_MIN_AGE_MINUTES=
     STALL_WATCH_KINDS=
+    INCIDENT_TRIAGE_OPEN_PULL_REQUEST=
+    INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS=
     PUBSUB_RELAY_URL=
     PUBSUB_RELAY_PROJECT=example-project
   profile-platform.overlay.yaml: |
@@ -1743,7 +1745,7 @@ spec:
             - name: A2A_TIERS_FILE
               value: /etc/a2a-tiers/tiers.json
             - name: AUDIT_REPORT_STORE_URL
-              value: http://platformagent-report-store.kubeagents-system.svc:8700
+              value: http://platformagent-report-store.kubeagents-system.svc.cluster.local:8700
             - name: AUDIT_REPORT_STORE_TOKEN_FILE
               value: /var/run/secrets/kubeagents/audit-report-store/token
             - name: CREDENTIAL_PROXY_REPORT_PROFILES
@@ -2342,7 +2344,7 @@ spec:
         - args:
             - -c
             - /fluent-bit/etc/fluent-bit.conf
-          image: fluent/fluent-bit:5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d
+          image: fluent/fluent-bit:5.2.2@sha256:eea52a2acac36efb36a1c19b14adce3b739ac2fe75aaa1a2cb6947a314db4caa
           name: fluent-bit
           resources:
             limits:
@@ -3373,7 +3375,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "de35b880e8718bd9",
+      "version": "75b8642fb923a4a7",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3407,6 +3409,7 @@ data:
               "$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
               "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
               "$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
+              "$JS.API.STREAM.CREATE.KV_user-memory",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -3424,6 +3427,7 @@ data:
               "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
               "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+              "$JS.API.STREAM.INFO.KV_user-memory",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -3560,6 +3564,7 @@ data:
               "$KV.NOTIFY_THREADS.>",
               "$KV.SCHEDULE_PROPOSALS.>",
               "$KV.EVENT_REPORTS.>",
+              "$KV.user-memory.>",
               "chat.console.*.out",
               "chat.notify.reply.agent.>",
               "$KV.cap.root.*",
@@ -3600,6 +3605,8 @@ data:
               "$JS.API.DIRECT.GET.KV_EVENT_REPORTS.>",
               "$JS.API.CONSUMER.CREATE.KV_EVENT_REPORTS.>",
               "$JS.API.CONSUMER.DELETE.KV_EVENT_REPORTS.*",
+              "$JS.API.STREAM.INFO.KV_user-memory",
+              "$JS.API.DIRECT.GET.KV_user-memory.>",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
               "$JS.ACK.TASKS.>",
@@ -3683,7 +3690,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: de35b880e8718bd9
+    kubeagents.x-k8s.io/a2a-authmap-version: 75b8642fb923a4a7
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4269,7 +4276,8 @@ stringData:
           # which the console's report channels list; INFO and DIRECT.GET on
           # KV_SCHEDULE_THREADS, a schedule's thread for the day, on
           # KV_NOTIFY_THREADS, the threads its keyed notify posts opened, and on
-          # KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm.
+          # KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm, and on
+          # KV_user-memory, per-user and shared conversational memory notes.
           # So no STREAM.DELETE, PURGE,
           # UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here
           # used to destroy every task's history and the five consumers on it -
@@ -4294,6 +4302,7 @@ stringData:
                   "$KV.NOTIFY_THREADS.>",
                   "$KV.SCHEDULE_PROPOSALS.>",
                   "$KV.EVENT_REPORTS.>",
+                  "$KV.user-memory.>",
                   "chat.console.*.out",
                   "chat.notify.reply.agent.>",
                   "$KV.cap.root.*",
@@ -4334,6 +4343,8 @@ stringData:
                   "$JS.API.DIRECT.GET.KV_EVENT_REPORTS.>",
                   "$JS.API.CONSUMER.CREATE.KV_EVENT_REPORTS.>",
                   "$JS.API.CONSUMER.DELETE.KV_EVENT_REPORTS.*",
+                  "$JS.API.STREAM.INFO.KV_user-memory",
+                  "$JS.API.DIRECT.GET.KV_user-memory.>",
                   "$JS.API.STREAM.INFO.DIRECTORY",
                   "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
                   "$JS.ACK.TASKS.>",
@@ -4449,6 +4460,8 @@ stringData:
                   "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
                   "$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
                   "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+                  "$JS.API.STREAM.CREATE.KV_user-memory",
+                  "$JS.API.STREAM.INFO.KV_user-memory",
                   "_INBOX.seed.>"
                 ]
               }
@@ -6529,6 +6542,8 @@ spec:
                 secretKeyRef:
                   key: gateway-password
                   name: platformagent-a2a-nats-creds
+            - name: A2A_MEMORY_MODE
+              value: file
             - name: A2A_CONSOLE_DOOR
               value: "true"
             - name: A2A_MAX_SESSIONS
@@ -6786,7 +6801,7 @@ metadata:
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
-  name: platformagent-a2a-provision-c71c13c4
+  name: platformagent-a2a-provision-b170da3f
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -7112,7 +7127,15 @@ spec:
               JSON escaping, and 64MiB, about\n# 2,500 full-size records.\n$NATS kv info
               EVENT_REPORTS >/dev/null 2>&1 || $NATS kv add EVENT_REPORTS --history=1
               --replicas=\"${STREAM_REPLICAS}\" --storage=file --max-bucket-size=67108864
-              --max-value-size=262144 --ttl=336h\n\n# PROFILE_SUBMITS: new tasks for AgentProfiles,
+              --max-value-size=262144 --ttl=336h\n\n# user-memory: per-user and shared
+              conversational memory notes for the\n# gateway's file-mode memory store
+              (a2a/usermemory). Read and written only\n# by the gateway; session pods
+              and profile workers hold no grant on it.\n# History 1; no TTL (memory persists
+              until a user forgets it). A value is\n# capped at 64KiB (one user's note
+              record, or the shared record), and 64MiB\n# holds over a thousand full-size
+              records.\n$NATS kv info user-memory >/dev/null 2>&1 || $NATS kv add user-memory
+              --history=1 --replicas=\"${STREAM_REPLICAS}\" --storage=file --max-bucket-size=67108864
+              --max-value-size=65536\n\n# PROFILE_SUBMITS: new tasks for AgentProfiles,
               one subject per task\n# (a2a.submit.<profile>.<tier>.<kind>.<task>), published
               by the gateway and\n# held by the dispatcher on the operator's durables
               (contract on #3655). It is\n# its own stream so that the operator is the
