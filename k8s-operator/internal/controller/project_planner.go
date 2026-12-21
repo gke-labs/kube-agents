@@ -36,10 +36,13 @@ const (
 	// recall serves (a2a/gateway Config.ProjectPlannerProfile).
 	a2aProjectPlannerProfileEnv = "A2A_PROJECT_PLANNER_PROFILE"
 
-	// a2aGatewayGitopsStateVolumeName mounts the managed_repos list of the
-	// agent's gitops-state ConfigMap into the gateway, at the path the memory
-	// package reads it from (memory.ConfiguredManagedRepos): the asker's half
-	// of the project records' source check.
+	// a2aGatewayGitopsStateVolumeName mounts the managed_repos and
+	// project_repos lists and the github_host key of the agent's gitops-state
+	// ConfigMap into the gateway, at the path the memory package reads them
+	// from (memory.ConfiguredManagedRepos, memory.ConfiguredProjectRepos): the
+	// asker's half of the project records' source check. github_host is how
+	// the gateway knows, as the broker does, that a GitHub Enterprise install
+	// keys no github.com repository.
 	a2aGatewayGitopsStateVolumeName = "gitops-state"
 	a2aGatewayGitopsStateMountPath  = "/etc/gitops"
 )
@@ -97,6 +100,7 @@ func withGatewayProjectRecall(agent *agentv1alpha1.PlatformAgent, spec *corev1.P
 			Items: []corev1.KeyToPath{
 				{Key: gitopsStateManagedReposKey, Path: gitopsStateManagedReposKey},
 				{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},
+				{Key: gitopsStateGitHubHostKey, Path: gitopsStateGitHubHostKey},
 			},
 			DefaultMode: ptr.To(int32(0444)),
 			Optional:    ptr.To(true),

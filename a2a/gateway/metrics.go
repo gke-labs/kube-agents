@@ -83,6 +83,13 @@ const (
 	scrubPathWake        = "wake"
 	scrubPathFanOut      = "fanout"
 	scrubPathPrimer      = "primer"
+	// capEntriesSignedName is the gateway's own statement of how it mints
+	// capability entries (#9150 step 2): 1 when the capability signing seed
+	// is configured, so every mint is signed or fails and none is unsigned;
+	// 0 when it isn't, so mints are unsigned. The operator records the
+	// signed-since gate only while every gateway replica reports 1. A
+	// gateway older than this exports no such series.
+	capEntriesSignedName = "cap_entries_signed"
 	// messagesInboundName counts the chat messages the gateway accepted as
 	// turns, by platform: the next-mode half of status.usage's
 	// chatMessagesInboundTotal, which the chat_metrics plugin counts for the
@@ -365,6 +372,10 @@ type Metrics struct {
 	// processStart is processStartTimeName, set once in NewMetrics and constant
 	// for the life of the process by construction.
 	processStart prometheus.Gauge
+	// capSigned is capEntriesSignedName's value plus one: 0 until New
+	// records it, so the series serves no sample before then rather than a
+	// false 0; 1 for unsigned mints; 2 for signed ones.
+	capSigned atomic.Int32
 	// peopleSource is the people desk's count, set once the count is on;
 	// unset, the people gauge serves no sample.
 	peopleSource atomic.Pointer[peopleCount]
@@ -671,6 +682,11 @@ func NewMetrics() *Metrics {
 		namesLoaded: prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, profileNamesLoadedName), profileNamesLoadedHelp, nil, nil),
 		drops:       prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, profileDropsName), profileDropsHelp, nil, nil),
 	}
+	capSigned := &capSignedCollector{
+		m:    m,
+		desc: prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, capEntriesSignedName), "1 when every capability entry this gateway mints is signed (the capability signing seed is configured; a mint that can't sign fails), 0 when its mints are unsigned.", nil, nil),
+	}
+	m.registry.MustRegister(capSigned)
 	m.registry.MustRegister(m.taskTerminals, m.gchatEventsReceived, m.gchatPulls, m.gchatAPIDuration, m.gchatRateLimited, m.teamsEventsReceived, m.teamsPulls, m.teamsAPIDuration, m.teamsRateLimited, m.teamsIngressLag, m.chatMessages, m.notifyMarksDropped, m.childResultsScrubbed, m.messagesInbound, m.answerFeedback, m.postFeedback, m.sessions, m.slackIngressLag, m.slackAPIDuration, m.slackFirstAckSecs, m.slackRateLimited, m.processStart, people, slackGauges, gate)
 	for _, outcome := range metricsChatOutcomes {
 		m.chatMessages.WithLabelValues(outcome)
@@ -708,6 +724,39 @@ func NewMetrics() *Metrics {
 		}
 	}
 	return m
+}
+
+// capSignedCollector serves capEntriesSignedName once it is recorded.
+type capSignedCollector struct {
+	m    *Metrics
+	desc *prometheus.Desc
+}
+
+// Describe sends the series' one Desc.
+func (c *capSignedCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.desc
+}
+
+// Collect emits the series once setCapEntriesSigned has run.
+func (c *capSignedCollector) Collect(ch chan<- prometheus.Metric) {
+	v := c.m.capSigned.Load()
+	if v == 0 {
+		return
+	}
+	ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, float64(v-1))
+}
+
+// setCapEntriesSigned records whether this gateway's capability mints are
+// signed.
+func (m *Metrics) setCapEntriesSigned(signed bool) {
+	if m == nil {
+		return
+	}
+	if signed {
+		m.capSigned.Store(2)
+		return
+	}
+	m.capSigned.Store(1)
 }
 
 // setPeopleSource makes fn the people gauge's source.

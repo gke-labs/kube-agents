@@ -54,7 +54,8 @@ class InjectionTest(unittest.TestCase):
         self._env = mock.patch.dict("os.environ", {"HERMES_HOME": str(self.data_dir)})
         self._env.start()
         for name in ("GKE_CLUSTER_NAME", "GKE_PROJECT_ID", "GCP_PROJECT_ID", "GKE_LOCATION",
-                     "KUBEAGENTS_SCOPE_FILE", "PLATFORM_AGENT_HOME"):
+                     "KUBEAGENTS_SCOPE_FILE", "PLATFORM_AGENT_HOME",
+                     "CREDENTIAL_PROXY_TASK_TOKEN_FILE"):
             os.environ.pop(name, None)
         # The module handle is cached for the process; a stale one from another
         # test would silently read the wrong tree.

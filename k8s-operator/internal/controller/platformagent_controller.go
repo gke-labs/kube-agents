@@ -618,6 +618,8 @@ var (
 // PlatformAgentReconciler reconciles a PlatformAgent object
 type PlatformAgentReconciler struct {
 	client.Client
+	// self is the operator's own username, asked once (operatorUsername).
+	self            platformAgentSelf
 	Scheme          *runtime.Scheme
 	DiscoveryClient discovery.DiscoveryInterface
 
@@ -738,6 +740,14 @@ type PlatformAgentReconciler struct {
 	// clears it when an echo carries the pair. Under prunedNewerFieldsMu.
 	prunedNewerFieldsMu sync.Mutex
 	prunedNewerFields   map[string]map[string]time.Time
+	// HermesCronGauge reads the agent's kubeagents_hermes_cron_jobs gauge
+	// (platformagent_hermes_cron_gauge.go); nil uses the pod scrape. Tests set it.
+	HermesCronGauge hermesCronGaugeFunc
+	// hermesCronGauges holds each CR's last gauge reading for
+	// hermesCronGaugeMaxAge, so a burst of reconciles scrapes the pod once.
+	// Under hermesCronGaugesMu.
+	hermesCronGaugesMu sync.Mutex
+	hermesCronGauges   map[string]hermesCronGaugeReading
 	// prunedSizingTier records, per CR, the last write of
 	// status.effectiveSizingTier whose echo came back without the field: a
 	// served CRD that predates it. resolveSizingTier's write gate treats ""
@@ -1464,6 +1474,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(busCredentialsReadyCondition, r.syncBusCredentialsReady(ctx, instance, true, busCredsMapVersion))
 		exitWrite(dispatcherCeilingCondition, r.syncDispatcherCeiling(ctx, instance, dispatcherCeiling))
 		exitWrite(sessionHarnessCondition, r.syncSessionHarness(ctx, instance))
+		exitWrite(clusterProfileAvailableCondition, r.syncClusterProfileAvailable(ctx, instance))
 		exitWrite(runClaimsCondition, r.syncRunClaims(ctx, instance))
 		exitWrite(a2aConsoleCondition, r.clearRetiredA2AConsoleCondition(ctx, instance))
 		exitWrite(inferenceKeysServedCondition, r.syncInferenceKeysServed(ctx, instance, inferenceKeysServed))
@@ -1482,6 +1493,14 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if parked, res, err := r.parkIfNotActive(ctx, instance); parked {
 		return res, err
 	}
+
+	// Whether the provenance admission policy holds
+	// (platformagent_provenance_policy.go), before the Hermes cron step, which
+	// trusts the migration's marks only while it does. Here, ahead of every
+	// refusal and of steps 3-9, any of which may end the pass: the condition
+	// is documented as read fresh on every reconcile, and it depends on none
+	// of them, so a refused or failing pass must not leave it stale or unset.
+	r.reconcileProvenancePolicy(ctx, instance)
 
 	// 2z. Refuse an override that names one of the operator's own
 	// ServiceAccounts, before step 3 writes it with the broker's Workload
@@ -1680,7 +1699,6 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err := r.resolveSizingTier(ctx, instance); err != nil {
 		return ctrl.Result{}, err
 	}
-
 	// The agent image's Hermes cron off-switch, before the render copy: the
 	// agent container's builder reads what it records
 	// (platformagent_hermes_cron.go).
@@ -2270,13 +2288,13 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 // pruned-status probe: the interval while a record is held for this CR, the
 // whole usage block's, status.busReplicas', status.inference's,
 // status.observedVersion's, status.universeDomain's, status.sizing's,
-// status.hermesCron's (hermesCronPruned), or, on the session route,
+// status.hermesCron's, its remaining's or its suspendedMigrated's (hermesCronPruned, hermesCronRemainingPruned, hermesCronSuspendedMigratedPruned), or, on the session route,
 // status.effectiveSessionCap's (sessionCapStatusPruned) or
 // status.effectiveWarmSessions' (sessionWarmStatusPruned). With no record it
 // returns the secret re-read's interval, the ceiling the caller already
 // applies, so the min it feeds leaves the caller's value alone.
 func (r *PlatformAgentReconciler) usageStatusRequeue(agent *agentv1alpha1.PlatformAgent) time.Duration {
-	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) {
+	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) || r.hermesCronRemainingPruned(agent) || r.hermesCronSuspendedMigratedPruned(agent) {
 		return usageStatusReprobeInterval
 	}
 	return secretEnvReprobeInterval
@@ -4686,6 +4704,11 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, 
 		if _, isDeployment := obj.(*appsv1.Deployment); isDeployment {
 			apply = r.applyCredentialProxyDeployment
 		}
+		// The pinned-bases ConfigMap's apply records a takeover of an object
+		// this PlatformAgent did not control.
+		if _, isConfigMap := obj.(*corev1.ConfigMap); isConfigMap && obj.GetName() == pinnedBasesConfigMapName(agent) {
+			apply = r.applyPinnedBasesConfigMap
+		}
 		// A hand-set minAvailable on the budget would make every apply merge
 		// to both fields and be refused, failing this step and the
 		// NetworkPolicy after it on every pass; the clear is the callout's.
@@ -6856,6 +6879,7 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 		}
 		return true
 	})
+	r.forgetHermesCronGauge(agent)
 	r.prunedNewerFieldsMu.Lock()
 	delete(r.prunedNewerFields, usagePollKey(agent))
 	r.prunedNewerFieldsMu.Unlock()
@@ -7592,7 +7616,11 @@ func networkPolicyStatusUnchanged(status agentv1alpha1.NetworkPolicyStatus, prof
 // of its count (credentialProxyExecUnschedulablePod), and one Get of the bus
 // pod per reconcile while a bus replica is not on the StatefulSet's update
 // revision (replaceStuckA2ANATSPod), and one Get of the bus pod per reconcile
-// on a one-server bus with no migration in flight (noteA2ABusSingleServer). Each is namespace-scoped and label-selected
+// on a one-server bus with no migration in flight (noteA2ABusSingleServer), and
+// one list of the gateway's pods a minute while spec.schedules.hermesCron is in
+// effect (scrapeHermesCronGauge, cached per agent), and one list of the A2A
+// gateway's pods per reconcile while a migrated Hermes cron job would yield
+// (hermesCronGatewayImagesSettled). Each is namespace-scoped and label-selected
 // server-side, and controller-runtime leaves client-side rate limiting off
 // (cfg.QPS = -1, API Priority and Fairness instead), so they queue behind
 // nothing of the operator's own.
@@ -8387,6 +8415,16 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	} else if mgr != nil && mgr.GetRESTMapper() != nil {
 		if _, err := mgr.GetRESTMapper().RESTMapping(scheduleGVK.GroupKind(), scheduleGVK.Version); err == nil {
 			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+			// A migrated schedule (the Hermes cron import's, owned by no
+			// PlatformAgent) that stops firing must drop its job from the
+			// yield list at once, or the job runs nowhere until the next
+			// pass: requeue the namespace's agents on its create, delete,
+			// spec change, or Accepted change (migratedScheduleEventMatters).
+			bld = bld.Watches(&agentv1alpha1.AgentSchedule{},
+				handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+					return enqueueAgentsInNamespace(ctx, obj.GetNamespace())
+				}),
+				builder.WithPredicates(migratedSchedulePredicate()))
 		} else {
 			r.schedulesUnreadable = true
 			logf.Log.WithName("platformagent-controller").Info(
@@ -8433,8 +8471,9 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				// enqueues this controller too.
 				// The end-tier-drain annotation too (#5850): it changes no
 				// generation, and the dispatch config this pass writes is
-				// where the end takes effect.
-				builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, endTierDrainChanged())),
+				// where the end takes effect. And the cluster profile's
+				// CardPublished, which ClusterProfileAvailable reads.
+				builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, endTierDrainChanged(), clusterProfileCardChanged())),
 			).Watches(
 				// Whether a profile gets a map entry also depends on its
 				// operator-created ServiceAccounts (a foreign one under

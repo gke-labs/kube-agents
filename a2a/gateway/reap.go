@@ -18,6 +18,11 @@ const (
 	// and reasoning as the orphan sweep's pair in spawn.go.
 	reapInterval    = time.Minute
 	reapPassTimeout = time.Minute
+	// primerTaskAskCap bounds one task's user ask in the rehydration primer.
+	// Delegation wakes read the full wakeAskCap ask directly; the primer caps
+	// each turn's ask so multi-turn history and the opening turn still fit
+	// inside primerCap.
+	primerTaskAskCap = 1024
 	// primerTaskResultCap bounds one task's result text in the rehydration
 	// primer, so one giant artifact cannot crowd every other task out of a
 	// fresh pod's first input.
@@ -30,6 +35,10 @@ const (
 // message will do. Nothing is released here (noticeNoFirstEvent says why),
 // so the line hedges on a start that is merely late.
 const noFirstEventNotice = "⚠️ task `%s` has produced nothing on its event stream in %s; unless it starts first, your next message here starts a new task instead of going to it"
+
+// lineNotStartedMark is a session turn's line beside the no-first-event
+// notice (markSessionLineNotStarted): the notice's glyph alone.
+const lineNotStartedMark = "⚠️"
 
 // reapLoop enforces the idle TTL — a session nobody has written to for the
 // TTL loses its pod — the overdue bound on a reused pod's running task
@@ -372,8 +381,8 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 			continue
 		}
 		var said, answered, ended string
-		if ref.Role == "" && strings.TrimSpace(ref.Request) != "" {
-			said = ref.Request
+		if req := strings.TrimSpace(ref.Request); ref.Role == "" && req != "" {
+			said = truncateRunes(req, primerTaskAskCap)
 		}
 		task, err := g.client.TasksGet(ctx, ref.Addressee, ref.ID)
 		if err != nil && !isTaskNotFound(err) {
@@ -828,5 +837,29 @@ func (g *Gateway) noticeNoFirstEvent(ctx context.Context, rec *SessionRecord) {
 	if g.closeWaitingLine(fresh) {
 		return
 	}
+	g.markSessionLineNotStarted(fresh)
 	g.post(fresh.Key, fmt.Sprintf(noFirstEventNotice, active.TaskID, g.cfg.FirstEventGrace))
+}
+
+// markSessionLineNotStarted edits the active task's line to lineNotStartedMark
+// beside the no-first-event notice, which posts on its own so it notifies,
+// when that line is a session turn's on a backend that shows task status
+// itself (fixedStatusLine) and still reads submitted: no ⏳ is left above
+// the notice, and the line doesn't repeat it. As closeWaitingLine does, it
+// marks the line shown, so the relay's own submitted render doesn't replace
+// it, and the task's first event does. Callers hold the conversation's
+// session lock.
+func (g *Gateway) markSessionLineNotStarted(rec *SessionRecord) {
+	active := rec.ActiveTask
+	if active == nil || active.StatusMsgID == "" || active.Detached || active.LineClosed || !g.fixedStatusLine(rec, active.TaskID) {
+		return
+	}
+	rs, still := g.lineStillWaiting(active.TaskID)
+	if !still {
+		return
+	}
+	if g.editLine(rec.Key, active.StatusMsgID, lineNotStartedMark, active.TaskID) {
+		rs.lastLine = lineNotStartedMark
+		rs.busyShown = true
+	}
 }
