@@ -419,8 +419,10 @@ func TestTheCapLimitsWhatIsCreated(t *testing.T) {
 	for live, want := range map[int]int{0: 5, controller.MaxUserSchedules - 2: 2, controller.MaxUserSchedules: 0, controller.MaxUserSchedules + 3: 0} {
 		cr := &fakeCreator{made: map[string]bool{}}
 		var out bytes.Buffer
-		if code, res := Run(context.Background(), dir, inputs(live), "", cr, &out); code != 0 || res.Created != want || res.Skipped != 5-want {
-			t.Errorf("live %d: code %d, %+v, want %d created:\n%s", live, code, res, want, out.String())
+		// Past the cap a job is kept, never run (#10783), not lost: every
+		// job is made, the extras as kept-only records.
+		if code, res := Run(context.Background(), dir, inputs(live), "", cr, &out); code != 0 || res.Created != 5 || res.Skipped != 0 || len(res.StoreOnly) != 5-want {
+			t.Errorf("live %d: code %d, %+v, want %d running and %d kept:\n%s", live, code, res, want, 5-want, out.String())
 		}
 		for i := 0; i < want; i++ {
 			if !cr.made[scheduleName("ops", fmt.Sprintf("job-%d", i))] {
@@ -436,7 +438,9 @@ func TestTheCapLimitsWhatIsCreated(t *testing.T) {
 	cr := &fakeCreator{made: map[string]bool{}, invalid: scheduleName("ops", "job-0")}
 	var out bytes.Buffer
 	_, res := Run(context.Background(), dir, inputs(controller.MaxUserSchedules-1), "", cr, &out)
-	if res.Created != 1 || !cr.made[scheduleName("ops", "job-1")] {
+	// job-0's kept record has its name, so the API server refuses that too:
+	// a skip. job-1 runs; the rest are kept past the cap.
+	if res.Created != 4 || res.Skipped != 1 || !cr.made[scheduleName("ops", "job-1")] || len(res.StoreOnly) != 3 {
 		t.Errorf("a refused object kept its place: %+v:\n%s", res, out.String())
 	}
 }
@@ -458,6 +462,9 @@ type fakeCreator struct {
 	made    map[string]bool
 	fail    string
 	invalid string
+	// invalidRunning refuses, as Invalid, every schedule that isn't a
+	// kept-only record.
+	invalidRunning bool
 	// kept is each Secret's records; full refuses every new key (the
 	// Secret's budget spent), keepErr fails every keep, and order logs
 	// each keep and create, to check a record is kept before its schedule.
@@ -498,7 +505,7 @@ func (f *fakeCreator) Create(_ context.Context, s *agentv1alpha1.AgentSchedule) 
 	if s.Name == f.fail {
 		return errors.New("the API server is unavailable")
 	}
-	if s.Name == f.invalid {
+	if s.Name == f.invalid || (f.invalidRunning && keptOnlyCode(s) == "") {
 		return apierrors.NewInvalid(schema.GroupKind{Group: "kubeagents.x-k8s.io", Kind: "AgentSchedule"}, s.Name, nil)
 	}
 	if f.made[s.Name] {

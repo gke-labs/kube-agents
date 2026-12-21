@@ -55,7 +55,7 @@ func assertKeptOnly(t *testing.T, o Outcome, code StoreOnlyReason, why string) {
 // forever (default deny there); the import's own codes must never be the
 // one that runs.
 func TestEveryKeptOnlyCodeIsHeldByTheController(t *testing.T) {
-	for _, code := range []StoreOnlyReason{ReasonInvalid, ReasonScript, ReasonNotCron, ReasonUnlistedProfile, ReasonOutOfBounds, ReasonEditedBuiltin} {
+	for _, code := range []StoreOnlyReason{ReasonInvalid, ReasonScript, ReasonNotCron, ReasonUnlistedProfile, ReasonOutOfBounds, ReasonEditedBuiltin, ReasonOverCap, ReasonRefused} {
 		if code == ReasonUncarriedDelivery || controller.MigratedStoreOnlyRuns(string(code)) {
 			t.Errorf("%q: not held by the controller", code)
 		}
@@ -117,15 +117,16 @@ func TestKeptOnlyRecordsAreTheSameOnARunAgain(t *testing.T) {
 }
 
 // A kept-only record never runs, so it takes no place under the cap: with
-// the install full, it is still made, and a job that would run is skipped.
+// the install full, it is still made, and a job that would run is kept
+// too, past the cap, rather than lost.
 func TestAKeptOnlyRecordIsMadeWithTheCapFull(t *testing.T) {
 	dir := t.TempDir()
 	writeProfile(t, dir, "ops", string(jobsFileOf(withField(userJob, "script", `"report.py"`), withField(userJob, "id", `"runs"`))))
 	cr := &fakeCreator{made: map[string]bool{}}
 	var out bytes.Buffer
 	code, res := Run(context.Background(), dir, inputs(controller.MaxUserSchedules), "", cr, &out)
-	if code != 0 || res.Created != 1 || res.Skipped != 1 || !cr.made[scheduleName("ops", "nightly-drift")] || cr.made[scheduleName("ops", "runs")] {
-		t.Fatalf("code %d, %+v, made %v, want the kept record made and the running job capped:\n%s", code, res, cr.made, out.String())
+	if code != 0 || res.Created != 2 || res.Skipped != 0 || len(res.StoreOnly) != 2 {
+		t.Fatalf("code %d, %+v, made %v, want both kept: the script job, and the running one past the cap:\n%s", code, res, cr.made, out.String())
 	}
 	if !strings.Contains(out.String(), "kept, never run") || !strings.Contains(out.String(), CapReason) {
 		t.Errorf("log doesn't say which was kept and which capped:\n%s", out.String())
@@ -198,5 +199,18 @@ func TestKeptOnlyRecordsHaveABoundOfTheirOwn(t *testing.T) {
 	_, res = Run(context.Background(), dir, inputs(0), "", cr, &again)
 	if res.Created != 0 || res.Existed != MaxKeptRecords || res.Skipped != 5 {
 		t.Fatalf("a run again: %+v, want the kept ones there and the rest still skipped", res)
+	}
+}
+
+// The API server refusing a job's schedule keeps the job as a record,
+// never run, when the record itself is admitted.
+func TestARefusedScheduleIsKept(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(userJob)))
+	cr := &fakeCreator{made: map[string]bool{}, invalidRunning: true}
+	var out bytes.Buffer
+	_, res := Run(context.Background(), dir, inputs(0), "", cr, &out)
+	if res.Created != 1 || len(res.StoreOnly) != 1 || !strings.Contains(out.String(), "the API server refused it") {
+		t.Fatalf("%+v, want the job kept after the refusal:\n%s", res, out.String())
 	}
 }

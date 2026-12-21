@@ -218,6 +218,11 @@ type Outcome struct {
 	// originals Secret, for a job whose delivery the schedule doesn't carry:
 	// Run keeps it before creating Schedule.
 	Original *Original
+	// raw is the job's own bytes, so Run can keep a job it can't make run
+	// (the cap full, the API server refusing it) as a kept-only record.
+	raw json.RawMessage
+	// in is the plan's inputs, for the same.
+	in Inputs
 }
 
 // Original is a Hermes record kept in its profile's originals Secret
@@ -260,6 +265,11 @@ const (
 	// prompt, skills, max_turns or annotation too large, an expression that
 	// never fires or fires too often, an object too large).
 	ReasonOutOfBounds StoreOnlyReason = "out-of-bounds"
+	// ReasonOverCap: a job that would run, past the install's cap. Kept, so
+	// it isn't lost; a person re-creates it once there is room.
+	ReasonOverCap StoreOnlyReason = "over-cap"
+	// ReasonRefused: the API server refused the schedule the job would make.
+	ReasonRefused StoreOnlyReason = "refused"
 	// ReasonEditedBuiltin: a built-in's id whose content is not this
 	// release's template: the person's edited copy, kept so the edit isn't
 	// lost. An unedited copy is dropped: the built-in row covers it.
@@ -413,7 +423,9 @@ func Plan(files []File, in Inputs) []Outcome {
 		}
 		seen := map[string]bool{}
 		for i, raw := range jobs {
-			out = append(out, planJob(f.Profile, i, raw, in, profiles, builtins, seen))
+			o := planJob(f.Profile, i, raw, in, profiles, builtins, seen)
+			o.raw, o.in = raw, in
+			out = append(out, o)
 		}
 	}
 	return out
@@ -790,4 +802,16 @@ func dnsPart(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// kept is o, a job that would run, kept instead as a kept-only record for
+// reason (Run: the cap full, the API server refusing it), named as o was so
+// a run again finds it. ok is false when o carries no job to keep.
+func (o Outcome) kept(reason StoreOnlyReason, why string) (Outcome, bool) {
+	if o.Schedule == nil || o.raw == nil {
+		return o, false
+	}
+	k := keptOnly(o.Profile, o.JobID, o.JobID, o.raw, o.in, reason, why)
+	k.raw, k.in = o.raw, o.in
+	return k, true
 }

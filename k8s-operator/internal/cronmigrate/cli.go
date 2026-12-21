@@ -312,9 +312,15 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		// (the controller counts it out too: userScheduleAdmissible).
 		runs := keptOnlyCode(o.Schedule) == ""
 		if runs && room <= 0 {
-			res.Skipped++
-			fmt.Fprintf(w, "skipped %s: %q\n", where, CapReason)
-			continue
+			// Past the cap a job that would run is kept, never run, so it
+			// isn't lost (#10783): a person re-creates it once there's room.
+			k, ok := o.kept(ReasonOverCap, CapReason)
+			if !ok {
+				res.Skipped++
+				fmt.Fprintf(w, "skipped %s: %q\n", where, CapReason)
+				continue
+			}
+			o, runs = k, false
 		}
 		if !runs && keptRoom <= 0 {
 			res.Skipped++
@@ -362,9 +368,25 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			continue
 		case apierrors.IsInvalid(err):
 			// The API server refused the object itself: it would refuse it on
-			// every run, so it is a skip, not a failure to run again for.
+			// every run. A job that would run is kept instead, never run
+			// (#10783); a kept record it refuses too is a skip.
+			why := "the API server refused it: " + err.Error()
+			if k, ok := o.kept(ReasonRefused, "the API server refused the schedule it would make"); runs && ok && keptRoom > 0 {
+				if o.Original != nil || k.Original != nil {
+					if !keep(&k, where) {
+						continue
+					}
+				}
+				if cerr := cr.Create(ctx, k.Schedule); cerr == nil || apierrors.IsAlreadyExists(cerr) {
+					keptRoom--
+					res.Created++
+					res.StoreOnly = append(res.StoreOnly, k.Profile+"/"+k.JobID)
+					fmt.Fprintf(w, "created %s from %s (kept, never run: %q)\n", k.Schedule.Name, where, why)
+					continue
+				}
+			}
 			res.Skipped++
-			fmt.Fprintf(w, "skipped %s: %q\n", where, "the API server refused it: "+err.Error())
+			fmt.Fprintf(w, "skipped %s: %q\n", where, why)
 			continue
 		default:
 			code = 1
