@@ -2128,10 +2128,10 @@ control the rest of its spec. A tool image mounted on this profile alone assumes
 every task on it is a helper script run.
 
 `profiles.projectPlanner.enabled` (default `false`) renders
-`AgentProfile/project-planner`, which answers questions about the install's own
-history: is anyone already on this, what happened last time, who owns it. It
-reads the managed repositories' issues and pull requests and the reviewed
-records in the GitOps repository, cites what it finds, and reads no cluster.
+`AgentProfile/project-planner`, which reads the managed repositories' issues
+and pull requests and the reviewed decision and lesson records in the GitOps
+repository (owners, active work, decisions), cites what it finds, and reads
+no cluster, alert history, onboarding, or fleet-audit reports.
 Its persona is the `persona-project-planner` image, built from
 `agents/project-planner/persona`.
 `profiles.projectPlanner.{description,persona.image,harness,allowedTiers,repositoryReads,lifecycle,concurrency,resources}`
