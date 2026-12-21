@@ -16,21 +16,24 @@
 
 The lock pins every package that `uv sync` and `uv run` install in bench/. A
 run installs the files that the lock names. It does not take the newest files
-on PyPI, where a release can be half uploaded. CI runs plain `uv sync` and
-`uv run`, with no `--locked`. While the lock agrees with pyproject.toml, uv
-installs the lock and resolves nothing. When they disagree, uv resolves again
-on each run. These tests find some of the disagreements that an edit of
-pyproject.toml makes: a changed dependency, dependency group, requires-python,
-version or devops-bench commit. `uv lock --check` finds all of them.
+on PyPI, where a release can be half uploaded. The Prow eval jobs run plain
+`uv sync` and `uv run`, with no `--locked`. While the lock agrees with
+pyproject.toml, uv installs the lock and resolves nothing. When they disagree,
+uv resolves again on each run. These tests find some of the disagreements that
+an edit of pyproject.toml makes: a changed dependency, dependency group,
+requires-python, version or devops-bench commit. `uv lock --check`, which the
+bench-tests job runs, finds all of them.
 
 To fix a failure, run `cd bench && uvx uv@<newest> lock` and commit uv.lock in
 the same change.
 
-.python-version is held at the python3 of the image that the Prow eval jobs
-run in (GoogleCloudPlatform/oss-test-infra, prow/prowjobs/gke-labs/kube-agents/;
-docs/prow-jobs/README.md). A newer pin makes uv download CPython on each Prow
-run, and the grader then runs on the Python whose wheels publish last. The hold
-lifts when that image's python3 moves.
+.python-version is held at the python3 of kubekins-e2e, the image that the
+Prow eval jobs run in (job configs in GoogleCloudPlatform/oss-test-infra,
+prow/prowjobs/gke-labs/kube-agents/). That python3 is 3.13: a nightly's
+`uv run` logs it as the interpreter at /usr/bin/python3. A newer pin makes uv
+download CPython on each Prow run, and the grader then runs on the Python whose
+wheels publish last. The hold lifts when that image's python3 moves. The
+bench-tests job sets up the Python that this file pins.
 """
 
 from __future__ import annotations
@@ -54,8 +57,9 @@ TOOL_UV = PYPROJECT.get("tool", {}).get("uv", {})
 HARNESS = "devops-bench"
 #: The index that pyproject.toml pins, as the lock records it.
 PYPI = "https://pypi.org/simple"
-#: The lock schema that the uv of each runner reads: UV_VERSION in deploy/docker/Dockerfile and
-#: hack/ci-scale-nightly.sh, and the uv of the Prow image.
+#: The lock schema that the uv of each runner reads: UV_VERSION in deploy/docker/Dockerfile (which
+#: .evals/setup-kind.sh and the bench-tests job install) and hack/ci-scale-nightly.sh, and the uv
+#: of the Prow image.
 LOCK_SCHEMA = 1
 #: The platform where Prow runs the grader.
 CI_PLATFORM = {"sys_platform": "linux", "platform_machine": "x86_64"}
@@ -64,6 +68,8 @@ CUTOFF_OPTIONS = ("exclude-newer", "exclude-newer-package")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 #: uv marks the requires-dist entry of an optional dependency with its extra.
 EXTRA_MARKER_RE = re.compile(r"\bextra\s*==")
+#: The key of a dependency-group entry that includes another group's requirements.
+INCLUDE_GROUP = "include-group"
 RELOCK = "bench/uv.lock is stale: run `cd bench && uvx uv@<newest> lock` and commit uv.lock"
 
 
@@ -95,6 +101,17 @@ def _groups(groups: dict, read) -> dict:
     return {canonicalize_name(name): {read(item) for item in items} for name, items in groups.items()}
 
 
+def _expanded(groups: dict) -> dict:
+    """Each dependency group's requirements, with an include-group entry replaced by that group's."""
+    named = {canonicalize_name(name): items for name, items in groups.items()}
+
+    def requirements(name: str) -> list:
+        items = named[canonicalize_name(name)]
+        return [r for i in items for r in (requirements(i[INCLUDE_GROUP]) if isinstance(i, dict) else [i])]
+
+    return {name: requirements(name) for name in named}
+
+
 def test_the_lock_holds_the_dependencies_of_pyproject():
     locked = _required(_package(PROJECT["name"])["metadata"]["requires-dist"])
     assert locked == {_declared(d) for d in PROJECT["dependencies"]}, RELOCK
@@ -107,7 +124,12 @@ def test_an_optional_dependency_is_not_read_as_a_dependency():
 
 def test_the_lock_holds_the_dependency_groups_of_pyproject():
     locked = _groups(_package(PROJECT["name"])["metadata"].get("requires-dev", {}), _locked)
-    assert locked == _groups(PYPROJECT.get("dependency-groups", {}), _declared), RELOCK
+    assert locked == _groups(_expanded(PYPROJECT.get("dependency-groups", {})), _declared), RELOCK
+
+
+def test_an_included_group_is_read_as_its_requirements():
+    groups = {"dev": ["a>=1"], "CI": [{"include-group": "Dev"}, "b>=2"]}
+    assert _expanded(groups) == {"dev": ["a>=1"], "ci": ["a>=1", "b>=2"]}
 
 
 def test_the_locked_devops_bench_is_the_pinned_commit():

@@ -11,11 +11,11 @@ requires-python = ">=3.13"
 license = { text = "Apache-2.0" }
 dependencies = [
     # No PyPI release yet -- pin a kubernetes-sigs/devops-bench git SHA.
-    # Bump the SHA deliberately, and run `uv lock` in the same change: uv.lock
-    # pins this commit and everything under it. It holds click below the
-    # version deploy/docker/credential-proxy-requirements.txt pins, because
-    # deepeval, which devops-bench requires, caps click below 8.4.0. The hold
-    # lifts when deepeval raises that cap, at the next `uv lock --upgrade`.
+    # Bump the SHA deliberately, and run `uvx uv@<newest> lock` in the same
+    # change: uv.lock pins this commit and everything under it. The lock holds
+    # click below 8.4.0, older than other manifests in this tree pin, because
+    # deepeval, which devops-bench requires, caps it there. The hold lifts when
+    # deepeval raises that cap, at the next `uv lock --upgrade`.
     # Carries #48 (agent entry-point discovery) and #49 (BENCH_TF_ROOT), which
     # this harness requires, plus #47's deterministic verification -- the
     # `resource_property` verifier the upstream tasks score with.
@@ -131,9 +131,8 @@ dev = [
 [tool.uv]
 required-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 
-# Pin the index explicitly so a machine-wide default (a corporate mirror, an
-# internal proxy) cannot leak into resolution -- `uv sync` on any machine
-# resolves against public PyPI regardless of host-level uv configuration.
+# Pin the index explicitly, so that resolution uses public PyPI and not a
+# machine-wide default (a corporate mirror, an internal proxy).
 # UV_DEFAULT_INDEX in the environment still outranks this index, and
 # tests/test_uv_lock.py fails a lock that records another index.
 [[tool.uv.index]]
