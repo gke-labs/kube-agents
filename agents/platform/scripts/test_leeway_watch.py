@@ -4395,6 +4395,8 @@ class SilenceMarkerTests(unittest.TestCase):
             print("would page")
             return 0
 
+        # Exactly "true" is the canary row: a real tick, still posting only
+        # the marker. Any other true value is a dry tick.
         for value in ("1", "true", "on", "TRUE", "yes", "ture"):
             with self.subTest(value=value):
                 out, err, calls = self.run_main(
@@ -4402,7 +4404,7 @@ class SilenceMarkerTests(unittest.TestCase):
                 )
                 self.assertEqual("[SILENT]\n", out)
                 self.assertEqual("would page\n", err)
-                self.assertEqual([True], calls)
+                self.assertEqual([value != "true"], calls)
 
     def test_only_an_explicit_false_makes_a_script_run_live(self) -> None:
         for value in ("", "0", "false", "No", " off "):
@@ -4968,7 +4970,8 @@ class FakeHelperState:
             pass
 
         self.module.RunAlreadySaved = RunAlreadySaved
-        self.module.stream_name = lambda base: base
+        # A canary row's stream, as helper_state names it.
+        self.module.stream_name = lambda base: base + "-canary" if os.environ.get("KA_PARAM_DRY_RUN") == "true" else base
         self.module.load = self.load
         self.module.classify = self.classify
         self.module.save_ok = self.save_ok
@@ -5149,6 +5152,55 @@ class ScriptRunStateTests(unittest.TestCase):
         self.assertEqual([], self.store.saves)
         out, err = self.run_main(FakeDelegate(real_delegate_client.NoDelegateSocket()), dry=True)
         self.assertEqual(("[SILENT]\n", []), (out, self.store.saves))
+
+    def test_a_canary_saves_its_own_advanced_state_and_posts_only_the_marker(self) -> None:
+        with mock.patch.dict(os.environ, {watch.DRY_RUN_PARAM_ENV: "true"}):
+            out, err = self.run_main(self.ok_fleet())
+            self.assertEqual("[SILENT]\n", out)
+            self.assertIn("2 pod placement problems", err)
+            kind, state, _ = self.store.saves[-1]
+            self.assertEqual("ok", kind)
+            self.assertEqual(2, len(state["ledger"]["findings"]))
+            self.assertEqual({C1, C2}, set(state["ledger"][watch.DELEGATE_CURSOR_KEY]["checked"]))
+            self.assertIn(watch.OUTAGE_KEY, state["ledger"])
+            # The next canary run loads it: nothing new to say.
+            out, err = self.run_main(self.ok_fleet())
+            self.assertEqual(("[SILENT]\n", ""), (out, err))
+        self.assertEqual(["leeway-watch-canary"] * 2, self.store.streams)
+
+    def test_a_canary_reaches_no_topic_and_no_log(self) -> None:
+        published = []
+
+        def publish(summary, path):
+            published.append(os.environ.get(watch.NATS_URL_ENV))
+            return True, None
+
+        agent_logs = Path(os.environ["PLATFORM_AGENT_HOME"]) / "logs"
+        with mock.patch.dict(os.environ, {watch.DRY_RUN_PARAM_ENV: "true", watch.NATS_URL_ENV: "nats://bus:4222"}), \
+                mock.patch.object(watch, "publish_blackboard_topic", side_effect=publish):
+            self.run_main(self.ok_fleet())
+            out, err = self.run_main(FakeDelegate(real_delegate_client.NoDelegateSocket()))
+            self.assertEqual(os.environ[watch.NATS_URL_ENV], "nats://bus:4222")
+        self.assertEqual([None], published)
+        self.assertFalse(agent_logs.exists())
+        # The failed canary run saves on its stream and says its line only on stderr.
+        self.assertEqual(("[SILENT]\n", "failed"), (out, self.store.saves[-1][0]))
+        self.assertIn("didn't run today", err)
+
+    def test_any_other_dry_run_parameter_saves_nothing(self) -> None:
+        with mock.patch.dict(os.environ, {watch.DRY_RUN_PARAM_ENV: "1"}):
+            out, err = self.run_main(self.ok_fleet())
+        self.assertEqual("[SILENT]\n", out)
+        self.assertIn("pod placement problems", err)
+        self.assertEqual(([], ["leeway-watch"]), (self.store.saves, self.store.streams))
+
+    def test_a_quiet_runs_stderr_preview_is_cut_to_what_the_worker_keeps(self) -> None:
+        err = io.StringIO()
+        with redirect_stderr(err), redirect_stdout(io.StringIO()) as out:
+            watch.emit("é" * watch.STDERR_PREVIEW_MAX_BYTES, quiet=True)
+        self.assertEqual("[SILENT]\n", out.getvalue())
+        self.assertLessEqual(len(err.getvalue().encode()), watch.STDERR_PREVIEW_MAX_BYTES)
+        self.assertTrue(err.getvalue().endswith(watch.STDERR_PREVIEW_CUT_MARK))
 
     def test_a_full_lap_with_no_clean_read_posts_the_outage_line_once(self) -> None:
         clusters = [f"p1/us-central1/c{i}" for i in range(4)]

@@ -221,7 +221,9 @@ transient outage does not erase state and re-page as new tomorrow. A quiet
 tick prints nothing. Run as a profile's script task (#5622), a quiet tick
 prints the silence marker, `[SILENT]`, since the gateway posts an empty
 result, and `KA_PARAM_DRY_RUN` set to anything but an explicit false makes it
-a dry run that prints only the marker, its preview going to stderr.
+print only the marker, its text going to stderr: exactly `true` is the canary
+row, which runs a real tick and saves on its own `-canary` stream but reaches
+no topic and no log; any other true value is a dry run that saves nothing.
 """
 
 from __future__ import annotations
@@ -881,6 +883,14 @@ RECORD_STATE_KEY = "state"
 STATE_LEDGER_KEY = "ledger"
 STATE_LAST_FAILURE_KEY = "last_failure"
 SCRATCH_HOME_PREFIX = "leeway-watch-"
+# The worker keeps at most this much of a script's stderr, so a preview there
+# is cut to it, the cut marked.
+STDERR_PREVIEW_MAX_BYTES = 16 * 1024
+STDERR_PREVIEW_CUT_MARK = "\n[preview cut]\n"
+# What a canary run must not reach: the blackboard topic (no bus URL), and the
+# agent's log (pointed into the scratch home, which is discarded).
+CANARY_UNSET_ENV = (NATS_URL_ENV,)
+AGENT_HOME_ENV = "PLATFORM_AGENT_HOME"
 # helper_state failure stages: plain tokens.
 STAGE_DELEGATE = "delegate-unavailable"
 STAGE_TICK = "tick"
@@ -3814,38 +3824,46 @@ def tick_failure_line(exc: Exception) -> str:
     return FAILED_TICK_LINE.format(reason=reason, next=next_attempt(needs_admin(reason)))
 
 
-def emit(text: str, *, dry_run: bool) -> int:
+def emit(text: str, *, quiet: bool) -> int:
     """A script task's result: the run's text, or SILENT_MARKER for none. The
     gateway posts an empty result, and only the exact marker is silent
-    (a2a/gateway/scheduled_reports.go). A dry run posts only the marker; its
-    preview goes to stderr, which the worker keeps only by size."""
-    if dry_run:
+    (a2a/gateway/scheduled_reports.go). A quiet run (a dry run or a canary)
+    posts only the marker; its text goes to stderr as a preview, cut to what
+    the worker keeps (STDERR_PREVIEW_MAX_BYTES)."""
+    if quiet:
+        preview = text.encode()
+        if len(preview) > STDERR_PREVIEW_MAX_BYTES:
+            room = STDERR_PREVIEW_MAX_BYTES - len(STDERR_PREVIEW_CUT_MARK.encode())
+            text = preview[:room].decode(errors="ignore") + STDERR_PREVIEW_CUT_MARK
         sys.stderr.write(text)
         text = ""
     sys.stdout.write(text if text.strip() else SILENT_MARKER + "\n")
     return 0
 
 
-def save_failed_run(helper_state: Any, stream: str, loaded: Any, stage: str, exc: Exception, *, dry_run: bool) -> int:
+def save_failed_run(
+    helper_state: Any, stream: str, loaded: Any, stage: str, exc: Exception, *, preview: bool, quiet: bool
+) -> int:
     """A run that never reached a round: helper_state keeps the loaded state
     unchanged and counts the failure, and the line posts only when the
-    failure is new, so a standing one says nothing."""
+    failure is new, so a standing one says nothing. A preview saves nothing;
+    a quiet run (a canary) saves, and its line goes to stderr."""
     failure = {"stage": stage, "detail": redacted_detail(exc), "error_class": type(exc).__name__}
-    if dry_run:
-        return emit(tick_failure_line(exc) + "\n", dry_run=True)
+    if preview:
+        return emit(tick_failure_line(exc) + "\n", quiet=True)
     transition = helper_state.classify(loaded, failure)
     text = tick_failure_line(exc) + "\n" if transition.new_failure else ""
     try:
         helper_state.save_failed(stream, loaded, transition.failure)
     except helper_state.RunAlreadySaved:
         # A retried run whose first attempt saved and posted: say nothing more.
-        return emit("", dry_run=False)
+        return emit("", quiet=quiet)
     except Exception as save_exc:  # noqa: BLE001 - an unsaved failure still posts its line
         sys.stderr.write(f"{LINE_PREFIX} watch: saving the failed run: {type(save_exc).__name__}\n")
-    return emit(text, dry_run=False)
+    return emit(text, quiet=quiet)
 
 
-def run_as_script(dry_run: bool) -> int:
+def run_as_script(hand_dry_run: bool) -> int:
     """A script task's run: load the run record, unpack it into a scratch
     home, tick there, and save what the tick left through helper_state.
 
@@ -3854,9 +3872,17 @@ def run_as_script(dry_run: bool) -> int:
     moved, and the tick's own failure text posts as on the roster's run.
     One that never reached a round (no socket, no sweep part, no children
     advertised, a refused first round), or whose state is not this script's,
-    is a failed run (save_failed), keeping the loaded state. A dry run saves
-    nothing. The text is posted after the save, so a retried run that gets
-    RunAlreadySaved posts nothing: its first attempt posted.
+    is a failed run (save_failed), keeping the loaded state. The text is
+    posted after the save, so a retried run that gets RunAlreadySaved posts
+    nothing: its first attempt posted.
+
+    A canary row (KA_PARAM_DRY_RUN exactly "true", so stream_name gives the
+    -canary stream) runs a real tick and saves on its own stream, but posts
+    only the marker, its text going to stderr, and reaches no blackboard
+    topic and no log outside the scratch home. Any other true
+    KA_PARAM_DRY_RUN, like the --dry-run flag, is a preview: a dry tick,
+    nothing saved, the text on stderr. It is not a canary, so a save there
+    would land on the real stream.
 
     A record that can't be loaded is not saved over: save_failed would store
     no state, and the next run would start from an empty ledger and post
@@ -3867,15 +3893,20 @@ def run_as_script(dry_run: bool) -> int:
     import helper_state
 
     stream = helper_state.stream_name(STATE_STREAM)
+    canary = stream != STATE_STREAM
+    preview = hand_dry_run or (dry_run_param() and not canary)
+    quiet = preview or canary
     try:
         loaded = helper_state.load(stream)
     except Exception as exc:  # noqa: BLE001 - the store, or a record that is not this script's
         sys.stderr.write(f"{LINE_PREFIX} watch: loading its run record: {type(exc).__name__}\n")
-        return emit(tick_failure_line(LedgerUnusable(type(exc).__name__)) + "\n", dry_run=dry_run)
+        return emit(tick_failure_line(LedgerUnusable(type(exc).__name__)) + "\n", quiet=quiet)
     try:
         ledger, last_failure = unpack_state(loaded[1].get(RECORD_STATE_KEY) if loaded is not None else None)
     except ValueError as exc:
-        return save_failed_run(helper_state, stream, loaded, STAGE_STATE, LedgerUnusable(str(exc)), dry_run=dry_run)
+        return save_failed_run(
+            helper_state, stream, loaded, STAGE_STATE, LedgerUnusable(str(exc)), preview=preview, quiet=quiet
+        )
 
     _round_reached, _tick_failure, _outage_clusters = False, None, None
     crashed: Exception | None = None
@@ -3886,33 +3917,42 @@ def run_as_script(dry_run: bool) -> int:
             save_ledger(home, ledger)
         if last_failure:
             (home / FAILURE_MARKER_FILE_NAME).write_text(last_failure + "\n", encoding="utf-8")
-        before = os.environ.get(WATCH_HOME_ENV)
-        os.environ[WATCH_HOME_ENV] = scratch
+        overrides: dict[str, str | None] = {WATCH_HOME_ENV: scratch}
+        if canary:
+            overrides.update(dict.fromkeys(CANARY_UNSET_ENV))
+            overrides[AGENT_HOME_ENV] = scratch
+        before = {name: os.environ.get(name) for name in overrides}
         try:
+            for name, value in overrides.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
             with contextlib.redirect_stdout(said):
-                tick(dry_run=dry_run)
+                tick(dry_run=preview)
         except Exception as exc:  # noqa: BLE001 - a tick that raised past its own failure path
             crashed = exc
         finally:
-            if before is None:
-                os.environ.pop(WATCH_HOME_ENV, None)
-            else:
-                os.environ[WATCH_HOME_ENV] = before
+            for name, value in before.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
         if crashed is not None or (_tick_failure is not None and not _round_reached):
             failure = crashed or _tick_failure
             stage = STAGE_DELEGATE if isinstance(failure, DelegateUnavailable) else STAGE_TICK
-            return save_failed_run(helper_state, stream, loaded, stage, failure, dry_run=dry_run)
+            return save_failed_run(helper_state, stream, loaded, stage, failure, preview=preview, quiet=quiet)
         try:
             next_ledger = load_ledger(home)
         except LedgerUnusable as exc:
-            return save_failed_run(helper_state, stream, loaded, STAGE_TICK, exc, dry_run=dry_run)
+            return save_failed_run(helper_state, stream, loaded, STAGE_TICK, exc, preview=preview, quiet=quiet)
         next_failure = previous_tick_failure(home)
 
     lines = said.getvalue().splitlines()
     if _outage_clusters:
         lines.append(OUTAGE_LINE.format(count=_outage_clusters))
-    if dry_run:
-        return emit("".join(line + "\n" for line in lines), dry_run=True)
+    if preview:
+        return emit("".join(line + "\n" for line in lines), quiet=True)
     transition = helper_state.classify(loaded, None)
     if transition.recovered and RECOVERED_LINE not in lines:
         # The run before failed without a round, so its failure is in the
@@ -3924,12 +3964,11 @@ def run_as_script(dry_run: bool) -> int:
     try:
         helper_state.save_ok(stream, state, summary)
     except helper_state.RunAlreadySaved:
-        return emit("", dry_run=False)
+        return emit("", quiet=quiet)
     except Exception as exc:  # noqa: BLE001 - as the roster's run, an unsaved run posts only that it couldn't save
         sys.stderr.write(f"{LINE_PREFIX} watch: saving the run: {type(exc).__name__}\n")
-        return emit(FAILED_WRITE_LINE.format(reason=FAILED_REASON_WRITE, next=next_attempt(False)) + "\n", dry_run=False)
-    return emit("".join(line + "\n" for line in lines), dry_run=False)
-
+        return emit(FAILED_WRITE_LINE.format(reason=FAILED_REASON_WRITE, next=next_attempt(False)) + "\n", quiet=quiet)
+    return emit("".join(line + "\n" for line in lines), quiet=quiet)
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the daily fleet topology skew & leeway watch.")
@@ -3950,7 +3989,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
     # A script task (#5622): its result is the post, and its state is
     # helper_state's run record (run_as_script).
-    return run_as_script(args.dry_run or dry_run_param())
+    return run_as_script(args.dry_run)
 
 
 if __name__ == "__main__":
