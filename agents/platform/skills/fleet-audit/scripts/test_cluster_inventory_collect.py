@@ -829,15 +829,19 @@ class ProfileRecord(unittest.TestCase):
         twice["inventory"]["findings"] = twice["inventory"]["findings"][:1] * 2
         bad_command = cic.inventory_record(dict(meta, cluster="bad-command"), coverage)
         bad_command["coverage"]["run"][0]["command"] = "echo trust me"
+        # A finding whose check is not text fails building the manifest entry itself.
+        list_check = cic.inventory_record(dict(meta, cluster="list-check"), coverage)
+        list_check["inventory"]["findings"] = [dict(list_check["inventory"]["findings"][0], check=[])]
         merged = cic.merge_records([
             (t("ok"), cic.seal_record(cic.inventory_record(dict(meta, cluster="ok"), coverage))),
             (t("twice"), cic.seal_record(twice)),
             (t("bad-command"), cic.seal_record(bad_command)),
+            (t("list-check"), cic.seal_record(list_check)),
         ])
         collected, failed = _split(merged)
         self.assertEqual(sorted(collected), [t("ok")])
-        self.assertEqual(sorted(failed), [t("bad-command"), t("twice")])
-        for name in ("bad-command", "twice"):
+        self.assertEqual(sorted(failed), [t("bad-command"), t("list-check"), t("twice")])
+        for name in ("bad-command", "list-check", "twice"):
             self.assertTrue(failed[t(name)].startswith("the record's findings would not pass the findings document's checks: "), failed[t(name)])
         document = audit_report.draft_findings(merged, cic.MANIFEST_AUDIT)
         audit_report.validate_findings(audit_report._with_pending_recommendations(document), cic.MANIFEST_AUDIT)

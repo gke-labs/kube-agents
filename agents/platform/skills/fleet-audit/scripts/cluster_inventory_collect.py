@@ -934,14 +934,16 @@ def _document_problem(target: str, inventory: dict, now: str) -> str:
     rather than the reason no cluster's document is written."""
     import audit_report  # noqa: PLC0415  # the merge's alone; the record route doesn't load it
 
-    manifest = {
-        "audit": MANIFEST_AUDIT, "collector": Path(__file__).name, "started_at": now, "finished_at": now,
-        "clusters": [manifest_entry(target, inventory)],
-    }
     try:
+        # The entry is built in here too: a finding of the wrong shape (a `check`
+        # that isn't text) fails building it, and that is this record's fault alone.
+        manifest = {
+            "audit": MANIFEST_AUDIT, "collector": Path(__file__).name, "started_at": now, "finished_at": now,
+            "clusters": [manifest_entry(target, inventory)],
+        }
         document = audit_report.draft_findings(manifest, MANIFEST_AUDIT)
         audit_report.validate_findings(audit_report._with_pending_recommendations(document), MANIFEST_AUDIT)
-    except (audit_report.ValidationError, KeyError, TypeError, ValueError) as exc:
+    except (audit_report.ValidationError, AttributeError, KeyError, TypeError, ValueError) as exc:
         return f"the record's findings would not pass the findings document's checks: {exc}"
     return ""
 
