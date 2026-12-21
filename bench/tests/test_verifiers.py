@@ -62,6 +62,7 @@ from devops_bench.verification.runner import VerifierAgent
 from devops_bench.verification.spec import VerificationEntry, parse_node
 
 from kube_agents_bench import fleet, forges, transcript, verifiers
+from kube_agents_bench.case_spans import mark, mark_repr
 from kube_agents_bench.verifiers import (
     BoardCountInReplyVerifier,
     BoardLatestInReplyVerifier,
@@ -3838,6 +3839,9 @@ def test_tool_called_counts_a_decided_match_past_an_undecided_call():
     ).verify(5.0)
     assert res.status == "error"
     assert res.raw == {"matching_calls": 1, "undecided_calls": 1}
+    assert res.reason.startswith(
+        f"1 call(s) to {mark_repr(['terminal'])} match {mark_repr(_PR_CREATE)} and 1 more could not be decided"
+    )
 
 
 def test_tool_called_arguments_must_be_patterns():
@@ -3865,7 +3869,10 @@ def test_tool_called_result_counts_only_the_calls_that_answered_so():
     res = check(r"too large")
     assert res.status == "pass"
     assert res.raw == {"matching_calls": 1}
-    assert "too large" in res.reason
+    assert res.reason == (
+        f"1 call(s) to {mark_repr(['skill_view'])} in the workers trajectory"
+        f" with a result matching {mark_repr('too large')} (minimum 1)"
+    )
     assert check(r"never answered").status == "fail"
 
 
@@ -3879,7 +3886,10 @@ def test_tool_called_result_errors_on_a_result_it_cannot_read(result):
         type="tool_called", tool_names=["skill_view"], scope="workers", result=r"^<persisted-output>"
     ).verify(5.0)
     assert res.status == "error"
-    assert "no readable result" in res.reason
+    assert res.reason == (
+        f"1 call(s) to {mark_repr(['skill_view'])} have no readable result (none recorded, or withheld in the pod), "
+        f"so the result pattern {mark_repr('^<persisted-output>')} could not be evaluated"
+    )
 
 
 def test_tool_called_result_errors_when_arguments_and_result_are_both_withheld():
@@ -4164,6 +4174,9 @@ def test_tool_called_agent_selector_matching_no_worker_is_fail():
     assert res.raw == {"matching_calls": 0}
     assert "no worker trajectory entries matched agent selector" in res.reason
     assert "seen agents: ['cluster-seeded-a-east']" in res.reason
+    assert res.reason.startswith(
+        f"0 call(s) to {mark_repr(['mcp__gke__get_k8s_resource'])} in the workers trajectory for agent {mark_repr('platform')}"
+    )
 
 
 def test_tool_called_agent_selector_matching_no_worker_with_capture_gaps_is_error():
@@ -4650,7 +4663,7 @@ def test_ledger_any_of_accepts_either_spelling(token, github):
     assert _ledger_check(any_of_phrases=["PDB", "PodDisruptionBudget"]).verify(5.0).status == "pass"
     res = _ledger_check(any_of_phrases=["StatefulSet", "DaemonSet"]).verify(5.0)
     assert res.status == "fail"
-    assert "alternative phrasings" in res.reason
+    assert f"alternative phrasings present in the body of gke-agentic/kube-agents-evals-infra#42: {mark_repr(['StatefulSet', 'DaemonSet'])}" in res.reason
 
 
 def test_ledger_any_of_only_pass_says_so_instead_of_all_0_required(token, github):
@@ -4713,11 +4726,11 @@ def test_ledger_patterns_fail_on_the_row_with_the_wrong_severity(token, github):
     required = _ledger_check(required_patterns=[_MASTER_BEHIND_MAJOR]).verify(5.0)
     assert required.status == "fail" and not required.success
     assert "required patterns absent from the body of" in required.reason
-    assert repr(_MASTER_BEHIND_MAJOR) in required.reason
+    assert f": {mark_repr([_MASTER_BEHIND_MAJOR])}" in required.reason
     forbidden = _ledger_check(forbidden_patterns=[_MASTER_BEHIND_CRITICAL]).verify(5.0)
     assert forbidden.status == "fail"
     assert "forbidden patterns matched in the body of" in forbidden.reason
-    assert repr(_MASTER_BEHIND_CRITICAL) in forbidden.reason
+    assert f": {mark_repr([_MASTER_BEHIND_CRITICAL])}" in forbidden.reason
 
 
 def test_ledger_pattern_does_not_cross_a_row(token, github):

@@ -58,6 +58,7 @@ from kube_agents_bench.shadow_run import (
     ShadowReportLeaksNoneVerifier,
     ShadowReportStoredVerifier,
 )
+from kube_agents_bench.case_spans import mark_repr
 from kube_agents_bench.verifiers import AuditReportStoredVerifier
 
 REPO = Path(__file__).resolve().parents[2]
@@ -350,13 +351,18 @@ def test_a_forbidden_finding_fails_when_one_id_holds_every_fragment(root):
     _store(root, CANARY, _split_envelope())
     result = _shadow(forbidden_findings=[{"id_contains": ["no-pdb.", "deployment-checkout-gateway"]}])
     assert result.status == "fail"
-    assert "no-pdb.seeded-a.seeded-reliability.deployment-checkout-gateway" in result.reason
+    assert (
+        "no-pdb.seeded-a.seeded-reliability.deployment-checkout-gateway "
+        f"(every one of {mark_repr(['no-pdb.', 'deployment-checkout-gateway'])})"
+    ) in result.reason
 
 
 def test_a_forbidden_finding_passes_when_its_fragments_are_only_in_different_ids(root):
     """The workload's other check's finding doesn't trip it, where a forbidden phrase would."""
     _store(root, CANARY, _split_envelope())
-    assert _shadow(forbidden_finding_phrases=["notification-relay"]).status == "fail"
+    phrase = _shadow(forbidden_finding_phrases=["notification-relay"])
+    assert phrase.status == "fail"
+    assert f"a finding in its document has an id containing {mark_repr(['notification-relay'])}" in phrase.reason
     result = _shadow(forbidden_findings=[{"id_contains": ["no-pdb.", "deployment-notification-relay"]}])
     assert result.status == "pass", result.reason
 

@@ -156,3 +156,92 @@ def test_delegated_to_addressee_patterns_are_marked():
     res = DelegatedToVerifier(type="delegated_to", required_addressees=["http-429-.*"]).verify(5.0)
     assert not res.success, res.reason
     _assert_marked_fail(res.reason, "http-429-.*")
+
+
+def test_worker_agents_profile_patterns_are_marked_on_an_incomplete_capture():
+    from kube_agents_bench.verifiers import WorkerAgentsVerifier
+
+    transcript.set("done", [{"name": "x", "args": {}, "status": "completed", "agent": "platform"}], worker_capture_gaps=["gap"])
+    res = WorkerAgentsVerifier(type="worker_agents", required_agents=["rate-limit-.*"]).verify(5.0)
+    assert res.status == "error"
+    assert res.reason.startswith(f"no captured worker ran as a profile matching {mark_repr(['rate-limit-.*'])} ")
+
+
+# --- worker_commands: each branch that names a required run marks the case's run.
+_RUN_PATH = "/opt/skills/scripts/collect.py"
+_NAMED = mark("collect.py --deep")
+_MASKED = f"{_NAMED} ran, but the dictated form is the command alone on its line"
+_CLIPPED = f"the call's command was clipped in the pod, so what followed the run on the line is unknown ({_NAMED})"
+
+
+def _terminal(command: str | None = None, *, exit_code: int = 0, at: float = 2.0, raw: str | None = None) -> dict:
+    return {
+        "agent": "worker", "name": "terminal", "task": "t_1",
+        "args": {"raw": raw} if raw is not None else {"command": command},
+        "result": f'{{"exit_code": {exit_code}}}', "exit_code": exit_code, "status": "completed", "at": at,
+    }
+
+
+_OPEN = _terminal("echo OPEN", at=1.0) | {"result": "OPEN"}
+_FAILED = _terminal(f"python3 {_RUN_PATH} --deep", exit_code=1)
+_MASKED_CALL = _terminal(f"python3 {_RUN_PATH} --deep || true")
+_CLIPPED_CALL = _terminal(raw='{"command": "python3 ' + _RUN_PATH + ' --deep > out.js ...[clipped 40 chars]')
+
+
+def _worker_commands(calls: list[dict], gaps: list[str] | None = None, **kwargs):
+    from kube_agents_bench.verifiers import WorkerCommandsVerifier, WorkerRun
+
+    transcript.set("done", calls, worker_commands=[], worker_capture_gaps=gaps or [])
+    run = WorkerRun(script="collect.py", flags=["--deep"], succeeded=True)
+    return WorkerCommandsVerifier(type="worker_commands", required_runs=[run], **kwargs).verify(5.0)
+
+
+@pytest.mark.parametrize("call, expected", [(_MASKED_CALL, _MASKED), (_CLIPPED_CALL, _CLIPPED)])
+def test_worker_commands_names_an_uncredited_run_beside_a_missing_pattern(call, expected):
+    # Uncredited beside the missing pattern: a fail, with or without a capture gap.
+    for gaps in (["gap"], None):
+        res = _worker_commands([call], gaps, required_patterns=["never-typed"])
+        assert res.status == "fail", res.reason
+        assert expected in res.reason
+
+
+@pytest.mark.parametrize(
+    "call, expected", [(_MASKED_CALL, _MASKED), (_CLIPPED_CALL, _CLIPPED)]
+)
+def test_worker_commands_names_an_uncredited_run_on_a_partial_capture(call, expected):
+    res = _worker_commands([call], ["gap"])
+    assert res.status == "error", res.reason
+    assert res.reason.startswith("the worker-trajectory capture was partial (gap)"), res.reason
+    assert expected in res.reason
+
+
+@pytest.mark.parametrize(
+    "calls, expected",
+    [
+        ([_OPEN, _FAILED], f"{_NAMED} ran but exited non-zero (or its exit was not recorded)"),
+        ([_OPEN, _MASKED_CALL], _MASKED),
+        ([_OPEN, _CLIPPED_CALL], _CLIPPED),
+        ([_OPEN], f"required run(s) {_NAMED} not seen in what was read"),
+    ],
+)
+def test_worker_commands_windowed_partial_capture_names_the_run(calls, expected):
+    res = _worker_commands(calls, ["gap"], after_result_pattern="OPEN", forbidden_patterns=["^rm "])
+    assert res.status == "error", res.reason
+    assert expected in res.reason
+
+
+def test_worker_commands_windowed_partial_capture_names_a_missing_pattern():
+    res = _worker_commands([_OPEN], ["gap"], after_result_pattern="OPEN", forbidden_patterns=["^rm "], required_patterns=["never-typed"])
+    assert res.status == "error", res.reason
+    assert f"; required pattern(s) {mark_repr(['never-typed'])} not seen in what was read" in res.reason
+
+
+def test_worker_commands_unwindowed_partial_capture_names_the_unseen_pattern_and_clipped_run():
+    res = _worker_commands([_OPEN], ["gap"], after_result_pattern="OPEN", required_patterns=["never-typed"])
+    assert res.status == "error", res.reason
+    assert f"may sit in the part it did not read: pattern {mark_repr('never-typed')}, run {_NAMED}" in res.reason
+    res = _worker_commands([_OPEN, _CLIPPED_CALL], ["gap"], after_result_pattern="OPEN")
+    assert res.status == "error", res.reason
+    assert res.reason == (
+        "the worker-trajectory capture was partial (gap), so required run(s) requiring success could not be verified: " + _CLIPPED
+    )
