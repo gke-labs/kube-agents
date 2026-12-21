@@ -147,11 +147,36 @@ resources:
     cpu: "1"
     memory: 2Gi
 {{- end }}
+{{- /* The fleet-audit profile's values: values.yaml's profiles.fleetAudit block
+over the defaults above, the merge the profile below makes. The admission policy
+on the profile (fleet-audit-admission-policy.yaml) reads them through
+kube-agents.fleetAuditProfileImageRepositories, so both follow one set of values.
+The profile keeps its own merge, without this define's JSON round trip, so its
+integers render as they did. */}}
+{{- define "kube-agents.fleetAuditProfileValues" -}}
+{{- $set := (.Values.profiles | default dict).fleetAudit | default dict -}}
+{{- mergeOverwrite (include "kube-agents.fleetAuditProfileDefaults" . | fromYaml) (deepCopy $set) | toJson -}}
+{{- end }}
+{{- /* The repositories of the fleet-audit profile's harness and persona images,
+as kube-agents.profileImage renders them for the profile (global.imageRegistry
+included), with no tag or digest. JSON: {"harness": ..., "persona": ...}. */}}
+{{- define "kube-agents.fleetAuditProfileImageRepositories" -}}
+{{- $fp := include "kube-agents.fleetAuditProfileValues" . | fromJson -}}
+{{- $registry := include "kube-agents.imageRegistry" . -}}
+{{- dict
+  "harness" (include "kube-agents.imageRepository" (dict "repository" $fp.harness.image.repository "registry" $registry))
+  "persona" (include "kube-agents.imageRepository" (dict "repository" $fp.persona.image.repository "registry" $registry))
+  | toJson -}}
+{{- end }}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.fleetAudit .Values.profiles.fleetAudit.enabled }}
 {{- /* values.yaml's profiles.fleetAudit block, under what the install sets: a
 `helm upgrade --reuse-values` from a release before this key carries only the
 keys someone set (enabled, say), never the chart's defaults.
-tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. */}}
+tests/test_optional_profiles.py holds the defaults here equal to values.yaml's.
+The kube-agents-fleet-audit-shape admission policy pins the rendered profile's
+parameters, tiers, images and the fields it leaves unset. Where that policy
+doesn't ship (admissionPolicy.enabled=false, Kubernetes before 1.30) the
+profile still renders, unpinned: built-in schedules run on it there. */}}
 {{- $fa := mergeOverwrite (include "kube-agents.fleetAuditProfileDefaults" . | fromYaml) (deepCopy .Values.profiles.fleetAudit) -}}
 {{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" $fa.persona.image.repository "tag" $fa.persona.image.tag "name" "persona-fleet-audit") | fromJson -}}
 {{- $workerImage := include "kube-agents.profileImage" (dict "root" . "repository" $fa.harness.image.repository "tag" $fa.harness.image.tag "name" "a2a-worker") | fromJson }}
@@ -384,11 +409,9 @@ values.yaml's.
 */}}
 {{- define "kube-agents.projectPlannerProfileDefaults" -}}
 description: >-
-  Answers questions about the install's own history, read-only: is anyone
-  already working on this, what happened last time, who owns it, what did
-  we decide. Reads the managed repositories' issues and pull requests and
-  the reviewed decision and lesson records, cites every finding, and never
-  reads a cluster or writes.
+  Reads managed repositories' issues, PRs, and reviewed decision/lesson
+  records (owners, active work, decisions). Read-only; not for clusters,
+  alert history, onboarding, or fleet-audit reports.
 persona:
   image:
     repository: ghcr.io/gke-labs/kube-agents/persona-project-planner

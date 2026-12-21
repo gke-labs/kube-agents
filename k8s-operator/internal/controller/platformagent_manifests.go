@@ -5788,6 +5788,10 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// in the render would fail to say so.
 		"KSA_TOKEN_FILE",
 		"TOKEN_BROKER_URL",
+		// Rendered only when spec.proxy.trustCABundleForCloudAPIRelay is true;
+		// reserved by name so spec.deployment.env cannot opt the Cloud API
+		// relay into trusting a non-public CA bundle.
+		agentv1alpha1.CredentialProxyCloudAPIRelayCABundleEnv,
 		agentv1alpha1.GoogleCloudUniverseDomainEnv,
 		agentv1alpha1.CloudSDKUniverseDomainEnv,
 		agentv1alpha1.KubeProxyUniverseDomainEnv,

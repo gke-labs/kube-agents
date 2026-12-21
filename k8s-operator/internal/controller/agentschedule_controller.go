@@ -71,8 +71,11 @@ func AgentSchedulesEnabled() bool {
 
 // The Accepted condition's reasons.
 const (
-	agentScheduleReasonValid             = "ScheduleValid"
-	agentScheduleReasonInvalidSchedule   = "InvalidSchedule"
+	agentScheduleReasonValid           = "ScheduleValid"
+	agentScheduleReasonInvalidSchedule = "InvalidSchedule"
+	// agentScheduleReasonUnknownTimeZone: spec.timeZone names a zone the
+	// operator's time zone database doesn't hold.
+	agentScheduleReasonUnknownTimeZone   = "UnknownTimeZone"
 	agentScheduleReasonProfileNotFound   = "ProfileNotFound"
 	agentScheduleReasonProfileDisallowed = "ProfileTierDisallowed"
 	agentScheduleReasonNoPlatformAgent   = "NoPlatformAgent"
@@ -394,10 +397,11 @@ func (r *AgentScheduleReconciler) now() time.Time {
 }
 
 // parseAgentSchedule reads a schedule as the CronJob controller does: five
-// standard fields, no seconds, in UTC.
+// standard fields, no seconds, in UTC. A zone comes from spec.timeZone
+// (parseAgentScheduleIn), never a prefix on the expression.
 func parseAgentSchedule(expr string) (cron.Schedule, error) {
 	if strings.Contains(expr, "TZ=") {
-		return nil, fmt.Errorf("a schedule is read in UTC and takes no time zone prefix")
+		return nil, fmt.Errorf("a schedule takes no time zone prefix: set spec.timeZone")
 	}
 	return cron.ParseStandard(expr)
 }
@@ -551,16 +555,7 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		return ctrl.Result{}, r.writeStatus(ctx, &sched, pass)
 	}
-	if sched.Status.NextScheduleTime != nil && sched.Status.Schedule != sched.Spec.Schedule {
-		// A new cron expression (an edit, a re-time through the
-		// PlatformAgent's overrides): the next slot follows it, from now,
-		// rather than waiting out the old one's. Keyed on the expression,
-		// not the generation, so an edit to anything else (the prompt, say)
-		// keeps a due slot, and an edit made while not accepted still
-		// takes effect once it is.
-		sched.Status.NextScheduleTime = ptrTime(cronSched.Next(r.now()))
-	}
-	sched.Status.Schedule = sched.Spec.Schedule
+	syncNextSlot(&sched, cronSched, r.now())
 	return r.fire(ctx, &sched, cronSched, agent, pass)
 }
 
@@ -595,7 +590,13 @@ func (r *AgentScheduleReconciler) forgetNamespace(namespace string) {
 func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alpha1.AgentSchedule, pass *schedulePass) (cron.Schedule, *agentv1alpha1.PlatformAgent, bool, error) {
 	cond := metav1.Condition{Type: agentv1alpha1.AgentScheduleConditionAccepted, ObservedGeneration: sched.Generation}
 	sched.Status.ObservedGeneration = sched.Generation
-	cronSched, perr := parseAgentSchedule(sched.Spec.Schedule)
+	cronSched, perr := parseAgentScheduleIn(sched.Spec.Schedule, sched.Spec.TimeZone)
+	if errors.Is(perr, errUnknownTimeZone) {
+		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonUnknownTimeZone
+		cond.Message = fmt.Sprintf("spec.timeZone %q: %v", sched.Spec.TimeZone, errUnknownTimeZone)
+		meta.SetStatusCondition(&sched.Status.Conditions, cond)
+		return nil, nil, false, nil
+	}
 	if perr == nil && cronSched.Next(r.now()).IsZero() {
 		// A schedule no date matches (the 30th of February): the parser's
 		// Next gives up and returns the zero time, which would read as a
@@ -605,6 +606,9 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	if perr != nil {
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonInvalidSchedule
 		cond.Message = fmt.Sprintf("schedule %q does not parse: %v", sched.Spec.Schedule, perr)
+		if errors.Is(perr, errLocalTimeZone) {
+			cond.Message = fmt.Sprintf("spec.timeZone: %v", perr)
+		}
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
 		return nil, nil, false, nil
 	}
@@ -631,6 +635,12 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	}
 	origin := agentScheduleOrigin(sched, agent, r.builtinNames(agent))
 	pass.origin = origin
+	if origin == agentv1alpha1.AgentScheduleOriginBuiltin && scheduleZone(sched.Spec.TimeZone) != "" {
+		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonInvalidSchedule
+		cond.Message = fmt.Sprintf("a built-in schedule is read in UTC and takes no spec.timeZone (%q): the operator renders its schedule", sched.Spec.TimeZone)
+		meta.SetStatusCondition(&sched.Status.Conditions, cond)
+		return nil, nil, false, nil
+	}
 	if msg := agentScheduleScriptProblem(sched, origin); msg != "" {
 		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, agentScheduleReasonInvalidSchedule, msg
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
@@ -1644,6 +1654,16 @@ func validCreatorSubject(s string) bool {
 // first gap under the floor. A schedule that fires once or never in the span
 // reads as the span.
 func shortestFireInterval(expr string, s cron.Schedule) time.Duration {
+	// The floor is the expression's on the wall clock, whatever its zone:
+	// a DST change only merges slots or moves one to after its gap, so it
+	// never adds a fire (agentschedule_timezone.go). A moved slot can still
+	// land closer to the next one than any wall-clock gap, once at the
+	// change: in Australia/Lord_Howe, whose change is half an hour,
+	// "20,47 * * * *" fires at 02:47 and 02:50 on the morning it moves.
+	// Forbid concurrency keeps the two runs apart.
+	if z, ok := s.(zonedSchedule); ok {
+		s = z.wall
+	}
 	if v, ok := shortestIntervalCache.Load(expr); ok {
 		return v.(time.Duration)
 	}
@@ -1745,7 +1765,7 @@ func userScheduleAdmissible(o *agentv1alpha1.AgentSchedule, agent *agentv1alpha1
 	if migratedSchedule(o) && (migratedWaitsForAdoption(o) != "" || !unattended[o.Spec.ProfileRef.Name]) {
 		return false
 	}
-	cs, err := parseAgentSchedule(o.Spec.Schedule)
+	cs, err := parseAgentScheduleIn(o.Spec.Schedule, o.Spec.TimeZone)
 	if err != nil || cs.Next(now).IsZero() {
 		return false
 	}

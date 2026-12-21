@@ -75,22 +75,30 @@ type resolvedScope struct {
 	State            string        `json:"state"`
 	ExcludedProjects []string      `json:"excludedProjects"`
 	Projects         []resolvedRow `json:"projects"`
-	// Clusters is the publisher's listing of each member project's
-	// clusters (#5621), kept raw: it is read only for the scopeClusters
-	// page (resolvedClustersOf), so a malformed listing costs the page, never
-	// the admissions the rows decide.
-	Clusters json.RawMessage `json:"clusters,omitempty"`
+	// Clusters is the cluster listing of each member project (#5621) that
+	// a source attached to this document: configMapResolvedScope sets it
+	// from the listing ConfigMap clustersRef points to. It is never the
+	// wire document's own `clusters` map, which is not read (#10680). Kept
+	// raw: it is read only for the scopeClusters page (resolvedClustersOf),
+	// so a malformed listing costs the page, never the admissions the rows
+	// decide.
+	Clusters json.RawMessage `json:"-"`
 	// ClustersRef points to the cluster listings' own ConfigMap (#9662):
 	// its name, the run's resolvedAt and a sha256 of the gzip bytes. Kept
 	// raw: only the scopeClusters page reads it, through clustersOf, which
-	// falls back to the document's own map on anything it can't trust.
+	// serves no listing on anything it can't trust (#10680).
 	ClustersRef json.RawMessage `json:"clustersRef,omitempty"`
-	// ClustersOmitted is set only on a document the publisher wrote without
-	// its clusters map for size (scope_publisher.py encode_document): how
-	// many projects' listings it dropped (#9649). Kept raw, as Clusters is,
-	// so a malformed mark costs only the warning (clustersOmittedCount),
-	// never the read of the rows the admissions decide.
-	ClustersOmitted json.RawMessage `json:"clustersOmitted,omitempty"`
+	// ClustersListingOverflow is set only on a document whose run wrote no
+	// listing object because the listing would not fit one
+	// (scope_publisher.py attach_listing): how many projects' listings it
+	// left unwritten. Kept raw, as is ClustersListingUnwritten, so a
+	// malformed mark costs only the warning (warnNoListing), never the read
+	// of the rows the admissions decide.
+	ClustersListingOverflow json.RawMessage `json:"clustersListingOverflow,omitempty"`
+	// ClustersListingUnwritten is set only on a document whose run's
+	// listing write was refused (scope_publisher.py attach_listing, #10680):
+	// {"code": "forbidden"|"not-found"|"api-error", "projects": <count>}.
+	ClustersListingUnwritten json.RawMessage `json:"clustersListingUnwritten,omitempty"`
 	// Carried is the publisher's carry-forward of members it counts against
 	// the cap but gives no row (a Metrics Scope member no run could name, a
 	// member also declared explicitly or the management project), kept raw:
@@ -99,8 +107,8 @@ type resolvedScope struct {
 	Carried json.RawMessage `json:"carried,omitempty"`
 }
 
-// resolvedClusters is one member project's entry in the document's
-// `clusters` map: when its listing was read, and its clusters as
+// resolvedClusters is one member project's entry in the cluster listing:
+// when its listing was read, and its clusters as
 // [location, name] pairs. A probe that fails keeps the previous entry, `at`
 // included; a project with no entry is one no probe has listed.
 type resolvedClusters struct {
@@ -108,11 +116,10 @@ type resolvedClusters struct {
 	Clusters [][]string `json:"clusters"`
 }
 
-// resolvedClustersOf is doc's `clusters` map, or false when the document
-// has none to give: no document, one whose state admits nothing, no map (the
-// publisher drops it, after the display-only `retiring` list, when the
-// document is over its budget, and omits
-// an empty one), or a value that isn't a map. Each entry is read on its own,
+// resolvedClustersOf is the cluster listing attached to doc (doc.Clusters,
+// never the wire document's own map: #10680), or false when there is none to
+// give: no document, one whose state admits nothing, no listing attached, or
+// a value that isn't a map. Each entry is read on its own,
 // as the publisher's `_clean_clusters` reads a previous document's: one whose
 // `at` isn't the publisher's time format, or whose clusters aren't a list of
 // [location, name] string pairs, is left out, so it reads as a project no
@@ -339,14 +346,15 @@ func freshWithin(stamp string, now time.Time, bound time.Duration) bool {
 	return err == nil && now.Sub(at) <= bound && !at.After(now.Add(resolvedScopeClockSkew))
 }
 
-// resolvedListingCache is a resolvedScopeSource that keeps the parsed
-// `clusters` map of the document it last served, so the scopeClusters page
-// doesn't re-parse up to the publisher's 900 KiB budget on every submission.
+// resolvedListingCache is a resolvedScopeSource that attaches each
+// document's cluster listing itself and keeps the parsed listing of the
+// document it last served, so the scopeClusters page doesn't re-read and
+// re-parse the listing on every submission.
 type resolvedListingCache interface {
 	clustersOf(doc *resolvedScope) (map[string]resolvedClusters, bool)
-	// listedFromConfigMap is whether the listing clustersOf last served
-	// for doc came from the listings' own ConfigMap (#9662), not the
-	// document's own map.
+	// listedFromConfigMap is whether clustersOf served doc a listing from
+	// the listings' own ConfigMap (#9662); when it didn't, it served none
+	// (#10680).
 	listedFromConfigMap(doc *resolvedScope) bool
 }
 
@@ -373,7 +381,7 @@ type configMapResolvedScope struct {
 	doc    *resolvedScope
 	err    error
 
-	// The parsed `clusters` map of listingDoc, the document load served:
+	// The parsed cluster listing of listingDoc, the document load served:
 	// a fresh read is a new pointer, so the cache follows the document.
 	listingDoc    *resolvedScope
 	listing       map[string]resolvedClusters
@@ -382,8 +390,7 @@ type configMapResolvedScope struct {
 
 	// clustersName is the cluster listings' ConfigMap (#9662,
 	// A2A_SCOPE_CLUSTERS_CONFIGMAP), "" when none is named; log says once per
-	// document when its listing couldn't be used and the document's own map
-	// served instead.
+	// document when its listing couldn't be read, so it served none.
 	clustersName string
 	log          *slog.Logger
 	warnedFor    string
@@ -394,7 +401,8 @@ type configMapResolvedScope struct {
 	verified    json.RawMessage
 }
 
-// clustersOf is resolvedClustersOf(doc), parsed once per document read.
+// clustersOf is doc's cluster listing (listingFor), read and parsed once per
+// document read.
 func (s *configMapResolvedScope) clustersOf(doc *resolvedScope) (map[string]resolvedClusters, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -414,16 +422,16 @@ func (s *configMapResolvedScope) listedFromConfigMap(doc *resolvedScope) bool {
 	return doc != nil && doc == s.listingDoc && s.listingServed
 }
 
-// listingFor is doc's cluster listings: from their own ConfigMap when doc
-// points there and the bytes match the pointer, else the document's own map
-// (resolvedClustersOf). A listing that can't be read, is refused, is missing
-// or doesn't match never errors: the fallback serves, and a failed read is
-// logged here. served says whether the ConfigMap's listing was used; when it
-// wasn't, warnClustersOmitted still reports a document that dropped its map.
+// listingFor is doc's cluster listings, from their own ConfigMap when doc
+// points there and the bytes match the pointer. Anything else serves no
+// listing (nil, false, false), never the wire document's own `clusters` map
+// (#10680): no listing ConfigMap named, no pointer, a pointer for another
+// object or run, or a listing that can't be read, is refused, is missing or
+// doesn't match. None of these errors; a failed read is logged here, and
+// warnNoListing reports a document marked as having no listing.
 func (s *configMapResolvedScope) listingFor(doc *resolvedScope) (listing map[string]resolvedClusters, known, served bool) {
 	if doc == nil || s.clustersName == "" || len(doc.ClustersRef) == 0 || doc.V != resolvedScopeVersion || doc.State != resolvedScopeStateOK {
-		listing, known = resolvedClustersOf(doc)
-		return listing, known, false
+		return nil, false, false
 	}
 	var ref struct {
 		Name       string `json:"name"`
@@ -431,8 +439,7 @@ func (s *configMapResolvedScope) listingFor(doc *resolvedScope) (listing map[str
 		SHA256     string `json:"sha256"`
 	}
 	if json.Unmarshal(doc.ClustersRef, &ref) != nil || ref.Name != s.clustersName || ref.ResolvedAt != doc.ResolvedAt || ref.SHA256 == "" {
-		listing, known = resolvedClustersOf(doc)
-		return listing, known, false
+		return nil, false, false
 	}
 	if ref.SHA256 == s.verifiedSHA && s.verified != nil {
 		listed := *doc
@@ -446,10 +453,9 @@ func (s *configMapResolvedScope) listingFor(doc *resolvedScope) (listing map[str
 	if err != nil {
 		if s.log != nil && s.warnedFor != doc.ResolvedAt {
 			s.warnedFor = doc.ResolvedAt
-			s.log.Warn("scope cluster listings unreadable; using the resolved scope's own map", "configmap", s.clustersName, "resolvedAt", doc.ResolvedAt, "err", err)
+			s.log.Warn("scope cluster listings unreadable; the listings read as unknown and every project as unlisted", "configmap", s.clustersName, "resolvedAt", doc.ResolvedAt, "err", err)
 		}
-		listing, known = resolvedClustersOf(doc)
-		return listing, known, false
+		return nil, false, false
 	}
 	s.verifiedSHA, s.verified = ref.SHA256, raw
 	listed := *doc
@@ -584,9 +590,11 @@ func (g *Gateway) scopeVerdict(decl *scopeDeclaration, idx *resolvedIndex, armed
 	}
 }
 
-// resolvedClusters is the document's parsed `clusters` map, from the
-// source's cache when it keeps one, and whether the listings' own ConfigMap
-// served it (#9662).
+// resolvedClusters is the document's parsed cluster listing, from the
+// source's cache when it keeps one (configMapResolvedScope, which reads it
+// from the listing ConfigMap), and whether the listings' own ConfigMap
+// served it (#9662). A source that keeps none (a test fake) serves the
+// listing it attached to doc.Clusters.
 func (g *Gateway) resolvedClusters(doc *resolvedScope) (map[string]resolvedClusters, bool, bool) {
 	if c, ok := g.resolvedScope.(resolvedListingCache); ok {
 		listing, known := c.clustersOf(doc)
@@ -594,17 +602,4 @@ func (g *Gateway) resolvedClusters(doc *resolvedScope) (map[string]resolvedClust
 	}
 	listing, known := resolvedClustersOf(doc)
 	return listing, known, false
-}
-
-// clustersOmittedCount is doc's clustersOmitted mark as a count, and false
-// when there is none or it isn't a non-negative whole number.
-func clustersOmittedCount(doc *resolvedScope) (int, bool) {
-	if doc == nil || len(doc.ClustersOmitted) == 0 || string(doc.ClustersOmitted) == "null" {
-		return 0, false
-	}
-	var n int
-	if json.Unmarshal(doc.ClustersOmitted, &n) != nil || n < 0 {
-		return 0, false
-	}
-	return n, true
 }
