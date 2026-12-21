@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Image plumbing shared by the plugin installers. Source it; running it does nothing.
 #
-# Plugin images in this directory use `FROM debian:trixie-slim` (or a single tar layer)
+# Plugin images in this directory use `FROM gcr.io/distroless/static` (or a single tar layer)
 # plus a COPY of the plugin tree, so the image can either be mounted via native Kubernetes
 # ImageVolumeSource (on GKE Standard) or staged via an init container on platforms that
 # restrict image volumes (such as GKE Autopilot). That is what makes a local build practical,
@@ -10,12 +10,10 @@
 #   docker  builds the plugin's own Dockerfile and pushes it. Validates the Dockerfile.
 #   crane   assembles the same plugin layer and pushes it. No daemon, no Dockerfile.
 #
-# The two ship the same plugin files and not the same image. The Dockerfile upgrades the
-# base's Debian packages before it copies the tree (the RUN that hack/check-image-inventory.sh
-# holds), and only docker can run it: crane appends the plugin layer onto the pinned base as
-# it is, so its image has the packages of the day that base was built. The plugin loads the
-# same from either. plugin_image_crane_publish says which one was built, and
-# IMAGE_BUILDER=docker is how to get the other.
+# For the plugins shipped here the two build the same image: the Dockerfile is a FROM and a
+# COPY (hack/check-image-inventory.sh holds that shape), and crane appends the same plugin
+# layer onto the same pinned base. A plugin Dockerfile with a RUN step is the exception: only
+# docker can run it, crane skips it, and plugin_image_crane_publish says so.
 #
 # `gcloud builds submit` is deliberately not one of the options. Cloud Build rejects some
 # corporate credentials for its own quota (`ACCESS_TOKEN_TYPE_UNSUPPORTED` on
@@ -109,9 +107,9 @@ PLUGIN_IMAGE_REGISTRY_READY=0
 PLUGIN_IMAGE_STAGING_LEFT=""
 # Set by plugin_image_builder.
 PLUGIN_IMAGE_BUILDER_RESOLVED=""
-# Appended to the build failure when the builder was docker: the two causes the Dockerfile's
-# upgrade step adds to a build that used to be a FROM and a COPY, and the way past both.
-PLUGIN_DOCKER_FAILURE_HINT=" The Dockerfile's RUN step upgrades Debian packages, so docker has to reach the Debian archive, and a TARGET_PLATFORM that is not this machine's needs emulation (binfmt and QEMU) under docker. IMAGE_BUILDER=crane builds without running that step: the image then has the base's packages as pinned, without the upgrade."
+# Appended to the build failure when the builder was docker: the two causes a RUN step adds
+# to a build that is otherwise a FROM and a COPY, and the way past both.
+PLUGIN_DOCKER_FAILURE_HINT=" If the Dockerfile has a RUN step, docker has to reach whatever it fetches, and a TARGET_PLATFORM that is not this machine's needs emulation (binfmt and QEMU) under docker. IMAGE_BUILDER=crane builds without running any RUN step."
 
 plugin_image_die() {
     printf 'error: %s\n' "$*" >&2
@@ -892,9 +890,9 @@ plugin_image_stage() {
 # are the ones plugin_image_stage sets. The Dockerfile and .dockerignore are copied along
 # with everything else, so every COPY path in the Dockerfile still resolves unchanged.
 #
-# --no-cache because the Dockerfile's upgrade step reads the Debian archive: its text never
-# changes, so a daemon that has built a plugin before would answer it from the layer it
-# kept, with the packages of that day, however old. The build is one small RUN and a COPY.
+# --no-cache because a RUN step that fetches something (a package upgrade, say) never
+# changes its text, so a daemon that has built the plugin before would answer it from the
+# layer it kept, with what it fetched that day. A FROM and a COPY lose nothing by it.
 plugin_image_docker_publish() {
     local plugin_dir="$1" image="$2" ctx="$3/context"
 
@@ -922,9 +920,8 @@ plugin_image_dockerfile_has_run() {
 # Assemble the image with crane and push it without requiring a Docker daemon: the same
 # plugin layer `docker build` makes, on the Dockerfile's base as the registry has it.
 #
-# Not the same image when the Dockerfile has a RUN. crane cannot run one, so the step that
-# upgrades the base's Debian packages is skipped and the image carries the pinned base's
-# packages. That is said in the install log, where the person who chose the builder (or got
+# Not the same image when the Dockerfile has a RUN. crane cannot run one, so the step is
+# skipped and the image carries the base as pinned. That is said in the install log, where the person who chose the builder (or got
 # it by having no Docker daemon) reads it, and not only here.
 plugin_image_crane_publish() {
     local plugin_dir="$1" src_dir="$2" image="$3"
@@ -948,10 +945,9 @@ plugin_image_crane_publish() {
     fi
     if plugin_image_dockerfile_has_run "$plugin_dir"; then
         printf '%s\n' \
-            "  NOTE: crane cannot run the Dockerfile's RUN step, which upgrades the base image's" \
-            "        Debian packages. This image has the plugin's files on the base as pinned," \
-            "        without the security updates published since. The plugin loads the same." \
-            "        For the upgraded packages, start Docker and install again with" \
+            "  NOTE: crane cannot run the Dockerfile's RUN step. This image has the plugin's" \
+            "        files on the base as pinned, without what that step does." \
+            "        For an image that runs it, start Docker and install again with" \
             "        IMAGE_BUILDER=docker and PLUGIN_IMAGE_TAG set to a new tag: the content" \
             "        tag now names this image, and a content tag that exists is not rebuilt."
     fi
@@ -993,7 +989,7 @@ plugin_image_crane_publish() {
     ) || return 1
 
     # Published under a staging tag and moved onto the real one, never assembled in
-    # place. When a base image is specified in Dockerfile (e.g. debian:trixie-slim), crane appends
+    # place. When a base image is specified in Dockerfile (e.g. gcr.io/distroless/static), crane appends
     # onto that base; otherwise it appends onto an empty scratch base.
     if [ -n "$base_image" ] && [ "$base_image" != "scratch" ]; then
         "$PLUGIN_CRANE_BIN" append -b "$base_image" -f "$layer" -t "$staging" || return 1
@@ -1068,12 +1064,12 @@ plugin_image_publish() {
     elif plugin_image_exists "$image" "$builder"; then
         echo "  ${image} is already published — the source has not changed since it was built."
         # The content tag does not record the builder, so this run cannot tell whether the
-        # image it is about to install had its packages upgraded. Said only where the
+        # image it is about to install ran the Dockerfile's RUN step. Said only where the
         # Dockerfile has a step crane would have skipped.
         if plugin_image_dockerfile_has_run "$plugin_dir"; then
             printf '%s\n' \
-                "  NOTE: the published image may be a crane build, which has the base image's Debian" \
-                "        packages as pinned, without the Dockerfile's upgrade. To publish a Docker" \
+                "  NOTE: the published image may be a crane build, which has the base image as" \
+                "        pinned, without the Dockerfile's RUN step. To publish a Docker" \
                 "        build, install again with IMAGE_BUILDER=docker and PLUGIN_IMAGE_TAG set to" \
                 "        a new tag, and set both on each later install."
         fi

@@ -28,18 +28,7 @@
     },
     {
       "vulnerability": "CVE-2026-151128",
-      "images": [
-        "gke-stockout-investigator",
-        "persona-cluster",
-        "persona-fleet-audit",
-        "persona-helpers",
-        "persona-helpers-cluster",
-        "persona-project-planner",
-        "persona-tse",
-        "platform-agent",
-        "pubsub-platform",
-        "replay-proxy"
-      ],
+      "images": ["platform-agent", "replay-proxy"],
       "status": "not_affected",
       "justification": "vulnerable_code_not_present",
       "impact_statement": "CVE-2026-151128 is a string eval code injection in Perl Module::Load load_remote and autoload_remote (before 0.40). In Debian 13 (trixie), /usr/share/perl/5.40.1/Module/Load.pm ships in perl-modules-5.40, not perl-base. These images install only perl-base (platform-agent purges git and autoremoves its Perl dependencies during build); scanners match perl-base because it shares the perl source package.",
