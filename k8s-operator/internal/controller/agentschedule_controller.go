@@ -115,6 +115,12 @@ const (
 	// before the provenance policy in force: so no one's tier to run at. The
 	// schedule tool's confirm adopts it.
 	agentScheduleReasonNeedsAdoption = "NeedsAdoption"
+	// agentScheduleReasonKeptOnly: a record the Hermes cron import kept from
+	// a job it couldn't import to run (its store-only code is not one that
+	// runs, migratedStoreOnlyRunnable). It never runs, and no adoption lifts
+	// that: a confirm that brings the job back makes a new schedule from the
+	// kept record.
+	agentScheduleReasonKeptOnly = "KeptOnly"
 	// agentScheduleReasonUserLimitExceeded: a user schedule beyond the
 	// install's maxUserSchedules oldest, or firing more often than every
 	// userScheduleMinInterval (design section 6; the reconciler is the
@@ -1531,6 +1537,9 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 			return agentScheduleReasonNeedsAdoption, "it carries the Hermes cron import's marks but was created before the provenance policy in force, so anyone could have set them; the schedule tool's confirm (not shipped yet) adopts it", nil
 		}
 		if why := migratedWaitsForAdoption(sched); why != "" {
+			if strings.HasPrefix(why, MigratedKeptOnlyReason) {
+				return agentScheduleReasonKeptOnly, why + "; its original Hermes record is kept in its profile's originals Secret", nil
+			}
 			return agentScheduleReasonNeedsAdoption, why + " (the schedule tool's confirm, not shipped yet)", nil
 		}
 		provenancePolicy = func() (provenancePolicyInForce, error) { return p, nil }
