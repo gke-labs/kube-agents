@@ -354,6 +354,10 @@ func stringLineKeyNamesSecret(s string, key, l jsonStringLit) bool {
 // inside a string literal, with a quote at each such edge, so core reads the
 // piece's text there as a literal of its own line, closed where the line
 // ends; a quote core leaves at an edge it was added to is taken off again.
+// Where core leaves other bare quotes than p held, it took an escaped
+// quote's backslash, which is put back after the marker
+// (restoreEscapedQuotes), or a quote; failing the repair, the piece is kept
+// as it was for the floor to mask.
 func coreFramed(core func(string) string, p string, lead, trail bool) string {
 	if lead {
 		p = `"` + p
@@ -362,6 +366,17 @@ func coreFramed(core func(string) string, p string, lead, trail bool) string {
 		p += `"`
 	}
 	out := core(p)
+	if want := bareQuotes(p); bareQuotes(out) != want {
+		// A mask took the backslash of an escaped quote and left the quote
+		// bare, or took a quote that closes a literal. A backslash taken
+		// goes back after the marker; where the quotes are still not as
+		// they were, the piece stays as it was, and the floor masks what the
+		// whole text's scrub hides in it.
+		out = restoreEscapedQuotes(p, out, want)
+		if bareQuotes(out) != want {
+			out = p
+		}
+	}
 	if lead && strings.HasPrefix(out, `"`) {
 		out = out[1:]
 	}
@@ -369,6 +384,64 @@ func coreFramed(core func(string) string, p string, lead, trail bool) string {
 		out = out[:len(out)-1]
 	}
 	return out
+}
+
+// restoreEscapedQuotes puts a backslash in front of each bare quote that
+// stands straight after a marker in out where in, the text out was scrubbed
+// from, has the text after it only behind an escaped quote: first to last,
+// while out holds more than want bare quotes.
+func restoreEscapedQuotes(in, out string, want int) string {
+	from := 0
+	for bareQuotes(out) > want {
+		i := strings.Index(out[from:], Redacted+`"`)
+		if i < 0 {
+			return out
+		}
+		at := from + i + len(Redacted)
+		from = at + 1
+		rest := out[at+1:]
+		if j := strings.Index(rest, Redacted); j >= 0 {
+			rest = rest[:j]
+		}
+		if escaped, bare := quoteBefore(in, rest); escaped && !bare {
+			out = out[:at] + `\` + out[at:]
+			from++
+		}
+	}
+	return out
+}
+
+// quoteBefore says whether rest stands in s behind an escaped quote, and
+// whether it stands behind a bare one.
+func quoteBefore(s, rest string) (escaped, bare bool) {
+	q := `"` + rest
+	for from := 0; ; {
+		i := strings.Index(s[from:], q)
+		if i < 0 {
+			return escaped, bare
+		}
+		at := from + i
+		if at > 0 && s[at-1] == '\\' {
+			escaped = true
+		} else {
+			bare = true
+		}
+		from = at + 1
+	}
+}
+
+// bareQuotes counts the quotes in s that no backslash escapes.
+func bareQuotes(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			n++
+		}
+	}
+	return n
 }
 
 // floorWords masks each word of out that whole does not show: whole is the

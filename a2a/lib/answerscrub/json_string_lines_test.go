@@ -289,3 +289,43 @@ func TestTheChainMasksAValueWrittenAsUnicodeEscapes(t *testing.T) {
 		}
 	}
 }
+
+// A mask on a line after a split never takes the backslash of an escaped
+// quote and leaves the quote bare: the result stays valid JSON, and the
+// value is still masked.
+func TestTheChainKeepsAnEscapedQuoteAfterAMaskedValue(t *testing.T) {
+	for _, in := range []string{
+		`{"c":"x\nBearer abcdefgh123\"x\""}`,
+		`{"c":"x\nmysql -pabcdefgh123\"x\" db"}`,
+		`{"c":"run\nAuthorization: Basic abcdefgh123\"\nnext"}`,
+	} {
+		for chain, scrub := range map[string]func(string) string{"inline": gatewayScrub, "scrub": executorScrub} {
+			out := scrub(in)
+			if !json.Valid([]byte(out)) {
+				t.Errorf("%s chain(%q) = %q, not valid JSON", chain, in, out)
+			}
+			if strings.Contains(out, "abcdefgh123") {
+				t.Errorf("%s chain(%q) = %q, leaves the value", chain, in, out)
+			}
+			if again := gatewayScrub(out); again != out {
+				t.Errorf("%s chain(%q): not a fixed point:\n once %q\nagain %q", chain, in, out, again)
+			}
+		}
+	}
+}
+
+// A text that is no JSON, with escaped quotes and a line escape, settles in
+// one pass of the chain.
+func TestTheChainSettlesEscapedQuotesBeforeALineEscape(t *testing.T) {
+	for _, in := range []string{
+		`token:\"Authorization:\"Bearer vfnAYqk\"\npassword=C`,
+	} {
+		for chain, scrub := range map[string]func(string) string{"inline": gatewayScrub, "scrub": executorScrub} {
+			out := scrub(in)
+			if again := gatewayScrub(out); again != out {
+				t.Errorf("%s chain(%q): not a fixed point:\n once %q\nagain %q", chain, in, out, again)
+			}
+		}
+	}
+}
+
