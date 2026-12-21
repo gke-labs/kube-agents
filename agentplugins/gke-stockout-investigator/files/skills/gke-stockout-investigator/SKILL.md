@@ -109,7 +109,7 @@ Take a working copy using `submit_suggestion.py prepare`. The pod is not a git c
 ```bash
 python3 "$HERMES_HOME"/skills/submit-suggestion/scripts/submit_suggestion.py prepare \
   --repo "<repo>" \
-  --branch "platform-agent/remediate-stockout-<workload_name>" --workload "<Kind>/<namespace>/<workload_name>" --context "<resolved_context>"
+  --branch "platform-agent/remediate-stockout-<workload_name>"
 ```
 
 ```json

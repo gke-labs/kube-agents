@@ -99,7 +99,7 @@ the same branch Step 5 submits on. Then list what is already under
 
 ```bash
 python3 "$HERMES_HOME"/skills/submit-suggestion/scripts/submit_suggestion.py prepare \
-  --repo "<owner>/<repo>" --branch "platform-agent/kcc-<kind>-<name>" --no-workload
+  --repo "<owner>/<repo>" --branch "platform-agent/kcc-<kind>-<name>"
 ```
 
 What it prints is one JSON line, and its `workspace` is a real working copy of

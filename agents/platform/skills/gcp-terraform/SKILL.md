@@ -87,7 +87,7 @@ target:
 
 ```bash
 python3 "$HERMES_HOME"/skills/submit-suggestion/scripts/submit_suggestion.py prepare \
-  --repo "<owner>/<repo>" --branch "platform-agent/tf-<type>-<name>" --no-workload
+  --repo "<owner>/<repo>" --branch "platform-agent/tf-<type>-<name>"
 ls <workspace>/clusters/<cluster>/provisioning
 grep -rlE 'resource "google_container_(cluster|node_pool)"|resource "google_sql_database_instance"|resource "google_compute_firewall"' <workspace> --include=*.tf
 grep -rnE '^\s*source\s*=|required_version|required_providers' <workspace> --include=*.tf

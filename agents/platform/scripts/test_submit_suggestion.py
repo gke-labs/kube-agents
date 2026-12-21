@@ -2483,112 +2483,9 @@ class PrepareForAWorkloadOfAnotherManagedRepositoryTest(unittest.TestCase):
             self.assert_prepared("gitlab.com/acme/infra")
 
     def test_without_a_workload_nothing_is_read_from_the_cluster(self):
-        code, out = self.prepare_for_no_workload("gitlab.com/acme/infra")
+        code, _ = self.run_subject("prepare", "--branch", "platform-agent/add-pdb", "--repo", "gitlab.com/acme/infra")
         self.assertEqual(0, code)
-        self.assertEqual("gitlab.com/acme/infra", json.loads(out)["repo"])
         self.assertEqual([], self.kubectl_calls)
-
-    # -- more than one managed repository: the call says what the change is for --
-
-    def prepare_for_no_workload(self, repo: str, *extra: str):
-        return self.run_subject("prepare", "--branch", "platform-agent/add-pdb", "--repo", repo, *extra, "--no-workload")
-
-    def test_neither_flag_with_two_managed_repositories_is_refused_and_prepares_nothing(self):
-        for repo in self.NAMES:
-            with self.subTest(repo=repo):
-                with self.assertRaises(vcs_client.VcsError) as caught:
-                    self.run_subject("prepare", "--branch", "platform-agent/add-pdb", "--repo", repo)
-                refusal = caught.exception
-                self.assertEqual("WORKLOAD_NOT_NAMED", refusal.code)
-                text = str(refusal)
-                self.assertTrue(text.startswith("WORKLOAD_NOT_NAMED: this install manages more than one repository"), text)
-                self.assertIn("--workload <Kind>/<namespace>/<name> when the change is for an existing workload", text)
-                self.assertIn("--no-workload when it is not", text)
-                self.assertIn("Nothing was prepared.", text)
-                # The caller runs it again with a flag: this is not one of the stop refusals.
-                self.assertNotIn(vcs_client.STOP, text)
-                # No repository is named, as typed or otherwise.
-                for name in (*self.NAMES, "://"):
-                    self.assertNotIn(name, text)
-                self.assertEqual([], self.broker.calls)
-                self.assertEqual([], self.kubectl_calls)
-                self.assertFalse((vcs_client.ROOT).exists())
-
-    def test_the_refusal_for_neither_flag_is_printed_as_the_other_refusals_are(self):
-        stdout, stderr = io.StringIO(), io.StringIO()
-        argv = ["submit_suggestion.py", "prepare", "--branch", "platform-agent/add-pdb", "--repo", "gitlab.com/acme/infra"]
-        with mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr), \
-                mock.patch("sys.argv", argv), self.assertRaises(SystemExit) as exited:
-            submit_suggestion.main()
-        self.assertEqual(1, exited.exception.code)
-        self.assertTrue(self.logged[0].startswith("REFUSED: WORKLOAD_NOT_NAMED: "), self.logged)
-        self.assertEqual("WORKLOAD_NOT_NAMED", json.loads(self.logged[1])["code"])
-        self.assertEqual("", stdout.getvalue())
-
-    def test_neither_flag_without_repo_is_refused_on_the_resolved_repository_too(self):
-        with mock.patch.object(gitops_workspace, "resolve_repo", lambda workspace=None: "acme/target"):
-            with self.assertRaises(vcs_client.VcsError) as caught:
-                self.run_subject("prepare", "--branch", "platform-agent/add-pdb")
-        self.assertEqual("WORKLOAD_NOT_NAMED", caught.exception.code)
-        self.assertEqual([], self.broker.calls)
-
-    def test_no_workload_with_two_managed_repositories_is_prepared_on_either(self):
-        for repo in self.NAMES:
-            with self.subTest(repo=repo):
-                code, out = self.prepare_for_no_workload(repo, "--force")
-                self.assertEqual(0, code)
-                self.assertEqual(repo, json.loads(out)["repo"])
-                self.assertEqual(1, len(self.broker.payloads("clone")))
-                self.broker.calls.clear()
-        self.assertEqual([], self.kubectl_calls)
-
-    def test_workload_with_two_managed_repositories_is_checked_and_prepared_as_before(self):
-        self.assert_prepared("acme/target")
-        self.assertEqual(1, len(self.kubectl_calls))
-        self.assertEqual(1, len(self.broker.payloads("clone")))
-
-    def test_both_flags_are_refused_as_a_usage_error_and_prepare_nothing(self):
-        for argv in (
-            ["--workload", self.WORKLOAD, "--no-workload"], ["--no-workload", "--workload", self.WORKLOAD],
-            ["--no-workload", "--workload", ""],
-        ):
-            with self.subTest(argv=argv):
-                stderr = io.StringIO()
-                with mock.patch("sys.stderr", stderr), self.assertRaises(SystemExit) as exited:
-                    self.run_subject("prepare", "--branch", "platform-agent/add-pdb", "--repo", "acme/target", *argv)
-                self.assertEqual(2, exited.exception.code)
-                self.assertIn("not allowed with argument", stderr.getvalue())
-                self.assertIn("--no-workload", stderr.getvalue())
-        self.assertEqual([], self.kubectl_calls)
-        self.assertEqual([], self.broker.calls)
-
-    def test_neither_flag_with_one_managed_repository_or_none_is_prepared_as_before(self):
-        for names in (["gitlab.com/acme/infra"], []):
-            with self.subTest(names=names):
-                self.NAMES = names
-                code, out = self.run_subject(
-                    "prepare", "--branch", "platform-agent/add-pdb", "--repo", "gitlab.com/acme/infra", "--force"
-                )
-                self.assertEqual(0, code)
-                self.assertEqual("gitlab.com/acme/infra", json.loads(out)["repo"])
-        self.assertEqual([], self.kubectl_calls)
-
-    def test_no_workload_with_one_managed_repository_is_prepared(self):
-        self.NAMES = ["gitlab.com/acme/infra"]
-        code, _ = self.prepare_for_no_workload("gitlab.com/acme/infra")
-        self.assertEqual(0, code)
-
-    def test_a_managed_list_that_cannot_be_read_for_the_flag_check_is_prepared_and_the_log_says_so(self):
-        # The repository gate read the list; the read for this check then fails, as the --workload check's may.
-        answers = mock.Mock(side_effect=[list(self.NAMES), RuntimeError("ConfigMap\nmissing")])
-        with mock.patch.object(gitops_workspace, "get_managed_repos", answers):
-            code, _ = self.run_subject("prepare", "--branch", "platform-agent/add-pdb", "--repo", "gitlab.com/acme/infra")
-        self.assertEqual(0, code)
-        self.assertIn(
-            "The managed list could not be read (ConfigMap missing), so whether this call needs --workload or "
-            "--no-workload was not checked.",
-            self.logged,
-        )
 
     def test_the_read_is_one_get_of_the_named_object(self):
         self.assert_prepared("acme/target")
@@ -2704,8 +2601,7 @@ class LiftedNameReachesTheBrokerTest(unittest.TestCase):
             seen.append(repo)
             raise RuntimeError("stop here")
 
-        # Two managed repositories, so the call says the change is for no workload.
-        args = argparse.Namespace(repo="acme/fleet", branch="platform-agent/x", no_workload=True)
+        args = argparse.Namespace(repo="acme/fleet", branch="platform-agent/x")
         with mock.patch.object(gitops_workspace, "get_managed_repos", lambda: mixed), \
                 mock.patch.dict(os.environ, {"GITOPS_ORG": "acme"}), \
                 mock.patch.object(submit_suggestion, "open_proposal", stop):

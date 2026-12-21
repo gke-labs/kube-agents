@@ -33,7 +33,7 @@ The `gitops` and `managed` roles give the agent the same access. The `gitops` ro
 
 For a pull request that you ask for outside the fleet audit, an install with one writable repository, `gitops` or `managed`, uses that repository. An install with more than one writable repository has no default. The agent then uses the repository that your request names. For an existing resource, it also reads the labels and annotations of the resource for the repository that controls it. If neither names a repository, the agent asks which one to use.
 
-When the agent's clone or inspection of a writable repository fails, the failure names the repository and tells the agent to stop. On an install with more than one writable repository, the pull-request helper refuses to prepare a change until it is told which existing workload the change is for, or that it is for none. When Config Sync delivers that workload from one writable repository, the helper refuses to prepare the change on another one.
+When the agent's clone or inspection of a writable repository fails, the failure names the repository and tells the agent to stop. When the pull-request helper is told which workload a change is for, and Config Sync delivers that workload from one writable repository, the helper refuses to prepare the change on another one.
 
 This values file declares one `gitops` repository, three `managed` repositories and one `context` repository in one GitHub organization. The names are examples.
 
