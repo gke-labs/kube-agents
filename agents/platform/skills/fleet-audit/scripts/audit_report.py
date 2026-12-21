@@ -24759,19 +24759,32 @@ def add_listing_unavailable(document: dict, projects: list[str], more: str | Non
     # A project the manifest gate-failed, or the parent's own record skipped,
     # already names its gap in scope.skipped; a second entry would put it in
     # both lists, which the document's validation refuses.
-    named |= {str(e.get("cluster")) for e in scope.get("skipped") or [] if isinstance(e, dict)}
+    skipped_by_name = {str(e.get("cluster")): e for e in scope.get("skipped") or [] if isinstance(e, dict)}
+    named |= set(skipped_by_name)
+    folded = ""
+    if more is not None:
+        count = "an unknown number of" if more == "unknown" else more
+        folded = f"plus {count} more projects not listed by name, whose clusters were not delegated either"
     for project in projects:
         name = f"project/{project}"
         if name in named:
             continue
         limitation = CLUSTER_LISTING_UNAVAILABLE
-        if first and more is not None:
-            count = "an unknown number of" if more == "unknown" else more
-            limitation += f"; plus {count} more projects not listed by name, whose clusters were not delegated either"
+        if first and folded:
+            limitation += f"; {folded}"
         first = False
         clusters.append({"name": name, "project": project, "location": "global", "checks_run": [],
                          "limitations": limitation})
         named.add(name)
+    if first and folded:
+        # Every project named was already skipped, so no entry was added to
+        # carry the folded count: it goes on the first of those skipped
+        # entries instead, never dropped (#10826).
+        for project in projects:
+            entry = skipped_by_name.get(f"project/{project}")
+            if entry is not None and isinstance(entry.get("reason"), str):
+                entry["reason"] = f"{entry['reason']}; {folded}"
+                break
 
 
 def merge_own_record(document: dict, own: dict) -> list[str]:
