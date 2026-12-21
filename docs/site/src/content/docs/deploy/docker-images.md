@@ -279,9 +279,9 @@ Before the copy, the build upgrades every Debian package in the Hermes files to 
 
 The same step replaces the Node.js binary of the Hermes files, `/usr/local/bin/node`, with the one of a pinned release from `nodejs.org` (`NODE_VERSION` in the Dockerfile). The build checks the download against a SHA-256 digest that the Dockerfile pins for each platform. The pin is a floor: when the Hermes files hold that release or a newer one, the build keeps their binary and does not reach `nodejs.org`. It then stops at the license notices, because it has no license file for that binary. Move `NODE_VERSION` and the two digests in the Dockerfile to take a newer Node.js release.
 
-The build also downloads license files that the images ship, and checks each download against a SHA-256 digest that the Dockerfile pins. No build argument points these downloads at a mirror, so the build must reach `dl.k8s.io`, `raw.githubusercontent.com`, `proxy.golang.org` and `static.crates.io`:
+The build also downloads license files that the images ship, and checks each download against a SHA-256 digest that the Dockerfile pins. No build argument points these downloads at a mirror, so the build must reach `dl.k8s.io`, `raw.githubusercontent.com`, `proxy.golang.org`, `sum.golang.org` and `static.crates.io`:
 
-- `credential-proxy`: the license files of kubectl, in the `kubernetes.tar.gz` of its release on `dl.k8s.io`, and the license files of the GitHub CLI and of Envoy on `raw.githubusercontent.com`. For transitive `gh` notices, the build fetches `gh` and its Go modules from `proxy.golang.org`, checked against `GH_MODULE_SUM` and `go.sum` with `GOSUMDB=off`. For Envoy, it fetches `Cargo.lock` from `raw.githubusercontent.com` (checked against `ENVOY_CARGO_LOCK_SHA256`) and its reachable `.crate` archives from `static.crates.io`, then removes `Cargo.lock`. It also verifies Envoy's committed C++, API proto, and Rust standard library notices under `hack/licenses/envoy/` against `ENVOY_VERSION` and `/usr/local/bin/envoy`.
+- `credential-proxy`: the license files of kubectl, in the `kubernetes.tar.gz` of its release on `dl.k8s.io`, and the license files of the GitHub CLI and of Envoy on `raw.githubusercontent.com`. To build `gh`, the stage fetches its pinned Go module from `proxy.golang.org` and checks it against `GH_MODULE_SUM` and its `go.mod` with `GOSUMDB=off`. It then resolves dependencies and security-floor overrides via `proxy.golang.org` and `sum.golang.org`, and collects notices offline with `GOPROXY=off`. For Envoy, it fetches `Cargo.lock` from `raw.githubusercontent.com` (checked against `ENVOY_CARGO_LOCK_SHA256`) and its reachable `.crate` archives from `static.crates.io`, then removes `Cargo.lock`. It also verifies Envoy's committed C++, API proto, and Rust standard library notices under `hack/licenses/envoy/` against `ENVOY_VERSION` and `/usr/local/bin/envoy`.
 - `agent-sandbox`: the license files of kubectl, from the same archive on `dl.k8s.io`.
 - `platform-agent`: `uv`'s two license files, `Cargo.lock`, and the pinned third-party workspace crate licenses listed in `hack/licenses/uv-workspace-licenses.txt` on `raw.githubusercontent.com`, at the installed `uv` tag. The build also fetches each reachable external `.crate` archive from `static.crates.io`, verified against its `Cargo.lock` SHA-256, and removes temporary files in the same step.
 - `a2a-worker`: the license files of kubectl, from the same archive on `dl.k8s.io`.
@@ -488,7 +488,9 @@ vulnerability. They download the linked modules from the same host and check the
 checksum database (`sum.golang.org`).
 
 The sandbox build fails when the builder image has a Go older than `YQ_MIN_GO_VERSION`,
-`HELM_MIN_GO_VERSION`, `LEEWAY_MIN_GO_VERSION` or `OPENTOFU_MIN_GO_VERSION` in the Dockerfile. A
+`HELM_MIN_GO_VERSION`, `LEEWAY_MIN_GO_VERSION` or `OPENTOFU_MIN_GO_VERSION` in the Dockerfile. The
+`credential-proxy` build similarly fails when the builder image's Go is older than
+`GH_MIN_GO_VERSION` in `deploy/docker/Dockerfile`. A
 mirrored `golang` copy from before that patch is such an image: re-mirror, or pass a
 `GOLANG_VERSION` at or above it. One tool of the image is a release download: `kubectl` from
 `dl.k8s.io`. The build also reads the Debian package archive and PyPI. The build needs BuildKit,
