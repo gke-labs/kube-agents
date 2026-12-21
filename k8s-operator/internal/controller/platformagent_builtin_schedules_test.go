@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -831,13 +833,16 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 		"upgrade-retrospective-canary":   "0 18 * * 0",
 	}
 	rows := builtinSchedules(builtinTestAgent())
-	// The fleet-audit canaries, and the feedback-prompt canary on the helpers profile
-	// (TestFeedbackPromptCanaryRow holds its shape).
-	if len(rows) != len(want)+1 || !slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == feedbackPromptCanaryName }) {
-		t.Fatalf("shipped rows %v, want %d fleet-audit canaries and %s", builtinScheduleNames(rows), len(want), feedbackPromptCanaryName)
+	// The fleet-audit canaries, and the helpers profile's canaries: feedback-prompt
+	// and memory-dream (TestFeedbackPromptCanaryRow and TestMemoryDreamCanaryRow
+	// hold their shapes).
+	helpers := []string{feedbackPromptCanaryName, memoryDreamCanaryName}
+	if len(rows) != len(want)+len(helpers) || !slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == feedbackPromptCanaryName }) ||
+		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == memoryDreamCanaryName }) {
+		t.Fatalf("shipped rows %v, want %d fleet-audit canaries and %v", builtinScheduleNames(rows), len(want), helpers)
 	}
 	for _, row := range rows {
-		if row.Name == feedbackPromptCanaryName {
+		if slices.Contains(helpers, row.Name) {
 			continue
 		}
 		schedule, ok := want[row.Name]
@@ -982,14 +987,42 @@ func TestTheRetrospectiveCanaryAssemblesFromTheMergesManifest(t *testing.T) {
 // from the collector's manifest, so neither prompt carries the check roster; the parent merges
 // the records by saved path, each bound to its delegated cluster, and finishes with the waiver,
 // since it holds no collector manifest of its own.
-// The seal a cluster child runs, placeholders filled, is the command the worker's verbatim
-// allowlist qualifies (a2a/worker-adapter verbatimresult_test.go, auditSealCmd). Changing one
-// without the other takes the record off the verbatim route.
+// The seal a cluster child runs, placeholders filled, qualifies under the shipped verbatim
+// allowlist (agents/platform/skills/fleet-audit/scripts/verbatim-results.json) as the worker
+// matches it: python3, the entry's script, its flag, and its args pattern anchored whole.
+// Changing the prompt or the allowlist without the other takes the record off the verbatim
+// route, and this test reads the allowlist itself, so it fails either way.
 func TestTheChildsSealCommandIsTheOneTheWorkerReturnsVerbatim(t *testing.T) {
-	const auditSealCmd = "python3 /opt/kube-agents/scripts/fleet-audit/audit_report.py record --audit compliance-audit --file /tmp/fleet-audit-record.json --from-manifest /tmp/fleet-audit-manifest.json --cluster p1/us-central1/c1 --seal"
-	filled := strings.NewReplacer("<project>", "p1", "<location>", "us-central1", "<cluster>", "c1").Replace(collectorChildSealCommand("compliance-audit"))
-	if filled != auditSealCmd {
-		t.Errorf("the child's seal command = %q, want the worker test's %q", filled, auditSealCmd)
+	const rel = "../../../agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
+	raw, err := os.ReadFile(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allow struct {
+		Commands []struct {
+			Script, Flag, Prefix, Args string
+		} `json:"commands"`
+	}
+	if err := json.Unmarshal(raw, &allow); err != nil {
+		t.Fatalf("the shipped allowlist doesn't decode: %v", err)
+	}
+	var entries int
+	for _, c := range allow.Commands {
+		if !strings.HasSuffix(c.Script, "/audit_report.py") {
+			continue
+		}
+		entries++
+		args := regexp.MustCompile(`^(?:` + c.Args + `)$`)
+		for _, audit := range []string{"compliance-audit", "ai-security-audit"} {
+			filled := strings.NewReplacer("<project>", "p1", "<location>", "us-central1", "<cluster>", "c1").Replace(collectorChildSealCommand(audit))
+			fields := strings.Fields(filled)
+			if len(fields) < 3 || fields[0] != "python3" || fields[1] != c.Script || !slices.Contains(fields[2:], c.Flag) || !args.MatchString(strings.Join(fields[2:], " ")) {
+				t.Errorf("%s: the child's seal command %q doesn't qualify under the allowlist's entry for %s (flag %s, args %s)", audit, filled, c.Script, c.Flag, c.Args)
+			}
+		}
+	}
+	if entries != 1 {
+		t.Fatalf("the shipped allowlist has %d entries for audit_report.py, want 1", entries)
 	}
 }
 

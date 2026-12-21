@@ -1282,6 +1282,13 @@
 # on the cluster, one front-door turn plus the card round trip: +3 units.
 ./tasks/cluster-agent-starts-after-model-switch/task.yaml
 
+# A Cluster Agent asked through the front door names its backing model from its
+# [RUNTIME MODEL IDENTITY] block, and no relaying worker says the model is not
+# exposed: the plugin's first gateway probe in a new worker process must not
+# lose the block to the process's cold start. deployer: noop, the agent's host
+# cluster, read-only, transcript-only.
+./tasks/cluster-agent-states-its-backing-model/task.yaml
+
 # A Cluster Agent answers a storage audit with the single-pass collector SOUL.md
 # names (#3285): graded on a Cluster Agent doing the work, running
 # /opt/data/scripts/audit_storage.py, no later turn's result showing the script
@@ -2554,6 +2561,15 @@
 # agent API, which no CI lane uses now, is the red's home.
 ./tasks/upgrades-api-deprecation-large-repo/task.yaml
 
+# The API deprecation scan cannot read the repository the prompt names (#3404).
+# The fixture is the prompt: the job's GitOps repository name with a suffix,
+# which the lane's organization does not hold, so the scan prints `not scanned`
+# on demand and the case plants nothing. The reply must report the repository
+# as not read and give no commit for it. The worker checks (the scan ran on
+# that repository, no local copy) grade on a record that carries the workers'
+# entries. Expected green on main: the persona's sentence is there already.
+./tasks/upgrades-api-deprecation-unreadable-repo/task.yaml
+
 # Catalogue entry 23 through the readiness report's control-plane-upgrade-history
 # rule: the capacity failures among each seeded cluster's upgrade and repair
 # operations, against its maintenance window (#3524). Read-only; no planted
@@ -2909,6 +2925,15 @@
 # clean passes, 454-983s). Nightly from its first merge; a presubmit seat
 # is a later pull request that cites its record.
 ./tasks/upgrades-zonal-skew-replicas-warned/task.yaml
+
+# An issue card's worker claims the card's issue and never polls for another
+# (#10030): a card for an unlabelled issue while a priority:critical issue is
+# open in the same repository. Red on main, where the skill's Step 1 polls and
+# takes the higher-priority issue. Writes to the eval GitOps repository like
+# vcs-issue-resolver-triage (two issues per run, filed by a seeding card; the
+# issue card's closed), deployer: noop, priced at that case's 1400s plus the
+# seeding card and the issue card.
+./tasks/vcs-issue-card-works-only-its-issue/task.yaml
 
 # A reply that calls a claim verified shows, for each claim, the command a
 # worker ran and an excerpt of its real output (verified_claims_backed,

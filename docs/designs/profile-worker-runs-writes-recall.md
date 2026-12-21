@@ -66,7 +66,7 @@ The harness of a profile worker is `core-agent` (`a2a/go.mod:9`).
   worker registers no memory tool of `core-agent` (`a2a/lib/persona/toolgrant/toolgrant.go:126-131`).
 - **The shell.** `shell` is the `bash` tool of `core-agent`. One call takes `timeout_seconds`;
   the default is 30 seconds, and the tool has no maximum of its own (`pkg/tools/bash.go` of
-  `core-agent` v3.3.0-dev.1). A command that the credential broker runs (`kubectl`, `gcloud`)
+  `core-agent` v3.3.0). A command that the credential broker runs (`kubectl`, `gcloud`)
   ends after 300 seconds, a bound that no install can change
   (`k8s-operator/internal/controller/credential_proxy_exec_tier.go:87-90`).
 - **The task.** `spec.lifecycle.activeDeadlineSeconds` is the task deadline: "the hard ceiling on
