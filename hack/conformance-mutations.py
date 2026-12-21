@@ -1791,6 +1791,45 @@ MUTATIONS: list[Mutation] = [
         "task that only needed the install's own accounts",
     ),
     Mutation(
+        "A3-fleet-audit-profile-any-tier",
+        "charts/kube-agents/templates/fleet-audit-admission-policy.yaml",
+        ("object.spec.allowedTiers.all(t, t in ['read', 'unattended'])\"\n",
+         "object.spec.allowedTiers.all(t, t in ['read', 'unattended', 'write'])\"\n"),
+        "test_A3_the_fleet_audit_profiles_policy_pins_each_widening_field",
+        "let the fleet-audit profile list the write tier too, since a person "
+        "might want to act on an audit's findings -- its built-in runs then "
+        "carry a write tier no audit was designed for",
+    ),
+    Mutation(
+        "A3-fleet-audit-profile-image-prefix-only",
+        "charts/kube-agents/templates/fleet-audit-admission-policy.yaml",
+        ("        variables.harnessImage.startsWith(variables.harnessRepository) &&\n"
+         "        variables.harnessImage.substring(size(variables.harnessRepository)).matches(variables.imageSuffix)\n",
+         "        variables.harnessImage.startsWith(variables.harnessRepository)\n"),
+        "test_A3_the_fleet_audit_profiles_policy_pins_each_widening_field",
+        "check only that the harness image starts with the chart's repository, "
+        "since any tag passes anyway -- until a2a-worker-evil:tag passes too",
+    ),
+    Mutation(
+        "A3-fleet-audit-profile-may-read-repositories",
+        "charts/kube-agents/templates/fleet-audit-admission-policy.yaml",
+        ("        (!has(object.spec.repositoryReads) || object.spec.repositoryReads == false) &&\n", ""),
+        "test_A3_the_fleet_audit_profiles_policy_pins_each_widening_field",
+        "let a hand edit turn on repository reads for the fleet-audit profile, "
+        "since an audit might want the GitOps tree -- its unattended runs then "
+        "read repositories the chart never granted",
+    ),
+    Mutation(
+        "A3-fleet-audit-profile-any-parameter",
+        "charts/kube-agents/templates/fleet-audit-admission-policy.yaml",
+        ("variables.parameters.all(p, p.name in ['dry_run', 'report_only'] && (!has(p.required) || p.required == false))",
+         "variables.parameters.all(p, (!has(p.required) || p.required == false))"),
+        "test_A3_the_fleet_audit_profiles_policy_pins_each_widening_field",
+        "allow any optional parameter on the fleet-audit profile, since none "
+        "is required -- until project, location and cluster parameters make "
+        "the gateway route cluster work to the fleet-wide runner",
+    ),
+    Mutation(
         "A3-upgrade-readiness-watch-switch-always-rendered",
         "charts/kube-agents/templates/platform-agent-cr.yaml",
         ('    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n    {{- end }}\n',
@@ -1809,6 +1848,26 @@ MUTATIONS: list[Mutation] = [
         "leave the watch's entry unpinned until the image ships the script -- "
         "until a helpers entry by that name points at any file and still "
         "reaches the broker's version reads",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-any-refusal-is-api-disabled",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    return bool(number) and named == {number}\n",
+         "    return True\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "read any disabled-API refusal that names a number as the project's own, "
+        "since the marker says the API is off -- until a quota project's refusal "
+        "files a project's clusters as none and its versions go ungraded",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-another-projects-id-is-api-disabled",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return re.search(UPGRADE_READINESS_WATCH_REFUSED_ID_PATTERN.format(project=re.escape(project)), refusal) is not None\n",
+         "        return True\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "read a disabled-API refusal naming no number as this project's, since "
+        "gcloud names the project it was asked about -- until it names the quota "
+        "project instead",
     ),
     Mutation(
         "A3-upgrade-readiness-watch-switch-ignored",
