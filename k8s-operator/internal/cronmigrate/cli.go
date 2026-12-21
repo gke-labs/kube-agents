@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,9 +45,10 @@ const (
 // Creator creates a schedule; AlreadyExists is a schedule a run before made.
 // KeepOriginal stores a job's original Hermes record under key in the
 // originals Secret name, made if missing: it reports false, with no error,
-// for a record that would take the Secret's data past originalsBudget, and
-// ErrOriginalDiffers when key already holds other bytes. A key holding the
-// same bytes is kept.
+// for a record that would take the Secret's data past originalsBudget,
+// ErrOriginalDiffers when key already holds other bytes, and
+// ErrOriginalsNotOwned for a Secret the PlatformAgent doesn't own. A key
+// holding the same bytes is kept.
 type Creator interface {
 	Create(ctx context.Context, s *agentv1alpha1.AgentSchedule) error
 	KeepOriginal(ctx context.Context, namespace, name, key string, record []byte) (bool, error)
@@ -55,6 +57,11 @@ type Creator interface {
 // ErrOriginalDiffers is a key already holding another record: a job changed
 // since a run before kept it. The kept record is left as it is.
 var ErrOriginalDiffers = errors.New("a different record is already kept under this name")
+
+// ErrOriginalsNotOwned is a Secret of the originals name that the
+// PlatformAgent doesn't own: someone else made it, so what it holds can't be
+// trusted, and nothing is added to it.
+var ErrOriginalsNotOwned = errors.New("the Secret of that name isn't the PlatformAgent's")
 
 // originalsBudget is how much data an originals Secret takes: under the API
 // server's 1 MiB per Secret, with room for its metadata.
@@ -211,6 +218,9 @@ func (cc clientCreator) KeepOriginal(ctx context.Context, namespace, name, key s
 		if err != nil {
 			return err
 		}
+		if !slices.ContainsFunc(sec.OwnerReferences, func(r metav1.OwnerReference) bool { return r.UID == cc.owner.UID }) {
+			return ErrOriginalsNotOwned
+		}
 		if have, ok := sec.Data[key]; ok {
 			if !bytes.Equal(have, record) {
 				return ErrOriginalDiffers
@@ -265,6 +275,8 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		switch {
 		case errors.Is(err, ErrOriginalDiffers):
 			o.Notes = append(o.Notes, "a different Hermes record, from a run before, is already kept under its name in Secret "+name+" and was left as it is, so this one is not kept")
+		case errors.Is(err, ErrOriginalsNotOwned):
+			o.Notes = append(o.Notes, "Secret "+name+" exists but isn't the PlatformAgent's, so its Hermes record is not kept there, only its sha256")
 		case err != nil:
 			code = 1
 			res.Failed++

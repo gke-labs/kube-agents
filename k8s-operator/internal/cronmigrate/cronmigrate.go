@@ -12,8 +12,10 @@
 // schedule can't post to yet runs anyway: to the home channel if that was a
 // target, else store-only, keeping each run's report and posting nothing.
 // Its original Hermes record is kept in its profile's originals Secret,
-// readable by the operator and namespace admins and not by the agent, so a
-// later release can carry the target over exactly (#10780).
+// owned by the PlatformAgent and written by the operator; the agent reads it
+// only on an install that grants it Secret reads (the record came from the
+// agent's own volume). A later release carries the target over exactly
+// (#10780).
 //
 // A jobs.json is on the agent's own volume, which the agent can write, so
 // every field is untrusted input: nothing here runs it, a schedule is created
@@ -412,8 +414,8 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 
 	var notes []string
 	// A job is created suspended, and the reconciler admits it only once
-	// adopted, if it was paused, if its delivery target can't be carried
-	// over, or if its schedule was read in another time zone: the import
+	// adopted, if it was paused, or if its schedule was read in another
+	// time zone: the import
 	// doesn't set spec.timeZone yet (#9880), so the job would fire at another
 	// hour, and it waits until spec.timeZone names its Hermes zone.
 	suspend := false
