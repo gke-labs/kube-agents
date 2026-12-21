@@ -27,7 +27,8 @@ func reportTasks(ans lib.ConsoleReadAnswer) []string {
 	return out
 }
 
-// #scheduled shows a built-in schedule's runs to everyone admitted, and a
+// #scheduled shows a built-in or a migrated schedule's runs to everyone
+// admitted (a migrated schedule is operator-owned and names no person), and a
 // user schedule's runs to its creator and to people an explicit membership
 // entry lists at the creator's tier. The default tier doesn't count, a record
 // from before the origin field is shown to no one, and an event run recorded
@@ -45,6 +46,7 @@ func TestTheScheduledChannelShowsEachReportOnlyToWhoMayReadIt(t *testing.T) {
 	reader := fakeConsoleReader{
 		reports: map[string]map[string]*ScheduledReport{lib.ScheduledReportsBucket: {
 			"compliance-audit.t-builtin":   crReport("compliance-audit", "t-builtin", "schedule/compliance-audit", lib.TriggerOriginBuiltin, now.Add(-1*time.Minute)),
+			"migrated-job.t-migrated":      crReport("migrated-job", "t-migrated", "schedule/migrated-job", lib.TriggerOriginMigrated, now.Add(-90*time.Second)),
 			"morning-check.t-alice":        user("t-alice", alice, "ops", now.Add(-2*time.Minute)),
 			"morning-check.t-alice-read":   user("t-alice-read", alice, "read", now.Add(-3*time.Minute)),
 			"old-audit.t-old":              crReport("old-audit", "t-old", "schedule/old-audit", "", now.Add(-4*time.Minute)),
@@ -61,10 +63,10 @@ func TestTheScheduledChannelShowsEachReportOnlyToWhoMayReadIt(t *testing.T) {
 		who  string
 		want []string
 	}{
-		{"alice", []string{"t-builtin", "t-alice", "t-alice-read"}},
-		{"bob", []string{"t-builtin", "t-alice"}},
-		{"carol", []string{"t-builtin"}},
-		{"dave", []string{"t-builtin"}},
+		{"alice", []string{"t-builtin", "t-migrated", "t-alice", "t-alice-read"}},
+		{"bob", []string{"t-builtin", "t-migrated", "t-alice"}},
+		{"carol", []string{"t-builtin", "t-migrated"}},
+		{"dave", []string{"t-builtin", "t-migrated"}},
 	} {
 		ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadScheduled, crAsk(t, lib.ConsoleReadAsk{Token: keys.token(t, c.who, nil)}))
 		if ans.Code != "" || strings.Join(reportTasks(ans), ",") != strings.Join(c.want, ",") {
