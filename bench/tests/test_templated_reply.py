@@ -515,6 +515,18 @@ def test_a_templated_case_that_names_the_entry_loads(tmp_path, entry):
     assert cases.load_case(_task(tmp_path, spec)).case_id == "templated-case"
 
 
+@pytest.mark.parametrize(
+    "names",
+    ["1", "true", templated_reply.ENTRY + "_v2", templated_reply.ENTRY],
+    ids=["int", "bool", "substring", "bare-string"],
+)
+def test_a_tool_names_that_is_not_a_list_never_names_the_entry(tmp_path, names):
+    """A scalar is refused as a spec error, not a crash, and a string never matches by substring."""
+    spec = f"  - name: x\n    role: objective\n    mode: assert\n    check:\n      type: tool_called\n      tool_names: {names}\n"
+    with pytest.raises(cases.CaseSpecError, match="must name"):
+        cases.load_case(_task(tmp_path, spec))
+
+
 def test_a_seeded_templated_case_that_never_names_the_entry_is_refused(tmp_path):
     """The harness strips the seed line before reading the directive, and so does the lint."""
     spec = "  - name: x\n    role: objective\n    mode: assert\n    check:\n      type: tool_called\n      tool_names: [kanban_create]\n"

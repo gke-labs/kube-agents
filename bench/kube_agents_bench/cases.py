@@ -674,7 +674,8 @@ def _names_entry(spec: Any, entry: str) -> bool:
     harness's marker, which ``scoring.classify_rep`` fails whatever the
     case's checks say."""
     if isinstance(spec, dict):
-        if spec.get(_CHECK_TYPE_KEY) == _TOOL_CALLED_TYPE and entry in (spec.get(_TOOL_CALLED_NAMES_KEY) or []):
+        names = spec.get(_TOOL_CALLED_NAMES_KEY)
+        if spec.get(_CHECK_TYPE_KEY) == _TOOL_CALLED_TYPE and isinstance(names, list) and entry in names:
             return True
         return any(_names_entry(value, entry) for value in spec.values())
     if isinstance(spec, list):

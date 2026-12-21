@@ -7542,8 +7542,8 @@ class KubeAgentsHarness(AgentHarness):
         other than ``completed``, or one whose transcript gives nothing to
         send (:func:`templated_reply.render`), sends no reply and FAILS the
         run: the opening is returned with :data:`templated_reply.ENTRY` in
-        ``error``, which the case's required ``tool_called`` check on it
-        grades as a failure, whatever the case's other objectives say.
+        ``error`` and an error led by :data:`TEMPLATED_REPLY_FAILED_MARKER`,
+        which ``scoring.classify_rep`` fails whatever the case's checks say.
 
         After the reply, delegated work is waited on off the board as
         :meth:`_reply_under_pushed_report` waits, when ``delegation_timeout``

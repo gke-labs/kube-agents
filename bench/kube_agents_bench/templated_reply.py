@@ -326,8 +326,8 @@ def entry(conversation: str, replay: Replay, sent: str) -> dict:
 def failure_entry(conversation: str, replay: Replay, reason: str) -> dict:
     """The trajectory entry for no reply sent: ``error``, with the reason.
 
-    The required ``tool_called`` check on :data:`ENTRY` with
-    ``require_success`` (``cases.load_case``) fails the run on it.
+    The harness also leads the run's error with its failure marker, which
+    ``scoring.classify_rep`` fails whatever the case's checks say.
     """
     return {
         "name": ENTRY,
