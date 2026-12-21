@@ -50,8 +50,13 @@ Which clusters. Target clusters are resolved on the agent pod:
    child prints one compact versioned part for its cluster
    (`part_to_child_text`): a child that did not complete, or whose part is
    missing, cut, unreadable or another version, fails its cluster. A
-   project the page names as unlisted is a scan error, and a cut window
-   retires nothing outside it. No delegate socket, no sweep part, or no
+   project the page names as unlisted is a scan error. The window is
+   today's slice of the listed clusters (at most 1024, rotating daily): a
+   cluster read clean retires its absent findings as on the roster's run,
+   but a finding on a cluster outside the window is held, not a failure,
+   and a cluster gone from its project's list retires as gone only when the
+   window is the whole list (nothing outside it, the count exact, and every
+   unlisted project named). No delegate socket, no sweep part, or no
    children advertised fails the tick.
 
 Where it runs. `leeway` is baked into `agent-sandbox` at `/usr/local/bin/leeway`
@@ -789,28 +794,50 @@ DELEGATE_ROUNDS = 1
 # one this parent gives a child that finished without a readable part.
 CHILD_COMPLETED = "completed"
 CHILD_FAILED = "failed"
+# The ends the worker gives a child of a refused round, and one still running
+# when its reserve fired (a2a/lib/scriptdelegate.go). They are stamped with
+# completed and failed, so a cluster that never reads goes behind the others
+# rather than holding the front of the queue every run; unchecked() still
+# names each.
+CHILD_REFUSED = "refused"
+CHILD_UNREPORTED = "unreported"
+CHILD_STAMPED_ENDS = (CHILD_COMPLETED, CHILD_FAILED, CHILD_REFUSED, CHILD_UNREPORTED)
 # The targets file's parts the parent lists its clusters from: the gateway's
 # scope-checked sweep window, and the page beside it naming the projects in
-# scope that no listing covers (a2a/lib/payload.go ScopeClusters).
+# scope that no listing covers (a2a/lib/payload.go ScopeClusters). The window
+# is today's slice of every listed cluster, at most 1024, rotating daily so
+# consecutive days cover the list: `count` is every listed cluster,
+# `notListed` those outside today's window, and `unknown` says the count is
+# only a lower bound (a project in scope had no listing).
 SWEEP_PART = "scopeClustersSweep"
 PAGE_PART = "scopeClusters"
 DELEGATE_TARGETS_PART = "delegateTargets"
 SWEEP_CLUSTERS_FIELD = "clusters"
+SWEEP_COUNT_FIELD = "count"
 SWEEP_TRUNCATED_FIELD = "truncated"
 SWEEP_UNKNOWN_FIELD = "unknown"
 SWEEP_NOT_LISTED_FIELD = "notListed"
 PAGE_UNLISTED_FIELD = "unlistedProjects"
+# How many projects are unlisted in all: the page names at most
+# ScopeClustersUnlistedMax of them (a2a/lib/payload.go).
+PAGE_UNLISTED_COUNT_FIELD = "unlistedCount"
 TARGETS_SCRIPT_CHILDREN_FIELD = "scriptChildren"
 TARGETS_LIST_FIELD = "targets"
 TARGETS_NAME_FIELD = "name"
 TARGETS_SCRIPTS_FIELD = "scripts"
 TARGETS_WIDTH_FIELD = "widthMax"
+# An unlisted project's scan error (the page's unlistedProjects).
 NOT_LISTED_REASON = "in scope, but no cluster listing names it"
-# A cut window's one not-reached entry: no cluster outside the window is
-# vouched gone, so this entry keeps can_retire_finding from retiring one.
-WINDOW_CUT_TARGET = "the clusters past this run's listing"
-WINDOW_CUT_DETAIL = "the run's cluster listing was cut, so clusters past it were not read"
+# A partial window's one not-reached entry: no cluster outside today's window
+# is vouched gone, so this entry keeps can_retire_finding from retiring one
+# by absence. It is not a failure: it posts nothing and opens no episode.
+WINDOW_CUT_TARGET = "the clusters outside today's window"
+WINDOW_CUT_DETAIL = "today's window held {window} of {count} clusters in scope; the rest are read on other days"
+WINDOW_UNKNOWN_DETAIL = "the scope's cluster count is only a lower bound, so no cluster is vouched gone"
 NOT_DELEGATED_PART = "{count} not reached (left for a later run)"
+# A project with an open episode and no cluster in a cut window: not reached,
+# so its episode stays open rather than dropping as a target that left.
+NOT_IN_WINDOW_DETAIL = "{target} had no cluster in this run's cut listing"
 # The cursor's place in the ledger: delegate_client's rotation record, saved
 # with the ledger so the script keeps one state file.
 DELEGATE_CURSOR_KEY = "delegate_cursor"
@@ -820,6 +847,20 @@ CHILD_PART_VERSION_KEY = "v"
 # The worker's marker on a script's stdout cut at its cap (scriptTruncated in
 # a2a/worker-adapter/script.go).
 SCRIPT_TRUNCATED_MARKER = "[output truncated]"
+# The parent's worker cuts a child's text again past ChildResultTextCap
+# (a2a/lib/payload.go), ending it with truncateMark
+# (a2a/worker-adapter/childwait.go childText), so that marker at about the
+# cap is a cut too. The margin covers the cut's rune boundary and the
+# scrubbing that follows it.
+CHILD_RESULT_TEXT_CAP = 64 * 1024
+CHILD_RESULT_CUT_MARK = "\u2026"
+CHILD_RESULT_CUT_MARGIN_BYTES = 1024
+# The most a child's part may hold: under the 64 KiB stdout cap with room for
+# the worker's own framing, so a part too big for one result is said as an
+# error part rather than cut.
+CHILD_PART_MAX_BYTES = 60 * 1024
+CHILD_PART_TOO_LARGE_ERROR = "the report is too large for one child result"
+CHILD_DUPLICATE_CAUSE = "its leeway child brought back more than one result"
 CHILD_NO_RESULT_CAUSE = "its leeway child brought back no result"
 CHILD_ENDED_CAUSE = "its leeway child ended {state}"
 CHILD_CUT_CAUSE = "its leeway child's output was cut"
@@ -2726,10 +2767,15 @@ class DelegatedListing:
     clusters: list[Cluster] = field(default_factory=list)
     # Projects in scope that no listing names: each is a scan error.
     unlisted: list[str] = field(default_factory=list)
-    # Whether the window is cut (truncated, a lower-bound count, clusters not
-    # listed today, or an entry this parent can't read): then no cluster
-    # outside it is vouched gone.
+    # Whether the window is less than the whole list (clusters outside
+    # today's window, a lower-bound count, more unlisted projects than the
+    # page names, or an entry this parent can't read): then no cluster is
+    # retired by its absence.
     cut: bool = False
+    # Whether the count is only a lower bound, and the count itself (None
+    # when the part gives none).
+    unknown: bool = False
+    count: int | None = None
 
 
 class ChildPartCut(ValueError):
@@ -2793,11 +2839,19 @@ def delegated_listing(targets: object) -> DelegatedListing:
     listing.unlisted = sorted({p for p in unlisted if isinstance(p, str) and p}) if isinstance(unlisted, list) else []
     not_listed = part.get(SWEEP_NOT_LISTED_FIELD)
     not_listed = not_listed if isinstance(not_listed, int) and not isinstance(not_listed, bool) else 0
+    count = part.get(SWEEP_COUNT_FIELD)
+    listing.count = count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else None
+    listing.unknown = part.get(SWEEP_UNKNOWN_FIELD) is True
+    # More unlisted projects than the page names: the unnamed ones can't be
+    # held by name, so the window vouches for nothing.
+    unlisted_count = page.get(PAGE_UNLISTED_COUNT_FIELD)
+    unlisted_count = unlisted_count if isinstance(unlisted_count, int) and not isinstance(unlisted_count, bool) else 0
     listing.cut = (
         listing.cut
         or part.get(SWEEP_TRUNCATED_FIELD) is True
-        or part.get(SWEEP_UNKNOWN_FIELD) is True
+        or listing.unknown
         or not_listed > 0
+        or unlisted_count > len(listing.unlisted)
     )
     return listing
 
@@ -2825,7 +2879,10 @@ def part_from_child(cluster: str, text: object) -> dict[str, Any]:
     """
     if not isinstance(text, str) or not text.strip():
         raise ValueError("no part")
-    if text.rstrip().endswith(SCRIPT_TRUNCATED_MARKER):
+    if text.rstrip().endswith(SCRIPT_TRUNCATED_MARKER) or (
+        text.endswith(CHILD_RESULT_CUT_MARK)
+        and len(text.encode()) >= CHILD_RESULT_TEXT_CAP - CHILD_RESULT_CUT_MARGIN_BYTES
+    ):
         raise ChildPartCut("the child's output was cut")
     data = json.loads(text)
     version = data.get(CHILD_PART_VERSION_KEY) if isinstance(data, dict) else None
@@ -2874,7 +2931,17 @@ def part_to_child_text(report: dict[str, Any], cluster: str) -> str:
             for list_field in FINDING_LIST_FIELDS:
                 found = ok_row.get(list_field)
                 part[list_field] = [f for f in found if isinstance(f, dict)] if isinstance(found, list) else []
-    return json.dumps(part, separators=COMPACT_JSON_SEPARATORS, sort_keys=True)
+    text = json.dumps(part, separators=COMPACT_JSON_SEPARATORS, sort_keys=True)
+    if len(text.encode()) > CHILD_PART_MAX_BYTES:
+        # Said, not cut: a cut part fails the cluster without saying why.
+        # Findings are never shortened to fit, so the parent never reads a
+        # partial cluster as whole.
+        text = json.dumps(
+            {CHILD_PART_VERSION_KEY: CHILD_PART_VERSION, STATUS_FIELD: STATUS_ERROR, ERROR_FIELD: CHILD_PART_TOO_LARGE_ERROR},
+            separators=COMPACT_JSON_SEPARATORS,
+            sort_keys=True,
+        )
+    return text
 
 
 def delegated_sweep(
@@ -2894,17 +2961,26 @@ def delegated_sweep(
     most round_width of them while the RoundGate says one fits the tick's
     budget. A target is a project, as on the roster's run.
 
-    How nothing unread retires (can_retire_finding): every listed cluster is
-    in `requested_clusters`, so one whose child failed (any end but completed,
-    no result, cut, unreadable or another version) or that was never asked
-    keeps its findings, being neither ok nor an error row; a failed child also
-    counts in its project's failed and opens its episode. An unlisted project
-    is a scan_failed entry. A cut window leaves `scanned_projects` empty
-    (no project's list is vouched complete) and adds one not-reached entry,
-    so neither "its project's list was read" nor "the whole sweep was clean"
-    can retire a finding on a cluster outside the window; its episodes keep
-    their remembered clusters as listed. Only an uncut window forgets the
-    stamps of clusters its projects no longer list.
+    How nothing unread retires (can_retire_finding): a cluster read clean
+    retires its absent findings by the normal per-cluster rule (it is in
+    `ok_clusters`), whatever the window. Every listed cluster is in
+    `requested_clusters`, so one whose child failed (any end but completed,
+    no result, two results, cut, unreadable or another version) or that was
+    never asked keeps its findings, being neither ok nor an error row; a
+    failed child also counts in its project's failed and opens its episode.
+    An unlisted project is a scan_failed entry, and its clusters in the
+    window don't vouch its list complete.
+
+    Absence (a cluster gone from its project's list) retires findings, and
+    forgets or prunes stamps, only when the window is the whole list. A
+    partial window (clusters outside today's window, a lower-bound count, or
+    more unlisted projects than the page names) leaves `scanned_projects`
+    empty and adds one not-reached entry, so neither "its project's list was
+    read" nor "the whole sweep was clean" can retire a finding on a cluster
+    outside the window; being not reached, it posts nothing. Its episodes
+    keep their remembered clusters as listed, and a project with an open
+    episode and no cluster in the window is a not-reached entry, so the
+    episode neither closes nor drops.
     """
     cluster_runs = ledger_cluster_runs(ledger) if cluster_runs is None else cluster_runs
     project_runs = dict(ledger.get(PROJECT_RUNS_KEY) or {}) if project_runs is None else project_runs
@@ -2922,7 +2998,11 @@ def delegated_sweep(
 
     store = LedgerCursorStore(ledger)
     gate = delegate_client.RoundGate(TICK_BUDGET_SECONDS, started=deadline - TICK_BUDGET_SECONDS)
-    plan = delegate_client.sweep_plan(listing.clusters, DELEGATE_ROUNDS, round_width(targets), store)
+    # A window that rotates (fewer clusters than the count) passes the count
+    # as sweep_plan's total, so a cluster's stamp outlives its days outside
+    # the window.
+    total = listing.count if listing.count is not None and listing.count > len(listing.clusters) else None
+    plan = delegate_client.sweep_plan(listing.clusters, DELEGATE_ROUNDS, round_width(targets), store, total=total)
     rows: dict[str, dict[str, Any]] = {}
     causes: dict[str, str] = {}
     ends: list[tuple[Cluster, str]] = []
@@ -2947,18 +3027,24 @@ def delegated_sweep(
         # Results pair with the tasks by entry, the task's 1-based place in
         # the round; every task goes to the same target, so position and
         # target say nothing.
-        by_entry: dict[int, dict[str, Any]] = {}
+        by_entry: dict[int, list[dict[str, Any]]] = {}
         for result in results if isinstance(results, list) else []:
             entry = result.get("entry") if isinstance(result, dict) else None
             if isinstance(entry, int) and not isinstance(entry, bool) and 1 <= entry <= len(keys):
-                by_entry.setdefault(entry, result)
+                by_entry.setdefault(entry, []).append(result)
         for index, (cluster, key) in enumerate(zip(round_clusters, keys), start=1):
-            result = by_entry.get(index)
-            if result is None:
-                # No end to stamp: the cluster keeps its place at the front.
-                ends.append((cluster, ""))
+            got = by_entry.get(index) or []
+            if not got:
+                # Stamped as unreported, so it goes behind the others.
+                ends.append((cluster, CHILD_UNREPORTED))
                 causes[key] = CHILD_NO_RESULT_CAUSE
                 continue
+            if len(got) > 1:
+                # Two ends for one task: neither can be trusted as its read.
+                ends.append((cluster, CHILD_FAILED))
+                causes[key] = CHILD_DUPLICATE_CAUSE
+                continue
+            result = got[0]
             state = str(result.get("state") or "")
             if state != CHILD_COMPLETED:
                 ends.append((cluster, state))
@@ -2971,7 +3057,7 @@ def delegated_sweep(
             except (ValueError, TypeError, RecursionError):
                 causes[key] = CHILD_UNREADABLE_CAUSE
             ends.append((cluster, CHILD_COMPLETED if key in rows else CHILD_FAILED))
-    delegate_client.record_checks(ends, store)
+    delegate_client.record_checks(ends, store, stamp=CHILD_STAMPED_ENDS)
     not_checked = {CLUSTER_KEY_SEPARATOR.join(c) for c in delegate_client.unchecked(listing.clusters, ends)}
 
     by_project: dict[str, list[str]] = {}
@@ -3011,20 +3097,32 @@ def delegated_sweep(
         error_kinds[project] = ERROR_KIND_SCAN_FAILED
         failure_kinds.add(ERROR_KIND_SCAN_FAILED)
     if listing.cut:
-        scan_errors[WINDOW_CUT_TARGET] = WINDOW_CUT_DETAIL
+        scan_errors[WINDOW_CUT_TARGET] = (
+            WINDOW_UNKNOWN_DETAIL
+            if listing.unknown or listing.count is None
+            else WINDOW_CUT_DETAIL.format(window=len(listing.clusters), count=listing.count)
+        )
         error_kinds[WINDOW_CUT_TARGET] = ERROR_KIND_BUDGET_EXHAUSTED
         scanned_projects: set[str] = set()
+        # A project whose episode is open and that has no cluster in the
+        # window was not read, not dropped from the sweep: its not-reached
+        # entry keeps it in announce_failed_targets' present set.
+        for project in sorted(set(episodes) - set(by_project) - set(scan_errors)):
+            scan_errors[project] = NOT_IN_WINDOW_DETAIL.format(target=project)
+            error_kinds[project] = ERROR_KIND_BUDGET_EXHAUSTED
     else:
-        scanned_projects = set(by_project)
-        for project, keys in by_project.items():
-            forget_unlisted_clusters(cluster_runs, project, keys)
+        # A project the page also names as unlisted has clusters elsewhere, so
+        # the window's list of it is not complete.
+        scanned_projects = set(by_project) - set(listing.unlisted)
+        for project in scanned_projects:
+            forget_unlisted_clusters(cluster_runs, project, by_project[project])
 
     failures = {k for k in scan_errors if error_kinds.get(k) != ERROR_KIND_BUDGET_EXHAUSTED}
     if not rows and failures:
         # No child read anything: fail the tick, as the roster's run does
         # when no call returned a report.
         raise NoReportReturned(failure_kinds)
-    if target_reads:
+    if target_reads and not listing.cut:
         prune_stale_cluster_runs(
             cluster_runs,
             now,
@@ -3172,10 +3270,22 @@ def announce_failed_targets(
     return lines
 
 
-def save_stamps(home: Path, ledger: dict[str, Any], project_runs: dict[str, Any], cluster_runs: dict[str, Any]) -> None:
+def save_stamps(
+    home: Path,
+    ledger: dict[str, Any],
+    project_runs: dict[str, Any],
+    cluster_runs: dict[str, Any],
+    cursor_at_load: object = None,
+) -> None:
     """Keep a failed tick's sweep-order stamps, so the target that failed it
-    does not go first again; nothing else in the ledger changes."""
-    if project_runs == (ledger.get(PROJECT_RUNS_KEY) or {}) and cluster_runs == ledger_cluster_runs(ledger):
+    does not go first again; nothing else in the ledger changes. In script
+    mode the delegate cursor, which the sweep set in `ledger`, is a stamp too
+    (`cursor_at_load` is what it held when the ledger was read)."""
+    if (
+        project_runs == (ledger.get(PROJECT_RUNS_KEY) or {})
+        and cluster_runs == ledger_cluster_runs(ledger)
+        and ledger.get(DELEGATE_CURSOR_KEY) == cursor_at_load
+    ):
         return
     try:
         save_ledger(home, {**ledger, PROJECT_RUNS_KEY: project_runs, CLUSTER_RUNS_KEY: cluster_runs})
@@ -3193,8 +3303,12 @@ def tick(*, dry_run: bool = False, now: datetime | None = None) -> int:
     cluster_runs: dict[str, Any] = {}
     project_runs: dict[str, Any] = {}
     target_reads: dict[str, TargetRead] = {}
+    # The cursor as read: the store replaces it rather than editing it, so a
+    # failed tick can tell whether the sweep moved it.
+    cursor_at_load: object = None
     try:
         ledger = load_ledger(home)
+        cursor_at_load = ledger.get(DELEGATE_CURSOR_KEY)
         cluster_runs = ledger_cluster_runs(ledger)
         project_runs = dict(ledger.get(PROJECT_RUNS_KEY) or {})
         # A script task reads its clusters through delegated children; the
@@ -3205,7 +3319,7 @@ def tick(*, dry_run: bool = False, now: datetime | None = None) -> int:
         )
     except Exception as exc:  # noqa: BLE001
         if ledger is not None and not dry_run:
-            save_stamps(home, ledger, project_runs, cluster_runs)
+            save_stamps(home, ledger, project_runs, cluster_runs, cursor_at_load)
         for line in record_tick_failure(home, exc, dry_run=dry_run):
             print(line)
         return 0
@@ -3414,7 +3528,7 @@ def tick(*, dry_run: bool = False, now: datetime | None = None) -> int:
         }
         if cluster_runs:
             updated_ledger[CLUSTER_RUNS_KEY] = cluster_runs
-        if isinstance(ledger.get(DELEGATE_CURSOR_KEY), dict):
+        if script_mode() and isinstance(ledger.get(DELEGATE_CURSOR_KEY), dict):
             updated_ledger[DELEGATE_CURSOR_KEY] = ledger[DELEGATE_CURSOR_KEY]
         if scan_errors:
             updated_ledger[SCAN_ERRORS_KEY] = scan_errors
