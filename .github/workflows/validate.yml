@@ -85,6 +85,25 @@ jobs:
           terraform_version: ${{ matrix.terraform }}
           terraform_wrapper: false
 
+      - name: Enable Terraform plugin cache
+        # Terraform does not tilde-expand TF_PLUGIN_CACHE_DIR, so the path
+        # must be absolute — set it from $HOME at runtime. Sharing the cache
+        # across the nine sequential directories avoids re-downloading the same
+        # providers on every init.
+        run: |
+          echo "TF_PLUGIN_CACHE_DIR=$HOME/.terraform.d/plugin-cache" >> "$GITHUB_ENV"
+          mkdir -p "$HOME/.terraform.d/plugin-cache"
+
+      # Reuses the `validate` job's key so the floor legs add no separate cache
+      # entry; writes happen only on `push` to `main` after a miss, matching the
+      # repository's cache-budget convention (k8s-operator-test.yml).
+      - name: Restore Terraform plugin cache
+        id: tf-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.terraform.d/plugin-cache
+          key: terraform-plugins-${{ runner.os }}-${{ hashFiles('terraform/modules/*/versions.tf', 'terraform/examples/*/providers.tf') }}
+
       # init retries on the validate job's schedule, for the reason given
       # there: no lock file, so every provider comes from the registry.
       # tests/test_third_party_download_retry.py runs this loop against stubs
@@ -109,6 +128,16 @@ jobs:
               (cd "$dir" && terraform validate)
             fi
           done
+
+      - name: Save Terraform plugin cache
+        if: >-
+          github.event_name == 'push'
+          && github.ref == 'refs/heads/main'
+          && steps.tf-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.terraform.d/plugin-cache
+          key: terraform-plugins-${{ runner.os }}-${{ hashFiles('terraform/modules/*/versions.tf', 'terraform/examples/*/providers.tf') }}
 
       # validate never evaluates a variable's validation or a precondition;
       # plan does. Terraform below 1.12 evaluates both operands of || and &&,
@@ -217,15 +246,17 @@ jobs:
             --set platformAgent.harness.location=us-central1
             --set platformAgent.harness.projectId=ci-project
           )
+          render_dir=$(mktemp -d)
+          trap 'rm -rf "$render_dir"' EXIT
+          default_render="$render_dir/default.yaml"
           helm lint charts/kube-agents "${SET_FLAGS[@]}"
-          helm template test-release charts/kube-agents "${SET_FLAGS[@]}" > /dev/null
+          helm template test-release charts/kube-agents "${SET_FLAGS[@]}" > "$default_render"
           # A default render must carry the admission policies (the agent-RBAC
           # pair and the A2A gateway's pod policy). The Python suite checks the
           # templates and the values gate; only a real render proves the two
           # combine into installable objects.
           for name in kube-agents-agent-readonly kube-agents-agent-binding-scope kube-agents-a2a-gateway-pod; do
-            count=$(helm template test-release charts/kube-agents "${SET_FLAGS[@]}" \
-              | grep -c "^  name: $name$" || true)
+            count=$(grep -c "^  name: $name$" "$default_render" || true)
             if [ "$count" -ne 2 ]; then
               echo "expected the policy and its binding for $name in a default render, found $count" >&2
               exit 1
@@ -235,24 +266,28 @@ jobs:
           # ValidatingAdmissionPolicy is only v1 from 1.30, so without the version
           # guard a default install there fails the whole release on `no matches
           # for kind` -- and through Terraform, the whole apply.
-          if helm template test-release charts/kube-agents "${SET_FLAGS[@]}" --kube-version 1.29.0 \
-            | grep -q "ValidatingAdmissionPolicy"; then
+          render_129="$render_dir/kube-1.29.yaml"
+          helm template test-release charts/kube-agents "${SET_FLAGS[@]}" --kube-version 1.29.0 > "$render_129"
+          if grep -q "ValidatingAdmissionPolicy" "$render_129"; then
             echo "the admission policies rendered on 1.29, where the API is not v1" >&2
             exit 1
           fi
           # The operator's A2A_GATEWAY_POD_POLICY follows the gateway pod policy:
           # set in a default render, absent where the policy is not rendered.
-          if ! helm template test-release charts/kube-agents "${SET_FLAGS[@]}" | grep -q "name: A2A_GATEWAY_POD_POLICY"; then
+          if ! grep -q "name: A2A_GATEWAY_POD_POLICY" "$default_render"; then
             echo "a default render does not set A2A_GATEWAY_POD_POLICY on the operator" >&2
             exit 1
           fi
-          for off in "--kube-version 1.29.0" "--set admissionPolicy.enabled=false"; do
-            # shellcheck disable=SC2086 # two words each, split on purpose
-            if helm template test-release charts/kube-agents "${SET_FLAGS[@]}" $off | grep -q "name: A2A_GATEWAY_POD_POLICY"; then
-              echo "A2A_GATEWAY_POD_POLICY is set with $off, where the policy is not rendered" >&2
-              exit 1
-            fi
-          done
+          if grep -q "name: A2A_GATEWAY_POD_POLICY" "$render_129"; then
+            echo "A2A_GATEWAY_POD_POLICY is set with --kube-version 1.29.0, where the policy is not rendered" >&2
+            exit 1
+          fi
+          no_policy_render="$render_dir/admission-policy-disabled.yaml"
+          helm template test-release charts/kube-agents "${SET_FLAGS[@]}" --set admissionPolicy.enabled=false > "$no_policy_render"
+          if grep -q "name: A2A_GATEWAY_POD_POLICY" "$no_policy_render"; then
+            echo "A2A_GATEWAY_POD_POLICY is set with --set admissionPolicy.enabled=false, where the policy is not rendered" >&2
+            exit 1
+          fi
           # Render again with explicit image tags to cover the override path.
           helm template test-release charts/kube-agents "${SET_FLAGS[@]}" \
             --set operator.image.tag=v9.9.9 \
@@ -355,8 +390,7 @@ jobs:
           done
 
           # Webhooks: off by default, fully wired when on.
-          if helm template test-release charts/kube-agents "${SET_FLAGS[@]}" \
-            | grep -qE "WebhookConfiguration|kind: Certificate"; then
+          if grep -qE "WebhookConfiguration|kind: Certificate" "$default_render"; then
             echo "webhook objects rendered while operator.webhooks.enabled=false" >&2
             exit 1
           fi
@@ -401,11 +435,10 @@ jobs:
           # The pre-delete cleanup hook: on by default, gone when disabled, and
           # carrying the `|| true` that keeps a wait timeout from failing the
           # hook and aborting the uninstall — the hook's whole contract.
-          hook=$(helm template test-release charts/kube-agents "${SET_FLAGS[@]}")
           for expected in \
             "helm.sh/hook: pre-delete" \
             "|| true"; do
-            if ! grep -qF "$expected" <<<"$hook"; then
+            if ! grep -qF "$expected" "$default_render"; then
               echo "cleanup hook render is missing '$expected'" >&2
               exit 1
             fi
@@ -421,8 +454,7 @@ jobs:
           # when the memory provider needs it (the null-follows-provider
           # tri-state), and forced off by an explicit enabled=false even with
           # a hindsight provider selected.
-          if helm template test-release charts/kube-agents "${SET_FLAGS[@]}" \
-            | grep -qF "hindsight"; then
+          if grep -qF "hindsight" "$default_render"; then
             echo "hindsight rendered in the default install" >&2
             exit 1
           fi
@@ -465,8 +497,7 @@ jobs:
           # from a zonal cluster location; without an appId the
           # github-app-credentials Secret is the one object that must not
           # render (it is expected to pre-exist).
-          if helm template test-release charts/kube-agents "${SET_FLAGS[@]}" \
-            | grep -qF "github-token-minter"; then
+          if grep -qF "github-token-minter" "$default_render"; then
             echo "github-token-minter rendered in the default install" >&2
             exit 1
           fi
@@ -578,8 +609,7 @@ jobs:
           fi
           # Unset renders the key nowhere, which is what keeps a default install
           # byte-identical to one from before this value existed.
-          if helm template test-release charts/kube-agents "${SET_FLAGS[@]}" \
-            | grep -qE "imagePullSecrets:|IMAGE_PULL_SECRETS"; then
+          if grep -qE "imagePullSecrets:|IMAGE_PULL_SECRETS" "$default_render"; then
             echo "imagePullSecrets rendered while global.imagePullSecrets is empty" >&2
             exit 1
           fi

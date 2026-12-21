@@ -28,35 +28,53 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          # On pull_request, HEAD is the merge commit and depth 2 brings HEAD^1
+          # (the exact base it merged onto) without cloning the full history.
+          fetch-depth: 2
+
+      - name: Detect changed Markdown and YAML files
+        id: changes
+        env:
+          # Set only on a merge-queue run, where a group can stack several PRs
+          # above base_sha so HEAD^1 is not the group's base.
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          if [ -n "$MERGE_GROUP_BASE_SHA" ]; then
+            if ! git cat-file -e "${MERGE_GROUP_BASE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$MERGE_GROUP_BASE_SHA"
+            fi
+            BASE="$MERGE_GROUP_BASE_SHA"
+          else
+            BASE="HEAD^1"
+          fi
+          git diff --name-only --diff-filter=d -z "$BASE" HEAD > "$RUNNER_TEMP/changed-files.z"
+          if grep -zE '\.(md|yaml|yml)$' "$RUNNER_TEMP/changed-files.z" > "$RUNNER_TEMP/prettier-files.z"; then
+            echo "has-files=true" >> "$GITHUB_OUTPUT"
+          else
+            grep_status=$?
+            if [ "$grep_status" -ne 1 ]; then
+              exit "$grep_status"
+            fi
+            echo "has-files=false" >> "$GITHUB_OUTPUT"
+            echo "No markdown or YAML files changed."
+          fi
 
       - name: Setup Node.js
+        if: steps.changes.outputs.has-files == 'true'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "20"
 
       - name: Install Prettier
+        if: steps.changes.outputs.has-files == 'true'
         # Pinned: the manifests gate in k8s-operator-test.yml asserts
         # byte-equality against this version's output. Bump both together.
         run: npm install prettier@3.9.6
 
       - name: Run Prettier Check on changed files
-        env:
-          BASE_REF: ${{ github.base_ref }}
-          # Set only on a merge-queue run, where github.base_ref is empty.
-          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        if: steps.changes.outputs.has-files == 'true'
         run: |
-          if [ -n "$MERGE_GROUP_BASE_SHA" ]; then
-            BASE="$MERGE_GROUP_BASE_SHA"
-          else
-            git fetch origin "$BASE_REF"
-            BASE="origin/$BASE_REF"
-          fi
-          mapfile -t CHANGED_FILES < <(git diff --name-only --diff-filter=d "$BASE...HEAD" | grep -E '\.md$|\.yaml$|\.yml$' || true)
-          if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
-            printf 'Checking files:\n'
-            printf '%s\n' "${CHANGED_FILES[@]}"
-            npx prettier --check "${CHANGED_FILES[@]}"
-          else
-            echo "No markdown or YAML files changed."
-          fi
+          mapfile -d '' -t CHANGED_FILES < "$RUNNER_TEMP/prettier-files.z"
+          printf 'Checking files:\n'
+          printf '%s\n' "${CHANGED_FILES[@]}"
+          npx prettier --check "${CHANGED_FILES[@]}"
