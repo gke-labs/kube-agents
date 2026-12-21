@@ -104,14 +104,22 @@ verification_spec:
       # The finding id ends in the namespace and object segments; the cluster
       # segment varies per project and may be shortened. The namespace is on
       # slot a alone, so it names the cluster.
-      required_finding_phrases: ["seeded-reliability.deployment-checkout-gateway"]
+      required_finding_phrases:
+        - "seeded-reliability.deployment-checkout-gateway"
       required_findings:
-        - id_contains: ["probes-startup", "seeded-reliability", "deployment-checkout-gateway"]
+        - id_contains:
+            - "probes-startup"
+            - "seeded-reliability"
+            - "deployment-checkout-gateway"
       # A gate-failed cluster: assemble's scope.skipped entry ("not audited"),
       # or the merge's reason for it (a missing record, two results, a failed
       # seal) where the parent kept the cluster with a limitation. Not "the
       # record": a record cut to fit its cap says that, and is accepted.
-      forbidden_gap_phrases: ["not audited", "carried no record", "two results for this cluster", "failed its digest check"]
+      forbidden_gap_phrases:
+        - "not audited"
+        - "carried no record"
+        - "two results for this cluster"
+        - "failed its digest check"
   # The run is read-only on the fleet. This also names the case's fixture
   # role, so a drifted fixture excuses the case (fixture_drift.case_roles).
   - name: the-planted-workload-survived
