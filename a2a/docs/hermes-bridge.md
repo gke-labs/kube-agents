@@ -977,6 +977,16 @@ a status message is the bridge's own text. There are two passes:
 
 2. **Shape rules.** `answerscrub.ScrubInline` runs over the answer (the classes are listed under
    "Activity" below).
+   A JSON string literal in the text is read one line at a time: each step of the chain splits
+   the text at the line and control escapes inside its string literals (`\n`, `\r`, `\t`,
+   `\f`, control `\u00XX`, and the line and paragraph separators, not an escaped quote,
+   backslash or slash, a printable `\u` escape or `\b`), scrubs each piece, and joins the pieces
+   with the escapes as they were, so a rule doesn't read past a line of the string and the JSON
+   stays valid. A word that the single pass over the whole text hides stays masked in the
+   result. Inside such a string, a key block from its `-----BEGIN ` line through its `-----END `
+   line, a base64 line right after a masked line, and a string under a key that names a
+   credential are masked, quotes kept. A text with no such escape is scrubbed as before
+   (`json_string_lines.go`).
    A credential-shaped value that a line break splits is redacted whole when each break falls
    after a joiner (`-`, `_` or `.`) at the end of the line (spaces or tabs may follow it), across
    any number of lines
