@@ -109,14 +109,14 @@ var a2aCapSigningRotation = a2aKeyRotation{
 // the bound has passed: a bucket raised to the bound during the drain keeps
 // its entries that long. A bucket with no max age, or whose age can't be
 // read, holds the drain, since an entry in it may never age out.
-func a2aCapSigningDrain(ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent, from time.Time) (time.Time, string) {
+func a2aCapSigningDrain(ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent, from, now time.Time) (time.Time, string) {
 	bound, _, err := r.a2aCapBucketAgeFor(ctx, agent)
 	if err != nil {
 		// No bound, no drain: hold, never drop on a failed read.
 		logf.FromContext(ctx).Info("the cap bucket's age bound can't be read; holding the capability-signing key's drain", "err", err.Error())
 		return time.Time{}, "the operator's bound for the cap bucket's age can't be read"
 	}
-	if r.clockNow().Before(from.Add(bound)) {
+	if now.Before(from.Add(bound)) {
 		return from.Add(bound), ""
 	}
 	streams, err := r.a2aBusStreamState(ctx, agent)

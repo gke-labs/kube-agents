@@ -140,8 +140,10 @@ type a2aKeyRotation struct {
 	// drain says when nothing the previous key signed can still be read,
 	// counting from `from` (the promotion, plus the kubelet's sync window
 	// for the signer to pick up the new seed). A non-empty hold says why it
-	// can't say yet; the previous key then stays listed.
-	drain func(ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent, from time.Time) (due time.Time, hold string)
+	// can't say yet; the previous key then stays listed. now is the pass's
+	// one clock read, which the caller decides on too: a second read could
+	// fall on the other side of a wall-clock step.
+	drain func(ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent, from, now time.Time) (due time.Time, hold string)
 }
 
 // a2aKeyRotationState is a pass's outcome: the active key (the signer's),
@@ -457,7 +459,7 @@ func (k a2aKeyRotation) heldState(active *a2aClusterKey, list, why string) a2aKe
 // finishes.
 func (r *PlatformAgentReconciler) drainingA2AKeyState(ctx context.Context, agent *agentv1alpha1.PlatformAgent, k a2aKeyRotation, active *a2aClusterKey, previous string, since, now time.Time) a2aKeyRotationState {
 	list := previous + "," + active.Public
-	due, hold := k.drain(ctx, r, agent, since.Add(a2aBusKubeletSyncWindow))
+	due, hold := k.drain(ctx, r, agent, since.Add(a2aBusKubeletSyncWindow), now)
 	if hold != "" {
 		return a2aKeyRotationState{active: active, list: list, reason: a2aKeyRotatingReasonHeld, requeue: a2aKeyRotationHeldRequeue,
 			message: fmt.Sprintf("Rotating the %s: %s signs since %s, and %s stays listed because %s.", k.key.what, a2aKeyID(active.Public), since.UTC().Format(time.RFC3339), a2aKeyID(previous), hold)}

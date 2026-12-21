@@ -576,6 +576,28 @@ func TestTheDrainCountsTheKubeletWindowAndTheLongerAge(t *testing.T) {
 	}
 }
 
+// The drain decides on the pass's one clock read. A wall clock stepped back
+// between two reads would otherwise take the bound as not yet reached in
+// the drain, skip the bucket's own age, and finish against the earlier read.
+func TestTheDrainDecidesOnOneClockRead(t *testing.T) {
+	g := newRotationRig(t)
+	g.jsz = bucketAged(10 * 24 * time.Hour)
+	a, b, at := g.promoted()
+	bound := at.Add(7*24*time.Hour + a2aBusKubeletSyncWindow)
+	reads := 0
+	g.r.nowFn = func() time.Time {
+		reads++
+		if reads == 1 {
+			return bound
+		}
+		return bound.Add(-time.Second)
+	}
+	if st := g.pass(); st.list != a+","+b || st.reason != a2aKeyRotatingReasonDraining {
+		t.Fatalf("at the bound with the clock stepped back: %+v, want still draining on the bucket's age", st)
+	}
+	g.wantNoEvent()
+}
+
 // A rotation this operator can't read safely is held: the Secret's keys stay
 // listed, nothing is written, and the condition says why. A later operator,
 // rolled back from, may write a phase, a time or a key type this one
