@@ -51,9 +51,12 @@ FLAG_TABLES = (VALUE_TABLES[0], BOOLEAN_TABLE, VALUE_TABLES[1])
 #: The name the policy's file is loaded under. Nothing else imports it by this name.
 POLICY_MODULE_NAME = "kubectl_global_flags_command_policy"
 #: kubectl reads no preferences file for the run, so the output is of the binary
-#: alone. Not KUBECTL_KUBERC=false: before 1.38 that also removes `--kuberc`
-#: from the flag set, and the check would not see a flag the images accept.
+#: alone.
 PREFERENCES_OFF = {"KUBERC": "off"}
+#: The variable the run must not have, also when the caller exports it: before
+#: 1.38, KUBECTL_KUBERC=false removes `--kuberc` from the flag set, and the check
+#: would not see a flag the images accept.
+PREFERENCES_GATE = "KUBECTL_KUBERC"
 #: The argument count: the script, the kubectl binary, the policy's file.
 ARGUMENT_COUNT = 3
 #: The exit status for a wrong command line.
@@ -70,7 +73,7 @@ def global_flags(kubectl: str) -> dict[str, bool]:
             capture_output=True,
             text=True,
             timeout=OPTIONS_TIMEOUT_SECONDS,
-            env={**os.environ, **PREFERENCES_OFF},
+            env={**{k: v for k, v in os.environ.items() if k != PREFERENCES_GATE}, **PREFERENCES_OFF},
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:

@@ -91,7 +91,9 @@ FAKE = textwrap.dedent(
 
 
 class CheckKubectlGlobalFlagsTest(unittest.TestCase):
-    def _run(self, text: str = OPTIONS, fail: bool = False, policy: str | None = None) -> subprocess.CompletedProcess:
+    def _run(
+        self, text: str = OPTIONS, fail: bool = False, policy: str | None = None, env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess:
         with tempfile.TemporaryDirectory() as tmp:
             kubectl = pathlib.Path(tmp) / "kubectl"
             kubectl.write_text(FAKE.format(python=sys.executable, text=text, fail=fail, probe=ENVIRONMENT_PROBE), encoding="utf-8")
@@ -103,8 +105,7 @@ class CheckKubectlGlobalFlagsTest(unittest.TestCase):
             return subprocess.run(
                 [sys.executable, "-I", "-B", str(CHECK), str(kubectl), str(policy_path)],
                 capture_output=True, text=True, timeout=60, check=False,
-                # A caller's KUBECTL_KUBERC would reach the stand-in: the probe test needs it absent.
-                env={k: v for k, v in os.environ.items() if k != "KUBECTL_KUBERC"},
+                env={**os.environ, **(env or {})},
             )
 
     def test_a_kubectl_whose_flags_the_policy_knows_passes(self):
@@ -154,10 +155,13 @@ class CheckKubectlGlobalFlagsTest(unittest.TestCase):
         self.assertIn("--dotted.name", result.stderr)
 
     def test_the_run_keeps_the_kuberc_flag_in_the_flag_set(self):
-        # KUBECTL_KUBERC=false takes --kuberc out of the flags of a kubectl before 1.38.
-        result = self._run(ENVIRONMENT_PROBE)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("KUBERC='off' KUBECTL_KUBERC=None", result.stderr)
+        # KUBECTL_KUBERC=false takes --kuberc out of the flags of a kubectl before 1.38. The
+        # check does not set it, and it does not pass on one that its caller exports.
+        for caller in ({}, {"KUBECTL_KUBERC": "false"}, {"KUBECTL_KUBERC": "false", "KUBERC": "/callers/file"}):
+            with self.subTest(caller=caller):
+                result = self._run(ENVIRONMENT_PROBE, env=caller)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("KUBERC='off' KUBECTL_KUBERC=None", result.stderr)
 
     def test_a_kubectl_that_errors_fails(self):
         result = self._run(fail=True)
