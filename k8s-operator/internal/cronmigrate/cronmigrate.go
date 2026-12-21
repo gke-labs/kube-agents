@@ -85,7 +85,9 @@ const (
 	// deliverAll is Hermes's every connected platform's home channel.
 	deliverAll = "all"
 	// deliverOrigin is Hermes's conversation the job came from.
-	deliverOrigin        = "origin"
+	deliverOrigin = "origin"
+	// deliverBotChat is Hermes's inbound turn into a profile's Bot Chat.
+	deliverBotChat       = "bot-chat"
 	scheduleKindCron     = "cron"
 	hermesStateCompleted = "completed"
 	hermesStatePaused    = "paused"
@@ -321,6 +323,7 @@ type hermesJob struct {
 	MaxTurns       json.RawMessage `json:"max_turns"`
 	Enabled        *bool           `json:"enabled"`
 	Deliver        json.RawMessage `json:"deliver"`
+	Origin         json.RawMessage `json:"origin"`
 	NoAgent        bool            `json:"no_agent"`
 	Script         string          `json:"script"`
 	State          string          `json:"state"`
@@ -428,7 +431,7 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 		notes = append(notes, "its schedule was read in "+tz+" and would now be read in UTC, so it is suspended and runs only once adopted, with its hours set in UTC")
 		suspend = true
 	}
-	mode, deliverNote, original := deliveryMode(j.Deliver, in.ChatPlatforms)
+	mode, deliverNote, original := deliveryMode(j.Deliver, j.Origin, in.ChatPlatforms)
 	if deliverNote != "" {
 		// Not a wait: it runs, posting where the schedule can (the home
 		// channel, if that was a target) or store-only, and its record is
@@ -572,15 +575,20 @@ func checkExpr(expr string) (string, string) {
 // note is "" when the mapping loses nothing; original is what the job said.
 //
 // It loses nothing when every target is one the CRD can say: `local`, `chat`
-// (the home channel), or, on an install with exactly one chat platform, that
-// platform named bare or `all` (each its home channel, so the same as
-// `chat`). A list of those is the same as
-// its parts: chat keeps the run's report as local does and also posts it, so
-// local alongside chat adds nothing. Any other target (origin, a channel, a
-// thread, another platform, `all` across several) the CRD cannot name yet, so
-// it is noted, and the job posts only to the home channel when that was one
-// of its targets, or else runs store-only (local).
-func deliveryMode(raw json.RawMessage, platforms []string) (mode, note, original string) {
+// (the home channel), or, on an install with exactly one chat platform,
+// `all` or that platform named bare. Hermes reads `all` as every platform
+// with a home channel, and a bare platform as its home channel, except that
+// with no home channel set it posts to the job's origin when that is on the
+// platform: so a bare platform loses nothing only for a job whose origin
+// isn't on it. A list of those is the same as its parts: chat keeps the
+// run's report as local does and also posts it, so local alongside chat adds
+// nothing. A deliver that is missing, empty or names no target is local, as
+// Hermes reads it. Any other target (origin, a channel, a thread, another
+// platform, `all` or a bare platform with none or several platforms, a bare
+// platform the job's origin is on) the CRD cannot name yet, so it is noted,
+// and the job posts only to the home channel when that was one of its
+// targets, or else runs store-only (local).
+func deliveryMode(raw, origin json.RawMessage, platforms []string) (mode, note, original string) {
 	var targets []string
 	if present(raw) {
 		var one string
@@ -595,11 +603,17 @@ func deliveryMode(raw json.RawMessage, platforms []string) (mode, note, original
 		}
 	}
 	original = strings.Join(targets, ",")
-	if len(targets) > 0 && !slices.ContainsFunc(targets, func(t string) bool { return t != deliverLocal }) {
+	if !slices.ContainsFunc(targets, func(t string) bool { return t != deliverLocal }) {
 		return agentv1alpha1.AgentScheduleDeliveryLocal, "", original
 	}
 	homeChannel := func(t string) bool {
-		return t == agentv1alpha1.AgentScheduleDeliveryChat || (len(platforms) == 1 && (t == platforms[0] || t == deliverAll))
+		if t == agentv1alpha1.AgentScheduleDeliveryChat {
+			return true
+		}
+		if len(platforms) != 1 {
+			return false
+		}
+		return t == deliverAll || (t == platforms[0] && !originOn(origin, t))
 	}
 	if !slices.ContainsFunc(targets, func(t string) bool { return t != deliverLocal && !homeChannel(t) }) {
 		return agentv1alpha1.AgentScheduleDeliveryChat, "", original
@@ -612,6 +626,22 @@ func deliveryMode(raw json.RawMessage, platforms []string) (mode, note, original
 		return agentv1alpha1.AgentScheduleDeliveryChat, "it delivered to " + original + ", and a schedule can't post to all of that yet, so it reports to the home channel only", original
 	}
 	return agentv1alpha1.AgentScheduleDeliveryLocal, "it delivered to " + original + ", which a schedule can't post to yet, so it runs store-only: each run's report is kept, not posted", original
+}
+
+// originOn is whether the job's origin may be on platform: Hermes posts a
+// bare platform there when the platform has no home channel. An origin that
+// can't be read may be, so it counts.
+func originOn(origin json.RawMessage, platform string) bool {
+	if !present(origin) {
+		return false
+	}
+	var o struct {
+		Platform *string `json:"platform"`
+	}
+	if json.Unmarshal(origin, &o) != nil || o.Platform == nil {
+		return true
+	}
+	return *o.Platform == platform
 }
 
 func splitTargets(in []string) []string {
