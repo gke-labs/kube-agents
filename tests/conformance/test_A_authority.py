@@ -1978,9 +1978,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # (schedule_tool, scheduling-on-profiles.md §6). The Cloud API relay
         # holds a profile caller to PROFILE_API_RELAY_RULES on the project of
         # its task (the relay rows below). The sa-role-watch reads (#5622)
-        # and the upgrade-readiness watch's (#5622) each answer only a report
-        # credential their own gate admits (the sa_role_watch and
-        # upgrade_readiness_watch rows).
+        # the upgrade-readiness watch's (#5622) and the listing-none watch's
+        # (#5622) each answer only a report credential their own gate admits
+        # (the sa_role_watch, upgrade_readiness_watch and listing_none_watch rows).
         # The findings read routes hold it to the findings read rule (the
         # findings rows below).
         profile = h.credential_proxy.CALLER_ROLE_PROFILE
@@ -1990,7 +1990,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 "/v1/exec", h.mcp_policy.MCP_RELAY_PREFIX + "schedule", h.mcp_policy.MCP_RELAY_PREFIX, "/v1/vcs/",
                 h.credential_proxy.AUDIT_REPORTS_PREFIX, h.credential_proxy.API_RELAY_PREFIX,
                 h.credential_proxy.SA_ROLE_WATCH_PREFIX, h.credential_proxy.UPGRADE_READINESS_WATCH_PREFIX,
-                h.credential_proxy.FINDINGS_PREFIX,
+                h.credential_proxy.LISTING_NONE_WATCH_PREFIX, h.credential_proxy.FINDINGS_PREFIX,
             ]),
             reached,
         )
@@ -4171,13 +4171,17 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual({"bindings": [{"role": "roles/owner", "members": [f"serviceAccount:{agent_gsa}"]}]}, body)
 
     def test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships(self) -> None:
-        # #5622: the broker's sa-role-watch and upgrade-readiness watch routes
-        # trust the helpers profile's script entries, which only the
+        # #5622: the broker's sa-role-watch, upgrade-readiness watch and
+        # listing-none watch routes trust the helpers profile's script entries, which only the
         # kube-agents-helpers-script-paths admission policy holds. The chart
         # sets each route switch on the broker exactly where it renders that
         # policy, so with admission policies off neither the policy nor a
         # switch is in the render, and the routes refuse every caller.
-        switches = ("CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES", "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES")
+        switches = (
+            "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES",
+            "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES",
+            "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES",
+        )
         for sets, ships in (((), True), (("admissionPolicy.enabled=false",), False)):
             with self.subTest(sets=sets):
                 docs = h.helm_rendered(*sets)
@@ -4192,6 +4196,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     pinned = next(v["expression"] for v in policy[0]["spec"]["variables"] if v["name"] == "pinned")
                     self.assertIn("'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'", pinned)
                     self.assertIn("'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py'", pinned)
+                    self.assertIn("'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py'", pinned)
 
     def test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone(self) -> None:
         # #5622: a report credential also reaches the broker's two
@@ -4347,6 +4352,121 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
              "locations": {"us-east4": {"defaultClusterVersion": "1.31.1", "channels": [{"channel": "REGULAR", "defaultVersion": "1.31.1", "validVersions": ["1.31.1"]}]}}},
             body,
         )
+
+    def test_A3_the_listing_none_watch_read_admits_that_scripts_report_credential_alone(self) -> None:
+        # #5622, I-1030: a report credential also reaches the broker's one
+        # listing-none watch read, but only for a built-in run whose script
+        # claim is listing-none-watch, on the helpers profile, by GET on the
+        # route matched whole, while the broker's switch is on. It answers the
+        # broker's kept proposal listing from memory, cut to the repositories
+        # it can't list: never a proposal row, a login or a failure's detail.
+        cp = h.credential_proxy
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+        switch = mock.patch.dict("os.environ", {cp.LISTING_NONE_WATCH_ROUTES_ENV: cp.LISTING_NONE_WATCH_ROUTES_ON})
+        switch.start()
+        self.addCleanup(switch.stop)
+
+        def tick(**over):
+            trigger = dict(name="schedule/listing-none-watch", origin="builtin", stream="listing-none-watch", script="listing-none-watch")
+            changes = over.pop("trigger", {})
+            trigger.update(changes or {})
+            fields = dict(
+                report_only=True, repo_read_only=False, claims_only=False, profile="helpers",
+                trigger=None if changes is None else types.SimpleNamespace(**trigger), permits=frozenset(),
+            )
+            fields.update(over)
+            return types.SimpleNamespace(**fields)
+
+        def admit(task, method: str, path: str) -> tuple[bool, list]:
+            class Admits:
+                def admit(self, principal, token):
+                    return dataclasses.replace(principal, task=task, task_target=None)
+
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = email.message.Message()
+            handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-report-credential"
+            handler.command, handler.path = method, path
+            handler.profile_gate = Admits()
+            replies: list = []
+            handler._json = lambda status, body: replies.append((status, body))
+            return handler._admit_task(principal), replies
+
+        route = cp.LISTING_NONE_WATCH_LISTING_ROUTE
+        admitted, replies = admit(tick(), "GET", route)
+        self.assertTrue(admitted, replies)
+        for off in ("", "0", "true", " 1"):
+            with mock.patch.dict("os.environ", {cp.LISTING_NONE_WATCH_ROUTES_ENV: off}):
+                with self.subTest(switch=off):
+                    admitted, replies = admit(tick(), "GET", route)
+                    self.assertFalse(admitted)
+                    self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        for method, path in (("POST", route), ("GET", route + "/"), ("GET", route + "?repository=a"), ("GET", cp.LISTING_NONE_WATCH_PREFIX)):
+            with self.subTest(refused_path=(method, path)):
+                admitted, replies = admit(tick(), method, path)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        others = (
+            ("the sa-role-watch script", tick(trigger=dict(script="sa-role-watch"))),
+            ("the upgrade-readiness watch script", tick(trigger=dict(script="upgrade-readiness-watch"))),
+            ("an empty script claim", tick(trigger=dict(script=""))),
+            ("another profile", tick(profile="helpers-cluster")),
+            ("not a built-in", tick(trigger=dict(origin="user"))),
+            ("no trigger", tick(trigger=None)),
+        )
+        for name, task in others:
+            with self.subTest(refused=name):
+                admitted, replies = admit(task, "GET", route)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+
+        # The route itself, behind the gate: the listing's answer, cut.
+        listing = {
+            "interval": 300,
+            "repositories": [
+                {"repository": "github:github.com/acme/a", "path": "acme/a", "state": "none", "reason": "unreachable", "since": "2026-12-20T00:00:00Z",
+                 "proposals": [{"number": 7, "source": "kage/x", "sourceRepo": "acme/a", "labels": ["l"], "updated": "t"}]},
+                {"repository": "github:github.com/acme/b", "path": "acme/b", "state": "listed", "readAt": "t", "age": 5, "login": "kage-bot",
+                 "proposals": [{"number": 9, "source": "kage/y", "sourceRepo": "acme/b", "labels": [], "updated": "t"}]},
+            ],
+            "countedNone": [{"repository": "github:github.com/acme/a", "reason": "unreachable", "since": "2026-12-20T00:00:00Z"}],
+            "noneBound": 3,
+            "noneBoundExceeded": False,
+        }
+
+        class Broker:
+            reads = 0
+
+            def proposal_listing(self, payload):
+                Broker.reads += 1
+                return listing
+
+        def serve(task) -> tuple[int, dict]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal = dataclasses.replace(principal, task=task)
+            handler.command, handler.path = "GET", route
+            handler.vcs = Broker()
+            replies: list = []
+            handler._json = lambda status, body: replies.append((int(status), body))
+            handler._handle_listing_none_watch()
+            return replies[0]
+
+        for name, task in (("no task", None), ("a task with a target", tick(report_only=False)), *others):
+            with self.subTest(route_refused=name):
+                status, body = serve(task)
+                self.assertEqual(403, status)
+                self.assertEqual(cp.RULE_LISTING_NONE_WATCH_ROUTE, body["rule"])
+        self.assertEqual(0, Broker.reads, "a refused caller reached the listing")
+        status, body = serve(tick())
+        self.assertEqual(200, status, body)
+        self.assertEqual(
+            {"repositories": [{"repository": "github:github.com/acme/a", "state": "none", "path": "acme/a"},
+                              {"repository": "github:github.com/acme/b", "state": "listed", "path": "acme/b"}],
+             "countedNone": [{"repository": "github:github.com/acme/a", "reason": "unreachable", "since": "2026-12-20T00:00:00Z"}],
+             "noneBound": 3, "noneBoundExceeded": False},
+            body,
+        )
+        self.assertNotIn("proposals", json.dumps(body))
+        self.assertNotIn("kage-bot", json.dumps(body))
 
     def test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger(self) -> None:
         # docs/designs/unattended-write-permit.md, row 10: the broker refuses

@@ -4584,6 +4584,11 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # on the helpers profile alone (report_upgrade_readiness_watch_permits,
     # _handle_upgrade_readiness_watch).
     (credential_proxy_client.UPGRADE_READINESS_WATCH_ROUTE_PREFIX, (CALLER_ROLE_PROFILE,)),
+    # The listing-none watch's one read (#5622), the same way: the profile
+    # role's alone, and within it a report credential of that script on the
+    # helpers profile alone (report_listing_none_watch_permits,
+    # _handle_listing_none_watch).
+    (credential_proxy_client.LISTING_NONE_WATCH_ROUTE_PREFIX, (CALLER_ROLE_PROFILE,)),
     # The findings read routes, relayed to the findings listener on the
     # gateway pod. The profile role alone, and findings_read_permitted decides
     # each read. No trailing slash: the list route is the prefix itself. The
@@ -4894,8 +4899,9 @@ REPORT_STORE_KEY_SEGMENT = 4
 
 # Every (method, path) a report credential reaches, and nothing else, except the
 # version-control read verbs (report_vcs_read_permits), the sa-role-watch reads
-# (report_sa_role_watch_permits) and the upgrade-readiness watch's
-# (report_upgrade_readiness_watch_permits): a default-deny allowlist. A report credential (task_credential.REPORT_TIER) names no
+# (report_sa_role_watch_permits), the upgrade-readiness watch's
+# (report_upgrade_readiness_watch_permits) and the listing-none watch's
+# (report_listing_none_watch_permits): a default-deny allowlist. A report credential (task_credential.REPORT_TIER) names no
 # target, so it confines nothing, and on any route that confines by target
 # (/v1/exec, the relays) it would read as a task with no cluster. So it is
 # refused on every route not listed here, by ``report_credential_permits``,
@@ -5583,6 +5589,96 @@ def report_upgrade_readiness_watch_permits(task: Any, method: str, path: str) ->
     if (getattr(task, "profile", None) or "") != UPGRADE_READINESS_WATCH_PROFILE:
         return False
     return method == "GET" and upgrade_readiness_watch_route(path) is not None
+
+
+# The listing-none watch's read (#5622, the repo watcher's listing_none sweep
+# on the helpers profile, I-1030): the broker's kept listing of the install's
+# open proposals (vcs_broker.VcsBroker.proposal_listing), answered from memory
+# with no forge call and no command, and cut to the repositories the broker
+# cannot list (listing_none_watch_view): never a proposal row, a login or a
+# failure's detail. Admitted only by report_listing_none_watch_permits
+# (_handle_listing_none_watch).
+LISTING_NONE_WATCH_SCRIPT = "listing-none-watch"
+LISTING_NONE_WATCH_PROFILE = "helpers"
+# The route's switch: it answers only while this is "1". The chart sets it on
+# the broker where it renders the helpers script-paths admission policy, as it
+# sets SA_ROLE_WATCH_ROUTES_ENV (kube-agents.helpersScriptPinShips).
+LISTING_NONE_WATCH_ROUTES_ENV = "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES"
+LISTING_NONE_WATCH_ROUTES_ON = "1"
+LISTING_NONE_WATCH_PREFIX = credential_proxy_client.LISTING_NONE_WATCH_ROUTE_PREFIX
+LISTING_NONE_WATCH_LISTING_ROUTE = credential_proxy_client.LISTING_NONE_WATCH_LISTING_ROUTE
+# What the view keeps: of each repository, its key, its state and its forge
+# path (how the sweep matches a counted key to the repository it names); of
+# each counted-none entry, its key, the broker's reason code and since when.
+LISTING_NONE_WATCH_REPOSITORY_FIELDS = (
+    proposal_listing.REPOSITORY_FIELD,
+    proposal_listing.STATE_FIELD,
+    proposal_listing.PATH_FIELD,
+)
+LISTING_NONE_WATCH_COUNTED_FIELDS = (
+    proposal_listing.REPOSITORY_FIELD,
+    proposal_listing.REASON_FIELD,
+    proposal_listing.SINCE_FIELD,
+)
+LISTING_NONE_WATCH_NO_LISTING = "this broker serves no proposal listing"
+LISTING_NONE_WATCH_READ_FAILED = "the proposal listing could not be read"
+RULE_LISTING_NONE_WATCH_ROUTE = "caller.listing-none-watch-route"
+
+
+def listing_none_watch_routes_on() -> bool:
+    """Whether the listing-none watch's route is switched on (LISTING_NONE_WATCH_ROUTES_ENV is exactly "1")."""
+    return os.environ.get(LISTING_NONE_WATCH_ROUTES_ENV, "") == LISTING_NONE_WATCH_ROUTES_ON
+
+
+def report_listing_none_watch_permits(task: Any, method: str, path: str) -> bool:
+    """Whether a report credential may make the listing-none watch's read.
+
+    Its trigger must be of origin builtin and name the script
+    LISTING_NONE_WATCH_SCRIPT, its profile must be LISTING_NONE_WATCH_PROFILE,
+    and the request a GET of LISTING_NONE_WATCH_LISTING_ROUTE, matched whole:
+    no query, no trailing slash. None is permitted while the route's switch is
+    not on.
+    """
+    if not listing_none_watch_routes_on():
+        return False
+    trigger = getattr(task, "trigger", None)
+    origin = getattr(trigger, "origin", "") if trigger is not None else ""
+    if origin != REPORT_TRIGGER_ORIGIN or getattr(trigger, "script", "") != LISTING_NONE_WATCH_SCRIPT:
+        return False
+    if (getattr(task, "profile", None) or "") != LISTING_NONE_WATCH_PROFILE:
+        return False
+    return method == "GET" and path == LISTING_NONE_WATCH_LISTING_ROUTE
+
+
+def _listing_none_watch_cut(rows: Any, fields: tuple[str, ...]) -> list[dict[str, Any]]:
+    # Each row kept to `fields`, string values only; anything else is dropped.
+    kept = []
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, Mapping):
+            kept.append({field: row[field] for field in fields if isinstance(row.get(field), str)})
+    return kept
+
+
+def listing_none_watch_view(answer: Any) -> dict[str, Any]:
+    """The proposal listing's answer, cut to what the listing-none watch reads.
+
+    Every repository's key, state and path; each counted-none entry's key,
+    reason and since; the bound and whether it is crossed. A proposal row,
+    the login rows were compared with, a read time, an age, a failure count
+    and a detail are all dropped, whatever the repository's state.
+    """
+    answer = answer if isinstance(answer, Mapping) else {}
+    bound = answer.get(proposal_listing.NONE_BOUND_FIELD)
+    return {
+        proposal_listing.REPOSITORIES_FIELD: _listing_none_watch_cut(
+            answer.get(proposal_listing.REPOSITORIES_FIELD), LISTING_NONE_WATCH_REPOSITORY_FIELDS
+        ),
+        proposal_listing.COUNTED_NONE_FIELD: _listing_none_watch_cut(
+            answer.get(proposal_listing.COUNTED_NONE_FIELD), LISTING_NONE_WATCH_COUNTED_FIELDS
+        ),
+        proposal_listing.NONE_BOUND_FIELD: bound if isinstance(bound, int) and not isinstance(bound, bool) else 0,
+        proposal_listing.NONE_BOUND_EXCEEDED_FIELD: answer.get(proposal_listing.NONE_BOUND_EXCEEDED_FIELD) is True,
+    }
 
 
 def upgrade_readiness_watch_reader(run: Callable[[list[str], int], "ExecutionResult"], ns: str) -> Callable[..., Any]:
@@ -22611,13 +22707,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return False
         task = self.principal.task
-        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):
+        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not report_listing_none_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):
             # Default deny (REPORT_CREDENTIAL_ROUTES): a credential with no
             # target never reaches a route that confines by one. A schedule
             # REPORT_VCS_READ_SCHEDULES lists also reaches the version-control
             # read verbs (I-145), and a built-in run of the helpers profile's
             # sa-role-watch script its three reads, and of its
-            # upgrade-readiness-watch script its two (#5622). A report credential
+            # upgrade-readiness-watch script its two, and of its listing-none-watch
+            # script its one (#5622). A report credential
             # also passes on a findings read route (FINDINGS_READ_ROUTES), where
             # findings_read_permitted decides the read.
             LOGGER.warning(
@@ -22633,7 +22730,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "status": "blocked",
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_REPORT_CREDENTIAL_ROUTE,
-                    "message": "A report credential names no cluster and reaches only the audit-report routes, the version-control read verbs for a schedule the broker lists, the findings read routes, and the sa-role-watch and upgrade-readiness-watch reads for a built-in run of that helper script on the helpers profile.",
+                    "message": "A report credential names no cluster and reaches only the audit-report routes, the version-control read verbs for a schedule the broker lists, the findings read routes, and the sa-role-watch, upgrade-readiness-watch and listing-none-watch reads for a built-in run of that helper script on the helpers profile.",
                 },
             )
             return False
@@ -23070,6 +23167,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if self.path.startswith(UPGRADE_READINESS_WATCH_PREFIX):
             self._handle_upgrade_readiness_watch()
             return
+        if self.path.startswith(LISTING_NONE_WATCH_PREFIX):
+            self._handle_listing_none_watch()
+            return
         if is_findings_path(self.path):
             self._handle_findings_read()
             return
@@ -23329,6 +23429,58 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self._json(HTTPStatus.BAD_GATEWAY, {"error": SA_ROLE_WATCH_READ_FAILED})
             return
         self._json(HTTPStatus.OK, body)
+
+    def _handle_listing_none_watch(self) -> None:
+        """Answer the listing-none watch's read (#5622): the proposal listing's none side.
+
+        As _handle_sa_role_watch: after authentication, the role table (the
+        profile role alone), the task gate, the drain and the exec pod, the
+        caller must hold a report credential that
+        report_listing_none_watch_permits admits for this request, or is
+        answered 403. The broker then reads its kept listing from memory
+        (vcs_broker.VcsBroker.proposal_listing, no forge call) and answers it
+        cut by listing_none_watch_view. The listing's own refusal (off, or not
+        kept) is answered with its status, message and code, and its detail,
+        so the script tells "off" from "not kept" as the sweep does.
+        """
+        principal = self.principal
+        task = principal.task if principal is not None else None
+        if task is None or not getattr(task, "report_only", False) or not report_listing_none_watch_permits(task, self.command, self.path):
+            LOGGER.warning(
+                "refused a listing-none watch read method=%s path=%s principal=%s",
+                _sanitize_for_logging(self.command),
+                _sanitize_for_logging(self.path),
+                _sanitize_for_logging(principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_LISTING_NONE_WATCH_ROUTE,
+                    "message": "This read is the listing-none watch script's, on a report credential of the helpers profile.",
+                },
+            )
+            return
+        broker = getattr(self, "vcs", None)
+        if broker is None:
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": LISTING_NONE_WATCH_NO_LISTING})
+            return
+        try:
+            answer = broker.proposal_listing({})
+        except providers.WorkspaceError as refused:
+            fields = getattr(refused, "fields", None) or {}
+            body: dict[str, Any] = {"error": str(refused)}
+            for key in ("code", "detail"):
+                if isinstance(fields.get(key), str):
+                    body[key] = fields[key]
+            self._json(getattr(refused, "status", HTTPStatus.SERVICE_UNAVAILABLE), body)
+            return
+        except Exception as exc:  # noqa: BLE001 - no failure's own text reaches the caller
+            LOGGER.warning("a listing-none watch read failed type=%s", type(exc).__name__)
+            self._json(HTTPStatus.BAD_GATEWAY, {"error": LISTING_NONE_WATCH_READ_FAILED})
+            return
+        self._json(HTTPStatus.OK, listing_none_watch_view(answer))
 
     def _serve_audit_report_write(self) -> None:
         """PUT and DELETE: the audit-report store's writes, and nothing else (#5619).

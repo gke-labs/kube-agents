@@ -1733,7 +1733,7 @@ Another, `kube-agents-helpers-script-paths`, is written in the chart itself
 (`templates/helpers-script-paths-admission-policy.yaml`), since what it pins
 comes from the chart's values; it has no copy under `k8s-operator/config`. On a
 create or update of an `AgentProfile` named `helpers`, it refuses a
-`spec.scripts` entry named `sa-role-watch` or `upgrade-readiness-watch` whose
+`spec.scripts` entry named `sa-role-watch`, `upgrade-readiness-watch` or `listing-none-watch` whose
 path isn't the one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
 `spec.tools` entry (a tools image's `bin/` goes ahead on the script's `PATH`), and a
 `spec.harness.image` or `spec.persona.image` outside the repository the chart
@@ -1796,7 +1796,7 @@ release's operator only: it refuses a change of `status.unattendedWrites` by the
 second release's operator, which then uses no entry of
 `spec.schedules.unattendedWrites`. The second release ships no
 `kube-agents-helpers-script-paths`, so its broker does not serve the
-sa-role-watch or upgrade-readiness watch routes.
+sa-role-watch, upgrade-readiness watch or listing-none watch routes.
 
 ### Quota preflight
 

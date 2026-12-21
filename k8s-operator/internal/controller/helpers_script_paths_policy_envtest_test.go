@@ -59,6 +59,7 @@ const (
 	helpersPersonaImageRefusal   = "persona image must be in the persona image repository"
 	helpersSaRoleWatchPath       = "/opt/kube-agents/scripts/helpers/sa_role_watch.py"
 	helpersUpgradeReadinessPath  = "/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"
+	helpersListingNonePath       = "/opt/kube-agents/scripts/helpers/listing_none_watch.py"
 	helpersScriptPathsActivation = 30 * time.Second
 	helpersScriptPathsPoll       = 250 * time.Millisecond
 	helpersTestDigest            = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -127,6 +128,12 @@ func saRoleWatchAt(path string) agentv1alpha1.AgentProfileScript {
 // whose broker routes the same policy pins.
 func upgradeReadinessWatchAt(path string) agentv1alpha1.AgentProfileScript {
 	return agentv1alpha1.AgentProfileScript{Name: "upgrade-readiness-watch", Path: path, TimeoutSeconds: 600}
+}
+
+// listingNoneWatchAt is the listing-none watch's entry (#5622, I-1030),
+// whose broker route the same policy pins.
+func listingNoneWatchAt(path string) agentv1alpha1.AgentProfileScript {
+	return agentv1alpha1.AgentProfileScript{Name: "listing-none-watch", Path: path, TimeoutSeconds: 600}
 }
 
 // TestTheHelpersProfileKeepsItsPinnedScriptPathsModeAndImages runs the chart's
@@ -225,6 +232,13 @@ func helpersPolicyCases(t *testing.T, file string) {
 	} {
 		refusedCreate(pinnedHelpersProfile("helpers", worker, persona, pinned, upgradeReadinessWatchAt(path)), helpersScriptPathRefusal, "upgrade-readiness-watch at "+path)
 	}
+	for _, path := range []string{
+		helpersUpgradeReadinessPath,
+		"/opt/kube-agents/scripts/listing_none_watch.py",
+		helpersListingNonePath + ".bak",
+	} {
+		refusedCreate(pinnedHelpersProfile("helpers", worker, persona, pinned, listingNoneWatchAt(path)), helpersScriptPathRefusal, "listing-none-watch at "+path)
+	}
 	notScriptsOnly := pinnedHelpersProfile("helpers", worker, persona, pinned)
 	notScriptsOnly.Spec.ScriptsOnly = false
 	refusedCreate(notScriptsOnly, helpersScriptsOnlyRefusal, "a helpers profile without scriptsOnly")
@@ -241,8 +255,8 @@ func helpersPolicyCases(t *testing.T, file string) {
 		"another profile at any path and image")
 	allowed(admin.Create(ctx, pinnedHelpersProfile("helpers", worker, persona,
 		agentv1alpha1.AgentProfileScript{Name: "stall-watch", Path: repointed, TimeoutSeconds: 60}, pinned,
-		upgradeReadinessWatchAt(helpersUpgradeReadinessPath))),
-		"the chart's shape and the upgrade-readiness watch at its path, beside another entry name at any path")
+		upgradeReadinessWatchAt(helpersUpgradeReadinessPath), listingNoneWatchAt(helpersListingNonePath))),
+		"the chart's shape and the upgrade-readiness and listing-none watches at their paths, beside another entry name at any path")
 
 	// Update.
 	key := client.ObjectKey{Namespace: helpersScriptPathsNamespace, Name: "helpers"}
