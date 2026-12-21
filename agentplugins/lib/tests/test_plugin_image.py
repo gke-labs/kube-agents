@@ -44,15 +44,18 @@ SHIPPED_PLUGIN_DOCKERFILES = (
     "agentplugins/pubsub-platform/Dockerfile",
     "agentplugins/gke-stockout-investigator/Dockerfile",
 )
-UPGRADE_COMMAND = "apt-get upgrade"
+# A Dockerfile with a RUN step, which docker runs and crane skips. No shipped plugin has one
+# (#9327): theirs are a FROM and a COPY.
+RUN_DOCKERFILE = "FROM busybox:musl\nRUN apk upgrade --no-cache\nCOPY files/ /\n"
+DISTROLESS_BASE = "gcr.io/distroless/static:nonroot@sha256:"
 CRANE_SKIPPED_RUN_NOTE = "NOTE: crane cannot run the Dockerfile's RUN step"
 DOCKER_NO_CACHE_FLAG = "--no-cache"
 # What the skip path says of a tag that is already published, where the Dockerfile has a
 # RUN: the builder is not in the content tag, so the image may be crane's.
 ALREADY_PUBLISHED = "is already published"
 PUBLISHED_MAY_BE_CRANE_NOTE = "NOTE: the published image may be a crane build"
-# What a failed docker build adds to its error: the two things the RUN needs.
-DOCKER_FAILURE_NEEDS = ("Debian archive", "TARGET_PLATFORM", "emulation", "IMAGE_BUILDER=crane")
+# What a failed docker build adds to its error: the two things a RUN step needs.
+DOCKER_FAILURE_NEEDS = ("RUN step", "TARGET_PLATFORM", "emulation", "IMAGE_BUILDER=crane")
 
 # Resolved once, and invoked by absolute path: several tests hand the library a PATH with
 # no image builder on it, and looking bash itself up on that PATH would fail to start.
@@ -1074,20 +1077,28 @@ class PublishGuardTests(PluginTreeMixin, unittest.TestCase):
         self.assertIn("append -f", calls)
         self.assertNotIn("-b", calls)
 
-    def test_crane_says_it_skipped_the_upgrade_a_shipped_dockerfile_runs(self):
-        # A shipped plugin Dockerfile upgrades the base's Debian packages in a RUN, which
-        # crane cannot run. Its image is still the plugin layer on the Dockerfile's base,
-        # and the install log says the packages are the base's, not upgraded.
+    def test_crane_builds_a_shipped_dockerfile_on_its_distroless_base_with_no_note(self):
+        # A shipped plugin Dockerfile is a FROM and a COPY on the distroless base (#9327), so
+        # crane builds the image docker would, and the install log has no note of a skipped step.
         for shipped in SHIPPED_PLUGIN_DOCKERFILES:
             with self.subTest(dockerfile=shipped):
                 text = (REPO_ROOT / shipped).read_text()
-                self.assertIn(UPGRADE_COMMAND, text)
+                self.assertNotIn("\nRUN", text)
                 plugin = self.make_plugin(dockerfile=text, files={"files/a.txt": "a"})
                 result = self.publish_unresolved(plugin, self.crane_stub_without_published_tag())
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn(CRANE_SKIPPED_RUN_NOTE, result.stdout)
-                self.assertIn("IMAGE_BUILDER=docker", result.stdout)
-                self.assertIn("append -b debian:trixie-slim@sha256:", self.crane_calls.read_text())
+                self.assertNotIn(CRANE_SKIPPED_RUN_NOTE, result.stdout)
+                self.assertIn("append -b " + DISTROLESS_BASE, self.crane_calls.read_text())
+
+    def test_crane_says_it_skipped_a_run_step(self):
+        # A plugin of the installer's own may still have a RUN, which crane cannot run. Its
+        # image is still the plugin layer on the Dockerfile's base, and the log says so.
+        plugin = self.make_plugin(dockerfile=RUN_DOCKERFILE, files={"files/a.txt": "a"})
+        result = self.publish_unresolved(plugin, self.crane_stub_without_published_tag())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(CRANE_SKIPPED_RUN_NOTE, result.stdout)
+        self.assertIn("IMAGE_BUILDER=docker", result.stdout)
+        self.assertIn("append -b busybox:musl", self.crane_calls.read_text())
 
     def test_crane_says_it_skipped_a_run_that_a_tab_follows(self):
         # Docker reads a tab after the instruction as it reads a space, so the note is due.
@@ -1112,8 +1123,20 @@ class PublishGuardTests(PluginTreeMixin, unittest.TestCase):
 
     def test_a_published_tag_says_it_may_be_a_crane_build_when_the_dockerfile_has_a_run(self):
         # The tag exists, so nothing is built and no builder's note is printed. The content
-        # tag does not record the builder: the image may be crane's, without the upgrade,
+        # tag does not record the builder: the image may be crane's, without the RUN step,
         # and the skip says so, with the way to publish a docker build.
+        plugin = self.make_plugin(dockerfile=RUN_DOCKERFILE, files={"files/a.txt": "a"})
+        result = self.publish_unresolved(plugin, self.crane_stub())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(ALREADY_PUBLISHED, result.stdout)
+        self.assertIn(PUBLISHED_MAY_BE_CRANE_NOTE, result.stdout)
+        self.assertIn("IMAGE_BUILDER=docker", result.stdout)
+        self.assertIn("PLUGIN_IMAGE_TAG", result.stdout)
+        self.assertIn("each later install", result.stdout)
+        self.assertNotIn("append", self.crane_calls.read_text())
+
+    def test_a_published_tag_says_nothing_of_crane_for_a_shipped_dockerfile(self):
+        # A shipped plugin has no RUN, so both builders make the same image.
         for shipped in SHIPPED_PLUGIN_DOCKERFILES:
             with self.subTest(dockerfile=shipped):
                 plugin = self.make_plugin(
@@ -1122,11 +1145,7 @@ class PublishGuardTests(PluginTreeMixin, unittest.TestCase):
                 result = self.publish_unresolved(plugin, self.crane_stub())
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(ALREADY_PUBLISHED, result.stdout)
-                self.assertIn(PUBLISHED_MAY_BE_CRANE_NOTE, result.stdout)
-                self.assertIn("IMAGE_BUILDER=docker", result.stdout)
-                self.assertIn("PLUGIN_IMAGE_TAG", result.stdout)
-                self.assertIn("each later install", result.stdout)
-                self.assertNotIn("append", self.crane_calls.read_text())
+                self.assertNotIn(PUBLISHED_MAY_BE_CRANE_NOTE, result.stdout)
 
     def test_a_published_tag_says_nothing_of_crane_for_a_dockerfile_without_a_run(self):
         # The control: with no RUN the two builders make the same image.
@@ -1140,7 +1159,7 @@ class PublishGuardTests(PluginTreeMixin, unittest.TestCase):
         self.assertNotIn(PUBLISHED_MAY_BE_CRANE_NOTE, result.stdout)
 
     def test_a_failed_docker_build_names_what_the_upgrade_step_needs(self):
-        # The RUN made a docker build need the Debian archive and, for a foreign
+        # A RUN step makes a docker build need what it fetches and, for a foreign
         # TARGET_PLATFORM, emulation. The failure names both and the builder that needs
         # neither; a failed crane build, which runs nothing, does not.
         plugin = self.make_plugin(files={"files/a.txt": "a"})
@@ -1178,8 +1197,8 @@ class PublishGuardTests(PluginTreeMixin, unittest.TestCase):
         return env
 
     def test_docker_builds_without_its_layer_cache(self):
-        # The upgrade RUN's text never changes, so a daemon that built a plugin last month
-        # would answer it from the layer it kept, with last month's packages.
+        # A fetching RUN's text never changes, so a daemon that built a plugin last month
+        # would answer it from the layer it kept, with what it fetched last month.
         plugin = self.make_plugin(files={"files/a.txt": "a"})
         bin_dir = pathlib.Path(tempfile.mkdtemp(prefix="plugin-image-docker-"))
         self.addCleanup(shutil.rmtree, bin_dir, ignore_errors=True)
