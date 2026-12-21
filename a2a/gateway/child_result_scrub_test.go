@@ -136,7 +136,7 @@ func TestAnExecutorScrubbedTextPassesTheGatewayUnchanged(t *testing.T) {
 	// ScrubMarkerBracketRuns(ScrubKeySeparatorForms(Scrub(text, seen))), and
 	// the gateway's pass is the same three steps, so a result the executor
 	// scrubbed is not changed again in transit: read over the shared
-	// fixture's texts, and over a bracket-glued spelling the second step
+	// fixture's texts, and over a bracket-glued spelling the bracket step
 	// exists for. (A word right after a run the bracket step took is the
 	// known exception: the gateway masks it again, failing closed.)
 	raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "conformance", "fixtures", "credential-shapes.json"))
@@ -175,13 +175,16 @@ func TestAnExecutorScrubbedTextPassesTheGatewayUnchanged(t *testing.T) {
 // TestTheGatewaysScrubReadsTheSeparatorFormsTheExecutorsDo: a child text
 // that skipped its executor's scrub and spells a credential pair with an
 // arrow straight after the key, or backticks before its colon, is masked by
-// the gateway's scrub, as the executors' third step masks it.
+// the gateway's scrub, as the executors' second step masks it.
 func TestTheGatewaysScrubReadsTheSeparatorFormsTheExecutorsDo(t *testing.T) {
 	const value = "SYNTHq7mX2vR9tL4wN8zB"
 	for _, text := range []string{
 		"the token-> " + value + " end",
 		"the token`: " + value + " end",
 		"password=> " + value,
+		"the token→ " + value + " end",
+		"password⇒ " + value,
+		"the token``: " + value + " end",
 	} {
 		if got := gatewayScrub(text); strings.Contains(got, value) {
 			t.Errorf("%q: the gateway's scrub left the value: %q", text, got)
