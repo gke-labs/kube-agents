@@ -421,12 +421,18 @@ Deleted paths are dropped. Of the rest, only paths ending in `.yaml`, `.yml` or 
 **Reading the files.** The kept paths are extracted from `tip` with
 `_extract_revision_paths_to_dir` (vb.py:2955-3033 **[main]**), which uses `git archive` into a
 scratch directory and never checks anything out, pins the archive attributes so a repository's
-`.gitattributes` cannot hide or alter a file, and skips a file over its size ceiling.
+`.gitattributes` cannot hide or alter a file, and does not read a file over its own 4 MiB ceiling
+(`DM_MAX_GUARD_FILE_BYTES`, vb.py:201 **[main]**): it names the path in `oversize_out` when the
+caller passes one. When it writes to a directory, a failed archive raises an error coded for the
+Decision Memory guard (vb.py:2996-3003 **[main]**); this step catches it and skips the check, as
+the table below says.
 
 **Matching a manifest.** Each extracted file is parsed with
 `risk_classifier.parser.parse_manifest_bytes` (`risk_classifier/parser.py:1032` **[main]**), which
-`vb.py` already imports (vb.py:88 **[main]**). It returns one `ResourceRef` (group, version, kind,
-namespace, name; `risk_classifier/types.py:280-287` **[main]**) per object. A file matches when
+`vb.py` already reaches through its `risk_classifier` import (vb.py:88 **[main]**). It returns a
+`ParseOutcome` whose `resources` carry one `ResourceRef` (group, version, kind, namespace, name;
+`risk_classifier/types.py:280-287` **[main]**) per object. The parser does not apply the byte
+ceilings in the table below; this step applies them before it parses. A file matches when
 one of its objects has the group, kind, namespace and name of a record that is live for this
 repository. The version is not compared.
 Kind and group are compared exactly; a manifest's `kind` is the canonical word.
@@ -521,7 +527,7 @@ The broker knows a caller's role from its token audience and nothing finer for t
 - **Profile role**: not bound. A profile worker's publish is already held to its task's permit and
   to branches its own task created (cp.py:3486-3501, 26894-26932 **[main]**). `_dispatch_vcs_post`
   passes the route `source_hold=False` for this role with `functools.partial`, the way it passes
-  `held_to` for `clone` and `snapshot` (cp.py:27232-27234 **[main]**).
+  `held_to` for `clone` and `snapshot` (cp.py:27232-27236 **[main]**).
 - **MCP and curator roles**: cannot reach `publish` or `proposal-create` at all (cp.py:3460-3462
   **[main]**).
 
@@ -581,12 +587,14 @@ file, a name that is not a GKE context) the helper does not call the verb and ru
 (§7.3).
 
 On a GKE install the sandbox's default kubeconfig names the host cluster as
-`gke_<project>_<location>_<cluster>` (`KUBE_CONTEXT_NAME`,
-`k8s-operator/internal/controller/platformagent_manifests.go:5385`; written as `current-context`
-by `deploy/sandbox/entrypoint.sh:566, 579` **[main]**), so a `prepare` with no cluster flags sends
+`gke_<project>_<location>_<cluster>` (`KUBE_CONTEXT_NAME`, set on the sandbox from
+`hostClusterContextName`: `k8s-operator/internal/controller/shell_sandbox_manifests.go:599` and
+`kube_proxy_manifests.go:202-207`; written as `current-context` by
+`deploy/sandbox/entrypoint.sh:566, 579` **[main]**), so a `prepare` with no cluster flags sends
 the host cluster's real name and the broker reads the same object. On a kind install the name is
-`in-cluster` (`platformagent_manifests.go:64, 5376` **[main]**), which the broker cannot read by
-name; the local check runs there.
+`in-cluster` (`inClusterContextName`, `platformagent_manifests.go:64`, which
+`hostClusterContextName` returns on kind and the entrypoint falls back to **[main]**), which the
+broker cannot read by name; the local check runs there.
 
 The helper reads only the `current-context` line of a kubeconfig. A file whose context name and
 server address disagree makes the helper's `kubectl` read what the address says and the broker read
@@ -776,7 +784,7 @@ a manifest added by an earlier commit of the branch.
 
 **Unit tests, `proposal-create`.** A branch whose publish was refused is refused before any forge
 call; another branch on the same repository is not; the same branch name on another repository is
-not; a branch named only in a refused `source-check` is not.
+not; after a refused `source-check` and no refused publish, no branch is refused.
 
 **Unit tests, dispatch (`cp.py`).** The profile role is not refused at either point while a record
 holds, and is answered `CALLER_VERB_FORBIDDEN` for `source-check`; MCP and curator likewise; the
