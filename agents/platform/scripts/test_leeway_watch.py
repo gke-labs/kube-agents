@@ -5,10 +5,12 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -16,6 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import delegate_client as real_delegate_client  # noqa: E402
 import leeway_watch as watch  # noqa: E402
 
 ROSTER = Path(__file__).resolve().parent.parent / "cron" / "jobs.json"
@@ -4411,6 +4414,342 @@ class SilenceMarkerTests(unittest.TestCase):
     def test_the_dry_run_flag_still_works_in_a_script_run(self) -> None:
         _, _, calls = self.run_main(lambda dry_run: 0, argv=["--dry-run"])
         self.assertEqual([True], calls)
+
+
+C1 = "p1/us-central1/c1"
+C2 = "p1/us-central1/c2"
+
+
+def child_ok(cluster: str, findings: list[dict] | None = None, rank: list[dict] | None = None) -> str:
+    """What a leeway-cluster child prints for an ok read of `cluster`."""
+    row = {"cluster": cluster, "status": "ok", "topology_findings": findings or [], "rank_findings": rank or []}
+    return watch.part_to_child_text({"clusters": [row]}, cluster)
+
+
+def delegate_targets(clusters, *, unlisted=(), width=None, advertised=True, scripts=("leeway-cluster",), **sweep_fields) -> dict:
+    """A delegate targets file as the worker writes it: delegateTargets,
+    the sweep window and the page beside it."""
+    part = {"scriptChildren": advertised, "targets": [{"name": "helpers-cluster", "scripts": list(scripts)}]}
+    if width is not None:
+        part["widthMax"] = width
+    sweep = {"clusters": [dict(zip(("project", "location", "cluster"), c.split("/"))) for c in clusters], **sweep_fields}
+    page = {"count": 0, "clusters": [], "truncated": False, "cursor": ""}
+    if unlisted:
+        page["unlistedProjects"] = list(unlisted)
+    return {"delegateTargets": part, "scopeClustersSweep": sweep, "scopeClusters": page}
+
+
+class FakeDelegate:
+    """The delegate client with its socket faked: the cursor helpers are the
+    real ones, and each child's end comes from `children` (cluster -> (state,
+    text)); a cluster missing from it brings back no result."""
+
+    def __init__(self, targets, children: dict | None = None, *, order=None) -> None:
+        self.targets_doc = targets
+        self.children = children or {}
+        self.order = order
+        self.rounds: list[list[dict]] = []
+        self.module = types.ModuleType("delegate_client")
+        for name in ("sweep_plan", "record_checks", "unchecked", "RoundGate", "cluster_key", "DelegateError", "NoDelegateSocket"):
+            setattr(self.module, name, getattr(real_delegate_client, name))
+        self.module.targets = self.targets
+        self.module.delegate = self.delegate
+        self.module.wait = self.wait
+
+    def targets(self):
+        if isinstance(self.targets_doc, BaseException):
+            raise self.targets_doc
+        return self.targets_doc
+
+    def delegate(self, tasks):
+        self.rounds.append(tasks)
+        return "delegated"
+
+    def wait(self):
+        results = []
+        for entry, task in enumerate(self.rounds[-1], start=1):
+            params = task["parameters"]
+            end = self.children.get(f"{params['project']}/{params['location']}/{params['cluster']}")
+            if end is not None:
+                results.append({"entry": entry, "target": task["addressee"], "state": end[0], "text": end[1]})
+        return self.order(results) if self.order else results
+
+    def asked(self) -> list[str]:
+        return [
+            "/".join(t["parameters"][k] for k in ("project", "location", "cluster"))
+            for tasks in self.rounds
+            for t in tasks
+        ]
+
+
+class DelegatedSweepTests(unittest.TestCase):
+    """A script task's sweep: each cluster read by a leeway-cluster child,
+    never by this process, and nothing a child didn't read cleanly retired."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / "leeway"
+        env = mock.patch.dict(
+            os.environ,
+            {
+                watch.WATCH_HOME_ENV: str(self.home),
+                watch.HOME_ENV: self.tmp.name,
+                watch.SCRIPT_MODE_ENV: "/run/token",
+                # Where script_log writes the agent's log.
+                "PLATFORM_AGENT_HOME": str(self.home),
+                watch.CLUSTERS_ENV: "",
+                watch.PROJECTS_ENV: "",
+                watch.NATS_URL_ENV: "",
+                watch.DRY_RUN_PARAM_ENV: "",
+            },
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        for name in (watch.REFRESH_DAYS_ENV, watch.MIN_SEVERITY_ENV, watch.MIN_DRIFT_ENV,
+                     watch.MIN_MAX_DOMAIN_SHARE_ENV, watch.MIN_EXCESS_OVER_FLOOR_ENV):
+            os.environ.pop(name, None)
+            os.environ.pop(watch.PARAM_ENV_PREFIX + name.removeprefix(watch.WATCH_ENV_PREFIX), None)
+
+    def run_tick(self, fake: FakeDelegate, now: datetime = T0) -> str:
+        out = io.StringIO()
+        with mock.patch.dict(sys.modules, {"delegate_client": fake.module}), mock.patch.object(
+            watch.sandbox_exec, "run", side_effect=AssertionError("the parent runs no leeway")
+        ), redirect_stdout(out):
+            self.assertEqual(0, watch.tick(now=now))
+        return out.getvalue()
+
+    def ledger(self) -> dict:
+        return json.loads((self.home / "ledger.json").read_text(encoding="utf-8"))
+
+    def finding_clusters(self) -> set[str]:
+        return {f["cluster"] for f in self.ledger()["findings"].values()}
+
+    def seed(self, clusters: list[str]) -> None:
+        """A first tick in which every cluster's child reports one finding."""
+        fake = FakeDelegate(
+            delegate_targets(clusters),
+            {c: ("completed", child_ok(c, [make_topology_finding(name=c.rsplit("/", 1)[-1])])) for c in clusters},
+        )
+        self.run_tick(fake)
+        self.assertEqual(set(clusters), self.finding_clusters())
+
+    def test_childrens_findings_reach_the_ledger_and_post_as_the_rosters_would(self) -> None:
+        reports = {
+            C1: [make_topology_finding(name="api")],
+            C2: [make_topology_finding(name="web", cause="unknown", actual_a=3, actual_b=0, replicas=3)],
+        }
+        fake = FakeDelegate(delegate_targets([C1, C2]), {c: ("completed", child_ok(c, f)) for c, f in reports.items()})
+        script_out = self.run_tick(fake)
+        self.assertEqual([C1, C2], sorted(fake.asked()))
+        self.assertEqual(
+            {"addressee": "helpers-cluster", "script": "leeway-cluster",
+             "parameters": {"project": "p1", "location": "us-central1", "cluster": "c1"}},
+            next(t for t in fake.rounds[0] if t["parameters"]["cluster"] == "c1"),
+        )
+        script_ledger = self.ledger()
+        self.assertEqual({C1, C2}, set(script_ledger[watch.CLUSTER_RUNS_KEY]))
+        self.assertEqual(1, script_ledger[watch.DELEGATE_CURSOR_KEY]["v"])
+
+        # The roster's run over the same two clusters and the same leeway rows.
+        roster_home = Path(self.tmp.name) / "roster"
+        rep = {"clusters": [{"cluster": c, "status": "ok", "topology_findings": f, "rank_findings": []} for c, f in reports.items()]}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {watch.WATCH_HOME_ENV: str(roster_home), watch.CLUSTERS_ENV: f"{C1},{C2}"}), \
+                mock.patch.object(watch.sandbox_exec, "run", return_value=completed_json(rep)), redirect_stdout(out):
+            os.environ.pop(watch.SCRIPT_MODE_ENV)
+            watch.tick(now=T0)
+        roster_ledger = json.loads((roster_home / "ledger.json").read_text(encoding="utf-8"))
+        self.assertEqual(roster_ledger["findings"], script_ledger["findings"])
+        self.assertEqual(out.getvalue(), script_out)
+        self.assertIn("pod placement problems", script_out)
+
+    def test_an_unlisted_project_is_a_scan_error_and_holds_its_findings(self) -> None:
+        held = "p9/us-central1/x"
+        self.seed([C1, held])
+        fake = FakeDelegate(delegate_targets([C1], unlisted=["p9"]), {C1: ("completed", child_ok(C1))})
+        out = self.run_tick(fake)
+        # c1 read clean without its finding, so it retires; p9's is held.
+        self.assertEqual({held}, self.finding_clusters())
+        errors = self.ledger()[watch.SCAN_ERRORS_KEY]
+        self.assertEqual({"p9": "p9 was not swept: in scope, but no cluster listing names it"}, errors)
+        self.assertIn("couldn't read p9", out)
+
+    def test_a_cut_window_retires_nothing_outside_it(self) -> None:
+        gone = "p1/us-central1/gone"
+        cases = {
+            "truncated": {"truncated": True},
+            "unknown": {"unknown": True},
+            "not listed": {"notListed": 3},
+        }
+        for name, fields in cases.items():
+            with self.subTest(cut=name):
+                shutil.rmtree(self.home, ignore_errors=True)
+                self.seed([C1, gone])
+                fake = FakeDelegate(delegate_targets([C1], **fields), {C1: ("completed", child_ok(C1))})
+                self.run_tick(fake)
+                self.assertEqual({gone}, self.finding_clusters())
+                self.assertIn(gone, self.ledger()[watch.CLUSTER_RUNS_KEY])
+        # An uncut window vouches its projects' lists: the cluster it no longer
+        # names retires, and its stamp is forgotten.
+        fake = FakeDelegate(delegate_targets([C1]), {C1: ("completed", child_ok(C1))})
+        self.run_tick(fake)
+        self.assertEqual(set(), self.finding_clusters())
+        self.assertNotIn(gone, self.ledger()[watch.CLUSTER_RUNS_KEY])
+
+    def test_an_entry_the_parent_cannot_key_cuts_the_window(self) -> None:
+        targets = delegate_targets([C1])
+        targets["scopeClustersSweep"]["clusters"].append({"project": "p1", "location": "us-central1"})
+        listing = watch.delegated_listing(targets)
+        self.assertEqual([("p1", "us-central1", "c1")], listing.clusters)
+        self.assertTrue(listing.cut)
+        self.assertFalse(watch.delegated_listing(delegate_targets([C1])).cut)
+
+    def test_a_child_that_read_nothing_fails_its_cluster_and_holds_its_findings(self) -> None:
+        good = child_ok(C2)
+        cases = {
+            "failed": ("failed", good),
+            "cut": ("completed", good + "\n[output truncated]"),
+            "garbage": ("completed", "leeway: panic"),
+            "empty": ("completed", ""),
+            "wrong version": ("completed", good.replace('"v":1', '"v":2')),
+            "bool version": ("completed", good.replace('"v":1', '"v":true')),
+            "no findings lists": ("completed", json.dumps({"v": 1, "status": "ok"})),
+            "bad status": ("completed", json.dumps({"v": 1, "status": "maybe", "topology_findings": [], "rank_findings": []})),
+            "no result": None,
+        }
+        for name, end in cases.items():
+            with self.subTest(child=name):
+                shutil.rmtree(self.home, ignore_errors=True)
+                self.seed([C1, C2])
+                children = {C1: ("completed", child_ok(C1))}
+                if end is not None:
+                    children[C2] = end
+                self.run_tick(FakeDelegate(delegate_targets([C1, C2]), children))
+                self.assertEqual({C2}, self.finding_clusters())
+                ledger = self.ledger()
+                self.assertTrue(ledger[watch.SCAN_ERRORS_KEY]["p1"].startswith("1 of 2 clusters read — 1 failed ("))
+                self.assertEqual({"p1": ["p1/us-central1/c2"]}, ledger[watch.ANNOUNCED_KEY][watch.ANNOUNCED_FAILED_TARGETS_KEY])
+
+    def test_an_error_row_from_a_child_holds_its_findings(self) -> None:
+        self.seed([C1, C2])
+        error_part = watch.part_to_child_text({"clusters": [{"cluster": C2, "status": "error", "error": "forbidden"}]}, C2)
+        self.run_tick(FakeDelegate(delegate_targets([C1, C2]), {C1: ("completed", child_ok(C1)), C2: ("completed", error_part)}))
+        self.assertEqual({C2}, self.finding_clusters())
+        self.assertEqual("1 of 2 clusters read — c2 returned an error (forbidden)", self.ledger()[watch.SCAN_ERRORS_KEY]["p1"])
+
+    def test_when_no_child_reads_anything_the_tick_fails_and_retires_nothing(self) -> None:
+        self.seed([C1, C2])
+        out = self.run_tick(FakeDelegate(delegate_targets([C1, C2]), {C1: ("failed", ""), C2: ("canceled", "")}))
+        self.assertIn("Reading the clusters failed", out)
+        self.assertEqual({C1, C2}, self.finding_clusters())
+
+    def test_results_pair_with_their_clusters_by_entry_not_position(self) -> None:
+        clusters = [f"p1/us-central1/c{i}" for i in range(4)]
+        children = {c: ("completed", child_ok(c, [make_topology_finding(name=f"w{c[-1]}")])) for c in clusters}
+        # Out of order, with a stray entry 0 and one past the round.
+        stray = {"entry": 0, "target": "helpers-cluster", "state": "completed", "text": child_ok(clusters[0])}
+        past = dict(stray, entry=99)
+        fake = FakeDelegate(delegate_targets(clusters), children, order=lambda r: [stray, *reversed(r), past])
+        self.run_tick(fake)
+        findings = self.ledger()["findings"].values()
+        self.assertEqual({(f["cluster"], f["subject_name"]) for f in findings}, {(c, f"w{c[-1]}") for c in clusters})
+
+    def test_clusters_past_the_round_are_not_reached_and_go_first_next_run(self) -> None:
+        clusters = [f"p1/us-central1/c{i}" for i in range(5)]
+        children = {c: ("completed", child_ok(c)) for c in clusters}
+        first = FakeDelegate(delegate_targets(clusters, width=2), children)
+        self.run_tick(first)
+        self.assertEqual(clusters[:2], first.asked())
+        ledger = self.ledger()
+        self.assertEqual("2 of 5 clusters read — 3 not reached (left for a later run)", ledger[watch.SCAN_ERRORS_KEY]["p1"])
+        self.assertEqual(set(clusters[:2]), set(ledger[watch.CLUSTER_RUNS_KEY]))
+
+        second = FakeDelegate(delegate_targets(clusters, width=2), children)
+        self.run_tick(second, now=T0 + timedelta(days=1))
+        self.assertEqual(clusters[2:4], second.asked())
+        third = FakeDelegate(delegate_targets(clusters, width=2), children)
+        self.run_tick(third, now=T0 + timedelta(days=2))
+        self.assertEqual(clusters[4], third.asked()[0])
+
+    def test_a_cluster_not_reached_keeps_its_findings(self) -> None:
+        self.seed([C1, C2])
+        fake = FakeDelegate(delegate_targets([C1, C2], width=1), {C1: ("completed", child_ok(C1)), C2: ("completed", child_ok(C2))})
+        out = self.run_tick(fake)
+        self.assertEqual(1, len(fake.asked()))
+        self.assertEqual({C1, C2} - set(fake.asked()), self.finding_clusters())
+        # Not reached is no failure: no partial-scan line.
+        self.assertNotIn("couldn't read", out)
+
+    def test_no_socket_no_sweep_part_or_no_children_is_the_ticks_one_failure(self) -> None:
+        no_part = delegate_targets([C1])
+        del no_part["scopeClustersSweep"]
+        cases = {
+            "no socket": real_delegate_client.NoDelegateSocket(),
+            "no sweep part": no_part,
+            "no script children": delegate_targets([C1], advertised=False),
+            "script not offered": delegate_targets([C1], scripts=("stall-scan",)),
+        }
+        for name, targets in cases.items():
+            with self.subTest(case=name):
+                (self.home / "last-failure.txt").unlink(missing_ok=True)
+                fake = FakeDelegate(targets, {C1: ("completed", child_ok(C1))})
+                out = self.run_tick(fake)
+                self.assertEqual([], fake.rounds)
+                self.assertIn("didn't run today", out)
+                log = (self.home / "logs" / watch.WATCH_LOG_FILE).read_text(encoding="utf-8")
+                self.assertIn("DelegateUnavailable", log.splitlines()[-1])
+
+    def test_the_rosters_run_never_imports_the_delegate_client(self) -> None:
+        rep = {"clusters": [{"cluster": C1, "status": "ok", "topology_findings": [], "rank_findings": []}]}
+        os.environ.pop(watch.SCRIPT_MODE_ENV)
+        with mock.patch.dict(sys.modules, {"delegate_client": None}), mock.patch.dict(
+            os.environ, {watch.CLUSTERS_ENV: C1}
+        ), mock.patch.object(watch.sandbox_exec, "run", return_value=completed_json(rep)), redirect_stdout(io.StringIO()):
+            self.assertEqual(0, watch.tick(now=T0))
+        self.assertNotIn(watch.DELEGATE_CURSOR_KEY, self.ledger())
+        self.assertNotIn(watch.SCAN_ERRORS_KEY, self.ledger())
+
+
+class ChildPartTests(unittest.TestCase):
+    """The leeway-cluster child's printed part: one cluster's row, versioned."""
+
+    def test_the_part_round_trips_to_the_clusters_row(self) -> None:
+        finding = make_topology_finding()
+        report = {"clusters": [
+            {"cluster": "other", "source": "gke:p2/us-east1/other", "status": "ok", "topology_findings": [make_topology_finding(name="x")]},
+            {"cluster": C1, "status": "ok", "topology_findings": [finding], "rank_findings": []},
+        ]}
+        text = watch.part_to_child_text(report, C1)
+        self.assertEqual({"v": 1, "status": "ok", "topology_findings": [finding], "rank_findings": []}, json.loads(text))
+        self.assertEqual(json.dumps(json.loads(text), separators=(",", ":"), sort_keys=True), text)
+        row = watch.part_from_child(C1, text)
+        self.assertEqual((C1, "gke:" + C1, "ok"), (row["cluster"], row["source"], row["status"]))
+
+    def test_an_error_row_wins_and_a_missing_row_is_an_error(self) -> None:
+        report = {"clusters": [
+            {"cluster": C1, "status": "ok", "topology_findings": []},
+            {"cluster": "gke_p1_us-central1_c1", "status": "error", "error": "forbidden"},
+        ]}
+        self.assertEqual({"v": 1, "status": "error", "error": "forbidden"}, json.loads(watch.part_to_child_text(report, C1)))
+        self.assertEqual(
+            {"v": 1, "status": "error", "error": watch.CHILD_NO_ROW_ERROR},
+            json.loads(watch.part_to_child_text({"clusters": [{"cluster": C2, "status": "ok"}]}, C1)),
+        )
+
+    def test_a_part_cannot_name_another_cluster(self) -> None:
+        text = json.dumps({"v": 1, "status": "ok", "cluster": C2, "source": "gke:" + C2,
+                           "topology_findings": [make_topology_finding()], "rank_findings": []})
+        row = watch.part_from_child(C1, text)
+        self.assertEqual((C1, "gke:" + C1), (row["cluster"], row["source"]))
+        findings, ok, _ = watch.extract_findings(watch.merge_reports([{"clusters": [row]}], T0))
+        self.assertEqual({C1}, ok)
+        self.assertTrue(all(key.startswith(C1 + "/") for key in findings))
+
+    def test_round_width_is_the_advertised_width_within_the_batch_cap(self) -> None:
+        for width, want in ((4, 4), (16, 16), (17, 10), (0, 10), (True, 10), ("8", 10), (None, 10)):
+            with self.subTest(width=width):
+                self.assertEqual(want, watch.round_width(delegate_targets([C1], width=width)))
 
 
 if __name__ == "__main__":
