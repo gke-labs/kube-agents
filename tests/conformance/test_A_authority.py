@@ -9171,7 +9171,8 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         """The broker container's A2A_BUS_USER is its one bus identity's user (#9149).
 
         The revocation process takes its inbox owner from A2A_BUS_USER, so the
-        prefix follows the map's user in the same render, from one constant.
+        prefix follows the map's user in the same render, from one constant;
+        with none set, its fallback (sessionrevoke.BusUser) is the same user.
         The callout keys the identity on the broker's ServiceAccount token, not
         on this name, so the name grants nothing. The exec tier, which shares
         the ServiceAccount but mounts no bus token, drops it with the rest of
@@ -9190,6 +9191,12 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         )
         self.assertEqual(1, env.count("a2aBusUserEnv"), "the broker container's A2A_BUS_USER is set more than once")
         self.assertIn("\ta2aBusUserEnv:", h.text("exec_tier_env_go"), "the exec tier keeps the broker's A2A_BUS_USER")
+        fallback = re.findall(r'^const BusUser = "([^"]+)"', h.text("a2a_sessionrevoke_server_go"), re.M)
+        self.assertEqual(
+            [consts.get("a2aBrokerBusUser")],
+            fallback,
+            "the revocation process's fallback inbox owner (sessionrevoke.BusUser) is not the broker identity's user",
+        )
 
     def test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_of_each(self) -> None:
         """Only the broker asks, only the gateway hears and answers, only the broker reads the answers.
@@ -10047,21 +10054,31 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn('vDir := filepath.Join(tmp, "repo")', project)
         self.assertNotIn("verifiedRepoDirFor(", project)
         self.assertIn("c.fetchBrokerSnapshotLocked(ctx, strings.TrimSpace(listEntry), true, ", project)
-        self.assertLess(project.index('if why := SourcesRefusal(r.Meta.Sources); why != "" {'),
+        # The records the bank syncs come from projectRecords alone, read
+        # before the sync, so its checks below hold for every synced record.
+        records = body(curator, "func projectRecords(")
+        self.assertIn("kept, loaded, err := projectRecords(vDir, cleanRepo, ", project)
+        self.assertIn("SyncProjectRecordsToHindsight(ctx, c.cfg.Hindsight, cleanRepo, kept)", project)
+        self.assertLess(project.index("kept, loaded, err := projectRecords(vDir, cleanRepo, "),
                         project.index("SyncProjectRecordsToHindsight("))
+        self.assertIn('if why := SourcesRefusal(r.Meta.Sources); why != "" {\n\t\t\tlogf(r.Meta.ID, why)\n\t\t\tcontinue', records)
         # Each knowledge record must also pass ValidateRecord: the shared
         # loader keeps an invalid project record for the shared sync's
         # delete, so the project path loads on its own and syncs only the
         # records that passed.
         self.assertNotIn("loadSingleDirRecordsForIndex(", project)
-        self.assertIn(" len(ValidateRecord(r)) != 0 {\n\t\t\t\tc.log.Info(", project)
-        self.assertIn("for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, valid) {", project)
-        self.assertLess(project.index(" len(ValidateRecord(r)) != 0 {\n\t\t\t\tc.log.Info("), project.index("SyncProjectRecordsToHindsight("))
+        self.assertNotIn("loadSingleDirRecordsForIndex(", records)
+        invalid = ' len(ValidateRecord(r)) != 0 {\n\t\t\t\tlogf(loggableRecordID(r), "the record is not valid")\n\t\t\t\tcontinue'
+        self.assertIn(invalid, records)
+        self.assertIn("for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, valid) {", records)
+        self.assertLess(records.index(invalid), records.index("NormalizeRepoRecords("))
+        self.assertLess(records.index("NormalizeRepoRecords("), records.index("SourcesRefusal("))
+        self.assertIn("return kept, len(loaded), nil", records)
         # External docs join what was loaded before the check, so one that
         # took the frontmatter fallback is refused as invalid too, and a
         # refused file's id is logged only when it is a well-formed record id.
-        self.assertLess(project.index("loaded = append(loaded, ext...)"), project.index(" len(ValidateRecord(r)) != 0 {\n\t\t\t\tc.log.Info("))
-        self.assertIn('"id", loggableRecordID(r), "refusal", "the record is not valid"', project)
+        self.assertLess(records.index("loaded = append(loaded, ext...)"), records.index(invalid))
+        self.assertIn('"id", id, "refusal", refusal)', project)
         self.assertIn('\tif isRecordOrPlanID(r.Meta.ID) {\n\t\treturn r.Meta.ID\n\t}\n\treturn ""',
                       body(curator, "func loggableRecordID("))
         plan = (h.REPO_ROOT / "a2a/memory/plan.go").read_text()
@@ -10382,8 +10399,10 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, plans) {\n"
                       "\t\tif r.Meta.Type != RecordTypePlan || len(ValidateRecord(r)) != 0 {", index)
         # A plan outside the plan directories is refused with the shared
-        # records, and a second file with a kept plan's id is refused too.
-        self.assertIn("\t\t\tif r.Meta.Type == RecordTypePlan || ", index)
+        # records (projectRecords, which the project index reads them
+        # through), and a second file with a kept plan's id is refused too.
+        self.assertIn("kept, loaded, err := projectRecords(vDir, cleanRepo, ", index)
+        self.assertIn("\t\t\tif r.Meta.Type == RecordTypePlan || ", self._go_body(curator, "func projectRecords("))
         self.assertIn("\t\tif planIDs[r.Meta.ID] {\n\t\t\tc.log.Info(", index)
         # The script, by behaviour: the shared rows' example is valid as a
         # project record and nowhere else, and a gate kind outside the closed

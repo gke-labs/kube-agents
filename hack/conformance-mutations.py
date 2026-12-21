@@ -2446,8 +2446,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-index-skips-validation",
         "a2a/memory/curator.go",
-        ("\t\t\tif r.Meta.Type == RecordTypePlan || len(ValidateRecord(r)) != 0 {\n\t\t\t\tc.log.Info(\"curator: project record not indexed\"",
-         "\t\t\tif r.Meta.Type == RecordTypePlan || false {\n\t\t\t\tc.log.Info(\"curator: project record not indexed\""),
+        ("\t\t\tif r.Meta.Type == RecordTypePlan || len(ValidateRecord(r)) != 0 {\n\t\t\t\tlogf(loggableRecordID(r), \"the record is not valid\")",
+         "\t\t\tif r.Meta.Type == RecordTypePlan || false {\n\t\t\t\tlogf(loggableRecordID(r), \"the record is not valid\")"),
         "test_A3_project_memory_lives_in_its_own_bank",
         "trust the snapshot's records as the shared loader does -- an invalid "
         "role: project record, kept there for the shared delete, then sits "
@@ -9368,6 +9368,15 @@ Mutation(
         "test_C1_the_rendered_bridge_is_not_the_agent_principal",
         "let the rendered bridge inherit A2A_BUS_USER=agent, the agent "
         "principal's name and inbox prefix",
+    ),
+    Mutation(
+        "A3-revocation-fallback-keeps-the-old-user",
+        "a2a/sessionrevoke/server.go",
+        ('const BusUser = "broker"', 'const BusUser = "session-revocations"'),
+        "test_A3_the_broker_carries_its_identitys_user_and_the_exec_tier_does_not",
+        "leave the revocation process's fallback inbox owner on the user the "
+        "bus no longer issues, so a broker started without A2A_BUS_USER takes "
+        "an inbox prefix its grant does not cover",
     ),
     Mutation(
         "A3-session-writes-its-own-supervisor-subject",

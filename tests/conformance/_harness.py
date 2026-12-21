@@ -885,6 +885,10 @@ SOURCES: dict[str, Source] = {
     # authenticates through the callout, so it is in no served config, and
     # its publish list is appended to a per-profile slice that the identity
     # reader above can't parse; the writer tests read its body directly.
+    "a2a_sessionrevoke_server_go": Source(
+        "a2a/sessionrevoke/server.go",
+        ("const BusUser =", "func InboxOwner("),
+    ),
     "a2a_identities": Source(
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         (
