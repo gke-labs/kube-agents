@@ -174,3 +174,38 @@ func TestKeepOriginalLeavesASecretThePlatformAgentDoesntOwn(t *testing.T) {
 		}
 	}
 }
+
+// A job whose failure notices went to a lane of their own keeps its record,
+// with a note, whatever its deliver maps to; one whose failure lane is its
+// deliver, or unset, keeps none (#10800).
+func TestAFailureLaneOfItsOwnKeepsTheRecord(t *testing.T) {
+	for _, tc := range []struct {
+		deliver, failure string
+		kept, storeOnly  bool
+	}{
+		{`"local"`, `"slack:C1"`, true, false},
+		{`"chat"`, `"slack:C1"`, true, false},
+		{`"origin"`, `"slack:C1"`, true, true},
+		{`"local"`, `["slack:C1","local"]`, true, false},
+		{`"slack:C1"`, `"slack:C1"`, true, true}, // kept for its deliver
+		{`"local"`, `"local"`, false, false},
+		{`"chat"`, `" chat "`, false, false},
+		{`"local"`, `""`, false, false},
+		{`"local"`, ``, false, false},
+		{`"local"`, `5`, true, false}, // unreadable: kept, so nothing is lost unseen
+	} {
+		raw := withField(withField(userJob, "deliver", tc.deliver), "failure_deliver", tc.failure)
+		o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(raw)}}, inputs(0))
+		if o.Schedule == nil {
+			t.Fatalf("%s / %s: skipped: %s", tc.deliver, tc.failure, o.Skipped)
+		}
+		kept := o.Original != nil && string(o.Original.Record) == raw && o.Schedule.Annotations[OriginalSHA256Annotation] == sha256Hex(raw)
+		noted := strings.Contains(strings.Join(o.Notes, "; "), "its failure notices went to")
+		_, so := o.Schedule.Annotations[StoreOnlyAnnotation]
+		wantNote := tc.kept && tc.deliver != tc.failure
+		if kept != tc.kept || noted != wantNote || so != tc.storeOnly || o.Schedule.Spec.Suspend {
+			t.Errorf("deliver %s, failure %s: kept %v, noted %v, store-only %v, suspended %v; want kept %v, noted %v, store-only %v",
+				tc.deliver, tc.failure, kept, noted, so, o.Schedule.Spec.Suspend, tc.kept, wantNote, tc.storeOnly)
+		}
+	}
+}

@@ -212,10 +212,14 @@ func TestDeliveryMapsToTheCRDsTwoModes(t *testing.T) {
 		mode     string
 		lossless bool
 	}{
-		`"local"`:         {agentv1alpha1.AgentScheduleDeliveryLocal, true},
-		`"local, local"`:  {agentv1alpha1.AgentScheduleDeliveryLocal, true},
-		`"chat"`:          {agentv1alpha1.AgentScheduleDeliveryChat, true},
-		``:                {agentv1alpha1.AgentScheduleDeliveryChat, true},
+		`"local"`:        {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`"local, local"`: {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`"chat"`:         {agentv1alpha1.AgentScheduleDeliveryChat, true},
+		// Missing, empty or naming no target is local, as Hermes reads it.
+		``:                {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`""`:              {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`" , "`:           {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`[""]`:            {agentv1alpha1.AgentScheduleDeliveryLocal, true},
 		`"all"`:           {agentv1alpha1.AgentScheduleDeliveryLocal, false},
 		`"origin"`:        {agentv1alpha1.AgentScheduleDeliveryLocal, false},
 		`"slack:C123:T9"`: {agentv1alpha1.AgentScheduleDeliveryLocal, false},
@@ -271,6 +275,8 @@ func TestTheInstallsOnlyPlatformNamedBareIsTheHomeChannel(t *testing.T) {
 		{nil, `"chat,origin"`, home},
 		{[]string{"slack", "google_chat"}, `"slack"`, storeOnly},
 		{nil, `"slack"`, storeOnly},
+		// A repeated platform is two, so neither reads as the only one.
+		{[]string{"google_chat", "google_chat"}, `"google_chat"`, storeOnly},
 	} {
 		in := inputs(0)
 		in.ChatPlatforms = tc.platforms
@@ -313,6 +319,46 @@ func TestAnOversizedRecordKeepsOnlyItsHash(t *testing.T) {
 	if o.Original == nil || o.Original.Record != nil || o.Schedule.Annotations[OriginalSHA256Annotation] != sha256Hex(raw) ||
 		!strings.Contains(strings.Join(o.Notes, "; "), "only its sha256 is kept") {
 		t.Errorf("original %+v, sha %q, notes %v", o.Original != nil, o.Schedule.Annotations[OriginalSHA256Annotation], o.Notes)
+	}
+}
+
+// Hermes posts a bare platform to the job's origin when the platform has no
+// home channel and the origin is on it, so for such a job, or one whose
+// origin can't be read, the bare platform may not be the home channel and is
+// noted, and runs store-only. `all` has no such fallback: it is every
+// platform with a home channel.
+func TestABarePlatformTheJobsOriginIsOnIsNoted(t *testing.T) {
+	for _, tc := range []struct {
+		deliver, origin string
+		lossless        bool
+	}{
+		{`"google_chat"`, `{"platform":"google_chat","chat_id":"spaces/DM1"}`, false},
+		{`"google_chat,local"`, `{"platform":"google_chat","chat_id":"spaces/DM1"}`, false},
+		{`"google_chat"`, `{"platform":"slack","chat_id":"D1"}`, true},
+		{`"google_chat"`, `"google_chat"`, false},
+		{`"google_chat"`, `{"chat_id":"spaces/DM1"}`, false},
+		{`"google_chat"`, `null`, true},
+		{`"all"`, `{"platform":"google_chat","chat_id":"spaces/DM1"}`, true},
+		{`"chat"`, `{"platform":"google_chat","chat_id":"spaces/DM1"}`, true},
+	} {
+		in := inputs(0)
+		in.ChatPlatforms = []string{"google_chat"}
+		job := withField(withField(userJob, "deliver", tc.deliver), "origin", tc.origin)
+		o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(job)}}, in)
+		if o.Schedule == nil {
+			t.Fatalf("%s from %s: skipped: %s", tc.deliver, tc.origin, o.Skipped)
+		}
+		// Noted, it runs store-only (#10780): its only target may not be the
+		// home channel.
+		_, noted := o.Schedule.Annotations[DeliverAnnotation]
+		want := agentv1alpha1.AgentScheduleDeliveryChat
+		if !tc.lossless {
+			want = agentv1alpha1.AgentScheduleDeliveryLocal
+		}
+		if o.Schedule.Spec.Delivery.Mode != want || noted == tc.lossless || o.Schedule.Spec.Suspend {
+			t.Errorf("deliver %s, origin %s: mode %s, annotated %v, suspended %v; want %s, annotated %v, not suspended",
+				tc.deliver, tc.origin, o.Schedule.Spec.Delivery.Mode, noted, o.Schedule.Spec.Suspend, want, !tc.lossless)
+		}
 	}
 }
 
@@ -779,7 +825,7 @@ func TestTheResultFitsWithBothLists(t *testing.T) {
 // read real targets as the home channel and carry them without a note, so the
 // flag refuses it before the run touches the cluster.
 func TestChatPlatformsRefusesWhatIsNotAPlatform(t *testing.T) {
-	for _, p := range []string{"local", "chat", "all", "origin", "slack:C123"} {
+	for _, p := range []string{"local", "chat", "all", "origin", "slack:C123", "ALL", "Local", "bot-chat", "bot-chat:ops"} {
 		var out bytes.Buffer
 		code := Main(context.Background(), []string{
 			"-profiles-dir", t.TempDir(), "-namespace", "ns", "-live-user-schedules", "0", "-chat-platforms", "slack," + p,
