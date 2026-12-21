@@ -2093,6 +2093,32 @@ def _console_ask_directive(spec: dict[str, Any], problems: list[str]) -> None:
     as for a door ask the lint refuses a check that reads tool calls."""
     prompt = spec.get("prompt")
     console = console_directive_reader()
+    is_console = isinstance(prompt, str) and console.is_console_ask(prompt)
+    scopes: list[str] = []
+
+    def scope_walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                scope_walk(item)
+        elif isinstance(node, dict):
+            if node.get("type") == "report_contains":
+                scopes.append(str(node.get("scope", "final")))
+            for key in CHECK_CHILD_KEYS:
+                scope_walk(node.get(key))
+
+    for entry in spec.get("verification_spec") or []:
+        if isinstance(entry, dict):
+            scope_walk(entry.get("check"))
+    # scope: turn reads the console transport's turn reply, which no other
+    # transport records, so outside a console ask it errors on every run.
+    if not is_console and "turn" in scopes:
+        problems.append("verification_spec: report_contains scope: turn reads the console's turn reply; only a [bench:console] ask has one")
+    # On a console ask, a final or full scope would read the folded card
+    # reports, which a gateway-door console may not list (history needs the
+    # login): such a check would grade the turn as though nothing came after
+    # it. scope: turn grades what the turn itself said.
+    if is_console and any(s != "turn" for s in scopes):
+        problems.append("verification_spec: report_contains on a [bench:console] ask must use scope: turn; the card reports after the turn may not be readable")
     if not isinstance(prompt, str) or console.DIRECTIVE not in prompt:
         return
     if not console.is_console_ask(prompt):

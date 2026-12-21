@@ -162,7 +162,6 @@ class Turn:
     detail: str = ""
 
 
-
 def read_turn(events: Iterable[tuple[str, str]]) -> Turn:
     """Fold a turn's events: progress lines, then one reply or one error.
 

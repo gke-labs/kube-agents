@@ -5019,10 +5019,10 @@ def _execute_console(prompt: str) -> AgentResult:
             "console_progress_lines": len(turn.status_lines),
             "console_later_messages": len(exchange.reports),
             # "" when the session's history was read; otherwise why not
-            # (a door-on console lists it only to a logged-in reader), and the
+            # (a gateway-door console lists it only to a logged-in reader, or
+            # one older than its own history reads can't find it), and the
             # later reports and steps are unknown rather than absent.
             "console_history_unavailable": exchange.history_unavailable,
-
             "console_steps": exchange.steps,
         },
     )

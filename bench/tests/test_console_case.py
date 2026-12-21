@@ -101,3 +101,37 @@ class TestTranscriptFields:
     ])
     def test_the_harness_takes_the_turn_reply_only_from_the_console(self, metadata, want):
         assert harness._console_transcript_fields(metadata) == want
+
+
+def _lint(prompt: str, checks: list[dict]) -> list[str]:
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "scripts" / "validate_bench_cases.py"
+    spec = importlib.util.spec_from_file_location("validate_bench_cases_for_console", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    problems: list[str] = []
+    module._console_ask_directive({"prompt": prompt, "verification_spec": [{"name": "c", "check": c} for c in checks]}, problems)
+    return problems
+
+
+class TestLint:
+    def test_a_console_ask_with_turn_scoped_checks_passes(self):
+        assert _lint(f"{D}\nask", [{"type": "report_contains", "scope": "turn", "required_phrases": ["x"]}]) == []
+
+    def test_a_console_ask_grades_report_contains_only_on_the_turn(self):
+        assert _lint(f"{D}\nask", [{"type": "report_contains", "required_phrases": ["x"]}])
+        nested = {"type": "none", "check": {"type": "all", "checks": [{"type": "report_contains", "scope": "full"}]}}
+        assert _lint(f"{D}\nask", [nested])
+
+    def test_scope_turn_needs_a_console_ask(self):
+        assert _lint("ask", [{"type": "report_contains", "scope": "turn", "required_phrases": ["x"]}])
+        assert _lint("ask", [{"type": "report_contains", "required_phrases": ["x"]}]) == []
+
+    def test_a_trace_check_on_a_console_ask_is_refused(self):
+        assert _lint(f"{D}\nask", [{"type": "tool_called", "tool_names": ["kubectl"]}])
+
+    def test_a_malformed_or_misplaced_console_directive_is_refused(self):
+        assert _lint(f"{console_directive.DIRECTIVE} caller=x]\nask", [])
+        assert _lint(f"please {D}\nask", [])

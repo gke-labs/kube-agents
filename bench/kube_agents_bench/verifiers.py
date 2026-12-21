@@ -5630,6 +5630,8 @@ _NO_TURN_REPLY_REASON = (
     "scope: turn needs the turn's own reply, which only the console transport records, "
     "and this run has none (another transport, or an empty reply)"
 )
+
+
 @VERIFIERS.register("reply_is_silent")
 class ReplyIsSilentVerifier(BaseVerifier):
     """Passes when the gateway would post nothing for the run's closing message.
