@@ -301,7 +301,15 @@ func keptOnlyPrompt(secret, key, profile string) string {
 // none usable), under profile, with why and that it is kept as its note.
 func keptOnly(profile, id, key string, raw json.RawMessage, in Inputs, reason StoreOnlyReason, why string) Outcome {
 	name := scheduleName(profile, key)
-	annotations := map[string]string{JobIDAnnotation: keptJobID(id, key)}
+	annotationID := id
+	if strings.HasPrefix(key, "\x00dup:") {
+		annotationID = "" // a second job with an id taken: its own stand-in id
+	}
+	// PausedAnnotation too, as defence in depth: a reconciler from before
+	// the kept-only hold (a rollback past it) holds a paused migrated job
+	// forever and leaves it out of the cap, so even there a kept record
+	// never runs. The kept-only hold answers first where it exists.
+	annotations := map[string]string{JobIDAnnotation: keptJobID(annotationID, key), PausedAnnotation: "true"}
 	s := &agentv1alpha1.AgentSchedule{
 		TypeMeta: metav1.TypeMeta{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "AgentSchedule"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -900,9 +908,10 @@ func fileOriginal(data []byte) *Original {
 }
 
 // takenElsewhere is o kept, never run, under a name of its own, since have
-// holds o's name: named from have's uid too, so a run again finds the same.
+// holds o's name: named from the job alone, so a run again finds the same
+// whatever happened to the holder.
 func (o Outcome) takenElsewhere(have *agentv1alpha1.AgentSchedule) Outcome {
-	key := "\x00taken:" + o.JobID + ":" + string(have.UID)
+	key := "\x00taken:" + o.JobID
 	k := keptOnly(o.Profile, o.JobID, key, o.raw, o.in, ReasonNameTaken, "its name "+o.Schedule.Name+" is held by another schedule")
 	k.raw, k.in = o.raw, o.in
 	return k

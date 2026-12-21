@@ -234,7 +234,7 @@ func overBoundOf(t *testing.T, cr *fakeCreator, profile string) struct {
 			Bytes   []byte
 		}
 	}
-	data, ok := cr.kept[OriginalsSecretName(inputs(0).PlatformAgent, profile)][OverBoundKey]
+	data, ok := overBoundData(cr, profile)
 	if !ok {
 		t.Fatalf("no record past the bound in %s's Secret", profile)
 	}
@@ -448,12 +448,64 @@ func TestABigRecordPastTheBoundIsTruncatedWithItsHash(t *testing.T) {
 	cr := &fakeCreator{made: map[string]bool{}}
 	var out bytes.Buffer
 	_, res := Run(context.Background(), dir, inputs(0), "", cr, &out)
-	data := cr.kept[OriginalsSecretName(inputs(0).PlatformAgent, "ops")][OverBoundKey]
-	if res.OverBound != 10 || len(data) != OriginalMaxBytes || !strings.Contains(out.String(), "sha256 is") {
-		t.Fatalf("%+v, kept %d bytes, want the first %d and the whole hash noted", res, len(data), OriginalMaxBytes)
+	data, _ := overBoundData(cr, "ops")
+	var parsed struct{ Jobs []json.RawMessage }
+	if res.OverBound != 10 || len(data) > OriginalMaxBytes || json.Unmarshal(data, &parsed) != nil || len(parsed.Jobs) != 6 {
+		t.Fatalf("%+v, kept %d bytes, want valid JSON of the 6 whole jobs that fit", res, len(data))
 	}
 	// Each job is about 10 KiB, so 6 fit whole in 64 KiB: the notice says so.
-	if !strings.Contains(out.String(), "so only 6 of the 10 are kept whole") {
+	if !strings.Contains(out.String(), "so only 6 of the 10 are kept") || !strings.Contains(out.String(), "named only by the whole record's sha256") {
 		t.Errorf("the notice doesn't say how many are kept whole:\n%s", out.String()[max(0, len(out.String())-800):])
+	}
+}
+
+// overBoundData is the record past the bound in profile's Secret, under
+// whichever hashed key it was kept.
+func overBoundData(cr *fakeCreator, profile string) ([]byte, bool) {
+	for key, data := range cr.kept[OriginalsSecretName(inputs(0).PlatformAgent, profile)] {
+		if strings.HasPrefix(key, strings.TrimSuffix(OverBoundKey, ".json")+"-") {
+			return data, true
+		}
+	}
+	return nil, false
+}
+
+// A kept record found under its name from a run before, the job's own
+// running schedule, is left as it is, and nothing is kept under its name.
+func TestAKeptRecordWhoseNameIsTheJobsRunningScheduleKeepsNothingThere(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(userJob)))
+	cr := &fakeCreator{made: map[string]bool{}}
+	Run(context.Background(), dir, inputs(0), "", cr, &bytes.Buffer{})
+	writeProfile(t, dir, "ops", string(jobsFileOf(withField(userJob, "script", `"now-a-script.py"`))))
+	var out bytes.Buffer
+	_, res := Run(context.Background(), dir, inputs(0), "", cr, &out)
+	name := scheduleName("ops", "nightly-drift")
+	for _, records := range cr.kept {
+		if _, ok := records[name]; ok {
+			t.Fatalf("a record was kept under %s, the job's running schedule", name)
+		}
+	}
+	if res.Existed != 1 || res.Created != 0 || !strings.Contains(out.String(), "left as it is: runs") {
+		t.Fatalf("%+v, want the running schedule left and said so:\n%s", res, out.String())
+	}
+}
+
+// A kept record carries migrated-paused too, so a reconciler from before
+// the kept-only hold (a rollback past it) still holds it and leaves it out
+// of the cap.
+func TestAKeptRecordIsPausedForAReconcilerWithoutTheHold(t *testing.T) {
+	o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(withField(userJob, "script", `"x.py"`))}}, Inputs{Namespace: "ns", Profiles: []string{"ops"}})
+	if o.Schedule.Annotations[PausedAnnotation] != "true" {
+		t.Fatalf("annotations %v, want %s", o.Schedule.Annotations, PausedAnnotation)
+	}
+}
+
+// A second job with an id already taken gets a job-id annotation of its
+// own, not the first job's.
+func TestADuplicateIDsRecordHasItsOwnJobID(t *testing.T) {
+	out := Plan([]File{{Profile: "ops", Data: jobsFileOf(userJob, withField(userJob, "prompt", `"second"`))}}, Inputs{Namespace: "ns", Profiles: []string{"ops"}})
+	if out[1].Schedule.Annotations[JobIDAnnotation] == "nightly-drift" {
+		t.Fatalf("the duplicate's record shares the first job's id")
 	}
 }

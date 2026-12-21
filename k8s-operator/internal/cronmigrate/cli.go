@@ -160,8 +160,9 @@ type Result struct {
 	// StoreOnlyOmitted is how many names did not fit.
 	StoreOnlyOmitted int `json:"storeOnlyOmitted,omitempty"`
 	// OverBound is how many jobs (and unreadable files) past MaxKeptRecords
-	// were kept together in one record, OverBoundKey, rather than each as a
-	// record of its own (#10783): none is lost.
+	// went into one record together, rather than each as a record of its own
+	// (#10783). That record keeps whole entries up to OriginalMaxBytes; any
+	// past that are named only by its sha256, which the run's notice says.
 	OverBound int `json:"overBound,omitempty"`
 }
 
@@ -326,12 +327,41 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		}
 	}
 	// makeKept makes kept-only record k (#10783), within the kept bound.
-	makeKept := func(k Outcome, where string) {
+	var makeKept func(k Outcome, where string)
+	makeKept = func(k Outcome, where string) {
 		differing(k)
 		if keptRoom <= 0 {
 			overBound.add(k.Profile, k.raw, nil)
 			res.OverBound++
 			fmt.Fprintf(w, "kept %s with the jobs past the bound: %q\n", where, KeptCapReason)
+			return
+		}
+		// Its record is kept under its name, so first make sure the name is
+		// free: this job's own schedule from a run before is left as it is,
+		// and another object's name sends the record to a name of its own.
+		if have, gerr := cr.Existing(ctx, in.Namespace, k.Schedule.Name); gerr == nil {
+			switch {
+			case sameImport(have, k.Schedule):
+				state := "runs"
+				if c := keptOnlyCode(have); c != "" {
+					state = "kept, never run, as " + c
+					keptRoom--
+				} else {
+					room--
+				}
+				res.Existed++
+				fmt.Fprintf(w, "exists %s from %s (left as it is: %s)\n", have.Name, where, state)
+			case keptOnlyCode(k.Schedule) == string(ReasonNameTaken):
+				res.Skipped++
+				fmt.Fprintf(w, "skipped %s: %q\n", where, "its kept record's name "+k.Schedule.Name+" is held too")
+			default:
+				makeKept(k.takenElsewhere(have), where)
+			}
+			return
+		} else if !apierrors.IsNotFound(gerr) {
+			code = 1
+			res.Failed++
+			fmt.Fprintf(w, "failed %s from %s: reading the schedule of its name: %v\n", k.Schedule.Name, where, gerr)
 			return
 		}
 		if k.Original != nil && !keep(&k, where) {
@@ -400,8 +430,7 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			} else if o.Original != nil {
 				// A free-standing record: what was read of a file that isn't a
 				// jobs file, kept with no schedule (#10783). It counts against
-				// the kept bound: each profile's Secret is an object too.
-				keptRoom--
+				// the kept bound once kept: each profile's Secret is an object too.
 				name := OriginalsSecretName(in.PlatformAgent, o.Profile)
 				switch kept, err := cr.KeepOriginal(ctx, in.Namespace, name, o.Original.Key, o.Original.Record); {
 				case err != nil && !errors.Is(err, ErrOriginalDiffers) && !errors.Is(err, ErrOriginalsNotOwned):
@@ -411,6 +440,7 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 				case err != nil || !kept:
 					fmt.Fprintf(w, "  note %s: %q\n", where, "what was read of its jobs.json is not kept in Secret "+name)
 				default:
+					keptRoom--
 					for _, n := range o.Notes {
 						fmt.Fprintf(w, "  note %s: %q\n", where, n)
 					}
@@ -500,7 +530,8 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 	if overBound.count > 0 {
 		data, sum, total, whole := overBound.bytes()
 		name := OriginalsSecretName(in.PlatformAgent, overBound.first)
-		kept, err := cr.KeepOriginal(ctx, in.Namespace, name, OverBoundKey, data)
+		key := overBoundKeyOf(sum)
+		kept, err := cr.KeepOriginal(ctx, in.Namespace, name, key, data)
 		switch {
 		case err != nil && !errors.Is(err, ErrOriginalDiffers) && !errors.Is(err, ErrOriginalsNotOwned):
 			code = 1
@@ -509,15 +540,15 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		case err != nil || !kept:
 			fmt.Fprintf(w, "cron-migrate: NOTICE: %d jobs past the bound of %d kept records could not be kept in Secret %s; their sha256 is %s\n", overBound.count, MaxKeptRecords, name, sum)
 		case whole < overBound.count:
-			fmt.Fprintf(w, "cron-migrate: NOTICE: %d jobs past the bound of %d kept records went into one record, but it was cut at %d bytes, so only %d of the %d are kept whole, in Secret %s under the key %s (%d of %d bytes kept; the whole record's sha256 is %s)\n",
-				overBound.count, MaxKeptRecords, OriginalMaxBytes, whole, overBound.count, name, OverBoundKey, len(data), total, sum)
+			fmt.Fprintf(w, "cron-migrate: NOTICE: %d jobs past the bound of %d kept records went into one record, but it was cut at %d bytes, so only %d of the %d are kept, in Secret %s under the key %s; the rest are named only by the whole record's sha256, %s (%d bytes)\n",
+				overBound.count, MaxKeptRecords, OriginalMaxBytes, whole, overBound.count, name, key, sum, total)
 		default:
 			fmt.Fprintf(w, "cron-migrate: NOTICE: %d jobs past the bound of %d kept records are kept together in Secret %s under the key %s (%d bytes; its sha256 is %s)\n",
-				overBound.count, MaxKeptRecords, name, OverBoundKey, total, sum)
+				overBound.count, MaxKeptRecords, name, key, total, sum)
 		}
 	}
-	fmt.Fprintf(w, "cron-migrate: %d created, %d already there, %d skipped, %d failed, %d built-ins not migrated though they differ, %d created store-only\n",
-		res.Created, res.Existed, res.Skipped, res.Failed, len(res.DifferingBuiltins), len(res.StoreOnly))
+	fmt.Fprintf(w, "cron-migrate: %d created, %d already there, %d skipped, %d failed, %d built-ins not migrated though they differ, %d created store-only, %d past the kept bound\n",
+		res.Created, res.Existed, res.Skipped, res.Failed, len(res.DifferingBuiltins), len(res.StoreOnly), res.OverBound)
 	return code, res
 }
 
@@ -652,8 +683,8 @@ func sameImport(have, want *agentv1alpha1.AgentSchedule) bool {
 		have.Spec.ProfileRef.Name == want.Spec.ProfileRef.Name
 }
 
-// OverBoundKey is the key the jobs past MaxKeptRecords are kept under,
-// together, in the originals Secret of the first profile that had one: one
+// OverBoundKey is the stem of the key the jobs past MaxKeptRecords are kept
+// under, together (overBoundKeyOf adds the record's hash), in the originals Secret of the first profile that had one: one
 // record for the whole run, so a store of many small entries across many
 // profiles still makes one object, not one per profile.
 const OverBoundKey = "jobs-over-bound.json"
@@ -691,45 +722,63 @@ func (r *overBoundRecord) add(profile string, job json.RawMessage, file []byte) 
 	}
 }
 
-// bytes is the record to keep (at most OriginalMaxBytes), the whole
-// record's sha256 and length, and how many entries the kept bytes hold
-// whole: fewer than count when the cap cut the record.
+// bytes is the record to keep, the whole record's sha256 and length, and
+// how many entries the kept record holds. The kept record is valid JSON of
+// whole entries, at most OriginalMaxBytes: when the cap cuts, the entries
+// past it are named only by the whole record's sha256, and fewer than count
+// are kept.
 func (r *overBoundRecord) bytes() ([]byte, string, int, int) {
-	var b bytes.Buffer
-	whole := 0
-	section := func(name string, entries []any, first bool) {
-		if len(entries) == 0 {
-			return
-		}
-		if !first {
-			b.WriteByte(',')
-		}
-		b.WriteString(`"` + name + `":[`)
-		for i, e := range entries {
-			if i > 0 {
-				b.WriteByte(',')
+	type entry struct {
+		section string
+		json    []byte
+	}
+	var entries []entry
+	for _, j := range r.jobs {
+		b, _ := json.Marshal(j)
+		entries = append(entries, entry{"jobs", b})
+	}
+	for _, f := range r.files {
+		b, _ := json.Marshal(f)
+		entries = append(entries, entry{"files", b})
+	}
+	render := func(es []entry) []byte {
+		var b bytes.Buffer
+		b.WriteByte('{')
+		for _, sec := range []string{"jobs", "files"} {
+			first := true
+			for _, e := range es {
+				if e.section != sec {
+					continue
+				}
+				if first {
+					if b.Len() > 1 {
+						b.WriteByte(',')
+					}
+					b.WriteString(`"` + sec + `":[`)
+					first = false
+				} else {
+					b.WriteByte(',')
+				}
+				b.Write(e.json)
 			}
-			one, _ := json.Marshal(e)
-			b.Write(one)
-			if b.Len() <= OriginalMaxBytes {
-				whole++
+			if !first {
+				b.WriteByte(']')
 			}
 		}
-		b.WriteByte(']')
+		b.WriteByte('}')
+		return b.Bytes()
 	}
-	b.WriteByte('{')
-	jobs := make([]any, len(r.jobs))
-	for i, j := range r.jobs {
-		jobs[i] = j
-	}
-	files := make([]any, len(r.files))
-	for i, f := range r.files {
-		files[i] = f
-	}
-	section("jobs", jobs, true)
-	section("files", files, len(jobs) == 0)
-	b.WriteByte('}')
-	all := b.Bytes()
+	all := render(entries)
 	sum := sha256.Sum256(all)
-	return all[:min(len(all), OriginalMaxBytes)], hex.EncodeToString(sum[:]), len(all), whole
+	// The most whole entries whose rendering fits: a binary search, so a
+	// store of many small entries costs a few renderings, not one per entry.
+	kept := sort.Search(len(entries)+1, func(n int) bool { return len(render(entries[:n])) > OriginalMaxBytes }) - 1
+	return render(entries[:kept]), hex.EncodeToString(sum[:]), len(all), kept
+}
+
+// overBoundKeyOf is the key a record past the bound is kept under: one per
+// distinct record, from its sha256, so a run again past the bound with
+// other jobs keeps its own record rather than colliding with the last.
+func overBoundKeyOf(sum string) string {
+	return strings.TrimSuffix(OverBoundKey, ".json") + "-" + sum[:nameHashLen] + ".json"
 }

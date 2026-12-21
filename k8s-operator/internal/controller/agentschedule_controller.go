@@ -1544,9 +1544,8 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 			return agentScheduleReasonNeedsAdoption, "it carries the Hermes cron import's marks but was created before the provenance policy in force, so anyone could have set them; the schedule tool's confirm (not shipped yet) adopts it", nil
 		}
 		if why := migratedWaitsForAdoption(sched); why != "" {
-			if strings.HasPrefix(why, MigratedKeptOnlyReason) {
-				return agentScheduleReasonKeptOnly, why + "; its original Hermes record is kept in its profile's originals Secret", nil
-			}
+			// A kept record never reaches here: the store-only hold above
+			// answers first, whether or not it reads as migrated.
 			return agentScheduleReasonNeedsAdoption, why + " (the schedule tool's confirm, not shipped yet)", nil
 		}
 		provenancePolicy = func() (provenancePolicyInForce, error) { return p, nil }
