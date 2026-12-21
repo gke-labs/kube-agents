@@ -900,7 +900,9 @@ def merge_records(results: list[tuple[str, str]]) -> dict:
             gaps[target] = "the child's result carried no record" if not lines else f"the child's result carried {len(lines)} records, not one"
             continue
         inventory, reason = parse_record(lines[0], target)
-        if inventory is None:
+        if inventory is not None:
+            reason = _document_problem(target, inventory, started)
+        if reason:
             gaps[target] = reason
         else:
             inventories[target] = inventory
@@ -913,6 +915,27 @@ def merge_records(results: list[tuple[str, str]]) -> dict:
         "finished_at": time.strftime(collect.TIMESTAMP_FORMAT, time.gmtime()),
         "clusters": sorted(clusters, key=lambda e: e["name"]),
     }
+
+
+def _document_problem(target: str, inventory: dict, now: str) -> str:
+    """Why one cluster's record would fail the findings document's own checks
+    (`audit_report.py`'s draft and `validate_findings`), or "". The digest proves
+    a record arrived as written, not that it is well formed, and `assemble`
+    validates the whole document at once: so each record is drafted and checked
+    on its own here, and one that fails is its cluster's gate-failed entry
+    rather than the reason no cluster's document is written."""
+    import audit_report  # noqa: PLC0415  # the merge's alone; the record route doesn't load it
+
+    manifest = {
+        "audit": MANIFEST_AUDIT, "collector": Path(__file__).name, "started_at": now, "finished_at": now,
+        "clusters": [manifest_entry(target, inventory)],
+    }
+    try:
+        document = audit_report.draft_findings(manifest, MANIFEST_AUDIT)
+        audit_report.validate_findings(audit_report._with_pending_recommendations(document), MANIFEST_AUDIT)
+    except (audit_report.ValidationError, KeyError, TypeError, ValueError) as exc:
+        return f"the record's findings would not pass the findings document's checks: {exc}"
+    return ""
 
 
 def candidate_severity(finding: dict) -> str:

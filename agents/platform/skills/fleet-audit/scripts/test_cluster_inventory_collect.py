@@ -799,6 +799,34 @@ class ProfileRecord(unittest.TestCase):
             finding["recommendation"] = {"action": "Fix it.", "rationale": "B 2 x L 1 x (2 + 2) x C 0.9 = 7", "risk": "Low."}
         audit_report.validate_findings(document, cic.MANIFEST_AUDIT)
 
+    def test_a_well_sealed_record_the_document_refuses_gate_fails_only_its_cluster(self):
+        """The digest proves a record arrived as written, not that it is well
+        formed: a record whose findings the document's validator refuses is its
+        own cluster's gate-failed entry, and its peers' document still drafts."""
+        import audit_report  # noqa: PLC0415
+        reads = {}
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), redirect_stderr(io.StringIO()):
+            meta = cic.collect_cluster_inventory(PROJECT, LOCATION, CLUSTER, run=FakeRun(), reads=reads)
+        coverage = cic.check_coverage(reads)
+        self.assertTrue(coverage["run"])
+        t = lambda name: f"{PROJECT}/{LOCATION}/{name}"  # noqa: E731
+        twice = cic.inventory_record(dict(meta, cluster="twice"), coverage)
+        twice["inventory"]["findings"] = twice["inventory"]["findings"][:1] * 2
+        bad_command = cic.inventory_record(dict(meta, cluster="bad-command"), coverage)
+        bad_command["coverage"]["run"][0]["command"] = "echo trust me"
+        merged = cic.merge_records([
+            (t("ok"), cic.seal_record(cic.inventory_record(dict(meta, cluster="ok"), coverage))),
+            (t("twice"), cic.seal_record(twice)),
+            (t("bad-command"), cic.seal_record(bad_command)),
+        ])
+        collected, failed = _split(merged)
+        self.assertEqual(sorted(collected), [t("ok")])
+        self.assertEqual(sorted(failed), [t("bad-command"), t("twice")])
+        for name in ("bad-command", "twice"):
+            self.assertTrue(failed[t(name)].startswith("the record's findings would not pass the findings document's checks: "), failed[t(name)])
+        document = audit_report.draft_findings(merged, cic.MANIFEST_AUDIT)
+        audit_report.validate_findings(audit_report._with_pending_recommendations(document), cic.MANIFEST_AUDIT)
+
     def test_a_read_that_passed_its_gate_but_exited_nonzero_runs_no_check(self):
         reads = {n: {"command": "kubectl get --raw /x", "rc": 0, "ok": True} for n in (cic.READ_TOPOLOGY, cic.READ_WORKLOADS, cic.READ_GOVERNANCE)}
         reads[cic.READ_GOVERNANCE]["rc"] = 1
