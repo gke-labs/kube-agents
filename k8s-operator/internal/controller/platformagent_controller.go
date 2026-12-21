@@ -2294,13 +2294,13 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 // pruned-status probe: the interval while a record is held for this CR, the
 // whole usage block's, status.busReplicas', status.inference's,
 // status.observedVersion's, status.universeDomain's, status.sizing's,
-// status.hermesCron's or its remaining's (hermesCronPruned, hermesCronRemainingPruned), or, on the session route,
+// status.hermesCron's, its remaining's or its suspendedMigrated's (hermesCronPruned, hermesCronRemainingPruned, hermesCronSuspendedMigratedPruned), or, on the session route,
 // status.effectiveSessionCap's (sessionCapStatusPruned) or
 // status.effectiveWarmSessions' (sessionWarmStatusPruned). With no record it
 // returns the secret re-read's interval, the ceiling the caller already
 // applies, so the min it feeds leaves the caller's value alone.
 func (r *PlatformAgentReconciler) usageStatusRequeue(agent *agentv1alpha1.PlatformAgent) time.Duration {
-	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) || r.hermesCronRemainingPruned(agent) {
+	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) || r.hermesCronRemainingPruned(agent) || r.hermesCronSuspendedMigratedPruned(agent) {
 		return usageStatusReprobeInterval
 	}
 	return secretEnvReprobeInterval
@@ -4709,6 +4709,11 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, 
 		apply := r.applyManaged
 		if _, isDeployment := obj.(*appsv1.Deployment); isDeployment {
 			apply = r.applyCredentialProxyDeployment
+		}
+		// The pinned-bases ConfigMap's apply records a takeover of an object
+		// this PlatformAgent did not control.
+		if _, isConfigMap := obj.(*corev1.ConfigMap); isConfigMap && obj.GetName() == pinnedBasesConfigMapName(agent) {
+			apply = r.applyPinnedBasesConfigMap
 		}
 		// A hand-set minAvailable on the budget would make every apply merge
 		// to both fields and be refused, failing this step and the
@@ -7619,7 +7624,9 @@ func networkPolicyStatusUnchanged(status agentv1alpha1.NetworkPolicyStatus, prof
 // revision (replaceStuckA2ANATSPod), and one Get of the bus pod per reconcile
 // on a one-server bus with no migration in flight (noteA2ABusSingleServer), and
 // one list of the gateway's pods a minute while spec.schedules.hermesCron is in
-// effect (scrapeHermesCronGauge, cached per agent). Each is namespace-scoped and label-selected
+// effect (scrapeHermesCronGauge, cached per agent), and one list of the A2A
+// gateway's pods per reconcile while a migrated Hermes cron job would yield
+// (hermesCronGatewayImagesSettled). Each is namespace-scoped and label-selected
 // server-side, and controller-runtime leaves client-side rate limiting off
 // (cfg.QPS = -1, API Priority and Fairness instead), so they queue behind
 // nothing of the operator's own.
@@ -8414,6 +8421,16 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	} else if mgr != nil && mgr.GetRESTMapper() != nil {
 		if _, err := mgr.GetRESTMapper().RESTMapping(scheduleGVK.GroupKind(), scheduleGVK.Version); err == nil {
 			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+			// A migrated schedule (the Hermes cron import's, owned by no
+			// PlatformAgent) that stops firing must drop its job from the
+			// yield list at once, or the job runs nowhere until the next
+			// pass: requeue the namespace's agents on its create, delete,
+			// spec change, or Accepted change (migratedScheduleEventMatters).
+			bld = bld.Watches(&agentv1alpha1.AgentSchedule{},
+				handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+					return enqueueAgentsInNamespace(ctx, obj.GetNamespace())
+				}),
+				builder.WithPredicates(migratedSchedulePredicate()))
 		} else {
 			r.schedulesUnreadable = true
 			logf.Log.WithName("platformagent-controller").Info(

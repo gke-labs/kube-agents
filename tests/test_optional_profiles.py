@@ -745,6 +745,7 @@ class HelmHelpersProfileTest(unittest.TestCase):
         # the admission policy's pin).
         self.assertEqual(spec["scripts"], [
             {"name": "feedback-prompt", "path": "/opt/kube-agents/scripts/helpers/feedback_prompt_row.py", "timeoutSeconds": 300},
+            {"name": "memory-dream", "path": "/opt/kube-agents/scripts/helpers/memory_dream_row.py", "timeoutSeconds": 300},
             {"name": "sa-role-watch", "path": "/opt/kube-agents/scripts/helpers/sa_role_watch.py", "timeoutSeconds": 600},
         ])
         dockerfile = (_REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
@@ -759,6 +760,16 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertFalse(names & {"project", "location", "cluster"}, "a helper task takes no target, and a lone project is half of one")
         self.assertNotIn("delegates", spec)
         self.assertNotIn("clusterRef", spec)
+
+    def test_the_worker_image_ships_the_curator_client_for_bus_scripts(self):
+        # A helpers script whose entry opts in to the bus (spec.scripts[].bus,
+        # #9951) runs the curator client from the worker's PATH: the tools
+        # image's a2a/cmd/curator, built in the worker's build stage, copied
+        # root-owned, and covered by the image's license notices.
+        dockerfile = (_REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
+        self.assertIn('go build -trimpath -ldflags="-w -s" -o /out/curator ./cmd/curator', dockerfile)
+        self.assertIn("COPY --from=build /out/curator /usr/local/bin/curator\n", dockerfile)
+        self.assertRegex(dockerfile, r"notices\.sh save \. /out/licenses [^\n]*\./cmd/curator")
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_enabled_sets_scripts_only_and_no_value_turns_it_off(self):

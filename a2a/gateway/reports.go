@@ -218,7 +218,8 @@ type pushedReport struct {
 	root, message, text string
 	// incidentSource is the incident source of the run that posted the
 	// report (lib.PushedReport.IncidentSource); "" for each report that is
-	// not the post of an alert route's run.
+	// not the post of an alert route's run or a plant that the plant route
+	// marked as one.
 	incidentSource string
 	seq            uint64
 	postedAt       time.Time
@@ -1034,17 +1035,26 @@ func (p *pushedReports) forgetLocked(conversation string) {
 	p.order = slices.DeleteFunc(p.order, func(c string) bool { return c == conversation })
 }
 
-// byRoot is the newest report kept for conversation on root's behalf.
+// byRoot is the text of the newest report kept for conversation on root's
+// behalf (keptByRoot).
 func (p *pushedReports) byRoot(conversation, root string) (string, bool) {
+	report, ok := p.keptByRoot(conversation, root)
+	return report.text, ok
+}
+
+// keptByRoot is the newest report kept for conversation on root's behalf,
+// with the incident source it was kept with, read in the same step as its
+// text.
+func (p *pushedReports) keptByRoot(conversation, root string) (keptReport, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	posts := p.byConversation[conversation]
 	for i := len(posts) - 1; i >= 0; i-- {
 		if posts[i].root == root {
-			return posts[i].text, true
+			return posts[i].kept(), true
 		}
 	}
-	return "", false
+	return keptReport{}, false
 }
 
 // byRootOrStored is byRoot, and when memory has nothing on root, the first
@@ -1103,9 +1113,11 @@ func (p *pushedReports) byRootOrStored(conversation, root string) (string, bool)
 // A report of a chat thread goes out with the incident source that it was
 // kept with (lib.PushedReport.IncidentSource: the alert runs' own for the
 // post of an alert route's run), read in the same step as its text, from
-// memory or from the stored row. A report on a task (a console report, a
-// plant) has none: the post of a run is kept under a thread's key with no
-// root.
+// memory or from the stored row. A console report has none: the post of a
+// run is kept under a thread's key with no root. A plant has none, unless
+// the plant route marked it as the post of an alert route's run
+// (plantReportRequest.AlertRun): it then goes out with the alert runs'
+// source.
 //
 // A thread on the session-pod route (rec.SessionRouted) is under its newest
 // report within reportRetention on every typed turn (current), and the
@@ -1137,8 +1149,8 @@ func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string, click bool, 
 	// eval's test plant and must not outlive the run, so it is never written
 	// to, or read from, the durable store.
 	if strings.HasPrefix(root, plantRootPrefix) {
-		text, ok := g.planted.byRoot(rec.Key, root)
-		return lib.PushedReport{TaskID: root, Text: text}, 0, ok
+		report, ok := g.planted.keptByRoot(rec.Key, root)
+		return lib.PushedReport{TaskID: root, Text: report.text, IncidentSource: report.incidentSource}, 0, ok
 	}
 	text, ok := g.reports.byRootOrStored(rec.Key, root)
 	return lib.PushedReport{TaskID: root, Text: text}, 0, ok
