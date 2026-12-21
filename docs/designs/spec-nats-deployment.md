@@ -1231,6 +1231,14 @@ Layout:
   the gateway posted in that thread, so within a served channel the gateway's word is taken.
   Core NATS.
 
+- **The session tool-call route.** A session pod's RPC calls to gateway-served tools
+  (`spec-a2a-payloads.md`, "Session tools"). Core NATS, outside `a2a.*` and `_INBOX`. The callout
+  grants each session pod in `APP` publish on `tools.session.ask.{pod}` and subscribe on
+  `tools.session.reply.{pod}.*`; `APP` exports `tools.session.ask.*` to `TRUSTED`, where only
+  `gateway` subscribes; `TRUSTED` (where only `gateway` publishes) exports `tools.session.reply.>`
+  to `APP`, where each session pod subscribes only to its own `tools.session.reply.{pod}.*`. No
+  other principal in `TRUSTED`, `APP`, or `CONSOLE` holds either subject.
+
 - **Bucket access is subject access.** KV and the Object Store ride internal subjects -
   `$KV.{bucket}.>`, `$O.{bucket}.C.>` / `$O.{bucket}.M.>`, plus the `$JS.API` surface for
   their streams - and the deny-by-default map grants them explicitly per role: the
