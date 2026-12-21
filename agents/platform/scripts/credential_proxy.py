@@ -6204,9 +6204,9 @@ RULE_FINDINGS_TRIGGER_STREAM = "findings.trigger-stream"
 RULE_FINDINGS_PROFILE = "findings.profile"
 # The read allowlist: the pairs of an AgentProfile and the stream of a built-in
 # schedule whose runs read the findings queue. Entries of the form
-# ``<profile>:<stream>``, comma-separated. A setting of the install: in the
-# design the operator renders it and reserves the name; the operator's part is
-# a separate change. Unset or empty: no profile task reads findings.
+# ``<profile>:<stream>``, comma-separated. A setting of the install: the
+# operator renders it and reserves the name. Unset or empty: no profile task
+# reads findings.
 FINDINGS_READ_PAIRS_ENV = "CREDENTIAL_PROXY_FINDINGS_READ_PAIRS"
 # Between the profile and the stream of an entry. Neither part holds it.
 FINDINGS_READ_PAIR_SEPARATOR = ":"
@@ -6796,9 +6796,9 @@ FINDINGS_LISTENER_TOKEN_FILE = "/var/run/secrets/kubeagents/findings-listener/to
 # 2. The relay sends only a token of this audience (findings_listener.AUDIENCE).
 FINDINGS_LISTENER_AUDIENCE = "kubeagents-findings-listener"
 # 3. The address has one form: a Service in the namespace of the install, on
-#    the listener's port (findings_listener.LISTEN_PORT). In the design the
-#    operator renders the address of the listener's Service under this name
-#    and reserves the name; the operator's part is a separate change.
+#    the listener's port (findings_listener.LISTEN_PORT). The operator
+#    renders the address of the listener's Service under this name and
+#    reserves the name.
 FINDINGS_LISTENER_URL_ENV = "FINDINGS_LISTENER_URL"
 FINDINGS_LISTENER_PORT = 8701
 _FINDINGS_DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"

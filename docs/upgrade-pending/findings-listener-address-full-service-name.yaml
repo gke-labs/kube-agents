@@ -1,2 +1,2 @@
-change: "findings listener address is the full Service name"
-meets: "Only installs that set the chart value `operator.findingsReadPairs`. The operator renders the findings listener's address on the credential broker as `http://<service>.<namespace>.svc.cluster.local:8701`, and the broker accepts that form alone. A new operator with a broker of 0.62.0 or 0.63.0 gives no findings data until the broker has the new image."
+change: "findings listener address is the full Service name (preview)"
+meets: "Only installs that set the chart value `operator.findingsReadPairs`. The operator renders the findings listener's address on the credential broker as `http://<service>.<namespace>.svc.cluster.local:8701`, and the broker accepts that form alone. A new operator with a broker image of an earlier release gives no findings data until the broker has the new image."

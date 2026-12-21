@@ -4975,7 +4975,7 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 			// <agent>-report-store targets by name.
 		}, auditReportStoreSidecarPorts(agent)...),
 			// And the findings listener's, when the read allowlist names a
-			// profile (findings_listener.go).
+			// pair (findings_listener.go).
 			findingsListenerSidecarPorts()...),
 		// TCP, not the HTTP probe the credential proxy uses. Every path on this
 		// listener requires the bearer key, so an unauthenticated GET is a 401
