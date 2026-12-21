@@ -529,7 +529,7 @@ On each other route, `status` has that route's meaning. On the version-control r
 
 On the MCP relay, `completed` says that the server's answer was forwarded, with its HTTP status in `upstream_status`. On the schedule tool, `completed` is an answer to `initialize`, `ping`, `tools/list` or the `initialized` notification, and `blocked` is a refusal, with its rule in `rule`. A `blocked` record of the version-control route or of the store has no `rule`. The store's record names the rule in its `message`, and the version-control route names it in a refusal line of its own, where it writes one.
 
-On the MCP relay, `abandoned` says that the body of the request stalled past the read deadline, or that the connection reset before the body arrived. The Cloud API relay records the same event as `rejected`.
+On the MCP relay, `abandoned` says that the body of the request stalled past the read deadline, or that the connection reset before the body arrived. The Cloud API relay records the same event as `rejected`. For a request body that it reads and that ends before its `Content-Length`, each of the two relays records `rejected` and answers HTTP 400.
 
 The record's `message` is the broker's log text, which names identifiers rather than values: the executable; on a policy refusal, the rule id and, for a read-only refusal, the verb path or the name of the flag it tripped on; on a workspace-lease refusal or a containment rejection, the requested directory or kubeconfig path; on a scoped-credential refusal, the project, location and cluster asked for; on a rejection because the broker could not fetch a cluster's credentials, what its own `gcloud` said on stderr, truncated; and never an argument value, an input, or the output of the caller's command.
 
