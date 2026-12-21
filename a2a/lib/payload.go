@@ -1389,6 +1389,113 @@ func ScopeClusterSetOf(parts []Part) (ScopeClusterSet, bool, error) {
 	return *found, true, nil
 }
 
+// ScopeProjects is the scopeProjects data part a session turn's submission
+// carries when the gateway can read the install's scope declaration: a bounded,
+// sorted list of in-scope GCP project IDs (capped at ScopeProjectsMax), Total
+// (the full count before truncation), Partial (when declared folders,
+// organizations or selectors are not fully resolved), and Unbounded (when
+// spec.scope is unset, so no fixed project list is declared). The session
+// worker renders it into the turn's system prompt so the front door answers
+// "what GCP projects are in scope?" directly without delegating to platform.
+type ScopeProjects struct {
+	Projects  []string `json:"projects"`
+	Total     int      `json:"total"`
+	Partial   bool     `json:"partial,omitempty"`
+	Unbounded bool     `json:"unbounded,omitempty"`
+}
+
+// ScopeProjectsMax is the most project IDs one scopeProjects part names
+// individually (matching agent_roster.py's SCOPE_NAMED_LIMIT).
+// ScopeProjectsMaxBytes bounds the encoded part.
+const (
+	ScopeProjectsMax      = 20
+	ScopeProjectsMaxBytes = 4 * 1024
+)
+
+const scopeProjectsKey = "scopeProjects"
+
+func validateScopeProjects(s ScopeProjects) error {
+	if len(s.Projects) > ScopeProjectsMax {
+		return fmt.Errorf("scope projects: %d projects, at most %d", len(s.Projects), ScopeProjectsMax)
+	}
+	if len(s.Projects) == 0 && s.Total > 0 {
+		return fmt.Errorf("scope projects: total %d with no named projects", s.Total)
+	}
+	if s.Total < len(s.Projects) {
+		return fmt.Errorf("scope projects: total %d is under the %d named", s.Total, len(s.Projects))
+	}
+	if s.Unbounded && (len(s.Projects) > 0 || s.Total > 0 || s.Partial) {
+		return errors.New("scope projects: an unbounded scope names no projects and is not partial")
+	}
+	listed := make(map[string]bool, len(s.Projects))
+	for i, p := range s.Projects {
+		if !validDNS1123Label(p) {
+			return fmt.Errorf("scope projects: %q is not a project", p)
+		}
+		if listed[p] {
+			return fmt.Errorf("scope projects: project %q is listed twice", p)
+		}
+		if i > 0 && p < s.Projects[i-1] {
+			return fmt.Errorf("scope projects: project %q is out of project order", p)
+		}
+		listed[p] = true
+	}
+	if raw, err := json.Marshal(s); err != nil || len(raw) > ScopeProjectsMaxBytes {
+		return fmt.Errorf("scope projects: encoded past %d bytes", ScopeProjectsMaxBytes)
+	}
+	return nil
+}
+
+// ScopeProjectsPart is s as a data part, refused when s breaks the bounds.
+func ScopeProjectsPart(s ScopeProjects) (Part, error) {
+	if s.Projects == nil {
+		s.Projects = []string{}
+	}
+	if err := validateScopeProjects(s); err != nil {
+		return Part{}, err
+	}
+	data, err := json.Marshal(map[string]ScopeProjects{scopeProjectsKey: s})
+	if err != nil {
+		return Part{}, err
+	}
+	return Part{Kind: "data", Data: data}, nil
+}
+
+// ScopeProjectsOf finds the scopeProjects part among parts. A value past
+// ScopeProjectsMaxBytes is refused before it is decoded; a part that breaks
+// the bounds, or a second one, is an error, and the reader omits the scope
+// line from the turn's system prompt.
+func ScopeProjectsOf(parts []Part) (ScopeProjects, bool, error) {
+	var found *ScopeProjects
+	for _, p := range parts {
+		raw, ok := wrappedData(p, scopeProjectsKey)
+		if !ok {
+			continue
+		}
+		if found != nil {
+			return ScopeProjects{}, true, errors.New("scope projects: more than one scopeProjects part")
+		}
+		if len(raw) > ScopeProjectsMaxBytes {
+			return ScopeProjects{}, true, fmt.Errorf("scope projects: past %d bytes", ScopeProjectsMaxBytes)
+		}
+		var s ScopeProjects
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return ScopeProjects{}, true, fmt.Errorf("scope projects: %w", err)
+		}
+		if s.Projects == nil {
+			return ScopeProjects{}, true, errors.New("scope projects: the part carries no projects list")
+		}
+		if err := validateScopeProjects(s); err != nil {
+			return ScopeProjects{}, true, err
+		}
+		found = &s
+	}
+	if found == nil {
+		return ScopeProjects{}, false, nil
+	}
+	return *found, true, nil
+}
+
 // ReplyTo is the replyTo data part: the task whose stored report this turn
 // answers (spec-a2a-payloads.md, "Task parameters and child results");
 // written by the gateway only.

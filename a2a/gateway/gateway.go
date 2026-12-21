@@ -4925,6 +4925,11 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			extra = append(extra, part)
 		}
 	}
+	if ts.Route == nil && ts.Role == "" && ownSession {
+		if part, ok := g.sessionScopeProjectsPart(taskID, correlationID); ok {
+			extra = append(extra, part)
+		}
+	}
 	// A person's own turn on the conversation's own session pod carries a
 	// claims-only credential for the broker (#5624, Track 7) when every
 	// condition holds (mintsSessionTurnCredential) and the mint succeeds

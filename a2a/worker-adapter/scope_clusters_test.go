@@ -225,3 +225,65 @@ func TestTheTurnsTargetsReachTheMCPServer(t *testing.T) {
 		t.Fatalf("an invalid list read as %+v, want none", got)
 	}
 }
+
+func TestScopeProjectsInstructionFormatting(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		sp   lib.ScopeProjects
+		want string
+	}{
+		{
+			name: "explicit",
+			sp:   lib.ScopeProjects{Projects: []string{"mgmt-proj", "proj-a"}, Total: 2},
+			want: "GCP Projects in Scope: mgmt-proj, proj-a.",
+		},
+		{
+			name: "truncated",
+			sp:   lib.ScopeProjects{Projects: []string{"proj-a", "proj-b"}, Total: 5},
+			want: "GCP Projects in Scope: proj-a, proj-b, and 3 more.",
+		},
+		{
+			name: "partial",
+			sp:   lib.ScopeProjects{Projects: []string{"mgmt-proj"}, Total: 1, Partial: true},
+			want: "GCP Projects in Scope: mgmt-proj (partial: scope discovery has not fully resolved all declared folders, organizations or selectors).",
+		},
+		{
+			name: "partial empty",
+			sp:   lib.ScopeProjects{Projects: []string{}, Partial: true},
+			want: "GCP Projects in Scope: none listed yet (partial: scope discovery has not fully resolved all declared folders, organizations or selectors).",
+		},
+		{
+			name: "unbounded",
+			sp:   lib.ScopeProjects{Projects: []string{}, Unbounded: true},
+			want: "GCP Projects in Scope: no project scope is declared for this install (spec.scope is unset), so there is no fixed project list.",
+		},
+		{
+			name: "empty",
+			sp:   lib.ScopeProjects{Projects: []string{}},
+			want: "GCP Projects in Scope: none.",
+		},
+	}
+	for _, tc := range cases {
+		part, err := lib.ScopeProjectsPart(tc.sp)
+		if err != nil {
+			t.Fatalf("%s: ScopeProjectsPart: %v", tc.name, err)
+		}
+		payload, err := json.Marshal(lib.Message{Role: "user", Parts: []lib.Part{{Kind: "text", Text: "hi"}, part}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := scopeProjectsInstruction(&lib.Envelope{Payload: payload}); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	// Absent or malformed part yields empty string.
+	emptyPayload, _ := json.Marshal(lib.Message{Role: "user", Parts: []lib.Part{{Kind: "text", Text: "hi"}}})
+	if got := scopeProjectsInstruction(&lib.Envelope{Payload: emptyPayload}); got != "" {
+		t.Errorf("absent: got %q, want empty", got)
+	}
+	badPayload, _ := json.Marshal(lib.Message{Role: "user", Parts: []lib.Part{{Kind: "data", Data: json.RawMessage(`{"scopeProjects":{"projects":["BAD_ID"],"total":1}}`)}}})
+	if got := scopeProjectsInstruction(&lib.Envelope{Payload: badPayload}); got != "" {
+		t.Errorf("malformed: got %q, want empty", got)
+	}
+}

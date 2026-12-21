@@ -1043,7 +1043,10 @@ when it finds the record. The cards are re-read every five minutes, so a card or
 published while the gateway's connection was down is picked up, and a profile no longer on
 `DIRECTORY` is forgotten. Each turn the gateway submits to a session pod carries the agents its
 requester may delegate to (the `delegateTargets` part, `spec-a2a-payloads.md`), built from those
-cards, for the delegate tool the worker adapter serves to name in its addressee description. So
+cards, for the delegate tool the worker adapter serves to name in its addressee description; a
+person's own session turn (not a wake, platform, or profile turn) also carries `scopeProjects`
+(`spec-a2a-payloads.md`) when `A2A_SCOPE_FILE` is readable, which the worker adapter renders into
+the turn's system prompt so the front door can answer which GCP projects are in scope directly. So
 does a delegating profile's own task (#6789): a submission to a profile whose card says it
 delegates, that is neither a child nor a wake, carries the profiles the delegation would accept from
 it and the width (`widthFor`: `A2A_DELEGATION_WIDTH_MAX`, or 16 for a script run's parent, what a wider batch is refused under), and the rounds

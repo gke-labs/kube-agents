@@ -1236,6 +1236,11 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 	remoteTools, remoteSock, stopRemoteTools := a.startTurnRemoteTools(ctx, origin, drv)
 	defer stopRemoteTools()
 	drv = withRemoteTools(drv, remoteTools, remoteSock)
+	if !a.cfg.ProfileExecutor && !delegateOffForTask(origin) {
+		if scopeLine := scopeProjectsInstruction(origin); scopeLine != "" {
+			drv = withTurnInstructions(drv, []string{scopeLine})
+		}
+	}
 
 	if delegate {
 		// The agents this turn's requester may delegate to, as the gateway
