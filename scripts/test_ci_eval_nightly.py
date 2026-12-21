@@ -92,7 +92,6 @@ ROSTER_WRITERS = (
     "fleet-audit-scheduled-networking-run-files-the-finding",
     "fleet-audit-scheduled-obtainability-run-files-the-finding",
     "fleet-audit-scheduled-patch-run-files-the-finding",
-    "fleet-audit-scheduled-run-files-the-finding",
     "fleet-audit-scheduled-stockout-prevention-run-files-the-finding",
     "fleet-audit-unchanged-manifest-skips-synthesis",
     "oobe-first-run-audits",
@@ -847,6 +846,10 @@ class ArrayHygieneTest(unittest.TestCase):
             "fleet-audit-remediation-right-and-not-stale",
             "fleet-audit-wrong-kept-remediation-gives-way",
             "security-unbound-sa-broad-group-set-aside",
+            # Validated-capabilities full audits over a per-run plant, priced the same way.
+            "obtainability-readiness-probe-missing",
+            "obtainability-rollout-drops-traffic",
+            "obtainability-strategy-causes-downtime",
         ):
             with self.subTest(audit=audit):
                 result = run_bash(f"{hint_fn}\nunit_cost_hint {audit}")

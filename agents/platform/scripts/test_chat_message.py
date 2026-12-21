@@ -383,6 +383,35 @@ class ChoicesTest(unittest.TestCase):
         single = {"headline": "Down.", "fold_title": "why", "links": [], "choices": [("Roll back", "apply", True)]}
         self.assertEqual(cm.triage_message(single, "report")["choices"], [{"text": "Roll back", "reply": "apply", "primary": True}])
 
+    def test_a_triage_fallback_names_an_option_by_the_text_of_its_button(self):
+        # A zero-width space between two spaces and a right-to-left override in the title, by their code points.
+        title = "Roll " + chr(0x200B) + " back" + chr(0x202E)
+        triage = {"headline": "Down.", "fold_title": "why", "links": [],
+                  "choices": [(title, "apply Option A", True), ("Scale", "apply Option B", False)]}
+        chat = cm.triage_message(triage, "report")
+        self.assertEqual(chat["choices"][0], {"text": "Roll back", "reply": "apply Option A", "primary": True})
+        head = cm.triage_text(triage, "report").split("\n\n", 1)[0]
+        self.assertEqual(head, "\n".join([
+            "Down.",
+            cm.TRIAGE_OFFER.format(label="Roll back", reply="apply Option A"),
+            cm.TRIAGE_OFFER.format(label="Scale", reply="apply Option B"),
+        ]))
+
+    def test_a_triage_fallback_has_its_headline_and_its_detail_on_one_line_each_with_no_format_character(self):
+        # A zero-width space between two spaces and a right-to-left override, by their code points.
+        mark, override = chr(0x200B), chr(0x202E)
+        offer = cm.TRIAGE_OFFER.format(label="Roll back", reply="apply Option A")
+        triage = {"headline": "Down " + mark + " since " + override + "noon.", "detail": "Changed " + mark + " by a person." + override,
+                  "fold_title": "why", "links": [], "choices": [("Roll back", "apply Option A", True)]}
+        head = cm.triage_text(triage, "report").split("\n\n", 1)[0]
+        self.assertEqual(head, "\n".join(["Down since noon.", "Changed by a person.", offer]))
+        # A headline or a detail that holds nothing else gives no line.
+        bare = dict(triage, headline=override, detail=mark)
+        self.assertEqual(cm.triage_text(bare, "report").split("\n\n", 1)[0], offer)
+        # The limit of the headline counts the characters that the line keeps.
+        long = dict(triage, headline=mark * cm._presenter.HEADLINE_MAX + "Checkout is down.", detail="")
+        self.assertEqual(cm.triage_text(long, "report").split("\n\n", 1)[0], "\n".join(["Checkout is down.", offer]))
+
     def test_a_triage_reply_that_is_not_a_fixed_option_reply_makes_no_message(self):
         # A triage choice whose reply is not a fixed option reply makes no message: the alert keeps the threaded reply.
         for reply in (
@@ -439,6 +468,16 @@ class PrOpenedTest(unittest.TestCase):
             {"text": "Files changed ↗", "url": mr + "/diffs"},
         ])
         self.assertTrue(cm.pr_text(mr, "infra", "12", "x").startswith("I opened merge request !12 in infra."))
+
+    def test_a_bitbucket_cloud_pull_request_links_its_diff(self):
+        pr = "https://bitbucket.org/acme/infra/pull-requests/12"
+        chat = cm.pr_message(pr, "infra", "12", f"Opened {pr} for review.")
+        self.assertEqual(chat["headline"], "I opened PR #12 in infra. It's yours to review.")
+        self.assertEqual(chat["note"], "Opened PR #12 for review.")
+        self.assertEqual(chat["links"], [
+            {"text": "Open PR ↗", "url": pr, "primary": True},
+            {"text": "Files changed ↗", "url": pr + "/diff"},
+        ])
 
     def test_a_pull_request_keeps_its_layout(self):
         pr = "https://github.com/acme/fleet-config/pull/412"

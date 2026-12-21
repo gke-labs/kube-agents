@@ -46,10 +46,15 @@ import (
 // back. A new process has no such note, so the first turn in a thread after
 // a restart carries the thread's newest report once, as the bridge's own
 // lookup serves it to every reply there. A Slack DM thread has no thread
-// address, so its reports stay in memory alone, as before. A click in a
-// chat thread reads memory alone (byMessage): a stored row names no message,
-// so it is never the report of such a click. A click of the inject door
-// names a root (replyTo) and is read as a turn that names a task.
+// address, so its reports stay in memory alone, as before. The report of a
+// click in a chat thread is read from memory alone (byMessage): a stored row
+// is never the report that such a click carries. A stored row names the
+// message of its post (lib.ReportRecord.MessageID), and that id is read for
+// one question alone: whether a click on a choice marked
+// chatmsg.Choice.NewestOnly was made on the post of the thread's newest
+// report (clickedStanding), memory first and the row when memory holds no
+// report as the clicked message. A click of the inject door names a root
+// (replyTo) and is read as a turn that names a task.
 //
 // A thread on the session-pod route (SessionRecord.SessionRouted) is the
 // exception to the once: every opening typed turn there carries the
@@ -64,7 +69,10 @@ import (
 // read each time; put drops the cached row at every address it writes.
 //
 // Any bucket error is logged and the turn or the post goes on with memory
-// alone: the relay is a help, not a condition.
+// alone: the relay is a help, not a condition. The one exception is the
+// check of a marked click (clickedStanding): with no report kept as the
+// clicked message, a failed read of the row ties the click to no report, and
+// the click is refused.
 const (
 	// pushedReportsPerConversation bounds the reports kept per
 	// conversation, the oldest forgotten first: a turn files a handful of
@@ -87,6 +95,19 @@ const (
 // first: a thread whose note is dropped may carry its newest stored report
 // once more.
 const pushedReportsConsumedMax = 4 * pushedReportsConversationsMax
+
+// pushedReportsNewestKeptMax bounds the threads whose newest kept report
+// memory notes (newestKept), the one noted least recently dropped first, as
+// pushedReportsConsumedMax bounds consumed: a thread whose note is dropped
+// is decided by its stored row alone once memory has forgotten its reports
+// (clickedStanding).
+const pushedReportsNewestKeptMax = pushedReportsConsumedMax
+
+// reportRowWritesMax bounds the row keys whose last write memory numbers
+// (rowWrites), the one written least recently dropped first (the cached
+// misses' bound). A dropped key reads as the highest number dropped
+// (rowWriteFloor), so the bound never hides a write from a read in flight.
+const reportRowWritesMax = reportMissesMax
 
 const (
 	// reportMissTTL is how long a bucket read that found no row at an
@@ -114,8 +135,8 @@ const (
 )
 
 // pushedReports is the cache: per conversation, its last reports in order,
-// each with the root of the task it reported on and the id of the message
-// it was posted as.
+// each with the root of the task it reported on, the id of the message it
+// was posted as, and the incident source of the run that posted it.
 type pushedReports struct {
 	mu             sync.Mutex
 	byConversation map[string][]pushedReport
@@ -133,6 +154,21 @@ type pushedReports struct {
 	// so a report the bounds forgot is still read from the bucket.
 	consumed      map[string]time.Time
 	consumedOrder []string
+	// newestKept is, per thread, the posting time of the newest report this
+	// process kept for it (keepMemory). The key is the key of the thread's
+	// stored row (threadRowKey), not the conversation key: a thread can have
+	// two conversation keys (a Google Chat thread of a home that is a DM
+	// space is kept under one and clicked under the other), and its row has
+	// one address for both. A conversation with no thread address gets no
+	// note: the check reads no row for it. No forget drops the note
+	// (forgetThrough, forget, the bounds), so a report whose row write failed
+	// still counts as a later report once memory has forgotten it: a stored
+	// row posted before that time is not the thread's newest report
+	// (clickedStanding). newestKeptOrder bounds it
+	// (pushedReportsNewestKeptMax). It is read for the check of a marked
+	// click alone, reads no store, and a restart loses it.
+	newestKept      map[string]time.Time
+	newestKeptOrder []string
 	// misses is, per row key a bucket read found empty, when the miss was
 	// seen: the key is not read again until reportMissTTL has passed or
 	// put writes there. missOrder bounds it (reportMissesMax).
@@ -143,6 +179,18 @@ type pushedReports struct {
 	// or put writes there. hitOrder bounds it (reportHitsMax).
 	hits     map[string]reportHit
 	hitOrder []string
+	// rowWrites is, per row key, the number of the last start or end of a
+	// write of that row by this process (keepMemory's store), from one
+	// counter (rowWriteSeq). A bucket read notes the number of its key before
+	// it reads and caches its answer only when the number is still the same
+	// (stored): a read in flight while a write starts or ends took a state
+	// that the cache must not keep. rowWriteOrder bounds it
+	// (reportRowWritesMax), and rowWriteFloor is the highest number the bound
+	// dropped, which a key with no entry reads as.
+	rowWrites     map[string]uint64
+	rowWriteOrder []string
+	rowWriteSeq   uint64
+	rowWriteFloor uint64
 
 	// durable is the bucket side (gatewayReports); nil keeps reports in
 	// memory alone. log logs its failures; nil is slog.Default.
@@ -168,9 +216,42 @@ type reportHit struct {
 
 type pushedReport struct {
 	root, message, text string
-	seq                 uint64
-	postedAt            time.Time
+	// incidentSource is the incident source of the run that posted the
+	// report (lib.PushedReport.IncidentSource); "" for each report that is
+	// not the post of an alert route's run or a plant that the plant route
+	// marked as one.
+	incidentSource string
+	seq            uint64
+	postedAt       time.Time
 }
+
+// keptReport is a kept report as a read hands it to a turn: its text, and
+// the incident source of the run that posted it, read in the same step as
+// the text so that a report never goes out without the mark it was kept
+// with.
+type keptReport struct {
+	text           string
+	incidentSource string
+}
+
+// kept is r as a read hands it to a turn.
+func (r pushedReport) kept() keptReport {
+	return keptReport{text: r.text, incidentSource: r.incidentSource}
+}
+
+// reportStanding is where the report posted as a clicked message stands
+// among the reports of its conversation (clickedStanding).
+type reportStanding int
+
+const (
+	// standingUntied: the click is tied to no report. The zero value, so a
+	// read that decides nothing lets no click through.
+	standingUntied reportStanding = iota
+	// standingOlder: a newer report is in the conversation.
+	standingOlder
+	// standingNewest: the clicked message is the post of the newest report.
+	standingNewest
+)
 
 func (p *pushedReports) logger() *slog.Logger {
 	if p.log != nil {
@@ -206,10 +287,17 @@ func reportWriteAddress(conversation, root string) (lib.ReportAddress, bool) {
 
 // put keeps text as a report posted into conversation as message on root's
 // behalf, cut to the cap, forgets what the bounds no longer hold, and stores
-// the report in the bucket when there is one. The stored row names no
-// message.
+// the report in the bucket when there is one. The stored row names message
+// (lib.ReportRecord.MessageID). The report is kept with no incident source
+// (putAs).
 func (p *pushedReports) put(conversation, root, message, text string) {
-	if store, _ := p.keepMemory(conversation, root, message, text); store != nil {
+	p.putAs(conversation, root, message, text, "")
+}
+
+// putAs is put with the incident source of the run that posted the report
+// (lib.PushedReport.IncidentSource), kept in memory and on the stored row.
+func (p *pushedReports) putAs(conversation, root, message, text, incidentSource string) {
+	if store, _ := p.keepMemoryAs(conversation, root, message, text, incidentSource); store != nil {
 		store()
 	}
 }
@@ -220,8 +308,16 @@ func (p *pushedReports) put(conversation, root, message, text string) {
 // undoes the memory write if the post itself fails to go out. The notify route
 // can thus record the report before emitting a frame or answering the
 // requester, roll it back if emitting the frame fails, and write the bucket
-// after answering. The stored row names no message.
+// after answering. The stored row names message. The report is kept with no
+// incident source (keepMemoryAs).
 func (p *pushedReports) keepMemory(conversation, root, message, text string) (store, rollback func()) {
+	return p.keepMemoryAs(conversation, root, message, text, "")
+}
+
+// keepMemoryAs is keepMemory with the incident source of the run that posted
+// the report, kept in memory and on the stored row
+// (lib.ReportRecord.IncidentSource).
+func (p *pushedReports) keepMemoryAs(conversation, root, message, text, incidentSource string) (store, rollback func()) {
 	if len(text) > lib.PushedReportTextCap {
 		// truncateRunes appends its one-rune mark, so the budget leaves room
 		// for it as well as the note.
@@ -234,11 +330,23 @@ func (p *pushedReports) keepMemory(conversation, root, message, text string) (st
 		first := posts[0]
 		evicted = &first
 	}
-	seq := p.keepLocked(conversation, root, message, text, postedAt)
+	seq := p.keepLocked(conversation, root, message, text, incidentSource, postedAt)
+	// The note of the thread's newest kept report, under the key of the
+	// thread's row; a conversation with no thread address gets none.
+	thread, threaded := threadRowKey(conversation)
+	var noted time.Time
+	var hadNote bool
+	if threaded {
+		noted, hadNote = p.newestKept[thread]
+		p.noteNewestKeptLocked(thread, postedAt)
+	}
 	durable := p.durable != nil
 	p.mu.Unlock()
 	rollback = func() {
 		p.unkeepMemory(conversation, seq, evicted)
+		if threaded {
+			p.unnoteNewestKept(thread, postedAt, noted, hadNote)
+		}
 	}
 	if !durable {
 		return nil, rollback
@@ -248,7 +356,13 @@ func (p *pushedReports) keepMemory(conversation, root, message, text string) (st
 		return nil, rollback
 	}
 	store = func() {
+		// The write is numbered at its start and at its end, and the cached
+		// miss and hit are dropped at both: a read that was in flight across
+		// either moment took a state that it must not cache, and sees the
+		// number change (stored); a read that cached its answer between the
+		// two moments loses it at the second drop.
 		p.mu.Lock()
+		p.bumpRowWriteLocked(addr.Key())
 		p.dropMissLocked(addr.Key())
 		p.dropHitLocked(addr.Key())
 		p.mu.Unlock()
@@ -257,14 +371,107 @@ func (p *pushedReports) keepMemory(conversation, root, message, text string) (st
 		err := p.durable.PutReport(ctx, &lib.ReportRecord{
 			Text: text, Source: lib.ReportSourceRelay, PostedAt: postedAt,
 			Conversation: strings.TrimSpace(conversation), Root: root,
-			ChatID: addr.ChatID, ThreadID: addr.ThreadID,
+			ChatID: addr.ChatID, ThreadID: addr.ThreadID, MessageID: message,
+			IncidentSource: incidentSource,
 		})
 		if err != nil {
 			p.logger().Warn("pushed report not stored; it is kept in memory alone and a restart forgets it",
 				"conversation", conversation, "root", root, "key", addr.Key(), "err", err)
 		}
+		p.mu.Lock()
+		p.bumpRowWriteLocked(addr.Key())
+		p.dropMissLocked(addr.Key())
+		p.dropHitLocked(addr.Key())
+		p.mu.Unlock()
 	}
 	return store, rollback
+}
+
+// threadRowKey is the key of the stored row of conversation's thread
+// (lib.ReportThreadAddress), which every conversation key of that thread
+// shares; false for a conversation with no thread address (a whole
+// conversation, a Slack DM thread, a console conversation).
+func threadRowKey(conversation string) (string, bool) {
+	addr, ok := lib.ReportThreadAddress(conversation)
+	if !ok {
+		return "", false
+	}
+	return addr.Key(), true
+}
+
+// bumpRowWriteLocked numbers a start or an end of a write of the row at key
+// (rowWrites), and drops the numbers the bound no longer holds, the oldest
+// first, raising the floor to each dropped number. Under p.mu.
+func (p *pushedReports) bumpRowWriteLocked(key string) {
+	if p.rowWrites == nil {
+		p.rowWrites = map[string]uint64{}
+	}
+	if _, known := p.rowWrites[key]; known {
+		p.rowWriteOrder = moveToEnd(p.rowWriteOrder, key)
+	} else {
+		p.rowWriteOrder = append(p.rowWriteOrder, key)
+	}
+	p.rowWriteSeq++
+	p.rowWrites[key] = p.rowWriteSeq
+	for len(p.rowWriteOrder) > reportRowWritesMax {
+		oldest := p.rowWriteOrder[0]
+		if n := p.rowWrites[oldest]; n > p.rowWriteFloor {
+			p.rowWriteFloor = n
+		}
+		delete(p.rowWrites, oldest)
+		p.rowWriteOrder = p.rowWriteOrder[1:]
+	}
+}
+
+// rowWriteLocked is the number of the last start or end of a write of the
+// row at key, or the floor for a key with no number: a later write of that
+// key gets a number above both. Under p.mu.
+func (p *pushedReports) rowWriteLocked(key string) uint64 {
+	if n, ok := p.rowWrites[key]; ok {
+		return n
+	}
+	return p.rowWriteFloor
+}
+
+// noteNewestKeptLocked notes postedAt as the posting time of the newest
+// report this process kept for the thread whose row key is thread
+// (threadRowKey), unless a later one is noted. Under p.mu.
+func (p *pushedReports) noteNewestKeptLocked(thread string, postedAt time.Time) {
+	if p.newestKept == nil {
+		p.newestKept = map[string]time.Time{}
+	}
+	prev, known := p.newestKept[thread]
+	if known && prev.After(postedAt) {
+		postedAt = prev
+	}
+	p.newestKept[thread] = postedAt
+	if known {
+		p.newestKeptOrder = moveToEnd(p.newestKeptOrder, thread)
+	} else {
+		p.newestKeptOrder = append(p.newestKeptOrder, thread)
+	}
+	for len(p.newestKeptOrder) > pushedReportsNewestKeptMax {
+		delete(p.newestKept, p.newestKeptOrder[0])
+		p.newestKeptOrder = p.newestKeptOrder[1:]
+	}
+}
+
+// unnoteNewestKept takes back the note of a report posted at postedAt whose
+// post failed to go out (keepMemory's rollback), for the thread whose row key
+// is thread: the note that stood before the keep stands again (prev, or none
+// when had is false). A note that a later report has replaced since stays.
+func (p *pushedReports) unnoteNewestKept(thread string, postedAt, prev time.Time, had bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if noted, ok := p.newestKept[thread]; !ok || !noted.Equal(postedAt) {
+		return
+	}
+	if had {
+		p.newestKept[thread] = prev
+		return
+	}
+	delete(p.newestKept, thread)
+	p.newestKeptOrder = slices.DeleteFunc(p.newestKeptOrder, func(c string) bool { return c == thread })
 }
 
 // unkeepMemory removes the report numbered seq from conversation's in-memory
@@ -300,14 +507,15 @@ func (p *pushedReports) unkeepMemory(conversation string, seq uint64, evicted *p
 // keepLocked appends a report to conversation's and forgets what the bounds
 // no longer hold, returning the report's number. message is the id of the
 // message the report was posted as; "" for a row read back from the bucket,
-// which names none. Under p.mu.
-func (p *pushedReports) keepLocked(conversation, root, message, text string, postedAt time.Time) uint64 {
+// which is kept under none. incidentSource is the incident source of the run
+// that posted the report, "" for most. Under p.mu.
+func (p *pushedReports) keepLocked(conversation, root, message, text, incidentSource string, postedAt time.Time) uint64 {
 	if p.byConversation == nil {
 		p.byConversation = map[string][]pushedReport{}
 	}
 	posts, known := p.byConversation[conversation]
 	p.seq++
-	posts = append(posts, pushedReport{root: root, message: message, text: text, seq: p.seq, postedAt: postedAt})
+	posts = append(posts, pushedReport{root: root, message: message, text: text, incidentSource: incidentSource, seq: p.seq, postedAt: postedAt})
 	p.bytes += len(text)
 	if len(posts) > pushedReportsPerConversation {
 		p.bytes -= len(posts[0].text)
@@ -334,58 +542,200 @@ func (p *pushedReports) forgetOldest() {
 // latest is the newest report kept for conversation, whatever task it was
 // on (what the next human turn that opens in a chat thread is under), and
 // that report's number, for forgetThrough once that turn is on the bus.
-func (p *pushedReports) latest(conversation string) (string, uint64, bool) {
+func (p *pushedReports) latest(conversation string) (keptReport, uint64, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	posts := p.byConversation[conversation]
 	if len(posts) == 0 {
-		return "", 0, false
+		return keptReport{}, 0, false
 	}
 	newest := posts[len(posts)-1]
-	return newest.text, newest.seq, true
+	return newest.kept(), newest.seq, true
 }
 
 // latestOrStored is latest, and when memory has nothing for conversation,
 // the thread's stored row (lib.ReportAddresses with no task), unless this
 // process already forgot a report posted as late (consumed). A row read
 // back is kept in memory as the conversation's report, numbered like any
-// other, so forgetThrough forgets it once the turn is on the bus.
-func (p *pushedReports) latestOrStored(conversation string) (string, uint64, bool) {
-	if text, seq, ok := p.latest(conversation); ok || p.durable == nil {
-		return text, seq, ok
+// other, so forgetThrough forgets it once the turn is on the bus. It is kept
+// with the incident source that its row names.
+func (p *pushedReports) latestOrStored(conversation string) (keptReport, uint64, bool) {
+	if report, seq, ok := p.latest(conversation); ok || p.durable == nil {
+		return report, seq, ok
 	}
 	rec, ok := p.stored(conversation, "", func(*lib.ReportRecord) bool { return true }, true)
 	if !ok {
-		return "", 0, false
+		return keptReport{}, 0, false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if posts := p.byConversation[conversation]; len(posts) > 0 {
 		// A report kept while the row was read is newer: memory's stands.
 		newest := posts[len(posts)-1]
-		return newest.text, newest.seq, true
+		return newest.kept(), newest.seq, true
 	}
-	return rec.Text, p.keepLocked(conversation, rec.Root, "", rec.Text, rec.PostedAt), true
+	seq := p.keepLocked(conversation, rec.Root, "", rec.Text, rec.IncidentSource, rec.PostedAt)
+	return keptReport{text: rec.Text, incidentSource: rec.IncidentSource}, seq, true
 }
 
 // byMessage is the report kept for conversation that was posted as message
 // (the newest, when an edit put a later report on the same message), and
 // that report's number, for forgetThrough: what a click on a button of that
-// message is under. An empty message names none. Memory alone is read: a
-// stored row names no message, and a row read back is kept under none.
-func (p *pushedReports) byMessage(conversation, message string) (string, uint64, bool) {
+// message is under. An empty message names none. Memory alone is read: the
+// bucket is not read for the report of a click, and a row read back is kept
+// under no message.
+func (p *pushedReports) byMessage(conversation, message string) (keptReport, uint64, bool) {
 	if message == "" {
-		return "", 0, false
+		return keptReport{}, 0, false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	posts := p.byConversation[conversation]
 	for i := len(posts) - 1; i >= 0; i-- {
 		if posts[i].message == message {
-			return posts[i].text, posts[i].seq, true
+			return posts[i].kept(), posts[i].seq, true
 		}
 	}
-	return "", 0, false
+	return keptReport{}, 0, false
+}
+
+// clickedStanding is where the report posted as message stands among the
+// reports of conversation: what decides a click on a choice marked
+// chatmsg.Choice.NewestOnly (Gateway.heldClickRefusal). It reads no report
+// text and keeps no report in memory; a row that it reads from the bucket is
+// cached as each row that stored reads (hits, misses).
+//
+// The check goes by the thread, as the stored row does, not by the
+// conversation key alone. A thread can have two conversation keys with one
+// stored address (lib.ReportThreadAddress: a Google Chat thread of a home
+// that is a DM space is kept under the space form and clicked under the DM
+// form), so the reports of memory that count are those of every
+// conversation key with the address of conversation's thread, and the note
+// of the newest kept report is the thread's (threadRowKey). A conversation
+// with no thread address has its own reports alone and no note. The report
+// that the turn of a click carries is not read here: byMessage reads it
+// under the click's own key, as before this check.
+//
+// Memory is read first. A report kept as message is the click's: it is the
+// newest when no report was kept for the thread after it, and older
+// otherwise. The thread's row that a typed turn read back under another key
+// of the thread is no report kept after it (latestOrStored keeps the row
+// under no message, with its own posting time, until that turn is on the
+// bus). A report kept after it under another key of the thread, which a
+// forget of that key alone has dropped, still counts through the note of the
+// newest kept report. Memory's word stands without a read of the bucket, as in
+// latestOrStored, so a card whose row write failed is not called older on
+// the word of an earlier row that names another message.
+//
+// With no report kept as message (a restart, the forget after a turn, the
+// bounds), the thread's stored row decides, read whatever this process
+// forgot for the thread: a row is a thread's newest report, so a row that
+// names message makes the click the newest's, and a row that names another
+// message makes it older. One case overrules a row that names message: this
+// process kept a report for the thread that was posted after the row (one
+// whose row write failed). Memory may still hold that report, and when it
+// has forgotten it, the note of the newest kept report (newestKept) still
+// has its time; either makes the click older. The card of that later report
+// is then called older too, since the row names another message: a failed
+// row write refuses a click, it starts none. No row within reportRetention,
+// a row that names no message (written before the field existed, or kept
+// with none), a read that failed and an empty message tie the click to no
+// report.
+//
+// A restart loses the note with the rest of memory. After a restart, a
+// later report whose row write failed is known to no store that this check
+// reads, and the row alone decides.
+func (p *pushedReports) clickedStanding(conversation, message string) reportStanding {
+	if message == "" {
+		return standingUntied
+	}
+	addr, threaded := lib.ReportThreadAddress(conversation)
+	p.mu.Lock()
+	// kept is the reports that count for the thread, by conversation key:
+	// those of the click's own key, then those of each other key with the
+	// thread's address. The scan reads each key in memory, which
+	// pushedReportsConversationsMax bounds; an index by address would have to
+	// follow each keep and each forget.
+	kept := [][]pushedReport{p.byConversation[conversation]}
+	if threaded {
+		for key, posts := range p.byConversation {
+			if key == conversation {
+				continue
+			}
+			if other, ok := lib.ReportThreadAddress(key); ok && other == addr {
+				kept = append(kept, posts)
+			}
+		}
+	}
+	// clicked is the newest report kept as message, under the index in kept
+	// of its key (-1 with none), and newestKept the posting time of the
+	// newest report kept at all.
+	var clicked pushedReport
+	under := -1
+	var newestKept time.Time
+	for i, posts := range kept {
+		for _, post := range posts {
+			if post.postedAt.After(newestKept) {
+				newestKept = post.postedAt
+			}
+			if post.message == message && post.seq > clicked.seq {
+				clicked, under = post, i
+			}
+		}
+	}
+	if under >= 0 {
+		later := false
+		for i, posts := range kept {
+			for _, post := range posts {
+				if post.seq <= clicked.seq {
+					continue
+				}
+				// A report with no message under another key, posted no
+				// later than the clicked report, is the thread's row read
+				// back: a typed turn under that key keeps it with a new
+				// number until the turn is on the bus (latestOrStored). It
+				// is a copy of the clicked report or of an earlier one, and
+				// no later report.
+				if i != under && post.message == "" && !post.postedAt.After(clicked.postedAt) {
+					continue
+				}
+				later = true
+			}
+		}
+		// A forget drops the reports of one key alone, so memory can hold
+		// the clicked report and no longer a later report of another key of
+		// the thread. The note of the thread's newest kept report still has
+		// the time of that report: a note later than each report in memory
+		// is a later report.
+		if !later && threaded && p.newestKept[addr.Key()].After(newestKept) {
+			later = true
+		}
+		p.mu.Unlock()
+		if later {
+			return standingOlder
+		}
+		return standingNewest
+	}
+	// The newest report this process kept for the thread: the note, or
+	// memory's newest where the note is gone (its bound) or older (a row read
+	// back is kept, and not noted).
+	if threaded {
+		if noted := p.newestKept[addr.Key()]; noted.After(newestKept) {
+			newestKept = noted
+		}
+	}
+	p.mu.Unlock()
+	if p.durable == nil {
+		return standingUntied
+	}
+	rec, ok := p.stored(conversation, "", func(*lib.ReportRecord) bool { return true }, false)
+	if !ok || rec.MessageID == "" {
+		return standingUntied
+	}
+	if rec.MessageID != message || newestKept.After(rec.PostedAt) {
+		return standingOlder
+	}
+	return standingNewest
 }
 
 // current is the newest report kept for a session-routed thread posted
@@ -394,7 +744,7 @@ func (p *pushedReports) byMessage(conversation, message string) (string, uint64,
 // platform route before may have a consumed note). Nothing is forgotten and
 // nothing read back is kept in memory, so every turn reads it again; the
 // bucket read is cached (hits).
-func (p *pushedReports) current(conversation string) (string, bool) {
+func (p *pushedReports) current(conversation string) (keptReport, bool) {
 	horizon := p.clock().Add(-reportRetention)
 	p.mu.Lock()
 	posts := p.byConversation[conversation]
@@ -405,26 +755,28 @@ func (p *pushedReports) current(conversation string) (string, bool) {
 		// which a session-routed thread doesn't have today; memory stands,
 		// as it does in latestOrStored.
 		if !newest.postedAt.After(horizon) {
-			return "", false
+			return keptReport{}, false
 		}
-		return newest.text, true
+		return newest.kept(), true
 	}
 	p.mu.Unlock()
 	if p.durable == nil {
-		return "", false
+		return keptReport{}, false
 	}
 	rec, ok := p.stored(conversation, "", func(rec *lib.ReportRecord) bool { return rec.PostedAt.After(horizon) }, false)
 	if !ok {
-		return "", false
+		return keptReport{}, false
 	}
-	return rec.Text, true
+	return keptReport{text: rec.Text, incidentSource: rec.IncidentSource}, true
 }
 
 // stored is the first row at lib.ReportAddresses(conversation, "", root)
 // that want accepts and, when honorConsumed is set, that was posted after
 // the newest report this process forgot for conversation. A row read within
 // reportHitTTL, or a miss within reportMissTTL, is answered from the cache.
-// A failed read is logged and read as none, and not cached. A row posted
+// A failed read is logged and read as none, and not cached. A read that was
+// in flight while this process started or ended a write of the row is
+// answered and not cached (rowWrites). A row posted
 // more than reportRetention ago is read as none, though no prune has
 // deleted it yet. A row read from the bucket, not the cache, and kept is
 // logged at Info with its key, posting time and size, never its text.
@@ -447,27 +799,37 @@ func (p *pushedReports) stored(conversation, root string, want func(*lib.ReportR
 			if p.missCached(key) {
 				continue
 			}
+			// The number of the row's last write, taken before the read: the
+			// answer is cached only when no write of this row started or
+			// ended while the read was in flight (noteMiss, noteHit). The
+			// answer of this read goes to its caller either way.
+			written := p.rowWrite(key)
 			var err error
 			rec, err = p.durable.GetReport(ctx, addr)
 			if err != nil {
+				// The text is for each caller. For the check of a marked click
+				// (clickedStanding) no turn runs: a click that this read was
+				// to decide is refused.
 				p.logger().Warn("stored pushed report not read; the turn runs on what memory holds",
 					"conversation", conversation, "root", root, "key", key, "err", err)
 				return nil, false
 			}
 			if rec == nil {
-				p.noteMiss(key)
+				p.noteMiss(key, written)
 				continue
 			}
-			p.noteHit(key, rec)
+			p.noteHit(key, rec, written)
 			fromBucket = true
 		}
 		if !rec.PostedAt.After(p.clock().Add(-reportRetention)) || !want(rec) || (consumed && !rec.PostedAt.After(through)) {
 			continue
 		}
 		if fromBucket {
-			// The one sign on the gateway that a turn's report came from the
-			// bucket rather than memory, logged once the read keeps the row;
-			// never the text.
+			// The sign on the gateway that a row came from the bucket rather
+			// than memory, logged once the read keeps the row; never the
+			// text. For a turn's read it says that the turn's report came from
+			// the bucket. The check of a marked click (clickedStanding) logs
+			// it too, and no turn carries that row.
 			p.logger().Info("pushed report read from the bucket",
 				"conversation", conversation, "root", root, "key", key,
 				"postedAt", rec.PostedAt, "bytes", len(rec.Text))
@@ -494,11 +856,23 @@ func (p *pushedReports) missCached(key string) bool {
 	return false
 }
 
-// noteMiss caches a read of key that found no row.
-func (p *pushedReports) noteMiss(key string) {
+// rowWrite is rowWriteLocked for a caller that does not hold p.mu.
+func (p *pushedReports) rowWrite(key string) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.rowWriteLocked(key)
+}
+
+// noteMiss caches a read of key that found no row, unless a write of the
+// row started or ended since the read took written as the row's number
+// (rowWrite): such a read may have missed a row that is there now.
+func (p *pushedReports) noteMiss(key string, written uint64) {
 	now := p.clock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.rowWriteLocked(key) != written {
+		return
+	}
 	if p.misses == nil {
 		p.misses = map[string]time.Time{}
 	}
@@ -541,11 +915,16 @@ func (p *pushedReports) hitCached(key string) (*lib.ReportRecord, bool) {
 	return nil, false
 }
 
-// noteHit caches the row a read of key found.
-func (p *pushedReports) noteHit(key string, rec *lib.ReportRecord) {
+// noteHit caches the row a read of key found, unless a write of the row
+// started or ended since the read took written as the row's number
+// (rowWrite): such a read may have found the row of before the write.
+func (p *pushedReports) noteHit(key string, rec *lib.ReportRecord, written uint64) {
 	now := p.clock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.rowWriteLocked(key) != written {
+		return
+	}
 	if p.hits == nil {
 		p.hits = map[string]reportHit{}
 	}
@@ -656,17 +1035,26 @@ func (p *pushedReports) forgetLocked(conversation string) {
 	p.order = slices.DeleteFunc(p.order, func(c string) bool { return c == conversation })
 }
 
-// byRoot is the newest report kept for conversation on root's behalf.
+// byRoot is the text of the newest report kept for conversation on root's
+// behalf (keptByRoot).
 func (p *pushedReports) byRoot(conversation, root string) (string, bool) {
+	report, ok := p.keptByRoot(conversation, root)
+	return report.text, ok
+}
+
+// keptByRoot is the newest report kept for conversation on root's behalf,
+// with the incident source it was kept with, read in the same step as its
+// text.
+func (p *pushedReports) keptByRoot(conversation, root string) (keptReport, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	posts := p.byConversation[conversation]
 	for i := len(posts) - 1; i >= 0; i-- {
 		if posts[i].root == root {
-			return posts[i].text, true
+			return posts[i].kept(), true
 		}
 	}
-	return "", false
+	return keptReport{}, false
 }
 
 // byRootOrStored is byRoot, and when memory has nothing on root, the first
@@ -706,8 +1094,10 @@ func (p *pushedReports) byRootOrStored(conversation, root string) (string, bool)
 // was made on) is under the report kept as that message and no other, so
 // that the letter of its reply ("apply Option B") is read against the
 // report of the clicked message. Memory alone is read for it (byMessage):
-// a stored row names no message, so the bucket is not read for a click, on
-// either route. The number returned is the clicked report's, so the forget
+// the bucket is not read for the report of a click, on either route (a
+// click on a choice marked chatmsg.Choice.NewestOnly is first held to the
+// thread's newest report, which can read the thread's row: routeTurn,
+// clickedStanding). The number returned is the clicked report's, so the forget
 // once the click is on the bus drops that report and the older ones, and a
 // newer one stays; on the session-pod route the number is 0, as for every
 // turn there. With no report kept as that message (an alert's triage, which
@@ -720,6 +1110,15 @@ func (p *pushedReports) byRootOrStored(conversation, root string) (string, bool)
 // on a session pod with no report kept as its message
 // (unreportedOptionClick): that turn would carry the option reply alone.
 //
+// A report of a chat thread goes out with the incident source that it was
+// kept with (lib.PushedReport.IncidentSource: the alert runs' own for the
+// post of an alert route's run), read in the same step as its text, from
+// memory or from the stored row. A console report has none: the post of a
+// run is kept under a thread's key with no root. A plant has none, unless
+// the plant route marked it as the post of an alert route's run
+// (plantReportRequest.AlertRun): it then goes out with the alert runs'
+// source.
+//
 // A thread on the session-pod route (rec.SessionRouted) is under its newest
 // report within reportRetention on every typed turn (current), and the
 // number is 0, so the turn forgets nothing: the pod frames a report once
@@ -730,18 +1129,18 @@ func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string, click bool, 
 			return lib.PushedReport{}, 0, false
 		}
 		if click {
-			text, seq, ok := g.reports.byMessage(rec.Key, clicked)
+			report, seq, ok := g.reports.byMessage(rec.Key, clicked)
 			if rec.SessionRouted {
 				seq = 0
 			}
-			return lib.PushedReport{Text: text}, seq, ok
+			return lib.PushedReport{Text: report.text, IncidentSource: report.incidentSource}, seq, ok
 		}
 		if rec.SessionRouted {
-			text, ok := g.reports.current(rec.Key)
-			return lib.PushedReport{Text: text}, 0, ok
+			report, ok := g.reports.current(rec.Key)
+			return lib.PushedReport{Text: report.text, IncidentSource: report.incidentSource}, 0, ok
 		}
-		text, seq, ok := g.reports.latestOrStored(rec.Key)
-		return lib.PushedReport{Text: text}, seq, ok
+		report, seq, ok := g.reports.latestOrStored(rec.Key)
+		return lib.PushedReport{Text: report.text, IncidentSource: report.incidentSource}, seq, ok
 	}
 	root, _ := rec.observedAs(replyTo)
 	// A planted root is read from the plant route's own cache alone, so a
@@ -750,8 +1149,8 @@ func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string, click bool, 
 	// eval's test plant and must not outlive the run, so it is never written
 	// to, or read from, the durable store.
 	if strings.HasPrefix(root, plantRootPrefix) {
-		text, ok := g.planted.byRoot(rec.Key, root)
-		return lib.PushedReport{TaskID: root, Text: text}, 0, ok
+		report, ok := g.planted.keptByRoot(rec.Key, root)
+		return lib.PushedReport{TaskID: root, Text: report.text, IncidentSource: report.incidentSource}, 0, ok
 	}
 	text, ok := g.reports.byRootOrStored(rec.Key, root)
 	return lib.PushedReport{TaskID: root, Text: text}, 0, ok

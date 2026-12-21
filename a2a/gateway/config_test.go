@@ -1238,6 +1238,55 @@ func TestDelegationRoundsMaxFromEnvAndTheClamp(t *testing.T) {
 	}
 }
 
+// The writers' bounds stay 16 while the readers' ceilings sit above them, so
+// a release that raises a writer's bound finds the readers of the release
+// before already taking the wider shape. An over-rounds refusal carries
+// roundsMax + 1, so the round reader must stay strictly above the writer.
+func TestTheWritersBoundsSitUnderTheReadersCeilings(t *testing.T) {
+	if lib.DelegateBatchMax != 16 || lib.DelegateRoundsCeiling != 16 {
+		t.Fatalf("the writers' bounds are %d and %d, want 16 and 16", lib.DelegateBatchMax, lib.DelegateRoundsCeiling)
+	}
+	if lib.DelegateBatchReadMax <= lib.DelegateBatchMax || lib.DelegateRoundsReadCeiling <= lib.DelegateRoundsCeiling {
+		t.Fatalf("the readers' ceilings %d and %d are not past the writers' 16", lib.DelegateBatchReadMax, lib.DelegateRoundsReadCeiling)
+	}
+}
+
+// A Config built directly, bypassing FromEnv, with a width past the writers'
+// ceiling is clamped to it by New, with a warning, so no delegateTargets part
+// offers a batch the readers of the release before may refuse.
+func TestNewClampsADirectlyBuiltWidthToTheWritersCeiling(t *testing.T) {
+	s := startServer(t)
+	url := s.ClientURL()
+	provision(t, url)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	client, err := lib.Connect(ctx, url, lib.WithName("gateway-test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	for _, tc := range []struct{ set, want int }{
+		{lib.DelegateBatchMax, lib.DelegateBatchMax},
+		{lib.DelegateBatchMax + 1, lib.DelegateBatchMax},
+		{lib.DelegateBatchReadMax, lib.DelegateBatchMax},
+	} {
+		logs := &bytes.Buffer{}
+		cfg := &Config{
+			NATSURL: url, DefaultAddressee: "platform", IdleTTL: 30 * time.Minute,
+			AttributionSalt: []byte("test-salt"), ConsoleDoor: true, DelegationWidthMax: tc.set,
+		}
+		if _, err := New(Options{Client: client, Adapter: newFakeAdapter(), Config: cfg, Logger: slog.New(slog.NewTextHandler(logs, nil))}); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.DelegationWidthMax != tc.want {
+			t.Errorf("width %d kept as %d, want %d", tc.set, cfg.DelegationWidthMax, tc.want)
+		}
+		if warned := strings.Contains(logs.String(), "level=WARN") && strings.Contains(logs.String(), "past the writers' ceiling"); warned != (tc.set != tc.want) {
+			t.Errorf("width %d: warned %t, logs %q", tc.set, warned, logs.String())
+		}
+	}
+}
+
 // The CA file and its ConfigMap come as a pair: the gateway would connect on
 // the file alone while every session pod it spawned got no CA.
 func TestFromEnvRefusesHalfTheBusTrust(t *testing.T) {

@@ -74,7 +74,8 @@ const (
 	// warmClaimableAge is the age past which a warm pod is no longer
 	// claimed and is replaced.
 	warmClaimableAge = warmRecycleAge - warmClaimMargin
-	// warmPoolInterval paces the pool's pass; warmPassTimeout bounds one.
+	// warmPoolInterval paces the pool's pass when no claim runs one sooner
+	// (kickWarmPool); warmPassTimeout bounds one.
 	warmPoolInterval = 30 * time.Second
 	warmPassTimeout  = time.Minute
 	// warmMinCap is the smallest session cap the pool runs under: it never
@@ -132,6 +133,10 @@ func (g *Gateway) claimOrMint(ctx context.Context, rec *SessionRecord) {
 		// before ensureSessionPod returns would count the conversation twice.
 		g.releaseCapHold(rec.Key)
 		g.log.Info("claimed a warm session pod", "conversation", rec.Key, "pod", pod)
+		// The pool is one short now: a pass starts its replacement, within
+		// the cap's room, rather than leaving the next conversation to
+		// spawn cold until the timer's pass.
+		g.kickWarmPool()
 		return
 	}
 	rec.BusSession = mintSessionName(rec.Profile)
@@ -406,8 +411,30 @@ func (g *Gateway) sweepWarmPoolOff(ctx context.Context) {
 	}
 }
 
-// warmPoolLoop is the leader's pool keeper.
+func (g *Gateway) initWarmKick() {
+	g.warmKickOnce.Do(func() { g.warmKick = make(chan struct{}, 1) })
+}
+
+// kickWarmPool queues a pass of the pool, for a claim that took a warm pod.
+// It never blocks, and kicks that arrive before the loop takes the queued
+// one are that one pass. A kick during a pass queues the next, so a claim
+// the running pass read too early to see still gets its replacement. With
+// no loop running, the kick stays queued, and a loop started later (this
+// gateway's next term as leader) runs it as one extra pass after its start
+// pass, which sizes the pool as any pass does.
+func (g *Gateway) kickWarmPool() {
+	g.initWarmKick()
+	select {
+	case g.warmKick <- struct{}{}:
+	default:
+	}
+}
+
+// warmPoolLoop is the leader's pool keeper: a pass at start, after each
+// claim (kickWarmPool), and every warmPoolInterval as the backstop. Passes
+// run one at a time.
 func (g *Gateway) warmPoolLoop(ctx context.Context) {
+	g.initWarmKick()
 	g.warmPoolOnce(ctx)
 	ticker := time.NewTicker(warmPoolInterval)
 	defer ticker.Stop()
@@ -416,8 +443,9 @@ func (g *Gateway) warmPoolLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			g.warmPoolOnce(ctx)
+		case <-g.warmKick:
 		}
+		g.warmPoolOnce(ctx)
 	}
 }
 

@@ -241,7 +241,7 @@ another `busReplicas` change while one runs.
   stream in order, checked against the operator's policy for it before and after (an attempt that fails partway is
   retried only after the server's cleanup of it has had time to run, and every restored stream
   is checked to be still there at the end), raises it to three replicas, and waits (up to 5 minutes of post-raise wait across all streams) until every replica is
-  current at or above the snapshot's last sequence and every restored durable consumer answers from its leader — immediately deleting, restoring again at one replica, and raising again any stream whose replicas settle below that sequence, within the stream's 30 total restore attempts — before restoring the next stream. Each stream comes back
+  current at or above the snapshot's last sequence and every restored durable consumer answers from its leader — immediately deleting, restoring again at one replica, and raising again any stream whose elected leader reports a last sequence below that sequence (without waiting for followers to catch up), within the stream's 30 total restore attempts — before restoring the next stream. Each stream comes back
   at the rendered `max_bytes` and `max_age`, and its `max_consumers` is widened to the render's
   but never narrowed: JetStream fixes it when a stream is created, so the restore is the one
   moment it can grow, and a wider stream's consumers must still fit (amended 11/18). The way
@@ -547,7 +547,7 @@ Job, which reaches the CR as `Degraded`/`A2AProvisionFailed`.
 
 W is TBD - see Open questions. It is not just a cost knob; see the audit section.
 
-Eleven KV buckets ride the same JetStream deployment:
+Fourteen KV buckets ride the same JetStream deployment:
 
 - `runtime-state` - which agents are alive, what is in flight. Runtime state does not
   belong in git, and this is where it goes instead.
@@ -699,6 +699,25 @@ Eleven KV buckets ride the same JetStream deployment:
   writer by grant, with STREAM.INFO, DIRECT.GET, and CONSUMER.CREATE and CONSUMER.DELETE on
   `KV_EVENT_REPORTS`, for the console's `#alerts` read. A 14-day max age (`--ttl=336h`), a 256KiB value cap and a 64MiB bucket cap.
   Provision and seed hold CREATE and INFO on it for the info-then-add guard.
+- `SCHEDULED_RUN_STEPS` and `EVENT_RUN_STEPS` - one record per finished run of a schedule and
+  of an event trigger: the run's steps (progress and tool titles, never thinking) and its
+  result, under the same `<jobKey>.<taskID>` key as its record in `SCHEDULED_REPORTS` or
+  `EVENT_REPORTS`, so a run can be shown after `TASKS` has aged its events out. Separate from
+  the report buckets so the steps never take the reports' byte budget, and an older gateway
+  that rewrites a report it read back never drops them. The gateway is their only reader and
+  writer by grant, with STREAM.INFO and DIRECT.GET on `KV_SCHEDULED_RUN_STEPS` and
+  `KV_EVENT_RUN_STEPS` and no consumer verb: a record is read by its key. Each max age
+  matches its report bucket's, 90 days (`--ttl=2160h`) and 14 days (`--ttl=336h`), and a
+  change to one needs the same change to the other; a 256KiB value cap, and a 1GiB and a
+  256MiB bucket cap. Provision and seed hold CREATE and INFO on them for the info-then-add
+  guard. Provisioned ahead of their writer (#10231): nothing writes them yet.
+- `user-memory` - per-user and shared conversational memory notes for the gateway's file-mode
+  memory store (`a2a/usermemory`), keyed `u.<sanitized_user_id>` for private personal notes and
+  `shared` for shared organizational notes. The gateway is its only reader and writer by grant,
+  with STREAM.INFO and DIRECT.GET on `KV_user-memory` and no consumer verb: every read addresses
+  a known key directly, and session pods and profile workers hold no grant on it. No max age
+  (notes persist until forgotten), a 64KiB value cap and a 64MiB bucket cap. Provision and seed
+  hold CREATE and INFO on it for the info-then-add guard.
 
 ## Accounts and connection-time authorization
 

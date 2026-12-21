@@ -32,15 +32,21 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// The dispatcher's identity-map entry names every profile durable it reads,
-// so it grows with the profile count, and one entry can't be split across
-// shards: past a shard's budget its ConfigMap is one the API server refuses.
-// Until the callout derives those grants per connection
-// (gke-labs/kube-agents#5381), the operator binds profiles oldest first only
-// while the entry fits (refuseOverDispatcherCeiling), refuses the newer ones,
-// and reports where the entry stands. Past the budget anyway, which only the
-// draining profiles' grants can do, it runs no dispatcher rather than write a
-// map it can't apply.
+// Two budgets bound the profiles the dispatcher serves: its identity-map
+// entry's and its dispatch config's. With bucketed grants (#5381, on unless
+// A2A_DISPATCHER_BUCKETED_GRANTS is "false"), the entry narrows on
+// "dispatcher" and is a fixed size whatever the profile count (apart from
+// the draining and held profiles' names, a few bytes each), so only the
+// dispatch config, which grows by about 207 B a profile (#5479), cuts. With
+// bucketed grants off, the entry names every profile durable it reads, so it
+// grows with the profile count, and one entry can't be split across shards:
+// past a shard's budget its ConfigMap is one the API server refuses. Either
+// way the operator binds profiles oldest first only while both fit
+// (refuseOverDispatcherCeiling), refuses the newer ones, and reports where
+// they stand. Past either budget anyway, which only the draining profiles
+// can do (their config entries, and with bucketed grants off their grants
+// too), it runs no dispatcher rather than write a map or a config it can't
+// apply.
 const (
 	dispatcherCeilingCondition = "DispatcherCeiling"
 
@@ -49,7 +55,9 @@ const (
 	dispatcherCeilingReasonRefused = "ProfilesRefused"
 	dispatcherCeilingReasonOver    = "OverBudget"
 
-	// dispatcherCeilingIssue is the change that lifts the identity ceiling.
+	// dispatcherCeilingIssue is the change that lifted the identity ceiling
+	// (bucketed grants). With them off, the identity limit's messages and
+	// refusals name it.
 	dispatcherCeilingIssue = "gke-labs/kube-agents#5381"
 	// dispatchConfigCeilingIssue is the change that lifts the dispatch
 	// config's.
@@ -67,10 +75,14 @@ const dispatcherCeilingWarnPercent = 80
 // a2aDispatcherWarnBytes is that share of the identity's ceiling.
 const a2aDispatcherWarnBytes = a2aDispatcherCeilingBytes * dispatcherCeilingWarnPercent / 100
 
-// a2aDispatcherDrainingReserve is what the profile cut leaves for the
-// grants of profiles that have left and still drain: two subjects and a stop
-// subscription each, about 250 bytes, so room for some 130 at once. Past it
-// the entry can still overflow, which the map's own check catches.
+// a2aDispatcherDrainingReserve is what the profile cut leaves, in each of the
+// two budgets, for profiles that have left and still drain. In the identity
+// entry, with bucketed grants off, each takes two subjects and a stop
+// subscription, about 250 bytes, so room for some 130 at once; with them on,
+// only its name. The dispatch config holds back the same reserve for the
+// draining profiles' entries (a2aDispatchConfigProfileBudget). Past it either
+// can still overflow: the map's own check catches the entry, and
+// a2aDispatcherCeiling's measure of the config catches the config.
 const a2aDispatcherDrainingReserve = 32 * 1024
 
 // a2aDispatcherProfileBudget is what the live profiles' share may come to.
@@ -342,7 +354,8 @@ func dispatcherCeilingLimitPhrase(limit string) string {
 }
 
 // refuseOverDispatcherCeiling refuses, in out, every bound profile past the
-// point where the dispatcher's entry would outgrow its share of a shard.
+// point where the dispatcher's entry or its dispatch config would outgrow its
+// budget.
 // sorted is oldest first (name breaks ties), so the profiles already bound
 // keep dispatch and the newest are the ones refused, and the same profiles
 // always give the same cut. Once one doesn't fit, every newer one is refused
@@ -409,8 +422,9 @@ func dispatcherCeilingStanding(agent *agentv1alpha1.PlatformAgent, profiles []ag
 }
 
 // a2aDispatcherCeiling measures the dispatcher's entry as a shard carries it
-// and returns the condition that says where it stands, and whether it is
-// past the ceiling, in which case the dispatcher isn't run. Only meaningful
+// and its dispatch config, and returns the condition that says where they
+// stand, and whether either is past its budget, in which case the dispatcher
+// isn't run. Only meaningful
 // while the dispatcher is switched on.
 func a2aDispatcherCeiling(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile) (condition metav1.Condition, over bool, err error) {
 	// The entry the map carries: with bucketed grants, its fixed size, and

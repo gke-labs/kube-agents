@@ -140,6 +140,7 @@
                   "enum": [
                     "gchat",
                     "slack",
+                    "teams",
                     "discord",
                     "a2a-google",
                     "a2a-entra"
@@ -2466,6 +2467,9 @@
                   "type": "string"
                 }
               }
+            },
+            "trustCABundleForCloudAPIRelay": {
+              "type": "boolean"
             }
           }
         },
