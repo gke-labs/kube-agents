@@ -5,10 +5,6 @@ import (
 	"testing"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes/fake"
-
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
@@ -30,11 +26,7 @@ func listAClusterFor(t *testing.T, tr *triggerRig) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := fake.NewSimpleClientset(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "kubeagents-system", Name: scTestConfigMap},
-		Data:       map[string]string{resolvedScopeDataKey: string(raw)},
-	})
-	tr.g.SetResolvedScope(client, "kubeagents-system", scTestConfigMap)
+	armResolvedScope(t, tr.g, "kubeagents-system", scTestConfigMap, string(raw))
 }
 
 // TestARunWhoseClusterListingWasUnavailableIsFailedForThat (#9652): a
@@ -42,9 +34,10 @@ func listAClusterFor(t *testing.T, tr *triggerRig) {
 // scope page (the clusters its delegate tool was given at submit) listed no
 // cluster and said it couldn't list them all, is failed with
 // scope-listing-unavailable. The shapes: a resolved document that doesn't
-// read, one whose clusters map the publisher dropped for size (its page
-// Unknown and Truncated), one with no map, an empty map, a map that leaves a
-// project in scope unlisted, and a scope that declares no boundary. A scope
+// read, one whose listing the publisher didn't write because it would not fit
+// one object or whose write was refused (its page Unknown and Truncated),
+// one with no listing, an empty one, a listing that leaves a project in scope
+// unlisted, and a scope that declares no boundary. A scope
 // known to hold no cluster is still no-cluster-in-scope, and a page that
 // counts any cluster and a profile that doesn't delegate (it is given no
 // page) keep no-stored-report. It is the run's own page that decides: a
@@ -63,7 +56,8 @@ func TestARunWhoseClusterListingWasUnavailableIsFailedForThat(t *testing.T) {
 		want     string
 	}{
 		"a resolved document that doesn't read": {rawDoc: unreadable, want: scheduledCauseScopeListingUnavailable},
-		"the map dropped for size":              {doc: scopeDoc{noMap: true, omittedMark: true}, want: scheduledCauseScopeListingUnavailable},
+		"the listing over one object's budget":  {doc: scopeDoc{noMap: true, overflowMark: true}, want: scheduledCauseScopeListingUnavailable},
+		"the listing write refused":             {doc: scopeDoc{noMap: true, unwrittenMark: true}, want: scheduledCauseScopeListingUnavailable},
 		"no map":                                {doc: scopeDoc{noMap: true}, want: scheduledCauseScopeListingUnavailable},
 		"an empty map":                          {doc: scopeDoc{emptyMap: true}, want: scheduledCauseScopeListingUnavailable},
 		"a project in scope unlisted":           {doc: scopeDoc{memberMissing: true}, want: scheduledCauseScopeListingUnavailable},
@@ -122,9 +116,5 @@ func TestARunWhoseClusterListingWasUnavailableIsFailedForThat(t *testing.T) {
 // through a new source so nothing cached from the old one is served.
 func publishScopeDoc(t *testing.T, tr *triggerRig, scope string, doc scopeDoc) {
 	t.Helper()
-	client := fake.NewSimpleClientset(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "kubeagents-system", Name: scTestConfigMap},
-		Data:       map[string]string{resolvedScopeDataKey: doc.render(t, scopeFrom(t, scope), time.Now())},
-	})
-	tr.g.SetResolvedScope(client, "kubeagents-system", scTestConfigMap)
+	armResolvedScope(t, tr.g, "kubeagents-system", scTestConfigMap, doc.render(t, scopeFrom(t, scope), time.Now()))
 }

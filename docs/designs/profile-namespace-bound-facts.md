@@ -265,11 +265,10 @@ checked in the code and what was not. Nothing here is a proposal.
   that a `Tier` resource defines. A person who is not listed runs at `read`; the code fixes
   that. A person cannot be listed two times, and the list holds 200 entries at most. The list
   reaches the gateway as an environment value, so a change of it rolls the gateway.
-- The backends that can carry a member are Google Chat, Slack, Discord, and the Google and
-  Entra sign-in classes of the A2A door.
-- A Teams user, the A2A console's shared principal, the inject door and the shared-token class
-  of the A2A door cannot be listed. Each runs at `read`. The A2A console cannot tell its users
-  apart.
+- The backends that can carry a member are Google Chat, Slack, Teams, Discord, and the Google
+  and Entra sign-in classes of the A2A door.
+- The A2A console's shared principal, the inject door and the shared-token class of the A2A
+  door cannot be listed. Each runs at `read`. The A2A console cannot tell its users apart.
 - The install has two consoles. The A2A console is on each install. It uses the gateway's
   console door, reads the bus, and has no login; its gate is `pods/portforward`. The web
   console of the chart is off by default. It calls the Hermes API of the platform agent, with

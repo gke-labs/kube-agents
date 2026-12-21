@@ -209,7 +209,10 @@ To take any other job off the pool, set its `runs-on` back to
 
 A job on the roster can run on the pool or, in a fork or after a change back, on a hosted runner,
 and both write the same Actions cache keys. That is accepted for the shards: the entries hold pip
-wheels and Go modules, which do not depend on the runner image. A pull request's entry is scoped
+wheels and Go modules, which do not depend on the runner image. The one entry that does, the
+shards' Python toolcache (#10568), is written only from the pool, and its key carries the image's
+OS release and the month, so a hosted run never writes it and a new image or Python patch release
+gets an entry of its own. A pull request's entry is scoped
 to that pull request. A push run on `main` writes its entries in the `main` scope from the pool, and
 every pull request restores them; those runs build merged code only.
 
