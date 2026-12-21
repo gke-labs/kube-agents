@@ -686,8 +686,15 @@ func validateA2AAuthMapIdentities(identities []a2aAuthMapIdentity, principals ..
 		default:
 			return fmt.Errorf("identity %d: user %q names narrowing %q, which the callout does not implement", i, id.User, id.Narrowing)
 		}
-		if id.Audience != "" && id.Narrowing != "" {
-			return fmt.Errorf("identity %d: user %q names audience %q and narrowing %q; an extra audience's entry narrows on nothing", i, id.User, id.Audience, id.Narrowing)
+		if id.Audience != "" {
+			// The callout refuses a padded audience (ParseIdentityMap), and
+			// then keeps serving the previous map while this one reads Ready.
+			if strings.TrimSpace(id.Audience) != id.Audience {
+				return fmt.Errorf("identity %d: user %q names audience %q, which is padded", i, id.User, id.Audience)
+			}
+			if id.Narrowing != "" {
+				return fmt.Errorf("identity %d: user %q names audience %q and narrowing %q; an extra audience's entry narrows on nothing", i, id.User, id.Audience, id.Narrowing)
+			}
 		}
 		if seenSA[[2]string{id.ServiceAccount, id.Audience}] {
 			return fmt.Errorf("identity %d: duplicate serviceAccount %q", i, id.ServiceAccount)
