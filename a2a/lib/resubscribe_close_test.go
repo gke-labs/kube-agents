@@ -11,11 +11,11 @@ import (
 )
 
 const (
-	resubscribeTestBackoff  = 5 * time.Second
+	resubscribeTestBackoff  = time.Hour
 	resubscribeWaitHold     = 50 * time.Millisecond
-	resubscribeReachLimit   = 5 * time.Second
-	resubscribeWakeLimit    = time.Second
-	resubscribeCleanupLimit = 10 * time.Second
+	resubscribeReachLimit   = 30 * time.Second
+	resubscribeWakeLimit    = 30 * time.Second
+	resubscribeCleanupLimit = 30 * time.Second
 
 	rebuildCloseClientName = "rebuild-close"
 	rebuildCloseStream     = "MISSING"
@@ -24,9 +24,10 @@ const (
 	rebuildCloseDurable    = "rebuild-close"
 )
 
-// assertResubscribeWakesOnClose runs fn with a fixed 5s resubscribe backoff,
-// waits until fn enters that backoff and stays parked, calls c.Close, and
-// asserts fn returns false within 1s without retrying again.
+// assertResubscribeWakesOnClose runs fn with a 1h resubscribe backoff, waits
+// until fn enters that backoff and stays parked, calls c.Close, and asserts
+// fn wakes and returns false well before the backoff expires without retrying
+// again.
 func assertResubscribeWakesOnClose(t *testing.T, name string, c *Client, fn func() bool) {
 	t.Helper()
 	waiting := make(chan struct{}, 1)
