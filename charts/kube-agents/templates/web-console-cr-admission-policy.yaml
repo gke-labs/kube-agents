@@ -76,10 +76,12 @@
 # defaulting webhook can add a spec field during the console's write, and this policy then refuses
 # that write. A later update by anyone else persists the default.
 #
-# Three tests in k8s-operator (web_console_cr_policy_envtest_test.go,
-# web_console_cr_forge_policy_envtest_test.go for checks 4 to 7, and
+# Four tests in k8s-operator (web_console_cr_policy_envtest_test.go,
+# web_console_cr_forge_policy_envtest_test.go for checks 4 to 7,
 # platformagent_schedules_unattended_writes_envtest_test.go for the console's writes of
-# spec.schedules.unattendedWrites) run this file in a real API server, and
+# spec.schedules.unattendedWrites, and unattended_repository_console_writes_envtest_test.go for
+# how a repository of an entry of that list resolves after the console's writes) run this file
+# in a real API server, and
 # tests/test_web_console_cr_policy_shipped.py holds the key lists to the console's constants.
 #
 # Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.

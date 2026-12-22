@@ -177,7 +177,7 @@ CREDENTIAL_PROXY_TOOLS = (
     Tool("kubectl", "-o /usr/local/bin/kubectl ", (KUBERNETES_TAR,)),
     Tool(
         "gh",
-        "dpkg -i /tmp/gh.deb ",
+        "-o /usr/share/licenses/gh/LICENSE ",
         (Download("https://raw.githubusercontent.com/cli/cli/v${GH_VERSION}/LICENSE", "/usr/share/licenses/gh/LICENSE", "GH_LICENSE_SHA256"),),
     ),
     Tool(

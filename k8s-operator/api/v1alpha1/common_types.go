@@ -245,6 +245,11 @@ func IsInferenceKeySecretName(name string) bool {
 	return operatorSecretNameHasFamily(name, operatorSecretNameInference)
 }
 
+// CredentialProxyCloudAPIRelayCABundleEnv names the combined CA bundle file
+// rendered to the credential broker and its exec tier only when
+// spec.proxy.trustCABundleForCloudAPIRelay is true.
+const CredentialProxyCloudAPIRelayCABundleEnv = "CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE" // #nosec G101 -- Environment variable name, not hardcoded credentials
+
 // SensitiveEnvVars defines environment variables that are sensitive and cannot be
 // overridden by user Deployment specs or injected into the credential proxy.
 //
@@ -335,6 +340,13 @@ var SensitiveEnvVars = map[string]struct{}{
 	GoogleCloudUniverseDomainEnv: {},
 	CloudSDKUniverseDomainEnv:    {},
 	KubeProxyUniverseDomainEnv:   {},
+	// CredentialProxyCloudAPIRelayCABundleEnv opts the credential broker's
+	// Google API relays into verifying upstream Google API certificates against
+	// the outbound proxy's CA bundle instead of the public roots only. Only
+	// spec.proxy.trustCABundleForCloudAPIRelay may set it; a spec.deployment.env
+	// entry would widen the relay's TLS trust and expose its Google access
+	// token to a re-signing proxy without an explicit spec.proxy opt-in.
+	CredentialProxyCloudAPIRelayCABundleEnv: {},
 }
 
 // IsSensitiveEnvVar reports whether name is reserved in SensitiveEnvVars or
@@ -1912,13 +1924,22 @@ type DeploymentSpec struct {
 	// Autopilot) with 2 CPU and 4Gi limits, and the sidecar's memory limit to
 	// 4Gi. "fleet" raises the broker to 4 CPU and 8Gi requests with 8 CPU and
 	// 8Gi limits and the 8Gi ephemeral-storage limit, the sidecar's memory
-	// limit to 8Gi and the shell's to 4Gi. "auto" promotes the tier from the
-	// cluster count the operator polls into status.usage (the larger of
-	// clustersRegistered and clustersMonitored: medium at 10 clusters, fleet
-	// at 25) and proactively from sustained utilization (>= 75% of the current
+	// limit to 8Gi and the shell's to 4Gi. On GKE Autopilot, "medium" and
+	// "fleet" also raise the sidecar's and the shell's requests, to 500m CPU
+	// and 2Gi on medium and 1 CPU and 4Gi on fleet. "auto" promotes the tier
+	// from the fleet's shape as the operator polls it into status.usage, the
+	// highest tier any of these readings earns: the cluster count (the larger
+	// of clustersRegistered and clustersMonitored: medium at 10, fleet at 25),
+	// fleetNodes (1000, 15000), fleetNodePools (100, 500), fleetControllers
+	// (500, 3000), fleetPods (5000, 30000), fleetMaxClusterPods (2500, 7500)
+	// and remediationsOpen (25, 100). A reading other than the cluster count
+	// keeps a tier the install already runs at until it falls below 80% of
+	// that tier's threshold, so a reading that hovers at a threshold does not
+	// move the tier each way. It also promotes
+	// proactively from sustained utilization (>= 75% of the current
 	// tier's capacity for 5m across PodMetrics CPU/memory or credential-proxy
 	// slot/budget/cgroup metrics). Under "auto" the tier can also step down one
-	// tier at a time (never below the cluster-count floor) when all scaled
+	// tier at a time (never below the fleet-shape floor) when all scaled
 	// dimensions stay <= 55% of the lower tier's capacity for 25m after a 30m
 	// transition cooldown. It continues from the tier
 	// status.effectiveSizingTier holds, which is small on a CR that never named
@@ -1940,7 +1961,7 @@ type DeploymentSpec struct {
 	// credential-proxy in-cluster with active-standby maxSurge 1 / maxUnavailable 0
 	// handoff (after one Recreate hop on upgrade from a pre-standby pod) and
 	// restarts the gateway (every tier change) and the shell pod (on fleet
-	// transitions only), while fixed-2Gi credential-proxy-exec pods keep their
+	// transitions only; on GKE Autopilot on every tier change), while fixed-2Gi credential-proxy-exec pods keep their
 	// 8-slot cap unchanged.
 	// +kubebuilder:validation:Enum=small;medium;fleet;auto
 	// +optional
@@ -3127,6 +3148,7 @@ type AgentSpec struct {
 // neither the broker nor the gateway.
 // +kubebuilder:validation:XValidation:rule="has(self.httpProxy) || has(self.httpsProxy)",message="spec.proxy names no proxy: set httpsProxy, httpProxy or both"
 // +kubebuilder:validation:XValidation:rule="!has(self.caBundleRef) || has(self.httpsProxy)",message="spec.proxy.caBundleRef needs spec.proxy.httpsProxy: the bundle is for a proxy that re-signs HTTPS"
+// +kubebuilder:validation:XValidation:rule="!has(self.trustCABundleForCloudAPIRelay) || !self.trustCABundleForCloudAPIRelay || has(self.caBundleRef)",message="spec.proxy.trustCABundleForCloudAPIRelay needs spec.proxy.caBundleRef: there is no proxy CA bundle to trust"
 type ProxySpec struct {
 	// HTTPProxy is the proxy for plain HTTP requests, as HTTP_PROXY takes it:
 	// a URL with a host and no path, such as http://proxy.corp.example:3128.
@@ -3169,11 +3191,40 @@ type ProxySpec struct {
 	// CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
 	// The credential broker, the A2A gateway, the Teams inbound receiver and
 	// kube-proxy trust them beside the public CAs for every request they make
-	// out of the cluster, and the chart does the same for LiteLLM and the
-	// GitHub token minter. The agent container gets nothing. It needs
-	// httpsProxy.
+	// out of the cluster except the credential broker's Google API relays
+	// (Cloud API, remote MCP, watcher GCP, Pub/Sub platform, and fleet cluster
+	// endpoint discovery) and its fleet Kubernetes relay to a cluster reached
+	// by its DNS endpoint, which verify against the public roots only unless
+	// trustCABundleForCloudAPIRelay is true. The chart does the same for
+	// LiteLLM and the GitHub token minter. The agent container gets nothing.
+	// It needs httpsProxy.
 	// +optional
 	CABundleRef *ProxyCABundleRef `json:"caBundleRef,omitempty"`
+
+	// TrustCABundleForCloudAPIRelay lets the credential broker's Google API
+	// relays (Cloud API /v1/gcp/, remote MCP /v1/mcp/, watcher GCP
+	// /v1/watcher/gcp/, Pub/Sub platform /v1/pubsub/gcp/, and /v1/k8s/ endpoint
+	// discovery) verify upstream Google API certificates against CABundleRef
+	// beside the public CAs. Off by default: those relays verify against the
+	// public roots only, so a re-signing proxy must exempt *.googleapis.com
+	// (or the install's custom universe domain) from TLS inspection unless this
+	// field is true. Turning this on means the proxy terminates TLS for those
+	// relays and the relay's Google access token passes through the proxy.
+	// The fleet Kubernetes relay (/v1/k8s/) to a cluster reached by its DNS
+	// endpoint carries the same token and has no cluster CA to pin, so it
+	// follows this field too: public roots only when false, and exempt
+	// *.gke.goog at the proxy. A cluster reached by IP address keeps its own
+	// CA whatever this field says.
+	// This field governs the relays' own connections only. The broker's token
+	// refresh uses the Google auth library, which trusts CABundleRef and
+	// follows the proxy variables: with spec.security.workloadIdentityFederation
+	// set, the refresh goes through the proxy whatever this field says. With
+	// Workload Identity alone, the token comes from the metadata server, which
+	// never goes to the proxy. gcloud and kubectl that the broker runs for the
+	// agent trust CABundleRef by design.
+	// Needs caBundleRef.
+	// +optional
+	TrustCABundleForCloudAPIRelay bool `json:"trustCABundleForCloudAPIRelay,omitempty"`
 }
 
 // ProxyCABundleRef names the Secret key that holds the CA certificates of a
@@ -3374,9 +3425,11 @@ type AgentStatus struct {
 	// credential proxy, the agent-api-auth sidecar and the shell container at:
 	// "small", "medium" or "fleet". Under spec.deployment.sizingProfile "auto"
 	// it holds the current live tier: promoted proactively by sustained
-	// utilization (>= 75% for 5m) or cluster count (10 / 25), stepped down one
-	// tier when all dimensions stay <= 55% of the lower tier for 25m (never
-	// below the cluster-count floor, subject to a 30m cooldown), and rolled
+	// utilization (>= 75% for 5m) or by the fleet-shape floor (the cluster
+	// count and the other status.usage readings spec.deployment.sizingProfile
+	// lists), stepped down one tier when all dimensions stay <= 55% of the
+	// lower tier for 25m (never below that floor, subject to a 30m cooldown),
+	// and rolled
 	// back when admission or node capacity cannot schedule the replacement pod
 	// (the SizingCappedByQuota condition beside it says why). Under an explicit
 	// profile it repeats that profile. Absent before the first pass that
@@ -3557,14 +3610,18 @@ type SizingStatus struct {
 	// +optional
 	ActiveTier string `json:"activeTier,omitempty"`
 
-	// DesiredTier is the tier currently justified by cluster count and
-	// sustained utilization before any ResourceQuota, LimitRange, or surge
+	// DesiredTier is the tier currently justified by the fleet-shape floor
+	// and sustained utilization before any ResourceQuota, LimitRange, or surge
 	// capacity cap.
 	// +optional
 	DesiredTier string `json:"desiredTier,omitempty"`
 
 	// Trigger identifies what drove the current ActiveTier or DesiredTier
 	// decision: "manual", "cluster-count", "utilization", or "both".
+	// "cluster-count" is the fleet-shape floor: the cluster count or any other
+	// reading the floor takes, including one that holds the running tier from
+	// inside the 80% retain band. The value predates the other readings and is
+	// kept so that existing readers of the field do not break.
 	// +optional
 	Trigger string `json:"trigger,omitempty"`
 
@@ -3578,7 +3635,7 @@ type SizingStatus struct {
 	// ScaleDownSustainedSince records when all dimensions that shrink in the
 	// lower tier first remained at or below the step-down threshold (<= 55%
 	// of the lower tier's capacity). Cleared when utilization rises above the
-	// threshold, at the cluster-count floor, or after demotion.
+	// threshold, at the fleet-shape floor, or after demotion.
 	// +optional
 	ScaleDownSustainedSince *metav1.Time `json:"scaleDownSustainedSince,omitempty"`
 
@@ -4244,6 +4301,42 @@ type AgentUsageStatus struct {
 	// in a row clear both because the operator has no current reading.
 	// +optional
 	ClustersMonitored *int64 `json:"clustersMonitored,omitempty"`
+
+	// FleetNodes is the total node count across watched clusters from the event
+	// watcher's latest fleet-shape probe (k8s_event_watcher_fleet_nodes).
+	// Absent until the first probe counts at least one cluster and while the
+	// watcher is off. One poll without a counted probe leaves the field where
+	// it was; two in a row clear it, as does a watcher that reports no
+	// registered cluster.
+	// +optional
+	FleetNodes *int64 `json:"fleetNodes,omitempty"`
+
+	// FleetNodePools is the total node pool count across watched clusters from the
+	// event watcher's latest fleet-shape probe (k8s_event_watcher_fleet_node_pools).
+	// Absent and cleared on FleetNodes' terms, and absent while the watcher
+	// that runs does not export that series.
+	// +optional
+	FleetNodePools *int64 `json:"fleetNodePools,omitempty"`
+
+	// FleetControllers is the total count of Deployments, StatefulSets, DaemonSets
+	// and CronJobs across watched clusters from the event watcher's latest
+	// fleet-shape probe (k8s_event_watcher_fleet_controllers). Absent and
+	// cleared on FleetNodes' terms.
+	// +optional
+	FleetControllers *int64 `json:"fleetControllers,omitempty"`
+
+	// FleetPods is the total pod count across watched clusters from the event
+	// watcher's latest fleet-shape probe (k8s_event_watcher_fleet_pods). Absent
+	// and cleared on FleetNodes' terms.
+	// +optional
+	FleetPods *int64 `json:"fleetPods,omitempty"`
+
+	// FleetMaxClusterPods is the pod count of the largest single watched cluster
+	// from the event watcher's latest fleet-shape probe
+	// (k8s_event_watcher_fleet_max_cluster_pods). Absent and cleared on
+	// FleetNodes' terms.
+	// +optional
+	FleetMaxClusterPods *int64 `json:"fleetMaxClusterPods,omitempty"`
 
 	// ActiveInterfaces lists the communication channels the spec enables, sorted:
 	// "dashboard" unless spec.harness.hermes.dashboardEnabled is false, and

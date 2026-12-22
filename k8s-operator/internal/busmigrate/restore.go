@@ -29,11 +29,15 @@ const (
 	consumerInfoSubject  = "$JS.API.CONSUMER.INFO.%s.%s"
 	streamDeleteSubject  = "$JS.API.STREAM.DELETE.%s"
 
-	restoreOutsidePolicyWrapFmt = "stream %s: %w: %w"
-	errLostRestoredStateMsg     = "restored stream lost its sequence state"
-	waitRestoredLostStateFmt    = "%w: last sequence is %d, snapshot had %d"
-	waitRestoredNoAnswerYet     = "no answer yet"
-	waitRestoredTimeoutFmt      = "not at R%d with its consumers after %s: %s"
+	restoreOutsidePolicyWrapFmt       = "stream %s: %w: %w"
+	errLostRestoredStateMsg           = "restored stream lost its sequence state"
+	waitRestoredLostStateFmt          = "%w: last sequence is %d, snapshot had %d"
+	waitRestoredNoAnswerYet           = "no answer yet"
+	waitRestoredTimeoutFmt            = "not at R%d with its consumers after %s: %s"
+	waitRestoredFollowerNotCurrentFmt = "a follower is not current (leader=%s last_seq=%d want>=%d followers=[%s])"
+	waitRestoredLaggingPeerFmt        = "%s(offline=%t,lag=%d)"
+	waitRestoredNilPeer               = "<nil>"
+	waitRestoredPeerSep               = ", "
 )
 
 // snapshotChunkSize is the chunk the server is asked to send a snapshot in.
@@ -69,9 +73,9 @@ var listAssigned = consumerNames
 // answering server does not hold.
 const jsConsumerNotFound = 10014
 
-// ErrLostRestoredState is a restored stream whose replicas settled below the
-// snapshot's last sequence, as happens on older servers when an empty peer
-// wins leadership during the replica raise.
+// ErrLostRestoredState is a restored stream whose elected leader reports a
+// last sequence below the snapshot's, as happens on older servers when an
+// empty peer wins leadership during the replica raise.
 var ErrLostRestoredState = errors.New(errLostRestoredStateMsg)
 
 // Metadata is what a snapshot records beside its data: the stream's config
@@ -528,9 +532,10 @@ type DurableSpec struct {
 // its last sequence is at least lastSeq (the snapshot's, which max_age and
 // max_bytes trimming preserve), and every durable in durables
 // (AssignedDurables, before the raise) answers from its own leader with its
-// expected replicas, all current. If the stream's replicas are all current
-// below lastSeq, an empty peer won leadership during the raise and wiped the
-// restored state, so WaitRestored returns ErrLostRestoredState at once.
+// expected replicas, all current. If an elected leader at replicas reports a
+// last sequence below lastSeq, an empty peer won leadership during the raise
+// and wiped the restored state, so WaitRestored returns ErrLostRestoredState
+// at once without waiting for followers to catch up.
 // RaiseReplicas only updates the config; the new replicas catch up, and the
 // restored consumers reappear on their leaders, some time after (#6174
 // measured more than 2 s on CI runners), so a run that moved on at once could
@@ -548,25 +553,12 @@ type DurableSpec struct {
 // how long the wait took, or an error naming what was still short when ctx
 // ended.
 func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int, lastSeq uint64, durables []DurableSpec) (time.Duration, error) {
-	took, _, err := waitRestored(ctx, nc, name, replicas, lastSeq, durables)
-	return took, err
-}
-
-// waitRestored is WaitRestored, also reporting whether the latest answer with
-// an elected stream leader at replicas had LastSeq < lastSeq so terminal
-// settle failures can delete a wiped stream even when a follower was still
-// catching up at timeout.
-func waitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int, lastSeq uint64, durables []DurableSpec) (time.Duration, bool, error) {
 	start := time.Now()
 	short := waitRestoredNoAnswerYet
-	wiped := false
 	pending := slices.Clone(durables)
 	for {
 		why := ""
 		info, err := streamInfo(ctx, nc, name)
-		if err == nil && info.Config.Replicas == replicas && info.Cluster != nil && info.Cluster.Leader != "" {
-			wiped = info.State.LastSeq < lastSeq
-		}
 		switch {
 		case err != nil:
 			why = err.Error()
@@ -574,16 +566,16 @@ func waitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int,
 			why = fmt.Sprintf("config reads %d replicas", info.Config.Replicas)
 		case info.Cluster == nil || info.Cluster.Leader == "":
 			why = "no stream leader"
+		case info.State.LastSeq < lastSeq:
+			return time.Since(start), fmt.Errorf(waitRestoredLostStateFmt, ErrLostRestoredState, info.State.LastSeq, lastSeq)
 		case len(info.Cluster.Replicas) != replicas-1:
 			why = fmt.Sprintf("%d of %d followers known", len(info.Cluster.Replicas), replicas-1)
 		case !allCurrent(info.Cluster.Replicas):
-			why = "a follower is not current"
-		case info.State.LastSeq < lastSeq:
-			return time.Since(start), true, fmt.Errorf(waitRestoredLostStateFmt, ErrLostRestoredState, info.State.LastSeq, lastSeq)
+			why = notCurrentFollowersReason(info.Cluster.Leader, info.State.LastSeq, lastSeq, info.Cluster.Replicas)
 		default:
 			pending, why = consumersNotSettled(ctx, nc, name, pending)
 			if len(pending) == 0 {
-				return time.Since(start), false, nil
+				return time.Since(start), nil
 			}
 		}
 		// A request cut off by ctx's end says only that; keep what was
@@ -593,7 +585,7 @@ func waitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int,
 		}
 		select {
 		case <-ctx.Done():
-			return time.Since(start), wiped, fmt.Errorf(waitRestoredTimeoutFmt, replicas, time.Since(start).Round(time.Second), short)
+			return time.Since(start), fmt.Errorf(waitRestoredTimeoutFmt, replicas, time.Since(start).Round(time.Second), short)
 		case <-time.After(restoreSettlePoll):
 		}
 	}
@@ -758,6 +750,20 @@ func allCurrent(peers []*nats.PeerInfo) bool {
 		}
 	}
 	return true
+}
+
+func notCurrentFollowersReason(leader string, gotLastSeq, wantLastSeq uint64, peers []*nats.PeerInfo) string {
+	var lagging []string
+	for _, p := range peers {
+		if p == nil {
+			lagging = append(lagging, waitRestoredNilPeer)
+			continue
+		}
+		if !p.Current {
+			lagging = append(lagging, fmt.Sprintf(waitRestoredLaggingPeerFmt, p.Name, p.Offline, p.Lag))
+		}
+	}
+	return fmt.Sprintf(waitRestoredFollowerNotCurrentFmt, leader, gotLastSeq, wantLastSeq, strings.Join(lagging, waitRestoredPeerSep))
 }
 
 // RaiseReplicas sets a restored stream to n replicas through an update that
