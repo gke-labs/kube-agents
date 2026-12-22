@@ -3205,7 +3205,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         ("    (\"GET\", re.compile(re.escape(FINDINGS_LIST_ROUTE))),\n",
          "    (\"GET\", re.compile(re.escape(FINDINGS_LIST_ROUTE))),\n    (\"POST\", re.compile(re.escape(FINDINGS_LIST_ROUTE))),\n"),
-        "test_A3_no_findings_write_route_reaches_a_profile_task",
+        "test_A3_only_the_two_verbs_of_the_nudges_row_write_the_findings_queue",
         "add the register route to the list, since the listener serves it -- "
         "the read list then holds a write pair, with no write rule and no "
         "table of streams",
@@ -3215,7 +3215,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         ("pattern.fullmatch(part) for allowed, pattern in FINDINGS_READ_ROUTES",
          "pattern.match(part) for allowed, pattern in FINDINGS_READ_ROUTES"),
-        "test_A3_no_findings_write_route_reaches_a_profile_task",
+        "test_A3_only_the_two_verbs_of_the_nudges_row_write_the_findings_queue",
         "match a read route by the start of the path part -- each path below "
         "the prefix then passes the gate and the route check as the list "
         "route, a path of a write route among them",
