@@ -42,7 +42,11 @@ TRIVYIGNORE_PATH = REPO_ROOT / ".trivyignore.yaml"
 DEPLOYMENT_MANIFESTS = (KUSTOMIZE_DEPLOYMENT, EXAMPLE_DEPLOYMENT)
 
 TRIVY_DS_0002_ID = "DS-0002"
-EXAMPLES_GLOB = "examples/**"
+REPLAY_PROXY_DOCKERFILE_REL = pathlib.PurePosixPath(
+    REPLAY_PROXY_DOCKERFILE.relative_to(REPO_ROOT).as_posix()
+)
+CURRENT_DIR_PREFIX = "./"
+GLOB_ALL_SUFFIX = "**"
 PVC_VOLUME_KEY = "persistentVolumeClaim"
 EMPTY_DIR_VOLUME_KEY = "emptyDir"
 
@@ -191,6 +195,42 @@ def _deployment_doc(path: pathlib.Path) -> dict:
     return matches[0]
 
 
+def _trivy_pattern_matches_dockerfile(raw_pattern: str) -> bool:
+    """Return True if a Trivy ignore path glob or directory prefix matches the replay-proxy Dockerfile."""
+    pattern = str(raw_pattern).strip()
+    while pattern.startswith(CURRENT_DIR_PREFIX):
+        pattern = pattern[len(CURRENT_DIR_PREFIX) :]
+    pattern = pattern.lstrip("/")
+    if not pattern:
+        return True
+    if pattern.endswith("/"):
+        return REPLAY_PROXY_DOCKERFILE_REL.full_match(f"{pattern}{GLOB_ALL_SUFFIX}")
+    return REPLAY_PROXY_DOCKERFILE_REL.full_match(pattern) or REPLAY_PROXY_DOCKERFILE_REL.full_match(
+        f"{pattern}/{GLOB_ALL_SUFFIX}"
+    )
+
+
+def _trivy_ds0002_problems(config: dict) -> list[str]:
+    """Return violations when a Trivy DS-0002 rule exempts the replay-proxy Dockerfile."""
+    problems: list[str] = []
+    for index, rule in enumerate(config.get("misconfigurations") or []):
+        if not isinstance(rule, dict) or rule.get("id") != TRIVY_DS_0002_ID:
+            continue
+        paths = rule.get("paths")
+        if not paths:
+            problems.append(
+                f"{TRIVY_DS_0002_ID} rule #{index} has no paths (exempts entire repository)"
+            )
+            continue
+        for raw_pattern in paths:
+            if _trivy_pattern_matches_dockerfile(raw_pattern):
+                problems.append(
+                    f"{TRIVY_DS_0002_ID} rule #{index} path {raw_pattern!r} matches "
+                    f"{REPLAY_PROXY_DOCKERFILE_REL}"
+                )
+    return problems
+
+
 class ReplayProxyDockerfileNonRootTest(unittest.TestCase):
     def setUp(self) -> None:
         self.text = REPLAY_PROXY_DOCKERFILE.read_text(encoding="utf-8")
@@ -200,19 +240,42 @@ class ReplayProxyDockerfileNonRootTest(unittest.TestCase):
 
     def test_trivyignore_does_not_exempt_examples_from_ds0002(self) -> None:
         config = yaml.safe_load(TRIVYIGNORE_PATH.read_text(encoding="utf-8"))
-        for rule in config.get("misconfigurations") or []:
-            if rule.get("id") != TRIVY_DS_0002_ID:
-                continue
-            paths = rule.get("paths") or []
-            self.assertNotIn(
-                EXAMPLES_GLOB,
-                paths,
-                f"{TRIVYIGNORE_PATH.name} {TRIVY_DS_0002_ID} must not blanket {EXAMPLES_GLOB}",
-            )
-            self.assertNotIn(
-                str(REPLAY_PROXY_DOCKERFILE.relative_to(REPO_ROOT)),
-                paths,
-            )
+        self.assertEqual([], _trivy_ds0002_problems(config))
+
+    def test_mutated_trivyignore_rules_are_caught(self) -> None:
+        mutations = {
+            "pathless DS-0002 rule": {"misconfigurations": [{"id": TRIVY_DS_0002_ID}]},
+            "empty DS-0002 paths": {"misconfigurations": [{"id": TRIVY_DS_0002_ID, "paths": []}]},
+            "examples/** glob": {
+                "misconfigurations": [{"id": TRIVY_DS_0002_ID, "paths": ["examples/**"]}]
+            },
+            "examples/inference-replay/** glob": {
+                "misconfigurations": [
+                    {"id": TRIVY_DS_0002_ID, "paths": ["examples/inference-replay/**"]}
+                ]
+            },
+            "examples/inference-replay/replay-proxy/** glob": {
+                "misconfigurations": [
+                    {"id": TRIVY_DS_0002_ID, "paths": ["examples/inference-replay/replay-proxy/**"]}
+                ]
+            },
+            "**/Dockerfile glob": {
+                "misconfigurations": [{"id": TRIVY_DS_0002_ID, "paths": ["**/Dockerfile"]}]
+            },
+            "exact Dockerfile path": {
+                "misconfigurations": [
+                    {"id": TRIVY_DS_0002_ID, "paths": [str(REPLAY_PROXY_DOCKERFILE_REL)]}
+                ]
+            },
+            "leading ./ glob": {
+                "misconfigurations": [{"id": TRIVY_DS_0002_ID, "paths": ["./examples/**"]}]
+            },
+        }
+        for case, mutated in mutations.items():
+            with self.subTest(case=case):
+                self.assertNotEqual(
+                    [], _trivy_ds0002_problems(mutated), f"mutation {case!r} was not caught"
+                )
 
     def test_mutated_dockerfiles_are_caught(self) -> None:
         mutations = {
