@@ -87,36 +87,49 @@ func TestWithImageVolumesThereIsNoStager(t *testing.T) {
 // same tree: the script is the one stagingContainer renders, its source
 // rebased from /files to the fixture's.
 func TestThePayloadCopierStagesWhatTheScriptDoes(t *testing.T) {
-	fixture := []stagecopytest.Entry{
-		{Path: "files/persona.md", Body: "# persona"},
-		{Path: "files/.hidden", Body: "dotfile", Mode: 0o600},
-		{Path: "files/..odd", Body: "the script's ..?* glob"},
-		{Path: "files/skills/a/SKILL.md", Body: "a"},
-		{Path: "files/bin", Dir: true, Mode: 0o750},
-		{Path: "files/bin/tool", Body: "#!x", Mode: 0o755},
-		{Path: "files/bin/ro", Body: "read only", Mode: 0o444},
-		{Path: "files/link", Link: "persona.md"},
-		{Path: "files/dangling", Link: "nowhere"},
-		{Path: "etc/passwd", Body: "outside the payload"},
-	}
-	root := t.TempDir()
-	stagecopytest.Build(t, root, fixture)
+	for name, fixture := range map[string][]stagecopytest.Entry{
+		"a directory": {
+			{Path: "files/persona.md", Body: "# persona"},
+			{Path: "files/.hidden", Body: "dotfile", Mode: 0o600},
+			{Path: "files/..odd", Body: "the script's ..?* glob"},
+			{Path: "files/skills/a/SKILL.md", Body: "a"},
+			{Path: "files/bin", Dir: true, Mode: 0o750},
+			{Path: "files/bin/tool", Body: "#!x", Mode: 0o755},
+			{Path: "files/bin/ro", Body: "read only", Mode: 0o444},
+			{Path: "files/link", Link: "persona.md"},
+			{Path: "files/dangling", Link: "nowhere"},
+			{Path: "etc/passwd", Body: "outside the payload"},
+		},
+		// The script's [ -d ] follows a symlinked payload directory, and
+		// so must the copier: staged are the target's entries.
+		"a link to a directory": {
+			{Path: "real/persona.md", Body: "# persona"},
+			{Path: "real/skills/a/SKILL.md", Body: "a"},
+			{Path: "files", Link: "real"},
+			{Path: "etc/passwd", Body: "outside the payload"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			stagecopytest.Build(t, root, fixture)
 
-	byScript := filepath.Join(t.TempDir(), "mnt")
-	byCopier := filepath.Join(t.TempDir(), "mnt")
-	for _, d := range []string{byScript, byCopier} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	script := stagingContainer("persona", "img", corev1.PullIfNotPresent, byScript, personaStagingSizeLimit, false).Command[2]
-	stagecopytest.RunScript(t, stagecopytest.Rebase(t, script, "src=/files", "src="+filepath.Join(root, "files")), false)
-	if err := stagecopy.Payload(filepath.Join(root, "files"), byCopier); err != nil {
-		t.Fatal(err)
-	}
-	got, want := stagecopytest.Snapshot(t, byCopier), stagecopytest.Snapshot(t, byScript)
-	if !slices.Equal(got, want) {
-		t.Fatalf("copier staged\n%q\nscript staged\n%q", got, want)
+			byScript := filepath.Join(t.TempDir(), "mnt")
+			byCopier := filepath.Join(t.TempDir(), "mnt")
+			for _, d := range []string{byScript, byCopier} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			script := stagingContainer("persona", "img", corev1.PullIfNotPresent, byScript, personaStagingSizeLimit, false).Command[2]
+			stagecopytest.RunScript(t, stagecopytest.Rebase(t, script, "src=/files", "src="+filepath.Join(root, "files")), false)
+			if err := stagecopy.Payload(filepath.Join(root, "files"), byCopier); err != nil {
+				t.Fatal(err)
+			}
+			got, want := stagecopytest.Snapshot(t, byCopier), stagecopytest.Snapshot(t, byScript)
+			if len(want) == 0 || !slices.Equal(got, want) {
+				t.Fatalf("copier staged\n%q\nscript staged\n%q", got, want)
+			}
+		})
 	}
 }
 

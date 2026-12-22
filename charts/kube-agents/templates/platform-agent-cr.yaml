@@ -778,6 +778,43 @@ spec:
     {{- $redaction := (.Values.litellm | default dict).redaction | default dict }}
     {{- /* On unless set false (#8467); hasKey, as in litellm.yaml. */}}
     {{- $diskRedaction := and .Values.litellm .Values.litellm.enabled (ternary $redaction.enabled true (hasKey $redaction "enabled")) }}
+    {{- /*
+      CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES=1 turns on the broker's sa-role-watch
+      routes (#5622), which trust the helpers profile's script entry. It is set
+      under kube-agents.helpersScriptPinShips, the guard the
+      kube-agents-helpers-script-paths admission policy renders under, so the
+      routes are on exactly where that policy pins the profile. deployment.env
+      may not name it: the render fails rather than let a value decide it.
+    */}}
+    {{- $saRoleWatchRoutesName := "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES" }}
+    {{- if hasKey $userEnvNames $saRoleWatchRoutesName }}
+    {{- fail (printf "platformAgent.deployment.env sets %s. The chart sets it itself, where the kube-agents-helpers-script-paths admission policy ships (admissionPolicy.enabled, Kubernetes >= 1.30). Remove the entry." $saRoleWatchRoutesName) }}
+    {{- end }}
+    {{- /*
+      CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES=1 turns on the broker's
+      upgrade-readiness watch routes (#5622) the same way and under the same
+      guard: they trust the helpers profile's upgrade-readiness-watch entry,
+      which the same admission policy pins.
+    */}}
+    {{- $upgradeReadinessWatchRoutesName := "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES" }}
+    {{- if hasKey $userEnvNames $upgradeReadinessWatchRoutesName }}
+    {{- fail (printf "platformAgent.deployment.env sets %s. The chart sets it itself, where the kube-agents-helpers-script-paths admission policy ships (admissionPolicy.enabled, Kubernetes >= 1.30). Remove the entry." $upgradeReadinessWatchRoutesName) }}
+    {{- end }}
+    {{- /*
+      CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES=1 turns on the broker's
+      listing-none watch route (#5622, I-1030) the same way and under the same
+      guard: it trusts the helpers profile's listing-none-watch entry, which
+      the same admission policy pins.
+    */}}
+    {{- $listingNoneWatchRoutesName := "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES" }}
+    {{- if hasKey $userEnvNames $listingNoneWatchRoutesName }}
+    {{- fail (printf "platformAgent.deployment.env sets %s. The chart sets it itself, where the kube-agents-helpers-script-paths admission policy ships (admissionPolicy.enabled, Kubernetes >= 1.30). Remove the entry." $listingNoneWatchRoutesName) }}
+    {{- end }}
+    {{- if include "kube-agents.helpersScriptPinShips" . }}
+    {{- $env = append $env (dict "name" $saRoleWatchRoutesName "value" "1") }}
+    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}
+    {{- $env = append $env (dict "name" $listingNoneWatchRoutesName "value" "1") }}
+    {{- end }}
     {{- with concat $env $userEnv }}
     env:
       {{- /*
@@ -1146,6 +1183,12 @@ spec:
   {{- end }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.proxy.caBundleRef" "path" (list "proxy") "field" "caBundleRef") }}
   {{- end }}
+  {{- if $proxy.trustCABundleForCloudAPIRelay }}
+  {{- if not $proxy.caBundleRef }}
+  {{- fail "platformAgent.proxy.trustCABundleForCloudAPIRelay is true but platformAgent.proxy.caBundleRef is not set: there is no proxy CA bundle to trust. Set caBundleRef, or leave trustCABundleForCloudAPIRelay false" }}
+  {{- end }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.proxy.trustCABundleForCloudAPIRelay" "path" (list "proxy") "field" "trustCABundleForCloudAPIRelay") }}
+  {{- end }}
   {{- with $proxy }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.proxy" "path" (list) "field" "proxy") }}
   proxy:
@@ -1207,6 +1250,9 @@ spec:
   {{- if and .Values.webConsole.enabled (dig "gateway" "hosts" list .Values.webConsole) }}
   {{- $consoleToken = dig "gateway" "identityToken" dict .Values.webConsole }}
   {{- end }}
+  {{- /* The web console on the bus (#9346): its pod, by its release's
+         instance label, admitted to the bus's client port. */}}
+  {{- $consoleBus := and .Values.webConsole.enabled (.Values.webConsole.gatewayTurns | default false) }}
   {{- /* Runs the forge checks, and fails, before anything is written. */}}
   {{- $providers := include "kube-agents.forgeProviders" . }}
   {{- $forges := $integ.forges | default list }}
@@ -1351,7 +1397,7 @@ spec:
   {{- end }}
   {{- end }}
   {{- end }}
-  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $mcpServers $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport $consoleToken }}
+  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $mcpServers $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport $consoleToken $consoleBus }}
   integration:
     {{- if and $asAlias (or $aliasOrg $aliasRepo) }}
     github:
@@ -1561,9 +1607,17 @@ spec:
     billingExport:
       {{- toYaml . | nindent 6 }}
     {{- end }}
+    {{- if or $consoleToken $consoleBus }}
+    console:
+    {{- end }}
+    {{- if $consoleBus }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "webConsole.gatewayTurns" "path" (list "integration") "field" "console") }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "webConsole.gatewayTurns" "path" (list "integration" "console") "field" "webConsoleBus") }}
+      webConsoleBus:
+        instance: {{ $.Release.Name | quote }}
+    {{- end }}
     {{- with $consoleToken }}
     {{- include "kube-agents.crdFieldGuard" (dict "value" "webConsole.gateway.identityToken" "path" (list "integration") "field" "console") }}
-    console:
       identityToken:
         issuer: {{ .issuer | quote }}
         audiences: {{ toJson (.gatewayAudiences | default .audiences) }}

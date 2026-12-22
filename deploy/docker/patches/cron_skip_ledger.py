@@ -271,6 +271,10 @@ SKIP_FIRE_CLAIM_LOST = "fire_claim_lost"
 #: letting the catch-up fire; written by that policy, since Hermes never sees
 #: the occurrence.
 SKIP_STALE_CATCH_UP = "stale_catch_up"
+#: The operator's Hermes cron off-switch yielded the job to the built-in
+#: AgentSchedule that replaces it (tools/cron_off_gate.py, #5625): a choice,
+#: not a lost run, and named so an alert on skips can leave it out.
+SKIP_YIELDED = "yielded"
 
 #: Every reason the ledger will accept. An unknown code is coerced rather than
 #: rejected: a skip recorded under a bad label is still evidence, and dropping
@@ -285,6 +289,7 @@ SKIP_REASONS = frozenset(
         SKIP_CREATE_EXECUTION_FAILED,
         SKIP_FIRE_CLAIM_LOST,
         SKIP_STALE_CATCH_UP,
+        SKIP_YIELDED,
     }
 )
 SKIP_REASON_UNSPECIFIED = "unspecified"

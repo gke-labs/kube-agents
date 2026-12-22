@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -85,7 +86,8 @@ func TestAThreadDeliveryIsRefusedUnlessEveryCheckHolds(t *testing.T) {
 		{"a source the install does not trust for it", untrusted, threadSubmit(nil), ""},
 		{"an install with no home channel", noHome, threadSubmit(nil), ""},
 		{"another platform", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.Platform = lib.NotifyPlatformGchat }), ""},
-		{"a platform with no thread form (Teams)", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.Platform = lib.NotifyPlatformTeams }), ""},
+		{"Teams, on an install with no Teams home channel", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.Platform = lib.NotifyPlatformTeams }), ""},
+		{"a platform with no thread form (the console)", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.Platform = lib.NotifyPlatformConsole }), ""},
 		{"a chat that is not the home channel, though on the record", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.ChatID = otherChannelID }), ""},
 		{"a thread qualified by another channel", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.ThreadID = otherChannelID + "/" + alertThreadTS }), ""},
 		// Worth a retry: a thread the gateway just opened may not be on
@@ -258,7 +260,7 @@ func TestAKeyedHomePostRecordsItsThread(t *testing.T) {
 	}
 	if want := lib.NotifyPlatformGchat + "|" + testHome + "|" + testHome + "/threads/T3"; len(got) != 3 || got[2] != want {
 		t.Fatalf("recorded = %v, want %s third", got, want)
-	}	// A keyed reply into a named thread that is too long for one message
+	} // A keyed reply into a named thread that is too long for one message
 	// goes down the chunked path, and opens nothing there either.
 	p.mu.Lock()
 	p.landsIn, p.failAt = testHome+"/threads/T9", 0
@@ -628,5 +630,64 @@ func TestAPendingRunWithNoPinnedDeliveryTakesTheThreadChecks(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if n := len(tr.submissions()); n != 1 {
 		t.Fatalf("%d submissions, want the first alone", n)
+	}
+}
+
+// TestAHomePostsAnswerNamesTheChatItsThreadIsRecordedIn: a keyed home post
+// that opens a thread answers with the chat the thread record names, on the
+// one-message path and on the chunked one, so a caller that keeps the thread
+// for a later thread delivery keeps the chat that delivery is checked
+// against (lib.NotifyReply.ChatID).
+func TestAHomePostsAnswerNamesTheChatItsThreadIsRecordedIn(t *testing.T) {
+	p := &fakeNotifyPoster{landsIn: testHome + "/threads/T1"}
+	n := newTestNotifier(t, p)
+	var got []string
+	n.setThreadRecorder(func(platform, chatID, thread string) { got = append(got, chatID+"|"+thread) })
+	for i, req := range []lib.NotifyRequest{
+		{Text: "Alert.", Update: "alert-s1"},
+		{Text: strings.Repeat("x", discordChunk+10), Update: "alert-s2"},
+	} {
+		p.landsIn = fmt.Sprintf("%s/threads/T%d", testHome, i+1)
+		r := serveJSON(t, n, req)
+		if r.Error != "" || r.ChatID == "" || r.ThreadID == "" {
+			t.Fatalf("post %d: answer = %+v, want a chat and a thread", i, r)
+		}
+		if len(got) != i+1 || got[i] != r.ChatID+"|"+r.ThreadID {
+			t.Fatalf("post %d: recorded = %v, answer names %s|%s", i, got, r.ChatID, r.ThreadID)
+		}
+	}
+}
+
+// TestEveryHomePostNamesItsChatAndAConversationsNone: the chat id is on every
+// answer to a home post (unkeyed laid out, keyed posted, keyed edited, plain
+// text in chunks) and on no conversation's answer, whose thread is the
+// conversation, nor on a refusal.
+func TestEveryHomePostNamesItsChatAndAConversationsNone(t *testing.T) {
+	n, _ := newHomeKeyedNotifier(t)
+	for _, tc := range []struct {
+		name string
+		req  lib.NotifyRequest
+	}{
+		{"unkeyed laid out", lib.NotifyRequest{Text: "card", Chat: json.RawMessage(testHomeChat)}},
+		{"keyed", homeKeyed("plan", "plan-c1-1", testHomeThread)},
+		{"keyed edit", homeKeyed("plan, later", "plan-c1-1", testHomeThread)},
+		{"plain", lib.NotifyRequest{Text: "Plain notice."}},
+		{"plain chunked", lib.NotifyRequest{Text: strings.Repeat("x", discordChunk+10)}},
+	} {
+		if r := serveJSON(t, n, tc.req); r.Error != "" || r.ChatID != testHome {
+			t.Errorf("%s: answer = %+v, want chat %s", tc.name, r, testHome)
+		}
+	}
+	if r := serveJSON(t, n, lib.NotifyRequest{}); r.Error == "" || r.ChatID != "" {
+		t.Errorf("refusal = %+v, want an error and no chat", r)
+	}
+	conv := &fakeConversations{contexts: map[string]string{testConversation: testContext}}
+	c := newTestNotifier(t, &fakeNotifyPoster{})
+	c.SetConversations(conv)
+	for _, text := range []string{"3 nodes", strings.Repeat("x", discordChunk+10)} {
+		r := serveJSON(t, c, lib.NotifyRequest{Text: text, Conversation: testConversation, ContextID: testContext})
+		if r.Error != "" || r.ThreadID != testConversation || r.ChatID != "" {
+			t.Errorf("conversation answer = %+v, want its thread and no chat", r)
+		}
 	}
 }

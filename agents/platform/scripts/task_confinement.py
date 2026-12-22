@@ -166,7 +166,7 @@ LOG_NAMESPACE_REFUSED = (
 KUBECTL_REDIRECT_FLAGS = frozenset({
     "--cluster", "--server", "-s", "--user", "--insecure-skip-tls-verify",
     "--token", "--username", "--password", "--client-certificate", "--client-key",
-    "--certificate-authority", "--tls-server-name", "--kuberc",
+    "--certificate-authority", "--tls-server-name", "--proxy-url", "--kuberc",
     "--as", "--as-group", "--as-uid", "--as-user-extra",
 })
 

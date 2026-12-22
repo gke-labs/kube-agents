@@ -918,6 +918,10 @@ ar_image_status() {
 
 # `present`, `absent` or `error` for an image on either registry the two
 # functions above speak; `error` for any other registry, which neither can ask.
+# The installer calls it too: check_target_images_exist in
+# scripts/installer/installer_common.sh sources this file in a shell of its own
+# and reads these three words, so they are a contract
+# (tests/test_installer_common.py).
 # Arguments: $1 = image reference
 registry_image_status() {
   local img="${1:-}"
