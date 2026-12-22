@@ -5239,9 +5239,10 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # on a project repository the planner-only gate (project_read_refusal) still
 # decides. Each fleet-audit built-in is listed, on the fleet-audit profile, as
 # its flip is prepared, in its own pull request a release before the flip.
-# Today it lists the compliance audit and the security-patch audit, whose
-# built-in row carries its Hermes job's name (security-patch-orchestrator),
-# a release before that audit's flip. No canary is listed: neither
+# Today it lists the compliance audit and the security-patch audit, keyed
+# on its Hermes job's name (security-patch-orchestrator), which its built-in
+# row will carry once a later release adds it, a release before that audit's
+# flip. No canary is listed: neither
 # compliance-audit-canary nor the security-patch audit's planned canary
 # (security-patch-orchestrator-canary, not yet a row), so a canary run's
 # report credential keeps the audit-report routes alone.

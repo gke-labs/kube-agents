@@ -4123,8 +4123,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
         self.assertIn(("POST", "/v1/vcs/publish"), refused)
         # As shipped: each listed audit's built-in run (the compliance audit,
-        # and the security-patch audit, whose built-in row carries its Hermes
-        # job's name, security-patch-orchestrator) reaches the reads on the
+        # and the security-patch audit, keyed on its Hermes job's name,
+        # security-patch-orchestrator, which its built-in row will carry)
+        # reaches the reads on the
         # fleet-audit profile, and no write, exec or relay. Its canary,
         # another schedule, and the audit on another profile get no
         # version-control read verb.
