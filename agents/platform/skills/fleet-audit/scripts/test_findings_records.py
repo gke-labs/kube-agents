@@ -26,6 +26,7 @@ import audit_report  # noqa: E402
 import gitops_workspace  # noqa: E402
 import no_live_google_auth  # noqa: E402
 import no_live_kubectl  # noqa: E402
+import vcs_client  # noqa: E402
 
 AUDIT = "compliance-audit"
 
@@ -65,6 +66,12 @@ class RecordsTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
+        # `assemble --workspace` reads only a checkout under the vcs client's
+        # scratch root, where `workspace` clones; here, this test's directory.
+        for name, value in (("ROOT", self.dir), ("SESSIONS", self.dir / ".sessions")):
+            patch = mock.patch.object(vcs_client, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def run_cmd(self, argv, stdin=None):
         """`audit_report.main(argv)` with `stdin` as JSON on stdin; (rc, stdout, stderr)."""
@@ -347,6 +354,465 @@ class RecordsTest(unittest.TestCase):
         rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", a)], own=own)
         self.assertEqual(rc, 0, err)
         self.assertIn({"cluster": "dr-west", "reason": "control plane unreachable"}, json.loads(out.read_text())["scope"]["skipped"])
+
+    # assemble --workspace (#10462)
+
+    def gitops_checkout(self):
+        return git_checkout(Path(tempfile.mkdtemp(dir=self.dir, prefix="gitops-")), {
+            "clusters/prod-a/apps/payments/deploy.yaml": (
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\n"
+            ),
+            "clusters/prod-a/apps/payments/service.yaml": (
+                "apiVersion: v1\nkind: Service\nmetadata:\n  name: api\n  namespace: payments\n"
+            ),
+        })
+
+    def assemble_ws(self, pairs, workspace):
+        out = self.dir / "findings.json"
+        argv = ["assemble", "--audit", AUDIT, "--out", str(out), "--overwrite"]
+        for name, f in pairs:
+            argv += ["--record-file", f"{name}={f}"]
+        if workspace is not None:
+            argv += ["--workspace", str(workspace)]
+        rc, stdout, err = self.run_cmd(argv)
+        return rc, out, stdout, err
+
+    def workload_finding(self, cluster):
+        out = finding(cluster)
+        out.update(check="privileged-container", object="Deployment/api", title="Privileged container")
+        return out
+
+    def located(self, out):
+        return {f["object"] + "@" + f["cluster"]: f.get(audit_report.LOCATION_KEY) for f in json.loads(out.read_text())["findings"]}
+
+    def test_assemble_workspace_writes_where_the_checkout_declares_each_finding(self):
+        a_name, b_name = "acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"
+        a = self.child_result(a_name, [self.workload_finding(a_name), finding(a_name)])
+        b = self.child_result(b_name, [finding(b_name, "web")])
+        rc, out, stdout, err = self.assemble_ws([(a_name, a), (b_name, b)], self.gitops_checkout())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, "")
+        located = self.located(out)
+        directory = {"path": "clusters/prod-a/apps/payments", "source": "sibling"}
+        # The Deployment's own file, and the directory a new object goes in.
+        self.assertEqual(located[f"Deployment/api@{a_name}"], {
+            "declaration": {"path": "clusters/prod-a/apps/payments/deploy.yaml", "directory": "clusters/prod-a/apps/payments"},
+            "namespace_directory": directory,
+        })
+        # An undeclared Namespace still gets the directory its new policy belongs in.
+        self.assertEqual(located[f"Namespace/payments@{a_name}"], {"namespace_directory": directory})
+        # A cluster the repository has no tree for gets nothing.
+        self.assertIsNone(located[f"Namespace/web@{b_name}"])
+        self.assertIn("2 finding(s) carry where", err)
+        audit_report.check_assembled(str(out))
+
+    def test_a_childs_record_carrying_a_location_does_not_get_it_through(self):
+        name = "acme-prod/us-east1/prod-a"
+        forged = finding(name, "web")
+        forged[audit_report.LOCATION_KEY] = {"declaration": {"path": "clusters/prod-a/forged.yaml", "directory": "clusters/prod-a"}}
+        a = self.child_result(name, [forged])
+        for workspace in (None, self.gitops_checkout()):
+            with self.subTest(workspace=workspace):
+                rc, out, _, err = self.assemble_ws([(name, a)], workspace)
+                self.assertEqual(rc, 0, err)
+                # Without a checkout nothing; with one, only what the checkout says.
+                expected = None if workspace is None else {
+                    "namespace_directory": {"path": "clusters/prod-a/apps/payments", "source": "cluster"}}
+                self.assertEqual(self.located(out)[f"Namespace/web@{name}"], expected)
+                self.assertNotIn("forged.yaml", out.read_text())
+                # Once per record, as a drop, never as a refusal: the cluster was inspected.
+                self.assertEqual(err.count(f"assemble: {a}: dropped `{audit_report.LOCATION_KEY}` from 1 finding(s): "), 1)
+                self.assertNotIn("assemble: refused", err)
+
+    def test_an_unusable_workspace_prints_a_gap_line_and_annotates_nothing(self):
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [self.workload_finding(name)])
+        plain = self.dir / "plain"
+        (plain / "clusters/prod-a").mkdir(parents=True)
+        (plain / "clusters/prod-a/deploy.yaml").write_text(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\n", encoding="utf-8")
+        for workspace in (plain, self.dir / "missing"):
+            with self.subTest(workspace=workspace):
+                rc, out, stdout, err = self.assemble_ws([(name, a)], workspace)
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(stdout, f"no candidate will carry a declaration: --workspace {workspace} is not a git checkout\n")
+                self.assertIsNone(self.located(out)[f"Deployment/api@{name}"])
+
+    def test_a_workspace_outside_the_vcs_scratch_root_annotates_nothing(self):
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [self.workload_finding(name)])
+        checkout = self.gitops_checkout()
+        with mock.patch.object(vcs_client, "ROOT", self.dir / "vcs"):
+            rc, out, stdout, err = self.assemble_ws([(name, a)], checkout)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, f"no candidate will carry a declaration: --workspace {checkout} is not under "
+                                 f"{self.dir / 'vcs'}, where `workspace` clones; pass the path it printed\n")
+        self.assertIsNone(self.located(out)[f"Deployment/api@{name}"])
+        # Not even through a link that sits under the root.
+        (self.dir / "vcs").mkdir()
+        (self.dir / "vcs" / "alias").symlink_to(checkout)
+        with mock.patch.object(vcs_client, "ROOT", self.dir / "vcs"):
+            rc, out, stdout, err = self.assemble_ws([(name, a)], self.dir / "vcs" / "alias")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("is not under", stdout)
+        self.assertIsNone(self.located(out)[f"Deployment/api@{name}"])
+
+    def cloned_checkout(self, key):
+        """gitops_checkout where `vcs_client.clone` would put it, with its session record."""
+        tree = self.gitops_checkout().rename(self.dir / vcs_client._slug("github", "acme/fleet", key))
+        vcs_client.save_session({"forge": "github", "repo": "acme/fleet", "spec": "acme/fleet", "branch": "main",
+                                 "key": key, "path": str(tree)})
+        return tree
+
+    def test_assemble_discards_the_workspace_checkout_once_it_is_indexed(self):
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [self.workload_finding(name)])
+        tree = self.cloned_checkout(audit_report.WORKSPACE_CLONE_KEY.format(audit=AUDIT, run="task-1"))
+        rc, out, stdout, err = self.assemble_ws([(name, a)], tree)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, "")
+        self.assertIn("declaration", self.located(out)[f"Deployment/api@{name}"])
+        self.assertFalse(tree.exists())
+        self.assertEqual(vcs_client.all_sessions(), [])
+        self.assertIn(f"assemble: discarded {tree}", err)
+
+    def test_assemble_leaves_a_checkout_that_is_not_a_workspace_clone(self):
+        """A remediation branch's copy, or a tree with no session record, is never removed."""
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [self.workload_finding(name)])
+        for tree in (self.cloned_checkout("fix/privileged-api"), self.gitops_checkout()):
+            with self.subTest(tree=tree.name):
+                rc, out, _, err = self.assemble_ws([(name, a)], tree)
+                self.assertEqual(rc, 0, err)
+                self.assertIn("declaration", self.located(out)[f"Deployment/api@{name}"])
+                self.assertTrue((tree / ".git").is_dir())
+                self.assertNotIn("discarded", err)
+
+    def test_a_discard_that_fails_still_assembles(self):
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [self.workload_finding(name)])
+        tree = self.cloned_checkout(audit_report.WORKSPACE_CLONE_KEY.format(audit=AUDIT, run="task-1"))
+        with mock.patch.object(vcs_client, "discard", side_effect=OSError("read-only file system")):
+            rc, out, stdout, err = self.assemble_ws([(name, a)], tree)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, "")
+        self.assertIn("declaration", self.located(out)[f"Deployment/api@{name}"])
+        self.assertIn(f"could not discard {tree} (OSError: read-only file system)", err)
+        audit_report.check_assembled(str(out))
+
+    def test_a_run_end_discards_only_this_runs_workspace_checkout(self):
+        mine = self.cloned_checkout(audit_report.WORKSPACE_CLONE_KEY.format(audit=AUDIT, run="task-1"))
+        other_run = self.cloned_checkout(audit_report.WORKSPACE_CLONE_KEY.format(audit=AUDIT, run="task-2"))
+        branch = self.cloned_checkout("fix/privileged-api")
+        with mock.patch.object(audit_report, "log") as log:
+            audit_report.discard_run_workspace(AUDIT, "task-1", "finish")
+        self.assertFalse(mine.exists())
+        self.assertTrue((other_run / ".git").is_dir())
+        self.assertTrue((branch / ".git").is_dir())
+        self.assertEqual(sorted(vcs_client.key_of(s) for s in vcs_client.all_sessions()),
+                         sorted([audit_report.WORKSPACE_CLONE_KEY.format(audit=AUDIT, run="task-2"), "fix/privileged-api"]))
+        log.assert_called_once_with("finish: discarded the checkout `workspace` cloned for this run.")
+
+    def test_a_run_end_with_no_run_id_discards_nothing(self):
+        """A checkout keyed by process id is the TTL reaper's."""
+        tree = self.cloned_checkout(audit_report.WORKSPACE_CLONE_KEY.format(audit=AUDIT, run="pid42"))
+        with mock.patch.object(vcs_client, "discard") as discard:
+            audit_report.discard_run_workspace(AUDIT, None, "precheck")
+        discard.assert_not_called()
+        self.assertTrue((tree / ".git").is_dir())
+
+    def test_a_run_end_discard_that_fails_is_a_warning(self):
+        self.cloned_checkout(audit_report.WORKSPACE_CLONE_KEY.format(audit=AUDIT, run="task-1"))
+        with mock.patch.object(vcs_client, "discard", side_effect=OSError("read-only file system")), \
+                mock.patch.object(audit_report, "log") as log:
+            audit_report.discard_run_workspace(AUDIT, "task-1", "precheck")
+        self.assertIn("WARNING: precheck: could not discard this run's `workspace` checkout (OSError: read-only file system)",
+                      log.call_args[0][0])
+
+    def test_a_cluster_scoped_finding_gets_the_cluster_wide_directory(self):
+        name = "acme-prod/us-east1/prod-a"
+        scoped = finding(name, "")
+        scoped.update(check="cluster-admin-binding", object="ClusterRole/foo", title="Cluster admin")
+        a = self.child_result(name, [scoped])
+        rc, out, _, err = self.assemble_ws([(name, a)], self.gitops_checkout())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.located(out)[f"ClusterRole/foo@{name}"],
+                         {"namespace_directory": {"path": "clusters/prod-a/apps/payments", "source": "cluster"}})
+
+    def assemble_over(self, extra, name="acme-prod/us-east1/prod-a"):
+        """assemble --workspace over gitops_checkout plus `extra(root)`'s changes, with one
+        workload finding on prod-a and one on prod-b; (rc, located, stdout, err, document text)."""
+        b_name = "acme-prod/us-east1/prod-b"
+        root = self.gitops_checkout()
+        git_checkout(root, {"clusters/prod-b/web/deploy.yaml": (
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\n")})
+        extra(root)
+        for stale in self.dir.glob("rec-*.json"):
+            stale.unlink()
+        a = self.child_result(name, [self.workload_finding(name)])
+        b = self.child_result(b_name, [self.workload_finding(b_name)])
+        rc, out, stdout, err = self.assemble_ws([(name, a), (b_name, b)], root)
+        return rc, self.located(out), stdout, err, out.read_text()
+
+    def test_a_link_out_of_the_checkout_is_never_read_and_costs_its_cluster(self):
+        outside = self.dir / "outside-secret-target.yaml"
+        outside.write_text(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\n"
+            "# MARKER-7f3c2e-never-read\n", encoding="utf-8")
+        reads = []
+        real_open = io.open
+
+        def watch_open(path, *a, **kw):
+            # Both the path as given and where it leads: opening the link entry
+            # itself follows it to the target.
+            if isinstance(path, (str, os.PathLike)):
+                reads.extend((str(path), os.path.realpath(path)))
+            return real_open(path, *a, **kw)
+
+        def extra(root):
+            (root / "clusters/prod-a/apps/payments/evil.yaml").symlink_to(outside)
+            (root / "clusters/prod-a/zero.yaml").symlink_to("/dev/zero")
+
+        # builtins.open for open() and shutil; io.open for Path.read_text, which
+        # the collector's indexers read through.
+        with mock.patch("builtins.open", side_effect=watch_open), mock.patch("io.open", side_effect=watch_open):
+            rc, located, stdout, err, text = self.assemble_over(extra)
+        self.assertEqual(rc, 0, err)
+        for output in (stdout, err, text):
+            self.assertNotIn("MARKER-7f3c2e", output)
+            self.assertNotIn(str(outside), output)
+            self.assertNotIn("outside-secret-target", output)
+        self.assertTrue(reads, "the spy saw no open at all")
+        self.assertFalse(any("outside-secret-target" in r or r == "/dev/zero" for r in reads), reads)
+        # prod-a's tree is withheld whole; prod-b keeps its declaration, but no
+        # namespace directory is answered anywhere.
+        self.assertIsNone(located["Deployment/api@acme-prod/us-east1/prod-a"])
+        self.assertEqual(located["Deployment/api@acme-prod/us-east1/prod-b"], {
+            "declaration": {"path": "clusters/prod-b/web/deploy.yaml", "directory": "clusters/prod-b/web"}})
+        self.assertIn('no candidate will carry a declaration: "clusters/prod-a/apps/payments/evil.yaml" was left out', stdout)
+        self.assertIn('no candidate on cluster "prod-a" will carry a declaration', stdout)
+        self.assertIn('"clusters/prod-a/zero.yaml" was left out', stdout)
+
+    def test_a_link_to_the_checkouts_root_is_kept_as_the_snapshot_keeps_it(self):
+        _, baseline, base_stdout, _, _ = self.assemble_over(lambda root: None)
+
+        def extra(root):
+            (root / "self").symlink_to(".")
+            (root / "docs").mkdir(exist_ok=True)
+            (root / "docs/top").symlink_to("..")
+
+        rc, located, stdout, err, _ = self.assemble_over(extra)
+        self.assertEqual(rc, 0, err)
+        # No gap line, and no withheld marker: every answer stays as without the links.
+        self.assertEqual(stdout, base_stdout)
+        self.assertNotIn("was left out", stdout)
+        self.assertEqual(located, baseline)
+        self.assertIn("namespace_directory", json.dumps(located))
+
+    def test_a_file_name_with_a_newline_cannot_forge_a_line_of_stdout(self):
+        forged = "x\nno candidate will carry a declaration: forged\nforged-checkout\n.yaml"
+
+        def extra(root):
+            (root / "clusters/prod-a" / forged).symlink_to("/etc/hostname")
+
+        rc, _, stdout, err, _ = self.assemble_over(extra)
+        self.assertEqual(rc, 0, err)
+        lines = stdout.splitlines()
+        self.assertEqual(len(lines), 1, stdout)
+        self.assertIn(json.dumps(f"clusters/prod-a/{forged}"), lines[0])
+        self.assertFalse(any(line.startswith(("no candidate will carry a declaration: forged", "forged-checkout")) for line in lines))
+
+    def test_links_into_git_or_through_a_link_and_special_files_are_left_out(self):
+        cases = {
+            "into .git": lambda root: (root / "clusters/prod-a/apps/payments/cfg.yaml").symlink_to("../../../../.git/config"),
+            "through a link": lambda root: (
+                (root / "clusters/prod-a/alias").symlink_to("apps"),
+                (root / "clusters/prod-a/apps/payments/via.yaml").symlink_to("../../alias/payments/deploy.yaml"),
+            ),
+            "a FIFO": lambda root: os.mkfifo(root / "clusters/prod-a/apps/payments/pipe.yaml"),
+            # The snapshot refuses an absolute target even when it names a file in the tree.
+            "absolute": lambda root: (root / "clusters/prod-a/apps/payments/abs.yaml").symlink_to(
+                root.resolve() / "clusters/prod-a/apps/payments/deploy.yaml"),
+            # A lexical normpath drops `alias/..`; the snapshot walks it and meets the link.
+            "a .. through a link": lambda root: (
+                (root / "clusters/prod-a/alias").symlink_to("apps"),
+                (root / "clusters/prod-a/apps/payments/via.yaml").symlink_to("../../alias/../apps/payments/deploy.yaml"),
+            ),
+            # `.git` as a case-insensitive file system would open it.
+            "into .Git": lambda root: (root / "clusters/prod-a/apps/payments/cfg.yaml").symlink_to("../../../../.Git/config"),
+        }
+        for label, extra in cases.items():
+            with self.subTest(label):
+                rc, located, stdout, err, _ = self.assemble_over(extra)
+                self.assertEqual(rc, 0, err)
+                self.assertIn("was left out of the index", stdout)
+                self.assertIsNone(located["Deployment/api@acme-prod/us-east1/prod-a"])
+                self.assertIn("declaration", located["Deployment/api@acme-prod/us-east1/prod-b"])
+
+    def bare_fixture(self, root):
+        """A directory laid out as a bare repository under prod-a, holding YAML."""
+        bare = root / "clusters/prod-a/fixture"
+        (bare / "objects").mkdir(parents=True)
+        (bare / "refs").mkdir()
+        (bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (bare / "objects/other.yaml").write_text(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: other\n  namespace: payments\n", encoding="utf-8")
+
+    def test_a_bare_repository_layout_is_left_out_and_costs_its_cluster(self):
+        rc, located, stdout, err, _ = self.assemble_over(self.bare_fixture)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout.splitlines(), [
+            'no candidate will carry a declaration: "clusters/prod-a/fixture" was left out of the index '
+            f"({vcs_client.BARE_LAYOUT_SKIPPED}); no candidate on cluster \"prod-a\" will carry a declaration, "
+            "and no candidate will carry a namespace_directory"])
+        self.assertIsNone(located["Deployment/api@acme-prod/us-east1/prod-a"])
+        self.assertEqual(located["Deployment/api@acme-prod/us-east1/prod-b"], {
+            "declaration": {"path": "clusters/prod-b/web/deploy.yaml", "directory": "clusters/prod-b/web"}})
+
+    def test_a_link_into_a_bare_repository_layout_costs_its_own_cluster(self):
+        def extra(root):
+            self.bare_fixture(root)
+            (root / "clusters/prod-b/web/other.yaml").symlink_to("../../prod-a/fixture/objects/other.yaml")
+
+        rc, located, stdout, err, _ = self.assemble_over(extra)
+        self.assertEqual(rc, 0, err)
+        self.assertIn('"clusters/prod-b/web/other.yaml" was left out of the index (a link to a file the index dropped); '
+                      'no candidate on cluster "prod-b" will carry a declaration', stdout)
+        self.assertEqual(set(located.values()), {None})
+
+    def test_a_link_to_a_link_inside_the_checkout_is_read_as_the_file_at_its_end(self):
+        """The snapshot keeps a link whose last component is another link, as a clone does."""
+        def extra(root):
+            (root / "clusters/prod-b/web/deploy.yaml").rename(root / "clusters/prod-b/shared.txt")
+            (root / "clusters/prod-b/web/deploy.yaml").symlink_to("hop")
+            (root / "clusters/prod-b/web/hop").symlink_to("../shared.txt")
+
+        rc, located, stdout, err, _ = self.assemble_over(extra)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, "")
+        self.assertEqual(located["Deployment/api@acme-prod/us-east1/prod-b"]["declaration"],
+                         {"path": "clusters/prod-b/web/deploy.yaml", "directory": "clusters/prod-b/web"})
+
+    def test_a_link_inside_the_checkout_is_read_as_the_file_it_names(self):
+        def extra(root):
+            (root / "clusters/prod-b/web/deploy.yaml").unlink()
+            (root / "clusters/prod-b/web/deploy.yaml").symlink_to("../shared.yaml")
+            (root / "clusters/prod-b/shared.yaml").write_text(
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\n", encoding="utf-8")
+
+        rc, located, stdout, err, _ = self.assemble_over(extra)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, "")
+        # Two files now declare it (the link and its target): the index refuses to choose.
+        self.assertNotIn("declaration", located["Deployment/api@acme-prod/us-east1/prod-b"] or {})
+        self.assertIn("declaration", located["Deployment/api@acme-prod/us-east1/prod-a"])
+
+    def test_more_yaml_than_the_collector_indexes_annotates_nothing(self):
+        collect = audit_report._collect_module()
+        with mock.patch.object(collect, "MIRROR_MAX_FILES", 2):
+            rc, located, stdout, err, _ = self.assemble_over(lambda root: None)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, "no candidate will carry a declaration: the checkout holds more YAML than the collector "
+                                 "indexes (2 files)\n")
+        self.assertEqual(set(located.values()), {None})
+
+    def test_a_file_nested_past_the_recursion_limit_annotates_nothing_and_assembles(self):
+        def extra(root):
+            (root / "clusters/prod-a/deep.yaml").write_text("[" * 20000 + "]" * 20000, encoding="utf-8")
+
+        rc, located, stdout, err, _ = self.assemble_over(extra)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, "no candidate will carry a declaration: the checkout's indexes could not be built "
+                                 "(RecursionError)\n")
+        self.assertEqual(set(located.values()), {None})
+        audit_report.check_assembled(str(self.dir / "findings.json"))
+
+    def test_finish_dry_run_turns_an_assembled_location_into_the_manual_route_note(self):
+        """End to end: `assemble --workspace`, then a real `finish --assembled --dry-run`
+        reading the document from disk, as the parent runs it."""
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [self.workload_finding(name)])
+        _, out, _, err = self.assemble_ws([(name, a)], self.gitops_checkout())
+        noted = []
+        real = audit_report.disclose_manual_routes_and_log
+
+        def spy(findings, *args, **kwargs):
+            real(findings, *args, **kwargs)
+            noted.extend(findings)
+
+        argv = ["finish", "--audit", AUDIT, "--findings-file", str(out), "--assembled", "--dry-run",
+                "--no-collector-manifest", "the records route"]
+        with mock.patch.object(audit_report, "disclose_manual_routes_and_log", side_effect=spy), contextlib.chdir(self.dir):
+            rc, stdout, err = self.run_cmd(argv)
+        self.assertEqual(rc, 0, err)
+        [published] = noted
+        self.assertNotIn(audit_report.LOCATION_KEY, published)
+        self.assertEqual(published["remediation"]["note"], (
+            "Apply a default-deny NetworkPolicy.\n\n"
+            "_(Declared in this repository at `clusters/prod-a/apps/payments/deploy.yaml`. "
+            "Make the change in the repository, not on the live object.)_"))
+        self.assertIn(f"DRY RUN: {published['id']}: its manual remediation now names where the fix belongs", err)
+        self.assertNotIn(audit_report.LOCATION_KEY, stdout)
+
+    def test_assemble_from_a_manifest_with_a_workspace_writes_the_locations_too(self):
+        path, name = self.manifest_file()
+        checkout = git_checkout(self.dir / "gitops-manifest", {"clusters/prod-us-east/payments/deploy.yaml": (
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\n")})
+        out = self.dir / "findings.json"
+        rc, stdout, err = self.run_cmd(["assemble", "--audit", AUDIT, "--manifest-file", str(path),
+                                        "--workspace", str(checkout), "--out", str(out)])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stdout, "")
+        self.assertEqual(self.located(out), {f"Namespace/payments@{name}": {
+            "namespace_directory": {"path": "clusters/prod-us-east/payments", "source": "sibling"}}})
+        audit_report.check_assembled(str(out))
+
+    def test_the_digest_covers_the_locations(self):
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [self.workload_finding(name)])
+        _, out, _, _ = self.assemble_ws([(name, a)], self.gitops_checkout())
+        args = argparse.Namespace(findings_file=str(out), assembled=True, dry_run=True, store_only=False, scheduled=False, no_promote=False)
+        sentinel = RuntimeError("reached load_findings")
+        with mock.patch.object(audit_report, "run_started_iso", return_value=None), \
+                mock.patch.object(audit_report, "load_findings", side_effect=sentinel):
+            with self.assertRaises(RuntimeError) as caught:
+                audit_report._finish(args, AUDIT)
+            self.assertIs(caught.exception, sentinel)
+            # A location edited after assemble is refused like any other edit.
+            out.write_text(out.read_text().replace("deploy.yaml", "other.yaml"), encoding="utf-8")
+            with self.assertRaisesRegex(audit_report.ValidationError, "changed after `assemble` or `fill`"):
+                audit_report._finish(args, AUDIT)
+
+    def test_finish_takes_the_locations_off_an_assembled_document_only(self):
+        name = "acme-prod/us-east1/prod-a"
+        a = self.child_result(name, [self.workload_finding(name)])
+        _, out, _, _ = self.assemble_ws([(name, a)], self.gitops_checkout())
+        sentinel = RuntimeError("after the locations were taken")
+        real_take = audit_report.take_assembled_locations
+        for assembled in (True, False):
+            with self.subTest(assembled=assembled):
+                loaded = json.loads(out.read_text())
+                args = argparse.Namespace(findings_file=str(out), assembled=assembled, dry_run=True, store_only=False,
+                                          scheduled=False, no_promote=False)
+                returned = []
+
+                def take(findings, *, assembled):
+                    returned.append(real_take(findings, assembled=assembled))
+                    return returned[-1]
+
+                with mock.patch.object(audit_report, "run_started_iso", return_value=None), \
+                        mock.patch.object(audit_report, "load_findings", return_value=loaded), \
+                        mock.patch.object(audit_report, "take_assembled_locations", side_effect=take), \
+                        mock.patch.object(audit_report, "findings_predate_run", side_effect=sentinel):
+                    with self.assertRaises(RuntimeError):
+                        audit_report._finish(args, AUDIT)
+                self.assertNotIn(audit_report.LOCATION_KEY, loaded["findings"][0])
+                [taken] = returned
+                if assembled:
+                    fid = audit_report.derive_finding_id(loaded["findings"][0])
+                    self.assertEqual(taken[fid]["declaration"]["path"], "clusters/prod-a/apps/payments/deploy.yaml")
+                else:
+                    self.assertEqual(taken, {})
 
     # fill
 
@@ -1201,6 +1667,153 @@ class RecordsTest(unittest.TestCase):
         rc, _, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(self.dir / "r.json"), "--from-manifest", str(self.child_manifest())])
         self.assertEqual(rc, 2)
         self.assertIn("--from-manifest and --cluster go together", err)
+
+
+
+def git_checkout(root, files):
+    """A real git repository at `root` holding `files` (path -> text), committed."""
+    root.mkdir(parents=True, exist_ok=True)
+    for rel, text in files.items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+    for argv in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "init"]):
+        subprocess.run(["git", *argv], cwd=root, check=True, env=env, capture_output=True)
+    return root
+
+
+class WorkspaceTest(unittest.TestCase):
+    """`workspace` (#10462): the parent's checkout for `assemble --workspace`."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
+        self.record = {"repo": "acme/fleet", "context_repos": []}
+        patches = [
+            mock.patch.object(audit_report, "read_run_record", side_effect=lambda audit_id, repo=None: self.record),
+            mock.patch.dict(os.environ, {"CREDENTIAL_PROXY_URL": "http://broker.invalid"}),
+            mock.patch.object(audit_report, "this_run_id", side_effect=lambda audit_id: self.run_id),
+        ]
+        self.run_id = "task-1"
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_workspace(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = audit_report.main(["workspace", "--audit", AUDIT])
+        return rc, out.getvalue(), err.getvalue()
+
+    def stub_clone(self, files=None):
+        calls = []
+
+        def clone(repository, branch=None, *, force=False, key=None):
+            calls.append((repository, force, key))
+            tree = git_checkout(self.dir / "vcs" / "copy", files or {"clusters/prod-a/app.yaml": "kind: ConfigMap\n"})
+            return {"path": str(tree), "repo": repository}
+
+        return clone, calls
+
+    def assert_gap(self, rc, out, why):
+        self.assertEqual(rc, 0)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 1, out)
+        self.assertTrue(lines[0].startswith("no candidate will carry a declaration: "), out)
+        self.assertIn(why, lines[0])
+
+    def test_prints_the_path_of_the_checkout_the_client_made(self):
+        clone, calls = self.stub_clone()
+        with mock.patch.object(vcs_client, "clone", side_effect=clone):
+            rc, out, err = self.run_workspace()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, f"{self.dir / 'vcs' / 'copy'}\n")
+        self.assertTrue((Path(out.strip()) / ".git").is_dir())
+        # The run's recorded repository, under a key of its own, never a branch.
+        self.assertEqual(calls, [("acme/fleet", True, f"fleet-audit-declarations-{AUDIT}-task-1")])
+
+    def test_two_runs_of_one_audit_get_their_own_checkouts(self):
+        """A concurrent run of the same audit never replaces the checkout another is indexing."""
+        paths = []
+
+        def clone(repository, branch=None, *, force=False, key=None):
+            tree = git_checkout(self.dir / "vcs" / key, {"clusters/prod-a/app.yaml": "kind: ConfigMap\n"})
+            return {"path": str(tree), "repo": repository}
+
+        for run_id in ("task-a", "cron/run b", None):
+            self.run_id = run_id
+            with mock.patch.object(vcs_client, "clone", side_effect=clone):
+                rc, out, err = self.run_workspace()
+            self.assertEqual(rc, 0, err)
+            paths.append(out.strip())
+        self.assertEqual(len(set(paths)), 3)
+        self.assertTrue(paths[1].endswith("-cron-run-b"))
+        # No run id: this process's.
+        self.assertTrue(paths[2].endswith(f"-pid{os.getpid()}"))
+
+    def test_the_size_bound_is_twice_the_collectors_mirror_bound(self):
+        collect = audit_report._collect_module()
+        self.assertEqual(audit_report.WORKSPACE_MAX_BYTES, 2 * collect.MIRROR_MAX_BYTES)
+
+    def test_no_forge_is_a_gap_and_clones_nothing(self):
+        self.record = {"repo": audit_report.NO_FORGE_REPO, "context_repos": []}
+        with mock.patch.object(vcs_client, "clone", side_effect=AssertionError("cloned")):
+            rc, out, _ = self.run_workspace()
+        self.assert_gap(rc, out, "no GitOps repository is connected")
+
+    def test_no_run_record_is_a_gap(self):
+        self.record = None
+        rc, out, _ = self.run_workspace()
+        self.assert_gap(rc, out, "run `start` first")
+
+    def test_an_unset_broker_is_a_gap(self):
+        with mock.patch.dict(os.environ, {"CREDENTIAL_PROXY_URL": ""}), \
+                mock.patch.object(vcs_client, "clone", side_effect=AssertionError("cloned")):
+            rc, out, _ = self.run_workspace()
+        self.assert_gap(rc, out, "CREDENTIAL_PROXY_URL is unset")
+
+    def test_a_client_that_will_not_import_is_a_gap(self):
+        with mock.patch.dict(sys.modules, {"vcs_client": None}):
+            rc, out, _ = self.run_workspace()
+        self.assert_gap(rc, out, "the vcs client is not importable")
+
+    def test_the_broker_refusing_the_clone_is_a_gap(self):
+        refused = vcs_client.VcsError("this caller may not use clone", code="CALLER_VERB_FORBIDDEN")
+        with mock.patch.object(vcs_client, "clone", side_effect=refused):
+            rc, out, _ = self.run_workspace()
+        self.assert_gap(rc, out, "[CALLER_VERB_FORBIDDEN]")
+
+    def test_the_broker_refusing_a_clone_as_too_large_names_its_knob(self):
+        refused = vcs_client.VcsError("too large", code=audit_report._collect_module().CLONE_TOO_LARGE_CODE)
+        with mock.patch.object(vcs_client, "clone", side_effect=refused):
+            rc, out, _ = self.run_workspace()
+        self.assert_gap(rc, out, "CREDENTIAL_PROXY_MAX_CLONE_BYTES")
+
+    def test_a_checkout_over_the_bound_is_removed_and_is_a_gap(self):
+        clone, _ = self.stub_clone({"clusters/prod-a/big.yaml": "x" * 4096})
+        with mock.patch.object(vcs_client, "clone", side_effect=clone), \
+                mock.patch.object(vcs_client, "discard", side_effect=vcs_client.VcsError("no session")), \
+                mock.patch.object(audit_report, "WORKSPACE_MAX_BYTES", 1024):
+            rc, out, _ = self.run_workspace()
+        self.assert_gap(rc, out, "over WORKSPACE_MAX_BYTES (1024 bytes)")
+        self.assertIn("CREDENTIAL_PROXY_MAX_CLONE_BYTES", out)
+        self.assertFalse((self.dir / "vcs" / "copy").exists())
+
+    def test_any_other_client_failure_is_a_gap(self):
+        for error in (vcs_client.VcsError("the broker could not be reached"), OSError("disk full")):
+            with self.subTest(error=error), mock.patch.object(vcs_client, "clone", side_effect=error):
+                rc, out, _ = self.run_workspace()
+                self.assert_gap(rc, out, str(error))
+
+    def test_the_local_git_failing_is_a_gap(self):
+        """`vcs_client.clone` runs the sandbox's git with check=True and a timeout."""
+        for error in (subprocess.CalledProcessError(128, ["git", "clone"], stderr="fatal: bad bundle"),
+                      subprocess.TimeoutExpired(["git", "clone"], 600)):
+            with self.subTest(error=type(error).__name__), mock.patch.object(vcs_client, "clone", side_effect=error):
+                rc, out, _ = self.run_workspace()
+                self.assert_gap(rc, out, f"cloning acme/fleet failed: {error}")
 
 
 if __name__ == "__main__":

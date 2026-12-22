@@ -340,9 +340,12 @@ WORKFLOW_FILE = ".github/workflows/flaky-check-notify.yml"
 WATCHED_WORKFLOWS = (
     "A2A Module Tests",
     "Actionlint",
+    "Bench Harness Tests on the self-hosted pool",
     "Bus nats-server Version Tests",
+    "Bus nats-server Version Tests on the self-hosted pool",
     "Chart Release Size Encoder Tests",
     "CodeQL",
+    "CodeQL on the self-hosted pool",
     "Conformance",
     "Core-agent Harness Isolation Canary",
     "Docker Build",

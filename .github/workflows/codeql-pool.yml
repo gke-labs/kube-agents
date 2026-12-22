@@ -1,0 +1,113 @@
+name: CodeQL on the self-hosted pool
+
+# A copy of two legs of `analyze` in codeql.yml, Go and Python, on the
+# self-hosted runner pool, with the steps of the hosted job. It puts the load
+# of the two longest analyses on the pool and finds what fails only there,
+# before the job moves (.agents/rules/github_actions.md, "What may run on the
+# self-hosted runner pool"). Not a required check, and it reports nothing to
+# code scanning: codeql.yml still decides, and a red here holds no merge.
+#
+# The copy analyses and does not upload. `upload: never` on the analyze step
+# keeps the SARIF file on the runner, so the commit has one analysis per
+# category, the hosted one, and the alerts and the pull request's code
+# scanning annotations come from that alone. With no upload the job needs no
+# write scope. It holds `security-events: read`, which the hosted job has on a
+# pull request from a fork: the action reads its feature flags with it.
+#
+# A pool job writes no cache that another check restores. `setup-go` saves its
+# cache after a job on any event, so the copy sets `cache: false` on it. The
+# CodeQL action saves a cache from a run on the default branch only, which
+# this workflow does not have. The Go leg therefore builds with no Go cache,
+# and a new pod holds no CodeQL bundle, so `init` downloads it on every run: a
+# copy's time is an upper bound for a moved job.
+#
+# Pull requests to main only, under the hosted workflow's path filter: that is
+# where the load is. Release branches, pushes to main and the schedule do not
+# run it, and it has no manual dispatch, so main-broken-notify.yml has nothing
+# of this to watch. The flaky-check sweep watches it: a job that a lost runner
+# fails and a re-run passes is a report about the pool.
+# tests/test_codeql_pool_copy.py holds the copy to its hosted job. The
+# comments on the steps are in codeql.yml.
+# When the hosted job moves to the pool, delete this file, that test and this
+# workflow's name in WATCHED_WORKFLOWS (scripts/notify_flaky_check.py).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+    paths:
+      - "**.py"
+      - "**.go"
+      - "**/go.mod"
+      - "**/go.sum"
+      - "**.js"
+      - "**.mjs"
+      - "**.cjs"
+      - "**.jsx"
+      - "**.ts"
+      - "**.tsx"
+      - ".github/workflows/**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # As in the hosted workflow: cap the wait on one cache segment.
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
+
+jobs:
+  analyze-pool:
+    name: Analyze (${{ matrix.language }}) on the pool (not required)
+    if: >-
+      github.repository == 'gke-labs/kube-agents' &&
+      (github.event_name != 'pull_request' || startsWith(github.ref, 'refs/pull/'))
+    runs-on: kube-agents-ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      security-events: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: go
+            build-mode: manual
+          - language: python
+            build-mode: none
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        if: matrix.language == 'go'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "k8s-operator/go.mod"
+          cache: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Build the Go modules
+        if: matrix.language == 'go'
+        run: |
+          set -euo pipefail
+          for modfile in $(git ls-files -- 'go.mod' '*/go.mod'); do
+            module=$(dirname "$modfile")
+            echo "::group::go build ./... in $module"
+            (cd "$module" && go build ./...)
+            echo "::endgroup::"
+          done
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: "/language:${{ matrix.language }}"
+          # The one input the copy adds: analyse, and upload nothing.
+          upload: never
