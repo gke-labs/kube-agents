@@ -18,6 +18,13 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
+const (
+	// leaseExclusionChecks is how many sibling subtests TestFreePortsLeaseExclusion
+	// runs while a port is leased, dropping the false-pass probability without lease
+	// tracking from 1/4 to 2^-20.
+	leaseExclusionChecks = 20
+)
+
 // Three servers form a JetStream cluster through Start, in whichever mode
 // the environment picks: the same check, embedded or on the real binary,
 // that the Server methods agree across the two.
@@ -453,23 +460,24 @@ func TestFreePortsLeaseExclusion(t *testing.T) {
 		freePortRangeLow, freePortRangeHigh = origLow, origHigh
 	})
 
-	var first int
 	t.Run("holder", func(t *testing.T) {
-		first = FreePorts(t, 1)[0]
-		var second int
-		t.Run("sibling", func(t *testing.T) {
-			second = FreePorts(t, 1)[0]
-			if second == first {
-				t.Fatalf("FreePorts handed out port %d while still leased by active test", first)
-			}
-		})
-		// After sibling's cleanup ran, second is free again while first stays leased.
-		t.Run("after_sibling_cleanup", func(t *testing.T) {
-			third := FreePorts(t, 1)[0]
-			if third != second {
-				t.Fatalf("FreePorts returned %d after sibling cleanup, want %d (port %d is still leased)", third, second, first)
-			}
-		})
+		first := FreePorts(t, 1)[0]
+		wantOther := base
+		if first == base {
+			wantOther = base + 1
+		}
+		// Repeat while holder still leases first: without lease tracking, each
+		// pick over [base, base+2) is uniform, so leaseExclusionChecks runs
+		// drop the false-pass chance to 2^-20 while also verifying each sibling
+		// releases wantOther on cleanup.
+		for i := range leaseExclusionChecks {
+			t.Run(fmt.Sprintf("sibling_%d", i), func(t *testing.T) {
+				got := FreePorts(t, 1)[0]
+				if got != wantOther {
+					t.Fatalf("FreePorts handed out port %d while %d was leased (want %d)", got, first, wantOther)
+				}
+			})
+		}
 	})
 
 	// After holder's cleanup ran, both ports are free again.
