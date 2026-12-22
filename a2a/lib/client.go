@@ -202,8 +202,6 @@ var (
 	streamWaitWarnEvery   = 10 * time.Minute
 	// bindBackoff spaces the first bind's attempts; a test may fix it.
 	bindBackoff = fullJitterBackoff
-	// resubscribeBackoff spaces a rebuild's re-subscribe retries; a test may fix it.
-	resubscribeBackoff = fullJitterBackoff
 	// reconnectPoll paces Reconnect's wait for the rebuild to complete, and
 	// how often a rebuild waiting between dials or re-subscribe attempts
 	// checks for Close.
@@ -451,6 +449,11 @@ type Client struct {
 	// rebuildMu serializes terminal-close rebuilds so a flapping server can
 	// never leave a stale rebuild storing a dead connection last.
 	rebuildMu sync.Mutex
+	// resubscribeBackoff spaces a rebuild's re-subscribe retries; a test may
+	// set it on its own Client before calling resubscribe or resubscribeCore
+	// so it never races with background rebuilds of other tests. Nil uses
+	// fullJitterBackoff.
+	resubscribeBackoff func(int) time.Duration
 
 	// rebuilds counts terminal-close recoveries (NR-2); exposed for tests and
 	// health.
@@ -709,6 +712,9 @@ func (c *Client) rebuild() {
 			c.log.Info("nats rebuild complete")
 			return
 		}
+		if c.closing.Load() {
+			return
+		}
 		// The new connection died or its ClosedHandler fired mid-rebuild;
 		// that handler saw itself as current and could not schedule (this
 		// rebuild holds the lock), so go around and dial again.
@@ -716,9 +722,16 @@ func (c *Client) rebuild() {
 	}
 }
 
+func (c *Client) resubscribeDelay(attempt int) time.Duration {
+	if c.resubscribeBackoff != nil {
+		return c.resubscribeBackoff(attempt)
+	}
+	return fullJitterBackoff(attempt)
+}
+
 // sleepUnlessClosing waits d, or less if Close is called meanwhile, so a
 // rebuild waiting between dials or re-subscribe attempts doesn't outlive its
-// client.
+// client by more than reconnectPoll.
 func (c *Client) sleepUnlessClosing(d time.Duration) {
 	end := time.Now().Add(d)
 	for !c.closing.Load() {
@@ -733,8 +746,8 @@ func (c *Client) sleepUnlessClosing(d time.Duration) {
 // resubscribe re-establishes every durable on js, retrying failures — after a
 // server restart JetStream stream recovery can lag connection acceptance, and
 // abandoning a durable then would leave the process up, TCP green, and the
-// consumer silently deaf. Returns false if nc dies before every durable is
-// re-subscribed.
+// consumer silently deaf. Returns false if nc dies or Close is called before
+// every durable is re-subscribed.
 func (c *Client) resubscribe(subs []*durableSub, js jetstream.JetStream, nc *nats.Conn) bool {
 	pending := subs
 	attempt := 0
@@ -771,7 +784,7 @@ func (c *Client) resubscribe(subs []*durableSub, js jetstream.JetStream, nc *nat
 		}
 		pending = failed
 		attempt++
-		c.sleepUnlessClosing(resubscribeBackoff(attempt))
+		c.sleepUnlessClosing(c.resubscribeDelay(attempt))
 	}
 	return !nc.IsClosed()
 }

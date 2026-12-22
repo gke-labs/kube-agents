@@ -75,8 +75,8 @@ func (s *coreSub) start(nc *nats.Conn) error {
 
 // resubscribeCore re-binds every core subscription on nc, retrying a failed
 // bind (a flush that timed out) for as long as nc is alive, as resubscribe
-// does for durables. Returns false only when nc dies first, which the caller
-// answers by dialing again; it never gives up on a live connection, which
+// does for durables. Returns false only when nc dies or Close is called first,
+// which the caller answers by dialing again unless closing; it never gives up on a live connection, which
 // would leave it open and its subscriptions bound beside the next one.
 func (c *Client) resubscribeCore(cores []*coreSub, nc *nats.Conn) bool {
 	pending := cores
@@ -100,7 +100,7 @@ func (c *Client) resubscribeCore(cores []*coreSub, nc *nats.Conn) bool {
 		pending = failed
 		if len(pending) > 0 {
 			attempt++
-			c.sleepUnlessClosing(resubscribeBackoff(attempt))
+			c.sleepUnlessClosing(c.resubscribeDelay(attempt))
 		}
 	}
 	return !nc.IsClosed()

@@ -20,17 +20,12 @@ const (
 
 // assertResubscribeWakesOnClose runs fn with a fixed 5s resubscribe backoff,
 // waits until fn enters that backoff and stays parked, calls c.Close, and
-// asserts fn returns false well under 1s without retrying again.
-//
-// Callers must not call t.Parallel: assertResubscribeWakesOnClose mutates the
-// package-level resubscribeBackoff hook and guards it with swapsPackageStateEnv.
+// asserts fn returns false within 1s without retrying again.
 func assertResubscribeWakesOnClose(t *testing.T, name string, c *Client, fn func() bool) {
 	t.Helper()
-	t.Setenv(swapsPackageStateEnv, "1")
 	waiting := make(chan struct{}, 1)
 	var attempts atomic.Int32
-	was := resubscribeBackoff
-	resubscribeBackoff = func(int) time.Duration {
+	c.resubscribeBackoff = func(int) time.Duration {
 		attempts.Add(1)
 		select {
 		case waiting <- struct{}{}:
@@ -38,7 +33,6 @@ func assertResubscribeWakesOnClose(t *testing.T, name string, c *Client, fn func
 		}
 		return resubscribeTestBackoff
 	}
-	t.Cleanup(func() { resubscribeBackoff = was })
 
 	done := make(chan struct{})
 	var ok atomic.Bool
@@ -46,8 +40,6 @@ func assertResubscribeWakesOnClose(t *testing.T, name string, c *Client, fn func
 		defer close(done)
 		ok.Store(fn())
 	}()
-	// Registered after the resubscribeBackoff restore so LIFO cleanup waits for
-	// the goroutine to exit before restoring the package-level hook.
 	t.Cleanup(func() {
 		c.Close()
 		select {
@@ -89,6 +81,7 @@ func assertResubscribeWakesOnClose(t *testing.T, name string, c *Client, fn func
 }
 
 func TestResubscribeEndsOnClose(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	c, err := Connect(testCtx(t), clientURL(s), WithName("resubscribe-close"), WithLogger(slog.New(slog.DiscardHandler)))
 	if err != nil {
@@ -111,6 +104,7 @@ func TestResubscribeEndsOnClose(t *testing.T) {
 }
 
 func TestResubscribeCoreEndsOnClose(t *testing.T) {
+	t.Parallel()
 	s := runJetStreamServer(t, -1, t.TempDir(), func(o *natsserver.Options) { o.JetStream = false })
 	c, err := Connect(testCtx(t), clientURL(s), WithName("resubscribe-core-close"), WithLogger(slog.New(slog.DiscardHandler)))
 	if err != nil {
