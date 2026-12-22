@@ -1101,7 +1101,11 @@ Layout:
   `app.kubernetes.io/component: profiles` label, admitted only once that namespace's own
   fence (DNS, the bus and LiteLLM out, nothing in) is in place; **amended 12/14 (#8958):**
   and the pods of the bus migration's Jobs and of the cap bucket's age-raise Job, by their
-  `kubeagents.x-k8s.io/a2a-component` labels), and ~~**no pod-network peer for 8222 or 9222**~~ **no
+  `kubeagents.x-k8s.io/a2a-component` labels; **amended 12/15 (#9346):** and, only while
+  `spec.integration.console.webConsoleBus` is set (the chart's `webConsole.gatewayTurns`),
+  the chart's web console pod, by `app.kubernetes.io/name: web-console` and its release's
+  `app.kubernetes.io/instance`, in its own rule on 4222 alone: the first network path from the
+  web console to the bus, used as its `web-console` identity's grants allow), and ~~**no pod-network peer for 8222 or 9222**~~ **no
   pod-network peer for 8222, and one for 9222: the console server (amended 9/24,
   below)**; **amended 11/09:** 8222 admits the operator's pod, the same peer as 4222, which
   reads `config_load_time` there to confirm a config reload (below). The demo's
@@ -1242,6 +1246,14 @@ Layout:
   the operator's schedule destinations table names for the platform); it cannot tell whether
   the gateway posted in that thread, so within a served channel the gateway's word is taken.
   Core NATS.
+
+- **The session tool-call route.** A session pod's RPC calls to gateway-served tools
+  (`spec-a2a-payloads.md`, "Session tools"). Core NATS, outside `a2a.*` and `_INBOX`. The callout
+  grants each session pod in `APP` publish on `tools.session.ask.{pod}` and subscribe on
+  `tools.session.reply.{pod}.*`; `APP` exports `tools.session.ask.*` to `TRUSTED`, where only
+  `gateway` subscribes; `TRUSTED` (where only `gateway` publishes) exports `tools.session.reply.>`
+  to `APP`, where each session pod subscribes only to its own `tools.session.reply.{pod}.*`. No
+  other principal in `TRUSTED`, `APP`, or `CONSOLE` holds either subject.
 
 - **Bucket access is subject access.** KV and the Object Store ride internal subjects -
   `$KV.{bucket}.>`, `$O.{bucket}.C.>` / `$O.{bucket}.M.>`, plus the `$JS.API` surface for

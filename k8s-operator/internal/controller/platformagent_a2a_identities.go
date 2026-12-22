@@ -384,6 +384,14 @@ const (
 	// publisher and subscriber land with #4457.
 	a2aConsoleConfirmSubject = "chat.console.*.confirm"
 
+	// The session tool-call RPC route (a2a/lib/tool_rpc.go): core NATS,
+	// outside a2a.* and _INBOX. Each session pod publishes asks on
+	// tools.session.ask.<pod> (derived per pod by the callout) and reads
+	// answers on tools.session.reply.<pod>.*; only the gateway subscribes to
+	// asks and publishes answers.
+	a2aSessionToolAskWildcard   = "tools.session.ask.*"
+	a2aSessionToolReplyWildcard = "tools.session.reply.>"
+
 	// a2aBusUserEnv carries a2aAgentBusUser into the agent container. Not a
 	// credential: it selects the inbox prefix the client pins, and the grants
 	// come from the callout's answer about the ServiceAccount, not from this.
@@ -790,6 +798,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// piece 4): the gateway is the one writer, and the broker identity
 		// the one reader (brokerBusIdentity).
 		a2aScheduleReplyWildcard,
+		// The answer to a session pod's tool-call ask (a2a/lib/tool_rpc.go):
+		// the gateway is the one writer, and the callout lets each pod read
+		// only its own tools.session.reply.<pod>.*.
+		a2aSessionToolReplyWildcard,
 	}
 	publish = append(publish, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read (a2a/gateway/profiledir.go): the
@@ -909,6 +921,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			// one subject per calling pod. The broker identity is the one
 			// writer (brokerBusIdentity).
 			a2aScheduleAskWildcard,
+			// Session pods' tool-call asks (a2a/lib/tool_rpc.go). The callout
+			// binds each pod to its own tools.session.ask.<pod>, so the token
+			// names the caller.
+			a2aSessionToolAskWildcard,
 			"_INBOX.gateway.>",
 		},
 		// Defence in depth rather than a live subtraction. This deny was
@@ -1782,8 +1798,9 @@ func webConsoleServiceAccountName(agent *agentv1alpha1.PlatformAgent) string {
 // JetStream or KV verb: the console reads conversations through the gateway,
 // which bounds each read by the asker, never off the bus itself.
 //
-// Inert until the console dials the bus (#9208 step 4): the chart mounts the
-// token, but nothing reads it yet.
+// The console reads the token when it dials the bus for console-door turns
+// (webConsole.gatewayTurns, a2a/cmd/web-console/consoledoor.go); with that
+// off the chart still mounts it, and nothing reads it.
 func webConsoleBusIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
 	return a2aIdentity{
 		user:    a2aWebConsoleBusUser,

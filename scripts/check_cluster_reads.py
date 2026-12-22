@@ -192,7 +192,7 @@ FLAGS_WITH_VALUE = frozenset(
         "--as-uid", "--cache-dir", "--certificate-authority", "--client-certificate", "--client-key",
         "--tls-server-name", "--subresource", "--raw", "-f", "--filename",
         "-k", "--kustomize", "-v", "--v", "--field-manager", "--profile", "--profile-output",
-        OUTPUT_SHORT_FLAG, OUTPUT_LONG_FLAG,
+        "--proxy-url", OUTPUT_SHORT_FLAG, OUTPUT_LONG_FLAG,
     }
 )
 
