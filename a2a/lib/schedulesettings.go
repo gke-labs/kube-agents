@@ -61,11 +61,12 @@ const (
 	EnvScheduleSettingsFile = "KA_SCHEDULE_SETTINGS_FILE"
 
 	ScheduleSettingsVersion = 1
-	// ScheduleSettingsMaxBytes bounds the encoded object. The stallWatch
-	// section at the CRD's limits is about 11.6 KiB, and with the recap
-	// section at its limits beside it the whole is 16090 bytes
-	// (TestBothSectionsAtTheirMaximumFitThePart): a new section or a wider
-	// bound needs this raised first. A producer over the bound
+	// ScheduleSettingsMaxBytes bounds the encoded object. Each built-in row
+	// renders only its own helper's section, so a real part carries one: the
+	// largest is the stallWatch section at the CRD's limits, about 11.6 KiB.
+	// Both sections at their limits side by side, a part no row produces,
+	// still fit at 16090 bytes (TestBothSectionsAtTheirMaximumFitThePart), a
+	// guard rather than a case: a wider bound needs this checked first. A producer over the bound
 	// omits the part and logs its size; it never truncates, since a cut list
 	// would read as "exclude fewer".
 	ScheduleSettingsMaxBytes = 16 * 1024
@@ -158,10 +159,18 @@ func validateEODEventWatcherDailyReportSettings(s *EODEventWatcherDailyReportSet
 	if len(list) > EODEventWatcherExcludeNamespacesMax {
 		return fmt.Errorf("eodEventWatcherDailyReport: %d excluded namespaces, at most %d", len(list), EODEventWatcherExcludeNamespacesMax)
 	}
+	// A set, as the operator's field is (listType=set): a namespace listed
+	// twice is refused, so this reader is neither looser nor tighter than
+	// the API server.
+	seen := map[string]bool{}
 	for _, ns := range list {
 		if len(ns) > EODEventWatcherNamespaceMaxLen || !dns1123LabelRE.MatchString(ns) {
 			return errors.New("eodEventWatcherDailyReport: an excluded namespace is not a DNS label")
 		}
+		if seen[ns] {
+			return errors.New("eodEventWatcherDailyReport: an excluded namespace is listed twice")
+		}
+		seen[ns] = true
 	}
 	return nil
 }

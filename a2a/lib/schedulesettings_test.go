@@ -298,6 +298,7 @@ func TestTheRecapSectionHoldsItsBounds(t *testing.T) {
 		"a leading dash": {"-kube"},
 		"a closing dash": {"kube-"},
 		"empty":          {""},
+		"listed twice":   {"kube-system", "payments", "kube-system"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			body := `{"v":1,"settings":{"stallWatch":{"kinds":["all"]},"eodEventWatcherDailyReport":{"excludeNamespaces":` + quoted(list) + `}}}`
@@ -428,5 +429,17 @@ func TestEverySectionHasAReader(t *testing.T) {
 	}
 	if fmt.Sprint(fields) != fmt.Sprint(readers) {
 		t.Fatalf("sections %v, readers %v", fields, readers)
+	}
+}
+
+// Sections are looked up by their exact names. A section whose name differs
+// only in case (StallWatch for stallWatch) is not that section: it is ignored
+// as an unknown one, so the run's own script finds its section missing and
+// fails visibly, rather than reading a spelling no producer writes.
+func TestASectionNamedInAnotherCaseIsIgnored(t *testing.T) {
+	body := `{"v":1,"settings":{"StallWatch":{"kinds":["all"]},"eodEventWatcherDailyReport":{"excludeNamespaces":[]}}}`
+	got, dropped := readBody(t, body)
+	if got != `{"v":1,"settings":{"eodEventWatcherDailyReport":{"excludeNamespaces":[]}}}` || dropped != nil {
+		t.Fatalf("kept %s, dropped %v", got, dropped)
 	}
 }
