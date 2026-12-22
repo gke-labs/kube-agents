@@ -3091,8 +3091,9 @@ profiles:
   # project target: a credential that reaches that one project, read-only.
   # Only a built-in schedule's own run is given one; every other source is
   # refused. It never delegates and reads no repository (neither is a value),
-  # and the chart's admission policy pins those fields and its images. Off by
-  # default.
+  # and the chart's admission policy pins those fields and its images.
+  # Enabling it with admission policies off, or on Kubernetes before 1.30,
+  # fails the render, so it never renders unpinned. Off by default.
   fleetAuditProject:
     enabled: false
     description: >-
@@ -3276,8 +3277,8 @@ profiles:
   # Nothing compares the profile's list with the persona's, so keep them the
   # same.
   # A name is a lowercase DNS label of at most 44 characters, and not one of
-  # tse, cluster, fleet-audit, helpers, helpers-cluster, project-planner, platform
-  # or session. Off unless platformAgent.enabled, like the built-ins.
+  # tse, cluster, fleet-audit, fleet-audit-project, helpers, helpers-cluster,
+  # project-planner, platform or session. Off unless platformAgent.enabled, like the built-ins.
   #
   #   custom:
   #     - name: finops

@@ -1817,6 +1817,25 @@ place. The helpers policy has the same limit (#10606). Tested recovery:
   `kubectl -n <namespace> patch agentprofile fleet-audit --type merge -p '{"spec":{"harness":{"image":"<the target revision's harness image>"}}}'`
   (and `spec.persona.image` too, if it changed).
 
+Another, `kube-agents-fleet-audit-project-shape`, is also written in the chart
+(`templates/fleet-audit-project-admission-policy.yaml`), with no copy under
+`k8s-operator/config`. On a create or update of an `AgentProfile` named
+`fleet-audit-project` in the release's namespace, it refuses `spec.parameters`
+other than `project` (required) and `dry_run` (not required), a
+`spec.clusterRef` or `spec.targetShape`, `spec.yieldToPinned`, `spec.delegates`,
+`spec.repositoryReads` or `spec.scriptsOnly` set true, any `spec.tools` or
+`spec.scripts` entry, a bus topic, a `spec.identity.serviceAccountName`, a tier
+other than `read` or `unattended`, and a `spec.harness.image` or
+`spec.persona.image` outside the repository the chart renders for the profile
+(`profiles.fleetAuditProject.harness.image.repository` and
+`profiles.fleetAuditProject.persona.image.repository`, through
+`global.imageRegistry`), followed by anything but a tag, a digest, or both. It
+renders whether or not `profiles.fleetAuditProject.enabled`, and the profile
+never renders without it: enabling the profile with admission policies off, or
+on Kubernetes before 1.30, fails the render. It checks writes only, and a change
+of the profile's image registry or repository meets the same first-upgrade and
+rollback limit as the fleet-audit policy, with the same recovery.
+
 Another, `kube-agents-unattended-writes`, is generated from
 `k8s-operator/config/admission/unattended-writes-policy.yaml`. It refuses a
 create or update of a `PlatformAgent` that adds or changes an entry of
@@ -2250,7 +2269,7 @@ project's audit (the GCE compute and networking fabric audits). Its parameters a
 for it takes a project target: a credential that reaches that one project,
 read-only. Only a built-in schedule's own run is given one; every other source is
 refused. Its persona is the `persona-fleet-audit-project` image, built from
-`agents/fleet-audit-project/persona`, and its report scripts (and, with #10255, the two audits' collectors) are in
+`agents/fleet-audit-project/persona`, and its report scripts and the two audits' collectors are in
 the `a2a-worker` image under `/opt/kube-agents/scripts/fleet-audit`. Its tiers are
 `read` and `unattended`. It never delegates and reads no repository: neither is a
 value. `profiles.fleetAuditProject.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
@@ -2258,7 +2277,8 @@ control its spec. With admission policies on (Kubernetes 1.30 or later), the cha
 `kube-agents-fleet-audit-project-shape` policy pins an `AgentProfile/fleet-audit-project`
 in the release's namespace to that shape and to the chart's persona and worker image
 repositories, whether or not the profile is enabled, so a hand edit can't widen it.
-No built-in schedule runs it yet.
+The profile never renders unpinned: enabling it with admission policies off, or on
+Kubernetes before 1.30, fails the render. No built-in schedule runs it yet.
 
 The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
 `tse`, `cluster`, `fleet-audit`, `fleet-audit-project`, `helpers`, `helpers-cluster`, `project-planner`, `platform` or `session`. An entry takes no
