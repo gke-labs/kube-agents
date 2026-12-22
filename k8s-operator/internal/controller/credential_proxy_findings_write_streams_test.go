@@ -1,5 +1,3 @@
-//go:build findings_write_streams
-
 /*
 Copyright 2026.
 
@@ -17,23 +15,6 @@ limitations under the License.
 */
 
 package controller
-
-// PENDING: these tests are written ahead of the renderer and do not compile
-// without it, so they sit behind the findings_write_streams build tag and a
-// plain `go test ./...` skips them. The change that adds the renderer drops
-// the tag. Run them with:
-//
-//	go test -tags findings_write_streams ./internal/controller -run FindingsWriteStreams
-//
-// What they expect of that change (docs/designs/platform-as-profile-state-homes.md,
-// the row "The table of streams", and question 4):
-//   - builtinSchedule gains FindingsQueue *builtinFindingsQueueRow, the queue
-//     verbs of a row, with Verbs, Publisher, Source and CheckFamily;
-//   - findingsWriteStreamsTable(rows) renders the broker's table of streams,
-//     {"version":1,"rows":{"<stream>":{"verbs":[...],"publisher":"...","source":"...","checkFamily":"..."}}},
-//     with one row for each live, non-canary built-in row that declares verbs;
-//   - buildCredentialProxyEnv renders it once, as credentialProxyFindingsWriteStreamsEnv,
-//     from builtinSchedules alone, and mergeCredentialProxyEnv reserves the name.
 
 import (
 	"encoding/json"
@@ -199,9 +180,10 @@ func TestFindingsWriteStreamsTheAgentAndTheSandboxGetNoTable(t *testing.T) {
 	// agent-api-auth runs the broker's image beside the agent; it serves no
 	// findings write and must never hold the table, also when a
 	// spec.deployment.env entry tried to set it. Fail if the pod stops carrying
-	// it, so the loop below can't pass on an empty pod.
+	// it, so the loop below can't pass on an empty pod. It runs as a native
+	// sidecar, so it is among the init containers.
 	sawAgentAPIAuth := false
-	for _, container := range agentSpec.Containers {
+	for _, container := range append(append([]corev1.Container{}, agentSpec.Containers...), agentSpec.InitContainers...) {
 		if container.Name == agentAPIAuthContainerName {
 			sawAgentAPIAuth = true
 		}

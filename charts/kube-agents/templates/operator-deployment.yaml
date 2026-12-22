@@ -255,6 +255,16 @@ spec:
             {{- fail "operator.extraEnv sets HELPERS_PROFILE_IMAGE_REPOSITORIES. The chart sets it itself, from the helpers profile's image values, where the kube-agents-helpers-script-paths admission policy ships. Remove the entry." }}
             {{- end }}
             {{- end }}
+            {{- /* CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS, the broker's table
+                   of streams for findings writes, comes from the operator's
+                   built-in schedule rows alone. operator.extraEnv may not name
+                   it: the render fails rather than let a value look like it
+                   sets the table. */}}
+            {{- range $e := (.Values.operator.extraEnv | default list) }}
+            {{- if eq (toString (index ($e | default dict) "name")) "CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS" }}
+            {{- fail "operator.extraEnv sets CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS. The operator renders it on the broker from its built-in schedule rows. Remove the entry." }}
+            {{- end }}
+            {{- end }}
             {{- if include "kube-agents.helpersScriptPinShips" . }}
             - name: HELPERS_PROFILE_IMAGE_REPOSITORIES
               value: {{ include "kube-agents.helpersProfileImageRepositories" . | quote }}

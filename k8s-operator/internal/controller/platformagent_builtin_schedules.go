@@ -90,6 +90,13 @@ type builtinSchedule struct {
 	// pass), and is deleted otherwise. Only that row may set it: the verdict withholds any
 	// other row that does, rather than check it against sa-role-watch's pins.
 	SARoleWatchGate bool
+	// FindingsQueue is the row's queue verbs: the writes to the findings queue
+	// its runs may make, and the publisher they act as. The operator renders
+	// one row of the broker's table of streams for it when the row is live
+	// (no canary) and names a verb (findingsWriteStreamsTable). Nil, as on
+	// every row shipped so far, gives none, and the broker writes nothing for
+	// the stream.
+	FindingsQueue *builtinFindingsQueueRow
 	// Spec is what the schedule runs. Its Suspend is the default for a row no override names.
 	Spec agentv1alpha1.AgentScheduleSpec
 }
