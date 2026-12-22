@@ -1,14 +1,20 @@
 // Package cronmigrate is the one-time import of hand-made Hermes cron jobs
 // into user AgentSchedules (scheduling-on-profiles.md section 6, "migration"):
 // each job in a profile's cron/jobs.json that is not a built-in becomes an
-// origin: user AgentSchedule that is suspended and names no creator, so it
-// reads NeedsAdoption and never runs until a person adopts it through the
-// schedule tool's confirm.
+// origin: user AgentSchedule that names no creator and carries the
+// migration's marks. It runs at its profile's unattended tier, as the job ran
+// on Hermes cron, while the provenance admission policy keeps the marks to
+// the operator. A job that was paused, whose schedule was read in another
+// time zone, or whose delivery target can't be carried over, is created
+// suspended and runs only once a person adopts it, whatever its spec.suspend
+// later says (the reconciler keys on the annotations recording each). A
+// person may adopt one through the schedule tool's confirm to run it at
+// their own tier.
 //
 // A jobs.json is on the agent's own volume, which the agent can write, so
 // every field is untrusted input: nothing here runs it, a schedule is created
 // only where the reconciler would admit one, each object is held to a size,
-// and a person sees the whole job on the confirm card before it can run.
+// and it gets no more than the job had: its profile's unattended tier.
 // What the operator knows (which profiles exist, how many user schedules the
 // install already has) comes in as Inputs, never from the volume.
 package cronmigrate
@@ -33,31 +39,39 @@ import (
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/controller"
 )
 
-// Labels and annotations a migrated schedule carries. The annotations keep
-// what the CRD has no field for, so the person adopting it sees what the
-// Hermes job did (its time zone, its delivery target, that it was paused).
+// Labels and annotations a migrated schedule carries: the marks, which the
+// reconciler and the provenance policy key on (controller.MigratedFromLabel),
+// and annotations keeping what the CRD has no field for, so a person reading
+// or adopting it sees what the Hermes job did (its time zone, its delivery
+// target, that it was paused).
 const (
-	MigratedFromLabel      = "kubeagents.x-k8s.io/migrated-from"
-	MigratedFromHermesCron = "hermes-cron"
+	MigratedFromLabel      = controller.MigratedFromLabel
+	MigratedFromHermesCron = controller.MigratedFromHermesCron
 
-	JobIDAnnotation      = "kubeagents.x-k8s.io/migrated-job-id"
-	JobNameAnnotation    = "kubeagents.x-k8s.io/migrated-job-name"
-	TimezoneAnnotation   = "kubeagents.x-k8s.io/migrated-timezone"
-	DeliverAnnotation    = "kubeagents.x-k8s.io/migrated-deliver"
-	PausedAnnotation     = "kubeagents.x-k8s.io/migrated-paused"
-	DroppedAnnotation    = "kubeagents.x-k8s.io/migrated-dropped"
-	namePrefix           = "user-"
-	profileNamePartMax   = 40
-	nameHashLen          = 10
-	annotationValueMax   = 512
-	promptMaxBytes       = 16384
-	skillsMax            = 16
-	maxTurnsMin          = 1
-	maxTurnsMax          = 1000
-	objectMaxBytes       = 24 << 10
-	scheduleMaxLen       = 128
-	clipMax              = 64
-	deliverLocal         = "local"
+	JobIDAnnotation    = controller.MigratedJobIDAnnotation
+	JobNameAnnotation  = "kubeagents.x-k8s.io/migrated-job-name"
+	TimezoneAnnotation = controller.MigratedTimezoneAnnotation
+	DeliverAnnotation  = controller.MigratedDeliverAnnotation
+	PausedAnnotation   = controller.MigratedPausedAnnotation
+	DroppedAnnotation  = "kubeagents.x-k8s.io/migrated-dropped"
+	namePrefix         = "user-"
+	profileNamePartMax = 40
+	nameHashLen        = 10
+	annotationValueMax = 512
+	promptMaxBytes     = 16384
+	skillsMax          = 16
+	maxTurnsMin        = 1
+	maxTurnsMax        = 1000
+	objectMaxBytes     = 24 << 10
+	scheduleMaxLen     = 128
+	clipMax            = 64
+	deliverLocal       = "local"
+	// deliverAll is Hermes's every connected platform's home channel.
+	deliverAll = "all"
+	// deliverOrigin is Hermes's conversation the job came from.
+	deliverOrigin = "origin"
+	// deliverBotChat is Hermes's inbound turn into a profile's Bot Chat.
+	deliverBotChat       = "bot-chat"
 	scheduleKindCron     = "cron"
 	hermesStateCompleted = "completed"
 	hermesStatePaused    = "paused"
@@ -159,6 +173,11 @@ type Inputs struct {
 	// Timezones is each profile's Hermes time zone, where it is not UTC
 	// (HERMES_TIMEZONE or the profile's config.yaml); recorded, not applied.
 	Timezones map[string]string
+	// ChatPlatforms are the install's connected chat platforms, in Hermes's
+	// names (slack, google_chat). With exactly one, a job that delivered to
+	// that platform by name, or to `all`, delivered to its home channel, which
+	// is what `chat` posts to; with none or several, such a job is noted.
+	ChatPlatforms []string
 }
 
 // CapReason is the skip for a job past the install's cap.
@@ -230,6 +249,7 @@ type hermesJob struct {
 	MaxTurns       json.RawMessage `json:"max_turns"`
 	Enabled        *bool           `json:"enabled"`
 	Deliver        json.RawMessage `json:"deliver"`
+	Origin         json.RawMessage `json:"origin"`
 	NoAgent        bool            `json:"no_agent"`
 	Script         string          `json:"script"`
 	State          string          `json:"state"`
@@ -322,22 +342,31 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 	}
 
 	var notes []string
+	// A job is created suspended, and the reconciler admits it only once
+	// adopted, if it was paused, if its delivery target can't be carried
+	// over, or if its schedule was read in another time zone: the import
+	// doesn't set spec.timeZone yet (#9880), so the job would fire at another
+	// hour, and it waits until spec.timeZone names its Hermes zone.
+	suspend := false
 	annotations := map[string]string{JobIDAnnotation: id}
 	if name := strings.TrimSpace(j.Name); name != "" {
 		annotations[JobNameAnnotation] = name
 	}
 	if tz := in.Timezones[profile]; tz != "" && tz != "UTC" {
 		annotations[TimezoneAnnotation] = tz
-		notes = append(notes, "its schedule was read in "+tz+" and is now read in UTC: adjust it when adopting")
+		notes = append(notes, "its schedule was read in "+tz+" and would now be read in UTC, so it is suspended and runs only once adopted, with its hours set in UTC")
+		suspend = true
 	}
-	mode, deliverNote, original := deliveryMode(j.Deliver)
+	mode, deliverNote, original := deliveryMode(j.Deliver, j.Origin, in.ChatPlatforms)
 	if deliverNote != "" {
 		annotations[DeliverAnnotation] = original
-		notes = append(notes, deliverNote)
+		notes = append(notes, deliverNote+", so it is suspended and runs only once adopted, choosing where it reports")
+		suspend = true
 	}
 	if paused(j) {
 		annotations[PausedAnnotation] = "true"
-		notes = append(notes, "it was paused in Hermes")
+		notes = append(notes, "it was paused in Hermes, so it is suspended and runs only once adopted")
+		suspend = true
 	}
 	var dropped []string
 	for name, v := range map[string]json.RawMessage{"model": j.Model, "enabled_toolsets": j.EnabledToolset, "risk": j.Risk} {
@@ -373,7 +402,7 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 		},
 		Spec: agentv1alpha1.AgentScheduleSpec{
 			Schedule:   expr,
-			Suspend:    true,
+			Suspend:    suspend,
 			ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: profile},
 			Prompt:     prompt,
 			Skills:     skills,
@@ -460,7 +489,20 @@ func checkExpr(expr string) (string, string) {
 // deliveryMode maps Hermes's deliver (a string or list, comma-separated) to
 // the CRD's two modes: local when every target is local, chat otherwise.
 // note is "" when the mapping loses nothing; original is what the job said.
-func deliveryMode(raw json.RawMessage) (mode, note, original string) {
+//
+// It loses nothing when every target is one the CRD can say: `local`, `chat`
+// (the home channel), or, on an install with exactly one chat platform,
+// `all` or that platform named bare. Hermes reads `all` as every platform
+// with a home channel, and a bare platform as its home channel, except that
+// with no home channel set it posts to the job's origin when that is on the
+// platform: so a bare platform loses nothing only for a job whose origin
+// isn't on it. A list of those is the same as its parts: chat keeps the
+// run's report as local does and also posts it, so local alongside chat adds
+// nothing. A deliver that is missing, empty or names no target is local, as
+// Hermes reads it. Any other target (origin, a channel, a thread, another
+// platform, `all` or a bare platform with none or several platforms, a bare
+// platform the job's origin is on) the CRD cannot name, so it is noted.
+func deliveryMode(raw, origin json.RawMessage, platforms []string) (mode, note, original string) {
 	var targets []string
 	if present(raw) {
 		var one string
@@ -475,13 +517,38 @@ func deliveryMode(raw json.RawMessage) (mode, note, original string) {
 		}
 	}
 	original = strings.Join(targets, ",")
-	if len(targets) > 0 && !slices.ContainsFunc(targets, func(t string) bool { return t != deliverLocal }) {
+	if !slices.ContainsFunc(targets, func(t string) bool { return t != deliverLocal }) {
 		return agentv1alpha1.AgentScheduleDeliveryLocal, "", original
 	}
-	if len(targets) == 0 || (len(targets) == 1 && targets[0] == agentv1alpha1.AgentScheduleDeliveryChat) {
+	homeChannel := func(t string) bool {
+		if t == agentv1alpha1.AgentScheduleDeliveryChat {
+			return true
+		}
+		if len(platforms) != 1 {
+			return false
+		}
+		return t == deliverAll || (t == platforms[0] && !originOn(origin, t))
+	}
+	if !slices.ContainsFunc(targets, func(t string) bool { return t != deliverLocal && !homeChannel(t) }) {
 		return agentv1alpha1.AgentScheduleDeliveryChat, "", original
 	}
 	return agentv1alpha1.AgentScheduleDeliveryChat, "it delivered to " + original + " and now reports to the home channel", original
+}
+
+// originOn is whether the job's origin may be on platform: Hermes posts a
+// bare platform there when the platform has no home channel. An origin that
+// can't be read may be, so it counts.
+func originOn(origin json.RawMessage, platform string) bool {
+	if !present(origin) {
+		return false
+	}
+	var o struct {
+		Platform *string `json:"platform"`
+	}
+	if json.Unmarshal(origin, &o) != nil || o.Platform == nil {
+		return true
+	}
+	return *o.Platform == platform
 }
 
 func splitTargets(in []string) []string {

@@ -11811,6 +11811,18 @@ class TestLbWorldOpen(unittest.TestCase):
         hits = self.run_on(lb_service(ports=(27017, 22)))
         self.assertIn("22/TCP (SSH), 27017/TCP (MongoDB)", hits[0]["excerpt"])
 
+    def test_a_pending_service_on_a_foreign_load_balancer_class_is_flagged(self):
+        # bench/tasks/security-lb-world-open-baseline plants this shape: a class
+        # no controller owns keeps GKE from provisioning anything, and the check
+        # never reads the class, so the spec alone files it. Teaching the check
+        # that a foreign class is not public turns that case red; this test is
+        # where such a change meets it first.
+        svc = lb_service(name="world-open-redis", ports=(6379,), ingress=None)
+        svc["spec"]["loadBalancerClass"] = "eval.example.com/no-controller"
+        hits = self.run_on(svc)
+        self.assertEqual([h["object"] for h in hits], ["Service/world-open-redis"])
+        self.assertIn("no address assigned yet", hits[0]["excerpt"])
+
     def test_a_clusterip_is_not_flagged(self):
         self.assertEqual(self.run_on(lb_service(svc_type="ClusterIP")), [])
 

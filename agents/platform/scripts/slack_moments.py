@@ -3,8 +3,8 @@
 Pure functions only, like ``slack_presenter``, whose layout this reuses.
 ``gateway/slack_ux_moments.py`` decides when to post them.
 
-* A pull request the work opened (:func:`pr_opened`), or a GitLab merge
-  request: a bold headline naming it, the worker's own line below it as evidence, and "Open PR"
+* A pull request the work opened (:func:`pr_opened`) on GitHub or Bitbucket
+  Cloud, or a GitLab merge request: a bold headline naming it, the worker's own line below it as evidence, and "Open PR"
   ("Open MR" for a merge request; the primary button) and "Files changed" url buttons, beside a green side bar
   (:data:`PR_SIDE_BAR`). :func:`proposal_ref` reads one from the url the forge
   answered with when the work opened it, which no wording decides, and
@@ -43,6 +43,7 @@ into the headline and the attachment that carries the bar when it is posted.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Collection, Iterator, Sequence
 
 import slack_presenter as _presenter
@@ -67,6 +68,11 @@ MR_URL = re.compile(r"https://([^\s/<>|:@]+)(?::\d+)?/(?:[^\s/<>|]+/)+([^\s/<>|]
 #: ``repo_ref.GITLAB_CANONICAL_HOST``, spelt out: this module imports nothing but
 #: ``slack_presenter``, and the image-build check stages no ``repo_ref`` beside it.
 GITLAB_HOST = "gitlab.com"
+#: A Bitbucket Cloud pull request url over https: workspace, repository and
+#: number as groups 1 to 3, where :data:`PR_URL` has owner, repo and number; a
+#: tail (``/diff``, ``#comment-1``) is left out of the match. bitbucket.org and
+#: no other host, for :data:`PR_URL`'s reason.
+BITBUCKET_PR_URL = re.compile(r"https://bitbucket\.org/([^\s/<>|?#]+)/([^\s/<>|?#]+)/pull-requests/(\d+)")
 
 
 _PR_URLS: dict[str, re.Pattern] = {}
@@ -235,6 +241,9 @@ A_BEFORE_MR = re.compile(r"\b([Aa])(?=\s+[*_`]*MR !)")
 #: button's label and the files path.
 PR_LAYOUT = (PR_HEADLINE, PR_REF, PR_LEAD, OPEN_PR, FILES_PATH)
 MR_LAYOUT = (MR_HEADLINE, MR_REF, MR_LEAD, OPEN_MR, DIFFS_PATH)
+#: A Bitbucket Cloud pull request reads as a PR; its files are at ``/diff``.
+BITBUCKET_DIFF_PATH = "/diff"
+BITBUCKET_LAYOUT = (PR_HEADLINE, PR_REF, PR_LEAD, OPEN_PR, BITBUCKET_DIFF_PATH)
 PR_ACTION_PREFIX = "kage_pr"
 #: A line naming a PR or merge request by its number alone ("PR #99", "MR !12"), as
 #: :func:`evidence_line` finds the worker's line about one it opened.
@@ -315,6 +324,18 @@ NOT_PROSE = re.compile(r"^\s*[>|]")
 #: refuses); two steps on one line do not. Each label character opens one alternative only, so
 #: a long blank run cannot backtrack; the label's own blanks are collapsed afterwards.
 NEXT_STEP_LINE = re.compile(r"\[next:((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]", re.IGNORECASE)
+#: The confirm marker's line (:func:`offer_marker`), matched with case as the gateway's is.
+CONFIRM_MARKER_OPEN = "[confirm:"
+CONFIRM_MARKER_CLOSE = "]"
+#: Lines opening or closing a fenced block for the confirm marker's rule, as the gateway reads one.
+OFFER_FENCES = ("```", "~~~")
+#: What goes between the text and a confirm marker put back after it (:func:`visible_text`).
+OFFER_LINE_BREAK = "\n\n"
+#: The gateway's bound on an offer's summary, in characters (confirmOfferSummaryMax).
+OFFER_SUMMARY_MAX = 200
+#: Go's unicode.IsSpace, which strings.TrimSpace trims: narrower than str.strip(), which also
+#: trims the separators U+001C-U+001F.
+GO_SPACE = "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 #: What a declared step's label cannot hold: a Slack link or mention, which a button shows as
 #: typed, and the brackets of a second step.
 NEXT_STEP_REFUSED = re.compile(r"[<>|\[\]]")
@@ -364,12 +385,12 @@ def proposal_ref(
     """``(url, repo, number)`` for the PR or merge request at ``url``, else None.
 
     For a url a forge answered with when the work opened it, so no wording is
-    read: a PR on github.com or ``github_host``, or a merge request on
+    read: a PR on github.com, ``github_host`` or Bitbucket Cloud, or a merge request on
     :data:`GITLAB_HOST` or one of ``gitlab_hosts``, the hosts :func:`opened_prs`
     would announce, with any tail left out as it leaves it out.
     """
     text = str(url or "").strip()
-    match = _pr_url(github_host or "github.com").match(text)
+    match = _pr_url(github_host or "github.com").match(text) or BITBUCKET_PR_URL.match(text)
     if match is None:
         match = MR_URL.match(text)
         hosts = {GITLAB_HOST, *(host.lower() for host in gitlab_hosts)}
@@ -391,9 +412,10 @@ def evidence_line(text: str, url: str, number: str) -> str:
 def _proposals(
     line: str, gitlab_hosts: Collection[str], pr_url: re.Pattern = PR_URL
 ) -> list[tuple[re.Match, tuple]]:
-    """Each PR url (on the hosts ``pr_url`` matches) and merge request url on
-    ``gitlab_hosts`` in ``line``, in order, with its rules."""
+    """Each PR url (on the hosts ``pr_url`` matches, and on Bitbucket Cloud) and
+    merge request url on ``gitlab_hosts`` in ``line``, in order, with its rules."""
     found = [(match, PR_RULES) for match in pr_url.finditer(line)]
+    found += [(match, PR_RULES) for match in BITBUCKET_PR_URL.finditer(line)]
     found += [(match, MR_RULES) for match in MR_URL.finditer(line) if match.group(1).lower() in gitlab_hosts]
     return sorted(found, key=lambda item: item[0].start())
 
@@ -525,6 +547,14 @@ def _ref_markup(match: re.Match) -> str:
     return before[: -len(close)] if close and before.endswith(close) else before + close
 
 
+def pr_layout(url: str) -> tuple[str, str, str, str, str]:
+    """:data:`MR_LAYOUT` for a GitLab merge request url, :data:`BITBUCKET_LAYOUT` for a
+    Bitbucket Cloud pull request url, else :data:`PR_LAYOUT`."""
+    if MR_URL.match(url):
+        return MR_LAYOUT
+    return BITBUCKET_LAYOUT if BITBUCKET_PR_URL.match(url) else PR_LAYOUT
+
+
 def pr_headline(url: str, repo: str, number: str, state: str = "", draft: bool = False) -> str:
     """Headline for a PR or merge request; notes auto-merge when ``state`` is
     :data:`MERGED_STATE`, else a draft when ``draft`` is true."""
@@ -544,7 +574,7 @@ def pr_opened(
     """Blocks and fallback text for an opened PR or merge request; ``line`` is the
     worker's, the url shortened."""
     merge_request = MR_URL.match(url) is not None
-    _, ref_format, lead, open_label, files_path = MR_LAYOUT if merge_request else PR_LAYOUT
+    _, ref_format, lead, open_label, files_path = pr_layout(url)
     headline = pr_headline(url, repo, number, state=state, draft=draft)
     ref = PR_REF_URL.format(url=re.escape(url), tail=PR_URL_TAIL)
     span = re.compile(PR_REF_SPAN.format(lead=lead.format(number=number), ref=ref), re.IGNORECASE)
@@ -999,29 +1029,185 @@ def _step_shaped(line: str) -> bool:
     return NEXT_STEP_LINE.fullmatch(line.strip()) is not None
 
 
+def _go_trim(text: str) -> str:
+    """``text`` trimmed as Go's ``strings.TrimSpace`` trims it."""
+    return text.strip(GO_SPACE)
+
+
+def _offer_marker_line(text: str) -> tuple[list[str], int, str] | None:
+    """``(lines, index of the marker line, summary)`` for the offer ``text`` carries
+    (:func:`offer_marker`), or None."""
+    lines = (text or "").split("\n")
+    at, last, fenced, summary = -1, -1, False, ""
+    for i, line in enumerate(lines):
+        t = _go_trim(line)
+        if t.startswith(OFFER_FENCES):
+            fenced = not fenced
+            last = i
+            continue
+        if t:
+            last = i
+        if fenced or not (t.startswith(CONFIRM_MARKER_OPEN) and t.endswith(CONFIRM_MARKER_CLOSE)):
+            continue
+        if at >= 0:
+            return None
+        at = i
+        summary = _go_trim(t.removeprefix(CONFIRM_MARKER_OPEN).removesuffix(CONFIRM_MARKER_CLOSE))
+    if at < 0 or at != last or fenced or not _offer_summary_well_formed(summary):
+        return None
+    if not _go_trim("\n".join(lines[:at] + lines[at + 1:])):
+        return None
+    return lines, at, summary
+
+
+def _offer_summary_well_formed(summary: str) -> bool:
+    """The gateway's check on an offer's summary: not empty, at most :data:`OFFER_SUMMARY_MAX`
+    characters, valid UTF-8 (no lone surrogate), and no control character, format character
+    (a bidi override among them) or bracket."""
+    if not summary or len(summary) > OFFER_SUMMARY_MAX:
+        return False
+    try:
+        summary.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return not any(
+        ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or unicodedata.category(c) == "Cf" or c in "[]" for c in summary
+    )
+
+
+def offer_marker(text: str) -> tuple[str, str, bool]:
+    """``(summary, rest, True)`` for the one offer a reply carries, or ``("", text, False)``.
+
+    The gateway's rule (``parseConfirmMarker`` in ``a2a/gateway``; the Go port is
+    ``chatanswer.OfferMarker``): the reply's last line that isn't blank, outside any fenced
+    block, reading ``[confirm: <summary>]`` once trimmed as Go's ``strings.TrimSpace`` trims
+    (:data:`GO_SPACE`). ``rest`` is the reply with that line taken out. No offer when there is
+    no marker line, more than one outside a fence, one that isn't last, one whose summary is
+    empty, longer than :data:`OFFER_SUMMARY_MAX`, or holds a control or format character or a
+    bracket, or when nothing but the marker is left to post. A layout hides only a marker this
+    accepts: a refused one is no offer, and its line is prose.
+    """
+    found = _offer_marker_line(text)
+    if found is None:
+        return "", text, False
+    lines, at, summary = found
+    rest = "\n".join(lines[:at] + lines[at + 1:]).lstrip("\r\n").rstrip(" \t\r\n")
+    return summary, rest, True
+
+
+def _offer_split(text: str) -> tuple[str, str] | None:
+    """``(text above the marker line, trailing space trimmed; the marker line, trimmed)`` for a
+    reply with an offer (:func:`offer_marker`), or None."""
+    found = _offer_marker_line(text)
+    if found is None:
+        return None
+    lines, at, _summary = found
+    return "\n".join(lines[:at]).rstrip(GO_SPACE), _go_trim(lines[at])
+
+
 def visible_text(text: str) -> str:
     """``text`` as a person sees it: every step-shaped line at its end taken off.
 
     The ``[next: ...]`` line is plumbing between the agent and the presenters,
     which draw it as a button where one can render; no surface shows the line
     as text, a refused or second one included (a chat layout says a refused
-    step in words instead, ``refused_step``). Returns the text as written when
-    it ends on no such line.
+    step in words instead, ``refused_step``). When what is left ends on a confirm
+    marker the gateway takes (:func:`offer_marker`), the step lines above the marker
+    come off too and the marker stays last, where the gateway reads it; with nothing
+    else left the result is the marker alone. Returns the text as written when it
+    ends on no step line. The Go port is ``chatanswer.visibleText``.
     """
+    shown = _stepless_text(text)
+    split = _offer_split(shown)
+    if split is None:
+        return shown
+    head, line = split
+    above = _stepless_text(head)
+    if above == head:
+        return shown
+    return f"{above}{OFFER_LINE_BREAK}{line}" if above else line
+
+
+def _stepless_text(text: str) -> str:
+    """``text`` with the blank and step lines at its end taken off, or as written when it ends on
+    none. A blank line is one Go's ``strings.TrimSpace`` empties (:data:`GO_SPACE`), as the
+    gateway reads one, so the separators U+001C-U+001F are text here and can't be trimmed off a
+    line to leave a marker the gateway would take."""
     # One pass from the end: blank lines and step lines come off until anything else.
-    lines = (text or "").rstrip().split("\n")
+    lines = (text or "").rstrip(GO_SPACE).split("\n")
     end, took = len(lines), False
-    while end and (not lines[end - 1].strip() or _step_shaped(lines[end - 1])):
-        took = took or bool(lines[end - 1].strip())
+    while end and (not _go_trim(lines[end - 1]) or _step_shaped(lines[end - 1])):
+        took = took or bool(_go_trim(lines[end - 1]))
         end -= 1
-    return "\n".join(lines[:end]).rstrip() if took else text
+    return "\n".join(lines[:end]).rstrip(GO_SPACE) if took else text
+
+
+def posted_text(text: str) -> str:
+    """``text`` as a backend posts it (``chatanswer.VisibleOr``): :func:`visible_text`, or the text
+    as written when nothing else is left. An answer whose only text is a marker the gateway takes
+    and step lines posts without its trailing step lines: the marker alone would be no offer."""
+    shown = visible_text(text)
+    if not shown:
+        return text
+    stepless = _stepless_text(text)
+    if stepless != shown:
+        split = _offer_split(stepless)
+        if split is not None and shown == split[1]:
+            return stepless
+    return shown
+
+
+def posted_offer(text: str) -> tuple[str, str, str, bool]:
+    """``(summary, posted, rest, ok)``: the one confirm marker finder the layout and the gateway share.
+
+    ``posted`` is the answer as a backend posts it (:func:`posted_text`), and the offer is
+    :func:`offer_marker`'s reading of it, the gateway's own rule: ``summary`` and ``rest``, the
+    posted text without the marker line, when ``ok``. A layout leaves a marker out exactly when
+    this takes it, so a reader never sees a raw marker beside a Confirm control, nor loses one the
+    gateway won't draw. The Go port is ``chatanswer.PostedOffer``.
+    """
+    posted = posted_text(text)
+    summary, rest, ok = offer_marker(posted)
+    return summary, posted, rest, ok
+
+
+def _posted_marker_at(text: str) -> tuple[list[str], int] | None:
+    """``(lines, index)`` of the line holding the marker :func:`posted_offer` takes: the last line
+    that is neither blank nor a step line. None when there is no offer."""
+    if not posted_offer(text)[3]:
+        return None
+    lines = (text or "").split("\n")
+    for at in range(len(lines) - 1, -1, -1):
+        if not _go_trim(lines[at]) or _step_shaped(lines[at]):
+            continue
+        return (lines, at) if _marker_shaped(lines[at]) else None
+    return None
+
+
+def without_posted_offer(text: str) -> str:
+    """``text`` without the line holding the marker :func:`posted_offer` takes, the step lines
+    above and below it kept, so a layout reads the step and the prose as if the marker were never
+    there; ``text`` as written when there is no offer."""
+    found = _posted_marker_at(text)
+    if found is None:
+        return text
+    lines, at = found
+    return "\n".join(lines[:at] + lines[at + 1:])
+
+
+def _marker_shaped(line: str) -> bool:
+    """Whether ``line``, trimmed as the gateway trims it, opens and closes as a confirm marker."""
+    t = _go_trim(line)
+    return t.startswith(CONFIRM_MARKER_OPEN) and t.endswith(CONFIRM_MARKER_CLOSE)
 
 
 def next_step(text: str) -> tuple[str, str]:
     """``(text, label)``: the one next step an answer declares, split off, or ``(text, "")``.
 
     The agent declares it on the answer's last line, a line of its own reading
-    ``[next: <label>]``, the words a user would type to ask for it. The label is
+    ``[next: <label>]``, the words a user would type to ask for it. A layout takes the
+    confirm marker the gateway will take off first (:func:`without_posted_offer`), so a
+    step line just above or below that marker is still the answer's step. The label is
     one line of 1 to ``BUTTON_TEXT_MAX`` characters once its markup is made plain
     as an option's label is (``slack_presenter._plain``: paired emphasis and code
     marks go, a lone ``*`` in a glob stays), holding a letter or digit and no link

@@ -251,6 +251,40 @@ type AgentScheduleUnattendedWrite struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
 	SetBy string `json:"setBy"`
+	// Repositories are the repositories the schedule's unattended runs
+	// reach. An entry with no list reaches no repository, and the list gives
+	// no permit in this release. The list is one value: a change of an item
+	// or of the order of the items is a change of the entry, which the
+	// admission policy holds to the account in setBy.
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=32
+	// +optional
+	Repositories []AgentScheduleUnattendedRepository `json:"repositories,omitempty"`
+}
+
+// AgentScheduleUnattendedRepository names one repository that the unattended
+// runs of an entry's schedule reach: its forge, its host and its path.
+type AgentScheduleUnattendedRepository struct {
+	// Forge is the name of a forge that the PlatformAgent declares: the name
+	// of an entry of spec.integration.forges, or github where
+	// spec.integration.github declares the forge.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`
+	Forge string `json:"forge"`
+	// Host is the hostname of that forge, written out also where the forge
+	// leaves its host to the provider's default.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$`
+	Host string `json:"host"`
+	// Path is the repository's path on that host: two or more segments with
+	// a slash between them, such as an organisation and a name. Not a URL,
+	// and no segment of dots only.
+	// +kubebuilder:validation:MinLength=3
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:Pattern=`^\.*[A-Za-z0-9_-][A-Za-z0-9_.-]*(/\.*[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$`
+	Path string `json:"path"`
 }
 
 // UnattendedWriteMark says whether the operator uses an entry of
@@ -311,8 +345,9 @@ type UnattendedWritesObjectVersion struct {
 // spec.schedules.unattendedWrites.
 type UnattendedWriteEntryStatus struct {
 	// Digest is the SHA-256 of the whole entry, in hex, with its families as
-	// a set. An entry whose name, setBy or set of families changes has
-	// another digest, and is a new entry for the record.
+	// a set. An entry whose name, setBy, set of families or list of
+	// repositories changes has another digest, and is a new entry for the
+	// record.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
 	Digest string `json:"digest"`
@@ -392,14 +427,19 @@ type TierMember struct {
 	// one verified person. The a2a door's eval class isn't one: its callers
 	// name themselves under a shared token; its Google and Entra sign-in
 	// classes are.
-	// +kubebuilder:validation:Enum=gchat;slack;discord;a2a-google;a2a-entra
+	// +kubebuilder:validation:Enum=gchat;slack;teams;discord;a2a-google;a2a-entra
 	// +required
 	Backend string `json:"backend"`
 
 	// User is the person's id on that backend: their email on Google Chat
 	// (compared without case) and on a2a-google (as their Google token
 	// carries it), their Entra object id on a2a-entra (as their Entra token
-	// carries it), their user id on Slack or Discord.
+	// carries it) and on Microsoft Teams (compared without case), their user
+	// id on Slack or Discord. A Teams entry covers Teams chat only: a person
+	// who also calls the a2a door needs an a2a-entra entry too. It matches
+	// the id the Teams turn is attributed to: the Entra object id, unless
+	// the Teams allowlist names the person by Bot Framework user id. List
+	// the object id.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^[^,=\s\v\x85\p{Z}]+$`
@@ -709,6 +749,26 @@ type ConsoleIntegrationSpec struct {
 	// conversations.
 	// +optional
 	IdentityToken *ConsoleIdentityTokenSpec `json:"identityToken,omitempty"`
+
+	// WebConsoleBus, set, admits the chart's web console pod to the A2A bus
+	// (#9346): the bus NetworkPolicy gains one ingress peer on the client
+	// port, the pod labelled app.kubernetes.io/name=web-console and
+	// app.kubernetes.io/instance=instance, in this namespace. What it may do
+	// there is its bus identity's grants alone. The chart sets it while a
+	// web console feature that uses the bus is on
+	// (webConsole.gatewayTurns); unset, the NetworkPolicy is as before.
+	// +optional
+	WebConsoleBus *WebConsoleBusSpec `json:"webConsoleBus,omitempty"`
+}
+
+// WebConsoleBusSpec names the web console pod the bus admits.
+type WebConsoleBusSpec struct {
+	// Instance is the web console pod's app.kubernetes.io/instance label:
+	// the Helm release it belongs to.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Instance string `json:"instance"`
 }
 
 // ConsoleIdentityTokenSpec is the login token check the gateway applies.

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import re
@@ -33,6 +34,8 @@ COPIED = (
 SCRIPT = "scripts/release/open_upgrade_relabel_pr.sh"
 BRANCH = "relabel-upgrade-table/pending"
 FRAGMENTS = "docs/upgrade-pending"
+DATES = "scripts/release/release-dates.txt"
+DATES_HEADER = "# The publish date (UTC) of each GA release.\n"
 ISOLATED_ENV_VARS = ("GIT_USER_NAME", "GIT_USER_EMAIL", "STUB_OPEN_PR")
 # The template the review bot holds every description to. The body the script writes is read
 # against the repository's own copy, so a section added there fails here until the script answers it.
@@ -287,6 +290,117 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         self.assertIn("stray.txt", result.stderr)
         self.assertFalse(self.origin_has(f"refs/heads/{BRANCH}"))
         self.assertEqual([c for c in self.calls() if c.startswith("gh ")], [])
+
+    def write_dates(self, *lines: str) -> None:
+        """Commit a dates file holding the header and `lines`."""
+        path = self.repo.root / DATES
+        path.write_text(DATES_HEADER + "".join(f"{line}\n" for line in lines), encoding="utf-8")
+        self.repo.commit("chore: dates", code=False)
+
+    def tag_date(self, tag: str) -> str:
+        """The UTC date of an annotated tag, read from its tagger line."""
+        raw = self.repo.git("cat-file", "tag", tag)
+        stamp = int(next(line for line in raw.splitlines() if line.startswith("tagger ")).split()[-2])
+        return datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).date().isoformat()
+
+    def pushed(self, path: str) -> str:
+        return subprocess.run(["git", "--git-dir", str(self.origin), "show", f"{BRANCH}:{path}"],
+                              check=True, capture_output=True, text=True).stdout
+
+    def test_a_release_with_no_fragment_still_records_its_date(self):
+        self.write_dates(f"0.9.0 {self.tag_date('0.9.0')}")
+        self.repo.tag("1.0.0")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.pushed(DATES), f"{DATES_HEADER}0.9.0 {self.tag_date('0.9.0')}\n1.0.0 {self.tag_date('1.0.0')}\n",
+        )
+        changed = subprocess.run(["git", "--git-dir", str(self.origin), "show", "--name-only", "--format=",
+                                  f"refs/heads/{BRANCH}"], check=True, capture_output=True, text=True).stdout.split()
+        self.assertEqual(changed, [DATES])
+        create = [c for c in self.calls() if c.startswith("gh pr create")]
+        self.assertEqual(len(create), 1, self.calls())
+        self.assertIn("docs(release): record the publish date of 1.0.0", create[0])
+        self.assertFalse(any(c.startswith("npx ") for c in self.calls()), self.calls())
+        body = self.opened_body()
+        self.assertIn(f"- 1.0.0: {self.tag_date('1.0.0')}", body)
+        self.assertFalse(any("This change also records" in line for line in body), body)
+        self.assertTrue(any(line.startswith("This change records the publish date of 1.0.0") for line in body), body)
+        # Each section speaks of what this run changed: no prettier run, no table row.
+        text = "\n".join(body)
+        self.assertNotIn("prettier", text)
+        self.assertNotIn("from `pending`", text)
+        self.assertNotIn("Documentation only", text)
+        self.assertIn("a wrong date can refuse an upgrade", text)
+        self.assertIn("Not live-tested: a dates file", text)
+        self.assertNotIn("wrote the cells", text)
+        self.assertIn("Each date is its release tag's own (UTC).", text)
+        wanted = [heading for heading, _ in template_sections(TEMPLATE.read_text(encoding="utf-8"))]
+        written = {m.group(2): i for i, line in enumerate(body) if (m := HEADING_RE.match(line))}
+        for heading in wanted:
+            with self.subTest(heading=heading):
+                self.assertIn(heading, written)
+                after = [line for line in body[written[heading] + 1:] if line.strip()]
+                self.assertTrue(after and not HEADING_RE.match(after[0]), f"{heading} is left empty")
+
+    def test_a_fragment_and_a_date_ride_in_one_commit_under_the_relabel_title(self):
+        self.write_dates(f"0.9.0 {self.tag_date('0.9.0')}")
+        self.add_fragment("feat: shipped", "a shipped change")
+        self.repo.tag("1.0.0")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"1.0.0 {self.tag_date('1.0.0')}", self.pushed(DATES))
+        self.assertIn("| 1.0.0 | a shipped change | x |", self.pushed(PAGE))
+        create = [c for c in self.calls() if c.startswith("gh pr create")]
+        self.assertIn("move the pending rows 1.0.0 shipped into the table", create[0])
+        body = self.opened_body()
+        self.assertTrue(any("This change also records the publish date of 1.0.0" in line for line in body), body)
+        self.assertIn("- `a shipped change` → 1.0.0", body)
+        self.assertIn(f"- 1.0.0: {self.tag_date('1.0.0')}", body)
+
+    def test_every_missing_release_is_dated_in_version_order(self):
+        """A release whose relabel pull request was replaced before it merged is dated by the next run."""
+        self.write_dates()
+        self.repo.tag("0.10.0")
+        self.repo.tag("1.0.0")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        listed = [line.split()[0] for line in self.pushed(DATES).splitlines() if not line.startswith("#")]
+        self.assertEqual(listed, ["0.9.0", "0.10.0", "1.0.0"])
+        self.assertTrue(self.pushed(DATES).startswith(DATES_HEADER))
+        create = next(c for c in self.calls() if c.startswith("gh pr create"))
+        self.assertIn("record the publish date of 0.9.0, 0.10.0, 1.0.0", create)
+
+    def test_an_empty_dates_file_dates_every_release(self):
+        (self.repo.root / DATES).write_text("", encoding="utf-8")
+        self.repo.commit("chore: empty dates", code=False)
+        self.repo.tag("1.0.0")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        listed = [line.split()[0] for line in self.pushed(DATES).splitlines()]
+        self.assertEqual(listed, ["0.9.0", "1.0.0"])
+
+    def test_a_relabel_with_no_date_to_record_says_nothing_of_dates(self):
+        self.repo.tag("1.0.0", "HEAD")
+        self.write_dates(f"0.9.0 {self.tag_date('0.9.0')}", f"1.0.0 {self.tag_date('1.0.0')}")
+        self.add_fragment("feat: shipped", "a shipped change")
+        self.repo.tag("1.1.0")
+        self.write_dates(f"0.9.0 {self.tag_date('0.9.0')}", f"1.0.0 {self.tag_date('1.0.0')}", f"1.1.0 {self.tag_date('1.1.0')}")
+        result = self.run_script("1.1.0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = "\n".join(self.opened_body())
+        self.assertNotIn("dates file", text)
+        self.assertNotIn("records the publish date", text)
+        self.assertIn("Documentation only", text)
+
+    def test_every_release_dated_and_nothing_to_relabel_opens_nothing(self):
+        self.repo.tag("1.0.0")
+        self.write_dates(f"0.9.0 {self.tag_date('0.9.0')}", f"1.0.0 {self.tag_date('1.0.0')}")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("every release has its date", result.stdout)
+        self.assertFalse(self.origin_has(f"refs/heads/{BRANCH}"))
+        self.assertEqual(self.calls(), [])
 
     def test_a_version_that_is_not_a_release_number_is_refused(self):
         result = self.run_script(version="v1.0")

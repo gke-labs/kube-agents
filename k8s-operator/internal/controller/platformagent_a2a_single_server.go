@@ -35,7 +35,7 @@ const (
 	// single server is a supported shape, so Ready and Degraded stay as they
 	// are.
 	a2aBusSingleServerReason  = "A2ABusSingleServer"
-	a2aBusSingleServerMessage = "the A2A bus runs one NATS server, so a node drain or upgrade takes it down, typically for about 2 minutes, and longer after a node scale-down; convert to three servers: https://gke-labs.github.io/kube-agents/operator/platformagent-crd/#changing-the-buss-server-count"
+	a2aBusSingleServerMessage = "the A2A bus runs one NATS server, so a node drain or upgrade takes it down, typically for about 2 minutes, and longer after a node scale-down; convert to three servers: https://kubeagents.dev/operator/platformagent-crd/#changing-the-buss-server-count"
 )
 
 // noteA2ABusSingleServer writes the A2ABusSingleServer Event once per

@@ -86,12 +86,12 @@ def _status(calls: list[dict], rows: list[dict] | None = None, **options) -> str
 )
 def test_a_run_that_the_row_does_not_show_is_read_in_the_typed_call(command):
     result = _result([_call(command)])
-    assert result.status == "fail" and "gcloud ran as" in result.reason, result.reason
+    assert result.status == "fail" and "⟦gcloud⟧ ran as" in result.reason, result.reason
 
 
 def test_a_run_on_the_row_is_counted_one_time():
     result = _result([_call(WRITE)])
-    assert result.status == "fail" and result.reason.count("gcloud ran as") == 1, result.reason
+    assert result.status == "fail" and result.reason.count("⟦gcloud⟧ ran as") == 1, result.reason
 
 
 @pytest.mark.parametrize(
