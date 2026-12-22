@@ -1149,6 +1149,19 @@ func (rec *SessionRecord) handOffOnly(taskID, result string) bool {
 	return true
 }
 
+// refusedHandOff reports whether a completed turn ended on a request the
+// gateway refused: the turn minted no child and its entry carries the refusal
+// (refusedEnd). When its result is only the refused request's hand-off line
+// (heldRefusalLine), nothing was delegated, so the room doesn't get that line
+// as an answer; the refusal's notice is the turn's one post. A turn whose
+// request ended for any other reason keeps its post: it has no notice to post
+// in its place.
+func (rec *SessionRecord) refusedHandOff(taskID string) bool {
+	ref, ok := rec.TaskRefFor(taskID)
+	return ok && ref.Tier == "" && len(ref.Children) == 0 &&
+		strings.HasPrefix(ref.DelegationEnd, refusedEnd(""))
+}
+
 // handOffLine is the worker's hand-off text exactly (worker-adapter
 // delegatedTo): one addressee, or a count and the distinct addressees.
 var handOffLine = regexp.MustCompile(`^delegated (?:to [A-Za-z0-9._-]+|[0-9]+ tasks to [A-Za-z0-9._-]+(?:, [A-Za-z0-9._-]+)*)$`)

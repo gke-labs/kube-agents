@@ -629,8 +629,10 @@ record write before any child is submitted, so a gateway that stops partway thro
 record that says so: the request, redelivered or read back from the stream by the relay or the
 heal, finishes the batch with every check applied again, minting only the entries not yet on the
 record, or, when the turn was stopped meanwhile or a check now refuses, cancels the children
-already submitted. A batch runs whole or not at all. Every refusal names the target only, held until the delegating turn's own answer has posted
-so the room reads "delegated to platform" first and the refusal after it; the audit line carries
+already submitted. A batch runs whole or not at all. Every refusal names the target only, held until the delegating turn's own terminal. For a turn that completes on its bare hand-off line (`delegated to platform`) the refusal is
+the turn's one post: the line isn't posted above
+it, since nothing was delegated (`refusedHandOff`). The line is the one the worker writes for the refused request itself, whatever it names (`HandOffLine`), and the result is compared to it exactly. A refused turn whose result says anything else
+posts it first, as a turn that ends failed or rejected posts its terminal notice first and a terminal the heal delivers posts its status card first, and the line posts as before when no notice is held any longer: lost to a gateway restart, or posted by the heal ahead of the turn's late result. The audit line carries
 the rule, the backend, and the hashed subject that failed it. A steer into the running child is
 checked the same way before it is recorded or published (`delegation.child-steer`, or
 `delegation.door-unlisted` for a door the target does not list): the child runs on `platform`'s
