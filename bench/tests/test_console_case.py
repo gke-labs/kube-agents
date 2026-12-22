@@ -60,12 +60,16 @@ class TestRouting:
         monkeypatch.setattr(harness, "_execute_console", lambda prompt: pytest.fail("sent"))
         monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject",
                             lambda self, prompt, **kw: pytest.fail("sent on the lane's transport"))
-        for prompt, why in [("[bench:console-x]\nask", "another directive name"),
-                            ("[bench:console\nask", "no closing"),
-                            (f"{console_directive.DIRECTIVE} caller=x\nask", "no closing")]:
-            assert console_directive.is_console_ask(prompt)
+        # A longer name or an unclosed directive is one this harness doesn't
+        # know: refused as infrastructure, the way a case newer than its
+        # grader is, before any reader sees it.
+        for prompt in ["[bench:console-x]\nask", "[bench:console\nask"]:
             result = harness.KubeAgentsHarness()._execute(prompt)
-            assert result.errors and why in result.errors[0], (prompt, result.errors)
+            assert result.errors and result.errors[0].startswith(harness.INFRA_FAILURE_MARKER), (prompt, result.errors)
+            assert "does not know" in result.errors[0], (prompt, result.errors)
+        # A known directive with fields or unclosed after a space is parse's.
+        result = harness.KubeAgentsHarness()._execute(f"{console_directive.DIRECTIVE} caller=x\nask")
+        assert result.errors and "no closing" in result.errors[0], result.errors
 
     def test_a_console_ask_takes_a_fixed_path(self):
         assert harness._skips_agent_transport(f"{D}\nask")

@@ -3835,7 +3835,12 @@ _KNOWN_DIRECTIVES = (
     stop_hook.MID_TURN_DIRECTIVE,
     stop_hook.CARD_WAIT_DIRECTIVE,
     a2a_door.DIRECTIVE,
-    console_directive.DIRECTIVE,
+    # The console directive as whole tokens, closed or followed by a space
+    # (which parse refuses as a field): a longer name with its prefix
+    # ([bench:console-x]), or an unclosed one, is a directive this harness
+    # doesn't know, refused as infrastructure before it reaches any reader.
+    console_directive.DIRECTIVE + console_directive.DIRECTIVE_END,
+    console_directive.DIRECTIVE + " ",
     pushed_report.DIRECTIVE,
     idle_reply.DIRECTIVE,
     templated_reply.DIRECTIVE,

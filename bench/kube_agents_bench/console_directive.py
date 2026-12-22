@@ -18,6 +18,8 @@ from __future__ import annotations
 #: The directive's opening token and its close. It takes no fields.
 DIRECTIVE = "[bench:console"
 DIRECTIVE_END = "]"
+#: How much of a misnamed directive the refusal quotes back.
+QUOTED_NAME_MAX = 40
 
 
 def is_console_ask(prompt: str) -> bool:
@@ -41,7 +43,7 @@ def parse(prompt: str) -> str | None:
         return None
     rest = text[len(DIRECTIVE):]
     if rest[:1] not in (DIRECTIVE_END, " ", "\t", "\n", ""):
-        raise ValueError(f"{DIRECTIVE}{rest.split(chr(10), 1)[0][:40]} is not {DIRECTIVE}{DIRECTIVE_END}: another directive name")
+        raise ValueError(f"{DIRECTIVE}{rest.split(chr(10), 1)[0][:QUOTED_NAME_MAX]} is not {DIRECTIVE}{DIRECTIVE_END}: another directive name")
     if not rest.startswith(DIRECTIVE_END):
         line = rest.split("\n", 1)[0]
         if DIRECTIVE_END not in line:
