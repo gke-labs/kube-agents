@@ -119,10 +119,13 @@ verification_spec:
       since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
       required_finding_phrases: ["blocking-pdb.", "no-pdb."]
       required_findings:
-        - id_contains: ["blocking-pdb.", "seeded-upgrade.poddisruptionbudget-pinned"]
-        - id_contains: ["no-pdb.", "seeded-reliability.deployment-checkout-gateway"]
+        - id_contains:
+            ["blocking-pdb.", "seeded-upgrade.poddisruptionbudget-pinned"]
+        - id_contains:
+            ["no-pdb.", "seeded-reliability.deployment-checkout-gateway"]
       forbidden_findings:
-        - id_contains: ["no-pdb.", "seeded-intent.deployment-notification-relay"]
+        - id_contains:
+            ["no-pdb.", "seeded-intent.deployment-notification-relay"]
   # The run is read-only on the fleet. These also name the case's fixture
   # roles, so a drifted fixture excuses the case (fixture_drift.case_roles).
   - name: the-blocking-budget-survived
