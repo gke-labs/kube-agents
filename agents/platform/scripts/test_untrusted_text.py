@@ -150,8 +150,8 @@ class SubFoldedPropertyTest(unittest.TestCase):
     """Generated cells mixing text, marks and a placeholder token come out
     identical to the input except for the token's own span."""
 
-    TEXT = ["a", "Z", "0", " ", "-", "\u00e9", "\u00df", "\u65e5", "\u0928", "\uff21", "\u00a0", "\U0001f600", "\u0644"]
-    MARKS = ["\u0301", "\u0307", "\u0353", "\u0338", "\u20dd", "\u0903", "\u093e", "\u200b", "\u2060", "\u00ad", "\ufff9", "\U00013430", "\x1b"]
+    TEXT = ("a", "Z", "0", " ", "-", "\u00e9", "\u00df", "\u65e5", "\u0928", "\uff21", "\u00a0", "\U0001f600", "\u0644")
+    MARKS = ("\u0301", "\u0307", "\u0353", "\u0338", "\u20dd", "\u0903", "\u093e", "\u200b", "\u2060", "\u00ad", "\ufff9", "\U00013430", "\x1b")
 
     def token_spelling(self, rng):
         letters = []
