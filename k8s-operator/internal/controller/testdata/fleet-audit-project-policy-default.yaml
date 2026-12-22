@@ -47,8 +47,10 @@ spec:
         variables.parameters.exists(p, p.name == 'dry_run' && (!has(p.required) || p.required == false))
       message: "the fleet-audit-project AgentProfile's parameters must be project (required) and dry_run, with neither location nor cluster"
       reason: Forbidden
-    - expression: "!has(object.spec.clusterRef)"
-      message: "the fleet-audit-project AgentProfile must not be pinned to a cluster"
+    - expression: >-
+        !has(object.spec.clusterRef) && !has(object.spec.targetShape) &&
+        (!has(object.spec.yieldToPinned) || object.spec.yieldToPinned == false)
+      message: "the fleet-audit-project AgentProfile must not be pinned to a cluster, take a namespace target, or yield to a pinned profile"
       reason: Forbidden
     - expression: >-
         (!has(object.spec.delegates) || object.spec.delegates == false) &&

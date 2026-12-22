@@ -1997,7 +1997,7 @@ class BridgeImageBuildTest(unittest.TestCase):
         expected.append(f"docker push {uri}")
         # The fleet-audit-project persona, the same way (#6667).
         uri = f"{_AR_REPO}/persona-fleet-audit-project:{_TAG}"
-        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-fleet-audit-project --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/fleet-audit-project/persona")
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-fleet-audit-project --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg UBUNTU_IMAGE={_DOCKER_HUB_MIRROR}/library/ubuntu agents/fleet-audit-project/persona")
         expected.append(f"docker push {uri}")
         # The helpers persona, the same way (#5622).
         uri = f"{_AR_REPO}/persona-helpers:{_TAG}"
