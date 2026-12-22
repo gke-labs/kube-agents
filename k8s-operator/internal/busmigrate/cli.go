@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -470,12 +469,7 @@ func deleteTerminalWipedStream(ctx context.Context, nc *nats.Conn, name string, 
 	if knownWiped {
 		return deleteWipedStream(ctx, nc, name)
 	}
-	var pending []DurableSpec
-	for _, d := range durables {
-		if d.AckFloorStream > 0 || d.DeliveredStream > 0 {
-			pending = append(pending, d)
-		}
-	}
+	pending := durablesWithProgress(durables)
 	if (lastSeq == 0 && len(pending) == 0) || ctx.Err() != nil {
 		return nil
 	}
@@ -499,31 +493,12 @@ func deleteTerminalWipedStream(ctx context.Context, nc *nats.Conn, name string, 
 			if len(pending) == 0 {
 				return nil
 			}
-			var listed []string
-			read := false
-			var left []DurableSpec
-			for _, d := range pending {
-				info, err := consumerInfo(dctx, nc, name, d.Name)
-				switch {
-				case isStreamNotFound(err):
-					return nil
-				case isConsumerNotFound(err):
-					if !read {
-						names, lerr := consumerNames(dctx, nc, name)
-						if lerr != nil {
-							left = append(left, d)
-							continue
-						}
-						listed, read = names, true
-					}
-					if slices.Contains(listed, d.Name) {
-						left = append(left, d)
-					}
-				case err != nil || info.Cluster == nil || info.Cluster.Leader == "" || len(info.Cluster.Replicas) != d.Replicas-1:
-					left = append(left, d)
-				case consumerLostProgress(info, d):
-					return deleteWipedStreamUntil(ctx, dctx, nc, name)
-				}
+			left, _, streamGone, cerr := probeConsumers(dctx, nc, name, pending, false)
+			if streamGone {
+				return nil
+			}
+			if errors.Is(cerr, ErrLostRestoredState) {
+				return deleteWipedStreamUntil(ctx, dctx, nc, name)
 			}
 			pending = left
 			if len(pending) == 0 {

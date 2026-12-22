@@ -577,8 +577,14 @@ func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int,
 		case info.State.LastSeq < lastSeq:
 			return time.Since(start), fmt.Errorf(waitRestoredLostStateFmt, ErrLostRestoredState, info.State.LastSeq, lastSeq)
 		case len(info.Cluster.Replicas) != replicas-1:
+			if cerr := consumersLostProgress(ctx, nc, name, pending); cerr != nil {
+				return time.Since(start), cerr
+			}
 			why = fmt.Sprintf("%d of %d followers known", len(info.Cluster.Replicas), replicas-1)
 		case !allCurrent(info.Cluster.Replicas):
+			if cerr := consumersLostProgress(ctx, nc, name, pending); cerr != nil {
+				return time.Since(start), cerr
+			}
 			why = notCurrentFollowersReason(info.Cluster.Leader, info.State.LastSeq, lastSeq, info.Cluster.Replicas)
 		default:
 			var cerr error
@@ -609,6 +615,39 @@ func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int,
 // count reports stream progress below its pre-raise state, it returns an error
 // wrapping ErrLostRestoredState at once.
 func consumersNotSettled(ctx context.Context, nc *nats.Conn, stream string, pending []DurableSpec) ([]DurableSpec, string, error) {
+	left, short, _, err := probeConsumers(ctx, nc, stream, pending, true)
+	return left, short, err
+}
+
+// consumersLostProgress checks durables with pre-raise progress for a raised
+// leader that lost it, returning an error wrapping ErrLostRestoredState at once
+// without waiting for stream or consumer followers to catch up.
+func consumersLostProgress(ctx context.Context, nc *nats.Conn, stream string, pending []DurableSpec) error {
+	withProgress := durablesWithProgress(pending)
+	if len(withProgress) == 0 {
+		return nil
+	}
+	_, _, _, err := probeConsumers(ctx, nc, stream, withProgress, false)
+	return err
+}
+
+func durablesWithProgress(durables []DurableSpec) []DurableSpec {
+	var out []DurableSpec
+	for _, d := range durables {
+		if d.AckFloorStream > 0 || d.DeliveredStream > 0 {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// probeConsumers reads each durable in pending once and returns those still
+// waiting, the first reason, whether the stream itself is gone, or an error
+// wrapping ErrLostRestoredState as soon as a raised durable leader reports
+// stream progress below its pre-raise state. When requireCurrent is false, a
+// raised durable leader with intact progress is settled without waiting for
+// its followers to catch up.
+func probeConsumers(ctx context.Context, nc *nats.Conn, stream string, pending []DurableSpec, requireCurrent bool) ([]DurableSpec, string, bool, error) {
 	var listed []string
 	read := false
 	var left []DurableSpec
@@ -617,6 +656,8 @@ func consumersNotSettled(ctx context.Context, nc *nats.Conn, stream string, pend
 		info, err := consumerInfo(ctx, nc, stream, d.Name)
 		why := ""
 		switch {
+		case isStreamNotFound(err):
+			return pending, fmt.Sprintf("consumer %s: %v", d.Name, err), true, nil
 		case isConsumerNotFound(err):
 			if !read {
 				names, lerr := consumerNames(ctx, nc, stream)
@@ -639,8 +680,8 @@ func consumersNotSettled(ctx context.Context, nc *nats.Conn, stream string, pend
 			// the consumer is not settled at three.
 			why = fmt.Sprintf("consumer %s has %d of %d followers", d.Name, len(info.Cluster.Replicas), d.Replicas-1)
 		case consumerLostProgress(info, d):
-			return nil, "", fmt.Errorf(waitRestoredLostConsumerStateFmt, ErrLostRestoredState, d.Name, info.AckFloor.Stream, d.AckFloorStream, info.Delivered.Stream, d.DeliveredStream)
-		case !allCurrent(info.Cluster.Replicas):
+			return nil, "", false, fmt.Errorf(waitRestoredLostConsumerStateFmt, ErrLostRestoredState, d.Name, info.AckFloor.Stream, d.AckFloorStream, info.Delivered.Stream, d.DeliveredStream)
+		case requireCurrent && !allCurrent(info.Cluster.Replicas):
 			why = fmt.Sprintf("consumer %s has a replica not current", d.Name)
 		default:
 			continue
@@ -650,7 +691,7 @@ func consumersNotSettled(ctx context.Context, nc *nats.Conn, stream string, pend
 			short = why
 		}
 	}
-	return left, short, nil
+	return left, short, false, nil
 }
 
 func consumerLostProgress(info *nats.ConsumerInfo, d DurableSpec) bool {
