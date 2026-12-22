@@ -9,6 +9,23 @@ import (
 	"golang.org/x/text/cases"
 )
 
+// MayBeIncidentApply reports whether text has the shape of an apply under
+// some report: IsIncidentApply is true of it for at least one report. A
+// button or colon form is an apply only under the report that has the
+// option it names, so a caller holding several reports can ask this before
+// choosing which one to judge the reply against.
+func MayBeIncidentApply(text string) bool {
+	if label, _, _, ok := triageButton(text); ok && label != "" {
+		return true
+	}
+	cleaned := stripIncidentMarkup(stripStruck(text))
+	rest := cleaned
+	if lead := incidentApplyLead.FindStringIndex(cleaned); lead != nil {
+		rest = cleaned[lead[1]:]
+	}
+	return incidentApplyRe.MatchString(rest)
+}
+
 // IsIncidentApply reports whether text, a human's reply in an incident's
 // thread, applies the proposed fix in report: incident_context._is_apply
 // (agents/platform/plugins/incident_context), which records such a reply for
@@ -40,23 +57,6 @@ import (
 // as slack_ux_incident.parse_triage reads the bullets the buttons are made
 // from (triageTitles). Text of that shape whose label is neither ("yes —
 // apply") is read as typed.
-// MayBeIncidentApply reports whether text has the shape of an apply under
-// some report: IsIncidentApply is true of it for at least one report. A
-// button or colon form is an apply only under the report that has the
-// option it names, so a caller holding several reports can ask this before
-// choosing which one to judge the reply against.
-func MayBeIncidentApply(text string) bool {
-	if label, _, _, ok := triageButton(text); ok && label != "" {
-		return true
-	}
-	cleaned := stripIncidentMarkup(stripStruck(text))
-	rest := cleaned
-	if lead := incidentApplyLead.FindStringIndex(cleaned); lead != nil {
-		rest = cleaned[lead[1]:]
-	}
-	return incidentApplyRe.MatchString(rest)
-}
-
 func IsIncidentApply(text, report string) bool {
 	if label, letter, clipped, ok := triageButton(text); ok && label != "" && triageButtonNamesOption(report, letter, label, clipped) {
 		return true
