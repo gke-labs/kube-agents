@@ -32,6 +32,7 @@ const (
 	restoreOutsidePolicyWrapFmt       = "stream %s: %w: %w"
 	errLostRestoredStateMsg           = "restored stream lost its sequence state"
 	waitRestoredLostStateFmt          = "%w: last sequence is %d, snapshot had %d"
+	waitRestoredLostConsumerStateFmt  = "%w: consumer %s ack_floor.stream=%d (want>=%d) delivered.stream=%d (want>=%d)"
 	waitRestoredNoAnswerYet           = "no answer yet"
 	waitRestoredTimeoutFmt            = "not at R%d with its consumers after %s: %s"
 	waitRestoredFollowerNotCurrentFmt = "a follower is not current (leader=%s last_seq=%d want>=%d followers=[%s])"
@@ -74,8 +75,9 @@ var listAssigned = consumerNames
 const jsConsumerNotFound = 10014
 
 // ErrLostRestoredState is a restored stream whose elected leader reports a
-// last sequence below the snapshot's, as happens on older servers when an
-// empty peer wins leadership during the replica raise.
+// last sequence below the snapshot's, or a restored durable consumer whose
+// raised leader reports stream progress below its pre-raise state, as happens
+// when an empty peer wins leadership during the replica raise.
 var ErrLostRestoredState = errors.New(errLostRestoredStateMsg)
 
 // Metadata is what a snapshot records beside its data: the stream's config
@@ -521,10 +523,13 @@ func sendChunk(ctx context.Context, nc *nats.Conn, subject string, chunk []byte)
 }
 
 // DurableSpec is a restored durable consumer the settle wait reads, with
-// the replica count the raise gives it (ExpectedConsumerReplicas).
+// the replica count the raise gives it (ExpectedConsumerReplicas) and its
+// pre-raise stream progress.
 type DurableSpec struct {
-	Name     string
-	Replicas int
+	Name            string
+	Replicas        int
+	AckFloorStream  uint64
+	DeliveredStream uint64
 }
 
 // WaitRestored waits until a restored stream raised to replicas has settled:
@@ -532,10 +537,13 @@ type DurableSpec struct {
 // its last sequence is at least lastSeq (the snapshot's, which max_age and
 // max_bytes trimming preserve), and every durable in durables
 // (AssignedDurables, before the raise) answers from its own leader with its
-// expected replicas, all current. If an elected leader at replicas reports a
-// last sequence below lastSeq, an empty peer won leadership during the raise
-// and wiped the restored state, so WaitRestored returns ErrLostRestoredState
-// at once without waiting for followers to catch up.
+// expected replicas, all current, and at least its pre-raise ack floor and
+// delivered stream sequence. If an elected stream leader at replicas reports a
+// last sequence below lastSeq, or a durable's elected leader at its expected
+// replica count reports AckFloor.Stream or Delivered.Stream below its pre-raise
+// progress, an empty peer won leadership during the raise and wiped the
+// restored state, so WaitRestored returns ErrLostRestoredState at once without
+// waiting for followers to catch up.
 // RaiseReplicas only updates the config; the new replicas catch up, and the
 // restored consumers reappear on their leaders, some time after (#6174
 // measured more than 2 s on CI runners), so a run that moved on at once could
@@ -573,7 +581,11 @@ func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int,
 		case !allCurrent(info.Cluster.Replicas):
 			why = notCurrentFollowersReason(info.Cluster.Leader, info.State.LastSeq, lastSeq, info.Cluster.Replicas)
 		default:
-			pending, why = consumersNotSettled(ctx, nc, name, pending)
+			var cerr error
+			pending, why, cerr = consumersNotSettled(ctx, nc, name, pending)
+			if cerr != nil {
+				return time.Since(start), cerr
+			}
 			if len(pending) == 0 {
 				return time.Since(start), nil
 			}
@@ -593,8 +605,10 @@ func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int,
 
 // consumersNotSettled reads each pending durable and returns those not yet
 // up on their leader with their expected replicas all current, and what the
-// first one is short of.
-func consumersNotSettled(ctx context.Context, nc *nats.Conn, stream string, pending []DurableSpec) ([]DurableSpec, string) {
+// first one is short of. If a durable's elected leader at its expected replica
+// count reports stream progress below its pre-raise state, it returns an error
+// wrapping ErrLostRestoredState at once.
+func consumersNotSettled(ctx context.Context, nc *nats.Conn, stream string, pending []DurableSpec) ([]DurableSpec, string, error) {
 	var listed []string
 	read := false
 	var left []DurableSpec
@@ -624,6 +638,8 @@ func consumersNotSettled(ctx context.Context, nc *nats.Conn, stream string, pend
 			// An R1 answer (no replicas) before the raise's remap reaches
 			// the consumer is not settled at three.
 			why = fmt.Sprintf("consumer %s has %d of %d followers", d.Name, len(info.Cluster.Replicas), d.Replicas-1)
+		case consumerLostProgress(info, d):
+			return nil, "", fmt.Errorf(waitRestoredLostConsumerStateFmt, ErrLostRestoredState, d.Name, info.AckFloor.Stream, d.AckFloorStream, info.Delivered.Stream, d.DeliveredStream)
 		case !allCurrent(info.Cluster.Replicas):
 			why = fmt.Sprintf("consumer %s has a replica not current", d.Name)
 		default:
@@ -634,7 +650,11 @@ func consumersNotSettled(ctx context.Context, nc *nats.Conn, stream string, pend
 			short = why
 		}
 	}
-	return left, short
+	return left, short, nil
+}
+
+func consumerLostProgress(info *nats.ConsumerInfo, d DurableSpec) bool {
+	return info.AckFloor.Stream < d.AckFloorStream || info.Delivered.Stream < d.DeliveredStream
 }
 
 // ExpectedConsumerReplicas is the replica count a consumer has once its
@@ -689,7 +709,12 @@ func AssignedDurables(ctx context.Context, nc *nats.Conn, stream string, restore
 							why = fmt.Sprintf("consumer %s: %v", n, err)
 						}
 					case info.Config.Durable != "":
-						specs = append(specs, DurableSpec{Name: n, Replicas: ExpectedConsumerReplicas(info.Config, cfg, replicas)})
+						specs = append(specs, DurableSpec{
+							Name:            n,
+							Replicas:        ExpectedConsumerReplicas(info.Config, cfg, replicas),
+							AckFloorStream:  info.AckFloor.Stream,
+							DeliveredStream: info.Delivered.Stream,
+						})
 					}
 				}
 				if why == "" {
