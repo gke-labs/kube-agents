@@ -328,6 +328,66 @@ class TestAsciiLiteralPrefilterSoundness(unittest.TestCase):
         ):
             self.assertTrue(AuditRedactor._has_glued_key("ZZZ123=value"))
 
+    def test_env_value_space_run_stays_linear_past_prefilter(self):
+        # Keeps ENV_PAIR_YAML_PATTERNS linearity guarded even with the
+        # credential-stem pre-check active (mirrors test_redactor.py's space-run
+        # test with a credential stem in the env name).
+        for text, quarter in (
+            _test_redactor.wrapped("- name: DB_TOKEN\n  value: x", " ", 65536, "y\n"),
+            _test_redactor.wrapped("- value: x", " ", 65536, "y\n  name: DB_TOKEN\n"),
+        ):
+            with self.subTest(text=text[:12]):
+                with unittest.mock.patch.object(
+                    AuditRedactor, "_redact_env_pairs", wraps=AuditRedactor._redact_env_pairs
+                ) as spy:
+                    AuditRedactor.redact_text(quarter)
+                    self.assertGreaterEqual(spy.call_count, 1)
+                self.assertTrue(
+                    _test_redactor.scales_linearly(AuditRedactor.redact_text, text, quarter=quarter),
+                    "not linear",
+                )
+
+    def test_email_local_part_run_stays_linear_past_prefilter(self):
+        # Keeps EMAIL_RUN_START_PATTERN linearity guarded past the `@`/`.`
+        # pre-check by trailing an email address after the long local-part run.
+        text, quarter = _test_redactor.wrapped("", "a", 80000, " @x.co")
+        real_pattern = AuditRedactor.EMAIL_RUN_START_PATTERN
+        calls = 0
+
+        class _PatternSpy:
+            def search(self, *args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return real_pattern.search(*args, **kwargs)
+
+        with unittest.mock.patch.object(AuditRedactor, "EMAIL_RUN_START_PATTERN", _PatternSpy()):
+            AuditRedactor.redact_text(quarter)
+        self.assertGreaterEqual(calls, 1)
+        self.assertTrue(
+            _test_redactor.scales_linearly(AuditRedactor.redact_text, text, quarter=quarter),
+            "not linear",
+        )
+
+    def test_kv_worst_case_inputs_stay_linear_past_prefilter(self):
+        # Keeps _find_kv_name_starts / SECRET_KV_SEPARATOR_PATTERN worst-case
+        # scaling guarded past the `:`/`=` pre-check by appending `: `.
+        size = _test_redactor.TestLinearSecretKv.SIZE
+        for unit in ("ab.cd-ef_", "eyJ-", "a" * 64 + "token "):
+            copies = 4 * -(-size // (4 * len(unit)))
+            text, quarter = _test_redactor.wrapped("", unit, copies, ": ")
+            with self.subTest(unit=unit[:12]):
+                with unittest.mock.patch.object(
+                    AuditRedactor, "_find_kv_name_starts", wraps=AuditRedactor._find_kv_name_starts
+                ) as spy:
+                    AuditRedactor._redact_kv_pairs(quarter)
+                    self.assertGreaterEqual(spy.call_count, 1)
+                self.assertTrue(
+                    _test_redactor.scales_linearly(
+                        AuditRedactor._redact_kv_pairs, text, quarter=quarter
+                    ),
+                    "not linear",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
