@@ -112,7 +112,10 @@ on:
       # hermes-bridge's incident_test.go reads the incident_context hook to
       # keep the bridge's copy of its frame and token list in step; an edit
       # to the hook alone has to run that test.
+      # lib's triagereports_test.go reads the triage report corpus the
+      # Python and bench gates share, so an edit to it alone runs it.
       - "agents/platform/plugins/incident_context/**"
+      - "agents/triage/testdata/**"
       # hermes-bridge's kanban tests read fixture boards through the card
       # query session-kv serves the bridge (kanban_board_test.go), so an edit
       # to the query alone has to run them.
@@ -234,6 +237,7 @@ jobs:
               - ".github/workflows/docker-publish-ghcr.yml"
               - "agents/platform/skills/fleet-audit/references/findings-document.md"
               - "agents/platform/plugins/incident_context/**"
+              - "agents/triage/testdata/**"
               - "agents/platform/scripts/kanban_session_cards.py"
               - "agents/platform/scripts/chat_message.py"
               - "agents/platform/scripts/slack_presenter.py"
