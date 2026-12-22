@@ -168,6 +168,8 @@ There are at most 16, each with a unique `name` that is a DNS-1123 label. Each `
 
 `timeoutSeconds` may not exceed `lifecycle.activeDeadlineSeconds`, and the operator lowers it to the install's task-deadline cap when that is lower. The dispatcher refuses a task naming a script the list doesn't hold, as `script-not-allowed`. The path comes from this list, never from the task.
 
+An entry's `bus`, set to `true`, hands that script its worker's own bus settings (`NATS_URL`, `NATS_CA_FILE`, `A2A_BUS_TOKEN_FILE`, and the pod name as `A2A_BUS_USER`), so it can run the curator client the worker image ships at `/usr/local/bin/curator`. It's honoured only on the `helpers` profile's unattended tier, which the auth callout grants the decision-memory curator's subjects while the curator is rendered, and ignored elsewhere. It's a convenience, not a boundary: a script runs as the worker's user and can read the pod's bus token either way. It's unrelated to the profile's top-level `bus` topic grants.
+
 `scriptsOnly`, set to `true`, makes the profile take script-run tasks alone. It's an opt-in, never inferred from `scripts`, so a profile with no scripts listed yet can still refuse model turns. Absent or `false`, the profile takes both.
 
 The gateway refuses a scriptsOnly profile a chat turn, a model child, and a schedule run with a prompt. A schedule's run is answered `invalid`, "accepts scripts only", which the operator doesn't retry.

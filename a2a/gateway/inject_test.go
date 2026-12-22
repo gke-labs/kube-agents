@@ -4174,7 +4174,7 @@ const (
 // noKeeper is a ReportKeeper that keeps nothing.
 type noKeeper struct{}
 
-func (noKeeper) KeepPlantedReport(string, string, string) {}
+func (noKeeper) KeepPlantedReport(string, string, string, bool) {}
 
 // clickDoor is a door with the plant route armed, over a handler that
 // records each message that the door delivers and ends its turn. It is an

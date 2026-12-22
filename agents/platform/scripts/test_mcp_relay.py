@@ -1283,26 +1283,42 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(self.relay.external_connects, 0)
         self.assertEqual(self.upstream_connections, 0)
 
-    def test_a_google_fetch_reaches_no_proxy_with_the_proxy_variables_set(self):
+    def test_a_google_fetch_goes_through_the_tunnel_and_a_no_proxy_host_goes_direct(self):
         # ONE test of its own for the Proof part of the design: with
-        # HTTPS_PROXY set, a call to a Google host does not go through the
-        # tunnel. `connection` is the real one of GoogleApiRelay here. The
-        # stand-in for the TLS context leaves the socket plain, and the patch
-        # of `socket.create_connection` sends the Google host to the fake upstream.
+        # HTTPS_PROXY set, a call to a Google host asks the proxy for a tunnel
+        # and opens no connection to the host itself, and a host of NO_PROXY
+        # gets a direct connection and the proxy gets none. `connection` is
+        # the real one of GoogleApiRelay here. The stand-in for the TLS
+        # context leaves the socket plain, and the patch of
+        # `socket.create_connection` sends the Google host to the fake upstream.
         proxy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.addCleanup(proxy.close)
         proxy.bind(("127.0.0.1", 0))
         proxy.listen()
         proxy_address = proxy.getsockname()
         proxy_connections = []
+        proxy_requests = []
 
         def refuse_each_connection():
+            # The fake proxy reads the header block of the tunnel request and
+            # closes: it gives no tunnel, so no request can follow it.
             while True:
                 try:
                     accepted, _ = proxy.accept()
                 except OSError:
                     return  # the test closed the listener
                 proxy_connections.append(accepted.getpeername())
+                accepted.settimeout(5)
+                received = b""
+                try:
+                    while b"\r\n\r\n" not in received:
+                        chunk = accepted.recv(4096)
+                        if not chunk:
+                            break
+                        received += chunk
+                except OSError:
+                    pass
+                proxy_requests.append(received.decode("latin-1"))
                 accepted.close()
 
         threading.Thread(target=refuse_each_connection, daemon=True).start()
@@ -1334,16 +1350,42 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
             raise AssertionError("a connection to another address")
 
         url = f"http://127.0.0.1:{proxy_address[1]}"
-        with mock.patch.dict(os.environ, {"HTTPS_PROXY": url, "https_proxy": url}, clear=True), mock.patch.object(
-            socket, "create_connection", side_effect=create_connection
-        ):
-            response = relay.fetch(
+        proxy_env = {"HTTPS_PROXY": url, "https_proxy": url}
+
+        def google_fetch():
+            return relay.fetch(
                 google[0],
                 "/mcp",
                 relay.authorization_header(),
                 body=b"{}",
                 headers=(("Content-Type", credential_proxy.MCP_RELAY_CONTENT_TYPE),),
             )
+
+        with mock.patch.dict(os.environ, proxy_env, clear=True), mock.patch.object(
+            socket, "create_connection", side_effect=create_connection
+        ):
+            with self.assertRaises(OSError):
+                google_fetch()
+        # The one connection went to the proxy, which got the request for a
+        # tunnel to the Google host with no credential, and the host got none.
+        self.assertEqual(created, [proxy_address])
+        self.assertEqual(len(proxy_connections), 1)
+        [tunnel_request] = proxy_requests
+        self.assertTrue(
+            tunnel_request.startswith(f"CONNECT {google[0]}:{credential_proxy.API_RELAY_UPSTREAM_PORT} HTTP/1."),
+            tunnel_request,
+        )
+        self.assertNotIn("authorization", tunnel_request.lower())
+        self.assertNotIn("broker-token", tunnel_request)
+        self.assertEqual(self.upstream_header_lines, [])
+
+        created.clear()
+        proxy_connections.clear()
+        no_proxy_env = {**proxy_env, "NO_PROXY": ".googleapis.com", "no_proxy": ".googleapis.com"}
+        with mock.patch.dict(os.environ, no_proxy_env, clear=True), mock.patch.object(
+            socket, "create_connection", side_effect=create_connection
+        ):
+            response = google_fetch()
         self.assertEqual(response.status, 200)
         # The one connection went to the Google host, and the proxy got none.
         self.assertEqual(created, [google])
@@ -1371,7 +1413,11 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual((tunnel.host, tunnel.port), ("proxy.corp.example", 3128))
         for connection in (direct, tunnel):
             self.assertEqual(connection.timeout, credential_proxy.API_RELAY_CONNECT_TIMEOUT_S)
-            self.assertIs(connection._context, relay._tls_context)
+            # Its own context, which reads the CA bundle of the proxy (row 21
+            # of the design), and not the context of the Google hosts.
+            self.assertIs(connection._context, relay._external_tls_context)
+            self.assertIsNot(connection._context, relay._tls_context)
+            self.assertEqual(connection._context.minimum_version, ssl.TLSVersion.TLSv1_2)
         # An entry of the Google credential mode gets no external connection.
         with self.assertRaises(mcp_external_transport.NotExternalEntry):
             relay.external_connection(mcp_policy.server("gke"))

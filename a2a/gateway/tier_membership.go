@@ -37,8 +37,11 @@ const (
 // requester is one verified person. Not the console, whose principal
 // everyone on it shares (#5557); not inject, the eval transport; and not the
 // a2a door's eval class, whose caller names itself under a shared token. The
-// door's two sign-in classes count: each verifies one person.
-var tierMemberBackends = []string{gchatBackend, slackBackend, discordBackend, a2aGoogleBackend, a2aEntraBackend}
+// door's two sign-in classes count: each verifies one person. A Teams entry
+// matches the id the turn is attributed to (authorForLocked): the Entra
+// object id, unless the Teams allowlist names the person by Bot Framework
+// user id.
+var tierMemberBackends = []string{gchatBackend, slackBackend, teamsBackend, discordBackend, a2aGoogleBackend, a2aEntraBackend}
 
 // parseTierMembership reads A2A_TIER_MEMBERSHIP. An entry that isn't
 // backend:user=tier, names an unknown backend or a tier that isn't a subject
@@ -64,10 +67,11 @@ func parseTierMembership(raw string) ([]TierMember, error) {
 			return nil, fmt.Errorf("%s: entry %q names tier %q, which isn't a subject token", EnvTierMembership, entry, tier)
 		}
 		// The key a turn is matched on (requesterSubject): a Google Chat id
-		// is case-blind, and so is an Entra object id (a GUID), so two
-		// spellings of one person are a repeat.
+		// is case-blind, and so is an Entra object id (a GUID), on Teams as
+		// on the door's Entra class, so two spellings of one person are a
+		// repeat.
 		key := backend + ":" + strings.TrimSpace(user)
-		if backend == gchatBackend || backend == a2aEntraBackend {
+		if backend == gchatBackend || backend == teamsBackend || backend == a2aEntraBackend {
 			key = strings.ToLower(key)
 		}
 		if seen[key] {

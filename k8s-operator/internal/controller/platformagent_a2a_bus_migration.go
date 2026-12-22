@@ -1276,6 +1276,7 @@ func a2aStreamPolicies(agent *agentv1alpha1.PlatformAgent, replicas int) []busmi
 		kv(a2aNotifyThreadsBucket, 8388608, 7*day),
 		kv(a2aScheduleProposalsBucket, 8388608, time.Hour),
 		kv(a2aEventReportsBucket, 67108864, 14*day),
+		kv(a2aUserMemoryBucket, a2aUserMemoryMaxBucketBytes, 0),
 	}
 }
 

@@ -139,6 +139,12 @@ CANCEL_SUFFIX = "/cancel"
 # mints, and answers with that ``root`` (:mod:`planted_report`). A door without
 # the eval route answers the path as unknown.
 PLANT_REPORT_SUFFIX = "/plant-report"
+# The plant's optional mark (``plantReportRequest.AlertRun`` in
+# ``a2a/gateway/inject_plant.go``): with ``{PLANT_ALERT_RUN_FIELD: true}`` beside
+# the text, the door plants the report as the post of an alert route's run, and
+# its answer has the same field. A door from before the mark drops the key and
+# answers without it, so the answer says if the plant has the mark.
+PLANT_ALERT_RUN_FIELD = "alertRun"
 
 # The bearer credential the door requires on every request. There is no
 # unauthenticated mode: the gateway refuses to arm the door without a token,
@@ -607,7 +613,9 @@ PERSONA_REASONS = frozenset(
 # The two canceled terminals. After this transport's own cancel the executor
 # answers canceled-by-request, which is the graded timeout; a task the bridge
 # cancelled out of its queue before ever spawning answers
-# canceled-before-start, which is infrastructure -- nothing ran.
+# canceled-before-start, which is infrastructure -- nothing ran -- unless
+# the harness's own stop for a session chain dropped it (the harness's
+# ``_inject_infrastructure`` leaves that one to the stop hook).
 REASON_CANCELED_BEFORE_START = "canceled-before-start"
 REASON_CANCELED_BY_REQUEST = "canceled-by-request"
 
@@ -1442,7 +1450,8 @@ class Fold:
         canceled-before-start says the bridge dropped a queued task that
         never ran. None is an answer. Every other failed or canceled
         terminal, including one with a reason this side does not know, is
-        graded.
+        graded. The harness overrides one case: a canceled-before-start
+        after its own stop for a session chain goes to the stop hook.
         """
         if not self.final or self.gateway_declared:
             return ""

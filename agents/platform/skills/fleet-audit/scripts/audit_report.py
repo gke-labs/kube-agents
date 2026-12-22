@@ -989,6 +989,92 @@ _KCC_OBJECT_KINDS: dict[str, tuple[str, ...]] = {
     "Cluster": ("ContainerCluster",),
     "NodePool": ("ContainerNodePool",),
 }
+
+# Object spellings that change a finding's id (#10602). The id derives from
+# `object`, so a hand-composed document that spells the cluster
+# `ContainerCluster/<n>` where the collector writes `Cluster/<n>`, or names a
+# Namespace where the check judges a workload, files one problem as resolved
+# and new at once. Per stream and per check, because the same kind is right
+# elsewhere: compliance 2.12 and 2.22 name Config Connector objects by their
+# own kinds, and 2.6 files `Namespace/<ns>`.
+#
+# The checks whose object is the cluster or a node pool itself, and the kind
+# the collector writes (`_cluster_object`, `NodePool/<pool>` in collect.py).
+# Only the Config Connector spellings are refused there, the ones a run has
+# written (12-19's canary); another kind is not yet.
+CLUSTER_OBJECT_CHECKS: dict[str, dict[str, str]] = {
+    "compliance-audit": {
+        "public-control-plane": "Cluster",
+        "workload-identity-off": "Cluster",
+        "legacy-metadata": "NodePool",
+    },
+}
+# The checks that judge a workload, and the kinds that can't be one. The
+# collector writes only its COMPLIANCE_WORKLOAD_KINDS and drops owned Pods, but
+# the SOP has a hand-written finding name an owned Pod's owning controller, and
+# that can be any kind. So only a deny list, and `Cluster` is not on it: a
+# custom resource of that kind (CloudNativePG's) owns its Pods.
+WORKLOAD_OBJECT_CHECKS: dict[str, frozenset[str]] = {
+    "compliance-audit": frozenset({
+        "privileged-container",
+        "host-namespace",
+        "hostpath-mount",
+        "default-sa-automount",
+        "podsecurity-gaps",
+        "image-floating-tag",
+        "unbound-sa-automount",
+    }),
+}
+# Folded as the id folds the kind (`_object_kind_segment`): lower case, every
+# separator one `-`. The namespace spellings are the join's own
+# (`NAMESPACE_KIND_SPELLINGS`), and the node pool takes its plural.
+# The Config Connector spellings of the cluster and the node pool, singular and
+# plural (`containerclusters`, the resource name), folded: the one set both
+# rules below refuse.
+KCC_RESPELLED_KINDS: dict[str, frozenset[str]] = {
+    want: frozenset(f for k in kinds for f in (k.lower(), f"{k.lower()}s"))
+    for want, kinds in _KCC_OBJECT_KINDS.items()
+}
+NOT_A_WORKLOAD_KINDS = frozenset(
+    {
+        *NAMESPACE_KIND_SPELLINGS,
+        "serviceaccount", "serviceaccounts", "sa",
+        "nodepool", "nodepools",
+        *(kind for kinds in KCC_RESPELLED_KINDS.values() for kind in kinds),
+    }
+)
+
+
+def object_respelling_error(audit_id: str, check: str, obj: str) -> str | None:
+    """Why `obj` is a spelling of `check`'s object that changes the finding's id, or None.
+
+    The kind is read as the id reads it (`_object_kind_segment`), so
+    `ContainerCluster prod`, `containercluster-prod` and `/ContainerCluster/prod`
+    are the one second id `ContainerCluster/prod` is.
+    """
+    kind = _object_kind_segment(obj)
+    if not kind:
+        return None
+    folded = _id_segment(obj)
+    name = folded[len(kind) + 1:] if folded.startswith(kind + "-") else ""
+    want = CLUSTER_OBJECT_CHECKS.get(audit_id, {}).get(check)
+    if want is not None and kind in KCC_RESPELLED_KINDS.get(want, frozenset()):
+        return (
+            f"{obj!r} names the {want.lower()} by its Config Connector kind; "
+            f"{check!r} names it {want}/{name or '<name>'}, as the collector does. The object "
+            "is part of the finding's id, so the other spelling files this finding "
+            "as a new one and the one it replaces as resolved"
+        )
+    if check in WORKLOAD_OBJECT_CHECKS.get(audit_id, frozenset()) and kind in NOT_A_WORKLOAD_KINDS:
+        return (
+            f"{obj!r} is not a workload; {check!r} judges each workload "
+            "(Deployment, StatefulSet, DaemonSet, CronJob, an unowned Pod, or the "
+            "controller that owns one) and names it, as the collector does. "
+            "Report the workload, once per workload"
+        )
+    return None
+
+
 _YAML_SUFFIXES = ("*.yaml", "*.yml")
 # The same two, as `str.endswith` wants them for a path the broker reports.
 _KCC_YAML_EXTENSIONS = (".yaml", ".yml")
@@ -2476,6 +2562,27 @@ RUN_RECORD_STARTED_KEY = "started_at"
 # cleared finding of it `manual`: a PodDisruptionBudget is fully determined by
 # the workload's selector (obtainability SOP §3.3), which the collector reads.
 GENERATED_FIX_CHECK = "no-pdb"
+# The Kubernetes kind and target key for the PodDisruptionBudget a `no-pdb`
+# remediation writes; extracted from the staged snapshot so post-merge
+# observation and re-check require the fix's own budget.
+PDB_RESOURCE_KIND = "PodDisruptionBudget"
+REMEDIATION_BUDGET_KEY = "budget"
+# DNS-1123 subdomain (same as fix_recipes/no-pdb/fix.py KUBERNETES_NAME_PATTERN),
+# so quoted Helm template expressions like "{{ .Release.Name }}-pdb" are not
+# recorded as literal budget names.
+PDB_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?\Z")
+# DNS-1123 label (Kubernetes namespace syntax), so a PDB with a quoted Helm
+# template or non-string metadata.namespace is treated as ambiguous rather than
+# skipped as another namespace.
+PDB_NAMESPACE_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\Z")
+# PyYAML node tag and manifest keys used when reading raw scalar values via
+# `yaml.compose_all` so YAML 1.1 scalars (`on`, `no`, `123`, `0123`) are not
+# coerced to bool/int before Kubernetes name/namespace validation.
+YAML_NULL_TAG = "tag:yaml.org,2002:null"
+YAML_KIND_KEY = "kind"
+YAML_METADATA_KEY = "metadata"
+YAML_NAMESPACE_KEY = "namespace"
+YAML_NAME_KEY = "name"
 # The extension of the new file `finish` writes beside the workload's
 # declaration; its name is the recipe's (`fix_recipes/no-pdb/fix.py`).
 GENERATED_PDB_EXTENSION = ".yaml"
@@ -7056,6 +7163,10 @@ def _validate_findings_document(data: object, audit_id: str, expiry_day: date | 
                     "digit in it, so it names nothing and cannot carry the "
                     "finding's identity"
                 )
+        if check_ok and object_ok:
+            respelled = object_respelling_error(audit_id, str(finding["check"]), str(finding["object"]))
+            if respelled:
+                raise ValidationError(f"findings[{i}].object: {respelled}")
 
         if check_ok and cluster_ok and object_ok:
             # Identity, computed once its components are valid; a run whose check,
@@ -7292,6 +7403,9 @@ def _validate_findings_document(data: object, audit_id: str, expiry_day: date | 
                     "finding is gone. Say what the command showed — the binding "
                     "deleted, the setting changed — so a reader can weigh it"
                 )
+            respelled = object_respelling_error(audit_id, str(entry["check"]), str(entry["object"]))
+            if respelled:
+                raise ValidationError(f"{where}.object: {respelled}")
             fold_unnamespaced_check(entry)
             full_id = derive_finding_id(entry)
             if full_id in seen_ids:
@@ -7457,6 +7571,9 @@ def _validate_findings_document(data: object, audit_id: str, expiry_day: date | 
             # posture cannot be both. A worker that writes the finding *and*
             # the declaration has not decided, and the ledger would report the
             # object as broken in one section and intended in the next.
+            respelled = object_respelling_error(audit_id, str(entry["check"]), str(entry["object"]))
+            if respelled:
+                raise ValidationError(f"{where}.object: {respelled}")
             fold_unnamespaced_check(entry)
             full_id = derive_finding_id(entry)
             if full_id in seen_ids:
@@ -15996,17 +16113,84 @@ def _select_pr_by_head(prs: list[dict], branch: str, alternate: str | None = Non
     return None
 
 
-def remediation_target(group: list[dict]) -> dict | None:
+def _yaml_mapping_get(node: Any, key: str, yaml_mod: Any) -> Any:
+    """Last value node for `key` in a PyYAML MappingNode, or None."""
+    if not isinstance(node, yaml_mod.MappingNode):
+        return None
+    found = None
+    for k_node, v_node in node.value:
+        if isinstance(k_node, yaml_mod.ScalarNode) and k_node.tag != YAML_NULL_TAG and k_node.value == key:
+            found = v_node
+    return found
+
+
+def _remediation_budget(finding: dict, snapshot: dict[str, bytes] | None) -> str:
+    """`metadata.name` of the single PodDisruptionBudget the finding's staged YAML writes, else ""."""
+    if not snapshot:
+        return ""
+    try:
+        import yaml  # noqa: PLC0415 -- optional; absence leaves budget empty
+    except ImportError:
+        return ""
+    finding_ns = str(finding.get("namespace") or "").strip()
+    names: set[str] = set()
+    for path in sorted(_finding_paths(finding)):
+        raw = snapshot.get(path)
+        if not isinstance(raw, bytes):
+            continue
+        try:
+            # compose_all preserves raw scalar strings so PyYAML's YAML 1.1
+            # resolver does not coerce valid Kubernetes names/namespaces like
+            # `on`, `no`, `123`, or `0123` into bool/int before validation.
+            docs = list(yaml.compose_all(raw.decode("utf-8", errors="replace"), Loader=yaml.SafeLoader))
+        except Exception:  # noqa: BLE001 -- malformed or non-YAML file leaves budget empty
+            continue
+        for doc in docs:
+            kind_node = _yaml_mapping_get(doc, YAML_KIND_KEY, yaml)
+            if not (
+                isinstance(kind_node, yaml.ScalarNode)
+                and kind_node.tag != YAML_NULL_TAG
+                and kind_node.value == PDB_RESOURCE_KIND
+            ):
+                continue
+            meta = _yaml_mapping_get(doc, YAML_METADATA_KEY, yaml)
+            if not isinstance(meta, yaml.MappingNode):
+                return ""
+            ns_node = _yaml_mapping_get(meta, YAML_NAMESPACE_KEY, yaml)
+            if ns_node is not None and not (isinstance(ns_node, yaml.ScalarNode) and ns_node.tag == YAML_NULL_TAG):
+                if not isinstance(ns_node, yaml.ScalarNode) or not PDB_NAMESPACE_RE.match(ns_node.value.strip()):
+                    return ""
+                doc_ns = ns_node.value.strip()
+                if finding_ns and doc_ns != finding_ns:
+                    continue
+            name_node = _yaml_mapping_get(meta, YAML_NAME_KEY, yaml)
+            if (
+                not isinstance(name_node, yaml.ScalarNode)
+                or name_node.tag == YAML_NULL_TAG
+                or not PDB_NAME_RE.match(name_node.value.strip())
+            ):
+                return ""
+            names.add(name_node.value.strip())
+    return next(iter(names)) if len(names) == 1 else ""
+
+
+def remediation_target(group: list[dict], snapshot: dict[str, bytes] | None = None) -> dict | None:
     """The finding a group fixes, for the post-merge check, else None.
 
     Only a group of one GENERATED_FIX_CHECK finding: the check re-checks one
-    workload, so a group fixing several is not followed.
+    workload, so a group fixing several is not followed. When `snapshot` holds
+    the fix's PodDisruptionBudget YAML, includes its `metadata.name` as
+    `budget`.
     """
     if len(group) != 1 or str(group[0].get("check", "")) != GENERATED_FIX_CHECK:
         return None
     finding = group[0]
-    return {key: str(finding.get(field) or "") for key, field in
-            (("finding_id", "id"), ("cluster", "cluster"), ("namespace", "namespace"), ("object", "object"))}
+    target = {key: str(finding.get(field) or "") for key, field in
+              (("finding_id", "id"), ("cluster", "cluster"), ("namespace", "namespace"), ("object", "object"))}
+    budget = _remediation_budget(finding, snapshot)
+    if budget:
+        target[REMEDIATION_BUDGET_KEY] = budget
+    return target
 
 
 def remediation_pr_title(audit_id: str, group: list[dict]) -> str:
@@ -19002,7 +19186,7 @@ def open_remediation_pr(
                 "proposal-create",
                 repo,
                 {"source": branch, "target": base, "title": title, "body": body},
-                target=remediation_target(group),
+                target=remediation_target(group, snapshot),
             ).get("proposal") or {}
         except ForgeError:
             # The forge refuses a second pull request from one branch. One is
