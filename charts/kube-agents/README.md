@@ -215,8 +215,11 @@ Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream diges
 carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
-therefore wins, except `HELPERS_PROFILE_IMAGE_REPOSITORIES`: an entry of that
-name fails the render.
+therefore wins, except `HELPERS_PROFILE_IMAGE_REPOSITORIES` and
+`CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS`: an entry of either name fails the
+render. The second is the credential broker's table of streams for findings
+writes, which the operator renders on the broker from its built-in schedules;
+an entry of that name in `platformAgent.deployment.env` fails the render too.
 
 `global.imagePullSecrets` is the pull identity for a mirror the nodes' own
 credentials cannot read — Harbor or Artifactory with token auth, rather than an
