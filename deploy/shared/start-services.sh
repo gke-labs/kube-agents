@@ -667,6 +667,11 @@ WATCHER_ALERT_EXCLUDE="${WATCHER_ALERT_EXCLUDE:-}"
 # every minute, so a change to the rules applies without a restart. When it is
 # set, the list above is not passed: the watcher refuses both.
 WATCHER_ALERT_EXCLUDE_FILE="${WATCHER_ALERT_EXCLUDE_FILE:-}"
+# ComputeClass capacity-metrics poll config (ccc-watch.json, default off when
+# absent or malformed) and operator hold file (hold.json). Both are hot-reloaded
+# by the watcher from ConfigMaps mounted without subPath.
+WATCHER_CCC_WATCH_CONFIG_FILE="${WATCHER_CCC_WATCH_CONFIG_FILE:-}"
+WATCHER_HOLD_FILE="${WATCHER_HOLD_FILE:-}"
 
 # The credential-proxy image's interpreter: the python base image's own
 # Python, with the packages deploy/docker/credential-proxy-requirements.txt
@@ -1066,6 +1071,8 @@ start_event_watcher() {
         --settle="${WATCHER_SETTLE}" \
         --quiet-after="${WATCHER_QUIET_AFTER}" \
         --autopilot-scale-to-zero-hold="${WATCHER_AUTOPILOT_SCALE_TO_ZERO_HOLD}" \
+        --ccc-watch-config-file="${WATCHER_CCC_WATCH_CONFIG_FILE}" \
+        --hold-file="${WATCHER_HOLD_FILE}" \
         "${alert_exclude_arg[@]}" || true
       ran=$(( SECONDS - started ))
 

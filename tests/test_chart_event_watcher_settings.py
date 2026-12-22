@@ -246,5 +246,94 @@ class EntrypointReasonListTest(unittest.TestCase):
             self.assertNotIn(normal_state, reasons)
 
 
+@unittest.skipUnless(_HELM, "helm is not installed")
+class CapacityMetricsEnabledChartTest(unittest.TestCase):
+    """platformAgent.harness.eventWatcher.capacityMetricsEnabled defaults off
+    and is forced false whenever plugins.stockoutInvestigator.enabled is true."""
+
+    def _render_raw(self, values=None, extra_args=()):
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as fh:
+            yaml.safe_dump(values or {}, fh)
+            fh.flush()
+            return subprocess.run(
+                [_HELM, "template", "r", str(_CHART), "-s", _CR_TEMPLATE, *_REQUIRED,
+                 "-f", fh.name, *extra_args],
+                capture_output=True, text=True,
+            )
+
+    def _harness(self, values=None, extra_args=()):
+        res = self._render_raw(values, extra_args)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        docs = [d for d in yaml.safe_load_all(res.stdout) if d and d.get("kind") == "PlatformAgent"]
+        self.assertEqual(len(docs), 1, res.stdout)
+        return docs[0]["spec"]["harness"]
+
+    def test_values_yaml_defaults_capacity_metrics_off(self):
+        values = yaml.safe_load(_VALUES.read_text())
+        self.assertIs(values["platformAgent"]["harness"]["eventWatcher"]["capacityMetricsEnabled"], False)
+
+    def test_default_and_null_omit_event_watcher_block(self):
+        for values in (
+            {},
+            {"platformAgent": {"harness": {"eventWatcher": {"capacityMetricsEnabled": False}}}},
+            {"platformAgent": {"harness": {"eventWatcher": {"capacityMetricsEnabled": None}}}},
+        ):
+            with self.subTest(values=values):
+                self.assertNotIn("eventWatcher", self._harness(values))
+
+    def test_plugin_off_allows_opt_in_true(self):
+        harness = self._harness({
+            "plugins": {"stockoutInvestigator": {"enabled": False}},
+            "platformAgent": {"harness": {"eventWatcher": {"capacityMetricsEnabled": True}}},
+        })
+        self.assertEqual(harness["eventWatcher"], {"capacityMetricsEnabled": True})
+
+    def test_legacy_plugin_forces_capacity_metrics_false_unconditionally(self):
+        for setting in (None, False, True):
+            with self.subTest(capacityMetricsEnabled=setting):
+                values = {
+                    "plugins": {
+                        "pubsubPlatform": {"enabled": True},
+                        "stockoutInvestigator": {"enabled": True},
+                    }
+                }
+                if setting is not None:
+                    values["platformAgent"] = {"harness": {"eventWatcher": {"capacityMetricsEnabled": setting}}}
+                harness = self._harness(values)
+                self.assertEqual(harness["eventWatcher"], {"capacityMetricsEnabled": False})
+
+    def test_legacy_plugin_combines_with_alert_exclude_under_single_key(self):
+        res = self._render_raw({
+            "plugins": {
+                "pubsubPlatform": {"enabled": True},
+                "stockoutInvestigator": {"enabled": True},
+            },
+            "platformAgent": {
+                "harness": {
+                    "eventWatcher": {
+                        "capacityMetricsEnabled": True,
+                        "alertExclude": [{"namespace": "payments"}],
+                    }
+                }
+            },
+        })
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.count("eventWatcher:"), 1, res.stdout)
+        docs = [d for d in yaml.safe_load_all(res.stdout) if d and d.get("kind") == "PlatformAgent"]
+        self.assertEqual(
+            docs[0]["spec"]["harness"]["eventWatcher"],
+            {"alertExclude": [{"namespace": "payments"}], "capacityMetricsEnabled": False},
+        )
+
+    def test_schema_refuses_non_boolean_capacity_metrics_enabled(self):
+        for bad in ("true", 1, []):
+            with self.subTest(bad=bad):
+                res = self._render_raw({
+                    "platformAgent": {"harness": {"eventWatcher": {"capacityMetricsEnabled": bad}}}
+                })
+                self.assertNotEqual(res.returncode, 0, res.stdout)
+                self.assertIn("capacityMetricsEnabled", res.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

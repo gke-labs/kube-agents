@@ -218,14 +218,22 @@ spec:
     stallWatch:
       {{- $stallWatchFields | nindent 6 }}
     {{- end }}
-    {{- $alertExcludeValues := .Values.platformAgent.harness.eventWatcher | default dict }}
+    {{- $eventWatcherValues := .Values.platformAgent.harness.eventWatcher | default dict }}
+    {{- $stockoutPlugin := (.Values.plugins | default dict).stockoutInvestigator | default dict }}
+    {{- $renderCapacityMetrics := or $stockoutPlugin.enabled (eq $eventWatcherValues.capacityMetricsEnabled true) }}
+    {{- $capacityMetricsValue := and (not $stockoutPlugin.enabled) (eq $eventWatcherValues.capacityMetricsEnabled true) }}
     {{- /*
-      Rendered only when an install sets a rule: with none the operator
-      renders an empty rules file, so an absent block and an empty list are
-      the same. The same CRD guard as stallWatch's above, one level down:
-      spec.harness.eventWatcher is older than its alertExclude field.
+      alertExclude is rendered only when an install sets a rule, and
+      capacityMetricsEnabled is omitted when off (default) unless
+      plugins.stockoutInvestigator.enabled is true, in which case the chart
+      renders capacityMetricsEnabled: false unconditionally so the built-in
+      ComputeClass check never competes with the legacy stockout-investigator
+      plugin. The CRD lookup guard fires on live upgrades when an install opts
+      into alertExclude or capacityMetricsEnabled: true against a CRD that
+      predates the field.
     */}}
-    {{- if $alertExcludeValues.alertExclude }}
+    {{- if or $eventWatcherValues.alertExclude $renderCapacityMetrics }}
+    {{- if or $eventWatcherValues.alertExclude $capacityMetricsValue }}
     {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
     {{- if $crd }}
     {{- $eventWatcherProps := dict }}
@@ -234,13 +242,22 @@ spec:
     {{- $eventWatcherProps = dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "harness" "properties" "eventWatcher" "properties" (dict) . }}
     {{- end }}
     {{- end }}
-    {{- if not (hasKey $eventWatcherProps "alertExclude") }}
+    {{- if and $eventWatcherValues.alertExclude (not (hasKey $eventWatcherProps "alertExclude")) }}
     {{- fail "platformAgent.harness.eventWatcher.alertExclude is set, but the installed PlatformAgent CRD predates spec.harness.eventWatcher.alertExclude and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the rules silently while the release record keeps them" }}
+    {{- end }}
+    {{- if and $capacityMetricsValue (not (hasKey $eventWatcherProps "capacityMetricsEnabled")) }}
+    {{- fail "platformAgent.harness.eventWatcher.capacityMetricsEnabled is true, but the installed PlatformAgent CRD predates spec.harness.eventWatcher.capacityMetricsEnabled and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the setting silently while the release record keeps it" }}
+    {{- end }}
     {{- end }}
     {{- end }}
     eventWatcher:
+      {{- if $eventWatcherValues.alertExclude }}
       alertExclude:
-        {{- toYaml $alertExcludeValues.alertExclude | nindent 8 }}
+        {{- toYaml $eventWatcherValues.alertExclude | nindent 8 }}
+      {{- end }}
+      {{- if $renderCapacityMetrics }}
+      capacityMetricsEnabled: {{ $capacityMetricsValue }}
+      {{- end }}
     {{- end }}
     {{- $retention := .Values.platformAgent.harness.retention | default dict }}
     {{- /*

@@ -1531,6 +1531,15 @@ platformAgent:
         # - namespace: shop
         #   kind: Pod
         #   name: inventory-api-*
+      # Opt into polling Cloud Monitoring for sustained GKE ComputeClass
+      # unable_to_provision pending-pod stockouts through the credential proxy.
+      # Default off. Enabling this requires a credential proxy release whose
+      # policy admits the Monitoring timeSeries route and roles/monitoring.viewer
+      # on the broker's Google service account. When
+      # plugins.stockoutInvestigator.enabled is true, the chart renders
+      # capacityMetricsEnabled: false unconditionally so the two paths do not
+      # compete. A change takes effect without rolling the gateway pod.
+      capacityMetricsEnabled: false
     # The controller stall watch, the stall-watch cron job that alerts on
     # controllers that stopped making progress. Empty omits the block and
     # keeps the watch's defaults. A change rolls the agent pod. The

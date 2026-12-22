@@ -344,10 +344,14 @@ const (
 	// JSON; start-services.sh passes it as --alert-exclude-file.
 	watcherAlertExcludeFileEnv = "WATCHER_ALERT_EXCLUDE_FILE"
 	// eventWatcherAlertExcludeSuffix names the ConfigMap that holds the
-	// rules, after the agent's name; eventWatcherAlertExcludeKey is its one
-	// key, and the file's name in eventWatcherAlertExcludeMountPath.
+	// alert-exclude rules and ComputeClass capacity-metrics poll config,
+	// after the agent's name; eventWatcherAlertExcludeKey and
+	// eventWatcherCCCWatchKey are its keys, mounted together under
+	// eventWatcherAlertExcludeMountPath without subPath for hot-reload.
 	eventWatcherAlertExcludeSuffix    = "-event-watcher-alert-exclude"
 	eventWatcherAlertExcludeKey       = "rules.json"
+	eventWatcherCCCWatchKey           = "ccc-watch.json"
+	watcherCCCWatchConfigFileEnv      = "WATCHER_CCC_WATCH_CONFIG_FILE"
 	eventWatcherAlertExcludeVolume    = "event-watcher-alert-exclude"
 	eventWatcherAlertExcludeMountPath = "/etc/kube-agents/event-watcher"
 	// containerMemoryLimitResource is the Downward API resource selector for
@@ -5043,9 +5047,12 @@ func buildAgentAPIAuthSidecarFor(agent *agentv1alpha1.PlatformAgent, homeDir str
 			// The watchers' broker token. Here and in no other container of this
 			// Pod: the watcher role is what reaches the fleet through the broker.
 			{Name: watcherTokenVolume, MountPath: watcherTokenMountPath, ReadOnly: true},
-			// The alert-exclude rules. No subPath: a subPath mount never sees
-			// a change to the ConfigMap.
+			// The alert-exclude rules and ccc-watch.json config. No subPath:
+			// a subPath mount never sees a change to the ConfigMap.
 			{Name: eventWatcherAlertExcludeVolume, MountPath: eventWatcherAlertExcludeMountPath, ReadOnly: true},
+			// Operator hold file (<agent>-hold/hold.json), mounted read-only
+			// without subPath so holds take effect without rolling the pod.
+			eventWatcherHoldMount(),
 		}, triageWatchersAgentAPIAuthMounts(agent)...),
 		SecurityContext: securityContext,
 	}
@@ -5104,6 +5111,15 @@ func buildAgentAPIAuthEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 			corev1.EnvVar{Name: watcherAlertExcludeFileEnv, Value: eventWatcherAlertExcludeMountPath + "/" + eventWatcherAlertExcludeKey},
 		)
 	}
+	// ComputeClass capacity-metrics config file (hot-reloaded from the same
+	// non-subPath ConfigMap mount as rules.json) and operator hold file
+	// (hot-reloaded from <agent>-hold). Written unconditionally so changing
+	// capacityMetricsEnabled or spec.hold never rolls the gateway pod, and
+	// reserved in mergeCredentialProxyEnv below.
+	envVars = append(envVars,
+		corev1.EnvVar{Name: watcherCCCWatchConfigFileEnv, Value: eventWatcherAlertExcludeMountPath + "/" + eventWatcherCCCWatchKey},
+		corev1.EnvVar{Name: watcherHoldFileEnvVar, Value: holdFilePath()},
+	)
 	// The audit-report store listener's switch and subject
 	// (audit_report_store.go). This container runs it: the PVC and the pod's
 	// API-audience token, which the listener reads the JWKS with, are here.
@@ -5127,11 +5143,11 @@ func deploymentEnvSets(agent *agentv1alpha1.PlatformAgent, name string) bool {
 	return false
 }
 
-// buildEventWatcherAlertExcludeConfigMap holds the alert-exclude rules for the
-// agent-api-auth container, as eventWatcherAlertExclude renders them, or ""
-// for none. It is mounted without subPath and is in no pod-template hash, so
-// the kubelet updates the file in place, usually within a minute, and the
-// watcher puts the change in force on its next read of the file.
+// buildEventWatcherAlertExcludeConfigMap holds the alert-exclude rules and
+// ComputeClass capacity-metrics config (ccc-watch.json) for the
+// agent-api-auth container. It is mounted without subPath and is in no
+// pod-template hash, so the kubelet updates both files in place, usually
+// within a minute, and the watcher puts changes in force without a restart.
 func buildEventWatcherAlertExcludeConfigMap(agent *agentv1alpha1.PlatformAgent) *corev1.ConfigMap {
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
@@ -5139,8 +5155,37 @@ func buildEventWatcherAlertExcludeConfigMap(agent *agentv1alpha1.PlatformAgent) 
 			Name:      agent.Name + eventWatcherAlertExcludeSuffix,
 			Namespace: agent.Namespace,
 		},
-		Data: map[string]string{eventWatcherAlertExcludeKey: eventWatcherAlertExclude(agent)},
+		Data: map[string]string{
+			eventWatcherAlertExcludeKey: eventWatcherAlertExclude(agent),
+			eventWatcherCCCWatchKey:     eventWatcherCCCWatchJSON(agent),
+		},
 	}
+}
+
+// eventWatcherCapacityMetricsEnabled reports whether ComputeClass
+// unable_to_provision metric polling is enabled. Defaults to false when
+// omitted or nil (fail closed).
+func eventWatcherCapacityMetricsEnabled(agent *agentv1alpha1.PlatformAgent) bool {
+	if harness := agent.Spec.Harness; harness != nil && harness.EventWatcher != nil && harness.EventWatcher.CapacityMetricsEnabled != nil {
+		return *harness.EventWatcher.CapacityMetricsEnabled
+	}
+	return false
+}
+
+type eventWatcherCCCWatchConfig struct {
+	CapacityMetricsEnabled bool `json:"capacityMetricsEnabled"`
+}
+
+// eventWatcherCCCWatchJSON renders ccc-watch.json for the event watcher.
+func eventWatcherCCCWatchJSON(agent *agentv1alpha1.PlatformAgent) string {
+	out, err := json.Marshal(eventWatcherCCCWatchConfig{
+		CapacityMetricsEnabled: eventWatcherCapacityMetricsEnabled(agent),
+	})
+	if err != nil {
+		manifestsLog.Error(err, "rendering ccc-watch.json failed; rendering disabled config")
+		return `{"capacityMetricsEnabled":false}` + "\n"
+	}
+	return string(out) + "\n"
 }
 
 // eventWatcherAlertExclude renders spec.harness.eventWatcher.alertExclude as
@@ -5647,8 +5692,12 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		credentialProxyScopeCallersEnvVar,
 		credentialProxyScopeFileEnvVar,
 		credentialProxyScopeManagementProjectEnvVar,
-		// One that could set the hold file would lift an operator's hold.
+		// One that could set the hold file would lift an operator's hold;
+		// one that could set the watcher's ccc-watch config file would bypass
+		// spec.harness.eventWatcher.capacityMetricsEnabled.
 		credentialProxyHoldFileEnvVar,
+		watcherHoldFileEnvVar,
+		watcherCCCWatchConfigFileEnv,
 		credentialProxyCuratorAudienceEnvVar,
 		credentialProxyCuratorCallersEnvVar,
 		a2aMCPBrokerURLEnvVar,

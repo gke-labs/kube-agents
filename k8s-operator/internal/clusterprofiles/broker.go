@@ -53,10 +53,12 @@ const (
 	// path on Host as a prefix).
 	brokerK8sPathFormat = "%s/v1/k8s/%s/%s/%s"
 
-	// ContainerAPIHost and PubsubAPIHost are the default commercial Google APIs
-	// the proxy's watcher route forwards to, named as the proxy's path names them.
-	ContainerAPIHost = "container.googleapis.com"
-	PubsubAPIHost    = "pubsub.googleapis.com"
+	// ContainerAPIHost, PubsubAPIHost and MonitoringAPIHost are the default
+	// commercial Google APIs the proxy's watcher route forwards to, named as
+	// the proxy's path names them.
+	ContainerAPIHost  = "container.googleapis.com"
+	PubsubAPIHost     = "pubsub.googleapis.com"
+	MonitoringAPIHost = "monitoring.googleapis.com"
 
 	// UniverseDomainEnv is the standard Google Cloud environment variable naming
 	// a custom universe domain (defaulting to DefaultUniverseDomain when unset).
@@ -146,6 +148,13 @@ func (b *Broker) ResolveAPIHost(apiHost string) string {
 		return service + "." + domain
 	}
 	return apiHost
+}
+
+// WatcherGCPBaseURL returns the credential proxy's watcher GCP relay base URL
+// (ending with a trailing slash) for apiHost, resolved against the broker's
+// configured UniverseDomain.
+func (b *Broker) WatcherGCPBaseURL(apiHost string) string {
+	return fmt.Sprintf(brokerGCPPathFormat, b.URL, b.ResolveAPIHost(apiHost))
 }
 
 type brokerServiceKey struct {

@@ -1582,6 +1582,8 @@ class TheWatchersDurationAndCountFlagsCannotStopItStarting(_ScriptCase):
                 "WATCHER_AUTOPILOT_SCALE_TO_ZERO_HOLD",
                 "WATCHER_ALERT_EXCLUDE",
                 "WATCHER_ALERT_EXCLUDE_FILE",
+                "WATCHER_CCC_WATCH_CONFIG_FILE",
+                "WATCHER_HOLD_FILE",
             },
             "a WATCHER_* value reaches the watcher without a normaliser",
         )
@@ -1627,6 +1629,20 @@ class TheWatchersDurationAndCountFlagsCannotStopItStarting(_ScriptCase):
                     """
                 )
                 self.assertEqual(want + "\n", result.stdout)
+
+    def test_the_ccc_watch_config_and_hold_files_reach_the_watcher(self) -> None:
+        """Both mounted ConfigMap paths are forwarded to the watcher as-is."""
+        self.assertIn(
+            'WATCHER_CCC_WATCH_CONFIG_FILE="${WATCHER_CCC_WATCH_CONFIG_FILE:-}"',
+            self.text,
+        )
+        self.assertIn('WATCHER_HOLD_FILE="${WATCHER_HOLD_FILE:-}"', self.text)
+        watcher = self.lift("start_event_watcher")
+        self.assertIn(
+            '--ccc-watch-config-file="${WATCHER_CCC_WATCH_CONFIG_FILE}"',
+            watcher,
+        )
+        self.assertIn('--hold-file="${WATCHER_HOLD_FILE}"', watcher)
 
 
 if __name__ == "__main__":

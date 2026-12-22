@@ -664,6 +664,8 @@ metadata:
 ---
 apiVersion: v1
 data:
+  ccc-watch.json: |
+    {"capacityMetricsEnabled":false}
   rules.json: ""
 kind: ConfigMap
 metadata:
@@ -2705,6 +2707,10 @@ spec:
                   name: platformagent-event-watcher-alert-exclude
             - name: WATCHER_ALERT_EXCLUDE_FILE
               value: /etc/kube-agents/event-watcher/rules.json
+            - name: WATCHER_CCC_WATCH_CONFIG_FILE
+              value: /etc/kube-agents/event-watcher/ccc-watch.json
+            - name: WATCHER_HOLD_FILE
+              value: /etc/kube-agents/hold/hold.json
             - name: AUDIT_REPORT_STORE_ENABLED
               value: "1"
             - name: AUDIT_REPORT_STORE_ALLOWED_SUBJECT
@@ -2784,6 +2790,9 @@ spec:
               readOnly: true
             - mountPath: /etc/kube-agents/event-watcher
               name: event-watcher-alert-exclude
+              readOnly: true
+            - mountPath: /etc/kube-agents/hold
+              name: event-watcher-hold
               readOnly: true
             - mountPath: /var/run/secrets/a2a-bus-agent-api-auth
               name: a2a-bus-agent-api-auth-token
@@ -2887,6 +2896,14 @@ spec:
         - configMap:
             name: platformagent-event-watcher-alert-exclude
           name: event-watcher-alert-exclude
+        - configMap:
+            defaultMode: 292
+            items:
+              - key: hold.json
+                path: hold.json
+            name: platformagent-hold
+            optional: true
+          name: event-watcher-hold
         - name: agent-credential-proxy-token
           projected:
             defaultMode: 256
