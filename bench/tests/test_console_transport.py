@@ -33,6 +33,8 @@ import pytest
 from kube_agents_bench import console_transport as console
 from kube_agents_bench import harness
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 
 class FakeConsole:
     """A web console's HTTP door: door, one streamed turn, messages, transcript."""
@@ -108,7 +110,7 @@ class FakeConsole:
                 self.wfile.flush()
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         return server, server.server_address[1]
 
 

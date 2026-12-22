@@ -30,6 +30,8 @@ import eval_run_tag
 import verify_eval_run_tag as verify
 from test_kanban_origin import CHAT_SESSION, Hermes
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 HERE = Path(__file__).resolve().parent
 TAG = "devops-bench-0123456789ab/some-case/2"
 OTHER_TAG = "devops-bench-ba9876543210/other-case/1"
@@ -217,7 +219,7 @@ class LlmRequestTest(unittest.TestCase):
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_address[1]}"
         with socket.socket() as closed:
