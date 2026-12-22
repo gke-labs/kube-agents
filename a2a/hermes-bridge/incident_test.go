@@ -946,12 +946,14 @@ func TestAPI_AQuestionGetsTheFirstStoredRow(t *testing.T) {
 }
 
 // An apply under a triage report the gateway relays under a2a-triage acts on
-// the row the store kept, not on the relayed text: the store keeps a
-// thread's first triage report and the gateway relays each one, so a later
-// report relayed under the source is never the one acted on. With no row
-// that offers a fix the apply is refused.
+// the a2a-triage row the store kept at the home thread, not on the relayed
+// text or another row in the thread: the store keeps a thread's first triage
+// report and the gateway relays each one, so a later report relayed under
+// the source is never the one acted on. With no such row that offers a fix
+// the apply is refused.
 func TestAPI_AnApplyUnderARelayedTriageReportActsOnTheStoredRow(t *testing.T) {
 	key := [2]string{"C0HOME", "1712.0001"}
+	session := [2]string{"a2a-ctx-rtr", "slack:C0HOME/1712.0001"}
 	for name, tc := range map[string]struct {
 		stored  map[[2]string]string
 		sources map[[2]string]string
@@ -961,6 +963,11 @@ func TestAPI_AnApplyUnderARelayedTriageReportActsOnTheStoredRow(t *testing.T) {
 		"no row":                      {nil, nil, false},
 		"another writer's row":        {map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: "a2a-watch"}, false},
 		"a stored row with no option": {map[[2]string]string{key: "## What to do\n- Wait.\n"}, map[[2]string]string{key: lib.IncidentSourceTriage}, false},
+		// The kanban notifier's card, stored first in the thread, is on the
+		// apply list but is not the report the gateway relayed.
+		"the notifier's card in the thread":  {map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: lib.IncidentSourceKanbanTriage}, false},
+		"the notifier's card in the session": {map[[2]string]string{session: incidentApplyReport}, map[[2]string]string{session: lib.IncidentSourceKanbanTriage}, false},
+		"a triage row off the home thread":   {map[[2]string]string{session: incidentApplyReport}, map[[2]string]string{session: lib.IncidentSourceTriage}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, url := startServer(t)
