@@ -22,10 +22,11 @@ entries with the writer sidecar the broker stamps, and state records under
 
 from __future__ import annotations
 
-import hashlib
+import importlib.util
 import json
 import re
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -96,24 +97,32 @@ def gateway(monkeypatch: pytest.MonkeyPatch) -> Gateway:
 
 
 _clock = {"n": 0}
+# The store key as a profile task's request names it: one path segment.
+KEY_SEGMENT = "%2F".join(INSTALL_KEY)
+_spec = importlib.util.spec_from_file_location("audit_report_store", STORE)
+listener = importlib.util.module_from_spec(_spec)
+sys.path.insert(0, str(INSTALL_SCRIPTS))
+listener = sys.modules.setdefault("audit_report_store", listener)
+if not hasattr(listener, "handle"):
+    _spec.loader.exec_module(listener)
 
 
 def _ring(root: Path, stream: str, task: str, body: dict[str, Any], digest: str | None = None) -> None:
-    directory = root / stream / INSTALL_KEY[0] / INSTALL_KEY[1] / "runs"
-    directory.mkdir(parents=True, exist_ok=True)
+    """A ring entry PUT through the listener, with the writer the broker stamps; ``digest`` then breaks its sidecar."""
     _clock["n"] += 1
     stamp = f"20261222T10{_clock['n']:04d}.000000Z"
-    data = json.dumps(body).encode("utf-8")
-    (directory / f"{stamp}.json").write_bytes(data)
-    sidecar = {"writer": f"builtin-schedule:{stream}:{task}", "sha256": digest or hashlib.sha256(data).hexdigest()}
-    (directory / f"{stamp}.writer").write_text(json.dumps(sidecar), encoding="ascii")
+    status, _, _ = listener.handle(str(root), "PUT", [stream, KEY_SEGMENT, "runs", stamp], json.dumps(body).encode("utf-8"), writer=f"builtin-schedule:{stream}:{task}")
+    assert status in (200, 201, 204)
+    if digest is not None:
+        sidecar = root / stream / INSTALL_KEY[0] / INSTALL_KEY[1] / "runs" / f"{stamp}.writer"
+        sidecar.write_text(json.dumps({"writer": f"builtin-schedule:{stream}:{task}", "sha256": digest}), encoding="ascii")
 
 
 def _record(root: Path, stream: str, task: str, episodes: dict[str, Any] | None = None) -> None:
-    directory = root / "_state" / stream / INSTALL_KEY[0] / INSTALL_KEY[1]
-    directory.mkdir(parents=True, exist_ok=True)
+    """The task's state record PUT through the listener, as helper_state saves it."""
     record = {"run_id": task, "v": 1, "state": {"episodes": episodes or {}}, "failure": None}
-    (directory / f"{task}.json").write_text(json.dumps(record), encoding="utf-8")
+    status, _, _ = listener.handle(str(root), "PUT", [stream, KEY_SEGMENT, "runs", f"state-{task}"], json.dumps(record).encode("utf-8"), writer=f"builtin-schedule:{stream}:{task}")
+    assert status in (200, 201, 204)
 
 
 def _canary_body(lines: list[str] | None = None, **extra: Any) -> dict[str, Any]:
@@ -203,6 +212,31 @@ def test_anything_but_one_would_raise_line_for_the_namespace_fails(store, gatewa
     result = _canary()
     assert result.status == "fail"
     assert "would-raise line(s)" in result.reason
+
+
+def test_a_run_that_held_namespaces_past_its_cap_is_an_error_naming_the_cap(store, gateway):
+    others = [LINE.replace(NS, f"older-{n}") for n in range(3)]
+    _ring(store, CANARY, TASK, _canary_body([*others, "dry run: 🧭 stall noticed in 1 more namespace; alerts follow on later ticks, 3 a tick"]))
+    _record(store, CANARY, TASK)
+    result = _canary()
+    assert result.status == "error"
+    assert "alert cap" in result.reason
+
+
+def test_a_namespace_on_a_cluster_with_no_profile_is_an_error_naming_it(store, gateway):
+    line = f"dry run: 🧭 stall noticed in 1 namespace with no Cluster Agent profile to alert (`host` (proj, us-east4) / `{NS}`); no alert was raised, and each is said once while it stays stalled"
+    _ring(store, CANARY, TASK, _canary_body([line]))
+    _record(store, CANARY, TASK)
+    result = _canary()
+    assert result.status == "error"
+    assert "no Cluster Agent profile" in result.reason
+
+
+def test_an_unrouted_line_for_another_namespace_is_still_a_fail(store, gateway):
+    line = "dry run: 🧭 stall noticed in 1 namespace with no Cluster Agent profile to alert (`other` (proj, us-east4) / `seeded-a`); no alert was raised"
+    _ring(store, CANARY, TASK, _canary_body([line]))
+    _record(store, CANARY, TASK)
+    assert _canary().status == "fail"
 
 
 def test_a_namespace_that_only_ends_the_same_does_not_match(store, gateway):
@@ -372,6 +406,7 @@ def test_the_stall_watch_names_are_the_scripts():
         ("SESSION_KEY", helper_run.SESSION_KEY),
         ("FOLDED_KEY", helper_run.FOLDED_KEY),
         ("SCOPE_SEPARATOR", helper_run.SCOPE_SEPARATOR),
+        ("UNROUTED_MARK", helper_run.UNROUTED_MARK),
     ):
         assert _constant(STALL_WATCH, name) == value, name
     text = STALL_WATCH.read_text()
@@ -379,6 +414,8 @@ def test_the_stall_watch_names_are_the_scripts():
     assert '"would raise an alert for", rows' in text
     assert 'f"{DRY_RUN_PREFIX} {what} {scope_label_text(scope)}: ' in text
     assert "return f\"{cluster_label(cid)} / `{namespace}`\"" in text
+    assert helper_run.HELD_PREFIX == f"{_constant(STALL_WATCH, 'DRY_RUN_PREFIX')} {_constant(STALL_WATCH, 'NOTICED_PREFIX')} in "
+    assert 'f"{NOTICED_PREFIX} in {held} more namespace' in text
 
 
 def test_the_lines_key_is_the_run_records():

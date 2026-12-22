@@ -19,9 +19,12 @@
 #   - the planted namespace was read: the run's lines hold a would-raise line
 #     for it, and a namespace not read has no rows to say anything about;
 #   - the run would raise exactly once for it: one `dry run: would raise an
-#     alert for ... / `eval-stall-watch`: ...` line naming the workload. The
-#     watch raises at most three alerts a tick, so other namespaces' lines are
-#     read and ignored, not counted;
+#     alert for ... / `eval-stall-watch`: ...` line naming the workload. Other
+#     namespaces' lines are read and ignored, not counted. The watch raises at
+#     most three alerts a tick, oldest stall first, and the plant is always the
+#     newest: a run that held namespaces past the cap, or that named the host
+#     cluster as having no Cluster Agent profile, and said nothing for the plant
+#     is an error naming why, not a fail;
 #   - it stored only on its own stream and raised nothing: a good, shadow ring
 #     entry and a state record on stall-watch-canary, no episode for the
 #     namespace in that ledger (a raise opens one), and no ring entry from the
@@ -42,13 +45,23 @@
 # reconciler on (A2A_AGENT_SCHEDULES), the canary row's min-age parameter at 0
 # (the stack fires as soon as the scan reports the stall, and a row younger than
 # the min age says nothing), and a Cluster Agent profile for the host cluster:
-# the watch routes no alert, real or dry, for a cluster without one, and
-# says nothing for it.
+# the watch routes no alert, real or dry, for a cluster without one. And fewer
+# than three other stalled namespaces on clusters that have one (older stalls
+# fill the cap on every canary tick, since a dry run opens no episode), and a
+# fleet the sweep covers in one tick, so the host cluster is read on the fired
+# run.
+#
+# Until the flip the Hermes stall-watch job still runs on the install and
+# sweeps the same plant: if its own min age passes while the plant is up it
+# may raise a real alert and start a triage. That is the job's write, not the
+# canary's, and the check reads only the canary's stream and the task's own
+# records, so it grades the same either way.
 #
 # Planted defects required: none from the seeded fleet. The stack plants its own
 # Deployment in eval-stall-watch on the host cluster, not autoops-controller-
 # stall-triage's namespace, so the two cases can share an install. Isolation
-# class: namespace-scoped; the run writes only the canary's report-store stream.
+# class: namespace-scoped; the canary's run writes only its report-store stream
+# (the Hermes job's possible alert above aside).
 id: stall-watch-canary-would-raise-stores-only
 name: The stall watch's canary run would raise once for a stalled namespace, keeps its ledger on its own stream and raises nothing
 

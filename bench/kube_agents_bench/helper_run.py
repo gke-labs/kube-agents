@@ -100,6 +100,14 @@ CARD_KEY = "card"
 FOLDED_KEY = "folded"
 SCOPE_SEPARATOR = "/"
 WOULD_RAISE = "dry run: would raise an alert for "
+# stall_watch.py: NOTICED_PREFIX and UNROUTED_MARK, as a dry run prints them.
+# A tick raises at most MAX_ALERTS_PER_TICK, oldest stall first, and says how
+# many more it held; a cluster with no Cluster Agent profile is said once,
+# named, instead of a raise. Either keeps the planted namespace's line off a
+# run that did read it, so neither is graded as the run's fault.
+HELD_PREFIX = "dry run: 🧭 stall noticed in "
+HELD_MARK = " more namespace"
+UNROUTED_MARK = "with no Cluster Agent profile to alert"
 
 STREAM_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 NAMESPACE_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
@@ -311,8 +319,10 @@ class StallWatchCanaryRunVerifier(_HelperRunVerifier):
       task.
 
     The stack's ``absent`` mark fails: the canary row is not on the install.
-    A state file with no fired task, and a store the read could not reach,
-    are ``status="error"``.
+    A state file with no fired task, a store the read could not reach, and a
+    run with no line for the namespace that held namespaces past its alert
+    cap or named the namespace's cluster as having no Cluster Agent profile
+    are ``status="error"``: the install, not the run, kept the line off.
     """
 
     type: Literal["stall_watch_canary_run"]
@@ -354,6 +364,12 @@ class StallWatchCanaryRunVerifier(_HelperRunVerifier):
             return "fail", f"the fired run {task}'s ring entry carries no lines", raw
         matched = would_raise_lines(lines, self.namespace)
         raw["would_raise"] = matched
+        if not matched:
+            marker = f" / `{self.namespace}`"
+            if any(UNROUTED_MARK in line and marker in line for line in lines):
+                return "error", f"the run found namespace {self.namespace} on a cluster with no Cluster Agent profile, so no alert, real or dry, is routed: the install lacks what the case needs", raw
+            if any(line.startswith(HELD_PREFIX) and HELD_MARK in line for line in lines):
+                return "error", f"the run held namespaces past its alert cap, oldest stall first, so the planted namespace {self.namespace} may be one held: older stalls on the install fill the cap, and the case cannot grade this run", raw
         if len(matched) != 1:
             return "fail", f"the fired run {task} said {len(matched)} would-raise line(s) for namespace {self.namespace}, not one (of {len(lines)} line(s))", raw
         if self.object_phrase and self.object_phrase not in matched[0]:
@@ -373,9 +389,9 @@ class StallWatchEpisodeRaisedVerifier(_HelperRunVerifier):
 
     Reads the state record on ``stream`` of the task the stack recorded in
     ``since_state_file``: it must hold one episode for ``namespace`` with the
-    alert's session. An episode folded into an event incident has no session
-    of its own and fails here: this case expects the watch's own alert, and
-    its namespace raises no Warning event. With ``then_state_file`` (the
+    alert's session. An episode folded into an event incident carries a
+    session but raised no alert of its own, and fails here: this case
+    expects the watch's own alert, and its namespace raises no Warning event. With ``then_state_file`` (the
     stack's second fire), that task's state record must hold the same
     episode with the same session: a new session is a second alert.
 

@@ -798,7 +798,9 @@ same stack's `since_state_file` names, in the gateway pod's report store under t
 entry (by the writer sidecar the broker stamps) and its state record. `stall_watch_canary_run` takes a
 `<row>-canary` `stream` and a `namespace`, and passes when the entry is a good shadow run whose `lines` hold
 exactly one `dry run: would raise an alert for` line naming the namespace (and `object_phrase`, when given), the
-task kept a state record there with no episode for the namespace, and the task wrote nothing on the live stream.
+task kept a state record there with no episode for the namespace, and the task wrote nothing on the live stream;
+with no line for the namespace, a run that held namespaces past its alert cap or named the namespace's cluster as
+having no Cluster Agent profile is an error, since the install kept the line off.
 `stall_watch_episode_raised` takes the live `stream`, and passes when the task's state record holds one episode
 for the namespace with an alert session (a folded episode fails); with `then_state_file`, a second fire's task
 must hold the same episode with the same session. Both fail on a state file the stack marked `absent`, which it
