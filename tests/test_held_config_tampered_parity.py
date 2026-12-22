@@ -52,7 +52,7 @@ _SEMICOLON = ";"
 _TYPE_PREFIX_KEYWORDS = frozenset({"chan", "func", "interface", "map", "struct"})
 _NON_NEWLINE_RE = re.compile(r"[^\n]")
 _TYPE_LITERAL_RE = re.compile(r"\b(?:struct|interface)\s*$")
-_TRAILING_TOKEN_RE = re.compile(r"([A-Za-z_]\w*|[\)\]\}]|[^\sA-Za-z_\)\]\}])\s*$")
+_TRAILING_TOKEN_RE = re.compile(r"(\w+|[\)\]\}]|\S)\s*$")
 _FUNC_DECL_TEMPLATE = r"\bfunc\s+{name}\s*(?=[\(\[])"
 
 
@@ -187,8 +187,12 @@ class HeldConfigTamperedParityTest(unittest.TestCase):
     maxDiff = None
 
     def test_both_copies_match_byte_for_byte(self) -> None:
-        bus_fn = extract_go_function(_BUS_COPY.read_text(encoding=_ENCODING), _FUNCTION_NAME, _BUS_REL)
-        operator_fn = extract_go_function(_OPERATOR_COPY.read_text(encoding=_ENCODING), _FUNCTION_NAME, _OPERATOR_REL)
+        bus_fn = extract_go_function(
+            _BUS_COPY.read_text(encoding=_ENCODING, newline=""), _FUNCTION_NAME, _BUS_REL
+        )
+        operator_fn = extract_go_function(
+            _OPERATOR_COPY.read_text(encoding=_ENCODING, newline=""), _FUNCTION_NAME, _OPERATOR_REL
+        )
         self.assertEqual(
             bus_fn,
             operator_fn,
@@ -197,7 +201,7 @@ class HeldConfigTamperedParityTest(unittest.TestCase):
         )
 
     def test_one_token_and_comment_mutations_fail_while_doc_comment_may_differ(self) -> None:
-        source = _BUS_COPY.read_text(encoding=_ENCODING)
+        source = _BUS_COPY.read_text(encoding=_ENCODING, newline="")
         original = extract_go_function(source, _FUNCTION_NAME, _BUS_REL)
         for old, new in (
             ("cc.MaxDeliver > 0", "cc.MaxDeliver >= 0"),
@@ -260,6 +264,8 @@ class HeldConfigTamperedParityTest(unittest.TestCase):
                 source = f"package p\n\n{expected}\n\nfunc after() {{}}\n"
                 self.assertEqual(extract_go_function(source, "f", "sig.go"), expected)
         self.assertEqual(extract_go_function("package p\nfunc f() {}", "f", "eof.go"), "func f() {}")
+        bare_cr = 'package p\n// note\rfunc f() {}\nvar s = "a\rb"\nfunc f() { _ = "ok" }\r\n'
+        self.assertEqual(extract_go_function(bare_cr, "f", "cr.go"), 'func f() { _ = "ok" }')
 
     def test_extractor_rejects_missing_duplicate_bodyless_and_unclosed(self) -> None:
         cases = (
@@ -268,6 +274,8 @@ class HeldConfigTamperedParityTest(unittest.TestCase):
             (f"package p\ntype T struct{{}}\nfunc (T) {_FUNCTION_NAME}() {{}}\n", "does not declare"),
             (f"package p\nfunc {_FUNCTION_NAME}() {{}}\nfunc {_FUNCTION_NAME}() {{}}\n", "declares .* 2 times"),
             (f"package p\nfunc {_FUNCTION_NAME}() string\nfunc next() {{}}\n", "has no body"),
+            (f"package p\nfunc {_FUNCTION_NAME}() \u03b11\nfunc next() {{}}\n", "has no body"),
+            (f"package p\nfunc {_FUNCTION_NAME}() \u03b1chan\nfunc next() {{}}\n", "has no body"),
             (f"package p\nfunc {_FUNCTION_NAME}() string /*\n*/ {{}}\n", "has no body"),
             (f"package p\nfunc {_FUNCTION_NAME}() string", "has no body"),
             (f"package p\nfunc {_FUNCTION_NAME}() {{\n", "is unclosed"),
