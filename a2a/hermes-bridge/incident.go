@@ -192,7 +192,10 @@ func incidentThread(key string) (incidentAddress, bool) {
 // (lib.IncidentOffersFix):
 //   - A relayed report is acted on only when its own incident source and
 //     text offer a fix; under any other the apply is refused, with no read
-//     of the store. The gateway relays a kanban card's report with no
+//     of the store. Under a relayed lib.IncidentSourceTriage report the
+//     apply acts on the stored row that offers a fix instead, refused when
+//     there is none: the store keeps a thread's first triage report and the
+//     gateway relays each one. The gateway relays a kanban card's report with no
 //     source, so an apply under it is refused until the gateway names the
 //     card relay's source.
 //   - Under a stored report, when the first row found offers no fix, the
@@ -219,6 +222,23 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 	}
 	if report, ok := b.relayedReport(env, parts); ok {
 		apply := lib.IsIncidentApply(prompt, report.Text)
+		if apply && report.Source() == lib.IncidentSourceTriage {
+			// The gateway relays every triage report in the thread that
+			// passes its gate, but the store keeps the first (first-wins),
+			// so an apply acts on the stored row, never on relayed text
+			// the store did not keep.
+			incident, at, found := b.findIncident(ctx, env, sessionID, addrs, offersFix)
+			if !found {
+				return b.refuseIncidentApply(env, sessionID, key, report.Source(), prompt)
+			}
+			b.cfg.Logger.Info("apply under a relayed triage report acts on the stored row",
+				"task", env.TaskID, "session", sessionID, "chat", at.chatID, "thread", at.threadID,
+				"bytes", len(incident.report), incidentSourceLogKey, incident.source)
+			if hasHome && at == home {
+				b.recordIncidentApply(ctx, env, sessionID, key)
+			}
+			return incidentReply(incident.report, prompt)
+		}
 		if !apply || lib.IncidentOffersFix(report.Source(), report.Text) {
 			b.cfg.Logger.Info("pushed report attached from the gateway's relay",
 				"task", env.TaskID, "session", sessionID, "conversation", key, "reportTask", report.TaskID, "bytes", len(report.Text),

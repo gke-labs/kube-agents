@@ -598,7 +598,7 @@ without `replace`, first one kept, after checking `lib.ActionableReport` itself)
 report, the gateway's own posted reports included, the `apply` is not recorded and the report is not attached: the
 turn gets the user's words under the line `lib.IncidentReportNothingToApply`. Any other reply gets the report as
 before. session-kv holds `POST /v1/incidents/apply` to the same rule, answering 409. A relayed report is
-acted on only under its own source, and the store is not read for an `apply` under one that is not on the list. The
+acted on only under its own source, and the store is not read for an `apply` under one that is not on the list. Under a relayed `a2a-triage` report the `apply` acts on the stored row that offers a fix instead, and is refused when there is none: the gateway relays each triage report that passes its gate, while the store keeps the thread's first. The
 gateway relays a kanban card's report with no incident source, and the posted text is not the row the notifier
 stored (the post adds the status line's separator and, past the limit, a clipped tail), so an `apply` under a
 triage card's relayed report on the A2A path is refused until the gateway names the card relay's source. Under a

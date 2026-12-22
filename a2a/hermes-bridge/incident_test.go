@@ -915,3 +915,56 @@ func TestAPI_AQuestionGetsTheFirstStoredRow(t *testing.T) {
 		t.Fatalf("prompt = %+v, want the home thread's report framed ahead of the reply", calls)
 	}
 }
+
+// An apply under a triage report the gateway relays under a2a-triage acts on
+// the row the store kept, not on the relayed text: the store keeps a
+// thread's first triage report and the gateway relays each one, so a later
+// report relayed under the source is never the one acted on. With no row
+// that offers a fix the apply is refused.
+func TestAPI_AnApplyUnderARelayedTriageReportActsOnTheStoredRow(t *testing.T) {
+	key := [2]string{"C0HOME", "1712.0001"}
+	for name, tc := range map[string]struct {
+		stored  map[[2]string]string
+		sources map[[2]string]string
+		acted   bool
+	}{
+		"the first report stored":     {map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: lib.IncidentSourceTriage}, true},
+		"no row":                      {nil, nil, false},
+		"another writer's row":        {map[[2]string]string{key: incidentApplyReport}, map[[2]string]string{key: "a2a-watch"}, false},
+		"a stored row with no option": {map[[2]string]string{key: "## What to do\n- Wait.\n"}, map[[2]string]string{key: lib.IncidentSourceTriage}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, url := startServer(t)
+			store := newIncidentStore(t, tc.stored)
+			store.sources = tc.sources
+			stub := newAPIStub(t, nil)
+			startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+			c := gatewayClient(t, url)
+			relayed, err := lib.PushedReportPart(lib.PushedReport{TaskID: "task-later", Text: relayedCardReport, IncidentSource: lib.IncidentSourceTriage})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			submitParts(t, c, "task-rtr", "ctx-rtr", "slack:C0HOME/1712.0001", "yes, apply Option B", relayed)
+			if task := waitTerminal(t, c, "task-rtr"); task.State != lib.StateCompleted {
+				t.Fatalf("state = %s, want completed", task.State)
+			}
+			calls := stub.seen()
+			if !tc.acted {
+				if got := store.applied(); len(got) != 0 {
+					t.Fatalf("applies = %+v, want none", got)
+				}
+				if want := lib.IncidentApplyRefusedReply("yes, apply Option B"); len(calls) != 1 || calls[0].prompt != want {
+					t.Fatalf("prompt = %+v, want %q", calls, want)
+				}
+				return
+			}
+			if got := store.applied(); len(got) != 1 || got[0]["chat_id"] != "C0HOME" || got[0]["thread_id"] != "1712.0001" {
+				t.Fatalf("applies = %+v, want one at the home thread", got)
+			}
+			if len(calls) != 1 || calls[0].prompt != incidentReply(incidentApplyReport, "yes, apply Option B") {
+				t.Fatalf("prompt = %+v, want the stored row framed ahead of the reply, not the relayed text", calls)
+			}
+		})
+	}
+}
