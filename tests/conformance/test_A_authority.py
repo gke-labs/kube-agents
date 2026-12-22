@@ -1136,7 +1136,7 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
             "case trigger != nil:",
             "case !ok:",
             "case tier != string(capability.TierRead):",
-            "case cluster == nil:",
+            "case cluster == nil || !cluster.IsCluster():",
             "case !d.jobRunner(prof, tier):",
         ):
             with self.subTest(case=case):
@@ -1527,6 +1527,87 @@ class A3AProjectTaskReachesNoCluster(unittest.TestCase):
             "return changeRequested && cluster != nil && cluster.IsCluster() }",
             "carriesPermit no longer requires a cluster target, so a project task's credential "
             "can carry the write permit",
+        )
+
+    def test_A3_a_project_target_is_minted_only_for_a_builtin_schedule_run(self) -> None:
+        # P5 (#6667, row 4): Mint writes a project target only under a
+        # built-in schedule's trigger (validate already refuses one with a
+        # repository read).
+        code = self._code(h.text("a2a_taskcred_mint"), "Mint")
+        self.assertIn(
+            "if c.Target != nil && c.Target.IsProject() { if c.Trigger == nil || c.Trigger.Origin != TriggerOriginBuiltin || "
+            '!strings.HasPrefix(c.Trigger.Name, lib.TriggerSourceSchedule+"/") { return "", fmt.Errorf(',
+            code,
+            "Mint no longer refuses a project target outside a built-in schedule's own run",
+        )
+
+    def test_A3_the_dispatcher_admits_a_project_target_for_a_builtin_schedule_run_alone(self) -> None:
+        self.assertIn(
+            "if cluster != nil && cluster.IsProject() && (hk.kind != lib.SubmitKindTop || trigger == nil || "
+            'trigger.Origin != lib.TriggerOriginBuiltin || !strings.HasPrefix(trigger.Name, lib.TriggerSourceSchedule+"/")) { '
+            "return admitted{}, &refusal{ReasonVerifierRefused,",
+            " ".join(h.text("a2a_dispatch_admission").split()),
+            "admission no longer refuses a project target to anything but a built-in schedule's own top task",
+        )
+
+    def test_A3_the_gateway_refuses_every_child_of_a_project_task(self) -> None:
+        # Row 10's gateway half: profileParentRefusal, which the delegate list
+        # and the scopeClusters page also call, refuses a project parent, so
+        # its project scope's containment of its clusters admits no child.
+        self.assertIn(
+            "if capability.Scope(parent.Scope).IsProject() { return ruleDelegationProjectParent, noticeProjectParent }",
+            self._code(h.text("a2a_project_parent_gate"), "profileParentRefusal"),
+            "profileParentRefusal no longer refuses a project task's children",
+        )
+
+    def test_A3_only_the_trigger_ingress_marks_a_route_as_a_builtin_schedule_run(self) -> None:
+        # The flag resolveProfile reads is set in one place, from the
+        # trigger the run's grant binds: a turn, a delegation or any other
+        # route that set it would resolve a project target.
+        # Every code line that names the flag, not only keyed literals: a
+        # field assignment or an unkeyed routeAuthors literal sets it too, so
+        # the whole set is pinned. The declaration and resolveProfile's read
+        # sit in profiles.go; the one setter is the trigger ingress.
+        references = []
+        for path in sorted((h.REPO_ROOT / "a2a" / "gateway").glob("*.go")):
+            if path.name.endswith("_test.go"):
+                continue
+            for line in path.read_text(encoding="utf-8").splitlines():
+                code = line.split("//", 1)[0]
+                if "BuiltinScheduleRun" in code:
+                    references.append((path.name, " ".join(code.split())))
+        self.assertEqual(
+            references,
+            [
+                ("profiles.go", "BuiltinScheduleRun bool"),
+                ("profiles.go", "if !authors.BuiltinScheduleRun {"),
+                ("trigger_ingress.go", "route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script, "
+                 "routeAuthors{BuiltinScheduleRun: builtinScheduleRun(s.Trigger)})"),
+            ],
+            "the built-in schedule run flag is set or read somewhere new: only the trigger ingress may set it",
+        )
+        # An unkeyed routeAuthors literal sets every field by position, the
+        # flag included, without naming it.
+        for path in sorted((h.REPO_ROOT / "a2a" / "gateway").glob("*.go")):
+            if path.name.endswith("_test.go"):
+                continue
+            code = re.sub(r"//[^\n]*", "", path.read_text(encoding="utf-8"))
+            with self.subTest(file=path.name):
+                self.assertNotRegex(code, r"routeAuthors\{\s*[^}\s:][^}:]*\}",
+                                    "an unkeyed routeAuthors literal can set the built-in schedule run flag unnamed")
+
+    def test_A3_the_gateway_resolves_a_project_target_for_a_builtin_schedule_run_alone(self) -> None:
+        code = self._code(h.text("a2a_project_target_gate"), "resolveProfile")
+        self.assertIn(
+            "if !authors.BuiltinScheduleRun { return \"\", nil, refused(noticeProjectTargetSource, addressee) }",
+            code,
+            "resolveProfile no longer refuses a project target to every source but a built-in schedule's own run",
+        )
+        self.assertEqual(
+            self._code(h.text("a2a_project_target_source"), "builtinScheduleRun"),
+            "func builtinScheduleRun(t lib.TriggerClaim) bool { "
+            'return t.Origin == lib.TriggerOriginBuiltin && strings.HasPrefix(t.Name, lib.TriggerSourceSchedule+"/") }',
+            "builtinScheduleRun no longer means a builtin trigger whose source is a schedule",
         )
 
 
@@ -12443,8 +12524,9 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
         # caller that is no worker, and a gate that cannot name the
         # namespaces), and it goes red too when the gate drops the call. This
         # row holds the wiring across the three modules: the gate's call to
-        # the rule is the one statement between its target check and its
-        # admission log; the rule refuses under the broker's rule id; and the
+        # the rule comes right after its target check, with only the tier
+        # permission rule's call between it and the admission log; the rule
+        # refuses under the broker's rule id; and the
         # operator renders the platform namespace on kube-proxy from the
         # agent's namespace, under the name the gate and the broker read.
         authorize = h.go_function_body(h.text("kube_proxy_taskgate_go"), "authorize")
@@ -12452,6 +12534,7 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
             authorize,
             r"\tif target != attrs\.ClusterID \{\n\t\treturn refuseTarget\([^\n]*\)\n\t\}\n"
             r"\tif err := checkLogRead\(attrs, g\.cfg\.PlatformNamespace\); err != nil \{\n\t\treturn err\n\t\}\n"
+            r"(?:\tif err := checkTierPermissions\([^\n]*\); err != nil \{\n\t\treturn err\n\t\}\n)?"
             r"\n\tg\.logger\.Info\(admittedMessage",
         )
 
@@ -12479,6 +12562,74 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
                 if env["name"] == variable
             ]
             self.assertEqual([proxies[0]["metadata"]["namespace"]], values, fixture)
+
+
+    def test_A3_kube_proxy_holds_a_profile_workers_requests_to_its_tiers_permissions(self) -> None:
+        # A tier with its own permissions narrows what its tasks read (#9367).
+        # kube-proxy's gate holds a routed worker's requests to the tier's
+        # rules; kube-proxy/taskgate/tierrule_test.go holds the rule's
+        # behaviour. The broker sees only a kubectl command line, so it runs
+        # no kubectl for such a tier (tier_permissions.py, whose tests hold
+        # that). This row holds the wiring: the gate's tier check is the last
+        # statement before its admission log, under the broker's rule id; the
+        # operator renders the file's path on kube-proxy and on the broker,
+        # under the names each reads, and mounts the ConfigMap in both.
+        authorize = h.go_function_body(h.text("kube_proxy_taskgate_go"), "authorize")
+        self.assertRegex(
+            authorize,
+            r"\tif err := checkTierPermissions\(attrs, g\.cfg\.TierPermissions, identity\.Tier\); err != nil \{\n"
+            r"\t\treturn err\n\t\}\n\n\tg\.logger\.Info\(admittedMessage",
+        )
+        import tier_permissions
+
+        rule = h.text("kube_proxy_tierrule_go")
+        self.assertIn(
+            'ReasonTierPermissions k8sapiproxy.RejectionReason = "%s"' % tier_permissions.RULE_TIER_PERMISSIONS, rule
+        )
+        self.assertEqual(tier_permissions.RULE_TIER_PERMISSIONS, h.credential_proxy.RULE_TIER_PERMISSIONS)
+        proxy_variable = re.search(r'TierPermissionsFileEnv = "([^"]+)"', rule).group(1)
+        broker_variable = tier_permissions.TIER_PERMISSIONS_FILE_ENV
+        # The broker's exec tier runs copies of the broker, which read the file
+        # too. No golden of _GOLDEN_KEYS renders it, so the external MCP golden,
+        # which does, is read beside them, and the row counts the exec-tier
+        # Deployments it checked.
+        goldens = dict(h.golden_documents())
+        goldens["golden_external_mcp"] = h.yaml_documents("golden_external_mcp")
+        exec_tiers_checked = 0
+        for fixture, documents in goldens.items():
+            for suffixes, variable in (
+                (("-kube-proxy",), proxy_variable),
+                (("-credential-proxy", "-credential-proxy-exec-tier"), broker_variable),
+            ):
+                deployments = [
+                    d for d in h.objects_of_kind(documents, "Deployment") if d["metadata"]["name"].endswith(suffixes)
+                ]
+                self.assertTrue(deployments, (fixture, suffixes))
+                for deployment in deployments:
+                    if deployment["metadata"]["name"].endswith("-credential-proxy-exec-tier"):
+                        exec_tiers_checked += 1
+                    values = [
+                        env.get("value")
+                        for container in h.containers_of(deployment)
+                        for env in container.get("env") or []
+                        if env["name"] == variable
+                    ]
+                    self.assertEqual(
+                        ["/etc/a2a-tier-permissions/tier-permissions.json"], values, (fixture, deployment["metadata"]["name"])
+                    )
+                    volumes = deployment["spec"]["template"]["spec"].get("volumes") or []
+                    sources = [v.get("configMap", {}) for v in volumes if v["name"] == "a2a-tier-permissions"]
+                    self.assertEqual(1, len(sources), (fixture, deployment["metadata"]["name"]))
+                    self.assertTrue(sources[0].get("optional"), (fixture, deployment["metadata"]["name"]))
+                    mounts = [
+                        m["mountPath"]
+                        for container in h.containers_of(deployment)
+                        if any(env["name"] == variable for env in container.get("env") or [])
+                        for m in container.get("volumeMounts") or []
+                        if m["name"] == "a2a-tier-permissions"
+                    ]
+                    self.assertEqual(["/etc/a2a-tier-permissions"], mounts, (fixture, deployment["metadata"]["name"]))
+        self.assertGreater(exec_tiers_checked, 0, "no golden rendered the broker's exec-tier Deployment")
 
 
 # The file that records, for each rule the broker applies to a profile caller's
