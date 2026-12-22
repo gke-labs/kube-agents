@@ -62,10 +62,13 @@ class C1IsolationIsStructural(unittest.TestCase):
     # quietly match nothing and pass. Since #913 the model's tools run in the
     # shell sandbox (`shell`), and `platform-agent` is the Hermes loop the
     # model drives in the gateway pod. `agent-api-auth` is the gateway pod's
-    # door sidecar, which holds credentials (it was `agent-api-proxy`).
+    # door sidecar, which holds credentials (it was `agent-api-proxy`);
+    # `hermes-bridge` and the `sandbox-ssh-key` init container hold others.
     SANDBOX_CONTAINER = "platform-agent"
     AGENT_CONTAINERS = frozenset({"platform-agent", "shell"})
-    CREDENTIAL_CONTAINERS = frozenset({"envoy-credential-proxy", "agent-api-auth", "kube-proxy"})
+    CREDENTIAL_CONTAINERS = frozenset(
+        {"envoy-credential-proxy", "agent-api-auth", "kube-proxy", "hermes-bridge", "sandbox-ssh-key"}
+    )
     # The pods that hold a credential for the model, as distinct from beside it.
     BROKER_CONTAINERS = frozenset({"envoy-credential-proxy", "kube-proxy"})
     # The agent's user in the shell sandbox: sshd drops each session to the
@@ -78,10 +81,17 @@ class C1IsolationIsStructural(unittest.TestCase):
     # reloader signals nats-server by PID. It holds no agent or credential
     # container, which the test asserts rather than assumes.
     PID_SHARING_PODS = frozenset({"platformagent-a2a-nats"})
-    # platform-agent and agent-api-auth, in the gateway pod, are an accepted
-    # pair until Hermes removal, when the pod goes away. The UID test fails if
-    # the pair stops rendering there, so the carve-out can't outlive it.
-    ACCEPTED_PAIRS = frozenset({("platformagent-gateway", "platform-agent", "agent-api-auth")})
+    # platform-agent beside agent-api-auth, hermes-bridge and sandbox-ssh-key,
+    # in the gateway pod, are accepted pairs until Hermes removal, when the
+    # pod goes away. The UID test fails if a pair stops rendering there, so
+    # the carve-out can't outlive it.
+    ACCEPTED_PAIRS = frozenset(
+        {
+            ("platformagent-gateway", "platform-agent", "agent-api-auth"),
+            ("platformagent-gateway", "platform-agent", "hermes-bridge"),
+            ("platformagent-gateway", "platform-agent", "sandbox-ssh-key"),
+        }
+    )
 
     _EXPECTED = h.REPO_ROOT / "k8s-operator/internal/testing/testdata/platform/expected"
 
