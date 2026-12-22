@@ -282,20 +282,20 @@ Each field is one line, stripped; there are no regex flags (use inline ones such
 quantified group that holds a quantifier (`(?:a+)+`) is refused, against catastrophic backtracking;
 and at most 65536 characters of the transcript are searched. Inject transport only.
 A follow-up message the harness sends on a conversation (a templated or pushed-report reply, a
-confirm, a reply after idle) that the door answers with `no-task` is read by what the
-conversation was shown. With one of the gateway's steer acknowledgements in it, or one of its
-notices that a task is still running (a profile ask or a confirm refused while a task runs, text
-refused while delegated tasks run, a steer refused or not sent), the message landed before the relay
-released the earlier task's record: it is sent again under a fresh id, and after three tries the
-run is infrastructure, as before. An answer whose entries show no text (only relayed reports, task
-entries or empty posts) is treated the same way, so that case keeps today's retry. Any other
-answer is the gateway answering the message itself without starting a task, as it does for a
-typed `Confirm proposal <code>` (its commit line or its refusal): that note becomes the turn's
-answer and output, the turn has no terminal state and no session pod, `harness_answered_without_task`
-records it, and it is never retried or infrastructure
+confirm, a reply after idle) that the door answers with `no-task` is kept as the turn's answer only
+when it is one of the gateway's known answers to the message itself: a typed `Confirm proposal
+<code>` refused for good or settled. That is a confirm refusal or default commit line from
+`a2a/gateway/confirm.go` (no such open proposal, press the card, not yours, lapsed, cancelled, could
+not be recorded, `✅ Done.`), or a line the conversation was shown both as an edit and as a post,
+which is how the gateway settles a text card (the card is edited to the outcome line and the line is
+posted as the answer). The note, said once, becomes the turn's answer and output, the turn has no
+terminal state and no session pod, `harness_answered_without_task` records it, and it is never
+retried or infrastructure
 ([`bench/kube_agents_bench/inject_transport.py`](../../bench/kube_agents_bench/inject_transport.py)).
-The acknowledgements and notices are read from the gateway's Go source by a test, so a reworded one
-fails CI.
+Any other `no-task` answer (a steer onto a task the relay still holds, a notice that a task is still
+running, a transient "not started" refusal, "could not be checked just now", or entries that show no
+text) is sent again under a fresh id, and after three tries the run is infrastructure, as before.
+The confirm answers are read from the gateway's Go source by a test, so a reworded one fails CI.
 A first line of `[bench:session-cap-queue]`, optionally with `max-cap=<n>` (default 2) and
 `hold=<seconds>`, with a `/session` ask under it, grades the gateway's session-cap line (#6882):
 the harness reads the install's session cap off the gateway Deployment, fills it with busy

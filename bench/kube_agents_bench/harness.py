@@ -552,9 +552,11 @@ _CHAIN_STOP_POLL_SECONDS = 5.0
 _PUSHED_REPLY_ATTEMPTS = 3
 _PUSHED_REPLY_RETRY_SECONDS = 10.0
 # The not-accepted follow-up's keys: what the door's answer showed the
-# conversation, and the refusal line it put on the errors.
+# conversation, the lines it showed as a settled proposal's, and the refusal
+# line it put on the errors.
 _ANSWER_TEXTS_KEY = "answer_texts"
 _REFUSAL_ERROR_KEY = "refusal_error"
+_SETTLED_LINES_KEY = "settled_lines"
 # The words of a follow-up message's failure texts: what the message is, and
 # the turn whose record the relay holds while it absorbs the message.
 _MESSAGE_REPLY = "reply"
@@ -7269,17 +7271,16 @@ class KubeAgentsHarness(AgentHarness):
                 and reply.metadata.get("refusal") == inject.REFUSAL_NO_TASK
             )
             texts = [t for t in reply.metadata.get(_ANSWER_TEXTS_KEY) or [] if t]
-            if no_task and texts and not inject.landed_on_a_running_task(texts):
-                # The gateway answered the message itself without starting a
-                # task: a typed confirm's commit line or refusal, a status
-                # answer. That answer is the turn's: it is never retried,
-                # and never infrastructure.
+            if no_task and inject.is_gateway_answer(texts, reply.metadata.get(_SETTLED_LINES_KEY)):
+                # One of the gateway's known answers to the message itself,
+                # without a task: a typed confirm's outcome line or refusal.
+                # That answer is the turn's: it is never retried, and never
+                # infrastructure.
                 return self._answered_without_task(reply, conversation, texts), None
-            # The message landed while the earlier task was still active (a
-            # steer ack, or a notice that a task is still running) and is
-            # sent again once the relay has released that record. An answer
-            # whose entries show no text (only reports, task entries or empty
-            # posts) is still read that way, as before.
+            # Any other no-task answer (a steer the relay absorbed, a notice
+            # that a task is still running, a transient "not started"
+            # refusal, or entries with no text) is sent again under a fresh
+            # id, and after the attempts it is infrastructure, as before.
             absorbed = no_task
             if not absorbed:
                 break
@@ -7312,7 +7313,7 @@ class KubeAgentsHarness(AgentHarness):
 
     @staticmethod
     def _answered_without_task(reply: AgentResult, conversation: str, texts: list[str]) -> AgentResult:
-        """``reply``, a follow-up the gateway answered without a task, as the turn's result.
+        """``reply``, a follow-up the gateway answered itself without a task, as the turn's result.
 
         The gateway's note is the turn's answer: the result's output and
         final message, so a case grades it (a confirm's commit line, a
@@ -7320,8 +7321,11 @@ class KubeAgentsHarness(AgentHarness):
         the trajectory, and the door's refusal line, which said only that no
         task started, leaves the errors.
         """
-        note = "\n\n".join(texts)
+        # settleProposal edits the card and posts the same line, so a text
+        # can be shown twice; the answer says it once.
+        note = "\n\n".join(inject.distinct(texts))
         refusal_error = reply.metadata.pop(_REFUSAL_ERROR_KEY, None)
+        reply.metadata.pop(_SETTLED_LINES_KEY, None)
         reply.errors = [e for e in reply.errors if e != refusal_error]
         reply.output = note
         # It ran no task: no terminal state and no session pod, set rather
@@ -8413,11 +8417,12 @@ class KubeAgentsHarness(AgentHarness):
             if follow_up is not None:
                 if exchange.outcome == inject.OUTCOME_NOT_ACCEPTED:
                     result.metadata["refusal"] = task.refusal
-                    # What the conversation was shown in the door's answer: a
-                    # follow-up that started no task tells a steer the relay
-                    # absorbed from the gateway answering without a task by it
-                    # (_send_follow_up_turn).
-                    result.metadata[_ANSWER_TEXTS_KEY] = inject.shown_texts(task.answer_entries)
+                    # What the conversation was shown in the door's answer, each
+                    # text once, and the lines it shows as both an edit and a
+                    # post: _send_follow_up_turn keeps a follow-up the gateway
+                    # answered itself, and retries any other no-task answer.
+                    result.metadata[_ANSWER_TEXTS_KEY] = inject.distinct(inject.shown_texts(task.answer_entries))
+                    result.metadata[_SETTLED_LINES_KEY] = inject.settled_lines(task.answer_entries)
                     refusal_error = f"{task.refusal_text}, on {exchange.conversation}: {task.note}"
                     result.metadata[_REFUSAL_ERROR_KEY] = refusal_error
                     result.errors.append(refusal_error)

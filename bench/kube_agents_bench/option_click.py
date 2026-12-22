@@ -136,8 +136,8 @@ NO_TASK_ENTRY = "harness_option_click_no_task"
 #: (``noticeOptionClickWhileRunning`` in ``a2a/gateway/profiles.go``), after
 #: its "not started" prefix. A test holds this text to the Go source.
 REFUSED_NOTICE = "a task is still running here; click the option again once it has finished"
-#: The gateway's acknowledgements of a steer, shared with the harness's
-#: follow-up turns (:data:`inject_transport.STEER_ACKS`, held to the Go source).
+#: The gateway's acknowledgements of a steer (:data:`inject_transport.STEER_ACKS`,
+#: held to the Go source).
 STEER_ACKS = inject_transport.STEER_ACKS
 
 
@@ -279,15 +279,10 @@ def planted_entry(
     return {"name": planted_report.PLANTED_ENTRY, "args": args, "status": "completed"}
 
 
-def _shown_texts(entries: Iterable[Any]) -> list[str]:
-    """The texts that the conversation shows in ``entries``. A relayed report is not one."""
-    return inject_transport.shown_texts(list(entries))
-
-
 def refused_entry(answer_entries: Iterable[Any], code: str, task_id: str) -> dict[str, Any]:
     """:data:`REFUSED_ENTRY` for the door's answer to the click: its refusal
     ``code``, its ``task_id`` and its entries."""
-    texts = _shown_texts(answer_entries)
+    texts = inject_transport.shown_texts(list(answer_entries))
     noticed = any(REFUSED_NOTICE in text for text in texts)
     steered = inject_transport.holds_steer_ack(texts)
     args = {"code": code or None, "task_id": task_id or None, "refusal_notice": noticed, "steer_acknowledged": steered}

@@ -133,10 +133,12 @@ __all__ = [
     "refusal_detail",
     "reset_inject_memory",
     "shows_a_run",
-    "RUNNING_TASK_NOTICES",
+    "CONFIRM_ANSWERS",
     "STEER_ACKS",
+    "distinct",
     "holds_steer_ack",
-    "landed_on_a_running_task",
+    "is_gateway_answer",
+    "settled_lines",
     "shown_texts",
 ]
 
@@ -371,10 +373,9 @@ ROUTE_SESSION = "session"
 #: #7741). A door that reports no route writes none.
 ROUTE_ENTRY = "harness_door_route"
 #: The trajectory entry the harness writes for a follow-up message the
-#: gateway answered without starting a task, and not as a steer (no
-#: :data:`STEER_ACKS` text among what the conversation was shown): a typed
-#: confirm's commit line or refusal, a refused steer. ``result.note`` is what
-#: the gateway said, which is also the turn's answer.
+#: gateway answered without starting a task with one of its known answers
+#: (:func:`is_gateway_answer`): a typed confirm's outcome line or refusal.
+#: ``result.note`` is what the gateway said, which is also the turn's answer.
 ANSWERED_WITHOUT_TASK_ENTRY = "harness_answered_without_task"
 #: The ``outcome`` of a follow-up the gateway answered without a task
 #: (:data:`ANSWERED_WITHOUT_TASK_ENTRY`): it ran no task, so it has no
@@ -674,42 +675,31 @@ REFUSAL_NO_CANCEL = "cancel-not-published"
 # The gateway's acknowledgements of a steer it sent onto a running task
 # (``ackSteerQueued``, ``ackSteerSession`` and ``steerNoFirstEventAck`` in
 # ``a2a/gateway/gateway.go``; the last is a format string, so only its text
-# before the task id is matched). A turn the door answers with
-# REFUSAL_NO_TASK and one of these in its entries was taken as a steer; any
-# other no-task answer is the gateway answering without a task (a typed
-# confirm, a refused steer, a status answer). A test holds these texts to the
-# Go source, so a reworded ack fails CI rather than turning steers into graded
-# answers.
+# before the task id is matched). ``option_click`` reads a click answered
+# with one of these as a steer. A test holds these texts to the Go source.
 STEER_ACKS = (
     "✏️ got it, I'll take that next",
     "✏️ steering sent — the worker picks it up at its next turn boundary if the task is still running",
     "✏️ steering sent — task `",
 )
-# The gateway's answers to a message that lands while an earlier task is still
-# the conversation's active one, other than a steer it sent: a profile ask or
-# a confirm refused while a task runs (``noticeProfileWhileRunning`` and
-# ``noticeConfirmWhileRunning`` in ``profiles.go``), text refused while
-# delegated tasks run (``noticeFanOutSteer`` and ``noticeFanOutSteerOne`` in
-# ``fanout.go``), a steer refused (``noticeDelegationNotAllowed`` in
-# ``delegation.go``, ``noticeSteerChangeRequested``, ``noticeSteerNotRequester``
-# and ``noticeSteerOwnerCleared`` in ``gateway.go``, ``noticeSteerTierDiffers``
-# in ``tier_membership.go``), and a steer that could not be sent
-# (``noticeSteerNotSent``, a transient store or publish failure). Each is
-# matched by its longest text between format verbs. A follow-up answered
-# with one of them landed before the relay released the earlier task's
-# record, the window a steer ack also shows, so it is retried the same way.
-# A test holds these to the Go source.
-RUNNING_TASK_NOTICES = (
-    "a task is still running here; stop it or wait for it before asking an agent profile",
-    "a task is still running here; stop it or wait for it before confirming a change",
-    " delegated tasks are running. Say stop to cancel them.",
-    "⚠️ 1 delegated task is running. Say stop to cancel it.",
-    "🚫 not allowed to reach ",
-    "⚠️ not sent: the running task is making a confirmed change, and what it's asked to do can't change while it runs. Stop it, then send what you want as a new confirm.",
-    "⚠️ not sent: the running task was asked for by someone else, and only they can add to it while it runs. Ask for what you need in a new message once it's done.",
-    "⚠️ not sent: the running task has been going long enough that it no longer takes more input. Ask for what you need in a new message once it's done.",
-    "; ask someone at that tier to pass it on, or ask in a new thread",
-    "⚠️ could not send that to the running task; it is still working on the original instruction",
+# The gateway's answers to a typed ``Confirm proposal <code>`` that settle it
+# or refuse it for good, from ``a2a/gateway/confirm.go`` by constant name:
+# ``proposalGoneNotice`` (no such open proposal: lapsed, answered or
+# replaced), ``proposalPressTheCardNotice``, ``proposalNotYoursNotice``,
+# ``proposalLapsedLine``, ``proposalCancelledLine``, ``proposalFailedLine``,
+# and the hook's default commit line, ``"✅ Done."``. A hook's own commit line
+# (a schedule's "✅ Created schedule X.") isn't here: it is recognised by how
+# ``settleProposal`` lays it out instead (:func:`is_gateway_answer`).
+# ``proposalUncheckedLine`` is left out on purpose: it asks to try again, so
+# it is retried like any other answer. A test holds these to the Go source.
+CONFIRM_ANSWERS = (
+    "That proposal has lapsed, been answered, or been replaced. Nothing was changed. Ask again if you still want the change.",
+    "To confirm or cancel, press the button on the proposal itself. Nothing was changed.",
+    "Only the person who asked for this change can confirm or cancel it.",
+    "ℹ️ This proposal lapsed before it was confirmed. Nothing was changed. Ask again for a new one.",
+    "❎ Cancelled. Nothing was changed.",
+    "⚠️ This proposal could not be recorded, so it cannot be confirmed. Nothing was changed.",
+    "✅ Done.",
 )
 # What each one means, in the words the run's record carries. The publish
 # failure is its own class rather than part of the refusal above because it
@@ -912,10 +902,28 @@ def holds_steer_ack(texts: Any) -> bool:
     return any(ack in str(text) for ack in STEER_ACKS for text in texts or [])
 
 
-def landed_on_a_running_task(texts: Any) -> bool:
-    """Whether ``texts`` show the message landed while an earlier task was still
-    active: a steer ack (:data:`STEER_ACKS`) or one of :data:`RUNNING_TASK_NOTICES`."""
-    return holds_steer_ack(texts) or any(n in str(t) for n in RUNNING_TASK_NOTICES for t in texts or [])
+def distinct(texts: Any) -> list[str]:
+    """``texts`` with repeats dropped, first occurrence kept, in order."""
+    seen: set[str] = set()
+    return [t for t in texts or [] if not (t in seen or seen.add(t))]
+
+
+def settled_lines(entries: Any) -> list[str]:
+    """The texts that ``entries`` show both as an edit and as a post: how the
+    gateway's ``settleProposal`` answers a text card's typed confirm (it edits
+    the card to the outcome line and posts the same line as the answer)."""
+    shown = [e for e in entries or [] if isinstance(e, Mapping) and e.get(ENTRY_REPORT_FIELD) is not True]
+    edits = {str(e.get("text") or "") for e in shown if e.get("kind") == ENTRY_EDIT}
+    posts = [str(e.get("text") or "") for e in shown if e.get("kind") == ENTRY_POST]
+    return distinct(t for t in posts if t and t in edits)
+
+
+def is_gateway_answer(texts: Any, settled: Any = ()) -> bool:
+    """Whether a follow-up's no-task answer is the gateway's own answer to it:
+    one of :data:`CONFIRM_ANSWERS`, or a settled proposal's outcome line
+    (:func:`settled_lines`). Anything else (a steer, a "still running" notice,
+    a transient refusal) is not, and the caller retries it."""
+    return bool(list(settled or [])) or any(a in str(t) for a in CONFIRM_ANSWERS for t in texts or [])
 
 def conversation_key(run_id: str, case_id: str, repetition: str) -> str:
     """The conversation key for one case's repetition in one run, unprefixed."""
