@@ -118,6 +118,22 @@ const (
 	a2aKeyRotationHeldRequeue = 5 * time.Minute
 )
 
+const (
+	// a2aKeyAnnotationPrefix starts every annotation the rotation keeps on a
+	// key's Secret; the key's component and the annotation's own name follow.
+	a2aKeyAnnotationPrefix = "kubeagents.x-k8s.io/"
+	// a2aKeyIDBytes is how many bytes of a public key's SHA-256 make its
+	// fingerprint (a2aKeyID): enough to tell two keys apart in a condition
+	// or an Event, and short enough to read there.
+	a2aKeyIDBytes = 6
+	// a2aKeyMessageValueMaxRunes caps, in runes (fmt's precision for a
+	// string), an annotation value or key type quoted into a condition
+	// message or an error (truncatedValue). Whoever can
+	// write the Secret sets them, and a condition message has a size limit
+	// that every status write must stay under.
+	a2aKeyMessageValueMaxRunes = 64
+)
+
 // a2aKeyReader is a Deployment that checks what the key signs, and the
 // container in it that carries the key list.
 type a2aKeyReader struct {
@@ -158,7 +174,7 @@ type a2aKeyRotationState struct {
 }
 
 func (k a2aKeyRotation) annotation(suffix string) string {
-	return "kubeagents.x-k8s.io/" + k.key.component + "-" + suffix
+	return a2aKeyAnnotationPrefix + k.key.component + "-" + suffix
 }
 
 // dataKey is a slot's data entry: the active slot's are the key's own
@@ -197,10 +213,10 @@ func (r *PlatformAgentReconciler) foreignActiveA2AKey(ctx context.Context, agent
 	if t == "" || t == a2aClusterKeyType {
 		return a2aKeyRotationState{}, false, nil
 	}
-	why := fmt.Sprintf("the active key's type is %.64q, and this operator rotates only %q", t, a2aClusterKeyType)
+	why := fmt.Sprintf("the active key's type is %s, and this operator rotates only %q", truncatedValue(t), a2aClusterKeyType)
 	active, ok := readA2AClusterKey(secret, k.key)
 	if !ok {
-		return a2aKeyRotationState{}, true, fmt.Errorf("the %s's Secret %s holds an active key of type %.64q, which this operator can't read and won't replace; restore the operator that wrote it, or delete the Secret to cut to a new key at once", k.key.what, secret.Name, t)
+		return a2aKeyRotationState{}, true, fmt.Errorf("the %s's Secret %s holds an active key of type %s, which this operator can't read and won't replace; restore the operator that wrote it, or delete the Secret to cut to a new key at once", k.key.what, secret.Name, truncatedValue(t))
 	}
 	return k.heldState(active, k.renderList(secret, active.Public), why), true, nil
 }
@@ -210,7 +226,7 @@ func (r *PlatformAgentReconciler) foreignActiveA2AKey(ctx context.Context, agent
 // match a Secret to a status, without the key itself.
 func a2aKeyID(public string) string {
 	sum := sha256.Sum256([]byte(public))
-	return hex.EncodeToString(sum[:6])
+	return hex.EncodeToString(sum[:a2aKeyIDBytes])
 }
 
 // clusterPublic validates a stored public cluster key.
@@ -368,7 +384,7 @@ func (r *PlatformAgentReconciler) advanceStagedA2AKey(ctx context.Context, agent
 		// Perhaps a later operator's key, rolled back from: leave it staged
 		// and listed, and don't promote it.
 		return k.heldState(active, k.renderList(secret, active.Public),
-			fmt.Sprintf("the staged key's type is %.64q, and this operator rotates only %q", t, a2aClusterKeyType)), nil
+			fmt.Sprintf("the staged key's type is %s, and this operator rotates only %q", truncatedValue(t), a2aClusterKeyType)), nil
 	}
 	next, ok := readA2AClusterKey(secret, k.slotSpec(a2aKeySlotNext))
 	if !ok {
@@ -415,7 +431,7 @@ func (r *PlatformAgentReconciler) advanceDrainingA2AKey(ctx context.Context, age
 	// may a hand edit.
 	t := secret.Annotations[k.annotation(a2aKeySlotPrevious+"-type")]
 	if t != "" && t != a2aClusterKeyType {
-		return k.heldState(active, k.renderList(secret, active.Public), fmt.Sprintf("the previous key's type is %.64q, and this operator rotates only %q", t, a2aClusterKeyType)), nil
+		return k.heldState(active, k.renderList(secret, active.Public), fmt.Sprintf("the previous key's type is %s, and this operator rotates only %q", truncatedValue(t), a2aClusterKeyType)), nil
 	}
 	previous, ok := clusterPublic(secret.Data[k.dataKey(a2aKeySlotPrevious, "public")])
 	if !ok || previous == active.Public {
@@ -440,11 +456,10 @@ func (r *PlatformAgentReconciler) advanceDrainingA2AKey(ctx context.Context, age
 	return r.finishA2AKeyRotation(ctx, agent, k, secret, active, previous)
 }
 
-// truncatedValue quotes an annotation's value for a condition message,
-// cut to 64 bytes: whoever can write the Secret sets it, and a condition
-// message has a size limit every status write must stay under.
+// truncatedValue quotes an annotation's value or a key type for a
+// condition message or an error, cut to a2aKeyMessageValueMaxRunes.
 func truncatedValue(v string) string {
-	return fmt.Sprintf("%.64q", v)
+	return fmt.Sprintf("%.*q", a2aKeyMessageValueMaxRunes, v)
 }
 
 // heldState is a rotation this operator won't advance: the Secret's keys
