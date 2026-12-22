@@ -8682,6 +8682,526 @@ class DialRouteTest(unittest.TestCase):
         self.assertIsNone(vcs_broker._dial_level)
 
 
+class AutomergeSwitchRouteTest(unittest.TestCase):
+    """`POST /v1/automerge-switch`: the chat role asks for the one fixed operation of the switch run."""
+
+    REPOSITORY = "https://github.com/acme/infra"
+    MANAGED = frozenset({"github:github.com/acme/infra"})
+    BODY = {"repo": REPOSITORY, "kind": "no-pdb", "environment": "dev", "state": "on"}
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.addCleanup(setattr, vcs_broker, "_dial_level", None)
+        self.addCleanup(setattr, vcs_broker, "_dial_reported", False)
+        for patcher in (
+            mock.patch.dict(os.environ, {vcs_broker.DIAL_ENV: "on", vcs_broker.WRITE_MODE_ENV: ""}),
+            mock.patch.object(vcs_broker, "DIAL_STATE_FILE", os.path.join(scratch.name, "dial")),
+            mock.patch.object(credential_proxy, "managed_repositories", return_value=self.MANAGED),
+            mock.patch.object(credential_proxy, "project_repositories", return_value=frozenset()),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        vcs_broker.set_dial_level(vcs_broker.DIAL_PROPOSE)
+        # Each call that could reach the forge or spend the credential, and each run of the operation.
+        self.spent: list = []
+        self.runs: list = []
+        self.answer = {"switch": {"state": "on", "kind": "no-pdb", "environment": "dev", "closed": [], "skipped": []}}
+        self.broker = vcs_broker.VcsBroker(
+            os.path.join(scratch.name, "vcs"),
+            git_runner=lambda *a, **k: self.spent.append("git"),
+            cli_runner=lambda *a, **k: self.spent.append("cli"),
+            refresh=lambda provider, repository: self.spent.append("refresh"),
+        )
+
+        def run(payload):
+            self.runs.append(dict(payload))
+            if isinstance(self.answer, BaseException):
+                raise self.answer
+            return self.answer
+
+        self.broker.automerge_switch_run = run
+
+    def _handler(self, body, role, vcs):
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        handler.vcs = vcs
+        handler.max_request_bytes = 1 << 20
+        encoded = body if isinstance(body, bytes) else json.dumps(body).encode()
+        handler.headers = {"Content-Length": str(len(encoded))}
+        handler.rfile = io.BytesIO(encoded)
+        handler.path = credential_proxy.AUTOMERGE_SWITCH_PATH
+        handler.replies = []
+        handler._json = lambda status, payload, headers=None: handler.replies.append((status, payload))
+        handler.principal = (
+            None if role is None
+            else credential_proxy.Principal(workload="system:serviceaccount:ns:agent", uid="u", groups=(), role=role)
+        )
+        return handler
+
+    def _post(self, body=None, role=credential_proxy.CALLER_ROLE_CHAT, vcs="the broker"):
+        handler = self._handler(self.BODY if body is None else body, role, self.broker if vcs == "the broker" else vcs)
+        handler._handle_automerge_switch_post(handler.principal)
+        return handler.replies[0]
+
+    def _dispatch(self, verb, body, vcs="the broker"):
+        """What the version-control dispatch answers for `verb`, to compare the route with."""
+        handler = self._handler(body, None, self.broker if vcs == "the broker" else vcs)
+        del handler.principal
+        handler.path = f"/v1/vcs/{verb}"
+        with mock.patch.object(CredentialProxyHandler, "metrics", mock.Mock(), create=True):
+            handler._handle_vcs_post()
+        return handler.replies[0]
+
+    def assert_nothing_ran(self):
+        self.assertEqual(([], []), (self.spent, self.runs))
+
+    # -- one fixed operation, on one path ---------------------------------
+
+    def test_the_route_is_the_chat_roles_alone_in_the_table(self):
+        path, chat = credential_proxy.AUTOMERGE_SWITCH_PATH, credential_proxy.CALLER_ROLE_CHAT
+        self.assertEqual("/v1/automerge-switch", path)
+        self.assertIn((path, (chat,)), credential_proxy.ROUTE_ROLES)
+        self.assertEqual((chat,), credential_proxy.required_roles(path))
+        # The row of the dial does not match the path by its prefix, and the path matches no row of another family.
+        self.assertEqual([path], [prefix for prefix, _ in credential_proxy.ROUTE_ROLES if credential_proxy._route_matches(path, prefix)])
+
+    def test_the_route_answers_on_its_exact_path_only(self):
+        principal = credential_proxy.Principal(workload="w", uid="u", groups=(), role=credential_proxy.CALLER_ROLE_CHAT)
+
+        def posted(path):
+            handler = self._handler(self.BODY, credential_proxy.CALLER_ROLE_CHAT, self.broker)
+            handler.path = path
+            handler._authenticated = lambda: principal
+            handler._refused_while_draining = lambda method: False
+            handler._exec_pod_refuses = lambda method, caller: False
+            reached = []
+            handler._handle_automerge_switch_post = reached.append
+            handler.do_POST()
+            return reached, handler.replies
+
+        self.assertEqual(([principal], []), posted(credential_proxy.AUTOMERGE_SWITCH_PATH))
+        for path in (
+            "/v1/automerge-switch/", "/v1/automerge-switch/run", "/v1/automerge-switchx", "/v1/automerge_switch",
+            "/v1/automerge-switch?repo=x", "/v1/automerge",
+        ):
+            with self.subTest(path=path):
+                reached, replies = posted(path)
+                self.assertEqual(([], [(HTTPStatus.NOT_FOUND, {"status": "not_found"})]), (reached, replies))
+        self.assert_nothing_ran()
+
+    def test_the_operation_is_no_verb_of_the_version_control_route(self):
+        for verb in ("automerge-switch", "automerge-switch-run", "automerge_switch_run"):
+            with self.subTest(verb=verb):
+                self.assertEqual((HTTPStatus.NOT_FOUND, {"status": "not_found"}), self._dispatch(verb, self.BODY))
+        for verbs in (
+            set(vcs_broker.route_table(self.broker)), vcs_broker.VCS_VERBS, vcs_broker.WRITE_VERBS,
+            vcs_broker.PROPOSE_VERBS, *credential_proxy.ROLE_VCS_VERBS.values(),
+        ):
+            self.assertEqual([], sorted(verb for verb in verbs if "switch" in verb))
+        self.assert_nothing_ran()
+
+    def test_the_exec_tier_does_not_serve_the_route(self):
+        for method in ("POST", "GET"):
+            self.assertFalse(credential_proxy.exec_pod_serves(method, credential_proxy.AUTOMERGE_SWITCH_PATH))
+        handler = self._handler(self.BODY, credential_proxy.CALLER_ROLE_CHAT, self.broker)
+        with mock.patch.object(CredentialProxyHandler, "broker_role", credential_proxy.EXEC_ROLE, create=True):
+            self.assertTrue(handler._exec_pod_refuses("POST", handler.principal))
+        self.assertEqual([(HTTPStatus.NOT_FOUND, {"status": "not_found"})], handler.replies)
+
+    # -- it takes only repo, kind, environment and state ------------------
+
+    def test_a_body_that_is_not_the_four_fields_is_refused_with_no_forge_call(self):
+        bodies = [{**self.BODY, field: value} for field, value in (
+            ("branch", "platform-agent/automerge-switch-off-no-pdb-dev-20261111000000"), ("number", 7),
+            ("revision", "a" * 40), ("source", "platform-agent/x"), ("repository", self.REPOSITORY),
+        )]
+        bodies += [{key: value for key, value in self.BODY.items() if key != field} for field in self.BODY]
+        bodies += [{**self.BODY, field: value} for field in self.BODY for value in (7, None, ["x"], {"a": "b"})]
+        bodies += [{**self.BODY, field: value} for field, value in (
+            ("kind", "other"), ("state", "ON"), ("state", "toggle"), ("environment", "Dev"), ("environment", "dev eu"),
+            ("environment", "x" * 64), ("repo", ""),
+        )]
+        bodies += [{}, ["on"], "on", b"{", b"x" * 2048, json.dumps({**self.BODY, "pad": "x" * 1024}).encode()]
+        for body in bodies:
+            with self.subTest(body=body):
+                status, payload = self._post(body)
+                self.assertEqual(HTTPStatus.BAD_REQUEST, status, payload)
+        self.assert_nothing_ran()
+
+    def test_a_body_over_the_limit_is_refused_though_its_fields_are_good(self):
+        # Trailing spaces keep the JSON good, so only the size is wrong.
+        body = json.dumps(self.BODY).encode()
+        fits = body + b" " * (credential_proxy.AUTOMERGE_SWITCH_MAX_REQUEST_BYTES - len(body))
+        self.assertEqual(HTTPStatus.OK, self._post(fits)[0])
+        self.runs.clear()
+        self.assertEqual((HTTPStatus.BAD_REQUEST, {"error": "invalid request size"}), self._post(fits + b" "))
+        self.assert_nothing_ran()
+
+    def test_a_refused_field_is_answered_with_the_code_of_the_operation(self):
+        status, payload = self._post({**self.BODY, "branch": "platform-agent/marker"})
+        self.assertEqual((HTTPStatus.BAD_REQUEST, vcs_broker.SWITCH_RUN_REQUEST_CODE), (status, payload["code"]))
+        self.assertNotIn("marker", json.dumps(payload))
+
+    # -- the dial and write-mode gates stay as they are -------------------
+
+    def test_with_the_dial_switch_off_the_answer_is_the_dial_routes(self):
+        def dial_route():
+            handler = self._handler({"level": vcs_broker.DIAL_PROPOSE}, credential_proxy.CALLER_ROLE_CHAT, None)
+            handler._handle_dial_post(handler.principal)
+            return handler.replies[0]
+
+        for value in ("off", "", "true"):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {vcs_broker.DIAL_ENV: value}):
+                answer = self._post()
+                self.assertEqual((HTTPStatus.CONFLICT, "DIAL_OFF"), (answer[0], answer[1]["code"]))
+                self.assertEqual(dial_route(), answer)
+        self.assert_nothing_ran()
+
+    def test_write_mode_none_gets_the_answer_of_the_dispatch_for_proposal_close(self):
+        with mock.patch.object(credential_proxy, "managed_repositories", side_effect=lambda: self.spent.append("list")):
+            for case, environ, level in (
+                ("the env says none", {vcs_broker.WRITE_MODE_ENV: "none"}, vcs_broker.DIAL_PROPOSE),
+                ("a misspelt env", {vcs_broker.WRITE_MODE_ENV: "nope"}, vcs_broker.DIAL_PROPOSE),
+                ("the dial at Explain", {}, vcs_broker.DIAL_EXPLAIN),
+            ):
+                with self.subTest(case=case), mock.patch.dict(os.environ, environ):
+                    vcs_broker.set_dial_level(level)
+                    with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                        answer = self._post()
+                        expected = self._dispatch("proposal-close", {"repository": self.REPOSITORY, "number": 7})
+                    self.assertEqual(expected, answer)
+                    self.assertEqual((HTTPStatus.FORBIDDEN, "WRITE_MODE_NONE"), (answer[0], answer[1]["code"]))
+                    self.assertEqual(credential_proxy.RULE_VCS_WRITE_MODE, answer[1]["rule"])
+                    self.assertEqual(case != "the env says none", "detail" in answer[1])
+                    self.assertTrue(any("switch run refused by the write mode" in line for line in logs.output))
+        self.assert_nothing_ran()
+
+    def test_a_broker_with_no_version_control_gets_the_answer_of_the_dispatch(self):
+        answer = self._post(vcs=None)
+        self.assertEqual(self._dispatch("proposal-close", {"repository": self.REPOSITORY}, vcs=None), answer)
+        self.assertEqual((HTTPStatus.NOT_FOUND, "VCS_UNAVAILABLE"), (answer[0], answer[1]["code"]))
+
+    def test_a_repository_that_the_install_does_not_manage_is_refused_as_the_dispatch_refuses_it(self):
+        for case, repository, status, code in (
+            ("not on the managed list", "https://github.com/acme/not-ours", HTTPStatus.FORBIDDEN, "REPOSITORY_NOT_MANAGED"),
+            ("a host with no forge here", "https://git.example.invalid/acme/infra", HTTPStatus.NOT_IMPLEMENTED, "FORGE_UNSUPPORTED"),
+        ):
+            with self.subTest(case=case):
+                answer = self._post({**self.BODY, "repo": repository})
+                self.assertEqual((status, code), (answer[0], answer[1]["code"]))
+                self.assertEqual(self._dispatch("proposal-close", {"repository": repository, "number": 7}), answer)
+        self.assert_nothing_ran()
+
+    def test_a_project_repository_and_an_unreadable_list_are_refused(self):
+        with mock.patch.object(credential_proxy, "project_repositories", return_value=self.MANAGED), \
+                self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+            status, payload = self._post()
+        self.assertEqual((HTTPStatus.FORBIDDEN, "REPOSITORY_NOT_MANAGED"), (status, payload["code"]))
+        with mock.patch.object(credential_proxy, "managed_repositories", side_effect=OSError("unmounted")), \
+                mock.patch.object(CredentialProxyHandler, "metrics", mock.Mock(), create=True), \
+                self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+            status, payload = self._post()
+        self.assertEqual(
+            (HTTPStatus.SERVICE_UNAVAILABLE, "MANAGED_REPOSITORIES_UNAVAILABLE"), (status, payload["code"])
+        )
+        self.assert_nothing_ran()
+
+    def test_the_gates_of_today_pass_a_good_request_to_the_operation(self):
+        self.assertEqual((HTTPStatus.OK, self.answer), self._post())
+        self.assertEqual([self.BODY], self.runs)
+        self.assertEqual([], self.spent)
+
+    # -- no profile gets proposal-close or branch-delete ------------------
+
+    def test_each_role_but_chat_is_refused_before_the_body_is_read(self):
+        others = [role for role in credential_proxy.CALLER_ROLES if role != credential_proxy.CALLER_ROLE_CHAT]
+        for role in (
+            credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_MCP,
+            credential_proxy.CALLER_ROLE_CURATOR,
+        ):
+            self.assertIn(role, others)
+        for role in (*others, "", None):
+            with self.subTest(role=role), self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                handler = self._handler(self.BODY, role, self.broker)
+                handler._handle_automerge_switch_post(handler.principal)
+                status, payload = handler.replies[0]
+                self.assertEqual((HTTPStatus.FORBIDDEN, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
+                self.assertEqual(0, handler.rfile.tell(), "the body was read")
+                self.assertTrue(any("refused a switch run from role=" in line for line in logs.output))
+        self.assert_nothing_ran()
+
+    def test_the_role_table_refuses_each_role_but_chat(self):
+        for role in credential_proxy.CALLER_ROLES:
+            handler = self._handler(self.BODY, role, self.broker)
+            handler.command = "POST"
+            with self.subTest(role=role):
+                if role == credential_proxy.CALLER_ROLE_CHAT:
+                    self.assertTrue(handler._role_permits(handler.principal))
+                    continue
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                    self.assertFalse(handler._role_permits(handler.principal))
+                self.assertEqual("CALLER_ROLE_FORBIDDEN", handler.replies[0][1]["code"])
+
+    def test_no_role_gained_a_verb_of_the_version_control_route(self):
+        self.assertEqual(
+            {
+                credential_proxy.CALLER_ROLE_MCP: frozenset({"proposal-view"}),
+                credential_proxy.CALLER_ROLE_CURATOR: frozenset({"snapshot"}),
+                credential_proxy.CALLER_ROLE_PROFILE: frozenset({
+                    "capabilities", "clone", "proposal-view", "proposal-list", "proposal-commits", "branch-view",
+                    "identity", "issue-list", "issue-view", "publish", "proposal-create", "proposal-update",
+                }),
+            },
+            credential_proxy.ROLE_VCS_VERBS,
+        )
+        for role in (credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_MCP, credential_proxy.CALLER_ROLE_CURATOR):
+            for verb in ("proposal-close", "branch-delete"):
+                self.assertFalse(credential_proxy.vcs_verb_permitted(role, verb), (role, verb))
+
+    # -- the run, its log line and its errors -----------------------------
+
+    def test_a_run_that_closed_something_writes_one_log_line(self):
+        self.answer["switch"]["closed"] = [{"number": 7}, {"number": 12}]
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            self.assertEqual((HTTPStatus.OK, self.answer), self._post())
+        self.assertEqual(
+            ["INFO:credential-proxy:switch run closed repository=acme/infra kind=no-pdb environment=dev state=on numbers=7,12"],
+            [line for line in logs.output if "switch run closed" in line],
+        )
+
+    def test_the_log_line_holds_a_value_of_the_request_only_through_the_sanitizer(self):
+        self.answer["switch"]["closed"] = [{"number": 7}]
+        long_name = "acme/" + "r" * 80
+        managed = frozenset({f"github:github.com/{long_name}"})
+        with mock.patch.object(credential_proxy, "managed_repositories", return_value=managed), \
+                self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            self.assertEqual(HTTPStatus.OK, self._post({**self.BODY, "repo": f"https://github.com/{long_name}"})[0])
+        self.assertIn(f"repository={credential_proxy._sanitize_for_logging(long_name)} kind=", logs.output[0])
+        self.assertNotIn(long_name, logs.output[0])
+
+    def test_a_run_that_closed_nothing_writes_no_log_line_but_its_audit_record(self):
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            self.assertEqual(HTTPStatus.OK, self._post()[0])
+        self.assertEqual(1, len(logs.output), logs.output)
+        self.assertTrue(hasattr(logs.records[0], credential_proxy.AUDIT_EXTRA_KEY))
+
+    # -- one audit record for each request --------------------------------
+
+    AUDIT_BODY = {"repo": "https://github.com/acme/infra", "kind": "no-pdb", "environment": "audit-marker", "state": "off"}
+
+    def _audited(self, body=None, role=credential_proxy.CALLER_ROLE_CHAT, vcs="the broker", change=None):
+        """One request: its answers, and each tool-execution audit record that it wrote with its log line."""
+        handler = self._handler(self.AUDIT_BODY if body is None else body, role, self.broker if vcs == "the broker" else vcs)
+        handler._busy = lambda exc, before_admission=False: None
+        if change is not None:
+            change(handler)
+        with mock.patch.object(CredentialProxyHandler, "metrics", mock.Mock(), create=True) as metrics, \
+                self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            handler._handle_automerge_switch_post(handler.principal)
+        metrics.record_vcs.assert_not_called()
+        key = credential_proxy.AUDIT_EXTRA_KEY
+        return handler.replies, [(record.getMessage(), getattr(record, key)) for record in logs.records if hasattr(record, key)]
+
+    def assert_one_audit(self, audits, outcome):
+        """Exactly one record: the fixed tool and label, the audit word of `outcome`, nothing of the request."""
+        self.assertEqual(1, len(audits), audits)
+        message, audit = audits[0]
+        self.assertEqual(
+            ("tool_execution_audit", "vcs", "automerge-switch", credential_proxy.VCS_AUDIT_STATUSES[outcome]),
+            (audit["event_type"], audit["tool"], audit["subcommand"], audit["status"]),
+        )
+        self.assertEqual(f"vcs request_id={audit['request_id']} verb=automerge-switch outcome={outcome}", message)
+        text = (message + json.dumps(audit)).lower()
+        for word in ("acme", "github.com", "no-pdb", "audit-marker", credential_proxy.AUTOMERGE_SWITCH_PATH, "marker"):
+            self.assertNotIn(word, text)
+
+    def test_a_good_run_writes_one_completed_audit_record(self):
+        self.answer["switch"]["closed"] = [{"number": 7}]
+        replies, audits = self._audited()
+        self.assertEqual([HTTPStatus.OK], [status for status, _ in replies])
+        self.assertEqual([self.AUDIT_BODY], self.runs)
+        self.assert_one_audit(audits, credential_proxy.TOOL_STATUS_SUCCESS)
+
+    def test_a_role_refusal_writes_one_blocked_audit_record(self):
+        for role in (credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_SHELL, "", None):
+            with self.subTest(role=role):
+                replies, audits = self._audited(role=role)
+                self.assertEqual([HTTPStatus.FORBIDDEN], [status for status, _ in replies])
+                self.assert_one_audit(audits, credential_proxy.TOOL_STATUS_BLOCKED)
+        self.assert_nothing_ran()
+
+    def test_a_refused_body_writes_one_audit_record(self):
+        # A body that is not the four fields is a refusal of the fixed operation. A body
+        # that the broker cannot read is an error, as the version-control dispatch counts it.
+        encoded = json.dumps(self.AUDIT_BODY).encode()
+        for case, body, outcome in (
+            ("a field more", {**self.AUDIT_BODY, "branch": "platform-agent/marker"}, credential_proxy.TOOL_STATUS_BLOCKED),
+            ("a field less", {"repo": "https://github.com/acme/infra"}, credential_proxy.TOOL_STATUS_BLOCKED),
+            ("an unknown kind", {**self.AUDIT_BODY, "kind": "marker"}, credential_proxy.TOOL_STATUS_BLOCKED),
+            ("no JSON", b"{", credential_proxy.TOOL_STATUS_ERROR),
+            ("over the limit", encoded + b" " * 1024, credential_proxy.TOOL_STATUS_ERROR),
+        ):
+            with self.subTest(case=case):
+                replies, audits = self._audited(body)
+                self.assertEqual([HTTPStatus.BAD_REQUEST], [status for status, _ in replies])
+                self.assert_one_audit(audits, outcome)
+        self.assert_nothing_ran()
+
+    def test_each_gate_writes_one_blocked_audit_record(self):
+        def gated(case):
+            replies, audits = self._audited()
+            self.assertEqual(1, len(replies), case)
+            self.assert_one_audit(audits, credential_proxy.TOOL_STATUS_BLOCKED)
+            return replies[0][1]["code"]
+
+        with mock.patch.dict(os.environ, {vcs_broker.DIAL_ENV: "off"}):
+            self.assertEqual("DIAL_OFF", gated("the dial switch"))
+        with mock.patch.dict(os.environ, {vcs_broker.WRITE_MODE_ENV: "none"}):
+            self.assertEqual("WRITE_MODE_NONE", gated("the write mode"))
+        vcs_broker.set_dial_level(vcs_broker.DIAL_EXPLAIN)
+        self.assertEqual("WRITE_MODE_NONE", gated("the dial at Explain"))
+        vcs_broker.set_dial_level(vcs_broker.DIAL_PROPOSE)
+        with mock.patch.object(credential_proxy, "managed_repositories", return_value=frozenset()):
+            self.assertEqual("REPOSITORY_NOT_MANAGED", gated("the managed list"))
+        replies, audits = self._audited({**self.AUDIT_BODY, "repo": "https://git.example.invalid/acme/infra"})
+        self.assertEqual("FORGE_UNSUPPORTED", replies[0][1]["code"])
+        self.assert_one_audit(audits, credential_proxy.TOOL_STATUS_BLOCKED)
+        self.answer = PermissionError("not managed")
+        replies, audits = self._audited()
+        self.assertEqual("REPOSITORY_NOT_MANAGED", replies[0][1]["code"])
+        self.assert_one_audit(audits, credential_proxy.TOOL_STATUS_BLOCKED)
+        self.assertEqual([], self.spent)
+
+    def test_a_failure_writes_one_failed_audit_record(self):
+        leaked = "https://x-access-token:ghs_" + "q" * 36 + "@github.com/acme/infra"
+        for case, failure, status in (
+            ("a refusal of the operation", providers.WorkspaceError("acme/infra has more", status=409, code="X"), HTTPStatus.CONFLICT),
+            ("git failed", subprocess.CalledProcessError(128, ["git", "push"], "", leaked), HTTPStatus.BAD_GATEWAY),
+            ("another error", ZeroDivisionError("acme/infra"), HTTPStatus.INTERNAL_SERVER_ERROR),
+        ):
+            with self.subTest(case=case):
+                self.answer = failure
+                replies, audits = self._audited()
+                self.assertEqual([status], [answered for answered, _ in replies])
+                self.assert_one_audit(audits, credential_proxy.TOOL_STATUS_ERROR)
+        replies, audits = self._audited(vcs=None)
+        self.assertEqual([HTTPStatus.NOT_FOUND], [answered for answered, _ in replies])
+        self.assert_one_audit(audits, credential_proxy.TOOL_STATUS_ERROR)
+        with mock.patch.object(credential_proxy, "managed_repositories", side_effect=OSError("unmounted")):
+            replies, audits = self._audited()
+        self.assertEqual([HTTPStatus.SERVICE_UNAVAILABLE], [answered for answered, _ in replies])
+        self.assert_one_audit(audits, credential_proxy.TOOL_STATUS_ERROR)
+
+    def test_a_busy_broker_and_a_caller_that_hung_up_each_write_one_audit_record(self):
+        @contextlib.contextmanager
+        def full(klass):
+            raise credential_proxy.CommandSlotUnavailable("at the cap")
+            yield  # pragma: no cover - a generator, never reached
+
+        @contextlib.contextmanager
+        def gone(klass):
+            raise credential_proxy.CallerHungUp("the caller disconnected while queued")
+            yield  # pragma: no cover - a generator, never reached
+
+        for slot, outcome in ((full, credential_proxy.TOOL_STATUS_BUSY), (gone, credential_proxy.TOOL_STATUS_ABANDONED)):
+            with self.subTest(outcome=outcome):
+                replies, audits = self._audited(change=lambda handler: setattr(handler, "_request_slot", slot))
+                self.assertEqual([], replies)
+                self.assert_one_audit(audits, outcome)
+
+    def test_an_outcome_word_outside_the_vocabulary_is_recorded_as_an_error(self):
+        replies, audits = self._audited(
+            change=lambda handler: setattr(handler, "_answer_automerge_switch", lambda principal: "acme/infra")
+        )
+        self.assertEqual([], replies)
+        self.assert_one_audit(audits, credential_proxy.TOOL_STATUS_ERROR)
+
+    def test_the_audit_record_holds_the_callers_principal_and_no_task_key(self):
+        _, audits = self._audited()
+        _, audit = audits[0]
+        self.assertIn("system:serviceaccount:ns:agent", audit["principal"])
+        self.assertEqual(credential_proxy.CLASS_INTERACTIVE, audit["class"])
+        self.assertEqual([], [key for key in ("task", "jti", "profile", "tier", "trigger") if key in audit])
+
+    def test_the_run_holds_the_request_slot_of_the_callers_class(self):
+        held = []
+
+        @contextlib.contextmanager
+        def slot(klass):
+            held.append(("in", klass, len(self.runs)))
+            yield
+            held.append(("out", klass, len(self.runs)))
+
+        handler = self._handler(self.BODY, credential_proxy.CALLER_ROLE_CHAT, self.broker)
+        handler._request_slot = slot
+        handler._handle_automerge_switch_post(handler.principal)
+        klass = credential_proxy.admission_class(credential_proxy.CALLER_ROLE_CHAT)
+        self.assertEqual([("in", klass, 0), ("out", klass, 1)], held)
+        self.assertEqual(HTTPStatus.OK, handler.replies[0][0])
+
+    def test_a_refusal_of_the_operation_keeps_its_status_and_is_redacted(self):
+        leaked = "remote: denied for ghp_" + "A" * 36
+        self.answer = providers.WorkspaceError(leaked, status=409, code="SWITCH_RUN_LIST_INCOMPLETE", detail=leaked)
+        status, payload = self._post()
+        self.assertEqual((HTTPStatus.CONFLICT, "SWITCH_RUN_LIST_INCOMPLETE"), (status, payload["code"]))
+        self.assertNotIn("ghp_", json.dumps(payload))
+        self.assertIn("[REDACTED]", json.dumps(payload))
+
+    def test_gits_stderr_goes_to_the_log_redacted_and_never_to_the_caller(self):
+        leaked = "https://x-access-token:ghs_" + "q" * 36 + "@example.test/a/b"
+        self.answer = subprocess.CalledProcessError(128, ["git", "push"], "", leaked)
+        with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+            status, payload = self._post()
+        self.assertEqual((HTTPStatus.BAD_GATEWAY, {"error": "switch run failed", "code": "GIT_FAILED"}), (status, payload))
+        self.assertIn("switch run failed rc=128", "\n".join(logs.output))
+        self.assertNotIn("ghs_" + "q" * 36, "\n".join(logs.output))
+
+    def test_a_repository_that_the_credential_refuses_is_a_403(self):
+        self.answer = PermissionError("not managed")
+        status, payload = self._post()
+        self.assertEqual((HTTPStatus.FORBIDDEN, "REPOSITORY_NOT_MANAGED"), (status, payload["code"]))
+
+    def test_another_error_says_nothing_about_itself(self):
+        self.answer = ZeroDivisionError("/etc/broker/private-key.pem line 3")
+        with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+            status, payload = self._post()
+        self.assertEqual((HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "switch run failed"}), (status, payload))
+        self.assertEqual(["WARNING:credential-proxy:switch run error: ZeroDivisionError"], logs.output)
+
+    def test_a_broker_at_its_cap_answers_busy(self):
+        busy = credential_proxy.CommandSlotUnavailable("at the cap")
+
+        @contextlib.contextmanager
+        def full(klass):
+            raise busy
+            yield  # pragma: no cover - a generator, never reached
+
+        for case, before_admission in (("before admission", True), ("inside the operation", False)):
+            with self.subTest(case=case), self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                handler = self._handler(self.BODY, credential_proxy.CALLER_ROLE_CHAT, self.broker)
+                answered = []
+                handler._busy = lambda exc, before_admission=False: answered.append((exc, before_admission))
+                if before_admission:
+                    handler._request_slot = full
+                else:
+                    self.answer = busy
+                handler._handle_automerge_switch_post(handler.principal)
+                self.assertEqual(([(busy, before_admission)], []), (answered, handler.replies))
+
+    def test_a_caller_that_hangs_up_while_queued_gets_no_answer(self):
+        @contextlib.contextmanager
+        def gone(klass):
+            raise credential_proxy.CallerHungUp("the caller disconnected while queued")
+            yield  # pragma: no cover - a generator, never reached
+
+        handler = self._handler(self.BODY, credential_proxy.CALLER_ROLE_CHAT, self.broker)
+        handler._request_slot = gone
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            handler._handle_automerge_switch_post(handler.principal)
+        self.assertEqual(([], []), (handler.replies, self.runs))
+        self.assertTrue(any("switch run abandoned" in line for line in logs.output))
+
+
 class RolePermitsTest(unittest.TestCase):
     """The 403 that keeps each caller on its own routes."""
 
@@ -9635,6 +10155,7 @@ class MCPRouteAdmissionTest(unittest.TestCase):
             credential_proxy.API_RELAY_PREFIX, credential_proxy.mcp_policy.MCP_RELAY_PREFIX,
             credential_proxy.watcher_policy.WATCHER_GCP_PREFIX,
             credential_proxy.watcher_policy.WATCHER_K8S_PREFIX,
+            credential_proxy.AUTOMERGE_SWITCH_PATH,
         ):
             with self.subTest(path=path):
                 self.assertNotEqual((), credential_proxy.required_roles(path))

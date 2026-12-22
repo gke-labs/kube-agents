@@ -2214,6 +2214,48 @@ DIAL_MAX_REQUEST_BYTES = 1024
 # The route the agent pod reports per-(repo, kind) post-merge track-record counts on.
 TRACK_RECORD_PATH = "/v1/track-record"
 TRACK_RECORD_MAX_REQUEST_BYTES = 256 * 1024
+# The route of the switch run (vcs_broker.VcsBroker.automerge_switch_run): one
+# fixed operation that closes the pending switch proposals of the opposite
+# state and deletes their branches. It is no verb of the version-control route.
+AUTOMERGE_SWITCH_PATH = "/v1/automerge-switch"
+AUTOMERGE_SWITCH_MAX_REQUEST_BYTES = 1024
+# The subcommand of the route's tool-execution audit record: one record for
+# each request, with the version-control route's tool word and audit words
+# (VCS_AUDIT_TOOL, VCS_AUDIT_STATUSES). A closed word, never the path, the
+# repository or a word of the body.
+AUTOMERGE_SWITCH_AUDIT_LABEL = "automerge-switch"
+AUTOMERGE_SWITCH_ROLE_REFUSAL = {
+    "error": "only the agent pod's chat role may ask for a switch run",
+    "code": "CALLER_ROLE_FORBIDDEN",
+}
+# The dial route's answer while the dial switch is off (_handle_dial_post).
+AUTOMERGE_SWITCH_DIAL_OFF_REFUSAL = {"error": "KUBEAGENTS_DIAL is not on", "code": "DIAL_OFF"}
+# The answers of the version-control dispatch (_dispatch_vcs_post) that the
+# route gives in the same cases: a write verb at write mode `none` (the
+# dispatch adds `detail` when there is one), a broker with no version control,
+# and a repository that the credential strategy refuses. A test compares the
+# write-mode answer with the dispatch's.
+AUTOMERGE_SWITCH_WRITE_MODE_REFUSAL = {
+    "status": "blocked",
+    "error": (
+        "this install is explain-only (writeMode: none): kube-agents does not push "
+        "branches or open, update or comment on pull requests here."
+    ),
+    "code": "WRITE_MODE_NONE",
+    "rule": RULE_VCS_WRITE_MODE,
+}
+AUTOMERGE_SWITCH_VCS_UNAVAILABLE = {
+    "error": "version control is not available on this broker",
+    "code": "VCS_UNAVAILABLE",
+}
+AUTOMERGE_SWITCH_NOT_MANAGED = {
+    "error": "this install does not manage that repository",
+    "code": "REPOSITORY_NOT_MANAGED",
+}
+AUTOMERGE_SWITCH_GIT_FAILED = {"error": "switch run failed", "code": "GIT_FAILED"}
+AUTOMERGE_SWITCH_FAILED = {"error": "switch run failed"}
+# How much of git's stderr the route's log line keeps, as the dispatch keeps.
+AUTOMERGE_SWITCH_STDERR_LOG_CHARS = 2000
 RULE_GIT_ARGUMENT_REFUSED = "git.argument.refused"
 RULE_GIT_WORKSPACE_LEASE = "git.workspace.lease"
 RULE_SCOPED_SA_UNMAPPED_SCOPE = "gcp.scoped-sa.unmapped-scope"
@@ -4739,6 +4781,10 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # agent pod's Session KV server so the broker stamps fix PR bodies
     # deterministically without trusting model self-report.
     (TRACK_RECORD_PATH, (CALLER_ROLE_CHAT,)),
+    # The switch run, asked from the agent pod after an install admin's dial
+    # action. The chat role alone, as the dial: it can close a proposal and
+    # delete a branch, which no profile and no command of the sandbox may do.
+    (AUTOMERGE_SWITCH_PATH, (CALLER_ROLE_CHAT,)),
 )
 
 # The failure kind a 5xx on a route family counts under, keyed by the family
@@ -24365,6 +24411,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if self.path == TRACK_RECORD_PATH:
             self._handle_track_record_post(principal)
             return
+        if self.path == AUTOMERGE_SWITCH_PATH:
+            self._handle_automerge_switch_post(principal)
+            return
         if self.path != "/v1/exec":
             self._json(HTTPStatus.NOT_FOUND, {"status": "not_found"})
             return
@@ -27220,6 +27269,138 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
         self._json(HTTPStatus.OK, {"entries": len(stored)})
+
+    def _handle_automerge_switch_post(self, principal: Principal | None) -> None:
+        """`POST /v1/automerge-switch` — the switch run, as one fixed operation.
+
+        The body is `{"repo", "kind", "environment", "state"}` and no other
+        field (vcs_broker.switch_run_request). For that repository the broker
+        closes each open proposal whose branch matches the form of the switch
+        branch of the opposite state, and deletes its branch
+        (VcsBroker.automerge_switch_run). It takes no branch name and no
+        proposal number from the caller.
+
+        The chat role, named, as in `_handle_dial_post`: ROUTE_ROLES admits a
+        principal with no role behind the NullAuthenticator. Then three gates,
+        each with the answer that it has today: the dial switch (the dial
+        route's 409 DIAL_OFF), then the write mode and the managed-repository
+        list (the answers of the version-control dispatch for a write verb).
+
+        Then writes the request's one tool-execution audit record, as the
+        version-control route does (`_handle_vcs_post`), whichever exit the
+        answer took: the fixed label AUTOMERGE_SWITCH_AUDIT_LABEL and the audit
+        word of the outcome, never the path, the repository or a value of the
+        body. The route is no verb of the version-control counter's vocabulary,
+        so it does not count there.
+        """
+        status = self._answer_automerge_switch(principal)
+        # A word outside VCS_STATUSES is a fault of the broker's own.
+        outcome = status if status in VCS_STATUSES else TOOL_STATUS_ERROR
+        request_id = str(uuid.uuid4())
+        LOGGER.info(
+            VCS_AUDIT_LOG, request_id, AUTOMERGE_SWITCH_AUDIT_LABEL, outcome,
+            extra=self._task_audit(
+                VCS_AUDIT_STATUSES[outcome], request_id, VCS_AUDIT_TOOL, AUTOMERGE_SWITCH_AUDIT_LABEL
+            ),
+        )
+
+    def _answer_automerge_switch(self, principal: Principal | None) -> str:
+        """Answer one switch run request and return its outcome label.
+
+        The label that `_dispatch_vcs_post` returns in the same case: blocked
+        for a refusal, error for a request that the broker could not use or a
+        fault, busy, abandoned, success. A body that is not the four fields is
+        a refusal of the fixed operation, so it is blocked.
+        """
+        role = getattr(principal, "role", "")
+        if role != CALLER_ROLE_CHAT:
+            LOGGER.warning("refused a switch run from role=%s", _sanitize_for_logging(role or "none"))
+            self._json(HTTPStatus.FORBIDDEN, AUTOMERGE_SWITCH_ROLE_REFUSAL)
+            return TOOL_STATUS_BLOCKED
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if content_length <= 0 or content_length > AUTOMERGE_SWITCH_MAX_REQUEST_BYTES:
+                raise ValueError("invalid request size")
+            payload = json.loads(self.rfile.read(content_length))
+            repo, kind, environment, state = vcs_broker.switch_run_request(payload)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return TOOL_STATUS_ERROR
+        except providers.WorkspaceError as exc:
+            self._json(HTTPStatus(exc.status), _redacted_fields(exc))
+            return TOOL_STATUS_BLOCKED
+        if not vcs_broker.dial_enabled():
+            self._json(HTTPStatus.CONFLICT, AUTOMERGE_SWITCH_DIAL_OFF_REFUSAL)
+            return TOOL_STATUS_BLOCKED
+        mode, raw = vcs_broker.write_mode()
+        if mode == vcs_broker.WRITE_MODE_NONE:
+            LOGGER.warning("switch run refused by the write mode rule=%s", RULE_VCS_WRITE_MODE)
+            refusal = dict(AUTOMERGE_SWITCH_WRITE_MODE_REFUSAL)
+            if detail := vcs_broker.write_mode_detail(raw):
+                refusal["detail"] = detail
+            self._json(HTTPStatus.FORBIDDEN, refusal)
+            return TOOL_STATUS_BLOCKED
+        if self.vcs is None:
+            self._json(HTTPStatus.NOT_FOUND, AUTOMERGE_SWITCH_VCS_UNAVAILABLE)
+            return TOOL_STATUS_ERROR
+        # The managed-repository control, as the dispatch holds it for a write
+        # verb: resolved, then asked of the managed list, before a forge call.
+        try:
+            forge, repository = self.vcs.registry.resolve(repo)
+        except providers.WorkspaceError as exc:
+            self._json(HTTPStatus(exc.status), _redacted_fields(exc))
+            refused = exc.status == HTTPStatus.FORBIDDEN or isinstance(exc, providers.ForgeUnsupported)
+            return TOOL_STATUS_BLOCKED if refused else TOOL_STATUS_ERROR
+        if not self._repository_is_permitted(repository, forge):
+            # Refused on the managed list, or the list could not be read: the
+            # first is a refusal, the second a fault.
+            if self.repository_refusal_status == HTTPStatus.SERVICE_UNAVAILABLE:
+                return TOOL_STATUS_ERROR
+            return TOOL_STATUS_BLOCKED
+        admitted = False
+        try:
+            with self._request_slot(admission_class(role)):
+                admitted = True
+                answer = self.vcs.automerge_switch_run(payload)
+                closed = answer[vcs_broker.SWITCH_ANSWER_KEY][vcs_broker.SWITCH_CLOSED_KEY]
+                if closed:
+                    LOGGER.info(
+                        "switch run closed repository=%s kind=%s environment=%s state=%s numbers=%s",
+                        _sanitize_for_logging(repository),
+                        _sanitize_for_logging(kind),
+                        _sanitize_for_logging(environment),
+                        _sanitize_for_logging(state),
+                        ",".join(str(entry["number"]) for entry in closed),
+                    )
+                self._json(HTTPStatus.OK, answer)
+                return TOOL_STATUS_SUCCESS
+        except CallerHungUp as exc:
+            LOGGER.info("switch run abandoned: %s", exc)
+            return TOOL_STATUS_ABANDONED
+        except PermissionError:
+            # The credential strategy asks the managed list too, as in the dispatch.
+            self._json(HTTPStatus.FORBIDDEN, AUTOMERGE_SWITCH_NOT_MANAGED)
+            return TOOL_STATUS_BLOCKED
+        except providers.WorkspaceError as exc:
+            self._json(HTTPStatus(exc.status), _redacted_fields(exc))
+            return TOOL_STATUS_ERROR
+        except subprocess.CalledProcessError as exc:
+            # git's stderr can hold a credential: to the log, redacted, never to the caller.
+            LOGGER.warning(
+                "switch run failed rc=%s: %s",
+                exc.returncode,
+                redact_credentials(str(exc.stderr or "")[:AUTOMERGE_SWITCH_STDERR_LOG_CHARS]),
+            )
+            self._json(HTTPStatus.BAD_GATEWAY, AUTOMERGE_SWITCH_GIT_FAILED)
+            return TOOL_STATUS_ERROR
+        except CommandSlotUnavailable as exc:
+            LOGGER.warning("command %s switch run: %s", _busy_phrase(exc), exc)
+            self._busy(exc, before_admission=not admitted)
+            return TOOL_STATUS_BUSY
+        except Exception as exc:
+            LOGGER.warning("switch run error: %s", type(exc).__name__)
+            self._json(HTTPStatus.INTERNAL_SERVER_ERROR, AUTOMERGE_SWITCH_FAILED)
+            return TOOL_STATUS_ERROR
 
     def _handle_forge_refresh(self, provider: str = "") -> None:
         """`POST /v1/forge/refresh` — make a credential current before it is spent.

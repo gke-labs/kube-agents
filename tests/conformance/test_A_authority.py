@@ -2194,7 +2194,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 self.assertIs(principal, admitted, replies)
         for path in (
             "/v1/forge/refresh", "/v1/github/refresh", "/v1/feedback/submit", cp.ADMISSION_PATH,
-            cp.DIAL_PATH, "/v1/chat/api",
+            cp.DIAL_PATH, cp.AUTOMERGE_SWITCH_PATH, "/v1/chat/api",
         ):
             with self.subTest(refused=path):
                 admitted, replies = authenticated(path)
@@ -2481,6 +2481,233 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertEqual(broker.DIAL_PROPOSE, broker.dial_level())
                     with open(stored, encoding="utf-8") as level:
                         self.assertEqual(broker.DIAL_PROPOSE, level.read().strip())
+
+    _SWITCH_BODY = {"repo": "forge.test/acme/infra", "kind": "no-pdb", "environment": "dev", "state": "on"}
+
+    @staticmethod
+    def _switch_proposal(number: int, branch: str, **changed: str) -> dict:
+        """An open proposal as a forge lists it: from this repository, by the install."""
+        return {
+            "number": number, "state": "open", "source": branch, "sourceRevision": f"{number:040x}",
+            "sourceRepo": "acme/infra", "author": "kube-agents", "url": f"https://forge.test/acme/infra/pull/{number}",
+            **changed,
+        }
+
+    def _switch_run(
+        self, body: object = None, role: str | None = "chat", proposals: tuple = (), *, managed: bool = True,
+        environ: dict | None = None, level: str = "propose", login: str = "kube-agents[bot]",
+    ) -> tuple[tuple[int, dict], list]:
+        """One switch run request through the route's own handler and the real
+        VcsBroker.automerge_switch_run, against a stand-in forge: the reply,
+        and each call that reached the forge.
+
+        The forge lists `proposals` as the open ones and names `login` as the
+        credential's account. A close is a call of the forge. A delete is the
+        broker's own `branch_delete`, recorded here in its place with the
+        branch and the revision that the operation gave it. The dial switch is
+        on with `level` reported, `environ` changes the broker's environment,
+        and the managed list holds the repository unless `managed` is false.
+        `role` None is a request with no principal.
+        """
+        cp = h.credential_proxy
+        vb = cp.vcs_broker
+        calls: list = []
+
+        class Forge(cp.providers.Forge):
+            name = "standin"
+            hosts = ("forge.test",)
+            verbs = ("proposal-list", "proposal-close")
+
+            def parse(self, url):
+                return "/".join(cp.providers.repo_segments(url, self.hosts))
+
+            def whoami(self, api):
+                return login
+
+            def proposal_list(self, api, repo, payload):
+                calls.append(("list", repo))
+                return {"proposals": [dict(item) for item in proposals], "truncated": False}
+
+            def proposal_close(self, api, repo, payload):
+                calls.append(("close", repo, payload.get("number")))
+                return {"proposal": {"number": payload.get("number"), "state": "closed"}}
+
+        def deleted(payload: dict) -> dict:
+            calls.append(("delete", payload["branch"], payload["revision"]))
+            return {"branch": {"name": payload["branch"], "deleted": True, "revision": payload["revision"]}}
+
+        forge = Forge()
+        encoded = json.dumps(self._SWITCH_BODY if body is None else body).encode()
+        with contextlib.ExitStack() as stack:
+            scratch = stack.enter_context(tempfile.TemporaryDirectory())
+            broker = vb.VcsBroker(Path(scratch), git_runner=lambda *a, **k: calls.append(("git",)))
+            broker.registry.hosts["forge.test"] = forge
+            broker.branch_delete = deleted
+            stack.enter_context(
+                mock.patch.dict("os.environ", {vb.DIAL_ENV: "on", vb.WRITE_MODE_ENV: "", **(environ or {})})
+            )
+            stack.enter_context(mock.patch.object(vb, "DIAL_STATE_FILE", f"{scratch}/dial-level"))
+            stack.enter_context(mock.patch.object(vb, "_dial_level", level))
+            stack.enter_context(mock.patch.object(vb, "_dial_reported", True))
+            keys = frozenset({cp._repository_key("acme/infra", forge)}) if managed else frozenset()
+            stack.enter_context(mock.patch.object(cp, "managed_repositories", lambda: keys))
+            stack.enter_context(mock.patch.object(cp, "project_repositories", lambda: frozenset()))
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.vcs = broker
+            handler.headers = {"Content-Length": str(len(encoded))}
+            handler.rfile, handler.path = io.BytesIO(encoded), cp.AUTOMERGE_SWITCH_PATH
+            handler._request_slot = lambda klass=None: contextlib.nullcontext()
+            handler.metrics = types.SimpleNamespace(record_failure=lambda *a, **k: None)
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            principal = None if role is None else cp.Principal(workload="w", uid="u", role=role, pod="p", pod_uid="u")
+            handler._handle_automerge_switch_post(principal)
+        return replies[0], calls
+
+    def test_A3_only_the_chat_role_asks_for_the_switch_run(self) -> None:
+        # The switch run closes a proposal and deletes a branch. No profile has
+        # these two verbs, and the route gives them to no profile: the table
+        # gives the route to the chat role alone, and the route's own handler
+        # refuses each other caller, also one with no role, which the table
+        # admits on every route. A refused request reaches no forge.
+        cp = h.credential_proxy
+        chat = cp.CALLER_ROLE_CHAT
+        self.assertIn((cp.AUTOMERGE_SWITCH_PATH, (chat,)), cp.ROUTE_ROLES)
+        for verb in ("proposal-close", "branch-delete"):
+            self.assertFalse(cp.vcs_verb_permitted(cp.CALLER_ROLE_PROFILE, verb), verb)
+            self.assertNotIn(verb, cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])
+
+        def authenticated(role: str) -> tuple[object, list]:
+            principal = cp.Principal(workload="w", uid="u", role=role, pod="p", pod_uid="u")
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.authenticator = types.SimpleNamespace(authenticate=lambda headers: principal)
+            handler.headers = email.message.Message()
+            handler.command, handler.path, handler.profile_gate = "POST", cp.AUTOMERGE_SWITCH_PATH, None
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            return handler._authenticated(), replies
+
+        for role in cp.CALLER_ROLES:
+            with self.subTest(table=role):
+                admitted, replies = authenticated(role)
+                if role == chat:
+                    self.assertIsNotNone(admitted, replies)
+                    continue
+                self.assertIsNone(admitted)
+                self.assertEqual((403, "CALLER_ROLE_FORBIDDEN"), (replies[0][0], replies[0][1]["code"]), replies)
+
+        # The handler's own check. The chat role's request is the control.
+        branch = "platform-agent/automerge-switch-off-no-pdb-dev-20261111000000"
+        pending = (self._switch_proposal(7, branch),)
+        (status, answer), calls = self._switch_run(role=chat, proposals=pending)
+        self.assertEqual((200, [7]), (status, [entry["number"] for entry in answer["switch"]["closed"]]), answer)
+        self.assertIn(("close", "acme/infra", 7), calls)
+        others = [role for role in cp.CALLER_ROLES if role != chat]
+        self.assertIn(cp.CALLER_ROLE_PROFILE, others)
+        for case, role in [*((role, role) for role in others), ("a caller with no role", ""), ("no principal", None)]:
+            with self.subTest(handler=case), self.assertLogs(cp.LOGGER, level="WARNING"):
+                (status, answer), calls = self._switch_run(role=role, proposals=pending)
+                self.assertEqual((403, "CALLER_ROLE_FORBIDDEN"), (status, answer.get("code")), answer)
+                self.assertEqual([], calls, "a refused request reached the forge")
+
+    def test_A3_the_switch_run_takes_four_fields_and_closes_only_a_switch_branch_of_the_opposite_state(self) -> None:
+        # The operation is fixed. A request holds the repository, the kind,
+        # the environment and the state, and a field more is refused before a
+        # forge call: the caller names no branch, no proposal and no revision.
+        # The broker matches the form of the switch branch of the opposite
+        # state as a whole name. A proposal from another branch of the agent,
+        # from the switch branch of the same state, of another kind, of an
+        # environment that starts with the same text, or with another stamp
+        # length is not closed, and its branch is not deleted.
+        right = self._switch_proposal(7, "platform-agent/automerge-switch-off-no-pdb-dev-20261111000000")
+        others = tuple(
+            self._switch_proposal(number, branch)
+            for number, branch in enumerate(
+                (
+                    "platform-agent/remediate-stockout-web",
+                    "platform-agent/automerge-switch-on-no-pdb-dev-20261111000000",
+                    "platform-agent/automerge-switch-off-other-dev-20261111000000",
+                    "platform-agent/automerge-switch-off-no-pdb-dev-eu-20261111000000",
+                    "platform-agent/automerge-switch-off-no-pdb-dev-2026111100000",
+                    "platform-agent/automerge-switch-off-no-pdb-dev-20261111000000-x",
+                ),
+                start=20,
+            )
+        )
+        for field, value in (
+            ("branch", others[0]["source"]), ("number", 20), ("revision", others[0]["sourceRevision"]),
+            ("source", others[0]["source"]),
+        ):
+            with self.subTest(a_field_more=field):
+                (status, answer), calls = self._switch_run({**self._SWITCH_BODY, field: value}, proposals=(right, *others))
+                self.assertEqual((400, "SWITCH_RUN_REQUEST_INVALID"), (status, answer.get("code")), answer)
+                self.assertEqual([], calls, "a refused request reached the forge")
+        for field in self._SWITCH_BODY:
+            with self.subTest(a_field_less=field):
+                body = {key: value for key, value in self._SWITCH_BODY.items() if key != field}
+                (status, answer), calls = self._switch_run(body, proposals=(right, *others))
+                self.assertEqual((400, []), (status, calls), answer)
+
+        (status, answer), calls = self._switch_run(proposals=others)
+        self.assertEqual((200, [], []), (status, answer["switch"]["closed"], answer["switch"]["skipped"]), answer)
+        self.assertEqual([("list", "acme/infra")], calls)
+        # The control: beside them, the one proposal of the opposite state is
+        # closed, and its branch is deleted at the revision of the listing.
+        (status, answer), calls = self._switch_run(proposals=(*others, right))
+        self.assertEqual((200, [7]), (status, [entry["number"] for entry in answer["switch"]["closed"]]), answer)
+        self.assertEqual(
+            [("list", "acme/infra"), ("close", "acme/infra", 7), ("delete", right["source"], right["sourceRevision"])],
+            calls,
+        )
+
+    def test_A3_the_switch_run_closes_only_a_proposal_of_the_install(self) -> None:
+        # The branch prefix is a convention: each account that can push can
+        # push a branch with the form of a switch branch. The operation closes
+        # a proposal only when its head is in this repository and the account
+        # of the install opened it. It leaves a proposal from a fork and a
+        # proposal of another account open, and deletes no branch of them.
+        fork = self._switch_proposal(
+            7, "platform-agent/automerge-switch-off-no-pdb-dev-20261111000001", sourceRepo="stranger/infra"
+        )
+        person = self._switch_proposal(
+            8, "platform-agent/automerge-switch-off-no-pdb-dev-20261111000002", author="a-maintainer"
+        )
+        own = self._switch_proposal(9, "platform-agent/automerge-switch-off-no-pdb-dev-20261111000003")
+        (status, answer), calls = self._switch_run(proposals=(fork, person))
+        self.assertEqual((200, []), (status, answer["switch"]["closed"]), answer)
+        self.assertEqual([(7, "fork"), (8, "author")], [(e["number"], e["reason"]) for e in answer["switch"]["skipped"]])
+        self.assertEqual([("list", "acme/infra")], calls)
+        # The control: the install's own proposal beside them is closed.
+        (status, answer), calls = self._switch_run(proposals=(fork, person, own))
+        self.assertEqual((200, [9]), (status, [entry["number"] for entry in answer["switch"]["closed"]]), answer)
+        self.assertEqual(
+            [("list", "acme/infra"), ("close", "acme/infra", 9), ("delete", own["source"], own["sourceRevision"])], calls
+        )
+
+    def test_A3_the_switch_run_stays_behind_the_dial_the_write_mode_and_the_managed_list(self) -> None:
+        # The route is a new door to two writes of the version-control route,
+        # and each gate of that route holds on it: the dial switch, the write
+        # mode from the environment and from the dial at Explain, and the
+        # managed-repository list. A refused request reaches no forge.
+        cp = h.credential_proxy
+        vb = cp.vcs_broker
+        pending = (self._switch_proposal(7, "platform-agent/automerge-switch-off-no-pdb-dev-20261111000000"),)
+        (status, answer), calls = self._switch_run(proposals=pending)
+        self.assertEqual((200, [7]), (status, [entry["number"] for entry in answer["switch"]["closed"]]), answer)
+        for case, changed, expected in (
+            ("the dial switch is off", {"environ": {vb.DIAL_ENV: "off"}}, (409, "DIAL_OFF")),
+            ("the write mode is none", {"environ": {vb.WRITE_MODE_ENV: "none"}}, (403, "WRITE_MODE_NONE")),
+            ("the write mode is misspelt", {"environ": {vb.WRITE_MODE_ENV: "nope"}}, (403, "WRITE_MODE_NONE")),
+            ("the dial is at Explain", {"level": vb.DIAL_EXPLAIN}, (403, "WRITE_MODE_NONE")),
+            ("the install does not manage the repository", {"managed": False}, (403, "REPOSITORY_NOT_MANAGED")),
+        ):
+            with self.subTest(case=case), mock.patch.object(cp.LOGGER, "warning") as warned:
+                (status, answer), calls = self._switch_run(proposals=pending, **changed)
+                self.assertEqual(expected, (status, answer.get("code")), answer)
+                self.assertEqual([], calls, "a refused request reached the forge")
+                if expected[1] == "WRITE_MODE_NONE":
+                    self.assertEqual(cp.RULE_VCS_WRITE_MODE, answer.get("rule"))
+                    self.assertEqual(1, warned.call_count, "the refusal by the write mode is logged once")
 
     def test_A3_the_session_role_does_not_reach_the_api_relay(self) -> None:
         # The route row holds the routes of the profile role, the Cloud API
