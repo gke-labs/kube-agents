@@ -37,6 +37,7 @@ from cron_skip_ledger import (  # noqa: E402
     SKIP_MISSED_WINDOW,
     SKIP_REASON_UNSPECIFIED,
     SKIP_REASONS,
+    SKIP_YIELDED,
     LedgerMigrationError,
     add_skip_reason_column,
     count_missed_occurrences,
@@ -391,7 +392,11 @@ class ReasonTest(unittest.TestCase):
         for code in (SKIP_CREATE_EXECUTION_FAILED, SKIP_FIRE_CLAIM_LOST):
             self.assertIn(code, SKIP_REASONS)
             self.assertEqual(normalize_reason(code), code)
-        self.assertEqual(len(SKIP_REASONS), 8)
+        self.assertEqual(len(SKIP_REASONS), 9)
+
+    def test_the_off_switch_code_is_in_the_vocabulary(self):
+        """A yielded occurrence (tools/cron_off_gate.py) keeps its own reason."""
+        self.assertEqual(normalize_reason(SKIP_YIELDED), SKIP_YIELDED)
 
     def test_an_empty_reason_becomes_unspecified_rather_than_null(self):
         for value in (None, "", "   "):

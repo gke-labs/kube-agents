@@ -114,9 +114,10 @@ const delegatePlatform = "platform"
 func validateDelegate(req lib.DelegateRequest) string {
 	switch {
 	case req.Script != "":
-		// A script child (#8282) is a script run's to ask for, and a script
-		// run has no turn here: every request this adapter takes is a
-		// model's, which names an agent and text, never a script.
+		// A script child (#8282) is a script run's to ask for, on the
+		// script's own socket (scriptdelegate.go). Every request on this
+		// one is a model turn's, which names an agent and text, never a
+		// script.
 		return refuseDelegateScript
 	case strings.TrimSpace(req.Addressee) == "":
 		return "addressee is required"

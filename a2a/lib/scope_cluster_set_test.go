@@ -294,6 +294,7 @@ func TestScopeClusterSetOlderReadersSkipIt(t *testing.T) {
 // It runs on its own, not in parallel, so no other test validates while the
 // hook counts (parallel tests wait for the sequential ones).
 func TestPackScopeClusterSetPartValidatesOnce(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	projects := []ScopeClusterSetProject{csProject("p1", 3, true), csProject("p2", ScopeClusterSetMaxClusters, false), csProject("p3", 1, false)}
 	set, err := NewScopeClusterSet(true, projects)
 	if err != nil {
@@ -318,5 +319,27 @@ func TestPackScopeClusterSetPartValidatesOnce(t *testing.T) {
 	}
 	if _, err := PackScopeClusterSetPart(false, []ScopeClusterSetProject{csProject("q", 1, true), csProject("p", 1, true)}); err == nil {
 		t.Fatal("a set out of project order was packed")
+	}
+}
+
+// TestScopeClusterSetPartReadsBackAProjectWithNilClusters: a project built
+// with no clusters slice is carried as an empty list, so the reader takes back
+// every part the writer accepts, and the caller's slice is left as it was.
+func TestScopeClusterSetPartReadsBackAProjectWithNilClusters(t *testing.T) {
+	t.Parallel()
+	set := ScopeClusterSet{Projects: []ScopeClusterSetProject{{Project: "team-d"}}}
+	part, err := ScopeClusterSetPart(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := ScopeClusterSetOf([]Part{part})
+	if err != nil || !ok {
+		t.Fatalf("ScopeClusterSetOf = %v, %v; want the set back", ok, err)
+	}
+	if len(got.Projects) != 1 || got.Projects[0].Project != "team-d" || got.Projects[0].Clusters == nil || len(got.Projects[0].Clusters) != 0 {
+		t.Errorf("read back %+v, want team-d with an empty clusters list", got.Projects)
+	}
+	if set.Projects[0].Clusters != nil {
+		t.Errorf("the caller's project now has clusters %v, want it untouched", set.Projects[0].Clusters)
 	}
 }

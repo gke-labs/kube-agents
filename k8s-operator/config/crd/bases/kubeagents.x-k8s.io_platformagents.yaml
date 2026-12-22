@@ -7062,9 +7062,13 @@ spec:
                         CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
                         The credential broker, the A2A gateway, the Teams inbound receiver and
                         kube-proxy trust them beside the public CAs for every request they make
-                        out of the cluster, and the chart does the same for LiteLLM and the
-                        GitHub token minter. The agent container gets nothing. It needs
-                        httpsProxy.
+                        out of the cluster except the credential broker's Google API relays
+                        (Cloud API, remote MCP, watcher GCP, Pub/Sub platform, and fleet cluster
+                        endpoint discovery) and its fleet Kubernetes relay to a cluster reached
+                        by its DNS endpoint, which verify against the public roots only unless
+                        trustCABundleForCloudAPIRelay is true. The chart does the same for
+                        LiteLLM and the GitHub token minter. The agent container gets nothing.
+                        It needs httpsProxy.
                       properties:
                         key:
                           default: ca.crt
@@ -7217,6 +7221,31 @@ spec:
                         type: string
                       maxItems: 64
                       type: array
+                    trustCABundleForCloudAPIRelay:
+                      description: |-
+                        TrustCABundleForCloudAPIRelay lets the credential broker's Google API
+                        relays (Cloud API /v1/gcp/, remote MCP /v1/mcp/, watcher GCP
+                        /v1/watcher/gcp/, Pub/Sub platform /v1/pubsub/gcp/, and /v1/k8s/ endpoint
+                        discovery) verify upstream Google API certificates against CABundleRef
+                        beside the public CAs. Off by default: those relays verify against the
+                        public roots only, so a re-signing proxy must exempt *.googleapis.com
+                        (or the install's custom universe domain) from TLS inspection unless this
+                        field is true. Turning this on means the proxy terminates TLS for those
+                        relays and the relay's Google access token passes through the proxy.
+                        The fleet Kubernetes relay (/v1/k8s/) to a cluster reached by its DNS
+                        endpoint carries the same token and has no cluster CA to pin, so it
+                        follows this field too: public roots only when false, and exempt
+                        *.gke.goog at the proxy. A cluster reached by IP address keeps its own
+                        CA whatever this field says.
+                        This field governs the relays' own connections only. The broker's token
+                        refresh uses the Google auth library, which trusts CABundleRef and
+                        follows the proxy variables: with spec.security.workloadIdentityFederation
+                        set, the refresh goes through the proxy whatever this field says. With
+                        Workload Identity alone, the token comes from the metadata server, which
+                        never goes to the proxy. gcloud and kubectl that the broker runs for the
+                        agent trust CABundleRef by design.
+                        Needs caBundleRef.
+                      type: boolean
                   type: object
                   x-kubernetes-validations:
                     - message:
@@ -7227,6 +7256,12 @@ spec:
                         "spec.proxy.caBundleRef needs spec.proxy.httpsProxy: the
                         bundle is for a proxy that re-signs HTTPS"
                       rule: "!has(self.caBundleRef) || has(self.httpsProxy)"
+                    - message:
+                        "spec.proxy.trustCABundleForCloudAPIRelay needs spec.proxy.caBundleRef:
+                        there is no proxy CA bundle to trust"
+                      rule:
+                        "!has(self.trustCABundleForCloudAPIRelay) || !self.trustCABundleForCloudAPIRelay
+                        || has(self.caBundleRef)"
                 schedules:
                   description: |-
                     Schedules suspends built-in schedules: the built-in AgentSchedules the
@@ -7406,6 +7441,52 @@ spec:
                             maxLength: 63
                             minLength: 1
                             type: string
+                          repositories:
+                            description: |-
+                              Repositories are the repositories the schedule's unattended runs
+                              reach. An entry with no list reaches no repository, and the list gives
+                              no permit in this release. The list is one value: a change of an item
+                              or of the order of the items is a change of the entry, which the
+                              admission policy holds to the account in setBy.
+                            items:
+                              description: |-
+                                AgentScheduleUnattendedRepository names one repository that the unattended
+                                runs of an entry's schedule reach: its forge, its host and its path.
+                              properties:
+                                forge:
+                                  description: |-
+                                    Forge is the name of a forge that the PlatformAgent declares: the name
+                                    of an entry of spec.integration.forges, or github where
+                                    spec.integration.github declares the forge.
+                                  maxLength: 63
+                                  minLength: 1
+                                  pattern: ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$
+                                  type: string
+                                host:
+                                  description: |-
+                                    Host is the hostname of that forge, written out also where the forge
+                                    leaves its host to the provider's default.
+                                  maxLength: 253
+                                  minLength: 1
+                                  pattern: ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$
+                                  type: string
+                                path:
+                                  description: |-
+                                    Path is the repository's path on that host: two or more segments with
+                                    a slash between them, such as an organisation and a name. Not a URL,
+                                    and no segment of dots only.
+                                  maxLength: 512
+                                  minLength: 3
+                                  pattern: ^\.*[A-Za-z0-9_-][A-Za-z0-9_.-]*(/\.*[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$
+                                  type: string
+                              required:
+                                - forge
+                                - host
+                                - path
+                              type: object
+                            maxItems: 32
+                            type: array
+                            x-kubernetes-list-type: atomic
                           setBy:
                             description: |-
                               SetBy is the account that sets this entry: the user name the API
@@ -8191,6 +8272,7 @@ spec:
                             enum:
                               - gchat
                               - slack
+                              - teams
                               - discord
                               - a2a-google
                               - a2a-entra
@@ -8205,7 +8287,12 @@ spec:
                               User is the person's id on that backend: their email on Google Chat
                               (compared without case) and on a2a-google (as their Google token
                               carries it), their Entra object id on a2a-entra (as their Entra token
-                              carries it), their user id on Slack or Discord.
+                              carries it) and on Microsoft Teams (compared without case), their user
+                              id on Slack or Discord. A Teams entry covers Teams chat only: a person
+                              who also calls the a2a door needs an a2a-entra entry too. It matches
+                              the id the Teams turn is attributed to: the Entra object id, unless
+                              the Teams allowlist names the person by Bot Framework user id. List
+                              the object id.
                             maxLength: 128
                             minLength: 1
                             pattern: ^[^,=\s\v\x85\p{Z}]+$
@@ -8522,10 +8609,32 @@ spec:
                         Disabled took effect, cleared when it is Enabled or removed.
                       format: int64
                       type: integer
+                    remaining:
+                      description: |-
+                        Remaining is how many Hermes cron jobs still run on Hermes cron for this
+                        agent: the larger of the agent's own count (its running and paused jobs,
+                        a person's included) and the operator's (roster jobs not yielded, and
+                        migrated jobs that keep running on Hermes cron). While
+                        the agent's count isn't read (the switch isn't in effect, or no Ready
+                        pod answers) it is the operator's count, a lower bound; unset when that is
+                        zero too, which the release that removes Hermes cron reads as not safe to
+                        remove.
+                      format: int32
+                      type: integer
+                    suspendedMigrated:
+                      description: |-
+                        SuspendedMigrated is how many migrated AgentSchedules, among those the
+                        provenance policy lets the operator trust, wait for adoption because
+                        their Hermes time zone isn't UTC: they don't fire, so their jobs keep
+                        running on Hermes cron.
+                        Written while spec.schedules.hermesCron is Disabled; the HermesCron
+                        condition names them.
+                      format: int32
+                      type: integer
                     yielded:
-                      description:
-                        Yielded is how many Hermes cron jobs yield to a built-in
-                        AgentSchedule.
+                      description: |-
+                        Yielded is how many Hermes cron jobs yield: to a built-in AgentSchedule,
+                        or a person's migrated job to the AgentSchedule the import made for it.
                       format: int32
                       type: integer
                   type: object
@@ -8853,8 +8962,9 @@ spec:
                           digest:
                             description: |-
                               Digest is the SHA-256 of the whole entry, in hex, with its families as
-                              a set. An entry whose name, setBy or set of families changes has
-                              another digest, and is a new entry for the record.
+                              a set. An entry whose name, setBy, set of families or list of
+                              repositories changes has another digest, and is a new entry for the
+                              record.
                             maxLength: 128
                             minLength: 1
                             type: string
@@ -9004,11 +9114,16 @@ spec:
                       description: |-
                         ChatMessagesInboundTotal is the cumulative count of chat messages that
                         reached the gateway, from every platform it serves: Google Chat, Slack,
-                        Teams and its own API port alike. Counted at the gateway's dispatch
-                        hook, which Hermes runs after dropping its own internal events and
-                        before it checks the sender against the allowlist, so an unlisted
-                        user's message counts and nothing the gateway never hands to the hook
-                        does. Read every five minutes from the chat_metrics plugin's
+                        Teams and its own API port alike. A platform's message is counted at
+                        the gateway's dispatch hook, which Hermes runs after dropping its own
+                        internal events and before it checks the sender against the
+                        allowlist, so an unlisted user's message counts. A turn posted to the
+                        agent API's /v1/chat/completions, /v1/responses or /v1/runs counts
+                        once the server answers it below status 400, unless it carries a
+                        non-empty relay, wake or eval-run marker header, which turns a
+                        kube-agents component starts on its own, or relays after the A2A
+                        gateway counted them, carry. Other agent API routes do not count.
+                        Read every five minutes from the chat_metrics plugin's
                         kubeagents_chat_messages_inbound_total on the platform-agent container
                         of the gateway pod that runs Hermes (above one replica, the leader
                         alone), summed across the pods that have led, and from the A2A

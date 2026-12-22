@@ -41,7 +41,7 @@ FEEDBACK_SCRIPT = REPO_ROOT / "agents/platform/scripts/feedback_prompt.py"
 # The two links every agent-facing file must carry. The short link is assembled
 # independently from the site config in test_short_link_matches_the_site_redirect;
 # the tracker is the path for an account that can open an issue.
-SHORT_LINK = "https://gke-labs.github.io/kube-agents/feedback"
+SHORT_LINK = "https://kubeagents.dev/feedback"
 TRACKER = "https://github.com/gke-labs/kube-agents/issues"
 
 # The redirect the site serves at that link, and the two pieces of the config
@@ -49,7 +49,7 @@ TRACKER = "https://github.com/gke-labs/kube-agents/issues"
 # Quoting is not asserted -- no CI job formats this .mjs, so a single-quote
 # pattern would turn a reformat into a failure about the wrong thing.
 FEEDBACK_REDIRECT_KEY = "/feedback"
-QUOTED = r"""['"]([^'"]+)['"]"""
+QUOTED = r"""['"]([^'"]*)['"]"""
 SITE_PATTERN = re.compile(rf"^\s*site:\s*{QUOTED}", re.MULTILINE)
 BASE_PATTERN = re.compile(rf"^const BASE = {QUOTED}", re.MULTILINE)
 REDIRECT_PATTERN = re.compile(rf"^\s*{QUOTED}:\s*FEEDBACK_FORM_URL\b", re.MULTILINE)

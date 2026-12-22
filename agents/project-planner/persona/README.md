@@ -1,6 +1,6 @@
 # project-planner persona
 
-The persona of the `project-planner` AgentProfile: a read-only profile that a chat session consults for the install's own history. It answers "is anyone already working on X?", "what happened last time with Y?", who owns a thing and what the team decided, from the managed repositories' issues and pull requests and the decision and lesson records in the GitOps repository's `knowledge/`. [`instructions.md`](instructions.md) is the answer it gives and the rules it keeps.
+The persona of the `project-planner` AgentProfile: a read-only profile that a chat session consults for repository and decision history. It answers "is anyone already working on X?", "what happened last time with Y?", who owns a thing, and what the team decided, from the managed repositories' issues and pull requests and the reviewed decision and lesson records in the GitOps repository's `knowledge/`. It does not read cluster state, alert history, onboarding reports, or fleet-audit reports. On a project repository the broker admits only `clone` and `snapshot`, so the planner reads its `knowledge/` records from a clone and none of its issues or pull requests. Asked for a record or a plan, it drafts the file for a person to commit to the project repository. [`instructions.md`](instructions.md) is the answer it gives and the rules it keeps.
 
 It's published as the `persona-project-planner` image (`a2a/Dockerfile.persona-project-planner`): this directory under `/files`, on the base image that `images.json` pins for the persona images, as `persona-cluster`, `persona-tse` and `persona-fleet-audit` are. The chart renders the profile when `profiles.projectPlanner.enabled` is set (`charts/kube-agents/README.md`).
 
@@ -12,9 +12,19 @@ It's published as the `persona-project-planner` image (`a2a/Dockerfile.persona-p
 
 - [`skills/version-control/`](skills/version-control/SKILL.md) is a copy of the cluster persona's skill, `SKILL.md` and `scripts/vcs.py`, byte for byte. `a2a/lib/persona/coreagent/project_planner_persona_test.go` holds the copy to its source. The instructions forbid its write verbs. The broker refuses them unless the task's credential carries the change permit.
 - [`skills/project-records/`](skills/project-records/SKILL.md) is the persona's own: where the GitOps repository keeps decision and lesson records and how to read their status.
-- [`skills/project-review/`](skills/project-review/SKILL.md) is the weekly review a built-in schedule runs: what to look for, the digest's shape, and `scripts/planner_state.py`, which keeps the review's state in the audit-report store between runs and holds the digest's caps. Its tests are in `agents/project-planner/scripts/`, outside the image.
+- [`skills/project-review/`](skills/project-review/SKILL.md) is the weekly review a built-in schedule runs: what to look for, the digest's shape, and `scripts/planner_state.py`, which keeps the review's state in the audit-report store between runs and holds the digest's caps. Its `plans` command reads each active plan's open phase and gate from one revision of the project repository clone, through `skills/version-control/scripts/vcs.py` for pull request and issue states; a `record-active` or `quiet-for` item reads as unknown for now. `save` reads them again and records each plan's result, and refuses a silent run when a result changed. Its tests are in `agents/project-planner/scripts/`, outside the image.
 - [`skills/record-proposal/`](skills/record-proposal/SKILL.md) answers a person who asks for a record: the ready-to-commit file, its path and a GitHub new-file link on the project repository, from `planner_state.py proposal`. The person opens the pull request; the persona writes nothing.
 - [`skills/project-plans/`](skills/project-plans/SKILL.md) answers a person who asks for a plan: the drafted `knowledge/plan/` file (first phase approved, the rest not), its path and a new-file link, from `planner_state.py plan-proposal`. The person opens the pull request; the persona writes nothing.
+
+## Plans
+
+A person can ask the planner to plan a change rolled out in phases: "plan rolling this fix to staging, then prod". A plan is a project record at `knowledge/plan/PLN-YYYY-NNN.md` on the project repository: an intent, the sources it rests on, and one to six phases, each with a gate that says when the phase is done. [`docs/designs/memory.md`](../../../docs/designs/memory.md) has the record's fields and the gate kinds.
+
+1. The planner opens the sources the person names, or the ones the change rests on, and drafts the phases and their gates. Its instructions have it cite only pull requests and issues it opened or the person named, and records it read in the project repository; the script checks each reference's shape, not that it was read.
+2. It replies with three things: the plan file, its path and a GitHub new-file link on the project repository. The file reads `status: active`, with its first phase approved and the rest not. `planner_state.py plan-proposal` builds the file and refuses a plan whose frontmatter the curator would reject. Choosing an id no other plan holds is left to the planner: of two plans with one id, the curator keeps the first by path.
+3. The person opens the pull request from the link. While it's open the plan is only proposed, and merging it approves the plan and its first phase. Whoever the install lets merge on the project repository approves; the planner checks no approver of its own.
+
+The planner never commits, pushes, publishes or branches, and never opens, comments on or updates a pull request or an issue, whatever the request says. Asked to, it says it can't and gives the three things above.
 
 ## What it needs before it runs
 
@@ -22,4 +32,4 @@ Every version-control verb needs a task credential from the dispatcher, and a co
 
 ## What it reads, and what it doesn't
 
-It reads only what the install's managed repositories hold, through the credential broker's version-control verbs. It reads no cluster, no context repository, and no Hindsight memory. Its answers are bounded by the profile's tier and the install's scope, not by what the asking person may see.
+It reads only what the install's managed and project repositories hold, through the credential broker's version-control verbs. It reads no cluster, no alert history, no onboarding or fleet-audit reports, no context repository, and no Hindsight memory. Its answers are bounded by the profile's tier and the install's scope, not by what the asking person may see.
