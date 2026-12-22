@@ -99,6 +99,13 @@ type a2aIdentity struct {
 	// as TokenReview spells it. Set only for a2aAuthCallout.
 	serviceAccount string
 
+	// audience, when set, is the extra token audience this principal's
+	// entry matches, beside the bus audience every other entry matches; the
+	// callout keys its map on (serviceAccount, audience). Only for
+	// a2aAuthCallout, and never with narrowing (triageWatchersIdentity,
+	// brokerTaskEndsIdentity).
+	audience string
+
 	// comment is rendered above this principal's block in nats.conf, for the
 	// static ones, or beside its entry in the map. The rationale belongs
 	// where the operator reading the live config will find it, not only
@@ -112,12 +119,6 @@ type a2aIdentity struct {
 	// empty, and the callout refuses the whole map if it does not — see
 	// sessionIdentity for why that is fail-closed rather than fussy.
 	narrowing string
-
-	// audience, when set, is the extra token audience this principal's entry
-	// is keyed on beside its ServiceAccount (authcallout.Identity.Audience):
-	// a container that alone mounts a token for it is a principal of its
-	// own. Only for a2aAuthCallout, and never with narrowing.
-	audience string
 
 	// notAfter, when set, is the instant the callout stops authenticating
 	// this principal and the latest any JWT minted for it expires. Set on
@@ -650,6 +651,11 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 		bridgeIdentity(),
 		verifierIdentity(agent, ns),
 	}
+	// The watchers' trigger principal, only with
+	// spec.harness.tuning.triage.watcherSubmit on (platformagent_triage_watchers.go).
+	if triageWatcherSubmitEnabled(agent) {
+		ids = append(ids, triageWatchersIdentity(agent, ns))
+	}
 	// The broker's session-credential revocation process
 	// (credential_proxy_session_revocations.go), unless the broker's
 	// ServiceAccount is another principal's.
@@ -667,7 +673,7 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 	ids = append(ids, busMigrationIdentities(agent)...)
 	return append(ids,
 		seedIdentity(),
-		webIdentity(),
+		withTriageWatchersBrowserDeny(agent, webIdentity()),
 		consoleIdentity(),
 		consoleMCPIdentity(),
 		webConsoleBusIdentity(agent, ns),

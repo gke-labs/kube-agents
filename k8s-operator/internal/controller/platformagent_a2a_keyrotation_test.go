@@ -544,6 +544,49 @@ func bucketAged(age time.Duration) func() (map[string]a2aBusStream, error) {
 	}
 }
 
+// A rotate value set during a rotation isn't lost: the rotation in flight
+// runs to its drop, and the next pass starts the next one, for the new
+// value. One more pass with the value unchanged starts nothing more.
+func TestARotateValueSetDuringARotationStartsTheNextOne(t *testing.T) {
+	g := newRotationRig(t)
+	g.jsz = bucketAged(time.Hour)
+	a, b, at := g.promoted()
+	g.annotate(capAnn("rotate"), "r2")
+	if st := g.pass(); st.list != a+","+b || st.reason != a2aKeyRotatingReasonDraining {
+		t.Fatalf("r2 set while draining: %+v, want the drain to carry on", st)
+	}
+	if h := g.secret().Annotations[capAnn("rotate-handled")]; h != "r1" {
+		t.Fatalf("rotate-handled = %q while draining, want r1", h)
+	}
+	g.wantNoEvent()
+
+	g.now = at.Add(7*24*time.Hour + a2aBusKubeletSyncWindow)
+	if st := g.pass(); st.list != b {
+		t.Fatalf("at the drop: %+v, want b alone", st)
+	}
+	g.wantEvent(a2aKeyRotationFinishedEvent)
+
+	st := g.pass()
+	s := g.secret()
+	c := string(s.Data["cap-signing-next-public"])
+	if c == "" || c == a || c == b || st.active.Public != b || st.list != b+","+c || st.reason != a2aKeyRotatingReasonStaged {
+		t.Fatalf("after the drop: %+v, want a new key staged beside b", st)
+	}
+	if h := s.Annotations[capAnn("rotate-handled")]; h != "r2" {
+		t.Fatalf("rotate-handled = %q, want r2", h)
+	}
+	g.wantEvent(a2aKeyRotationStagedEvent)
+
+	rv := s.ResourceVersion
+	if st := g.pass(); st.list != b+","+c || st.reason != a2aKeyRotatingReasonStaged {
+		t.Fatalf("one more pass: %+v, want the same staged rotation", st)
+	}
+	if g.secret().ResourceVersion != rv {
+		t.Fatal("one more pass with r2 unchanged wrote the Secret")
+	}
+	g.wantNoEvent()
+}
+
 // The old key stays listed for the drain plus the kubelet's sync window,
 // since the gateway may sign with it until its mounted file follows the
 // promotion; and the drain is the longer of the operator's bound and the
