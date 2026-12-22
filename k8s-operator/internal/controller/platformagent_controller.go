@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -904,6 +905,11 @@ type PlatformAgentReconciler struct {
 	// informer would never sync.
 	agentProfilesUnreadable bool
 
+	// saRoleWatchNoPolicyLogged is set once this process has logged that the
+	// sa-role-watch row is withheld for want of the admission policy
+	// (saRoleWatchVerdict): one line per operator process, no condition.
+	saRoleWatchNoPolicyLogged atomic.Bool
+
 	// tiersUnreadable is the same for Tiers (TierAccessDenied): the Tier
 	// watch is skipped and the tiers file renders an empty list, which serves
 	// the compiled-in tiers, rather than listing a kind whose informer would
@@ -1359,6 +1365,20 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			result.RequeueAfter = d
 		}
 	}()
+	// 0. The sa-role-watch row, before every other stage: a withheld one is deleted
+	// here, so a stage below that fails or parks the pass cannot leave it in place to
+	// fire (withdrawSARoleWatchRow). It never stops the pass; a failure asks for another
+	// look, which an error or a sooner requeue below takes precedence over.
+	if d := r.withdrawSARoleWatchRow(ctx, instance); d > 0 {
+		defer func() {
+			if retErr != nil || result.Requeue {
+				return
+			}
+			if result.RequeueAfter == 0 || result.RequeueAfter > d {
+				result.RequeueAfter = d
+			}
+		}()
+	}
 	// The gauges carry the CR as read, on every reconcile: an operator restart
 	// serves the fleet on its first pass, and a status write by any writer is
 	// published on the reconcile it re-enqueues, so no writer publishes itself.
@@ -2043,6 +2063,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return
 		}
 		result.RequeueAfter = requeueNoLaterThan(result.RequeueAfter, a2aState.busWalkRequeue)
+		result.RequeueAfter = requeueNoLaterThan(result.RequeueAfter, a2aState.keyRotation.requeue)
 	}()
 	// The record travelled into the render (the projection) and travels on
 	// the state to every status writer below, the failed and parked paths
@@ -6026,6 +6047,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 		a2aBusImageHeldConditionCurrent(agent, a2a.busImageHeld) &&
 		a2aBusVersionConditionCurrent(agent, a2a.busVersion) &&
 		a2aProvisionRetryingConditionCurrent(agent, a2a.provisionRetrying) &&
+		a2aKeyRotatingConditionCurrent(agent, a2a.keyRotation) &&
 		a2aBusMetaConditionCurrent(agent, a2a.busMeta) &&
 		a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap) &&
 		scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
@@ -6050,6 +6072,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 			a2aBusImageHeldConditionCurrent(live, a2a.busImageHeld) &&
 			a2aBusVersionConditionCurrent(live, a2a.busVersion) &&
 			a2aProvisionRetryingConditionCurrent(live, a2a.provisionRetrying) &&
+			a2aKeyRotatingConditionCurrent(live, a2a.keyRotation) &&
 			a2aBusMetaConditionCurrent(live, a2a.busMeta) &&
 			a2aIdentityMapAppliedConditionCurrent(live, a2a.calloutMap) &&
 			scopeResolvedConditionCurrent(live, a2a.scopeCondition) &&
@@ -6076,6 +6099,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	setA2ABusImageHeldCondition(agent, a2a.busImageHeld, now)
 	setA2ABusVersionCondition(agent, a2a.busVersion, now)
 	retryingRose := setA2AProvisionRetryingCondition(agent, a2a.provisionRetrying, now)
+	setA2AKeyRotatingCondition(agent, a2a.keyRotation, now)
 	setA2ABusMetaCondition(agent, a2a.busMeta, now)
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
 	setScopeResolvedCondition(agent, a2a.scopeCondition, now)
@@ -6646,6 +6670,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	a2aBusImageHeldUnchanged := a2aBusImageHeldConditionCurrent(agent, a2a.busImageHeld)
 	a2aBusVersionUnchanged := a2aBusVersionConditionCurrent(agent, a2a.busVersion)
 	a2aProvisionRetryingUnchanged := a2aProvisionRetryingConditionCurrent(agent, a2a.provisionRetrying)
+	a2aKeyRotatingUnchanged := a2aKeyRotatingConditionCurrent(agent, a2a.keyRotation)
 	a2aBusMetaUnchanged := a2aBusMetaConditionCurrent(agent, a2a.busMeta)
 	identityMapAppliedUnchanged := a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap)
 	scopeResolvedUnchanged := scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
@@ -6746,7 +6771,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		a2aGatewayUnchanged &&
 		busProvisionedUnchanged && profileSupervisorFormUnchanged &&
 		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) &&
-		a2aVerifierUnchanged && a2aMCPServerUnchanged && a2aCalloutStalledUnchanged && a2aBusImageHeldUnchanged && a2aBusVersionUnchanged && a2aProvisionRetryingUnchanged && a2aBusMetaUnchanged && identityMapAppliedUnchanged && scopeResolvedUnchanged && tierPermissionsUnchanged && builtinSchedulesUnchanged &&
+		a2aVerifierUnchanged && a2aMCPServerUnchanged && a2aCalloutStalledUnchanged && a2aBusImageHeldUnchanged && a2aBusVersionUnchanged && a2aProvisionRetryingUnchanged && a2aKeyRotatingUnchanged && a2aBusMetaUnchanged && identityMapAppliedUnchanged && scopeResolvedUnchanged && tierPermissionsUnchanged && builtinSchedulesUnchanged &&
 		gatewayElectedUnchanged &&
 		dataVolumeExpansionUnchanged &&
 		existingCond != nil && existingCond.Status == condStatus && existingCond.Reason == condReason && existingCond.Message == condMsg &&
@@ -6849,6 +6874,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setA2ABusImageHeldCondition(agent, a2a.busImageHeld, now)
 	setA2ABusVersionCondition(agent, a2a.busVersion, now)
 	retryingRose := setA2AProvisionRetryingCondition(agent, a2a.provisionRetrying, now)
+	setA2AKeyRotatingCondition(agent, a2a.keyRotation, now)
 	setA2ABusMetaCondition(agent, a2a.busMeta, now)
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
 	setScopeResolvedCondition(agent, a2a.scopeCondition, now)
