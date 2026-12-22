@@ -226,13 +226,22 @@ func TestTriageDefangHoldsItsVerdictUnderEquivalentForms(t *testing.T) {
 	}
 }
 
-// testDropped is the dropped set read from the runtime's own Unicode tables,
-// not the table under test: the five categories, and Default_Ignorable_Code_Point
-// as UCD derives it, whose additions beyond those categories are exactly
-// Other_Default_Ignorable_Code_Point (Variation_Selector is all Mn).
+// testDropped is the dropped set's assigned members read from the runtime's
+// own Unicode tables, not the table under test: the six categories, U+2800,
+// and Default_Ignorable_Code_Point as UCD derives it, whose additions beyond
+// those categories are exactly Other_Default_Ignorable_Code_Point
+// (Variation_Selector is all Mn).
 func testDropped(c rune) bool {
-	return unicode.In(c, unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc,
+	return c == 0x2800 || unicode.In(c, unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc, unicode.Co,
 		unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
+}
+
+// testUnassigned reports a code point in no category of the runtime's: Go's
+// unicode.C also holds unassigned code points, so assigned is named by the
+// other categories and C's assigned subcategories.
+func testUnassigned(c rune) bool {
+	return !unicode.In(c, unicode.L, unicode.M, unicode.N, unicode.P, unicode.S, unicode.Z,
+		unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs)
 }
 
 // testTokenView is the tests' own view, independent of the code under test:
@@ -242,7 +251,7 @@ func testTokenView(s string) string {
 	var b strings.Builder
 	for _, r := range s {
 		d := strings.Map(func(c rune) rune {
-			if testDropped(c) {
+			if testDropped(c) || testUnassigned(c) {
 				return -1
 			}
 			return c
@@ -276,8 +285,11 @@ func TestTriageViewTableIsTheSharedTable(t *testing.T) {
 		}
 		// At the table's own Unicode version the runtime's tables and the
 		// table are the same set, member for member.
-		if unicode.Version == triageViewTableUnicode && triageViewDroppedRune(r) && !testDropped(r) {
-			t.Fatalf("U+%04X is in the table but in none of the categories or the property", r)
+		if unicode.Version == triageViewTableUnicode && triageViewDroppedRune(r) && !testDropped(r) && !testUnassigned(r) {
+			t.Fatalf("U+%04X is in the table but in none of the categories or the property, and is assigned", r)
+		}
+		if unicode.Version == triageViewTableUnicode && testUnassigned(r) && !unicode.Is(unicode.Cs, r) && !triageViewDroppedRune(r) {
+			t.Fatalf("U+%04X is unassigned and not in the table", r)
 		}
 	}
 }
