@@ -284,8 +284,9 @@ const DelegateTextCap = 16 * 1024
 // DelegateBatchMax is the ceiling on a batch's length a writer holds to,
 // whatever width a gateway is configured with: FromEnv refuses a width
 // setting above it and New clamps one, so no part a gateway writes offers a
-// wider batch. The width a turn may use is the gateway's setting, advertised
-// as DelegateTargets.WidthMax. The batch readers take up to
+// wider batch. The width a turn may use is the gateway's (its setting, or a
+// wider one for a script run's parent), advertised as
+// DelegateTargets.WidthMax. The batch readers take up to
 // DelegateBatchReadMax. The scopeClusters page's reader still stops here
 // (ScopeClustersPageMax), so a release that raises this widens that reader
 // first.
@@ -647,7 +648,8 @@ func TaskParametersOf(parts []Part) (TaskParameters, bool, error) {
 // the bounds below.
 //
 // WidthMax is how many children one delegation from this turn may ask for
-// (the gateway's A2A_DELEGATION_WIDTH_MAX). Absent means one: the single
+// (the gateway's A2A_DELEGATION_WIDTH_MAX, or DelegateBatchMax for a script
+// run's parent). Absent means one: the single
 // shape only, which is all a gateway built before batches takes, so the
 // session's tool offers a batch only when the part says more (Width).
 //
@@ -999,8 +1001,9 @@ type ScopeCluster struct {
 
 // ScopeClustersPageMax is the most clusters one scopeClusters page carries:
 // the widest batch any gateway offers (DelegateBatchMax). A gateway caps its
-// page at its own delegation width under this bound, so the page is one
-// batch's worth of targets. The page's reader holds to it too: unlike the
+// page at the parent's delegation width (the setting, or DelegateBatchMax for
+// a script run's parent) under this bound, so the page is one batch's worth
+// of targets. The page's reader holds to it too: unlike the
 // batch, the page has no wider read bound yet. ScopeClustersUnlistedMax is the
 // most projects UnlistedProjects names. ScopeClustersMaxBytes bounds the
 // encoded part, which the session pod hands its tool server in one environment
