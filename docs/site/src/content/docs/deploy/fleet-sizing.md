@@ -169,7 +169,7 @@ Two more stacks add to the total:
 A fleet of 60 clusters, 3,000 nodes, 3,900 controllers and 30,000 pods is on the `fleet` tier.
 The cluster, controller and pod counts each land in that column, the pod count on its lower
 edge. The node count alone is `medium`, and at about 500 pods a cluster the largest-cluster row
-is `small`.
+is `small`. With 1,680 node pools, 28 a cluster, the node-pool row is `fleet` too.
 
 Under `sizingProfile: auto`, the installer's default, the operator moves to its own `fleet`
 row at 25 clusters. The [`sizingProfile` table](/operator/platformagent-crd/#specdeployment)
@@ -213,9 +213,26 @@ table above means there:
   proxy's 8 GiB is the largest declared; raising `limits.ephemeral-storage` past 10 GiB leaves
   the pod unschedulable.
 
-Billed capacity for the fleet column is about 7 vCPU and 23 GiB, plus 328 GiB of `pd-balanced`
-(modeled, without bursting). At `us-central1` list prices that is about $400 to $500 a month
-including the cluster fee; modeled, so check the pricing calculator against your region.
+Under `sizingProfile: auto`, Autopilot bills the requests of the tier the install runs at. The
+table sums them for the stack in [the pod table](#what-each-pod-needs), without the A2A stack.
+The tiers differ in three requests: the credential proxy's, the `agent-api-auth` sidecar's and
+the shell sandbox's.
+
+| Tier under `auto` | Requests billed (vCPU / GiB) | A month (modeled) |
+| ----------------- | ---------------------------- | ----------------- |
+| `small`           | 4.306 / 12.875               | about $260        |
+| `medium`          | 4.956 / 18                   | about $300        |
+| `fleet`           | 7.956 / 26                   | about $425        |
+
+The month is 730 hours at `us-central1` list prices for general-purpose Pods and includes the
+cluster fee. It leaves out the disks and the requested ephemeral storage, which Autopilot bills
+at under $5 a month for this stack.
+While the operator rolls the proxy under `auto`, a second proxy pod runs beside the first and is
+billed for those minutes.
+
+The fleet column of the pod table, which is the example values file and not the `auto` row, bills
+about 7 vCPU and 23 GiB, plus 328 GiB of `pd-balanced`: about $400 to $500 a month with the
+cluster fee. Every figure here is modeled, so check the pricing calculator against your region.
 
 ### Option B: GKE Standard
 
@@ -254,7 +271,7 @@ the namespace's `ResourceQuota` (including the broker's surge pod) and `LimitRan
 allocatable capacity. It rolls back a `Pending` surge pod past two minutes with `SizingCappedByQuota` (`SurgeUnschedulable`) while keeping the running pod active. Explicit profiles (`small`, `medium`, `fleet`) bypass this quota and `LimitRange` gate and apply the selected row directly; ensure the namespace has headroom for the raised Autopilot gateway and shell requests before upgrading on an explicit `medium` or `fleet` profile.
 
 A Standard pool still needs nodes that fit the `fleet` row's 4 vCPU proxy
-request (`e2-standard-8` or larger) before load or count reaches `fleet` (`medium`'s 1 vCPU request fits an `e2-standard-4`). A `LimitRange` whose `max`, per container or per pod, is below a row's figure holds
+request (`e2-standard-8` or larger) before load or count reaches `fleet` (`medium`'s 1 vCPU request fits an `e2-standard-4`). Under `auto` a roll of the proxy runs two proxy pods until the new one is ready, so the pool needs room for a second request of that size, 4 vCPU and 8 GiB at `fleet`. A `LimitRange` whose `max`, per container or per pod, is below a row's figure holds
 the tier at the row it admits, and the CR's `SizingCappedByQuota` condition names it.
 
 | Pool             | Shape (modeled)                                                                            | Carries                                                              |
