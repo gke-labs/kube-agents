@@ -1418,6 +1418,14 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		r.recordIntegrationWarnings(instance)
 	}
 	r.recordRetiredBridgeExecutor(instance)
+	// 0a. Move a stored spec.integration.teams.backend "hermes" to "gateway"
+	// (teams_backend_migration.go), in front of every write of the object's
+	// spec or metadata in the pass, also for an object on its way out: on
+	// Kubernetes 1.29 the API server refuses each such write, the finalizer
+	// removal below included, while the object holds the retired value.
+	if migrated, err := r.migrateRetiredTeamsBackend(ctx, instance); err != nil || migrated {
+		return ctrl.Result{}, err
+	}
 	// 1. Intercept Deletion
 	if !instance.ObjectMeta.DeletionTimestamp.IsZero() {
 		r.forgetA2ABusWalk(instance)

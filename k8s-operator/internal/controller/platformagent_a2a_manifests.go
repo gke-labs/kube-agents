@@ -2211,7 +2211,8 @@ func teamsEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 // broker's queue. spec.integration.teams.backend is not read. The CRD refuses
 // the value "hermes" on a write, but the API server keeps a stored object
 // that holds it from before the enum narrowed, and that object gets the
-// gateway too: no special case and no condition.
+// gateway too: no special case and no condition. The reconciler moves the
+// stored value to "gateway" (teams_backend_migration.go).
 func a2aTeamsArmed(agent *agentv1alpha1.PlatformAgent) bool {
 	return teamsEnabled(agent)
 }
