@@ -4063,15 +4063,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # I-145: a report credential also reaches the seven read verbs a
         # repository-read credential reaches, but only for a built-in run of a
         # schedule REPORT_VCS_READ_SCHEDULES lists, on the profile listed for
-        # it. The table lists the compliance audit on the fleet-audit profile,
-        # and nothing else. Driven through _admit_task with a gate that
+        # it. The table lists the compliance and AI security audits on the
+        # fleet-audit profile, and nothing else. Driven through _admit_task with a gate that
         # admits a stand-in: first the table as shipped, then one schedule
         # listed for the test.
         cp = h.credential_proxy
         self.assertEqual(
             {"compliance-audit": "fleet-audit", "ai-security-audit": "fleet-audit"},
             dict(cp.REPORT_VCS_READ_SCHEDULES),
-            "the table names the compliance audit, on the fleet-audit profile, and nothing else",
+            "the table names the compliance and AI security audits, on the fleet-audit profile, and nothing else",
         )
         principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
 
