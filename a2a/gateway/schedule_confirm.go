@@ -43,6 +43,17 @@ const (
 	scheduleProposedText = "I've posted the exact schedule for you to confirm. Nothing is written until you confirm it on the card."
 )
 
+// The AgentSchedule CRD's limits on what a schedule of the tool's writes
+// (k8s-operator/api/v1alpha1/agentschedule_types.go): checked here so a
+// change the API server would refuse is never put to the person to confirm.
+const (
+	scheduleMaxScheduleLen = 128
+	scheduleMaxPromptLen   = 16384
+	scheduleMaxProfileLen  = 63
+	scheduleMaxParameters  = 16
+	scheduleMaxSkills      = 16
+)
+
 // scheduleContent is what a person's create or update sets: the content
 // fields of an AgentSchedule's spec, and its name.
 type scheduleContent struct {
@@ -179,17 +190,6 @@ func scheduleContentRefusal(c scheduleContent) string {
 	}
 	return ""
 }
-
-// The AgentSchedule CRD's limits on what a schedule of the tool's writes
-// (k8s-operator/api/v1alpha1/agentschedule_types.go): checked here so a
-// change the API server would refuse is never put to the person to confirm.
-const (
-	scheduleMaxScheduleLen = 128
-	scheduleMaxPromptLen   = 16384
-	scheduleMaxProfileLen  = 63
-	scheduleMaxParameters  = 16
-	scheduleMaxSkills      = 16
-)
 
 // scheduleCronRefusal is why the operator wouldn't read expr as a schedule,
 // or "": it parses as the operator's parseAgentSchedule does (robfig cron's

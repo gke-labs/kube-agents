@@ -130,6 +130,41 @@ INPUT_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+# The audit rule for a call the broker relayed to the gateway (cron epic #4685,
+# piece 4), whose answer the gateway gave.
+RULE_RELAYED = "schedule.relayed"
+# The audit rule for a call the broker sent to the relay that came back with
+# no answer (none running, a timeout, no responders): answered
+# SCHEDULE_NOT_AVAILABLE, failing closed, and logged apart from the gateway's.
+RULE_UNANSWERED = "schedule.unanswered"
+# The answer code the gateway gives for success (lib.ScheduleCodeOK).
+ANSWER_OK = "ok"
+# The most of the gateway's code, text and result carried into the tool result.
+MAX_ANSWER_CODE_CHARS = 64
+MAX_ANSWER_TEXT_CHARS = 2000
+MAX_ANSWER_RESULT_CHARS = 60000
+
+# A person's turn that names a cluster carries a targeted credential, not a
+# claims-only one; the schedule tool serves only the latter, so the broker
+# refuses such a call itself rather than relay it to be refused.
+SCHEDULE_REFUSED = "SCHEDULE_REFUSED"
+SCHEDULE_TARGETED_TEXT = (
+    "The schedule tool works from a turn that names no cluster. Ask again without naming one; "
+    "nothing was changed."
+)
+RULE_TARGETED = "schedule.targeted-credential"
+
+# A call the relay refused as malformed (its 400: arguments the bus ask can't
+# carry, too large, or not plain JSON, such as NaN), and one the broker can't
+# encode as plain JSON in the first place. It is the caller's input, not the
+# tool being unavailable, so it gets its own code and audit rule.
+SCHEDULE_INVALID = "SCHEDULE_INVALID"
+SCHEDULE_INVALID_TEXT = (
+    "The call's arguments couldn't be sent on: they are too large or aren't plain JSON "
+    "(no NaN or Infinity). Send the call again with plain values; nothing was changed."
+)
+RULE_MALFORMED = "schedule.malformed-call"
+
 
 def enabled(environ: Any) -> bool:
     """Whether the broker offers the tool: SCHEDULE_TOOL_ENV is exactly "true"."""
@@ -215,21 +250,6 @@ def reply(message: dict[str, Any] | None) -> tuple[str, dict[str, Any] | None]:
     return decision.rule_id, mcp_policy.refusal(message, decision)
 
 
-# The audit rule for a call the broker relayed to the gateway (cron epic #4685,
-# piece 4), whose answer the gateway gave.
-RULE_RELAYED = "schedule.relayed"
-# The audit rule for a call the broker sent to the relay that came back with
-# no answer (none running, a timeout, no responders): answered
-# SCHEDULE_NOT_AVAILABLE, failing closed, and logged apart from the gateway's.
-RULE_UNANSWERED = "schedule.unanswered"
-# The answer code the gateway gives for success (lib.ScheduleCodeOK).
-ANSWER_OK = "ok"
-# The most of the gateway's code, text and result carried into the tool result.
-MAX_ANSWER_CODE_CHARS = 64
-MAX_ANSWER_TEXT_CHARS = 2000
-MAX_ANSWER_RESULT_CHARS = 60000
-
-
 def call_arguments(message: dict[str, Any] | None) -> tuple[str, dict[str, Any]] | None:
     """The action and arguments of a `tools/call` of the tool or its alias, or None.
 
@@ -251,29 +271,6 @@ def call_arguments(message: dict[str, Any] | None) -> tuple[str, dict[str, Any]]
     if not isinstance(action, str) or action not in VERBS:
         return None
     return action, arguments
-
-
-# A person's turn that names a cluster carries a targeted credential, not a
-# claims-only one; the schedule tool serves only the latter, so the broker
-# refuses such a call itself rather than relay it to be refused.
-SCHEDULE_REFUSED = "SCHEDULE_REFUSED"
-SCHEDULE_TARGETED_TEXT = (
-    "The schedule tool works from a turn that names no cluster. Ask again without naming one; "
-    "nothing was changed."
-)
-RULE_TARGETED = "schedule.targeted-credential"
-
-
-# A call the relay refused as malformed (its 400: arguments the bus ask can't
-# carry, too large, or not plain JSON, such as NaN), and one the broker can't
-# encode as plain JSON in the first place. It is the caller's input, not the
-# tool being unavailable, so it gets its own code and audit rule.
-SCHEDULE_INVALID = "SCHEDULE_INVALID"
-SCHEDULE_INVALID_TEXT = (
-    "The call's arguments couldn't be sent on: they are too large or aren't plain JSON "
-    "(no NaN or Infinity). Send the call again with plain values; nothing was changed."
-)
-RULE_MALFORMED = "schedule.malformed-call"
 
 
 def malformed(request_id: Any) -> dict[str, Any]:

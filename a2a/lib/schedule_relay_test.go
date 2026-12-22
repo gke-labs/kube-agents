@@ -57,6 +57,7 @@ func TestTheGatewayAnswersAScheduleAskOnlyInItsReplyNamespace(t *testing.T) {
 // An ask is one JSON value: anything after it, a second value or a stray
 // byte, is refused rather than ignored, as unknown fields are.
 func TestAScheduleAskIsOneJSONValue(t *testing.T) {
+	t.Parallel()
 	ok := `{"credential":"c","action":"list"}`
 	if ask, err := ParseScheduleAsk([]byte(ok)); err != nil || ask.Action != "list" {
 		t.Fatalf("ParseScheduleAsk(%s) = %+v, %v", ok, ask, err)

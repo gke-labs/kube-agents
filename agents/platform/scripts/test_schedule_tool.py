@@ -705,7 +705,12 @@ class _StubRelay:
         import tempfile
         from http.server import BaseHTTPRequestHandler
 
+        import shutil
+
         directory = tempfile.mkdtemp(dir=__import__("os").environ.get("TMPDIR") or None)
+        # Cleanups run last-added first, so the directory and its socket go
+        # after the server has shut down and closed.
+        test.addCleanup(shutil.rmtree, directory, True)
         self.path = directory + "/relay.sock"
         self.requests = []
         stub = self
