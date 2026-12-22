@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,16 +44,19 @@ const (
 // binding are back, the empty patch is refused, as is a patch that changes a
 // label. With the profile in its pinned shape the empty patch is admitted.
 func TestAnEmptyDryRunPatchOfAProfileIsHeldToItsPinEnvtest(t *testing.T) {
+	pinRepositories(t)
 	harness, persona := helpersPolicyRepositories(t, helpersPinPolicyFile)
 	fleetAudit := chartFleetAuditProfile(t, fleetAuditPinProfile)
 	cases := []struct {
 		name, policyFile string
+		pin              profilePin
 		pinned           *agentv1alpha1.AgentProfile
 		loosen           func(*agentv1alpha1.AgentProfile)
 	}{
 		{
 			name:       "helpers, sa-role-watch repointed",
 			policyFile: helpersPinPolicyFile,
+			pin:        helpersProfilePin,
 			pinned:     pinnedHelpersProfile(helpersProfileName, harness+":1.2.3", persona+":1.2.3", saRoleWatchAt(helpersSaRoleWatchPath)),
 			loosen: func(p *agentv1alpha1.AgentProfile) {
 				p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{saRoleWatchAt("/opt/kube-agents/scripts/fleet-audit/collect.py")}
@@ -61,6 +65,7 @@ func TestAnEmptyDryRunPatchOfAProfileIsHeldToItsPinEnvtest(t *testing.T) {
 		{
 			name:       "fleet-audit, a tool added",
 			policyFile: fleetAuditPinPolicyFile,
+			pin:        fleetAuditProfilePin,
 			pinned:     fleetAudit,
 			loosen: func(p *agentv1alpha1.AgentProfile) {
 				p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "py", Image: "registry.example/tools:1"}}
@@ -109,6 +114,12 @@ func TestAnEmptyDryRunPatchOfAProfileIsHeldToItsPinEnvtest(t *testing.T) {
 				t.Fatalf("the empty dry-run patch of the loosened profile: %v, want a refusal from the policy", err)
 			}
 			t.Logf("the empty dry-run patch of the loosened profile: %v", err)
+			// The pin check reads it so; for fleet-audit the dry-run is the
+			// only check that sees the added tool.
+			checker := profilePinChecker{policies: admin, profiles: admin}
+			if read := checker.read(ctx, pinTestNS, c.pin); read.inForce() || (c.pin.profile == fleetAuditProfileName && !strings.Contains(read.notInForce, "is refused")) {
+				t.Errorf("the pin check of the loosened profile: %+v, want not in force (for fleet-audit, the dry-run refused)", read)
+			}
 
 			// Restored to the pinned shape (the policy admits that), the empty
 			// patch is admitted.
@@ -121,6 +132,9 @@ func TestAnEmptyDryRunPatchOfAProfileIsHeldToItsPinEnvtest(t *testing.T) {
 			}
 			if err := pinDryRunPatch(ctx, admin, key, []byte(profilePinDryRunPatch)); err != nil {
 				t.Fatalf("the empty dry-run patch of the pinned profile: %v", err)
+			}
+			if read := checker.read(ctx, pinTestNS, c.pin); !read.inForce() {
+				t.Errorf("the pin check of the pinned profile: %+v, want in force", read)
 			}
 		})
 	}

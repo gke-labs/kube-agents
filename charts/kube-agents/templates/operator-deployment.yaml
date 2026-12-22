@@ -259,6 +259,23 @@ spec:
             - name: HELPERS_PROFILE_IMAGE_REPOSITORIES
               value: {{ include "kube-agents.helpersProfileImageRepositories" . | quote }}
             {{- end }}
+            {{- /* The fleet-audit profile's harness and persona image repositories,
+                   from kube-agents.fleetAuditProfileImageRepositories, the helper
+                   the kube-agents-fleet-audit-shape admission policy renders its
+                   repositories from, under the same guard: the operator holds the
+                   policy's repository variables and the live profile to them
+                   before it runs any AgentSchedule on the profile. Unset, none
+                   runs where the chart says the policy ships. operator.extraEnv
+                   may not name it, for the reason above. */}}
+            {{- range $e := (.Values.operator.extraEnv | default list) }}
+            {{- if eq (toString (index ($e | default dict) "name")) "FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES" }}
+            {{- fail "operator.extraEnv sets FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES. The chart sets it itself, from the fleet-audit profile's image values, where the kube-agents-fleet-audit-shape admission policy ships. Remove the entry." }}
+            {{- end }}
+            {{- end }}
+            {{- if include "kube-agents.fleetAuditPinShips" . }}
+            - name: FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES
+              value: {{ include "kube-agents.fleetAuditProfileImageRepositories" . | quote }}
+            {{- end }}
             {{- /* Operator flags set by first-class values (operator.mcpServer.enabled,
                    operator.profileDispatcher.enabled, operator.agentSchedules.enabled,
                    operator.slackTestUsers). */}}

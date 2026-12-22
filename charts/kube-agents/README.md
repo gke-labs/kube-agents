@@ -215,8 +215,9 @@ Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream diges
 carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
-therefore wins, except `HELPERS_PROFILE_IMAGE_REPOSITORIES`: an entry of that
-name fails the render.
+therefore wins, except `HELPERS_PROFILE_IMAGE_REPOSITORIES` and
+`FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES`: an entry of either name fails the
+render.
 
 `global.imagePullSecrets` is the pull identity for a mirror the nodes' own
 credentials cannot read — Harbor or Artifactory with token auth, rather than an
@@ -1811,7 +1812,10 @@ being deleted passes. Where the chart renders the policy it also tells the
 operator so, and the operator then runs AgentSchedules on the `fleet-audit`
 profile only while the policy is in force (the policy and its binding as the
 chart renders them, and a server-side dry-run of an unchanged update of the
-live profile admitted): otherwise the built-ins are suspended, not removed,
+live profile admitted; and its repository variables, and the live profile's
+images, are those in the operator's `FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES`,
+which the chart sets from the same values where it renders the policy):
+otherwise the built-ins are suspended, not removed,
 every AgentSchedule on the profile reads `Accepted=False`
 (`ProfilePinNotInForce`) and runs nothing, run-now included, and the
 `BuiltinSchedules` condition reads `ProfilePinNotInForce`. The operator looks

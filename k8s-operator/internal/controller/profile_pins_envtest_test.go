@@ -62,8 +62,9 @@ type pinEnvtestStep struct {
 // exists: no policy; the policy with no binding; a binding that warns only; a
 // binding that denies, with the live image outside the repository (imageWhy
 // names why that is not in force); the image moved into it; the policy's
-// image rule edited; the rule restored; the policy deleted while in force.
-func pinEnvtestSteps(ctx context.Context, admin client.Client, policyFile string, profile *agentv1alpha1.AgentProfile, inRepository, imageWhy string) []pinEnvtestStep {
+// image rule edited; the rule restored; the operator's repositoriesEnv unset;
+// it set again; the policy deleted while in force.
+func pinEnvtestSteps(ctx context.Context, admin client.Client, policyFile string, profile *agentv1alpha1.AgentProfile, inRepository, imageWhy, repositoriesEnv string) []pinEnvtestStep {
 	policy, binding := (*admissionregistrationv1.ValidatingAdmissionPolicy)(nil), (*admissionregistrationv1.ValidatingAdmissionPolicyBinding)(nil)
 	must := func(t *testing.T, err error) {
 		t.Helper()
@@ -114,6 +115,12 @@ func pinEnvtestSteps(ctx context.Context, admin client.Client, policyFile string
 		}, why: "it lacks an image rule"},
 		{name: "the image rule restored", change: func(t *testing.T) {
 			setRule(t, "true", profilePinHarnessImageRule)
+		}},
+		{name: "the operator's repositories env unset", change: func(t *testing.T) {
+			t.Setenv(repositoriesEnv, "")
+		}, why: repositoriesEnv + " is unset"},
+		{name: "the operator's repositories env set again", change: func(t *testing.T) {
+			pinRepositories(t)
 		}},
 		{name: "the policy deleted", change: func(t *testing.T) {
 			must(t, admin.Delete(ctx, &admissionregistrationv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: policy.Name}}))
@@ -184,7 +191,7 @@ func TestTheHelperRoutesFollowTheHelpersPinEnvtest(t *testing.T) {
 	agent := pinTestAgent(pinRoutes()...)
 	r := &PlatformAgentReconciler{Client: admin, APIReader: admin, Scheme: scheme, Recorder: record.NewFakeRecorder(pinTestEventBuffer)}
 
-	for _, step := range pinEnvtestSteps(ctx, admin, helpersPinPolicyFile, profile, harness+":1.2.3", "harness image") {
+	for _, step := range pinEnvtestSteps(ctx, admin, helpersPinPolicyFile, profile, harness+":1.2.3", "harness image", helpersImageRepositoriesEnv) {
 		step.change(t)
 		want := 0
 		if step.why == "" {
@@ -208,6 +215,7 @@ func TestTheHelperRoutesFollowTheHelpersPinEnvtest(t *testing.T) {
 // refuses them, at each step where its pin is expected and not in force; they
 // run where it is in force.
 func TestTheFleetAuditBuiltinsFollowTheirPinEnvtest(t *testing.T) {
+	pinRepositories(t)
 	cfg, scheme := startEnvtestConfig(t)
 	admin, err := client.New(cfg, client.Options{Scheme: scheme})
 	if err != nil {
@@ -234,7 +242,7 @@ func TestTheFleetAuditBuiltinsFollowTheirPinEnvtest(t *testing.T) {
 	clock := time.Now()
 	scheds, _ := pinScheduleReconciler(admin, &clock, pinRowFirst)
 
-	for _, step := range pinEnvtestSteps(ctx, admin, fleetAuditPinPolicyFile, profile, inRepository, "is refused") {
+	for _, step := range pinEnvtestSteps(ctx, admin, fleetAuditPinPolicyFile, profile, inRepository, "harness image", fleetAuditImageRepositoriesEnv) {
 		step.change(t)
 		withheld := step.why != ""
 		pinEventually(t, step.name, func() (bool, string) {

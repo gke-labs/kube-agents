@@ -27,6 +27,7 @@ Run:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -65,8 +66,34 @@ PINS = {
 # PlatformAgent, and for helpers the operator's image repositories.
 GUARD_CALLERS = {
     "helpers": ["helpers-script-paths-admission-policy.yaml", "operator-deployment.yaml", "platform-agent-cr.yaml"],
-    "fleet-audit": ["fleet-audit-admission-policy.yaml", "platform-agent-cr.yaml"],
+    "fleet-audit": ["fleet-audit-admission-policy.yaml", "operator-deployment.yaml", "platform-agent-cr.yaml"],
 }
+# The operator env each pin's repositories reach the operator in, and the
+# operator's constant name for it.
+REPOS_ENV = {
+    "helpers": ("HELPERS_PROFILE_IMAGE_REPOSITORIES", "helpersImageRepositoriesEnv"),
+    "fleet-audit": ("FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES", "fleetAuditImageRepositoriesEnv"),
+}
+FLEET_AUDIT_REPOS_CASES = {
+    "default": ((), "ghcr.io/gke-labs/kube-agents/a2a-worker", "ghcr.io/gke-labs/kube-agents/persona-fleet-audit"),
+    "registry": (
+        ("global.imageRegistry=registry.example.com:5000/mirror/",),
+        "registry.example.com:5000/mirror/a2a-worker",
+        "registry.example.com:5000/mirror/persona-fleet-audit",
+    ),
+    "custom": (
+        (
+            "profiles.fleetAudit.harness.image.repository=example.com/team/worker",
+            "profiles.fleetAudit.persona.image.repository=example.com/team/audit-persona",
+        ),
+        "example.com/team/worker",
+        "example.com/team/audit-persona",
+    ),
+}
+SOURCE_FILES = (
+    OPERATOR_SOURCE,
+    REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_sa_role_watch.go",
+)
 # (sets, kube version, whether the pins ship).
 GUARD_CASES = (
     ((), None, True),
@@ -81,13 +108,14 @@ VALUE_CASES = {
     "default": (),
     "registry": ("global.imageRegistry=registry.example.com:5000/mirror/",),
 }
-CONST_RE = re.compile(r'^\s*(\w+)\s*=\s*"([^"]*)"\s*$', re.MULTILINE)
+CONST_RE = re.compile(r'^\s*(?:const\s+)?(\w+)\s*=\s*"([^"]*)"\s*$', re.MULTILINE)
 RAW_CONST_RE = re.compile(r"^\s*(profilePin\w+)\s*=\s*`([^`]*)`\s*$", re.MULTILINE)
 
 
 def go_constants() -> dict[str, str]:
-    """The string constants of the operator's pins file, raw and interpreted."""
-    text = OPERATOR_SOURCE.read_text(encoding="utf-8")
+    """The string constants of the operator's pins file and the sa-role-watch
+    file it shares the helpers repositories with, raw and interpreted."""
+    text = "\n".join(f.read_text(encoding="utf-8") for f in SOURCE_FILES)
     found = dict(CONST_RE.findall(text))
     found.update(RAW_CONST_RE.findall(text))
     return found
@@ -244,6 +272,59 @@ class TheProfilePinsAreTheChartsAndTheOperatorsAlike(unittest.TestCase):
                     self.assertIn("Deny", binding["validationActions"])
                     self.assertNotIn("matchResources", binding)
                     self.assertNotIn("paramRef", binding)
+
+
+    def operator_env(self, docs: list, name: str) -> list:
+        deployments = [d for d in docs if d.get("kind") == "Deployment" and d["metadata"]["name"].endswith("controller-manager")]
+        self.assertEqual(1, len(deployments))
+        return [e for c in deployments[0]["spec"]["template"]["spec"]["containers"] for e in c.get("env") or [] if e["name"] == name]
+
+    def test_the_operators_repositories_env_names_are_the_charts(self) -> None:
+        for pin, (env, const) in REPOS_ENV.items():
+            with self.subTest(pin=pin):
+                self.assertEqual(env, self.constants[const])
+
+    def test_the_operator_gets_the_fleet_audit_policys_repositories(self) -> None:
+        """The operator holds the fleet-audit policy's repository variables and
+        the live profile to the repositories in its env, rendered from the same
+        helper as the policy, under each set of values."""
+        env_name = REPOS_ENV["fleet-audit"][0]
+        for case, (sets, worker, persona) in FLEET_AUDIT_REPOS_CASES.items():
+            with self.subTest(case=case):
+                out = render(*sets)
+                self.assertEqual(0, out.returncode, out.stderr)
+                docs = docs_of(out)
+                policy = named(docs, "ValidatingAdmissionPolicy", self.policy("fleet-audit"))[0]
+                found = {v["name"]: v["expression"] for v in policy["spec"]["variables"]}
+                env = self.operator_env(docs, env_name)
+                self.assertEqual(1, len(env), env)
+                self.assertEqual({"harness": worker, "persona": persona}, json.loads(env[0]["value"]))
+                self.assertEqual((worker, persona), (json.loads(found["harnessRepository"]), json.loads(found["personaRepository"])))
+
+    def test_the_operator_gets_the_fleet_audit_repositories_exactly_where_the_policy_ships(self) -> None:
+        env_name = REPOS_ENV["fleet-audit"][0]
+        for sets, kube, ships in GUARD_CASES:
+            with self.subTest(sets=sets, kube=kube):
+                out = render(*sets, kube=kube)
+                self.assertEqual(0, out.returncode, out.stderr)
+                self.assertEqual(1 if ships else 0, len(self.operator_env(docs_of(out), env_name)))
+
+    def test_operator_extra_env_cannot_set_the_fleet_audit_repositories(self) -> None:
+        """operator.extraEnv comes last in the operator's env, so an entry
+        there would shadow the chart's repositories: the render fails instead,
+        whether or not the policy ships."""
+        env_name = REPOS_ENV["fleet-audit"][0]
+        for policy_on in ("true", "false"):
+            for value in ('{"harness":"x"\\,"persona":"y"}', ""):
+                with self.subTest(policy_on=policy_on, value=value):
+                    out = render(f"operator.extraEnv[0].name={env_name}", f"operator.extraEnv[0].value={value}", f"admissionPolicy.enabled={policy_on}")
+                    self.assertNotEqual(0, out.returncode)
+                    self.assertIn(f"operator.extraEnv sets {env_name}", out.stderr)
+        out = render("operator.extraEnv[0].name=SOMETHING_ELSE", "operator.extraEnv[0].value=1")
+        self.assertEqual(0, out.returncode, out.stderr)
+        env = self.operator_env(docs_of(out), env_name)
+        self.assertEqual(1, len(env))
+        self.assertEqual(FLEET_AUDIT_REPOS_CASES["default"][1:], tuple(json.loads(env[0]["value"])[k] for k in ("harness", "persona")))
 
 
 if __name__ == "__main__":
