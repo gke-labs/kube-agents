@@ -633,7 +633,7 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	if agent == nil {
 		r.forgetNamespace(sched.Namespace)
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonNoPlatformAgent
-		cond.Message = "no PlatformAgent in this namespace: schedules run only in an install's namespace"
+		cond.Message = "no active PlatformAgent in this namespace: there is none, or the one there is parked behind the cluster's active agent; schedules run only in the active install's namespace"
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
 		return nil, nil, false, nil
 	}
@@ -1434,15 +1434,25 @@ func (r *AgentScheduleReconciler) schedulesForProfile(ctx context.Context, obj c
 
 // schedulesInNamespace maps a PlatformAgent or Tier event to every schedule
 // beside it: a schedule created before its install is accepted once it
-// exists, and a built-in schedule follows a change to its profile's Tier.
+// exists, and a built-in schedule follows a change to its profile's Tier. A
+// PlatformAgent event also maps to every schedule in each other namespace
+// holding a PlatformAgent: any agent's create or delete can move the
+// cluster's active agent (activeAgent), so a promoted agent's schedules fire
+// without waiting for a resync. A Tier event stays in its own namespace.
 func (r *AgentScheduleReconciler) schedulesInNamespace(ctx context.Context, obj client.Object) []reconcile.Request {
-	var list agentv1alpha1.AgentScheduleList
-	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
-		return nil
+	namespaces := []string{obj.GetNamespace()}
+	if _, ok := obj.(*agentv1alpha1.PlatformAgent); ok {
+		namespaces = platformAgentNamespaces(ctx, r, obj.GetNamespace())
 	}
-	reqs := make([]reconcile.Request, 0, len(list.Items))
-	for _, s := range list.Items {
-		reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: s.Namespace, Name: s.Name}})
+	var reqs []reconcile.Request
+	for _, ns := range namespaces {
+		var list agentv1alpha1.AgentScheduleList
+		if err := r.List(ctx, &list, client.InNamespace(ns)); err != nil {
+			continue
+		}
+		for _, s := range list.Items {
+			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: s.Namespace, Name: s.Name}})
+		}
 	}
 	return reqs
 }
