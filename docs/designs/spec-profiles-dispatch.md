@@ -529,7 +529,12 @@ leave open:
 
   The script runs with no shell and a cleared environment. It gets the worker's `PATH`, `HOME` and three
   broker hand-off variables (`CREDENTIAL_PROXY_URL`, `CREDENTIAL_PROXY_TOKEN_FILE`,
-  `CREDENTIAL_PROXY_TASK_TOKEN_FILE`), plus the task's parameters as `KA_PARAM_<NAME>`. On the
+  `CREDENTIAL_PROXY_TASK_TOKEN_FILE`), plus the task's parameters as `KA_PARAM_<NAME>`, and the
+  path of each declared-part file whose scope takes in scripts and whose entry allows the profile,
+  such as `KA_SCOPE_CLUSTER_SET_FILE` when the submission carries a valid `scopeClusterSet` and the
+  profile is the shipped fleet-audit profile (spec-a2a-payloads.md, "Declared-part files"): written
+  from the submission alone before the script starts, in a directory of the run's own, removed when
+  the run ends. On the
   helpers profile's unattended tier only, a script whose entry sets `bus: true` (#9951) also gets the worker's own
   `NATS_URL`, `NATS_CA_FILE` and bus token path (`A2A_BUS_TOKEN_FILE`), and the pod name as
   `A2A_BUS_USER`, so the curator client the worker image ships connects as the pod. The script runs as
