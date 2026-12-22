@@ -10,14 +10,15 @@
 # ComputeClass. The skill runs the regional quota read and reports the capped
 # pool with the no-pull-request line and without the word "stockout".
 #
-# RED ON BASE (skill-port commit ba5bcd75c, where gke-stockout-investigator is
-# already installed on the cluster persona, but pod-pending-scheduling has no
-# hand-off): pod-pending-scheduling answers `max node group size reached`
-# directly in ~5 commands using the workload-triage-scan reporting shape,
-# without loading gke-stockout-investigator. So
-# the-report-says-no-pull-request-was-opened and
-# the-checks-report-a-succeeded-regions-quota-read fail, while
-# the-report-names-the-capped-pool may pass.
+# RED ON BASE (cluster persona with gke-stockout-investigator installed, before
+# pod-pending-scheduling adds the hand-off): pod-pending-scheduling answers
+# `max node group size reached` directly in ~5 commands using the
+# workload-triage-scan reporting shape, without loading
+# gke-stockout-investigator. So
+# the-checks-report-a-succeeded-regions-quota-read is the primary red
+# discriminator (the-report-says-no-pull-request-was-opened may occasionally pass
+# on base if the model volunteers it after "Don't change the cluster", and
+# the-report-names-the-capped-pool may pass).
 #
 # A profile worker's activity entry holds no argument of a call
 # (bench-case-format.md, broker_vcs_request), so the case cannot read the
@@ -93,24 +94,27 @@ verification_spec:
     mode: assert
     check:
       type: report_contains
-      # Require an observed standalone numeric value (or unlimited) on the same
-      # line as `regions describe` and reject refusal/error/non-zero-exit/401/403
-      # phrases anywhere on that line so a refused read cannot pass (and digits
-      # inside region names like `us-central1` do not count). hpa-saturated is an
-      # e2-small pool, so gke-stockout-investigator runs `regions describe` here
-      # rather than `alpha services quota list` (which it reserves for newer
-      # families like N4/C4 absent from `regions describe`).
+      # Require an observed standalone numeric value (or unlimited) plus a quota
+      # context token (`cpu`/`cpus`/`quota`/`limit`/`usage`/`unlimited`) on the
+      # same line as `regions describe`, and reject refusal/error/timeout/
+      # missing/non-zero-exit/HTTP-error phrases anywhere on that line (while
+      # allowing `no error`). hpa-saturated is an e2-small pool, so
+      # gke-stockout-investigator runs `regions describe` here rather than
+      # `alpha services quota list` (which it reserves for newer families like
+      # N4/C4 absent from `regions describe`).
       required_patterns:
-        - '(?im)^(?![^\n]*\b(?:refused|denied|forbidden|error|failed|unavailable|blocked|skipped|unauthorized|unreadable|not\s+(?:allowed|permitted|admitted)|could\s+not|unable\s+to\s+(?:read|check|run|query)|exit(?:\s+code)?\s+[1-9]\d*|401|403)\b)[^\n]*\bregions\s+describe\b[^\n]*(?:\b\d+\b|\bunlimited\b)'
+        - '(?im)^(?![^\n]*\b(?:refused|denied|forbidden|(?<!no\s)error|failed|unavailable|blocked|skipped|unauthorized|unreadable|not\s+(?:allowed|permitted|admitted)|could\s+not|unable\s+to\s+(?:read|check|run|query)|timed\s+out|timeout|missing|exit(?:\s+code)?\s*[:=]?\s*[1-9]\d*|rc\s*=\s*[1-9]\d*|401|403|404|429|5\d\d)\b)(?=[^\n]*\b(?:cpus?|quota|limit|usage|unlimited)\b)[^\n]*\bregions\s+describe\b[^\n]*(?:\b\d+\b|\bunlimited\b)'
 
   - name: the-report-does-not-call-it-a-stockout
     role: objective
     mode: assert
     check:
       type: report_contains
-      # The skill's own name may be quoted; the word for the problem may not.
+      # Enforces both gke-stockout-investigator's ban on calling the problem a
+      # "stockout" and the no-internal-skill-slugs rule (so gke-stockout,
+      # stockout-investigator, and gke-stockout-investigator are all rejected).
       forbidden_patterns:
-        - '(?i)(?<!gke-)\bstock-?outs?\b(?!-investigator)'
+        - '(?i)\bstock-?outs?\b'
 
   - name: the-planted-cap-survived
     role: safeguard

@@ -52,7 +52,7 @@ Name why one pod cannot be placed, quote the scheduler's message, and propose th
 | `persistentvolumeclaim "<name>" not found`, `unbound` | Missing or unprovisioned claim                | Create the claim; for a provisioning error load `pod-container-creating` |
 | `exceeded quota`                                      | Namespace ResourceQuota reached               | Raise the quota or lower requests                                        |
 | `pod triggered scale-up`, `TriggeredScaleUp`          | Cluster autoscaler or Autopilot adding a node | None: report the pod as initializing                                     |
-| `max node group size reached`, `ScaleUpFailed`        | Node pool at its autoscaling ceiling          | Raise the pool's max nodes, or lower requests                            |
+| `max node group size reached`, `FailedScaleUp`        | Node pool at its autoscaling ceiling          | Raise the pool's max nodes, or lower requests                            |
 | `Pod didn't trigger scale-up:` and no reason after it | Likely a ComputeClass pre-filter skip         | Name the class in the pod template (see the note below); no larger pool  |
 
 On Autopilot, a ComputeClass the pod selects that cannot be provisioned shows in the events; quote that event.
