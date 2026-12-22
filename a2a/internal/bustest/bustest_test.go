@@ -3,6 +3,7 @@ package bustest
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -421,8 +422,14 @@ func TestParseFreePortRange(t *testing.T) {
 
 func TestFreePortsLeaseExclusion(t *testing.T) {
 	origLow, origHigh := freePortRange()
+	span := origHigh - origLow - 1
+	if span <= 0 {
+		t.Fatalf("free port range [%d, %d) too small for a contiguous pair", origLow, origHigh)
+	}
+	start := rand.IntN(span) // #nosec G404 -- a test port scan offset, not a secret
 	base := 0
-	for p := origLow; p+1 < origHigh; p++ {
+	for i := range span {
+		p := origLow + (start+i)%span
 		l1, err := net.Listen(tcpNetwork, net.JoinHostPort(loopbackHost, strconv.Itoa(p)))
 		if err != nil {
 			continue
