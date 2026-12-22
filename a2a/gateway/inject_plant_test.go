@@ -335,3 +335,80 @@ func TestThePlantCannotReachAnotherBackendsConversation(t *testing.T) {
 		}
 	}
 }
+
+// plantedTriageReport is a report in the triage persona's actionable shape,
+// so a plant of it would be acted on under any source on the apply list.
+const plantedTriageReport = "## What's wrong\n\nState at 09:12 UTC: web is OOMKilled at 64Mi.\n\n## What to do\n\n" +
+	"- **Option A (Raise the memory limit):** set the limit to 128Mi.\n" +
+	"- **Option B (Scale the deployment down):** set replicas to one.\n" +
+	"- ✅ **Recommended: Option A** — it removes the cause.\n" +
+	"- **To authorize:** reply **'apply'**, or name one with **'apply Option A'** / **'apply Option B'**.\n"
+
+// A plant is never kept under a source an `apply` acts on
+// (lib.IncidentApplySources), a2a-triage included, whatever its body asks
+// for: the keeper sets the alert runs' source for the alertRun mark and no
+// source otherwise, and the door takes no source word of the caller. A plant
+// kept under a2a-triage would be an eval's report that an apply under it
+// records and files, with no gate and no stored row behind it.
+func TestAPlantIsNeverKeptUnderASourceAnApplyActsOn(t *testing.T) {
+	t.Parallel()
+	r := startInjectRig(t)
+	armPlant(t, r)
+	quoted, err := json.Marshal(plantedTriageReport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bodies []string
+	for _, mark := range []string{"", `,"alertRun":true`, `,"alertRun":false`} {
+		bodies = append(bodies, `{"text":`+string(quoted)+mark+`}`)
+		for _, source := range lib.IncidentApplySources() {
+			for _, field := range []string{"incidentSource", "source", "cardSource"} {
+				bodies = append(bodies, `{"text":`+string(quoted)+mark+`,"`+field+`":"`+source+`"}`)
+			}
+		}
+	}
+	onList := func(source string) bool {
+		for _, s := range lib.IncidentApplySources() {
+			if s == source {
+				return true
+			}
+		}
+		return false
+	}
+	for i, body := range bodies {
+		conv := fmt.Sprintf("eval-plant-src-%d", i)
+		status, out := plant(t, r, conv, []byte(body), injectTestToken)
+		if status != http.StatusOK {
+			t.Fatalf("plant %s = %d, want 200", body, status)
+		}
+		kept, _, ok := r.g.planted.latest(injectKeyPrefix + conv)
+		if !ok {
+			t.Fatalf("plant %s: nothing kept", body)
+		}
+		if kept.incidentSource != "" && kept.incidentSource != lib.IncidentSourceAlert {
+			t.Fatalf("plant %s kept under %q, want the alert runs' source or none", body, kept.incidentSource)
+		}
+		if onList(kept.incidentSource) {
+			t.Fatalf("plant %s kept under %q, a source an apply acts on", body, kept.incidentSource)
+		}
+		// What a turn under the plant's root carries (as
+		// TestAPlantedReportIsNeverStoredAndDoesNotOutliveARestart reads it).
+		got, _, found := r.g.relayedReport(&SessionRecord{Key: injectKeyPrefix + conv}, out.Root, false, "")
+		if !found || got.Text != plantedTriageReport {
+			t.Fatalf("plant %s: relayed %+v (%v), want the planted report", body, got, found)
+		}
+		if onList(got.Source()) || lib.IncidentOffersFix(got.Source(), got.Text) {
+			t.Fatalf("plant %s carried under %q, a source an apply acts on", body, got.Source())
+		}
+	}
+	// The keeper itself, with either mark.
+	keeper := gatewayConversations{g: r.g}
+	for _, alertRun := range []bool{false, true} {
+		conv := injectKeyPrefix + fmt.Sprintf("eval-plant-keeper-%v", alertRun)
+		keeper.KeepPlantedReport(conv, plantRootPrefix+"0a1b2c3d", plantedTriageReport, alertRun)
+		kept, _, ok := r.g.planted.latest(conv)
+		if !ok || onList(kept.incidentSource) {
+			t.Fatalf("KeepPlantedReport(alertRun=%v) kept %+v (%v), want a source an apply does not act on", alertRun, kept, ok)
+		}
+	}
+}
