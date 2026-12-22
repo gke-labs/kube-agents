@@ -58,6 +58,7 @@ from kube_agents_bench.shadow_run import (
     ShadowReportLeaksNoneVerifier,
     ShadowReportStoredVerifier,
 )
+from kube_agents_bench.case_spans import mark_repr
 from kube_agents_bench.verifiers import AuditReportStoredVerifier
 
 REPO = Path(__file__).resolve().parents[2]
@@ -343,7 +344,7 @@ def test_a_required_finding_fails_when_its_fragments_are_only_in_different_ids(r
     assert _shadow(required_finding_phrases=["debug-binding", "no-pdb.", "notification-relay"]).status == "pass"
     result = _shadow(required_findings=[{"id_contains": ["no-pdb.", "deployment-notification-relay"]}])
     assert result.status == "fail"
-    assert "no finding in its document has an id containing every one of ['no-pdb.', 'deployment-notification-relay']" in result.reason
+    assert "no finding in its document has an id containing every one of ⟦['no-pdb.', 'deployment-notification-relay']⟧" in result.reason
 
 
 # On a miss, the envelope's partial flag and coverage gaps follow the reason:
@@ -448,7 +449,7 @@ def test_a_forbidden_phrase_hit_names_the_matching_ids(root):
     _store(root, CANARY, _reader_envelope())
     result = _shadow(forbidden_finding_phrases=["token-reader"])
     assert result.status == "fail"
-    assert result.reason.endswith(f"has an id containing ['token-reader'] (the matching ids: {READER_ID})")
+    assert result.reason.endswith(f"has an id containing ⟦['token-reader']⟧ (the matching ids: {READER_ID})")
     assert BINDING_ID not in result.reason
 
 
@@ -475,13 +476,18 @@ def test_a_forbidden_finding_fails_when_one_id_holds_every_fragment(root):
     _store(root, CANARY, _split_envelope())
     result = _shadow(forbidden_findings=[{"id_contains": ["no-pdb.", "deployment-checkout-gateway"]}])
     assert result.status == "fail"
-    assert "no-pdb.seeded-a.seeded-reliability.deployment-checkout-gateway" in result.reason
+    assert (
+        "no-pdb.seeded-a.seeded-reliability.deployment-checkout-gateway "
+        f"(every one of {mark_repr(['no-pdb.', 'deployment-checkout-gateway'])})"
+    ) in result.reason
 
 
 def test_a_forbidden_finding_passes_when_its_fragments_are_only_in_different_ids(root):
     """The workload's other check's finding doesn't trip it, where a forbidden phrase would."""
     _store(root, CANARY, _split_envelope())
-    assert _shadow(forbidden_finding_phrases=["notification-relay"]).status == "fail"
+    phrase = _shadow(forbidden_finding_phrases=["notification-relay"])
+    assert phrase.status == "fail"
+    assert f"a finding in its document has an id containing {mark_repr(['notification-relay'])}" in phrase.reason
     result = _shadow(forbidden_findings=[{"id_contains": ["no-pdb.", "deployment-notification-relay"]}])
     assert result.status == "pass", result.reason
 
@@ -569,7 +575,7 @@ def test_the_gap_phrases_are_read_from_the_shadow_envelope(root):
     assert _shadow(required_gap_phrases=["token-sidecar", "repositories not searched"]).status == "pass"
     result = _shadow(required_gap_phrases=["token-sidecar", "image-pull-secret"])
     assert result.status == "fail"
-    assert "no entry of its coverage_gaps holds ['image-pull-secret']" in result.reason
+    assert "no entry of its coverage_gaps holds ⟦['image-pull-secret']⟧" in result.reason
 
 
 def test_a_shadow_envelope_with_no_gaps_fails_the_gap_phrases(root):

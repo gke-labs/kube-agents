@@ -392,7 +392,7 @@ class CitationShapeTest(SiteFixture):
                 self.assertEqual(self.citations_for(body + " and (#2802)\n"), [(1, body), (1, "#2802")])
 
     def test_link_text_number_to_another_target_is_one_bare_citation(self):
-        self.assertEqual(self.citations_for("[PR #2801](/kube-agents/install/)\n"), [(1, "#2801")])
+        self.assertEqual(self.citations_for("[PR #2801](/install/)\n"), [(1, "#2801")])
 
     def test_short_link_text_is_caught_through_its_url(self):
         self.assertEqual(self.citations_for(f"([#12]({ISSUE_URL}))\n"), [(1, ISSUE_URL)])

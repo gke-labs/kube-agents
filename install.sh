@@ -75,10 +75,10 @@ readonly NP_ENFORCEMENT_ABSENT_ACCEPTED="absent-accepted"
 readonly ALERT_DAILY_LIMIT_DEFAULT_CRITICAL=10
 readonly ALERT_DAILY_LIMIT_DEFAULT_WARNING=5
 readonly ALERT_DAILY_LIMIT_DEFAULT_DRIFT=20
-readonly ALERT_DAILY_LIMIT_DOCS_URL="https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling"
+readonly ALERT_DAILY_LIMIT_DOCS_URL="https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling"
 # Where the closing summary sends an operator whose Helm values open the web
 # console to an ingress gateway. The installer does not read those values.
-readonly WEB_CONSOLE_GATEWAY_DOCS_URL="https://gke-labs.github.io/kube-agents/deploy/web-console/#open-it-to-an-ingress-gateway"
+readonly WEB_CONSOLE_GATEWAY_DOCS_URL="https://kubeagents.dev/deploy/web-console/#open-it-to-an-ingress-gateway"
 # What the closing summary reads from the first PlatformAgent of the
 # namespace, with | between the fields: its name,
 # spec.harness.eventWatcher.enabled, spec.harness.driftDetector.enabled, the
@@ -868,7 +868,7 @@ Flags for AI Agents & Automation:
                                 namespace, so changing it is for CI and second installs
   --sizing-profile=PROFILE      PlatformAgent spec.deployment.sizingProfile preset:
                                 auto | small | medium | fleet (default: auto, which
-                                promotes at 10 and 25 clusters when namespace quota
+                                promotes as the fleet grows when namespace quota
                                 allows)
   --model-provider=PROVIDER     Model provider: gemini | vertex_ai | anthropic | openai |
                                 openai_compatible (a server speaking the OpenAI chat

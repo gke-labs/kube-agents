@@ -769,7 +769,7 @@ class LinksWellFormed(Base):
     def test_a_malformed_link_refuses(self):
         original = we.ROBOT_URL
         try:
-            we.ROBOT_URL = "https://gke-labs.github.io/kube agents/agent-icon.png"
+            we.ROBOT_URL = "https://example.invalid/agent icon.png"
             _, failures = self.produce(data_of(week_runs()))
         finally:
             we.ROBOT_URL = original
@@ -1195,7 +1195,7 @@ class ChatCard(Base):
         week, card = self.card(timed_runs())
         self.assertEqual(card["cardId"], "weekly-health")
         self.assertEqual(card["card"]["header"], {"title": "kube-agents · weekly health", "subtitle": "Nightly evals · Oct 12–18",
-                                                  "imageUrl": "https://gke-labs.github.io/kube-agents/agent-icon.png", "imageType": "SQUARE"})
+                                                  "imageUrl": "https://kubeagents.dev/agent-icon.png", "imageType": "SQUARE"})
         lead, attention, areas, time, close = card["card"]["sections"]
         self.assertNotIn("header", lead)
         self.assertEqual(card_texts(lead), ["<b>63% of test runs passed</b>", "105 of 168 runs · 8 scenarios",

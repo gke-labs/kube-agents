@@ -13,11 +13,13 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// gchatMemberBackend and entraMemberBackend are the membership backends
-// whose ids are case-blind: a Google Chat email, and an Entra object id (a
-// GUID). The gateway's parseTierMembership keys them the same way.
+// gchatMemberBackend, teamsMemberBackend and entraMemberBackend are the
+// membership backends whose ids are case-blind: a Google Chat email, and an
+// Entra object id (a GUID) on Teams and on the a2a door. The gateway's
+// parseTierMembership keys them the same way.
 const (
 	gchatMemberBackend = "gchat"
+	teamsMemberBackend = "teams"
 	entraMemberBackend = "a2a-entra"
 )
 
@@ -97,7 +99,7 @@ func ValidateTierMembership(ctx context.Context, c client.Reader, old, agent *ag
 // a Google Chat email and an Entra object id without case.
 func tierMemberKey(m agentv1alpha1.TierMember) string {
 	key := m.Backend + ":" + strings.TrimSpace(m.User)
-	if m.Backend == gchatMemberBackend || m.Backend == entraMemberBackend {
+	if m.Backend == gchatMemberBackend || m.Backend == teamsMemberBackend || m.Backend == entraMemberBackend {
 		key = strings.ToLower(key)
 	}
 	return key

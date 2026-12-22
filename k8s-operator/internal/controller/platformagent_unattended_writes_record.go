@@ -59,6 +59,8 @@ import (
 //     step 2.
 //  5. Only then give the checked entries to the built-in schedules. A pass
 //     that did not store its record uses no entry.
+//  6. Resolve the repositories of the checked entries against the
+//     spec.integration of step 1 (unattendedRepositoriesWithNoRow).
 const (
 	// unattendedWritesRecordMaxEntries is the most items the record holds: the
 	// CRD's MaxItems of status.unattendedWrites.entries, and of the list.
@@ -217,14 +219,18 @@ type unattendedWriteUnused struct {
 // entry as the operator's type holds it, so each field of the type is in it.
 //
 // The rule: two entries that the admission policy takes as equal have one
-// digest. The policy takes an entry as unchanged when the name, setBy and the
-// families as a set are equal, and an absent families list is the empty set.
-// So the families are sorted, each duplicate is taken out, and a list with no
-// family is the same as no list. Otherwise a write that the policy lets each
-// account make would give an entry a new digest.
+// digest. The policy takes an entry as unchanged when the name, setBy, the
+// families as a set and the repositories as one list are equal; an absent
+// families list is the empty set, and an absent repositories list is the
+// empty list. So the families are sorted, each duplicate is taken out, and a
+// list with no family is the same as no list. Otherwise a write that the
+// policy lets each account make would give an entry a new digest. The
+// repositories stay as they are: the JSON holds them in their order, and it
+// has no key for an empty list.
 func unattendedWriteDigest(entry agentv1alpha1.AgentScheduleUnattendedWrite) string {
 	entry.Families = slices.Compact(slices.Sorted(slices.Values(entry.Families)))
-	// The JSON of a struct of strings and of lists of strings does not fail.
+	// The JSON of a struct of strings and of lists of strings and of structs
+	// of strings does not fail.
 	raw, _ := json.Marshal(entry)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
@@ -375,12 +381,13 @@ func unattendedWritesUnusedMessage(unused []unattendedWriteUnused, policy string
 
 // unattendedWritesOfThisPass is what spec.schedules.unattendedWrites gives the
 // built-in schedules at this pass, schedule name to families, and what it
-// leaves out. It keeps the operator's record (the order of one pass, above)
-// and uses only the entries that the record marks checked. shipped is
-// unattendedWrites'. requeue is how soon to look again (zero: no need).
+// leaves out, with the repositories of the used entries that do not resolve.
+// It keeps the operator's record (the order of one pass, above) and uses only
+// the entries that the record marks checked. shipped is unattendedWrites'.
+// requeue is how soon to look again (zero: no need).
 //
-// The list and the stored record are the ones of its own read of the
-// PlatformAgent, not agent's. A read of the PlatformAgent that fails is the
+// The list, the stored record and spec.integration are the ones of its own
+// read of the PlatformAgent, not agent's. A read of the PlatformAgent that fails is the
 // returned error. A status write that the API server refuses, or that fails,
 // means that no entry is used at this pass: the result names no family, so
 // each earlier copy goes, and the pass runs again soon.
@@ -415,6 +422,7 @@ func (r *PlatformAgentReconciler) unattendedWritesOfThisPass(ctx context.Context
 		agent.Status.UnattendedWrites = record.DeepCopy()
 	}
 	writes, problems = unattendedWrites(use, shipped)
+	problems.noRow = unattendedRepositoriesWithNoRow(use, fresh.Spec.Integration)
 	problems.unused, problems.policy = unused, read.why()
 	if (len(unused) > 0 || (record != nil && record.Policy != nil && !record.Settled)) && !read.inForce() {
 		// Nothing watches the admission policy: look again for it, also with

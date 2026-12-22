@@ -10,7 +10,7 @@ npm install
 npm run dev
 ```
 
-Open <http://localhost:4321/kube-agents/> in a browser. Edits to `src/content/docs/**/*.{md,mdx}` hot-reload.
+Open <http://localhost:4321/> in a browser. Edits to `src/content/docs/**/*.{md,mdx}` hot-reload.
 
 ## Build
 
@@ -94,11 +94,11 @@ The deploy workflow will happily run on your fork, once you tell GitHub to accep
 2. **Trigger the workflow.** Go to the **Actions** tab, pick **Docs Deploy**, click **Run workflow** on the `main` branch. Or just push a commit that touches `docs/site/**` — the workflow watches that path.
 3. **Visit the site** at `https://<your-github-username>.github.io/kube-agents/` after the deploy completes (usually under 2 minutes).
 
-The `astro.config.mjs` sets `base: '/kube-agents'`, matching the default Pages URL when the repo is named `kube-agents`. If you renamed the fork, edit `base` in `astro.config.mjs` to match the new URL segment.
+The `astro.config.mjs` serves from the root custom domain (`https://kubeagents.dev/`, `base: '/'`), and site pages and assets use root-absolute paths (`/...`). Publishing a fork under a GitHub Pages project subpath (`https://<your-github-username>.github.io/kube-agents/`) requires both setting `BASE` in `astro.config.mjs` and rewriting root-absolute links and asset paths in `docs/site/src/content/docs/` (or configuring a root custom domain on the fork).
 
 ## Published site
 
-The upstream site is live at **<https://gke-labs.github.io/kube-agents/>**, published by
+The upstream site is live at **<https://kubeagents.dev/>**, published by
 `docs-deploy.yml` on pushes to `main` touching `docs/site/**`, `docs/upgrade-pending/**`,
 `scripts/render_upgrade_pending.py`, `scripts/check_upgrade_table_releases.py`,
 `scripts/stage_validated_capabilities.py` or `.github/workflows/docs-deploy.yml`, and on manual or post-release `workflow_dispatch`.
