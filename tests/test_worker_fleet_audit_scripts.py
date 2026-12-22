@@ -47,6 +47,11 @@ SOURCES = (
     # session it shares with the waste collector.
     "agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py",
     "agents/platform/skills/fleet-audit/scripts/fleet_waste.py",
+    # The GCE compute and networking fabric audits' collectors (#10241,
+    # #10242), and the Logging reader the compute one adds.
+    "agents/platform/skills/gce-compute-fleet-audit/scripts/compute_fleet_audit.py",
+    "agents/platform/scripts/logging_reads.py",
+    "agents/platform/skills/gcp-networking-fabric-audit/scripts/networking_audit.py",
 )
 
 # The readiness modules collect.py's webhook check imports, copied to the path
