@@ -21,9 +21,10 @@ import (
 // The project memory query (slice 2 of the project planner). The gateway asks
 // it on behalf of the named planner profile; the curator answers from
 // ProjectBankID, or, for a request whose records field says decisions, with
-// the shared bank's decision records (answerDecisionRecords). Its subject,
-// request and reply are separate from a2a.memory.query's, and a request names
-// no bank and no tag: the curator fixes both for each kind of record.
+// the shared bank's decision records (answerDecisionRecords), which is off
+// unless ProjectQueryDecisionsEnvVar turns it on. Its subject, request and
+// reply are separate from a2a.memory.query's, and a request names no bank and
+// no tag: the curator fixes both for each kind of record.
 const (
 	// SubjectProjectQuery is the project memory query's request/reply subject.
 	SubjectProjectQuery = "a2a.memory.project"
@@ -50,6 +51,9 @@ const (
 	// ProjectQueryEnvVar, "true", is the operator's switch for the curator to
 	// answer SubjectProjectQuery (projectQueryEnabled).
 	ProjectQueryEnvVar = "CURATOR_PROJECT_QUERY"
+	// ProjectQueryDecisionsEnvVar, "true", lets the project query answer
+	// decision records (projectQueryDecisionsEnabled). No operator renders it.
+	ProjectQueryDecisionsEnvVar = "CURATOR_PROJECT_QUERY_DECISIONS"
 
 	projectQueryTimeout = 10 * time.Second
 
@@ -258,11 +262,12 @@ func (c *Curator) HandleProjectQuery(ctx context.Context, raw []byte) MemoryQuer
 // get in. The hits take the passes the shared query's Hindsight recall takes
 // (HandleQuery): a project record is never answered, and a record from an
 // untrusted source is framed as data. A hit carries no repository and no
-// sources, which are a project record's fields. With no Hindsight the answer
-// is backend "off".
+// sources, which are a project record's fields. With the branch switched off
+// (projectQueryDecisionsEnabled), or with no Hindsight, the answer is backend
+// "off" and says no more.
 func (c *Curator) answerDecisionRecords(ctx context.Context, resp MemoryQueryResponse, query string, maxRecords int, task string) MemoryQueryResponse {
 	resp.Bank = DefaultBankID
-	if c.cfg.Hindsight == nil {
+	if !projectQueryDecisionsEnabled() || c.cfg.Hindsight == nil {
 		resp.Backend = "off"
 		return resp
 	}
@@ -387,6 +392,18 @@ func capUTF8(s string, n int) string {
 // takes requests it has no grant to answer.
 func projectQueryEnabled() bool {
 	return os.Getenv(ProjectQueryEnvVar) == "true"
+}
+
+// projectQueryDecisionsEnabled reports whether the project query answers
+// decision records (answerDecisionRecords). It is off unless the curator's
+// environment sets ProjectQueryDecisionsEnvVar to exactly "true", the one
+// value projectQueryEnabled takes. No operator renders the variable, so no
+// install answers decision records unless someone sets it on the curator by
+// hand. Off, a request for decision records gets backend "off" and no record,
+// and nothing is asked of Hindsight. Project records are answered the same
+// either way.
+func projectQueryDecisionsEnabled() bool {
+	return os.Getenv(ProjectQueryDecisionsEnvVar) == "true"
 }
 
 // handleProjectQueryMsg answers one request on SubjectProjectQuery. A message

@@ -621,13 +621,98 @@ func TestTheProjectQueryRecordsFieldIsClosed(t *testing.T) {
 	}
 }
 
-// A request for decision records reads the shared bank alone, under the
-// shared tag alone, whatever project repositories the install lists. The hits
-// take the shared recall's passes: a project record is dropped, by its tags
-// or by what the curator knows of its document, and a record from an
-// untrusted source is framed. No hit carries a project record's fields, even
-// when Hindsight's answer has keys by those names.
+// The decision branch is off unless the curator's environment sets
+// ProjectQueryDecisionsEnvVar to exactly "true", the one value
+// projectQueryEnabled takes for its own variable. Off, a request for decision
+// records gets backend "off" under the decision bank's name, with no record
+// and no reason, the bytes it gets with no Hindsight, and nothing is asked of
+// Hindsight.
+func TestDecisionRecordsAreOffUnlessTheSwitchIsSet(t *testing.T) {
+	const offReply = `{"schema":"kube-agents.memory.project-reply.v1","backend":"off","bank":"kube-agents-decisions","query":"","cached":false,"results":[]}`
+	decisions := projectQuery(t, map[string]any{"records": "decisions"})
+	hit := map[string]any{"id": "DEC-2026-321", "document_id": "okf:acme/gitops:DEC-2026-321", "text": "shared decision", "tags": []string{SharedTag}}
+	setOrUnset := func(t *testing.T, name, value string, set bool) {
+		t.Helper()
+		// Setenv puts the variable back when the subtest ends, also when the
+		// subtest goes on to unset it.
+		t.Setenv(name, value)
+		if !set {
+			if err := os.Unsetenv(name); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name, value string
+		set, on     bool
+	}{
+		{"unset", "", false, false},
+		{"empty", "", true, false},
+		{"true", "true", true, true},
+		{"TRUE", "TRUE", true, false},
+		{"True", "True", true, false},
+		{"1", "1", true, false},
+		{"yes", "yes", true, false},
+		{"on", "on", true, false},
+		{"false", "false", true, false},
+		{"a space in front", " true", true, false},
+		{"a space behind", "true ", true, false},
+		{"a line end behind", "true\n", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The same parse as the project query's own switch.
+			setOrUnset(t, ProjectQueryEnvVar, tc.value, tc.set)
+			setOrUnset(t, ProjectQueryDecisionsEnvVar, tc.value, tc.set)
+			if projectQueryEnabled() != tc.on || projectQueryDecisionsEnabled() != tc.on {
+				t.Fatalf("project query switch %v, decisions switch %v, want both %v", projectQueryEnabled(), projectQueryDecisionsEnabled(), tc.on)
+			}
+			hs := &recallHindsight{hits: []map[string]any{hit}}
+			srv := httptest.NewServer(http.HandlerFunc(hs.serve))
+			defer srv.Close()
+			cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops", Hindsight: NewHindsightClient(srv.URL, DefaultBankID)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := cur.HandleProjectQuery(context.Background(), decisions)
+			if tc.on {
+				if resp.Error != "" || resp.Backend != "hindsight" || len(resp.Results) != 1 || !slices.Equal(hs.banks, []string{DefaultBankID}) {
+					t.Fatalf("switched on: %+v, banks asked %v, want the shared record from one request", resp, hs.banks)
+				}
+				return
+			}
+			out, err := json.Marshal(resp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(out) != offReply {
+				t.Errorf("switched off:\n got %s\nwant %s", out, offReply)
+			}
+			if len(hs.banks) != 0 {
+				t.Errorf("switched off, Hindsight was asked: %v", hs.banks)
+			}
+		})
+	}
+
+	// Switched on with no Hindsight is the same reply: "off" gives no reason.
+	t.Setenv(ProjectQueryDecisionsEnvVar, "true")
+	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := json.Marshal(cur.HandleProjectQuery(context.Background(), decisions)); string(out) != offReply {
+		t.Errorf("no Hindsight:\n got %s\nwant %s", out, offReply)
+	}
+}
+
+// With the decision branch switched on, a request for decision records reads
+// the shared bank alone, under the shared tag alone, whatever project
+// repositories the install lists. The hits take the shared recall's passes: a
+// project record is dropped, by its tags or by what the curator knows of its
+// document, and a record from an untrusted source is framed. No hit carries a
+// project record's fields, even when Hindsight's answer has keys by those
+// names.
 func TestADecisionsQueryReadsTheSharedBankUnderTheSharedTag(t *testing.T) {
+	t.Setenv(ProjectQueryDecisionsEnvVar, "true")
 	listProject(t, "acme/plans")
 	hs := &recallHindsight{hits: []map[string]any{
 		{"id": "DEC-2026-301", "document_id": "okf:acme/gitops:DEC-2026-301", "text": "shared decision", "tags": []string{SharedTag, "kind:decision"},
@@ -682,11 +767,12 @@ func TestADecisionsQueryReadsTheSharedBankUnderTheSharedTag(t *testing.T) {
 	}
 }
 
-// Decision records need no project repository: the request is answered on an
-// install that lists none and on one whose list can't be read, where project
-// records are off or refused. Without Hindsight the answer is off, and a
-// failed recall answers an error and no record.
+// Decision records, switched on, need no project repository: the request is
+// answered on an install that lists none and on one whose list can't be read,
+// where project records are off or refused. Without Hindsight the answer is
+// off, and a failed recall answers an error and no record.
 func TestADecisionsQueryAnswersWithNoProjectRepository(t *testing.T) {
+	t.Setenv(ProjectQueryDecisionsEnvVar, "true")
 	decisions := projectQuery(t, map[string]any{"records": "decisions"})
 	hit := map[string]any{"id": "DEC-2026-311", "document_id": "okf:acme/gitops:DEC-2026-311", "text": "shared decision", "tags": []string{SharedTag}}
 	for _, unreadable := range []bool{false, true} {
@@ -757,10 +843,11 @@ func TestADecisionsQueryAnswersWithNoProjectRepository(t *testing.T) {
 	})
 }
 
-// The project records' answer does not change with the field: a request
-// without it and one that says "project" get the same bytes, on an install
-// that answers records and on the two where project memory is off. The reply
-// to the request without it is spelled out, as it was before the field
+// The project records' answer does not change with the field, nor with the
+// decision branch's switch: a request without the field and one that says
+// "project" get the same bytes, switch on or off, on an install that answers
+// records and on the two where project memory is off. The reply to the
+// request without the field is spelled out, as it was before the field
 // existed.
 func TestTheProjectAnswerIsTheSameWithAndWithoutTheRecordsField(t *testing.T) {
 	const repo = "acme/plans"
@@ -787,35 +874,38 @@ func TestTheProjectAnswerIsTheSameWithAndWithoutTheRecordsField(t *testing.T) {
 		{"no project repository", false, true, `{"schema":"kube-agents.memory.project-reply.v1","backend":"off","bank":"kube-agents-project","query":"","cached":false,"results":[]}`},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.listed {
-				listProject(t, repo)
-			} else {
-				t.Setenv("GITOPS_STATE_PATH", t.TempDir())
-			}
-			cfg := CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops"}
-			if tc.hindsight {
-				cfg.Hindsight = newHindsight(t)
-			}
-			cur, err := NewCurator(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			absent, err := json.Marshal(cur.HandleProjectQuery(context.Background(), projectQuery(t, nil)))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(absent) != tc.want {
-				t.Errorf("with no records field:\n got %s\nwant %s", absent, tc.want)
-			}
-			named, err := json.Marshal(cur.HandleProjectQuery(context.Background(), projectQuery(t, map[string]any{"records": "project"})))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(named, absent) {
-				t.Errorf("records \"project\":\n got %s\nwant %s", named, absent)
-			}
-		})
+		for _, decisionsSwitch := range []string{"", "true"} {
+			t.Run(tc.name+"/switch="+decisionsSwitch, func(t *testing.T) {
+				t.Setenv(ProjectQueryDecisionsEnvVar, decisionsSwitch)
+				if tc.listed {
+					listProject(t, repo)
+				} else {
+					t.Setenv("GITOPS_STATE_PATH", t.TempDir())
+				}
+				cfg := CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops"}
+				if tc.hindsight {
+					cfg.Hindsight = newHindsight(t)
+				}
+				cur, err := NewCurator(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				absent, err := json.Marshal(cur.HandleProjectQuery(context.Background(), projectQuery(t, nil)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(absent) != tc.want {
+					t.Errorf("with no records field:\n got %s\nwant %s", absent, tc.want)
+				}
+				named, err := json.Marshal(cur.HandleProjectQuery(context.Background(), projectQuery(t, map[string]any{"records": "project"})))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(named, absent) {
+					t.Errorf("records \"project\":\n got %s\nwant %s", named, absent)
+				}
+			})
+		}
 	}
 }
 
