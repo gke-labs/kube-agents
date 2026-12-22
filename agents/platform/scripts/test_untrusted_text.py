@@ -121,13 +121,24 @@ class SubFoldedTest(unittest.TestCase):
         self.assertEqual(self.sub("keep_out\u0307 x\u0301"), "[TOKEN] x\u0301")
         self.assertEqual(self.sub("keep out, keep\u200bout"), "[TOKEN], [TOKEN]")
 
-    def test_the_dropped_characters_are_every_character_of_the_dropped_categories(self):
+    def test_the_dropped_table_is_the_shared_unicode_17_table(self):
+        import hashlib
+
+        spans = untrusted_text._TOKEN_VIEW_DROPPED_RANGES.split()
+        self.assertEqual(len(spans), 342)
+        self.assertEqual(len(untrusted_text.FOLD_DROPPED_CODES), 2778)
+        self.assertEqual(hashlib.sha256("".join(f"{span}\n" for span in spans).encode()).hexdigest(),
+                         "0f8a52ad4f64c419402a92af4770814a492358ad34a0bd77b0ac70cec653d18c")
+
+    def test_every_member_this_runtime_knows_is_in_the_table_and_dropped(self):
         import sys
         import unicodedata
 
         for code in range(sys.maxunicode + 1):
             ch = chr(code)
             if unicodedata.category(ch) in untrusted_text.FOLD_DROPPED_CATEGORIES:
+                self.assertIn(code, untrusted_text.FOLD_DROPPED_CODES,
+                              f"U+{code:04X}: Unicode added a member: regenerate the table")
                 self.assertEqual(untrusted_text.fold_marks("a" + ch), "a", f"U+{code:04X}")
 
     def test_fold_marks_reads_lookalikes_and_marks_as_the_base_letter(self):
