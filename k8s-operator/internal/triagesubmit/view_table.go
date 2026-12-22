@@ -5,10 +5,10 @@ package triagesubmit
 // Default_Ignorable_Code_Point property, as merged ranges,
 // generated from Go's Unicode tables at version viewTableUnicode. Tests pin
 // the table's SHA-256 (over its "%04X-%04X\n" lines) and count to the
-// constants below, and that this toolchain's tables are a subset of it; any
-// other copy in the tree is pinned to the same SHA-256. To regenerate after
-// Unicode adds a member, run this program and paste its ranges here and into
-// every copy pinned to that hash:
+// constants below, that this toolchain's tables are a subset of it, and,
+// under a toolchain at viewTableUnicode, that the two are equal. To
+// regenerate after Unicode adds a member, run this program and paste its
+// ranges here:
 //
 //	// Prints the token view's dropped set: every code point in Mn, Me, Mc, Cf or
 //	// Cc or with the Default_Ignorable_Code_Point property (the five categories

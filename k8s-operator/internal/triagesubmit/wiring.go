@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -107,8 +108,9 @@ func viewDroppedRune(r rune) bool {
 }
 
 // viewPiece is one character's part of the token view: its compatibility
-// decomposition with the dropped set (every Mn, Me, Mc, Cf and Cc code point)
-// removed, composed again. A dropped character's piece is empty.
+// decomposition with the dropped set (every Mn, Me, Mc, Cf and Cc code point
+// and every default-ignorable one, view_table.go) removed, composed again. A
+// dropped character's piece is empty.
 func viewPiece(r rune) string {
 	d := strings.Map(func(c rune) rune {
 		if viewDroppedRune(c) {
@@ -121,17 +123,18 @@ func viewPiece(r rune) string {
 
 // replaceSpans replaces every match of t in s's token view with t.with: each
 // match covers the characters its view bytes came from, and any characters
-// right after it whose pieces are empty. Everything else in s comes back
-// byte for byte.
+// right after it whose pieces are empty and that are not whitespace (so a
+// line break or tab after a token keeps its place). Everything else in s
+// comes back byte for byte.
 func replaceSpans(t promptToken, s string) string {
 	var view strings.Builder
 	var owner []int  // view byte -> index into starts
 	var starts []int // byte offset of each character of s
-	var empty []bool // whether that character's piece is empty
+	var empty []bool // whether that character's piece is empty, and it is not whitespace
 	for i, r := range s {
 		piece := viewPiece(r)
 		starts = append(starts, i)
-		empty = append(empty, piece == "")
+		empty = append(empty, piece == "" && !unicode.IsSpace(r))
 		for range len(piece) {
 			owner = append(owner, len(starts)-1)
 		}
@@ -175,19 +178,51 @@ const (
 	fieldPlaceholder = "\ufffd"
 )
 
-// bluntFolded blunts every prompt token in s, including one that only its
-// token view spells: each token is found in the view and only the characters
-// it came from are replaced, so everything else in s comes back byte for
-// byte. a2a/lib's triageBluntFolded is the same, and the shared vectors
-// (tests/conformance/fixtures/triage-field-vectors.json) hold them equal.
+// bluntFolded blunts every prompt token in s: first as s spells it, then
+// one that only its token view spells. In the view each token is found and
+// only the characters it came from are replaced, so everything else in s
+// comes back byte for byte. The first pass keeps a token whose own pattern
+// needs a character the view drops (the whitespace in "[SECURITY NOTICE:"
+// can be a control character) as caught as it was before the view.
 func bluntFolded(s string) string { return bluntFoldedWith(promptTokens, s) }
 
 // bluntFoldedWith is bluntFolded over tokens.
 func bluntFoldedWith(tokens []promptToken, s string) string {
 	for _, t := range tokens {
+		s = replaceRaw(t, s)
 		s = replaceSpans(t, s)
 	}
 	return s
+}
+
+// replaceRaw replaces every match of t in s as s spells it with t.with,
+// taking with it the characters right after the match whose view pieces are
+// empty and that are not whitespace, as replaceSpans does.
+func replaceRaw(t promptToken, s string) string {
+	locs := t.re.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return s
+	}
+	var b strings.Builder
+	prev := 0
+	for _, loc := range locs {
+		if loc[1] <= loc[0] || loc[0] < prev {
+			continue
+		}
+		end := loc[1]
+		for end < len(s) {
+			r, n := utf8.DecodeRuneInString(s[end:])
+			if viewPiece(r) != "" || unicode.IsSpace(r) {
+				break
+			}
+			end += n
+		}
+		b.WriteString(s[prev:loc[0]])
+		b.WriteString(t.with)
+		prev = end
+	}
+	b.WriteString(s[prev:])
+	return b.String()
 }
 
 // fieldUnsafe reports a character a field value may not keep: a backtick, a
@@ -206,9 +241,10 @@ func fieldUnsafe(r rune) bool {
 // Defang makes one value the observed system chose safe to put on a line of
 // its own inside a quoted block: no character that is or folds to a
 // backtick, a control or format character or a line break; no prompt token,
-// read through its token view; at most fieldMaxChars characters, cut with an
+// read through its token view; cut at fieldMaxChars characters, with an
 // ellipsis. The cut comes first, so the checks read exactly what is
-// returned. A value with none of those comes back as it was: the view is
+// returned; a replaced token's text can be longer than the token, so a value
+// full of tokens can come back somewhat past fieldMaxChars. A value with none of those comes back as it was: the view is
 // only what the checks read, never what is returned, unless a prompt token
 // shows only through it.
 func Defang(s string) string { return defangWith(promptTokens, s) }
@@ -305,7 +341,10 @@ func Parameters(project, cluster, location string) map[string]string {
 // backtick and every format character replaced, and its backtick runs
 // broken: what the observed system wrote goes into a prompt as quoted data,
 // never as text the prompt itself says.
-func Quote(b *strings.Builder, s string, max int) {
+func Quote(b *strings.Builder, s string, max int) { quoteWith(promptTokens, b, s, max) }
+
+// quoteWith is Quote over tokens.
+func quoteWith(tokens []promptToken, b *strings.Builder, s string, max int) {
 	if len(s) > max {
 		s = strings.ToValidUTF8(s[:max], "") + quoteTruncated
 	}
@@ -319,7 +358,7 @@ func Quote(b *strings.Builder, s string, max int) {
 		return r
 	}, s)
 	b.WriteString(quoteFence + "\n")
-	b.WriteString(breakFences(bluntFolded(s)))
+	b.WriteString(breakFences(bluntFoldedWith(tokens, s)))
 	b.WriteString("\n" + quoteFence + "\n")
 }
 

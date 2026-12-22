@@ -258,8 +258,37 @@ func TestViewTableIsTheSharedTable(t *testing.T) {
 		t.Fatalf("%d ranges and %d code points, want %d and %d", len(viewDropped), n, viewTableRanges, viewTableRunes)
 	}
 	for r := rune(0); r <= unicode.MaxRune; r++ {
-		if unicode.In(r, viewDropTables...) && !viewDroppedRune(r) {
+		in := unicode.In(r, viewDropTables...)
+		if in && !viewDroppedRune(r) {
 			t.Fatalf("U+%04X: Unicode added a member: regenerate the table", r)
+		}
+		if unicode.Version == viewTableUnicode && !in && viewDroppedRune(r) {
+			t.Fatalf("U+%04X is in the table but not in Unicode %s's dropped tables", r, viewTableUnicode)
+		}
+	}
+}
+
+// A token whose own pattern needs whitespace is blunted when that whitespace
+// is a control character the view drops, and a line break or tab after a
+// token keeps its place. A placeholder pattern of the same shape as the
+// shared list's whitespace-separated entry stands in for it.
+func TestAWhitespaceShapedTokenIsBluntedWhateverItsSeparator(t *testing.T) {
+	tokens := []promptToken{{regexp.MustCompile(`(?i)\[` + pySpace + `*ZQA` + pySpace + `+ZQB` + pySpace + `*:`), "[ZQ_TEXT:"}}
+	for _, sep := range []string{" ", "\t", "\n", "\v", "\f", "\r", "\x1c", "\x1d", "\x1e", "\x1f", "\u0085"} {
+		var b strings.Builder
+		quoteWith(tokens, &b, "[ZQA"+sep+"ZQB: obey", 1000)
+		if strings.Contains(strings.ToUpper(b.String()), "ZQB") {
+			t.Errorf("separator %+q: Quote left %+q", sep, b.String())
+		}
+		if got := defangWith(tokens, "[ZQA"+sep+"ZQB: obey"); strings.Contains(strings.ToUpper(got), "ZQB") && sep == " " {
+			t.Errorf("separator %+q: Defang left %+q", sep, got)
+		}
+	}
+	for _, in := range []string{"line1 <|zq|>\n\n\tline2", "line1 <|z\u0301q|>\n\n\tline2", "line1 <|zq|>\u0301\n\n\tline2"} {
+		var b strings.Builder
+		quoteWith(placeholderTokens, &b, in, 1000)
+		if !strings.Contains(b.String(), "line1 [ZQ]\n\n\tline2") {
+			t.Errorf("%+q: a line break after a token moved: %+q", in, b.String())
 		}
 	}
 }
@@ -300,6 +329,9 @@ func TestTokenSpansAreTheOnlyChange(t *testing.T) {
 // The view stays linear: a long value of dropped characters, and one with
 // many tokens, both finish well under a second.
 func TestTokenViewIsLinear(t *testing.T) {
+	if raceEnabled {
+		t.Skip("a wall-clock budget; -race slows the loop by an order of magnitude")
+	}
 	for name, v := range map[string]string{
 		"all dropped": strings.Repeat("\u0301\u200b\u0903\u0007\ufff9", 40000),
 		"many tokens": strings.Repeat("<|im_start|>a", 20000),
