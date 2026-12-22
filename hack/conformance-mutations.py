@@ -1841,9 +1841,9 @@ MUTATIONS: list[Mutation] = [
     ),
     Mutation(
         "A3-upgrade-readiness-watch-path-unpinned",
-        "charts/kube-agents/templates/helpers-script-paths-admission-policy.yaml",
-        ("         'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}\n",
-         "        }\n"),
+        "charts/kube-agents/templates/_helpers.tpl",
+        (',"upgrade-readiness-watch":"/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"}\n',
+         "}\n"),
         "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
         "leave the watch's entry unpinned until the image ships the script -- "
         "until a helpers entry by that name points at any file and still "

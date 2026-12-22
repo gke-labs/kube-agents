@@ -191,7 +191,7 @@ func TestTheHelperRoutesFollowTheHelpersPinEnvtest(t *testing.T) {
 	agent := pinTestAgent(pinRoutes()...)
 	r := &PlatformAgentReconciler{Client: admin, APIReader: admin, Scheme: scheme, Recorder: record.NewFakeRecorder(pinTestEventBuffer)}
 
-	for _, step := range pinEnvtestSteps(ctx, admin, helpersPinPolicyFile, profile, harness+":1.2.3", "harness image", helpersImageRepositoriesEnv) {
+	for _, step := range pinEnvtestSteps(ctx, admin, helpersPinPolicyFile, profile, harness+":1.2.3", "images.harness", profilePinsEnv) {
 		step.change(t)
 		want := 0
 		if step.why == "" {

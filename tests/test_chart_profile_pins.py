@@ -66,15 +66,16 @@ PINS = {
     "fleet-audit": ("fleetAuditProfilePinExpectedEnv", "fleetAuditProfilePinPolicyName", "kube-agents.fleetAuditPinShips"),
 }
 # The templates that render under each pin's guard: its policy, the
-# PlatformAgent, and for helpers the operator's image repositories.
+# PlatformAgent, and for helpers the pin document (kube-agents.profilePins in
+# _helpers.tpl), for fleet-audit the operator's image repositories.
 GUARD_CALLERS = {
-    "helpers": ["helpers-script-paths-admission-policy.yaml", "operator-deployment.yaml", "platform-agent-cr.yaml"],
+    "helpers": ["_helpers.tpl", "helpers-script-paths-admission-policy.yaml", "platform-agent-cr.yaml"],
     "fleet-audit": ["fleet-audit-admission-policy.yaml", "operator-deployment.yaml", "platform-agent-cr.yaml"],
 }
 # The operator env each pin's repositories reach the operator in, and the
 # operator's constant name for it.
 REPOS_ENV = {
-    "helpers": ("HELPERS_PROFILE_IMAGE_REPOSITORIES", "helpersImageRepositoriesEnv"),
+    "helpers": ("KUBE_AGENTS_PROFILE_PINS", "profilePinsEnv"),
     "fleet-audit": ("FLEET_AUDIT_PROFILE_IMAGE_REPOSITORIES", "fleetAuditImageRepositoriesEnv"),
 }
 FLEET_AUDIT_REPOS_CASES = {
@@ -96,6 +97,7 @@ FLEET_AUDIT_REPOS_CASES = {
 SOURCE_FILES = (
     OPERATOR_SOURCE,
     REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_sa_role_watch.go",
+    REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_pin_gate.go",
 )
 # (sets, kube version, whether the pins ship).
 GUARD_CASES = (

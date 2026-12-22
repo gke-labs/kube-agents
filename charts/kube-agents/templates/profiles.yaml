@@ -267,7 +267,7 @@ resources:
 the defaults above, as the profile below merges them. The admission policy
 on the profile (helpers-script-paths-admission-policy.yaml) reads them through
 kube-agents.helpersProfileImageRepositories, as does the operator's
-HELPERS_PROFILE_IMAGE_REPOSITORIES, so all three follow one set of values. */}}
+KUBE_AGENTS_PROFILE_PINS (kube-agents.profilePins), so all three follow one set of values. */}}
 {{- define "kube-agents.helpersProfileValues" -}}
 {{- $set := (.Values.profiles | default dict).helpers | default dict -}}
 {{- mergeOverwrite (include "kube-agents.helpersProfileDefaults" . | fromYaml) (deepCopy $set) | toJson -}}
@@ -316,7 +316,7 @@ spec:
   resources:
     {{- toYaml .resources | nindent 4 }}
 {{- end }}
-{{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpers .Values.profiles.helpers.enabled }}
+{{- if include "kube-agents.helpersProfileShips" . }}
 {{- /* values.yaml's profiles.helpers block, under what the install sets: a
 `helm upgrade --reuse-values` from a release before this key carries only the
 keys someone set (enabled, say), never the chart's defaults.
@@ -378,7 +378,7 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
       path: /opt/kube-agents/scripts/helpers/memory_dream_row.py
       timeoutSeconds: 300
     - name: sa-role-watch
-      path: /opt/kube-agents/scripts/helpers/sa_role_watch.py
+      path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "sa-role-watch" }}
       timeoutSeconds: 600
   {{- include "kube-agents.helpersProfileTail" $hp }}
 {{- end }}

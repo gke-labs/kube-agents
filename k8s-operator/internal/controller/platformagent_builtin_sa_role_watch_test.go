@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -40,7 +41,7 @@ import (
 )
 
 // The chart's default helpers repositories (charts/kube-agents/templates/profiles.yaml,
-// kube-agents.helpersProfileDefaults), as HELPERS_PROFILE_IMAGE_REPOSITORIES carries them.
+// kube-agents.helpersProfileDefaults), as the pin document carries them.
 const (
 	saRoleWatchTestWorkerRepo  = "ghcr.io/gke-labs/kube-agents/a2a-worker"
 	saRoleWatchTestPersonaRepo = "ghcr.io/gke-labs/kube-agents/persona-helpers"
@@ -48,9 +49,21 @@ const (
 	saRoleWatchTestDigest      = "@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 )
 
+// testSARoleWatchPath is the sa-role-watch script's pinned path, as the chart's pin document
+// carries it (kube-agents.helpersScriptPaths).
+const testSARoleWatchPath = "/opt/kube-agents/scripts/helpers/sa_role_watch.py"
+
+// testHelpersPins is the helpers entry of the pin document the chart writes, with the
+// chart's default repositories and the sa-role-watch path.
+func testHelpersPins(admissionPolicy bool) string {
+	return fmt.Sprintf(`{"admissionPolicy":%t,"profileShips":true,"images":{"harness":%q,"persona":%q},"scriptsOnly":true,"tools":"none","scriptPaths":{"sa-role-watch":%q}}`,
+		admissionPolicy, saRoleWatchTestWorkerRepo, saRoleWatchTestPersonaRepo, testSARoleWatchPath)
+}
+
+// withHelpersImageRepositories sets the chart's pin document with the helpers entry.
 func withHelpersImageRepositories(t *testing.T) {
 	t.Helper()
-	t.Setenv(helpersImageRepositoriesEnv, `{"harness":"`+saRoleWatchTestWorkerRepo+`","persona":"`+saRoleWatchTestPersonaRepo+`"}`)
+	t.Setenv(profilePinsEnv, `{"helpers":`+testHelpersPins(true)+`}`)
 }
 
 // saRoleWatchTestAgent is a PlatformAgent with a management project.
@@ -70,7 +83,7 @@ func passingHelpersProfile(namespace string) *agentv1alpha1.AgentProfile {
 			ScriptsOnly: true,
 			Scripts: []agentv1alpha1.AgentProfileScript{
 				{Name: feedbackPromptScript, Path: "/opt/kube-agents/scripts/helpers/feedback_prompt_row.py"},
-				{Name: saRoleWatchScript, Path: saRoleWatchScriptPath},
+				{Name: saRoleWatchScript, Path: testSARoleWatchPath},
 			},
 		},
 	}
@@ -105,8 +118,8 @@ func renderedSARoleWatch(t *testing.T, c client.Client) *agentv1alpha1.AgentSche
 func TestSARoleWatchCanaryRow(t *testing.T) {
 	agent := saRoleWatchTestAgent()
 	row := saRoleWatchRow(agent)
-	if row.Name != "sa-role-watch-canary" || !row.Canary || !row.SARoleWatchGate || row.StoredReport || row.RunNowOnly {
-		t.Fatalf("row %s canary=%v saRoleWatchGate=%v storedReport=%v runNowOnly=%v, want sa-role-watch-canary, a gated canary", row.Name, row.Canary, row.SARoleWatchGate, row.StoredReport, row.RunNowOnly)
+	if row.Name != "sa-role-watch-canary" || !row.Canary || !row.PinGate || row.StoredReport || row.RunNowOnly {
+		t.Fatalf("row %s canary=%v saRoleWatchGate=%v storedReport=%v runNowOnly=%v, want sa-role-watch-canary, a gated canary", row.Name, row.Canary, row.PinGate, row.StoredReport, row.RunNowOnly)
 	}
 	if row.Spec.ProfileRef.Name != "helpers" || row.Spec.Script != "sa-role-watch" || row.Spec.Prompt != "" || row.Spec.Schedule != "25 * * * *" {
 		t.Fatalf("row spec %+v, want the helpers profile's sa-role-watch script at :25 with no prompt", row.Spec)
@@ -159,7 +172,7 @@ func TestSARoleWatchRendersOnAPinnedProfile(t *testing.T) {
 // Each failed pin withholds the row, and the condition names that pin and no other.
 func TestSARoleWatchIsWithheldOnEachFailedPin(t *testing.T) {
 	withHelpersImageRepositories(t)
-	pins := []string{"path:", "scriptsOnly:", "tools:", "persona image:", "harness image:"}
+	pins := []string{"scriptPaths.sa-role-watch:", "scriptsOnly:", "tools:", "images.persona:", "images.harness:"}
 	for _, c := range []struct {
 		name   string
 		mutate func(*agentv1alpha1.AgentProfile)
@@ -168,21 +181,21 @@ func TestSARoleWatchIsWithheldOnEachFailedPin(t *testing.T) {
 	}{
 		{"path repointed", func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Scripts[1].Path = "/opt/kube-agents/scripts/helpers/other.py"
-		}, "path:", `"/opt/kube-agents/scripts/helpers/other.py"`},
-		{"no entry", func(p *agentv1alpha1.AgentProfile) { p.Spec.Scripts = p.Spec.Scripts[:1] }, "path:", "no sa-role-watch entry"},
+		}, "scriptPaths.sa-role-watch:", `"/opt/kube-agents/scripts/helpers/other.py"`},
+		{"no entry", func(p *agentv1alpha1.AgentProfile) { p.Spec.Scripts = p.Spec.Scripts[:1] }, "scriptPaths.sa-role-watch:", "no sa-role-watch entry"},
 		{"scriptsOnly off", func(p *agentv1alpha1.AgentProfile) { p.Spec.ScriptsOnly = false }, "scriptsOnly:", "isn't true"},
 		{"a tool", func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "kubectl", Image: "example.com/kubectl:1"}}
 		}, "tools:", "1 entries"},
-		{"persona elsewhere", func(p *agentv1alpha1.AgentProfile) { p.Spec.Persona.Image = "example.com/evil/persona-helpers:1" }, "persona image:", `"example.com/evil/persona-helpers:1"`},
+		{"persona elsewhere", func(p *agentv1alpha1.AgentProfile) { p.Spec.Persona.Image = "example.com/evil/persona-helpers:1" }, "images.persona:", `"example.com/evil/persona-helpers:1"`},
 		{"persona sibling repository", func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Persona.Image = saRoleWatchTestPersonaRepo + "-evil:1"
-		}, "persona image:", saRoleWatchTestPersonaRepo + "-evil:1"},
-		{"persona untagged", func(p *agentv1alpha1.AgentProfile) { p.Spec.Persona.Image = saRoleWatchTestPersonaRepo }, "persona image:", saRoleWatchTestPersonaRepo},
-		{"harness elsewhere", func(p *agentv1alpha1.AgentProfile) { p.Spec.Harness.Image = "example.com/worker:1" }, "harness image:", `"example.com/worker:1"`},
+		}, "images.persona:", saRoleWatchTestPersonaRepo + "-evil:1"},
+		{"persona untagged", func(p *agentv1alpha1.AgentProfile) { p.Spec.Persona.Image = saRoleWatchTestPersonaRepo }, "images.persona:", saRoleWatchTestPersonaRepo},
+		{"harness elsewhere", func(p *agentv1alpha1.AgentProfile) { p.Spec.Harness.Image = "example.com/worker:1" }, "images.harness:", `"example.com/worker:1"`},
 		{"harness subpath", func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Harness.Image = saRoleWatchTestWorkerRepo + "/sub:1"
-		}, "harness image:", saRoleWatchTestWorkerRepo + "/sub:1"},
+		}, "images.harness:", saRoleWatchTestWorkerRepo + "/sub:1"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			agent := saRoleWatchTestAgent()
@@ -275,22 +288,26 @@ func TestSARoleWatchIsWithheldWhenTheProfileCannotBeRead(t *testing.T) {
 	}
 }
 
-// Without the image repositories, or with a value the chart wouldn't write, the row is
-// withheld: the operator has nothing of its own to check the images against. Unset, as on an
-// install without the admission policy, nothing is said; a value the chart wouldn't write is
-// named.
-func TestSARoleWatchIsWithheldWithoutImageRepositories(t *testing.T) {
-	for name, value := range map[string]string{
-		"unset":         "",
-		"blank":         "  ",
-		"not json":      "ghcr.io/gke-labs/kube-agents/a2a-worker",
-		"no persona":    `{"harness":"` + saRoleWatchTestWorkerRepo + `"}`,
-		"empty harness": `{"harness":"","persona":"` + saRoleWatchTestPersonaRepo + `"}`,
+// Without the pin document, the row is withheld with nothing said (an operator ahead of its
+// chart). A document the chart wouldn't write, one that doesn't cover the helpers profile,
+// a helpers entry missing a field, or a policy that doesn't render, withholds it loudly,
+// naming why.
+func TestSARoleWatchIsWithheldWithoutItsPins(t *testing.T) {
+	for name, tc := range map[string]struct{ value, want string }{
+		"unset":                  {"", ""},
+		"blank":                  {"  ", ""},
+		"not json":               {"ghcr.io/gke-labs/kube-agents/a2a-worker", "the pin document is malformed"},
+		"null":                   {"null", "the pin document is malformed"},
+		"no helpers entry":       {`{"fleet-audit-project":{}}`, "no pins configured for profile helpers"},
+		"empty":                  {`{}`, "no pins configured for profile helpers"},
+		"no persona":             {`{"helpers":{"admissionPolicy":true,"profileShips":true,"images":{"harness":"` + saRoleWatchTestWorkerRepo + `"},"scriptsOnly":true,"tools":"none","scriptPaths":{}}}`, "the pins for profile helpers are malformed"},
+		"no admission policy":    {`{"helpers":` + testHelpersPins(false) + `}`, "no-admission-policy"},
+		"script path not pinned": {`{"helpers":{"admissionPolicy":true,"profileShips":true,"images":{"harness":"` + saRoleWatchTestWorkerRepo + `","persona":"` + saRoleWatchTestPersonaRepo + `"},"scriptsOnly":true,"tools":"none","scriptPaths":{}}}`, "scriptPaths.sa-role-watch: no pinned path"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(helpersImageRepositoriesEnv, value)
-			if value == "" {
-				os.Unsetenv(helpersImageRepositoriesEnv)
+			t.Setenv(profilePinsEnv, tc.value)
+			if tc.value == "" {
+				os.Unsetenv(profilePinsEnv)
 			}
 			agent := saRoleWatchTestAgent()
 			c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, passingHelpersProfile(agent.Namespace)).Build()
@@ -299,16 +316,16 @@ func TestSARoleWatchIsWithheldWithoutImageRepositories(t *testing.T) {
 				t.Fatal(err)
 			}
 			if renderedSARoleWatch(t, c) != nil {
-				t.Fatal("the row was rendered with no image repositories to check against")
+				t.Fatal("the row was rendered without its pins")
 			}
-			if strings.TrimSpace(value) == "" {
+			if tc.want == "" {
 				if cond != nil {
-					t.Fatalf("condition %+v with the variable unset, want none", cond)
+					t.Fatalf("condition %+v with no pin document, want none", cond)
 				}
 				return
 			}
-			if cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, helpersImageRepositoriesEnv) {
-				t.Fatalf("condition %+v, want %s naming %s", cond, builtinSchedulesReasonWithheld, helpersImageRepositoriesEnv)
+			if cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, tc.want) {
+				t.Fatalf("condition %+v, want %s naming %q", cond, builtinSchedulesReasonWithheld, tc.want)
 			}
 		})
 	}
@@ -323,14 +340,14 @@ func TestSARoleWatchWithoutTheAdmissionPolicyIsLoggedOnce(t *testing.T) {
 		var lines []string
 		ctx := logf.IntoContext(context.Background(), funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{}))
 		for i := 0; i < passes; i++ {
-			r.withdrawSARoleWatchRow(ctx, agent)
+			r.withdrawPinGateRows(ctx, agent)
 			if _, _, err := r.reconcileBuiltinSchedules(ctx, agent); err != nil {
 				t.Fatal(err)
 			}
 		}
 		n := 0
 		for _, l := range lines {
-			n += strings.Count(l, saRoleWatchNoPolicyLogMsg)
+			n += strings.Count(l, noPinDocumentLogMsg)
 		}
 		return n
 	}
@@ -347,14 +364,14 @@ func TestSARoleWatchWithoutTheAdmissionPolicyIsLoggedOnce(t *testing.T) {
 		if renderedSARoleWatch(t, c) == nil {
 			t.Fatal("the row was not rendered on a pinned profile")
 		}
-		os.Unsetenv(helpersImageRepositoriesEnv)
+		os.Unsetenv(profilePinsEnv)
 		var lines []string
 		ctx := logf.IntoContext(context.Background(), funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{}))
-		r.withdrawSARoleWatchRow(ctx, agent)
+		r.withdrawPinGateRows(ctx, agent)
 		if renderedSARoleWatch(t, c) != nil {
 			t.Fatal("the withdraw left the row with no admission policy")
 		}
-		if n := strings.Count(strings.Join(lines, "\n"), saRoleWatchNoPolicyLogMsg); n != 1 {
+		if n := strings.Count(strings.Join(lines, "\n"), noPinDocumentLogMsg); n != 1 {
 			t.Fatalf("the withdraw logged %d times, want once", n)
 		}
 		if n := said(t, r, agent, 3); n != 0 {
@@ -371,8 +388,8 @@ func TestSARoleWatchWithoutTheAdmissionPolicyIsLoggedOnce(t *testing.T) {
 		}
 	})
 	t.Run("unset without the profile", func(t *testing.T) {
-		t.Setenv(helpersImageRepositoriesEnv, "")
-		os.Unsetenv(helpersImageRepositoriesEnv)
+		t.Setenv(profilePinsEnv, "")
+		os.Unsetenv(profilePinsEnv)
 		agent := saRoleWatchTestAgent()
 		c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).Build()
 		if n := said(t, saRoleWatchReconciler(c, saRoleWatchOnly), agent, 3); n != 0 {
@@ -446,7 +463,7 @@ func TestSARoleWatchIsDeletedWhenAPinFails(t *testing.T) {
 	if renderedSARoleWatch(t, c) != nil {
 		t.Fatal("the row survived a pin failing")
 	}
-	if cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, "harness image:") {
+	if cond == nil || cond.Reason != builtinSchedulesReasonWithheld || !strings.Contains(cond.Message, "images.harness:") {
 		t.Fatalf("condition %+v", cond)
 	}
 	// The other helpers row stays: only the pinned row is withheld.
@@ -514,8 +531,8 @@ func TestSARoleWatchScriptPathIsTheChartsPin(t *testing.T) {
 				at = append(at, m[2])
 			}
 		}
-		if len(at) != 1 || at[0] != saRoleWatchScriptPath {
-			t.Errorf("%s: the policy pins %q, want one %s entry at %s", name, vars["pinned"], saRoleWatchScript, saRoleWatchScriptPath)
+		if len(at) != 1 || at[0] != testSARoleWatchPath {
+			t.Errorf("%s: the policy pins %q, want one %s entry at %s", name, vars["pinned"], saRoleWatchScript, testSARoleWatchPath)
 		}
 		if want := "'" + helpersImageSuffix.String() + "'"; vars["imageSuffix"] != want {
 			t.Errorf("%s: the policy's imageSuffix %s, the operator's %s", name, vars["imageSuffix"], want)

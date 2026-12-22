@@ -63,9 +63,9 @@ import (
 // chart renders (helpersPinPolicyCopy, fleetAuditPinPolicyCopy, which
 // tests/test_chart_profile_pins.py holds equal to the render), and its
 // repository variables are the repositories in the pin's operator env
-// (helpersImageRepositoriesEnv, fleetAuditImageRepositoriesEnv), the trusted
+// (the helpers entry of the pin document, fleetAuditImageRepositoriesEnv), the trusted
 // source; the live profile, not being deleted, passes the pin's own checks
-// against those repositories (for helpers, saRoleWatchPinFailures; for
+// against those repositories (for helpers, helpersPinFailures; for
 // fleet-audit, its images); and a server-side
 // dry-run of a merge patch carrying only the resourceVersion read, on the live profile, is admitted, so the
 // stored profile is one the policy admits. The
@@ -274,7 +274,7 @@ type profilePin struct {
 
 var (
 	helpersProfilePin = profilePin{profile: helpersProfileName, policy: helpersProfilePinPolicyName, expectedByRoutes: true,
-		repositoriesEnv: helpersImageRepositoriesEnv, repositories: helpersImageRepositories, policyCopy: helpersPinPolicyCopy, liveMatch: helpersProfileLiveMatch}
+		repositoriesEnv: profilePinsEnv, repositories: helpersImageRepositories, policyCopy: helpersPinPolicyCopy, liveMatch: helpersProfileLiveMatch}
 	fleetAuditProfilePin = profilePin{profile: fleetAuditProfileName, policy: fleetAuditProfilePinPolicyName, expectedEnv: fleetAuditProfilePinExpectedEnv,
 		repositoriesEnv: fleetAuditImageRepositoriesEnv, repositories: fleetAuditImageRepositories, policyCopy: fleetAuditPinPolicyCopy, liveMatch: fleetAuditProfileLiveMatch}
 )
@@ -289,11 +289,46 @@ var scheduleProfilePins = []profilePin{fleetAuditProfilePin}
 // spec.profileRef names its profile runs (scheduleProfilePinRefusal).
 var fireTimeProfilePins = []profilePin{fleetAuditProfilePin, helpersProfilePin}
 
-// helpersProfileLiveMatch is the helpers pin's live check: the pins
-// saRoleWatchPinFailures checks, against the repositories the chart sets in
-// helpersImageRepositoriesEnv.
-func helpersProfileLiveMatch(profile *agentv1alpha1.AgentProfile, harness, persona string) string {
-	if failed := saRoleWatchPinFailures(profile, harness, persona); len(failed) > 0 {
+// helpersImageRepositories is the helpers pin's trusted repositories: the
+// images of the helpers entry in the chart's pin document (profilePinsEnv,
+// readProfilePins). set is false while the document is unset or has no
+// helpers entry; ok is false too when the document or the entry isn't what
+// the chart writes.
+func helpersImageRepositories() (harness, persona string, set, ok bool) {
+	doc, docSet, err := readProfilePins()
+	if !docSet {
+		return "", "", false, false
+	}
+	if err != nil {
+		return "", "", true, false
+	}
+	entry, listed := doc[helpersProfileName]
+	if !listed {
+		return "", "", false, false
+	}
+	var pins helpersPins
+	if err := json.Unmarshal(entry, &pins); err != nil || pins.Images.Harness == "" || pins.Images.Persona == "" {
+		return "", "", true, false
+	}
+	return pins.Images.Harness, pins.Images.Persona, true, true
+}
+
+// helpersProfileLiveMatch is the helpers pin's live check: the profile's
+// pins in the helpers entry of the chart's pin document
+// (helpersPinFailures), for the sa-role-watch script, less the two that
+// say whether a gated row may render (the profile shipped by the chart, the
+// policy rendering): the pin read checks the policy itself.
+func helpersProfileLiveMatch(profile *agentv1alpha1.AgentProfile, _, _ string) string {
+	doc, _, _ := readProfilePins()
+	row := builtinSchedule{Spec: agentv1alpha1.AgentScheduleSpec{ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: helpersProfileName}, Script: saRoleWatchScript}}
+	failed, err := helpersPinFailures(doc[helpersProfileName], profile, row)
+	if err != nil {
+		return fmt.Sprintf(profilePinBadRepositories, profilePinsEnv, profile.Name)
+	}
+	failed = slices.DeleteFunc(failed, func(f string) bool {
+		return strings.HasPrefix(f, "profile-not-shipped:") || strings.HasPrefix(f, "no-admission-policy:")
+	})
+	if len(failed) > 0 {
 		return fmt.Sprintf(profilePinFailsPinsFormat, profile.Name, strings.Join(failed, profilePinPartSeparator))
 	}
 	return ""
@@ -332,10 +367,10 @@ func fleetAuditImageRepositories() (harness, persona string, set, ok bool) {
 func fleetAuditProfileLiveMatch(profile *agentv1alpha1.AgentProfile, harness, persona string) string {
 	var failed []string
 	if !helpersImageInRepository(profile.Spec.Persona.Image, persona) {
-		failed = append(failed, fmt.Sprintf(profilePinImageOutside, "persona", truncateForCondition(profile.Spec.Persona.Image, saRoleWatchValueCap), persona))
+		failed = append(failed, fmt.Sprintf(profilePinImageOutside, "persona", truncateForCondition(profile.Spec.Persona.Image, pinValueCap), persona))
 	}
 	if !helpersImageInRepository(profile.Spec.Harness.Image, harness) {
-		failed = append(failed, fmt.Sprintf(profilePinImageOutside, "harness", truncateForCondition(profile.Spec.Harness.Image, saRoleWatchValueCap), harness))
+		failed = append(failed, fmt.Sprintf(profilePinImageOutside, "harness", truncateForCondition(profile.Spec.Harness.Image, pinValueCap), harness))
 	}
 	if len(failed) > 0 {
 		return fmt.Sprintf(profilePinFailsPinsFormat, profile.Name, strings.Join(failed, profilePinPartSeparator))

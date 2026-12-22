@@ -113,10 +113,24 @@ func pinnedHelpersProfileFor(t *testing.T) *agentv1alpha1.AgentProfile {
 // fleet-audit policies name, as the chart does.
 func pinRepositories(t *testing.T) {
 	t.Helper()
-	for env, file := range map[string]string{helpersImageRepositoriesEnv: helpersPinPolicyFile, fleetAuditImageRepositoriesEnv: fleetAuditPinPolicyFile} {
-		harness, persona := helpersPolicyRepositories(t, file)
-		t.Setenv(env, `{"harness":"`+harness+`","persona":"`+persona+`"}`)
+	for _, c := range []struct {
+		pin  profilePin
+		file string
+	}{{helpersProfilePin, helpersPinPolicyFile}, {fleetAuditProfilePin, fleetAuditPinPolicyFile}} {
+		pin := c.pin
+		harness, persona := helpersPolicyRepositories(t, c.file)
+		t.Setenv(pin.repositoriesEnv, pinRepositoriesValue(pin, harness, persona))
 	}
+}
+
+// pinRepositoriesValue is what the chart sets pin.repositoriesEnv to for
+// harness and persona: for helpers, the pin document with its helpers entry.
+func pinRepositoriesValue(pin profilePin, harness, persona string) string {
+	if pin.repositoriesEnv == profilePinsEnv {
+		return fmt.Sprintf(`{"helpers":{"admissionPolicy":true,"profileShips":true,"images":{"harness":%q,"persona":%q},"scriptsOnly":true,"tools":"none","scriptPaths":{"sa-role-watch":%q,"upgrade-readiness-watch":"/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"}}}`,
+			harness, persona, testSARoleWatchPath)
+	}
+	return `{"harness":"` + harness + `","persona":"` + persona + `"}`
 }
 
 // pinTestAgent is a PlatformAgent in pinTestNS with env as spec.deployment.env.
@@ -351,7 +365,7 @@ func structuralPinCases(t *testing.T, pin profilePin, policyFile string) []pinCa
 		{name: "no repositories env", env: func(t *testing.T) { t.Setenv(pin.repositoriesEnv, "") }, why: pin.repositoriesEnv + " is unset"},
 		{name: "a repositories env the chart wouldn't write", env: func(t *testing.T) { t.Setenv(pin.repositoriesEnv, "{") }, why: pin.repositoriesEnv + " is not what the chart writes"},
 		{name: "a repositories env naming another repository", env: func(t *testing.T) {
-			t.Setenv(pin.repositoriesEnv, `{"harness":"registry.example/worker","persona":"registry.example/persona"}`)
+			t.Setenv(pin.repositoriesEnv, pinRepositoriesValue(pin, "registry.example/worker", "registry.example/persona"))
 		}, why: "is not the one string"},
 		{name: "the live profile refused by a dry-run update", faults: pinFaults{dryRun: pinDryRunRefusal(pin.profile)}, why: "a server-side dry-run of an unchanged update of the AgentProfile " + pin.profile + " is refused"},
 		{name: "a dry-run update that fails otherwise", faults: pinFaults{dryRun: apierrors.NewServiceUnavailable("busy")}, why: "a server-side dry-run of an unchanged update of the AgentProfile " + pin.profile + " failed"},
@@ -472,19 +486,19 @@ func runPinCases(t *testing.T, pin profilePin, policyFile string, profile func(t
 // TestTheHelpersPinIsInForceOnlyAsTheChartRendersIt reads the helpers pin
 // against the chart's rendered policy, as rendered and with each part the
 // operator holds changed one at a time; with the live profile changed
-// against each pin the operator checks (saRoleWatchPinFailures); and with
+// against each pin the operator checks (helpersPinFailures); and with
 // the dry-run update refused or failed.
 func TestTheHelpersPinIsInForceOnlyAsTheChartRendersIt(t *testing.T) {
 	cases := append(slices.Concat(structuralPinCases(t, helpersProfilePin, helpersPinPolicyFile), heldPartPinCases(helpersProfilePin)),
 		pinCase{name: "a harness image outside the repository", profile: func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Harness.Image = "registry.example/elsewhere:1"
-		}, why: "harness image: \"registry.example/elsewhere:1\""},
+		}, why: "images.harness: \"registry.example/elsewhere:1\""},
 		pinCase{name: "a persona image beside the repository", profile: func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Persona.Image += "-other:1"
-		}, why: "persona image:"},
+		}, why: "images.persona:"},
 		pinCase{name: "sa-role-watch repointed", profile: func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{saRoleWatchAt("/opt/kube-agents/scripts/fleet-audit/collect.py")}
-		}, why: "path: its sa-role-watch script's path"},
+		}, why: "scriptPaths.sa-role-watch: its path"},
 		pinCase{name: "scriptsOnly off", profile: func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.ScriptsOnly = false
 		}, why: "scriptsOnly"},
@@ -513,7 +527,7 @@ func TestTheFleetAuditPinIsInForceOnlyAsTheChartRendersIt(t *testing.T) {
 		pinCase{name: "a tool added, the dry-run refused", profile: func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "py", Image: "registry.example/tools:1"}}
 		}, faults: pinFaults{dryRun: pinDryRunRefusal(fleetAuditProfileName)}, why: "is refused"},
-		pinCase{name: "the other pin's repositories env unset", env: func(t *testing.T) { t.Setenv(helpersImageRepositoriesEnv, "") }},
+		pinCase{name: "the other pin's repositories env unset", env: func(t *testing.T) { t.Setenv(profilePinsEnv, "") }},
 	)
 	runPinCases(t, fleetAuditProfilePin, fleetAuditPinPolicyFile, func(t *testing.T) *agentv1alpha1.AgentProfile {
 		p := chartFleetAuditProfile(t, fleetAuditPinProfile)
