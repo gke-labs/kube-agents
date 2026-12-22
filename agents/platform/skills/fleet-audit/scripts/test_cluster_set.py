@@ -70,8 +70,13 @@ class LoadTest(ClusterSetTestCase):
         path = str(SHARED_FIXTURE)
         cs = cluster_set.load(path, environ={cluster_set.ENV_VAR: path})
         self.assertIsNotNone(cs)
-        billing = cs.status("billing-prod")
-        self.assertEqual(billing, cluster_set.ProjectStatus(True, frozenset({("us-central1", "payments")}), AT, ""))
+        payments = frozenset({("us-central1", "payments")})
+        excluded = frozenset({("us-central1", "payments-old")})
+        billing = cs.status("billing-prod", excluded_ok=True)
+        self.assertEqual(billing, cluster_set.ProjectStatus(True, payments, AT, "", excluded))
+        reason = cluster_set.REASON_EXCLUDED.format(cluster="us-central1/payments-old")
+        self.assertEqual(cs.status("billing-prod"), cluster_set.ProjectStatus(False, payments, AT, reason, excluded))
+        self.assertEqual(cs.status("web-frontend").excluded, frozenset())
         self.assertEqual(cs.status("data-eng").reason, cluster_set.REASON_INCOMPLETE)
         self.assertEqual(cs.status("ml-research"), cluster_set.ProjectStatus(False, frozenset(), None, cluster_set.REASON_INCOMPLETE))
         self.assertEqual(len(cs.status("web-frontend").clusters), 3)
@@ -88,6 +93,17 @@ class LoadTest(ClusterSetTestCase):
                 "unknown": None,
             },
             "an empty at with no clusters": {"projects": [{"project": "p", "at": "", "complete": False, "clusters": []}]},
+            "an empty excluded list": {"projects": [{"project": "p", "at": AT, "complete": True, "clusters": [], "excluded": []}]},
+            "a null excluded list": {"projects": [{"project": "p", "at": AT, "complete": True, "clusters": [], "excluded": None}]},
+            "one pair excluded in two projects": {
+                "projects": [
+                    {"project": "p", "at": AT, "complete": True, "clusters": [], "excluded": [["l", "c"]]},
+                    {"project": "q", "at": AT, "complete": True, "clusters": [], "excluded": [["l", "c"]]},
+                ]
+            },
+            "exactly the excluded cap": {
+                "projects": [{"project": "p", "at": AT, "complete": True, "clusters": [], "excluded": [["l", f"c-{i}"] for i in range(cluster_set.MAX_EXCLUDED)]}]
+            },
             "exactly the cluster cap": {
                 "projects": [{"project": "p", "at": AT, "complete": True, "clusters": [["l", f"c-{i}"] for i in range(cluster_set.MAX_CLUSTERS)]}]
             },
@@ -160,6 +176,23 @@ class LoadTest(ClusterSetTestCase):
                     {"project": "q", "at": AT, "complete": True, "clusters": [["l", f"c-{i}"] for i in range(cluster_set.MAX_CLUSTERS - 600 + 1)]},
                 ]
             },
+            "excluded not a list": broken(project(0, excluded={})),
+            "an excluded pair of three": broken(project(0, excluded=[["us-west1", "old", "x"]])),
+            "an excluded pair of one": broken(project(0, excluded=[["us-west1"]])),
+            "a null excluded pair": broken(project(0, excluded=[None])),
+            "an excluded pair with a number": broken(project(0, excluded=[["us-west1", 5]])),
+            "an excluded pair with a bad location": broken(project(0, excluded=[["us.west1", "old"]])),
+            "an excluded pair with a bad name": broken(project(0, excluded=[["us-west1", "Old"]])),
+            "an excluded pair with an empty name": broken(project(0, excluded=[["us-west1", ""]])),
+            "a cluster excluded twice in a project": broken(project(0, excluded=[["us-west1", "old"], ["us-west1", "old"]])),
+            "a cluster excluded and listed": broken(project(0, excluded=[["us-east1", "prod"]])),
+            "excluded with no at": broken(project(2, excluded=[["us-west1", "old"]])),
+            "past the excluded cap": {
+                "projects": [
+                    {"project": "p", "at": AT, "complete": True, "clusters": [], "excluded": [["l", f"c-{i}"] for i in range(600)]},
+                    {"project": "q", "at": AT, "complete": True, "clusters": [], "excluded": [["l", f"c-{i}"] for i in range(cluster_set.MAX_EXCLUDED - 600 + 1)]},
+                ]
+            },
             "notCarried not a list": broken(lambda d: d.update(notCarried="team-z")),
             "a non-string notCarried": broken(lambda d: d.update(notCarried=[3])),
             "a bad notCarried name": broken(lambda d: d.update(notCarried=["Team-Z"])),
@@ -205,6 +238,7 @@ class LoadTest(ClusterSetTestCase):
             "COMPLETE": json.dumps(entry(0, "COMPLETE", False)),
             "a second Clusters": json.dumps(entry(0, "Clusters", [["us-central1-a", "prod"]])),
             "notcarried": json.dumps(top("notcarried", ["team-a"])),
+            "Excluded": json.dumps(entry(0, "Excluded", [["us-west1", "old"]])),
             "an unknown top-level field": json.dumps(top("extra", 1)),
             "an unknown entry field": json.dumps(entry(2, "note", "x")),
         }
@@ -223,6 +257,24 @@ class LoadTest(ClusterSetTestCase):
         for e in doc["projects"]:
             e.setdefault("complete", False)
         self.assertGreater(len(json.dumps(doc, separators=(",", ":"))), cluster_set.MAX_BYTES)
+        self.assertIsNone(self.load(raw))
+
+    def test_counts_excluded_in_go_s_marshalled_size(self):
+        # Go re-marshals an entry's excluded pairs after its clusters: bare
+        # entries plus one with excluded pairs fit the raw cap, and fit the
+        # canonical one only if the excluded pairs are left uncounted.
+        bare = [{"project": f"p{i:05d}-" + "a" * 56, "clusters": []} for i in range(2000)]
+        pairs = [["l" * 63, f"c{i:04d}-" + "x" * 57] for i in range(430)]
+        doc = {"projects": bare + [{"project": "zz", "at": AT, "complete": True, "clusters": [], "excluded": pairs}]}
+        raw = json.dumps(doc, separators=(",", ":"))
+        canonical = copy.deepcopy(doc)
+        for e in canonical["projects"]:
+            e.setdefault("complete", False)
+        without = copy.deepcopy(canonical)
+        del without["projects"][-1]["excluded"]
+        self.assertLess(len(raw), cluster_set.MAX_BYTES)
+        self.assertLess(len(json.dumps(without, separators=(",", ":"))), cluster_set.MAX_BYTES)
+        self.assertGreater(len(json.dumps(canonical, separators=(",", ":"))), cluster_set.MAX_BYTES)
         self.assertIsNone(self.load(raw))
 
     def finishes_promptly(self, path):
@@ -509,6 +561,68 @@ class CoversAllTest(ClusterSetTestCase):
             cs.covers_all(collected, projects=["team-a"], now=AT_TIME + timedelta(hours=1), max_age=timedelta(minutes=40)),
             (False, f"team-a: {cluster_set.REASON_STALE}"),
         )
+
+
+def an_excluding_set():
+    """a_carried_set with team-a complete and two of its clusters excluded,
+    as the gateway writes them."""
+    doc = a_carried_set()
+    doc["projects"][0]["excluded"] = [["us-west1", "old"], ["asia-east1", "old"]]
+    return doc
+
+
+TEAM_A = [("us-east1", "prod"), ("us-central1-a", "prod")]
+TEAM_A_EXCLUDED = cluster_set.REASON_EXCLUDED.format(cluster="asia-east1/old")
+
+
+class ExcludedTest(ClusterSetTestCase):
+    """A project whose clusters exclude.clusters dropped is complete only to a
+    caller that says excluded clusters are fine (excluded_ok=True), as a
+    sweep that drops them too is; any other caller is refused, with the
+    smallest excluded cluster named."""
+
+    def test_status_refuses_by_default_and_names_the_smallest_excluded_cluster(self):
+        cs = self.loaded(an_excluding_set())
+        st = cs.status("team-a")
+        self.assertEqual((st.complete, st.reason), (False, TEAM_A_EXCLUDED))
+        self.assertEqual(TEAM_A_EXCLUDED, "asia-east1/old is excluded from the scope, so this project's clusters aren't all here")
+        self.assertEqual(st.excluded, frozenset({("us-west1", "old"), ("asia-east1", "old")}))
+        self.assertEqual(st.clusters, frozenset(TEAM_A))
+        ok = cs.status("team-a", excluded_ok=True)
+        self.assertEqual((ok.complete, ok.reason, ok.excluded), (True, "", st.excluded))
+
+    def test_an_old_set_has_no_exclusions(self):
+        cs = self.loaded(a_set())
+        self.assertEqual(cs.status("team-a").excluded, frozenset())
+        self.assertEqual(cs.covers("team-a", TEAM_A), (True, ""))
+
+    def test_a_project_that_isnt_otherwise_complete_keeps_its_reason(self):
+        doc = an_excluding_set()
+        doc["projects"][0]["complete"] = False
+        cs = self.loaded(doc)
+        self.assertEqual(cs.status("team-a").reason, cluster_set.REASON_INCOMPLETE)
+        self.assertEqual(cs.status("team-a", now=AT_TIME + timedelta(hours=2), max_age=timedelta(hours=1)).reason, cluster_set.REASON_INCOMPLETE)
+
+    def test_covers(self):
+        cs = self.loaded(an_excluding_set())
+        self.assertEqual(cs.covers("team-a", TEAM_A), (False, TEAM_A_EXCLUDED))
+        self.assertEqual(cs.covers("team-a", TEAM_A, excluded_ok=True), (True, ""))
+        self.assertEqual(cs.covers("team-a", TEAM_A[:1], excluded_ok=True), (False, f"{cluster_set.REASON_NOT_DELEGATED} (1 of 2 missing)"))
+
+    def test_covers_all(self):
+        doc = an_excluding_set()
+        doc["projects"][1]["complete"] = True
+        cs = self.loaded(doc)
+        collected = {"team-a": TEAM_A, "team-b": [("europe-west1", "edge")]}
+        self.assertEqual(cs.covers_all(collected, projects=["team-a", "team-b"]), (False, f"team-a: {TEAM_A_EXCLUDED}"))
+        self.assertEqual(cs.covers_all(collected, projects=["team-a", "team-b"], excluded_ok=True), (True, ""))
+
+    def test_locations_named_and_judgeable(self):
+        cs = self.loaded(an_excluding_set())
+        self.assertEqual(cs.locations_named("team-a", "prod"), frozenset())
+        self.assertEqual(cs.locations_named("team-a", "prod", excluded_ok=True), frozenset({"us-central1-a", "us-east1"}))
+        self.assertIs(cs.judgeable("team-a", "2026-12-18T09:00:00Z"), False)
+        self.assertIs(cs.judgeable("team-a", "2026-12-18T09:00:00Z", excluded_ok=True), True)
 
 
 class ProjectsTest(ClusterSetTestCase):

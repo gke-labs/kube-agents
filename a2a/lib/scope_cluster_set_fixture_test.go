@@ -17,13 +17,13 @@ const scopeClusterSetFixture = "testdata/scope-cluster-set.json"
 // instead of checking it. Commit the file it writes.
 const writeScopeClusterSetFixtureEnv = "KA_WRITE_SCOPE_CLUSTER_SET_FIXTURE"
 
-// fixtureScopeClusterSet is one realistic set: a complete project, an
-// incomplete one, one the scope admits but no listing carries (no at), a
+// fixtureScopeClusterSet is one realistic set: a complete project with a
+// cluster exclude.clusters drops, an incomplete one, one the scope admits but no listing carries (no at), a
 // complete project of several clusters (two of them named alike), and a
 // project left out whole.
 var fixtureScopeClusterSet = ScopeClusterSet{
 	Projects: []ScopeClusterSetProject{
-		{Project: "billing-prod", At: "2026-12-18T10:00:00Z", Complete: true, Clusters: [][]string{{"us-central1", "payments"}}},
+		{Project: "billing-prod", At: "2026-12-18T10:00:00Z", Complete: true, Clusters: [][]string{{"us-central1", "payments"}}, Excluded: [][]string{{"us-central1", "payments-old"}}},
 		{Project: "data-eng", At: "2026-12-18T09:20:00Z", Complete: false, Clusters: [][]string{{"europe-west1", "etl"}}},
 		{Project: "ml-research", Clusters: [][]string{}},
 		{Project: "web-frontend", At: "2026-12-18T10:00:00Z", Complete: true, Clusters: [][]string{

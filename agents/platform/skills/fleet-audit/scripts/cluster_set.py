@@ -29,6 +29,11 @@ The pattern each merge follows:
     if cs is None:      # every cluster-set check unevaluated, REASON_NO_SET
         ...
     ok, why = cs.covers(project, collected)   # else unevaluated with `why`
+
+A project whose clusters the install's exclude.clusters dropped is not
+complete by default (REASON_EXCLUDED): its project-level objects may belong
+to an excluded cluster. A merge whose sweep drops the same clusters passes
+excluded_ok=True to status, covers, covers_all, locations_named and judgeable.
 """
 
 from __future__ import annotations
@@ -44,9 +49,11 @@ from datetime import datetime, timedelta, timezone
 
 ENV_VAR = "KA_SCOPE_CLUSTER_SET_FILE"
 
-# The Go lib's bounds (ScopeClusterSetMaxBytes, ScopeClusterSetMaxClusters).
+# The Go lib's bounds (ScopeClusterSetMaxBytes, ScopeClusterSetMaxClusters,
+# ScopeClusterSetMaxExcluded).
 MAX_BYTES = 256 * 1024
 MAX_CLUSTERS = 1024
+MAX_EXCLUDED = MAX_CLUSTERS
 
 # Fixed reason texts for checks_unevaluated, shared so the merges word them the same.
 REASON_NO_SET = "no confirmed cluster set for this run (#10284)"
@@ -54,6 +61,8 @@ REASON_NOT_LISTED = "the scope's cluster list doesn't include this project"
 REASON_NOT_CARRIED = "this project didn't fit the cluster set's cap"
 REASON_INCOMPLETE = "this project's cluster listing is incomplete"
 REASON_STALE = "this project's cluster listing is older than this check allows"
+# `{cluster}` is the smallest excluded cluster, as location/name.
+REASON_EXCLUDED = "{cluster} is excluded from the scope, so this project's clusters aren't all here"
 # An `at` this far past the caller's `now` reads as stale: a publisher clock
 # ahead of ours can't make a listing look fresher than it is.
 CLOCK_SKEW_ALLOWANCE = timedelta(minutes=5)
@@ -73,7 +82,7 @@ _AT_RE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0
 # Unicode folding, the last match winning), so a variant spelling could read
 # one way there and another here: any other key refuses the set.
 _SET_KEYS = frozenset({"projects", "notCarried", "unknown"})
-_ENTRY_KEYS = frozenset({"project", "at", "complete", "clusters"})
+_ENTRY_KEYS = frozenset({"project", "at", "complete", "clusters", "excluded"})
 
 # RFC 3339 as GCE returns it (2026-12-18T02:00:00.123-08:00), or the set's Z form.
 _RFC3339_RE = re.compile(
@@ -147,7 +156,10 @@ class ProjectStatus:
     complete: bool
     clusters: frozenset[tuple[str, str]]  # (location, name)
     at: str | None
-    reason: str  # "" when complete; else a fixed REASON_* text
+    reason: str  # "" when complete; else a REASON_* text
+    # The clusters exclude.clusters dropped from the project's listing,
+    # (location, name); empty for a set from a gateway that names none.
+    excluded: frozenset[tuple[str, str]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -155,6 +167,7 @@ class _Entry:
     at: str | None
     complete: bool
     clusters: frozenset[tuple[str, str]]
+    excluded: frozenset[tuple[str, str]] = frozenset()
 
 
 class ClusterSet:
@@ -175,8 +188,8 @@ class ClusterSet:
 
     def _marshalled_size(self) -> int:
         """The set's size as Go's json.Marshal writes it: compact, `complete`
-        on every entry, `at` only when set, `unknown` and `notCarried` only
-        when true and non-empty. Names are DNS-1123 and `at` is ASCII, so
+        on every entry, `at` only when set, `excluded`, `unknown` and
+        `notCarried` only when non-empty or true. Names are DNS-1123 and `at` is ASCII, so
         nothing needs Go's HTML escaping."""
         doc: dict[str, object] = {}
         if self._unknown:
@@ -188,38 +201,53 @@ class ClusterSet:
                 entry["at"] = e.at
             entry["complete"] = e.complete
             entry["clusters"] = [list(c) for c in e.clusters]
+            if e.excluded:
+                entry["excluded"] = [list(c) for c in e.excluded]
             entries.append(entry)
         doc["projects"] = entries
         if self._not_carried:
             doc["notCarried"] = list(self._not_carried)
         return len(json.dumps(doc, separators=(",", ":")))
 
-    def status(self, project: str, *, now: datetime | None = None, max_age: timedelta | None = None) -> ProjectStatus:
+    def status(
+        self,
+        project: str,
+        *,
+        now: datetime | None = None,
+        max_age: timedelta | None = None,
+        excluded_ok: bool = False,
+    ) -> ProjectStatus:
         """complete only when the set lists the project with complete true (and,
         when max_age is given, its `at` is no older than now - max_age; and,
         when now is given, its `at` is no later than now +
         CLOCK_SKEW_ALLOWANCE).
         Not complete, with its REASON_*: the whole set unknown (REASON_NO_SET),
         on notCarried, absent (REASON_NOT_LISTED), complete false, or older
-        than max_age or too far in the future (REASON_STALE). max_age None
+        than max_age or too far in the future (REASON_STALE), or otherwise
+        complete but with clusters exclude.clusters dropped (`excluded`) and
+        excluded_ok False (REASON_EXCLUDED, naming the smallest): a caller
+        that judges objects any cluster of the project may own can't tell
+        an excluded cluster's from an orphan. A caller whose own run drops
+        the same clusters passes excluded_ok=True. max_age None
         adds no bound beyond the gateway's own freshness guarantee; a bound
         that overflows the calendar (timedelta.max, say) is no bound. A naive
         `now` is a caller bug: TypeError."""
         _require_aware(now)
         e = self._projects.get(project)
         clusters = e.clusters if e else frozenset()
+        excluded = e.excluded if e else frozenset()
         at = e.at if e else None
         if self._unknown:
-            return ProjectStatus(False, clusters, at, REASON_NO_SET)
+            return ProjectStatus(False, clusters, at, REASON_NO_SET, excluded)
         if project in self._not_carried:
             return ProjectStatus(False, frozenset(), None, REASON_NOT_CARRIED)
         if e is None:
             return ProjectStatus(False, frozenset(), None, REASON_NOT_LISTED)
         if not e.complete:
-            return ProjectStatus(False, clusters, at, REASON_INCOMPLETE)
+            return ProjectStatus(False, clusters, at, REASON_INCOMPLETE, excluded)
         listed = _parse_at(at)
         if now is not None and _after(listed, now, CLOCK_SKEW_ALLOWANCE):
-            return ProjectStatus(False, clusters, at, REASON_STALE)
+            return ProjectStatus(False, clusters, at, REASON_STALE, excluded)
         if max_age is not None:
             if now is None:
                 now = datetime.now(timezone.utc)
@@ -228,8 +256,11 @@ class ClusterSet:
             except OverflowError:
                 stale = False
             if stale:
-                return ProjectStatus(False, clusters, at, REASON_STALE)
-        return ProjectStatus(True, clusters, at, "")
+                return ProjectStatus(False, clusters, at, REASON_STALE, excluded)
+        if excluded and not excluded_ok:
+            location, name = min(excluded)
+            return ProjectStatus(False, clusters, at, REASON_EXCLUDED.format(cluster=f"{location}/{name}"), excluded)
+        return ProjectStatus(True, clusters, at, "", excluded)
 
     def covers(
         self,
@@ -238,8 +269,9 @@ class ClusterSet:
         *,
         now: datetime | None = None,
         max_age: timedelta | None = None,
+        excluded_ok: bool = False,
     ) -> tuple[bool, str]:
-        """True only when status(project) is complete and every listed cluster
+        """True only when status(project, excluded_ok=excluded_ok) is complete and every listed cluster
         is in `collected`: the (location, name) of each cluster whose record
         is valid (collected, or out of scope where the check leaves such a
         cluster out; a gate-failed, refused or entry-less record doesn't
@@ -249,7 +281,7 @@ class ClusterSet:
         status's REASON_* (REASON_NOT_LISTED for an absent project), or
         REASON_NOT_DELEGATED followed by "(N of M missing)"."""
         have = _pairs(collected)
-        st = self.status(project, now=now, max_age=max_age)
+        st = self.status(project, now=now, max_age=max_age, excluded_ok=excluded_ok)
         if not st.complete:
             return False, st.reason
         missing = len(st.clusters - have)
@@ -264,8 +296,10 @@ class ClusterSet:
         projects: Iterable[str],
         now: datetime | None = None,
         max_age: timedelta | None = None,
+        excluded_ok: bool = False,
     ) -> tuple[bool, str]:
-        """covers() for every project, for the fleet-wide checks: True only
+        """covers() for every project (excluded_ok passed through), for the
+        fleet-wide checks: True only
         when the set is known, carries every project the scope admits (none
         on notCarried), `projects` is not empty, and each is covered.
         Otherwise False and the reason: REASON_NO_SET for an unknown set,
@@ -284,29 +318,31 @@ class ClusterSet:
         if self._not_carried:
             return False, f"{min(self._not_carried)}: {REASON_NOT_CARRIED}"
         for project in wanted:
-            ok, why = self.covers(project, collected[project], now=now, max_age=max_age)
+            ok, why = self.covers(project, collected[project], now=now, max_age=max_age, excluded_ok=excluded_ok)
             if not ok:
                 return False, f"{project}: {why}"
         return True, ""
 
-    def locations_named(self, project: str, name: str) -> frozenset[str]:
+    def locations_named(self, project: str, name: str, *, excluded_ok: bool = False) -> frozenset[str]:
         """The locations of the listed clusters of `project` named `name`.
-        Empty when the project is absent or not complete: a resource can only
-        be attributed against a complete list."""
-        st = self.status(project)
+        Empty when the project is absent or not complete (status(project,
+        excluded_ok=excluded_ok)): a resource can only be attributed against
+        a complete list."""
+        st = self.status(project, excluded_ok=excluded_ok)
         if not st.complete:
             return frozenset()
         return frozenset(loc for loc, n in st.clusters if n == name)
 
-    def judgeable(self, project: str, created: str, *, now: datetime | None = None) -> bool:
+    def judgeable(self, project: str, created: str, *, now: datetime | None = None, excluded_ok: bool = False) -> bool:
         """The creation-time rule (#10284 option C): a resource is judged
         against the list only when created strictly before the project's `at`.
         `created` is RFC 3339, with fractional seconds and any offset as GCE
         returns it, or the set's own Z form; the two compare in UTC. False
-        unless the set is known and status(project, now=now) is complete (so,
+        unless the set is known and status(project, now=now,
+        excluded_ok=excluded_ok) is complete (so,
         with `now`, False when the project's `at` is past now +
         CLOCK_SKEW_ALLOWANCE), and False when `created` doesn't parse."""
-        st = self.status(project, now=now)
+        st = self.status(project, now=now, excluded_ok=excluded_ok)
         if not st.complete:
             return False
         e = self._projects[project]
@@ -333,8 +369,9 @@ def load(path: str | None, *, environ: Mapping[str, str] = os.environ) -> Cluste
     unreadable, over 256 KiB, not JSON, or fails the same shape checks as the
     Go validator (DNS-1123 names, unique projects in increasing order, no
     duplicate cluster in a project, `at` exactly %Y-%m-%dT%H:%M:%SZ,
-    `complete`/clusters need `at`, notCarried valid, unique and disjoint, at
-    most 1024 clusters, at most 256 KiB as Go re-marshals it), or has any
+    `complete`/clusters/excluded need `at`, excluded pairs unique and none
+    listed, notCarried valid, unique and disjoint, at most 1024 clusters and
+    1024 excluded pairs, at most 256 KiB as Go re-marshals it), or has any
     key but the ones the gateway writes. A FIFO, a symlink or anything but a
     regular file is not read. Never raises."""
     try:
@@ -373,6 +410,7 @@ def _validated(doc: object) -> ClusterSet | None:
     projects: dict[str, _Entry] = {}
     previous = None
     total = 0
+    total_excluded = 0
     for p in entries:
         if not isinstance(p, dict) or not p.keys() <= _ENTRY_KEYS:
             return None
@@ -408,7 +446,25 @@ def _validated(doc: object) -> ClusterSet | None:
             if pair in seen:
                 return None
             seen.add(pair)
-        projects[name] = _Entry(at=at, complete=complete, clusters=frozenset(seen))
+        excluded = p.get("excluded")
+        if excluded is None:
+            excluded = []
+        if not isinstance(excluded, list):
+            return None
+        if at is None and excluded:
+            return None
+        total_excluded += len(excluded)
+        if total_excluded > MAX_EXCLUDED:
+            return None
+        dropped: set[tuple[str, str]] = set()
+        for c in excluded:
+            if not isinstance(c, list) or len(c) != 2 or not _dns1123_label(c[0]) or not _dns1123_label(c[1]):
+                return None
+            pair = (c[0], c[1])
+            if pair in dropped or pair in seen:
+                return None
+            dropped.add(pair)
+        projects[name] = _Entry(at=at, complete=complete, clusters=frozenset(seen), excluded=frozenset(dropped))
     not_carried = doc.get("notCarried")
     if not_carried is None:
         not_carried = []
