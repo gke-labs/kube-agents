@@ -344,6 +344,8 @@ func TestTheCapCountsAZonedScheduleOnlyWhenItsZoneLoads(t *testing.T) {
 	} {
 		t.Run(tc.zone, func(t *testing.T) {
 			g, mk := capFixture(t)
+			// A migrated run must name a cluster (migratedClusterProblem).
+			pinFixtureProfile(t, g)
 			for i := range 31 {
 				mk(fmt.Sprintf("u%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), nil)
 			}

@@ -89,6 +89,14 @@ func migratedYielded(ctx context.Context, c client.Reader, sched *agentv1alpha1.
 	return slices.Contains(doc.Profiles[sched.Spec.ProfileRef.Name].Yield, sched.Annotations[MigratedJobIDAnnotation]), nil
 }
 
+// The parameter names a run's target is read from, as the gateway's
+// resolveProfile reads them (paramProject, paramLocation, paramCluster).
+const (
+	targetParamProject  = "project"
+	targetParamLocation = "location"
+	targetParamCluster  = "cluster"
+)
+
 // migratedClusterProblem is why a migrated schedule's run on profile with
 // params would reach the gateway naming no cluster, or "". The gateway
 // routes a run to a cluster in two ways only (a2a/gateway resolveProfile):
@@ -99,7 +107,7 @@ func migratedYielded(ctx context.Context, c client.Reader, sched *agentv1alpha1.
 // profile, which the gateway refuses too, and a project-shaped profile gives
 // a project, not a cluster.
 func migratedClusterProblem(profile *agentv1alpha1.AgentProfile, params map[string]string) string {
-	project, location, cluster := params["project"], params["location"], params["cluster"]
+	project, location, cluster := params[targetParamProject], params[targetParamLocation], params[targetParamCluster]
 	named := 0
 	for _, v := range []string{project, location, cluster} {
 		if v != "" {
@@ -117,7 +125,7 @@ func migratedClusterProblem(profile *agentv1alpha1.AgentProfile, params map[stri
 		declared[p.Name] = true
 	}
 	switch {
-	case !declared["project"] || !declared["location"] || !declared["cluster"]:
+	case !declared[targetParamProject] || !declared[targetParamLocation] || !declared[targetParamCluster]:
 		return fmt.Sprintf("AgentProfile %q is pinned to no cluster and doesn't take a cluster target", profile.Name)
 	case named != 3:
 		return fmt.Sprintf("AgentProfile %q is pinned to no cluster and the schedule doesn't name all of project, location and cluster", profile.Name)

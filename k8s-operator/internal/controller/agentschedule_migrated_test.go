@@ -375,8 +375,21 @@ func TestAScheduleCappedByMigratedNeighboursIsRetried(t *testing.T) {
 			t.Fatalf("%s: RequeueAfter = %s, want retried = %t", what, res.RequeueAfter, want)
 		}
 	}
+	t.Run("migrated neighbours with no cluster target take no place", func(t *testing.T) {
+		// Refused (ProfileTierDisallowed): they never run, so they don't cap
+		// the stamped schedule.
+		f, mk := capFixture(t)
+		for i := range 32 {
+			mk(fmt.Sprintf("m%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), migratedMut)
+		}
+		f.at(t, hourAt(1, 45))
+		if cond := acceptedOf(t, f); cond == nil || cond.Reason == agentScheduleReasonUserLimitExceeded {
+			t.Fatalf("with 32 unrunnable migrated ahead: Accepted = %+v, want not capped", cond)
+		}
+	})
 	t.Run("migrated neighbours", func(t *testing.T) {
 		f, mk := capFixture(t)
+		pinFixtureProfile(t, f)
 		for i := range 32 {
 			mk(fmt.Sprintf("m%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), migratedMut)
 		}

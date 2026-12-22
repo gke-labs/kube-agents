@@ -1892,17 +1892,17 @@ func (r *AgentScheduleReconciler) beyondUserScheduleCap(ctx context.Context, sch
 	// A scriptsOnly profile runs no user schedule (each asks a prompt), so
 	// one naming it takes no place.
 	known := make(map[string]bool, len(profiles.Items))
-	unattended := make(map[string]bool, len(profiles.Items))
+	byName := make(map[string]*agentv1alpha1.AgentProfile, len(profiles.Items))
 	for i := range profiles.Items {
 		known[profiles.Items[i].Name] = !profiles.Items[i].Spec.ScriptsOnly
-		unattended[profiles.Items[i].Name] = slices.Contains(profiles.Items[i].AllowedTierList(), agentv1alpha1.AgentProfileTierUnattended)
+		byName[profiles.Items[i].Name] = &profiles.Items[i]
 	}
 	builtins := r.builtinNames(agent)
 	now := r.now()
 	ahead := 0
 	for i := range all.Items {
 		o := &all.Items[i]
-		if o.Name == sched.Name || !userScheduleAdmissible(o, agent, builtins, known, unattended, now) {
+		if o.Name == sched.Name || !userScheduleAdmissible(o, agent, builtins, known, byName, now) {
 			continue
 		}
 		if !o.CreationTimestamp.Before(&sched.CreationTimestamp) &&
@@ -1934,11 +1934,12 @@ func (r *AgentScheduleReconciler) beyondUserScheduleCap(ctx context.Context, sch
 // userScheduleAdmissible is whether o would be admitted but for the cap: a
 // user schedule, not being deleted, whose name the trigger can carry, whose
 // prompt or script is valid for a user schedule, that matches a date, has a
-// creator or is migrated (migratedSchedule) with nothing it waits on and a
-// profile allowing unattended (unattended maps a name to that), keeps the floor, and whose profile exists and isn't scriptsOnly
+// creator or is migrated (migratedSchedule) with nothing it waits on, a
+// profile allowing unattended and a run naming a cluster
+// (migratedClusterProblem; byName maps a name to its profile), keeps the floor, and whose profile exists and isn't scriptsOnly
 // (profiles maps a name to that). accept's own checks,
 // in the same terms, so the cap counts exactly the schedules that run.
-func userScheduleAdmissible(o *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent, builtins []string, profiles, unattended map[string]bool, now time.Time) bool {
+func userScheduleAdmissible(o *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent, builtins []string, profiles map[string]bool, byName map[string]*agentv1alpha1.AgentProfile, now time.Time) bool {
 	if o.DeletionTimestamp != nil ||
 		agentScheduleOrigin(o, agent, builtins) != agentv1alpha1.AgentScheduleOriginUser ||
 		o.Labels[agentv1alpha1.AgentScheduleOriginLabel] == agentv1alpha1.AgentScheduleOriginBuiltin ||
@@ -1947,8 +1948,13 @@ func userScheduleAdmissible(o *agentv1alpha1.AgentSchedule, agent *agentv1alpha1
 		!(hasUserScheduleCreator(o) || migratedSchedule(o)) || !profiles[o.Spec.ProfileRef.Name] {
 		return false
 	}
-	if migratedSchedule(o) && (migratedWaitsForAdoption(o) != "" || !unattended[o.Spec.ProfileRef.Name]) {
-		return false
+	if migratedSchedule(o) {
+		p := byName[o.Spec.ProfileRef.Name]
+		if migratedWaitsForAdoption(o) != "" || p == nil ||
+			!slices.Contains(p.AllowedTierList(), agentv1alpha1.AgentProfileTierUnattended) ||
+			migratedClusterProblem(p, o.Spec.Parameters) != "" {
+			return false
+		}
 	}
 	cs, err := parseAgentScheduleIn(o.Spec.Schedule, o.Spec.TimeZone)
 	if err != nil || cs.Next(now).IsZero() {

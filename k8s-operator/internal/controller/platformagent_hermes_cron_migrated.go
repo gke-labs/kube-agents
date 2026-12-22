@@ -381,7 +381,7 @@ func hermesCronMigratedClause(m hermesCronMigrated, profilesWritable, listRead b
 // hermesCronOverBoundClause says how far the firing migrated jobs pass the
 // agent reader's bounds, and that those past them run on Hermes cron.
 func hermesCronOverBoundClause(m hermesCronMigrated) string {
-	return fmt.Sprintf("; %d migrated jobs in %d profiles fire, past the yield list's bounds (%d ids across at most %d profiles, within %d KiB), so %d of them aren't listed and run on Hermes cron as well as their AgentSchedules",
+	return fmt.Sprintf("; %d migrated jobs in %d profiles fire, past the yield list's bounds (%d ids across at most %d profiles, within %d KiB), so %d of them aren't listed and run on Hermes cron alone (their AgentSchedules hold them, HermesStillRunning)",
 		m.yielded+m.overBound, m.fireProfiles, hermesCronMaxProfileIDs, hermesCronMaxProfiles, hermesCronMaxProfileBytes>>10, m.overBound)
 }
 
