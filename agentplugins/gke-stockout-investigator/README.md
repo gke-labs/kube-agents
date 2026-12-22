@@ -81,7 +81,8 @@ a second run is a second incident rather than a duplicate of the first.
 
 [`tests/e2e/stockout_scenarios/`](../../tests/e2e/stockout_scenarios/) holds one script per
 kind of capacity failure — GPU scarcity, quota, rare VM shapes, Hyperdisk, priority
-starvation, duplicate and false signals. Each wedges a real workload so there is something
-to diagnose. Use `--no-alert` to wait for the autoscaler's own alert instead of publishing
-one: that is the only mode that shows whether one real incident produces exactly one
-investigation.
+starvation, duplicate and false signals. Every scenario except `10-false-signal.sh` (which
+sets `SKIP_WORKLOAD=1` and deploys no workload) wedges a real workload so there is something
+to diagnose. On those scenarios, use `--no-alert` to wait for the autoscaler's own alert
+instead of publishing one: that is the only mode that shows whether one real incident
+produces exactly one investigation.
