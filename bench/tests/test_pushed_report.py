@@ -672,6 +672,7 @@ def test_a_follow_up_the_door_absorbed_records_the_refusal(monkeypatch):
             self.refusal = ""
             self.note = ""
             self.cancel_sent = False
+            self.answer_entries: list = []
 
         @property
         def refusal_text(self):

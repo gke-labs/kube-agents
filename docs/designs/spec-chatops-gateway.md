@@ -574,7 +574,10 @@ rather than read it as "off", which is the worker's own `A2A_DELEGATE_TOOL` swit
 knob. Width, the number of children one request may ask for, is bounded by
 `A2A_DELEGATION_WIDTH_MAX`, 10 by default and at most 10: `FromEnv` refuses anything wider at
 boot, naming the variable. A batch reader takes up to `lib.DelegateBatchReadMax` (32) whatever the
-setting, past `lib.DelegateBatchMax` (16), the most any gateway may offer. A batch wider than the setting is refused whole,
+setting, past `lib.DelegateBatchMax` (16), the most any gateway may offer. A script run's parent
+(`TaskRef.TriggerScript`) is offered and held to `lib.DelegateBatchMax` whatever the setting
+(`widthFor`, #9950): a script fans out one cluster a child, so its width is how many clusters a round
+checks, and a test holds it equal to `lib.DelegateBatchMax`. A batch wider than the parent's width is refused whole,
 with a notice naming the cap, so the session can split it or choose (`delegation.width`). An absent `AllowedUsers`, or one that renders as `[""]`, admits every authenticated user, the
 same as today's ingress door; a list present but blank once its entries are trimmed and split
 admits nobody, the rule #2207 already holds for the Chat ingress list. The A2A door (backend
@@ -1043,7 +1046,7 @@ requester may delegate to (the `delegateTargets` part, `spec-a2a-payloads.md`), 
 cards, for the delegate tool the worker adapter serves to name in its addressee description. So
 does a delegating profile's own task (#6789): a submission to a profile whose card says it
 delegates, that is neither a child nor a wake, carries the profiles the delegation would accept from
-it and the width (`A2A_DELEGATION_WIDTH_MAX`, the setting a wider batch is refused under), and the rounds
+it and the width (`widthFor`: `A2A_DELEGATION_WIDTH_MAX`, or 16 for a script run's parent, what a wider batch is refused under), and the rounds
 (`roundsMax`, from `A2A_DELEGATION_ROUNDS_MAX`) when they are over one. The list
 runs the delegation's own checks on each profile, so it doesn't offer one the delegation refuses
 whatever cluster it is given: not `platform`, not a profile outside a cluster-scoped parent's
@@ -2491,7 +2494,13 @@ none of this happens.
 The gateway keeps each report the route posts into a conversation for the reply under it: a post
 the kanban notifier marks as a card's report (`report`, `a2a notify --report`, set by
 `kanban_progress_lines._with_answer` on the settled card's report post alone, never on a progress
-note, heartbeat, queued or plan line), and a scheduled run's report the gateway posted into the home channel itself (`postHomeReport`), kept under the thread it landed in; a console post also names the task it reports on (`reply_to`). The notifier
+note, heartbeat, queued or plan line; a completed card's report whose posted text passes
+`kanban_notifier.actionable_report` also carries `a2a notify --source kanban-triage`, sent by
+`kanban_chat_notify.ChatNotifyAdapter.send` and by no other caller. The notifier stores a
+`kanban-triage` row from the same card's result (`kanban_notifier.store_incident_report`) when the
+subscription has a threaded address and the write succeeds. The two can differ at the edges, an
+option past the clip limit or a failed store, and either difference leaves an `apply` under the
+report refused or acting on the report the person read), and a scheduled run's report the gateway posted into the home channel itself (`postHomeReport`), kept under the thread it landed in; a console post also names the task it reports on (`reply_to`). The notifier
 puts `reply_to` on every post into a console thread, and a console card's rolling lines are
 unkeyed posts of their own (the stand-in cannot edit), so `reply_to` and `update` alone cannot tell
 a report from a note; the mark can. A console conversation holds many chains, so its reports are
@@ -2500,7 +2509,7 @@ conversation, `lib.ThreadKeyedConversation`: a Slack, Google Chat or Teams threa
 `lib.threadKeyedPrefixes` lists, which a backend whose keys are threads joins; never a whole space or
 a thread-less DM) names no task and is kept under the key alone. Per conversation key its last eight
 reports in order (`pushedReportsPerConversation`), each with the text (cut to 64 KiB,
-`lib.PushedReportTextCap`, with a note), for a console report the root of the task it reported on, and for the post of an alert route's run the incident source of that run (`a2a-alert`, `lib.IncidentSourceAlert`; each other report has none), over at most 1024
+`lib.PushedReportTextCap`, with a note), for a console report the root of the task it reported on, for the post of an alert route's run the incident source of that run (`a2a-alert`, `lib.IncidentSourceAlert`), and for a card's report the source its request names when that source is on `lib.CardReportSources` (`kanban-triage`, `lib.IncidentSourceKanbanTriage`; any other value, or a source on a request that is not a card's report, is kept as no source and the post goes out as it would with none; each other report has none), over at most 1024
 conversations (`pushedReportsConversationsMax`) and 32 MiB of text in all
 (`pushedReportsBytesMax`); past either bound the conversation least recently posted a report to is
 forgotten whole from memory (its stored row still serves it, below), so the cache holds at most 32 MiB or one conversation (the per-conversation bounds
@@ -2561,7 +2570,7 @@ stored in the gateway's `session-state` bucket under `report.<sha256 of chat id 
 incident addresses): a thread's newest report at the thread's address, a console report at
 `(key, key#root)`. The row holds the incident source that the report was kept with
 (`incident_source`, beside `source`, which names the writer of the row), and the part of a turn
-carries it (`incidentSource`, `spec-a2a-payloads.md`), also for a report read back from the bucket. A read memory has nothing for falls back to the bucket, so a reply after a restart
+carries it (`incidentSource`, `spec-a2a-payloads.md`), also for a report read back from the bucket; a card's report's source is stored as `card_source` and goes out as `cardSource`, which a gateway or a reader from before the field ignores, so it reads the report with no source. A gateway from before `a2a notify --source` drops the request's `source` (the request decodes with `encoding/json`, which ignores a key it does not know) and an older notifier sends none: either way the card's report is kept and relayed with no source. A read memory has nothing for falls back to the bucket, so a reply after a restart
 or a failover still carries its report, and the first opening turn in a thread after one carries the
 thread's newest report once (memory's note of what it forgot does not survive the process). Writes
 are fenced by the gateway term as session records are and replace only the relay's own rows; the
