@@ -915,7 +915,7 @@ SOURCES: dict[str, Source] = {
         ),
     ),
     # The revocation process's half of that identity, in the `a2a` module: the
-    # bus user and the inbox owner it falls back to.
+    # bus user, and the inbox owner that falls back to it.
     "a2a_sessionrevoke_server_go": Source(
         "a2a/sessionrevoke/server.go",
         ("const BusUser =", "func InboxOwner("),

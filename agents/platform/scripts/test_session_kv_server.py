@@ -17731,8 +17731,9 @@ class TestTriageGate(unittest.TestCase):
                         ).fetchone()[0]
                     size = len(record.encode("utf-8"))
                     self.assertLessEqual(size, copies * cap + 4096)
-                    # The bound is the tight one: each copy is really there.
-                    self.assertGreater(size, (copies - 1) * cap)
+                    # The bound is the tight one: each copy is really there,
+                    # so a record missing one falls a whole cap short.
+                    self.assertGreater(size, copies * cap - 4096)
                     over = self._event(message=fill + "x")
                     resp = self._gate(over)
                     self.assertEqual(resp.status_code, 413)
