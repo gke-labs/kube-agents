@@ -36,7 +36,7 @@
 # Tier's spec.permissions, or deleting a Tier that has them, needs the escalate verb on
 # clusterroles.
 # And templates/helpers-script-paths-admission-policy.yaml, written in the chart: the helpers
-# AgentProfile must keep its sa-role-watch and upgrade-readiness-watch script entries at the
+# AgentProfile must keep its sa-role-watch, upgrade-readiness-watch and listing-none-watch script entries at the
 # paths reserved for them in the worker image, spec.scriptsOnly true, no spec.tools, and its harness and persona images in the
 # repositories this chart renders for it from profiles.helpers and global.imageRegistry (any tag
 # or digest).
@@ -198,7 +198,8 @@ operator:
   # A2A bus images from global.thirdPartyImageRegistry) and the image values
   # below, so a
   # mirrored install does not need to hand-write them; anything set here is
-  # appended afterwards and therefore still wins.
+  # appended afterwards and therefore still wins. The one exception is
+  # HELPERS_PROFILE_IMAGE_REPOSITORIES: an entry of that name fails the render.
   extraEnv: []
   image:
     repository: ghcr.io/gke-labs/kube-agents/k8s-operator
@@ -2191,11 +2192,12 @@ platformAgent:
     # `Disabled` (the default) or `Enabled`. Enabled gives the chart's built-in
     # `read` and `unattended` Tiers their read rules
     # (files/builtin-tier-read-rules.yaml) and sets the PlatformAgent's
-    # spec.security.tierIdentity. The operator turns tier identity on only in a
-    # release that carries every piece it needs (#9520, #9521, #9693), and only
-    # once the TierIdentityReady condition is True; until then the condition
-    # says what is missing and nothing changes. Once tier identity is on, a
-    # task at a built-in tier reads only the resources those rules name:
+    # spec.security.tierIdentity. The rules apply at once: the operator renders
+    # them, and kube-proxy holds a task at either built-in tier to them, while
+    # the broker runs no kubectl for those tasks. The per-tier mint waits: the
+    # operator turns it on only in a release that carries every piece it needs
+    # (#9520, #9521, #9693), and only once the TierIdentityReady condition is
+    # True. A task at a built-in tier reads only the resources those rules name:
     # every built-in Kubernetes resource but Secrets, plus metrics,
     # kube-agents' own resources and the Argo CD, Flux and Config Sync
     # resources; a cluster's other CustomResourceDefinitions only once added
@@ -2538,7 +2540,7 @@ platformAgent:
     #     role: context           # read-only reference material
     #
     # role is what the agent does with the repository. The list holds up to
-    # 64 entries.
+    # 2,000 entries.
     #   gitops   At most one. Read-write. By default, the fleet audit puts its
     #            ledger issue and its fix pull requests here.
     #   managed  Any number. Read-write, with the same access as the gitops
@@ -3089,13 +3091,15 @@ profiles:
   # script, run by a built-in schedule: feedback-prompt, by the
   # feedback-prompt-canary built-in (13:00 UTC daily, a shadow run that posts
   # nothing), and memory-dream, by the memory-dream-canary built-in (hourly, a
-  # shadow run that runs no curator command). It also holds sa-role-watch (no
-  # schedule runs it yet), and the kube-agents-helpers-script-paths admission
-  # policy pins that entry, scriptsOnly, an empty spec.tools and its harness and
-  # persona image repositories. It always sets scriptsOnly (not a value), so the
-  # gateway refuses a prompt task on it.
+  # shadow run that runs no curator command). It also holds sa-role-watch, run
+  # hourly by the sa-role-watch-canary built-in (a shadow run that posts
+  # nothing) only where the policy below ships and the live profile passes its
+  # pins. The kube-agents-helpers-script-paths admission policy pins that entry,
+  # scriptsOnly, an empty spec.tools and its harness and persona image
+  # repositories. It always sets scriptsOnly (not a value), so the gateway
+  # refuses a prompt task on it.
   # Enabling it needs this chart's AgentProfile CRD: apply crds/ first, since
-  # helm upgrade doesn't. Off until the first helper schedule runs on it.
+  # helm upgrade doesn't. Off by default.
   helpers:
     enabled: false
     description: >-

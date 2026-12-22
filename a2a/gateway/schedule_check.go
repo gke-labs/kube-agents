@@ -157,6 +157,9 @@ func scheduleCheck(src scheduleSource, s lib.TriggerSubmit, now time.Time) (reas
 		if sched.Builtin {
 			return lag("AgentSchedule " + name + " is a built-in, not a user schedule")
 		}
+	default:
+		// An origin with no provenance rule here fails closed.
+		return lib.TriggerRefusedInvalid, fmt.Sprintf("the schedule check has no rule for a %q submission", s.Trigger.Origin)
 	}
 	if problem := scheduleMismatch(sched, s); problem != "" {
 		return lag("the submission doesn't match AgentSchedule " + name + ": " + problem)

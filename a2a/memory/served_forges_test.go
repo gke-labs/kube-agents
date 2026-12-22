@@ -12,7 +12,7 @@ import (
 // tests/data/served_forge_keys.json: managed_repos, github_host and the
 // operator's served_forges written to disk and read through
 // ConfiguredManagedRepos. The broker column is the gate's own answer
-// (agents/platform/scripts/test_gitops_workspace.py), and the operator's
+// (agents/platform/scripts/test_credential_proxy.py), and the operator's
 // value is held to served (k8s-operator/internal/controller). The gateway
 // never counts a key the gate doesn't match, and counts every one it does
 // while the operator writes the key.

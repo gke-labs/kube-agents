@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -155,6 +156,19 @@ func TestTheWebConsoleCRPolicyHoldsTheConsoleToItsOwnFields(t *testing.T) {
 		}
 	}
 
+	// A list at the CRD's limit is inside the policy's cost budget: the API
+	// server refuses a request whose policy evaluation runs past it.
+	const repositoriesAtLimit = 2000
+	var atLimit strings.Builder
+	atLimit.WriteString(`{"spec":{"integration":{"repositories":[{"forge":"github","repository":"gke-labs/kube-agents","role":"gitops"}`)
+	for i := 1; i < repositoriesAtLimit; i++ {
+		fmt.Fprintf(&atLimit, `,{"forge":"github","repository":"gke-labs/repo-%05d","role":"managed"}`, i)
+	}
+	atLimit.WriteString(`]}}}`)
+	if err := patch(console, atLimit.String()); err != nil {
+		t.Errorf("a list of %d repositories: refused, want admitted: %v", repositoriesAtLimit, err)
+	}
+
 	const (
 		specRule        = "may change only spec.integration on"
 		integrationRule = "may change only spec.integration.forges, repositories and github"
@@ -204,5 +218,56 @@ func TestTheWebConsoleCRPolicyHoldsTheConsoleToItsOwnFields(t *testing.T) {
 	}
 	if ptr.Deref(got.Spec.Deployment.Tag, "") != "v2" || got.Labels["team"] != "other" {
 		t.Errorf("the other identities' changes did not land: tag %v, labels %v", got.Spec.Deployment.Tag, got.Labels)
+	}
+
+	// The policy's costliest evaluation at the limit: two forges that declare
+	// one host, which makes the policy compare every repository that names
+	// either, old against new, and 2,000 such repositories with long values.
+	// The field allows 2,048 characters, which 2,000 entries cannot all use:
+	// the API server stores an object of 1.5 MiB at most, and longAt2000 is
+	// about the longest value that leaves 2,000 entries inside it. A request
+	// whose policy evaluation runs past the cost budget is refused, so an
+	// admitted save is inside it.
+	const longAt2000 = 560
+	longList := func(changed int) string {
+		var b strings.Builder
+		b.WriteString(`[`)
+		for i := range repositoriesAtLimit {
+			if i > 0 {
+				b.WriteString(`,`)
+			}
+			role, mark := "managed", ""
+			if i == 0 {
+				role = "gitops"
+			}
+			if i == changed {
+				mark = "-changed"
+			}
+			name := fmt.Sprintf("https://gitlab.example.com/limit-group/repo-%05d%s-", i, mark)
+			name += strings.Repeat("a", longAt2000-len(name))
+			fmt.Fprintf(&b, `{"forge":"gitlab-%d","repository":%q,"role":%q}`, i%2, name, role)
+		}
+		b.WriteString(`]`)
+		return b.String()
+	}
+	const unchanged = -1
+	twoForgesOneHost := `{"spec":{"integration":{"github":null,"forges":[` +
+		`{"name":"gitlab-0","provider":"gitlab","host":"gitlab.example.com","namespace":"limit-group","credentialsRef":{"name":"gitlab-token"}},` +
+		`{"name":"gitlab-1","provider":"gitlab","host":"gitlab.example.com","namespace":"limit-group","credentialsRef":{"name":"gitlab-token"}}],` +
+		`"repositories":` + longList(unchanged) + `}}}`
+	t.Logf("the save is %d bytes", len(twoForgesOneHost))
+	if err := patch(admin, twoForgesOneHost); err != nil {
+		t.Fatalf("the admin could not store two forges at one host with %d repositories of %d characters: %v", repositoriesAtLimit, longAt2000, err)
+	}
+	if err := patch(console, `{"metadata":{"annotations":{"kubeagents.x-k8s.io/reasoning-level":"low"}}}`); err != nil {
+		t.Errorf("the console's annotation save over %d long repositories of two forges at one host: refused, want admitted: %v", repositoriesAtLimit, err)
+	}
+	if err := patch(console, `{"spec":{"integration":{"repositories":`+longList(unchanged)+`}}}`); err != nil {
+		t.Errorf("the console's save of the same %d long repositories: refused, want admitted: %v", repositoriesAtLimit, err)
+	}
+	// The comparison ran: one changed entry among them is refused by its rule.
+	const oneHostRule = "may not change the repositories of forges that declare one host"
+	if err := patch(console, `{"spec":{"integration":{"repositories":`+longList(repositoriesAtLimit-1)+`}}}`); err == nil || !strings.Contains(err.Error(), oneHostRule) {
+		t.Errorf("a changed repository of a forge that shares its host: %v, want refused by %q", err, oneHostRule)
 	}
 }
