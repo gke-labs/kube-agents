@@ -19,6 +19,9 @@ hands over the clusters `spec.scope.exclude.clusters` names, which the collector
 that list clusters leave out (#3081): the scope is otherwise per project, so without them an
 excluded cluster in a swept project is read like any other. An install that declares no scope has drawn
 no boundary; the answer is None there, and the audit keeps the listing it had.
+On a profile worker an unset render is not that answer: no worker is handed
+one, so a task there that names none is refused (ScopeRequired) rather than
+widened to the listing.
 With no snapshot yet, or one that does not parse, the operator's render answers
 instead: a present block is the management project alone, partial, until the
 reconcile writes the resolved set.
@@ -57,6 +60,7 @@ import io
 import json
 import os
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -124,6 +128,16 @@ class ScopeRenderUnreadable(Exception):
     report, not an install that declares no scope."""
 
 
+class ScopeRequired(ScopeRenderUnreadable):
+    """A task on a profile worker named no scope render. A script task's
+    environment is cleared to the script runner's own
+    (a2a/worker-adapter/script.go), and no profile worker is handed the render,
+    so an unset KUBEAGENTS_SCOPE_FILE there says nothing about what the install
+    declared; reading it as "no scope" would widen the run to every project
+    and cluster. A ScopeRenderUnreadable, so callers that already stop on an
+    unreadable render stop here too."""
+
+
 # The collectors' scope flags, which `collector_args` spells with the
 # constants the collectors parse them by, so the two cannot drift apart.
 SCOPE_PROJECTS_FLAG = fleet_scope_args.SCOPE_PROJECTS_FLAG
@@ -166,6 +180,11 @@ BOUNDARY_KEY = "boundary"
 # render may have gained a block since that tick. It says whether a block is
 # present; the resolved set is the reconcile's to write.
 SCOPE_FILE_ENV = "KUBEAGENTS_SCOPE_FILE"
+# Set on every profile worker (k8s-operator/internal/controller/
+# agentprofile_pool.go) and handed to its script tasks and its model tasks'
+# tool children, never on the agent pod: where an unset render isn't evidence
+# of an undeclared scope.
+SCRIPT_MODE_ENV = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
 RENDER_PRESENT_KEY = "present"
 # Where the management project's id is read when the render alone answers: the
 # sweep is then that project, until the next tick writes the resolved set. One
@@ -332,11 +351,21 @@ def management_project_id(agent_home: str | os.PathLike | None = None) -> str | 
     return None
 
 
+def _require_scope_in_script_mode() -> None:
+    """Raise ScopeRequired in a profile worker's task that names no render: the
+    variable unset, empty or only whitespace. Elsewhere (the agent pod, a
+    checkout) an unset render keeps its meaning."""
+    if (os.environ.get(SCRIPT_MODE_ENV) or "").strip() and not (os.environ.get(SCOPE_FILE_ENV) or "").strip():
+        raise ScopeRequired(f"a profile worker's task needs {SCOPE_FILE_ENV}; it names no scope render")
+
+
 def _read_render() -> dict | None:
     """The operator's render of spec.scope; None when no render is named (a
     checkout, an image ahead of its operator). A named render that cannot be
     read or parsed raises: answering "no scope" there would send the SOPs'
-    manual path to the listing on an install that may well declare one."""
+    manual path to the listing on an install that may well declare one. A
+    profile worker's task that names none raises ScopeRequired."""
+    _require_scope_in_script_mode()
     render = os.environ.get(SCOPE_FILE_ENV)
     if not render:
         return None
@@ -412,7 +441,9 @@ def declared_scope_targets(agent_home: str | os.PathLike | None = None) -> Scope
     """The declared scope's resolved projects, or None when the install declared
     no scope, in which case the caller enumerates as it did before this module
     existed. With no snapshot, or a file that is not one, the operator's render
-    answers (see `_from_render`); a named render that cannot be read raises."""
+    answers (see `_from_render`); a named render that cannot be read raises,
+    and so does a profile worker's task that names none (ScopeRequired)."""
+    _require_scope_in_script_mode()
     path = snapshot_path(agent_home)
     try:
         parsed = json.loads(path.read_text(encoding="utf-8"))
@@ -502,29 +533,38 @@ def declared_scope_targets(agent_home: str | os.PathLike | None = None) -> Scope
 #
 # The helper scripts' fleet cluster list. Under spec.mode: next the operator
 # mounts the scope publisher's resolved scope read-only and names it in
-# KUBEAGENTS_RESOLVED_SCOPE_FILE (pinned empty outside next); the document's
-# `clusters` map holds each member project's clusters as the publisher's probe
-# listed them. Without it the list is what it was before: the Cluster Agent
+# KUBEAGENTS_RESOLVED_SCOPE_FILE (pinned empty outside next); the listing the
+# document points to (below) holds each member project's clusters as the
+# publisher's probe listed them. Without it the list is what it was before: the Cluster Agent
 # profiles' `cluster_identity` blocks, and this module is the one place that
 # walks the profiles directory for them (the scripts used to walk it each on
 # their own). `list_scope_clusters` is the narrow interface a later fleet read
 # cache can stand behind.
 RESOLVED_SCOPE_FILE_ENV = "KUBEAGENTS_RESOLVED_SCOPE_FILE"
 # The cluster listings' own ConfigMap, mounted beside it (#9662): the gzip map the
-# document's `clustersRef` points to. Read in place of the document's own map when its
-# sha256 and run match the pointer; anything else (unset, unmounted, another run's bytes)
-# falls back to the document's map, so an unreadable listing never reads as "no clusters".
+# document's `clustersRef` points to, read when its sha256 and run match the pointer. The
+# document carries no map of its own (#10680), so anything else (unset, unmounted, another
+# run's bytes) reads each member as unread, never as "no clusters".
 SCOPE_CLUSTERS_FILE_ENV = "KUBEAGENTS_SCOPE_CLUSTERS_FILE"
 RESOLVED_CLUSTERS_REF_KEY = "clustersRef"
 # What the listing file may inflate to: scope_publisher.LISTING_MAX_JSON_BYTES, the gateway's
 # scopeClustersMaxBytes (not imported, for the reason below).
 LISTING_MAX_JSON_BYTES = 16 * 1024 * 1024
+# The document and the listing are two ConfigMap volumes, and the kubelet refreshes each on
+# its own period (about a minute, plus jitter). For a while after each publisher run one file
+# can be the new run's and the other the old one's, so the digest doesn't match. A reader
+# whose pointer doesn't match its listing reads both files again every
+# LISTING_SETTLE_POLL_SECONDS until they agree, for up to LISTING_SETTLE_SECONDS (past the
+# kubelet's period), before it reads the members unread (#10680). A caller that can't wait
+# (an interactive one) passes settle_seconds=0.
+LISTING_SETTLE_SECONDS = 90
+LISTING_SETTLE_POLL_SECONDS = 10
 PROFILES_DIR = "profiles"
 # The resolved scope's wire keys (scope_publisher.py owns them; it is not
 # imported here, because it imports the reconcile, whose import has side effects).
 RESOLVED_VERSION = 1
 RESOLVED_STATE_OK = "ok"
-RESOLVED_CLUSTERS_KEY = "clusters"
+RESOLVED_CLUSTERS_KEY = "clusters"  # a listing entry's clusters
 RESOLVED_AT_KEY = "at"
 # Which source answered `list_scope_clusters`.
 SOURCE_RESOLVED_SCOPE = "resolved-scope"
@@ -667,41 +707,48 @@ def _read_resolved(path: str) -> tuple[dict | None, list, str | None]:
     return parsed, rows, None
 
 
-def _listing_map(document: dict) -> dict | None:
-    """The clusters map from the listing file the document points to, or None to use the
-    document's own map: no pointer, no file, another run's or another object's bytes, or
-    bytes that aren't the gzip JSON object the publisher writes.
+def _listing_map(document: dict) -> tuple[dict | None, str | None, bool]:
+    """The clusters map from the listing file the document points to, with why there is
+    none and whether that is a digest mismatch (the one case a later read can fix). None
+    when there is none to read (each member then reads unread): no pointer, no file,
+    another run's or another object's bytes, or bytes that aren't the gzip JSON object the
+    publisher writes.
 
     `document` is already an ok document of this version (_read_resolved). The pointer's
     name isn't checked: the file is the operator's one listing ConfigMap, mounted, and the
     digest says whether its bytes are this document's. A pointer this reader can't follow
-    (unreadable, another digest, not gzip, past the inflate bound) is said on stderr, as
-    the gateway logs it; no file named (an older operator) or another run's pointer is not.
+    (unreadable, another digest, not gzip, past the inflate bound) has a problem for the
+    caller to say on stderr, as the gateway logs it; no file named (an older operator) or
+    another run's pointer has none.
     """
     ref = document.get(RESOLVED_CLUSTERS_REF_KEY)
     path = os.environ.get(SCOPE_CLUSTERS_FILE_ENV, "").strip()
-    if not path or not isinstance(ref, dict) or ref.get("resolvedAt") != document.get("resolvedAt"):
-        return None
+    at, digest = document.get("resolvedAt"), (ref or {}).get("sha256") if isinstance(ref, dict) else None
+    # A pointer with no digest or no run can never match a file, so it is no pointer: it
+    # neither waits nor reads as a mismatch (the Go readers require the same).
+    if (not path or not isinstance(ref, dict) or not isinstance(at, str) or not at or ref.get("resolvedAt") != at
+            or not isinstance(digest, str) or not digest):
+        return None, None, False
     try:
         data = Path(path).read_bytes()
     except OSError as e:
-        return _listing_unusable(path, f"cannot be read ({e.strerror or e})")
+        return None, f"cannot be read ({e.strerror or e})", False
     if hashlib.sha256(data).hexdigest() != ref.get("sha256"):
-        return _listing_unusable(path, "is not the resolved scope's (digest mismatch)")
+        return None, "is not the resolved scope's (digest mismatch)", True
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
             text = stream.read(LISTING_MAX_JSON_BYTES + 1)
         if len(text) > LISTING_MAX_JSON_BYTES:
-            return _listing_unusable(path, "inflates past its bound")
+            return None, "inflates past its bound", False
         value = json.loads(text.decode("utf-8"))
     except (OSError, ValueError, EOFError):
-        return _listing_unusable(path, "is not gzip JSON")
-    return value if isinstance(value, dict) else _listing_unusable(path, "is not a JSON object")
+        return None, "is not gzip JSON", False
+    return (value, None, False) if isinstance(value, dict) else (None, "is not a JSON object", False)
 
 
-def _listing_unusable(path: str, problem: str) -> None:
-    print(f"scope cluster listings at {path} {problem}; using the resolved scope's own map", file=sys.stderr)
-    return None
+def _listing_unusable(problem: str) -> None:
+    path = os.environ.get(SCOPE_CLUSTERS_FILE_ENV, "").strip()
+    print(f"scope cluster listings at {path} {problem}; the members' clusters read unread", file=sys.stderr)
 
 
 def _listed_entry(project: str, entry: object, excluded: set) -> ProjectClusters | None:
@@ -733,19 +780,29 @@ def _stale_problem(document: dict, render: dict) -> str | None:
     return None
 
 
-def _from_resolved(path: str, management_project: str | None) -> ScopeClusters:
+def _from_resolved(path: str, management_project: str | None, settle_seconds: float = LISTING_SETTLE_SECONDS,
+                   sleep=time.sleep, clock=time.monotonic) -> ScopeClusters:
     """Next mode's answer: the management project and the explicit projects to
-    list live, and each member project's clusters from the resolved scope's
-    `clusters` map, or unread."""
+    list live, and each member project's clusters from the listing the resolved
+    scope points to, or unread."""
     render = _read_render() or {}
     exclude_patterns = [p for p in ((render.get("exclude") or {}).get("projects") or []) if isinstance(p, str)]
     excluded_clusters = _excluded_clusters(render)
     excluded = set(excluded_clusters)
-    document, rows, problem = _read_resolved(path)
-    if document is not None and render:
-        problem = _stale_problem(document, render)
-        if problem:
-            document = None
+    deadline = clock() + max(settle_seconds, 0)
+    while True:
+        document, rows, problem = _read_resolved(path)
+        if document is not None and render:
+            problem = _stale_problem(document, render)
+            if problem:
+                document = None
+        listing, unusable, mismatch = _listing_map(document) if document else (None, None, False)
+        # Only a mismatch waits: the lagging volume catches up within the kubelet's period.
+        if not mismatch or clock() >= deadline:
+            break
+        sleep(min(LISTING_SETTLE_POLL_SECONDS, max(deadline - clock(), 0)))
+    if unusable:
+        _listing_unusable(unusable)
     dropped = {p for p in ((document or {}).get(EXCLUDED_KEY) or []) if isinstance(p, str)}
 
     def left_out(project: str) -> bool:
@@ -763,10 +820,8 @@ def _from_resolved(path: str, management_project: str | None) -> ScopeClusters:
                 entries.append(ProjectClusters(project, STATUS_LIST_LIVE, reason=LIVE_EXPLICIT_REASON))
                 seen.add(project)
     note = DOCUMENT_UNREAD_REASON.format(path=path, problem=problem) if problem else None
-    clusters_map = _listing_map(document) if document else None
-    if clusters_map is None:
-        clusters_map = (document or {}).get(RESOLVED_CLUSTERS_KEY)
-    clusters_map = clusters_map if isinstance(clusters_map, dict) else {}
+    # Only the listing object: a map left in a document from before #10680 is not read.
+    clusters_map = listing or {}
     for row in sorted(rows, key=lambda r: r["id"]):
         project = row["id"]
         if project in seen or left_out(project):
@@ -795,16 +850,21 @@ def _from_resolved(path: str, management_project: str | None) -> ScopeClusters:
                          path=path, note=note)
 
 
-def list_scope_clusters(agent_home: str | os.PathLike | None = None, management_project: str | None = None) -> ScopeClusters:
+def list_scope_clusters(agent_home: str | os.PathLike | None = None, management_project: str | None = None,
+                        settle_seconds: float = LISTING_SETTLE_SECONDS) -> ScopeClusters:
     """The fleet's clusters by project. Under spec.mode: next
     (KUBEAGENTS_RESOLVED_SCOPE_FILE set) the resolved scope answers: member
-    projects LISTED from its `clusters` map or UNREAD with the reason, the
+    projects LISTED from the cluster listing it points to or UNREAD with the
+    reason (a listing that doesn't match its pointer yet is read again for up
+    to `settle_seconds`; see LISTING_SETTLE_SECONDS), the
     management project (`management_project`, else GCP_PROJECT_ID) and the
     explicit projects LIST_LIVE, spec.scope.exclude.clusters left out. A
     named scope render that cannot be read raises ScopeRenderUnreadable.
     Otherwise the Cluster Agent profiles answer, as the scripts read them
-    before (`profile_identities`)."""
+    before (`profile_identities`). A profile worker's task that names no scope render
+    raises ScopeRequired."""
+    _require_scope_in_script_mode()
     path = resolved_scope_file()
     if path is None:
         return _from_profiles(agent_home)
-    return _from_resolved(path, management_project)
+    return _from_resolved(path, management_project, settle_seconds)
