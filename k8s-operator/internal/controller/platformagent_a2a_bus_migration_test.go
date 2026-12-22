@@ -1645,7 +1645,7 @@ func TestTheSnapshotPhaseCreatesAOnePodStage(t *testing.T) {
 		t.Errorf("stage request %s for %d bytes of caps; want at least the caps, within 20%%, in whole GiB", got.String(), caps)
 	}
 	if got.String() != "17Gi" {
-		t.Errorf("stage request %s, want 17Gi for today's caps (14.555 GiB, 16.01 GiB with 10%% headroom)", got.String())
+		t.Errorf("stage request %s, want 17Gi for today's caps (14.618 GiB, 16.08 GiB with 10%% headroom)", got.String())
 	}
 }
 

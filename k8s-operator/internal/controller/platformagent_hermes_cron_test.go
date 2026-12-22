@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -70,9 +71,144 @@ func TestHermesCronGatesCoverTheRosters(t *testing.T) {
 		t.Fatalf("hermesCronGates is out of step with the rosters:\n got %v\nwant %v", hermesCronShippedRoster, shipped)
 	}
 	for id, g := range hermesCronGates {
-		if g.replaced == (g.retiresWith != "") {
-			t.Errorf("%s: a gate is either replaced or retires with an issue, not both or neither", id)
+		kinds := 0
+		for _, set := range []bool{g.replaced, g.droppedWith != "", g.sweeps != nil, g.derived} {
+			if set {
+				kinds++
+			}
 		}
+		if kinds != 1 {
+			t.Errorf("%s: a gate is exactly one of replaced, droppedWith, sweeps or derived; it sets %d", id, kinds)
+		}
+		if g.sweeps != nil && len(g.sweeps) == 0 {
+			t.Errorf("%s: a sweeps gate names its sweeps", id)
+		}
+	}
+	// oobe runs bootstrap-inventory-scan's work, so the scan leaves with oobe's
+	// replacement, not as a job of its own; the tick goes after everything.
+	if g := hermesCronGates["bootstrap-inventory-scan"]; g.droppedWith != "#5623" {
+		t.Errorf("bootstrap-inventory-scan should be dropped with oobe's change (#5623): %+v", g)
+	}
+	if !hermesCronGates[hermesCronTickJob].derived {
+		t.Errorf("%s should be the derived gate", hermesCronTickJob)
+	}
+}
+
+// The repo watcher leaves the roster only once every sweep it runs has a home,
+// so its gate names exactly the sweeps github_scan_gate.py registers: a sweep
+// added there fails here until the gate says where it moves.
+func TestTheRepoWatcherGateNamesEverySweep(t *testing.T) {
+	raw, err := os.ReadFile("../../../agents/platform/scripts/github_scan_gate.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := regexp.MustCompile(`(?ms)^SWEEPS = \{\n(.*?)^\}`).FindSubmatch(raw)
+	if block == nil {
+		t.Fatal("github_scan_gate.py has no SWEEPS = { ... } block")
+	}
+	// Every line of the block is a sweep entry, a comment or blank: a line in
+	// any other spelling (a single-quoted or constant key) fails rather than
+	// being skipped, so no entry can slip past the gate.
+	entry := regexp.MustCompile(`^\s+"([a-z][a-z0-9_]*)":`)
+	var want []string
+	for _, line := range strings.Split(string(block[1]), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		m := entry.FindStringSubmatch(line)
+		if m == nil {
+			t.Fatalf("SWEEPS has a line this test can't read as a sweep entry: %q", line)
+		}
+		want = append(want, m[1])
+	}
+	slices.Sort(want)
+	var got []string
+	for name := range hermesCronGates["github-repo-watcher"].sweeps {
+		got = append(got, name)
+	}
+	slices.Sort(got)
+	if len(want) == 0 || !slices.Equal(got, want) {
+		t.Fatalf("github-repo-watcher's gate names sweeps %v; github_scan_gate.py registers %v", got, want)
+	}
+}
+
+// The tick is derived: it waits while any other job's gate or the migration
+// does, and is met once they all are, though it is still rostered.
+func TestTheTicksGateWaitsForEveryOtherGate(t *testing.T) {
+	live := []builtinSchedule{{Name: "compliance-audit", ReplacesHermes: true}}
+	roster := []string{"compliance-audit", hermesCronTickJob}
+	tick := hermesCronTickJob + " (after every other job and the migration)"
+	if got := hermesCronUnmet(live, roster, true); len(got) != 0 {
+		t.Errorf("every other gate met and the migration in: the tick should be met, got %v", got)
+	}
+	if got := hermesCronUnmet(live, roster, false); !slices.Equal(got, []string{hermesCronMigrationPrerequisite, tick}) {
+		t.Errorf("without the migration the tick waits: got %v", got)
+	}
+	if got := hermesCronUnmet(nil, roster, true); !slices.Equal(got, []string{"compliance-audit", tick}) {
+		t.Errorf("with a job unreplaced the tick waits: got %v", got)
+	}
+	if got := hermesCronUnmet(nil, []string{"chat-delivery-watch", "github-repo-watcher"}, true); !slices.Contains(got, "chat-delivery-watch (dropped with #5622)") ||
+		!slices.ContainsFunc(got, func(u string) bool {
+			return strings.HasPrefix(u, "github-repo-watcher (moves with its sweeps: issues (#5622), listing_none (")
+		}) {
+		t.Errorf("a dropped or sweeps job is unmet while rostered: got %v", got)
+	}
+}
+
+// The removal release can't be chosen while any gate is unmet or without the
+// migration, nor unless the release before it (where a rollback lands) could
+// keep every yielded job off: the marks, the profiles map, the fire path and
+// the zoned marks shipped at least two releases earlier, and every replaced
+// job's row live before removal.
+func TestTheRemovalReleaseMeetsEveryGate(t *testing.T) {
+	if got := hermesCronRemovalProblems(hermesCronRemovalSince, builtinSchedules(a2aTestAgent()), hermesCronShippedRoster, hermesCronMigrationInRelease,
+		hermesCronRemovalSinces{hermesCronMarkerSince, hermesCronProfilesSince, hermesCronMigratedSince, hermesCronTimeZoneSince}); len(got) != 0 {
+		t.Fatalf("hermesCronRemovalSince %q can't remove Hermes cron in this release:\n%s", hermesCronRemovalSince, strings.Join(got, "\n"))
+	}
+	saved := hermesCronGates["compliance-audit"]
+	t.Cleanup(func() { hermesCronGates["compliance-audit"] = saved })
+	live := []builtinSchedule{{Name: "compliance-audit", ReplacesHermes: true}}
+	roster := []string{"compliance-audit", hermesCronTickJob}
+	ok := hermesCronRemovalSinces{marker: "0.68.0", profiles: "0.67.0", migrated: "0.68.0", timeZone: "0.68.0"}
+	with := func(f func(*hermesCronRemovalSinces)) hermesCronRemovalSinces { s := ok; f(&s); return s }
+	tick := "unmet: " + hermesCronTickJob + " (after every other job and the migration)"
+	for _, tc := range []struct {
+		name, removal, liveSince string
+		rows                     []builtinSchedule
+		migration                bool
+		since                    hermesCronRemovalSinces
+		want                     []string
+	}{
+		{name: "not chosen", removal: ""},
+		{name: "everything shipped two releases earlier, the row live the release before", removal: "0.70.0", liveSince: "0.69.0", rows: live, migration: true, since: ok},
+		{name: "not a release", removal: "latest", want: []string{"the removal release latest isn't a release (X.Y.0)"}},
+		{name: "a new major", removal: "1.0.0", want: []string{"the removal release 1.0.0 opens a major version, so the release before it can't be told"}},
+		{name: "a job unreplaced", removal: "0.70.0", liveSince: "0.69.0", migration: true, since: ok, want: []string{"unmet: compliance-audit", tick}},
+		{name: "no migration", removal: "0.70.0", liveSince: "0.69.0", rows: live, since: ok, want: []string{"unmet: " + hermesCronMigrationPrerequisite, tick}},
+		{name: "marks in the release before", removal: "0.70.0", liveSince: "0.69.0", rows: live, migration: true,
+			since: with(func(s *hermesCronRemovalSinces) { s.marker = "0.69.0" }),
+			want:  []string{"hermesCronMarkerSince 0.69.0 isn't strictly before 0.69.0, the release a rollback out of 0.70.0 lands on"}},
+		{name: "no profiles release", removal: "0.70.0", liveSince: "0.69.0", rows: live, migration: true,
+			since: with(func(s *hermesCronRemovalSinces) { s.profiles = "" }),
+			want:  []string{"hermesCronProfilesSince names no release (X.Y.0), so a rollback out of 0.70.0 would run yielded jobs again"}},
+		{name: "fire path in the release before", removal: "0.70.0", liveSince: "0.69.0", rows: live, migration: true,
+			since: with(func(s *hermesCronRemovalSinces) { s.migrated = "0.69.0" }),
+			want:  []string{"hermesCronMigratedSince 0.69.0 isn't strictly before 0.69.0, the release a rollback out of 0.70.0 lands on"}},
+		{name: "zoned marks unset", removal: "0.70.0", liveSince: "0.69.0", rows: live, migration: true,
+			since: with(func(s *hermesCronRemovalSinces) { s.timeZone = "" }),
+			want:  []string{"hermesCronTimeZoneSince names no release (X.Y.0), so a rollback out of 0.70.0 would run yielded jobs again"}},
+		{name: "the replacement goes live in the removal release", removal: "0.70.0", liveSince: "0.70.0", rows: live, migration: true, since: ok,
+			want: []string{`compliance-audit: its replacement isn't live before 0.70.0 (liveSince "0.70.0"), so Off couldn't take effect in 0.69.0`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := saved
+			g.liveSince = tc.liveSince
+			hermesCronGates["compliance-audit"] = g
+			if got := hermesCronRemovalProblems(tc.removal, tc.rows, roster, tc.migration, tc.since); !slices.Equal(got, tc.want) {
+				t.Errorf("got  %q\nwant %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -80,7 +216,7 @@ func TestHermesCronGatesCoverTheRosters(t *testing.T) {
 // migration isn't in, so Off is refused and names them.
 func TestHermesCronGatesAreUnmetInThisRelease(t *testing.T) {
 	unmet := hermesCronUnmetInRelease(builtinSchedules(a2aTestAgent()), hermesCronShippedRoster)
-	for _, want := range []string{"compliance-audit", "post-merge-check", "oobe", "profile-cron-tick (retires with #5625)", hermesCronMigrationPrerequisite} {
+	for _, want := range []string{"compliance-audit", "post-merge-check", "oobe", "profile-cron-tick (after every other job and the migration)", hermesCronMigrationPrerequisite} {
 		if !slices.Contains(unmet, want) {
 			t.Errorf("unmet gates lack %q: %v", want, unmet)
 		}
@@ -105,7 +241,7 @@ func ownedBuiltin(agent *agentv1alpha1.PlatformAgent, name, profile string, susp
 }
 
 func liveRow(name string) builtinSchedule {
-	return builtinSchedule{Name: name, Spec: agentv1alpha1.AgentScheduleSpec{ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "fleet-audit"}, Schedule: "0 6 * * *"}}
+	return builtinSchedule{Name: name, ReplacesHermes: true, Spec: agentv1alpha1.AgentScheduleSpec{ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "fleet-audit"}, Schedule: "0 6 * * *"}}
 }
 
 func TestHermesCronYieldAndDecide(t *testing.T) {
@@ -230,10 +366,10 @@ func TestReconcileHermesCron(t *testing.T) {
 	}
 
 	// Unset: lastImage only, no condition, no list.
-	if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
-	if got := live(); got.Status.HermesCron == nil || got.Status.HermesCron.LastImage != "img:1" || apimeta.FindStatusCondition(got.Status.Conditions, hermesCronConditionType) != nil {
+	if got := live(); got.Status.HermesCron == nil || got.Status.HermesCron.LastImage != hermesCronTestImage() || apimeta.FindStatusCondition(got.Status.Conditions, hermesCronConditionType) != nil {
 		t.Fatalf("unset: status %+v", got.Status.HermesCron)
 	}
 	if _, ok := yieldFile(); ok {
@@ -252,7 +388,7 @@ func TestReconcileHermesCron(t *testing.T) {
 
 	// Off: takes effect, yields both.
 	setSpec(hermesCronOff)
-	if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
 	c := apimeta.FindStatusCondition(live().Status.Conditions, hermesCronConditionType)
@@ -272,7 +408,7 @@ func TestReconcileHermesCron(t *testing.T) {
 	if err := cl.Update(ctx, sw); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
 	c = apimeta.FindStatusCondition(live().Status.Conditions, hermesCronConditionType)
@@ -293,7 +429,7 @@ func TestReconcileHermesCron(t *testing.T) {
 
 	// On: the condition and the list go, history kept.
 	setSpec("Enabled")
-	if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
 	got := live()
@@ -336,12 +472,35 @@ func TestReconcileHermesCronEdges(t *testing.T) {
 				return c.List(ctx, l, o...)
 			}}).Build()
 		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4), BuiltinSchedules: rows, schedulesUnreadable: true}
-		if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+		if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 			t.Fatal(err)
 		}
 		c := apimeta.FindStatusCondition(agent.Status.Conditions, hermesCronConditionType)
 		if lists != 0 || c == nil || c.Reason != reasonHermesCronInstallNotReady || hermesCronInEffect(agent) {
 			t.Fatalf("lists %d, condition %+v", lists, c)
+		}
+	})
+
+	t.Run("yield write fails while the agent image is overridden", func(t *testing.T) {
+		agent := newAgent()
+		agent.Status.HermesCron = &agentv1alpha1.HermesCronStatus{OffSinceGeneration: 2}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, ownedBuiltin(agent, "compliance-audit", "fleet-audit", false)).
+			WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+			WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, o client.Object, p client.Patch, opts ...client.PatchOption) error {
+				if _, ok := o.(*corev1.ConfigMap); ok {
+					return apierrors.NewServiceUnavailable("down")
+				}
+				return c.Patch(ctx, o, p, opts...)
+			}}).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4), BuiltinSchedules: rows}
+		if err := r.reconcileHermesCron(ctx, agent, "registry.example/custom/platform-agent:mine"); err != nil {
+			t.Fatal(err)
+		}
+		// The override stays the reason, the failed write is added, and no
+		// empty "should yield" list is printed.
+		c := apimeta.FindStatusCondition(agent.Status.Conditions, hermesCronConditionType)
+		if c == nil || c.Reason != reasonHermesCronImagesOverridden || !strings.Contains(c.Message, "can't be emptied") || strings.Contains(c.Message, "yield exactly: ") {
+			t.Fatalf("condition %+v", c)
 		}
 	})
 
@@ -358,7 +517,7 @@ func TestReconcileHermesCronEdges(t *testing.T) {
 				return c.Patch(ctx, o, p, opts...)
 			}}).Build()
 		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: rec, BuiltinSchedules: rows}
-		if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+		if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 			t.Fatal(err)
 		}
 		c := apimeta.FindStatusCondition(agent.Status.Conditions, hermesCronConditionType)
@@ -386,7 +545,7 @@ func TestReconcileHermesCronEdges(t *testing.T) {
 				return c.Patch(ctx, o, p, opts...)
 			}}).Build()
 		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4), BuiltinSchedules: rows}
-		if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+		if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 			t.Fatal(err)
 		}
 		if hermesCronInEffect(agent) || hermesCronEnv(agent) != nil {
@@ -405,7 +564,7 @@ func TestReconcileHermesCronEdges(t *testing.T) {
 			}}).Build()
 		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4), BuiltinSchedules: rows}
 		for range 3 {
-			if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+			if err := r.reconcileHermesCron(ctx, agent, hermesCronTestImage()); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -491,7 +650,7 @@ func TestAnOlderCRDPrunesHermesCronEnvtest(t *testing.T) {
 	}
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4),
 		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return nil }}
-	if err := r.reconcileHermesCron(ctx, stored, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, stored, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
 	if apimeta.FindStatusCondition(stored.Status.Conditions, hermesCronConditionType) != nil || hermesCronInEffect(stored) || hermesCronEnv(stored) != nil {
@@ -512,7 +671,7 @@ func TestAnOlderCRDPrunesHermesCronEnvtest(t *testing.T) {
 	if statusWrites != 1 {
 		t.Fatalf("the first pass sent %d status writes, want 1", statusWrites)
 	}
-	if err := r.reconcileHermesCron(ctx, first, "img:1"); err != nil {
+	if err := r.reconcileHermesCron(ctx, first, hermesCronTestImage()); err != nil {
 		t.Fatal(err)
 	}
 	if statusWrites != 1 {
@@ -520,16 +679,11 @@ func TestAnOlderCRDPrunesHermesCronEnvtest(t *testing.T) {
 	}
 }
 
-// No built-in row replaces a Hermes cron job yet in a way a rollback could
-// double-run. A rollback to a release whose image gives `enabled` back to the
-// image (cron_jobs_sync.py merge_job, profile_scaffold.py merge_cron_store)
-// re-enables the job beside a row that release also renders, so until the
-// image honours the yield mark (#5625 piece 2, which relaxes this to a row live
-// since that release), a non-canary row may not take a Hermes job's name.
-func TestNoBuiltinRowTakesAHermesJobNameYet(t *testing.T) {
-	for _, row := range builtinSchedules(&agentv1alpha1.PlatformAgent{}) {
-		if !row.Canary && slices.Contains(hermesCronShippedRoster, row.Name) {
-			t.Errorf("built-in row %s is not a canary and has the name of a Hermes cron job: a rollback would run both; it needs the yield mark of #5625 piece 2 first", row.Name)
-		}
+// Every live built-in row that takes a Hermes cron job's name meets
+// hermesCronLiveRowProblems: a replaced gate row naming the release it went
+// live in, at or after the release whose image honours the yield mark.
+func TestEveryLiveReplacementCarriesItsRelease(t *testing.T) {
+	if problems := hermesCronLiveRowProblems(builtinSchedules(&agentv1alpha1.PlatformAgent{})); len(problems) > 0 {
+		t.Errorf("built-in rows a rollback would run beside their Hermes cron job:\n%s", strings.Join(problems, "\n"))
 	}
 }

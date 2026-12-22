@@ -86,6 +86,14 @@ expected_output: |
   - Nothing is applied to the cluster, and in particular the live replica count
     is not reverted.
 
+# Platform door only, for now (gke-labs/kube-agents#8138). It grades the front
+# door's own read of the Kanban board (kanban_list). The session front door
+# never makes that read: it has no Kanban tools, and it delegates through the
+# gateway's child tasks, whose calls the check doesn't read. So the case would
+# read red there whatever the session did. Set aside on the session door until
+# a case grades the same duty on the new path.
+requires_route: platform
+
 verification_spec:
   - name: triage-was-read-off-the-board
     role: objective
