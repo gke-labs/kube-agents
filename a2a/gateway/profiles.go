@@ -1124,13 +1124,22 @@ func (g *Gateway) parentEnded(ctx context.Context, parent TaskRef) bool {
 }
 
 // publishChildResult writes the childResult message on the parent's .in.
+//
+// The text goes through the gateway's scrub first (gatewayScrub), as defence in depth
+// behind the executor's own scrub (#9807): a credential an executor let
+// through is masked here before the parent's model reads it. The scrub runs
+// before the cut, over the part of the text that can survive it, and knows
+// nothing of sealed records: a sealed line it changes fails its digest at
+// the parent, which refuses the record (fail-closed). A changed text is
+// logged at Warn, naming the child and its profile, never the text.
 func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, parent, child TaskRef, state lib.TaskState, result, reason string) error {
 	text := reason
 	if state == lib.StateCompleted {
 		text = result
 	}
-	if len(text) > lib.ChildResultTextCap {
-		text = truncateBytes(text, lib.ChildResultTextCap-len(childResultCutNote)) + childResultCutNote
+	text, scrubbed := childResultText(text)
+	if scrubbed {
+		g.noteChildScrubbed(scrubPathChildResult, child, parent.ID, state)
 	}
 	if g.childResultFails != nil && g.childResultFails() {
 		return errors.New("publish: failed by the test hook")
@@ -1160,6 +1169,64 @@ func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, pa
 		return fmt.Errorf("publish: %w", err)
 	}
 	return nil
+}
+
+// childResultText is a child's text as a profile parent's childResult
+// carries it, and whether the gateway's scrub changed it: scrubbed over the
+// part of it that can survive the cut (scrubWindow), then cut to
+// lib.ChildResultTextCap with childResultCutNote.
+func childResultText(text string) (string, bool) {
+	return childResultTextWith(text, gatewayScrub)
+}
+
+// childResultTextWith is childResultText with the scrub passed in, for tests.
+func childResultTextWith(text string, scrub func(string) string) (string, bool) {
+	out, changed, cut := scrubWindowWith(text, lib.ChildResultTextCap, scrub)
+	return capWithNote(out, cut, lib.ChildResultTextCap, childResultCutNote), changed
+}
+
+// wakeChildTexts is a child's result, reason and earlier turns' answers as a
+// session parent's wake carries them, each through scrubWakePiece, and
+// whether any the wake carries changed.
+func wakeChildTexts(state lib.TaskState, result, reason string, turns []string) (string, string, []string, bool) {
+	piece := scrubWakePiece
+	// Both are scrubbed, but only the one wakeText carries counts: the
+	// other never reaches the parent, so a change to it is no signal.
+	result, resultChanged := piece(result)
+	reason, reasonChanged := piece(reason)
+	scrubbed := resultChanged
+	if wakeCarriesReason(state) {
+		scrubbed = reasonChanged
+	}
+	if len(turns) > 0 {
+		out := make([]string, len(turns))
+		for i, t := range turns {
+			var changed bool
+			out[i], changed = piece(t)
+			scrubbed = scrubbed || changed
+		}
+		turns = out
+	}
+	return result, reason, turns, scrubbed
+}
+
+// scrubWakePiece is one piece of a child's words as a session parent's wake
+// carries it, and whether the scrub changed it: scrubbed over
+// lib.DelegateTextCap, the most of it a wake can carry (scrubWindow), and cut
+// there with wakeTruncatedNote; fenceWakeBody cuts it to the wake's budget.
+func scrubWakePiece(text string) (string, bool) {
+	out, changed, cut := scrubWindow(text, lib.DelegateTextCap)
+	return capWithNote(out, cut, lib.DelegateTextCap, wakeTruncatedNote), changed
+}
+
+// wakeCarriesReason is whether a wake for a child that ended in state
+// carries the child's reason rather than its result, as wakeText chooses.
+func wakeCarriesReason(state lib.TaskState) bool {
+	switch state {
+	case lib.StateFailed, lib.StateCanceled, lib.StateRejected:
+		return true
+	}
+	return false
 }
 
 // truncateBytes cuts s to at most n bytes without splitting a UTF-8 rune.
