@@ -110,12 +110,12 @@ func TriageRequestsPart(t TriageRequests) (Part, error) {
 func TriageRequestsOf(parts []Part) (TriageRequests, bool, error) {
 	var found *TriageRequests
 	for _, p := range parts {
-		if p.Kind == "data" && len(p.Data) > TriageRequestsMaxBytes && strings.Contains(string(p.Data), `"`+triageRequestsKey+`"`) {
-			return TriageRequests{}, true, fmt.Errorf("triage requests: encoded past %d bytes", TriageRequestsMaxBytes)
-		}
 		raw, ok := wrappedData(p, triageRequestsKey)
 		if !ok {
 			continue
+		}
+		if len(p.Data) > TriageRequestsMaxBytes {
+			return TriageRequests{}, true, fmt.Errorf("triage requests: encoded past %d bytes", TriageRequestsMaxBytes)
 		}
 		if found != nil {
 			return TriageRequests{}, true, errors.New("triage requests: more than one triageRequests part")

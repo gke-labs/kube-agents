@@ -58,13 +58,14 @@ func TestTriageRequestsOfRefusesThePartAsAWhole(t *testing.T) {
 		bigs = append(bigs, big)
 	}
 	for name, parts := range map[string][]Part{
-		"a second part":     {good, good},
-		"not decodable":     {{Kind: "data", Data: []byte(`{"triageRequests": 7}`)}},
-		"another version":   {raw(map[string]any{"v": 2, "requests": []TriageRequest{}})},
-		"no requests list":  {raw(map[string]any{"v": 1})},
-		"too many rows":     {raw(map[string]any{"v": 1, "requests": many})},
-		"negative dropped":  {raw(map[string]any{"v": 1, "requests": []TriageRequest{}, "droppedRows": -1})},
-		"over the byte cap": {raw(map[string]any{"v": 1, "requests": bigs, "pad": strings.Repeat("x", TriageRequestsMaxBytes)})},
+		"a second part":                  {good, good},
+		"not decodable":                  {{Kind: "data", Data: []byte(`{"triageRequests": 7}`)}},
+		"another version":                {raw(map[string]any{"v": 2, "requests": []TriageRequest{}})},
+		"no requests list":               {raw(map[string]any{"v": 1})},
+		"too many rows":                  {raw(map[string]any{"v": 1, "requests": many})},
+		"negative dropped":               {raw(map[string]any{"v": 1, "requests": []TriageRequest{}, "droppedRows": -1})},
+		"over the byte cap":              {raw(map[string]any{"v": 1, "requests": bigs, "pad": strings.Repeat("x", TriageRequestsMaxBytes)})},
+		"over the byte cap, key escaped": {{Kind: "data", Data: []byte(`{"\u0074riageRequests": {"v": 1, "requests": [], "pad": "` + strings.Repeat("x", TriageRequestsMaxBytes) + `"}}`)}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, ok, err := TriageRequestsOf(parts); !ok || err == nil {
