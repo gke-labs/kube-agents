@@ -1007,6 +1007,21 @@ func TestTheChildsSealCommandIsTheOneTheWorkerReturnsVerbatim(t *testing.T) {
 	if err := json.Unmarshal(raw, &allow); err != nil {
 		t.Fatalf("the shipped allowlist doesn't decode: %v", err)
 	}
+	// The audits come from the shipped table, every built-in whose prompt carries a child's
+	// seal command, never from a list: a loop over the audits the allowlist already admits
+	// can't see a prompt whose seal it doesn't (#9462's obtainability canary).
+	sealed := regexp.MustCompile(`audit_report\.py record --audit ([a-z0-9-]+) --file `)
+	var audits []string
+	for _, row := range builtinSchedules(builtinTestAgent()) {
+		for _, m := range sealed.FindAllStringSubmatch(row.Spec.Prompt, -1) {
+			if strings.Contains(row.Spec.Prompt, collectorChildSealCommand(m[1])) && !slices.Contains(audits, m[1]) {
+				audits = append(audits, m[1])
+			}
+		}
+	}
+	if !slices.Contains(audits, "compliance-audit") {
+		t.Fatalf("no built-in prompt carries the compliance canary's seal command (found %v): the scan reads nothing", audits)
+	}
 	var entries int
 	for _, c := range allow.Commands {
 		if !strings.HasSuffix(c.Script, "/audit_report.py") {
@@ -1014,7 +1029,7 @@ func TestTheChildsSealCommandIsTheOneTheWorkerReturnsVerbatim(t *testing.T) {
 		}
 		entries++
 		args := regexp.MustCompile(`^(?:` + c.Args + `)$`)
-		for _, audit := range []string{"compliance-audit", "ai-security-audit"} {
+		for _, audit := range audits {
 			filled := strings.NewReplacer("<project>", "p1", "<location>", "us-central1", "<cluster>", "c1").Replace(collectorChildSealCommand(audit))
 			fields := strings.Fields(filled)
 			if len(fields) < 3 || fields[0] != "python3" || fields[1] != c.Script || !slices.Contains(fields[2:], c.Flag) || !args.MatchString(strings.Join(fields[2:], " ")) {

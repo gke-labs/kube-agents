@@ -425,6 +425,7 @@ func TestTheShippedAllowlistQualifiesOnlyTheExactSeal(t *testing.T) {
 		"the retrospective review": retroCmd,
 		"the compliance seal":      auditSealCmd,
 		"the ai-security seal":     strings.Replace(auditSealCmd, "compliance-audit", "ai-security-audit", 1),
+		"the obtainability seal":   strings.Replace(auditSealCmd, "compliance-audit", "obtainability-audit", 1),
 		"a domain-scoped project":  strings.Replace(auditSealCmd, "p1/", "example.com:p1/", 1),
 	} {
 		got := v.match(cmd)
