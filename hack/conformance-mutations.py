@@ -1791,6 +1791,45 @@ MUTATIONS: list[Mutation] = [
         "task that only needed the install's own accounts",
     ),
     Mutation(
+        "A3-fleet-audit-profile-any-tier",
+        "charts/kube-agents/templates/fleet-audit-admission-policy.yaml",
+        ("object.spec.allowedTiers.all(t, t in ['read', 'unattended'])\"\n",
+         "object.spec.allowedTiers.all(t, t in ['read', 'unattended', 'write'])\"\n"),
+        "test_A3_the_fleet_audit_profiles_policy_pins_each_widening_field",
+        "let the fleet-audit profile list the write tier too, since a person "
+        "might want to act on an audit's findings -- its built-in runs then "
+        "carry a write tier no audit was designed for",
+    ),
+    Mutation(
+        "A3-fleet-audit-profile-image-prefix-only",
+        "charts/kube-agents/templates/fleet-audit-admission-policy.yaml",
+        ("        variables.harnessImage.startsWith(variables.harnessRepository) &&\n"
+         "        variables.harnessImage.substring(size(variables.harnessRepository)).matches(variables.imageSuffix)\n",
+         "        variables.harnessImage.startsWith(variables.harnessRepository)\n"),
+        "test_A3_the_fleet_audit_profiles_policy_pins_each_widening_field",
+        "check only that the harness image starts with the chart's repository, "
+        "since any tag passes anyway -- until a2a-worker-evil:tag passes too",
+    ),
+    Mutation(
+        "A3-fleet-audit-profile-may-read-repositories",
+        "charts/kube-agents/templates/fleet-audit-admission-policy.yaml",
+        ("        (!has(object.spec.repositoryReads) || object.spec.repositoryReads == false) &&\n", ""),
+        "test_A3_the_fleet_audit_profiles_policy_pins_each_widening_field",
+        "let a hand edit turn on repository reads for the fleet-audit profile, "
+        "since an audit might want the GitOps tree -- its unattended runs then "
+        "read repositories the chart never granted",
+    ),
+    Mutation(
+        "A3-fleet-audit-profile-any-parameter",
+        "charts/kube-agents/templates/fleet-audit-admission-policy.yaml",
+        ("variables.parameters.all(p, p.name in ['dry_run', 'report_only'] && (!has(p.required) || p.required == false))",
+         "variables.parameters.all(p, (!has(p.required) || p.required == false))"),
+        "test_A3_the_fleet_audit_profiles_policy_pins_each_widening_field",
+        "allow any optional parameter on the fleet-audit profile, since none "
+        "is required -- until project, location and cluster parameters make "
+        "the gateway route cluster work to the fleet-wide runner",
+    ),
+    Mutation(
         "A3-upgrade-readiness-watch-switch-always-rendered",
         "charts/kube-agents/templates/platform-agent-cr.yaml",
         ('    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n    {{- end }}\n',
@@ -1809,6 +1848,26 @@ MUTATIONS: list[Mutation] = [
         "leave the watch's entry unpinned until the image ships the script -- "
         "until a helpers entry by that name points at any file and still "
         "reaches the broker's version reads",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-any-refusal-is-api-disabled",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    return bool(number) and named == {number}\n",
+         "    return True\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "read any disabled-API refusal that names a number as the project's own, "
+        "since the marker says the API is off -- until a quota project's refusal "
+        "files a project's clusters as none and its versions go ungraded",
+    ),
+    Mutation(
+        "A3-upgrade-readiness-watch-another-projects-id-is-api-disabled",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return re.search(UPGRADE_READINESS_WATCH_REFUSED_ID_PATTERN.format(project=re.escape(project)), refusal) is not None\n",
+         "        return True\n"),
+        "test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone",
+        "read a disabled-API refusal naming no number as this project's, since "
+        "gcloud names the project it was asked about -- until it names the quota "
+        "project instead",
     ),
     Mutation(
         "A3-upgrade-readiness-watch-switch-ignored",
@@ -2842,10 +2901,10 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         (" and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
          " and not report_upgrade_readiness_watch_permits(task, self.command, self.path):\n"),
-        "test_A3_a_builtin_scheduled_run_on_a_listed_profile_reads_the_whole_findings_queue",
+        "test_A3_a_builtin_scheduled_run_of_a_listed_pair_reads_the_whole_findings_queue",
         "hold a report credential to the audit-report routes and the listed "
-        "version-control reads again -- a built-in scheduled run on a listed "
-        "profile then gets no findings read",
+        "version-control reads again -- a built-in scheduled run of a listed "
+        "pair then gets no findings read",
     ),
     Mutation(
         "A3-findings-read-any-trigger-origin",
@@ -2879,8 +2938,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-rule-skipped-with-no-task",
         "agents/platform/scripts/credential_proxy.py",
-        ("        rule = findings_read_permitted(role, task, self.findings_read_profiles)\n",
-         "        rule = findings_read_permitted(role, task, self.findings_read_profiles) if task is not None else None\n"),
+        ("        rule = findings_read_permitted(role, task, self.findings_read_pairs)\n",
+         "        rule = findings_read_permitted(role, task, self.findings_read_pairs) if task is not None else None\n"),
         "test_A3_a_profile_caller_with_no_task_credential_reads_no_findings",
         "ask the rule only for a caller with a task, since the rule reads the "
         "task's claims -- a request with no credential header then goes to the "
@@ -2928,17 +2987,17 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-read-by-the-report-list",
         "agents/platform/scripts/credential_proxy.py",
-        ("        rule = findings_read_permitted(role, task, self.findings_read_profiles)\n",
+        ("        rule = findings_read_permitted(role, task, self.findings_read_pairs)\n",
          "        rule = findings_read_permitted(role, task, self.report_profiles)\n"),
-        "test_A3_a_profile_off_the_findings_read_list_reads_no_findings",
+        "test_A3_a_builtin_scheduled_run_of_a_listed_pair_reads_the_whole_findings_queue",
         "read the report list for the findings read too, since both name "
-        "profiles -- each profile of the report list then reads the queue on "
-        "an install that names no profile for it",
+        "profiles -- the pairs of the read allowlist are then not read, and "
+        "a list of plain profile names gives the listed pair no read",
     ),
     Mutation(
         "A3-findings-read-any-profile",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if not _report_profile_permitted(getattr(task, \"profile\", None), allowlist):\n        return RULE_FINDINGS_PROFILE\n",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n        return RULE_FINDINGS_PROFILE\n",
          ""),
         "test_A3_an_unset_or_empty_findings_read_list_admits_no_read",
         "let each built-in scheduled run read the queue, since its trigger is "
@@ -2946,14 +3005,54 @@ MUTATIONS: list[Mutation] = [
         "each profile",
     ),
     Mutation(
+        "A3-findings-read-by-the-profile-of-the-pair",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n",
+         "    if not isinstance(profile, str) or not profile or profile not in {listed for listed, _ in allowlist}:\n"),
+        "test_A3_a_listed_profile_on_another_stream_reads_no_findings",
+        "ask only for the profile of an entry, as the list of plain profile "
+        "names did -- each other built-in schedule of a listed profile, the "
+        "canary of a listed stream among them, then reads the whole queue",
+    ),
+    Mutation(
+        "A3-findings-read-by-the-stream-of-the-pair",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n",
+         "    if not isinstance(profile, str) or not profile or stream not in {listed for _, listed in allowlist}:\n"),
+        "test_A3_a_profile_off_the_findings_read_list_reads_no_findings",
+        "ask only for the stream of an entry, since a stream is the name of "
+        "one built-in schedule -- a run with that stream on a profile that "
+        "the list does not name then reads the whole queue",
+    ),
+    Mutation(
+        "A3-findings-read-by-the-two-parts-apart",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:\n",
+         "    if not isinstance(profile, str) or not profile or profile not in {listed for listed, _ in allowlist} or stream not in {listed for _, listed in allowlist}:\n"),
+        "test_A3_a_listed_profile_on_another_stream_reads_no_findings",
+        "ask for the profile in one entry and for the stream in one entry, "
+        "each alone -- a listed profile then reads on the stream that the "
+        "list names for another profile",
+    ),
+    Mutation(
         "A3-findings-read-list-keeps-a-bad-name",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if not re.fullmatch(_REPORT_AUDIT_ID, name) or len(name) > FINDINGS_PROFILE_NAME_MAX:\n",
+        ("        if (\n            not re.fullmatch(_REPORT_AUDIT_ID, profile)\n            or len(profile) > FINDINGS_PROFILE_NAME_MAX\n"
+         "            or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n            or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX\n        ):\n",
          "        if False:\n"),
         "test_A3_an_unset_or_empty_findings_read_list_admits_no_read",
-        "keep each name of the setting as it is -- the broker's parse is then "
-        "not the parse of the report list, and a name that is no DNS-1123 "
-        "label stays in the allowlist",
+        "keep each entry of the setting as it is -- a profile or a stream "
+        "that is no DNS-1123 label then stays in the allowlist",
+    ),
+    Mutation(
+        "A3-findings-read-list-takes-a-plain-profile-name",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n",
+         "            or (stream and not re.fullmatch(_REPORT_AUDIT_ID, stream))\n"),
+        "test_A3_a_findings_read_list_entry_that_is_no_pair_gives_no_read",
+        "take an entry with no stream, so that a list of plain profile names "
+        "still parses -- a plain profile name then stays in the allowlist as "
+        "an entry of its own, with no warning",
     ),
     Mutation(
         "A3-findings-read-for-a-namespace-credential",
@@ -9368,6 +9467,15 @@ Mutation(
         "test_C1_the_rendered_bridge_is_not_the_agent_principal",
         "let the rendered bridge inherit A2A_BUS_USER=agent, the agent "
         "principal's name and inbox prefix",
+    ),
+    Mutation(
+        "A3-revocation-fallback-keeps-the-old-user",
+        "a2a/sessionrevoke/server.go",
+        ('const BusUser = "broker"', 'const BusUser = "session-revocations"'),
+        "test_A3_the_broker_carries_its_identitys_user_and_the_exec_tier_does_not",
+        "leave the revocation process's fallback inbox owner on the user the "
+        "bus no longer issues, so a broker started without A2A_BUS_USER takes "
+        "an inbox prefix its grant does not cover",
     ),
     Mutation(
         "A3-session-writes-its-own-supervisor-subject",

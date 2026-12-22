@@ -4,7 +4,9 @@ import json
 import re
 import sqlite3
 import sys
+import os
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -14,6 +16,21 @@ import post_merge_check
 
 NOW = datetime(2026, 11, 12, 9, 0, tzinfo=timezone.utc)
 REPO = "https://github.com/acme/fleet"
+
+
+# fleet_scope_targets refuses a profile worker's task that names no scope
+# render, and a worker's shell carries the variable that marks one; these
+# tests read the scope as the agent pod does, so run them without it.
+_NOT_ON_A_PROFILE_WORKER = unittest.mock.patch.dict(os.environ)
+
+
+def setUpModule():
+    _NOT_ON_A_PROFILE_WORKER.start()
+    os.environ.pop("CREDENTIAL_PROXY_TASK_TOKEN_FILE", None)
+
+
+def tearDownModule():
+    _NOT_ON_A_PROFILE_WORKER.stop()
 
 
 def schema() -> str:

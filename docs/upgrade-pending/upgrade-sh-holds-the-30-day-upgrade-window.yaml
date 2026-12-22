@@ -1,0 +1,2 @@
+change: "`upgrade.sh` refuses a move from a release older than 0.63.0 that was published more than 30 days ago"
+meets: "An install on such a release upgrades to 0.63.0 first, with 0.63.0's own `upgrade.sh` or release bundle, then to the release it wants. `--plan` warns instead of refusing. A move to the next major version, a release the target's `scripts/release/release-dates.txt` does not list, and a run that keeps the tag the install runs are not checked."

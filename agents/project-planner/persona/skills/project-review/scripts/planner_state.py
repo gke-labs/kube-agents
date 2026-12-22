@@ -792,8 +792,8 @@ def _fm_uncomment(v: str | None) -> str | None:
     if m:
         rest = v[m.end():]
         return m.group(0) if re.fullmatch(r"(?: +#.*)?", rest) else v
-    if v.startswith("#"):
-        return None
+    if not v.strip(" ") or v.lstrip(" ").startswith("#"):
+        return None  # `key: `, `key:  ` and `key:  # note` are null, with any number of spaces
     cut = v.find(" #")
     return v[:cut].rstrip(" ") if cut >= 0 else v
 
@@ -1363,7 +1363,9 @@ def plan_files(git: Git) -> tuple[list[str], int]:
                 left_out += 1
                 continue
             found.append(path)
-    return found, left_out
+    # The curator's order (plan.go LoadPlanRecords sorts by path, byte-wise, which for UTF-8 is code point
+    # order), not intent.yaml's: a read stopped partway then holds what the curator would keep of twins.
+    return sorted(found), left_out
 
 
 class ManagedUnreadable(Exception):
@@ -2153,7 +2155,8 @@ def plan_proposal(plan_id: str, title: str, intent: str, sources: list[dict], ph
             first = True
             for key in ("kind", "ref", "days", "cites"):
                 if key in item:
-                    value = item[key] if key == "days" else _yaml_text(_go_trim(item[key]))
+                    # A whole-valued float (7.0) passes the gate check; the plan form takes digits only.
+                    value = int(item[key]) if key == "days" else _yaml_text(_go_trim(item[key]))
                     lines.append(f"      {'- ' if first else '  '}{key}: {value}")
                     first = False
     text = "\n".join(lines) + "\n---\n\n" + body.strip() + "\n"

@@ -395,6 +395,16 @@ class PlansReadThroughTheStrictForm(PlanCase):
         (found, complete), _ = self.read(out["file"].replace("approved: false", "approved: true"))
         self.assertEqual((found["PLN-2026-014"]["phase"], complete), (2, True))
 
+    def test_a_whole_valued_float_days_is_written_as_digits(self):
+        # A --phases-file read with json.loads gives 7.0 for "days": 7.0, which the gate check takes.
+        phases = json.loads('[{"name": "staging", "gate": [{"kind": "quiet-for", "days": 7.0, "cites": "acme/gitops#297"}]}]')
+        out = ps.plan_proposal(plan_id="PLN-2026-014", title="Roll it", intent="Roll it.", sources=[{"type": "pr", "ref": "acme/gitops#297"}],
+                               phases=phases, managed=["acme/gitops"], project_repo="acme/records", branch="main", body="Body.\n",
+                               today="2026-12-14")
+        self.assertIn("    days: 7\n", out["file"])
+        (found, complete), _ = self.read(out["file"])
+        self.assertEqual((list(found), complete), (["PLN-2026-014"], True))
+
     def test_a_plan_outside_the_form_is_left_out_and_counted(self):
         edits = {
             "merge key": lambda t: t.replace("status: active", "status: active\n<<: {status: done}"),
@@ -472,9 +482,43 @@ class PlansReadThroughTheStrictForm(PlanCase):
         self.assertEqual((found, complete), ({}, True))
 
     def test_a_plan_file_the_snapshot_doesnt_carry_holds_no_plan(self):
-        # The unpack keeps a .md directly in a plan folder only.
-        (found, complete), _ = self.read(plan_text(), path="knowledge/plan/sub/PLN-2026-014.md")
+        # Outside knowledge/, the unpack keeps a .md directly in a plan folder with no dot-led segment
+        # (curator.go isAllowedVerifiedPlanPath): a dot-led name there is listed but holds nothing.
+        self.repo.commit({".kube-agents/intent.yaml": "paths:\n- docs\n"}, NOW - timedelta(days=9))
+        (found, complete), _ = self.read(plan_text(), path="docs/plan/.PLN-2026-014.md")
         self.assertEqual((found, complete), ({}, True))
+        (found, complete), _ = self.read(plan_text(plan_id="PLN-2026-015"), path="docs/plan/PLN-2026-015.md")
+        self.assertEqual((list(found), complete), (["PLN-2026-015"], True))
+
+    def test_a_key_with_only_a_comment_or_spaces_is_null_whatever_the_spaces(self):
+        # `paths:  # note` and `paths: ` decode as null, so the roots are knowledge, for sure; `phases:  # note`
+        # and `phases: ` keep their list.
+        for spaces in (" ", "  ", "    "):
+            for tail in ("# note", ""):
+                with self.subTest(spaces=len(spaces), tail=tail), tempfile.TemporaryDirectory() as tmp:
+                    self.repo = Repo(Path(tmp))
+                    self.repo.commit({".kube-agents/intent.yaml": f"paths:{spaces}{tail}\n"}, NOW - timedelta(days=9))
+                    (found, complete), _ = self.read(plan_text().replace("phases:\n", f"phases:{spaces}{tail}\n"))
+                    self.assertEqual((list(found), complete), (["PLN-2026-014"], True))
+                    self.assertEqual(ps.record_roots(ps.Git(self.repo.root)), (["knowledge"], False))
+        # A trailing space before a block list keeps the list.
+        with tempfile.TemporaryDirectory() as tmp:
+            self.repo = Repo(Path(tmp))
+            self.repo.commit({".kube-agents/intent.yaml": "paths: \n- records/decisions\n"}, NOW - timedelta(days=9))
+            self.assertEqual(ps.record_roots(ps.Git(self.repo.root)), (["records/decisions"], False))
+
+    def test_plan_files_are_in_the_curators_path_order(self):
+        # LoadPlanRecords sorts by path, byte-wise: "-" (0x2D) sorts before "/" (0x2F), whatever intent.yaml's order.
+        for intent in ("paths:\n- z\n- a\n", "paths:\n- knowledge\n- knowledge-extra\n"):
+            with self.subTest(intent=intent), tempfile.TemporaryDirectory() as tmp:
+                self.repo = Repo(Path(tmp))
+                roots = [line[2:] for line in intent.splitlines()[1:]]
+                self.repo.commit({".kube-agents/intent.yaml": intent,
+                                  **{f"{root}/plan/PLN-2026-00{n}.md": plan_text(plan_id=f"PLN-2026-00{n}") for n, root in enumerate(roots, 1)}},
+                                 NOW - timedelta(days=8))
+                files, left_out = ps.plan_files(ps.Git(self.repo.root))
+                self.assertEqual((files, left_out), (sorted(files), 0))
+                self.assertEqual(len(files), 2)
 
     def test_a_tree_that_may_not_fit_one_snapshot_reads_no_plans(self):
         self.repo.commit({PLAN_PATH: plan_text()}, NOW - timedelta(days=8))
