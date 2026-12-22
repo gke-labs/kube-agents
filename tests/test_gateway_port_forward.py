@@ -7,6 +7,7 @@ port-forward records the target and sleeps until killed.
 """
 
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -16,7 +17,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "hack" / "gateway-port-forward.sh"
-# The helper reads the Lease every five seconds while a forward runs.
+# Defaults in hack/gateway-port-forward.sh are 5s (poll) and 2s (respawn);
+# override both so tests do not sleep through production intervals.
+TEST_HOLDER_POLL_SECONDS = "0.05"
+TEST_RESPAWN_DELAY_SECONDS = "0.05"
+DEFAULT_HOLDER_POLL_SECONDS = "5"
+SLOW_RESPAWN_DELAY_SECONDS = "5"
+PROMPT_EXIT_TIMEOUT_SECONDS = 2
+POLL_STEP_SECONDS = 0.02
 MOVE_WAIT_SECONDS = 15
 START_WAIT_SECONDS = 5
 
@@ -45,6 +53,9 @@ case "$1 $2" in
   port-forward*)
     echo "$2" >>"${FAKE_DIR}/forwards"
     echo "$$" >>"${FAKE_DIR}/pids"
+    if [ -e "${FAKE_DIR}/pf_exit" ]; then
+      exit 1
+    fi
     exec sleep 300 ;;
   *) echo "fake kubectl: unsupported $*" >&2; exit 1 ;;
 esac
@@ -66,6 +77,8 @@ class GatewayPortForwardTest(unittest.TestCase):
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "FAKE_DIR": str(self.dir),
             "KUBE_CONTEXT": "",
+            "HOLDER_POLL_SECONDS": TEST_HOLDER_POLL_SECONDS,
+            "RESPAWN_DELAY_SECONDS": TEST_RESPAWN_DELAY_SECONDS,
         }
         self.proc: subprocess.Popen[bytes] | None = None
 
@@ -89,12 +102,34 @@ class GatewayPortForwardTest(unittest.TestCase):
     def forwards(self) -> list[str]:
         return (self.dir / "forwards").read_text().split()
 
+    def install_sleep_spy(self) -> None:
+        real_sleep = shutil.which("sleep", path=os.environ["PATH"])
+        assert real_sleep is not None
+        spy = self.dir / "bin" / "sleep"
+        spy.write_text(
+            f'#!/usr/bin/env bash\nprintf \'%s %s\\n\' "$$" "$*" >>"${{FAKE_DIR}}/sleeps"\nexec "{real_sleep}" "$@"\n'
+        )
+        spy.chmod(0o755)
+
+    def wait_for_sleep_pid(self, want_seconds: str, within: float) -> int:
+        path = self.dir / "sleeps"
+        deadline = time.monotonic() + within
+        while time.monotonic() < deadline:
+            if path.exists():
+                for line in path.read_text().splitlines():
+                    parts = line.split(maxsplit=1)
+                    if len(parts) == 2 and parts[1] == want_seconds:
+                        return int(parts[0])
+            time.sleep(POLL_STEP_SECONDS)
+        seen = path.read_text().splitlines() if path.exists() else []
+        self.fail(f"sleeps {seen}, want argument {want_seconds!r}")
+
     def wait_for(self, want: list[str], within: float) -> None:
         deadline = time.monotonic() + within
         while time.monotonic() < deadline:
             if self.forwards() == want:
                 return
-            time.sleep(0.2)
+            time.sleep(POLL_STEP_SECONDS)
         self.fail(f"forwards {self.forwards()}, want {want}")
 
     def test_the_forward_follows_the_lease(self) -> None:
@@ -116,7 +151,7 @@ class GatewayPortForwardTest(unittest.TestCase):
         polls = self.calls("get lease")
         deadline = time.monotonic() + MOVE_WAIT_SECONDS
         while time.monotonic() < deadline and self.calls("get lease") < polls + 2:
-            time.sleep(0.2)
+            time.sleep(POLL_STEP_SECONDS)
         self.assertGreaterEqual(self.calls("get lease"), polls + 2, "the helper stopped polling")
         self.assertEqual(self.forwards(), ["pod/gw-a"])
         (self.dir / "lease_fails").unlink()
@@ -134,7 +169,7 @@ class GatewayPortForwardTest(unittest.TestCase):
         polls = self.calls("get lease")
         deadline = time.monotonic() + MOVE_WAIT_SECONDS
         while time.monotonic() < deadline and self.calls("get lease") < polls + 2:
-            time.sleep(0.2)
+            time.sleep(POLL_STEP_SECONDS)
         self.assertGreaterEqual(self.calls("get lease"), polls + 2)
         self.assertEqual((self.calls("get svc"), self.calls("get pods")), (1, 1))
 
@@ -158,7 +193,7 @@ class GatewayPortForwardTest(unittest.TestCase):
         polls = self.calls("get lease")
         deadline = time.monotonic() + MOVE_WAIT_SECONDS
         while time.monotonic() < deadline and self.calls("get lease") < polls + 2:
-            time.sleep(0.2)
+            time.sleep(POLL_STEP_SECONDS)
         assert self.proc is not None
         self.proc.send_signal(signal.SIGTERM)
         _, stderr = self.proc.communicate(timeout=10)
@@ -194,8 +229,68 @@ class GatewayPortForwardTest(unittest.TestCase):
         for pid in (self.dir / "pids").read_text().split():
             deadline = time.monotonic() + START_WAIT_SECONDS
             while time.monotonic() < deadline and _alive(int(pid)):
-                time.sleep(0.1)
+                time.sleep(POLL_STEP_SECONDS)
             self.assertFalse(_alive(int(pid)), f"forward {pid} outlived the helper")
+
+    def assert_pid_gone(self, pid: int, label: str, within: float) -> None:
+        deadline = time.monotonic() + within
+        while time.monotonic() < deadline and _alive(pid):
+            time.sleep(POLL_STEP_SECONDS)
+        self.assertFalse(_alive(pid), f"{label} {pid} outlived the helper")
+
+    def test_sigterm_wakes_default_poll_sleep_promptly(self) -> None:
+        self.install_sleep_spy()
+        self.env.pop("HOLDER_POLL_SECONDS")
+        (self.dir / "holder").write_text("gw-a")
+        self.start()
+        self.wait_for(["pod/gw-a"], START_WAIT_SECONDS)
+        sleep_pid = self.wait_for_sleep_pid(DEFAULT_HOLDER_POLL_SECONDS, START_WAIT_SECONDS)
+        assert self.proc is not None
+        started = time.monotonic()
+        self.proc.send_signal(signal.SIGTERM)
+        _, stderr = self.proc.communicate(timeout=10)
+        elapsed = time.monotonic() - started
+        self.assertEqual(self.proc.returncode, 0, stderr)
+        self.assertLess(elapsed, PROMPT_EXIT_TIMEOUT_SECONDS)
+        self.assertNotIn(b"Terminated", stderr)
+        self.assert_pid_gone(sleep_pid, "sleep", PROMPT_EXIT_TIMEOUT_SECONDS)
+        for pid in (self.dir / "pids").read_text().split():
+            self.assert_pid_gone(int(pid), "forward", START_WAIT_SECONDS)
+
+    def test_sigterm_wakes_respawn_sleep_promptly(self) -> None:
+        self.install_sleep_spy()
+        self.env["RESPAWN_DELAY_SECONDS"] = SLOW_RESPAWN_DELAY_SECONDS
+        (self.dir / "holder").write_text("gw-a")
+        (self.dir / "pf_exit").write_text("")
+        self.start()
+        sleep_pid = self.wait_for_sleep_pid(SLOW_RESPAWN_DELAY_SECONDS, START_WAIT_SECONDS)
+        assert self.proc is not None
+        started = time.monotonic()
+        self.proc.send_signal(signal.SIGTERM)
+        _, stderr = self.proc.communicate(timeout=10)
+        elapsed = time.monotonic() - started
+        self.assertEqual(self.proc.returncode, 0, stderr)
+        self.assertLess(elapsed, PROMPT_EXIT_TIMEOUT_SECONDS)
+        self.assertNotIn(b"Terminated", stderr)
+        self.assert_pid_gone(sleep_pid, "sleep", PROMPT_EXIT_TIMEOUT_SECONDS)
+
+    def test_invalid_interval_env_is_rejected(self) -> None:
+        bad_values = ("0", "0.0", "0.00", "-1", "+1", ".5", "5.", "5s", "1e2", "5 5", "5;id", "5\n0")
+        for var in ("HOLDER_POLL_SECONDS", "RESPAWN_DELAY_SECONDS"):
+            for bad in bad_values:
+                with self.subTest(var=var, value=bad):
+                    env = {**self.env, var: bad}
+                    res = subprocess.run(
+                        ["bash", str(SCRIPT), "8099", "28099"],
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=START_WAIT_SECONDS,
+                        check=False,
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn(var.encode(), res.stderr)
+        self.assertFalse((self.dir / "calls").exists())
 
 
 def _alive(pid: int) -> bool:
