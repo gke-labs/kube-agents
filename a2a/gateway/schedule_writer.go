@@ -211,6 +211,10 @@ func scheduleRunActiveText(name, taskID string, started time.Time) string {
 // built-in, and another person's: the caller learns nothing about which.
 const scheduleNotYoursText = "no schedule of yours has that name"
 
+// scheduleAskBusyText answers an ask that arrives while the same pod's last
+// ask is still being handled, or while the gateway is at its bound.
+const scheduleAskBusyText = "another schedule call from this session is still being handled; try again in a moment"
+
 // scheduleStore is the AgentSchedules of the gateway's namespace.
 type scheduleStore interface {
 	List(ctx context.Context) ([]unstructured.Unstructured, error)
@@ -301,7 +305,17 @@ func (g *Gateway) startScheduleAsks(ctx context.Context) {
 					return
 				}
 				if !inFlight.take(pod) {
-					g.log.Info("schedule ask dropped: the pod's last ask is still in hand, or the gateway is at its bound", "pod", pod)
+					// Answered at once, never dropped: nothing on the schedule
+					// path asks again, so a dropped ask would hang the caller
+					// for the relay's whole timeout and read as unanswered.
+					// The answer is cheap and starts no goroutine, so a pod
+					// flooding its subject still costs no slot.
+					g.log.Info("schedule ask turned away: the pod's last ask is still in hand, or the gateway is at its bound", "pod", pod)
+					if data, err := json.Marshal(scheduleRefused(lib.ScheduleCodeNotAvailable, scheduleAskBusyText)); err == nil {
+						if err := m.Respond(data); err != nil {
+							g.log.Warn("schedule answer failed", "pod", pod, "err", err)
+						}
+					}
 					return
 				}
 				go func(m *nats.Msg) {

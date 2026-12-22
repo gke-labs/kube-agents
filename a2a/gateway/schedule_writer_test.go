@@ -42,6 +42,9 @@ type fakeScheduleStore struct {
 	// listDelay slows List, as a real read is slow, so a race between two
 	// commits' count and write shows.
 	listDelay time.Duration
+	// listGate, when set, holds every List until it is closed, so a test can
+	// keep one ask in hand while it sends another.
+	listGate chan struct{}
 }
 
 func newFakeScheduleStore(items ...*unstructured.Unstructured) *fakeScheduleStore {
@@ -59,8 +62,11 @@ func (s *fakeScheduleStore) List(context.Context) ([]unstructured.Unstructured, 
 		out = append(out, *u.DeepCopy())
 	}
 	s.nlists++
-	delay, err := s.listDelay, s.listErr
+	delay, err, gate := s.listDelay, s.listErr, s.listGate
 	s.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -466,6 +472,71 @@ func TestScheduleAsk_AnsweredOnAScheduleReplySubjectAlone(t *testing.T) {
 	})
 	if ans.Code != lib.ScheduleCodeOK {
 		t.Fatalf("own reply subject answered %+v", ans)
+	}
+}
+
+// An ask from a pod whose last ask is still being handled is answered at
+// once, as not available with a line saying so, never dropped: nothing on
+// the schedule path asks again, so a dropped ask would hang its caller for
+// the relay's whole timeout.
+func TestScheduleAsk_ASecondAskWhileTheFirstIsInHandIsAnsweredNotDropped(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	r := startScheduleRig(t, "discord:g1/t-sched-busy", "chat-otter-0217", schedule("mine", &mine, false))
+	nc, err := nats.Connect(r.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	ask, _ := json.Marshal(lib.ScheduleAsk{Credential: r.token, Action: "list"})
+	answerOn := func(reply string) *nats.Subscription {
+		sub, err := nc.SubscribeSync(reply)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sub
+	}
+	ready := answerOn(lib.ScheduleReplySubject("ready"))
+	waitFor(t, "the gateway's subscription", func() bool {
+		if err := nc.PublishRequest(lib.ScheduleAskSubject(r.pod), lib.ScheduleReplySubject("ready"), ask); err != nil {
+			return false
+		}
+		_, err := ready.NextMsg(time.Second)
+		return err == nil
+	})
+
+	gate := make(chan struct{})
+	r.store.mu.Lock()
+	r.store.listGate = gate
+	before := r.store.nlists
+	r.store.mu.Unlock()
+	first, second := answerOn(lib.ScheduleReplySubject("first")), answerOn(lib.ScheduleReplySubject("second"))
+	if err := nc.PublishRequest(lib.ScheduleAskSubject(r.pod), lib.ScheduleReplySubject("first"), ask); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the first ask in hand", func() bool {
+		r.store.mu.Lock()
+		defer r.store.mu.Unlock()
+		return r.store.nlists > before
+	})
+	if err := nc.PublishRequest(lib.ScheduleAskSubject(r.pod), lib.ScheduleReplySubject("second"), ask); err != nil {
+		t.Fatal(err)
+	}
+	m, err := second.NextMsg(10 * time.Second)
+	if err != nil {
+		t.Fatalf("the second ask got no answer while the first was in hand: %v", err)
+	}
+	var ans lib.ScheduleAnswer
+	if err := json.Unmarshal(m.Data, &ans); err != nil || ans.Code != lib.ScheduleCodeNotAvailable || ans.Text != scheduleAskBusyText {
+		t.Fatalf("second ask = %+v (%v), want not available, %q", ans, err, scheduleAskBusyText)
+	}
+	close(gate)
+	m, err = first.NextMsg(10 * time.Second)
+	if err != nil {
+		t.Fatalf("the first ask got no answer: %v", err)
+	}
+	if err := json.Unmarshal(m.Data, &ans); err != nil || ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("first ask = %+v (%v), want ok", ans, err)
 	}
 }
 
