@@ -192,8 +192,14 @@ class WorkerHelperScriptsTest(unittest.TestCase):
     def test_the_path_is_the_profiles_and_the_policys(self):
         m = re.search(r'^const ScriptRoot\s*=\s*"([^"]+)"', DISPATCH_GO.read_text(), re.M)
         self.assertTrue(m and SCRIPT_DEST.startswith(m.group(1)))
-        self.assertIn(f"'sa-role-watch': '{SCRIPT_DEST}'", POLICY.read_text())
-        self.assertRegex(PROFILES.read_text(), rf"- name: sa-role-watch\n\s+path: {re.escape(SCRIPT_DEST)}\n")
+        # The path is written once, in kube-agents.helpersScriptPaths; the policy's pins and
+        # the profile's entry both render from it (the render itself is checked in
+        # test_chart_helpers_script_paths_policy.py).
+        m = re.search(r'define "kube-agents\.helpersScriptPaths" -\}\}\n(\{.*\})\n', HELPERS_TPL.read_text())
+        self.assertTrue(m)
+        self.assertEqual(SCRIPT_DEST, json.loads(m.group(1))["sa-role-watch"])
+        self.assertIn('include "kube-agents.helpersScriptPaths"', POLICY.read_text())
+        self.assertRegex(PROFILES.read_text(), r'- name: sa-role-watch\n\s+path: \{\{ index \(include "kube-agents\.helpersScriptPaths" \. \| fromJson\) "sa-role-watch" \}\}\n')
         self.assertTrue((REPO_ROOT / SCRIPT).read_text().startswith(SOURCE_SHEBANG + "\n"))
 
     def test_the_image_names_the_interpreter_by_absolute_path(self):
