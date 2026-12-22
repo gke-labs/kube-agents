@@ -115,7 +115,14 @@ const (
 // complianceAuditCanaryPrompt is the task's request; the fleet-audit persona delegates one
 // cluster task per cluster the delegate tool lists in scope (scopeClusters, #6789).
 var complianceAuditCanaryPrompt = "Run the compliance-audit fleet audit (audit id compliance-audit) on every cluster the delegate tool lists as in scope.\n\n" +
-	collectorChildRecordSteps("compliance-audit", true)
+	collectorChildRecordSteps("compliance-audit", complianceAuditCanaryClones)
+
+// complianceAuditCanaryClones turns on the parent's checkout for the compliance canary (#10462).
+// Off: the broker's scheduled reads table (credential_proxy.REPORT_VCS_READ_SCHEDULES) lists the
+// compliance-audit schedule and not this canary, so each canary run's clone would be refused and
+// logged as a blocked request. The flip that moves the audit to its profile schedule turns it on,
+// with a live run that shows the clone and the location notes reaching `assemble`.
+const complianceAuditCanaryClones = false
 
 // fleetAuditScripts is where the worker image carries the fleet-audit scripts (a2a/Dockerfile.worker).
 const fleetAuditScripts = "/opt/kube-agents/scripts/fleet-audit/"
@@ -174,7 +181,8 @@ func collectorChildRecordSteps(audit string, workspace bool) string {
 	if workspace {
 		source += " --workspace <the checkout path>"
 		before = "Before `assemble`, run the skill's `audit_report.py workspace --audit " + audit + "` once, as its own command. " +
-			"If it prints a path, that is the checkout path; if it prints a `no candidate will carry a declaration` line instead, leave `--workspace` out of `assemble`. "
+			"If it prints a path, that is the checkout path; if it prints a `no candidate will carry a declaration` line, or anything else, leave `--workspace` out of `assemble`. " +
+			"A `no candidate will carry a declaration` line from `assemble` itself only means some findings get no location note: never run `assemble` again for it. "
 	}
 	return "Each cluster task's text: run `python3 " + fleetAuditScripts + "collect.py " + audit +
 		" --project <project> --cluster <location>/<cluster> --scope-projects <project> --out " + collectorChildManifestFile + "`, " +

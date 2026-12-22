@@ -1046,35 +1046,35 @@ func TestTheCollectorCanariesRunTheRecordRoute(t *testing.T) {
 				t.Errorf("the %s canary's prompt doesn't say %q", audit, part)
 			}
 		}
-		source := "--record-file <project>/<location>/<cluster>=<that child's saved path> ..."
-		if audit == "compliance-audit" {
-			source += " --workspace <the checkout path>"
-		}
-		assertTheRecordRoute(t, audit, prompt, audit, source, collectorRecordWaiver)
+		assertTheRecordRoute(t, audit, prompt, audit, "--record-file <project>/<location>/<cluster>=<that child's saved path> ...", collectorRecordWaiver)
 	}
 }
 
-// The compliance canary's parent clones the GitOps repository before `assemble` and passes the
-// checkout to it (#10462), so its manual fixes carry where they belong. The broker's scheduled
-// reads table lists the compliance audit alone, so the AI security canary's prompt doesn't ask
-// for a checkout it can't get.
-func TestTheComplianceCanaryAssemblesWithTheParentsCheckout(t *testing.T) {
-	prompt := complianceAuditCanaryPrompt
+// With its checkout on, a record-route parent clones the GitOps repository before `assemble` and
+// passes the checkout to it (#10462), so its manual fixes carry where they belong. No canary turns
+// it on yet: the broker's scheduled reads table lists neither canary's schedule, and a refused
+// clone is a blocked request on every run (complianceAuditCanaryClones).
+func TestARecordRouteParentWithItsCheckoutAssemblesWithIt(t *testing.T) {
+	prompt := collectorChildRecordSteps("compliance-audit", true)
 	for _, part := range []string{
 		"run the skill's `audit_report.py workspace --audit compliance-audit` once, as its own command",
 		"If it prints a path, that is the checkout path",
-		"if it prints a `no candidate will carry a declaration` line instead, leave `--workspace` out of `assemble`",
-		"--workspace <the checkout path>` once",
+		"if it prints a `no candidate will carry a declaration` line, or anything else, leave `--workspace` out of `assemble`",
+		"A `no candidate will carry a declaration` line from `assemble` itself only means some findings get no location note: never run `assemble` again for it",
 	} {
 		if !strings.Contains(prompt, part) {
-			t.Errorf("the compliance canary's prompt doesn't say %q", part)
+			t.Errorf("the record route with a checkout doesn't say %q", part)
 		}
 	}
+	assertTheRecordRoute(t, "compliance-audit with a checkout", prompt, "compliance-audit",
+		"--record-file <project>/<location>/<cluster>=<that child's saved path> ... --workspace <the checkout path>", collectorRecordWaiver)
 	if w, a := strings.Index(prompt, "audit_report.py workspace"), strings.Index(prompt, "`assemble --audit"); w < 0 || a < w {
-		t.Error("the compliance canary's prompt doesn't run workspace before assemble")
+		t.Error("the record route with a checkout doesn't run workspace before assemble")
 	}
-	if strings.Contains(aiSecurityAuditCanaryPrompt, "workspace") {
-		t.Error("the AI security canary's prompt asks for a checkout, but the scheduled reads table doesn't list its audit")
+	for name, canary := range map[string]string{"compliance": complianceAuditCanaryPrompt, "AI security": aiSecurityAuditCanaryPrompt} {
+		if strings.Contains(canary, "workspace") {
+			t.Errorf("the %s canary's prompt asks for a checkout, but the scheduled reads table doesn't list its schedule", name)
+		}
 	}
 }
 
