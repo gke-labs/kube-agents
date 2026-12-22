@@ -252,9 +252,10 @@ def project_gke_cluster_list(body: bytes) -> bytes | None:
     """The relayed form of a `clusters.list` answer, or None if it is not one.
 
     `missingZones` is kept so the answer still says when a list is partial.
-    stall_watch reads it as its "incomplete listing" signal, so it must stay. The
-    reconcile does not need it: it reads a list only as proof that a cluster exists,
-    never as proof of absence, so a partial list cannot delete anything.
+    stall_watch reads it as its "incomplete listing" signal, and the reconcile
+    records it as the listing's missing locations (#10388), so it must stay. A
+    partial list still can't delete anything: the reconcile reads a list only as
+    proof that a cluster exists, never as proof of absence.
     """
     try:
         answer = json.loads(body)

@@ -141,6 +141,7 @@ spec:
                         enum:
                           - gchat
                           - slack
+                          - teams
                           - discord
                           - a2a-google
                           - a2a-entra
@@ -149,7 +150,7 @@ spec:
                         description: |-
                           User is the person's id on that backend, as for a tier member: their
                           email on Google Chat and on a2a-google, their Entra object id on
-                          a2a-entra, their user id on Slack or Discord.
+                          a2a-entra and on Microsoft Teams, their user id on Slack or Discord.
                         maxLength: 128
                         minLength: 1
                         pattern: ^[^,=\s\v\x85\p{Z}]+$

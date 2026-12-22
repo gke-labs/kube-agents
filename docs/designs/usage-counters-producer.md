@@ -213,18 +213,27 @@ status patch, on the same terms as the second. The reconcile that adopted the cl
 write the CR, which is why the operator surfaces it from the watcher's reading
 (`docs/designs/multi-project-scope.md` §7).
 
-The same body also carries the fleet's shape, which no status field projects yet: gauges with
-no cluster label, `k8s_event_watcher_fleet_nodes`, `_fleet_max_cluster_nodes`,
+The same body also carries the fleet's shape: gauges with no cluster label,
+`k8s_event_watcher_fleet_nodes`, `_fleet_node_pools`, `_fleet_max_cluster_nodes`,
 `_fleet_controllers`, `_fleet_pods`, `_fleet_max_cluster_pods` and
 `_fleet_shape_clusters{outcome}`, measured by the watcher every five minutes over its running set.
-They are published for an automatic sizing profile the operator will read; the watcher publishes
-the raw figures only, and the tier thresholds belong with that consumer when it lands. How the
-reading is made, and why a cluster lands under `outcome="failed"`, is the watcher README's
-("The fleet's shape" in `cmd/k8s-event-watcher/README.md`); what matters to a projection is that
-the gauges are readings, not counters, that a `failed` count above zero makes the totals partial,
-and that a poll projecting them takes the largest across replicas as it does for the cluster
-gauges. Through the broker, the node count is `currentNodeCount` in the `clusters.get` projection
-and the workload counts are the one list beyond events the Kubernetes route admits.
+The poll projects five of them into `status.usage`, as `fleetNodes`, `fleetNodePools`,
+`fleetControllers`, `fleetPods` and `fleetMaxClusterPods`; `_fleet_max_cluster_nodes` has no
+field. `sizingProfile: auto` reads the five for its floor, and the tier thresholds are the
+operator's (`sizing_profile.go`); the watcher publishes the raw figures only. A body carries a
+reading when its watch set is ready and `_fleet_shape_clusters{outcome="counted"}` is above zero.
+The gauges are readings, not counters, so the poll takes the largest of each across replicas, as
+it does for the cluster gauges, and a gauge past the `int64` range fails the scrape. The five
+fields clear at once when the watcher is off or reports no registered cluster. A poll with no
+counted reading, or with no watcher body, leaves them where they were, and the second such poll in
+a row clears them (`usageScrapeFailureEventStreak`). A `failed` count above zero makes the totals
+partial, and the poll projects them as they stand. The fields have a pruning record of their own
+for a CRD that predates them. How the reading is made, and why a cluster lands under
+`outcome="failed"`, is the watcher README's ("The fleet's shape" in
+`cmd/k8s-event-watcher/README.md`). The node count is `currentNodeCount` and the node pool count
+the number of `nodePools` names, on the direct describe and in the broker's `clusters.get`
+projection alike, and the workload counts are the one list beyond events the Kubernetes route
+admits.
 
 `eventsIngestedTotal` counts the events the watcher accepted for triage, past its reason filter
 and its dedup window and not turned away by the daemon, not the events it observed. The observed series,
@@ -681,10 +690,10 @@ whether the fields a writer wrote came back, and both writers call it.
 The schema has no field for an error, by design: static enums and integer counts only. An
 install that switched the watcher off is not a failure: the poller reads the same switch the
 reconciler does, scrapes no gateway pod while it is off, moves no counter, and writes once to
-clear the two cluster gauges if they were set. The first poll after a start
+clear the two cluster gauges and the five fleet-shape fields if they were set. The first poll after a start
 runs thirty seconds after election (`usageCountersFirstPollDelay`), after the initial reconcile
 pass on a running install has rendered the rules admitting the operator, and early enough that a
-CR under `spec.deployment.sizingProfile: auto` has its cluster count floor within a
+CR under `spec.deployment.sizingProfile: auto` has its fleet-shape floor within a
 minute of an operator restart (alongside 100-second utilization polling once pods settle); a CR the poll reaches before its rules are applied costs one failed
 poll, and a streak shorter than two polls records no event, so an upgrade leaves no Warning on a
 healthy CR.

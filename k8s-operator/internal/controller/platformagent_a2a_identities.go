@@ -736,6 +736,14 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// An event trigger's finished runs (a2a/gateway/event_reports.go),
 		// the bucket's data plane; its JetStream grants are a2aGatewayJetStreamGrants'.
 		"$KV.EVENT_REPORTS.>",
+		// A schedule's and an event trigger's finished runs' steps, kept as
+		// long as their reports, the buckets' data plane; their JetStream
+		// grants are a2aGatewayJetStreamGrants'.
+		"$KV.SCHEDULED_RUN_STEPS.>",
+		"$KV.EVENT_RUN_STEPS.>",
+		// Per-user and shared conversational memory notes (a2a/usermemory),
+		// the bucket's data plane; its JetStream grants are a2aGatewayJetStreamGrants'.
+		"$KV.user-memory.>",
 		// The console adapter's notices (spec-chatops-gateway.md, "The
 		// console adapter"): core NATS, one subject per conversation.
 		"chat.console.*.out",
@@ -842,7 +850,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			"which the console's report channels list; INFO and DIRECT.GET on\n" +
 			"KV_SCHEDULE_THREADS, a schedule's thread for the day, on\n" +
 			"KV_NOTIFY_THREADS, the threads its keyed notify posts opened, and on\n" +
-			"KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm.\n" +
+			"KV_SCHEDULE_PROPOSALS, a schedule proposal awaiting its confirm,\n" +
+			"on KV_SCHEDULED_RUN_STEPS and KV_EVENT_RUN_STEPS, unattended\n" +
+			"runs' steps, and on KV_user-memory, per-user and shared\n" +
+			"conversational memory notes.\n" +
 			"So no STREAM.DELETE, PURGE,\n" +
 			"UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here\n" +
 			"used to destroy every task's history and the five consumers on it -\n" +
@@ -976,7 +987,7 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 		// principal create a
 		// consumer that delivers TASKS into its own inbox, and delete any
 		// stream on the bus. It provisions - it creates the six streams
-		// and eleven buckets, idempotently, with an info-then-add - so it
+		// and twelve buckets, idempotently, with an info-then-add - so it
 		// needs CREATE and INFO on exactly those and nothing else. A KV
 		// bucket is a stream named KV_<bucket>, which is why those appear
 		// in stream form.
@@ -1020,6 +1031,9 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
 			"$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
 			"$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
+			"$JS.API.STREAM.CREATE.KV_SCHEDULED_RUN_STEPS",
+			"$JS.API.STREAM.CREATE.KV_EVENT_RUN_STEPS",
+			"$JS.API.STREAM.CREATE.KV_user-memory",
 			"$JS.API.STREAM.INFO.TASKS",
 			"$JS.API.STREAM.INFO.DIRECTORY",
 			"$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -1037,6 +1051,9 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
 			"$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
 			"$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+			"$JS.API.STREAM.INFO.KV_SCHEDULED_RUN_STEPS",
+			"$JS.API.STREAM.INFO.KV_EVENT_RUN_STEPS",
+			"$JS.API.STREAM.INFO.KV_user-memory",
 			// The two TASKS durables it makes (#4173), as natscli's consumer
 			// add asks for them, 0.1.5 and 0.5.1 alike: INFO, then CREATE with
 			// the filter token for one filter and without it for two. CREATE is
@@ -1776,8 +1793,9 @@ func webConsoleServiceAccountName(agent *agentv1alpha1.PlatformAgent) string {
 // JetStream or KV verb: the console reads conversations through the gateway,
 // which bounds each read by the asker, never off the bus itself.
 //
-// Inert until the console dials the bus (#9208 step 4): the chart mounts the
-// token, but nothing reads it yet.
+// The console reads the token when it dials the bus for console-door turns
+// (webConsole.gatewayTurns, a2a/cmd/web-console/consoledoor.go); with that
+// off the chart still mounts it, and nothing reads it.
 func webConsoleBusIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
 	return a2aIdentity{
 		user:    a2aWebConsoleBusUser,
