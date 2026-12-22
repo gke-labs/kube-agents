@@ -219,16 +219,16 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 	}
 	if report, ok := b.relayedReport(env, parts); ok {
 		apply := lib.IsIncidentApply(prompt, report.Text)
-		if !apply || lib.IncidentOffersFix(report.IncidentSource, report.Text) {
+		if !apply || lib.IncidentOffersFix(report.Source(), report.Text) {
 			b.cfg.Logger.Info("pushed report attached from the gateway's relay",
 				"task", env.TaskID, "session", sessionID, "conversation", key, "reportTask", report.TaskID, "bytes", len(report.Text),
-				incidentSourceLogKey, report.IncidentSource)
+				incidentSourceLogKey, report.Source())
 			if apply {
 				b.recordIncidentApply(ctx, env, sessionID, key)
 			}
 			return incidentReply(report.Text, prompt)
 		}
-		return b.refuseIncidentApply(env, sessionID, key, report.IncidentSource, prompt)
+		return b.refuseIncidentApply(env, sessionID, key, report.Source(), prompt)
 	}
 	first, addr, ok := b.findIncident(ctx, env, sessionID, addrs, func(storedIncident) bool { return true })
 	if !ok {

@@ -204,16 +204,28 @@ func TestSizingUtilizationStepUpDimensions(t *testing.T) {
 			wantTier: sizingProfileMedium,
 		},
 		{
-			name:      "sidecar memory 75 pct on clamped autopilot does not promote",
+			name:      "sidecar memory 75 pct on clamped autopilot promotes small to medium",
 			autopilot: true,
 			clamped:   true,
 			startTier: sizingProfileSmall,
 			mutate: func(s *SizingUtilizationSample) {
-				// On clamped Autopilot agent-api-auth stays 384Mi across all tiers.
+				// On clamped Autopilot agent-api-auth raises requests.memory from 384Mi -> 2Gi on medium.
 				s.SidecarMemoryBytes = 300 << 20
 				s.SidecarMemoryObserved = true
 			},
-			wantTier: sizingProfileSmall,
+			wantTier: sizingProfileMedium,
+		},
+		{
+			name:      "shell memory 75 pct on clamped autopilot promotes small to medium",
+			autopilot: true,
+			clamped:   true,
+			startTier: sizingProfileSmall,
+			mutate: func(s *SizingUtilizationSample) {
+				// On clamped Autopilot shell-sandbox raises requests.memory from 512Mi -> 2Gi on medium.
+				s.ShellMemoryBytes = 400 << 20
+				s.ShellMemoryObserved = true
+			},
+			wantTier: sizingProfileMedium,
 		},
 		{
 			name:      "shell memory 75 pct skips medium and promotes small to fleet",

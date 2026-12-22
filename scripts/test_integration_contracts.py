@@ -320,11 +320,15 @@ class SpecToolRegistryTest(unittest.TestCase):
         "harness_pushed_report_stored": "bench/kube_agents_bench/pushed_report.py",
         "harness_offer_recorded": "bench/kube_agents_bench/profile_hook.py",
         "harness_idle_wait": "bench/kube_agents_bench/idle_reply.py",
+        "harness_templated_reply": "bench/kube_agents_bench/templated_reply.py",
         "harness_burst_reads": "bench/kube_agents_bench/burst_reads.py",
         "harness_session_cap_queued": "bench/kube_agents_bench/session_cap.py",
         "harness_report_planted": "bench/kube_agents_bench/planted_report.py",
         "harness_planted_reply": "bench/kube_agents_bench/planted_report.py",
         "harness_gateway_restarted": "bench/kube_agents_bench/planted_report.py",
+        "harness_session_opening": "bench/kube_agents_bench/session_trajectory.py",
+        "harness_multi_conversation": "bench/kube_agents_bench/multi_conversation.py",
+        "harness_answered_without_task": "bench/kube_agents_bench/inject_transport.py",
     }
     HARNESS_ENTRIES = frozenset(HARNESS_ENTRY_MODULES)
     HARNESS = "bench/kube_agents_bench/harness.py"

@@ -6,11 +6,6 @@ import (
 	"unicode/utf8"
 )
 
-// IncidentSourceKanbanTriage is the incident source the kanban notifier
-// stores a triage card's report under (kanban_notifier._post_incident,
-// INCIDENT_SOURCE), and today the only source an apply acts on.
-const IncidentSourceKanbanTriage = "kanban-triage"
-
 // incidentApplySources are the incident sources whose reports an `apply`
 // acts on: the one place a source is added. The Python copies are
 // session_kv_server.INCIDENT_APPLY_SOURCES and

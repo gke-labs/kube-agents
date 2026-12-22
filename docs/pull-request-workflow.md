@@ -228,11 +228,11 @@ it, because that stage may take no file but its pins (`tests/test_sandbox_yq_fro
 module proxy fetches stay exposed. `python3 -m unittest tests.test_go_fetch_retry` holds the helper's
 behaviour and checks that every other module fetch in those builds goes through it.
 
-`deploy/docker/Dockerfile` uses the same helper in `watcher-builder` and `a2a-builder`, because a
-failed `RUN` keeps no module and the step retry starts the download again. Each stage downloads its
-modules ahead of the sources and then sets `GOPROXY=off`, so the build and the notices read the
-module cache only; `tests.test_go_fetch_retry` holds the helper and that order in both stages. Its
-`gh-notices` stage goes without the helper, so its module proxy fetches stay exposed.
+`deploy/docker/Dockerfile` uses the same helper in `watcher-builder`, `a2a-builder`, and
+`gh-builder`, because a failed `RUN` keeps no module and the step retry starts the download again.
+`watcher-builder` and `a2a-builder` each download their modules ahead of the sources and then set
+`GOPROXY=off`, so the build and the notices read the module cache only; `tests.test_go_fetch_retry`
+holds the helper in all three stages and that download-before-build order in the first two.
 
 `docs-deploy.yml` retries its `actions/deploy-pages` step with the same pause and retry steps,
 because the Pages service now and then refuses or times out a deployment that a later attempt
@@ -317,7 +317,7 @@ the digest with the tag, so a new tag beside the old digest passes it. The weekl
 of `images.json`, and they do the refresh, with the steps above. The cadence is 30 days as a first
 value, and the owners change it to the number that fits their work. A refresh looks at each such
 pin: it moves a pin that has a newer release upstream, moves a pin by digest whose tag has a new
-digest, and leaves a pin that is current. Upstream builds the tags of the `python`,
+digest, and leaves a pin that is current. Upstream builds the tags of the `ubuntu`, `python`,
 `distroless-static`, `golang` and `debian` entries again when their operating system packages get
 fixes, and the tag does not change: the new digest is the only signal, and the digest pin holds
 each image build to the old packages until the refresh moves it. Move such a pin with
@@ -365,23 +365,20 @@ Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy
 The report also has a row for Node, npm, uv, gcloud and kubectl, which stay a bump by hand, and a
 row `go` for the Go patch bump; later paragraphs have their rules, and the rest of this one is
 about the four tools above.
-gh pins a version, the sha256 of its `.deb` download for amd64 and for arm64, the sha256 of its
-license text (`GH_LICENSE_SHA256`, read from the source repository at the tag of the version), and
-its Go module sum (`GH_MODULE_SUM`, verified against `proxy.golang.org` and `sum.golang.org` for
-the `gh-notices` stage that collects transitive Go notices). helm, yq and tofu are compiled from
-their Go modules in builder stages, so each pins a version and one module sum (`HELM_MODULE_SUM`,
-`YQ_MODULE_SUM`, `OPENTOFU_MODULE_SUM`).
+helm, yq, tofu, and gh are compiled from their Go modules in builder stages, so each pins a version
+and one module sum (`HELM_MODULE_SUM`, `YQ_MODULE_SUM`, `OPENTOFU_MODULE_SUM`, `GH_MODULE_SUM`). gh
+also pins the sha256 of its license text (`GH_LICENSE_SHA256`, read from the source repository at
+the tag of the version).
 That sum is the `h1:` hash of the module in a `go.sum` line. Each builder stage stops unless the
-module it downloads has that sum, and the image ships the license text of that same module.
+module it downloads has that sum.
 [`scripts/tool_pin_report.py`](../scripts/tool_pin_report.py) holds the rules. The job changes no
 pin and opens no pull request: its report is the job summary, with one row for each tool. A pin
 moves only to a patch release on the line of the pin (`3.22.1` to `3.22.2`). A newer line (`4.3.3`)
 is in the table for a person, who decides that bump. The cooldown is 7 days: a pin moves to a
 release only when its publish time on GitHub is 7 days old or more. That is the same number as the
 `cooldown` of Dependabot in `.github/dependabot.yml`; `scripts/test_tool_pin_report.py` holds the
-two equal. A younger release is in the table with the day on which it leaves the cooldown. Before a pin moves for gh, the job downloads the release file of each arch, computes its sha256, and
-requires that sum in the checksum file of the release; a tool with a failed read shows as not
-checked. For helm, yq, tofu and gh, the job also downloads the zip file of the module from `proxy.golang.org`,
+two equal. A younger release is in the table with the day on which it leaves the cooldown. Before a pin moves
+for helm, yq, tofu, or gh, the job downloads the zip file of the module from `proxy.golang.org`,
 computes the module sum, and requires that sum in the answer of the Go checksum database
 (`sum.golang.org`). The job does not verify the signed tree of that answer: the comparison trusts
 that host and the HTTPS transport. To get the sum by hand, run
@@ -420,13 +417,15 @@ uv (`UV_VERSION` in `deploy/docker/Dockerfile`), gcloud (`GCLOUD_VERSION` in
 `deploy/docker/Dockerfile`) and kubectl (`KUBECTL_VERSION` in `deploy/sandbox/Dockerfile`), and the
 patch never holds them. A newer release on the line of such a pin shows with the words `by hand`,
 and the cooldown applies to Node, npm, uv and kubectl. The line of Node and of npm is its major
-(`26`, `11`); the line of uv and of kubectl is its minor (`0.13`, `1.36`), and a newer minor shows
+(`26`, `11`); the line of uv and of kubectl is its minor (`0.13`, `1.38`), and a newer minor shows
 as a newer line. npm and uv are a bump by hand because each pin is a floor: the image build
 installs the pin only when the tool of the base image is older, so a person decides the move. The
 row of gcloud reads the package index of the apt source that the image build installs
 `google-cloud-cli` from. That index has no publish time, so the cooldown does not apply to this
 row, and its line holds no number, because the first number moves with each release. kubectl
 has a copy in each Dockerfile that installs it, and a version change measures its cost table again.
+The image builds fail for a kubectl with a global flag that the tables of `command_policy.py` do not
+have (`deploy/sandbox/check_kubectl_global_flags.py`); add the flag to the table that fits it.
 The report reads the copy in `deploy/sandbox/Dockerfile` only. A Node bump moves `NODE_VERSION` and
 the two `NODE_SHA256_*` lines below it, with the digests from the `SHASUMS256.txt` of the release.
 A uv bump moves `UV_VERSION` and the two `UV_SHA256_*` lines below it; an npm bump moves
@@ -435,9 +434,10 @@ pin of npm that is far behind can be absent from the list that the report reads;
 as not checked. leeway is not in the
 report.
 
-The Go that compiles yq, helm, leeway and tofu is not
-a tool pin: it is the Go builder image (`GOLANG_VERSION`), and `*_MIN_GO_VERSION` in the Dockerfile
-(`YQ_MIN_GO_VERSION`, `HELM_MIN_GO_VERSION`, `LEEWAY_MIN_GO_VERSION`, `OPENTOFU_MIN_GO_VERSION`)
+The Go that compiles yq, helm, leeway, tofu, and gh is not
+a tool pin: it is the Go builder image (`GOLANG_VERSION`), and `*_MIN_GO_VERSION` in the Dockerfiles
+(`YQ_MIN_GO_VERSION`, `HELM_MIN_GO_VERSION`, `LEEWAY_MIN_GO_VERSION`, `OPENTOFU_MIN_GO_VERSION` in
+`deploy/sandbox/Dockerfile`, and `GH_MIN_GO_VERSION` in `deploy/docker/Dockerfile`)
 is the lowest Go each build accepts. The builder tag names a Go patch, so the images do not take a
 new Go patch by themselves. On each Go patch release, move the `toolchain` line of every `go.mod`,
 the `golang` tag of `images.json` and each `GOLANG_VERSION` default together in one change;
@@ -901,7 +901,10 @@ The two labels are the two people:
   falls through [`hack/OWNERS`](../hack/OWNERS), which sets `no_parent_owners` but names no
   reviewers, so a change to the two presubmit roster files alone takes its `lgtm` from anyone in the
   root lists as well as from `eval-crew`, while its `approved` stays `eval-crew`'s alone — the reason
-  the root approvers are repeated under `reviewers`. This is what the auto-requested human reviewer
+  the root approvers are repeated under `reviewers`. The same holds for the files the other
+  `eval-crew` filters fence, in [`scripts/OWNERS`](../scripts/OWNERS),
+  [`charts/kube-agents/files/OWNERS`](../charts/kube-agents/files/OWNERS) and
+  [`tests/OWNERS`](../tests/OWNERS). This is what the auto-requested human reviewer
   is being asked for. Prow does not take an `/lgtm` from the pull request's own author, so every
   change needs one other person from those lists however it is approved.
   `trusted_team_for_sticky_lgtm: Googlers` is configured, which means a push after the label lands
@@ -917,7 +920,11 @@ The two labels are the two people:
   [`hack/OWNERS`](../hack/OWNERS) for the presubmit eval rosters (`hack/eval/presubmit-cases.txt` and `hack/eval/blocking-roster.txt`),
   the inject lane's exclusions and safeguards under `hack/eval/`, and `hack/replay-proxy/`, with [`OWNERS_ALIASES`](../OWNERS_ALIASES) expanding `eval-crew`. The last names only
   `eval-crew` and sets `no_parent_owners`, so a root approver's `/approve` does not clear a change
-  to what the presubmit runs, what blocks, or what replay serves ([`eval-gate-roster.md`](eval-gate-roster.md)); the nightly file and the case directories under
+  to what the presubmit runs, what blocks, or what replay serves ([`eval-gate-roster.md`](eval-gate-roster.md)).
+  The call-log hook, which the replay key leaves out whatever its bytes, is fenced the same way:
+  `charts/kube-agents/files/litellm_call_log_callback.py` ([its `OWNERS`](../charts/kube-agents/files/OWNERS))
+  and the tests that guard it, `tests/test_litellm_call_log.py` and `tests/test_litellm_replay_key.py`
+  ([`tests/OWNERS`](../tests/OWNERS)); the nightly file and the case directories under
   `bench/tasks/` fall through to the root approvers (#1546). What the fleet reconcile's requirements backfill grants every pool project
   is fenced the same way, to `eval-crew` alone with `no_parent_owners`: the requirement lists in `scripts/pool_requirements.py`
   ([`scripts/OWNERS`](../scripts/OWNERS)) and `hack/fleet_reconcile.py`, which applies them (`hack/OWNERS`;

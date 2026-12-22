@@ -398,6 +398,14 @@ key -->` renders as `/agent fix the typo`, so the request acted on and the reque
   refusal comments in one tick, which is the amplification the trust gate exists to prevent.
   Deferral is logged to stderr rather than stdout — it is ordinary backpressure that clears on the
   next tick, not a fault the room needs to hear about.
+- **Which repositories are asked, and a rate limit.** On an install of more than 50 managed
+  repositories (or with `PR_AGENT_SHARED_LISTING=on`) the sweep reads the broker's kept listing of
+  the install's open proposals and asks the repositories that hold one, and any the broker has no
+  current listing for. The first rate-limit refusal of a quota (one owner on GitHub, the whole host
+  elsewhere) ends the sweep's reads on that quota for the run, with one chat line for the quota,
+  said again each hour the stop holds, and the next run starts after the last repository finished.
+  [`repository-scale.md`](repository-scale.md), section 15, "What the conversation sweep does so
+  far", owns the rules.
 - **Refusals have a second, total bound**: `PR_AGENT_MAX_REFUSALS_PER_PR` (default 10), counted from
   the `agent-refused` markers already in the thread. The per-tick cap alone does not bound the
   total, because each refusal closes only the request it names — the next untrusted comment is a new
