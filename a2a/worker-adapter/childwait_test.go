@@ -872,7 +872,7 @@ func TestARefusalEndsTheWaitOnlyForItsRound(t *testing.T) {
 		{1, 0, true},
 		{1, 1, true},
 		{1, 2, false},
-		{1, lib.DelegateRoundsCeiling, false},
+		{1, lib.DelegateRoundsReadCeiling, false},
 		{0, 0, true}, // round 0 on either side reads as one
 		{2, 2, true},
 		{2, 0, false},
@@ -994,7 +994,7 @@ func TestDelegateRoundsOf(t *testing.T) {
 		}
 		return &lib.Envelope{Payload: payload}
 	}
-	bad := lib.Part{Kind: "data", Data: json.RawMessage(`{"delegateTargets":{"targets":[],"roundsMax":17}}`)}
+	bad := lib.Part{Kind: "data", Data: json.RawMessage(fmt.Sprintf(`{"delegateTargets":{"targets":[],"roundsMax":%d}}`, lib.DelegateRoundsReadCeiling+1))}
 	for _, tc := range []struct {
 		name   string
 		origin *lib.Envelope
@@ -1004,6 +1004,7 @@ func TestDelegateRoundsOf(t *testing.T) {
 		{"unset", env(widthPart(t, 2)), 1},
 		{"one", env(roundsPart(t, 1)), 1},
 		{"three", env(roundsPart(t, 3)), 3},
+		{"at the readers' ceiling", env(roundsPart(t, lib.DelegateRoundsReadCeiling)), lib.DelegateRoundsReadCeiling},
 		{"past the ceiling", env(bad), 1},
 		{"unparseable payload", &lib.Envelope{Payload: []byte("{")}, 1},
 	} {

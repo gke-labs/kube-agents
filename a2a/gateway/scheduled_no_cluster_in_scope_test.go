@@ -7,10 +7,6 @@ import (
 	"testing"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes/fake"
-
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
@@ -33,8 +29,10 @@ type scopeDoc struct {
 	memberOutcome string   // member-b's row outcome, "ok" when empty
 	memberCluster []string // a cluster the member's listing holds
 	memberMissing bool     // the member's listing is absent
-	noMap         bool     // the `clusters` map was left out
-	emptyMap      bool     // the `clusters` map is there but empty, as when it went over the document's budget
+	noMap         bool     // no cluster listing was written
+	overflowMark  bool     // the publisher's clustersListingOverflow mark: the listing would not fit one object
+	unwrittenMark bool     // the publisher's clustersListingUnwritten mark: the listing write was refused
+	emptyMap      bool     // the listing is empty, so the publisher writes none
 	listingAgo    time.Duration
 	carried       []string // IDs in the publisher's `carried` key
 	carriedBad    bool     // `carried` isn't a list of rows
@@ -84,6 +82,12 @@ func (o scopeDoc) render(t *testing.T, decl *scopeDeclaration, now time.Time) st
 			doc["clusters"] = map[string]any{}
 		}
 	}
+	if o.overflowMark {
+		doc["clustersListingOverflow"] = 2
+	}
+	if o.unwrittenMark {
+		doc["clustersListingUnwritten"] = map[string]any{"code": "forbidden", "projects": 2}
+	}
 	if o.carried != nil {
 		carried := []any{}
 		for _, id := range o.carried {
@@ -115,11 +119,7 @@ func startScopedReportRig(t *testing.T, scope string, doc func(*scopeDeclaration
 		c.ManagementProject = scTestManagement
 		c.DelegationWidthMax = scTestWidth
 	})
-	client := fake.NewSimpleClientset(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "kubeagents-system", Name: scTestConfigMap},
-		Data:       map[string]string{resolvedScopeDataKey: doc(scopeFrom(t, scope))},
-	})
-	tr.g.SetResolvedScope(client, "kubeagents-system", scTestConfigMap)
+	armResolvedScope(t, tr.g, "kubeagents-system", scTestConfigMap, doc(scopeFrom(t, scope)))
 	tr.g.schedules = settledSource(storedReportSchedule())
 	tr.g.reportStore = &fakeReportStore{answer: func(string) (*reportEnvelope, error) { return nil, errReportStoreMissing }}
 	return tr
@@ -128,11 +128,13 @@ func startScopedReportRig(t *testing.T, scope string, doc func(*scopeDeclaration
 // TestARunWithNoClusterInScopeIsFailedForThat (#9372): a built-in run that
 // stored no report on an install whose scope definitely holds no cluster is
 // failed with the no-cluster-in-scope cause, decided from the scope. Every
-// case short of certain keeps no-stored-report: a scope with a cluster, a
-// listing that is missing, stale, not current or unreadable, a member no
-// probe listed, and any scope naming a folder, organization, Shared VPC host
-// or Metrics Scope, whose members the publisher may have left out or failed
-// to resolve without a trace. A run's own narrower scope plays no part.
+// case short of certain keeps another cause: a scope with a cluster, a
+// listing that is stale, not current or unreadable, and any scope naming a
+// folder, organization, Shared VPC host or Metrics Scope, whose members the
+// publisher may have left out or failed to resolve without a trace, keep
+// no-stored-report; a listing that is missing or leaves a project in scope
+// unlisted reads scope-listing-unavailable (#9652, its own test). A run's own
+// narrower scope plays no part.
 func TestARunWithNoClusterInScopeIsFailedForThat(t *testing.T) {
 	t.Parallel()
 	// The scope with the management project excluded, and with a cap the
@@ -146,12 +148,15 @@ func TestARunWithNoClusterInScopeIsFailedForThat(t *testing.T) {
 		tweak func(*SessionRecord)
 		want  string
 	}{
-		"no cluster in scope":                  {want: scheduledCauseNoClusterInScope},
-		"no cluster in scope, a narrower run":  {tweak: narrowRunScope, want: scheduledCauseNoClusterInScope},
-		"a member holds a cluster":             {doc: scopeDoc{memberCluster: []string{"us-east1", "prod"}}, want: scheduledCauseNoStoredReport},
-		"the scope edited since the listing":   {doc: scopeDoc{staleHash: true}, want: scheduledCauseNoStoredReport},
-		"the listing two days old":             {doc: scopeDoc{resolvedAgo: 48 * time.Hour}, want: scheduledCauseNoStoredReport},
-		"a folder's member that can't be read": {scope: folderScopeTest, doc: scopeDoc{memberOutcome: "denied"}, want: scheduledCauseNoStoredReport},
+		"no cluster in scope":                 {want: scheduledCauseNoClusterInScope},
+		"no cluster in scope, a narrower run": {tweak: narrowRunScope, want: scheduledCauseNoClusterInScope},
+		"a member holds a cluster":            {doc: scopeDoc{memberCluster: []string{"us-east1", "prod"}}, want: scheduledCauseNoStoredReport},
+		// The run's page, narrowed to one cluster outside the listing, lists
+		// nothing; the scope still holds a cluster.
+		"a member holds a cluster, a narrower run": {doc: scopeDoc{memberCluster: []string{"us-east1", "prod"}}, tweak: narrowRunScope, want: scheduledCauseNoStoredReport},
+		"the scope edited since the listing":       {doc: scopeDoc{staleHash: true}, want: scheduledCauseNoStoredReport},
+		"the listing two days old":                 {doc: scopeDoc{resolvedAgo: 48 * time.Hour}, want: scheduledCauseNoStoredReport},
+		"a folder's member that can't be read":     {scope: folderScopeTest, doc: scopeDoc{memberOutcome: "denied"}, want: scheduledCauseNoStoredReport},
 		// Every project listed and empty, but a selector's members may be
 		// missing without a trace: a folder left out whole for the cap, or a
 		// source denied beside one that answered.
@@ -159,12 +164,12 @@ func TestARunWithNoClusterInScopeIsFailedForThat(t *testing.T) {
 		"an organization":                     {scope: `{"present":true,"projects":["explicit-a","explicit-b"],"organizations":["456"]}`, want: scheduledCauseNoStoredReport},
 		"a Shared VPC host":                   {scope: `{"present":true,"projects":["explicit-a","explicit-b"],"sharedVpcHosts":["host-p"]}`, want: scheduledCauseNoStoredReport},
 		"a Metrics Scope":                     {scope: `{"present":true,"projects":["explicit-a","explicit-b"],"metricsScopes":["scoping-p"]}`, want: scheduledCauseNoStoredReport},
-		"a member no probe has listed":        {doc: scopeDoc{memberMissing: true}, want: scheduledCauseNoStoredReport},
-		"no cluster listing":                  {doc: scopeDoc{noMap: true}, want: scheduledCauseNoStoredReport},
+		"a member no probe has listed":        {doc: scopeDoc{memberMissing: true}, want: scheduledCauseScopeListingUnavailable},
+		"no cluster listing":                  {doc: scopeDoc{noMap: true}, want: scheduledCauseScopeListingUnavailable},
 		// The publisher, over its document budget, drops the listing and still
 		// writes ok (#9649); whether the map goes or is left empty, no project
-		// in scope is listed.
-		"an empty cluster listing":        {doc: scopeDoc{emptyMap: true}, want: scheduledCauseNoStoredReport},
+		// in scope is listed. Not knowing the listing is its own cause (#9652).
+		"an empty cluster listing":        {doc: scopeDoc{emptyMap: true}, want: scheduledCauseScopeListingUnavailable},
 		"a member's listing two days old": {doc: scopeDoc{listingAgo: 48 * time.Hour}, want: scheduledCauseNoStoredReport},
 		"an unnamed member carried":       {doc: scopeDoc{carried: []string{"123456789"}}, want: scheduledCauseNoStoredReport},
 		"a carried key that doesn't read": {doc: scopeDoc{carriedBad: true}, want: scheduledCauseNoStoredReport},
@@ -203,9 +208,10 @@ func TestARunWithNoClusterInScopeIsFailedForThat(t *testing.T) {
 }
 
 // narrowRunScope records the run's scope as one cluster outside the scope's
-// listing, so a delegation from it would be refused everywhere else.
+// listing, in the gateway's own scope form (scopeCluster), so a delegation
+// from it would be refused everywhere else.
 func narrowRunScope(rec *SessionRecord) {
 	for i := range rec.Tasks {
-		rec.Tasks[i].Scope = "projects/other-proj/locations/us-east1/clusters/elsewhere"
+		rec.Tasks[i].Scope = "project/other-proj/location/us-east1/cluster/elsewhere"
 	}
 }
