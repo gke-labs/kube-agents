@@ -32,27 +32,26 @@ The property test keeps its jitter inside both, and checks the hold there.
 
 ## What it costs
 
-A permit task waits from the dispatcher's start until Skew + margin = 35s after its first confirmed heartbeat. It waits again after any silence over 10s between sends, which is one missed 5s tick plus a slow one, and while that silence lasts. So **one missed tick costs permit tasks about 35s** of waiting. Tasks without a permit never wait. Held tasks show as `waiting` with reason `permit-hold`, and are logged at Warn when no heartbeat has been confirmed for a minute since start.
+A permit task waits from the dispatcher's start until Skew + margin = 35s after its first confirmed heartbeat. It waits again after any silence over 10s between sends, which is one missed 5s tick plus a slow one, and while that silence lasts. So **one missed tick costs permit tasks about 35s** of waiting. Tasks without a permit never wait. Held tasks show as `waiting` with reason `permit-hold`. A task held after admission is logged at Warn. At admission, held tasks are logged at Warn at most once a minute while no heartbeat has been confirmed for a minute since start. A durable whose waiting submissions are all permit-held past the stall bound gets the health line's stalled Warn.
 
 ## Where it's checked
 
 - **At admission:** a permit task is not offered while held. It's requeued and shown waiting.
-- **At the mint** (`taskCredentials`), the point where the credential's iat is set: a gap can start between admission and the mint, after the pod accepted.
-  - Before the offer: the hold keeps the Job and requeues the task.
-  - After the pod accepted: the mint is abandoned. One-shot pods exit, so the Job can't be reused. The dispatcher deletes it (with a 10s bound, detached from the request's context) and requeues the task for a fresh Job.
+- **Just before the offer to a started Job** (`offerTo`): no offer is sent, the Job is kept, and the task is requeued.
+- **At the mint** (`taskCredentials`), where the credential's iat is set, after the pod accepted: a gap can start between admission and the mint. The mint is abandoned. One-shot pods exit, so the Job can't be reused. The dispatcher deletes it (with a 10s bound, detached from the request's context) and requeues the task for a fresh Job.
 - **Held-mint Job replacement:**
   - `KubeJobs.Launch` never adopts a Job that is being deleted.
   - If the delete failed, the dispatcher keeps that Job's UID. The task's next Launch deletes that Job again, whatever its pod's phase, and requeues the task. Its pod may still be exiting, and adopted, it would be read as failed once it succeeds. The record is cleared once that Job is gone, and is lost on a restart.
-- A Job that finished cleanly without the task ever being confirmed (after a restart, say) is replaced rather than adopted, at most 3 times in a row for one task. The count starts again after any delete of the task's Job (each held mint deletes it) and after a restart, so it isn't a cap over the task's life.
+- A Job that finished cleanly without the task ever being confirmed (after a restart, say) is replaced rather than adopted, at most 3 times in a row for one task. The count starts again when the dispatcher deletes the task's Job (each held mint does, as does the task's end) and after a restart, but not on Launch's own replacements. So it isn't a cap over the task's life.
   - A Job that failed still fails the task, as before.
 
 ## Tests (the hold PR)
 
 - A gap that starts after admission and before the mint holds the mint.
 - Each path: held before the offer (Job kept), held after accept (Job deleted and the task requeued), and the race (a terminating Job is never adopted).
-- Fix 1: a failed delete followed by a cleanly finished Job is replaced, at most 3 times in a row; a failed Job still fails the task.
+- A failed delete followed by a cleanly finished Job is replaced, at most 3 times in a row; a failed Job still fails the task.
 - A failed delete while the held Job's pod is still running or terminating: the next pass deletes that Job and requeues the task, which completes on a new Job and never fails no-worker.
-- Fix 2: a property test that drives the dispatcher's `noteBeat`/`permitHeld` and the real `sessionrevoke.Set` with random send times, confirm times, arrivals (the confirm plus a delay) and a broker clock offset, all inside the bound above. Whenever the set takes a gap and would refuse a credential, the dispatcher was holding.
+- A property test that drives the dispatcher's `noteBeat`/`permitHeld` and the real `sessionrevoke.Set` with random send times, confirm times, arrivals (the confirm plus a delay) and a broker clock offset, all inside the bound above. Whenever the set takes a gap and would refuse a credential, the dispatcher was holding.
 
 ## Order
 

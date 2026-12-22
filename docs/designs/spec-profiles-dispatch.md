@@ -506,8 +506,9 @@ leave open:
   heartbeats on that subject. It doesn't offer a permit-carrying task (it waits as
   `permit-hold`) until `taskcred.Skew` plus 5s past its first confirmed heartbeat, and again
   during and after a silence between its heartbeats' send times longer than the stale bound
-  less those 5s (10s). A long hold is logged at
-  Warn and counted on the health line (`permitHeld`). The payload spec's credential section
+  less those 5s (10s). A task held after admission is logged at Warn, held tasks are
+  counted on the health line (`permitHeld`), and a durable whose waiting submissions are all
+  held gets the health line's stalled Warn. The payload spec's credential section
   has the subject and the check. The credentials are minted on the accept, before the lease is recorded.
   If the pod's UID changed since the offer, or the mint fails, the offer is withdrawn as a
   declined one is, and the task is offered again. With the variable unset, confirms carry neither, a worker runs no

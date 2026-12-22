@@ -65,7 +65,7 @@ const (
 	abandonNoCredential = "offer withdrawn: the dispatcher could not mint the task's credentials"
 	// abandonPermitHeld is the abandon reason sent a pod whose accepted
 	// offer's write permit permitHeld held at the mint.
-	abandonPermitHeld = "offer withdrawn: the task's write credential is held until the dispatcher's task-end heartbeat is confirmed again"
+	abandonPermitHeld = "offer withdrawn: the task's write credential is held while the dispatcher's task-end heartbeat is silent or has just resumed"
 
 	// Answers a worker sends for a task this dispatcher doesn't hold for it
 	// (an accept no offer waits on, a renewal for a task not confirmed to
