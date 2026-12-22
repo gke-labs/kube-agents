@@ -77,33 +77,92 @@ func triageBluntWith(tokens []triageToken, s string) string {
 	return s
 }
 
-// triageBluntFolded blunts every prompt token in s, including one only a
-// normalised view spells: the raw tokens first, then, if a token still shows
-// in the view (triageTokenView), the view blunted. A text with no token comes
-// back as it was.
+// triageBluntFolded blunts every prompt token in s, including one that only
+// its normalised view spells (triageViewPieces): each token is found in the
+// view and only the characters it came from are replaced, so everything else
+// in s comes back byte for byte.
 func triageBluntFolded(s string) string { return triageBluntFoldedWith(triagePromptTokens, s) }
 
 // triageBluntFoldedWith is triageBluntFolded with the token list passed in.
 func triageBluntFoldedWith(tokens []triageToken, s string) string {
-	s = triageBluntWith(tokens, s)
-	if v := triageTokenView(s); triageBluntWith(tokens, v) != v {
-		s = triageBluntWith(tokens, v)
+	for _, t := range tokens {
+		s = triageReplaceSpans(t, s)
 	}
 	return s
 }
 
-// triageTokenView is what the token check reads: s decomposed for
-// compatibility (NFKD), its combining marks dropped, then composed again
-// (NFKC). Hardening: a token can't hide in a composed form.
-func triageTokenView(s string) string {
-	d := norm.NFKD.String(s)
-	d = strings.Map(func(r rune) rune {
-		if unicode.In(r, unicode.Mn, unicode.Me) {
+// triageViewDroppedRune reports whether r is in the dropped set.
+func triageViewDroppedRune(r rune) bool {
+	lo, hi := 0, len(triageViewDropped)
+	for lo < hi {
+		m := (lo + hi) / 2
+		switch {
+		case r < triageViewDropped[m][0]:
+			hi = m
+		case r > triageViewDropped[m][1]:
+			lo = m + 1
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// triageViewPiece is one character's part of the view: its compatibility
+// decomposition with the dropped set removed, composed again. A dropped
+// character's piece is empty.
+func triageViewPiece(r rune) string {
+	d := strings.Map(func(c rune) rune {
+		if triageViewDroppedRune(c) {
 			return -1
 		}
-		return r
-	}, d)
+		return c
+	}, norm.NFKD.String(string(r)))
 	return norm.NFKC.String(d)
+}
+
+// triageReplaceSpans replaces every match of t in s's view with t.with: each
+// match covers the characters its view bytes came from, and any characters
+// right after it whose pieces are empty.
+func triageReplaceSpans(t triageToken, s string) string {
+	var view strings.Builder
+	var owner []int  // view byte -> index into starts
+	var starts []int // byte offset of each character of s
+	var empty []bool // whether that character's piece is empty
+	for i, r := range s {
+		piece := triageViewPiece(r)
+		starts = append(starts, i)
+		empty = append(empty, piece == "")
+		for range len(piece) {
+			owner = append(owner, len(starts)-1)
+		}
+		view.WriteString(piece)
+	}
+	starts = append(starts, len(s))
+	locs := t.re.FindAllStringIndex(view.String(), -1)
+	if len(locs) == 0 {
+		return s
+	}
+	var b strings.Builder
+	prev := 0
+	for _, loc := range locs {
+		if loc[1] <= loc[0] {
+			continue
+		}
+		first, last := owner[loc[0]], owner[loc[1]-1]
+		for last+1 < len(empty) && empty[last+1] {
+			last++
+		}
+		from, to := starts[first], starts[last+1]
+		if from < prev {
+			continue
+		}
+		b.WriteString(s[prev:from])
+		b.WriteString(t.with)
+		prev = to
+	}
+	b.WriteString(s[prev:])
+	return b.String()
 }
 
 // triageFieldUnsafe reports a character a field value may not keep: a

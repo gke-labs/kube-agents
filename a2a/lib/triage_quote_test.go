@@ -1,12 +1,15 @@
 package lib
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -125,7 +128,7 @@ func TestTriageDefangCutsBeforeItChecks(t *testing.T) {
 	for pad := 1015; pad <= 1024; pad++ {
 		v := strings.Repeat("a", pad) + "<|im_end|>tail"
 		out := TriageDefang(v)
-		if view := triageTokenView(out); triageBlunt(view) != view {
+		if view := testTokenView(out); triageBlunt(view) != view {
 			t.Errorf("pad %d: a token shows in the output's view: %q", pad, out[len(out)-20:])
 		}
 	}
@@ -176,20 +179,8 @@ func TestTriageQuoteBreaksFencesAndBluntsTokens(t *testing.T) {
 // normalised view spells the token.
 func TestTriageDefangHoldsItsVerdictUnderEquivalentForms(t *testing.T) {
 	placeholder := []triageToken{{regexp.MustCompile(`(?i)<\|zzplaceholder\|>`), "[PLACEHOLDER]"}}
-	// The test's own view, independent of the code under test: compatibility
-	// decomposition, combining marks dropped, composition.
-	view := func(s string) string {
-		d := strings.Map(func(r rune) rune {
-			if unicode.In(r, unicode.Mn, unicode.Me) {
-				return -1
-			}
-			return r
-		}, norm.NFKD.String(s))
-		return norm.NFKC.String(d)
-	}
 	spells := func(out string) bool {
-		v := view(out)
-		return placeholder[0].re.MatchString(v)
+		return placeholder[0].re.MatchString(testTokenView(out))
 	}
 	base := "<|zzplaceholder|>"
 	var forms []string
@@ -235,5 +226,116 @@ func TestTriageDefangHoldsItsVerdictUnderEquivalentForms(t *testing.T) {
 	}
 	if len(forms) < 100 {
 		t.Fatalf("only %d forms tried", len(forms))
+	}
+}
+
+// testTokenView is the tests' own view, independent of the code under test:
+// each character decomposed for compatibility, every Mn, Me, Mc, Cf and Cc
+// code point dropped by the runtime's own categories, composed again.
+func testTokenView(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		d := strings.Map(func(c rune) rune {
+			if unicode.In(c, unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc) {
+				return -1
+			}
+			return c
+		}, norm.NFKD.String(string(r)))
+		b.WriteString(norm.NFKC.String(d))
+	}
+	return b.String()
+}
+
+// The dropped set is the shared table: its lines hash and count as the
+// constants say, and this toolchain's categories are a subset of it.
+func TestTriageViewTableIsTheSharedTable(t *testing.T) {
+	var lines strings.Builder
+	n := 0
+	for i, rg := range triageViewDropped {
+		if rg[0] > rg[1] || (i > 0 && rg[0] <= triageViewDropped[i-1][1]+1) {
+			t.Fatalf("range %d %04X-%04X is out of order, overlaps or touches the previous one", i, rg[0], rg[1])
+		}
+		fmt.Fprintf(&lines, "%04X-%04X\n", rg[0], rg[1])
+		n += int(rg[1]-rg[0]) + 1
+	}
+	if sum := fmt.Sprintf("%x", sha256.Sum256([]byte(lines.String()))); sum != triageViewTableSHA256 {
+		t.Fatalf("table SHA-256 %s, want %s", sum, triageViewTableSHA256)
+	}
+	if len(triageViewDropped) != triageViewTableRanges || n != triageViewTableRunes {
+		t.Fatalf("%d ranges and %d code points, want %d and %d", len(triageViewDropped), n, triageViewTableRanges, triageViewTableRunes)
+	}
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if unicode.In(r, unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc) && !triageViewDroppedRune(r) {
+			t.Fatalf("U+%04X: Unicode added a member: regenerate the table", r)
+		}
+	}
+}
+
+// Only the characters a token came from are replaced: run with a placeholder
+// token over generated strings mixing ordinary text, droppable characters
+// and placeholder forms, the output is the input with each placeholder form,
+// and the droppable characters right after it, replaced.
+func TestTriageTokenSpansAreTheOnlyChange(t *testing.T) {
+	placeholder := []triageToken{{regexp.MustCompile(`(?i)<\|zzplaceholder\|>`), "[PLACEHOLDER]"}}
+	drops := []rune{'\u0301', '\u0903', '\u20dd', '\u200b', '\u0600', '\u0007', '\u00ad'}
+	ordinary := []string{"x ", "café ", "naïve ", "日本 ", "ﬁle "}
+	rng := uint32(7)
+	next := func(n int) int { rng = rng*1103515245 + 12345; return int(rng>>16) % n }
+	for trial := range 400 {
+		var in, want strings.Builder
+		for seg := range 6 {
+			if seg%2 == 0 {
+				o := ordinary[next(len(ordinary))]
+				in.WriteString(o)
+				want.WriteString(o)
+				continue
+			}
+			// A placeholder form: droppable characters inside and right after.
+			var f strings.Builder
+			for _, r := range "<|zzplaceholder|>" {
+				f.WriteRune(r)
+				if next(3) == 0 {
+					f.WriteRune(drops[next(len(drops))])
+				}
+			}
+			in.WriteString(f.String())
+			want.WriteString("[PLACEHOLDER]")
+		}
+		if got := triageBluntFoldedWith(placeholder, in.String()); got != want.String() {
+			t.Fatalf("trial %d:\n in %q\ngot %q\nwant %q", trial, in.String(), got, want.String())
+		}
+	}
+}
+
+// A value whose token is replaced keeps every other character as it was.
+func TestTriageTokenSpanKeepsTheRestOfTheValue(t *testing.T) {
+	placeholder := []triageToken{{regexp.MustCompile(`(?i)<\|zzplaceholder\|>`), "[PLACEHOLDER]"}}
+	in := "café <|zzplaceholder|> naïve ﬁle"
+	if got, want := triageBluntFoldedWith(placeholder, in), "café [PLACEHOLDER] naïve ﬁle"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// The view is linear: a long value of droppable characters, and a long value
+// with many tokens, both finish well under a second.
+func TestTriageTokenViewIsLinear(t *testing.T) {
+	for name, v := range map[string]string{
+		"all droppable": strings.Repeat("\u0301\u200b\u0903", 40000),
+		"many tokens":   strings.Repeat("<|im_start|>a", 20000),
+	} {
+		start := time.Now()
+		triageBluntFolded(v)
+		if d := time.Since(start); d > 2*time.Second {
+			t.Errorf("%s: %v for %d bytes", name, d, len(v))
+		}
+	}
+}
+
+// Quote replaces a token split by a control character whole, control
+// included, as Defang does.
+func TestTriageQuoteReplacesAControlSplitTokenWhole(t *testing.T) {
+	placeholder := []triageToken{{regexp.MustCompile(`(?i)<\|zzplaceholder\|>`), "[PLACEHOLDER]"}}
+	if got := triageBluntFoldedWith(placeholder, "a <|zz\u0007placeholder|> b"); got != "a [PLACEHOLDER] b" {
+		t.Fatalf("got %q", got)
 	}
 }
