@@ -9941,11 +9941,13 @@ _GATE_CLOSE_TOKEN_BREAKERS = str.maketrans("", "", "<>`*_~")
 _GATE_CLOSE_BRACKETS = str.maketrans("", "", "[]")
 _GATE_CLOSE_REASON_SPACES_RE = re.compile(r"\s+")
 # Bare broadcast words a mrkdwn text without verbatim may parse into a ping,
-# matching the word-boundary rule of `notifyMentionPattern` in
-# `a2a/gateway/notify.go` (so `@channel-ops` and `oncall@here.example` pass).
+# matching the ASCII-only `\w` word-boundary rule of Go RE2's
+# `notifyMentionPattern` in `a2a/gateway/notify.go` (so `@channel-ops` and
+# `oncall@here.example` pass, while non-ASCII neighbours such as `café@here`
+# or `@hereé` are stripped).
 _GATE_CLOSE_BROADCAST_RE = re.compile(
     r"(^|[^\w@.-])@(here|channel|everyone)(?=$|[^\w@.-])",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 # Token placeholder used after `[` and `]` are stripped, matching the wording of
 # `_LABEL_TOKEN_REPLACEMENT` without reintroducing Markdown link brackets.
@@ -9989,6 +9991,10 @@ def _gate_close_reason(raw: Any) -> str:
     if len(kept) > TRIAGE_GATE_CLOSE_REASON_MAX_CHARS:
         cut = TRIAGE_GATE_CLOSE_REASON_MAX_CHARS - len(TRIAGE_GATE_CLOSE_REASON_CUT)
         kept = kept[:cut].rstrip() + TRIAGE_GATE_CLOSE_REASON_CUT
+        # Re-strip after cutting so a compound identifier sliced right after
+        # `@here`/`@channel`/`@everyone` (e.g. `@here-ops` -> `@here…`)
+        # cannot leave a bare broadcast word before the ellipsis.
+        kept = _GATE_CLOSE_BROADCAST_RE.sub(r"\1\2", kept)
     return kept
 
 

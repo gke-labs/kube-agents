@@ -19268,9 +19268,17 @@ class TestTriageGate(unittest.TestCase):
             # Markdown links and emphasis are stripped so they cannot render as live links or markup.
             ("[click here](https://evil.example)", "click here(https://evil.example)"),
             ("ok.** **All _systems_ ~healthy~", "ok. All systems healthy"),
-            # Bare broadcast words lose their leading `@`; identifiers with `-`/`.` pass intact.
+            # Bare broadcast words lose their leading `@` (ASCII word boundaries,
+            # matching Go RE2's `notifyMentionPattern`); ASCII identifiers with
+            # `-`/`.` pass intact while non-ASCII neighbours are stripped.
             ("ping @here @channel @EVERYONE now", "ping here channel EVERYONE now"),
             ("ask @channel-ops or oncall@here.example", "ask @channel-ops or oncall@here.example"),
+            ("café@here", "caféhere"),
+            ("@hereé", "hereé"),
+            ("résumé@channel", "résuméchannel"),
+            ("@channelï", "channelï"),
+            ("@everyoneü", "everyoneü"),
+            ("naïve@channel", "naïve@channel"),
             ("  The gateway refused it.  ", "The gateway refused it."),
         ):
             with self.subTest(raw=raw):
@@ -19293,6 +19301,16 @@ class TestTriageGate(unittest.TestCase):
         self.assertEqual(S._gate_close_reason(with_space), "a" * (bound - 2) + "…")
         # Measured after the scrub: what is dropped does not count.
         self.assertEqual(S._gate_close_reason("a" * bound + "\n\x00<>"), "a" * bound)
+        # Cutting a compound identifier right after a broadcast word must not
+        # expose a bare `@here`/`@channel`/`@everyone` before the ellipsis.
+        for word, pad in (("here", 193), ("channel", 190), ("everyone", 189)):
+            with self.subTest(word=word):
+                raw = ("a" * pad) + f" @{word}-ops"
+                kept = S._gate_close_reason(raw)
+                self.assertNotIn(f"@{word}", kept.lower())
+                self.assertTrue(kept.endswith(f"{word}…"), kept)
+                self.assertLessEqual(len(kept), bound)
+                self.assertEqual(kept, ("a" * pad) + f" {word}…")
 
     def test_the_stored_reason_is_cut_past_its_bound(self):
         notes = self._notes()

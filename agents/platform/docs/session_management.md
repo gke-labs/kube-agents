@@ -324,15 +324,16 @@ a diagnosis now."` (for `gitops-drift`, `"Ask about it here to have it reviewed 
   (controls, format, surrogate, private use, unassigned) with a space, neutralises the tokens a
   report label has neutralised to a fixed point while stripping `<`, `>`, backtick, `*`, `_`, `~`,
   `[` and `]` (so split tokens cannot re-form and mention, fence, link and emphasis markers are
-  removed), strips `@` from bare `@here`, `@channel` and `@everyone` broadcast words, collapses
-  spaces, and cuts the result to 200 characters (`TRIAGE_GATE_CLOSE_REASON_MAX_CHARS`), ending in
-  `…` when cut. A reason with nothing left is answered `400`. The close answers `200` again for a
-  row already closed, keeping the first reason and sending no second note; a note a restart dropped
-  before it was taken (`"close_noted"` still unset) is sent on retry or by the next expiry sweep
-  (at-most-once: a crash after `"close_noted"` is taken does not resend). It answers `409` for a row
-  started, handed to the store's own triage by `/legacy` or the expiry (whichever reaches the row
-  first wins), handed back while its post runs, abandoned, or whose gate call never answered; a
-  `/started` or `/legacy` on a closed row answers `409`.
+  removed), strips `@` from bare `@here`, `@channel` and `@everyone` broadcast words using ASCII
+  word boundaries matching the gateway's mention check, collapses spaces, and cuts the result to
+  200 characters (`TRIAGE_GATE_CLOSE_REASON_MAX_CHARS`), ending in `…` when cut and re-stripping
+  `@` if the cut exposes a bare broadcast word. A reason with nothing left is answered `400`. The
+  close answers `200` again for a row already closed, keeping the first reason and sending no
+  second note; a note a restart dropped before it was taken (`"close_noted"` still unset) is sent
+  on retry or by the next expiry sweep (at-most-once: a crash after `"close_noted"` is taken does
+  not resend). It answers `409` for a row started, handed to the store's own triage by `/legacy` or
+  the expiry (whichever reaches the row first wins), handed back while its post runs, abandoned, or
+  whose gate call never answered; a `/started` or `/legacy` on a closed row answers `409`.
 
 Each answers `404` for an unknown row and `409` for a row not waiting to start. A row none of them
 reaches within 15 minutes is handed to that start by the store's one expiry sweep, which looks
