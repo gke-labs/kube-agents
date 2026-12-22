@@ -22,6 +22,7 @@ suite rather than about the product:
 
 from __future__ import annotations
 
+import ast
 import importlib
 import os
 import pkgutil
@@ -592,22 +593,52 @@ def invariant_row_key(line: str) -> tuple:
 
 
 def _defined_tests() -> tuple[set[str], set[str]]:
-    """The suite's test functions (test_*) and its classes, by name."""
+    """The suite's test functions (test_*) and its test classes, by name.
+
+    Parsed, not grepped, so a word after "class" in a docstring is no class,
+    and a helper class with no test in it is no test class.
+    """
     functions: set[str] = set()
     classes: set[str] = set()
-    for path in Path(__file__).resolve().parent.rglob("*.py"):
-        text = path.read_text()
-        functions.update(re.findall(r"^\s*def\s+(test_\w+)", text, re.MULTILINE))
-        classes.update(re.findall(r"^\s*class\s+(\w+)", text, re.MULTILINE))
+    for path in Path(__file__).resolve().parent.rglob("test_*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                functions.add(node.name)
+            elif isinstance(node, ast.ClassDef) and any(
+                isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_")
+                for item in node.body
+            ):
+                classes.add(node.name)
     return functions, classes
 
 
 def _names_a_test(cited: str, functions: set[str], classes: set[str]) -> bool:
-    """A test function, a class, or a class cited by a prefix that ends at a
-    word: `Scenario1` names Scenario1AuthorizedUser…, never Scenario10…."""
+    """A test function, a test class, or a numbered test class cited by its
+    number: `Scenario1` names Scenario1AuthorizedUser…, never Scenario10….
+    Only a word and a number cite by prefix, so `The` or `A3` names nothing."""
     if cited in functions or cited in classes:
         return True
+    if not re.fullmatch(r"[A-Z][a-z]+\d+", cited):
+        return False
     return any(c.startswith(cited) and c[len(cited)].isupper() for c in classes if len(c) > len(cited))
+
+
+def _test_cell_problem(cell: str) -> str:
+    """Why a Test cell can't be checked, or "" when it can. Every backticked
+    span must be a bare name the checks below can look up, and a cell that
+    cites nothing must say so with a leading dash: a qualified span, a call,
+    or a bare test name with no backticks would otherwise pass unchecked."""
+    spans = re.findall(r"`([^`]*)`", cell)
+    for span in spans:
+        if not re.fullmatch(r"[A-Za-z_]\w*", span):
+            return f"`{span}` is not a bare test name"
+    if cell.startswith("—"):
+        return ""
+    if not spans:
+        return "cites no test in backticks, and doesn't start with a dash"
+    if re.search(r"\btest_\w+", re.sub(r"`[^`]*`", "", cell)):
+        return "names a test outside backticks"
+    return ""
 
 
 class TheInvariantTableMergesCleanly(unittest.TestCase):
@@ -627,6 +658,9 @@ class TheInvariantTableMergesCleanly(unittest.TestCase):
             self.assertEqual(len(cells), len(_INVARIANT_COLUMNS), f"not {len(_INVARIANT_COLUMNS)} cells: {line}")
             self.assertTrue(all(cells), f"an empty cell: {line}")
             self.assertEqual(line, "| " + " | ".join(cells) + " |", f"padded or irregular: {line}")
+            self.assertIn(cells[0], _INVARIANTS, f"not a known invariant: {line}")
+            problem = _test_cell_problem(cells[3])
+            self.assertEqual(problem, "", f"its Test cell {problem}: {line}")
 
     def test_the_rows_are_sorted(self) -> None:
         rows = _invariant_rows()
