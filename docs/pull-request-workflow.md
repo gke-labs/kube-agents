@@ -317,7 +317,7 @@ the digest with the tag, so a new tag beside the old digest passes it. The weekl
 of `images.json`, and they do the refresh, with the steps above. The cadence is 30 days as a first
 value, and the owners change it to the number that fits their work. A refresh looks at each such
 pin: it moves a pin that has a newer release upstream, moves a pin by digest whose tag has a new
-digest, and leaves a pin that is current. Upstream builds the tags of the `python`,
+digest, and leaves a pin that is current. Upstream builds the tags of the `ubuntu`, `python`,
 `distroless-static`, `golang` and `debian` entries again when their operating system packages get
 fixes, and the tag does not change: the new digest is the only signal, and the digest pin holds
 each image build to the old packages until the refresh moves it. Move such a pin with
@@ -535,7 +535,7 @@ new. The header of `image-scan.yml` says what a run reports and where.
 **Terraform module tests.** If you change a module or composition under `terraform/`, run
 `make terraform-test`. It runs the `terraform test` suite of each directory under
 `terraform/modules/` and `terraform/examples/` that has a `tftests/`, against mocked providers, so it
-needs no credentials and makes no cloud call (without a committed `.terraform.lock.hcl`, `terraform init` still queries `registry.terraform.io` on every run and fetches the providers on a cold plugin cache, retrying up to `TERRAFORM_TEST_INIT_ATTEMPTS` times from `TERRAFORM_TEST_RETRY_DELAY_SECONDS`); it needs Terraform 1.15 or newer (the Makefile's `TERRAFORM_TEST_MIN_VERSION` says
+needs no credentials and makes no cloud call (without a committed `.terraform.lock.hcl`, `terraform init` still queries `registry.terraform.io` on every run and downloads providers unless `TF_PLUGIN_CACHE_DIR` is populated and `TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true` is set, as the `validate` job does, retrying up to `TERRAFORM_TEST_INIT_ATTEMPTS` times from `TERRAFORM_TEST_RETRY_DELAY_SECONDS`); it needs Terraform 1.15 or newer (the Makefile's `TERRAFORM_TEST_MIN_VERSION` says
 why), above the 1.5 floor the modules and the installer declare, and the `validate` job runs it on
 the version it pins. Suites go in `tftests/`, for the reason
 [`testing-map.md`](testing-map.md#the-trap-that-spans-every-tier) gives. `make verify` below includes it.

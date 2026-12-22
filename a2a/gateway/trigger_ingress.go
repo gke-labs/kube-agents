@@ -427,7 +427,10 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	// A schedule or a trigger is no person, so its run is routed for no
 	// author (profile-namespace-bound.md, "Decisions"); a user schedule's
 	// creator sets the run's tier above, and is no author of the run either.
-	route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script, routeAuthors{})
+	// A project-shaped profile's target resolves for a built-in schedule's
+	// own run alone (#6667, row 4): a user schedule's run and an event
+	// trigger are refused it.
+	route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script, routeAuthors{BuiltinScheduleRun: builtinScheduleRun(s.Trigger)})
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, err.Error())
 	}
@@ -672,6 +675,11 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	// its prompt recalls, as a turn's task does (project_recall.go). The run
 	// is its chain's root; a planner child delegated below it gets none.
 	extra = append(extra, g.projectRecallParts(ctx, taskID, run.CorrelationID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil, false)...)
+	// A script run carries its built-in row's install settings (#10787),
+	// which its script and every script child read from one file.
+	if entry.TriggerScript != "" {
+		extra = append(extra, g.scheduleSettingsParts(rec, taskID, run.CorrelationID)...)
+	}
 	payload, err := submissionPayload(triggerTaskText(s), taskID, rec.ContextID, &taskRoute, false, extra...)
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the task's message could not be built")
@@ -1338,4 +1346,12 @@ func (l *triggerRateLimiter) dropFullLocked(now time.Time) {
 			delete(l.buckets, name)
 		}
 	}
+}
+
+// builtinScheduleRun reports a built-in schedule's own run: a builtin trigger
+// whose source is a schedule, the one route a project target resolves for
+// (#6667, row 4; this release mints the top task's alone, and a child below
+// it follows). A user schedule's run and an event trigger are not.
+func builtinScheduleRun(t lib.TriggerClaim) bool {
+	return t.Origin == lib.TriggerOriginBuiltin && strings.HasPrefix(t.Name, lib.TriggerSourceSchedule+"/")
 }

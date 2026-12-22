@@ -27,10 +27,14 @@ import (
 // FAKE_MCP_TOOLS lists the tools it offers (comma-separated), FAKE_MCP_EXIT
 // makes it exit at once, FAKE_MCP_PIDFILE gets its pid, FAKE_MCP_CALLS
 // gets a line per tool call, and on each call FAKE_MCP_SAW gets what the
-// directory FAKE_MCP_WATCH held at that moment.
+// directory FAKE_MCP_WATCH held at that moment. FAKE_MCP_ENVDUMP gets the
+// server's environment as it started.
 func TestMain(m *testing.M) {
 	if pf := os.Getenv("FAKE_MCP_PIDFILE"); pf != "" {
 		_ = os.WriteFile(pf, []byte(strconv.Itoa(os.Getpid())), 0o600)
+	}
+	if f := os.Getenv("FAKE_MCP_ENVDUMP"); f != "" {
+		_ = os.WriteFile(f, []byte(strings.Join(os.Environ(), "\n")), 0o600)
 	}
 	if os.Getenv("FAKE_MCP_EXIT") != "" {
 		os.Exit(3)

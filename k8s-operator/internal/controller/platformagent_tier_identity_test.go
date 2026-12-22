@@ -101,7 +101,7 @@ func TestEvaluateTierIdentity(t *testing.T) {
 		if v.Status != metav1.ConditionFalse || v.Reason != reasonTierIdentityPrerequisitesMissing {
 			t.Fatalf("verdict = %+v", v)
 		}
-		for _, want := range []string{"#9520", "#9521", "#9693", "nothing has changed"} {
+		for _, want := range []string{"#9520", "#9521", "#9693", "the per-tier mint stays off", "read rules already apply"} {
 			if !strings.Contains(v.Message, want) {
 				t.Errorf("message %q lacks %q", v.Message, want)
 			}
@@ -110,7 +110,7 @@ func TestEvaluateTierIdentity(t *testing.T) {
 
 	t.Run("an active switch in a release without the prerequisites says it's off", func(t *testing.T) {
 		v := evaluateTierIdentity(tierIdentityEnabled, true, both, nil, "", now)
-		if v.Reason != reasonTierIdentityPrerequisitesMissing || !strings.Contains(v.Message, "commands use the shared identity") || strings.Contains(v.Message, "nothing has changed") {
+		if v.Reason != reasonTierIdentityPrerequisitesMissing || !strings.Contains(v.Message, "commands use the shared identity") || strings.Contains(v.Message, "the per-tier mint stays off") {
 			t.Errorf("verdict = %+v", v)
 		}
 	})
@@ -704,7 +704,7 @@ func TestReconcileTierIdentityRecordedActivationWithoutPrerequisites(t *testing.
 	}
 	c, _ := liveTierIdentity(t, cl, agent)
 	if c == nil || c.Reason != reasonTierIdentityPrerequisitesMissing || !strings.Contains(c.Message, "commands use the shared identity") ||
-		strings.Contains(c.Message, "active since") || strings.Contains(c.Message, "nothing has changed") {
+		strings.Contains(c.Message, "active since") || strings.Contains(c.Message, "the per-tier mint stays off") {
 		t.Errorf("condition = %+v", c)
 	}
 	if tierIdentityActive(agent) {

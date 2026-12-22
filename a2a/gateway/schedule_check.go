@@ -1,7 +1,9 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -104,6 +106,13 @@ type scheduleView struct {
 	// answer: the annotation's, and the pending slot's while one is in
 	// flight (the annotation may have moved on since it was claimed).
 	RunNowTokens []string
+	// Settings is a built-in's spec.settings, the install's settings for its
+	// helper (#10787), nil when the row has none or a user schedule carries
+	// one. SettingsUnreadable says the row has a settings field that doesn't
+	// read as settings or breaks their bounds: its runs then carry none, and
+	// the script fails visibly, rather than the whole row reading as absent.
+	Settings           *lib.ScheduleSettingsSections
+	SettingsUnreadable bool
 }
 
 // scheduleSource is the watch the check reads, behind an interface so tests
@@ -157,6 +166,9 @@ func scheduleCheck(src scheduleSource, s lib.TriggerSubmit, now time.Time) (reas
 		if sched.Builtin {
 			return lag("AgentSchedule " + name + " is a built-in, not a user schedule")
 		}
+	default:
+		// An origin with no provenance rule here fails closed.
+		return lib.TriggerRefusedInvalid, fmt.Sprintf("the schedule check has no rule for a %q submission", s.Trigger.Origin)
 	}
 	if problem := scheduleMismatch(sched, s); problem != "" {
 		return lag("the submission doesn't match AgentSchedule " + name + ": " + problem)
@@ -270,7 +282,7 @@ func newInformerScheduleSource(ctx context.Context, client dynamic.Interface, na
 	_ = inf.SetTransform(func(obj any) (any, error) {
 		if u, ok := obj.(*unstructured.Unstructured); ok {
 			v, readable := scheduleViewOf(u)
-			view := fmt.Sprintf("%t %#v", readable, v)
+			view := scheduleViewFingerprint(readable, v)
 			src.mu.Lock()
 			if src.views[u.GetName()] != view {
 				src.views[u.GetName()] = view
@@ -417,7 +429,52 @@ func scheduleViewOf(u *unstructured.Unstructured) (scheduleView, bool) {
 	if p := o.Status.PendingSlot; p != nil && p.RunNow != "" {
 		v.RunNowTokens = append(v.RunNowTokens, p.RunNow)
 	}
+	if v.Builtin {
+		v.Settings, v.SettingsUnreadable = scheduleSettingsOfRow(u)
+	}
 	return v, true
+}
+
+// scheduleViewFingerprint is what the watch compares to tell a change to what
+// the check reads from a write that leaves it alone (the operator's status
+// writes): the view by value. Settings is a pointer, which %#v prints as an
+// address that differs on every decode, so it is compared by its encoding.
+func scheduleViewFingerprint(readable bool, v scheduleView) string {
+	settings := v.Settings
+	v.Settings = nil
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		raw = []byte("unencodable")
+	}
+	return fmt.Sprintf("%t %#v %s", readable, v, raw)
+}
+
+// scheduleSettingsOfRow reads u's spec.settings apart from the rest of the
+// row, strictly and within the part's bounds, so a settings field that doesn't
+// read costs only the settings: nil and false with none, nil and true with one
+// that doesn't read.
+func scheduleSettingsOfRow(u *unstructured.Unstructured) (*lib.ScheduleSettingsSections, bool) {
+	raw, found, err := unstructured.NestedFieldNoCopy(u.Object, "spec", "settings")
+	if err != nil {
+		return nil, true
+	}
+	if !found || raw == nil {
+		return nil, false
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return nil, true
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var sections lib.ScheduleSettingsSections
+	if err := dec.Decode(&sections); err != nil {
+		return nil, true
+	}
+	if lib.ValidateScheduleSettings(lib.ScheduleSettings{V: lib.ScheduleSettingsVersion, Settings: sections}) != nil {
+		return nil, true
+	}
+	return &sections, false
 }
 
 // controlledByAPlatformAgent says refs name a PlatformAgent as controller.
