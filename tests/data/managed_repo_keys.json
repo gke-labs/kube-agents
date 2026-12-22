@@ -384,6 +384,27 @@
       "github_host": "github.com",
       "broker": "gitlab:gitlab.com/acme/app:evil.example/foo/bar",
       "gateway": null
+    },
+    {
+      "type": "github",
+      "url": "dev.azure.com/acme",
+      "github_host": "github.com",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "type": "azure-devops",
+      "url": "dev.azure.com/org/proj/repo",
+      "github_host": "github.com",
+      "broker": "azure-devops:dev.azure.com/org/proj/repo",
+      "gateway": "azure-devops:dev.azure.com/org/proj/repo"
+    },
+    {
+      "type": "azure-devops",
+      "url": "https://dev.azure.com/Org/Proj/Repo",
+      "github_host": "github.com",
+      "broker": "azure-devops:dev.azure.com/org/proj/repo",
+      "gateway": "azure-devops:dev.azure.com/org/proj/repo"
     }
   ]
 }

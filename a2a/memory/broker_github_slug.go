@@ -34,7 +34,7 @@ var (
 	brokerHostnameRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$`)
 	// brokerKnownHosts are the hosts repo_ref.parse lifts off a schemeless
 	// value's first segment (KNOWN_HOSTS).
-	brokerKnownHosts = map[string]bool{"github.com": true, "gitlab.com": true, "bitbucket.org": true}
+	brokerKnownHosts = map[string]bool{"github.com": true, "gitlab.com": true, "bitbucket.org": true, "dev.azure.com": true}
 	// githubHostSpellings are repo_ref.GITHUB_HOSTS: a github_host value naming
 	// one of them is github.com.
 	githubHostSpellings = map[string]bool{"github.com": true, "www.github.com": true, "ssh.github.com": true}
