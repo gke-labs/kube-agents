@@ -607,7 +607,11 @@ func TestTheRelaysTerminalReplayTakesTheCutoff(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec := cutoffRecord("discord:relay-replay/"+v.taskID, v.addressee, v.taskID, v.profile)
-		r.putRecord(t, rec)
+		// Store without indexing the task so the live relay ignores the
+		// pre-published stream events instead of racing relayTerminal on rs.
+		if err := r.g.reg.Put(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
 		rs := &relayState{state: lib.StateWorking}
 		r.g.mu.Lock()
 		r.g.relays[v.taskID] = rs
