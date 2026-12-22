@@ -64,6 +64,16 @@ const (
 
 const triageRequestsKey = "triageRequests"
 
+// The trigger a gateway submits a script run's triage under: the source its
+// own publish grant names (a2a.trigger.triage.submit), and the kind of the
+// stall watch's runs, so the trigger's name is TriageTriggerSource + "/" +
+// TriageKindStallWatch. The operator renders the same pair into the event
+// kinds the gateway admits.
+const (
+	TriageTriggerSource  = "triage"
+	TriageKindStallWatch = "stall-watch"
+)
+
 // TriageReasons are the reason tokens a row may carry, each the heuristic the
 // stall watch applied (stall_report.py's heuristic, the same wire values). The
 // set is closed: a new heuristic adds a token here, and the reader ships first.
