@@ -194,8 +194,8 @@ class WorkerHelperScriptsTest(unittest.TestCase):
         self.assertTrue((REPO_ROOT / SCRIPT).read_text().startswith(SOURCE_SHEBANG + "\n"))
 
     def test_the_image_names_the_interpreter_by_absolute_path(self):
-        """The worker execs the script with its PATH, which a profile's tools
-        images go ahead of; the image's copy doesn't look python3 up there."""
+        """The worker execs the entry with its own PATH; the image's copy names
+        /usr/bin/python3 itself, so no python3 that PATH finds first runs it."""
         joined = re.sub(r"\\\n\s*", " ", WORKER_DOCKERFILE.read_text())
         self.assertIn(f"sed -i '1s|^{SOURCE_SHEBANG}$|{IMAGE_SHEBANG}|' sa_role_watch.py", joined)
         self.assertIn(f"test \"$(head -n 1 sa_role_watch.py)\" = '{IMAGE_SHEBANG}'", joined)
@@ -205,10 +205,12 @@ class WorkerHelperScriptsTest(unittest.TestCase):
         """The control for the run below: with the source's env line, a python3
         ahead on PATH is what runs; with the image's line, it is not.
 
-        The planted directory stands in for the PATH prefix the operator renders
-        for a profile pod (agentprofile_pool.go: rendered.PathPrefix, then
-        /opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin),
-        which a script run inherits."""
+        The planted directory stands in for any python3 that the PATH a script
+        run inherits would find first. Today that PATH is the image's own
+        directories (/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:
+        /usr/sbin:/usr/bin:/sbin:/bin), with a profile's spec.tools bin/
+        directories after them (profileWorkerImagePath in agentprofile_pool.go),
+        so the image's line is what keeps the interpreter from depending on it."""
         if not HOST_SHEBANG_FITS:
             self.skipTest("this suite's interpreter path does not fit a #! line")
         for interpreter, shadowed in ((SOURCE_SHEBANG, True), (HOST_SHEBANG, False)):

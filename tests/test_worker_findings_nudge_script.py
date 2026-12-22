@@ -152,8 +152,8 @@ class WorkerFindingsNudgeScriptTest(unittest.TestCase):
         self.assertIn("RUN mkdir -p " + DEST.rstrip("/"), lines[:copy_at])
 
     def test_the_image_names_the_interpreter_by_absolute_path(self):
-        """The worker execs the entry with its PATH, which a profile's tools
-        images go ahead of; the image's copy doesn't look python3 up there."""
+        """The worker execs the entry with its own PATH; the image's copy names
+        /usr/bin/python3 itself, so no python3 that PATH finds first runs it."""
         joined = re.sub(r"\\\n\s*", " ", WORKER_DOCKERFILE.read_text())
         self.assertIn(f"sed -i '1s|^{SOURCE_SHEBANG}$|{IMAGE_SHEBANG}|' {SCRIPT}.py", joined)
         self.assertIn(f"test \"$(head -n 1 {SCRIPT}.py)\" = '{IMAGE_SHEBANG}'", joined)
@@ -164,10 +164,13 @@ class WorkerFindingsNudgeScriptTest(unittest.TestCase):
         """With the source's env line, a python3 ahead on PATH is what runs;
         with the image's line, it is not, and the script itself runs.
 
-        The planted directory stands in for the PATH prefix the operator renders
-        for a profile pod (agentprofile_pool.go's rendered.PathPrefix), which a
-        script run inherits. The queue endpoint is a closed local port, so the
-        real run ends at once on its own unreachable-queue message."""
+        The planted directory stands in for any python3 that the PATH a script
+        run inherits would find first. Today that PATH is the image's own
+        directories, with a profile's spec.tools bin/ directories after them
+        (profileWorkerImagePath in agentprofile_pool.go), so the image's line
+        is what keeps the interpreter from depending on it. The queue endpoint
+        is a closed local port, so the real run ends at once on its own
+        unreachable-queue message."""
         if not HOST_SHEBANG_FITS:
             self.skipTest("this suite's interpreter path does not fit a #! line")
         for interpreter, shadowed in ((SOURCE_SHEBANG, True), (HOST_SHEBANG, False)):
