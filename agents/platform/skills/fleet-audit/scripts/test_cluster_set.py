@@ -397,6 +397,9 @@ class StatusTest(ClusterSetTestCase):
             cs.covers("team-a", [], now=naive, max_age=timedelta(minutes=40))
         with self.assertRaises(TypeError, msg="even with no max_age to compare it to"):
             cs.status("team-a", now=naive)
+        for doc, projects in ((a_set(), ["team-a"]), (dict(a_set(), unknown=True), ["team-a"]), (a_set(), [])):
+            with self.subTest(projects=projects, unknown=doc.get("unknown")), self.assertRaises(TypeError):
+                self.loaded(doc).covers_all({}, projects=projects, now=naive, max_age=timedelta(minutes=40))
 
 
 class CoversTest(ClusterSetTestCase):
@@ -556,6 +559,15 @@ class JudgeableTest(ClusterSetTestCase):
                         "2026-12-18T9:59:59Z", "2026-02-30T09:59:59Z", "2026-12-18T09:59:59.Z", "1766052000", None, 1766052000):
             with self.subTest(created=created):
                 self.assertIs(cs.judgeable("team-a", created), False)
+
+    def test_an_out_of_range_offset_is_unparsable(self):
+        cs = self.loaded(a_set())
+        for created in ("2026-12-18T09:59:59+00:60", "2026-12-18T09:59:59+00:99", "2026-12-18T03:00:00-05:75",
+                        "2026-12-18T09:59:59+24:00", "2026-12-18T09:59:59-23:60"):
+            with self.subTest(created=created):
+                self.assertIs(cs.judgeable("team-a", created), False)
+        self.assertIs(cs.judgeable("team-a", "2026-12-18T08:59:59-00:59"), True, "the edge of the range still parses")
+        self.assertIs(cs.judgeable("team-a", "2026-12-19T09:29:59+23:59"), True, "the edge of the range still parses")
 
     def test_non_ascii_digits_are_unparsable(self):
         cs = self.loaded(a_set())

@@ -77,7 +77,7 @@ _ENTRY_KEYS = frozenset({"project", "at", "complete", "clusters"})
 
 # RFC 3339 as GCE returns it (2026-12-18T02:00:00.123-08:00), or the set's Z form.
 _RFC3339_RE = re.compile(
-    r"([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]+))?(?:([Zz])|([+-])([0-9]{2}):([0-9]{2}))"
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]+))?(?:([Zz])|([+-])([01][0-9]|2[0-3]):([0-5][0-9]))"
 )
 
 
@@ -96,6 +96,12 @@ def _parse_at(at: str) -> datetime | None:
         return datetime(*(int(g) for g in m.groups()), tzinfo=timezone.utc)
     except ValueError:
         return None
+
+
+def _require_aware(now: datetime | None) -> None:
+    """A naive `now` is a caller bug, refused before any early return."""
+    if now is not None and (now.tzinfo is None or now.utcoffset() is None):
+        raise TypeError("now must be timezone-aware")
 
 
 def _parse_rfc3339(s: object) -> datetime | None:
@@ -191,8 +197,7 @@ class ClusterSet:
         adds no bound beyond the gateway's own freshness guarantee; a bound
         that overflows the calendar (timedelta.max, say) is no bound. A naive
         `now` is a caller bug: TypeError."""
-        if now is not None and (now.tzinfo is None or now.utcoffset() is None):
-            raise TypeError("now must be timezone-aware")
+        _require_aware(now)
         e = self._projects.get(project)
         clusters = e.clusters if e else frozenset()
         at = e.at if e else None
@@ -260,6 +265,7 @@ class ClusterSet:
         order. A project missing from collected_by_project has nothing
         collected. A malformed collected entry raises TypeError, as in covers().
         """
+        _require_aware(now)
         wanted = sorted(set(projects))
         collected = {p: _pairs(collected_by_project.get(p, ())) for p in wanted}
         if self._unknown:
