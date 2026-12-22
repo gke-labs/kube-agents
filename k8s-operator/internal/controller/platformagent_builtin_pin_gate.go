@@ -41,8 +41,9 @@ import (
 // The pins come from one document the chart renders (kube-agents.profilePins) and sets on
 // the operator as profilePinsEnv: JSON keyed by profile name. The chart renders each
 // profile's admission policy constants from the same helpers, so the policy and the gate
-// can't drift apart, and the operator holds no pin of its own. A profile's entry renders
-// wherever the profile ships, whether or not its policy renders.
+// can't drift apart, and the operator holds no pin of its own. The helpers entry renders
+// always, whether or not the chart ships the profile (profileShips) or its policy renders
+// (admissionPolicy), since that policy can pin a hand-made profile.
 const (
 	profilePinsEnv = "KUBE_AGENTS_PROFILE_PINS"
 
@@ -77,9 +78,9 @@ var pinRowRequirements = map[string]func(row builtinSchedule) string{
 }
 
 // readProfilePins reads profilePinsEnv: set is false when it is unset or blank, and err
-// non-nil when it isn't a JSON object, or is null. An empty object is a document that
-// covers no profile, as the chart writes with no gated profile installed: each gated row
-// is then withheld as one its document doesn't cover.
+// non-nil when it isn't a JSON object, or is null. An empty object, which the chart never
+// writes, is a document that covers no profile: each gated row is then withheld as one its
+// document doesn't cover.
 func readProfilePins() (doc map[string]json.RawMessage, set bool, err error) {
 	raw := strings.TrimSpace(os.Getenv(profilePinsEnv))
 	if raw == "" {

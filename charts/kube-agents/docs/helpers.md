@@ -163,8 +163,8 @@ _before the define, above:_ `{{- define "kube-agents.helpersProfileShips" -}}`
 ```text
 "true" when profiles.yaml renders the helpers AgentProfile (platformAgent.enabled
 and profiles.helpers.enabled), else "". profiles.yaml and kube-agents.profilePins
-both read it, so the operator's pins carry a helpers entry exactly where the
-chart ships the profile.
+both read it: the operator's pins carry its value as the helpers entry's
+profileShips, true exactly where the chart ships the profile.
 ```
 
 ## kube-agents.profilePins
@@ -185,7 +185,8 @@ helpers profile even where the chart ships none. The helpers entry:
   tools            "none"
   scriptPaths      kube-agents.helpersScriptPaths
 The operator withholds a gated row whose profile has no entry, or whose entry's
-admissionPolicy is false, or whose live profile doesn't match the entry.
+admissionPolicy or profileShips is false, or whose live profile doesn't match the
+entry.
 ```
 
 ## kube-agents.thirdPartyImage

@@ -718,7 +718,7 @@ func (r *PlatformAgentReconciler) deleteWithheldPinGateRows(ctx context.Context,
 
 // builtinRefusedWritePrefix opens the condition's entry for a write refused with a 403:
 // "<verb> <name> (". The renderer writes it (builtinRefusedWriteEntry) and
-// saRoleWatchConditionCovers matches it, so the two can't drift apart.
+// pinGateConditionCovers matches it, so the two can't drift apart.
 func builtinRefusedWritePrefix(verb, name string) string {
 	return verb + " " + name + " ("
 }

@@ -277,6 +277,7 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
         source = "\n".join(f.read_text() for f in sorted(CONTROLLER.glob("*.go")) if not f.name.endswith("_test.go"))
         for path in PINNED.values():
             self.assertNotIn(f'"{path}"', source)
+            self.assertNotIn(f"`{path}`", source)
         self.assertEqual([OPERATOR_PINS_ENV], re.findall(r'^\s*profilePinsEnv\s*=\s*"([^"]+)"', source, re.M))
 
     def test_the_helpers_script_paths_are_one_define(self) -> None:
