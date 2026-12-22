@@ -2085,7 +2085,7 @@ MUTATIONS: list[Mutation] = [
         "A3-report-vcs-read-table-lists-another-fleet-audit",
         "agents/platform/scripts/credential_proxy.py",
         ("    \"security-patch-orchestrator\": \"fleet-audit\",\n})\n",
-         "    \"security-patch-orchestrator\": \"fleet-audit\",\n    \"ai-security-audit\": \"fleet-audit\",\n})\n"),
+         "    \"security-patch-orchestrator\": \"fleet-audit\",\n    \"fleet-consistency-drift\": \"fleet-audit\",\n})\n"),
         "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
         "list every fleet audit at once, to save a pull request per flip -- "
         "so an audit whose flip isn't prepared reads every managed repository "
@@ -2096,6 +2096,26 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         ("    \"compliance-audit\": \"fleet-audit\",\n",
          "    \"compliance-audit\": \"cluster\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "pin the audit to another profile in the table and not the schedule "
+        "-- so the fleet-audit run is refused its reads and another "
+        "profile's run of that schedule gets them",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-lists-the-ai-security-canary",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"ai-security-audit\": \"fleet-audit\",\n",
+         "    \"ai-security-audit\": \"fleet-audit\",\n    \"ai-security-audit-canary\": \"fleet-audit\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "list the AI security canary beside its audit, since it runs the same "
+        "checks -- so a shadow run reads every managed repository though no "
+        "flip listed it",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-drops-the-ai-security-profile-pin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"ai-security-audit\": \"fleet-audit\",\n",
+         "    \"ai-security-audit\": \"cluster\",\n"),
         "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
         "pin the audit to another profile in the table and not the schedule "
         "-- so the fleet-audit run is refused its reads and another "
@@ -6426,6 +6446,15 @@ Mutation(
          'return ("gcloud", "kubectl", "git", "sh", *providers.Registry().executables)'),
         "test_C1_the_executor_refuses_an_executable_it_does_not_ship",
         "add sh to the allowlist, giving a compound command somewhere to land",
+    ),
+    Mutation(
+        "C1-executor-fixture-leaks-its-directory",
+        "tests/conformance/test_C_enforcement.py",
+        ("    test.addCleanup(shutil.rmtree, directory, ignore_errors=True)\n", ""),
+        "test_C1_the_executor_state_directory_is_removed_by_the_test_cleanup",
+        "drop the fixture's cleanup, since a temp directory is harmless -- every "
+        "run then leaves the broker's state tree behind and a shared host's "
+        "temp directory fills (#10961)",
     ),
     # C1-share-process-namespace and C1-uid-collapse are retired WITH their
     # tests, not orphaned. Both attacked same-Pod mitigations the split-broker
