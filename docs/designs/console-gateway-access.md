@@ -1141,8 +1141,9 @@ What a reviewer should weigh, stated without softening:
    issuer gave it a longer life than `maxLifetimeSeconds` is refused.
    **Amended 12/15 (#9345):** the same route answers the console's report channels. `scheduled`
    lists a schedule's runs from `SCHEDULED_REPORTS`, and `alerts` lists an event trigger's runs
-   from `EVENT_REPORTS`, newest first and only what the asker may read. Event runs and built-in
-   schedules' runs are readable by everyone the console admits. A user schedule's runs are
+   from `EVENT_REPORTS`, newest first and only what the asker may read. Event runs, built-in
+   schedules' runs and migrated schedules' runs (#9880, #10427) are readable by everyone the
+   console admits. A user schedule's runs are
    readable by its creator and by people an explicit membership entry lists at the creator's
    tier; the default tier everyone unlisted gets doesn't count, on either side: an unlisted creator's run is recorded at it, so a report at the default tier matches no tier. No membership entry can list a
    console login until #9346, so until then only the creator sees them, and only signed in as the

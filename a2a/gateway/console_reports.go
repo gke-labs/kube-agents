@@ -21,8 +21,8 @@ import (
 // EVENT_REPORTS for #alerts, each page newest first and only the reports the
 // asker may read:
 //
-//   - an event run, and a built-in schedule's run: everyone the console
-//     admits;
+//   - an event run, a built-in schedule's run, and a migrated schedule's
+//     run (#9880, #10427): everyone the console admits;
 //   - a user schedule's run: its creator, and people whose tier, from an
 //     explicit membership entry, is the creator's tier. The default tier
 //     every unlisted person gets doesn't count, on either side: it would
@@ -174,7 +174,13 @@ func scheduledReportVisible(r *ScheduledReport, person TaskRequester, tier strin
 		return false
 	}
 	switch r.Origin {
-	case lib.TriggerOriginBuiltin:
+	case lib.TriggerOriginBuiltin, lib.TriggerOriginMigrated:
+		// A migrated schedule (#9880) is operator-owned and names no person,
+		// as a built-in is, so its reports are read by everyone the console
+		// admits. That can be wider than the Hermes channel the job posted
+		// to, where the console admits more people than that channel had.
+		// A job imported with local delivery posted to no channel, and the
+		// console lists its reports to everyone it admits too.
 		return true
 	case lib.TriggerOriginUser:
 		if r.Creator == nil || r.Creator.Subject == "" {
