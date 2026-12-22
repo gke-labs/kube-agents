@@ -18,9 +18,16 @@ import subprocess
 import sys
 import unicodedata
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import collector_run
+from untrusted_text import sub_folded
 
-from untrusted_text import sub_folded  # noqa: E402
+KUBECTL_BIN = "kubectl"
+OUTPUT_FLAG = "-o"
+JSON_OUTPUT = "json"
+KUBECTL_CHUNK_SIZE_FLAG = collector_run.KUBECTL_CHUNK_SIZE_FLAG
+KUBECTL_CHUNK_SIZE_ARG = collector_run.KUBECTL_CHUNK_SIZE_ARG
+paged_resource = collector_run.paged_resource
+run_paged_kubectl_json = collector_run.run_paged_kubectl_json
 
 # How much of a failed query's error text or resource-sourced cell text is shown on one line.
 UNREAD_REASON_MAX_CHARS = 200
@@ -148,7 +155,18 @@ def parent_ref_key(ref: dict, route_namespace: str) -> tuple:
 
 
 def run_kubectl_json(args: list[str], env: dict[str, str]) -> tuple[int, dict]:
-    cmd = ["kubectl"] + args + ["-o", "json"]
+    resource = paged_resource(args)
+    if resource is not None:
+        return run_paged_kubectl_json(
+            resource,
+            env,
+            timeout=KUBECTL_TIMEOUT_SECONDS,
+            truncated_marker=PROXY_TRUNCATED_MARKER,
+            run_subprocess=subprocess.run,
+        )
+    has_chunk = any(a == KUBECTL_CHUNK_SIZE_FLAG or a.startswith(f"{KUBECTL_CHUNK_SIZE_FLAG}=") for a in args)
+    chunk_args = [] if has_chunk else [KUBECTL_CHUNK_SIZE_ARG]
+    cmd = [KUBECTL_BIN] + args + chunk_args + [OUTPUT_FLAG, JSON_OUTPUT]
     try:
         res = subprocess.run(
             cmd,

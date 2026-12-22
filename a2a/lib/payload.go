@@ -284,8 +284,9 @@ const DelegateTextCap = 16 * 1024
 // DelegateBatchMax is the ceiling on a batch's length a writer holds to,
 // whatever width a gateway is configured with: FromEnv refuses a width
 // setting above it and New clamps one, so no part a gateway writes offers a
-// wider batch. The width a turn may use is the gateway's setting, advertised
-// as DelegateTargets.WidthMax. The batch readers take up to
+// wider batch. The width a turn may use is the gateway's (its setting, or a
+// wider one for a script run's parent), advertised as
+// DelegateTargets.WidthMax. The batch readers take up to
 // DelegateBatchReadMax. The scopeClusters page's reader still stops here
 // (ScopeClustersPageMax), so a release that raises this widens that reader
 // first.
@@ -647,7 +648,8 @@ func TaskParametersOf(parts []Part) (TaskParameters, bool, error) {
 // the bounds below.
 //
 // WidthMax is how many children one delegation from this turn may ask for
-// (the gateway's A2A_DELEGATION_WIDTH_MAX). Absent means one: the single
+// (the gateway's A2A_DELEGATION_WIDTH_MAX, or DelegateBatchMax for a script
+// run's parent). Absent means one: the single
 // shape only, which is all a gateway built before batches takes, so the
 // session's tool offers a batch only when the part says more (Width).
 //
@@ -999,8 +1001,9 @@ type ScopeCluster struct {
 
 // ScopeClustersPageMax is the most clusters one scopeClusters page carries:
 // the widest batch any gateway offers (DelegateBatchMax). A gateway caps its
-// page at its own delegation width under this bound, so the page is one
-// batch's worth of targets. The page's reader holds to it too: unlike the
+// page at the parent's delegation width (the setting, or DelegateBatchMax for
+// a script run's parent) under this bound, so the page is one batch's worth
+// of targets. The page's reader holds to it too: unlike the
 // batch, the page has no wider read bound yet. ScopeClustersUnlistedMax is the
 // most projects UnlistedProjects names. ScopeClustersMaxBytes bounds the
 // encoded part, which the session pod hands its tool server in one environment
@@ -1134,7 +1137,8 @@ func ScopeClustersOf(parts []Part) (ScopeClusters, bool, error) {
 // boundary, or the parent is scoped to one cluster. An empty set with
 // Unknown false says the gateway read a listing and nothing was admitted.
 //
-// Nothing reads it yet: the worker adapter's file for it is a later step.
+// The worker adapter writes it to a file named by KA_SCOPE_CLUSTER_SET_FILE
+// (worker-adapter/declaredfiles.go); no merge reads that file yet.
 type ScopeClusterSet struct {
 	Unknown    bool                     `json:"unknown,omitempty"`
 	Projects   []ScopeClusterSetProject `json:"projects"`
@@ -1445,6 +1449,34 @@ type PushedReport struct {
 	// thread recorded with no source, and a thread delivery, are stored
 	// under another source and still relayed with this one.
 	IncidentSource string `json:"incidentSource,omitempty"`
+	// CardSource is the source the card relay named for a kanban card's
+	// report (NotifyRequest.Source), one of CardReportSources; empty for
+	// each other report, from a gateway from before the field, and with
+	// IncidentSource set. It is a field of its own because a reader from
+	// before it refuses a part whose IncidentSource has no a2a- prefix
+	// (validatePushedReport) and goes on as though the turn carried no
+	// report, while it ignores a field it does not know. A value off the
+	// list is read and written as empty (normalizePushedReport).
+	CardSource string `json:"cardSource,omitempty"`
+}
+
+// Source is r's incident source: IncidentSource, else CardSource.
+func (r PushedReport) Source() string {
+	if r.IncidentSource != "" {
+		return r.IncidentSource
+	}
+	return r.CardSource
+}
+
+// normalizePushedReport is r with a CardSource off CardReportSources, or
+// beside an IncidentSource, read as none: the report stands, with no card
+// source.
+func normalizePushedReport(r PushedReport) PushedReport {
+	r.CardSource = CardReportSource(r.CardSource)
+	if r.IncidentSource != "" {
+		r.CardSource = ""
+	}
+	return r
 }
 
 // PushedReportTextCap bounds PushedReport.Text in bytes; the gateway cuts a
@@ -1456,8 +1488,10 @@ const pushedReportKey = "pushedReport"
 // PushedReportPart is r as a data part, refused with no text, text past
 // PushedReportTextCap, a task id that is not a subject token, or an
 // incident source that is not one a keep of the gateway may name
-// (ValidKeptIncidentSource).
+// (ValidKeptIncidentSource). A card source off CardReportSources, or beside
+// an incident source, is written as none (normalizePushedReport).
 func PushedReportPart(r PushedReport) (Part, error) {
+	r = normalizePushedReport(r)
 	if err := validatePushedReport(r); err != nil {
 		return Part{}, err
 	}
@@ -1486,7 +1520,8 @@ func validatePushedReport(r PushedReport) error {
 
 // PushedReportOf finds the pushedReport part among parts. A part breaking
 // the bounds, or a second one, is an error, and the reader goes on as
-// though the turn carried none.
+// though the turn carried none. A card source off CardReportSources, or
+// beside an incident source, is read as none (normalizePushedReport).
 func PushedReportOf(parts []Part) (PushedReport, bool, error) {
 	var found *PushedReport
 	for _, p := range parts {
@@ -1504,6 +1539,7 @@ func PushedReportOf(parts []Part) (PushedReport, bool, error) {
 		if err := validatePushedReport(r); err != nil {
 			return PushedReport{}, true, err
 		}
+		r = normalizePushedReport(r)
 		found = &r
 	}
 	if found == nil {

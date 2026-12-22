@@ -778,6 +778,79 @@ class SendTest(unittest.TestCase):
         self.assertNotIn("--report", note)
         self.assertEqual(note[note.index("--reply-to") + 1], "task-7")
 
+    def _report_argv(self, adapter, chat_id, content, metadata):
+        calls = []
+
+        async def fake_exec(*argv, **kwargs):
+            calls.append(list(argv))
+            return _Proc(0, b'{"message_id":"n-1"}')
+
+        with mock.patch.object(kanban_chat_notify, "conversation_context", return_value="ctx-1"), \
+                mock.patch.object(kanban_chat_notify.asyncio, "create_subprocess_exec", fake_exec):
+            asyncio.run(adapter.send(chat_id, content, metadata=metadata))
+        return calls[0]
+
+    def test_a_completed_cards_actionable_report_carries_the_card_source(self):
+        # The report kanban_notifier.store_incident_report stores a row for: a
+        # completed card's, offering an option. --source kanban-triage rides
+        # with --report and before the "--" that ends the flags, on every
+        # conversation route.
+        actionable = "@platform completed\n\n## What to do\n- **Option A**: roll back\n**To authorize:** reply `apply`."
+        self.assertTrue(kanban_notifier.actionable_report(actionable))
+        marks = {kanban_chat_notify.REPORT_METADATA_KEY: True, kanban_chat_notify.COMPLETED_REPORT_METADATA_KEY: True}
+        for platform, thread in (("console", "console:tab-1#task-7"), ("slack", "slack:C1/1.2"), ("inject", "inject:eval-1")):
+            adapter = kanban_chat_notify.ConversationNotifyAdapter(types.SimpleNamespace(value=platform), _Runner())
+            argv = self._report_argv(adapter, "a2a-ctx-1", actionable, {"thread_id": thread, **marks})
+            flags = argv[:argv.index("--")]
+            self.assertEqual(flags.count("--source"), 1, platform)
+            self.assertEqual(flags[flags.index("--source") + 1], "kanban-triage", platform)
+            self.assertIn("--report", flags, platform)
+            self.assertEqual(argv[-1], actionable, platform)
+
+    def test_no_other_post_carries_a_source(self):
+        # Each half of store_incident_report's condition is needed: a report
+        # mark, the completed mark (a hard-wall block's reason has the report
+        # mark alone) and an actionable text; a home-thread post never carries
+        # --report, so never --source. A value in the metadata is never sent.
+        actionable = "## What to do\n- Option A: roll back\n- Option B: scale up"
+        plain = "Both pods are up. Seeded-a runs two."
+        report = kanban_chat_notify.REPORT_METADATA_KEY
+        completed = kanban_chat_notify.COMPLETED_REPORT_METADATA_KEY
+        conversation = kanban_chat_notify.ConversationNotifyAdapter(types.SimpleNamespace(value="console"), _Runner())
+        thread = {"thread_id": "console:tab-1#task-7"}
+        for name, content, metadata in (
+            ("a hard-wall reason", actionable, {**thread, report: True}),
+            ("a completed report offering nothing", plain, {**thread, report: True, completed: True}),
+            ("a progress note", actionable, {**thread, completed: True}),
+            ("a completed mark that is not True", actionable, {**thread, report: True, completed: "yes"}),
+            ("a value in the metadata", plain, {**thread, report: True, "source": "kanban-triage", "kage_source": "x"}),
+        ):
+            argv = self._report_argv(conversation, "a2a-ctx-1", content, metadata)
+            self.assertNotIn("--source", argv[:argv.index("--")], name)
+        home = kanban_chat_notify.ChatNotifyAdapter(Platform.SLACK, _Runner())
+        argv = self._report_argv(home, "C1", actionable, {"thread_id": "1.2", report: True, completed: True})
+        self.assertNotIn("--report", argv[:argv.index("--")])
+        self.assertNotIn("--source", argv[:argv.index("--")])
+
+    def test_without_the_notifier_module_the_report_carries_no_source(self):
+        actionable = "## What to do\n- Option A: roll back"
+        marks = {kanban_chat_notify.REPORT_METADATA_KEY: True, kanban_chat_notify.COMPLETED_REPORT_METADATA_KEY: True}
+        with mock.patch.dict(sys.modules, {"kanban_notifier": None, "gateway.kanban_notifier": None}):
+            self.assertFalse(kanban_chat_notify.stored_card_report(marks, actionable))
+        with mock.patch.object(kanban_notifier, "actionable_report", side_effect=RuntimeError("boom")):
+            self.assertFalse(kanban_chat_notify.stored_card_report(marks, actionable))
+        self.assertTrue(kanban_chat_notify.stored_card_report(marks, actionable))
+
+    def test_the_card_source_is_the_gateways_listed_one(self):
+        # a2a/lib/cardsource.go spells the one value the gateway keeps a card's
+        # report with; the notifier's row source, where it names one, is the
+        # same word.
+        go = (Path(__file__).resolve().parents[3] / "a2a" / "lib" / "cardsource.go").read_text(encoding="utf-8")
+        self.assertIn(f'const IncidentSourceKanbanTriage = "{kanban_chat_notify.CARD_REPORT_SOURCE}"', go)
+        self.assertIn("cardReportSources = []string{IncidentSourceKanbanTriage}", go)
+        stored = getattr(kanban_notifier, "INCIDENT_SOURCE", kanban_chat_notify.CARD_REPORT_SOURCE)
+        self.assertEqual(stored, kanban_chat_notify.CARD_REPORT_SOURCE)
+
     def test_a_chat_message_never_rides_without_its_text(self):
         adapter = kanban_chat_notify.ChatNotifyAdapter(Platform.SLACK, _Runner())
         calls = []
