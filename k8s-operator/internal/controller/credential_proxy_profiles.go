@@ -117,6 +117,12 @@ type credentialProxyProfileConfig struct {
 	// (pinnedBasesDocumentFor), nil until one is made. Not part of the profile
 	// role either: carried here so the broker's env and mount reuse it.
 	PinnedBases *string
+	// HelpersPin is the pass's reading of the admission policy that pins the
+	// helpers profile (helpersPinForBroker), read only while
+	// spec.deployment.env names a helper route switch. Not part of the
+	// profile role either: the broker's env takes the switches only while it
+	// is in force. The zero value, not read, is not in force.
+	HelpersPin profilePinRead
 }
 
 // credentialProxyProfileRead is one pass's reading of the profile

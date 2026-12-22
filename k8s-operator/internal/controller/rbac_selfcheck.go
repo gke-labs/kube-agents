@@ -293,6 +293,13 @@ var requiredPermissions = []requiredPermission{
 	// spec.schedules.unattendedWrites (readUnattendedWritesPolicy).
 	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicies"}, Verbs: []string{"get"}, Name: unattendedWritesPolicyName},
 	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicybindings"}, Verbs: []string{"get"}, Name: unattendedWritesPolicyName},
+	// The admission policies that pin the helpers and fleet-audit profiles,
+	// and their bindings, read by name for the broker's helper route switches
+	// and the fleet-audit built-ins (readProfilePin).
+	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicies"}, Verbs: []string{"get"}, Name: helpersProfilePinPolicyName},
+	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicybindings"}, Verbs: []string{"get"}, Name: helpersProfilePinPolicyName},
+	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicies"}, Verbs: []string{"get"}, Name: fleetAuditProfilePinPolicyName},
+	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicybindings"}, Verbs: []string{"get"}, Name: fleetAuditProfilePinPolicyName},
 	{Group: "coordination.k8s.io", Resources: []string{"leases"}, Verbs: rbacReadVerbs},
 	{Group: "coordination.k8s.io", Resources: []string{"leases"}, Verbs: rbacNamespacedWriteVerbs, Namespaced: true},
 	{Group: "node.k8s.io", Resources: []string{"runtimeclasses"}, Verbs: rbacReadVerbs},

@@ -5523,6 +5523,11 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 		if proxyConfigured(agent) {
 			custom = withoutProxyEnv(custom)
 		}
+		// The helper route switches, only while the admission policy that
+		// pins the helpers profile is in force (platformagent_profile_pins.go).
+		if !profiles.HelpersPin.inForce() {
+			custom = withoutHelperRoutes(custom)
+		}
 		envVars = mergeCredentialProxyEnv(envVars, custom)
 	}
 	// The per-tier identity switch, only while it is active
@@ -5629,6 +5634,11 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		credentialProxyScopeManagementProjectEnvVar,
 		// One that could set the hold file would lift an operator's hold.
 		credentialProxyHoldFileEnvVar,
+		// The chart's entries that say a profile's pin ships, which the
+		// operator alone reads (profilePinExpected); no broker-side container
+		// gets them.
+		helpersProfilePinExpectedEnv,
+		fleetAuditProfilePinExpectedEnv,
 		credentialProxyCuratorAudienceEnvVar,
 		credentialProxyCuratorCallersEnvVar,
 		a2aMCPBrokerURLEnvVar,

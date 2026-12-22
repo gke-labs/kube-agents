@@ -1777,7 +1777,12 @@ entries and other profiles pass, and so does a `helpers` profile in another
 namespace (the broker serves only its own release's profiles). An update that
 leaves `spec` as it was on a profile being deleted passes too, so the
 operator's finalizer removal completes the delete of a profile that no longer
-matches.
+matches. The chart turns the broker's sa-role-watch and upgrade-readiness watch
+routes on where it renders this policy, and the operator passes them to the
+broker only while the policy is in force: the policy and its binding are as the
+chart renders them, and the live `helpers` profile's images are in the
+repositories the policy names. Otherwise the routes are off and the
+PlatformAgent's `BuiltinSchedules` condition reads `ProfilePinNotInForce`.
 
 Another, `kube-agents-fleet-audit-shape`, is also written in the chart
 (`templates/fleet-audit-admission-policy.yaml`), with no copy under
@@ -1797,7 +1802,10 @@ built-ins on whatever profile holds that name, so the policy checks the content,
 as the helpers one does. It renders whether or not `profiles.fleetAudit.enabled`,
 and the profile doesn't depend on it: where admission policies are off, the
 profile renders unpinned. An update that leaves `spec` as it was on a profile
-being deleted passes.
+being deleted passes. Where the chart renders the policy it also tells the
+operator so, and the operator then runs the fleet-audit built-ins only while
+the policy is in force, as for the helpers one: otherwise they are suspended,
+not removed, and the `BuiltinSchedules` condition reads `ProfilePinNotInForce`.
 Like the other admission policies, it checks writes only: a profile edited by
 hand before the policy shipped keeps its edits until it is written again. Helm
 updates the profile before the policy, so a change of the profile's image
@@ -2143,8 +2151,9 @@ retrospective its ledger and guards) and post nothing. Its children go to the `c
 which must list `unattended` for a scheduled run's children. With admission
 policies on (Kubernetes 1.30 or later), the `kube-agents-fleet-audit-shape`
 admission policy holds an `AgentProfile/fleet-audit` in the release's namespace
-to that shape, whether or not the profile is enabled; with them off the profile
-still renders, unpinned.
+to that shape, whether or not the profile is enabled, and the built-ins run
+only while that policy is in force; with them off the profile still renders,
+unpinned, and the built-ins run on it.
 
 `profiles.helpers.enabled` (default `false`) renders `AgentProfile/helpers`, which
 runs the install's deterministic helper scripts as script-run tasks: each task

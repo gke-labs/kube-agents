@@ -1805,6 +1805,14 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			brokerProfiles.config.SessionSigningPublic = key.Public
 		}
 	}
+	// The admission policy that pins the helpers profile, for the broker's
+	// helper route switches, read after kube-proxy for the same reason; carried
+	// on the context to the BuiltinSchedules condition. A failed read is the
+	// broker step's to return.
+	if brokerProfiles.err == nil {
+		brokerProfiles.config.HelpersPin, brokerProfiles.err = r.helpersPinForBroker(ctx, renderAgent)
+	}
+	ctx = withHelpersPinRead(ctx, brokerProfiles.config.HelpersPin)
 
 	// 10c. Reconcile the shell sandbox before the credential proxy, and both before
 	// the workload that connects to them. Neither client blocks on the proxy — the

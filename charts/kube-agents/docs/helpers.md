@@ -135,6 +135,33 @@ platform-agent-cr.yaml sets CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES=1 and
 CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES=1 on the broker under it. The
 broker serves its sa-role-watch and upgrade-readiness watch routes only with
 those variables, so they are never on where the profile they trust isn't pinned.
+platform-agent-cr.yaml also sets KUBEAGENTS_HELPERS_PROFILE_PIN_EXPECTED=1 under
+it, and the operator passes the two route variables to the broker only while
+the policy is in force.
+```
+
+## kube-agents.fleetAuditPinShips
+
+_before the define, above:_ `{{- define "kube-agents.fleetAuditPinShips" -}}`
+
+```text
+"true" when the release renders the kube-agents-fleet-audit-shape admission
+policy (admissionPolicy.enabled, on Kubernetes >= 1.30), else "". The policy
+template renders under it, and platform-agent-cr.yaml sets
+KUBEAGENTS_FLEET_AUDIT_PROFILE_PIN_EXPECTED=1 on the PlatformAgent under it.
+While that entry is set and the policy is not in force, the operator renders
+the built-in schedules on the fleet-audit profile suspended.
+```
+
+## kube-agents.profilePinExpectedEnvNames
+
+_before the define, above:_ `{{- define "kube-agents.profilePinExpectedEnvNames" -}}`
+
+```text
+The PlatformAgent's spec.deployment.env names that say a profile's pin ships,
+as a JSON list: the helpers profile's first, the fleet-audit profile's second.
+platform-agent-cr.yaml sets each under its pin's guard and fails the render
+when platformAgent.deployment.env or operator.extraEnv names one.
 ```
 
 ## kube-agents.thirdPartyImage
