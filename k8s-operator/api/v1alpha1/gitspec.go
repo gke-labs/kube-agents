@@ -287,7 +287,7 @@ func (f *ResolvedForge) providerProblem() error {
 	if gitProviders[GitProviderGitHub].ValidateHost(host) != nil {
 		return nil
 	}
-	return fmt.Errorf("the forge at host %q names no provider; name it: github for a GitHub Enterprise Server, gitlab for a GitLab instance, bitbucket-datacenter for a Bitbucket Data Center instance", f.Host)
+	return fmt.Errorf("the forge at host %q names no provider; name it: github for a GitHub Enterprise Server, gitlab for a GitLab instance, bitbucket-datacenter for a Bitbucket Data Center instance, azure-devops for an Azure DevOps Server instance", f.Host)
 }
 
 // usable reports whether a forge can be served: its own fields are valid, and

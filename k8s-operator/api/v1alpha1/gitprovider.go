@@ -73,6 +73,40 @@ const (
 	// and Data Center are two APIs, so they are two providers.
 	GitProviderBitbucketDataCenter = "bitbucket-datacenter"
 
+	// GitProviderAzureDevOps names Azure DevOps Repos: dev.azure.com (Azure
+	// DevOps Services), or a self-hosted Azure DevOps Server instance at the
+	// host the forge declares.
+	GitProviderAzureDevOps = "azure-devops"
+
+	// DefaultAzureDevOpsHost is the azure-devops provider's default host.
+	DefaultAzureDevOpsHost = "dev.azure.com"
+
+	// azureDevOpsPathDepth is Azure DevOps's rule: a repository is
+	// `organization/project/repository` (or `collection/project/repository` on
+	// Azure DevOps Server).
+	azureDevOpsPathDepth = 3
+
+	// azureDevOpsGitSegment is the URL layout segment Azure DevOps inserts
+	// between `<org>/<project>` and `<repo>` in clone and web URLs.
+	azureDevOpsGitSegment = "_git"
+
+	// azureDevOpsGitPathDepth is the segment count of a pasted Azure DevOps
+	// URL that carries `/_git/`: `<org>/<project>/_git/<repo>`.
+	azureDevOpsGitPathDepth = 4
+
+	// azureDevOpsGitSegmentIndex is the zero-based index of `_git` in
+	// `<org>/<project>/_git/<repo>`.
+	azureDevOpsGitSegmentIndex = 2
+
+	// azureDevOpsDefaultRepoGitDepth is the segment count of a pasted Azure
+	// DevOps default-repository URL (`<org>/_git/<project>`), where project
+	// and repository share the same name.
+	azureDevOpsDefaultRepoGitDepth = 3
+
+	// azureDevOpsDefaultRepoGitIndex is the zero-based index of `_git` in
+	// `<org>/_git/<project>`.
+	azureDevOpsDefaultRepoGitIndex = 1
+
 	// DefaultBitbucketHost is the bitbucket provider's one host.
 	DefaultBitbucketHost = "bitbucket.org"
 
@@ -155,6 +189,12 @@ var bitbucketAccountUUIDRegex = regexp.MustCompile(
 // personal repository (`~user/slug`) is not served in this release.
 var bitbucketProjectKeyRegex = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
 
+// azureDevOpsNamespaceRegex is an Azure DevOps organization (or collection on
+// Server), optionally followed by a project name: one or two segments, each
+// starting with a letter, digit or underscore and not ending in a dot.
+var azureDevOpsNamespaceRegex = regexp.MustCompile(
+	`^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_-])?(/[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_-])?)?$`)
+
 // githubHosts is every spelling of github.com that can appear in a remote this
 // install produces. `ssh.github.com` is the SSH-over-443 endpoint. A GitHub
 // Enterprise Server host is not a spelling of github.com: it is a declared
@@ -224,6 +264,10 @@ type GitProvider struct {
 	// repository declared that way is refused with the form to write instead,
 	// where the depth check would only say it is too deep.
 	LayoutSegments []string
+	// GitPathSegment, when set, is a URL layout segment inserted before the
+	// repository name in pasted clone or web URLs (Azure DevOps's `_git`),
+	// which Resolve strips to produce the canonical path.
+	GitPathSegment string
 	// IdentityPattern, when set, is the only form of identity this
 	// provider's broker accepts: its broker refuses any other at start, so
 	// the operator refuses it first. Bitbucket Cloud compares authors by
@@ -355,6 +399,26 @@ var gitProviders = map[string]*GitProvider{
 		NeedsCredentials: true,
 		AcceptsCABundle:  true,
 		AcceptsIdentity:  true,
+	},
+	GitProviderAzureDevOps: {
+		Name:               GitProviderAzureDevOps,
+		DefaultHost:        DefaultAzureDevOpsHost,
+		Hosts:              map[string]bool{DefaultAzureDevOpsHost: true},
+		NamespacePattern:   azureDevOpsNamespaceRegex,
+		MaxNamespaceLength: MaxGitNamespaceLength,
+		MinPathDepth:       azureDevOpsPathDepth,
+		MaxPathDepth:       azureDevOpsPathDepth,
+		GitPathSegment:     azureDevOpsGitSegment,
+		// dev.azure.com serves both the REST API and HTTPS Git clones; a
+		// self-hosted Azure DevOps Server host is added as a literal by
+		// EgressPatterns.
+		Egress:           []string{DefaultAzureDevOpsHost, "*." + DefaultAzureDevOpsHost},
+		SelfManaged:      true,
+		NeedsCredentials: true,
+		AcceptsCABundle:  true,
+		AcceptsIdentity:  true,
+		ReservedDomains:  []string{DefaultAzureDevOpsHost, "visualstudio.com"},
+		Schemes:          map[string]bool{ForgeSchemeHTTPS: true},
 	},
 }
 
@@ -698,12 +762,26 @@ func (p *GitProvider) ResolveOn(host, scheme string, port int32, repository, nam
 	}
 	ref.Host = canonical
 
-	if bare && !strings.Contains(ref.Path, pathSeparator) {
-		trimmed := strings.TrimSpace(namespace)
-		if trimmed == "" {
-			return RepoRef{}, fmt.Errorf("repository %q names no namespace and none was declared", repository)
+	if p.GitPathSegment != "" {
+		segs := ref.Segments()
+		switch {
+		case len(segs) == azureDevOpsGitPathDepth && segs[azureDevOpsGitSegmentIndex] == p.GitPathSegment:
+			ref.Path = segs[0] + pathSeparator + segs[1] + pathSeparator + segs[azureDevOpsGitPathDepth-1]
+		case len(segs) == azureDevOpsDefaultRepoGitDepth && segs[azureDevOpsDefaultRepoGitIndex] == p.GitPathSegment:
+			ref.Path = segs[0] + pathSeparator + segs[azureDevOpsDefaultRepoGitDepth-1] + pathSeparator + segs[azureDevOpsDefaultRepoGitDepth-1]
 		}
-		ref.Path = strings.Trim(trimmed, pathSeparator) + pathSeparator + ref.Path
+	}
+
+	if bare && len(strings.Split(ref.Path, pathSeparator)) < p.MinPathDepth {
+		trimmed := strings.Trim(strings.TrimSpace(namespace), pathSeparator)
+		if trimmed == "" {
+			if !strings.Contains(ref.Path, pathSeparator) {
+				return RepoRef{}, fmt.Errorf("repository %q names no namespace and none was declared", repository)
+			}
+		} else if !strings.Contains(ref.Path, pathSeparator) ||
+			len(strings.Split(trimmed, pathSeparator))+len(strings.Split(ref.Path, pathSeparator)) == p.MinPathDepth {
+			ref.Path = trimmed + pathSeparator + ref.Path
+		}
 	}
 
 	segments := ref.Segments()
