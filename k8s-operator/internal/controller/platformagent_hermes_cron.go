@@ -205,7 +205,7 @@ var hermesCronRoster = hermesCronShippedRoster
 var hermesCronMigrationInRelease = false
 
 // hermesCronIdleHoldInRelease is whether this release's AgentSchedule
-// reconciler holds an idle install's built-in and migrated schedules
+// reconciler holds an idle install's built-in, migrated and chat-made schedules
 // (agentschedule_idle_hold.go, #10784), as profile-cron-tick's idle policy
 // does on Hermes. The tick's derived gate waits for it, so stopping the tick
 // never ends that hold before the operator's starts. True from the release
@@ -391,8 +391,9 @@ func hermesCronSetting(agent *agentv1alpha1.PlatformAgent) string {
 
 // hermesCronUnmetInRelease lists the release's unmet gates: each roster job
 // with no built-in row of its name that replaces it (hermesCronReplacingRow),
-// or still rostered though it retires, and the migration when this release
-// lacks it.
+// or still rostered though it retires, the migration when this release
+// lacks it, and the derived gate while any of those, or the idle hold, is
+// unmet.
 func hermesCronUnmetInRelease(rows []builtinSchedule, roster []string) []string {
 	return hermesCronUnmet(rows, roster, hermesCronMigrationInRelease, hermesCronIdleHoldInRelease)
 }

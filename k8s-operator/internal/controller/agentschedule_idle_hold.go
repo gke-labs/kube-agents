@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -55,7 +56,22 @@ const (
 
 	idleStageThrottle  = "throttle"
 	idleStageHibernate = "hibernate"
+
+	// idleDay is the length of one of the settings' days.
+	idleDay = 24 * time.Hour
 )
+
+// idleSpan is days as a duration, saturating at the longest one: a setting
+// of more days than a time.Duration holds (about 106,751) would otherwise
+// wrap negative or short and hold an install someone just used. The Hermes
+// policy compares days as floats, so such a setting there never fires; the
+// saturated span never does either.
+func idleSpan(days int) time.Duration {
+	if int64(days) > int64(math.MaxInt64/idleDay) {
+		return math.MaxInt64
+	}
+	return time.Duration(days) * idleDay
+}
 
 // idleDays reads one of the hold's settings from spec.deployment.env as the
 // Hermes policy reads it from its environment.
@@ -134,13 +150,12 @@ func idleHold(sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformA
 		return ""
 	}
 	idle := now.Sub(since)
-	day := 24 * time.Hour
 	switch {
-	case hibernate > 0 && idle >= time.Duration(hibernate)*day:
+	case hibernate > 0 && idle >= idleSpan(hibernate):
 		return idleStageHibernate
-	case idle >= time.Duration(throttle)*day:
+	case idle >= idleSpan(throttle):
 		last := sched.Status.LastScheduleTime
-		if last == nil || now.Sub(last.Time) >= time.Duration(throttle)*day {
+		if last == nil || now.Sub(last.Time) >= idleSpan(throttle) {
 			return "" // never ran, or a window has passed since it did: it runs
 		}
 		return idleStageThrottle

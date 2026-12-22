@@ -97,7 +97,14 @@ func TestTheIdleHoldFollowsTheHermesPolicy(t *testing.T) {
 		{"throttle 0 opts out of both", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(30), 3, 60, env(idleThrottleDaysEnv, "0")), ""},
 		{"hibernate 0 leaves the throttle", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(30), 3, 60, env(idleHibernateDaysEnv, "0")), idleStageThrottle},
 		{"a custom throttle", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(3), 3, 60, env(idleThrottleDaysEnv, "2")), idleStageThrottle},
-		{"a value that isn't a whole number of days is the default", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(3), 3, 60, env(idleThrottleDaysEnv, "two")), ""},
+		// 8 idle days: the default throttle (7) holds, where a value read as
+		// 0 would turn the hold off.
+		{"a value that isn't a whole number of days is the default", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(8), 3, 60, env(idleThrottleDaysEnv, "two")), idleStageThrottle},
+		// More days than a time.Duration holds saturates rather than wrapping
+		// negative (999999 days) or short (213504 days is about 25 minutes).
+		{"a huge hibernate never holds an active install", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(0), 3, 60, env(idleHibernateDaysEnv, "999999")), ""},
+		{"a huge hibernate leaves the throttle", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(8), 3, 60, env(idleHibernateDaysEnv, "999999")), idleStageThrottle},
+		{"a huge throttle never holds", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(1), 3, 60, env(idleThrottleDaysEnv, "213504"), env(idleHibernateDaysEnv, "0")), ""},
 		{"a negative value is the default", idleBuiltin("b", ranDaysAgo(1)), idleAgent(idleDaysAgo(8), 3, 60, env(idleThrottleDaysEnv, "-1")), idleStageThrottle},
 		{"a built-in script row runs", idleBuiltin("b", ranDaysAgo(1), func(s *agentv1alpha1.AgentSchedule) { s.Spec.Prompt, s.Spec.Script = "", "collect" }), idleAgent(idleDaysAgo(30), 3, 60), ""},
 		{"a canary runs", idleBuiltin("compliance-audit"+builtinCanarySuffix, ranDaysAgo(1)), idleAgent(idleDaysAgo(30), 3, 60), ""},
@@ -175,7 +182,8 @@ func TestEveryLiveBuiltinPromptRowIsIdleHeld(t *testing.T) {
 		if got := idleHeldSchedule(sched); got != want {
 			t.Errorf("%s (canary %v, script %q): held %v, want %v", row.Name, row.Canary, spec.Script, got, want)
 		}
-		if row.ReplacesHermes && !idleHeldSchedule(sched) {
+		// A replacing script row runs, as Hermes never held a script job.
+		if row.ReplacesHermes && spec.Script == "" && !idleHeldSchedule(sched) {
 			t.Errorf("%s replaces a Hermes job and isn't held", row.Name)
 		}
 	}
@@ -201,5 +209,34 @@ func TestAHibernatingInstallHoldsEverySlot(t *testing.T) {
 	}
 	if got := f.get(t).Status.SkipCounts.IdleHeld; got != 3 || len(f.gw.sends) != 0 {
 		t.Fatalf("hibernating: idleHeld %d, sends %v; want 3 and none", got, f.gw.sends)
+	}
+}
+
+// Through the reconciler, the throttle lets a schedule that never ran fire
+// once, then holds its slots until a window has passed since that run.
+func TestAThrottledInstallRunsOnceAWindow(t *testing.T) {
+	ctx := context.Background()
+	f := newScheduleFixture(t, nil)
+	var agent agentv1alpha1.PlatformAgent
+	if err := f.c.Get(ctx, client.ObjectKey{Namespace: "kubeagents-system", Name: "platform-agent"}, &agent); err != nil {
+		t.Fatal(err)
+	}
+	at := metav1.NewTime(hourAt(0, 0).Add(-8 * 24 * time.Hour))
+	agent.Status.Usage.LastHumanActiveTime = &at
+	if err := f.c.Update(ctx, &agent); err != nil {
+		t.Fatal(err)
+	}
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(1, 0))
+	if got := len(f.gw.sends); got != 1 {
+		t.Fatalf("throttled, never ran: sends %d, want 1", got)
+	}
+	f.tracker.state = ScheduleTaskState{Found: true, Terminal: true, Outcome: agentv1alpha1.AgentScheduleOutcomeSucceeded, CompletedAt: hourAt(1, 20)}
+	f.at(t, hourAt(1, 30))
+	for h := 2; h <= 3; h++ {
+		f.at(t, hourAt(h, 0))
+	}
+	if got := f.get(t).Status.SkipCounts.IdleHeld; got != 2 || len(f.gw.sends) != 1 {
+		t.Fatalf("throttled after a run: idleHeld %d, sends %d; want 2 and 1 (skips %+v)", got, len(f.gw.sends), f.get(t).Status.SkipCounts)
 	}
 }
