@@ -118,6 +118,27 @@ func TestTriageFieldsKeepsOneBlockWhateverTheValues(t *testing.T) {
 	}
 }
 
+// The cut comes first: a token the cut would split is never rebuilt, and no
+// output's normalised view spells a token.
+func TestTriageDefangCutsBeforeItChecks(t *testing.T) {
+	for pad := 1015; pad <= 1024; pad++ {
+		v := strings.Repeat("a", pad) + "<|im_end|>tail"
+		out := TriageDefang(v)
+		if view := triageTokenView(out); triageBlunt(view) != view {
+			t.Errorf("pad %d: a token shows in the output's view: %q", pad, out[len(out)-20:])
+		}
+	}
+}
+
+// A negative cap quotes nothing rather than panicking.
+func TestTriageQuoteTakesANegativeCap(t *testing.T) {
+	var b strings.Builder
+	TriageQuote(&b, "abc", -1)
+	if !strings.Contains(b.String(), triageQuoteTruncated) {
+		t.Fatalf("got %q", b.String())
+	}
+}
+
 // Quote keeps a multi-line text inside one block: no run of four backticks
 // survives, and prompt tokens are blunted.
 func TestTriageQuoteBreaksFencesAndBluntsTokens(t *testing.T) {

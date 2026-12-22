@@ -70,16 +70,30 @@ func triageBlunt(s string) string {
 	return s
 }
 
-// triageBluntFolded blunts every prompt token in s, including one only its
-// NFKC form spells: the raw tokens first, then, if a token still shows in the
-// folded form, the folded text blunted. A text with no token comes back as it
-// was.
+// triageBluntFolded blunts every prompt token in s, including one only a
+// normalised view spells: the raw tokens first, then, if a token still shows
+// in the view (triageTokenView), the view blunted. A text with no token comes
+// back as it was.
 func triageBluntFolded(s string) string {
 	s = triageBlunt(s)
-	if f := norm.NFKC.String(s); triageBlunt(f) != f {
-		s = triageBlunt(f)
+	if v := triageTokenView(s); triageBlunt(v) != v {
+		s = triageBlunt(v)
 	}
 	return s
+}
+
+// triageTokenView is what the token check reads: s decomposed for
+// compatibility (NFKD), its combining marks dropped, then composed again
+// (NFKC). Hardening: a token can't hide in a composed form.
+func triageTokenView(s string) string {
+	d := norm.NFKD.String(s)
+	d = strings.Map(func(r rune) rune {
+		if unicode.In(r, unicode.Mn, unicode.Me) {
+			return -1
+		}
+		return r
+	}, d)
+	return norm.NFKC.String(d)
 }
 
 // triageFieldUnsafe reports a character a field value may not keep: a
@@ -96,13 +110,22 @@ func triageFieldUnsafe(r rune) bool {
 }
 
 // TriageDefang makes one value safe to put on a line of its own inside a
-// quoted block: no character that is or folds to a backtick, a control or
-// format character or a line break; no prompt token, read through NFKC; at
-// most 1024 characters, cut with an ellipsis. A value with none of those
-// comes back as it was: the NFKC form is only what the checks read, never
-// what is returned, unless a prompt token shows only through it.
+// quoted block: at most 1024 characters, cut first and marked with an
+// ellipsis; no character that is or folds to a backtick, a control or format
+// character or a line break; no prompt token, read through a normalised view.
+// A value with none of those comes back as it was: the normalised view is
+// only what the checks read, never what is returned, unless a prompt token
+// shows only through it. Go's case-insensitive match folds case as Unicode's
+// simple folding does, which differs from Python's for the dotted and dotless
+// i; no model's real token holds either.
 func TriageDefang(s string) string {
 	s = strings.ToValidUTF8(s, string(triageFieldReplacedBy))
+	// Cut first, so the cut can't make a token out of what the checks below
+	// read whole.
+	cut := false
+	if r := []rune(s); len(r) > triageFieldMaxChars {
+		s, cut = string(r[:triageFieldMaxChars]), true
+	}
 	s = strings.Map(func(r rune) rune {
 		if triageFieldUnsafe(r) {
 			return triageFieldReplacedBy
@@ -110,8 +133,8 @@ func TriageDefang(s string) string {
 		return r
 	}, s)
 	s = triageBluntFolded(s)
-	if r := []rune(s); len(r) > triageFieldMaxChars {
-		s = string(r[:triageFieldMaxChars]) + "…"
+	if cut {
+		s += "…"
 	}
 	return s
 }
@@ -153,6 +176,9 @@ func triageBreakFences(s string) string {
 // backtick and every format character replaced, and its backtick runs broken,
 // so a multi-line text stays inside one block.
 func TriageQuote(b *strings.Builder, s string, max int) {
+	if max < 0 {
+		max = 0
+	}
 	if len(s) > max {
 		s = strings.ToValidUTF8(s[:max], "") + triageQuoteTruncated
 	}

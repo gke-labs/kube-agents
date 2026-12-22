@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
@@ -56,6 +57,9 @@ func parseTriageTerms(s string) (triageTerms, error) {
 	if err := dec.Decode(&t); err != nil {
 		return triageTerms{}, fmt.Errorf("triage terms: %w", err)
 	}
+	if dec.More() {
+		return triageTerms{}, errors.New("triage terms: more than one JSON value")
+	}
 	switch {
 	case t.V != triageTermsVersion:
 		return triageTerms{}, fmt.Errorf("triage terms: version %d, want %d", t.V, triageTermsVersion)
@@ -63,8 +67,8 @@ func parseTriageTerms(s string) (triageTerms, error) {
 		return triageTerms{}, errors.New("triage terms: source is not a source token")
 	case !lib.ValidSubjectToken(t.Profile):
 		return triageTerms{}, errors.New("triage terms: profile is not a profile name")
-	case !lib.ValidSubjectToken(t.Tier):
-		return triageTerms{}, errors.New("triage terms: tier is not a tier")
+	case t.Tier != string(capability.TierRead) && t.Tier != string(capability.TierUnattended):
+		return triageTerms{}, errors.New("triage terms: tier is neither read nor unattended")
 	case t.RunCap < 1 || t.RunCap > triageRunCapMax:
 		return triageTerms{}, fmt.Errorf("triage terms: runCap %d, want 1 to %d", t.RunCap, triageRunCapMax)
 	case t.EpisodeObjectsCap < 1 || t.EpisodeObjectsCap > triageEpisodeObjsMax:
@@ -74,12 +78,17 @@ func parseTriageTerms(s string) (triageTerms, error) {
 }
 
 // triageChildClusters is the set of cluster scopes the run's own children
-// read: each child's TaskRef.Scope, every round's.
+// read: each child's TaskRef.Scope, every round's, for a child whose parent is
+// the run and whose scope names a cluster (a child with no cluster target
+// records a namespace scope, which no request may name).
 func (rec *SessionRecord) triageChildClusters(run TaskRef) map[string]bool {
 	set := map[string]bool{}
 	for _, id := range run.taskChildren() {
 		child, ok := rec.TaskRefFor(id)
-		if !ok || child.Scope == "" {
+		if !ok || child.ParentTaskID != run.ID || child.Scope == "" {
+			continue
+		}
+		if _, isCluster := scopeCluster(capability.Scope(child.Scope)); !isCluster {
 			continue
 		}
 		set[child.Scope] = true
@@ -112,6 +121,17 @@ type triagePlanCounts struct {
 	EpisodesOverCap  int
 	WorkerDropped    int
 	EpisodesStarting int
+	Duplicates       int
+}
+
+// triageEpisodeHolds reports whether ep already lists r's object.
+func triageEpisodeHolds(ep *triageEpisode, r lib.TriageRequest) bool {
+	for _, o := range ep.Objects {
+		if o.Cluster == r.Cluster && o.Namespace == r.Namespace && o.Kind == r.Kind && o.Name == r.Name {
+			return true
+		}
+	}
+	return false
 }
 
 // planTriage holds each row of reqs to its bounds, to the run's children and
@@ -138,6 +158,10 @@ func planTriage(reqs lib.TriageRequests, children map[string]bool, inScope func(
 			ep = &triageEpisode{Key: r.Episode, Cluster: r.Cluster}
 			byKey[r.Episode] = ep
 			order = append(order, r.Episode)
+		}
+		if triageEpisodeHolds(ep, r) {
+			counts.Duplicates++
+			continue
 		}
 		if len(ep.Objects) >= terms.EpisodeObjectsCap {
 			counts.ObjectsOverCap++
