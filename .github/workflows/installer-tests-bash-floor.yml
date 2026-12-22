@@ -23,7 +23,7 @@ name: Installer tests on bash 3.2
 #
 # The paths are the files that the job needs, measured, not guessed: the test
 # files pass in a tree that holds the listed test inputs and nothing else, and
-# the files that `make` and the install step read are added to them. A test in
+# the files that `make` and `Set up Python` read are added to them. A test in
 # the job that starts to read a new file must add the file here.
 # Nothing here needs a credential, so the job runs on forks too.
 on:
@@ -130,7 +130,8 @@ jobs:
       # The installer test files and their helpers import only `yaml` (pyyaml)
       # outside the standard library; skip the rest of requirements-test.txt
       # and the pip upgrade on this uncached macOS runner. pyyaml is unpinned
-      # in requirements-test.txt, matching the other workflows that install it.
+      # in requirements-test.txt, matching the other workflows that install
+      # pyyaml directly.
       - name: Install pyyaml
         run: python3 -m pip install --disable-pip-version-check pyyaml
 
