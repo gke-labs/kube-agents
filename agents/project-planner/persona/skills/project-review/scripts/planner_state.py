@@ -18,11 +18,14 @@ broker's report routes. Nothing else writes that stream.
     planner_state.py save --file state.json [--digest digest.md] [--repo <project repo clone> --rev HEAD]
         Checks the state and the digest against the rules below, prunes
         `named`, reads the plans again as `plans` does, and writes `state-<task>`, the ring entry and `latest`. With
-        --digest it writes `report-<task>` too. A silent run passes no --digest.
+        --digest it writes `report-<task>` too, with the plan lines it computed
+        after the header, and prints that digest as `digest`: the run answers
+        with it. A silent run passes no --digest.
     planner_state.py plans [--repo <project repo clone>] [--rev HEAD] [--last last.json]
         Prints each active plan's open phase and gate result (the state's
         `plans`), the plans whose result changed since the last review, and
-        each changed plan's digest line, read from the clone's revision.
+        each changed plan's line, read from the clone's revision. `save` adds
+        those lines to the digest itself; a run never copies them in.
         The managed repositories come from vcs.py identity, never an argument;
         unreadable, it exits 1.
         No project repository: no plans.
@@ -55,8 +58,10 @@ The rules `save` holds, so a run can't break them by wording:
   its ref in `closed`), or when it's older than REPORTED_MAX_AGE_DAYS.
 - `save` reads the plans itself, and the saved `plans` is what it read. A
   silent run has no plan whose phase or gate result changed from the last
-  saved state's `plans`. The digest's lines aren't checked against the plans
-  (#9937). Without --repo, `save` reads no plans.
+  saved state's `plans`. Without --repo, `save` reads no plans.
+- The digest's plan lines are `save`'s: the digest a run passes carries none,
+  and a line that reads as one, in any spelling (plan_claim), is refused.
+  `save` puts the changed plans' lines right after the header.
 
 Every subcommand prints one JSON object on stdout. Exit 0 on success, 2 on a
 refusal (the object's `error` says why), 1 on a store that can't answer.
@@ -66,6 +71,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import json
 import os
 import posixpath
@@ -226,6 +232,148 @@ def digest_candidates(digest: str) -> list[tuple[str, str]]:
     return found
 
 
+# A digest's plan lines are save's own (with_plan_lines): any line the run wrote that reads as one is
+# refused, however it's spelled. The line is read as it renders:
+# - HTML entities unescaped and HTML comments and tags (quoted attributes included) dropped; a Markdown
+#   link's destination (balanced parentheses, escapes, a quoted title) and a reference link's
+#   label dropped, and a bracket that touches a word from outside read as part of it ([pl]an, p[lan]);
+# - NFKD (NFKC's compatibility folding, decomposed), with format characters, combining marks and blank
+#   fillers dropped; dash and letter look-alikes folded, then casefold;
+# - emphasis, code and escape characters (* _ ~ ` \\) dropped, since they can split a word and still
+#   render it whole.
+# Where the rendering is ambiguous, every reading is checked and any claim refuses the line: brackets
+# and parentheses as a link and as plain text (][plan] is no link); a quote inside a link destination
+# as a title's and as part of the address; and a | as a table border, and as an l inside a word with
+# a border at its edge (1|plan, p|an, |p|an). In each reading, the runs of letters, digits and dashes are read in order. Runs
+# that are numbers (1. #1 2026-12-14: ①) and lettered or roman list markers directly followed by their
+# punctuation (a) [x] B. iv: ) are passed over. The line is a plan claim when the first other run is the
+# plan keyword or a whole plan id. A plan id elsewhere in a line is a cross-reference, and a repository
+# name like acme/datapln-2 is never an id. The letter fold is a hand-picked set, not Unicode's full
+# confusables table.
+_DASH_LOOKALIKES = "‐‑‒–—―⁃−⸺⸻﹘﹣"
+# Letters that pass for those of the keyword and an id's prefix (p, l, a, n): Cyrillic, Greek, Armenian,
+# small capitals and others NFKD leaves alone. Folded before casefold, so their capitals count too. The
+# ASCII | is read both ways in plan_claim, since it is also table markup.
+_LETTER_LOOKALIKES = {
+    "p": "рРρΡ⍴ᴘ",
+    "l": "IǀІӀӏΙ׀∣ʟ",
+    "a": "аАαΑɑᴀ",
+    "n": "ηΝոпɴ",
+}
+_PLAN_FOLD = str.maketrans({**dict.fromkeys(_DASH_LOOKALIKES, "-"),
+                            **{c: latin for latin, chars in _LETTER_LOOKALIKES.items() for c in chars}})
+# Letters (Lo) that render as nothing: the Hangul fillers (NFKD folds the halfwidth one to U+3164).
+_BLANK_LETTERS = frozenset("\u115f\u1160\u3164")
+# HTML that renders as nothing: a comment (to its end, or the line's), then a tag whose quoted attribute
+# values may hold > or <, then anything else between < and >.
+_PLAN_HTML_RE = re.compile(r"<!--.*?(?:-->|\Z)|</?[A-Za-z][^\s/>\"']*(?:\s+[^\s=/>\"']+(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>\"']+))?)*\s*/?>|<[^<>]*>", re.S)
+# A bracket that a word touches from outside: if it closes or opens a link, the word renders whole.
+_PLAN_JOINING_BRACKET_RE = re.compile(r"(?<=\w)\[|\](?=\w)")
+# Characters that can split a word and still render it whole: emphasis, code and escapes.
+_PLAN_INWORD_RE = re.compile(r"[*_~`\\]")
+# A | inside a word, between two of its letters or digits; one at a word's edge reads as a table border.
+_PLAN_INNER_PIPE_RE = re.compile(r"(?<=\w)\|(?=\w)")
+_PLAN_RUN_RE = re.compile(r"[\w-]+")
+_PLAN_NUMBER_RE = re.compile(r"[0-9][0-9-]*")
+_PLAN_LIST_MARKER_RE = re.compile(r"[a-z]|[ivxl]{1,4}")
+_PLAN_MARKER_PUNCT = frozenset(".):]")
+_PLAN_CLAIM_RE = re.compile(r"plan|pln-[0-9]{4}-[0-9]+")
+# Bidirectional overrides, embeddings and isolates: they can show a line in an order other than its text's.
+# The directional marks (U+200E, U+200F, U+061C) only place neutral characters, so they can't reverse a word.
+_BIDI_CONTROLS_RE = re.compile("[\u202a-\u202e\u2066-\u2069]")
+
+
+def _link_target_end(text: str, start: int, quotes: bool) -> int | None:
+    """The index just past a link destination's closing parenthesis, from just after the opening one."""
+    depth, closer, i = 1, None, start
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if closer:
+            closer = None if c == closer else closer
+        elif quotes and c in "\"'":
+            closer = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if not depth:
+                return i + 1
+        i += 1
+    return None
+
+
+def _without_link_targets(text: str, quotes: bool) -> str:
+    """The text with each link's destination and each reference link's label dropped."""
+    out, i = [], 0
+    while i < len(text):
+        if text.startswith("](", i) and (end := _link_target_end(text, i + 2, quotes)) is not None:
+            out.append("]")
+            i = end
+        elif text.startswith("][", i) and (end := text.find("]", i + 2)) != -1:
+            out.append("]")
+            i = end + 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def _first_run_claims(text: str) -> bool:
+    for match in _PLAN_RUN_RE.finditer(text):
+        run = match.group().strip("-")
+        marker_punct = text[match.end():match.end() + 1] in _PLAN_MARKER_PUNCT
+        if not run or _PLAN_NUMBER_RE.fullmatch(run) or (marker_punct and _PLAN_LIST_MARKER_RE.fullmatch(run)):
+            continue  # a number, or a list marker
+        return _PLAN_CLAIM_RE.fullmatch(run) is not None
+    return False
+
+
+def plan_claim(line: str) -> bool:
+    """Whether a digest line reads as a plan line, however it's spelled."""
+    markup_free = _PLAN_HTML_RE.sub("", html.unescape(line))
+    for quotes in (None, True, False):
+        text = markup_free if quotes is None else _without_link_targets(markup_free, quotes)
+        text = "".join(c for c in unicodedata.normalize("NFKD", text)
+                       if unicodedata.category(c) not in ("Cf", "Mn", "Me") and c not in _BLANK_LETTERS)
+        text = _PLAN_INWORD_RE.sub("", text.translate(_PLAN_FOLD).casefold())
+        text = _PLAN_JOINING_BRACKET_RE.sub("", text)
+        readings = (text.replace("|", " "), _PLAN_INNER_PIPE_RE.sub("l", text).replace("|", " "))
+        if any(_first_run_claims(reading) for reading in readings):
+            return True
+    return False
+
+
+def with_plan_lines(digest: str, lines: list[str], changed: int = 0) -> str:
+    """The digest save keeps and the run answers with: the plan lines it computed, right after the header.
+    Past the digest's bound, one line counts the ``changed`` plans instead, since the run can't know how
+    long save's lines are."""
+    if not lines or not digest:
+        return digest
+    # Lines as check_digest reads them (splitlines: CR, U+2028, NEL and the rest), each keeping its own break.
+    header, *rest = digest.splitlines(keepends=True)
+    if header == header.rstrip("\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"):
+        header += "\n"
+    for plan_lines in (lines, [f"- plan: {changed} plans changed since the last review; ask me about them."]):
+        out = header + "".join(line + "\n" for line in plan_lines) + "".join(rest)
+        if len(out.encode("utf-8")) <= DIGEST_MAX_BYTES:
+            return out
+    raise Refused(f"the digest with its plan lines is over {DIGEST_MAX_BYTES} bytes; it's a chat message")
+
+
+def run_digest(saved: str) -> str:
+    """The digest the run wrote, from the one save kept: with_plan_lines undone. save refuses a plan line
+    the run wrote, so the plan lines right after a saved digest's header are save's own."""
+    if not saved:
+        return saved
+    header, *rest = saved.splitlines(keepends=True)
+    while rest and rest[0].startswith("- plan: "):
+        rest.pop(0)
+    return header + "".join(rest)
+
+
 def check_digest(digest: str) -> None:
     if digest.strip() == SILENT:
         raise Refused("a silent run passes no --digest")
@@ -239,6 +387,12 @@ def check_digest(digest: str) -> None:
         # The persona's answer contract (persona.yaml answer.opensWith) withholds any other opening,
         # and a saved digest nobody sees would still mark its items reported and its candidates named.
         raise Refused(f"the digest starts with its header line, {DIGEST_OPENING!r}: {digest.splitlines()[0][:80]!r}")
+    for line in digest.splitlines():
+        # As written and as rendered: an entity can spell one too.
+        if _BIDI_CONTROLS_RE.search(line) or _BIDI_CONTROLS_RE.search(html.unescape(line)):
+            raise Refused(f"a digest line carries a bidirectional override or isolate, which can show it reordered: {line[:120]!r}")
+        if plan_claim(line):
+            raise Refused(f"save writes the digest's plan lines itself; leave them out: {line[:120]!r}")
 
 
 # --- the state --------------------------------------------------------------------
@@ -294,8 +448,9 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime, p
     """The state to save: ``given`` checked against ``previous`` and the digest, pruned. Refuses on a broken rule.
 
     ``plans`` is plan_results' answer for this run, computed by `save` itself
-    (none without a project repository): the saved `plans` and the digest's
-    plan lines come from it, never from what the run wrote."""
+    (none without a project repository): the saved `plans` comes from it, never from what the run wrote.
+    The digest the run passes carries no plan line (check_digest); `save` adds them from the same read
+    (with_plan_lines)."""
     given = check_state(given)
     recorded = set(given.get("recorded", []))
     previous_named = previous.get("named", {}) if isinstance(previous.get("named"), dict) else {}
@@ -319,7 +474,7 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime, p
     for key in new:
         if parse_time(named[key]) is None or abs(parse_time(named[key]) - now) > timedelta(days=1):
             raise Refused(f"a newly named candidate is stamped with this run's time: {key[:120]!r}")
-    previous_plans = previous.get("plans") if isinstance(previous.get("plans"), dict) else {}
+    previous_plans = saved_plans(previous)
     # Without a project repository the plans weren't read: nothing about them changes, and a state that has
     # no plans key gets none, so a state saved here still loads in a script from before plans (rollback).
     report = plans_report(plans, previous_plans, plans_complete)
@@ -348,6 +503,10 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime, p
     if len(data) > STATE_MAX_BYTES:
         raise Refused(f"the state is over {STATE_MAX_BYTES} bytes")
     return out
+
+
+def saved_plans(previous: dict) -> dict:
+    return previous.get("plans") if isinstance(previous.get("plans"), dict) else {}
 
 
 def record_bytes(doc: dict) -> bytes:
@@ -660,6 +819,8 @@ def load_mapping(text: str | None) -> dict | None:
 # mappings and lists, one-line flow lists, RecordMeta's keys but declares, intent and phases, lower-case extra
 # keys, scalars no YAML 1.1 resolver reads as other than text, double-quoted text with escapes both read
 # alike, single-quoted text, and comments. Outside it, the file's ids are uncertain (RecordSet.unsure). What proposal writes is inside.
+# With plan, the grammar is a plan's: type plan, a plan id, intent, and the phases block plan_proposal writes
+# (_fm_phases); the other keys are as above, and declares is still outside. plan_read leaves out a file outside it.
 
 _FM_ID = r"(?:DEC|LES)-[0-9]{4}-[0-9]{3,71}"  # reSafeDocRecordID keeps 80 characters; a longer id is renamed
 _FM_ODD = "\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029\\ufeff\\ufffe\\uffff\\ud800-\\udfff"
@@ -703,8 +864,8 @@ def _fm_uncomment(v: str | None) -> str | None:
     if m:
         rest = v[m.end():]
         return m.group(0) if re.fullmatch(r"(?: +#.*)?", rest) else v
-    if v.startswith("#"):
-        return None
+    if not v.strip(" ") or v.lstrip(" ").startswith("#"):
+        return None  # `key: `, `key:  ` and `key:  # note` are null, with any number of spaces
     cut = v.find(" #")
     return v[:cut].rstrip(" ") if cut >= 0 else v
 
@@ -766,8 +927,9 @@ def _fm_lines(head: str) -> list[str]:
     return [ln for ln in head.split("\n") if ln.strip(" ") and not re.fullmatch(r" *#.*", ln)]
 
 
-def frontmatter_outside_grammar(head: str) -> str:
-    """"" when every line of the frontmatter fits the grammar, else the first reason it doesn't."""
+def frontmatter_outside_grammar(head: str, plan: bool = False) -> str:
+    """"" when every line of the frontmatter fits the grammar, else the first reason it doesn't. With plan,
+    the grammar is a plan's: type plan, a plan id, and the intent and phases plan_proposal writes."""
     if _FM_NOT_LF.search(head):
         return "a control character or a line break other than LF"
     lines = _fm_lines(head)
@@ -785,7 +947,14 @@ def frontmatter_outside_grammar(head: str) -> str:
         body = []
         while i < len(lines) and lines[i].startswith((" ", "-")):
             body.append(lines[i]); i += 1
-        if key in _FM_SCALARS:
+        if plan and key in _FM_PLAN_SCALARS:
+            if body or val is None or not _FM_PLAN_SCALARS[key](val):
+                return f"{key} value {val!r}"
+        elif plan and key == "phases":
+            why = _fm_phases(val, body)
+            if why:
+                return f"phases: {why}"
+        elif key in _FM_SCALARS:
             if body or val is None or not _FM_SCALARS[key](val):
                 return f"{key} value {val!r}"
         elif key in _FM_BLOCKS:
@@ -800,6 +969,62 @@ def frontmatter_outside_grammar(head: str) -> str:
                 return f"extra {key} value"
         else:
             return f"key {key!r}"
+    return ""
+
+
+_FM_PLAN_ID = r"PLN-[0-9]{4}-[0-9]+"  # plan_problems refuses a malformed one, as the curator does
+_FM_PLAN_SCALARS = {"type": lambda v: v == "plan",
+                    "id": lambda v: bool(re.fullmatch(rf"{_FM_PLAN_ID}|'{_FM_PLAN_ID}'|\"{_FM_PLAN_ID}\"", v)),
+                    "intent": _fm_text}
+
+
+def _fm_unquoted(v: str) -> str:
+    """A text value as written, quotes off: the gate kinds are compared with it (escapes keep it out of the set)."""
+    return v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"" else v
+
+
+def _fm_phases(val, body):
+    """The phases block plan_proposal writes: each phase `- name:`, `approved: true|false` and `gate:`, in that
+    order, and each gate item `- kind:` first, then ref, cites or days, each once."""
+    if val is not None or not body:
+        return "shape"
+    pre = re.match(r" *", body[0]).group(0)
+    if len(pre) not in (0, 2):
+        return "indent"
+    i = 0
+    while i < len(body):
+        heads = [re.fullmatch(re.escape(pre) + pat, body[i + k]) if i + k < len(body) else None
+                 for k, pat in enumerate((r"- name: (.*)", r"  approved: (true|false)(?: +#.*)?", r"  gate:(?: +#.*)?"))]
+        if not all(heads):
+            return f"phase at {body[i][:50]!r}"
+        name = _fm_uncomment(heads[0].group(1))
+        if name is None or not _fm_text(name):
+            return "name"
+        i += 3
+        items = 0
+        # The gate list sits under `gate:` at the key's indent or two more, the same for every item.
+        item_pre = pre + ("    " if i < len(body) and body[i].startswith(pre + "    - ") else "  ")
+        while i < len(body) and body[i].startswith(item_pre + "- "):
+            m = re.fullmatch(re.escape(item_pre) + r"- kind: (.*)", body[i])
+            kind = _fm_uncomment(m.group(1)) if m else None
+            if kind is None or not _fm_text(kind):  # an unknown kind is plan_problems' to refuse
+                return f"gate item at {body[i][:50]!r}"
+            i += 1
+            seen = set()
+            while i < len(body) and body[i].startswith(item_pre + "  ") and not body[i].startswith(item_pre + "   "):
+                m = re.fullmatch(re.escape(item_pre) + r"  (ref|cites|days): (.*)", body[i])
+                v = _fm_uncomment(m.group(2)) if m else None
+                if v is None or m.group(1) in seen:
+                    return f"gate key at {body[i][:50]!r}"
+                seen.add(m.group(1))
+                if m.group(1) == "days" and not re.fullmatch(r"[1-9][0-9]{0,2}", v):
+                    return "days"
+                if m.group(1) != "days" and not _fm_text(v):
+                    return m.group(1)
+                i += 1
+            items += 1
+        if not items:
+            return "a phase without gate items"
     return ""
 
 
@@ -904,11 +1129,11 @@ NO_FRONTMATTER = "no-frontmatter"   # the curator skips it too
 UNREADABLE = "unreadable"           # it has frontmatter the review couldn't load: maybe a record the curator reads
 
 
-def record_meta(text: str | None, strict: bool = False) -> dict | str:
+def record_meta(text: str | None, strict: bool = False, plan: bool = False) -> dict | str:
     """A record file's frontmatter as the curator's ParseRecord finds it
     (a2a/memory/types.go: a leading BOM dropped, `---` and a newline first,
     the frontmatter up to the next newline-`---`), else NO_FRONTMATTER or UNREADABLE, or MERGED when strict
-    and the frontmatter is outside the grammar."""
+    and the frontmatter is outside the grammar (a plan's grammar with plan)."""
     if text is None:
         return UNREADABLE
     trimmed = text[1:] if text.startswith("\ufeff") else text
@@ -919,10 +1144,10 @@ def record_meta(text: str | None, strict: bool = False) -> dict | str:
     if end < 0:
         return NO_FRONTMATTER
     # Nothing between the fences decodes to an empty record for the curator, which validation then refuses.
-    meta = {} if strict and not rest[:end].strip() else load_mapping(rest[:end])
+    meta = {} if not rest[:end].strip() else load_mapping(rest[:end])
     if meta is None:
         return UNREADABLE
-    if strict and frontmatter_outside_grammar(rest[:end]):
+    if strict and frontmatter_outside_grammar(rest[:end], plan):
         return MERGED
     return as_curator_keys(meta)
 
@@ -1082,8 +1307,7 @@ class Git:
 
 def linked_on_the_way(git: Git, path: str) -> bool | None:
     """Whether any directory on ``path``'s way, or ``path`` itself, is a link (None: git couldn't say).
-    The curator reads a broker snapshot, whose unpack drops every link, so record_set reads a record folder behind
-    one as holding nothing; intent.yaml and the plan paths read as #9697 reads them, until #10408."""
+    The curator reads a broker snapshot, whose unpack drops every link, so a path behind one holds nothing."""
     parts = path.split("/")
     for i in range(1, len(parts) + 1):
         mode = git.mode("/".join(parts[:i]))
@@ -1102,27 +1326,51 @@ def record_roots(git: Git) -> tuple[list[str], bool]:
     couldn't be told for sure."""
     intent_path = ".kube-agents/intent.yaml"
     linked = linked_on_the_way(git, intent_path)
-    if linked is not False:
+    if linked is None:
         return ["knowledge"], True
+    if linked:
+        return ["knowledge"], False  # the snapshot drops it
     found = git.entry(intent_path)
     if found is None:
         return ["knowledge"], True
     mode, size = found
-    if mode in FILE_MODES and (size is None or size > RECORD_FILE_MAX_BYTES):
+    if mode in FILE_MODES and size is None:
         return ["knowledge"], True
+    if mode in FILE_MODES and size > RECORD_FILE_MAX_BYTES:
+        return ["knowledge"], False  # the snapshot drops it
     text = git.read(intent_path) if mode in FILE_MODES else None
     if mode in FILE_MODES and text is None:
         return ["knowledge"], True
-    roots = []
-    intent = load_mapping(text)
-    if text is not None and intent is None and text.strip():
-        # The curator falls back to knowledge on a file it can't read too; this one may be one it can.
+    if text is None or not text.strip():
+        return ["knowledge"], False
+    # The review is sure of one shape, the one intent files are written in: a `paths` key holding a list of
+    # text, in the frontmatter grammar, and comments. Anything else (another key, which the curator's decode
+    # must still read; a key in another case, which it matches; a value it might decode otherwise or fail
+    # on) makes the roots uncertain.
+    # A line break other than LF, even inside a comment, starts a line both readers read and the lines below
+    # never see, as in the frontmatter grammar.
+    if _FM_NOT_LF.search(text) or "\ufffd" in text:
         return ["knowledge"], True
-    if intent and isinstance(intent.get("paths"), list):
-        for raw in intent["paths"]:
-            clean = _plain(raw).strip("/") if isinstance(raw, str) else ""
-            if clean and clean != "." and ".." not in clean and clean not in roots:
-                roots.append(clean)
+    lines = _fm_lines(text)
+    if not lines:
+        return ["knowledge"], False
+    m = re.fullmatch(r"paths:(?: (.*))?", lines[0])
+    if not m:
+        return ["knowledge"], True
+    value, body = _fm_uncomment(m.group(1)), lines[1:]
+    if value is None and not body:
+        return ["knowledge"], False  # paths: with nothing is null, which reads knowledge
+    if not _fm_text_list(value, body, 0):
+        return ["knowledge"], True
+    intent = load_mapping(text)
+    paths = intent.get("paths") if isinstance(intent, dict) else None
+    if not isinstance(paths, list) or not all(isinstance(raw, str) for raw in paths):
+        return ["knowledge"], True
+    roots = []
+    for raw in paths:
+        clean = _plain(raw).strip("/")
+        if clean and clean != "." and ".." not in clean and clean not in roots:
+            roots.append(clean)
     return roots or ["knowledge"], False
 
 
@@ -1153,31 +1401,43 @@ def plan_folders(roots: list[str]) -> list[str]:
 
 def plan_files(git: Git) -> tuple[list[str], int]:
     """The plan files the curator reads, at most PLAN_FILES_MAX of them, and how
-    many the review left out: past a bound, behind a link, or unreadable."""
+    many the review left out: past the file count, an unlistable folder or one git can't tell is linked, or
+    roots intent.yaml leaves uncertain. A link, a file over 4 MiB, or a path the snapshot doesn't carry holds
+    nothing: the snapshot drops it."""
     roots, uncertain = record_roots(git)
     found, left_out = [], int(uncertain)
+    plan_dirs = frozenset(plan_folders(roots))
     for folder in plan_folders(roots):
         linked = linked_on_the_way(git, folder)
-        if linked is not False:
+        if linked is None:
             left_out += 1
             continue
-        if git.entry(folder) == ("", None):
-            continue  # no such folder: nothing to list
+        if linked or git.entry(folder) == ("", None):
+            continue  # no such folder in the snapshot: nothing to list
         listed = git.files(folder)
         if listed is None:
             left_out += 1
             continue
-        files, links = listed
-        left_out += links
+        files, _links = listed
         for path, size in files:
             name = path.rsplit("/", 1)[-1]
-            if not name.endswith(".md") or name.lower() in SKIP_RECORD_FILES or path in found:
+            # Lowered as the curator's strings.ToLower lowers it; a path the snapshot doesn't carry holds nothing.
+            if "\ufffd" in path:
+                left_out += 1  # a name that isn't UTF-8 (git's listing read with replacement): it may be any file
                 continue
-            if size > RECORD_FILE_MAX_BYTES or len(found) >= PLAN_FILES_MAX:
+            if not name.endswith(".md") or go_lower(name) in SKIP_RECORD_FILES or path in found:
+                continue
+            if not snapshot_admits(path, plan_dirs):
+                continue
+            if size > RECORD_FILE_MAX_BYTES:
+                continue  # the snapshot drops it
+            if len(found) >= PLAN_FILES_MAX:
                 left_out += 1
                 continue
             found.append(path)
-    return found, left_out
+    # The curator's order (plan.go LoadPlanRecords sorts by path, byte-wise, which for UTF-8 is code point
+    # order), not intent.yaml's: a read stopped partway then holds what the curator would keep of twins.
+    return sorted(found), left_out
 
 
 class ManagedUnreadable(Exception):
@@ -1269,6 +1529,7 @@ class Evidence:
     def __init__(self, managed: dict[str, str], forge: Forge, deadline: float):
         self.managed, self.forge, self.deadline = managed, forge, deadline
         self._states: dict[tuple[str, str], str | None] = {}
+        self.git: Git | None = None
 
     def state(self, kind: str, ref: str, repo: str) -> str | None:
         if (kind, ref) not in self._states:
@@ -1643,31 +1904,53 @@ def plan_results(repo: Path | None, managed: list[str], forge: Forge, rev: str =
 
 
 def plan_read(repo: Path | None, managed: list[str], forge: Forge, rev: str = "HEAD", git_for=Git) -> tuple[dict, bool]:
-    """plan_results, and whether every plan file was read: a file left out or unreadable, a bound or the
-    deadline reached, or a --repo that isn't a directory, and a plan missing here may only be unread."""
+    """plan_results, and whether every plan file was read. No plan is read when a file is left out (past the
+    bound, unlistable, a name that isn't UTF-8), unreadable or outside the plan form, since it may be a twin the
+    curator keeps in place of one read here; when intent.yaml leaves the roots uncertain; when the tree may not
+    fit one broker snapshot or its size can't be read; or when --repo isn't a directory. The deadline or the git
+    budget reached mid-read stops the reads, and the plans already read stand. A plan missing here may only be unread."""
     if repo is None or not repo.is_dir():
         return {}, False
     deadline = time.monotonic() + RUN_SECONDS_MAX
     evidence = Evidence(managed_names(managed), forge, deadline)
     try:
         git = git_for(repo, rev, deadline)
+        evidence.git = git
+        fits = tree_fits_snapshot(git)
+        if not fits:
+            why = "the project tree may not fit one broker snapshot" if fits is False else "the project tree's size couldn't be read"
+            _log(f"{why}; no plan was read")
+            return {}, False
         paths, left_out = plan_files(git)
     except TooMany as exc:
         _log(f"{exc}; no plan was read")
+        return {}, False
+    if left_out:
+        # A file left out may be a twin of a plan read here that the curator keeps instead, and uncertain roots
+        # may be other folders entirely: no plan is read, and each keeps its last result.
+        _log(f"{left_out} plan files or folders past the bound of {PLAN_FILES_MAX} files, unreadable, or roots "
+             "intent.yaml leaves uncertain; no plan was read")
         return {}, False
     seen: dict[str, int] = {}
     found = {}
     complete = True
     for path in paths:
         try:
-            meta = record_meta(git.read(path))
+            text = git.read(path)
+            meta = record_meta(text, strict=True, plan=True)
         except TooMany as exc:
             _log(f"{exc}; the plans left were not read")
             complete = False
             break
-        if meta == UNREADABLE:
-            left_out += 1
-            continue
+        if isinstance(meta, dict) and "\ufffd" in _frontmatter_head(text):
+            meta = UNREADABLE  # git's bytes weren't UTF-8 (read with replacement), which the curator's decode refuses
+        if meta == MERGED and isinstance(record_meta(text, strict=True), dict):
+            continue  # a decision or lesson in the record form: surely no plan
+        if meta in (UNREADABLE, MERGED):
+            # Outside the plan form: the review isn't sure how the curator reads it, and it may be a twin the
+            # curator keeps in place of one read here, so no plan is read.
+            _log(f"{path} is unreadable or outside the plan form; no plan was read")
+            return {}, False
         if not isinstance(meta, dict) or meta.get("type") != "plan" or plan_problems(meta):
             continue
         plan_id = record_id(meta)
@@ -1690,11 +1973,8 @@ def plan_read(repo: Path | None, managed: list[str], forge: Forge, rev: str = "H
             "of": len(results),
             "unknown": sorted({ref for result, ref in items if result == GATE_UNKNOWN}),
         }
-    if left_out:
-        _log(f"{left_out} plan files or folders past the bounds ({PLAN_FILES_MAX} files, {RECORD_FILE_MAX_BYTES} bytes each),"
-             " behind a link, or unreadable were not read")
     # Two files claiming one id: the review can't tell which the curator kept, so it reports neither.
-    return {plan_id: result for plan_id, result in found.items() if seen[plan_id] == 1}, complete and not left_out
+    return {plan_id: result for plan_id, result in found.items() if seen[plan_id] == 1}, complete
 
 
 def changed_plans(previous: dict, current: dict) -> list[str]:
@@ -1947,7 +2227,8 @@ def plan_proposal(plan_id: str, title: str, intent: str, sources: list[dict], ph
             first = True
             for key in ("kind", "ref", "days", "cites"):
                 if key in item:
-                    value = item[key] if key == "days" else _yaml_text(_go_trim(item[key]))
+                    # A whole-valued float (7.0) passes the gate check; the plan form takes digits only.
+                    value = int(item[key]) if key == "days" else _yaml_text(_go_trim(item[key]))
                     lines.append(f"      {'- ' if first else '  '}{key}: {value}")
                     first = False
     text = "\n".join(lines) + "\n---\n\n" + body.strip() + "\n"
@@ -2157,7 +2438,12 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now,
         previous = store.current()
         found, complete = read_plans(args, forge_factory) if args.repo else (None, True)
         state = next_state(previous, given, digest, when, found, complete)
-        return 0, {"saved": store.save(state, digest, when), "named": len(state["named"])}
+        out = {}
+        if digest is not None:
+            # The run answers with this: the digest it wrote, with the plan lines save computed.
+            report = plans_report(found, saved_plans(previous), complete)
+            digest = out["digest"] = with_plan_lines(digest, report["lines"], len(report["changed"]))
+        return 0, {**out, "saved": store.save(state, digest, when), "named": len(state["named"])}
     except Refused as exc:
         return 2, {"error": str(exc)}
     except (StoreError, ManagedUnreadable) as exc:

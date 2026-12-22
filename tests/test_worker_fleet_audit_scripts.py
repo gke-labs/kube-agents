@@ -47,6 +47,11 @@ SOURCES = (
     # session it shares with the waste collector.
     "agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py",
     "agents/platform/skills/fleet-audit/scripts/fleet_waste.py",
+    # The weekly brief's queue read (#10246), which the brief's turn on
+    # fleet-audit runs first, and the queue module it imports. It reads through
+    # the broker client above and never imports the weekly review.
+    "agents/platform/scripts/upgrade_readiness_brief_queue.py",
+    "agents/platform/scripts/findings_queue.py",
 )
 
 # The readiness modules collect.py's webhook check imports, copied to the path
@@ -111,10 +116,15 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
         shipped = {DEST + Path(s).name: REPO_ROOT / s for s in SOURCES}
         for e in entries:
             with self.subTest(script=e["script"]):
-                self.assertEqual(sorted(e), ["flag", "prefix", "script"])
+                # `args`, optional, pins the arguments after the script (the
+                # worker anchors it); an entry with one still names its flag.
+                self.assertIn(sorted(e), (["flag", "prefix", "script"], ["args", "flag", "prefix", "script"]))
+                if "args" in e:
+                    re.compile(e["args"])
+                    self.assertIn(e["flag"], e["args"].split())
                 self.assertIn(e["script"], shipped, "an entry names a script the image doesn't ship")
                 code = shipped[e["script"]].read_text()
-                self.assertIn(f'add_argument("{e["flag"]}"', code)
+                self.assertRegex(code, r'add_argument\(\s*' + re.escape(json.dumps(e["flag"])))
                 self.assertRegex(code, r'(?m)^[A-Z_]+_PREFIX = ' + re.escape(json.dumps(e["prefix"])) + "$")
 
     def test_the_scripts_are_under_the_helper_script_root(self):

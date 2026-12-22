@@ -64,6 +64,14 @@ var operatorSecretWriters = map[string][]string{
 	"cleanupBusMigration":                {"<name>-bus-run-<run>"},
 }
 
+// operatorSecretWritersElsewhere are name forms of the list whose Secret the
+// operator writes from another package, with the function that writes it:
+// that package's tests hold its name to the form
+// (cronmigrate's TestTheOriginalsSecretIsAnOperatorSecretName).
+var operatorSecretWritersElsewhere = map[string]string{
+	"<name>-hermes-cron-originals-<profilehash>": "cronmigrate.clientCreator.KeepOriginal",
+}
+
 // The rule of an external MCP server's credentialsRef and the rule of the
 // volume refusals are in the API package, with the one list of the name forms
 // (agentv1alpha1.OperatorSecretNameForms). The names of the Secrets are built
@@ -77,23 +85,24 @@ func TestTheCredentialsRefRuleRefusesTheSecretNamesTheOperatorBuilds(t *testing.
 	for _, agentName := range []string{"test-agent", "a", strings.Repeat("a", 60)} {
 		agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: agentName, Namespace: "default"}}
 		names := map[string]string{
-			"<name>-a2a-nats-creds":           a2aCredsSecretName(agent),
-			"<name>-a2a-nats-config":          a2aNATSConfigSecretName(agent),
-			"<name>-a2a-callout-keys":         a2aCalloutKeysName(agent),
-			"<name>-a2a-nats-tls":             agentv1alpha1.A2ANATSTLSSecretName(agentName),
-			"<name>-a2a-nats-ca":              agentv1alpha1.A2ANATSCASecretName(agentName),
-			"<name>-a2a-task-signing-key":     a2aTaskSigningKeyName(agent),
-			"<name>-a2a-session-signing-key":  a2aSessionSigningKeyName(agent),
-			"<name>-a2a-cap-signing-key":      a2aCapSigningKeyName(agent),
-			"<name>-inference-key-<class>":    inferenceKeySecretName(agent, "agent"),
-			"litellm-caller-keys":             callerKeysSecretName,
-			"<name>-a2a-mcp-token":            a2aMCPAccessName(agent),
-			"<name>-a2a-inject":               a2aInjectName(agent),
-			"<name>-a2a-door":                 a2aDoorName(agent),
-			"<name>-kube-proxy-tls":           kubeProxyTLSSecretName(agent),
-			"<name>-credential-proxy-control": credentialProxyControlSecretName(agent),
-			"<name>-profile-identities":       profileIdentitiesSecretName(agent),
-			"<name>-bus-run-<run>":            busMigrationRunSecret(agent, "20261207t0101"),
+			"<name>-a2a-nats-creds":                      a2aCredsSecretName(agent),
+			"<name>-a2a-nats-config":                     a2aNATSConfigSecretName(agent),
+			"<name>-a2a-callout-keys":                    a2aCalloutKeysName(agent),
+			"<name>-a2a-nats-tls":                        agentv1alpha1.A2ANATSTLSSecretName(agentName),
+			"<name>-a2a-nats-ca":                         agentv1alpha1.A2ANATSCASecretName(agentName),
+			"<name>-a2a-task-signing-key":                a2aTaskSigningKeyName(agent),
+			"<name>-a2a-session-signing-key":             a2aSessionSigningKeyName(agent),
+			"<name>-a2a-cap-signing-key":                 a2aCapSigningKeyName(agent),
+			"<name>-inference-key-<class>":               inferenceKeySecretName(agent, "agent"),
+			"litellm-caller-keys":                        callerKeysSecretName,
+			"<name>-a2a-mcp-token":                       a2aMCPAccessName(agent),
+			"<name>-a2a-inject":                          a2aInjectName(agent),
+			"<name>-a2a-door":                            a2aDoorName(agent),
+			"<name>-kube-proxy-tls":                      kubeProxyTLSSecretName(agent),
+			"<name>-credential-proxy-control":            credentialProxyControlSecretName(agent),
+			"<name>-profile-identities":                  profileIdentitiesSecretName(agent),
+			"<name>-bus-run-<run>":                       busMigrationRunSecret(agent, "20261207t0101"),
+			"<name>-hermes-cron-originals-<profilehash>": agentv1alpha1.HermesCronOriginalsSecretName(agentName, "ops"),
 		}
 		for _, form := range forms {
 			name, ok := names[form.Form]
@@ -288,6 +297,13 @@ func TestEachSecretObjectOfTheOperatorHasANameFormOfTheList(t *testing.T) {
 		if len(written) > 1 && calls[fn] != len(written) {
 			t.Errorf("%s has %d name forms in operatorSecretWriters and %d calls in the source: a new caller writes a Secret that needs its name form in the list and here", fn, len(written), calls[fn])
 		}
+	}
+	for form := range operatorSecretWritersElsewhere {
+		if _, ok := forms[form]; !ok {
+			t.Errorf("operatorSecretWritersElsewhere names %q, which is no form of the list", form)
+			continue
+		}
+		forms[form] = true
 	}
 	for form, written := range forms {
 		if !written {

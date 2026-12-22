@@ -180,6 +180,20 @@
       .rail-item.static:hover {
         background: transparent;
       }
+      .rail-item.rail-note {
+        font-size: 12px;
+      }
+
+      /* With the console door on: a thread's expiry line, and the line under
+         a channel that has older reports than it shows. */
+      .thread-expiry-note {
+        max-width: 860px;
+        margin: 4px auto 8px;
+        width: 100%;
+        font-size: 12px;
+        color: var(--text-secondary);
+        text-align: center;
+      }
 
       .rail-label {
         flex: 1;
@@ -2204,6 +2218,20 @@
               >
                 + New chat
               </button>
+            </div>
+            <div
+              class="rail-item static rail-note"
+              id="threads-expiry-note"
+              hidden
+            >
+              Conversations older than 72 hours expire.
+            </div>
+            <div
+              class="rail-item static rail-note"
+              id="threads-login-note"
+              hidden
+            >
+              Conversation history needs the ingress login; turns still work.
             </div>
             <div class="rail-section-body" id="thread-list"></div>
           </div>
@@ -4237,6 +4265,10 @@
       const CHANNEL_NAMES = ["alerts", "scheduled"];
       const STATUS_SENDING = "Sending your message to the agent";
       const APP_TITLE = "kube-agents";
+      // Where this console sends its turns, from /api/status: "gateway" with
+      // the console door on (webConsole.gatewayTurns), else "agent-api".
+      const DOOR_EXPIRY_NOTE = "Conversations older than 72 hours expire.";
+      const DOOR_REMOTE_TITLE = "Conversation from another device";
 
       let threads = [];
       let activeId = "";
@@ -4289,6 +4321,7 @@
           unreadFrom: typeof t.unreadFrom === "number" ? t.unreadFrom : 0,
           wakeOpen: !!t.wakeOpen,
           started: !!t.started,
+          remote: !!t.remote,
         };
       }
 
@@ -4422,10 +4455,119 @@
         if (inflight[id] || isThreadBusy(t)) return false;
         threads = threads.filter((item) => item.id !== id);
         delete notices[id];
+        dismissRecent(id);
         if (activeId === id) activeId = threads[0] ? threads[0].id : "";
         saveThreads();
         threadsChanged();
         return true;
+      }
+
+      // Conversations removed from the list, kept in localStorage so the
+      // recent list's merge does not bring them back, in this tab or after a
+      // reload. Bounded: the oldest removals are forgotten first. Another
+      // tab's removals reach this one through the storage listener, and a
+      // removal here adds to what is stored rather than replacing it, so one
+      // tab never brings back or forgets another's.
+      const DISMISSED_KEY = "kube-agents-web-console-dismissed";
+      const DISMISSED_MAX = 200;
+      const dismissedRecent = new Set();
+      // The stored removals in raw, oldest first; [] for none or garbage.
+      function parseDismissed(raw) {
+        try {
+          const v = JSON.parse(raw || "[]");
+          return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+        } catch (e) {
+          return [];
+        }
+      }
+      function loadDismissed(raw) {
+        dismissedRecent.clear();
+        parseDismissed(raw).forEach((id) => dismissedRecent.add(id));
+      }
+      function storedDismissed() {
+        try {
+          return localStorage.getItem(DISMISSED_KEY);
+        } catch (e) {
+          return null;
+        }
+      }
+      loadDismissed(storedDismissed());
+      function dismissRecent(id) {
+        if (!gatewayDoor()) return;
+        const ids = [
+          ...new Set([
+            ...parseDismissed(storedDismissed()),
+            ...dismissedRecent,
+          ]),
+        ].filter((x) => x !== id);
+        ids.push(id);
+        loadDismissed(JSON.stringify(ids.slice(-DISMISSED_MAX)));
+        try {
+          localStorage.setItem(
+            DISMISSED_KEY,
+            JSON.stringify([...dismissedRecent]),
+          );
+        } catch (e) {
+          // Storage full or off: this tab still remembers.
+        }
+      }
+
+      // With the console door on, folds the person's console conversations
+      // from /api/sessions/recent (other devices and tabs included) into the
+      // list: an unknown one is added, named from its first ask when opened;
+      // a known one keeps its title and takes the later last-active time.
+      // One older than every thread in a full list is left out, so the cap
+      // does not drop and re-add it on every poll.
+      function mergeRecentConversations(sessions) {
+        let changed = false;
+        (sessions || [])
+          .filter(
+            (s) =>
+              s &&
+              s.kind === "console" &&
+              SESSION_ID_RE.test(s.id || "") &&
+              !dismissedRecent.has(s.id),
+          )
+          .sort((a, b) => (b.last_active || 0) - (a.last_active || 0))
+          .forEach((s) => {
+            const at = typeof s.last_active === "number" ? s.last_active : 0;
+            const t = findThread(s.id);
+            if (t) {
+              if (at > t.updated) {
+                t.updated = at;
+                changed = true;
+              }
+              return;
+            }
+            // Only threads capThreads may drop count: the open, pinned or
+            // busy ones stay whatever their age.
+            if (
+              threads.length >= MAX_THREADS &&
+              threads
+                .filter(
+                  (x) =>
+                    !inflight[x.id] &&
+                    x.id !== activeId &&
+                    !pinnedIds.has(x.id),
+                )
+                .every((x) => x.updated >= at)
+            )
+              return;
+            threads.push(
+              cleanThread({
+                id: s.id,
+                started: true,
+                remote: true,
+                updated: at || nowSeconds(),
+              }),
+            );
+            changed = true;
+          });
+        if (!changed) return;
+        threads.sort((a, b) => b.updated - a.updated);
+        capThreads();
+        saveThreads();
+        threadsChanged();
       }
 
       function threadTitle(text) {
@@ -4538,11 +4680,25 @@
       }
 
       // The one poll loop: every open thread in turn, one request at a time.
+      // On the gateway door each poll asks the gateway to read the thread's
+      // turns, so the threads not open are polled every POLL_IDLE_EVERY
+      // passes, the open one every pass.
+      const POLL_IDLE_EVERY = 6;
+      let pollPass = 0;
       async function pollAll() {
         if (pollRunning) return;
         pollRunning = true;
+        pollPass++;
         try {
-          for (const t of threads.slice()) await pollThread(t);
+          for (const t of threads.slice()) {
+            if (
+              gatewayDoor() &&
+              t.id !== activeId &&
+              pollPass % POLL_IDLE_EVERY !== 0
+            )
+              continue;
+            await pollThread(t);
+          }
         } finally {
           pollRunning = false;
           threadsChanged();
@@ -4644,7 +4800,13 @@
         t.unread = false;
         clearStream();
         const messages = (transcript && transcript.messages) || [];
-        if (!t.title) {
+        if (gatewayDoor()) {
+          // The gateway's title is the first ask it still keeps, so an
+          // expired turn's stand-in text never names the thread.
+          if (!t.title && transcript && transcript.title)
+            t.title = threadTitle(transcript.title);
+          showThreadExpiryNote();
+        } else if (!t.title) {
           const first = messages.find(
             (m) => m.role === "user" && (!m.author || m.author === "user"),
           );
@@ -4684,6 +4846,7 @@
           lastEventAt: now,
           steps: [],
           deltaText: "",
+          log: [],
         };
         return inflight[id];
       }
@@ -4693,6 +4856,9 @@
         if (!inflight[id]) return;
         inflight[id].status = text;
         inflight[id].lastEventAt = nowSeconds();
+        // The console door sends no steps: its progress lines are the log.
+        if (gatewayDoor())
+          (inflight[id].log = inflight[id].log || []).push(text);
         statusChanged(id);
       }
 
@@ -4747,6 +4913,7 @@
         const idle = t - last;
         let base = turn.status || "Working on it…";
         if (
+          !gatewayDoor() &&
           idle >= 3 &&
           !turn.deltaText &&
           (base === "The agent started working" || base.startsWith("Finished "))
@@ -4951,7 +5118,8 @@
       // properties, so it doesn't depend on the reader's browser's Unicode
       // tables and parses in every browser (#9316). A test pins it to the Go set
       // over every code point.
-      const LABEL_IGNORABLE = /[*_`\u{AD}\u{34F}\u{600}-\u{605}\u{61C}\u{6DD}\u{70F}\u{890}-\u{891}\u{8E2}\u{17B4}-\u{17B5}\u{180B}-\u{180F}\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}-\u{206F}\u{FE00}-\u{FE0F}\u{FEFF}\u{FFF0}-\u{FFFB}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
+      const LABEL_IGNORABLE =
+        /[*_`\u{AD}\u{34F}\u{600}-\u{605}\u{61C}\u{6DD}\u{70F}\u{890}-\u{891}\u{8E2}\u{17B4}-\u{17B5}\u{180B}-\u{180F}\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}-\u{206F}\u{FE00}-\u{FE0F}\u{FEFF}\u{FFF0}-\u{FFFB}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
 
       // linkLabelMisnamesHost: whether a link's label (escaped text) names an
       // http(s) URL whose host isn't the target's (escaped href), the check the
@@ -4967,7 +5135,11 @@
         // "//"): text the check can't read safely either way
         // (chattext.unsafeClaim).
         if (/[\u202A-\u202E\u2066-\u2069]/u.test(label)) return true;
-        if (/[\u115F\u1160\u3164\uFFA0\u061C\u200E\u200F]/u.test(label) && /http|ptth|\/\//i.test(shown)) return true;
+        if (
+          /[\u115F\u1160\u3164\uFFA0\u061C\u200E\u200F]/u.test(label) &&
+          /http|ptth|\/\//i.test(shown)
+        )
+          return true;
         const claims = shown.match(/https?:\/\/[^\s/?#&<>|'")]*/gi);
         if (!claims) return false;
         let dest;
@@ -5017,9 +5189,15 @@
           (m0, label, href) => {
             // The check reads the label as written: a code span in it is put
             // back first, so a URL in backticks is a claim like any other.
-            const written = label.replace(/\u0000(\d+)\u0000/g, (m1, i) => codeSpans[Number(i)]);
+            const written = label.replace(
+              /\u0000(\d+)\u0000/g,
+              (m1, i) => codeSpans[Number(i)],
+            );
             if (linkLabelMisnamesHost(written, href)) return m0;
-            const shown = label.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+            const shown = label.replace(
+              /\*\*([^*\n]+)\*\*/g,
+              "<strong>$1</strong>",
+            );
             anchors.push(
               `<a href="${href}" target="_blank" rel="noopener noreferrer">${shown}</a>`,
             );
@@ -5041,7 +5219,10 @@
               ? `${pre}<button type="button" class="skill-pill cat-${escapeHtml(skillInfo(name).cat)}" data-skill="${escapeHtml(name)}">&#9889; ${escapeHtml(name)}</button>`
               : m0,
         );
-        html = html.replace(/\u0001(\d+)\u0001/g, (m0, i) => anchors[Number(i)]);
+        html = html.replace(
+          /\u0001(\d+)\u0001/g,
+          (m0, i) => anchors[Number(i)],
+        );
         html = html.replace(
           /\u0000(\d+)\u0000/g,
           (m0, i) => `<code>${codeSpans[Number(i)]}</code>`,
@@ -5372,6 +5553,18 @@
         centreLastDay = "";
       }
 
+      // With the console door on, a loaded thread opens with the line that
+      // says turns expire, once.
+      function showThreadExpiryNote() {
+        const stream = $("chat-stream");
+        if (!gatewayDoor() || stream.querySelector(".thread-expiry-note"))
+          return;
+        const note = document.createElement("div");
+        note.className = "thread-expiry-note";
+        note.innerText = DOOR_EXPIRY_NOTE;
+        stream.prepend(note);
+      }
+
       function showIntro() {
         clearStream();
         $("chat-stream").appendChild(
@@ -5403,17 +5596,23 @@
         const streamEl = document.createElement("div");
         streamEl.className = "turn-stream";
         streamEl.hidden = true;
+        const logEl = document.createElement("div");
+        logEl.className = "turn-steps";
+        logEl.hidden = true;
         bubble.appendChild(line);
         bubble.appendChild(stepsEl);
+        bubble.appendChild(logEl);
         bubble.appendChild(streamEl);
         pending[where] = {
           row,
           line,
           stepsEl,
+          logEl,
           streamEl,
           id,
           lastStatus: "",
           lastStepsSig: "",
+          lastLogSig: "",
           lastDelta: "",
         };
         statusChanged(id);
@@ -5441,8 +5640,21 @@
           const sig = JSON.stringify(steps);
           if (sig !== p.lastStepsSig) {
             p.lastStepsSig = sig;
-            p.stepsEl.hidden = steps.length === 0;
+            p.stepsEl.hidden = steps.length === 0 || gatewayDoor();
             p.stepsEl.innerHTML = renderStepsHtml(steps);
+          }
+          // The console door's progress lines, as the turn's log.
+          const log = gatewayDoor() ? turn.log || [] : [];
+          const logSig = JSON.stringify(log);
+          if (logSig !== p.lastLogSig) {
+            p.lastLogSig = logSig;
+            p.logEl.hidden = log.length === 0;
+            p.logEl.innerHTML = log
+              .map(
+                (text) =>
+                  `<div class="step-row"><span class="step-title">${escapeHtml(text)}</span></div>`,
+              )
+              .join("");
           }
           const delta = turn.deltaText || "";
           if (delta !== p.lastDelta) {
@@ -5616,7 +5828,8 @@
           const t = findThread(id);
           if (t) {
             if (railFilter === "unread" && !t.unread && !onScreen(t.id)) return;
-            const title = t.title || "New chat";
+            const title =
+              t.title || (t.remote ? DOOR_REMOTE_TITLE : "New chat");
             const active = onScreen(t.id);
             items.push(`
             <div class="thread${active ? " active" : ""}">
@@ -5674,7 +5887,8 @@
               : t.unread
                 ? `<span class="thread-dot unread" title="New messages"></span>`
                 : "";
-            const title = t.title || "New chat";
+            const title =
+              t.title || (t.remote ? DOOR_REMOTE_TITLE : "New chat");
             const isPinned = pinnedIds.has(t.id);
             return `
           <div class="thread${onScreen(t.id) ? " active" : ""}">
@@ -5702,6 +5916,11 @@
       let feedIds = new Set();
       let feedSig = "";
       const channelErrors = {};
+      // With the console door on: whether a channel's read was refused for
+      // want of the ingress login (a note, not a failure), and whether older
+      // reports exist than the channel shows.
+      const channelLoginNote = {};
+      const channelMore = {};
 
       function postSubject(p) {
         return postHeadline(p).text;
@@ -5715,9 +5934,11 @@
         if (pane.mode === "post" && pane.id === p.id) classes.push("selected");
         const head = postHeadline(p);
         const label =
-          typeof replies === "number" && head.started
-            ? `${replies} ${replies === 1 ? "reply" : "replies"} · View thread`
-            : "View thread";
+          gatewayDoor() && p.report
+            ? "View report"
+            : typeof replies === "number" && head.started
+              ? `${replies} ${replies === 1 ? "reply" : "replies"} · View thread`
+              : "View thread";
         const isPinned = pinnedIds.has(p.id);
         return `
         <article class="${classes.join(" ")}">
@@ -5755,6 +5976,7 @@
           [...feedNew],
           [...pinnedIds],
           channelErrors[view] || "",
+          !!channelMore[view] && gatewayDoor(),
           posts.map((p) => [p.id, p.message_count, p.last_active, p.summary]),
           posts.length === 0 && view === "alerts" ? lastScope : null,
         ]);
@@ -5766,12 +5988,19 @@
           const error = channelErrors[view];
           if (!error && view === "alerts") {
             feed.innerHTML = renderAlertsEmptyStateHtml(lastScope);
+          } else if (error && channelLoginNote[view]) {
+            feed.innerHTML = `<div class="empty-state"><div>${escapeHtml(error)}</div></div>`;
           } else {
             feed.innerHTML = `<div class="empty-state"><div>${escapeHtml(error ? "Could not load posts." : ch.empty)}</div>
           ${error ? `<div>${escapeHtml(error)}</div>` : ""}</div>`;
           }
         } else {
-          feed.innerHTML = posts.map((p) => postHtml(p, ch)).join("");
+          // The feed reads oldest at the top, so the older reports not
+          // shown would be above the list.
+          feed.innerHTML =
+            (channelMore[view] && gatewayDoor()
+              ? `<div class="thread-expiry-note">Older reports aren't shown here.</div>`
+              : "") + posts.map((p) => postHtml(p, ch)).join("");
         }
         const arrived = posts.some((p) => !feedIds.has(p.id));
         feedIds = new Set(posts.map((p) => p.id));
@@ -5804,9 +6033,10 @@
           const data = await readBody(resp);
           if (!resp.ok)
             return {
-              error: data.detail || data.error || `HTTP ${resp.status}`,
+              error: readErrorText(resp.status, data),
+              code: data.error || "",
             };
-          return { posts: data.posts || [] };
+          return { posts: data.posts || [], more: !!data.more };
         } catch (e) {
           return { error: e.message };
         }
@@ -5817,8 +6047,11 @@
           const result = await fetchChannel(name);
           if (result.error) {
             channelErrors[name] = result.error;
+            channelLoginNote[name] = result.code === "history_needs_login";
           } else {
             delete channelErrors[name];
+            channelLoginNote[name] = false;
+            channelMore[name] = result.more;
             const visible = view === name && !document.hidden;
             const { fresh, unreadIds } = updateChannel(
               name,
@@ -5961,7 +6194,13 @@
         pane.latestId = null;
         pane.lastMsgId = 0;
         $("side-input").value = "";
-        $("side-title").innerText = "Thread";
+        // A report post with the console door on is the run's report, not a
+        // session: it has no thread to reply in. A post no longer among the
+        // newest reports (an old notification, a pin) is one too: on the
+        // gateway door every post is a report, as refreshPane reads it.
+        const report = gatewayDoor() && (!post || post.report);
+        $("side-thread").querySelector(".composer").hidden = !!report;
+        $("side-title").innerText = report ? "Report" : "Thread";
         $("side-sub").innerText = post ? postSubject(post) : id;
         $("side-body").replaceChildren(
           messageRow("agent", "Loading this thread…", "loading"),
@@ -5976,6 +6215,23 @@
         await refreshPane(true);
       }
 
+      // Draws a report post's report in the right pane: the report's text,
+      // rendered like any agent message, with its state. No transcript read.
+      function showReportPost(post) {
+        const r = post.report || {};
+        const state = [r.state, r.status].filter(Boolean).join(" · ");
+        // A cut report already ends with the gateway's note saying so.
+        const text = r.text || "(The report has no text.)";
+        $("side-body").replaceChildren(
+          messageRow(
+            "agent",
+            text,
+            state ? `Report · ${state}` : "Report",
+            post.last_active,
+          ),
+        );
+      }
+
       function sideLocalRows(body) {
         return [...body.querySelectorAll('[data-local-row="1"]')];
       }
@@ -5985,6 +6241,24 @@
       async function refreshPane(force) {
         if (pane.mode !== "post") return false;
         const id = pane.id;
+        const reportPost = gatewayDoor() ? findPost(id) : null;
+        if (reportPost && reportPost.report) {
+          if (force) showReportPost(reportPost);
+          return true;
+        }
+        if (gatewayDoor() && !reportPost) {
+          // On the gateway door a post is a report; one no longer among the
+          // newest has no transcript to fall back to.
+          if (force)
+            $("side-body").replaceChildren(
+              messageRow(
+                "agent",
+                "This report is no longer among the newest reports shown here.",
+                "note",
+              ),
+            );
+          return true;
+        }
         const token = ++paneToken;
         const result = await fetchTranscript(id);
         if (token !== paneToken || pane.mode !== "post" || pane.id !== id)
@@ -5993,11 +6267,14 @@
         if (result.error) {
           if (force) {
             const localRows = sideLocalRows(body);
+            const note = result.code === "history_needs_login";
             body.replaceChildren(
               messageRow(
                 "agent",
-                `Could not load this thread: ${result.error}`,
-                "error",
+                note
+                  ? result.error
+                  : `Could not load this thread: ${result.error}`,
+                note ? "note" : "error",
               ),
               ...localRows,
             );
@@ -6686,9 +6963,9 @@
                   if (shortenClusterProfileHandle(h) === handle) return true;
                   return Boolean(
                     !hostProj &&
-                      a.cluster &&
-                      targetCluster.startsWith(`${a.cluster.toLowerCase()}-`) &&
-                      h.endsWith(`-${targetCluster}`),
+                    a.cluster &&
+                    targetCluster.startsWith(`${a.cluster.toLowerCase()}-`) &&
+                    h.endsWith(`-${targetCluster}`),
                   );
                 });
                 if (byShortened.length === 1) {
@@ -6944,7 +7221,11 @@
         appendMessage("agent", "Loading this chat…", "loading");
         const result = await fetchTranscript(id);
         if (token !== switchToken || !onScreen(id)) return;
-        if (result.error) {
+        if (result.error && result.code === "history_needs_login") {
+          // Not a failure: turns still work without the ingress login.
+          clearStream();
+          appendMessage("agent", result.error, "note");
+        } else if (result.error) {
           clearStream();
           appendMessage(
             "agent",
@@ -6986,6 +7267,30 @@
         } catch (e) {
           return { detail: text.trim() || resp.statusText };
         }
+      }
+
+      // What a failed read through the console door says, by its code.
+      const DOOR_READ_ERRORS = {
+        history_needs_login:
+          "Conversation history needs the ingress login; turns still work.",
+        login_refused:
+          "Your login could not be checked; reload the page to sign in again.",
+        session_not_found:
+          "This conversation isn't one of yours, or it has expired.",
+        gateway_unavailable:
+          "The A2A gateway can't read conversations right now; try again in a moment.",
+        bus_not_connected:
+          "The console isn't connected to the A2A gateway right now; try again in a moment.",
+        gateway_not_answering:
+          "The A2A gateway didn't answer in time; try again in a moment.",
+      };
+
+      // The text a failed read shows: with the console door on, the copy for
+      // its code; else the server's detail, as before.
+      function readErrorText(status, data) {
+        if (gatewayDoor() && Object.hasOwn(DOOR_READ_ERRORS, data.error))
+          return DOOR_READ_ERRORS[data.error];
+        return data.detail || data.error || `HTTP ${status}`;
       }
 
       // The text a refused turn shows. Another writer's turn running on an
@@ -7180,7 +7485,8 @@
           const data = await readBody(resp);
           if (!resp.ok)
             return {
-              error: data.detail || data.error || `HTTP ${resp.status}`,
+              error: readErrorText(resp.status, data),
+              code: data.error || "",
             };
           return { data };
         } catch (e) {
@@ -7190,10 +7496,22 @@
 
       // Slack and Google Chat sessions, by title only. The server refuses
       // their transcripts, so the rows are not links.
+      // With the console door on, the list is the person's console
+      // conversations, merged into the thread list; no chat sessions come
+      // back. A page without the ingress login gets one line saying so.
       async function fetchChatList() {
         let data;
         try {
           const resp = await fetch("/api/sessions/recent");
+          if (gatewayDoor()) {
+            data = await readBody(resp);
+            $("chat-section").hidden = true;
+            $("threads-login-note").hidden = !(
+              resp.status === 403 && data.error === "history_needs_login"
+            );
+            if (resp.ok) mergeRecentConversations(data.sessions);
+            return;
+          }
           if (!resp.ok) return;
           data = await resp.json();
         } catch (e) {
@@ -7317,6 +7635,35 @@
         }
       }
 
+      // Where this console's turns go, from /api/status's door: "gateway"
+      // with webConsole.gatewayTurns on, else "agent-api". Parts of the page
+      // that change with it push a hook onto consoleDoorHooks; the first
+      // status can arrive after the first draw, so each hook redraws.
+      let consoleDoor = "agent-api";
+      const consoleDoorHooks = [];
+
+      function gatewayDoor() {
+        return consoleDoor === "gateway";
+      }
+
+      function setConsoleDoor(name) {
+        const next = name === "gateway" ? "gateway" : "agent-api";
+        if (next === consoleDoor) return;
+        consoleDoor = next;
+        for (const hook of consoleDoorHooks) hook();
+      }
+
+      // The rail's notes, the open thread or feed, an open post and the
+      // conversation list follow the door (#9347).
+      consoleDoorHooks.push(() => {
+        $("threads-expiry-note").hidden = !gatewayDoor();
+        if (!gatewayDoor()) $("threads-login-note").hidden = true;
+        if (view === "thread" && activeId) selectThread(activeId);
+        else renderFeed(true);
+        if (pane.mode === "post") openPost(pane.id);
+        fetchChatList();
+      });
+
       // "Sign out" ends the ingress gateway's session at the address the
       // install set (webConsole.gateway.signOutUrl): a path that starts with
       // one slash, or an https URL, with no dollar sign. The https URL's host
@@ -7357,6 +7704,7 @@
           const resp = await fetch("/api/status");
           const data = await readBody(resp);
           if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+          setConsoleDoor(data.door);
           showSignOut(data.sign_out_url);
           badge.title = data.agent ? data.agent.detail : "";
           if (data.agent && data.agent.healthy) {
@@ -8182,7 +8530,12 @@
       function useSkillInChat(name) {
         closeSkillModal();
         const text = `Apply the $${name} skill: `;
-        if (pane.mode === "post") {
+        // A report post's pane has no composer (openPost hides it), so the
+        // text goes to the main prompt instead.
+        if (
+          pane.mode === "post" &&
+          !$("side-thread").querySelector(".composer").hidden
+        ) {
           $("side-input").value = text;
           updateSideComposer();
           $("side-input").focus();
@@ -10548,6 +10901,13 @@
       let usageReportLookup = { state: "unread", detail: "" };
 
       async function fetchLatestUsageReport() {
+        // On the gateway door there is no agent API session to find it in,
+        // and no usage-report job ships to make one: say none, ask nothing.
+        if (gatewayDoor()) {
+          usageReportLookup = { state: "none", detail: "" };
+          lastUsageReport = null;
+          return null;
+        }
         const post = (channelPosts.scheduled || []).find((p) =>
           USAGE_REPORT_SESSION_PATTERN.test(p.id || ""),
         );
@@ -12316,6 +12676,7 @@
           loadPinned();
           renderRail();
         }
+        if (e.key === DISMISSED_KEY) loadDismissed(e.newValue);
       });
 
       loadPinned();

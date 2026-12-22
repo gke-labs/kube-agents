@@ -32,6 +32,8 @@ import slack_ux_clicks as runtime
 import slack_ux_incident as incident
 import verify_slack_ux_clicks as verifier
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 UPSTREAM = '''\
 """Fixture standing in for plugins/platforms/slack/adapter.py."""
 import re
@@ -430,7 +432,7 @@ class BoardRequestProxyTest(unittest.TestCase):
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_address[1]}"
         with socket.socket() as closed:

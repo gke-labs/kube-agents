@@ -1243,7 +1243,7 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		"answerOnLine", "noticeChildWaiting", "noticeProfileFull", "noticeNoFirstEvent", "tellRefusedOnLine", "fixedRouteAhead",
 		// The draw of a mark on the ask of a task, and the scope clusters
 		// page of a profile task.
-		"drawMarkLanded", "profileScopeClusters",
+		"drawMarkLanded", "profileScopeView",
 		// The lines of a scheduled report on the key list that the caller
 		// makes with the task id and hands down (a parameter named logArgs).
 		"storedReportFor", "scheduleDestinationEntry", "reportRoute", "keepDayThread", "keepIncidentAs", "scheduledRecordFailed",
