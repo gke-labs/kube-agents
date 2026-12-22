@@ -505,6 +505,10 @@ const (
 	a2aTriggerScheduleStatus  = "a2a.trigger." + triggerScheduleSource + ".status"
 	a2aTriggerScheduleStop    = "a2a.trigger." + triggerScheduleSource + ".stop"
 	a2aTriggerScheduleReplies = "a2a.trigger.reply." + triggerScheduleSource + ".>"
+	// a2aTriggerTriageSubmit is the one trigger submit subject the gateway
+	// publishes on (#10779): a scheduled script run's triage, under source
+	// triageGatewaySource, which nothing else holds.
+	a2aTriggerTriageSubmit = "a2a.trigger." + triageGatewaySource + ".submit"
 )
 
 // a2aAgentSchedulesEnabled reports whether the operator runs the
@@ -956,6 +960,14 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 	// The inject door's report route, read beside the console's, on an eval
 	// install alone (nothing otherwise; a2aInjectNotifyGrants).
 	id.subscribe = append(id.subscribe, a2aInjectNotifyGrants()...)
+	// A scheduled script run's triage (#10779): publish on the triage
+	// source's submit subject alone, and only where the install admits the
+	// gateway's triage kind (the same switch renders it into
+	// A2A_TRIGGER_EVENT_KINDS, triageWatchersGatewayEnv). The gateway is the
+	// submission's own handler, so it holds no subscribe for an answer.
+	if triageWatcherSubmitEnabled(agent) {
+		id.publish = append(id.publish, a2aTriggerTriageSubmit)
+	}
 	return id
 }
 
