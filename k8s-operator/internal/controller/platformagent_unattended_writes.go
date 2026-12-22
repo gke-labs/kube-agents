@@ -34,8 +34,10 @@ import (
 // write families its unattended runs ask for. The operator cuts each entry to
 // the ceiling its row names (builtinSchedule.WriteCeiling) and copies what is
 // left to spec.writes of the AgentSchedule, where the registered job shows it.
-// It reports the rest on the BuiltinSchedules condition. The list never sets
-// spec.suspend: overrideFor and desiredBuiltinSpec's switch do not read it.
+// It reports the rest on the BuiltinSchedules condition. It also reports each
+// repository of a used entry that does not resolve against spec.integration;
+// that report changes no copy. The list never sets spec.suspend: overrideFor
+// and desiredBuiltinSpec's switch do not read it.
 //
 // The operator uses an entry only when it saw the entry arrive while the
 // admission policy that holds an entry's setBy to the requester's user name,
@@ -57,7 +59,8 @@ const (
 	unattendedWriteFamilyFormat = "%s (%s)"
 	// builtinSchedulesReasonUnattendedWriteNotHonoured: an entry of
 	// spec.schedules.unattendedWrites, or one of its families, is not copied
-	// to the schedule's spec.writes, or the operator does not use the entry.
+	// to the schedule's spec.writes, the operator does not use the entry, or
+	// a repository of a used entry does not resolve against spec.integration.
 	builtinSchedulesReasonUnattendedWriteNotHonoured = "UnattendedWriteNotHonoured"
 	// unattendedWritesPolicyRetry is how soon a PlatformAgent with an entry
 	// is looked at again while the operator does not read the admission policy
@@ -75,6 +78,21 @@ const (
 	unattendedWritesCanaryText    = "unattended write entr(ies) naming a canary, which takes no write family"
 	unattendedWritesCutText       = "write famil(ies) above the ceiling of the schedule's row"
 	unattendedWritesProblemFormat = "%s: %s"
+	// The part of the condition's text for the repositories of an entry that
+	// do not resolve against spec.integration
+	// (ResolvedIntegration.UnattendedRepository): the entry, the repository,
+	// its forge, its host, and the reason.
+	unattendedWritesNoRowText   = "repositor(ies) of an unattended write entry that do not resolve against spec.integration"
+	unattendedWritesNoRowFormat = "%s: %s on the forge %s at %s (%s)"
+	// The text names as many such repositories as fit in
+	// hostPathDroppedEntryBudget and counts the rest (hostPathDroppedEntryList):
+	// a list holds up to 64 entries of 32 repositories, the text of one
+	// repository holds its path of up to 512 characters more than one time,
+	// and a condition's message has a limit.
+	//
+	// unattendedWritesIntegrationErrorFormat is the reason of each repository
+	// when spec.integration itself does not resolve.
+	unattendedWritesIntegrationErrorFormat = "spec.integration does not resolve: %v"
 )
 
 // `get` on the unattended writes admission policy and its binding, by name:
@@ -83,7 +101,8 @@ const (
 
 // unattendedWriteProblems is what the BuiltinSchedules condition reports
 // about spec.schedules.unattendedWrites: the entries, or the families of one,
-// that give the schedule nothing.
+// that give the schedule nothing, and the repositories of one that do not
+// resolve.
 type unattendedWriteProblems struct {
 	// unknown names no built-in AgentSchedule and no roster job.
 	unknown []string
@@ -94,6 +113,10 @@ type unattendedWriteProblems struct {
 	canary []string
 	// cut is "<name> (<family>)" for a family above the ceiling of its row.
 	cut []string
+	// noRow is each repository of an entry that the operator uses and that
+	// does not resolve against spec.integration, with the entry and the
+	// reason (unattendedRepositoriesWithNoRow).
+	noRow []string
 	// unused is each entry that the operator does not use at this pass, with
 	// the reason (nextUnattendedWritesRecord).
 	unused []unattendedWriteUnused
@@ -107,7 +130,7 @@ type unattendedWriteProblems struct {
 
 // any reports whether there is anything to say.
 func (p unattendedWriteProblems) any() bool {
-	return len(p.unknown)+len(p.roster)+len(p.canary)+len(p.cut)+len(p.unused) > 0 || p.notStored != ""
+	return len(p.unknown)+len(p.roster)+len(p.canary)+len(p.cut)+len(p.noRow)+len(p.unused) > 0 || p.notStored != ""
 }
 
 // message is the condition's text for the problems.
@@ -126,14 +149,17 @@ func (p unattendedWriteProblems) message() string {
 	say(p.roster, unattendedWritesRosterText)
 	say(p.canary, unattendedWritesCanaryText)
 	say(p.cut, unattendedWritesCutText)
-	if len(parts) == 0 {
-		return unused
+	var texts []string
+	if len(parts) > 0 {
+		texts = append(texts, strings.Join(parts, unattendedWritesPartSeparator)+unattendedWritesNotCopiedText)
 	}
-	cut := strings.Join(parts, unattendedWritesPartSeparator) + unattendedWritesNotCopiedText
-	if unused == "" {
-		return cut
+	if len(p.noRow) > 0 {
+		texts = append(texts, fmt.Sprintf(unattendedWritesProblemFormat, unattendedWritesNoRowText, hostPathDroppedEntryList(p.noRow)))
 	}
-	return cut + unattendedWritesPartSeparator + unused
+	if unused != "" {
+		texts = append(texts, unused)
+	}
+	return strings.Join(texts, unattendedWritesPartSeparator)
 }
 
 // onto adds the problems to the BuiltinSchedules condition of the pass (nil:
@@ -208,6 +234,38 @@ func unattendedWrites(entries []agentv1alpha1.AgentScheduleUnattendedWrite, ship
 		}
 	}
 	return writes, problems
+}
+
+// unattendedRepositoriesWithNoRow is each repository of entries that does not
+// resolve against integration, as the condition's text names it: the entry,
+// the repository and the reason. entries is the entries that the operator
+// uses at this pass. A repository resolves by the name of its forge
+// (ResolvedIntegration.UnattendedRepository). The result changes no copy to
+// spec.writes.
+func unattendedRepositoriesWithNoRow(entries []agentv1alpha1.AgentScheduleUnattendedWrite, integration *agentv1alpha1.PlatformAgentIntegrationSpec) []string {
+	var resolved *agentv1alpha1.ResolvedIntegration
+	var resolveErr error
+	if integration != nil {
+		resolved, resolveErr = integration.ResolveGit()
+	}
+	// One resolve step for the pass: it reads the forge entries of the broker
+	// one time.
+	resolve := resolved.UnattendedRepositoryResolver()
+	var noRow []string
+	for _, entry := range entries {
+		for _, repository := range entry.Repositories {
+			var err error
+			if resolveErr != nil {
+				err = fmt.Errorf(unattendedWritesIntegrationErrorFormat, resolveErr)
+			} else {
+				_, err = resolve(repository.Forge, repository.Host, repository.Path)
+			}
+			if err != nil {
+				noRow = append(noRow, fmt.Sprintf(unattendedWritesNoRowFormat, entry.Name, repository.Path, repository.Forge, repository.Host, err))
+			}
+		}
+	}
+	return noRow
 }
 
 // rowsWithUnattendedWrites is rows with each row's spec.writes set to its

@@ -141,6 +141,14 @@ const (
 	// a2aEventReportsBucket is lib.EventReportsBucket: an event trigger's
 	// finished runs, written by the gateway alone.
 	a2aEventReportsBucket = "EVENT_REPORTS"
+	// a2aScheduledRunStepsBucket is lib.ScheduledRunStepsBucket: a schedule
+	// trigger's finished runs' steps, kept as long as their reports, written
+	// by the gateway alone.
+	a2aScheduledRunStepsBucket = "SCHEDULED_RUN_STEPS"
+	// a2aEventRunStepsBucket is lib.EventRunStepsBucket: an event trigger's
+	// finished runs' steps, kept as long as their reports, written by the
+	// gateway alone.
+	a2aEventRunStepsBucket = "EVENT_RUN_STEPS"
 	// a2aUserMemoryBucket is lib.UserMemoryBucket: per-user and shared
 	// conversational memory notes for the gateway's file-mode memory store,
 	// read and written by the gateway alone.
@@ -1469,7 +1477,9 @@ const (
 	// is created, so the caps together are the room the store has left;
 	// TestProvisionedJetStreamCapsFitTheStore holds their sum under it. TASKS
 	// was 20 GiB and TOPICS-JOURNAL 5 GiB, which with the rest reserved
-	// 28.875 of the 32 GiB store; at 8 and 1 the reservation is 12.875. 8 GiB
+	// 28.875 of the 32 GiB store; at 8 and 1 the reservation was 12.875. The
+	// buckets added since, the run-steps pair's 1.25 GiB and user-memory's
+	// 64 MiB among them, bring it to 14.618 GiB. 8 GiB
 	// on TASKS is not yet from a busy install's measured use; it can be raised
 	// once #4477 measures one. An existing stream above its cap keeps it;
 	// the provision Job reports it with the edit (a2aProvisionCapLowerBlock).
@@ -2431,7 +2441,8 @@ var a2aProvisionedStreams = []string{
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback", "KV_people",
 	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "DISPATCH_STOPS", "KV_SCHEDULED_REPORTS",
 	"KV_SCHEDULE_THREADS", "KV_NOTIFY_THREADS", "KV_SCHEDULE_PROPOSALS",
-	"KV_EVENT_REPORTS", "KV_user-memory",
+	"KV_EVENT_REPORTS", "KV_SCHEDULED_RUN_STEPS", "KV_EVENT_RUN_STEPS",
+	"KV_user-memory",
 }
 
 // a2aSeedJetStreamGrants is seed's publish allow-list for the JetStream API,
@@ -2734,6 +2745,13 @@ func a2aAgentJetStreamGrants() []string {
 //     CONSUMER.CREATE and CONSUMER.DELETE for the console's #alerts read.
 //     Its creates are publishes on $KV.EVENT_REPORTS.>.
 //
+//   - KV_SCHEDULED_RUN_STEPS and KV_EVENT_RUN_STEPS, the steps of a
+//     schedule's and an event trigger's finished runs, under the same key
+//     as the run's report and kept as long: the same two verbs, STREAM.INFO
+//     to bind each and DIRECT.GET for one run's record. Their puts are
+//     publishes on $KV.SCHEDULED_RUN_STEPS.> and $KV.EVENT_RUN_STEPS.>. No
+//     consumer verb: a record is read by its key, never listed.
+//
 //   - KV_user-memory, per-user and shared conversational memory notes
 //     (a2a/usermemory): STREAM.INFO to bind it and DIRECT.GET to read one
 //     user's or the shared key. Its creates, updates and purges are
@@ -2827,6 +2845,8 @@ func a2aGatewayJetStreamGrants() []string {
 	kvNotifyThreads := a2aKVStreamPrefix + a2aNotifyThreadsBucket
 	kvScheduleProposals := a2aKVStreamPrefix + a2aScheduleProposalsBucket
 	kvEventReports := a2aKVStreamPrefix + a2aEventReportsBucket
+	kvScheduledRunSteps := a2aKVStreamPrefix + a2aScheduledRunStepsBucket
+	kvEventRunSteps := a2aKVStreamPrefix + a2aEventRunStepsBucket
 	kvUserMemory := a2aKVStreamPrefix + a2aUserMemoryBucket
 	return []string{
 		"$JS.API.STREAM.INFO." + a2aTasksStream,
@@ -2862,6 +2882,10 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.DIRECT.GET." + kvEventReports + ".>",
 		"$JS.API.CONSUMER.CREATE." + kvEventReports + ".>",
 		"$JS.API.CONSUMER.DELETE." + kvEventReports + ".*",
+		"$JS.API.STREAM.INFO." + kvScheduledRunSteps,
+		"$JS.API.DIRECT.GET." + kvScheduledRunSteps + ".>",
+		"$JS.API.STREAM.INFO." + kvEventRunSteps,
+		"$JS.API.DIRECT.GET." + kvEventRunSteps + ".>",
 		"$JS.API.STREAM.INFO." + kvUserMemory,
 		"$JS.API.DIRECT.GET." + kvUserMemory + ".>",
 	}
@@ -4184,7 +4208,35 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 		})
 	}
 	policy.Spec.Ingress = append(policy.Spec.Ingress, a2aNATSRouteIngress(agent)...)
+	if peer, ok := webConsoleBusPeer(agent); ok {
+		policy.Spec.Ingress = append(policy.Spec.Ingress, networkingv1.NetworkPolicyIngressRule{
+			Ports: []networkingv1.NetworkPolicyPort{
+				{Protocol: &tcp, Port: ptr.To(intstr.FromInt32(a2aNATSClientPort))},
+			},
+			From: []networkingv1.NetworkPolicyPeer{peer},
+		})
+	}
 	return policy
+}
+
+// webConsoleBusPeer is the chart's web console pod as a bus NetworkPolicy
+// peer (#9346): its name label and its release's instance label, in the
+// agent's namespace (a peer with no namespace selector stays in the
+// policy's). Only while spec.integration.console.webConsoleBus is set, which
+// the chart sets while a web console feature that uses the bus is on; it is
+// the first network path from the web console to the bus, and its own rule
+// on the client port alone, so an install without it renders the policy as
+// before. What the pod may do there is its bus identity's grants
+// (webConsoleBusIdentity).
+func webConsoleBusPeer(agent *agentv1alpha1.PlatformAgent) (networkingv1.NetworkPolicyPeer, bool) {
+	in := agent.Spec.Integration
+	if in == nil || in.Console == nil || in.Console.WebConsoleBus == nil || in.Console.WebConsoleBus.Instance == "" {
+		return networkingv1.NetworkPolicyPeer{}, false
+	}
+	return networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
+		labelName:     webConsolePodName,
+		labelInstance: in.Console.WebConsoleBus.Instance,
+	}}}, true
 }
 
 // a2aNATSRouteIngress admits the cluster routes: 6222 from the bus's own
@@ -4729,6 +4781,26 @@ $NATS kv info SCHEDULE_PROPOSALS >/dev/null 2>&1 || $NATS kv add SCHEDULE_PROPOS
 # SCHEDULED_REPORTS' for a cut report's JSON escaping, and 64MiB, about
 # 2,500 full-size records.
 $NATS kv info EVENT_REPORTS >/dev/null 2>&1 || $NATS kv add EVENT_REPORTS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=67108864 --max-value-size=262144 --ttl=336h
+
+# SCHEDULED_RUN_STEPS: one record per finished run of a schedule trigger, the
+# run's steps (progress and tool titles, never thinking) and its result, under
+# the same <jobKey>.<taskId> key as its SCHEDULED_REPORTS record, so the
+# console can show a run after TASKS has aged its events out. Written only by
+# the gateway. Its own bucket so the steps never eat the reports' byte budget
+# and an older gateway, which re-puts a report it reads back, never drops
+# them. History 1; the 90-day max age matches SCHEDULED_REPORTS', and a
+# change to one needs the same change to the other. A value is capped at
+# 256KiB, the record's own bound; 1GiB holds about ten thousand records at
+# an assumed 100KB each, not yet measured on a live install.
+$NATS kv info SCHEDULED_RUN_STEPS >/dev/null 2>&1 || $NATS kv add SCHEDULED_RUN_STEPS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=1073741824 --max-value-size=262144 --ttl=2160h
+
+# EVENT_RUN_STEPS: the same record for an event trigger's finished runs,
+# under the same key as its EVENT_REPORTS record. Written only by the
+# gateway. Its own bucket for the reason EVENT_REPORTS has one: both are
+# discard=new, so a burst of event runs fills this one and never refuses a
+# schedule's steps. History 1; the 14-day max age matches EVENT_REPORTS',
+# a value capped at 256KiB, and 256MiB, about 2,500 records at 100KB.
+$NATS kv info EVENT_RUN_STEPS >/dev/null 2>&1 || $NATS kv add EVENT_RUN_STEPS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456 --max-value-size=262144 --ttl=336h
 
 # user-memory: per-user and shared conversational memory notes for the
 # gateway's file-mode memory store (a2a/usermemory). Read and written only
@@ -8593,6 +8665,10 @@ type a2aProvisionState struct {
 	// for, and busWalkRequeue how soon it reads its gate again (#8031).
 	busVersion     a2aBusVersionState
 	busWalkRequeue time.Duration
+	// keyRotation is the capability-signing key's rotation, for
+	// A2AKeyRotating and the requeue: its message is empty when none is in
+	// flight.
+	keyRotation a2aKeyRotationState
 	// provisionRetrying is the A2AProvisionRetrying message while the
 	// current provision Job has failed pods and has neither completed nor
 	// given up, "" otherwise. The Job retries up to its backoffLimit before
@@ -8936,12 +9012,13 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		return state, fmt.Errorf("failed to ensure the A2A session-signing key: %w", err)
 	}
 	// Before the gateway, which mounts its seed, and the verifier, which is
-	// rendered with its public half (and a rotation's second key, when the
-	// Secret holds one).
-	capSigningKeys, err := r.a2aCapSigningVerifierKeys(ctx, agent)
+	// rendered with its public half, or both halves while a rotation
+	// overlaps two keys (platformagent_a2a_keyrotation.go).
+	capSigning, err := r.reconcileA2AKeyRotation(ctx, agent, a2aCapSigningRotation)
 	if err != nil {
 		return state, fmt.Errorf("failed to ensure the A2A capability-signing key: %w", err)
 	}
+	state.keyRotation = capSigning
 
 	// Before the config and every client: the server mounts the serving pair
 	// and each client mounts the bundle, and a pod started against a Secret
@@ -9194,7 +9271,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// carries the reasoning. Applied before the Job rather than after it because
 	// ordering inside one reconcile buys nothing here: the Job takes seconds
 	// to schedule and complete either way.
-	if err := r.reconcileA2AVerifier(ctx, agent, capSigningKeys); err != nil {
+	if err := r.reconcileA2AVerifier(ctx, agent, capSigning.list); err != nil {
 		return state, err
 	}
 

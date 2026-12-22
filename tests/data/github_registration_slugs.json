@@ -235,6 +235,11 @@
       "url": "ssh.github.com/acme",
       "broker": "ssh.github.com/acme",
       "gateway": null
+    },
+    {
+      "url": "https://g%c4%b0thub.com/acme/plans",
+      "broker": null,
+      "gateway": null
     }
   ]
 }

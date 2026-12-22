@@ -311,7 +311,9 @@ type TriggerRun struct {
 	// published again exactly as minted: the creator's tier it runs at, the
 	// creator as its requester, the schedule it belongs to (<ns>/<name>),
 	// and the run claims its grant binds, which its authority must equal.
-	// Empty on a built-in schedule's run, which runs at the unattended tier.
+	// Empty on a built-in schedule's run at the built-in unattended tier; a
+	// built-in run at a Tier resource of the unattended mode (#9769) records
+	// that tier alone.
 	Tier         string              `json:"tier,omitempty"`
 	Creator      *TaskRequester      `json:"creator,omitempty"`
 	ScheduledRun string              `json:"scheduledRun,omitempty"`
@@ -1147,6 +1149,19 @@ func (rec *SessionRecord) handOffOnly(taskID, result string) bool {
 		}
 	}
 	return true
+}
+
+// refusedHandOff reports whether a completed turn ended on a request the
+// gateway refused: the turn minted no child and its entry carries the refusal
+// (refusedEnd). When its result is only the refused request's hand-off line
+// (heldRefusalLine), nothing was delegated, so the room doesn't get that line
+// as an answer; the refusal's notice is the turn's one post. A turn whose
+// request ended for any other reason keeps its post: it has no notice to post
+// in its place.
+func (rec *SessionRecord) refusedHandOff(taskID string) bool {
+	ref, ok := rec.TaskRefFor(taskID)
+	return ok && ref.Tier == "" && len(ref.Children) == 0 &&
+		strings.HasPrefix(ref.DelegationEnd, refusedEnd(""))
 }
 
 // handOffLine is the worker's hand-off text exactly (worker-adapter

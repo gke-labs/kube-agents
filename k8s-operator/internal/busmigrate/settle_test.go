@@ -558,17 +558,18 @@ func TestRaiseReplicasRetriesTransientTimeouts(t *testing.T) {
 	})
 }
 
-// When an empty peer wins leadership during a replica raise and settles all
-// followers at LastSeq < lastSeq, WaitRestored keeps polling while a follower
-// is still catching up and returns ErrLostRestoredState immediately once all
-// followers are current, without waiting out ctx or polling consumers. A
-// stream trimmed to zero messages keeps LastSeq and settles normally.
-func TestWaitRestoredReturnsErrLostRestoredStateOnceFollowersAreCurrent(t *testing.T) {
+// When an empty peer wins leadership during a replica raise and reports
+// LastSeq < lastSeq, WaitRestored returns ErrLostRestoredState immediately
+// without waiting for lagging followers or polling consumers. A stream trimmed
+// to zero messages keeps LastSeq and settles normally, while an intact leader
+// with a lagging follower keeps waiting and reports leader, sequence, and
+// follower diagnostics on timeout.
+func TestWaitRestoredReturnsErrLostRestoredStateOnWipedLeader(t *testing.T) {
 	oldPoll := restoreSettlePoll
 	restoreSettlePoll = 10 * time.Millisecond
 	t.Cleanup(func() { restoreSettlePoll = oldPoll })
 
-	t.Run("polls until followers are current then returns ErrLostRestoredState at once", func(t *testing.T) {
+	t.Run("returns ErrLostRestoredState immediately when elected leader is below lastSeq even with lagging follower", func(t *testing.T) {
 		nc := startFakeBus(t)
 		var mu sync.Mutex
 		infoCalls := 0
@@ -577,16 +578,14 @@ func TestWaitRestoredReturnsErrLostRestoredStateOnceFollowersAreCurrent(t *testi
 		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) {
 			mu.Lock()
 			infoCalls++
-			call := infoCalls
 			mu.Unlock()
-			secondCurrent := call >= 3
 			b, _ := json.Marshal(map[string]any{
 				"config": map[string]any{"name": "TASKS", "num_replicas": 3},
 				"cluster": map[string]any{
 					"leader": "a2a-nats-1",
 					"replicas": []map[string]any{
 						{"name": "a2a-nats-0", "current": true},
-						{"name": "a2a-nats-2", "current": secondCurrent},
+						{"name": "a2a-nats-2", "current": false, "offline": false, "lag": 5},
 					},
 				},
 				"state": map[string]any{"messages": 0, "last_seq": 0, "consumer_count": 1},
@@ -617,13 +616,13 @@ func TestWaitRestoredReturnsErrLostRestoredStateOnceFollowersAreCurrent(t *testi
 			t.Fatalf("WaitRestored = %v, want ErrLostRestoredState", err)
 		}
 		if took >= time.Second {
-			t.Errorf("WaitRestored took %s, want immediate return once followers became current", took)
+			t.Errorf("WaitRestored took %s, want immediate return on wiped leader", took)
 		}
 		mu.Lock()
 		gotInfo, gotConsumer := infoCalls, consumerCalls
 		mu.Unlock()
-		if gotInfo != 3 {
-			t.Errorf("STREAM.INFO calls = %d, want 3 (2 while follower lagging, 1 settled below lastSeq)", gotInfo)
+		if gotInfo != 1 {
+			t.Errorf("STREAM.INFO calls = %d, want 1 (immediate ErrLostRestoredState without waiting for follower)", gotInfo)
 		}
 		if gotConsumer != 0 {
 			t.Errorf("CONSUMER.INFO calls = %d, want 0 when stream lost restored state", gotConsumer)
@@ -656,6 +655,47 @@ func TestWaitRestoredReturnsErrLostRestoredStateOnceFollowersAreCurrent(t *testi
 			t.Fatalf("WaitRestored on trimmed stream = %v, want nil", err)
 		}
 	})
+
+	t.Run("keeps waiting on intact leader with lagging follower and reports follower details", func(t *testing.T) {
+		nc := startFakeBus(t)
+		b, _ := json.Marshal(map[string]any{
+			"config": map[string]any{"name": "TASKS", "num_replicas": 3},
+			"cluster": map[string]any{
+				"leader": "a2a-nats-0",
+				"replicas": []map[string]any{
+					{"name": "a2a-nats-1", "current": true},
+					{"name": "a2a-nats-2", "current": false, "offline": true, "lag": 7},
+				},
+			},
+			"state": map[string]any{"messages": 20, "last_seq": 20, "consumer_count": 1},
+		})
+		if _, err := nc.Subscribe("$JS.API.STREAM.INFO.TASKS", func(m *nats.Msg) { _ = m.Respond(b) }); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_, err := WaitRestored(ctx, nc, "TASKS", 3, 20, nil)
+		if err == nil || errors.Is(err, ErrLostRestoredState) {
+			t.Fatalf("WaitRestored on intact leader with lagging follower = %v, want non-ErrLostRestoredState timeout", err)
+		}
+		for _, want := range []string{
+			"a follower is not current",
+			"leader=a2a-nats-0",
+			"last_seq=20 want>=20",
+			"a2a-nats-2(offline=true,lag=7)",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("WaitRestored timeout %q missing %q", err.Error(), want)
+			}
+		}
+		if strings.Contains(err.Error(), "a2a-nats-1") {
+			t.Errorf("WaitRestored timeout %q should not list current follower a2a-nats-1", err.Error())
+		}
+	})
 }
 
 // When WaitRestored returns ErrLostRestoredState, restoreAllDirected deletes
@@ -682,6 +722,7 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 		failTerminalDelete int
 		leaderlessInfos    int
 		laggingFollower    bool
+		laggingWhileWiped  bool
 		retryRestoreLag    time.Duration
 	}
 
@@ -713,7 +754,7 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 		}
 		laggingPeers := []map[string]any{
 			{"name": "a2a-nats-1", "current": true},
-			{"name": "a2a-nats-2", "current": false},
+			{"name": "a2a-nats-2", "current": false, "offline": false, "lag": 4},
 		}
 
 		var pendingCfg nats.StreamConfig
@@ -775,7 +816,7 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 			}
 			if cfg.Replicas > 1 {
 				peers := currentPeers
-				if opts.laggingFollower {
+				if opts.laggingFollower || (opts.laggingWhileWiped && lastSeq < meta.State.LastSeq) {
 					peers = laggingPeers
 				}
 				leader := "a2a-nats-0"
@@ -986,24 +1027,24 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 		}
 	})
 
-	t.Run("deletes wiped stream on settle timeout when a follower is still catching up", func(t *testing.T) {
+	t.Run("retries wiped stream immediately even when a follower is not current", func(t *testing.T) {
 		oldSettleTimeout := restoreSettleTimeout
-		restoreSettleTimeout = 250 * time.Millisecond
+		restoreSettleTimeout = 5 * time.Second
 		t.Cleanup(func() { restoreSettleTimeout = oldSettleTimeout })
 
 		_, settled, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{
-			wipeRaises:      1,
-			laggingFollower: true,
-			failDeletes:     1,
+			wipeRaises:        1,
+			laggingWhileWiped: true,
+			failDeletes:       1,
 		})
-		if err == nil || errors.Is(err, ErrLostRestoredState) || !strings.Contains(err.Error(), "not at R3 with its consumers") || !strings.Contains(err.Error(), "not current") {
-			t.Fatalf("restoreAllDirected on wiped settle timeout = %v, want non-ErrLostRestoredState settle timeout naming follower not current", err)
+		if err != nil {
+			t.Fatalf("restoreAllDirected on wiped leader with lagging follower = %v, want immediate delete-and-retry recovery", err)
 		}
-		if settled != 0 {
-			t.Errorf("settled = %s on failed restore, want 0", settled)
+		if settled >= time.Second {
+			t.Errorf("settled = %s, want immediate retry without waiting out settle timeout", settled)
 		}
-		if present || restores != 1 || raises != 1 || deletes != 2 {
-			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=false restores=1 raises=1 deletes=2",
+		if !present || restores != 2 || raises != 2 || deletes != 2 {
+			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=true restores=2 raises=2 deletes=2",
 				present, restores, raises, deletes)
 		}
 	})
@@ -1070,8 +1111,18 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 		_, _, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{
 			laggingFollower: true,
 		})
-		if err == nil || !strings.Contains(err.Error(), "not at R3 with its consumers") {
-			t.Fatalf("restoreAllDirected on intact settle timeout = %v, want settle timeout error", err)
+		if err == nil || errors.Is(err, ErrLostRestoredState) {
+			t.Fatalf("restoreAllDirected on intact settle timeout = %v, want non-ErrLostRestoredState settle timeout error", err)
+		}
+		for _, want := range []string{
+			"not at R3 with its consumers",
+			"a follower is not current",
+			"leader=a2a-nats-0",
+			"a2a-nats-2(offline=false,lag=4)",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("restoreAllDirected on intact settle timeout %q missing %q", err.Error(), want)
+			}
 		}
 		if !present || restores != 1 || raises != 1 || deletes != 0 {
 			t.Errorf("present=%v restores=%d raises=%d deletes=%d, want present=true restores=1 raises=1 deletes=0",

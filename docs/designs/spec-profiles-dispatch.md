@@ -446,7 +446,7 @@ leave open:
   profile; the table ships empty. The second is the three `sa-role-watch` reads under `/v1/helpers/sa-role-watch/`, for a
   built-in run of that script on the `helpers` profile while `CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES` is on (#5622). The third
   is the upgrade-readiness watch's two reads under `/v1/helpers/upgrade-readiness-watch/`, for a built-in run of that script on
-  the same profile while `CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES` is on. The fourth is the four read routes of the findings queue, for a run of a built-in schedule whose profile is on the broker's read allowlist, which is empty by default ([`platform-as-profile-state-homes.md`](platform-as-profile-state-homes.md), "How the broker holds a read"). The worker sends a report credential only on the audit-report routes, on those read verbs, on those findings routes and on the three proposal write verbs (`publish`, `proposal-create`, `proposal-update`), which the broker refuses for it today, so its other calls
+  the same profile while `CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES` is on. The fourth is the four read routes of the findings queue, for a run of a built-in schedule whose profile and stream are, together, on the broker's read allowlist, which is empty by default ([`platform-as-profile-state-homes.md`](platform-as-profile-state-homes.md), "How the broker holds a read"). The worker sends a report credential only on the audit-report routes, on those read verbs, on those findings routes and on the three proposal write verbs (`publish`, `proposal-create`, `proposal-update`), which the broker refuses for it today, so its other calls
   go as a task with no `proxyToken`'s do.
   Both verifiers, the broker and the kube-proxy gate also read one more `proxyToken` with no
   cluster, a claims-only credential: `requester` and `interactive`, no permit, trigger or
@@ -479,8 +479,10 @@ leave open:
   The [unattended write permit](unattended-write-permit.md) design names version-control
   routes on both lists for a run that holds its permit. The worker's list has them already; the broker's list is as stated here until its gate reads the permit.
   Any other task with a trigger and no cluster gets no `proxyToken`, and the dispatcher logs the
-  trigger as dropped. The tier must be `unattended` exactly, because that's the only tier a grant
-  binds a trigger at. When the submission's
+  trigger as dropped. The tier must be `unattended` exactly. A grant binds a trigger at any
+  unattended-mode tier (#9769), but taskcred and the broker grant a report credential at the
+  built-in one alone, so the gateway refuses a trigger run at a Tier resource of that mode that
+  names no cluster. When the submission's
   `taskParameters.changeRequested` is true, the `proxyToken` also carries
   `permits: ["vcs:proposal-create"]`, which admits the worker's version-control writes at the
   broker (#3993). A permit-carrying task runs in its own one-pod Job, never on a pool pod, at
@@ -527,11 +529,11 @@ leave open:
   The script runs with no shell and a cleared environment. It gets the worker's `PATH`, `HOME` and three
   broker hand-off variables (`CREDENTIAL_PROXY_URL`, `CREDENTIAL_PROXY_TOKEN_FILE`,
   `CREDENTIAL_PROXY_TASK_TOKEN_FILE`), plus the task's parameters as `KA_PARAM_<NAME>`. On the
-  helpers profile only, a script whose entry sets `bus: true` (#9951) also gets the worker's own
+  helpers profile's unattended tier only, a script whose entry sets `bus: true` (#9951) also gets the worker's own
   `NATS_URL`, `NATS_CA_FILE` and bus token path (`A2A_BUS_TOKEN_FILE`), and the pod name as
   `A2A_BUS_USER`, so the curator client the worker image ships connects as the pod. The script runs as
   the worker's user and can already read that token file, so the variables only point at it; what the
-  connection may do is the callout's grant to helpers pods. A script run on
+  connection may do is the callout's grant to the helpers profile's unattended-tier pods. A script run on
   a scriptsOnly profile with delegates on also gets `A2A_DELEGATE_SOCKET` and `KA_DELEGATE_TARGETS_FILE`
   when it isn't a delegated child: the socket it asks for script children through, and the targets
   file it reads them from ([the script's delegate socket](profile-worker-hooks.md)). (A model

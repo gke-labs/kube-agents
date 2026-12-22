@@ -202,14 +202,23 @@ func TestDeliveryMapsToTheCRDsTwoModes(t *testing.T) {
 		mode     string
 		lossless bool
 	}{
-		`"local"`:             {agentv1alpha1.AgentScheduleDeliveryLocal, true},
-		`"local, local"`:      {agentv1alpha1.AgentScheduleDeliveryLocal, true},
-		`"chat"`:              {agentv1alpha1.AgentScheduleDeliveryChat, true},
-		``:                    {agentv1alpha1.AgentScheduleDeliveryChat, true},
-		`"all"`:               {agentv1alpha1.AgentScheduleDeliveryChat, false},
-		`"origin"`:            {agentv1alpha1.AgentScheduleDeliveryChat, false},
-		`"slack:C123:T9"`:     {agentv1alpha1.AgentScheduleDeliveryChat, false},
-		`["local","chat"]`:    {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		`"local"`:        {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`"local, local"`: {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`"chat"`:         {agentv1alpha1.AgentScheduleDeliveryChat, true},
+		// Missing, empty or naming no target is local, as Hermes reads it.
+		``:                {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`""`:              {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`" , "`:           {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`[""]`:            {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`"all"`:           {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		`"origin"`:        {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		`"slack:C123:T9"`: {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		// chat keeps the run's report as local does and also posts it, so
+		// local alongside chat adds nothing.
+		`["local","chat"]`: {agentv1alpha1.AgentScheduleDeliveryChat, true},
+		`"chat, local"`:    {agentv1alpha1.AgentScheduleDeliveryChat, true},
+		// With the install's platforms unknown, a platform named bare could
+		// be any of several, so it is noted.
 		`"google_chat,local"`: {agentv1alpha1.AgentScheduleDeliveryChat, false},
 	} {
 		o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(withField(userJob, "deliver", deliver))}}, inputs(0))
@@ -219,6 +228,82 @@ func TestDeliveryMapsToTheCRDsTwoModes(t *testing.T) {
 		_, noted := o.Schedule.Annotations[DeliverAnnotation]
 		if o.Schedule.Spec.Delivery.Mode != want.mode || noted == want.lossless {
 			t.Errorf("deliver %s: mode %s, annotated %v; want %s, annotated %v", deliver, o.Schedule.Spec.Delivery.Mode, noted, want.mode, !want.lossless)
+		}
+	}
+}
+
+// On an install with one chat platform, a job that delivered to that platform
+// by name delivered to its home channel, which `chat` posts to: nothing is
+// lost, nothing is noted and the schedule is not suspended. Any target the
+// CRD still can't name is noted and suspends it, and so does a bare platform
+// name on an install with two, where it could be either.
+func TestTheInstallsOnlyPlatformNamedBareIsTheHomeChannel(t *testing.T) {
+	for _, tc := range []struct {
+		platforms []string
+		deliver   string
+		lossless  bool
+	}{
+		{[]string{"google_chat"}, `"google_chat"`, true},
+		{[]string{"google_chat"}, `"google_chat,local"`, true},
+		{[]string{"google_chat"}, `["chat","google_chat"]`, true},
+		{[]string{"google_chat"}, `"slack"`, false},
+		{[]string{"google_chat"}, `"google_chat:spaces/AAA"`, false},
+		// `all` is every connected platform's home channel: with one platform,
+		// that is `chat`; with several or none, it can't be said.
+		{[]string{"google_chat"}, `"all"`, true},
+		{[]string{"google_chat"}, `"all,local"`, true},
+		{[]string{"slack", "google_chat"}, `"all"`, false},
+		{nil, `"all"`, false},
+		{[]string{"google_chat"}, `"origin"`, false},
+		{[]string{"google_chat"}, `"google_chat,origin"`, false},
+		{[]string{"slack", "google_chat"}, `"slack"`, false},
+		{nil, `"slack"`, false},
+		// A repeated platform is two, so neither reads as the only one.
+		{[]string{"google_chat", "google_chat"}, `"google_chat"`, false},
+	} {
+		in := inputs(0)
+		in.ChatPlatforms = tc.platforms
+		o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(withField(userJob, "deliver", tc.deliver))}}, in)
+		if o.Schedule == nil {
+			t.Fatalf("%v %s: skipped: %s", tc.platforms, tc.deliver, o.Skipped)
+		}
+		_, noted := o.Schedule.Annotations[DeliverAnnotation]
+		if mode := o.Schedule.Spec.Delivery.Mode; mode != agentv1alpha1.AgentScheduleDeliveryChat || noted == tc.lossless || o.Schedule.Spec.Suspend == tc.lossless {
+			t.Errorf("platforms %v, deliver %s: mode %s, annotated %v, suspended %v; want chat, annotated and suspended %v",
+				tc.platforms, tc.deliver, mode, noted, o.Schedule.Spec.Suspend, !tc.lossless)
+		}
+	}
+}
+
+// Hermes posts a bare platform to the job's origin when the platform has no
+// home channel and the origin is on it, so for such a job, or one whose
+// origin can't be read, the bare platform may not be the home channel and is
+// noted. `all` has no such fallback: it is every platform with a home channel.
+func TestABarePlatformTheJobsOriginIsOnIsNoted(t *testing.T) {
+	for _, tc := range []struct {
+		deliver, origin string
+		lossless        bool
+	}{
+		{`"google_chat"`, `{"platform":"google_chat","chat_id":"spaces/DM1"}`, false},
+		{`"google_chat,local"`, `{"platform":"google_chat","chat_id":"spaces/DM1"}`, false},
+		{`"google_chat"`, `{"platform":"slack","chat_id":"D1"}`, true},
+		{`"google_chat"`, `"google_chat"`, false},
+		{`"google_chat"`, `{"chat_id":"spaces/DM1"}`, false},
+		{`"google_chat"`, `null`, true},
+		{`"all"`, `{"platform":"google_chat","chat_id":"spaces/DM1"}`, true},
+		{`"chat"`, `{"platform":"google_chat","chat_id":"spaces/DM1"}`, true},
+	} {
+		in := inputs(0)
+		in.ChatPlatforms = []string{"google_chat"}
+		job := withField(withField(userJob, "deliver", tc.deliver), "origin", tc.origin)
+		o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(job)}}, in)
+		if o.Schedule == nil {
+			t.Fatalf("%s from %s: skipped: %s", tc.deliver, tc.origin, o.Skipped)
+		}
+		_, noted := o.Schedule.Annotations[DeliverAnnotation]
+		if o.Schedule.Spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryChat || noted == tc.lossless || o.Schedule.Spec.Suspend == tc.lossless {
+			t.Errorf("deliver %s, origin %s: mode %s, annotated %v, suspended %v; want annotated and suspended %v",
+				tc.deliver, tc.origin, o.Schedule.Spec.Delivery.Mode, noted, o.Schedule.Spec.Suspend, !tc.lossless)
 		}
 	}
 }
@@ -608,5 +693,20 @@ func TestTheResultFitsWithBothLists(t *testing.T) {
 	if len(back.DifferingBuiltins)+back.DifferingBuiltinsOmitted != 300 || len(back.SuspendedNonUTC)+back.SuspendedNonUTCOmitted != 300 ||
 		len(back.SuspendedNonUTC) == 0 || len(back.DifferingBuiltins) == 0 {
 		t.Errorf("result: %d+%d differing, %d+%d suspended", len(back.DifferingBuiltins), back.DifferingBuiltinsOmitted, len(back.SuspendedNonUTC), back.SuspendedNonUTCOmitted)
+	}
+}
+
+// A Hermes delivery keyword or a channel id given as a chat platform would
+// read real targets as the home channel and carry them without a note, so the
+// flag refuses it before the run touches the cluster.
+func TestChatPlatformsRefusesWhatIsNotAPlatform(t *testing.T) {
+	for _, p := range []string{"local", "chat", "all", "origin", "slack:C123", "ALL", "Local", "bot-chat", "bot-chat:ops"} {
+		var out bytes.Buffer
+		code := Main(context.Background(), []string{
+			"-profiles-dir", t.TempDir(), "-namespace", "ns", "-live-user-schedules", "0", "-chat-platforms", "slack," + p,
+		}, &out)
+		if code != 2 || !strings.Contains(out.String(), "not a platform") {
+			t.Errorf("-chat-platforms slack,%s: exit %d, output %q; want 2 and a refusal", p, code, out.String())
+		}
 	}
 }

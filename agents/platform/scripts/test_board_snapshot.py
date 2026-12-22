@@ -341,6 +341,23 @@ class BoardSnapshotTest(unittest.TestCase):
         self.assertEqual(self.snap(audit=lambda: audit)["audit"], audit)
 
 
+def write_resolved_scope(directory, document):
+    """Write a resolved scope as the publisher does (#10680): its `clusters` map goes to the
+    listing file, and the document points to it. Returns the env naming both files."""
+    import hashlib
+    import scope_publisher
+
+    document = dict(document)
+    clusters = document.pop("clusters", None) or {}
+    listing = scope_publisher.encode_listing(clusters)
+    (directory / "scope-clusters.json.gz").write_bytes(listing)
+    document["clustersRef"] = {"name": "pa-scope-clusters", "resolvedAt": document["resolvedAt"],
+                               "sha256": hashlib.sha256(listing).hexdigest()}
+    (directory / "resolved-scope.json").write_text(json.dumps(document), encoding="utf-8")
+    return {"KUBEAGENTS_RESOLVED_SCOPE_FILE": str(directory / "resolved-scope.json"),
+            "KUBEAGENTS_SCOPE_CLUSTERS_FILE": str(directory / "scope-clusters.json.gz")}
+
+
 def resolved_scope(render, rows, clusters):
     """A resolved scope the publisher stamped for `render` (spec.mode: next)."""
     import scope_publisher
@@ -369,7 +386,7 @@ class BoardSnapshotNextModeTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"GCP_PROJECT_ID": "mgmt"})
         env.start()
         self.addCleanup(env.stop)
-        for name in ("KUBEAGENTS_SCOPE_FILE", "KUBEAGENTS_RESOLVED_SCOPE_FILE"):
+        for name in ("KUBEAGENTS_SCOPE_FILE", "KUBEAGENTS_RESOLVED_SCOPE_FILE", "KUBEAGENTS_SCOPE_CLUSTERS_FILE"):
             os.environ.pop(name, None)
         self.session = sqlite3.connect(":memory:")
         findings_queue.init_findings_schema(self.session)
@@ -377,9 +394,8 @@ class BoardSnapshotNextModeTest(unittest.TestCase):
     def next_mode(self, rows, clusters, render=None):
         render = render or self.RENDER
         (self.home / "scope.json").write_text(json.dumps(render))
-        (self.home / "resolved-scope.json").write_text(json.dumps(resolved_scope(render, rows, clusters)))
+        os.environ.update(write_resolved_scope(self.home, resolved_scope(render, rows, clusters)))
         os.environ["KUBEAGENTS_SCOPE_FILE"] = str(self.home / "scope.json")
-        os.environ["KUBEAGENTS_RESOLVED_SCOPE_FILE"] = str(self.home / "resolved-scope.json")
 
     def snap(self, kanban=None):
         return board_snapshot.snapshot(self.session, kanban, NOW, self.profiles, lambda: None)
