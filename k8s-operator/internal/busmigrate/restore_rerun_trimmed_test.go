@@ -23,7 +23,7 @@ import (
 // succeed and end where the first did: the same config, last sequence and
 // message count. Runs against the real binaries in the bus version workflow.
 func TestARestoreRunAgainOverAStreamTheServerTrimmedEndsWhereTheFirstRunDid(t *testing.T) {
-	// Serial: swaps package-level restoreLog.
+	// Serial: swaps package-level restoreLog and starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	const maxAge = 3 * time.Second
 	const seeded = 20
 	src := startServer(t, "a2a-nats-0", t.TempDir(), 0)

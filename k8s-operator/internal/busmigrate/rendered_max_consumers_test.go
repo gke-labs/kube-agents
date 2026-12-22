@@ -136,11 +136,10 @@ func TestTheWayBackKeepsTheSnapshotsWidth(t *testing.T) {
 // rather than restoring it again, at either width; the way back, into one,
 // restores the snapshot's width.
 func TestTheRestorePodWidensForwardAndNotOnTheWayBack(t *testing.T) {
-	t.Parallel()
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	ctx := context.Background()
 	for _, c := range []struct{ snapshot, want int }{{110, 150}, {200, 200}} {
 		t.Run(fmt.Sprintf("forward from %d", c.snapshot), func(t *testing.T) {
-			t.Parallel()
 			meta, data := snapshotTasks(t)
 			meta.Config.MaxConsumers = c.snapshot
 			policy := policyOf(meta.Config)
@@ -151,7 +150,7 @@ func TestTheRestorePodWidensForwardAndNotOnTheWayBack(t *testing.T) {
 			s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
 			s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
 			// Registered at once, so a setup failure below still stops the
-			// cluster and releases its ports.
+			// cluster before the next case starts its own.
 			t.Cleanup(func() { shutdown(s2, s1, s0) })
 			nc, err := nats.Connect(s1.ClientURL())
 			if err != nil {
@@ -227,7 +226,7 @@ func TestTheRestorePodWidensForwardAndNotOnTheWayBack(t *testing.T) {
 // Either way, a field outside the policy that differs from the reference is
 // still reported: only the width is left out going forward.
 func TestTheDriftWarningIsOfTheRestoredWidth(t *testing.T) {
-	t.Parallel()
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	ctx := context.Background()
 	widthWarnings := func(warnings []string) []string {
 		var got []string
@@ -249,7 +248,6 @@ func TestTheDriftWarningIsOfTheRestoredWidth(t *testing.T) {
 		{64, 0, 3, "stream TASKS: max_consumers is 64; a fresh install has 110"}, // a run file with no width: as before
 	} {
 		t.Run(fmt.Sprintf("snapshot %d render %d into %d", c.snapshot, c.rendered, c.replicas), func(t *testing.T) {
-			t.Parallel()
 			meta, data := snapshotTasks(t)
 			meta.Config.MaxConsumers = c.snapshot
 			policy := policyOf(meta.Config)
@@ -265,7 +263,7 @@ func TestTheDriftWarningIsOfTheRestoredWidth(t *testing.T) {
 				s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
 				s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
 				// Registered at once, so a setup failure below still stops the
-				// cluster and releases its ports.
+				// cluster before the next case starts its own.
 				t.Cleanup(func() { shutdown(s2, s1, s0) })
 				conn, err := nats.Connect(s1.ClientURL())
 				if err != nil {

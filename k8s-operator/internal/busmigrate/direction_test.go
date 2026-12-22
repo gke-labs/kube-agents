@@ -86,63 +86,56 @@ func TestTheRestorePodsDirectionFlag(t *testing.T) {
 // directions restore it at one replica and raise it to three, keeping its
 // messages; neither refuses it for its replica count.
 func TestAThreeReplicaSnapshotRestoresIntoThreeServersBothWays(t *testing.T) {
-	t.Parallel()
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	ctx := context.Background()
-	for _, tc := range []struct {
-		name    string
-		forward bool
-	}{{"forward", true}, {"back", false}} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			forward := tc.forward
-			base := t.TempDir()
-			s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
-			s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
-			s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
-			defer shutdown(s2, s1, s0)
-			nc, err := nats.Connect(s1.ClientURL())
-			if err != nil {
-				t.Fatal(err)
+	for _, forward := range []bool{true, false} {
+		base := t.TempDir()
+		s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
+		s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
+		s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
+		nc, err := nats.Connect(s1.ClientURL())
+		if err != nil {
+			t.Fatal(err)
+		}
+		js, _ := nc.JetStream()
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(250 * time.Millisecond) {
+			if _, err := js.AccountInfo(); err == nil {
+				break
+			} else if time.Now().After(deadline) {
+				t.Fatalf("the cluster's JetStream never came up: %v", err)
 			}
-			defer nc.Close()
-			js, _ := nc.JetStream()
-			for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-				if _, err := js.AccountInfo(); err == nil {
-					break
-				} else if time.Now().After(deadline) {
-					t.Fatalf("the cluster's JetStream never came up: %v", err)
-				}
-			}
-			seedBus(t, s1.ClientURL(), 3)
-			var buf bytes.Buffer
-			meta, err := Snapshot(ctx, nc, "TASKS", &buf)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if meta.Config.Replicas != 3 {
-				t.Fatalf("the snapshot records %d replicas, want 3", meta.Config.Replicas)
-			}
-			if err := js.DeleteStream("TASKS"); err != nil {
-				t.Fatal(err)
-			}
-			policy := policyOf(meta.Config)
-			policy.Replicas = 1 // the operator's policy, at one replica
-			dir, run := stageTasks(t, meta, buf.Bytes(), policy)
-			if _, _, err := restoreAllDirected(ctx, nc, []string{"TASKS"}, dir, run, 3, forward); err != nil {
-				t.Fatalf("forward %v: %v", forward, err)
-			}
-			info, err := streamInfo(ctx, nc, "TASKS")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if info.Config.Replicas != 3 || info.State.Msgs != meta.State.Msgs || info.State.LastSeq != meta.State.LastSeq {
-				t.Errorf("forward %v: %d replicas, msgs %d last %d; want 3, %d and %d", forward, info.Config.Replicas, info.State.Msgs, info.State.LastSeq, meta.State.Msgs, meta.State.LastSeq)
-			}
-			// A pod run again finds it already restored and raised.
-			if _, _, err := restoreAllDirected(ctx, nc, []string{"TASKS"}, dir, run, 3, forward); err != nil {
-				t.Errorf("forward %v, run again: %v", forward, err)
-			}
-		})
+		}
+		seedBus(t, s1.ClientURL(), 3)
+		var buf bytes.Buffer
+		meta, err := Snapshot(ctx, nc, "TASKS", &buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.Config.Replicas != 3 {
+			t.Fatalf("the snapshot records %d replicas, want 3", meta.Config.Replicas)
+		}
+		if err := js.DeleteStream("TASKS"); err != nil {
+			t.Fatal(err)
+		}
+		policy := policyOf(meta.Config)
+		policy.Replicas = 1 // the operator's policy, at one replica
+		dir, run := stageTasks(t, meta, buf.Bytes(), policy)
+		if _, _, err := restoreAllDirected(ctx, nc, []string{"TASKS"}, dir, run, 3, forward); err != nil {
+			t.Fatalf("forward %v: %v", forward, err)
+		}
+		info, err := streamInfo(ctx, nc, "TASKS")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Config.Replicas != 3 || info.State.Msgs != meta.State.Msgs || info.State.LastSeq != meta.State.LastSeq {
+			t.Errorf("forward %v: %d replicas, msgs %d last %d; want 3, %d and %d", forward, info.Config.Replicas, info.State.Msgs, info.State.LastSeq, meta.State.Msgs, meta.State.LastSeq)
+		}
+		// A pod run again finds it already restored and raised.
+		if _, _, err := restoreAllDirected(ctx, nc, []string{"TASKS"}, dir, run, 3, forward); err != nil {
+			t.Errorf("forward %v, run again: %v", forward, err)
+		}
+		nc.Close()
+		shutdown(s2, s1, s0)
 	}
 }
 
@@ -151,7 +144,7 @@ func TestAThreeReplicaSnapshotRestoresIntoThreeServersBothWays(t *testing.T) {
 // forward restore does: the server proposes them only after the restore
 // answers, and a raise before that would leave them out of the remap.
 func TestTheWayBackIntoThreeServersWaitsForItsConsumers(t *testing.T) {
-	// Serial: swaps package-level listAssigned.
+	// Serial: swaps package-level listAssigned and starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	ctx := context.Background()
 	base := t.TempDir()
 	s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)

@@ -54,7 +54,7 @@ func threeServerBusAtR1With(t *testing.T) (*nats.Conn, func(), func()) {
 // durable up on its leader at three replicas. Before the raise, the restored
 // consumers are waited for and the ephemeral among them left out.
 func TestARaisedStreamSettlesWithItsDurable(t *testing.T) {
-	t.Parallel()
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	nc, stop := threeServerBusAtR1(t)
 	defer stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -230,7 +230,7 @@ func TestADurableUpOrDeletedSettles(t *testing.T) {
 
 // A stream left at one replica never settles as three.
 func TestAStreamNotRaisedNeverSettles(t *testing.T) {
-	t.Parallel()
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	nc, stop := threeServerBusAtR1(t)
 	defer stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -244,7 +244,7 @@ func TestAStreamNotRaisedNeverSettles(t *testing.T) {
 // A follower that is no longer current keeps the wait going, even with the
 // config at three replicas and the durable up.
 func TestAFollowerNotCurrentKeepsWaiting(t *testing.T) {
-	t.Parallel()
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	nc, stopS2, stop := threeServerBusAtR1With(t)
 	defer stop()
 	ctx := context.Background()

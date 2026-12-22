@@ -4,11 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
-	"net"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -23,82 +20,35 @@ import (
 // each test gets free ports of its own for the three slots: two runs of this
 // package at once (or any other servers on the host) used to meet on the
 // fixed ports and refuse to start, or route to each other.
-const (
-	firstSlot, slots = 16251, 3
-	// clusterRoutePortLow and clusterRoutePortHigh match bustest.FreePorts:
-	// above well-known ports and below Linux's ephemeral range (32768+).
-	clusterRoutePortLow  = 20000
-	clusterRoutePortHigh = 32768
-	// clusterPortPickAttempts bounds probes for free loopback ports outside
-	// ports already reserved by other parallel tests.
-	clusterPortPickAttempts = 1000
-	clusterRouteNetwork     = "tcp"
-	clusterLoopbackHost     = "127.0.0.1"
-)
+const firstSlot, slots = 16251, 3
 
 var (
 	busPortsMu sync.Mutex
 	busPorts   = map[testing.TB][]int{}
 )
 
-func isClusterPortReservedLocked(port int) bool {
-	for _, inUse := range busPorts {
-		if slices.Contains(inUse, port) {
-			return true
-		}
-	}
-	return false
-}
-
-func reserveClusterPorts(t *testing.T) []int {
-	t.Helper()
-	busPortsMu.Lock()
-	defer busPortsMu.Unlock()
-	if ports, ok := busPorts[t]; ok {
-		return ports
-	}
-	ports := make([]int, 0, slots)
-	held := make([]net.Listener, 0, slots)
-	defer func() {
-		for _, l := range held {
-			_ = l.Close()
-		}
-	}()
-	for tries := 0; len(ports) < slots; tries++ {
-		if tries >= clusterPortPickAttempts {
-			t.Fatalf("could not reserve %d free loopback ports in [%d, %d) after %d tries", slots, clusterRoutePortLow, clusterRoutePortHigh, tries)
-		}
-		port := clusterRoutePortLow + rand.IntN(clusterRoutePortHigh-clusterRoutePortLow) // #nosec G404 -- a test port pick, not a secret
-		if isClusterPortReservedLocked(port) || slices.Contains(ports, port) {
-			continue
-		}
-		l, err := net.Listen(clusterRouteNetwork, net.JoinHostPort(clusterLoopbackHost, strconv.Itoa(port)))
-		if err != nil {
-			continue
-		}
-		held = append(held, l)
-		ports = append(ports, port)
-	}
-	busPorts[t] = ports
-	t.Cleanup(func() {
-		busPortsMu.Lock()
-		delete(busPorts, t)
-		busPortsMu.Unlock()
-	})
-	return ports
-}
-
 // clusterOf returns this test's cluster name, its route port for slot and
 // the routes to all three slots. The name is the test's own (from its first
 // port), so a route that reaches another run's server, which took a port in
-// the moment between port reservation and the bind, is refused for its cluster
-// name instead of merging the two clusters.
+// the moment between FreePorts and the bind, is refused for its cluster name
+// instead of merging the two clusters.
 func clusterOf(t *testing.T, slot int) (string, int, []string) {
 	t.Helper()
 	if slot < firstSlot || slot >= firstSlot+slots {
 		t.Fatalf("cluster slot %d, want %d to %d", slot, firstSlot, firstSlot+slots-1)
 	}
-	ports := reserveClusterPorts(t)
+	busPortsMu.Lock()
+	ports, ok := busPorts[t]
+	if !ok {
+		ports = bustest.FreePorts(t, slots)
+		busPorts[t] = ports
+		t.Cleanup(func() {
+			busPortsMu.Lock()
+			delete(busPorts, t)
+			busPortsMu.Unlock()
+		})
+	}
+	busPortsMu.Unlock()
 	routes := make([]string, 0, slots)
 	for _, p := range ports {
 		routes = append(routes, "nats://127.0.0.1:"+strconv.Itoa(p))
@@ -322,7 +272,7 @@ func streamConfigs(t *testing.T, url string, names ...string) map[string]nats.St
 // server 0 restarted alone keeps every message at its sequence, the KV key
 // at its revision and the consumer at its ack floor.
 func TestThreeToOneKeepsTheBus(t *testing.T) {
-	t.Parallel()
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	ctx := context.Background()
 	base := t.TempDir()
 	d0 := filepath.Join(base, "0")
@@ -390,7 +340,7 @@ func TestThreeToOneKeepsTheBus(t *testing.T) {
 // A three-to-one run that fails before the bus shrinks is undone: streams the
 // run pinned to R1 go back to R3 with three peers, the data intact.
 func TestAFailedThreeToOneRunIsUndone(t *testing.T) {
-	t.Parallel()
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	ctx := context.Background()
 	base := t.TempDir()
 	s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)

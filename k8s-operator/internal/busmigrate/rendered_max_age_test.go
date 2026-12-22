@@ -85,7 +85,7 @@ func TestARestoreKeepsAWiderMaxAgeWhenThePolicySaysSo(t *testing.T) {
 // deleting and restoring it again because the stream's age is not the
 // render's.
 func TestARestoreRunAgainKeepsAStreamItRestoredWithAWiderMaxAge(t *testing.T) {
-	t.Parallel()
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	meta, data := snapshotTasks(t)
 	meta.Config.MaxAge = 10 * time.Minute
 	policy := policyOf(meta.Config)

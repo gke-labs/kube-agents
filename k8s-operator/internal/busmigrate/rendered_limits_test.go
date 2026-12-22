@@ -355,7 +355,7 @@ func TestARestoreFreesANameHeldByAnUnfinishedRestore(t *testing.T) {
 // takes a stream it already restored and raised to three replicas as done,
 // rather than deleting and restoring it again.
 func TestARestoreRunAgainKeepsAStreamItAlreadyRaised(t *testing.T) {
-	// Serial: swaps package-level restoreLog.
+	// Serial: swaps package-level restoreLog and starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	meta, data := snapshotTasks(t)
 	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
 	base := t.TempDir()
@@ -415,7 +415,7 @@ func TestARestoreRunAgainKeepsAStreamItAlreadyRaised(t *testing.T) {
 // A forward restore whose raised streams don't settle within its budget fails,
 // naming the wait: that error is what turns the run back.
 func TestARestoreThatDoesNotSettleFails(t *testing.T) {
-	// Serial: swaps package-level restoreSettleTimeout.
+	// Serial: swaps package-level restoreSettleTimeout and starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	meta, data := snapshotTasks(t)
 	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
 	base := t.TempDir()
@@ -449,7 +449,7 @@ func TestARestoreThatDoesNotSettleFails(t *testing.T) {
 // server assigns restored consumers only after the restore answers), the
 // raise waits, and the worker is raised and waited for at three replicas.
 func TestARestoreWaitsForItsConsumersAssignmentsBeforeTheRaise(t *testing.T) {
-	// Serial: swaps package-level listAssigned and restoreLog.
+	// Serial: swaps package-level listAssigned and restoreLog, and starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	meta, data := snapshotTasks(t)
 	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
 	base := t.TempDir()
@@ -520,7 +520,7 @@ func TestARestoreWaitsForItsConsumersAssignmentsBeforeTheRaise(t *testing.T) {
 // Consumers the server never assigns fail the restore at the assignment
 // bound, before the raise, and the run turns back like any failed restore.
 func TestARestoreWhoseConsumersAreNeverAssignedFails(t *testing.T) {
-	// Serial: swaps package-level restoreAssignTimeout and listAssigned, and asserts a 30s wall-clock bound.
+	// Serial: swaps package-level restoreAssignTimeout and listAssigned, asserts a 30s wall-clock bound, and starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	meta, data := snapshotTasks(t)
 	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
 	base := t.TempDir()

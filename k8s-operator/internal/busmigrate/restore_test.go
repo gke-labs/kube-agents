@@ -26,7 +26,7 @@ import (
 // everything back through another server. A snapshot changed after hashing is
 // refused before the restore's final message, and no stream is created.
 func TestOneToThreeKeepsTheBus(t *testing.T) {
-	t.Parallel()
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	ctx := context.Background()
 	base := t.TempDir()
 	d0 := filepath.Join(base, "0")
