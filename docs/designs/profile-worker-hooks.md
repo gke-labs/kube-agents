@@ -63,9 +63,9 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   on the worker of a profile that does not delegate. For a profile with `spec.delegates` it
   sets `A2A_PROFILE_DELEGATES=true`, and a turn of that worker gets the delegate server when
   its task lets it delegate.
-- A script's settings file (#10787). A built-in AgentSchedule row can carry the install's settings for
+- A script's settings file (#10787). A built-in AgentSchedule row will carry the install's settings for
   its helper (`spec.settings`, built-in only; for stall-watch, `spec.harness.stallWatch`, always
-  rendered, empty when unset). The gateway attaches them as a `scheduleSettings` data part
+  rendered, empty when unset), once the operator's half lands a release after the readers. The gateway attaches them as a `scheduleSettings` data part
   (`a2a/lib/schedulesettings.go`, at most 16 KiB, omitted and never cut when larger) to the run and to
   every script child minted below it, always copied from the root row its record names, never from the
   parent, whose delegate request can carry no part. For any script run whose task carries the part, a

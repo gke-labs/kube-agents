@@ -17,10 +17,16 @@ import (
 // missing settings, never reading them as empty. A part over the bound is
 // omitted, never cut, and only its size is logged.
 func (g *Gateway) scheduleSettingsParts(rec *SessionRecord, taskID, correlationID string) []lib.Part {
-	if rec == nil || !strings.HasPrefix(rec.Key, triggerConversationPrefix) || g.schedules == nil || !g.schedules.synced() {
+	// Only a schedule's own record in the install's namespace: an event run's
+	// record, or one keyed to another namespace, names no row.
+	prefix := triggerConversationKey(lib.TriggerSourceSchedule, lib.ScheduleRef{Namespace: g.cfg.Namespace})
+	if rec == nil || g.cfg.Namespace == "" || !strings.HasPrefix(rec.Key, prefix) || g.schedules == nil || !g.schedules.synced() {
 		return nil
 	}
-	name := rec.Key[strings.LastIndex(rec.Key, "/")+1:]
+	name := strings.TrimPrefix(rec.Key, prefix)
+	if name == "" || strings.Contains(name, "/") {
+		return nil
+	}
 	sched, ok := g.schedules.get(name)
 	if !ok || !sched.Builtin {
 		return nil

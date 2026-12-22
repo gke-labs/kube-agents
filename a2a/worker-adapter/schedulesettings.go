@@ -51,6 +51,11 @@ func writeScheduleSettings(root string, origin *lib.Envelope, sr *scriptRun) (*s
 	if !ok {
 		return sr, noop, nil
 	}
+	// No scratch root to put it under: the task fails rather than the file
+	// landing in the working directory.
+	if root == "" || root == "." {
+		return nil, nil, fmt.Errorf("the script's settings directory: no scratch root")
+	}
 	raw, err := json.Marshal(s)
 	if err != nil {
 		return nil, nil, err

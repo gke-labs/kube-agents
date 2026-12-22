@@ -142,3 +142,36 @@ func TestWriteScheduleSettingsMakesAFreshDirectoryAndEndsOnce(t *testing.T) {
 	}
 	_ = endB()
 }
+
+// A settings file that can't be written fails the task before the script
+// runs, naming why; it never runs the script without the settings it was
+// given, which it would then misread as skew. With no scratch root at all the
+// write is refused rather than landing in the working directory.
+func TestAScriptRunWhoseSettingsCantBeWrittenFailsBeforeTheScriptRuns(t *testing.T) {
+	r := newScriptDelegateRig(t, "ssfail")
+	r.cfg.ScriptDelegateRoot = filepath.Join(r.root, "missing", "root")
+	origin := r.submit(t, authorityWithVia(t, r.c, r.taskID, r.addressee), stallWatchSettingsPart(t, lib.StallWatchSettings{}))
+	sr := r.script(t, origin, "#!/bin/sh\ntouch '"+r.path("ran")+"'\n", 0o755, 30*time.Second)
+	out := waitOutcome(t, r.run(context.Background(), sr, nil), 45*time.Second)
+	if out.res.State != lib.StateFailed {
+		t.Fatalf("state %q, want failed", out.res.State)
+	}
+	if _, err := os.Stat(r.path("ran")); !os.IsNotExist(err) {
+		t.Fatalf("the script ran without its settings file: %v", err)
+	}
+
+	payload, err := json.Marshal(lib.Message{Role: "user", Parts: []lib.Part{stallWatchSettingsPart(t, lib.StallWatchSettings{})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wd := t.TempDir()
+	t.Chdir(wd)
+	for _, root := range []string{"", "."} {
+		if _, _, err := writeScheduleSettings(root, &lib.Envelope{Payload: payload}, &scriptRun{}); err == nil {
+			t.Fatalf("root %q: the write was not refused", root)
+		}
+	}
+	if entries, _ := os.ReadDir(wd); len(entries) != 0 {
+		t.Fatalf("the working directory holds %v", entries)
+	}
+}

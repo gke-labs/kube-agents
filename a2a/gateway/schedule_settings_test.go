@@ -257,3 +257,54 @@ func TestTheScheduleWatchReadsABuiltinsSettingsApart(t *testing.T) {
 		})
 	}
 }
+
+// The row comes from the record's own key: a schedule's record in the
+// install's namespace names its row, so two schedules' runs each get their
+// own row's settings; an event run's record, another namespace's, or a key
+// with more under it names none.
+func TestEachSchedulesRecordNamesItsOwnRow(t *testing.T) {
+	a, b := complianceSchedule(), complianceSchedule()
+	a.Settings = scriptRunSettings()
+	b.Name = "drift-watch"
+	b.Settings = &lib.ScheduleSettingsSections{StallWatch: &lib.StallWatchSettings{Kinds: []string{"all"}}}
+	g := &Gateway{cfg: &Config{Namespace: "kubeagents-system"}, schedules: settledSource(a, b), log: slog.New(slog.DiscardHandler)}
+	key := func(source, ns, name string) *SessionRecord {
+		return &SessionRecord{Key: triggerConversationKey(source, lib.ScheduleRef{Namespace: ns, Name: name})}
+	}
+	read := func(rec *SessionRecord) string {
+		parts := g.scheduleSettingsParts(rec, "task-1", "corr-1")
+		if len(parts) == 0 {
+			return ""
+		}
+		s, _, err := lib.ScheduleSettingsOf(parts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(s.Settings)
+		return string(raw)
+	}
+	for _, tc := range []struct {
+		name string
+		rec  *SessionRecord
+		want string
+	}{
+		{name: "compliance-audit's record", rec: key(lib.TriggerSourceSchedule, "kubeagents-system", "compliance-audit"),
+			want: `{"stallWatch":{"excludeNamespaces":["payments"],"kinds":["deployments"],"minStallAgeMinutes":15}}`},
+		{name: "drift-watch's record", rec: key(lib.TriggerSourceSchedule, "kubeagents-system", "drift-watch"), want: `{"stallWatch":{"kinds":["all"]}}`},
+		{name: "another namespace's record", rec: key(lib.TriggerSourceSchedule, "other-ns", "compliance-audit")},
+		{name: "an event run's record", rec: &SessionRecord{Key: triggerConversationPrefix + "event/kubeagents-system/compliance-audit"}},
+		{name: "a key with more under the name", rec: &SessionRecord{Key: triggerConversationKey(lib.TriggerSourceSchedule, lib.ScheduleRef{Namespace: "kubeagents-system", Name: "x"}) + "/compliance-audit"}},
+		{name: "a chat conversation", rec: &SessionRecord{Key: "gchat:spaces/AAA/threads/BBB"}},
+		{name: "no record"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := read(tc.rec); got != tc.want {
+				t.Fatalf("settings %q, want %q", got, tc.want)
+			}
+		})
+	}
+	g.cfg.Namespace = ""
+	if got := read(key(lib.TriggerSourceSchedule, "", "compliance-audit")); got != "" {
+		t.Fatalf("with no install namespace, settings %q", got)
+	}
+}
