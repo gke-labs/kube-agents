@@ -113,6 +113,31 @@ HELD_MARK = " more namespace"
 UNROUTED_MARK = "with no Cluster Agent profile to alert"
 UNROUTED_KEY = "unrouted"
 
+# helper_state.py: STATE_KEY, FAILURE_KEY, STAGE_KEY, ERROR_CLASS_KEY.
+STATE_KEY = "state"
+FAILURE_KEY = "failure"
+STAGE_KEY = "stage"
+ERROR_CLASS_KEY = "error_class"
+# The names the in-pod read uses, handed to it on its command line, so the
+# copies above are the ones read. The driver's projection keeps its own
+# output names (outcome, shadow, lines, failure_stage, failure_class, session,
+# card, folded), which _check reads.
+RECORD_KEYS = {
+    "lines": LINES_KEY,
+    "outcome": OUTCOME_KEY,
+    "shadow": SHADOW_KEY,
+    "failure": FAILURE_KEY,
+    "stage": STAGE_KEY,
+    "error_class": ERROR_CLASS_KEY,
+    "state": STATE_KEY,
+    "episodes": EPISODES_KEY,
+    "separator": SCOPE_SEPARATOR,
+    "session": SESSION_KEY,
+    "card": CARD_KEY,
+    "folded": FOLDED_KEY,
+    "unrouted": UNROUTED_KEY,
+}
+
 STREAM_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 NAMESPACE_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
 
@@ -123,11 +148,14 @@ NAMESPACE_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
 # `namespace` (session, card, folded) and its unrouted scopes in `namespace`. With `other`, the tasks that wrote a
 # ring entry on that stream too. Prints one JSON object after the sentinel.
 # argv: root, stream, tasks (JSON), writer prefix, scripts dir, helpers dir,
-# no-forge repo, namespace, other stream ("" for none), state dir, sentinel.
+# no-forge repo, namespace, other stream ("" for none), state dir, the record
+# keys (JSON: RECORD_KEYS, so the read uses the names the tests hold equal to
+# stall_watch.py and helper_state.py), sentinel.
 _HELPER_DRIVER = r"""
 import hashlib, json, os, sys
-root, stream, tasks, writer_prefix, scripts, helpers, no_forge, namespace, other, state_dir, sentinel = sys.argv[1:12]
+root, stream, tasks, writer_prefix, scripts, helpers, no_forge, namespace, other, state_dir, keys, sentinel = sys.argv[1:13]
 tasks = json.loads(tasks)
+k = json.loads(keys)
 out = {"install_repo": None, "error": None, "runs": {}, "other_writers": []}
 def finish(error=None):
     if error:
@@ -184,14 +212,14 @@ for task in tasks:
             except ValueError:
                 body = None
             if isinstance(body, dict):
-                failure = body.get("failure") if isinstance(body.get("failure"), dict) else {}
-                lines = body.get("lines")
+                failure = body.get(k["failure"]) if isinstance(body.get(k["failure"]), dict) else {}
+                lines = body.get(k["lines"])
                 run["body"] = {
-                    "outcome": body.get("outcome"),
-                    "shadow": body.get("shadow"),
+                    "outcome": body.get(k["outcome"]),
+                    "shadow": body.get(k["shadow"]),
                     "lines": [str(line) for line in lines] if isinstance(lines, list) else None,
-                    "failure_stage": failure.get("stage"),
-                    "failure_class": failure.get("error_class"),
+                    "failure_stage": failure.get(k["stage"]),
+                    "failure_class": failure.get(k["error_class"]),
                 }
             break
     try:
@@ -208,13 +236,13 @@ for task in tasks:
         record = None
     if isinstance(record, dict):
         run["record"] = "present"
-        state = record.get("state") if isinstance(record.get("state"), dict) else {}
-        episodes = state.get("episodes") if isinstance(state.get("episodes"), dict) else {}
+        state = record.get(k["state"]) if isinstance(record.get(k["state"]), dict) else {}
+        episodes = state.get(k["episodes"]) if isinstance(state.get(k["episodes"]), dict) else {}
         for scope, episode in episodes.items():
-            if str(scope).partition("/")[2] == namespace and isinstance(episode, dict):
-                run["episodes"][scope] = {k: episode.get(k) for k in ("session", "card", "folded")}
-        unrouted = state.get("unrouted") if isinstance(state.get("unrouted"), list) else []
-        run["unrouted"] = [str(scope) for scope in unrouted if str(scope).partition("/")[2] == namespace]
+            if str(scope).partition(k["separator"])[2] == namespace and isinstance(episode, dict):
+                run["episodes"][scope] = {name: episode.get(k[name]) for name in ("session", "card", "folded")}
+        unrouted = state.get(k["unrouted"]) if isinstance(state.get(k["unrouted"]), list) else []
+        run["unrouted"] = [str(scope) for scope in unrouted if str(scope).partition(k["separator"])[2] == namespace]
     elif record is not None:
         run["record"] = "not an object"
     out["runs"][task] = run
@@ -240,6 +268,7 @@ def helper_read_command(stream: str, tasks: list[str], namespace: str, other_str
         namespace,
         other_stream or "",
         STATE_DIR,
+        json.dumps(RECORD_KEYS, sort_keys=True),
         HELPER_READ,
     ]
     return (
