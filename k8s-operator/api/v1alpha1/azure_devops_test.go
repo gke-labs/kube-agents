@@ -121,14 +121,20 @@ func TestAzureDevOpsResolvesThreeLevelAndGitURLs(t *testing.T) {
 		t.Errorf("Resolve(Server URL) = %q", ref.URL())
 	}
 	for _, repository := range []string{
-		"myorg/infra",                       // only 2 segments without org namespace
-		"myorg/myproj/extra/infra",          // 4 segments without _git
-		"https://github.com/myorg/myproj/r", // another forge's host
-		"https://ado.example.com/o/p/r",     // Server host on cloud forge
+		"myorg/infra",                                  // only 2 segments without org namespace
+		"myorg/myproj/extra/infra",                     // 4 segments without _git
+		"https://github.com/myorg/myproj/r",            // another forge's host
+		"https://ado.example.com/o/p/r",                // Server host on cloud forge
+		"https://dev.azure.com/myorg/myproj/_git/_git", // reserved _git as repo name after collapse
+		"myorg/myproj/_git",                            // reserved _git as repo name
+		"https://dev.azure.com/myorg/myproj/_GIT",      // reserved _git (uppercase) as repo name
 	} {
 		if ref, err := provider.Resolve("", repository, ""); err == nil {
 			t.Errorf("Resolve(%q) = %q, expected a refusal", repository, ref.URL())
 		}
+	}
+	if ref, err := provider.Resolve("", "_git", "myorg/myproj"); err == nil {
+		t.Errorf("Resolve(%q, %q) = %q, expected a refusal", "_git", "myorg/myproj", ref.URL())
 	}
 	for _, ns := range []string{"myorg", "myorg/myproj", "DefaultCollection/My_Project-1"} {
 		if err := provider.ValidateNamespace(ns); err != nil {

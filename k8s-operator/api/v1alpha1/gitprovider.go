@@ -830,6 +830,10 @@ func (p *GitProvider) ResolveOn(host, scheme string, port int32, repository, nam
 	// after the parser's single strip would name another repository there:
 	// `foo.git.git` renders `.../foo.git`, which they read as `foo`.
 	name := segments[len(segments)-1]
+	if p.GitPathSegment != "" && lowerASCII(name) == p.GitPathSegment {
+		return RepoRef{}, fmt.Errorf("repository %q names %q, which is reserved for %s URL syntax",
+			repository, name, p.Name)
+	}
 	if strings.HasSuffix(name, gitSuffix) {
 		return RepoRef{}, fmt.Errorf("repository %q names %q, which still ends in %q once one %q is dropped; the agent and the broker would read it as %q",
 			repository, name, gitSuffix, gitSuffix, strings.TrimSuffix(name, gitSuffix))

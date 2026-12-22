@@ -131,6 +131,12 @@ class AzureDevOpsForgeTest(unittest.TestCase):
                     forge.parse(bad_url)
         with self.assertRaises(WorkspaceError):
             server_forge.parse("https://ado.example.com/myorg/_git/_git/infra")
+        # Reserved `_git` segments in allowed_paths are rejected at construction so
+        # allowedPaths stays aligned with parse() and operator namespace validation.
+        for bad_allowed in ("_git", "myorg/_git", "myorg/_GIT"):
+            with self.subTest(bad_allowed=bad_allowed):
+                with self.assertRaises(ValueError):
+                    self._build(allowed_paths=(bad_allowed,))
         # Braced GUIDs and braced logins are rejected at forge construction so
         # ownership checks and readings sweeps never see an unusable identity.
         for bad_identity in ("{0f3b2c1d-aaaa-bbbb-cccc-0123456789ab}", "user{1}"):

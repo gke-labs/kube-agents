@@ -517,6 +517,13 @@
       "github_host": "github.com",
       "broker": "azure-devops:dev.azure.com/org/_git/repo",
       "gateway": null
+    },
+    {
+      "type": " azure-devops",
+      "url": "https://ado.example.com/Org/Proj/_git/Repo",
+      "github_host": "github.com",
+      "broker": "azure-devops:ado.example.com/org/proj/repo",
+      "gateway": null
     }
   ]
 }

@@ -259,6 +259,10 @@ def _allowed_prefix(path: str, host: str) -> str:
         raise ValueError(
             f"allowedPaths entry {path!r} names the host {host}, not an organization on it"
         )
+    if any(seg.casefold() == GIT_PATH_SEGMENT for seg in segments):
+        raise ValueError(
+            f"allowedPaths entry {path!r} for {host} contains reserved segment {GIT_PATH_SEGMENT!r}"
+        )
     return "/".join(segments).casefold()
 
 

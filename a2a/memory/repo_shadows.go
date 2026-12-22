@@ -109,7 +109,7 @@ func repoShadow(repoType, rawURL, installHost string) RepoShadow {
 	if path == "" {
 		return RepoShadow{}
 	}
-	if rawHost == azureDevOpsCanonicalHost || (rawHost != "" && repoType == azureDevOpsRepoType) {
+	if rawHost == azureDevOpsCanonicalHost || (rawHost != "" && pythonStrip(repoType) == azureDevOpsRepoType) {
 		path = normalizeAzureDevOpsGitPath(path)
 	}
 	path = strings.ToLower(path)
