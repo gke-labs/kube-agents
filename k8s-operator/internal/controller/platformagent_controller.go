@@ -1525,8 +1525,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(dispatcherJobModeCondition, r.syncDispatcherJobMode(ctx, instance, dispatcherJobMode))
 	}()
 
-	// 2y. One PlatformAgent per namespace (platformagent_park.go): a newer
-	// agent in a namespace that holds an older one is parked. It renders
+	// 2y. One active PlatformAgent (platformagent_park.go,
+	// platformagent_park_cluster.go): a newer agent in a namespace that holds
+	// an older one is parked, and so is one with an older agent in another
+	// namespace. It renders
 	// nothing below, winds down what it already runs, and acts on nothing
 	// of the active agent's. After 2a (the namespace's ScheduleRunners lists
 	// only the active agent's gateway) and the status steps above, before

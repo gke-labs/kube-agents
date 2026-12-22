@@ -68,6 +68,7 @@ import proposal_listing
 import providers
 import repo_ref
 import schedule_tool
+import tier_permissions
 import scope_exclude
 import scope_policy
 import scoped_sa_pool
@@ -2146,6 +2147,9 @@ PROFILE_WRITE_BRANCH_LOG_LENGTH = 256
 # so the two cannot drift apart.
 RULE_EXECUTABLE_ALLOWLIST = "executable.allowlist"
 RULE_CALLER_EXECUTABLE = "caller.executable-role"
+# A profile task's kubectl, refused because its tier has its own permissions,
+# which only kube-proxy can check request by request (tier_permissions; #9367).
+RULE_TIER_PERMISSIONS = tier_permissions.RULE_TIER_PERMISSIONS
 # Appended to the executable refusal (this rule, or executable.allowlist once
 # kubectl leaves the exec route) when the shell sends kubectl. The current sandbox
 # image runs stock kubectl against kube-proxy and never sends it here, so the
@@ -5246,11 +5250,18 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # on a project repository the planner-only gate (project_read_refusal) still
 # decides. Each fleet-audit built-in is listed, on the fleet-audit profile, as
 # its flip is prepared, in its own pull request a release before the flip.
-# Today it lists the compliance audit alone. Its canary
-# (compliance-audit-canary) isn't listed, so a canary run's report credential
-# keeps the audit-report routes alone.
+# Today it lists the compliance audit, the AI security audit and the
+# security-patch audit, the last keyed on its Hermes job's name
+# (security-patch-orchestrator), which its built-in row will carry once a
+# later release adds it, a release before that audit's flip. No canary is
+# listed: not compliance-audit-canary, not ai-security-audit-canary, and not
+# the security-patch audit's planned canary (security-patch-orchestrator-canary,
+# not yet a row), so a canary run's report credential keeps the audit-report
+# routes alone.
 REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({
     "compliance-audit": "fleet-audit",
+    "ai-security-audit": "fleet-audit",
+    "security-patch-orchestrator": "fleet-audit",
 })
 
 
@@ -22864,6 +22875,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # The executor's own reader in `main`, so a profile task's target and the
     # kubeconfig paths judge one copy of spec.scope.exclude.clusters.
     exclusions: scope_exclude.Exclusions = scope_exclude.Exclusions()
+    # The tier permissions file, installed by main from the environment; the
+    # default reads none and narrows no tier (tier_permissions).
+    tier_permissions: tier_permissions.TierPermissions = tier_permissions.TierPermissions("")
     # The profile role's, the same way (profile_slot_limit_from_env).
     profile_slots: "SessionSlots | None" = None
     # The resource watermark gate, installed by serve() beside the executor;
@@ -24764,6 +24778,30 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return
+        # A profile task whose tier has its own permissions runs no kubectl here:
+        # only kube-proxy can hold its requests to them (tier_permissions). The
+        # worker's routed kubectl never reaches this route.
+        if principal.role == CALLER_ROLE_PROFILE and argv[0] == "kubectl":
+            tier_decision = self.tier_permissions.decide(principal.task.tier if principal.task is not None else None)
+            if tier_decision.refused:
+                LOGGER.warning(
+                    "command blocked request_id=%s rule=%s principal=%s",
+                    request_id,
+                    RULE_TIER_PERMISSIONS,
+                    principal_label,
+                    extra=audit(AUDIT_STATUS_BLOCKED, rule=RULE_TIER_PERMISSIONS),
+                )
+                count(TOOL_STATUS_BLOCKED)
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": "blocked",
+                        "code": "SECURITY_POLICY_BLOCKED",
+                        "rule": RULE_TIER_PERMISSIONS,
+                        "message": tier_decision.message,
+                    },
+                )
+                return
         refused_flag = session_kubectl_flag_refusal(principal.role, argv)
         if refused_flag is not None:
             # A profile caller's write the flag rule refused is refused outright:
@@ -29473,6 +29511,7 @@ def serve(args: argparse.Namespace) -> None:
     executor.bootstrap(os.getenv("CREDENTIAL_PROXY_BOOTSTRAP_COMMAND", ""))
     CredentialProxyHandler.executor = executor
     CredentialProxyHandler.exclusions = executor.exclusions
+    CredentialProxyHandler.tier_permissions = tier_permissions.TierPermissions.from_env()
     CredentialProxyHandler.session_slots = SessionSlots(session_slot_limit_from_env())
     CredentialProxyHandler.profile_slots = SessionSlots(
         profile_slot_limit_from_env(executor.class_cap(CLASS_BACKGROUND)),

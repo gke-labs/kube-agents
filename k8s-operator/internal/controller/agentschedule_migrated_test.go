@@ -495,7 +495,6 @@ func TestAMigratedJobThatWaitsForAdoptionIsNotAdmittedWhenResumed(t *testing.T) 
 	}{
 		{"paused in Hermes", MigratedPausedAnnotation, "true", "paused in Hermes"},
 		{"another time zone", MigratedTimezoneAnnotation, "America/Toronto", MigratedNonUTCReason},
-		{"a delivery that can't be carried over", MigratedDeliverAnnotation, "telegram:12345", `it delivered to "telegram:12345"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
@@ -525,6 +524,24 @@ func TestAMigratedJobThatWaitsForAdoptionIsNotAdmittedWhenResumed(t *testing.T) 
 				t.Fatalf("Accepted = %+v, want admitted: the waiting migrated schedule took a place", cond)
 			}
 		})
+	}
+}
+
+// A job whose delivery the import couldn't carry over doesn't wait for
+// adoption: it runs store-only, or to the home channel, with its original
+// record kept for a later release (#10780). So it is admitted like any
+// migrated job, its store-only marks included, and takes a place.
+func TestAMigratedJobWithAnUncarriedDeliveryIsAdmitted(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		migratedMut(s)
+		s.Annotations[MigratedDeliverAnnotation] = "telegram:12345"
+		s.Annotations[MigratedStoreOnlyAnnotation] = "uncarried-delivery"
+		s.Annotations[MigratedOriginalSHA256Annotation] = strings.Repeat("a", 64)
+		s.Spec.Delivery.Mode = agentv1alpha1.AgentScheduleDeliveryLocal
+	})
+	f.at(t, hourAt(0, 45))
+	if cond := acceptedOf(t, f); cond == nil || cond.Reason == agentScheduleReasonNeedsAdoption || migratedWaitsForAdoption(f.get(t)) != "" {
+		t.Fatalf("Accepted = %+v, want admitted, not waiting for adoption", cond)
 	}
 }
 
