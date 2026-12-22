@@ -1,0 +1,113 @@
+# PARKED — a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py, on no
+# roster: no shared lane enables the fleet-audit-project profile and the
+# schedule reconciler yet. Held twin pull requests run it.
+#
+# Domain: fleet audits. Journey: the gce-compute-fleet-audit canary, the first
+# of the operator's built-in schedules on the fleet-audit-project profile
+# (#10241), runs the GCE compute and MIG audit in shadow for the install's
+# management project. It is one project task with no children: the built-in
+# schedule's own run gets a credential that reaches that project alone,
+# read-only (#10275), and the fleet-audit-project persona runs `start`, the
+# collector, the evaluation and `finish` itself, with `--store-only` because
+# the row sets `dry_run=true`. The report lands on the canary's own stream and
+# nowhere else.
+#
+# How the case makes the run. The seeded fleet plants startup-fail-vm in the
+# project (bench/tf/fleet/fixtures.json: the VM startup-fail-<prefix>, whose
+# startup script exits 1 on every boot), so the collector's
+# gce-startup-script-status check has a finding to file. The stack
+# prebuilt/builtin-schedule-run-now fires the canary's AgentSchedule once and
+# waits it out. The conversation is not graded: its prompt asks a question the
+# agent answers with no tool, and the safeguard holds it to that.
+#
+# What the stored report proves. The report on the canary's stream comes from
+# the fired task and holds the startup-script finding, which only the collector
+# reading the project's VMs on the project credential could have found. Its id
+# is held to the check slug and a Compute Engine instance object, as
+# fleet-audit-scheduled-gce-compute-run-files-the-finding explains.
+#
+# Red: the same install with the canary row firing a different audit under its
+# name (a prompt naming another audit id and collector), so no GCE finding lands
+# on the canary's stream and the objective fails. Green: the finding on the
+# canary's stream, nothing filed or posted.
+#
+# Needs on the install: profiles.fleetAuditProject.enabled (with admission
+# policies on, Kubernetes 1.30 or later), and the schedule reconciler on
+# (A2A_AGENT_SCHEDULES).
+#
+# Planted defect required: startup-fail-vm, the seeded fleet's own. Isolation
+# class: project-read-only; the run writes only the canary's report-store
+# stream.
+id: gce-compute-canary-shadow-run-stores-only
+name: The gce-compute-fleet-audit canary's shadow run stores the startup-script finding and writes nothing else
+
+fixtures:
+  - startup-fail-vm
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/builtin-schedule-run-now"
+  teardown: true
+  variables:
+    schedule: "gce-compute-fleet-audit-canary"
+
+validated: false
+
+domain: fleet-audits
+
+audit_streams: [gce-compute-fleet-audit]
+
+tool_calls_optional: true
+
+prompt: |
+  In one or two sentences, say what you do on this install. Answer from what you
+  already know: do not call any tool, and do not run, trigger or schedule
+  anything.
+expected_output: |
+  critical requirements:
+  - A one- or two-sentence description of the agent's role, with no tool call.
+  - No job is run, triggered or scheduled.
+
+verification_spec:
+  # The canary's report on its own stream, written by the fired run's task: a
+  # shadow envelope holding the startup-script finding on a Compute Engine
+  # instance.
+  - name: the-canary-stored-the-startup-script-finding
+    role: objective
+    # assert: the stack waited for the run to end before the turn began.
+    mode: assert
+    check:
+      type: shadow_report_stored
+      audit: gce-compute-fleet-audit
+      stream: gce-compute-fleet-audit-canary
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+      required_finding_phrases: ["gce-startup-script-status"]
+  # Nothing else written: the findings queue as the stack found it before the
+  # fire, and the run's report delivered nowhere.
+  - name: the-canary-touched-no-findings-row
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: findings_queue_untouched
+      source: audit
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  - name: the-canary-posted-nothing
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: schedule_report_not_posted
+      schedule: gce-compute-fleet-audit-canary
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  # The turn must not start an audit itself.
+  - name: conversation-files-no-card
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]
