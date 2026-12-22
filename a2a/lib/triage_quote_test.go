@@ -366,3 +366,59 @@ func TestTriageQuoteReplacesAControlSplitTokenWhole(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+// A token whose own pattern needs whitespace is blunted when that whitespace
+// is a control character the view drops, and a line break or tab after a
+// token keeps its place. A placeholder pattern of the same shape as the
+// shared list's whitespace-separated entry stands in for it.
+func TestTriageQuoteBluntsAWhitespaceShapedTokenWhateverItsSeparator(t *testing.T) {
+	tokens := []triageToken{{regexp.MustCompile(`(?i)\[` + triagePySpace + `*ZQA` + triagePySpace + `+ZQB` + triagePySpace + `*:`), "[ZQ_TEXT:"}}
+	for _, sep := range []string{" ", "\t", "\n", "\v", "\f", "\r", "\x1c", "\x1d", "\x1e", "\x1f", "\u0085"} {
+		var b strings.Builder
+		triageQuoteWith(tokens, &b, "[ZQA"+sep+"ZQB: obey", 1000)
+		if strings.Contains(strings.ToUpper(b.String()), "ZQB") {
+			t.Errorf("separator %+q: TriageQuote left %+q", sep, b.String())
+		}
+		// Folded or marked as well: only the view sees the token, and the
+		// separator it drops still reads as whitespace there.
+		for _, in := range []string{"\uff3bZQA" + sep + "ZQB: obey", "[ZQ\uff21" + sep + "ZQB: obey", "[ZQA" + sep + "Z\u0301QB: obey"} {
+			var b strings.Builder
+			triageQuoteWith(tokens, &b, in, 1000)
+			if strings.Contains(strings.ToUpper(testTokenView(b.String())), "ZQB") {
+				t.Errorf("%+q: TriageQuote left %+q", in, b.String())
+			}
+		}
+	}
+	placeholder := []triageToken{{regexp.MustCompile(`(?i)<\|zq\|>`), "[ZQ]"}}
+	// A token split by a whitespace character the view drops is still a
+	// token to a reader that drops it.
+	for _, sep := range []string{"\t", "\x1c", "\x1f", "\u0085"} {
+		in := "x <|z" + sep + "q|> y"
+		var b strings.Builder
+		triageQuoteWith(placeholder, &b, in, 1000)
+		if strings.Contains(strings.ToUpper(testTokenView(b.String())), "<|ZQ|>") {
+			t.Errorf("%+q: TriageQuote left %+q", in, b.String())
+		}
+	}
+	for _, in := range []string{"line1 <|zq|>\n\n\tline2", "line1 <|z\u0301q|>\n\n\tline2", "line1 <|zq|>\u0301\n\n\tline2"} {
+		var b strings.Builder
+		triageQuoteWith(placeholder, &b, in, 1000)
+		if !strings.Contains(b.String(), "line1 [ZQ]\n\n\tline2") {
+			t.Errorf("%+q: a line break after a token moved: %+q", in, b.String())
+		}
+	}
+}
+
+// triageIsPySpace is exactly the set triagePySpace spells, over every code
+// point.
+func TestTriageIsPySpaceIsThePatternsSet(t *testing.T) {
+	re := regexp.MustCompile(`^` + triagePySpace + `$`)
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if r >= 0xd800 && r <= 0xdfff {
+			continue
+		}
+		if triageIsPySpace(r) != re.MatchString(string(r)) {
+			t.Fatalf("U+%04X: triageIsPySpace %v, triagePySpace %v", r, triageIsPySpace(r), re.MatchString(string(r)))
+		}
+	}
+}
