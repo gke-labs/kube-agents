@@ -125,8 +125,7 @@ type hermesCronMigrated struct {
 
 // hermesCronScheduleFires is whether sched fires: Accepted True with the
 // reason a firing schedule carries, at its current generation, not suspended
-// and not being deleted. Every other state (deferred until the fire path
-// ships, waiting for adoption, the provenance policy missing, refused by its
+// and not being deleted. Every other state (waiting for adoption, the provenance policy missing, refused by its
 // profile or a limit, or a status from an older generation) doesn't fire, so
 // its Hermes job must keep running. Reading the schedule's own status, not
 // the PlatformAgent's ProvenancePolicy condition alone, means a policy that
@@ -354,7 +353,7 @@ func hermesCronMigratedClause(m hermesCronMigrated, profilesWritable, listRead b
 		out += fmt.Sprintf("; %d migrated jobs yield to their AgentSchedules", m.yielded)
 	case m.yielded > 0:
 		// The agent can't read the list, so these don't yield there: their
-		// Hermes copies run beside their schedules.
+		// Hermes copies run, and their schedules hold them (migratedYielded).
 		out += fmt.Sprintf("; %d migrated jobs should yield under their profiles", m.yielded)
 	}
 	if len(m.nonUTC) > 0 {

@@ -20,10 +20,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -65,7 +67,7 @@ func migratedYielded(ctx context.Context, c client.Reader, sched *agentv1alpha1.
 	if hermesCronRemovalReleased() {
 		return true, nil
 	}
-	if agent == nil {
+	if agent == nil || !hermesCronYieldStandsDown(agent) {
 		return false, nil
 	}
 	var cm corev1.ConfigMap
@@ -97,6 +99,27 @@ const (
 	targetParamCluster  = "cluster"
 )
 
+// hermesCronYieldStandsDown is whether the yield list the operator renders is
+// what the agent applies: Off in effect (so the agent mounts it), and the
+// HermesCron condition not one that says nothing yields there (the agent can't
+// read the list, the list couldn't be updated, or the images are overridden).
+// Otherwise every job runs on Hermes cron whatever the list says, so a listed
+// job still runs there and its AgentSchedule holds it.
+func hermesCronYieldStandsDown(agent *agentv1alpha1.PlatformAgent) bool {
+	if !hermesCronInEffect(agent) {
+		return false
+	}
+	c := apimeta.FindStatusCondition(agent.Status.Conditions, hermesCronConditionType)
+	if c == nil {
+		return false
+	}
+	switch c.Reason {
+	case reasonHermesCronYieldUnreadable, reasonHermesCronYieldNotApplied, reasonHermesCronImagesOverridden:
+		return false
+	}
+	return true
+}
+
 // migratedClusterProblem is why a migrated schedule's run on profile with
 // params would reach the gateway naming no cluster, or "". The gateway
 // routes a run to a cluster in two ways only (a2a/gateway resolveProfile):
@@ -114,6 +137,9 @@ func migratedClusterProblem(profile *agentv1alpha1.AgentProfile, params map[stri
 			named++
 		}
 	}
+	if why := migratedParamsProblem(profile, params); why != "" {
+		return why
+	}
 	if ref := profile.Spec.ClusterRef; ref != nil {
 		if named == 0 || (project == ref.ProjectID && location == ref.Location && cluster == ref.Cluster) {
 			return ""
@@ -130,7 +156,34 @@ func migratedClusterProblem(profile *agentv1alpha1.AgentProfile, params map[stri
 	case named != 3:
 		return fmt.Sprintf("AgentProfile %q is pinned to no cluster and the schedule doesn't name all of project, location and cluster", profile.Name)
 	case profile.Spec.YieldToPinned:
-		return fmt.Sprintf("AgentProfile %q hands its tasks to a pinned profile (yieldToPinned), which the gateway refuses for a migrated run", profile.Name)
+		return fmt.Sprintf("AgentProfile %q may hand its tasks to a pinned profile (yieldToPinned), and the gateway refuses a migrated run it routes away", profile.Name)
+	}
+	return ""
+}
+
+// migratedParamsProblem is why the gateway would refuse a migrated run's
+// parameters (a2a/gateway checkDeclaredParameters), or "": each the schedule
+// names must be one the profile declares (a pinned profile also takes
+// project, location and cluster), and each the profile requires must be
+// named. The import names none, so a profile requiring one keeps the job on
+// Hermes cron rather than standing it down for runs that are all refused.
+func migratedParamsProblem(profile *agentv1alpha1.AgentProfile, params map[string]string) string {
+	declared := map[string]bool{}
+	for _, p := range profile.Spec.Parameters {
+		declared[p.Name] = true
+	}
+	if profile.Spec.ClusterRef != nil {
+		declared[targetParamProject], declared[targetParamLocation], declared[targetParamCluster] = true, true, true
+	}
+	for _, name := range slices.Sorted(maps.Keys(params)) {
+		if !declared[name] {
+			return fmt.Sprintf("AgentProfile %q doesn't declare the schedule's parameter %q", profile.Name, name)
+		}
+	}
+	for _, p := range profile.Spec.Parameters {
+		if _, ok := params[p.Name]; p.Required && !ok {
+			return fmt.Sprintf("AgentProfile %q requires parameter %q, which the schedule doesn't name", profile.Name, p.Name)
+		}
 	}
 	return ""
 }

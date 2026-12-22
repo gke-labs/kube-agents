@@ -1343,6 +1343,12 @@ func (r *AgentScheduleReconciler) submitPending(ctx context.Context, sched *agen
 				Message: "held: Hermes cron still runs this job, so this run wasn't submitted; it's submitted once the job yields (spec.schedules.hermesCron Disabled in effect, the job in the yield list) or Hermes cron is removed",
 			})
 			pass.count(agentScheduleSkipsTotal.WithLabelValues(sched.Name, agentScheduleSkipHermesStillRunning))
+			if p.RunNow != "" && r.Recorder != nil {
+				// The token is handled with nothing run here, and Hermes cron
+				// runs the job on its own schedule only.
+				r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventRunNowIgnored,
+					"run-now %q ignored: Hermes cron still runs this migrated job, so its AgentSchedule doesn't run it", p.RunNow)
+			}
 			r.dropPending(sched, cronSched, now)
 			return false, nil
 		}

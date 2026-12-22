@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -79,6 +80,27 @@ func pinFixtureProfile(t *testing.T, f *scheduleFixture) {
 	}
 }
 
+// hermesCronOffInEffect sets the fixture's PlatformAgent as the off-switch
+// leaves it with Off in effect: spec.schedules.hermesCron Disabled, taken
+// effect, and the HermesCron condition at reason.
+func hermesCronOffInEffect(t *testing.T, f *scheduleFixture, reason string) {
+	t.Helper()
+	var agent agentv1alpha1.PlatformAgent
+	if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: "kubeagents-system", Name: "platform-agent"}, &agent); err != nil {
+		t.Fatal(err)
+	}
+	agent.Spec.Schedules = &agentv1alpha1.PlatformAgentSchedulesSpec{HermesCron: hermesCronOff}
+	agent.Status.HermesCron = &agentv1alpha1.HermesCronStatus{OffSinceGeneration: 1}
+	status := metav1.ConditionTrue
+	if reason != reasonHermesCronOff {
+		status = metav1.ConditionFalse
+	}
+	apimeta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{Type: hermesCronConditionType, Status: status, Reason: reason, Message: "test"})
+	if err := f.c.Update(context.Background(), &agent); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // provenanceReader is the fixture's API reader, for editing the provenance
 // policy or its binding in place.
 func provenanceReader(t *testing.T, f *scheduleFixture) client.Client {
@@ -125,6 +147,7 @@ func TestTheMigrationMarksAreThePolicysVariables(t *testing.T) {
 func TestAMigratedScheduleFiresOnlyWhileTheProvenancePolicyHolds(t *testing.T) {
 	f := newScheduleFixture(t, migratedMut)
 	yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
+	hermesCronOffInEffect(t, f, reasonHermesCronOff)
 	f.at(t, hourAt(0, 45))
 	cond := acceptedOf(t, f)
 	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != agentScheduleReasonValid || !strings.Contains(cond.Message, "migrated") {
@@ -201,6 +224,7 @@ func TestAMigratedSchedulesRunNowStartsARun(t *testing.T) {
 		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "tok-1"
 	})
 	yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
+	hermesCronOffInEffect(t, f, reasonHermesCronOff)
 	f.at(t, hourAt(0, 45))
 	if len(f.gw.origins) != 1 || f.gw.origins[0] != scheduleTriggerOriginMigrated {
 		t.Fatalf("origins = %v, want one migrated run", f.gw.origins)
@@ -664,21 +688,38 @@ func TestAMigratedScheduleIsHeldWhileItsHermesCopyRuns(t *testing.T) {
 	t.Run("Off in effect, its job not listed: held", func(t *testing.T) {
 		f := newScheduleFixture(t, migratedMut)
 		yieldMigrated(t, f, true, "fleet-audit", "another-job")
+		hermesCronOffInEffect(t, f, reasonHermesCronOff)
 		held(t, f)
 	})
+	t.Run("listed, but Off not in effect (a stale list): held", func(t *testing.T) {
+		f := newScheduleFixture(t, migratedMut)
+		yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
+		held(t, f)
+	})
+	for _, reason := range []string{reasonHermesCronYieldUnreadable, reasonHermesCronYieldNotApplied, reasonHermesCronImagesOverridden} {
+		t.Run("listed, but nothing yields ("+reason+"): held", func(t *testing.T) {
+			f := newScheduleFixture(t, migratedMut)
+			yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
+			hermesCronOffInEffect(t, f, reason)
+			held(t, f)
+		})
+	}
 	t.Run("listed under another profile: held", func(t *testing.T) {
 		f := newScheduleFixture(t, migratedMut)
 		yieldMigrated(t, f, true, "cluster", "a1b2c3d4e5f6")
+		hermesCronOffInEffect(t, f, reasonHermesCronOff)
 		held(t, f)
 	})
 	t.Run("a list the PlatformAgent doesn't control: held", func(t *testing.T) {
 		f := newScheduleFixture(t, migratedMut)
 		yieldMigrated(t, f, false, "fleet-audit", "a1b2c3d4e5f6")
+		hermesCronOffInEffect(t, f, reasonHermesCronOff)
 		held(t, f)
 	})
 	t.Run("its job listed: submitted", func(t *testing.T) {
 		f := newScheduleFixture(t, migratedMut)
 		yieldMigrated(t, f, true, "fleet-audit", "a1b2c3d4e5f6")
+		hermesCronOffInEffect(t, f, reasonHermesCronOff)
 		fires(t, f)
 	})
 	t.Run("the removal release: submitted with no list", func(t *testing.T) {
@@ -719,9 +760,15 @@ func TestAMigratedScheduleIsAdmittedOnlyWithAClusterTarget(t *testing.T) {
 		{"takes a target, all three named", nil, takesTarget, false, full, ""},
 		{"takes a target, cluster alone", nil, takesTarget, false, map[string]string{"cluster": "prod"}, "doesn't name all of"},
 		{"takes a target, none named", nil, takesTarget, false, nil, "doesn't name all of"},
-		{"no pin and no target", nil, nil, false, full, "doesn't take a cluster target"},
+		{"no pin and no target", nil, nil, false, full, "doesn't declare the schedule's parameter"},
+		{"no pin and no target, none named", nil, nil, false, nil, "doesn't take a cluster target"},
 		{"project-shaped", nil, []agentv1alpha1.AgentProfileParameter{{Name: "project", Required: true}}, false, map[string]string{"project": "p1"}, "doesn't take a cluster target"},
 		{"takes a target but yields to a pinned profile", nil, takesTarget, true, full, "yieldToPinned"},
+		// The gateway's parameter check (checkDeclaredParameters).
+		{"pinned, a required parameter the import doesn't name", pinned, []agentv1alpha1.AgentProfileParameter{{Name: "namespace", Required: true}}, false, nil, "requires parameter \"namespace\""},
+		{"pinned, an optional parameter unnamed", pinned, []agentv1alpha1.AgentProfileParameter{{Name: "namespace"}}, false, nil, ""},
+		{"pinned, a parameter the profile doesn't declare", pinned, nil, false, map[string]string{"namespace": "x"}, "doesn't declare the schedule's parameter \"namespace\""},
+		{"takes a target, all three named, another required one missing", nil, append(slices.Clone(takesTarget), agentv1alpha1.AgentProfileParameter{Name: "namespace", Required: true}), false, full, "requires parameter"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit"}}
