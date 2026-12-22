@@ -898,7 +898,7 @@ class ReadPairsTest(unittest.TestCase):
         # The names of the operator's built-in table (builtinSchedules) and of the two rows of the weekly brief.
         streams = (
             "compliance-audit-canary", "fleet-consistency-drift-canary", "ai-security-audit-canary",
-            "upgrade-retrospective-canary", "feedback-prompt-canary", self.BRIEF[1], self.CANARY[1],
+            "upgrade-retrospective-canary", "stockout-prevention-canary", "feedback-prompt-canary", self.BRIEF[1], self.CANARY[1],
         )
         value = ",".join(f"fleet-audit:{stream}" for stream in streams)
         self.assertEqual(frozenset(("fleet-audit", stream) for stream in streams), self.parse(value))
