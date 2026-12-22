@@ -1293,9 +1293,8 @@ every named profile to the chart's reserved names. The first and only entry so f
     `delegateTargets` (`turnDelegateServer`, `a2a/worker-adapter/coreagent_mcp.go`);
   - its profile is one the entry names, by the AgentProfile name the operator renders into the pod
     as `PROFILE`. The `scopeClusterSet` entry names the shipped fleet-audit profile
-    (`declaredFileProfiles`: `fleet-audit` only, the one name the chart reserves).
-    `fleet-audit-project` joins with #6667 part 2 (a parent delegating a project child), reserved
-    in the chart at the same time;
+    (`declaredFileProfiles`: `fleet-audit` only). The chart also reserves `fleet-audit-project`,
+    which isn't in the list: it never delegates, and a project task runs no child;
   - every MCP server the turn runs is one the image ships (`declaredFileShippedMCPServers`: today the
     worker's own delegate server, `a2a`), each named once. A user can make an AgentProfile with the
     same name, so the name alone isn't enough.

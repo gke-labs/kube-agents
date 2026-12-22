@@ -224,7 +224,7 @@ spec:
 The fleet-audit-project profile (#6667): a built-in schedule's run of one
 Google Cloud project's audit. Its persona is agents/fleet-audit-project/persona,
 published as the persona-fleet-audit-project image; its report scripts and
-collectors (with #10255) are in the worker image (/opt/kube-agents/scripts/fleet-audit). Its
+collectors are in the worker image (/opt/kube-agents/scripts/fleet-audit). Its
 card declares project (required) and dry_run, and neither location nor cluster,
 so a task for it takes a project target (docs/designs/profile-reads-with-no-cluster.md
 row 4), which only a built-in schedule's own run is given. It never delegates

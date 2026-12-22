@@ -1,7 +1,7 @@
 # persona-fleet-audit-project: the fleet-audit-project AgentProfile's persona
 # (agents/fleet-audit-project/persona, #6667) as a persona image, for a built-in
 # schedule's run of one project's audit. Text only: its report scripts and
-# collectors (with #10255) are in the worker image (/opt/kube-agents/scripts/fleet-audit,
+# collectors are in the worker image (/opt/kube-agents/scripts/fleet-audit,
 # a2a/Dockerfile.worker).
 #
 # The operator mounts an image's /files at /persona in the profile's worker

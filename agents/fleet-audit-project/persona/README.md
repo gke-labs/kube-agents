@@ -10,9 +10,9 @@ It's published as the `persona-fleet-audit-project` image (`a2a/Dockerfile.perso
 
 `skills/fleet-audit-project/` is the persona's own [`SKILL.md`](skills/fleet-audit-project/SKILL.md) and [`references/findings-document.md`](skills/fleet-audit-project/references/findings-document.md), a copy of the platform skill's with its one path and three links to references the persona doesn't carry rewritten. `a2a/lib/persona/coreagent/fleet_audit_project_persona_test.go` holds the copy to its source with only those edits.
 
-The report scripts and the two audits' collectors aren't in the persona: they're in the worker image, in `/opt/kube-agents/scripts/fleet-audit` (`a2a/Dockerfile.worker`). The collectors join it with #10255.
+The report scripts and the two audits' collectors aren't in the persona: they're in the worker image, in `/opt/kube-agents/scripts/fleet-audit` (`a2a/Dockerfile.worker`).
 
 ## What a run needs that isn't here
 
-- The audits' SOPs and the checks each run evaluates: they come with the built-in schedule rows that run this persona (#10241, #10242), in each run's request.
+- The audit to run, its collector and its scope flags: each built-in schedule row that runs this persona names them in its request (#10241's `gce-compute-fleet-audit-canary`; #10242's comes later). The checks each run evaluates are the ones its collector's manifest lists.
 - A live finish.

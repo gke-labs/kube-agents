@@ -320,8 +320,9 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/verbatim-results.js
 # The GCE compute and networking fabric audits' collectors (#10241, #10242)
 # need collect.py's closure plus logging_reads.py, which the compute one
 # imports. Each reads one project when run with --project-id and the declared
-# scope's flags; their built-in rows, which need a child credential for a
-# project (#6667), come later.
+# scope's flags. The compute audit's built-in row, gce-compute-fleet-audit-canary
+# (#10241), runs its collector as a top task on the fleet-audit-project
+# profile; the networking audit's row (#10242) comes later.
 COPY --chmod=0644 agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_readiness.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_shape_tables.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/known_issues.json \
