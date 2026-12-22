@@ -365,14 +365,15 @@ func TestProbeSkipsTheAgentProfileListWhenNoPlatformAgentExists(t *testing.T) {
 	}
 }
 
-// A PlatformAgent the operator parked (an older one shares its namespace)
-// runs nothing, so discovery leaves it out; any other Ready reason keeps it.
+// A PlatformAgent the operator parked (an older one shares its namespace, or
+// is the cluster's active agent elsewhere) runs nothing, so discovery leaves it out; any other Ready reason keeps it.
 func TestAParkedPlatformAgentIsNotADeployment(t *testing.T) {
 	for _, tc := range []struct {
 		json   string
 		parked bool
 	}{
 		{`{"status":{"conditions":[{"type":"Ready","status":"False","reason":"AnotherPlatformAgentInNamespace"}]}}`, true},
+		{`{"status":{"conditions":[{"type":"Ready","status":"False","reason":"AnotherPlatformAgentInCluster"}]}}`, true},
 		{`{"status":{"conditions":[{"type":"Ready","status":"False","reason":"ReservedServiceAccountName"}]}}`, false},
 		{`{"status":{"conditions":[{"type":"Ready","status":"True","reason":"Reconciled"}]}}`, false},
 		{`{"status":{"conditions":[{"type":"Other","status":"False","reason":"AnotherPlatformAgentInNamespace"}]}}`, false},
@@ -404,6 +405,7 @@ func TestDiscoveryLeavesOutAParkedPlatformAgent(t *testing.T) {
 	}
 	active := agent("platform-agent", "True", "Reconciled")
 	parked := agent("platform-agent-2", "False", "AnotherPlatformAgentInNamespace")
+	parkedInCluster := agent("platform-agent-3", "False", "AnotherPlatformAgentInCluster")
 	for _, tc := range []struct {
 		name         string
 		items        []map[string]any
@@ -412,6 +414,8 @@ func TestDiscoveryLeavesOutAParkedPlatformAgent(t *testing.T) {
 	}{
 		{"an active and a parked agent", []map[string]any{active, parked}, []string{"platform-agent"}, true},
 		{"only a parked agent", []map[string]any{parked}, nil, false},
+		{"an active agent and one parked in the cluster", []map[string]any{active, parkedInCluster}, []string{"platform-agent"}, true},
+		{"only an agent parked in the cluster", []map[string]any{parkedInCluster}, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var profileLists atomic.Int32
