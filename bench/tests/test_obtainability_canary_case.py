@@ -11,6 +11,7 @@ declared workload's id.
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 from pathlib import Path
 
@@ -32,6 +33,7 @@ REQUIRED_FINDINGS = [
 DECLARED_FINDING = ("no-pdb", "seeded-a", "seeded-intent", "Deployment/notification-relay")
 
 
+@functools.cache
 def _audit_report():
     spec = importlib.util.spec_from_file_location("audit_report_for_case_ids", AUDIT_REPORT)
     module = importlib.util.module_from_spec(spec)
