@@ -60,10 +60,10 @@ ARG ENVOY_IMAGE=envoyproxy/envoy
 ARG GH_VERSION=2.108.0
 ARG GOLANG_IMAGE=golang
 ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
-# The credential-proxy image's base: the Python the inventory already pins for
-# the shell sandbox, not the Hermes image. See the proxy-tools stage.
-ARG PYTHON_IMAGE=python
-ARG PYTHON_VERSION=3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
+# The credential-proxy image's base: Ubuntu 26.04 LTS pinned by digest in
+# images.json, not the Hermes image. See the proxy-tools stage.
+ARG UBUNTU_IMAGE=ubuntu
+ARG UBUNTU_VERSION=resolute@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 # Declared here as well as in the `platform` stage that consumes it, so the
 # credential-proxy build -- which shares deploy/docker/cloudbuild.yaml and is
 # therefore handed the same --build-arg -- does not warn about an argument no
@@ -345,7 +345,7 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # copies this tree in as its one base layer: a file an upgrade replaces in a
 # later layer stays in the layer under it, and here the old file is never in a
 # pushed image. The credential-proxy image is not built on this tree: it is
-# built on the python base, and its proxy-tools stage upgrades its own Debian
+# built on the Ubuntu base, and its proxy-tools stage upgrades its own Ubuntu
 # packages from the live archive. The archive is the pinned snapshot only for
 # this RUN; the
 # image keeps Hermes' own sources, so agent-base's later installs read the live
@@ -3796,7 +3796,7 @@ ENV KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 # binary and its config, the two Go binaries start-services supervises, and the
 # container's entrypoint.
 #
-# FROM the python base, not FROM agent-base. This is the one image that holds
+# FROM the Ubuntu base, not FROM agent-base. This is the one image that holds
 # real credentials, and nothing it runs is Hermes: start-services launches
 # Python scripts from /opt/defaults/scripts, Envoy and two static Go
 # binaries, and the scripts' only reference to a Hermes module is a guarded
@@ -3807,8 +3807,8 @@ ENV KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 # Here the package set is declared: the apt list below, the pinned CLIs, and
 # deploy/docker/credential-proxy-requirements.txt.
 #
-# The base is the python image the inventory already pins for the shell
-# sandbox, so the change adds no upstream to mirror. gcloud does not use it: the
+# The base is the Ubuntu 26.04 LTS image pinned in images.json (restricted to
+# main and universe components). gcloud does not use the system Python: the
 # google-cloud-cli package carries its own interpreter.
 #
 # What the stage keeps from the image it replaces, because something outside
@@ -3836,7 +3836,7 @@ ENV KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 # /etc/envoy and the other directories are made in the RUNs rather than by a
 # COPY, because a `--chmod`ed COPY propagates its file mode to the parents it
 # creates and 0644 on a directory is not traversable by the runtime uid.
-FROM ${PYTHON_IMAGE}:${PYTHON_VERSION} AS proxy-tools
+FROM ${UBUNTU_IMAGE}:${UBUNTU_VERSION} AS proxy-tools
 
 # The two the Hermes image set and the processes here ran under: unbuffered
 # output, so a log line reaches the container log when it is written, and no
@@ -3883,11 +3883,11 @@ ENV PYTHONUNBUFFERED=1 \
 # vendored library's single module named `test.py` (chardet, crcmod, fasteners)
 # stays, because no name here is `test.py`.
 ARG GCLOUD_VERSION=595.0.0
-ARG KUBECTL_VERSION=1.36.8
-ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
-ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
+ARG KUBECTL_VERSION=1.38.0
+ARG KUBECTL_SHA256_AMD64=1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd
+ARG KUBECTL_SHA256_ARM64=221b7e17e75568a6b65f8c73e8c2db5392784c0083328b83e9c80e603817eee0
 ARG GH_VERSION
-# The license files of the software here that no Debian package brings, under
+# The license files of the software here that no OS package brings, under
 # /usr/share/licenses/<name>. kubectl's are the LICENSES tree of
 # kubernetes.tar.gz, the small archive of the same release on dl.k8s.io, as in
 # the shell sandbox (tests/test_image_tool_notices.py holds the images' digests
@@ -3901,21 +3901,22 @@ ARG GH_VERSION
 # verified against ENVOY_VERSION and /usr/local/bin/envoy below. Rust crates
 # for Envoy's builtin dynamic-module extensions are fetched from Envoy's pinned
 # Cargo.lock into /usr/share/licenses/envoy/rust/ via cargo_notices.py.
-# google-cloud-cli is a Debian package with its own copyright file, and carries
+# google-cloud-cli is a .deb package with its own copyright file, and carries
 # the license files of what it bundles inside /usr/lib/google-cloud-sdk.
 # ENVOY_VERSION pins the image by tag and digest (v1.2.3@sha256:...); the tag
 # half is the release the two files are read from.
 ARG ENVOY_VERSION
-ARG KUBERNETES_TAR_SHA256=bb8a1a397e444de470f559a0e4089bd73f0357ae2bf89331d34878133d3e007e
+ARG KUBERNETES_TAR_SHA256=b6ce0b9ed3e26ef809c057b5397e43370cf163d0d2f042d5e0790042d3a98b76
 ARG GH_LICENSE_SHA256=6da4adc42392c8485e40b4251c7e332fc3352df1947c9ffade71dd60b14a7a4f
 ARG ENVOY_LICENSE_SHA256=cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
 ARG ENVOY_NOTICE_SHA256=329d90738f1ee3633da8e7439ea6f9624ec6274a9cbd72437aafa0e8df9de32e
 ARG ENVOY_CARGO_LOCK_SHA256=5d56bce0f6c04ebf961e2b23405b61920b778a1e1ac5413be2c733e5fb75aac1
-# `apt-get upgrade` because `install` leaves a package the python base already
-# holds at the base's version, even when Debian has published a security
+# `apt-get upgrade` because `install` leaves a package the Ubuntu base already
+# holds at the base's version, even when Ubuntu has published a security
 # update for it (openssl, for one). It runs on the same `apt-get update` as the
-# install, so both take the newest version the base's sources (trixie,
-# trixie-updates and trixie-security) offer when the layer is built.
+# install, so both take the newest version the restricted `main` and `universe`
+# Ubuntu sources (resolute, resolute-updates and resolute-security) offer when
+# the layer is built.
 # `upgrade` installs no new package, so it says nothing about an update that
 # needs one and leaves it out: the commands after it fail the build if a
 # package is on hold or kept back, as hermes-cleaned does. The simulation is
@@ -3928,19 +3929,24 @@ ARG ENVOY_CARGO_LOCK_SHA256=5d56bce0f6c04ebf961e2b23405b61920b778a1e1ac5413be2c7
 # the agent image takes them into this image too. The first command only
 # puts the date in the build log.
 ARG DEBIAN_SNAPSHOT
-RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSHOT (${DEBIAN_SNAPSHOT}) moves" && \
+RUN : "Ubuntu packages as the archive has them, layer rebuilt when DEBIAN_SNAPSHOT (${DEBIAN_SNAPSHOT}) moves" && \
+    sed -i 's|^Components: .*|Components: main universe|' /etc/apt/sources.list.d/ubuntu.sources && \
+    ! grep -Eq '^Components:.*\b(restricted|multiverse)\b' /etc/apt/sources.list.d/ubuntu.sources && \
     apt-get update && \
-    apt-get upgrade -y --no-install-recommends && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && \
     test -z "$(apt-mark showhold)" && \
     simulated="$(apt-get -s dist-upgrade)" && \
     if printf '%s\n' "${simulated}" | grep -q '^Inst'; then echo "the upgrade kept a package back" >&2; exit 1; fi && \
-    apt-get install -y --no-install-recommends \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates \
       curl \
       git \
-      procps && \
+      procps \
+      python3 && \
+    ln -sf /usr/bin/python3 /usr/local/bin/python3 && \
     curl -fsSL --retry 8 --retry-all-errors -o /usr/share/keyrings/cloud.google.asc https://packages.cloud.google.com/apt/doc/apt-key.gpg && \
     echo "deb [signed-by=/usr/share/keyrings/cloud.google.asc] https://packages.cloud.google.com/apt cloud-sdk main" > /etc/apt/sources.list.d/google-cloud-sdk.list && \
-    apt-get update && apt-get install -y --no-install-recommends \
+    apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       "google-cloud-cli=${GCLOUD_VERSION}-0" \
       "google-cloud-cli-gke-gcloud-auth-plugin=${GCLOUD_VERSION}-0" && \
     GSUTIL=/usr/lib/google-cloud-sdk/platform/gsutil && \
@@ -3999,13 +4005,12 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
 #
 # pip goes once it has checked what it installed: nothing here installs a
 # package at run time, and the installer and the libraries it vendors are not
-# something the credential container needs to hold. That is two removals: the
-# installed package, and the wheel the standard library's ensurepip bundles,
-# which `python3 <wheel>/pip` runs as it stands and /tmp is writable. Nothing
-# here calls ensurepip or makes a venv. The base image's layer still carries
-# the files; this interpreter's tree under /usr/local does not, and the checks
-# after the removal fail the build if a pip wheel is left there, if pip
-# imports, or if ensurepip can still install one. That is this interpreter
+# something the credential container needs to hold. python3-pip is installed
+# transiently in this RUN and purged right after `pip check` with
+# `apt-get purge -y --auto-remove` so no pip files remain in an earlier layer;
+# Ubuntu's apt python3 ships no ensurepip bundle. The checks after the purge
+# fail the build if a pip wheel is left under /usr (outside google-cloud-sdk),
+# if pip imports, or if ensurepip can still install one. That is this interpreter
 # only: the google-cloud-cli package ships an interpreter of its own under
 # /usr/lib/google-cloud-sdk/platform, with its own pip, and this stage leaves
 # that as Google ships it.
@@ -4020,13 +4025,15 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
 # /mnt, a directory the base image has, so nothing of it is in the layer.
 COPY deploy/docker/credential-proxy-requirements.txt /tmp/credential-proxy-requirements.txt
 RUN --mount=type=bind,source=hack/licenses,target=/mnt \
-    python3 -m pip install --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: \
+    DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pip && \
+    python3 -m pip install --break-system-packages --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: \
       -r /tmp/credential-proxy-requirements.txt && \
     rm -f /tmp/credential-proxy-requirements.txt && \
     python3 -m pip check && \
-    python3 -m pip uninstall --yes --disable-pip-version-check --root-user-action ignore pip && \
-    rm -rf "$(python3 -c 'import ensurepip, os; print(os.path.join(os.path.dirname(ensurepip.__file__), "_bundled"))')" && \
-    test -z "$(find /usr/local -xdev -iname 'pip-*.whl' -print -quit)" && \
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove python3-pip && \
+    rm -rf /var/lib/apt/lists/* && \
+    test -z "$(find /usr -xdev -path /usr/lib/google-cloud-sdk -prune -o -iname 'pip-*.whl' -print -quit)" && \
     ! python3 -c "import pip" 2>/dev/null && \
     ! python3 -m ensurepip >/dev/null 2>&1 && \
     python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages && \
@@ -4036,7 +4043,7 @@ assert httplib2.ProxyInfo(httplib2.socks.PROXY_TYPE_HTTP, 'proxy.invalid', 3128)
     STDLIB="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])')" && \
     PURELIB="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" && \
     [ -d "$STDLIB" ] && [ -d "$PURELIB" ] && \
-    { python3 -m compileall -q -j 0 "$STDLIB" || true; } && \
+    { python3 -m compileall -q -j 0 "$STDLIB" "$PURELIB" || true; } && \
     [ "$(find "$STDLIB" -name '*.pyc' -not -path "$PURELIB/*" | head -500 | wc -l)" -ge 500 ] && \
     [ "$(find "$PURELIB" -name '*.pyc' | head -1000 | wc -l)" -ge 1000 ] && \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
@@ -4066,7 +4073,7 @@ RUN groupadd --gid 10000 hermes && \
     mkdir -p -m 0755 /opt/defaults /usr/local/share/kube-agents /opt/hermes/.venv/bin && \
     chmod 0755 /opt/defaults && \
     ln -s /usr/local/bin/python3 /opt/hermes/.venv/bin/python3 && \
-    /opt/hermes/.venv/bin/python3 -c "import sys, yaml; assert sys.prefix == '/usr/local', sys.prefix"
+    /opt/hermes/.venv/bin/python3 -c "import sys, yaml; assert sys.prefix == '/usr', sys.prefix"
 
 COPY --from=envoy-bin --chmod=0755 /usr/local/bin/envoy /usr/local/bin/envoy
 # The event watcher and the drift detector, which start-services supervises in
@@ -4184,6 +4191,19 @@ COPY --chown=root:root --chmod=0755 \
      deploy/shared/sqlite_journal_migrate.py \
      deploy/shared/terminal_env_pin.py \
      /opt/defaults/scripts/
+
+# The command policy above knows each global flag of the kubectl proxy-tools
+# installs. The broker reads every kubectl command line with the tables of
+# command_policy.py: a global flag in none of them is one it cannot read, and
+# one that changes where the request goes (`--proxy-url`, new in kubectl 1.37)
+# would not be refused. deploy/sandbox/check_kubectl_global_flags.py runs
+# `kubectl options` on the installed binary and fails the build, with the names
+# of the flags, for one no table has, so a kubectl version change that brings a
+# flag stops here. -B, so the check writes no bytecode into
+# /opt/defaults/scripts; the script is mounted for the RUN and is in no layer,
+# which the RUN leaves empty.
+RUN --mount=type=bind,source=deploy/sandbox/check_kubectl_global_flags.py,target=/tmp/check_kubectl_global_flags.py \
+    python3 -I -B /tmp/check_kubectl_global_flags.py /usr/local/bin/kubectl /opt/defaults/scripts/command_policy.py
 
 # No lockfile ships, and no test of this repository or test/`requirements*.txt`
 # of gsutil, as in the agent image (the comment above hermes-cleaned says why).

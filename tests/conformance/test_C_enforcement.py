@@ -261,8 +261,10 @@ class C1IsolationIsStructural(unittest.TestCase):
         mounting the projected volume (a mount is per container, the volume
         per pod), and a shared process namespace, through which a neighbour
         reads /proc/<pid>/root of the container that holds it. Checked on
-        every golden. Until the operator projects the audience the first holds
-        because nothing mounts it; the process namespace holds regardless.
+        every golden. The operator projects the audience only with
+        spec.harness.tuning.triage.watcherSubmit on (golden_triage_watchers);
+        elsewhere the first holds because nothing mounts it, and the process
+        namespace holds regardless.
         Minting a token instead is the next test's.
         """
         for fixture, documents in h.golden_documents().items():
@@ -1869,7 +1871,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         The form is the store listener's row above. The names the listener
         reads, each spelled through a module constant, are all in the
         operator's findingsListenerEnvNames, and its subject, its pod-name
-        prefix and its key are among them. A name that is not reserved is
+        prefix and its two keys are among them. A name that is not reserved is
         one that spec.deployment.env can set.
 
         The listener's source does not name the Session KV key's variable.
@@ -1909,6 +1911,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertLessEqual(read, reserved, "the listener reads a name a CR can set through spec.deployment.env")
         for name in (
             "FINDINGS_LISTENER_ALLOWED_SUBJECT", "FINDINGS_LISTENER_ALLOWED_POD_PREFIX", "FINDINGS_LISTENER_API_KEY",
+            "FINDINGS_LISTENER_EVENTS_API_KEY",
         ):
             self.assertIn(name, read, f"the listener does not read {name}")
 
@@ -1927,14 +1930,14 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertEqual(opened, ["SESSION_KV_URL + target"], "the forward opens an address other than Session KV's")
 
     def test_C1_the_findings_listener_starts_without_the_session_kv_key(self) -> None:
-        """The findings listener's process gets the findings key and not the Session KV key.
+        """The findings listener's process gets the findings key and the events key, and not the Session KV key.
 
         Three parts. The start script has one line that names the listener's
         script, and that line runs it through the key program. The key
         program, run with a Session KV key, replaces itself with the command
         in the environment that `listener_environment` gives. That
-        environment has no `SESSION_KV_API_KEY`, and the findings key in it
-        is not the Session KV key; for an empty Session KV key there is no
+        environment has no `SESSION_KV_API_KEY`, and neither derived key in
+        it is the Session KV key; for an empty Session KV key there is no
         environment, so nothing is started.
         """
         from unittest import mock
@@ -1956,9 +1959,21 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         module = h.findings_key_module()
         key = "conformance-session-kv-key"
-        environ = {"SESSION_KV_API_KEY": key, "FINDINGS_LISTENER_API_KEY": "from-the-container", "PATH": "/usr/bin"}
+        environ = {
+            "SESSION_KV_API_KEY": key,
+            "FINDINGS_LISTENER_API_KEY": "from-the-container",
+            "FINDINGS_LISTENER_EVENTS_API_KEY": "from-the-container",
+            "PATH": "/usr/bin",
+        }
         child = module.listener_environment(environ)
-        self.assertEqual(child, {"FINDINGS_LISTENER_API_KEY": module.derive(key), "PATH": "/usr/bin"})
+        self.assertEqual(
+            child,
+            {
+                "FINDINGS_LISTENER_API_KEY": module.derive(key),
+                "FINDINGS_LISTENER_EVENTS_API_KEY": module.derive_events(key),
+                "PATH": "/usr/bin",
+            },
+        )
         self.assertNotIn(key, child.values())
         for empty in ({}, {"SESSION_KV_API_KEY": ""}, {"SESSION_KV_API_KEY": " ", "PATH": "/usr/bin"}):
             with self.subTest(environ=empty):

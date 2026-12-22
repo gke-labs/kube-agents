@@ -9,6 +9,7 @@ import cluster_metadata_scope
 import config_connector_metadata
 import container_metadata
 import instance_metadata
+import monitoring_exclusion
 import codecs
 import collections
 import contextlib
@@ -311,7 +312,7 @@ KUBECTL_TIMEOUT_FLAGS = ("--request-timeout", "--timeout")
 # object (a kind in a namespace, a name prefix, several names) unless
 # `--show-events` is on the command line; 1.35 printed them. The sandbox and
 # worker images restore the default with a preferences file, which cannot help
-# here: this kubectl runs with preferences off (KUBECTL_KUBERC=false, below).
+# here: this kubectl runs with preferences off (KUBERC=off, below).
 # So the executor adds the flag to a `describe` whose caller gave no form of
 # it. See `_kubectl_with_describe_events`.
 KUBECTL_DESCRIBE_VERB = "describe"
@@ -1301,6 +1302,9 @@ MCP_RELAY_REPLY_CODED = (
 # own with the exception type, never its message.
 MCP_RELAY_REPLY_UNREADABLE = ("UPSTREAM_UNREADABLE", "the upstream reply could not be read")
 MCP_RELAY_REPLY_UNREADABLE_LOG = "mcp reply unreadable request_id=%s type=%s"
+# The `error` text of the MCP relay's answer to a request whose body is shorter
+# than its Content-Length. The Cloud API relay answers the same text.
+MCP_RELAY_BODY_NOT_ARRIVED = "the request body did not arrive"
 # The audit-report routes' lines for a redacted answer, and their refusal for
 # an answer that `redact_reply_body` cannot process: a 502 with no content of
 # the store, and a line with the exception type, never its message.
@@ -3670,8 +3674,16 @@ PROFILE_API_RELAY_TASK_PROJECT_NUMBER = (
     " project by its ID, so a profile caller on this task gets no such read"
 )
 PROFILE_API_RELAY_UNFILTERED = (
-    "this install excludes clusters, and the broker has no filter for a Monitoring or Trace read"
-    " that leaves an excluded cluster out, so a profile caller gets no such read"
+    "this install excludes clusters, and the broker has no filter for this Monitoring or Trace read"
+    " that leaves an excluded cluster out, so a profile caller gets no such read; a timeSeries read"
+    " anchored to the task's cluster is admitted"
+)
+# A profile caller's timeSeries read while the install excludes a cluster, in a
+# form monitoring_exclusion doesn't admit (#10271).
+RULE_PROFILE_MONITORING_UNANCHORED = "caller.profile-monitoring-unanchored"
+PROFILE_API_RELAY_UNANCHORED = (
+    "this install excludes clusters, so a profile caller's timeSeries read must be anchored to the"
+    " task's cluster"
 )
 # Query keys that can name a project other than the one in the path, or charge
 # another project: the fields that the path binds (`name`, `parent`, and the
@@ -3773,9 +3785,13 @@ def profile_api_relay_refusal(
     for the keys that the relay strips), and each key, decoded once, has the
     form of PROFILE_API_RELAY_QUERY_KEY_FORM; the read names its project by ID; the
     project is the task's project; the task's target is not excluded or held,
-    as on the exec route; and a Monitoring or Trace read, for which the broker
-    has no filter that leaves an excluded cluster out, is refused while the
-    install excludes one.
+    as on the exec route; and while the install excludes a cluster, a
+    timeSeries read is admitted only in the anchored form of
+    monitoring_exclusion (its answer is filtered too, profile_answer_refusal),
+    metricDescriptors, which carry no series, are admitted (their answer cut
+    to Google's own metrics), and each other
+    Monitoring or Trace read, for which the broker has no filter that leaves
+    an excluded cluster out, is refused.
 
     The hold is on the project that the read names. A Monitoring read on the
     scoping project of a metrics scope can also return the series of the
@@ -3808,10 +3824,51 @@ def profile_api_relay_refusal(
     try:
         exclusions.check(target.project, target.location, target.cluster)
         if rule_id != api_policy.LOGGING_ENTRIES_LIST_RULE and exclusions.log_exclusion_clause() is not None:
-            return scope_exclude.RULE_EXCLUDED_CLUSTER, PROFILE_API_RELAY_UNFILTERED
+            if rule_id == monitoring_exclusion.TIMESERIES_RULE:
+                try:
+                    monitoring_exclusion.rebuilt_query(query, target.project, target.location, target.cluster)
+                except monitoring_exclusion.Unanchored as exc:
+                    return RULE_PROFILE_MONITORING_UNANCHORED, f"{PROFILE_API_RELAY_UNANCHORED}: {exc}"
+            elif rule_id != monitoring_exclusion.METRIC_DESCRIPTORS_RULE:
+                return scope_exclude.RULE_EXCLUDED_CLUSTER, PROFILE_API_RELAY_UNFILTERED
     except scope_exclude.ExcludedCluster as exc:
         return exc.rule, str(exc)
     return None
+
+
+def profile_answer_refusal(
+    principal: Any, rule_id: str, exclusions: "scope_exclude.Exclusions",
+) -> tuple["ClusterTarget | None", tuple[str, str] | None]:
+    """At answer time, for a profile caller's relay read other than Logging:
+    the target whose series the answer is cut to, and why the answer is
+    refused instead, if it is.
+
+    The target is not None only for a timeSeries or metricDescriptors read
+    while the install excludes a cluster: monitoring_exclusion.filtered_answer
+    then passes only that target's series, and filtered_descriptors only the
+    descriptors of Google's own metrics. The scope and hold files are read again here, so an
+    edit that lands during the read is held to: an excluded or held target, or
+    a file the broker can't read, refuses the answer, and so does an exclusion
+    that appeared during a Monitoring or Trace read this module has no filter
+    for. Each other role, and the Logging read (whose body carried the
+    clause), gets (None, None).
+    """
+    if getattr(principal, "role", "") != CALLER_ROLE_PROFILE or rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE:
+        return None, None
+    target = getattr(principal, "task_target", None)
+    if not isinstance(target, ClusterTarget):
+        return None, None
+    try:
+        exclusions.check(target.project, target.location, target.cluster)
+        if exclusions.log_exclusion_clause() is None:
+            return None, None
+    except scope_exclude.ExcludedCluster as exc:
+        return None, (exc.rule, str(exc))
+    if rule_id == monitoring_exclusion.TIMESERIES_RULE:
+        return target, None
+    if rule_id == monitoring_exclusion.METRIC_DESCRIPTORS_RULE:
+        return target, None
+    return None, (scope_exclude.RULE_EXCLUDED_CLUSTER, PROFILE_API_RELAY_UNFILTERED)
 
 
 def withheld_log_namespaces(workload: str, environ: Mapping[str, str]) -> frozenset[str] | None:
@@ -4651,6 +4708,11 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # on the helpers profile alone (report_upgrade_readiness_watch_permits,
     # _handle_upgrade_readiness_watch).
     (credential_proxy_client.UPGRADE_READINESS_WATCH_ROUTE_PREFIX, (CALLER_ROLE_PROFILE,)),
+    # The listing-none watch's one read (#5622), the same way: the profile
+    # role's alone, and within it a report credential of that script on the
+    # helpers profile alone (report_listing_none_watch_permits,
+    # _handle_listing_none_watch).
+    (credential_proxy_client.LISTING_NONE_WATCH_ROUTE_PREFIX, (CALLER_ROLE_PROFILE,)),
     # The findings read routes, relayed to the findings listener on the
     # gateway pod. The profile role alone, and findings_read_permitted decides
     # each read. No trailing slash: the list route is the prefix itself. The
@@ -4961,8 +5023,9 @@ REPORT_STORE_KEY_SEGMENT = 4
 
 # Every (method, path) a report credential reaches, and nothing else, except the
 # version-control read verbs (report_vcs_read_permits), the sa-role-watch reads
-# (report_sa_role_watch_permits) and the upgrade-readiness watch's
-# (report_upgrade_readiness_watch_permits): a default-deny allowlist. A report credential (task_credential.REPORT_TIER) names no
+# (report_sa_role_watch_permits), the upgrade-readiness watch's
+# (report_upgrade_readiness_watch_permits) and the listing-none watch's
+# (report_listing_none_watch_permits): a default-deny allowlist. A report credential (task_credential.REPORT_TIER) names no
 # target, so it confines nothing, and on any route that confines by target
 # (/v1/exec, the relays) it would read as a task with no cluster. So it is
 # refused on every route not listed here, by ``report_credential_permits``,
@@ -5167,8 +5230,9 @@ AUDIT_REPORT_STORE_DEADLINE_SECONDS = 15.0
 REPORT_STORE_PATH_SEPARATOR = "%2F"
 REPORT_NO_FORGE_REPO = "no_forge/local"
 REPORT_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+\Z")
-# task_credential.TRIGGER_ORIGINS and TRIGGER_SCHEDULE_SOURCE, mirrored so the
-# decision imports nothing that needs `cryptography`.
+# task_credential.TRIGGER_ORIGIN_BUILTIN and TRIGGER_SCHEDULE_SOURCE, mirrored so
+# the decision imports nothing that needs `cryptography`. The store takes the
+# builtin origin alone: a migrated schedule's trigger (#9880) binds no stream.
 REPORT_TRIGGER_ORIGIN = "builtin"
 REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 
@@ -5180,9 +5244,19 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # here, on its listed profile, keeps the audit-report routes alone. Reads
 # only: a listed schedule reaches no write, no ``/v1/exec`` and no relay, and
 # on a project repository the planner-only gate (project_read_refusal) still
-# decides. Empty, so nothing reaches these reads until a later release lists
-# a schedule, a release after the broker and client learn to read it.
-REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({})
+# decides. Each fleet-audit built-in is listed, on the fleet-audit profile, as
+# its flip is prepared, in its own pull request a release before the flip.
+# Today it lists the compliance audit and the security-patch audit, keyed
+# on its Hermes job's name (security-patch-orchestrator), which its built-in
+# row will carry once a later release adds it, a release before that audit's
+# flip. No canary is listed: neither
+# compliance-audit-canary nor the security-patch audit's planned canary
+# (security-patch-orchestrator-canary, not yet a row), so a canary run's
+# report credential keeps the audit-report routes alone.
+REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({
+    "compliance-audit": "fleet-audit",
+    "security-patch-orchestrator": "fleet-audit",
+})
 
 
 def report_vcs_read_permits(task: Any, method: str, path: str) -> bool:
@@ -5656,6 +5730,109 @@ def report_upgrade_readiness_watch_permits(task: Any, method: str, path: str) ->
     if (getattr(task, "profile", None) or "") != UPGRADE_READINESS_WATCH_PROFILE:
         return False
     return method == "GET" and upgrade_readiness_watch_route(path) is not None
+
+
+# The listing-none watch's read (#5622, the repo watcher's listing_none sweep
+# on the helpers profile, I-1030): the broker's kept listing of the install's
+# open proposals (vcs_broker.VcsBroker.proposal_listing), answered from memory
+# with no forge call and no command, and cut (listing_none_watch_view) to the
+# repositories the broker cannot list (state none or unknown), with why and
+# since when, and the bound: never a listed repository, a proposal row, a login or a
+# failure's detail. Admitted only by report_listing_none_watch_permits
+# (_handle_listing_none_watch).
+LISTING_NONE_WATCH_SCRIPT = "listing-none-watch"
+LISTING_NONE_WATCH_PROFILE = "helpers"
+# The route's switch: it answers only while this is "1". The chart sets it on
+# the broker where it renders the helpers script-paths admission policy, as it
+# sets SA_ROLE_WATCH_ROUTES_ENV (kube-agents.helpersScriptPinShips).
+LISTING_NONE_WATCH_ROUTES_ENV = "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES"
+LISTING_NONE_WATCH_ROUTES_ON = "1"
+LISTING_NONE_WATCH_PREFIX = credential_proxy_client.LISTING_NONE_WATCH_ROUTE_PREFIX
+LISTING_NONE_WATCH_LISTING_ROUTE = credential_proxy_client.LISTING_NONE_WATCH_LISTING_ROUTE
+# What the view keeps: the repositories the broker cannot list, and only
+# those (a listed repository is dropped whole); of each, its key, its state
+# (none, or unknown past the bound or before a first read), its forge path,
+# the broker's reason code and since when; of each counted-none entry, its
+# key, reason and since. The script reads a repository's absence as listed
+# again or no longer managed, and an unknown one as the count being unknown.
+LISTING_NONE_WATCH_STATES = frozenset({proposal_listing.STATE_NONE, proposal_listing.STATE_UNKNOWN})
+LISTING_NONE_WATCH_REPOSITORY_FIELDS = (
+    proposal_listing.REPOSITORY_FIELD,
+    proposal_listing.STATE_FIELD,
+    proposal_listing.PATH_FIELD,
+    proposal_listing.REASON_FIELD,
+    proposal_listing.SINCE_FIELD,
+)
+LISTING_NONE_WATCH_COUNTED_FIELDS = (
+    proposal_listing.REPOSITORY_FIELD,
+    proposal_listing.REASON_FIELD,
+    proposal_listing.SINCE_FIELD,
+)
+LISTING_NONE_WATCH_NO_LISTING = "this broker serves no proposal listing"
+LISTING_NONE_WATCH_READ_FAILED = "the proposal listing could not be read"
+RULE_LISTING_NONE_WATCH_ROUTE = "caller.listing-none-watch-route"
+
+
+def listing_none_watch_routes_on() -> bool:
+    """Whether the listing-none watch's route is switched on (LISTING_NONE_WATCH_ROUTES_ENV is exactly "1")."""
+    return os.environ.get(LISTING_NONE_WATCH_ROUTES_ENV, "") == LISTING_NONE_WATCH_ROUTES_ON
+
+
+def report_listing_none_watch_permits(task: Any, method: str, path: str) -> bool:
+    """Whether a report credential may make the listing-none watch's read.
+
+    Its trigger must be of origin builtin and name the script
+    LISTING_NONE_WATCH_SCRIPT, its profile must be LISTING_NONE_WATCH_PROFILE,
+    and the request a GET of LISTING_NONE_WATCH_LISTING_ROUTE, matched whole:
+    no query, no trailing slash. None is permitted while the route's switch is
+    not on.
+    """
+    if not listing_none_watch_routes_on():
+        return False
+    trigger = getattr(task, "trigger", None)
+    origin = getattr(trigger, "origin", "") if trigger is not None else ""
+    if origin != REPORT_TRIGGER_ORIGIN or getattr(trigger, "script", "") != LISTING_NONE_WATCH_SCRIPT:
+        return False
+    if (getattr(task, "profile", None) or "") != LISTING_NONE_WATCH_PROFILE:
+        return False
+    return method == "GET" and path == LISTING_NONE_WATCH_LISTING_ROUTE
+
+
+def _listing_none_watch_cut(rows: Any, fields: tuple[str, ...], states: frozenset[str] | None = None) -> list[dict[str, Any]]:
+    # Each row kept to `fields`, string values only; anything else is dropped.
+    # With `states`, a row whose state is not one of them is dropped whole.
+    kept = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, Mapping):
+            continue
+        if states is not None and row.get(proposal_listing.STATE_FIELD) not in states:
+            continue
+        kept.append({field: row[field] for field in fields if isinstance(row.get(field), str)})
+    return kept
+
+
+def listing_none_watch_view(answer: Any) -> dict[str, Any]:
+    """The proposal listing's answer, cut to its none side.
+
+    The repositories the broker cannot list (state none or unknown), each
+    with its key, state, path, reason and since; each counted-none entry's
+    key, reason and since; the bound and whether it is crossed. A listed
+    repository is dropped whole, and a proposal row, the login rows were
+    compared with, a read time, an age, a failure count and a detail are
+    dropped whatever the repository's state.
+    """
+    answer = answer if isinstance(answer, Mapping) else {}
+    bound = answer.get(proposal_listing.NONE_BOUND_FIELD)
+    return {
+        proposal_listing.REPOSITORIES_FIELD: _listing_none_watch_cut(
+            answer.get(proposal_listing.REPOSITORIES_FIELD), LISTING_NONE_WATCH_REPOSITORY_FIELDS, LISTING_NONE_WATCH_STATES
+        ),
+        proposal_listing.COUNTED_NONE_FIELD: _listing_none_watch_cut(
+            answer.get(proposal_listing.COUNTED_NONE_FIELD), LISTING_NONE_WATCH_COUNTED_FIELDS
+        ),
+        proposal_listing.NONE_BOUND_FIELD: bound if isinstance(bound, int) and not isinstance(bound, bool) else 0,
+        proposal_listing.NONE_BOUND_EXCEEDED_FIELD: answer.get(proposal_listing.NONE_BOUND_EXCEEDED_FIELD) is True,
+    }
 
 
 def upgrade_readiness_watch_reader(run: Callable[[list[str], int], "ExecutionResult"], ns: str) -> Callable[..., Any]:
@@ -16390,6 +16567,7 @@ _GIT_PROBE_ENVIRONMENT = {
     "GIT_ALLOW_PROTOCOL": "https",
     "GIT_CONFIG_NOSYSTEM": "1",
     "KUBECTL_KUBERC": "false",
+    "KUBERC": "off",
 }
 
 
@@ -17305,6 +17483,10 @@ class CommandExecutor:
             # the shared PVC, which is deployment geometry and not a control.
             # This turns the feature off outright so the property survives
             # someone rearranging the mounts. Nothing here needs kuberc.
+            # KUBERC=off is the switch: kubectl 1.36 and 1.38 both obey it.
+            # KUBECTL_KUBERC=false is the feature gate of kubectl before 1.38,
+            # which 1.38 no longer reads; it stays for an older binary.
+            "KUBERC": "off",
             "KUBECTL_KUBERC": "false",
             # git is the one allowed executable that takes both its transport
             # and its hook programs from configuration, and two of the three
@@ -22893,8 +23075,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         report credential is admitted and then held to REPORT_CREDENTIAL_ROUTES,
         except the version-control read verbs (report_vcs_read_permits), the
         sa-role-watch reads (report_sa_role_watch_permits), the
-        upgrade-readiness watch's (report_upgrade_readiness_watch_permits)
-        and, for a findings read, FINDINGS_READ_ROUTES: anything else is
+        upgrade-readiness watch's (report_upgrade_readiness_watch_permits),
+        the listing-none watch's (report_listing_none_watch_permits) and, for
+        a findings read, FINDINGS_READ_ROUTES: anything else is
         answered 403 with ``caller.report-credential-route``.
         A repository-read credential likewise to REPO_READ_CREDENTIAL_ROUTES,
         with ``caller.repo-read-credential-route``, and a credential with a
@@ -22938,13 +23121,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return False
         task = self.principal.task
-        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):
+        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not report_listing_none_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):
             # Default deny (REPORT_CREDENTIAL_ROUTES): a credential with no
             # target never reaches a route that confines by one. A schedule
             # REPORT_VCS_READ_SCHEDULES lists also reaches the version-control
             # read verbs (I-145), and a built-in run of the helpers profile's
             # sa-role-watch script its three reads, and of its
-            # upgrade-readiness-watch script its two (#5622). A report credential
+            # upgrade-readiness-watch script its two, and of its listing-none-watch
+            # script its one (#5622). A report credential
             # also passes on a findings read route (FINDINGS_READ_ROUTES), where
             # findings_read_permitted decides the read.
             LOGGER.warning(
@@ -22960,7 +23144,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "status": "blocked",
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_REPORT_CREDENTIAL_ROUTE,
-                    "message": "A report credential names no cluster and reaches only the audit-report routes, the version-control read verbs for a schedule the broker lists, the findings read routes, and the sa-role-watch and upgrade-readiness-watch reads for a built-in run of that helper script on the helpers profile.",
+                    "message": "A report credential names no cluster and reaches only the audit-report routes, the version-control read verbs for a schedule the broker lists, the findings read routes, and the sa-role-watch, upgrade-readiness-watch and listing-none-watch reads for a built-in run of that helper script on the helpers profile.",
                 },
             )
             return False
@@ -23397,6 +23581,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if self.path.startswith(UPGRADE_READINESS_WATCH_PREFIX):
             self._handle_upgrade_readiness_watch()
             return
+        if self.path.startswith(LISTING_NONE_WATCH_PREFIX):
+            self._handle_listing_none_watch()
+            return
         if is_findings_path(self.path):
             self._handle_findings_read()
             return
@@ -23657,6 +23844,70 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self._json(HTTPStatus.BAD_GATEWAY, {"error": SA_ROLE_WATCH_READ_FAILED})
             return
         self._json(HTTPStatus.OK, body)
+
+    def _handle_listing_none_watch(self) -> None:
+        """Answer the listing-none watch's read (#5622): the proposal listing's none side.
+
+        As _handle_sa_role_watch: after authentication, the role table (the
+        profile role alone), the task gate, the drain and the exec pod, the
+        caller must hold a report credential that
+        report_listing_none_watch_permits admits for this request, or is
+        answered 403. The broker then reads its kept listing from memory
+        (vcs_broker.VcsBroker.proposal_listing, no forge call) and answers it
+        cut by listing_none_watch_view. The listing's own refusal (off, or not
+        kept) is answered with its status, message and code, and its detail,
+        so the script tells "off" from "not kept" as the sweep does.
+        """
+        principal = self.principal
+        task = principal.task if principal is not None else None
+        if task is None or not getattr(task, "report_only", False) or not report_listing_none_watch_permits(task, self.command, self.path):
+            LOGGER.warning(
+                "refused a listing-none watch read method=%s path=%s principal=%s",
+                _sanitize_for_logging(self.command),
+                _sanitize_for_logging(self.path),
+                _sanitize_for_logging(principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_LISTING_NONE_WATCH_ROUTE,
+                    "message": "This read is the listing-none watch script's, on a report credential of the helpers profile.",
+                },
+            )
+            return
+        broker = getattr(self, "vcs", None)
+        if broker is None:
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": LISTING_NONE_WATCH_NO_LISTING})
+            return
+        try:
+            # The proposal-listing verb's own admission: one session and one
+            # request slot of the profile role, so a caller can't hold the
+            # listing's lock in a loop.
+            with self._session_slot(CALLER_ROLE_PROFILE), self._request_slot(admission_class(CALLER_ROLE_PROFILE)):
+                answer = broker.proposal_listing({})
+        except CallerHungUp:
+            # The caller hung up while queued for a slot: no one reads an
+            # answer, and a 502 here would count a broker failure that didn't happen.
+            return
+        except CommandSlotUnavailable as exc:
+            LOGGER.warning("a listing-none watch read %s: %s", _busy_phrase(exc), exc)
+            self._busy(exc)
+            return
+        except providers.WorkspaceError as refused:
+            fields = getattr(refused, "fields", None) or {}
+            body: dict[str, Any] = {"error": str(refused)}
+            for key in ("code", "detail"):
+                if isinstance(fields.get(key), str):
+                    body[key] = fields[key]
+            self._json(getattr(refused, "status", HTTPStatus.SERVICE_UNAVAILABLE), body)
+            return
+        except Exception as exc:  # noqa: BLE001 - no failure's own text reaches the caller
+            LOGGER.warning("a listing-none watch read failed type=%s", type(exc).__name__)
+            self._json(HTTPStatus.BAD_GATEWAY, {"error": LISTING_NONE_WATCH_READ_FAILED})
+            return
+        self._json(HTTPStatus.OK, listing_none_watch_view(answer))
 
     def _serve_audit_report_write(self) -> None:
         """PUT and DELETE: the audit-report store's writes, and nothing else (#5619).
@@ -25433,6 +25684,34 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return
+        # While the install excludes a cluster, a profile caller's timeSeries
+        # read is forwarded as the query monitoring_exclusion rebuilt, never
+        # the caller's bytes (#10271).
+        anchored_query: str | None = None
+        if getattr(principal, "role", "") == CALLER_ROLE_PROFILE and decision.rule_id == monitoring_exclusion.TIMESERIES_RULE:
+            target_now = principal.task_target
+            try:
+                if self.exclusions.log_exclusion_clause() is not None:
+                    anchored_query = monitoring_exclusion.rebuilt_query(
+                        parts.query, target_now.project, target_now.location, target_now.cluster,
+                    )
+            except (scope_exclude.ExcludedCluster, monitoring_exclusion.Unanchored) as exc:
+                refused_rule = exc.rule if isinstance(exc, scope_exclude.ExcludedCluster) else RULE_PROFILE_MONITORING_UNANCHORED
+                LOGGER.warning(
+                    API_RELAY_PROFILE_REFUSED_LOG, request_id, refused_rule,
+                    extra=audit(AUDIT_STATUS_BLOCKED, rule=refused_rule),
+                )
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": API_RELAY_REFUSED_STATUS,
+                        "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                        "rule": refused_rule,
+                        "message": str(exc) if isinstance(exc, scope_exclude.ExcludedCluster)
+                        else f"{PROFILE_API_RELAY_UNANCHORED}: {exc}",
+                    },
+                )
+                return
         if resource:
             # Before the upstream call, so each verdict of this request follows a
             # line that names what the body reads: a read that fails after the
@@ -25474,7 +25753,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         authorization = self._relay_authorization("api", request_id, audit)
         if authorization is None:
             return
-        query = strip_credential_query_keys(parts.query)
+        query = anchored_query if anchored_query is not None else strip_credential_query_keys(parts.query)
         enforced_fields = api_policy.upstream_fields(decision.rule_id)
         if enforced_fields is not None:
             query = with_enforced_fields_query(query, enforced_fields)
@@ -25618,6 +25897,58 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 except scope_exclude.ExcludedCluster as exc:
                     self._refuse_excluded_cluster(exc, request_id, audit, lambda _status: None)
                     return
+        # A profile caller's answer is held to the scope and hold files as they
+        # are now, and while the install excludes a cluster a timeSeries answer
+        # keeps only the series of the task's target (profile_answer_refusal,
+        # monitoring_exclusion.filtered_answer, #10271).
+        filter_target, answer_refusal = profile_answer_refusal(principal, decision.rule_id, self.exclusions)
+        if (answer_refusal is None and filter_target is not None and anchored_query is None
+                and decision.rule_id == monitoring_exclusion.TIMESERIES_RULE):
+            # An exclusion that appeared during the read: the query went up
+            # unanchored, so its series can't be attributed by the answer alone.
+            answer_refusal = (RULE_PROFILE_MONITORING_UNANCHORED, PROFILE_API_RELAY_UNANCHORED)
+        if answer_refusal is not None:
+            refused_rule, refused_message = answer_refusal
+            LOGGER.warning(
+                API_RELAY_PROFILE_REFUSED_LOG, request_id, refused_rule,
+                extra=audit(AUDIT_STATUS_BLOCKED, rule=refused_rule, duration_ms=duration_ms),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": API_RELAY_REFUSED_STATUS,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                    "rule": refused_rule,
+                    "message": refused_message,
+                },
+            )
+            return
+        if filter_target is not None and HTTPStatus.OK <= upstream.status < HTTPStatus.MULTIPLE_CHOICES:
+            filtered = (
+                monitoring_exclusion.filtered_descriptors(upstream.body)
+                if decision.rule_id == monitoring_exclusion.METRIC_DESCRIPTORS_RULE
+                else monitoring_exclusion.filtered_answer(
+                    upstream.body, filter_target.project, filter_target.location, filter_target.cluster,
+                )
+            )
+            if filtered is None:
+                LOGGER.warning(
+                    "api response unprojectable request_id=%s host=%s rule=%s status=%d",
+                    request_id,
+                    host,
+                    decision.rule_id,
+                    upstream.status,
+                    extra=audit(AUDIT_STATUS_FAILED, duration_ms=duration_ms),
+                )
+                self._json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {
+                        "error": "the upstream answer was not the shape this route relays",
+                        "code": API_RELAY_UPSTREAM_UNEXPECTED_CODE,
+                    },
+                )
+                return
+            upstream = replace(upstream, body=filtered)
         # For a caller of REDACTED_OUTPUT_ROLES the answer goes through
         # `redact_reply_body`, as the MCP relay's reply does; each other role
         # gets the bytes as they came. After the projection and the listing
@@ -26059,7 +26390,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         The agent's `mcp-remote` children point here instead of at Google, so
         every `mcp__gke__*` call reaches the upstream on the broker's
         credential, after `mcp_policy` has read it. In order: the body, bounded
-        by `max_request_bytes`; the decision; for a refusal, a reply the model
+        by `max_request_bytes`, with a 400 for one that is shorter than its
+        Content-Length; the decision; for a refusal, a reply the model
         can read; otherwise the upstream POST of the broker's re-serialisation
         of the message, and the passthrough of status and body, with
         `tools/list` cut down to the table. Two audit lines per request, as the
@@ -26132,6 +26464,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 extra=audit(AUDIT_STATUS_ABANDONED),
             )
             raise
+        if len(raw) < content_length:
+            # The read ended before the announced length. The bytes that
+            # arrived are not parsed.
+            LOGGER.warning(
+                "mcp rejected request_id=%s reason=body", request_id,
+                extra=audit(AUDIT_STATUS_REJECTED),
+            )
+            self._json(HTTPStatus.BAD_REQUEST, {"error": MCP_RELAY_BODY_NOT_ARRIVED})
+            return
         message = mcp_policy.parse(raw)
         decision, offered = mcp_relay_decision(principal, server_name, message)
         if decision.allowed:

@@ -673,7 +673,7 @@ type DispatchScript struct {
 	Path           string `json:"path"`
 	TimeoutSeconds int    `json:"timeoutSeconds"`
 	// Bus is the AgentProfile's spec.scripts[].bus (#9951): the worker hands
-	// the script its own bus connection settings (ScriptBusProfile only).
+	// the script its own bus connection settings (ScriptBusProfile's ScriptBusTier only).
 	// Omitted when false. A dispatcher or worker from before it drops the
 	// field, so the script gets no bus settings: it fails closed.
 	Bus bool `json:"bus,omitempty"`

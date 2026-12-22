@@ -46,7 +46,7 @@ func singleTestAgent(ns, name string, created time.Duration, deleting bool) agen
 	return a
 }
 
-func TestTheOldestPlatformAgent(t *testing.T) {
+func TestTheClusterActiveAgent(t *testing.T) {
 	for _, c := range []struct {
 		name   string
 		agents []agentv1alpha1.PlatformAgent
@@ -55,16 +55,21 @@ func TestTheOldestPlatformAgent(t *testing.T) {
 		{"none", nil, ""},
 		{"earliest created", []agentv1alpha1.PlatformAgent{singleTestAgent("b", "b", 2*time.Second, false), singleTestAgent("z", "z", time.Second, false), singleTestAgent("a", "a", 3*time.Second, false)}, "z/z"},
 		{"a tie goes to namespace/name", []agentv1alpha1.PlatformAgent{singleTestAgent("b", "a", 0, false), singleTestAgent("a", "z", 0, false), singleTestAgent("a", "b", 0, false)}, "a/b"},
-		{"one being deleted never wins", []agentv1alpha1.PlatformAgent{singleTestAgent("a", "old", 0, true), singleTestAgent("b", "new", time.Second, false)}, "b/new"},
-		{"all being deleted", []agentv1alpha1.PlatformAgent{singleTestAgent("a", "a", 0, true)}, ""},
+		{"one being deleted stays active until it is gone", []agentv1alpha1.PlatformAgent{singleTestAgent("b", "new", time.Second, false), singleTestAgent("a", "old", 0, true)}, "a/old"},
+		{"all being deleted", []agentv1alpha1.PlatformAgent{singleTestAgent("a", "a", 0, true)}, "a/a"},
 	} {
 		got := ""
-		if o := oldestPlatformAgent(c.agents); o != nil {
+		if o := clusterActiveAgentOf(c.agents); o != nil {
 			got = platformAgentKey(o)
 		}
 		if got != c.want {
-			t.Errorf("%s: oldest %q, want %q", c.name, got, c.want)
+			t.Errorf("%s: active %q, want %q", c.name, got, c.want)
 		}
+	}
+	// Within one namespace it picks what activeAgentOf picks.
+	inOne := []agentv1alpha1.PlatformAgent{singleTestAgent("ns", "zeta", 0, false), singleTestAgent("ns", "alpha", 0, false), singleTestAgent("ns", "mid", -time.Second, true)}
+	if a, b := clusterActiveAgentOf(inOne), activeAgentOf(inOne); a.Name != b.Name {
+		t.Errorf("in one namespace the cluster rule picked %s, the namespace rule %s", a.Name, b.Name)
 	}
 }
 
@@ -73,9 +78,14 @@ func TestTheSinglePlatformAgentCondition(t *testing.T) {
 	if s, r, m := singlePlatformAgentCondition(platformAgentPeersOf(&alone, []agentv1alpha1.PlatformAgent{alone})); s != metav1.ConditionTrue || r != singlePlatformAgentReasonSingle || m != singlePlatformAgentSingleMessage {
 		t.Fatalf("alone: %s %s %q", s, r, m)
 	}
-	deleting := singleTestAgent("other", "b", -time.Second, true)
-	if s, _, _ := singlePlatformAgentCondition(platformAgentPeersOf(&alone, []agentv1alpha1.PlatformAgent{alone, deleting})); s != metav1.ConditionTrue {
-		t.Fatalf("beside an agent being deleted: %s, want True", s)
+	newerDeleting := singleTestAgent("other", "b", time.Second, true)
+	if s, _, _ := singlePlatformAgentCondition(platformAgentPeersOf(&alone, []agentv1alpha1.PlatformAgent{alone, newerDeleting})); s != metav1.ConditionTrue {
+		t.Fatalf("beside a newer agent being deleted: %s, want True", s)
+	}
+	olderDeleting := singleTestAgent("other", "b", -time.Second, true)
+	if s, _, m := singlePlatformAgentCondition(platformAgentPeersOf(&alone, []agentv1alpha1.PlatformAgent{alone, olderDeleting})); s != metav1.ConditionFalse ||
+		!strings.Contains(m, "1 other PlatformAgent(s): other/b. ") || !strings.Contains(m, "is other/b, being deleted. ") {
+		t.Fatalf("beside an older agent being deleted, which stays active until it is gone: %s %q", s, m)
 	}
 
 	older := singleTestAgent("ns-a", "a", 0, false)
@@ -86,11 +96,11 @@ func TestTheSinglePlatformAgentCondition(t *testing.T) {
 		t.Fatalf("the older of two: %s %s", s, r)
 	}
 	if want := "The cluster has 1 other PlatformAgent(s): ns-b/b. Only one PlatformAgent per cluster is supported. " +
-		"The oldest, which a later release keeps, is ns-a/a, this one. A newer PlatformAgent in the same namespace as an older one is already parked " +
-		"(Ready reason AnotherPlatformAgentInNamespace). A later release will park every PlatformAgent but the oldest."; m != want {
+		"The oldest, the active agent, is ns-a/a, this one. Every other PlatformAgent is parked: Ready reason AnotherPlatformAgentInNamespace " +
+		"beside an older one in its namespace, AnotherPlatformAgentInCluster otherwise."; m != want {
 		t.Fatalf("the older of two:\n got %q\nwant %q", m, want)
 	}
-	if _, _, m := singlePlatformAgentCondition(platformAgentPeersOf(&newer, both)); !strings.Contains(m, ": ns-a/a. ") || !strings.Contains(m, "is ns-a/a. A newer") {
+	if _, _, m := singlePlatformAgentCondition(platformAgentPeersOf(&newer, both)); !strings.Contains(m, ": ns-a/a. ") || !strings.Contains(m, "is ns-a/a. Every other") {
 		t.Fatalf("the newer of two names the older as the oldest, not itself: %q", m)
 	}
 

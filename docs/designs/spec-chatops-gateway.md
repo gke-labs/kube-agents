@@ -574,7 +574,10 @@ rather than read it as "off", which is the worker's own `A2A_DELEGATE_TOOL` swit
 knob. Width, the number of children one request may ask for, is bounded by
 `A2A_DELEGATION_WIDTH_MAX`, 10 by default and at most 10: `FromEnv` refuses anything wider at
 boot, naming the variable. A batch reader takes up to `lib.DelegateBatchReadMax` (32) whatever the
-setting, past `lib.DelegateBatchMax` (16), the most any gateway may offer. A batch wider than the setting is refused whole,
+setting, past `lib.DelegateBatchMax` (16), the most any gateway may offer. A script run's parent
+(`TaskRef.TriggerScript`) is offered and held to `lib.DelegateBatchMax` whatever the setting
+(`widthFor`, #9950): a script fans out one cluster a child, so its width is how many clusters a round
+checks, and a test holds it equal to `lib.DelegateBatchMax`. A batch wider than the parent's width is refused whole,
 with a notice naming the cap, so the session can split it or choose (`delegation.width`). An absent `AllowedUsers`, or one that renders as `[""]`, admits every authenticated user, the
 same as today's ingress door; a list present but blank once its entries are trimmed and split
 admits nobody, the rule #2207 already holds for the Chat ingress list. The A2A door (backend
@@ -629,8 +632,10 @@ record write before any child is submitted, so a gateway that stops partway thro
 record that says so: the request, redelivered or read back from the stream by the relay or the
 heal, finishes the batch with every check applied again, minting only the entries not yet on the
 record, or, when the turn was stopped meanwhile or a check now refuses, cancels the children
-already submitted. A batch runs whole or not at all. Every refusal names the target only, held until the delegating turn's own answer has posted
-so the room reads "delegated to platform" first and the refusal after it; the audit line carries
+already submitted. A batch runs whole or not at all. Every refusal names the target only, held until the delegating turn's own terminal. For a turn that completes on its bare hand-off line (`delegated to platform`) the refusal is
+the turn's one post: the line isn't posted above
+it, since nothing was delegated (`refusedHandOff`). The line is the one the worker writes for the refused request itself, whatever it names (`HandOffLine`), and the result is compared to it exactly. A refused turn whose result says anything else
+posts it first, as a turn that ends failed or rejected posts its terminal notice first and a terminal the heal delivers posts its status card first, and the line posts as before when no notice is held any longer: lost to a gateway restart, or posted by the heal ahead of the turn's late result. The audit line carries
 the rule, the backend, and the hashed subject that failed it. A steer into the running child is
 checked the same way before it is recorded or published (`delegation.child-steer`, or
 `delegation.door-unlisted` for a door the target does not list): the child runs on `platform`'s
@@ -726,7 +731,9 @@ replay.
 
 **A fan-out's wake.** A batch of two or more wakes the session once, when the last of its children
 has ended, with every child's outcome. Each child's end is kept on its own history entry as it
-arrives (`BatchEnd`): its result, its reason, or its question, already cut to its share of the wake.
+arrives (`BatchEnd`): its result, its reason, or its question, scrubbed with the gateway's scrub (the executors' three steps, `gatewayScrub`)
+(#9807) and then cut to its share of the wake; the wake scrubs each entry again, for one an older
+gateway recorded.
 That text is content under the content rule, and the session record outlives the stream copy it was
 read from, so it is cleared once the wake is on the bus, and at `A2A_ASK_TTL` from the child's start
 for a wake that hasn't run; the rest of the end (its state and source) stays, so the batch still
@@ -994,11 +1001,11 @@ cluster the install admits); when the parent's scope and chain aren't on its rec
 (`delegation.parent-scope-unknown`, failing closed); when an ancestor the record still holds
 contradicts the parent's carried chain (`delegation.parent-chain-mismatch`); and when the parent's profile doesn't delegate
 (`delegation.profile-not-delegating`: its card lacks `delegates`, from AgentProfile `spec.delegates`, so an operator's card
-from before the field fails closed). A parent that runs at `unattended`
-(a scheduled run) may delegate (#6744): its children are minted at `read`, as fresh roots held to the
+from before the field fails closed). A parent that runs at `unattended`, or at a Tier resource of the unattended mode
+(#9769), or at a tier the gateway's tier table doesn't hold (a scheduled run) may delegate (#6744): its children are minted at `read`, as fresh roots held to the
 parent's scope by the checks above, and carry no trigger, so only the parent writes under the schedule's
-trigger. A child below a scheduled run, at any depth, goes only to a profile whose card lists `unattended`
-(`delegation.unattended-child`): its owner has agreed to scheduled work. The check reads a `scheduled` mark the
+trigger. A child below a scheduled run, at any depth, goes only to a profile whose card lists `unattended` or another
+unattended-mode tier (`delegation.unattended-child`): its owner has agreed to scheduled work. The check reads a `scheduled` mark the
 child's record entry carries down the chain, not the parent's tier, since every child below the run runs at `read`. A script
 run (a scheduled run whose bound trigger names a script, which its record entry notes at submit) may ask for a script child
 (#8282): an entry naming a script, with no text. The gateway refuses one from any other task (`delegation.script-parent`)
@@ -1013,7 +1020,8 @@ scriptsOnly profile with delegates on, the script asks through a unix socket its
 end as JSON, held to the same per-child cap, scrub and deadline reserve as a profile parent's
 ([the script's delegate socket](profile-worker-hooks.md)). A scriptsOnly profile
 takes a script child and refuses a model child. A child's
-end reaches a profile parent as a `childResult` message on the parent's `.in`, and a refusal as a
+end reaches a profile parent as a `childResult` message on the parent's `.in` (its text scrubbed with
+the gateway's scrub, `gatewayScrub`, before its cut, #9807), and a refusal as a
 `delegationRefused` one (#4860), which the parent reads while it waits open. Every request the gateway handles
 for a profile task uses one of its delegation rounds, minted or refused, except a busy refusal: with rounds left, a
 request before the current round settles is refused (`delegation.busy`) with `busy: true` and uses no round. A request once the task has used
@@ -1038,7 +1046,7 @@ requester may delegate to (the `delegateTargets` part, `spec-a2a-payloads.md`), 
 cards, for the delegate tool the worker adapter serves to name in its addressee description. So
 does a delegating profile's own task (#6789): a submission to a profile whose card says it
 delegates, that is neither a child nor a wake, carries the profiles the delegation would accept from
-it and the width (`A2A_DELEGATION_WIDTH_MAX`, the setting a wider batch is refused under), and the rounds
+it and the width (`widthFor`: `A2A_DELEGATION_WIDTH_MAX`, or 16 for a script run's parent, what a wider batch is refused under), and the rounds
 (`roundsMax`, from `A2A_DELEGATION_ROUNDS_MAX`) when they are over one. The list
 runs the delegation's own checks on each profile, so it doesn't offer one the delegation refuses
 whatever cluster it is given: not `platform`, not a profile outside a cluster-scoped parent's
@@ -1299,7 +1307,8 @@ the stream is the record. Task-stream retention bounds how far
 back rehydration reaches (72h placeholder in the payload spec). I think that's a
 feature: a three-day-silent thread restarting with fresh context is better than a bot
 that suddenly remembers June. If review disagrees, the fix is a compacted transcript
-topic, not longer task retention.
+topic, not longer task retention. A child's answer and failure reason in the primer are scrubbed with the gateway's scrub (`gatewayScrub`) before
+their cuts (#9807), as a wake's are.
 
 **Sweep**, as in the demo: a pod in a terminal phase whose task never emitted a final
 event gets a terminal event published by the gateway on the task's `…supervisor`
@@ -2485,7 +2494,13 @@ none of this happens.
 The gateway keeps each report the route posts into a conversation for the reply under it: a post
 the kanban notifier marks as a card's report (`report`, `a2a notify --report`, set by
 `kanban_progress_lines._with_answer` on the settled card's report post alone, never on a progress
-note, heartbeat, queued or plan line), and a scheduled run's report the gateway posted into the home channel itself (`postHomeReport`), kept under the thread it landed in; a console post also names the task it reports on (`reply_to`). The notifier
+note, heartbeat, queued or plan line; a completed card's report whose posted text passes
+`kanban_notifier.actionable_report` also carries `a2a notify --source kanban-triage`, sent by
+`kanban_chat_notify.ChatNotifyAdapter.send` and by no other caller. The notifier stores a
+`kanban-triage` row from the same card's result (`kanban_notifier.store_incident_report`) when the
+subscription has a threaded address and the write succeeds. The two can differ at the edges, an
+option past the clip limit or a failed store, and either difference leaves an `apply` under the
+report refused or acting on the report the person read), and a scheduled run's report the gateway posted into the home channel itself (`postHomeReport`), kept under the thread it landed in; a console post also names the task it reports on (`reply_to`). The notifier
 puts `reply_to` on every post into a console thread, and a console card's rolling lines are
 unkeyed posts of their own (the stand-in cannot edit), so `reply_to` and `update` alone cannot tell
 a report from a note; the mark can. A console conversation holds many chains, so its reports are
@@ -2494,7 +2509,7 @@ conversation, `lib.ThreadKeyedConversation`: a Slack, Google Chat or Teams threa
 `lib.threadKeyedPrefixes` lists, which a backend whose keys are threads joins; never a whole space or
 a thread-less DM) names no task and is kept under the key alone. Per conversation key its last eight
 reports in order (`pushedReportsPerConversation`), each with the text (cut to 64 KiB,
-`lib.PushedReportTextCap`, with a note), for a console report the root of the task it reported on, and for the post of an alert route's run the incident source of that run (`a2a-alert`, `lib.IncidentSourceAlert`; each other report has none), over at most 1024
+`lib.PushedReportTextCap`, with a note), for a console report the root of the task it reported on, for the post of an alert route's run the incident source of that run (`a2a-alert`, `lib.IncidentSourceAlert`), and for a card's report the source its request names when that source is on `lib.CardReportSources` (`kanban-triage`, `lib.IncidentSourceKanbanTriage`; any other value, or a source on a request that is not a card's report, is kept as no source and the post goes out as it would with none; each other report has none), over at most 1024
 conversations (`pushedReportsConversationsMax`) and 32 MiB of text in all
 (`pushedReportsBytesMax`); past either bound the conversation least recently posted a report to is
 forgotten whole from memory (its stored row still serves it, below), so the cache holds at most 32 MiB or one conversation (the per-conversation bounds
@@ -2555,7 +2570,7 @@ stored in the gateway's `session-state` bucket under `report.<sha256 of chat id 
 incident addresses): a thread's newest report at the thread's address, a console report at
 `(key, key#root)`. The row holds the incident source that the report was kept with
 (`incident_source`, beside `source`, which names the writer of the row), and the part of a turn
-carries it (`incidentSource`, `spec-a2a-payloads.md`), also for a report read back from the bucket. A read memory has nothing for falls back to the bucket, so a reply after a restart
+carries it (`incidentSource`, `spec-a2a-payloads.md`), also for a report read back from the bucket; a card's report's source is stored as `card_source` and goes out as `cardSource`, which a gateway or a reader from before the field ignores, so it reads the report with no source. A gateway from before `a2a notify --source` drops the request's `source` (the request decodes with `encoding/json`, which ignores a key it does not know) and an older notifier sends none: either way the card's report is kept and relayed with no source. A read memory has nothing for falls back to the bucket, so a reply after a restart
 or a failover still carries its report, and the first opening turn in a thread after one carries the
 thread's newest report once (memory's note of what it forgot does not survive the process). Writes
 are fenced by the gateway term as session records are and replace only the relay's own rows; the
@@ -4270,6 +4285,7 @@ text, so nothing a chat user or an executor sends can mint a series:
 | `kubeagents_a2a_gateway_teams_ingress_lag_seconds`                   | none                                                                                                                                                                                                                                                                                                        | A histogram of the time from an activity's own `timestamp` to the gateway's receipt of it, for an activity it takes as a turn; a negative lag is observed as 0 and an activity with no parseable `timestamp` is not observed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `kubeagents_a2a_gateway_chat_messages_total`                         | `outcome`: `rendered`, `text_only`, `refused`, `invalid`                                                                                                                                                                                                                                                    | Each `kube-agents.chat/v1` message the gateway hands an adapter, and each it drops, on the relay and on a conversation notify ("Chat messages" under the Slack adapter): laid out by the backend; posted as its text by a backend that renders none; refused by a backend that does (too large for it, or its API said no) and posted as its text; or, under `invalid`, dropped for a broken rule with the text standing, or a bad `mark` dropped alone with the layout still rendering. Counted per hand-over, so a live message laid out again on each progress artifact counts each time.                                                                                                                                                   |
 | `kubeagents_a2a_gateway_notify_marks_dropped_total`                  | none                                                                                                                                                                                                                                                                                                        | Conversation notify marks dropped because they name no chain (no `update` key bound to one) while a chain runs in the conversation ("Chat messages" under the Slack adapter).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `kubeagents_a2a_gateway_child_results_scrubbed_total`                | `path`                                                                                                                                                                                                                                                                                                      | Child results the gateway's scrub changed on their way to a parent (#9807): `child_result` (a profile parent's `.in`), `wake` (a session parent's wake), `fanout` (a fan-out's wake) or `primer` (a re-spawned parent's rehydration primer). It counts scrubs, not deliveries: a resend, a heal, a retry or a primer replay of the same text counts again, so its use is `increase() > 0`. Each is a credential shape an executor's scrub let through, or a rule the two sides disagree on.                                                                                                                                                                                                                                                    |
 | `kubeagents_a2a_gateway_messages_inbound_total`                      | `platform`: `googlechat`, `slack`, `teams`, `discord`, `console`, `other`                                                                                                                                                                                                                                   | Each chat message the gateway accepted as a turn, counted in `handleInbound` before the sender is verified, so a message from a sender the principal map does not know counts, as the `chat_metrics` plugin counts the Hermes-side ingress before its allowlist; the doors' turns (inject, a2a, a2a-google, a2a-entra) are programs' and are not counted. The operator's usage poller reads it into `status.usage.chatMessagesInboundTotal` beside the plugin's series.                                                                                                                                                                                                                                                                        |
 | `kubeagents_a2a_gateway_answer_feedback_total`                       | `platform`: `googlechat`, `slack`, `teams`, `discord`, `console`, `other`; `rating`: `up`, `down`, `other`; `answer`: `reply`, `card`, `other`                                                                                                                                                              | Each rating change a verified sender made on an answer ("Answer feedback" under the Slack adapter): a first rating, or a flip between 👍 and 👎, counted once the record is kept, so a repeated rating and one the bucket could not keep are not counted; `answer` is `card` when a card's report settled the ask (`TaskRef.CardsAnswer`), `reply` for the chain's own answer, and `other` when no session record names the rated task (unreadable or reaped).                                                                                                                                                                                                                                                                                 |
 | `kubeagents_a2a_gateway_post_feedback_total`                         | `platform`: `googlechat`, `slack`, `teams`, `discord`, `console`, `other`; `rating`: `up`, `down`, `other`; `kind`: `alert`, `report`, `other`                                                                                                                                                              | Each rating change a verified sender made on a home post the agent made on its own, counted as `answer_feedback_total` counts and apart from it: `alert` for a keyed home post (the event watcher's alert, rewritten in place by its triage), `report` for any other (a scheduled or audit report, a digest).                                                                                                                                                                                                                                                                                                                                                                                                                                  |

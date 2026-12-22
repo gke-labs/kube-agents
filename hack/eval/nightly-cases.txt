@@ -2354,8 +2354,9 @@
 # delegated card that outlived its child task. Needs the inject door and
 # A2A_CARD_STOP armed (hack/ci-deploy.sh). Fixed by forwarding card-stop controls
 # to the platform bridge on session-routed conversations (`cardStopRoute` and
-# `cardStopAddressee` in a2a/gateway/cardstop.go). deployer: noop, fixtures: [],
-# 900s observation window.
+# `cardStopAddressee` in a2a/gateway/cardstop.go). requires_route: session, so
+# the platform-door nightly sets it aside (#10868). deployer: noop, fixtures: [],
+# 300s observation window.
 ./tasks/session-stop-fanout-reaches-card/task.yaml
 
 # #6816: a chat turn that tries a direct cluster write stops at that first
@@ -2573,6 +2574,16 @@
 # door only the report checks grade (the task header says which), so the
 # agent API, which no CI lane uses now, is the red's home.
 ./tasks/upgrades-api-deprecation-large-repo/task.yaml
+
+# The scan over a long list: 500 local trees, some with a removed apiVersion.
+# Over 50 sources the report counts the clean ones and prints a section only
+# for a source that needs attention; the case holds that every such source
+# still reaches the answer with the count of clean ones. Which trees, and how
+# many, comes from a program the prompt carries and the worker runs as
+# written. It makes its own list in the sandbox, so it needs no fixture. On
+# a dev install it was green three times of three on the base build (not
+# red on main) and three of three on the change. `validated: false`.
+./tasks/upgrades-api-deprecation-long-list/task.yaml
 
 # The API deprecation scan cannot read the repository the prompt names (#3404).
 # The fixture is the prompt: the job's GitOps repository name with a suffix,

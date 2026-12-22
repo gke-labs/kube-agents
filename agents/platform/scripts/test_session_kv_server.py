@@ -1794,7 +1794,7 @@ class TestSessionKvServerAuth(unittest.TestCase):
                 .replace("/9999/", "/{row_id}/"),
             )
             for method, path, _ in self.PROTECTED_ROUTES
-        } | {("GET", "/healthz")}
+        } | {("GET", "/healthz")} | {(method, path) for method, path, _ in self.EVENTS_KEY_ROUTES}
         self.assertEqual(declared, covered)
 
     def test_healthz_needs_no_key(self):
@@ -1879,6 +1879,84 @@ class TestSessionKvServerAuth(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
 
     FINDINGS_PREFIX = "/v1/findings"
+    # The one route of the events key, which takes no other key (verify_events_key).
+    EVENTS_KEY_ROUTES = (("GET", "/v1/events", None),)
+
+    def _events_headers(self, key=API_KEY):
+        return {"Authorization": f"Bearer {session_kv_server.findings_key.derive_events(key)}"}
+
+    def _events_since(self):
+        return {"since": (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")}
+
+    def test_the_events_key_opens_the_events_read(self):
+        response = self.client.get("/v1/events", params=self._events_since(), headers=self._events_headers())
+        self.assertEqual(response.status_code, 200, response.text)
+        key = session_kv_server.findings_key.derive_events(API_KEY)
+        response = self.client.get("/v1/events", params=self._events_since(), headers={"X-Api-Key": key})
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def test_the_events_key_opens_no_other_route(self):
+        """Not the findings routes, not the activity feed's GET /v1/intercepted-events, not the dial's routes."""
+        paths = {(method, path) for method, path, _ in self.PROTECTED_ROUTES}
+        for expected in (("GET", "/v1/intercepted-events"), ("GET", "/v1/findings"), ("GET", "/v1/board")):
+            self.assertIn(expected, paths)
+        for method, path, body in self.PROTECTED_ROUTES:
+            with self.subTest(route=f"{method} {path}"):
+                self.assertEqual(self._call(method, path, body, self._events_headers()).status_code, 401)
+
+    def test_the_session_kv_key_and_the_findings_key_do_not_open_the_events_read(self):
+        since = self._events_since()
+        for name, headers in (
+            ("session-KV key", AUTH_HEADERS),
+            ("session-KV key as X-Api-Key", {"X-Api-Key": API_KEY}),
+            ("findings key", self._findings_headers()),
+            ("events key of another session-KV key", self._events_headers(API_KEY + "-rotated")),
+            ("wrong key", {"Authorization": "Bearer not-the-key"}),
+            ("no key", {}),
+        ):
+            with self.subTest(key=name):
+                self.assertEqual(self.client.get("/v1/events", params=since, headers=headers).status_code, 401)
+
+    def test_an_empty_session_kv_key_gives_no_events_key(self):
+        forged = session_kv_server.hmac.new(
+            b"", session_kv_server.findings_key.EVENTS_LABEL, session_kv_server.hashlib.sha256
+        ).hexdigest()
+        for unset in (None, "", "   "):
+            with self.subTest(key=unset):
+                if unset is None:
+                    os.environ.pop("SESSION_KV_API_KEY", None)
+                else:
+                    os.environ["SESSION_KV_API_KEY"] = unset
+                for headers in ({"Authorization": f"Bearer {forged}"}, {"Authorization": "Bearer "}, {}):
+                    response = self.client.get("/v1/events", params=self._events_since(), headers=headers)
+                    self.assertEqual(response.status_code, 503)
+                self.assertFalse(session_kv_server.findings_key.matches_events(forged, unset))
+
+    def test_a_wrong_or_non_ascii_events_key_is_rejected_rather_than_crashing(self):
+        for authorization in ("Bearer café", "Bearer not-the-key", "Bearer ", "", f"Bearer {API_KEY}"):
+            with self.subTest(authorization=authorization):
+                with self.assertRaises(session_kv_server.HTTPException) as caught:
+                    session_kv_server.verify_events_key(authorization=authorization, x_api_key="")
+                self.assertEqual(caught.exception.status_code, 401)
+
+    def test_only_the_events_read_takes_the_events_key(self):
+        """Read from the app: one route has the events check, and it has no other."""
+        takes_events_key, other_checks = set(), set()
+        for route in session_kv_server.app.routes:
+            checks = {dependency.dependency for dependency in getattr(route, "dependencies", [])}
+            for method in getattr(route, "methods", None) or ():
+                if session_kv_server.verify_events_key in checks:
+                    takes_events_key.add((method, route.path))
+                    other_checks |= checks - {session_kv_server.verify_events_key}
+        self.assertEqual(takes_events_key, {(method, path) for method, path, _ in self.EVENTS_KEY_ROUTES})
+        self.assertEqual(other_checks, set())
+
+    def test_the_events_key_changes_with_the_session_kv_key(self):
+        before = self._events_headers()
+        os.environ["SESSION_KV_API_KEY"] = API_KEY + "-rotated"
+        self.assertEqual(self.client.get("/v1/events", params=self._events_since(), headers=before).status_code, 401)
+        rotated = self._events_headers(API_KEY + "-rotated")
+        self.assertEqual(self.client.get("/v1/events", params=self._events_since(), headers=rotated).status_code, 200)
 
     def _findings_headers(self, key=API_KEY):
         return {"Authorization": f"Bearer {session_kv_server.findings_key.derive(key)}"}
@@ -10449,6 +10527,250 @@ class TestReadOnlyActivityFeed(unittest.TestCase):
 
 
 
+class TestEventsRead(unittest.TestCase):
+    """`GET /v1/events`: the window of the ledger the weekday recap reads through the findings listener."""
+
+    COLUMNS = {
+        "id", "cluster", "namespace", "workload", "object_uid", "object_kind", "reason", "message", "severity",
+        "occurrences", "notified", "created_at", "delivery_error", "duplicate_of", "excluded",
+    }
+
+    def setUp(self):
+        from fastapi.testclient import TestClient
+
+        with closing_db() as conn:
+            conn.execute("DELETE FROM intercepted_events")
+            conn.commit()
+        os.environ["SESSION_KV_API_KEY"] = API_KEY
+        self.addCleanup(lambda: os.environ.pop("SESSION_KV_API_KEY", None))
+        events_key = session_kv_server.findings_key.derive_events(API_KEY)
+        self.client = TestClient(session_kv_server.app, headers={"Authorization": f"Bearer {events_key}"})
+
+    @staticmethod
+    def _ago(**delta):
+        return (datetime.now(timezone.utc) - timedelta(**delta)).strftime("%Y-%m-%d %H:%M:%S")
+
+    def _row(self, name, hours_ago=0, reason="BackOff", **kwargs):
+        row_id = session_kv_server.record_intercepted_event(
+            cluster="gke-1", namespace="prod", workload=name, object_uid=f"uid-{name}", object_kind="Pod",
+            reason=reason, message=f"message of {name}", severity="Warning", occurrences=2, notified=False,
+            session_id=f"k8s-evt-{name}", **kwargs,
+        )
+        with closing_db() as conn:
+            conn.execute(
+                "UPDATE intercepted_events SET created_at = datetime('now', ?) WHERE id = ?",
+                (f"-{hours_ago} hours", row_id),
+            )
+            conn.commit()
+        return row_id
+
+    def _get(self, **params):
+        return self.client.get("/v1/events", params=params)
+
+    def test_a_missing_since_is_a_400(self):
+        for params in ({}, {"since_id": 0}, {"limit": 10}):
+            with self.subTest(params=params):
+                response = self._get(**params)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json()["detail"], "since is required")
+
+    def test_a_malformed_since_is_a_400(self):
+        for bad in ("yesterday", "2026-11-16T00:00:00Z", "2026-11-16", "2026-13-01 00:00:00", "", "0"):
+            with self.subTest(bad=bad):
+                response = self._get(since=bad)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("YYYY-MM-DD HH:MM:SS", response.json()["detail"])
+
+    def test_a_since_older_than_the_bound_is_a_400(self):
+        self.assertEqual(session_kv_server.EVENTS_READ_MAX_AGE_HOURS, 72)
+        skew = session_kv_server.EVENTS_READ_CLOCK_SKEW_SECONDS
+        for since in (self._ago(hours=72, seconds=skew + 60), self._ago(hours=96), "2026-01-01 00:00:00"):
+            with self.subTest(since=since):
+                response = self._get(since=since)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("72 hours", response.json()["detail"])
+        # Monday's window, a moment old, passes: the skew covers the recap's clock.
+        for since in (self._ago(hours=72), self._ago(hours=72, seconds=skew - 60), self._ago(hours=71)):
+            with self.subTest(since=since):
+                self.assertEqual(self._get(since=since).status_code, 200)
+
+    def test_a_since_in_the_future_is_a_400(self):
+        skew = session_kv_server.EVENTS_READ_CLOCK_SKEW_SECONDS
+        for since in (self._ago(seconds=-(skew + 60)), self._ago(hours=-24), "2999-01-01 00:00:00"):
+            with self.subTest(since=since):
+                response = self._get(since=since)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json()["detail"], "since is in the future")
+        self.assertEqual(self._get(since=self._ago(seconds=-(skew - 60))).status_code, 200)
+
+    def test_a_bad_since_id_is_a_400(self):
+        for bad in (-1, session_kv_server.SQLITE_INT64_MAX + 1):
+            with self.subTest(bad=bad):
+                self.assertEqual(self._get(since=self._ago(hours=1), since_id=bad).status_code, 400)
+
+    def test_the_rows_carry_what_the_recap_reads_and_the_id(self):
+        failed = self._row("failed")
+        session_kv_server.mark_delivery_failed(failed, "chat post failed")
+        folded = self._row("folded", duplicate_of=failed)
+        page = self._get(since=self._ago(hours=1)).json()
+        self.assertEqual([event["id"] for event in page["events"]], [failed, folded])
+        for event in page["events"]:
+            self.assertEqual(set(event), self.COLUMNS)
+        by_id = {event["id"]: event for event in page["events"]}
+        self.assertEqual(by_id[failed]["object_uid"], "uid-failed")
+        self.assertEqual(by_id[failed]["delivery_error"], "chat post failed")
+        self.assertEqual(by_id[folded]["duplicate_of"], failed)
+        self.assertEqual(by_id[failed]["duplicate_of"], None)
+        self.assertEqual(
+            {key: by_id[failed][key] for key in ("cluster", "namespace", "workload", "object_kind", "occurrences", "excluded")},
+            {"cluster": "gke-1", "namespace": "prod", "workload": "failed", "object_kind": "Pod", "occurrences": 2, "excluded": 0},
+        )
+        self.assertRegex(by_id[failed]["created_at"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+
+    def test_drift_and_stall_rows_are_not_served(self):
+        """The recap leaves them out (eod_report_generator.load_intercepted_events), so the key reads none of them."""
+        before = self._row("before")
+        self._row("drift", reason=session_kv_server.DRIFT_LEDGER_REASON)
+        self._row("stall", reason=session_kv_server.STALL_LEDGER_REASON)
+        after = self._row("after")
+        page = self._get(since=self._ago(hours=1)).json()
+        self.assertEqual([event["id"] for event in page["events"]], [before, after])
+        self.assertEqual(page["next_since_id"], after)
+        # Paging over them still sees each served row once.
+        first = self._get(since=self._ago(hours=1), limit=1).json()
+        rest = self._get(since=self._ago(hours=1), since_id=first["next_since_id"], limit=1).json()
+        self.assertEqual(
+            ([e["id"] for e in first["events"]], first["truncated"], [e["id"] for e in rest["events"]], rest["truncated"]),
+            ([before], True, [after], False),
+        )
+
+    def test_paging_with_since_id_returns_each_row_of_the_window_once_oldest_first(self):
+        self._row("too-old", hours_ago=30)
+        window = [self._row(f"in-{n}", hours_ago=hours) for n, hours in enumerate((20, 10, 5, 1, 0))]
+        since, cursor, seen, pages = self._ago(hours=24), 0, [], 0
+        while True:
+            page = self._get(since=since, since_id=cursor, limit=2).json()
+            seen += [event["id"] for event in page["events"]]
+            cursor, pages = page["next_since_id"], pages + 1
+            if not page["truncated"]:
+                break
+        self.assertEqual(seen, window)
+        self.assertEqual(pages, 3)
+        # An empty page keeps the cursor where it was.
+        self.assertEqual(
+            self._get(since=since, since_id=window[-1]).json(),
+            {"events": [], "truncated": False, "next_since_id": window[-1]},
+        )
+
+    def test_the_limit_is_clamped(self):
+        rows = [self._row(f"r{n}") for n in range(3)]
+        since = self._ago(hours=1)
+        with patch.object(session_kv_server, "EVENTS_READ_MAX_LIMIT", 2):
+            page = self._get(since=since, limit=10_000).json()
+        self.assertEqual(([event["id"] for event in page["events"]], page["truncated"]), (rows[:2], True))
+        for low in (0, -5):
+            with self.subTest(limit=low):
+                page = self._get(since=since, limit=low).json()
+                self.assertEqual(([event["id"] for event in page["events"]], page["truncated"]), (rows[:1], True))
+        self.assertLessEqual(session_kv_server.EVENTS_READ_MAX_LIMIT, session_kv_server.FEED_EVENTS_MAX_LIMIT)
+        self.assertEqual(len(self._get(since=since).json()["events"]), 3)
+
+    def test_the_read_is_read_only(self):
+        opened = []
+        real = session_kv_server._read_only
+
+        def read_only(path):
+            opened.append(path)
+            return real(path)
+
+        with patch.object(session_kv_server, "_read_only", read_only):
+            self.assertEqual(self._get(since=self._ago(hours=1)).status_code, 200)
+        self.assertEqual(opened, [session_kv_server.SESSION_KV_DB_PATH])
+
+    def test_the_window_is_read_through_the_created_at_index(self):
+        with closing_db() as conn:
+            plan = conn.execute("EXPLAIN QUERY PLAN " + session_kv_server._EVENTS_READ_SQL, (None,) * 5).fetchall()
+        details = " ".join(str(row[-1]) for row in plan)
+        self.assertIn("USING INDEX idx_intercepted_events_created_at (created_at>?)", details)
+        self.assertNotIn("SCAN intercepted_events", details)
+
+    def _old_ledger(self, columns, index_column="created_at"):
+        """A ledger of an earlier shape, as the route would find it: with the window's index unless
+        `index_column` is None (it can stand on another column when the table has no `created_at`),
+        and no table at all when `columns` is empty."""
+        from contextlib import closing
+
+        path = Path(tempfile.mkdtemp()) / "old.db"
+        self.addCleanup(shutil.rmtree, path.parent, True)
+        with closing(sqlite3.connect(path)) as conn:
+            if not columns:
+                conn.execute("CREATE TABLE other (id INTEGER)")
+            else:
+                conn.execute(f"CREATE TABLE intercepted_events ({', '.join(columns)})")
+                if index_column:
+                    conn.execute(f"CREATE INDEX idx_intercepted_events_created_at ON intercepted_events ({index_column})")
+                names = [column.split()[0] for column in columns if column.split()[0] != "id"]
+                values = {"created_at": self._ago(minutes=5), "occurrences": 1, "notified": 0}
+                conn.execute(
+                    f"INSERT INTO intercepted_events ({', '.join(names)}) VALUES ({', '.join('?' * len(names))})",
+                    [values.get(name, f"{name}-value") for name in names],
+                )
+            conn.commit()
+        patcher = patch.object(session_kv_server, "SESSION_KV_DB_PATH", str(path))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    OLD_COLUMNS = [
+        "id INTEGER PRIMARY KEY AUTOINCREMENT", "cluster TEXT", "namespace TEXT", "workload TEXT", "object_uid TEXT",
+        "object_kind TEXT", "reason TEXT", "message TEXT", "severity TEXT", "occurrences INTEGER",
+        "notified INTEGER", "created_at TIMESTAMP",
+    ]
+
+    def test_an_older_ledger_reads_the_columns_it_lacks_as_the_recap_does(self):
+        self._old_ledger(self.OLD_COLUMNS)
+        (event,) = self._get(since=self._ago(hours=1)).json()["events"]
+        self.assertEqual(set(event), self.COLUMNS)
+        self.assertEqual(
+            (event["delivery_error"], event["duplicate_of"], event["excluded"], event["object_uid"]),
+            ("", None, 0, "object_uid-value"),
+        )
+
+    def test_a_ledger_without_cluster_or_object_uid_is_a_503_not_a_quiet_day(self):
+        for missing in ("cluster", "object_uid"):
+            with self.subTest(missing=missing):
+                self._old_ledger([column for column in self.OLD_COLUMNS if not column.startswith(missing + " ")])
+                response = self._get(since=self._ago(hours=1))
+                self.assertEqual(response.status_code, 503)
+                self.assertIn(missing, response.json()["detail"])
+
+    def test_a_ledger_the_statement_cannot_read_is_a_503_with_no_sql_in_it(self):
+        """No table, no window index, or no column the statement names: a 503, never a 500."""
+        without = lambda name: [column for column in self.OLD_COLUMNS if not column.startswith(name + " ")]  # noqa: E731
+        cases = {
+            "no table": ([], "created_at"),
+            "no index": (self.OLD_COLUMNS, None),
+            "no id": (without("id"), "created_at"),
+            "no created_at": (without("created_at"), "cluster"),
+            "no reason": (without("reason"), "created_at"),
+        }
+        self.assertIn("id", session_kv_server.EVENTS_READ_REQUIRED_COLUMNS)
+        self.assertIn("created_at", session_kv_server.EVENTS_READ_REQUIRED_COLUMNS)
+        for case, (columns, index_column) in cases.items():
+            with self.subTest(case=case):
+                self._old_ledger(columns, index_column)
+                with self.assertLogs(session_kv_server.logger, level="WARNING"):
+                    response = self._get(since=self._ago(hours=1))
+                self.assertEqual(
+                    (response.status_code, response.json()), (503, {"detail": session_kv_server.EVENTS_READ_UNREADABLE_DETAIL})
+                )
+
+    def test_no_ledger_file_is_a_503(self):
+        with patch.object(session_kv_server, "SESSION_KV_DB_PATH", str(Path(tempfile.gettempdir()) / f"absent-{uuid.uuid4()}.db")):
+            with self.assertLogs(session_kv_server.logger, level="WARNING"):
+                response = self._get(since=self._ago(hours=1))
+        self.assertEqual(response.status_code, 503)
+
+
 class TestTaskWorkerStepsFeed(unittest.TestCase):
     """`GET /v1/tasks/{id}` and `GET /v1/sessions/{sid}/tasks` return the worker's live Hermes steps from `state.db`."""
 
@@ -17667,12 +17989,19 @@ class TestTriageGate(unittest.TestCase):
             session_kv_server._gate_alert_answer(outcome("posted", "google_chat", "T1", True, None, "C1")),
             {**full, "platform": "google_chat"},
         )
+        teams_home = "19:home@thread.tacv2"
+        teams_thread = teams_home + ";messageid=1763100000000"
+        self.assertEqual(
+            session_kv_server._gate_alert_answer(outcome("posted", "teams", teams_thread, True, None, teams_home)),
+            {**full, "platform": "teams", "thread_id": teams_thread, "chat_id": teams_home},
+        )
         for status, platform, thread, held, chat in (
             ("posted", "slack", "T1", False, "C1"),  # posted outside the gateway: nothing records the thread
             ("posted", "", "T1", True, "C1"),
             ("posted", "slack", "", True, "C1"),
             ("posted", "slack", "T1", True, ""),
-            ("posted", "teams", "T1", True, "C1"),  # the gateway records no Teams thread and refuses a delivery there
+            ("posted", "console", "T1", True, "C1"),  # the gateway records no thread there and refuses a delivery
+            ("posted", "teams", "19:group@thread.v2", True, "19:group@thread.v2"),  # a Teams chat home: no thread
             ("sent_without_thread", "slack", "", False, "C1"),
             ("kept_for_digest", "slack", "", False, "C1"),
             ("failed", "slack", "", False, "C1"),
