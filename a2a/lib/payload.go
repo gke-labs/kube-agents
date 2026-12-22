@@ -14,6 +14,41 @@ import (
 	"unicode/utf8"
 )
 
+// The bounds the delegation batch and round readers hold to. Each sits above
+// its writer twin (DelegateBatchMax, DelegateRoundsCeiling), so a release can
+// raise a writer's bound once the release before it reads the wider shape,
+// and a rollback still reads what the higher bound wrote.
+const (
+	// DelegateBatchReadMax is the ceiling on a batch's length a reader takes:
+	// a longer batch, a wider widthMax or a later childResult entry is
+	// malformed. It is 32 because a batch of plain text must fit one bus
+	// message, NATS's default 1 MiB max_payload, which the install leaves
+	// unset. An entry at its caps is about 19 KiB of JSON when its text needs
+	// no escaping: DelegateTextCap (16 KiB) of text, and TaskParametersMax
+	// parameters of TaskParameterValueMaxLen bytes (about 3 KiB). 32 of them
+	// are about 0.6 MiB; 64 would be about 1.2 MiB. JSON writes <, > and &
+	// and most control bytes as six bytes, and ", \, \n, \r and \t as two, so
+	// text made of them can pass 1 MiB in fewer entries (32 entries of quotes
+	// alone do); the bus then refuses the publish. No subject or key carries
+	// an entry. A child's record in the gateway's session record is about
+	// 1 KiB. A parent's worker holds each child's end in at most
+	// ChildResultTextCap (64 KiB), so 2 MiB a batch and 8 MiB in its queue
+	// (childQueueDepth). The scopeClusters page is not on this bound: its
+	// reader stays at ScopeClustersPageMax.
+	DelegateBatchReadMax = 32
+
+	// DelegateRoundsReadCeiling bounds the delegation rounds a reader takes:
+	// the most a delegateTargets part may advertise, and the highest Round a
+	// childResult or delegationRefused part may carry, so a forged part
+	// cannot put an arbitrary round into a reader's dedupe map. It is 64
+	// because nothing a round costs binds first. A parent dedupes at most 64 x
+	// DelegateBatchReadMax = 2048 (round, entry) pairs. The gateway keeps a
+	// finished round's children as task ids (TaskRef.EarlierChildren), about
+	// 24 bytes each in JSON, so 2048 of them are about 48 KiB of a session
+	// record that one 1 MiB bus message holds.
+	DelegateRoundsReadCeiling = 64
+)
+
 // TaskState is the A2A task state machine, plus rejected. auth-required is
 // reserved alongside the authority field.
 type TaskState string
@@ -79,7 +114,10 @@ const (
 	// renders it and reads it as a delegated child's cards-pending signal
 	// beside the terminal's chat mark, which the bridge sets only on Slack
 	// with KAGE_SLACK_UX on (#3258; spec-a2a-payloads.md, "Reserved artifact
-	// names").
+	// names"). A session's delegated child whose in-turn card wait answered
+	// with its completed cards' reports, joined, publishes
+	// HandoffCardsReported instead, on the same recorded routes but the
+	// console's.
 	ArtifactHandoff = "handoff"
 	// ArtifactUsage is what a task's turns cost: one data part per finished
 	// turn, a Usage object, published by the executor before the turn's
@@ -94,6 +132,14 @@ const (
 // HandoffCards is the ArtifactHandoff text part: the work went to kanban
 // cards.
 const HandoffCards = "cards"
+
+// HandoffCardsReported is the ArtifactHandoff text part of a session's
+// delegated child (via.waitCards) whose answer is literally its completed
+// cards' reports, joined (no synthesis, no text of the turn's own), which the
+// kanban notifier also posts, card by card, into the task's conversation.
+// The gateway does not post that answer to the conversation a second time;
+// the session's wake still reads it. It is not a cards-pending signal.
+const HandoffCardsReported = "cards-reported"
 
 // Usage is one finished turn's cost, the ArtifactUsage data part. Model is
 // the model the executor asked for or was told it ran; InputTokens is every
@@ -234,10 +280,14 @@ type DelegateTask struct {
 // disagree on the number.
 const DelegateTextCap = 16 * 1024
 
-// DelegateBatchMax is the ceiling on a batch's length, whatever width a
-// gateway is configured with: the gateway refuses a width setting above it,
-// and every reader refuses a longer batch as malformed. The width a turn may
-// use is the gateway's setting, advertised as DelegateTargets.WidthMax.
+// DelegateBatchMax is the ceiling on a batch's length a writer holds to,
+// whatever width a gateway is configured with: FromEnv refuses a width
+// setting above it and New clamps one, so no part a gateway writes offers a
+// wider batch. The width a turn may use is the gateway's setting, advertised
+// as DelegateTargets.WidthMax. The batch readers take up to
+// DelegateBatchReadMax. The scopeClusters page's reader still stops here
+// (ScopeClustersPageMax), so a release that raises this widens that reader
+// first.
 const DelegateBatchMax = 16
 
 // ParseDelegateRequest decodes an ArtifactDelegate data part strictly: a key
@@ -372,7 +422,7 @@ func (r DelegateRequest) Entries() []DelegateTask {
 }
 
 // ValidateDelegateRequest holds a request to its shape: the single fields or a
-// batch, never both; a batch neither empty nor past DelegateBatchMax; and each
+// batch, never both; a batch neither empty nor past DelegateBatchReadMax; and each
 // entry either a model child's, its text present and within DelegateTextCap,
 // or a script child's, its script a name ValidateChildScript takes and its
 // text empty. The addressee and the parameters are checked by each side's own
@@ -386,8 +436,8 @@ func ValidateDelegateRequest(r DelegateRequest) error {
 		if len(r.Tasks) == 0 {
 			return errors.New("delegate: the tasks list is empty")
 		}
-		if len(r.Tasks) > DelegateBatchMax {
-			return fmt.Errorf("delegate: %d tasks, at most %d in one request", len(r.Tasks), DelegateBatchMax)
+		if len(r.Tasks) > DelegateBatchReadMax {
+			return fmt.Errorf("delegate: %d tasks, at most %d in one request", len(r.Tasks), DelegateBatchReadMax)
 		}
 		for i, e := range r.Tasks {
 			if err := validateDelegateEntry(e.Text, e.Script); err != nil {
@@ -583,8 +633,10 @@ func TaskParametersOf(parts []Part) (TaskParameters, bool, error) {
 // session's tool offers a batch only when the part says more (Width).
 //
 // RoundsMax is how many delegate requests this turn's task may make (the
-// gateway's A2A_DELEGATION_ROUNDS_MAX), at most DelegateRoundsCeiling. Absent
-// means one, which is all a gateway built before rounds takes (Rounds).
+// gateway's A2A_DELEGATION_ROUNDS_MAX). A gateway advertises at most
+// DelegateRoundsCeiling, and a reader takes up to DelegateRoundsReadCeiling.
+// Absent means one, which is all a gateway built before rounds takes
+// (Rounds).
 //
 // ScriptChildren says the gateway takes a script child (DelegateRequest.Script)
 // from this task: set only on a script run's task, the one parent a script
@@ -603,11 +655,12 @@ type DelegateTargets struct {
 	ScriptChildren bool             `json:"scriptChildren,omitempty"`
 }
 
-// DelegateRoundsCeiling bounds a task's delegation rounds: the most
-// A2A_DELEGATION_ROUNDS_MAX may be set to, the most a delegateTargets part
-// may advertise, and the highest Round a childResult or delegationRefused part
-// may carry, so a forged part cannot put an arbitrary round into a reader's
-// dedupe map.
+// DelegateRoundsCeiling bounds the delegation rounds a writer offers: New
+// holds A2A_DELEGATION_ROUNDS_MAX to at most this bound, so it is the most a
+// gateway's delegateTargets part advertises. Every round reader takes up to
+// DelegateRoundsReadCeiling, so a release can raise this once the readers of
+// the one before take more, and a rollback to that one still reads what the
+// higher bound wrote.
 const DelegateRoundsCeiling = 16
 
 // Rounds is the delegation rounds the part advertises: RoundsMax, or one when
@@ -620,8 +673,8 @@ func (t DelegateTargets) Rounds() int {
 }
 
 // validRound: a round as a part carries it, 1-based, with 0 (omitted) read as
-// one, and at most DelegateRoundsCeiling.
-func validRound(r int) bool { return r >= 0 && r <= DelegateRoundsCeiling }
+// one, and at most DelegateRoundsReadCeiling.
+func validRound(r int) bool { return r >= 0 && r <= DelegateRoundsReadCeiling }
 
 // Width is the batch width the part advertises: WidthMax, or one when unset.
 func (t DelegateTargets) Width() int {
@@ -688,11 +741,11 @@ func validateDelegateTargets(t DelegateTargets) error {
 	if len(t.Targets) > DelegateTargetsMax {
 		return fmt.Errorf("delegate targets: %d, at most %d", len(t.Targets), DelegateTargetsMax)
 	}
-	if t.WidthMax < 0 || t.WidthMax > DelegateBatchMax {
-		return fmt.Errorf("delegate targets: width %d, want 1 to %d", t.WidthMax, DelegateBatchMax)
+	if t.WidthMax < 0 || t.WidthMax > DelegateBatchReadMax {
+		return fmt.Errorf("delegate targets: width %d, want 1 to %d", t.WidthMax, DelegateBatchReadMax)
 	}
 	if !validRound(t.RoundsMax) {
-		return fmt.Errorf("delegate targets: rounds %d, want 1 to %d", t.RoundsMax, DelegateRoundsCeiling)
+		return fmt.Errorf("delegate targets: rounds %d, want 1 to %d", t.RoundsMax, DelegateRoundsReadCeiling)
 	}
 	for _, d := range t.Targets {
 		if !ValidSubjectToken(d.Name) {
@@ -926,12 +979,14 @@ type ScopeCluster struct {
 }
 
 // ScopeClustersPageMax is the most clusters one scopeClusters page carries:
-// the widest batch any gateway accepts (DelegateBatchMax). A gateway caps its
+// the widest batch any gateway offers (DelegateBatchMax). A gateway caps its
 // page at its own delegation width under this bound, so the page is one
-// batch's worth of targets. ScopeClustersUnlistedMax is the most projects
-// UnlistedProjects names. ScopeClustersMaxBytes bounds the encoded part,
-// which the session pod hands its tool server in one environment variable;
-// the widest page and unlisted list of the longest labels fit under it.
+// batch's worth of targets. The page's reader holds to it too: unlike the
+// batch, the page has no wider read bound yet. ScopeClustersUnlistedMax is the
+// most projects UnlistedProjects names. ScopeClustersMaxBytes bounds the
+// encoded part, which the session pod hands its tool server in one environment
+// variable; the widest page and unlisted list of the longest labels fit under
+// it.
 const (
 	ScopeClustersPageMax     = DelegateBatchMax
 	ScopeClustersUnlistedMax = 16
@@ -1242,9 +1297,21 @@ func scopeClusterSetPartOf(s ScopeClusterSet) (Part, error) {
 }
 
 // ScopeClusterSetPart is s as a data part, refused when s breaks the bounds.
+// A nil Projects or a project's nil Clusters is carried as an empty list, as
+// NewScopeClusterSet carries it, so ScopeClusterSetOf reads back every part
+// this accepts; the caller's slices are not changed.
 func ScopeClusterSetPart(s ScopeClusterSet) (Part, error) {
 	if s.Projects == nil {
 		s.Projects = []ScopeClusterSetProject{}
+	} else {
+		projects := make([]ScopeClusterSetProject, len(s.Projects))
+		for i, p := range s.Projects {
+			if p.Clusters == nil {
+				p.Clusters = [][]string{}
+			}
+			projects[i] = p
+		}
+		s.Projects = projects
 	}
 	if err := validateScopeClusterSet(s); err != nil {
 		return Part{}, err
@@ -1350,6 +1417,16 @@ func ReplyToOf(parts []Part) (ReplyTo, bool, error) {
 type PushedReport struct {
 	TaskID string `json:"taskId,omitempty"`
 	Text   string `json:"text"`
+	// IncidentSource is the incident source of the run that posted the
+	// report: IncidentSourceAlert for the post of an alert route's run, and
+	// for a report that the inject door planted with the mark of such a
+	// post. Empty for each other report, from a gateway from before the field,
+	// and for a report that the gateway reads back from a row stored before
+	// the field. It is the word that the stored incident row of a new alert
+	// thread has (IncidentKeep.Source), but the two can differ: a reply in a
+	// thread recorded with no source, and a thread delivery, are stored
+	// under another source and still relayed with this one.
+	IncidentSource string `json:"incidentSource,omitempty"`
 }
 
 // PushedReportTextCap bounds PushedReport.Text in bytes; the gateway cuts a
@@ -1359,7 +1436,9 @@ const PushedReportTextCap = 64 * 1024
 const pushedReportKey = "pushedReport"
 
 // PushedReportPart is r as a data part, refused with no text, text past
-// PushedReportTextCap, or a task id that is not a subject token.
+// PushedReportTextCap, a task id that is not a subject token, or an
+// incident source that is not one a keep of the gateway may name
+// (ValidKeptIncidentSource).
 func PushedReportPart(r PushedReport) (Part, error) {
 	if err := validatePushedReport(r); err != nil {
 		return Part{}, err
@@ -1380,6 +1459,9 @@ func validatePushedReport(r PushedReport) error {
 	}
 	if r.TaskID != "" && !ValidSubjectToken(r.TaskID) {
 		return fmt.Errorf("pushed report: %q is not a task id", r.TaskID)
+	}
+	if r.IncidentSource != "" && !ValidKeptIncidentSource(r.IncidentSource) {
+		return fmt.Errorf("pushed report: %q is not an incident source of the gateway", r.IncidentSource)
 	}
 	return nil
 }
@@ -1435,7 +1517,7 @@ type ChildResult struct {
 	// batch was cut short and withdrawn) ends failed with no ChildTaskID.
 	Entry int `json:"entry,omitempty"`
 	// Round is the 1-based delegation round whose request minted the child,
-	// omitted for round one, at most DelegateRoundsCeiling. A parent dedupes
+	// omitted for round one, at most DelegateRoundsReadCeiling. A parent dedupes
 	// a batch's ends on (Round, Entry), 0 read as one.
 	Round int `json:"round,omitempty"`
 }
@@ -1443,7 +1525,7 @@ type ChildResult struct {
 // validChildResult: a terminal end, with text in the cap, that names its
 // child, or a batch entry that never got one and so ended failed.
 func validChildResult(c ChildResult) bool {
-	if !c.State.Terminal() || len(c.Text) > ChildResultTextCap || c.Entry < 0 || c.Entry > DelegateBatchMax || !validRound(c.Round) {
+	if !c.State.Terminal() || len(c.Text) > ChildResultTextCap || c.Entry < 0 || c.Entry > DelegateBatchReadMax || !validRound(c.Round) {
 		return false
 	}
 	if c.ChildTaskID == "" {
@@ -1500,7 +1582,7 @@ func ChildResultOf(parts []Part) (ChildResult, bool) {
 // waits on children reads a first refusal as the end of the whole wait.
 //
 // Round is the 1-based delegation round the refused request would have been,
-// omitted for round one, at most DelegateRoundsCeiling. A parent ends its wait
+// omitted for round one, at most DelegateRoundsReadCeiling. A parent ends its wait
 // only on a refusal for the round it waits on: a refusal of a request made
 // after the task had used its rounds carries a later round, and ends nothing,
 // so the children of the earlier request are still the task's to wait for.
@@ -1530,7 +1612,7 @@ const delegationRefusedKey = "delegationRefused"
 // So is a round out of bounds.
 func DelegationRefusalPart(r DelegationRefusal) (Part, error) {
 	if !validDelegationRefusal(r) {
-		return Part{}, fmt.Errorf("delegation refusal: needs text of at most %d bytes and a round of at most %d", ChildResultTextCap, DelegateRoundsCeiling)
+		return Part{}, fmt.Errorf("delegation refusal: needs text of at most %d bytes and a round of at most %d", ChildResultTextCap, DelegateRoundsReadCeiling)
 	}
 	data, err := json.Marshal(map[string]DelegationRefusal{delegationRefusedKey: r})
 	if err != nil {

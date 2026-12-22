@@ -694,10 +694,17 @@ variable "api_server_key" {
   sensitive   = true
 
   validation {
-    # An empty string would be silently dropped from the credentials Secret
-    # (see local.credentials) and only fail at agent runtime.
+    # The chart now generates the key when none is supplied, and carries an
+    # existing install's key forward (#10237), so an empty value no longer
+    # breaks the agent. It stays required as this composition's hard stop
+    # for an apply run without the install's secrets exported (a
+    # generate-only recipe run in a new shell, a hand-run repair apply):
+    # that apply would also drop every empty provider key from the Secret
+    # the chart renders from local.credentials, and on a fresh install it
+    # would silently take a generated door key. The composition can't tell
+    # those cases apart without reading the cluster.
     condition     = length(var.api_server_key) > 0
-    error_message = "api_server_key must be non-empty — without it the platform-agent Secret lacks API_SERVER_KEY and the agent pod cannot start."
+    error_message = "api_server_key must be non-empty: an apply without it is usually one run without the install's secrets exported, which would also drop the model-provider keys from the platform-agent Secret. Export the install's secrets and apply again."
   }
 }
 
@@ -1077,7 +1084,7 @@ variable "enable_cert_manager" {
 variable "cert_manager_version" {
   description = "cert-manager chart version. At the default, an install that is not mirrored pulls each cert-manager image by the tag and digest images.json pins; at another version it pulls the tags of that chart version, with no digest. Values below 1.15.x need the crds.enabled key in main.tf renamed back to installCRDs."
   type        = string
-  default     = "v1.21.3"
+  default     = "v1.21.4"
 }
 
 variable "enable_webhooks" {

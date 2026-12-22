@@ -386,6 +386,17 @@ KNOWN_UNREGISTERED = {
         "#2755: stack case held out of the nightly until runner Compute "
         "permission, a scheduled plant sweep and infra-lock room land"
     ),
+    # Plants an idle AUTO_ONLY Cloud NAT on a VPC of its own
+    # (prebuilt/networking-cloud-nat-no-ip). The NAT is a router update
+    # (compute.routers.update), which the network planter role defines but a
+    # registered project's copy holds only after its hand update, and the
+    # compute sweep does not yet delete plant routers. Run by hand on a dev
+    # install until then. The entry goes when every pool project's role reads
+    # back routers.update and the sweep deletes plant routers.
+    "networking-audit-cloud-nat-no-ip": (
+        "#6005: stack case parked until every pool project's planter role "
+        "holds compute.routers.update and the compute sweep deletes routers"
+    ),
     # It grades what a chat channel received, and every CI install deploys with
     # GOOGLE_CHAT_ENABLED and SLACK_ENABLED false (hack/ci-deploy.sh), so the
     # relay posts nowhere there and the case can only fail. Run by hand against
@@ -482,17 +493,17 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
-    # Needs a board with more than 200 done cards, so a done listing is more
-    # than one kanban_list page. The harness now seeds them for the run
-    # (seed_done_cards, #9417); the entry goes in the pull request that moves
-    # the case to the nightly file, once a live red and green are on record.
-    "chat-board-count-reads-the-total": (
-        "#9417: fixture exists; needs a live red/green before registration"
+    # Waiting on public GKE MCP server rollout (#9868): `run_preflight_check`
+    # is not yet published on the public GKE MCP endpoint used by pool projects.
+    "upgrade-preflight-check-report": (
+        "#9868: needs `run_preflight_check` published on the public GKE MCP server "
+        "used by eval pool projects before the live preflight case can run"
     ),
-    # The same premise (#9417), read newest-finished first: the latest done
-    # cards are off the default page only on a board over 200 done cards. A
-    # seeded board also needs its cards' completed_at spread, not shared, for
-    # board_latest_in_reply to have a latest three.
+    # The premise of chat-board-count-reads-the-total (#9417), read
+    # newest-finished first: the latest done cards are off the default page
+    # only on a board over 200 done cards. A seeded board also needs its
+    # cards' completed_at spread, not shared, for board_latest_in_reply to
+    # have a latest three.
     "chat-board-reads-the-latest-finished": (
         "#9417: needs an eval install whose board holds more than 200 done cards, with distinct completed_at"
     ),
@@ -534,6 +545,20 @@ FIXTURE_NOT_READY = {
         "#2799: needs kcc-cfs-quota-drift-pool (Config Connector ContainerNodePool "
         "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
         "on the seeded fleet"
+    ),
+    # Needs an install whose managed list holds more than 50 repositories, so
+    # that `resolver.py poll` prints its counted form, with one of them
+    # registered and not reachable (#10337).
+    "issue-poll-long-list-warns-on-the-unreachable-repository": (
+        "#10337: needs an eval install that registers more than 50 managed repositories, one of them "
+        "not reachable with the install's credential and none with an unaddressed open issue"
+    ),
+    # Needs an install whose managed and context lists together hold more than
+    # 50 repositories, so that the runbook lookup prints its counted form
+    # (#10337).
+    "runbook-lookup-long-list-follows-the-runbook": (
+        "#10337: needs an eval install whose managed and context repositories number more than 50, "
+        "one holding the knowledge-runbook fixture and one context repository pinned to a ref that does not exist"
     ),
     # #5190: Cloud Recommender requires 8+ days of history to emit active cost
     # recommendations, and CI pool projects do not yet have
@@ -855,13 +880,6 @@ FIXTURE_NOT_READY = {
         "credential broker holds no GitHub token; every CI eval install with a "
         "github.com GitOps repository runs its minter for each unit, so no CI tier "
         "can run it; run it by hand against such an install"
-    ),
-    # Reads seeded-requests/report-renderer on seeded-a, which this case's
-    # fixture plants. Pool projects get it from the fleet postsubmit after merge.
-    "obtainability-no-cpu-request": (
-        "#6003: needs the seeded-requests plant applied on each pool project; un-parked, "
-        "with `suite: validated-capabilities` and `suite_part: 2` restored, once a "
-        "reconcile report and a scan read no-cpu-request-workload healthy"
     ),
 }
 
@@ -2063,9 +2081,47 @@ def _profile_directive(spec: dict[str, Any], problems: list[str]) -> None:
         problems.append(f"prompt: {hook.PROFILE_DIRECTIVE} ...] must open the prompt, or it reaches the agent as text")
         return
     try:
-        hook.parse(prompt)
+        ask = hook.parse(prompt)
     except ValueError as exc:
         problems.append(f"prompt: {exc}")
+        return
+    if ask is not None and ask.confirm_offer and not _grades_the_offer(spec.get("verification_spec"), hook.OFFER_ENTRY):
+        # Without it a reply that made no offer is graded on the opening turn
+        # alone, so an agent that published at once, unasked, could pass.
+        problems.append(
+            f"verification_spec: a {hook.THEN_FIELD}={hook.THEN_CONFIRM_OFFER} case needs a tool_called check "
+            f"on {hook.OFFER_ENTRY} with require_success: true, or a reply that made no offer can pass"
+        )
+
+
+def _grades_the_offer(entries: Any, entry: str) -> bool:
+    """Whether a check fails the run when ``entry`` isn't ``completed``: a
+    ``tool_called`` check whose ``tool_names`` is ``entry`` alone, with
+    ``require_success: true`` and the default scope, as an entry's own check
+    or under ``all``, ``sequence`` or ``parallel`` only. Under ``none`` it
+    passes when the offer is missing, and under ``any`` a sibling can pass
+    for it; another tool name beside it, or a scope that drops the entry, lets
+    a run without an offer pass too."""
+
+    def counts(node: Any) -> bool:
+        if not isinstance(node, dict):
+            return False
+        if node.get("type") in OFFER_GATING_COMPOUNDS:
+            return any(counts(child) for child in node.get("checks") or [])
+        return (
+            node.get("type") == "tool_called"
+            and node.get("tool_names") == [entry]
+            and node.get("require_success") is True
+            and node.get("scope") in (None, OFFER_ENTRY_SCOPE)
+        )
+
+    return isinstance(entries, list) and any(isinstance(e, dict) and counts(e.get("check")) for e in entries)
+
+
+#: The compounds that fail when any child fails, so a gating child still gates.
+OFFER_GATING_COMPOUNDS = frozenset({"all", "sequence", "parallel"})
+#: The scope that reads the harness's own entries (the default).
+OFFER_ENTRY_SCOPE = "router"
 
 
 def _fleet_prompt_placeholders(spec: dict[str, Any], problems: list[str], parked: bool) -> None:

@@ -290,7 +290,7 @@ func TestScopeClusterSetUnknownCases(t *testing.T) {
 	g := scGateway(nil)
 	g.cfg.ScopeFile = t.TempDir() + "/absent.json"
 	requester := TaskRequester{Backend: consoleBackend, Subject: "hmac:00"}
-	refused := g.profileScopeView(TaskRef{Addressee: "chat", Tier: string(capability.TierRead), Scope: installScope, Requester: &requester})
+	refused := g.profileScopeView(TaskRef{Addressee: "chat", Tier: string(capability.TierRead), Scope: installScope, Requester: &requester}, "task-1")
 	if refused.setUnknown || len(refused.set) != 0 {
 		t.Fatalf("no scope file: unknown %v set %+v, want an empty known set", refused.setUnknown, refused.set)
 	}

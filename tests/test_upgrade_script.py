@@ -4612,7 +4612,7 @@ class DowngradeCheckTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, out)
         self.assertIn(f"{self._short('bang')} feat(operator)!: drop the old field", out)
         self.assertIn("--allow-breaking-downgrade", out)
-        self.assertIn("https://gke-labs.github.io/kube-agents/deploy/rollback/", out)
+        self.assertIn("https://kubeagents.dev/deploy/rollback/", out)
         self.assertNotIn("CONTINUED", out)
 
     def test_a_breaking_change_footer_is_refused_and_named(self):
@@ -4891,6 +4891,100 @@ class DowngradeCheckWiringTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(proc.stdout.startswith("true\n"), proc.stdout)
         self.assertIn("--allow-breaking-downgrade", proc.stdout.split("\n", 1)[1])
+
+
+class TargetImageCheckWiringTest(unittest.TestCase):
+    """upgrade.sh asks the registry for the target's images
+    (check_target_images_exist, scripts/installer/installer_common.sh) after it
+    knows the tag and before anything is written. The block runs from the
+    source with the check and the reads stubbed."""
+
+    def setUp(self):
+        self.text = _UPGRADE_SH.read_text()
+        self.main = self.text[self.text.index("main() {"):]
+
+    def _run(self, mode="full", plan="false", skip="false", check="refuses", registry_prefix="", served="served.example.com/kube-agents"):
+        start = self.main.index('  if [ "$PARAM_SKIP_IMAGE_CHECK" = "true" ]; then')
+        block = self.main[start:self.main.index("\n  fi\n", start) + len("\n  fi\n")]
+        checks = {
+            "refuses": 'check_target_images_exist() { echo "CHECK $*"; return 1; }',
+            "passes": 'check_target_images_exist() { echo "CHECK $*"; }',
+            # An older target's installer_common.sh, which lacks the check.
+            "absent": "unset -f check_target_images_exist",
+        }
+        script = (
+            f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"\n'
+            f'source "{_REPO_ROOT}/scripts/installer/installer_common.sh"\n'
+            f'running_image_registry() {{ echo "ASKED_SERVED $*" >&2; echo "{served}"; }}\n{checks[check]}\n'
+            "trap 'echo \"GATE=$UPGRADE_APPLY_STARTED\"' EXIT\n"
+            f'PARAM_UPGRADE_MODE={mode}; PARAM_PLAN={plan}; PARAM_SKIP_IMAGE_CHECK={skip}; PARAM_IMAGE_TAG=1.2.3\n'
+            f'REGISTRY_PREFIX="{registry_prefix}"; DEFAULT_REGISTRY_PREFIX=default.example.com/kube-agents\n'
+            'repo_dir=/tree; target_namespace=kube-agents\n'
+            f"_block() {{\n{block}\n}}\n_block\necho WENT_ON\n"
+        )
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                              env=get_isolated_test_env(), cwd=str(_REPO_ROOT))
+
+    def test_it_runs_before_the_first_write_to_the_cluster(self):
+        call = self.main.index('check_target_images_exist "$repo_dir"')
+        self.assertLess(self.main.index('PARAM_IMAGE_TAG="$(running_image_tag "$target_namespace")"'), call)
+        self.assertLess(call, self.main.index('backfill_session_kv_keys "$target_namespace"'))
+        self.assertLess(call, self.main.index('ensure_clean_helm_release "$KUBE_AGENTS_HELM_RELEASE" "$target_namespace"'))
+        self.assertLess(call, self.main.index('UPGRADE_APPLY_STARTED="true"'))
+
+    def test_a_refusal_stops_the_run_with_the_gate_down(self):
+        for mode in ("operator", "harness", "full"):
+            with self.subTest(mode=mode):
+                proc = self._run(mode=mode)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("GATE=false", proc.stdout)
+                self.assertNotIn("WENT_ON", proc.stdout)
+
+    def test_a_full_apply_asks_the_registry_the_configuration_renders(self):
+        self.assertIn("CHECK /tree mirror.example.com/x 1.2.3 kube-agents refuse\n",
+                      self._run(check="passes", registry_prefix="mirror.example.com/x").stdout)
+        # No prefix recorded: the apply renders the default registry, whatever the install serves.
+        self.assertIn("CHECK /tree default.example.com/kube-agents 1.2.3 kube-agents refuse\n", self._run(check="passes").stdout)
+
+    def test_a_retag_asks_the_registry_the_install_serves(self):
+        for mode in ("operator", "harness"):
+            with self.subTest(mode=mode):
+                proc = self._run(mode=mode, check="passes", registry_prefix="mirror.example.com/x")
+                # "served": the refusal then does not send the reader to REGISTRY_PREFIX, which a retag ignores.
+                self.assertIn("CHECK /tree served.example.com/kube-agents 1.2.3 kube-agents refuse served\n", proc.stdout, proc.stderr)
+                # The mode goes with the question: operator mode reads the operator Deployment.
+                self.assertIn(f"ASKED_SERVED kube-agents {mode}\n", proc.stderr)
+        # An install whose registry cannot be read falls back to the configuration's.
+        proc = self._run(mode="operator", check="passes", registry_prefix="mirror.example.com/x", served="")
+        self.assertIn("CHECK /tree mirror.example.com/x 1.2.3 kube-agents refuse\n", proc.stdout, proc.stderr)
+
+    def test_a_plan_asks_in_warn_mode_and_ends_on_the_summary(self):
+        proc = self._run(plan="true", check="passes", registry_prefix="mirror.example.com/x")
+        self.assertIn("CHECK /tree mirror.example.com/x 1.2.3 kube-agents warn\n", proc.stdout, proc.stderr)
+        plan = self.main[self.main.index('print_step "4. Planning (read-only)"'):self.main.index('exit "$plan_status"')]
+        self.assertIn("print_target_image_check_summary", plan)
+        self.assertLess(plan.index("run_lifecycle"), plan.index("print_target_image_check_summary"))
+
+    def test_the_skip_flag_and_an_older_target_go_on_unchecked(self):
+        proc = self._run(skip="true")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("CHECK", proc.stdout)
+        self.assertIn("--skip-image-check: not asking the registry", proc.stdout)
+        self.assertIn("WENT_ON", proc.stdout)
+        proc = self._run(check="absent")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("WENT_ON", proc.stdout)
+
+    def test_the_flag_is_parsed_and_documented(self):
+        proc = subprocess.run(
+            ["bash", "-c", f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"; '
+                           'echo "$PARAM_SKIP_IMAGE_CHECK"; parse_args --skip-image-check; echo "$PARAM_SKIP_IMAGE_CHECK"; show_help'],
+            capture_output=True, text=True, env=get_isolated_test_env(),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [l for l in proc.stdout.splitlines() if "Sourced upgrade.sh" not in l]
+        self.assertEqual(lines[:2], ["false", "true"], proc.stdout)
+        self.assertIn("--skip-image-check", "\n".join(lines[2:]))
 
 
 class UpgradeSizingProfileAndScanTest(unittest.TestCase):

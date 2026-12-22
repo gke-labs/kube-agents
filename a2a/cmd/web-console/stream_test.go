@@ -566,8 +566,17 @@ func TestChatStreamEmitsStatusAndKeepaliveDuringDelegationWait(t *testing.T) {
 	fake.onChat = func(sid string) {
 		fake.post(sid, roleUser, "check nodes")
 		fake.postTool(sid, roleTool, toolKanbanCreate, `{"ok": true, "task_id": "t_stream_1", "status": "ready"}`)
+		// The task completes only once the stream has read the session twice
+		// after this turn: its first read finds the task waiting and writes the
+		// status, and it writes a keepalive on the poll tick before its second
+		// read. A timer here raced that under load and could let the first read
+		// find the task done (#9447). onChat runs under fake.mu.
+		readsBefore := fake.messageGets[sid]
 		go func() {
-			time.Sleep(20 * time.Millisecond)
+			deadline := time.Now().Add(10 * time.Second)
+			for fake.gets(sid) < readsBefore+2 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
 			fake.post(sid, roleUser, "[kanban] Task t_stream_1 completed.\n"+

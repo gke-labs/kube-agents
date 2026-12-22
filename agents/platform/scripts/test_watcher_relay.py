@@ -10,16 +10,23 @@ import http.client
 import json
 import os
 import select
+import shutil
 import socket
 import socketserver
+import ssl
+import subprocess
 import tempfile
 import threading
 import time
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest import mock
 
 import credential_proxy
+import mcp_external_transport
+import mcp_policy
 import watcher_policy
 from credential_proxy import CredentialProxyHandler, Policy
 
@@ -73,6 +80,15 @@ SETTLE_S = 0.5
 UNREAD_STREAM_CHUNK = b"a" * (64 * 1024)
 # Captured before any test points the seam at a fake.
 REAL_K8S_CONNECTION = CredentialProxyHandler._watcher_k8s_connection
+
+
+def _real_k8s_connection(host, ca_pem, relay=None):
+    """The real connection builder, on a stand-in handler that holds only the relay.
+
+    A DNS endpoint (an empty `ca_pem`) takes its TLS context from the relay.
+    """
+    handler = types.SimpleNamespace(api_relay=relay if relay is not None else credential_proxy.GoogleApiRelay())
+    return REAL_K8S_CONNECTION(handler, host, ca_pem)
 
 
 class WatcherRelayOverTheSocketTest(unittest.TestCase):
@@ -314,6 +330,106 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(status, 400, body)
         self.assertEqual(json.loads(body)["error"], "invalid content length")
         self.assertEqual(self.google_requests, [])
+
+    def _post_and_end(self, path, sent, announced, token="watcher-token", framing=None):
+        """POST the bytes `sent` under a Content-Length of `announced`, then end the send side.
+
+        `framing` gives the header lines for the body in place of that one Content-Length.
+        Returns (status, reply body).
+        """
+        head = "\r\n".join((
+            f"POST {path} HTTP/1.1", "Host: broker", f"Authorization: Bearer {token}",
+            "Content-Type: application/json", *(framing or (f"Content-Length: {announced}",)),
+        ))
+        with socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10) as sock:
+            sock.sendall(head.encode("ascii") + b"\r\n\r\n" + sent)
+            sock.shutdown(socket.SHUT_WR)
+            response = http.client.HTTPResponse(sock)
+            response.begin()
+            return response.status, response.read()
+
+    def test_a_post_body_shorter_than_its_content_length_is_400_and_is_not_forwarded(self):
+        path = f"/v1/watcher/gcp/pubsub.googleapis.com/v1/{SUB}:pull"
+        for name, sent in (
+            ("no bytes", b""),
+            ("bytes that are no JSON object", b'{"maxMessages": '),
+            ("a complete JSON object", b'{"maxMessages":10}'),
+        ):
+            with self.subTest(name):
+                with (
+                    mock.patch.object(watcher_policy, "evaluate_gcp", wraps=watcher_policy.evaluate_gcp) as evaluate,
+                    self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs,
+                ):
+                    status, body = self._post_and_end(path, sent, len(sent) + 100)
+                evaluate.assert_not_called()
+                self.assertEqual(status, 400, body)
+                self.assertEqual(json.loads(body), {"error": "the request body did not arrive"})
+                self.assertEqual(self.google_requests, [])
+                rejected = [line for line in logs.output if "watcher gcp rejected request_id=" in line]
+                self.assertEqual(len(rejected), 1, logs.output)
+                self.assertTrue(rejected[0].endswith(" reason=body"), rejected[0])
+                self.assertFalse(any("watcher gcp blocked" in line for line in logs.output), logs.output)
+
+    def test_a_post_body_of_its_whole_content_length_is_forwarded_as_before(self):
+        path = f"/v1/watcher/gcp/pubsub.googleapis.com/v1/{SUB}:pull"
+        whole = b'{"maxMessages":10}'
+        with mock.patch.object(watcher_policy, "evaluate_gcp", wraps=watcher_policy.evaluate_gcp) as evaluate:
+            status, body = self._post_and_end(path, whole, len(whole))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body), {"receivedMessages": []})
+        self.assertEqual(evaluate.call_count, 1)
+        self.assertEqual(evaluate.call_args.args[3], whole)
+        [(method, upstream_path, _, forwarded)] = self.google_requests
+        self.assertEqual((method, upstream_path, forwarded), ("POST", f"/v1/{SUB}:pull", whole))
+
+    def test_a_post_with_no_one_content_length_is_400_and_is_not_forwarded(self):
+        path = f"/v1/watcher/gcp/pubsub.googleapis.com/v1/{SUB}:pull"
+        whole = b'{"maxMessages":10}'
+        chunked = b"%x\r\n%s\r\n0\r\n\r\n" % (len(whole), whole)
+        length = f"Content-Length: {len(whole)}"
+        for name, framing, sent in (
+            ("a Transfer-Encoding with no Content-Length", ("Transfer-Encoding: chunked",), chunked),
+            ("a Transfer-Encoding with a Content-Length",
+             ("Transfer-Encoding: chunked", f"Content-Length: {len(chunked)}"), chunked),
+            ("two Content-Length values that disagree", (length, f"Content-Length: {len(whole) + 100}"), whole),
+            ("a later Content-Length that is no number", (length, "Content-Length: abc"), whole),
+        ):
+            with self.subTest(name):
+                with (
+                    mock.patch.object(watcher_policy, "evaluate_gcp", wraps=watcher_policy.evaluate_gcp) as evaluate,
+                    self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs,
+                ):
+                    status, body = self._post_and_end(path, sent, None, framing=framing)
+                evaluate.assert_not_called()
+                self.assertEqual(status, 400, body)
+                self.assertEqual(json.loads(body), {"error": "the request body has no usable Content-Length"})
+                self.assertEqual(self.google_requests, [])
+                rejected = [line for line in logs.output if "watcher gcp rejected request_id=" in line]
+                self.assertEqual(len(rejected), 1, logs.output)
+                self.assertTrue(rejected[0].endswith(" reason=content-length"), rejected[0])
+
+    def test_a_post_with_the_same_content_length_two_times_is_forwarded_as_before(self):
+        path = f"/v1/watcher/gcp/pubsub.googleapis.com/v1/{SUB}:pull"
+        whole = b'{"maxMessages":10}'
+        length = f"Content-Length: {len(whole)}"
+        status, body = self._post_and_end(path, whole, None, framing=(length, length))
+        self.assertEqual(status, 200, body)
+        [(method, _, _, forwarded)] = self.google_requests
+        self.assertEqual((method, forwarded), ("POST", whole))
+
+    def test_a_first_content_length_that_was_refused_before_keeps_its_answer_with_a_second_one(self):
+        path = f"/v1/watcher/gcp/pubsub.googleapis.com/v1/{SUB}:pull"
+        whole = b'{"maxMessages":10}'
+        length = f"Content-Length: {len(whole)}"
+        for name, first, expected_status, expected_error in (
+            ("no number", "Content-Length: abc", 400, "invalid content length"),
+            ("a negative number", "Content-Length: -1", 413, "request body too large"),
+        ):
+            with self.subTest(name):
+                status, body = self._post_and_end(path, whole, None, framing=(first, length))
+                self.assertEqual(status, expected_status, body)
+                self.assertEqual(json.loads(body), {"error": expected_error})
+                self.assertEqual(self.google_requests, [])
 
     def test_a_query_outside_the_cloud_relays_shape_or_cap_is_refused(self):
         base = "/v1/watcher/gcp/container.googleapis.com/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a"
@@ -896,6 +1012,24 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(status, 504, body)
         self.assertEqual(json.loads(body)["code"], "UPSTREAM_TIMEOUT")
 
+    def test_a_watch_whose_connect_used_up_the_deadline_is_refused_504(self):
+        # The connect holds the tunnel request to the proxy. A watch arms no
+        # total deadline on its reads, so the time is checked after the connect.
+        # The endpoint is cached, so no describe runs: the describe has a
+        # deadline of its own, and this test is for the connect to the cluster.
+        key = ("kagents-dev", "us-east4", "fleet-a")
+        CredentialProxyHandler.watcher_endpoints[key] = (time.monotonic() + 300, "fleet-a.example.internal", "")
+        with mock.patch.object(credential_proxy, "API_RELAY_DEADLINE_S", 0):
+            status, body = self._request(
+                "GET", "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events?watch=true"
+            )
+        self.assertEqual(status, 504, body)
+        self.assertEqual(json.loads(body)["code"], "UPSTREAM_TIMEOUT")
+        # The connect was made, and no request followed it.
+        self.assertEqual(self.k8s_hosts, [("fleet-a.example.internal", "")])
+        self.assertEqual(self.google_requests, [])
+        self.assertEqual(self.k8s_requests, [])
+
     def test_a_truncated_content_length_k8s_response_is_refused_502(self):
         self.truncate_content_length = True
         for path, headers in (
@@ -1011,6 +1145,901 @@ class WatcherAudienceTest(unittest.TestCase):
             CREDENTIAL_PROXY_CHAT_AUDIENCE="aud-chat", CREDENTIAL_PROXY_WATCHER_AUDIENCE="aud-chat"
         )
         self.assertEqual(authenticator.audience_roles["aud-chat"], credential_proxy.CALLER_ROLE_CHAT)
+
+
+class HttpsProxyTunnelTest(unittest.TestCase):
+    """Cloud API and watcher K8s relays honor HTTPS_PROXY / NO_PROXY via CONNECT tunnel."""
+
+    def test_google_api_relay_tunnels_when_https_proxy_is_set(self):
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.corp.example:3128"}, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            conn = relay.connection("container.googleapis.com")
+        self.assertEqual(conn.host, "proxy.corp.example")
+        self.assertEqual(conn.port, 3128)
+        self.assertEqual(conn._tunnel_host, "container.googleapis.com")
+        self.assertEqual(conn._tunnel_port, 443)
+        self.assertIs(conn._context, relay._tls_context)
+        self.assertEqual(conn._context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(conn._context.check_hostname)
+        self.assertFalse(any(k.lower() == "authorization" for k in conn._tunnel_headers))
+        self.assertLessEqual({k.lower() for k in conn._tunnel_headers}, {"host"})
+
+    def test_watcher_k8s_connection_tunnels_when_https_proxy_is_set(self):
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.corp.example:3128"}, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            conn = _real_k8s_connection("fleet-a.example.internal", "", relay)
+        # A DNS endpoint has no cluster CA: the context is the relay's own, not
+        # a new one per request that would read SSL_CERT_FILE.
+        self.assertIs(conn._context, relay._tls_context)
+        self.assertEqual(conn.host, "proxy.corp.example")
+        self.assertEqual(conn.port, 3128)
+        self.assertEqual(conn._tunnel_host, "fleet-a.example.internal")
+        self.assertEqual(conn._tunnel_port, 443)
+        self.assertEqual(conn._context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(conn._context.check_hostname)
+        self.assertFalse(any(k.lower() == "authorization" for k in conn._tunnel_headers))
+        self.assertLessEqual({k.lower() for k in conn._tunnel_headers}, {"host"})
+
+    def test_the_proxy_variables_are_read_as_for_an_external_entry(self):
+        # One reader for the broker (`mcp_external_transport.proxy_for`): the
+        # upper-case form wins when the two differ, the lower-case form is read
+        # when it is the only one, and a value with no scheme is refused.
+        relay = credential_proxy.GoogleApiRelay()
+        both = {"HTTPS_PROXY": "http://upper.example:3128", "https_proxy": "http://lower.example:8080"}
+        with mock.patch.dict(os.environ, both, clear=True):
+            conn = relay.connection("pubsub.googleapis.com")
+        self.assertEqual((conn.host, conn.port), ("upper.example", 3128))
+        self.assertEqual(conn._tunnel_host, "pubsub.googleapis.com")
+        self.assertEqual(conn._tunnel_port, 443)
+        self.assertIs(conn._context, relay._tls_context)
+        with mock.patch.dict(os.environ, {"https_proxy": "http://lower.example:8080"}, clear=True):
+            conn = relay.connection("pubsub.googleapis.com")
+        self.assertEqual((conn.host, conn.port), ("lower.example", 8080))
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "lower.example:8080"}, clear=True):
+            with self.assertRaises(mcp_external_transport.ProxyRefused):
+                relay.connection("pubsub.googleapis.com")
+        # The same answer as the module gives an external entry, for each case.
+        for env in (both, {"https_proxy": "http://lower.example:8080"}, {"NO_PROXY": "*", **both}):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env, clear=True):
+                conn = relay.connection("pubsub.googleapis.com")
+                expected = mcp_external_transport.proxy_for("pubsub.googleapis.com", 443, os.environ)
+                self.assertEqual(
+                    (conn.host, conn.port) if getattr(conn, credential_proxy.API_RELAY_PROXIED_ATTR) else None,
+                    expected,
+                )
+
+    def test_default_proxy_port_and_an_empty_lowercase_form_does_not_turn_the_proxy_off(self):
+        relay = credential_proxy.GoogleApiRelay()
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.corp.example"}, clear=True):
+            conn = relay.connection("container.googleapis.com")
+        self.assertEqual(conn.host, "proxy.corp.example")
+        self.assertEqual(conn.port, 80)
+        self.assertEqual(conn._tunnel_host, "container.googleapis.com")
+        self.assertEqual(conn._tunnel_port, 443)
+        self.assertIs(conn._context, relay._tls_context)
+        with mock.patch.dict(
+            os.environ,
+            {"HTTPS_PROXY": "http://proxy.corp.example:3128", "https_proxy": ""},
+            clear=True,
+        ):
+            conn = relay.connection("container.googleapis.com")
+        # The first form with a value wins: an empty one is not a value.
+        self.assertEqual((conn.host, conn.port), ("proxy.corp.example", 3128))
+        self.assertEqual(conn._tunnel_host, "container.googleapis.com")
+
+    def test_direct_connection_when_https_proxy_is_unset(self):
+        relay = credential_proxy.GoogleApiRelay()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            api_conn = relay.connection("container.googleapis.com")
+            k8s_conn = _real_k8s_connection("fleet-a.example.internal", "")
+        self.assertEqual(api_conn.host, "container.googleapis.com")
+        self.assertEqual(api_conn.port, 443)
+        self.assertIsNone(api_conn._tunnel_host)
+        self.assertIs(api_conn._context, relay._tls_context)
+        self.assertEqual(k8s_conn.host, "fleet-a.example.internal")
+        self.assertEqual(k8s_conn.port, 443)
+        self.assertIsNone(k8s_conn._tunnel_host)
+
+    def test_direct_connection_when_host_matches_no_proxy(self):
+        relay = credential_proxy.GoogleApiRelay()
+        for var_name in ("NO_PROXY", "no_proxy"):
+            env = {
+                "HTTPS_PROXY": "http://proxy.corp.example:3128",
+                var_name: ".googleapis.com,10.0.0.0/8,*.example.internal,fd00::1,fd00:0:0:0::2,::1,fd01::/16",
+            }
+            with mock.patch.dict(os.environ, env, clear=True):
+                api_conn = relay.connection("container.googleapis.com")
+                k8s_dns_conn = _real_k8s_connection("fleet-a.example.internal", "")
+                k8s_cidr_conn = _real_k8s_connection("10.1.2.3", "")
+                k8s_v6_bracket_conn = _real_k8s_connection("fd00::1", "")
+                k8s_v6_expanded_conn = _real_k8s_connection("fd00::2", "")
+                k8s_v6_loopback_conn = _real_k8s_connection("[::1]", "")
+                k8s_v6_cidr_conn = _real_k8s_connection("fd01::42", "")
+                non_matching_conn = relay.connection("notgoogleapis.com")
+            for conn, expected_host in (
+                (api_conn, "container.googleapis.com"),
+                (k8s_dns_conn, "fleet-a.example.internal"),
+                (k8s_cidr_conn, "10.1.2.3"),
+                (k8s_v6_bracket_conn, "fd00::1"),
+                (k8s_v6_expanded_conn, "fd00::2"),
+                (k8s_v6_loopback_conn, "::1"),
+                (k8s_v6_cidr_conn, "fd01::42"),
+            ):
+                with self.subTest(var_name=var_name, host=expected_host):
+                    self.assertEqual(conn.host, expected_host)
+                    self.assertEqual(conn.port, 443)
+                    self.assertIsNone(conn._tunnel_host)
+            self.assertEqual(non_matching_conn.host, "proxy.corp.example")
+            self.assertEqual(non_matching_conn._tunnel_host, "notgoogleapis.com")
+            # As in Go's httpproxy, which the gateway and kube-proxy use: an
+            # entry with a dot in front names the subdomains and not the apex,
+            # and brackets with no port are no address form.
+            with mock.patch.dict(os.environ, env, clear=True):
+                apex_conn = relay.connection("googleapis.com")
+            self.assertEqual(apex_conn._tunnel_host, "googleapis.com")
+            bracket_env = {"HTTPS_PROXY": "http://proxy.corp.example:3128", var_name: "[fd00::1]"}
+            with mock.patch.dict(os.environ, bracket_env, clear=True):
+                bracket_conn = _real_k8s_connection("fd00::1", "")
+            self.assertEqual(bracket_conn.host, "proxy.corp.example")
+
+        # "*" inside a comma-separated NO_PROXY list bypasses every host.
+        with mock.patch.dict(
+            os.environ,
+            {"HTTPS_PROXY": "http://proxy.corp.example:3128", "NO_PROXY": "localhost,127.0.0.1,*"},
+            clear=True,
+        ):
+            conn = relay.connection("container.googleapis.com")
+        self.assertEqual(conn.host, "container.googleapis.com")
+        self.assertIsNone(conn._tunnel_host)
+
+    def test_no_proxy_port_qualifiers_must_match_target_port(self):
+        relay = credential_proxy.GoogleApiRelay()
+        # Mismatched or malformed port qualifiers must NOT bypass port 443.
+        non_matching = (
+            ("container.googleapis.com", "container.googleapis.com:8443"),
+            ("container.googleapis.com", ".googleapis.com:8443"),
+            ("10.1.2.3", "10.1.2.3:8080"),
+            ("10.1.2.3", "10.1.2.3:garbage"),
+            ("fd00::1", "[fd00::1]:8080"),
+            ("fd00::1", "[fd00::1]garbage"),
+            ("fd00::1", "[fd00::1]:99999"),
+        )
+        for target, no_proxy in non_matching:
+            with self.subTest(mode="proxy", target=target, no_proxy=no_proxy):
+                env = {"HTTPS_PROXY": "http://proxy.corp.example:3128", "NO_PROXY": no_proxy}
+                with mock.patch.dict(os.environ, env, clear=True):
+                    conn = relay.connection(target)
+                self.assertEqual(conn.host, "proxy.corp.example")
+                self.assertEqual(conn.port, 3128)
+                self.assertTrue(getattr(conn, credential_proxy.API_RELAY_PROXIED_ATTR))
+
+        # Matching :443 port qualifiers DO bypass port 443.
+        matching = (
+            ("container.googleapis.com", "container.googleapis.com:443"),
+            ("container.googleapis.com", ".googleapis.com:443"),
+            ("10.1.2.3", "10.1.2.3:443"),
+            ("fd00::1", "[fd00::1]:443"),
+        )
+        for target, no_proxy in matching:
+            with self.subTest(mode="direct", target=target, no_proxy=no_proxy):
+                env = {"HTTPS_PROXY": "http://proxy.corp.example:3128", "NO_PROXY": no_proxy}
+                with mock.patch.dict(os.environ, env, clear=True):
+                    conn = relay.connection(target)
+                self.assertEqual(conn.host, target)
+                self.assertEqual(conn.port, 443)
+                self.assertIsNone(conn._tunnel_host)
+                self.assertFalse(getattr(conn, credential_proxy.API_RELAY_PROXIED_ATTR))
+
+    def test_tunneled_ipv6_target_sends_bracketed_host_header(self):
+        for target in ("fd00::1", "[fd00::1]"):
+            with self.subTest(target=target):
+                captured: list[bytes] = []
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(1)
+                proxy_port = listener.getsockname()[1]
+
+                def serve_once() -> None:
+                    try:
+                        client, _ = listener.accept()
+                        with client:
+                            client.settimeout(5.0)
+                            buf = bytearray()
+                            while b"\r\n\r\n" not in buf:
+                                chunk = client.recv(4096)
+                                if not chunk:
+                                    break
+                                buf.extend(chunk)
+                            captured.append(bytes(buf))
+                            client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                    finally:
+                        listener.close()
+
+                thread = threading.Thread(target=serve_once, daemon=True)
+                thread.start()
+                with mock.patch.dict(
+                    os.environ,
+                    {"HTTPS_PROXY": f"http://127.0.0.1:{proxy_port}"},
+                    clear=True,
+                ):
+                    conn = _real_k8s_connection(target, "")
+                    try:
+                        with self.assertRaises(OSError):
+                            conn.connect()
+                    finally:
+                        conn.close()
+                thread.join(timeout=5.0)
+                self.assertEqual(len(captured), 1)
+                head = captured[0].split(b"\r\n\r\n", 1)[0].decode("latin-1")
+                lines = head.split("\r\n")
+                self.assertTrue(lines[0].startswith("CONNECT [fd00::1]:443 HTTP/1."), lines[0])
+                headers = {
+                    line.split(":", 1)[0].strip().lower(): line.split(":", 1)[1].strip()
+                    for line in lines[1:]
+                    if ":" in line
+                }
+                self.assertEqual(headers.get("host"), "[fd00::1]:443")
+                self.assertNotIn("authorization", headers)
+
+    def test_a_proxy_url_in_a_form_the_broker_does_not_use_is_refused_without_the_url(self):
+        relay = credential_proxy.GoogleApiRelay()
+        for bad_proxy in (
+            "http://",
+            "http://proxy-url-must-not-log.example:notaport",
+            "http://[deadbeef]:3128",
+            "http://[::1::2]:3128",
+            "https://proxy-url-must-not-log.example:443",
+            "socks5://proxy-url-must-not-log.example:1080",
+            # A user, a path, no scheme and port 0: no form of spec.proxy.httpsProxy.
+            "http://user:pw-must-not-log@proxy-url-must-not-log.example:3128",
+            "http://proxy-url-must-not-log.example:3128/path",
+            "proxy-url-must-not-log.example:3128",
+            "http://proxy-url-must-not-log.example:0",
+        ):
+            with self.subTest(proxy=bad_proxy):
+                with mock.patch.dict(os.environ, {"HTTPS_PROXY": bad_proxy}, clear=True):
+                    with self.assertRaises(mcp_external_transport.ProxyRefused) as ctx:
+                        relay.connection("container.googleapis.com")
+                    with self.assertRaises(mcp_external_transport.ProxyRefused):
+                        _real_k8s_connection("fleet-a.example.internal", "", relay)
+                    self.assertIsInstance(ctx.exception, OSError)
+                    self.assertNotIn("proxy-url-must-not-log.example", str(ctx.exception))
+                    self.assertNotIn("pw-must-not-log", str(ctx.exception))
+                    self.assertNotIn("deadbeef", str(ctx.exception))
+
+    def test_tls_inspection_exempt_pattern_tracks_host_universe_domain(self):
+        self.assertEqual(
+            credential_proxy._tls_inspection_exempt_pattern("container.googleapis.com"),
+            "*.googleapis.com",
+        )
+        self.assertEqual(
+            credential_proxy._tls_inspection_exempt_pattern("container.s3nsapis.fr"),
+            "*.s3nsapis.fr",
+        )
+        self.assertEqual(
+            credential_proxy._tls_inspection_exempt_pattern("monitoring.apis-tpczero.goog."),
+            "*.apis-tpczero.goog",
+        )
+        # A GKE DNS endpoint has two labels in front of the suffix: the text
+        # names the wildcard that the field text and the upgrade table name.
+        for host in (DNS_ENDPOINT_HOST, "GKE-0123abcd-1.europe-west1.gke.goog.", "gke.goog"):
+            with self.subTest(host=host):
+                self.assertEqual(credential_proxy._tls_inspection_exempt_pattern(host), "*.gke.goog")
+        # A look-alike suffix is not the known one.
+        self.assertEqual(
+            credential_proxy._tls_inspection_exempt_pattern("a.b.notgke.goog"), "*.b.notgke.goog"
+        )
+
+
+OPENSSL = shutil.which("openssl")
+# The host of an external MCP entry of no vendor.
+EXTERNAL_MCP_HOST = "mcp.example.com"
+# A fleet cluster reached by its DNS endpoint: the describe gives no cluster CA.
+DNS_ENDPOINT_HOST = "gke-0123abcd-123456789012.us-east4.gke.goog"
+
+
+def _make_host_pki(root: Path, *, san_dns: str, ca_cn: str = "test resigning proxy CA") -> tuple[Path, Path, Path]:
+    """Generate a throwaway CA and server cert for `san_dns` using openssl."""
+    root.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            OPENSSL, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+            "-keyout", "ca.key", "-out", "ca.crt", "-subj", f"/CN={ca_cn}",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "subjectKeyIdentifier=hash",
+            "-addext", "authorityKeyIdentifier=keyid:always",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    (root / "leaf.ext").write_text(
+        f"subjectAltName=DNS:{san_dns}\n"
+        "basicConstraints=CA:FALSE\n"
+        "keyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\n"
+        "authorityKeyIdentifier=keyid\n"
+        "subjectKeyIdentifier=hash\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            OPENSSL, "req", "-new", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", "leaf.key", "-out", "leaf.csr", "-subj", f"/CN={san_dns}",
+        ],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            OPENSSL, "x509", "-req", "-in", "leaf.csr",
+            "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
+            "-days", "2", "-out", "leaf.crt", "-extfile", "leaf.ext",
+        ],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    return root / "ca.crt", root / "leaf.crt", root / "leaf.key"
+
+
+class _ResigningConnectProxy:
+    """Minimal loopback HTTP CONNECT proxy that terminates TLS with a given cert."""
+
+    def __init__(self, cert: Path, key: Path, *, response_body: bytes = b'{"clusters":[]}') -> None:
+        self.connect_requests: list[tuple[str, dict[str, str]]] = []
+        self.inner_requests: list[tuple[str, str, dict[str, str]]] = []
+        self._lock = threading.Lock()
+        self._response_body = response_body
+        self._tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self._tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        self._tls.load_cert_chain(str(cert), str(key))
+        outer = self
+
+        class _Handler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                self.request.settimeout(5.0)
+                raw = b""
+                while b"\r\n\r\n" not in raw:
+                    chunk = self.request.recv(4096)
+                    if not chunk:
+                        return
+                    raw += chunk
+                head = raw.split(b"\r\n\r\n", 1)[0].decode("iso-8859-1")
+                lines = head.split("\r\n")
+                request_line = lines[0]
+                connect_headers: dict[str, str] = {}
+                for line in lines[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        connect_headers[k.strip().lower()] = v.strip()
+                with outer._lock:
+                    outer.connect_requests.append((request_line, connect_headers))
+                self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                try:
+                    tls_sock = outer._tls.wrap_socket(self.request, server_side=True)
+                except (ssl.SSLError, OSError):
+                    return
+                with tls_sock:
+                    tls_sock.settimeout(5.0)
+                    inner = b""
+                    try:
+                        while b"\r\n\r\n" not in inner:
+                            chunk = tls_sock.recv(4096)
+                            if not chunk:
+                                return
+                            inner += chunk
+                    except (ssl.SSLError, OSError):
+                        return
+                    inner_lines = inner.split(b"\r\n\r\n", 1)[0].decode("iso-8859-1").split("\r\n")
+                    parts = inner_lines[0].split(" ")
+                    method = parts[0] if len(parts) >= 1 else ""
+                    target = parts[1] if len(parts) >= 2 else ""
+                    inner_headers: dict[str, str] = {}
+                    for line in inner_lines[1:]:
+                        if ":" in line:
+                            k, v = line.split(":", 1)
+                            inner_headers[k.strip().lower()] = v.strip()
+                    with outer._lock:
+                        outer.inner_requests.append((method, target, inner_headers))
+                    body = outer._response_body
+                    reply = (
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/json\r\n"
+                        + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                        + b"Connection: close\r\n\r\n"
+                        + body
+                    )
+                    tls_sock.sendall(reply)
+
+        class _Server(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self._server = _Server(("127.0.0.1", 0), _Handler)
+        self.port = self._server.server_address[1]
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+@unittest.skipUnless(OPENSSL, "openssl is needed for loopback TLS proxy tests")
+class GoogleApiRelayProxyTLSTest(unittest.TestCase):
+    """Real CONNECT proxy + TLS verification for Cloud API and fleet K8s relays."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.proxy_ca, self.proxy_cert, self.proxy_key = _make_host_pki(
+            root / "proxy-pki", san_dns="container.googleapis.com", ca_cn="corp resigning proxy CA"
+        )
+        # Combined bundle mimicking the operator's outbound-ca-trust init container.
+        self.combined_bundle = root / "ca-bundle.pem"
+        system_bundle = Path(credential_proxy.SYSTEM_CA_BUNDLE_PATH)
+        system_pem = system_bundle.read_text(encoding="utf-8") if system_bundle.is_file() else ""
+        self.combined_bundle.write_text(
+            system_pem + "\n" + self.proxy_ca.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        self.proxy = _ResigningConnectProxy(self.proxy_cert, self.proxy_key)
+        self.addCleanup(self.proxy.close)
+        self.proxy_url = f"http://127.0.0.1:{self.proxy.port}"
+
+        class _Broker(ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self._saved = [
+            (name, name in CredentialProxyHandler.__dict__, CredentialProxyHandler.__dict__.get(name))
+            for name in ("policy", "authenticator", "api_relay", "universe_domain", "max_request_bytes")
+        ]
+        self.addCleanup(self._restore_handler)
+
+        class _Auth:
+            def authenticate(self, authorization):
+                return credential_proxy.Principal(workload=CALLER, role=credential_proxy.CALLER_ROLE_SHELL)
+
+        CredentialProxyHandler.policy = Policy(rules=[], blocked_message="blocked")
+        CredentialProxyHandler.authenticator = _Auth()
+        CredentialProxyHandler.universe_domain = "googleapis.com"
+        CredentialProxyHandler.max_request_bytes = 1 << 20
+        self._broker = _Broker(("127.0.0.1", 0), CredentialProxyHandler)
+        self._broker_port = self._broker.server_address[1]
+        self._broker_thread = threading.Thread(target=self._broker.serve_forever, daemon=True)
+        self._broker_thread.start()
+        self.addCleanup(self._broker.server_close)
+        self.addCleanup(self._broker.shutdown)
+
+    def _restore_handler(self) -> None:
+        for name, had, value in self._saved:
+            if had:
+                setattr(CredentialProxyHandler, name, value)
+            elif name in CredentialProxyHandler.__dict__:
+                delattr(CredentialProxyHandler, name)
+
+    def _broker_get(self, path: str) -> tuple[int, dict]:
+        conn = http.client.HTTPConnection("127.0.0.1", self._broker_port, timeout=10)
+        try:
+            conn.request("GET", path, headers={"Authorization": "Bearer caller-token"})
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+            return resp.status, body
+        finally:
+            conn.close()
+
+    def test_resigning_proxy_fails_with_clear_error_when_opt_in_unset(self):
+        # Even when SSL_CERT_FILE and CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE carry
+        # spec.proxy.caBundleRef, the Cloud API relay verifies against public
+        # roots only and refuses a re-signing proxy with a clear error.
+        env = {
+            "HTTPS_PROXY": self.proxy_url,
+            "SSL_CERT_FILE": str(self.combined_bundle),
+            "CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE": str(self.combined_bundle),
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            relay.authorization_header = lambda: "Bearer broker-gcp-token"
+            CredentialProxyHandler.api_relay = relay
+            with self.assertLogs(credential_proxy.LOGGER, level="DEBUG") as logs:
+                status, body = self._broker_get(
+                    "/v1/gcp/container.googleapis.com/v1/projects/kagents-dev/locations/-/clusters"
+                )
+        self.assertEqual(status, 502, body)
+        self.assertEqual(body["code"], credential_proxy.API_RELAY_TLS_VERIFY_FAILED_CODE)
+        self.assertTrue(
+            body["error"].startswith("TLS certificate verification for container.googleapis.com "),
+            body["error"],
+        )
+        self.assertIn("*.googleapis.com", body["error"])
+        self.assertIn("TLS inspection", body["error"])
+        self.assertNotIn(str(self.proxy.port), body["error"])
+        # Proxy saw CONNECT without Authorization, and never received the bearer token.
+        self.assertEqual(len(self.proxy.connect_requests), 1)
+        req_line, connect_headers = self.proxy.connect_requests[0]
+        self.assertTrue(req_line.startswith("CONNECT container.googleapis.com:443 HTTP/1."), req_line)
+        self.assertNotIn("authorization", connect_headers)
+        self.assertEqual(self.proxy.inner_requests, [])
+        # Proxy URL must never appear in broker logs.
+        all_logs = "\n".join(logs.output)
+        self.assertNotIn(self.proxy_url, all_logs)
+        self.assertNotIn(f"127.0.0.1:{self.proxy.port}", all_logs)
+
+    def test_resigning_proxy_succeeds_when_opt_in_set(self):
+        env = {
+            "HTTPS_PROXY": self.proxy_url,
+            "SSL_CERT_FILE": str(self.combined_bundle),
+            "CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE": str(self.combined_bundle),
+            credential_proxy.CLOUD_API_RELAY_CA_BUNDLE_ENV: str(self.combined_bundle),
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            relay.authorization_header = lambda: "Bearer broker-gcp-token"
+            CredentialProxyHandler.api_relay = relay
+            with self.assertLogs(credential_proxy.LOGGER, level="DEBUG") as logs:
+                status, body = self._broker_get(
+                    "/v1/gcp/container.googleapis.com/v1/projects/kagents-dev/locations/-/clusters"
+                )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, {"clusters": []})
+        self.assertEqual(len(self.proxy.connect_requests), 1)
+        req_line, connect_headers = self.proxy.connect_requests[0]
+        self.assertTrue(req_line.startswith("CONNECT container.googleapis.com:443 HTTP/1."), req_line)
+        self.assertNotIn("authorization", connect_headers)
+        self.assertEqual(len(self.proxy.inner_requests), 1)
+        method, target, inner_headers = self.proxy.inner_requests[0]
+        self.assertEqual(method, "GET")
+        self.assertTrue(target.startswith("/v1/projects/kagents-dev/locations/-/clusters"))
+        self.assertEqual(inner_headers.get("authorization"), "Bearer broker-gcp-token")
+        all_logs = "\n".join(logs.output)
+        self.assertNotIn(self.proxy_url, all_logs)
+        self.assertNotIn(f"127.0.0.1:{self.proxy.port}", all_logs)
+
+    def test_wrong_hostname_cert_through_proxy_still_fails_without_inspection_message(self):
+        root = Path(self._tmp.name)
+        wrong_ca, wrong_cert, wrong_key = _make_host_pki(
+            root / "wrong-host-pki", san_dns="wrong.googleapis.com", ca_cn="opted in CA"
+        )
+        wrong_proxy = _ResigningConnectProxy(wrong_cert, wrong_key)
+        self.addCleanup(wrong_proxy.close)
+        env = {
+            "HTTPS_PROXY": f"http://127.0.0.1:{wrong_proxy.port}",
+            credential_proxy.CLOUD_API_RELAY_CA_BUNDLE_ENV: str(wrong_ca),
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            relay.authorization_header = lambda: "Bearer broker-gcp-token"
+            CredentialProxyHandler.api_relay = relay
+            with self.assertLogs(credential_proxy.LOGGER, level="DEBUG") as logs:
+                status, body = self._broker_get(
+                    "/v1/gcp/container.googleapis.com/v1/projects/kagents-dev/locations/-/clusters"
+                )
+        self.assertEqual(status, 502, body)
+        self.assertEqual(body["code"], "UPSTREAM_UNAVAILABLE")
+        self.assertEqual(wrong_proxy.inner_requests, [])
+        self.assertNotIn(f"127.0.0.1:{wrong_proxy.port}", "\n".join(logs.output))
+
+    def test_watcher_k8s_relay_keeps_cluster_ca_inside_tunnel(self):
+        root = Path(self._tmp.name)
+        cluster_ca, cluster_cert, cluster_key = _make_host_pki(
+            root / "cluster-pki", san_dns="fleet-a.example.internal", ca_cn="cluster CA"
+        )
+        cluster_ca_pem = cluster_ca.read_text(encoding="utf-8")
+
+        # 1. A re-signing proxy presenting a cert signed by the proxy CA (even
+        # when SSL_CERT_FILE and the Cloud API relay opt-in bundle trust it)
+        # must be rejected because the K8s relay verifies against the cluster CA.
+        resign_ca, resign_cert, resign_key = _make_host_pki(
+            root / "k8s-resign-pki", san_dns="fleet-a.example.internal", ca_cn="proxy CA"
+        )
+        resign_proxy = _ResigningConnectProxy(resign_cert, resign_key)
+        self.addCleanup(resign_proxy.close)
+        env = {
+            "HTTPS_PROXY": f"http://127.0.0.1:{resign_proxy.port}",
+            "SSL_CERT_FILE": str(resign_ca),
+            "CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE": str(resign_ca),
+            credential_proxy.CLOUD_API_RELAY_CA_BUNDLE_ENV: str(resign_ca),
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            conn = _real_k8s_connection("fleet-a.example.internal", cluster_ca_pem)
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                conn.connect()
+            conn.close()
+        self.assertEqual(len(resign_proxy.connect_requests), 1)
+        self.assertNotIn("authorization", resign_proxy.connect_requests[0][1])
+        self.assertEqual(resign_proxy.inner_requests, [])
+
+        # 2. A tunnel reaching a server presenting the cluster's own CA cert succeeds.
+        cluster_proxy = _ResigningConnectProxy(cluster_cert, cluster_key, response_body=b'{"kind":"EventList"}')
+        self.addCleanup(cluster_proxy.close)
+        env["HTTPS_PROXY"] = f"http://127.0.0.1:{cluster_proxy.port}"
+        with mock.patch.dict(os.environ, env, clear=True):
+            conn = _real_k8s_connection("fleet-a.example.internal", cluster_ca_pem)
+            try:
+                conn.request("GET", "/api/v1/events", headers={"Authorization": "Bearer k8s-token"})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(), b'{"kind":"EventList"}')
+            finally:
+                conn.close()
+        self.assertEqual(len(cluster_proxy.connect_requests), 1)
+        self.assertNotIn("authorization", cluster_proxy.connect_requests[0][1])
+        self.assertEqual(len(cluster_proxy.inner_requests), 1)
+
+    def _arm_watcher_k8s_route(self, host: str) -> tuple[str, str, str]:
+        """Point `/v1/k8s/` at a DNS endpoint (`host`, no cluster CA) for a watcher caller."""
+        saved = [
+            (name, name in CredentialProxyHandler.__dict__, CredentialProxyHandler.__dict__.get(name))
+            for name in ("watcher_endpoints", "_watcher_k8s_connection")
+        ]
+
+        def restore() -> None:
+            for name, had, value in saved:
+                if had:
+                    setattr(CredentialProxyHandler, name, value)
+                elif name in CredentialProxyHandler.__dict__:
+                    delattr(CredentialProxyHandler, name)
+
+        self.addCleanup(restore)
+
+        class _WatcherAuth:
+            def authenticate(self, authorization):
+                return credential_proxy.Principal(workload=CALLER, role=credential_proxy.CALLER_ROLE_WATCHER)
+
+        key = ("kagents-dev", "us-east4", "fleet-a")
+        CredentialProxyHandler.authenticator = _WatcherAuth()
+        CredentialProxyHandler._watcher_k8s_connection = REAL_K8S_CONNECTION
+        # The describe is cached with an empty CA: what a DNS endpoint resolves to.
+        CredentialProxyHandler.watcher_endpoints = {key: (time.monotonic() + 300, host, "")}
+        return key
+
+    def _dns_endpoint_proxy(self) -> tuple["_ResigningConnectProxy", Path]:
+        """A proxy that re-signs the DNS endpoint's certificate, and its CA file."""
+        pki = Path(self._tmp.name) / "dns-endpoint-pki"
+        proxy_ca, dns_cert, dns_key = _make_host_pki(pki, san_dns=DNS_ENDPOINT_HOST, ca_cn="corp resigning proxy CA")
+        dns_proxy = _ResigningConnectProxy(dns_cert, dns_key, response_body=b'{"kind":"EventList"}')
+        self.addCleanup(dns_proxy.close)
+        return dns_proxy, proxy_ca
+
+    def test_watcher_k8s_dns_endpoint_refuses_resigning_proxy_when_opt_in_unset(self):
+        # A DNS endpoint has no cluster CA to pin, and the request carries the
+        # broker's Google token. With SSL_CERT_FILE holding the proxy's CA and
+        # the opt-in unset, the proxy that re-signs TLS is refused before any
+        # request: the token never enters a tunnel the proxy can read.
+        dns_proxy, proxy_ca = self._dns_endpoint_proxy()
+        bundle = Path(self._tmp.name) / "dns-endpoint-bundle.pem"
+        system_bundle = Path(credential_proxy.SYSTEM_CA_BUNDLE_PATH)
+        system_pem = system_bundle.read_text(encoding="utf-8") if system_bundle.is_file() else ""
+        bundle.write_text(system_pem + "\n" + proxy_ca.read_text(encoding="utf-8"), encoding="utf-8")
+        proxy_url = f"http://127.0.0.1:{dns_proxy.port}"
+        key = self._arm_watcher_k8s_route(DNS_ENDPOINT_HOST)
+        env = {
+            "HTTPS_PROXY": proxy_url,
+            "SSL_CERT_FILE": str(bundle),
+            "CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE": str(bundle),
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            relay.authorization_header = lambda: "Bearer broker-gcp-token"
+            CredentialProxyHandler.api_relay = relay
+            with self.assertLogs(credential_proxy.LOGGER, level="DEBUG") as logs:
+                status, body = self._broker_get("/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events")
+        self.assertEqual(status, 502, body)
+        # The clear error of the Cloud API relay, with the wildcard of this host.
+        self.assertEqual(body["code"], credential_proxy.API_RELAY_TLS_VERIFY_FAILED_CODE)
+        self.assertTrue(
+            body["error"].startswith(f"TLS certificate verification for {DNS_ENDPOINT_HOST} "), body["error"]
+        )
+        self.assertIn("Exempt *.gke.goog from TLS inspection", body["error"])
+        self.assertIn(credential_proxy.API_RELAY_OPT_IN_FIELD, body["error"])
+        self.assertNotIn(str(dns_proxy.port), body["error"])
+        self.assertEqual(len(dns_proxy.connect_requests), 1)
+        req_line, connect_headers = dns_proxy.connect_requests[0]
+        self.assertTrue(req_line.startswith(f"CONNECT {DNS_ENDPOINT_HOST}:443 HTTP/1."), req_line)
+        self.assertNotIn("authorization", connect_headers)
+        self.assertEqual(dns_proxy.inner_requests, [])
+        self.assertNotIn(key, CredentialProxyHandler.watcher_endpoints)
+        all_logs = "\n".join(logs.output)
+        self.assertNotIn(proxy_url, all_logs)
+        self.assertNotIn(f"127.0.0.1:{dns_proxy.port}", all_logs)
+        self.assertNotIn("broker-gcp-token", all_logs)
+
+    def test_watcher_k8s_dns_endpoint_succeeds_through_resigning_proxy_when_opt_in_set(self):
+        dns_proxy, proxy_ca = self._dns_endpoint_proxy()
+        self._arm_watcher_k8s_route(DNS_ENDPOINT_HOST)
+        env = {
+            "HTTPS_PROXY": f"http://127.0.0.1:{dns_proxy.port}",
+            "SSL_CERT_FILE": str(proxy_ca),
+            credential_proxy.CLOUD_API_RELAY_CA_BUNDLE_ENV: str(proxy_ca),
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            relay.authorization_header = lambda: "Bearer broker-gcp-token"
+            CredentialProxyHandler.api_relay = relay
+            status, body = self._broker_get("/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, {"kind": "EventList"})
+        self.assertEqual(len(dns_proxy.connect_requests), 1)
+        self.assertNotIn("authorization", dns_proxy.connect_requests[0][1])
+        [(method, target, inner_headers)] = dns_proxy.inner_requests
+        self.assertEqual((method, target), ("GET", "/api/v1/events"))
+        self.assertEqual(inner_headers.get("authorization"), "Bearer broker-gcp-token")
+
+    def test_watcher_k8s_pinned_ca_behind_resigning_proxy_keeps_the_generic_failure(self):
+        # An IP endpoint pins the cluster's CA. The opt-in is no remedy for it,
+        # so the route does not answer with the text that names the opt-in.
+        root = Path(self._tmp.name)
+        cluster_ca, _, _ = _make_host_pki(root / "pinned-cluster-pki", san_dns=DNS_ENDPOINT_HOST, ca_cn="cluster CA")
+        dns_proxy, _ = self._dns_endpoint_proxy()
+        key = self._arm_watcher_k8s_route(DNS_ENDPOINT_HOST)
+        CredentialProxyHandler.watcher_endpoints[key] = (
+            time.monotonic() + 300, DNS_ENDPOINT_HOST, cluster_ca.read_text(encoding="utf-8"),
+        )
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": f"http://127.0.0.1:{dns_proxy.port}"}, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            relay.authorization_header = lambda: "Bearer broker-gcp-token"
+            CredentialProxyHandler.api_relay = relay
+            status, body = self._broker_get("/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events")
+        self.assertEqual(status, 502, body)
+        self.assertEqual(body["code"], "UPSTREAM_UNAVAILABLE")
+        self.assertEqual(dns_proxy.inner_requests, [])
+
+    def test_external_mcp_entry_trusts_the_proxy_bundle_and_a_google_host_does_not(self):
+        # Row 21 of docs/designs/external-mcp-servers.md: an external entry
+        # trusts spec.proxy.caBundleRef (SSL_CERT_FILE) with no opt-in, and its
+        # call carries the vendor's key only. The same relay refuses the same
+        # proxy for a host that gets the Google token.
+        root = Path(self._tmp.name)
+        vendor_ca, vendor_cert, vendor_key = _make_host_pki(
+            root / "vendor-pki", san_dns=EXTERNAL_MCP_HOST, ca_cn="corp resigning proxy CA"
+        )
+        vendor_proxy = _ResigningConnectProxy(vendor_cert, vendor_key, response_body=b"{}")
+        self.addCleanup(vendor_proxy.close)
+        entry = mcp_policy.McpServer(
+            name="example",
+            host=EXTERNAL_MCP_HOST,
+            path="/v1/mcp",
+            tools=frozenset({"search_things"}),
+            credential_mode=mcp_policy.CREDENTIAL_STATIC_HEADER,
+            header="X-Example-Key",
+            protocol_version="2025-06-18",
+        )
+        pairs = mcp_external_transport.upstream_headers(entry, "vendor-key", "2025-06-18")
+        proxy_env = {"HTTPS_PROXY": f"http://127.0.0.1:{vendor_proxy.port}"}
+
+        # No body: the loopback proxy answers after the header block and closes,
+        # and a body it did not read would reset the connection under the reply.
+        def external_fetch(relay):
+            return relay.fetch(
+                entry.host,
+                mcp_policy.request_target(entry),
+                "",
+                external_connection=relay.external_connection(entry),
+                headers=pairs,
+            )
+
+        # Without the bundle the proxy's certificate is refused, and no request goes out.
+        with mock.patch.dict(os.environ, proxy_env, clear=True):
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                external_fetch(credential_proxy.GoogleApiRelay())
+        self.assertEqual(vendor_proxy.inner_requests, [])
+
+        with mock.patch.dict(os.environ, {**proxy_env, "SSL_CERT_FILE": str(vendor_ca)}, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            self.assertFalse(relay._uses_proxy_ca_bundle)
+            response = external_fetch(relay)
+            google_way = relay.connection(EXTERNAL_MCP_HOST)
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                google_way.connect()
+            google_way.close()
+        self.assertEqual(response.status, 200)
+        [(method, _, inner_headers)] = vendor_proxy.inner_requests
+        self.assertEqual(method, "GET")
+        self.assertEqual(inner_headers.get("x-example-key"), "vendor-key")
+        self.assertNotIn("authorization", inner_headers)
+        for _, connect_headers in vendor_proxy.connect_requests:
+            self.assertNotIn("authorization", connect_headers)
+            self.assertNotIn("x-example-key", connect_headers)
+
+    def test_unloadable_opt_in_ca_bundle_falls_back_to_public_roots_without_crashing(self):
+        root = Path(self._tmp.name)
+        bad_pem = root / "bad-ca.pem"
+        bad_pem.write_text("-----BEGIN CERTIFICATE-----\nNOTBASE64!!!\n-----END CERTIFICATE-----\n", encoding="utf-8")
+        missing_pem = root / "does-not-exist.pem"
+
+        for candidate in (bad_pem, missing_pem):
+            with self.subTest(ca_bundle=candidate.name):
+                env = {
+                    "HTTPS_PROXY": self.proxy_url,
+                    credential_proxy.CLOUD_API_RELAY_CA_BUNDLE_ENV: str(candidate),
+                }
+                with mock.patch.dict(os.environ, env, clear=True):
+                    with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as init_logs:
+                        relay = credential_proxy.GoogleApiRelay()
+                    self.assertFalse(relay._uses_proxy_ca_bundle)
+                    self.assertTrue(
+                        any("falling back to public roots only" in line for line in init_logs.output),
+                        init_logs.output,
+                    )
+                    relay.authorization_header = lambda: "Bearer broker-gcp-token"
+                    CredentialProxyHandler.api_relay = relay
+                    status, body = self._broker_get(
+                        "/v1/gcp/container.googleapis.com/v1/projects/kagents-dev/locations/-/clusters"
+                    )
+                self.assertEqual(status, 502, body)
+                self.assertEqual(body["code"], credential_proxy.API_RELAY_TLS_VERIFY_FAILED_CODE)
+                # The opt-in is set: the text names the bundle that did not
+                # load, and does not tell the admin to set the field.
+                self.assertTrue(relay._proxy_ca_bundle_unloadable)
+                self.assertIn("could not be loaded", body["error"])
+                self.assertIn(f"{credential_proxy.API_RELAY_OPT_IN_FIELD} is set", body["error"])
+                self.assertNotIn("or set", body["error"])
+                self.assertIn("*.googleapis.com", body["error"])
+                self.assertEqual(self.proxy.inner_requests, [])
+
+    def test_billing_export_surfaces_tls_verify_failed_behind_resigning_proxy(self):
+        import billing_export
+
+        saved_billing = [
+            (name, name in CredentialProxyHandler.__dict__, CredentialProxyHandler.__dict__.get(name))
+            for name in ("billing_runner", "billing_setting_invalid")
+        ]
+
+        def restore_billing() -> None:
+            for name, had, value in saved_billing:
+                if had:
+                    setattr(CredentialProxyHandler, name, value)
+                elif name in CredentialProxyHandler.__dict__:
+                    delattr(CredentialProxyHandler, name)
+
+        self.addCleanup(restore_billing)
+        setting = billing_export.Setting(
+            install_id="install-test",
+            job_project="kagents-dev",
+            location="US",
+            standard=billing_export.Table("kagents-dev.billing.gcp_billing_export_v1"),
+            detailed=None,
+            max_bytes_per_query=1 << 28,
+            max_bytes_per_day=1 << 30,
+        )
+        CredentialProxyHandler.billing_runner = billing_export.Runner(setting)
+        CredentialProxyHandler.billing_setting_invalid = False
+
+        root = Path(self._tmp.name)
+        _, bq_cert, bq_key = _make_host_pki(
+            root / "bq-proxy-pki", san_dns="bigquery.googleapis.com", ca_cn="corp resigning proxy CA"
+        )
+        bq_proxy = _ResigningConnectProxy(bq_cert, bq_key)
+        self.addCleanup(bq_proxy.close)
+
+        job_id = f"{billing_export.JOB_ID_PREFIX}{'a' * billing_export.JOB_ID_DIGEST_CHARS}"
+        env = {"HTTPS_PROXY": f"http://127.0.0.1:{bq_proxy.port}"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            relay.authorization_header = lambda: "Bearer broker-gcp-token"
+            CredentialProxyHandler.api_relay = relay
+            conn = http.client.HTTPConnection("127.0.0.1", self._broker_port, timeout=10)
+            try:
+                conn.request(
+                    "GET",
+                    f"/v1/gcp/bigquery.googleapis.com/bigquery/v2/projects/kagents-dev/queries/{job_id}",
+                    headers={"Authorization": "Bearer caller-token"},
+                )
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+        self.assertEqual(resp.status, 502, body)
+        self.assertEqual(body["code"], credential_proxy.API_RELAY_TLS_VERIFY_FAILED_CODE)
+        self.assertIn("bigquery.googleapis.com", body["message"])
+        self.assertIn("*.googleapis.com", body["message"])
+        self.assertEqual(bq_proxy.inner_requests, [])
 
 
 if __name__ == "__main__":
