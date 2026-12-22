@@ -132,6 +132,7 @@ func TestARestoreRunAgainKeepsAStreamItRestoredWithAWiderMaxAge(t *testing.T) {
 	if _, _, err := restoreAll(ctx, nc, []string{"TASKS"}, dir, run, 3); err != nil {
 		t.Fatalf("second run: %v", err)
 	}
+	// Exact only while restoreAll publishes on nc; a separate connection would race Flush.
 	if err := nc.Flush(); err != nil {
 		t.Fatal(err)
 	}

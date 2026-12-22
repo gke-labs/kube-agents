@@ -327,6 +327,7 @@ func TestASnapshotConfigOutsideThePolicySendsNothing(t *testing.T) {
 	if err := RestoreVerified(ctx, nc, widened, meta.State, meta.TakenAt, opener(buf.Bytes()), Digest(buf.Bytes()), policy); !errors.Is(err, ErrOutsidePolicy) {
 		t.Fatalf("a widened snapshot config: %v, want ErrOutsidePolicy", err)
 	}
+	// Exact only while RestoreVerified publishes on nc; a separate connection would race Flush.
 	if err := nc.Flush(); err != nil {
 		t.Fatal(err)
 	}

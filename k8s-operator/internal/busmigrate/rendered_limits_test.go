@@ -53,6 +53,7 @@ func restoreTasksUnder(t *testing.T, meta *Metadata, data []byte, policy StreamP
 		t.Fatal(err)
 	}
 	err = RestoreVerified(context.Background(), nc, meta.Config, meta.State, meta.TakenAt, opener(data), Digest(data), policy)
+	// Exact only while RestoreVerified publishes on nc; a separate connection would race Flush.
 	if ferr := nc.Flush(); ferr != nil {
 		t.Fatal(ferr)
 	}
