@@ -505,7 +505,8 @@ leave open:
   end of its `proxyToken` on `credential.task.end` for the broker's revocation process, and it
   heartbeats on that subject. It doesn't offer a permit-carrying task (it waits as
   `permit-hold`) until `taskcred.Skew` plus 5s past its first confirmed heartbeat, and again
-  during and after a heartbeat silence longer than the stale bound. A long hold is logged at
+  during and after a silence between its heartbeats' send times longer than the stale bound
+  less those 5s (10s). A long hold is logged at
   Warn and counted on the health line (`permitHeld`). The payload spec's credential section
   has the subject and the check. The credentials are minted on the accept, before the lease is recorded.
   If the pod's UID changed since the offer, or the mint fails, the offer is withdrawn as a

@@ -1135,9 +1135,15 @@ that credential's life.
 
 So that a credential minted just after a dispatcher restart isn't caught by that rule, the
 dispatcher doesn't offer a task whose credential would carry a permit until `taskcred.Skew` plus 5
-seconds after its first confirmed heartbeat, and again after a heartbeat silence longer than the
-stale bound, and during one ([permit-hold.md](permit-hold.md)). Tasks without a permit aren't held. The broker doesn't call the task
-check yet; the follow-up that enforces it does, behind `A2A_TASK_REVOCATIONS=1`.
+seconds after its first confirmed heartbeat, and again during and after a silence between its
+heartbeats' send times longer than the stale bound less those 5 seconds (10s)
+([permit-hold.md](permit-hold.md)). Tasks without a permit aren't held. The hold covers silences in
+the dispatcher's heartbeat only. A gap on the broker's side (a NATS or broker reconnect, a broker
+restart, a slow-consumer drop) moves the mark while the heartbeat never goes silent: permit
+credentials minted for about 30s after it are refused for their life. That fails closed (the task's
+writes are refused, and it retries at its next slot); #10870 tracks closing it before the broker
+enforces the check (#10511). The broker doesn't call the task check yet; the follow-up that enforces
+it does, behind `A2A_TASK_REVOCATIONS=1`.
 
 **Session tools.** A task submitted to a session pod may carry
 `{"sessionTools": {"tools": [{"name", "description", "parameters"?, "readOnly"?}, …]}}`
