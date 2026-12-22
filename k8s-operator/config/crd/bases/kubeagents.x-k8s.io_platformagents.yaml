@@ -6614,7 +6614,7 @@ spec:
                             rule:
                               "!has(self.baseBranch) || size(self.baseBranch) == 0
                               || (self.role != 'context' && self.role != 'project')"
-                      maxItems: 64
+                      maxItems: 2000
                       type: array
                       x-kubernetes-list-type: atomic
                       x-kubernetes-validations:
