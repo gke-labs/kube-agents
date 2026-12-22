@@ -335,13 +335,13 @@ type cccDetectorConfig struct {
 
 // cccDetector holds the ComputeClass episode state machine, selection cursor,
 // and optional atomic persistence. Individual methods are safe for concurrent
-// use (disk writes are serialized outside mu via writeMu, matching dedupCache),
+// use (disk writes are serialized outside mu via persistMu, matching dedupCache),
 // and IsBackedOff runs outside mu; callers should still serialize each poll's
 // Evaluate -> dispatch -> RecordOutcome cycle so two concurrent polls do not
 // dispatch the same unalerted candidate twice before RecordOutcome runs.
 type cccDetector struct {
 	mu               sync.Mutex
-	writeMu          sync.Mutex
+	persistMu        sync.Mutex
 	persistPath      string
 	maxEpisodes      int
 	maxAlertsPerPoll int
@@ -349,6 +349,8 @@ type cccDetector struct {
 	episodes         map[cccEpisodeKey]*cccEpisode
 	cursorKey        *cccEpisodeKey
 	cursorAt         time.Time
+	stateGen         uint64
+	persistedGen     uint64
 	now              func() time.Time
 }
 
@@ -694,7 +696,11 @@ func (d *cccDetector) Evaluate(batches []cccPollBatch) (cccPollDecision, error) 
 		})
 	}
 
+	var needsPersist bool
 	if d.isBackedOff != nil && len(preBackoff) > 0 {
+		if stateChanged {
+			d.stateGen++
+		}
 		d.mu.Unlock()
 		eligible := make([]cccAlertCandidate, 0, len(preBackoff))
 		for _, cand := range preBackoff {
@@ -704,8 +710,8 @@ func (d *cccDetector) Evaluate(batches []cccPollBatch) (cccPollDecision, error) 
 			}
 			eligible = append(eligible, cand)
 		}
+		d.mu.Lock()
 		if len(eligible) > 0 {
-			d.mu.Lock()
 			stillEligible := eligible[:0]
 			for _, cand := range eligible {
 				ep := d.episodes[cand.Key]
@@ -715,14 +721,19 @@ func (d *cccDetector) Evaluate(batches []cccPollBatch) (cccPollDecision, error) 
 				stillEligible = append(stillEligible, cand)
 			}
 			if d.selectCandidatesLocked(stillEligible, &decision) {
-				stateChanged = true
+				d.stateGen++
 			}
-			d.mu.Unlock()
 		}
+		needsPersist = d.stateGen != d.persistedGen
+		d.mu.Unlock()
 	} else {
 		if d.selectCandidatesLocked(preBackoff, &decision) {
 			stateChanged = true
 		}
+		if stateChanged {
+			d.stateGen++
+		}
+		needsPersist = d.stateGen != d.persistedGen
 		d.mu.Unlock()
 	}
 
@@ -732,7 +743,7 @@ func (d *cccDetector) Evaluate(batches []cccPollBatch) (cccPollDecision, error) 
 	slices.SortFunc(decision.DeferredCap, compareCCCEpisodeKey)
 	slices.SortFunc(decision.DroppedCap, compareCCCEpisodeKey)
 
-	if stateChanged {
+	if needsPersist {
 		if err := d.Persist(); err != nil {
 			return decision, err
 		}
@@ -764,8 +775,10 @@ func (d *cccDetector) selectCandidatesLocked(eligible []cccAlertCandidate, decis
 // by (key, firstUnhealthyAt). Only cccOutcomeAccepted marks an active,
 // unalerted episode alerted (stamping LastAlertAt and persisting state).
 // Outcomes whose firstUnhealthyAt does not match the current active episode are
-// ignored as stale, and the call is idempotent if already alerted and a no-op
-// when the episode is absent or already cleared.
+// ignored as stale, and the call is a no-op when the episode is absent or
+// already cleared. When an episode is already marked alerted in memory but a
+// prior Persist failed (stateGen != persistedGen), retrying RecordOutcome
+// retries Persist so durability is not silently lost.
 func (d *cccDetector) RecordOutcome(key cccEpisodeKey, firstUnhealthyAt time.Time, outcome cccAlertOutcome) error {
 	if outcome != cccOutcomeAccepted {
 		return nil
@@ -773,13 +786,22 @@ func (d *cccDetector) RecordOutcome(key cccEpisodeKey, firstUnhealthyAt time.Tim
 	now := d.clock().UTC()
 	d.mu.Lock()
 	ep, exists := d.episodes[key]
-	if !exists || !ep.active() || !ep.LastAlertAt.IsZero() || !ep.FirstUnhealthyAt.Equal(firstUnhealthyAt) {
+	if !exists || !ep.active() || !ep.FirstUnhealthyAt.Equal(firstUnhealthyAt) {
 		d.mu.Unlock()
 		return nil
 	}
-	ep.LastAlertAt = now
+	if ep.LastAlertAt.IsZero() {
+		ep.LastAlertAt = now
+		d.stateGen++
+		d.mu.Unlock()
+		return d.Persist()
+	}
+	dirty := d.stateGen != d.persistedGen
 	d.mu.Unlock()
-	return d.Persist()
+	if dirty {
+		return d.Persist()
+	}
+	return nil
 }
 
 // Len reports the number of tracked entries (active episodes plus
@@ -884,10 +906,11 @@ func (d *cccDetector) Persist() error {
 	if d.persistPath == "" {
 		return nil
 	}
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
+	d.persistMu.Lock()
+	defer d.persistMu.Unlock()
 
 	d.mu.Lock()
+	gen := d.stateGen
 	items := make([]cccStateSnapshotItem, 0, len(d.episodes))
 	for key, ep := range d.episodes {
 		items = append(items, cccStateSnapshotItem{Key: key, Episode: *ep})
@@ -938,6 +961,12 @@ func (d *cccDetector) Persist() error {
 		return fmt.Errorf(cccErrRenameSnapFormat, tmp, d.persistPath, err)
 	}
 	cleanup = false
+
+	d.mu.Lock()
+	if gen > d.persistedGen {
+		d.persistedGen = gen
+	}
+	d.mu.Unlock()
 	return nil
 }
 
@@ -1015,6 +1044,9 @@ func (d *cccDetector) restore() {
 }
 
 func (d *cccDetector) rewriteEmpty() {
+	d.mu.Lock()
+	d.stateGen++
+	d.mu.Unlock()
 	if err := d.Persist(); err != nil {
 		log.Printf(cccLogRewriteErrFormat, d.persistPath, err)
 	}

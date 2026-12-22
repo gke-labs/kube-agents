@@ -1012,7 +1012,7 @@ func TestCCCDetectorSelectionCapCursorFairnessAndDeferredStale(t *testing.T) {
 		}
 		dec = mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: allPts}})
 		if len(dec.Candidates) != 2 || dec.Candidates[0].Key != want[0] || dec.Candidates[1].Key != want[1] {
-			t.Fatalf("poll %d: got [%v, %v]; want [%v, %v]", pollIdx, dec.Candidates[0].Key, dec.Candidates[1].Key, want[0], want[1])
+			t.Fatalf("poll %d: got %+v; want [%v, %v]", pollIdx, dec.Candidates, want[0], want[1])
 		}
 		_ = d.RecordOutcome(dec.Candidates[0].Key, tieAt, cccOutcomeRetryLater)
 		_ = d.RecordOutcome(dec.Candidates[1].Key, tieAt, cccOutcomeRetryLater)
@@ -1684,21 +1684,23 @@ func TestCCCDetectorRound2MutationCoverage(t *testing.T) {
 	// N58: explicit-zero healthy tick and clear persist immediately without extra writes.
 	t.Run("explicit-zero-healthy-persists-immediately", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), cccEpisodesFilename)
-		d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
-		d.episodes[kA] = &cccEpisode{FirstUnhealthyAt: now.Add(-time.Hour), LastAlertAt: now.Add(-59 * time.Minute)}
+		clockNow := now
+		d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &clockNow)
+		d.episodes[kA] = &cccEpisode{FirstUnhealthyAt: clockNow.Add(-time.Hour), LastAlertAt: clockNow.Add(-59 * time.Minute)}
 		if err := d.Persist(); err != nil {
 			t.Fatal(err)
 		}
-		mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(kA, now)}})
-		r1 := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(kA, clockNow)}})
+		r1 := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &clockNow)
 		if ep, ok := r1.Episode(kA); !ok || ep.HealthyTicks != 1 {
 			t.Fatalf("after healthy tick 1 reload: ep=%+v ok=%t; want ticks=1", ep, ok)
 		}
-		now2 := now.Add(5 * time.Minute)
-		mustEvaluate(t, r1, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(kA, now2)}})
-		r2 := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now2)
-		if ep, ok := r2.Episode(kA); !ok || ep.active() || ep.CooldownUntil.IsZero() {
-			t.Fatalf("after healthy clear reload: ep=%+v ok=%t; want cooldown-only", ep, ok)
+		clockNow = clockNow.Add(5 * time.Minute)
+		mustEvaluate(t, r1, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(kA, clockNow)}})
+		r2 := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &clockNow)
+		wantCooldown := clockNow.Add(cccRecoveryCooldown)
+		if ep, ok := r2.Episode(kA); !ok || ep.active() || !ep.CooldownUntil.Equal(wantCooldown) {
+			t.Fatalf("after healthy clear reload: ep=%+v ok=%t; want cooldown-only until %v", ep, ok, wantCooldown)
 		}
 	})
 
@@ -1793,6 +1795,292 @@ func TestCCCDetectorRound2MutationCoverage(t *testing.T) {
 		}
 		if epB, _ := d.Episode(kB); !epB.LastAlertAt.Equal(now.Add(23 * time.Second)) {
 			t.Errorf("kB LastAlertAt = %v; want +23s", epB.LastAlertAt)
+		}
+	})
+}
+
+func TestCCCPersistRecoveryAfterTransientFailure(t *testing.T) {
+	c1 := cccTestCluster("c1")
+	kA := cccTestKey("c1", "a")
+	kB := cccTestKey("c1", "b")
+
+	breakDir := func(t *testing.T, sub, backup string) {
+		t.Helper()
+		if err := os.Rename(sub, backup); err != nil {
+			t.Fatalf("break persist dir: %v", err)
+		}
+	}
+	restoreDir := func(t *testing.T, sub, backup string) {
+		t.Helper()
+		if err := os.Rename(backup, sub); err != nil {
+			t.Fatalf("restore persist dir: %v", err)
+		}
+	}
+
+	// (a) Poll 1 inserts sustained A and Persist fails; Poll 2 (unchanged A)
+	// still retries Persist (error while broken, then succeeds once fixed and
+	// preserves original FirstUnhealthyAt; steady-state Poll 4 does not rewrite).
+	t.Run("evaluate-unchanged-retries-after-insert-failure", func(t *testing.T) {
+		base := t.TempDir()
+		sub := filepath.Join(base, "state")
+		backup := filepath.Join(base, "state.bak")
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(sub, cccEpisodesFilename)
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		t0 := now
+		d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+
+		breakDir(t, sub, backup)
+		if _, err := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kA, now)}}); err == nil {
+			t.Fatal("poll 1: expected persist error while dir missing")
+		}
+		now = now.Add(5 * time.Minute)
+		if _, err := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kA, now)}}); err == nil {
+			t.Fatal("poll 2 (unchanged): expected persist retry error while dir still missing")
+		}
+
+		restoreDir(t, sub, backup)
+		now = now.Add(5 * time.Minute)
+		if _, err := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kA, now)}}); err != nil {
+			t.Fatalf("poll 3 (unchanged after restore): unexpected error: %v", err)
+		}
+		reloaded := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		if ep, ok := reloaded.Episode(kA); !ok || !ep.FirstUnhealthyAt.Equal(t0) {
+			t.Fatalf("reloaded episode = (%+v, %t); want FirstUnhealthyAt=%v", ep, ok, t0)
+		}
+
+		statBefore, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(5 * time.Minute)
+		if _, err := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kA, now)}}); err != nil {
+			t.Fatalf("poll 4 (clean unchanged): %v", err)
+		}
+		statAfter, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(statBefore, statAfter) {
+			t.Fatalf("clean unchanged poll 4 unnecessarily rewrote %s", p)
+		}
+	})
+
+	// (b) RecordOutcome(Accepted) stamps LastAlertAt in memory while Persist
+	// fails: both retrying RecordOutcome(Accepted) AND an unchanged steady-state
+	// Evaluate poll retry Persist and durably write LastAlertAt once fixed.
+	for _, recoveryPath := range []string{"retry-record-outcome", "retry-via-evaluate"} {
+		t.Run("record-outcome-failure-"+recoveryPath, func(t *testing.T) {
+			base := t.TempDir()
+			sub := filepath.Join(base, "state")
+			backup := filepath.Join(base, "state.bak")
+			if err := os.MkdirAll(sub, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			p := filepath.Join(sub, cccEpisodesFilename)
+			now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+			t0 := now
+			d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+			mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kA, now)}})
+
+			breakDir(t, sub, backup)
+			alertAt := now.Add(time.Minute)
+			now = alertAt
+			if err := d.RecordOutcome(kA, t0, cccOutcomeAccepted); err == nil {
+				t.Fatal("first RecordOutcome(Accepted): expected persist error")
+			}
+			if err := d.RecordOutcome(kA, t0, cccOutcomeAccepted); err == nil {
+				t.Fatal("second RecordOutcome(Accepted) while broken: expected persist retry error, got nil")
+			}
+
+			restoreDir(t, sub, backup)
+			if recoveryPath == "retry-record-outcome" {
+				if err := d.RecordOutcome(kA, t0, cccOutcomeAccepted); err != nil {
+					t.Fatalf("retry RecordOutcome(Accepted) after restore: %v", err)
+				}
+			} else {
+				now = now.Add(5 * time.Minute)
+				if _, err := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kA, now)}}); err != nil {
+					t.Fatalf("steady-state Evaluate after restore: %v", err)
+				}
+			}
+
+			reloaded := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+			if ep, ok := reloaded.Episode(kA); !ok || !ep.LastAlertAt.Equal(alertAt) {
+				t.Fatalf("reloaded episode = (%+v, %t); want LastAlertAt=%v", ep, ok, alertAt)
+			}
+
+			// Clean idempotent RecordOutcome after recovery must not rewrite disk.
+			statBefore, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.RecordOutcome(kA, t0, cccOutcomeAccepted); err != nil {
+				t.Fatalf("clean idempotent RecordOutcome: %v", err)
+			}
+			statAfter, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !os.SameFile(statBefore, statAfter) {
+				t.Fatalf("clean idempotent RecordOutcome unnecessarily rewrote %s", p)
+			}
+		})
+	}
+
+	// (c) Alerted episode clears and sets 4h CooldownUntil while Persist fails;
+	// a later unchanged healthy poll still retries Persist and writes CooldownUntil.
+	t.Run("cooldown-clear-failure-retried-on-unchanged-poll", func(t *testing.T) {
+		base := t.TempDir()
+		sub := filepath.Join(base, "state")
+		backup := filepath.Join(base, "state.bak")
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(sub, cccEpisodesFilename)
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		t0 := now
+		d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kA, now)}})
+		if err := d.RecordOutcome(kA, t0, cccOutcomeAccepted); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(5 * time.Minute)
+		mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(kA, now)}})
+
+		breakDir(t, sub, backup)
+		now = now.Add(5 * time.Minute)
+		clearAt := now
+		dec, err := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccHealthyPoints(kA, now)}})
+		if err == nil {
+			t.Fatal("clear poll: expected persist error while dir missing")
+		}
+		if !reflect.DeepEqual(dec.Cleared, []cccEpisodeKey{kA}) {
+			t.Fatalf("Cleared = %v; want [%v]", dec.Cleared, kA)
+		}
+
+		// Next healthy poll has no state changes on cooldown-only kA, yet must still retry Persist.
+		now = now.Add(5 * time.Minute)
+		if _, err := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete}}); err == nil {
+			t.Fatal("post-clear unchanged poll while broken: expected persist error")
+		}
+
+		restoreDir(t, sub, backup)
+		now = now.Add(5 * time.Minute)
+		if _, err := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete}}); err != nil {
+			t.Fatalf("post-clear unchanged poll after restore: %v", err)
+		}
+		reloaded := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		wantCooldown := clearAt.Add(cccRecoveryCooldown)
+		if ep, ok := reloaded.Episode(kA); !ok || ep.active() || !ep.CooldownUntil.Equal(wantCooldown) {
+			t.Fatalf("reloaded cooldown episode = (%+v, %t); want CooldownUntil=%v", ep, ok, wantCooldown)
+		}
+
+		statBefore, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(5 * time.Minute)
+		if _, err := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete}}); err != nil {
+			t.Fatalf("clean unchanged post-cooldown poll: %v", err)
+		}
+		statAfter, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(statBefore, statAfter) {
+			t.Fatalf("clean unchanged post-cooldown poll unnecessarily rewrote %s", p)
+		}
+	})
+
+	// (d) Backed-off poll with zero eligible candidates still retries a prior dirty Persist,
+	// and a cursor-only update under IsBackedOff persists cleanly.
+	t.Run("backed-off-branch-persistence", func(t *testing.T) {
+		base := t.TempDir()
+		sub := filepath.Join(base, "state")
+		backup := filepath.Join(base, "state.bak")
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(sub, cccEpisodesFilename)
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		backedOff := true
+		d := newTestCCCDetector(t, cccDetectorConfig{
+			PersistPath:      p,
+			MaxAlertsPerPoll: 1,
+			IsBackedOff:      func(cccEpisodeKey, time.Time) bool { return backedOff },
+		}, &now)
+
+		breakDir(t, sub, backup)
+		pts := append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
+		if _, err := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts}}); err == nil {
+			t.Fatal("backed-off poll 1: expected persist error")
+		}
+		restoreDir(t, sub, backup)
+		now = now.Add(5 * time.Minute)
+		pts = append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
+		if _, err := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts}}); err != nil {
+			t.Fatalf("backed-off poll 2 after restore: %v", err)
+		}
+		reloaded := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		if _, ok := reloaded.Episode(kA); !ok {
+			t.Fatal("backed-off poll 2 did not persist previously dirty episode")
+		}
+
+		// Now flip IsBackedOff to false while kA and kB are already persisted:
+		// cursor advances from nil -> kA with no episode change and must persist.
+		backedOff = false
+		now = now.Add(5 * time.Minute)
+		pts = append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
+		if _, err := d.Evaluate([]cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts}}); err != nil {
+			t.Fatalf("cursor-only poll under IsBackedOff: %v", err)
+		}
+		reloaded2 := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		if reloaded2.cursorKey == nil || *reloaded2.cursorKey != kA {
+			t.Fatalf("reloaded cursorKey = %+v; want %v", reloaded2.cursorKey, kA)
+		}
+	})
+
+	// (e) Failed startup rewriteEmpty on corrupt JSON leaves stateGen dirty so
+	// the next Evaluate poll rewrites v1 empty state once the dir is writable.
+	t.Run("startup-corrupt-rewrite-failure-retried-on-next-poll", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0500 does not block root")
+		}
+		sub := filepath.Join(t.TempDir(), "ro")
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(sub, cccEpisodesFilename)
+		if err := os.WriteFile(p, []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(sub, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(sub, 0o700) })
+
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+
+		if _, err := d.Evaluate(nil); err == nil {
+			t.Fatal("expected persist error retrying failed startup rewrite")
+		}
+		if err := os.Chmod(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Evaluate(nil); err != nil {
+			t.Fatalf("unchanged poll after chmod 0700: %v", err)
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var snap cccStateSnapshot
+		if err := json.Unmarshal(raw, &snap); err != nil || snap.SchemaVersion != cccSchemaVersion {
+			t.Fatalf("rewritten file invalid: err=%v snap=%+v raw=%s", err, snap, raw)
 		}
 	})
 }
