@@ -2221,7 +2221,7 @@ case "${1:-}" in
     # (refuse_teams_backend_hermes_in_terraform_values in
     # scripts/installer/installer_common.sh). The init is the one
     # ensure_backend makes before a backend is described: a variable is read
-    # from the configuration, so this needs no state bucket and makes none,
+    # from the configuration, so no state bucket must exist and none is made,
     # and an install that has none yet is still served by the apply. Console
     # does not read TF_CLI_ARGS_apply: the caller hands its -var and -var-file
     # words over in TF_CLI_ARGS_console, which console reads on its own, so

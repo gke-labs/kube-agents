@@ -1261,7 +1261,7 @@ Terraform apply itself, so a full upgrade it stops has already applied the new r
   place of the record. A full upgrade stops when the Terraform variable `extra_helm_values` holds
   it. Remove the key, or set it to `gateway`, where you set the variable, for example on the
   `TF_VAR_extra_helm_values` line of `install.env`. `--plan` does not read the release's record.
-  With the value in `extra_helm_values`, `--plan` and each plan and apply of the composition stop
+  With the value in `extra_helm_values`, `--plan` and a plan or an apply of the composition stop
   on a Terraform precondition that names the variable. A destroy does not stop.
 - **A Slack setting the A2A gateway cannot use.** With Slack on, the A2A gateway takes Slack, with or without Google Chat. The run
   refuses three settings it cannot use, naming each one:

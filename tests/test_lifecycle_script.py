@@ -4052,7 +4052,7 @@ class TeamsBackendSubcommandTest(unittest.TestCase):
     gives the chart's platformAgent.integration.teams.backend, alone on stdout,
     for upgrade.sh to read before a full upgrade applies the new CRDs. It only
     reads: an init without a backend and `terraform console`, with no
-    argument. It needs no state bucket and asks for none. Each run uses a copy
+    argument. It makes no state bucket and asks for none. Each run uses a copy
     of the script in a scratch tree and a PATH of basic tools plus stubs.
     """
 
