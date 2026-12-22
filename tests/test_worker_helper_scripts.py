@@ -268,8 +268,9 @@ class WorkerHelperScriptsTest(unittest.TestCase):
                 "GITOPS_STATE_PATH": str(state / "managed_repos"),
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
-            # A tools image's bin/ goes first on the worker's PATH: a python3
-            # there is not the one that runs the script.
+            # A python3 the inherited PATH finds first (none does today: a
+            # profile's tools bin/ directories go after the image's own) is
+            # not the one that runs the script.
             shadow = Path(tmp) / "tools-bin"
             shadow.mkdir()
             (shadow / "python3").write_text("#!/bin/sh\necho shadowed > \"$HOME/shadowed\"\nexit 3\n")

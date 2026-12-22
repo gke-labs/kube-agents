@@ -21,13 +21,25 @@ IMAGE_SHEBANG = "#!/usr/bin/python3 -sE"
 SOURCE_SHEBANG = "#!/usr/bin/env python3"
 
 
+def instructions(dockerfile: str) -> str:
+    """The Dockerfile with comment lines dropped, continuations joined and
+    runs of blanks folded, one instruction a line: a commented-out check
+    never counts."""
+    kept = "\n".join(line for line in dockerfile.splitlines() if not line.lstrip().startswith("#"))
+    return re.sub(r"[ \t]+", " ", re.sub(r"\\\n\s*", " ", kept))
+
+
 def executable_copies(dockerfile: str) -> dict[str, str]:
-    """Each 0755 COPY into the script root: the source, and its file name in the image."""
-    joined = re.sub(r"\\\n\s*", " ", dockerfile)
+    """Each COPY or ADD into the script root whose --chmod sets any execute
+    bit (the ways deploy/docker/test_script_root_ownership.py allows a helper
+    to be made executable): the source, and its file name in the image."""
     found = {}
-    for line in joined.splitlines():
+    for line in instructions(dockerfile).splitlines():
         words = line.split()
-        if words[:1] != ["COPY"] or "--chmod=0755" not in words or not words[-1].startswith(SCRIPT_ROOT):
+        if words[:1] not in (["COPY"], ["ADD"]) or not words[-1].startswith(SCRIPT_ROOT):
+            continue
+        modes = [w.split("=", 1)[1] for w in words[1:-1] if w.startswith("--chmod=")]
+        if not modes or not re.fullmatch(r"[0-7]{3,4}", modes[0]) or not int(modes[0], 8) & 0o111:
             continue
         dest = words[-1]
         for src in (w for w in words[1:-1] if not w.startswith("--")):
@@ -36,6 +48,24 @@ def executable_copies(dockerfile: str) -> dict[str, str]:
 
 
 class WorkerScriptInterpretersTest(unittest.TestCase):
+    def test_any_executable_mode_and_add_count_and_comments_do_not(self):
+        sample = "\n".join([
+            "COPY --chmod=0755 a/one.py /opt/kube-agents/scripts/x/",
+            "COPY --chmod=0555 a/two.py /opt/kube-agents/scripts/x/",
+            "ADD --chmod=755 a/three.py /opt/kube-agents/scripts/x/three.py",
+            "COPY --chmod=0750 a/four.py \\",
+            "     /opt/kube-agents/scripts/x/",
+            "COPY --chmod=0644 a/lib.py /opt/kube-agents/scripts/x/",
+            "COPY a/plain.py /opt/kube-agents/scripts/x/",
+            "COPY --chmod=0755 a/elsewhere.py /usr/local/bin/",
+            "# COPY --chmod=0755 a/commented.py /opt/kube-agents/scripts/x/",
+        ])
+        self.assertEqual(
+            {"a/one.py": "one.py", "a/two.py": "two.py", "a/three.py": "three.py", "a/four.py": "four.py"},
+            executable_copies(sample),
+        )
+        self.assertNotIn("sed -i", instructions("# RUN sed -i '1s|x|y|' one.py"))
+
     def test_there_are_script_entries_to_hold(self):
         # A parse that finds nothing would pass the test below vacuously.
         copies = executable_copies(WORKER_DOCKERFILE.read_text())
@@ -43,7 +73,7 @@ class WorkerScriptInterpretersTest(unittest.TestCase):
 
     def test_every_executable_script_copy_names_its_interpreter_by_absolute_path(self):
         text = WORKER_DOCKERFILE.read_text()
-        joined = re.sub(r"[ \t]+", " ", re.sub(r"\\\n\s*", " ", text))
+        joined = instructions(text)
         for src, name in executable_copies(text).items():
             with self.subTest(script=src):
                 self.assertTrue((REPO_ROOT / src).read_text().startswith(SOURCE_SHEBANG + "\n"), src)
