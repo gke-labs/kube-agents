@@ -78,6 +78,13 @@ class FakeInstall:
         self.upgrades = []
         self.rollout_rc = 0
         self.other_gen = 1
+        # Collateral that leaves the generation alone: a container restart in
+        # the operator, a StatefulSet pod replaced, a non-triage profile pool
+        # rolled. Each is set to the name of the change it makes.
+        self.collateral_kind = ""
+        self.cm_restarts = 0
+        self.nats_uid = "uid-nats-0"
+        self.tse_pool_gen = 1
         if chart_on:
             self._render(True)
 
@@ -148,8 +155,8 @@ class FakeInstall:
         if args[:3] == ("get", "pod", "-o"):
             return _done(args, "\n".join([
                 f"{self.gateway_pod} uid-{self.gateway_pod} ReplicaSet platform-agent-gateway-5d8f 0,0,",
-                f"controller-manager-7c9-bbbbb uid-cm-{self.other_gen} ReplicaSet controller-manager-7c9 0,",
-                "nats-0 uid-nats-0 StatefulSet nats 0,0,",
+                f"controller-manager-7c9-bbbbb uid-cm-{self.other_gen} ReplicaSet controller-manager-7c9 {self.cm_restarts},",
+                f"nats-0 {self.nats_uid} StatefulSet nats 0,0,",
                 "session-xyz uid-s Job session 0,",
             ]) + "\n")  # fmt: skip
         if args[:2] == ("rollout", "status"):
@@ -183,10 +190,29 @@ class FakeInstall:
             self._render(on)
         if self.collateral:
             self.other_gen += 1
+        if self.collateral_kind == "restart":
+            self.cm_restarts += 1
+        elif self.collateral_kind == "statefulset":
+            self.nats_uid += "x"
+        elif self.collateral_kind == "profile-pool":
+            self.tse_pool_gen += 1
         return 0
 
+    def profiles_kubectl(self, *args):
+        """The profiles namespace: the tse pool always, the triage pool while on."""
+        pools = [("agentprofile-tse-default", self.tse_pool_gen)]
+        if self.on:
+            pools.append(("agentprofile-triage-default", 1))
+        if args[:3] == ("get", "deployment", "-o"):
+            return _done(args, "".join(f"{n} {g}\n" for n, g in pools))
+        if args[:3] == ("get", "statefulset", "-o"):
+            return _done(args, "")
+        if args[:3] == ("get", "pod", "-o"):
+            return _done(args, "".join(f"{n}-6b-p uid-{n}-{g} ReplicaSet {n}-6b 0,\n" for n, g in pools))
+        raise AssertionError(f"unexpected profiles kubectl {args}")
+
     def install(self):
-        return ws.Install(self.kubectl, self.helm, self.upgrade, NAME, RELEASE)
+        return ws.Install(self.kubectl, self.helm, self.upgrade, NAME, RELEASE, self.profiles_kubectl)
 
 
 @pytest.fixture
@@ -513,3 +539,29 @@ def test_a_restore_that_rolls_anything_but_the_gateway_fails(chart):
     fake.collateral = True
     with pytest.raises(ws.WatcherSubmitError, match="restore changed workloads.*deployment/controller-manager"):
         _run(ws.restore, fake, chart)
+
+
+@pytest.mark.parametrize(
+    "kind, changed",
+    [
+        ("restart", "deployment/controller-manager"),
+        ("statefulset", "statefulset/nats"),
+        ("profile-pool", "profiles:deployment/agentprofile-tse-default"),
+    ],
+)
+@pytest.mark.parametrize("step", ["apply", "restore"])
+def test_collateral_that_keeps_the_generation_still_fails(chart, kind, changed, step):
+    fake = FakeInstall()
+    if step == "restore":
+        _run(ws.apply, fake, chart)
+    fake.collateral_kind = kind
+    with pytest.raises(ws.WatcherSubmitError, match=f"workloads it must not touch: {changed}$"):
+        _run(getattr(ws, step), fake, chart)
+
+
+def test_the_triage_profile_pools_may_come_and_go(chart):
+    fake = FakeInstall()
+    assert _run(ws.apply, fake, chart) == 0
+    assert "profiles:deployment/agentprofile-triage-default" in fake.install().workloads()
+    assert _run(ws.restore, fake, chart) == 0
+    assert "profiles:deployment/agentprofile-triage-default" not in fake.install().workloads()

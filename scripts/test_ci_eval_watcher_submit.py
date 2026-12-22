@@ -150,6 +150,59 @@ class WiringTest(unittest.TestCase):
         self.assertIn("WATCHER_TOTAL", self.text[self.text.index("DEFERRED_UNIT_SEQ_BASE=") :].splitlines()[0])
 
 
+class LoopTest(unittest.TestCase):
+    text = SCRIPT.read_text(encoding="utf-8")
+
+    def block(self, start: str, end: str) -> str:
+        i = self.text.index(start)
+        return self.text[i : self.text.index(end, i)]
+
+    def test_a_switching_case_is_skipped_by_the_hold_loop(self):
+        loop = self.block("for SCOPE_LINE in ${SCOPE_HOLD_LINES[@]", "\n# Phase 3, last")
+        body = "\n".join(
+            [
+                "CLUSTER_TOTAL=0 EVAL_REPETITIONS=1 EVAL_UNIT_LAUNCH_STAGGER_SECONDS=0",
+                "SCOPE_HOLD_LINES=('held {}' 'both {}')",
+                "WATCHER_SUBMIT_NAMES=both",
+                "TASK_NAMES=(held both)",
+                "TASKS=(t u)",
+                'scope_hold_apply() { echo "APPLY $1"; }',
+                "launch_units() { :; }",
+                "scope_hold_restore() { :; }",
+                loop,
+            ]
+        )
+        proc = run_bash(body)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([l for l in proc.stdout.splitlines() if l.startswith("APPLY")], ["APPLY held"])
+
+    def test_phase_4_launches_and_counts_each_case_s_own_repetitions(self):
+        loop = self.block("for WATCHER_CASE in ${WATCHER_SUBMIT_LINES[@]", "\nstop_chain_audits_watch\n")
+        count = self.block("WATCHER_TOTAL=0\n", "\n\n")
+        body = "\n".join(
+            [
+                "EVAL_REPETITIONS=3 EVAL_UNIT_LAUNCH_STAGGER_SECONDS=0 GATEWAY_LOG_TAIL_LINES=1 GATEWAY_LOG_MAX_BYTES=1",
+                "AGENT_CLUSTER_CONTEXT=c TARGET_NAMESPACE=n AGENT_SERVICE_NAME=a ARTIFACT_DIR=.",
+                "WATCHER_SUBMIT_LINES=(sw)",
+                "TASK_NAMES=(sw)",
+                "TASKS=(t)",
+                "case_repetitions() { echo 2; }",
+                "watcher_submit_apply() { return 0; }",
+                'launch_units() { printf "%s\\n" "$1" | grep -c . | sed "s/^/LAUNCHED /"; }',
+                "watcher_submit_restore() { :; }",
+                "kubectl() { :; }",
+                "last_bytes() { :; }",
+                count,
+                'echo "TOTAL ${WATCHER_TOTAL}"',
+                loop,
+            ]
+        )
+        proc = run_bash(body)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("TOTAL 2", proc.stdout)
+        self.assertIn("LAUNCHED 2", proc.stdout)
+
+
 class ReleaseInSteppingTest(unittest.TestCase):
     """The names the deploy and the toggle share, kept in step."""
 
@@ -232,20 +285,44 @@ class HelmConfinementTest(unittest.TestCase):
         for argv in argvs:
             for word in self.FORBIDDEN:
                 self.assertNotIn(word, argv, argv)
+        tree = ast.parse(source)
         # The read runner's verbs, from every self.helm(...) call: history only.
-        verbs = re.findall(r"self\.helm\(\s*\"([a-z-]+)\"", source)
+        verbs = [
+            node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) else "<expr>"
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "helm"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "self"
+        ]
         self.assertTrue(verbs)
         self.assertEqual(set(verbs), {"history"})
-        # The upgrade discards helm's output.
-        self.assertIn("stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL", source)
+        # The upgrade discards helm's output: the subprocess.run in
+        # helm_upgrade_runner passes stdout and stderr as DEVNULL and captures nothing.
+        runner = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "helm_upgrade_runner")
+        runs = [
+            n for n in ast.walk(runner)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "run"
+        ]  # fmt: skip
+        self.assertEqual(len(runs), 1)
+        keywords = {k.arg: ast.unparse(k.value) for k in runs[0].keywords}
+        self.assertEqual(keywords.get("stdout"), "subprocess.DEVNULL")
+        self.assertEqual(keywords.get("stderr"), "subprocess.DEVNULL")
+        self.assertNotIn("capture_output", keywords)
+
+    def mutated(self, pattern: str, replacement: str) -> str:
+        source = HELPER.read_text(encoding="utf-8")
+        changed, count = re.subn(pattern, replacement, source, count=1, flags=re.DOTALL)
+        self.assertEqual(count, 1, f"the mutation {pattern!r} matched nothing; the test would prove nothing")
+        return changed
 
     def test_the_helper_makes_one_upgrade_with_one_set_and_only_history_reads(self):
         self.check(HELPER.read_text(encoding="utf-8"))
 
     def test_the_check_catches_a_second_set(self):
-        source = HELPER.read_text(encoding="utf-8").replace('"--reuse-values", "--set",', '"--reuse-values", "--set", "x=1", "--set",', 1)
         with self.assertRaises(AssertionError):
-            self.check(source)
+            self.check(self.mutated(r'"--reuse-values",\s*"--set",', '"--reuse-values", "--set", "x=1", "--set",'))
 
     def test_the_check_catches_a_second_helm_command(self):
         source = HELPER.read_text(encoding="utf-8") + '\nEXTRA = ["helm", "get", "values", "kube-agents"]\n'
@@ -253,14 +330,16 @@ class HelmConfinementTest(unittest.TestCase):
             self.check(source)
 
     def test_the_check_catches_a_values_read(self):
-        source = HELPER.read_text(encoding="utf-8").replace('self.helm("history"', 'self.helm("get"', 1)
         with self.assertRaises(AssertionError):
-            self.check(source)
+            self.check(self.mutated(r'self\.helm\(\s*"history"', 'self.helm("get"'))
 
     def test_the_check_catches_output_reaching_the_log(self):
-        source = HELPER.read_text(encoding="utf-8").replace("stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL", "capture_output=True", 1)
         with self.assertRaises(AssertionError):
-            self.check(source)
+            self.check(self.mutated(r"stdout=subprocess\.DEVNULL,\s*stderr=subprocess\.DEVNULL", "capture_output=True"))
+
+    def test_the_check_catches_stderr_alone_reaching_the_log(self):
+        with self.assertRaises(AssertionError):
+            self.check(self.mutated(r"stderr=subprocess\.DEVNULL", "stderr=None"))
 
 
 class CasesByPathTest(unittest.TestCase):

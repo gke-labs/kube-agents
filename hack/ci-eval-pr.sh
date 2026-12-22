@@ -7685,7 +7685,11 @@ WATCHER_SUBMIT_LINES=()
 while IFS= read -r WATCHER_LINE; do
   [ -z "${WATCHER_LINE}" ] || WATCHER_SUBMIT_LINES+=("${WATCHER_LINE}")
 done <<<"${WATCHER_SUBMIT_CASES:-}"
-WATCHER_TOTAL=$(( ${#WATCHER_SUBMIT_LINES[@]} * EVAL_REPETITIONS ))
+# Counted per case (case_repetitions), as it launches, not EVAL_REPETITIONS (#9676).
+WATCHER_TOTAL=0
+for WATCHER_LINE in ${WATCHER_SUBMIT_LINES[@]+"${WATCHER_SUBMIT_LINES[@]}"}; do
+  WATCHER_TOTAL=$(( WATCHER_TOTAL + $(case_repetitions "${WATCHER_LINE}") ))
+done
 
 # write_grading_started: EVAL_GRADING_STARTED_FILE, just before the fan-out launches
 # its first unit: the time, the cases in the matrix and the repetitions each. With no
@@ -7732,6 +7736,8 @@ join_deferred_launcher
 [ "${#SCOPE_EXCLUDE_LINES[@]}" -eq 0 ] || collect_gateway_log
 for SCOPE_LINE in ${SCOPE_EXCLUDE_LINES[@]+"${SCOPE_EXCLUDE_LINES[@]}"}; do
   read -r SCOPE_CASE SCOPE_SLOTS <<<"${SCOPE_LINE}"
+  # A case that also turns the submit switch on runs in phase 4 alone (the validator refuses both).
+  [[ ",${WATCHER_SUBMIT_NAMES:-}," == *",${SCOPE_CASE},"* ]] && continue
   SCOPE_IDX=""
   for i in "${!TASK_NAMES[@]}"; do
     [ "${TASK_NAMES[i]}" = "${SCOPE_CASE}" ] && SCOPE_IDX="${i}" && break
@@ -7767,6 +7773,7 @@ done
 # trap's as usual.
 for SCOPE_LINE in ${SCOPE_HOLD_LINES[@]+"${SCOPE_HOLD_LINES[@]}"}; do
   read -r SCOPE_CASE SCOPE_HOLD <<<"${SCOPE_LINE}"
+  [[ ",${WATCHER_SUBMIT_NAMES:-}," == *",${SCOPE_CASE},"* ]] && continue
   SCOPE_IDX=""
   for i in "${!TASK_NAMES[@]}"; do
     [ "${TASK_NAMES[i]}" = "${SCOPE_CASE}" ] && SCOPE_IDX="${i}" && break
@@ -7828,15 +7835,16 @@ for WATCHER_CASE in ${WATCHER_SUBMIT_LINES[@]+"${WATCHER_SUBMIT_LINES[@]}"}; do
   case ",${INJECT_LANE_REQUESTING:-},${STOPPED_ASK_CASES:-},${WRITES_ALONE_CASES:-}," in
     *",${WATCHER_CASE},"*) WATCHER_PAUSE="${WRITER_LAUNCH_PAUSE:-${EVAL_GITHUB_WRITE_SETTLE_SECONDS}}" ;;
   esac
-  echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] every other unit is done; launching the ${EVAL_REPETITIONS} repetition(s) of ${WATCHER_CASE} alone, with the triage watchers' submit switch on"
+  WATCHER_REPS="$(case_repetitions "${WATCHER_CASE}")"
+  echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] every other unit is done; launching the ${WATCHER_REPS} repetition(s) of ${WATCHER_CASE} alone, with the triage watchers' submit switch on"
   if watcher_submit_apply "${WATCHER_CASE}"; then
-    launch_units "$(for REP in $(seq 1 "${EVAL_REPETITIONS}"); do printf '%s 0 %s\n' "${REP}" "${WATCHER_IDX}"; done)" 1 "${WATCHER_PAUSE}"
+    launch_units "$(for REP in $(seq 1 "${WATCHER_REPS}"); do printf '%s 0 %s\n' "${REP}" "${WATCHER_IDX}"; done)" 1 "${WATCHER_PAUSE}"
     wait
     kubectl --context "${AGENT_CLUSTER_CONTEXT}" -n "${TARGET_NAMESPACE}" logs "deployment/${AGENT_SERVICE_NAME}-gateway" \
       --tail="${GATEWAY_LOG_TAIL_LINES}" 2>&1 \
       | last_bytes "${GATEWAY_LOG_MAX_BYTES}" "${ARTIFACT_DIR}/platform-agent-gateway-${WATCHER_CASE}.log" || true
   else
-    for REP in $(seq 1 "${EVAL_REPETITIONS}"); do
+    for REP in $(seq 1 "${WATCHER_REPS}"); do
       skip_unit "${TASKS[WATCHER_IDX]}" "${WATCHER_CASE}" "${REP}" "" "" "not run: the triage watchers' submit switch did not take effect" \
         "watcher-submit: the switch could not be turned on"
     done

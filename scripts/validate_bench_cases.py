@@ -2866,6 +2866,11 @@ def validate_case(
         for other in ("scope_exclude", "scope_hold"):
             if other in spec:
                 problems.append(f"'watcher_submit:' and '{other}:' in one case: the runner runs each in a phase of its own; declare one")
+        # A writer's repetitions each start from a reset repository, which only
+        # the writers' phase gives them; the switch's phase runs none.
+        for other in ("writes_alone", "requested_pull_requests"):
+            if spec.get(other):
+                problems.append(f"'watcher_submit:' and '{other}:' in one case: the switch's phase runs no per-repetition repository reset; a writing case cannot turn the switch on yet")
 
     # The expected-fail marker. bench-gate inverts a marked case's verdict,
     # and its loader (bench/kube_agents_bench/cases.py, _coerce_bool) refuses

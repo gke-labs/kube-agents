@@ -1244,6 +1244,24 @@ class TestTheRulesReject(unittest.TestCase):
     def test_a_hold_beside_a_scope_exclusion_is_rejected(self):
         self._only("declare one", scope_hold={"all": True, "reason": "r"}, scope_exclude={"slots": ["b"]})
 
+    # -- watcher_submit --
+
+    def test_a_declared_switch_passes(self):
+        self.assertEqual(self._validate(watcher_submit=True), [])
+
+    def test_a_switch_that_is_not_a_bare_true_is_rejected(self):
+        for value in (None, False, "true", 1, {"on": True}):
+            with self.subTest(value=value):
+                self._only("'watcher_submit:' must be a bare true", watcher_submit=value)
+
+    def test_a_switch_beside_a_scope_key_is_rejected(self):
+        self._only("declare one", watcher_submit=True, scope_hold={"all": True, "reason": "r"})
+        self._only("declare one", watcher_submit=True, scope_exclude={"slots": ["b"]})
+
+    def test_a_writing_case_cannot_turn_the_switch_on(self):
+        problems = self._validate(watcher_submit=True, writes_alone=True)
+        self.assertTrue(any("a writing case cannot turn the switch on" in p for p in problems), problems)
+
     def test_an_unreadable_platform_roster_is_a_case_error_naming_it(self):
         # A CaseError, which the lint's per-case loop reports, not a traceback that hides every case.
         for text in ("{trailing,}", "null", '{"jobs": {"compliance-audit": {}}}'):

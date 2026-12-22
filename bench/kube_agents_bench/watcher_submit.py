@@ -56,9 +56,11 @@ on is a failure the runner stops on.
 
 Both upgrades are bounded (``--wait --timeout``, never ``--atomic``, whose
 rollback would run a second upgrade nobody asked for), and both check the blast
-radius: every Deployment and StatefulSet in the namespace keeps its generation,
-its pods and their restart counts, except the gateway, which the switch rolls
-(ROLLING_WORKLOADS). A change anywhere else is a failure.
+radius: every Deployment and StatefulSet in the namespace and in the profiles
+namespace beside it keeps its generation, its pods and their restart counts,
+except the gateway, which the switch rolls (ROLLING_WORKLOADS), and the triage
+profile's own warm pools (TRIAGE_POOL_PREFIX). A change anywhere else is a
+failure.
 
 An install whose PlatformAgent CRD has no such field, or whose chart does not
 read the value, is told apart before anything is upgraded: ``apply`` exits
@@ -113,6 +115,12 @@ GATEWAY_CONTAINER = "agent-api-auth"
 SUBMIT_ENV = "TRIAGE_SUBMIT"
 BUS_TOKEN_VOLUME = "a2a-bus-agent-api-auth-token"
 READ_BACKS = ("cr-field", "profile", "identity", "gateway")
+# The profiles namespace beside the install's, where the operator runs each
+# profile's warm pools (agentprofile-<profile>-<tier>), and the triage
+# profile's own pools, which come and go with the switch.
+PROFILES_NAMESPACE_SUFFIX = "-profiles"
+PROFILES_KEY = "profiles:"
+TRIAGE_POOL_PREFIX = "agentprofile-triage-"
 # The workloads the switch rolls, by suffix on the CR's name; every other
 # Deployment and StatefulSet in the namespace must come through untouched.
 ROLLING_WORKLOADS = (GATEWAY_SUFFIX,)
@@ -290,6 +298,7 @@ class Install:
         upgrade: Callable[[str, Path, bool, str], int],
         name: str,
         release: str,
+        profiles_kubectl: Runner | None = None,
     ) -> None:
         self.kubectl, self.helm, self.upgrade, self.name, self.release = (
             kubectl,
@@ -298,6 +307,9 @@ class Install:
             name,
             release,
         )
+        # The same kubectl in the profiles namespace (<ns>-profiles), where the
+        # operator runs each profile's warm-pool Deployments.
+        self.profiles_kubectl = profiles_kubectl
 
     def get_json(self, *args: str, missing_ok: bool = False) -> dict[str, Any] | None:
         result = self.kubectl("get", *args, "-o", "json")
@@ -355,55 +367,23 @@ class Install:
         }
 
     def workloads(self) -> dict[str, Any]:
-        """Every Deployment's and StatefulSet's generation, and its pods' UIDs and restart counts.
+        """Every Deployment's and StatefulSet's generation, and its pods' UIDs and
+        restart counts, in the install's namespace and the profiles namespace
+        (keys there are prefixed PROFILES_KEY).
 
         Read as names and numbers only, through jsonpath, so no pod spec reaches
         this process."""
-        state: dict[str, Any] = {}
-        for kind in ("deployment", "statefulset"):
-            result = self.kubectl(
-                "get",
-                kind,
-                "-o",
-                r'jsonpath={range .items[*]}{.metadata.name}{" "}{.metadata.generation}{"\n"}{end}',
-            )
-            if result.returncode != 0:
-                raise WatcherSubmitError(
-                    f"kubectl get {kind}: {(result.stderr or '').strip() or 'failed'}"
-                )
-            for line in result.stdout.splitlines():
-                if line.strip():
-                    workload, generation = line.split()
-                    state[f"{kind}/{workload}"] = {"generation": generation, "pods": {}}
-        pods = self.kubectl(
-            "get", "pod", "-o",
-            r'jsonpath={range .items[*]}{.metadata.name}{" "}{.metadata.uid}{" "}{.metadata.ownerReferences[0].kind}{" "}'
-            r'{.metadata.ownerReferences[0].name}{" "}{range .status.containerStatuses[*]}{.restartCount}{","}{end}{"\n"}{end}',
-        )  # fmt: skip
-        if pods.returncode != 0:
-            raise WatcherSubmitError(
-                f"kubectl get pod: {(pods.stderr or '').strip() or 'failed'}"
-            )
-        for line in pods.stdout.splitlines():
-            fields = line.split()
-            if len(fields) < 4:
-                continue
-            pod, uid, owner_kind, owner = fields[:4]
-            restarts = fields[4] if len(fields) > 4 else ""
-            if owner_kind == "ReplicaSet":
-                key = "deployment/" + owner.rsplit("-", 1)[0]
-            elif owner_kind == "StatefulSet":
-                key = "statefulset/" + owner
-            else:
-                continue
-            if key in state:
-                state[key]["pods"][pod] = f"{uid} {restarts}"
+        state = _workloads(self.kubectl, "")
+        if self.profiles_kubectl is not None:
+            state.update(_workloads(self.profiles_kubectl, PROFILES_KEY))
         return state
 
     def rolling(self, key: str) -> bool:
+        """The gateway, which the switch rolls, and the triage profile's own warm
+        pools, which the chart's profile brings and takes away."""
         return any(
             key == f"deployment/{self.name}{suffix}" for suffix in ROLLING_WORKLOADS
-        )
+        ) or key.startswith(f"{PROFILES_KEY}deployment/{TRIAGE_POOL_PREFIX}")
 
     def blast_radius(self, before: dict[str, Any], after: dict[str, Any]) -> list[str]:
         """The workloads other than the gateway that changed between the two reads."""
@@ -412,6 +392,45 @@ class Install:
             for k in set(before) | set(after)
             if not self.rolling(k) and before.get(k) != after.get(k)
         )
+
+
+def _workloads(kubectl: Runner, key_prefix: str) -> dict[str, Any]:
+    state: dict[str, Any] = {}
+    for kind in ("deployment", "statefulset"):
+        result = kubectl(
+            "get",
+            kind,
+            "-o",
+            r'jsonpath={range .items[*]}{.metadata.name}{" "}{.metadata.generation}{"\n"}{end}',
+        )
+        if result.returncode != 0:
+            raise WatcherSubmitError(f"kubectl get {kind}: {(result.stderr or '').strip() or 'failed'}")
+        for line in result.stdout.splitlines():
+            if line.strip():
+                workload, generation = line.split()
+                state[f"{key_prefix}{kind}/{workload}"] = {"generation": generation, "pods": {}}
+    pods = kubectl(
+        "get", "pod", "-o",
+        r'jsonpath={range .items[*]}{.metadata.name}{" "}{.metadata.uid}{" "}{.metadata.ownerReferences[0].kind}{" "}'
+        r'{.metadata.ownerReferences[0].name}{" "}{range .status.containerStatuses[*]}{.restartCount}{","}{end}{"\n"}{end}',
+    )  # fmt: skip
+    if pods.returncode != 0:
+        raise WatcherSubmitError(f"kubectl get pod: {(pods.stderr or '').strip() or 'failed'}")
+    for line in pods.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        pod, uid, owner_kind, owner = fields[:4]
+        restarts = fields[4] if len(fields) > 4 else ""
+        if owner_kind == "ReplicaSet":
+            key = f"{key_prefix}deployment/" + owner.rsplit("-", 1)[0]
+        elif owner_kind == "StatefulSet":
+            key = f"{key_prefix}statefulset/" + owner
+        else:
+            continue
+        if key in state:
+            state[key]["pods"][pod] = f"{uid} {restarts}"
+    return state
 
 
 def check_release(install: Install, chart_digest: str, allow_failed: bool) -> None:
@@ -603,6 +622,17 @@ def main(argv: list[str] | None = None, install: Install | None = None) -> int:
                 helm_upgrade_runner(args.context, args.namespace),
                 args.name,
                 args.release,
+                runner(
+                    [
+                        "kubectl",
+                        "--context",
+                        args.context,
+                        "-n",
+                        args.namespace + PROFILES_NAMESPACE_SUFFIX,
+                    ],
+                    PROCESS_TIMEOUT_SECONDS,
+                    request_timeout=True,
+                ),
             )
         step = apply if args.command == "apply" else restore
         return step(install, args.chart, args.chart_digest)
