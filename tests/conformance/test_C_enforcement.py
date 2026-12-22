@@ -79,7 +79,7 @@ class C1IsolationIsStructural(unittest.TestCase):
     # platform-agent and agent-api-auth are an accepted pair until Hermes
     # removal, when the pod goes away. The UID test fails if the pair stops
     # rendering, so the carve-out can't outlive it.
-    SAME_UID_CARVE_OUT = frozenset({("platform-agent", "agent-api-auth")})
+    ACCEPTED_PAIRS = frozenset({("platform-agent", "agent-api-auth")})
 
     def _workloads(self):
         """Every pod template the goldens render, as (fixture/name, pod spec, containers)."""
@@ -1009,7 +1009,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         - no credential container runs as the sandbox's session user;
         - in any pod holding both an agent and a credential container, they
           run as different users, but for the one named pair, which retires
-          with the Hermes loop (SAME_UID_CARVE_OUT).
+          with the Hermes loop (ACCEPTED_PAIRS).
 
         The assertion is the difference, not the literal numbers, so
         renumbering the users is allowed and collapsing them is not.
@@ -1032,13 +1032,13 @@ class C1IsolationIsStructural(unittest.TestCase):
                 for cred in set(uids) & self.CREDENTIAL_CONTAINERS:
                     self.assertNotEqual(uids[cred], self.SANDBOX_SESSION_UID, f"{cred} runs as the sandbox's session user")
                     for agent in set(uids) & self.AGENT_CONTAINERS:
-                        if (agent, cred) in self.SAME_UID_CARVE_OUT:
+                        if (agent, cred) in self.ACCEPTED_PAIRS:
                             carved_seen.add((agent, cred))
                             continue
                         self.assertNotEqual(uids[agent], uids[cred], f"{cred} shares {agent}'s UID in one pod")
         self._assert_every_name_renders(seen)
-        self.assertEqual(carved_seen, set(self.SAME_UID_CARVE_OUT),
-                         "a carved-out pair no longer renders together; drop it from SAME_UID_CARVE_OUT")
+        self.assertEqual(carved_seen, set(self.ACCEPTED_PAIRS),
+                         "a carved-out pair no longer renders together; drop it from ACCEPTED_PAIRS")
 
     def test_C1_the_split_broker_pod_holds_no_sandbox_container(self) -> None:
         """The broker's pod is only a boundary if nothing the model drives is
