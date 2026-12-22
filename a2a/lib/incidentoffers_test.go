@@ -140,6 +140,39 @@ func TestIncidentApplyRefusedReplyCarriesTheUsersWordsAlone(t *testing.T) {
 	}
 }
 
+// An apply naming an option only a later relayed report has is refused with
+// the stored report's options, in letter order, and the user's words: it
+// never says the report offers no fix.
+func TestIncidentApplyNotStoredOptionReplyListsTheStoredOptions(t *testing.T) {
+	t.Parallel()
+	report := "## What to do\n" +
+		"- **Option B (Scale the deployment down):** set replicas to one.\n" +
+		"- **Option A (Raise the  memory limit):** edit the limit.\n" +
+		"- **To authorize:** reply **'apply'**.\n"
+	got := IncidentApplyNotStoredOptionReply("apply C", report)
+	want := "[This apply names an option that is not one of the stored report's options. " +
+		"Only the first triage report in this thread can be applied, and its options are: " +
+		"Option A (Raise the memory limit); Option B (Scale the deployment down). " +
+		"Do not act on any later report for this apply; tell the user which options of the first report they can apply.]" +
+		"\n\n" + ReportFrameUser + "apply C"
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if strings.Contains(got, "offers no fix") {
+		t.Errorf("got %q, says the report offers no fix", got)
+	}
+}
+
+// A stored report with no lettered option (a "To authorize:" call alone)
+// is refused without a list.
+func TestIncidentApplyNotStoredOptionReplyWithoutLetteredOptions(t *testing.T) {
+	t.Parallel()
+	got := IncidentApplyNotStoredOptionReply("apply B", "## What to do\n- **To authorize:** reply **'apply'**.\n")
+	if strings.Contains(got, "its options are") || !strings.Contains(got, "can be applied. Do not act") {
+		t.Errorf("got %q, want the refusal without an option list", got)
+	}
+}
+
 // The line tells the agent what to do with the apply: act on no earlier
 // report, and say there is nothing to apply.
 func TestTheNothingToApplyLineIsADirective(t *testing.T) {

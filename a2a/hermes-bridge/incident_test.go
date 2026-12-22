@@ -1027,23 +1027,33 @@ const (
 // thread's first triage report and the gateway relays the newest, so a button
 // or colon apply naming the stored report's option is an apply there even
 // though the relayed text has no such option; one naming only the relayed
-// report's option is refused, since the stored row is what an apply acts on;
-// and a reply that is an apply under neither goes on under the relayed
+// report's option is refused with the stored report's options, since the
+// stored row is what an apply acts on, not as a report that offers no fix;
+// when the stored row itself offers no fix, the same apply gets the
+// nothing-to-apply refusal; and a reply that is an apply under neither goes on under the relayed
 // report, recording nothing.
 func TestAPI_AnApplyNamingTheStoredTriageReportsOptionIsActedOnUnderALaterRelay(t *testing.T) {
 	key := [2]string{"C0HOME", "1712.0001"}
+	const noFixReport = "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n- Wait for the node to drain.\n"
 	for _, tc := range []struct {
-		reply string
-		want  string // "stored", "refused" or "relayed"
+		name   string
+		stored string
+		reply  string
+		want   string // "stored", "refused", "nothing" or "relayed"
 	}{
-		{"apply B: Scale the deployment down", "stored"},
-		{"Scale the deployment down — apply Option B", "stored"},
-		{"apply B: Pin the previous image", "refused"},
-		{"apply B: delete the namespace", "relayed"},
+		{"", storedTriageReport, "apply B: Scale the deployment down", "stored"},
+		{"", storedTriageReport, "Scale the deployment down — apply Option B", "stored"},
+		{"", storedTriageReport, "apply B: Pin the previous image", "refused"},
+		{"", storedTriageReport, "apply B: delete the namespace", "relayed"},
+		{"stored row offers no fix", noFixReport, "apply B: Pin the previous image", "nothing"},
 	} {
-		t.Run(tc.reply, func(t *testing.T) {
+		name := tc.reply
+		if tc.name != "" {
+			name = tc.name + "/" + tc.reply
+		}
+		t.Run(name, func(t *testing.T) {
 			_, url := startServer(t)
-			store := newIncidentStore(t, map[[2]string]string{key: storedTriageReport})
+			store := newIncidentStore(t, map[[2]string]string{key: tc.stored})
 			store.sources = map[[2]string]string{key: lib.IncidentSourceTriage}
 			stub := newAPIStub(t, nil)
 			startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
@@ -1068,6 +1078,26 @@ func TestAPI_AnApplyNamingTheStoredTriageReportsOptionIsActedOnUnderALaterRelay(
 					t.Fatalf("prompt = %+v, want the stored row framed ahead of the reply", calls)
 				}
 			case "refused":
+				if len(applies) != 0 {
+					t.Fatalf("applies = %+v, want none", applies)
+				}
+				want := lib.IncidentApplyNotStoredOptionReply(tc.reply, storedTriageReport)
+				if len(calls) != 1 || calls[0].prompt != want {
+					t.Fatalf("prompt = %+v, want %q", calls, want)
+				}
+				for _, line := range []string{
+					"not one of the stored report's options",
+					"Only the first triage report in this thread can be applied",
+					"Option A (Raise the memory limit to 128Mi); Option B (Scale the deployment down)",
+				} {
+					if !strings.Contains(calls[0].prompt, line) {
+						t.Errorf("prompt = %q, lacks %q", calls[0].prompt, line)
+					}
+				}
+				if strings.Contains(calls[0].prompt, "offers no fix") || strings.Contains(calls[0].prompt, "Pin the previous image (") {
+					t.Errorf("prompt = %q, says the report offers no fix or lists the relayed report's option", calls[0].prompt)
+				}
+			case "nothing":
 				if len(applies) != 0 {
 					t.Fatalf("applies = %+v, want none", applies)
 				}

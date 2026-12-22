@@ -206,7 +206,10 @@ func incidentThread(key string) (incidentAddress, bool) {
 //   - Under a stored report, when the first row found offers no fix, the
 //     apply acts on the first row at the remaining addresses that does.
 //
-// A refused apply gets lib.IncidentApplyRefusedReply and records nothing.
+// A refused apply records nothing. It gets lib.IncidentApplyRefusedReply,
+// or, when it names an option of a relayed a2a-triage report that the
+// stored row, which does offer a fix, lacks,
+// lib.IncidentApplyNotStoredOptionReply.
 // Any other reply gets the relayed report, or the first row found, as
 // before.
 func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *lib.Envelope, parts []lib.Part, prompt string) string {
@@ -242,14 +245,18 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 			// relayed one is a later report with other options. A reply of
 			// that shape that is an apply under neither goes on as any
 			// other reply under the relayed report.
+			//
+			// An apply under the relayed text that the stored row, offering
+			// a fix, does not take as its apply names an option only a
+			// later report has: it is refused with the stored row's options,
+			// not as a report that offers no fix.
 			var incident storedIncident
-			found := false
+			stored := false
 			if hasHome {
-				appliedTriage := func(r storedIncident) bool {
-					return r.source == lib.IncidentSourceTriage && lib.IsIncidentApply(prompt, r.report)
-				}
-				incident, _, found = b.findIncident(ctx, env, sessionID, []incidentAddress{home}, appliedTriage)
+				triage := func(r storedIncident) bool { return r.source == lib.IncidentSourceTriage }
+				incident, _, stored = b.findIncident(ctx, env, sessionID, []incidentAddress{home}, triage)
 			}
+			found := stored && lib.IsIncidentApply(prompt, incident.report)
 			switch {
 			case found && !lib.IncidentOffersFix(incident.source, incident.report):
 				return b.refuseIncidentApply(env, sessionID, key, report.Source(), prompt)
@@ -259,6 +266,10 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 					"bytes", len(incident.report), incidentSourceLogKey, incident.source)
 				b.recordIncidentApply(ctx, env, sessionID, key)
 				return incidentReply(incident.report, prompt)
+			case apply && stored && lib.IncidentOffersFix(incident.source, incident.report):
+				b.cfg.Logger.Info("apply not acted on: it names no option of the thread's stored triage report",
+					"task", env.TaskID, "session", sessionID, "conversation", key, incidentSourceLogKey, incident.source)
+				return lib.IncidentApplyNotStoredOptionReply(prompt, incident.report)
 			case apply:
 				return b.refuseIncidentApply(env, sessionID, key, report.Source(), prompt)
 			}
