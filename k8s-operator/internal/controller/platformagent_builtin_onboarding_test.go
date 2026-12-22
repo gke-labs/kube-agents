@@ -52,8 +52,8 @@ func withFirstBootShipped(t *testing.T) {
 	t.Cleanup(func() { onboardingFirstBootShipped = was })
 }
 
-// The row ships with its first-boot run-now off: until the record route lands, every run would
-// end Failed no-stored-report and that record would keep the PlatformAgent from onboarding
+// The row ships with its first-boot run-now off until its eval case has had three green nights:
+// a first-boot run that fails leaves a Failed record that keeps the PlatformAgent from onboarding
 // again. A session-route first boot sets no run-now and records nothing.
 func TestTheOnboardingRowShipsWithItsFirstBootRunNowOff(t *testing.T) {
 	if onboardingFirstBootShipped {

@@ -7,10 +7,10 @@ Hermes onboarding sweep (`cluster_inventory_audit_sop.md` and `inventory_priorit
 keeps running on installs on the old route. Its checks are that sweep's, with the same slugs, so one
 problem carries one identity whichever path found it.
 
-The run is started once, on a session-route install's first boot, by the operator's built-in
-`onboarding-canary` schedule. While it is a canary it is a shadow run: it stores its report and writes
-nothing else. No chat or planner route asks for it on demand: a `run-now` an admin sets on that
-schedule runs it again, as the same shadow run.
+The run is meant to start once, on a session-route install's first boot, from the operator's built-in
+`onboarding-canary` schedule. That first-boot start ships off for now, so today a `run-now` an admin
+sets on that schedule is the only thing that starts it. While it is a canary it is a shadow run: it
+stores its report and writes nothing else. No chat or planner route asks for it on demand.
 
 ---
 
