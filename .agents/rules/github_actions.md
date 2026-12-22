@@ -210,12 +210,16 @@ header that names the differences from the hosted job: `bench-tests-pool.yml` (`
 Python legs of `codeql.yml`, with `upload: never` and no write scope, so code scanning keeps one
 analysis for each commit and language). To remove one of these, delete the workflow, its test and
 its name in `WATCHED_WORKFLOWS`.
-To take any other job off the pool, set its `runs-on` back to
-`ubuntu-latest`; nothing else names the pool.
+To take any other job on the roster off the pool for good, remove its entry from the roster and
+set its `runs-on` to a GitHub-hosted label. For a job that is not on the roster, set its `runs-on`
+back to `ubuntu-latest`; nothing else names the pool.
 
 A job on the roster can run on the pool or, in a fork or after a change back, on a hosted runner,
-and both write the same Actions cache keys. That is accepted for the roster's jobs: the entries
-hold pip wheels, Go modules and the Go build cache, which do not depend on the runner image. The one entry that does, the
+and both write the same Actions cache keys: the pool's image and `ubuntu-24.04` are the same OS
+release, which the `setup-go` key carries. That is accepted for the roster's jobs. Pip wheels and
+Go modules do not depend on the runner image. The Go build cache does, for the objects that
+`-race` builds with the C compiler, and Go keys each of those on the compiler's identity, so
+an entry from another compiler is a miss and not a wrong object. The one entry that needs more, the
 shards' Python toolcache (#10568), is written only from the pool, and its key carries the image's
 OS release and the month, so a hosted run never writes it and a new image or Python patch release
 gets an entry of its own. A pull request's entry is scoped
