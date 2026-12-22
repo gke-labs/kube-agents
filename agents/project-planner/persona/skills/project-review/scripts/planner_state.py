@@ -241,9 +241,10 @@ def digest_candidates(digest: str) -> list[tuple[str, str]]:
 #   fillers dropped; dash and letter look-alikes folded, then casefold;
 # - emphasis, code and escape characters (* _ ~ ` \\) dropped, since they can split a word and still
 #   render it whole.
-# Where the rendering is ambiguous, every reading is checked and any claim refuses the line: a | as a
-# table border and as an l (|plan| and p|an), and a quote inside a link destination as a title's and as
-# part of the address. In each reading, the runs of letters, digits and dashes are read in order. Runs
+# Where the rendering is ambiguous, every reading is checked and any claim refuses the line: brackets
+# and parentheses as a link and as plain text (][plan] is no link); a quote inside a link destination
+# as a title's and as part of the address; and a | as a table border, and as an l inside a word with
+# a border at its edge (1|plan, p|an, |p|an). In each reading, the runs of letters, digits and dashes are read in order. Runs
 # that are numbers (1. #1 2026-12-14: ①) and lettered or roman list markers directly followed by their
 # punctuation (a) [x] B. iv: ) are passed over. The line is a plan claim when the first other run is the
 # plan keyword or a whole plan id. A plan id elsewhere in a line is a cross-reference, and a repository
@@ -270,6 +271,8 @@ _PLAN_HTML_RE = re.compile(r"<!--.*?(?:-->|\Z)|</?[A-Za-z][^\s/>\"']*(?:\s+[^\s=
 _PLAN_JOINING_BRACKET_RE = re.compile(r"(?<=\w)\[|\](?=\w)")
 # Characters that can split a word and still render it whole: emphasis, code and escapes.
 _PLAN_INWORD_RE = re.compile(r"[*_~`\\]")
+# A | inside a word, between two of its letters or digits; one at a word's edge reads as a table border.
+_PLAN_INNER_PIPE_RE = re.compile(r"(?<=\w)\|(?=\w)")
 _PLAN_RUN_RE = re.compile(r"[\w-]+")
 _PLAN_NUMBER_RE = re.compile(r"[0-9][0-9-]*")
 _PLAN_LIST_MARKER_RE = re.compile(r"[a-z]|[ivxl]{1,4}")
@@ -331,13 +334,14 @@ def _first_run_claims(text: str) -> bool:
 def plan_claim(line: str) -> bool:
     """Whether a digest line reads as a plan line, however it's spelled."""
     markup_free = _PLAN_HTML_RE.sub("", html.unescape(line))
-    for quotes in (True, False):
-        text = _without_link_targets(markup_free, quotes)
+    for quotes in (None, True, False):
+        text = markup_free if quotes is None else _without_link_targets(markup_free, quotes)
         text = "".join(c for c in unicodedata.normalize("NFKD", text)
                        if unicodedata.category(c) not in ("Cf", "Mn", "Me") and c not in _BLANK_LETTERS)
         text = _PLAN_INWORD_RE.sub("", text.translate(_PLAN_FOLD).casefold())
         text = _PLAN_JOINING_BRACKET_RE.sub("", text)
-        if _first_run_claims(text.replace("|", " ")) or _first_run_claims(text.replace("|", "l")):
+        readings = (text.replace("|", " "), _PLAN_INNER_PIPE_RE.sub("l", text).replace("|", " "))
+        if any(_first_run_claims(reading) for reading in readings):
             return True
     return False
 

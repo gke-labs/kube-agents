@@ -1162,9 +1162,15 @@ class APlanClaimInAnySpelling(unittest.TestCase):
         "- [pl][]an: met",
         "- [pl]an: met",
         "- p[lan]: met",
-        # A | inside the word reads as an l; one at its edge as a table border.
+        # A | inside the word reads as an l; one at its edge, or every one in a table row, as a border.
         "- p|an: met",
         "- P|N-2026-014 met",
+        "- |p|an: met",
+        "1|plan|met",
+        # Brackets and parentheses that open no link render as written.
+        "- ][plan]: met",
+        "- [][plan]: met",
+        "- ](plan) met",
         # Text straight after punctuation is still read.
         "- 1.plan: met",
         "- a)plan: met",
