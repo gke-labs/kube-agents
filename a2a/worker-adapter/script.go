@@ -628,6 +628,31 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 		}
 		defer endDelegate()
 	}
+	// The run's install settings, from its root built-in row (#10787), for a
+	// parent and a gateway-minted child alike; none when the task carries no
+	// part, so the variable stays unset.
+	settingsRoot := a.cfg.ScriptDelegateRoot
+	if settingsRoot == "" {
+		settingsRoot = filepath.Dir(a.cfg.DelegateSocket)
+	}
+	var endSettings func() error
+	var serr error
+	sr, endSettings, serr = writeScheduleSettings(settingsRoot, origin, sr)
+	if serr != nil && endSettings == nil {
+		endDelegate()
+		state := lib.StateFailed
+		return done(Result{State: state}, a.finalize(state, "reason: schedule-settings-failed - "+serr.Error(), ""))
+	}
+	if serr != nil {
+		// A part that doesn't read: the script runs without the file and
+		// fails on the missing settings; the kind of fault is logged, no value.
+		a.log.Warn("the task's schedule settings don't read; the script runs without them", "err", serr)
+	}
+	defer func() {
+		if err := endSettings(); err != nil {
+			a.log.Warn("script's settings directory not removed", "err", err)
+		}
+	}()
 	res := execScript(ctx, sr, scriptSignals{abandon: a.abandon, cancel: cancelCh, onAbandon: func(reason string) {
 		a.mu.Lock()
 		a.abandonSeen, a.abandonReason = true, reason
