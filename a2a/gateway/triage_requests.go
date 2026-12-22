@@ -267,7 +267,7 @@ func (g *Gateway) triageOriginCheck(ctx context.Context, s lib.TriggerSubmit) (p
 	}
 	terms, err := parseTriageTerms(sched.TriageTerms)
 	if err != nil {
-		return refused(err.Error())
+		return refused("the row's triage terms are not well-formed")
 	}
 	if s.Trigger.Name != lib.TriageTriggerSource+"/"+terms.Source || s.Profile != terms.Profile || terms.Tier != string(capability.TierUnattended) {
 		return refused("the submission is not the row's triage source, profile and tier")
@@ -296,7 +296,7 @@ func (g *Gateway) triageOriginCheck(ctx context.Context, s lib.TriggerSubmit) (p
 		t, ok := scopeCluster(capability.Scope(cluster))
 		return ok && derr == nil && g.checkScope(decl, t) == nil
 	}
-	eps, _ := planTriage(reqs, rec.triageChildClusters(run), inScope, terms)
+	eps, counts := planTriage(reqs, rec.triageChildClusters(run), inScope, terms)
 	for _, ep := range eps {
 		if ep.Key != o.Episode {
 			continue
@@ -316,7 +316,12 @@ func (g *Gateway) triageOriginCheck(ctx context.Context, s lib.TriggerSubmit) (p
 		}
 		return triagePrompt(ep), "", ""
 	}
-	return refused("the run's requests yield no such episode now")
+	refusedRows := 0
+	for _, n := range counts.Refused {
+		refusedRows += n
+	}
+	return refused(fmt.Sprintf("the run's requests yield no such episode now (rows %d, refused %d, episodes %d, over the run cap %d)",
+		counts.Rows, refusedRows, len(eps), counts.EpisodesOverCap))
 }
 
 // triageSubmission is the trigger submission for one episode of a scheduled
