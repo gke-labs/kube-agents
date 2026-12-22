@@ -862,6 +862,10 @@ type Gateway struct {
 	// pass runs (reportPruneLoop); zero is reportPruneFirstDelay, and below
 	// zero there is no early pass, only the interval's. Tests set it.
 	reportPruneFirst time.Duration
+	// sessionTools are the gateway-executed session tool providers projected
+	// into session turns and authorized on tools.session.ask.<pod>
+	// (session_tools.go). Registered before RunWith.
+	sessionTools []sessionToolProvider
 }
 
 // Options are the injectable pieces; tests provide fakes.
@@ -1490,6 +1494,9 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	// not carry (#7878), answered by the elected gateway alone.
 	g.startSessionCredentialAsks(ctx)
 	g.startScheduleAsks(ctx)
+	// Session pods' asks for gateway-executed session tools (session_tools.go);
+	// inert when no provider is registered.
+	g.startSessionToolAsks(ctx)
 	// The web console's read asks (#9208), behind A2A_CONSOLE_READ.
 	if g.cfg.ConsoleRead {
 		g.startConsoleReads(ctx)
@@ -5040,6 +5047,11 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// never from the parent, whose delegate request can carry no part.
 	if ts.Route != nil && ts.Route.ChildScript != "" && ts.scheduledChild() {
 		extra = append(extra, g.scheduleSettingsParts(rec, taskID, correlationID)...)
+	}
+	if part, ok, err := g.sessionToolsPartForTurn(rec, ts, taskID, addressee, correlationID, ownSession, capRef, credentialed, sessionCredential, credentialDue); err != nil {
+		g.log.Warn("session tools not attached; the turn runs without them", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
+	} else if ok {
+		extra = append(extra, part)
 	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {

@@ -1671,29 +1671,139 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-profile-reports-the-dial",
         "agents/platform/scripts/credential_proxy.py",
-        ('    (DIAL_PATH, (CALLER_ROLE_CHAT,)),\n',
-         '    (DIAL_PATH, (CALLER_ROLE_CHAT, CALLER_ROLE_PROFILE)),\n'),
-        "test_A3_only_the_chat_role_reports_the_dial",
+        ('    (DIAL_PATH, SESSION_KV_REPORT_ROLES),\n',
+         '    (DIAL_PATH, SESSION_KV_REPORT_ROLES + (CALLER_ROLE_PROFILE,)),\n'),
+        "test_A3_only_the_chat_role_and_session_kv_report_the_dial",
         "let a profile task report the dial's level, so a scheduled run that "
         "watches the dial can also set it",
     ),
     Mutation(
         "A3-shell-reports-the-dial",
         "agents/platform/scripts/credential_proxy.py",
-        ('    (DIAL_PATH, (CALLER_ROLE_CHAT,)),\n',
-         '    (DIAL_PATH, (CALLER_ROLE_CHAT, CALLER_ROLE_SHELL)),\n'),
-        "test_A3_only_the_chat_role_reports_the_dial",
+        ('    (DIAL_PATH, SESSION_KV_REPORT_ROLES),\n',
+         '    (DIAL_PATH, SESSION_KV_REPORT_ROLES + (CALLER_ROLE_SHELL,)),\n'),
+        "test_A3_only_the_chat_role_and_session_kv_report_the_dial",
         "let the shell report the dial's level too, so a helper script can "
         "set it when the gateway's own report is late",
     ),
     Mutation(
         "A3-dial-handler-asks-no-role",
         "agents/platform/scripts/credential_proxy.py",
-        ('        if getattr(principal, "role", "") != CALLER_ROLE_CHAT:\n',
-         '        if False:\n'),
-        "test_A3_only_the_chat_role_reports_the_dial",
+        ('        if getattr(principal, "role", "") not in SESSION_KV_REPORT_ROLES:\n'
+         '            LOGGER.warning(\n'
+         '                "refused a dial report from role=%s",',
+         '        if False:\n'
+         '            LOGGER.warning(\n'
+         '                "refused a dial report from role=%s",'),
+        "test_A3_only_the_chat_role_and_session_kv_report_the_dial",
         "drop the dial handler's own role check as a copy of the role table, "
         "which admits a caller with no role on every route",
+    ),
+    Mutation(
+        "A3-session-kv-any-method-or-path",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if principal.role == CALLER_ROLE_SESSION_KV and (\n',
+         '        if False and (\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "leave Session KV's role to the role table as the other roles are, "
+        "since the table names it on two entries -- the role then reads both "
+        "entries by any method, and each path that the table does not name",
+    ),
+    Mutation(
+        "A3-session-kv-reaches-the-chat-relays",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    ("/v1/chat/", (CALLER_ROLE_CHAT,)),\n',
+         '    ("/v1/chat/", (CALLER_ROLE_CHAT, CALLER_ROLE_SESSION_KV)),\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "name Session KV's role on the chat relays too, since its token took "
+        "the place of the chat token -- the narrower role is then one guard "
+        "away from the routes that it was made to leave",
+    ),
+    Mutation(
+        "A3-session-kv-route-list-gains-the-chat-api",
+        "agents/platform/scripts/credential_proxy.py",
+        ('SESSION_KV_ROLE_ROUTES = frozenset({DIAL_PATH, TRACK_RECORD_PATH})\n',
+         'SESSION_KV_ROLE_ROUTES = frozenset({DIAL_PATH, TRACK_RECORD_PATH, "/v1/chat/api"})\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "add the chat API passthrough to the role's own route list, for a "
+        "report card that Session KV could post -- the list is the two routes "
+        "that Session KV calls, and a third is a new grant",
+    ),
+    Mutation(
+        "A3-shell-reports-the-track-record",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    (TRACK_RECORD_PATH, SESSION_KV_REPORT_ROLES),\n',
+         '    (TRACK_RECORD_PATH, SESSION_KV_REPORT_ROLES + (CALLER_ROLE_SHELL,)),\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "let the shell report the post-merge counts too, so a script in the "
+        "sandbox can refresh them -- a command of the model then writes the "
+        "track record that the broker stamps on a fix pull request",
+    ),
+    Mutation(
+        "A3-track-record-handler-asks-no-role",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if getattr(principal, "role", "") not in SESSION_KV_REPORT_ROLES:\n'
+         '            LOGGER.warning(\n'
+         '                "refused a track-record report from role=%s",',
+         '        if False:\n'
+         '            LOGGER.warning(\n'
+         '                "refused a track-record report from role=%s",'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "drop the track-record handler's own role check as a copy of the role "
+        "table, which admits a caller with no role on every route",
+    ),
+    Mutation(
+        "A3-session-kv-audience-from-a-variable",
+        "agents/platform/scripts/credential_proxy.py",
+        ('            audience_roles[DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE] = CALLER_ROLE_SESSION_KV\n',
+         '            audience_roles[\n'
+         '                os.getenv("CREDENTIAL_PROXY_SESSION_KV_AUDIENCE", "").strip()\n'
+         '                or DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE\n'
+         '            ] = CALLER_ROLE_SESSION_KV\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "read the audience from a variable in the form of the other audiences, "
+        "so an operator can render another value -- no operator reserves that "
+        "name, so a CR entry then chooses the audience that holds the role",
+    ),
+    Mutation(
+        "A3-session-kv-audience-may-repeat-another",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE in audience_roles:\n',
+         '        if False:\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "confer the role on the fixed audience whatever the operator rendered "
+        "-- an operator audience of the same value then loses its role to "
+        "this one, and its callers are refused on their own routes",
+    ),
+    Mutation(
+        "A3-session-kv-audience-confers-the-chat-role",
+        "agents/platform/scripts/credential_proxy.py",
+        ('            audience_roles[DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE] = CALLER_ROLE_SESSION_KV\n',
+         '            audience_roles[DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE] = CALLER_ROLE_CHAT\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "give Session KV's audience the chat role until its routes are "
+        "settled -- the new token then reaches the chat relays, the MCP relay "
+        "and the Pub/Sub relay, which the role exists to leave",
+    ),
+    Mutation(
+        "A3-session-kv-audience-not-accepted",
+        "agents/platform/scripts/credential_proxy.py",
+        ('            audience_roles[DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE] = CALLER_ROLE_SESSION_KV\n',
+         '            pass\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "confer the role only once an operator renders its token -- the "
+        "broker then refuses that token for one release, while a pod with the "
+        "new token meets a broker of the release before",
+    ),
+    Mutation(
+        "A3-session-pod-presents-the-session-kv-audience",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if username in self.session_callers and role != CALLER_ROLE_SESSION:\n',
+         '        if username in self.session_callers and role not in (CALLER_ROLE_SESSION, CALLER_ROLE_SESSION_KV):\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "let a session pod present Session KV's audience as well, since the "
+        "two names share a word -- a pod that runs model output then reports "
+        "the dial's level",
     ),
     Mutation(
         "A3-session-reaches-the-api-relay",
@@ -3329,6 +3439,67 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_audit_report_store_reads_answer_to_the_shell_and_the_allowlist",
         "let any profile task read the store, since reads change nothing -- every "
         "profile's model output then reads the fleet's audit findings",
+    ),
+    # A stream's seed once one of its scheduled runs completed (#10820).
+    Mutation(
+        "A3-seed-read-served-after-a-completed-run",
+        "agents/platform/scripts/audit_report_store.py",
+        ("        if run_id in kind.kept_runs and _stream_had_builtin_run(root, audit_id, store):\n"
+         "            raise Refused(409, SEED_SUPERSEDED)\n", ""),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "drop the seed refusal, since the seed is written once anyway -- a "
+        "rewrite of the ring then sends a stream with runs behind it back to "
+        "its seed",
+    ),
+    Mutation(
+        "A3-mark-on-a-ring-entry-alone",
+        "agents/platform/scripts/audit_report_store.py",
+        ("                if task is not None and _saved_record(root, store, task):\n",
+         "                if task is not None:\n"),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "mark the stream on its first scheduled ring entry, the simpler test -- "
+        "a run that published and failed its save then leaves the next run no "
+        "seed and no record",
+    ),
+    Mutation(
+        "A3-mark-on-a-record-alone",
+        "agents/platform/scripts/audit_report_store.py",
+        ("        if not _has_builtin_run_mark(chain.fd) and run_id in _builtin_tasks(chain.fd, audit_id):\n",
+         "        if not _has_builtin_run_mark(chain.fd):\n"),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "mark the stream when a run saves its record, since only the stream's "
+        "task can -- a run that saved and died before publishing then leaves "
+        "every later run stopped",
+    ),
+    Mutation(
+        "A3-first-read-marks-from-any-entry",
+        "agents/platform/scripts/audit_report_store.py",
+        ("        for task in _builtin_tasks(chain.fd, audit_id):\n            if _saved_record(root, store, task):\n",
+         "        for task in _builtin_tasks(chain.fd, audit_id):\n            if True:\n"),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "let the first seed read mark a stream with any scheduled entry, to "
+        "cover old history quickly -- a run that published and saved nothing "
+        "then retires the seed",
+    ),
+    Mutation(
+        "A3-reader-reads-a-refused-seed-as-a-first-run",
+        "agents/platform/skills/fleet-audit/scripts/report_status.py",
+        ("    except SeedSuperseded:\n        raise SeedSuperseded(\n",
+         "    except SeedSuperseded:\n        return None\n        raise SeedSuperseded(\n"),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "read a refused seed as no seed, as a 404 reads -- a rewritten ring "
+        "then starts the stream from an empty state, every held finding "
+        "resolved",
+    ),
+    Mutation(
+        "A3-reader-misses-the-listeners-refusal",
+        "agents/platform/skills/fleet-audit/scripts/report_status.py",
+        ("        if status == 409 and answer == LISTENER_SEED_SUPERSEDED:\n",
+         "        if False:\n"),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "leave the refusal to the generic store error, which fails the read "
+        "too -- the carry then reads it as no carry and writes over the one "
+        "it can't reach",
     ),
     # The findings read (docs/designs/platform-as-profile-state-homes.md, "How
     # the broker holds a read").
