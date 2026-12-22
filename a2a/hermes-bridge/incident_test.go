@@ -105,7 +105,8 @@ func newIncidentStore(t *testing.T, reports map[[2]string]string) *incidentStore
 }
 
 // newTriageStore is newIncidentStore with every row under the kanban
-// notifier's source, the one an apply acts on (lib.IncidentApplySources).
+// notifier's source, one of the sources an apply acts on
+// (lib.IncidentApplySources).
 func newTriageStore(t *testing.T, reports map[[2]string]string) *incidentStore {
 	t.Helper()
 	s := newIncidentStore(t, reports)

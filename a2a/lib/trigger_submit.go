@@ -96,7 +96,9 @@ type ScheduleDelivery struct {
 	// IncidentSource, for mode thread alone, names the writer on the
 	// incident row the posted result is kept under: a2a- and up to 28 of
 	// a-z, 0-9 and - (ValidIncidentSource). Empty is
-	// ScheduleDeliveryThreadSource.
+	// ScheduleDeliveryThreadSource. IncidentSourceTriage passes that check,
+	// but the trigger ingress refuses it unless the trigger is a triage
+	// trigger (TriageIncidentTrigger).
 	IncidentSource string `json:"incidentSource,omitempty"`
 }
 
@@ -133,7 +135,9 @@ const IncidentSourceAlert = "a2a-alert"
 
 // ValidIncidentSource reports whether s is an incident source a thread
 // delivery may write under: one of the gateway's, never the scheduled
-// reports' and never the alert runs'.
+// reports' and never the alert runs'. IncidentSourceTriage is one, but the
+// trigger ingress takes it only from a triage trigger
+// (TriageIncidentTrigger).
 func ValidIncidentSource(s string) bool {
 	return s != IncidentSourceSchedule && s != IncidentSourceAlert && incidentSourcePattern.MatchString(s)
 }

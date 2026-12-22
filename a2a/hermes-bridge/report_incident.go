@@ -23,7 +23,8 @@ import (
 // holding session-kv's bearer, stores it with POST /v1/incidents, the
 // endpoint the kanban notifier writes, under the address getIncident reads,
 // replacing the thread's earlier report (replace: true) so a reply reads
-// the day's newest.
+// the day's newest. A report under lib.IncidentSourceTriage is written
+// without replace, so the thread keeps its first: an apply acts on it.
 // A reply in that thread is then answered with the report as
 // <untrusted_report>, so the bridge writes only into a thread of a channel
 // this install's chat backend serves, its home channel or a channel the
