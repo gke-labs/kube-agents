@@ -124,7 +124,6 @@ PACE_SOURCE_CONFIGURED = "configured"
 # The two warnings on that figure.
 PACE_BEHIND = "behind"
 PACE_REFUSED = "refused"
-PACE_WARNINGS = (PACE_BEHIND, PACE_REFUSED)
 # How far back a warning looks: a quiet hour clears it, and a budget that has
 # watched for less cannot say a warning is over.
 PACE_WINDOW_SECONDS = 3600.0
