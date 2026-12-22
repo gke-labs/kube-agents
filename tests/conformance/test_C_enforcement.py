@@ -130,11 +130,11 @@ class C1IsolationIsStructural(unittest.TestCase):
         proxy takes its cloud identity from a projected token instead, which is
         per-container where a pod IP is not.
 
-        This replaces two same-pod mitigations the split-broker layout needed --
-        distinct UIDs, and an unshared PID namespace -- which #913 retired by
-        removing the thing they mitigated rather than by weakening them. Their
-        replacement lives in the operator's own suite; duplicating it here would
-        pin someone else's invariant. This one is ours.
+        #913 moved the broker and the shell out of the agent's pod, which
+        retired the same-pod case the old distinct-UID and unshared-PID tests
+        were written for. Those two invariants still hold for the pods that
+        remain, and are asserted on today's shapes by the tests below. This one
+        is the sharpest of the set.
         """
         source = h.text("shell_sandbox_manifests_go")
         body = h.go_function_body(source, "buildShellSandboxServiceAccount")
