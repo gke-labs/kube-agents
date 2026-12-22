@@ -62,6 +62,14 @@ RANKED_PATH = FINDINGS_PATH + "/ranked"
 # covers a pod with neither the broker nor the review module to reach Session
 # KV through.
 READ_ERRORS = (OSError, ValueError, ImportError, broker.FindingsReadRefused, broker.BrokerDisconnected, broker.TokenUnavailable)
+# A failed read's text reaches the turn's prompt, so it's cut as the review cuts
+# the queue's refusal body (upgrade_readiness_review.KV_ERROR_EXCERPT_CHARS,
+# which a test holds this equal to): a broker refusal can relay one.
+ERROR_EXCERPT_CHARS = 300
+
+
+def read_error(exc: BaseException) -> str:
+    return str(exc)[:ERROR_EXCERPT_CHARS]
 DECIDED_STATES = ("snoozed", "dismissed")
 PAGE_LIMIT = findings_queue.MAX_LIST_LIMIT
 DETAILED_SEVERITY = "critical"
@@ -118,7 +126,7 @@ def queue_view() -> dict:
         except READ_ERRORS as exc:
             # The backlog already read still says which rows nobody has decided;
             # only this page's count is lost.
-            unread.append({**page, "error": str(exc)})
+            unread.append({**page, "error": read_error(exc)})
             continue
         if len(rows) >= PAGE_LIMIT:
             cut.append(page)
@@ -130,7 +138,7 @@ def main() -> int:
     try:
         view = queue_view()
     except READ_ERRORS as exc:
-        view = {"error": f"{ERROR_PREFIX}{exc}"}
+        view = {"error": f"{ERROR_PREFIX}{read_error(exc)}"}
     print(json.dumps(view))
     return 0
 

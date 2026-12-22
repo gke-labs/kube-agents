@@ -246,9 +246,10 @@ COPY --chmod=0644 agents/platform/scripts/vcs_client.py \
 # below fails the build if one no longer imports from here alone,
 # and tests/test_worker_fleet_audit_scripts.py runs that finish on a document.
 # upgrade_readiness_brief_queue.py and findings_queue.py are the weekly
-# brief's queue read (#10246), which the brief's turn on fleet-audit runs
-# first; it reads through credential_proxy_client's findings read routes, a
-# read the broker decides by the run's profile and built-in stream.
+# brief's queue read (#10246), for the brief's turn on fleet-audit to run
+# first once its built-in row lands; it reads through credential_proxy_client's
+# findings read routes, a read the broker decides by the run's profile and
+# built-in stream.
 # Every worker carries them; they act only with the task's own confined
 # credential, so a cluster or tse worker gains nothing it couldn't already do.
 # They're under lib.ScriptRoot (/opt/kube-agents/scripts/), the one root a

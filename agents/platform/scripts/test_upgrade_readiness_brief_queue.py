@@ -60,6 +60,20 @@ class FakeQueue:
         return {"findings": [r for r in rows if r["check"].startswith(query["check_prefix"])][: brief_queue.PAGE_LIMIT]}
 
 
+class TheSessionKVQuery(unittest.TestCase):
+    def test_the_hermes_path_sends_the_same_urls_as_before(self):
+        fake = FakeQueue([row("f1")])
+        env = {k: v for k, v in os.environ.items() if k != brief_queue.broker.BROKER_URL_ENV}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(review, "kv_request", fake), redirect_stdout(io.StringIO()):
+            brief_queue.main()
+        limit = brief_queue.PAGE_LIMIT
+        self.assertEqual(fake.paths, [
+            "/v1/findings/ranked",
+            f"/v1/findings?state=snoozed&check_prefix=upgrade-&limit={limit}",
+            f"/v1/findings?state=dismissed&check_prefix=upgrade-&limit={limit}",
+        ])
+
+
 class TheQueueView(unittest.TestCase):
     def run_main(self, queue):
         out = io.StringIO()
@@ -236,6 +250,12 @@ class TheBrokerRead(unittest.TestCase):
             code = brief_queue.main()
         view = json.loads(out.getvalue())
         self.assertEqual((code, list(view)), (0, ["error"]))
+
+    def test_a_long_refusal_reaches_the_turn_cut(self):
+        refused = brief_queue.broker.FindingsReadRefused(403, {"message": "x" * 5000})
+        _, view = self.run_main(BrokerQueue(FakeQueue([row("f1")]), refuse={"ranked": refused}))
+        self.assertLessEqual(len(view["error"]), len(brief_queue.ERROR_PREFIX) + brief_queue.ERROR_EXCERPT_CHARS)
+        self.assertEqual(brief_queue.ERROR_EXCERPT_CHARS, review.KV_ERROR_EXCERPT_CHARS)
 
     def test_its_family_and_routes_are_the_reviews_and_the_brokers(self):
         self.assertEqual(brief_queue.CHECK_PREFIX, review.CHECK_PREFIX)
