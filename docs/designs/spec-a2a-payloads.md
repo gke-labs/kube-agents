@@ -1250,8 +1250,8 @@ may be left unset, restricting nothing, only on a `script`-only entry; a `tool-c
 reaches other processes, so it must name its profiles, which the validation checks. A test holds
 every named profile to the chart's reserved names. The first and only entry so far:
 
-| Part | Variable | File | Scope |
-|---|---|---|---|
+| Part              | Variable                    | File                                                                                                                         | Scope                        |
+| ----------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
 | `scopeClusterSet` | `KA_SCOPE_CLUSTER_SET_FILE` | `scope-cluster-set.json`: the part's value (`{"projects": [...], "notCarried"?: [...], "unknown"?: true}`) as canonical JSON | `tool-children` and `script` |
 
 - **Origin only.** A builder reads only the origin envelope: the submission the gateway published,
@@ -1284,6 +1284,7 @@ every named profile to the chart's reserved names. The first and only entry so f
 
   Any other turn gets no file and no variable, and the worker logs the reason once when the
   submission carried a part it would have written.
+
 - **Who can read the set.** On a delegating turn of the shipped fleet-audit profile, all of that turn's
   tool children can read it: the shell tool, our MCP stdio servers, hooks and sciontool. The
   variable goes into the harness's environment, and core-agent hands that environment, minus what
