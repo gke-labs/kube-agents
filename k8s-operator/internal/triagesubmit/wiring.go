@@ -88,19 +88,80 @@ func bluntWith(tokens []promptToken, s string) string {
 	return s
 }
 
-// tokenView is the form of s the token checks read: its compatibility
-// decomposition with every combining mark (Mn, Me) dropped, then composed
-// again (NFKC), so neither a compatibility form nor a mark can hide a token
-// from the check.
-func tokenView(s string) string {
-	d := norm.NFKD.String(s)
-	d = strings.Map(func(r rune) rune {
-		if unicode.In(r, unicode.Mn, unicode.Me) {
+// viewDroppedRune reports whether r is in the token view's dropped set
+// (view_table.go).
+func viewDroppedRune(r rune) bool {
+	lo, hi := 0, len(viewDropped)
+	for lo < hi {
+		m := (lo + hi) / 2
+		switch {
+		case r < viewDropped[m][0]:
+			hi = m
+		case r > viewDropped[m][1]:
+			lo = m + 1
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// viewPiece is one character's part of the token view: its compatibility
+// decomposition with the dropped set (every Mn, Me, Mc, Cf and Cc code point)
+// removed, composed again. A dropped character's piece is empty.
+func viewPiece(r rune) string {
+	d := strings.Map(func(c rune) rune {
+		if viewDroppedRune(c) {
 			return -1
 		}
-		return r
-	}, d)
+		return c
+	}, norm.NFKD.String(string(r)))
 	return norm.NFKC.String(d)
+}
+
+// replaceSpans replaces every match of t in s's token view with t.with: each
+// match covers the characters its view bytes came from, and any characters
+// right after it whose pieces are empty. Everything else in s comes back
+// byte for byte.
+func replaceSpans(t promptToken, s string) string {
+	var view strings.Builder
+	var owner []int  // view byte -> index into starts
+	var starts []int // byte offset of each character of s
+	var empty []bool // whether that character's piece is empty
+	for i, r := range s {
+		piece := viewPiece(r)
+		starts = append(starts, i)
+		empty = append(empty, piece == "")
+		for range len(piece) {
+			owner = append(owner, len(starts)-1)
+		}
+		view.WriteString(piece)
+	}
+	starts = append(starts, len(s))
+	locs := t.re.FindAllStringIndex(view.String(), -1)
+	if len(locs) == 0 {
+		return s
+	}
+	var b strings.Builder
+	prev := 0
+	for _, loc := range locs {
+		if loc[1] <= loc[0] {
+			continue
+		}
+		first, last := owner[loc[0]], owner[loc[1]-1]
+		for last+1 < len(empty) && empty[last+1] {
+			last++
+		}
+		from, to := starts[first], starts[last+1]
+		if from < prev {
+			continue
+		}
+		b.WriteString(s[prev:from])
+		b.WriteString(t.with)
+		prev = to
+	}
+	b.WriteString(s[prev:])
+	return b.String()
 }
 
 // The field defang, after the store's _defang_drift_field: prompt tokens are
@@ -114,18 +175,17 @@ const (
 	fieldPlaceholder = "\ufffd"
 )
 
-// bluntFolded blunts every prompt token in s, including one only its token
-// view spells: the raw tokens first, then, if a token still shows in the
-// view, the view blunted. A text with no token comes back as it was.
-// a2a/lib's triageBluntFolded is the same, and the shared vectors
+// bluntFolded blunts every prompt token in s, including one that only its
+// token view spells: each token is found in the view and only the characters
+// it came from are replaced, so everything else in s comes back byte for
+// byte. a2a/lib's triageBluntFolded is the same, and the shared vectors
 // (tests/conformance/fixtures/triage-field-vectors.json) hold them equal.
 func bluntFolded(s string) string { return bluntFoldedWith(promptTokens, s) }
 
 // bluntFoldedWith is bluntFolded over tokens.
 func bluntFoldedWith(tokens []promptToken, s string) string {
-	s = bluntWith(tokens, s)
-	if v := tokenView(s); bluntWith(tokens, v) != v {
-		s = bluntWith(tokens, v)
+	for _, t := range tokens {
+		s = replaceSpans(t, s)
 	}
 	return s
 }

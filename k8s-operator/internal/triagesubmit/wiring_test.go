@@ -15,10 +15,13 @@
 package triagesubmit
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 
 	"golang.org/x/text/unicode/norm"
@@ -140,16 +143,40 @@ var placeholderTokens = []promptToken{
 	{regexp.MustCompile(`(?i)<<QZ>>`), "[QZ]"},
 }
 
-// independentView is the token view written again for the tests, so a bug
-// in tokenView can't hide itself.
+// independentView is the token view written again for the tests, from the
+// runtime's own categories (Mn, Me, Mc, Cf, Cc), so a bug in viewPiece or
+// its table can't hide itself.
 func independentView(s string) string {
 	var b strings.Builder
-	for _, r := range norm.NFKD.String(s) {
-		if !unicode.Is(unicode.Mn, r) && !unicode.Is(unicode.Me, r) {
-			b.WriteRune(r)
+	for _, r := range s {
+		d := strings.Map(func(c rune) rune {
+			if unicode.In(c, unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc) {
+				return -1
+			}
+			return c
+		}, norm.NFKD.String(string(r)))
+		b.WriteString(norm.NFKC.String(d))
+	}
+	return b.String()
+}
+
+// droppedSample is a few code points of each dropped category, taken from
+// the runtime's tables rather than listed.
+func droppedSample(per int) []string {
+	var out []string
+	for _, cat := range []*unicode.RangeTable{unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc} {
+		var members []rune
+		for r := rune(0); r <= unicode.MaxRune; r++ {
+			if unicode.Is(cat, r) {
+				members = append(members, r)
+			}
+		}
+		step := max(1, len(members)/per)
+		for i := 0; i < len(members) && i/step < per; i += step {
+			out = append(out, string(members[i]))
 		}
 	}
-	return norm.NFKC.String(b.String())
+	return out
 }
 
 // spellings returns s written in ways a reader takes as s: each character in
@@ -166,7 +193,7 @@ func spellings(s string) []string {
 	rs := []rune(s)
 	for i := range rs {
 		for _, w := range []bool{false, true} {
-			for _, after := range []string{"", "\u0301", "\u0338", "\u20d2", "\u0353", "\u200b", "\u2060", "\ufe0f"} {
+			for _, after := range append([]string{""}, droppedSample(4)...) {
 				var b strings.Builder
 				for j, r := range rs {
 					if j == i && w {
@@ -200,6 +227,79 @@ func TestDefangVerdictHoldsAcrossSpellingsAndCuts(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// The dropped set is the shared table: its lines hash and count as the
+// constants say, and this toolchain's categories are a subset of it.
+func TestViewTableIsTheSharedTable(t *testing.T) {
+	var lines strings.Builder
+	n := 0
+	for i, rg := range viewDropped {
+		if rg[0] > rg[1] || (i > 0 && rg[0] <= viewDropped[i-1][1]+1) {
+			t.Fatalf("range %d %04X-%04X is out of order, overlaps or touches the previous one", i, rg[0], rg[1])
+		}
+		fmt.Fprintf(&lines, "%04X-%04X\n", rg[0], rg[1])
+		n += int(rg[1]-rg[0]) + 1
+	}
+	if sum := fmt.Sprintf("%x", sha256.Sum256([]byte(lines.String()))); sum != viewTableSHA256 {
+		t.Fatalf("table SHA-256 %s, want %s", sum, viewTableSHA256)
+	}
+	if len(viewDropped) != viewTableRanges || n != viewTableRunes {
+		t.Fatalf("%d ranges and %d code points, want %d and %d", len(viewDropped), n, viewTableRanges, viewTableRunes)
+	}
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if unicode.In(r, unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc) && !viewDroppedRune(r) {
+			t.Fatalf("U+%04X: Unicode added a member: regenerate the table", r)
+		}
+	}
+}
+
+// Only the characters a token came from are replaced: over generated
+// strings mixing ordinary text, dropped characters and placeholder forms,
+// the output is the input with each placeholder form, and the dropped
+// characters right after it, replaced.
+func TestTokenSpansAreTheOnlyChange(t *testing.T) {
+	drops := droppedSample(4)
+	ordinary := []string{"x ", "caf\u00e9 ", "na\u00efve ", "\u65e5\u672c ", "\ufb01le ", "\u0915\u093f\u0924\u093e\u092c "}
+	rng := uint32(10596)
+	next := func(n int) int { rng = rng*1103515245 + 12345; return int(rng>>16) % n }
+	for trial := range 400 {
+		var in, want strings.Builder
+		for seg := range 6 {
+			if seg%2 == 0 {
+				o := ordinary[next(len(ordinary))]
+				in.WriteString(o)
+				want.WriteString(o)
+				continue
+			}
+			tok := []string{"<|zq|>", "<<QZ>>"}[next(2)]
+			for _, r := range tok {
+				in.WriteRune(r)
+				if next(3) == 0 {
+					in.WriteString(drops[next(len(drops))])
+				}
+			}
+			want.WriteString(map[string]string{"<|zq|>": "[ZQ]", "<<QZ>>": "[QZ]"}[tok])
+		}
+		if got := bluntFoldedWith(placeholderTokens, in.String()); got != want.String() {
+			t.Fatalf("trial %d:\n in %+q\ngot %+q\nwant %+q", trial, in.String(), got, want.String())
+		}
+	}
+}
+
+// The view stays linear: a long value of dropped characters, and one with
+// many tokens, both finish well under a second.
+func TestTokenViewIsLinear(t *testing.T) {
+	for name, v := range map[string]string{
+		"all dropped": strings.Repeat("\u0301\u200b\u0903\u0007\ufff9", 40000),
+		"many tokens": strings.Repeat("<|im_start|>a", 20000),
+	} {
+		start := time.Now()
+		bluntFolded(v)
+		if d := time.Since(start); d > 2*time.Second {
+			t.Errorf("%s: %v for %d bytes", name, d, len(v))
 		}
 	}
 }
