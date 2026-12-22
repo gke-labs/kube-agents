@@ -11508,6 +11508,13 @@ class ClusterSetMergeTest(unittest.TestCase):
         self.assertEqual(got, unset)
         self.assertEqual(self.abandoned(got), set())
 
+    def test_an_abbreviated_exclusions_flag_is_refused(self):
+        """No abbreviations: `--scope-exclude=` after a pasted list would
+        otherwise slip past the repeat count and erase the exclusions."""
+        bodies, flags, env = self.excluded_c2()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.cli(bodies, *flags, "--scope-exclude-clusters", "acme/us-central1-a/c2", "--scope-exclude=", env=env)
+
     def test_the_cluster_set_goes_with_the_merge_only(self):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
             fw.main(["--project", "acme", "--cluster-set", "/scratch/x.json"])

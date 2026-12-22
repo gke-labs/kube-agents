@@ -1260,8 +1260,13 @@ CLUSTER_SET_UNREAD_WARNING = (
 # would then read as idle or orphaned. Not fatal: split mode still answers.
 CLUSTER_SET_EXCLUSIONS_UNSTATED_WARNING = (
     "--cluster-set was given without --scope-exclude-clusters, so which clusters the install excludes is unknown "
-    "and the set is not used: every project keeps split mode's limits. Pass the fleet_scope tool's excluded "
-    "clusters, or --scope-exclude-clusters= when it lists none"
+    "and the set is not used: every project keeps split mode's limits. Pass the exclusions the task gives, "
+    "or --scope-exclude-clusters= only when the task states the install excludes none"
+)
+CLUSTER_SET_EXCLUSIONS_REPEATED_WARNING = (
+    "--scope-exclude-clusters was given more than once, so which clusters the install excludes is unclear "
+    "(only the last value would count) and the set is not used: every project keeps split mode's limits. "
+    "Pass the flag once"
 )
 # A read the merge's replay of the project half asks for and the
 # --project-reads child did not make: failed, never sent live.
@@ -8654,7 +8659,9 @@ def _with_workspace(workspace: Path | None, work: Callable[[Path | None], dict])
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    # No abbreviations: an abbreviated --scope-exclude-clusters would slip past
+    # the repeat count below and let a later empty value erase exclusions.
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
     parser.add_argument("--project", help="single project to audit (on an install with a declared scope, one the fleet_scope tool lists, passed with its collector_args); omit to sweep --scope-projects when given, else run §1's project discovery")
     fleet_scope_args.add_scope_arguments(parser)
     parser.add_argument(
@@ -8737,7 +8744,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cluster_set is not None and (args.scope_exclude_clusters is None or exclusions_repeated):
             # argparse leaves the flag None only when it was not passed; an
             # explicit empty value ("") states that the install excludes none.
-            log(f"WARNING: {CLUSTER_SET_EXCLUSIONS_UNSTATED_WARNING}")
+            log(f"WARNING: {CLUSTER_SET_EXCLUSIONS_REPEATED_WARNING if exclusions_repeated else CLUSTER_SET_EXCLUSIONS_UNSTATED_WARNING}")
         elif args.cluster_set is not None:
             cs = cluster_set.load(args.cluster_set)
             if cs is None:
