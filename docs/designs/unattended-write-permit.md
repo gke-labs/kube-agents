@@ -34,7 +34,7 @@ A run that a schedule starts never has the first: the trigger ingress passes a f
 scheduled audit cannot publish a fix proposal. This is the scheduled-audit part of blocker 12 of
 [`platform-as-profile-inventory.md`](platform-as-profile-inventory.md).
 
-Five built-in schedule rows ship, the compliance-audit, fleet drift, ai-security-audit, upgrade-retrospective and security-patch canaries (#5620, #10244), and none reaches a forge
+Five fleet-audit canary rows ship, the compliance-audit, fleet drift, ai-security-audit, upgrade-retrospective and security-patch canaries (#5620, #10244), and none reaches a forge
 write path: each parent's credential is a report-only one the broker takes on the audit-report
 routes alone, and their delegated children run at read with no permit. So no unattended profile run
 reaches a forge write path yet. The audits of today run through the agent's own role, which this design does not change.

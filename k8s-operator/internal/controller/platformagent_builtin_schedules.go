@@ -258,7 +258,7 @@ var upgradeRetroCanaryPrompt = "Run the upgrade-retrospective fleet audit (audit
 // (`--delegation-order`) and delegates in that order; each child reads its one cluster and prints
 // a sealed record (`--cluster-record`); and the parent, which reaches no cluster, merges the
 // records, each paired with the cluster its child was delegated, into the manifest
-// (`--merge-records`) and writes the served order back. A record that is missing, changed or
+// (`--merge-records`) and writes the served order back to the scratch, which a canary's finish doesn't carry. A record that is missing, changed or
 // misnamed leaves its cluster a gate-failed row. At the Hermes job's time
 // (agents/platform/cron/jobs.json: security-patch-orchestrator, "20 7 * * 1") so the two runs see
 // the same fleet.
