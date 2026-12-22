@@ -1,5 +1,5 @@
 {
-  "version": "2fdc1622b5c0ba1f",
+  "version": "0bbb62d9ad35eca1",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -263,7 +263,8 @@
           "$JS.ACK.TASKS.>",
           "$JS.FC.>",
           "_INBOX.gateway.>",
-          "a2a.console.reply.>"
+          "a2a.console.reply.>",
+          "a2a.trigger.triage.submit"
         ],
         "subscribe": [
           "a2a.tasks.*.*.events",
