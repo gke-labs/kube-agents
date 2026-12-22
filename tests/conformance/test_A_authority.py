@@ -1053,7 +1053,9 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
     #: assignment from the checked entry, the target check that reads it,
     #: the two mint log lines that name it (#9080), the grant's mint from
     #: the route,
-    #: the block's field and its one rendering from the route.
+    #: the block's field and its one rendering from the route, and one read
+    #: that writes nothing: a scheduled script child's install settings
+    #: (#10787) go only on a child whose route names a script.
     CHILD_SCRIPT_DOOR = [
         ("authority.go", 'ChildScript string `json:"childScript,omitempty"`'),
         ("delegation.go", 'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, '
@@ -1063,6 +1065,7 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
         ("delegation.go", 'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, '
                           '"addressee", addressee, "batch", len(tasks)}, scriptAttr(routeChildScript(routes[i]))...)...)'),
         ("gateway.go", "ts.Authority.ChildScript = routeChildScript(ts.Route)"),
+        ("gateway.go", 'if ts.Route != nil && ts.Route.ChildScript != "" && ts.scheduledChild() {'),
         ("profiles.go", "ChildScript: route.ChildScript,"),
         ("profiles.go", "func routeChildScript(route *profileRoute) string {"),
         ("profiles.go", "return route.ChildScript"),
