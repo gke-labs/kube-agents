@@ -42,7 +42,12 @@ class TestAsciiLiteralPrefilterSoundness(unittest.TestCase):
 
     @staticmethod
     def _reference_redact_text(text):
-        """Run the unmodified underlying regexes and helpers without pre-checks."""
+        """Reproduce the pre-change redact_text baseline without the new pre-checks.
+
+        Retains the pre-existing `\\`, `name`/`value`, `data:`/`stringData:`,
+        and `_mask_jwts` fast paths so differential tests match pre-change
+        behavior verbatim.
+        """
         if "\\" in text:
             def redact_string(match):
                 literal = AuditRedactor.URL_PASSWORD_PATTERN.sub(
@@ -100,8 +105,28 @@ class TestAsciiLiteralPrefilterSoundness(unittest.TestCase):
         text = AuditRedactor.URL_PASSWORD_PATTERN.sub(AuditRedactor._mask_url_password, text)
         marker = redactor_module.REDACTED_SECRET_MARKER
         text = AuditRedactor.GCP_API_KEY_PATTERN.sub(marker, text)
-        with unittest.mock.patch.object(AuditRedactor, "GLUED_PATTERN_PREFIXES", {}), unittest.mock.patch.object(
-            AuditRedactor, "_has_prefixed_sk_prefix", staticmethod(lambda _t: True)
+        with (
+            unittest.mock.patch.object(AuditRedactor, "GLUED_PATTERN_PREFIXES", {}),
+            unittest.mock.patch.object(
+                AuditRedactor, "_has_prefixed_sk_prefix", staticmethod(lambda _t: True)
+            ),
+            unittest.mock.patch.object(
+                AuditRedactor,
+                "_has_glued_key",
+                classmethod(
+                    lambda cls, t: any(
+                        cls.GLUED_KEY_SIGN_PATTERN.match(
+                            t, cls.GLUED_KEY_TAIL_PATTERN.match(t, found.end()).end()
+                        )
+                        for found in cls._glued_token_matches(t)
+                    )
+                ),
+            ),
+            unittest.mock.patch.object(
+                AuditRedactor,
+                "_redact_kv_pairs",
+                classmethod(lambda _cls, t: _test_redactor.TestLinearSecretKv._reference(t)),
+            ),
         ):
             text = AuditRedactor._redact_glued_kv_pairs(text)
         text = AuditRedactor.GCP_OAUTH_TOKEN_PATTERN.sub(marker, text)

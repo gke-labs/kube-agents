@@ -197,10 +197,11 @@ WRAPPED_DIRECT_PREFIXES = (
     JWT_PREFIX,
 )
 BEARER_SCHEME_LITERALS = ("bearer", "basic")
-BEARER_REDACTED_REPLACEMENT = r"\1 " + REDACTED_SECRET_MARKER
 JSON_KIND_KEY_LITERAL = '"kind"'
 JSON_CREDENTIAL_KIND_LITERAL = '"Secret"'
 DATA_BLOCK_KEY_LITERALS = ("data", "stringData")
+# Preserves _redact_secret_blocks's pre-existing fast-path guard (stricter than
+# SECRET_BLOCK_PATTERN's `\s*` before `:`).
 DATA_BLOCK_OPEN_LITERALS = ("data:", "stringData:")
 YAML_ENV_NAME_LITERAL = "name:"
 YAML_ENV_VALUE_LITERAL = "value:"
@@ -208,8 +209,9 @@ JSON_ENV_NAME_LITERAL = '"name"'
 JSON_ENV_VALUE_LITERAL = '"value"'
 # Every branch of CREDENTIAL_NAME_WORDS contains one of these five stems, none
 # of which overlaps itself (each begins with a character it contains once).
-# Each stem maps to every optional lower-case prefix that can precede it in a
-# branch, longest first; `secret_key` / `secret-key` share the `secret` start.
+# Each stem maps to every lower-case prefix (including "" when the bare stem is
+# a branch) that can precede it in a branch, longest first; `secret_key` /
+# `secret-key` share the `secret` start.
 CREDENTIAL_NAME_STEM_PREFIXES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("password", ("",)),
     ("passwd", ("",)),
@@ -220,6 +222,8 @@ CREDENTIAL_NAME_STEM_PREFIXES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 CREDENTIAL_NAME_STEMS: Tuple[str, ...] = tuple(
     stem for stem, _ in CREDENTIAL_NAME_STEM_PREFIXES
 )
+# Replacement template for BEARER_TOKEN_PATTERN (preserves the scheme word).
+BEARER_REDACTED_REPLACEMENT = r"\1 " + REDACTED_SECRET_MARKER
 
 _fallback_salt: Optional[bytes] = None
 _fallback_salt_lock = threading.Lock()
@@ -484,7 +488,10 @@ class AuditRedactor:
     # SECRET_KV_PATTERN's lazy prefix is tried at every word boundary, which
     # on text full of boundaries and no credential word costs far more than
     # one scan (#8467). _redact_kv_pairs finds the credential-name words
-    # first, with these, and runs SECRET_KV_PATTERN only near one:
+    # first — via _find_kv_name_starts on ASCII text and
+    # SECRET_KV_NAME_START_PATTERN on non-ASCII text (while _glued_next_key
+    # uses SECRET_KV_NAME_START_PATTERN directly) — and runs SECRET_KV_PATTERN
+    # only near one:
     # - every position a credential-name word starts at, overlapping;
     # - the word, its boundary and the separator after it, as the pattern
     #   reads them, with no value: reading the value here would read it
