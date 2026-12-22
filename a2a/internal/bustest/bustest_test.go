@@ -3,6 +3,7 @@ package bustest
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -386,4 +387,89 @@ func TestAConfigSettingTheMonitoringPortIsRefused(t *testing.T) {
 			t.Errorf("%q: %v, want it refused", key, err)
 		}
 	}
+}
+
+func TestParseFreePortRange(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		wantLow  int
+		wantHigh int
+	}{
+		{name: "standard Linux", raw: "32768\t60999\n", wantLow: 20000, wantHigh: 32768},
+		{name: "lowered ephemeral start", raw: "16000 65535\n", wantLow: 10000, wantHigh: 16000},
+		{name: "exact minimum span", raw: "11024 65535\n", wantLow: 10000, wantHigh: 11024},
+		{name: "below minimum span", raw: "11023 65535\n", wantLow: 20000, wantHigh: 32768},
+		{name: "too low", raw: "1024 65535\n", wantLow: 20000, wantHigh: 32768},
+		{name: "above default", raw: "49152 65535\n", wantLow: 20000, wantHigh: 32768},
+		{name: "empty", raw: "", wantLow: 20000, wantHigh: 32768},
+		{name: "malformed", raw: "not a range", wantLow: 20000, wantHigh: 32768},
+		{name: "single field", raw: "16000\n", wantLow: 20000, wantHigh: 32768},
+		{name: "extra field", raw: "16000 65535 99999\n", wantLow: 20000, wantHigh: 32768},
+		{name: "inverted", raw: "65535 16000\n", wantLow: 20000, wantHigh: 32768},
+		{name: "out of range high", raw: "16000 70000\n", wantLow: 20000, wantHigh: 32768},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotLow, gotHigh := parseFreePortRange(tc.raw)
+			if gotLow != tc.wantLow || gotHigh != tc.wantHigh {
+				t.Errorf("parseFreePortRange(%q) = [%d, %d), want [%d, %d)", tc.raw, gotLow, gotHigh, tc.wantLow, tc.wantHigh)
+			}
+		})
+	}
+}
+
+func TestFreePortsLeaseExclusion(t *testing.T) {
+	origLow, origHigh := freePortRange()
+	base := 0
+	for p := origLow; p+1 < origHigh; p++ {
+		l1, err := net.Listen(tcpNetwork, net.JoinHostPort(loopbackHost, strconv.Itoa(p)))
+		if err != nil {
+			continue
+		}
+		l2, err := net.Listen(tcpNetwork, net.JoinHostPort(loopbackHost, strconv.Itoa(p+1)))
+		if err != nil {
+			_ = l1.Close()
+			continue
+		}
+		_ = l1.Close()
+		_ = l2.Close()
+		base = p
+		break
+	}
+	if base == 0 {
+		t.Fatalf("no contiguous pair of free ports in [%d, %d)", origLow, origHigh)
+	}
+
+	freePortRangeLow, freePortRangeHigh = base, base+2
+	t.Cleanup(func() {
+		freePortRangeLow, freePortRangeHigh = origLow, origHigh
+	})
+
+	var first int
+	t.Run("holder", func(t *testing.T) {
+		first = FreePorts(t, 1)[0]
+		var second int
+		t.Run("sibling", func(t *testing.T) {
+			second = FreePorts(t, 1)[0]
+			if second == first {
+				t.Fatalf("FreePorts handed out port %d while still leased by active test", first)
+			}
+		})
+		// After sibling's cleanup ran, second is free again while first stays leased.
+		t.Run("after_sibling_cleanup", func(t *testing.T) {
+			third := FreePorts(t, 1)[0]
+			if third != second {
+				t.Fatalf("FreePorts returned %d after sibling cleanup, want %d (port %d is still leased)", third, second, first)
+			}
+		})
+	})
+
+	// After holder's cleanup ran, both ports are free again.
+	t.Run("after_holder_cleanup", func(t *testing.T) {
+		both := FreePorts(t, 2)
+		if (both[0] != base || both[1] != base+1) && (both[0] != base+1 || both[1] != base) {
+			t.Fatalf("FreePorts(2) = %v after holder cleanup, want {%d, %d}", both, base, base+1)
+		}
+	})
 }
