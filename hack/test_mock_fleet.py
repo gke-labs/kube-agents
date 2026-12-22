@@ -640,6 +640,13 @@ class MainExitCodeTest(unittest.TestCase):
                 self.assertIn("--host-cluster", err)
                 self.assertNotIn("applies", _FakeAdminHandler.state)
 
+    def test_the_chaos_trigger_refuses_a_host_cluster_before_it_reads_the_file(self) -> None:
+        code, _, err = self._main(
+            "--profile", "small", "--admin-url", self.url, "--trigger-chaos", "--host-cluster", "host=/no/such/file.json"
+        )
+        self.assertEqual(code, mock_fleet.EXIT_USAGE)
+        self.assertIn("--trigger-chaos does not change the config", err)
+
 
 if __name__ == "__main__":
     unittest.main()

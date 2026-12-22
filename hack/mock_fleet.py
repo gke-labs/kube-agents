@@ -563,6 +563,8 @@ def _run(args: argparse.Namespace) -> int:
         if clash:
             flags = ", ".join("--" + name.replace("_", "-") for name in clash)
             raise ValueError(f"--grade-only changes nothing on the mock fleet; it cannot go with {flags}")
+    if args.trigger_chaos and args.host_cluster:
+        raise ValueError("--trigger-chaos does not change the config; it cannot go with --host-cluster")
     profile = load_profile(args.profile)
     host_clusters = load_host_clusters(args.host_cluster)
     runtime_cfg = build_runtime_config(profile, chaos=args.chaos, host_clusters=host_clusters)
@@ -571,8 +573,6 @@ def _run(args: argparse.Namespace) -> int:
         return EXIT_VERDICT_PASS
 
     if args.trigger_chaos:
-        if host_clusters:
-            raise ValueError("--trigger-chaos does not change the config; it cannot go with --host-cluster")
         result = trigger_runtime_chaos(args.admin_url)
         print(json.dumps(result, indent=JSON_INDENT))
         return EXIT_VERDICT_PASS

@@ -269,7 +269,7 @@ func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // logs the host, so that a run with unmocked egress shows what was refused.
 func (p *EgressProxy) refuseUnmocked(w http.ResponseWriter, host string) {
 	p.unmockedRefusals.Add(1)
-	log.Printf("%s: %s", unmockedHostMessage, host)
+	log.Printf("%s: %s", unmockedHostMessage, strconv.Quote(host))
 	http.Error(w, unmockedHostMessage+": "+host, http.StatusBadGateway)
 }
 

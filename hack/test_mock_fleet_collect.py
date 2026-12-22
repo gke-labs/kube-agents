@@ -183,19 +183,25 @@ class WatcherSyncTest(unittest.TestCase):
 
     def test_a_cluster_that_a_rescan_started_gives_no_figure(self):
         start = "2026/12/21 21:32:52 k8s-event-watcher: watching 2 cluster(s) → daemon http://127.0.0.1:8699\n"
-        rescan = (
-            "2026/12/21 22:32:52 k8s-event-watcher: profile cluster-p-c-0003-r found on rescan; "
-            "starting a watcher for p/r/c-0003\n"
-            "2026/12/21 22:33:00 k8s-event-watcher: [c-0003] informer synced, now watching\n"
-        )
+        late = "2026/12/21 22:33:00 k8s-event-watcher: [c-0003] informer synced, now watching\n"
+        # The three lines of reload.go that come before a start after the start line.
+        restarts = {
+            "found on rescan": "2026/12/21 22:32:52 k8s-event-watcher: profile cluster-p-c-0003-r found on rescan; "
+            "starting a watcher for p/r/c-0003\n",
+            "now names": "2026/12/21 22:32:52 k8s-event-watcher: profile cluster-p-c-0002-r now names p/r/c-0003; "
+            "restarting its watcher\n",
+            "direct watcher": "2026/12/21 22:32:52 k8s-event-watcher: restarting the direct watcher as p/r/c-0003, "
+            "so its payloads and series carry the project and location profile cluster-p-c-0003-r names\n",
+        }
         first = "2026/12/21 21:32:55 k8s-event-watcher: [c-0001] informer synced, now watching\n"
         second = "2026/12/21 21:32:56 k8s-event-watcher: [c-0002] informer synced, now watching\n"
-        for name, log in (
-            ("late cluster after a full start", start + first + second + rescan),
-            ("late cluster in place of one that never synced", start + first + rescan),
-        ):
-            with self.subTest(name), self.assertRaisesRegex(collect.CollectError, "rescan"):
-                collect.watcher_sync_seconds(log)
+        for path, line in restarts.items():
+            for name, log in (
+                ("late cluster after a full start", start + first + second + line + late),
+                ("late cluster in place of one that never synced", start + first + line + late),
+            ):
+                with self.subTest(path=path, case=name), self.assertRaisesRegex(collect.CollectError, "rescan"):
+                    collect.watcher_sync_seconds(log)
 
     def test_more_synced_clusters_than_the_start_line_names_give_no_figure(self):
         log = (
@@ -242,6 +248,12 @@ class MainTest(unittest.TestCase):
             code = collect.main(["--out", str(out)], kubectl=FakeKubectl(pods=collect.CollectError("no cluster")))
             self.assertEqual(code, collect.EXIT_USAGE)
             self.assertFalse(out.exists())
+
+    def test_a_path_that_cannot_be_written_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "no-such-directory" / "measurements.json"
+            code = collect.main(["--out", str(out)], kubectl=FakeKubectl())
+            self.assertEqual(code, collect.EXIT_USAGE)
 
 
 if __name__ == "__main__":

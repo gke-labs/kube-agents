@@ -88,9 +88,14 @@ LOG_TIME_FORMAT = "%Y/%m/%d %H:%M:%S"
 LOG_TIME_CHARS = 19
 LOG_WATCH_START_RE = re.compile(r"k8s-event-watcher: watching (\d+) cluster\(s\)")
 LOG_INFORMER_SYNCED_RE = re.compile(r"k8s-event-watcher: \[([^\]]+)\] informer synced")
-# The watcher starts a cluster that a profile rescan finds with no new start
-# line, so that cluster's sync is not part of the start the figure measures.
-LOG_RESCAN_START_RE = re.compile(r"k8s-event-watcher: profile \S+ found on rescan")
+# After its start line the watcher starts a cluster again on three paths of
+# k8s-operator/cmd/k8s-event-watcher/reload.go: a profile that a rescan finds,
+# a profile that now names a different cluster, and the direct watcher when a
+# profile first names its cluster. Each sync after one of these lines is not
+# part of the start that the figure measures.
+LOG_RESCAN_START_RE = re.compile(
+    r"k8s-event-watcher: (?:profile \S+ (?:found on rescan|now names )|restarting the direct watcher as )"
+)
 # start-services.sh prints this each time the watcher process ends; the loop
 # there starts it again, so the container does not restart.
 LOG_WATCHER_EXITED = "start-services: k8s-event-watcher exited after"
@@ -325,7 +330,11 @@ def main(argv: list[str] | None = None, kubectl: Kubectl | None = None) -> int:
         return EXIT_USAGE
     for line in missing:
         print(f"{ERROR_PREFIX}not measured: {line}", file=sys.stderr)
-    Path(args.out).write_text(json.dumps(measurements, indent=JSON_INDENT) + "\n", encoding=ENCODING_UTF8)
+    try:
+        Path(args.out).write_text(json.dumps(measurements, indent=JSON_INDENT) + "\n", encoding=ENCODING_UTF8)
+    except OSError as err:
+        print(f"{ERROR_PREFIX}cannot write {args.out}: {err}", file=sys.stderr)
+        return EXIT_USAGE
     print(json.dumps(measurements, indent=JSON_INDENT))
     return 0
 
