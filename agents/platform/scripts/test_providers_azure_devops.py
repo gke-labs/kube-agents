@@ -204,22 +204,168 @@ class AzureDevOpsForgeTest(unittest.TestCase):
         self.assertEqual(answer["proposal"]["updated"], "2026-10-01T12:00:00Z")
         self.assertEqual(answer["proposal"]["sourceRevision"], "")
 
-    def test_proposal_tally_bounds_pagination(self) -> None:
+    def test_proposal_tally_refuses_past_ceiling(self) -> None:
         forge = self._build()
-        call_count = 0
+        guid = "11111111-2222-3333-4444-555555555555"
 
         def repeating_api(*_a, **_kw):
-            nonlocal call_count
-            call_count += 1
             return {"value": [{"pullRequestId": i} for i in range(100)]}
 
-        tally = forge.proposal_tally(
-            repeating_api,
-            "myorg/myproj/infra",
-            {"author": "agent@acme.example"},
+        with self.assertRaises(WorkspaceError) as caught:
+            forge.proposal_tally(
+                repeating_api,
+                "myorg/myproj/infra",
+                {"author": "agent@acme.example", "authorId": guid},
+            )
+        self.assertEqual(caught.exception.status, 502)
+        self.assertEqual(caught.exception.fields.get("code"), "FORGE_CALL_FAILED")
+
+    def test_author_readings_use_guid_from_whoami_or_filter_client_side(self) -> None:
+        guid = "11111111-2222-3333-4444-555555555555"
+        # 1. After whoami() resolves connectionData, readings send the GUID as creatorId.
+        forge = self._build(allowed_paths=("myorg/myproj",))
+        self.assertEqual(
+            forge.whoami(
+                lambda *_a, **_kw: {
+                    "authenticatedUser": {
+                        "id": guid,
+                        "properties": {"Account": {"$value": "agent@acme.example"}},
+                    }
+                }
+            ),
+            "agent@acme.example",
         )
-        self.assertEqual(tally, {"open": 1000, "merged": 1000, "closed": 1000})
-        self.assertEqual(call_count, 30)
+        seen_params = []
+
+        def guid_api(_method, _path, *, params=None, **_kw):
+            seen_params.append(dict(params or {}))
+            return {
+                "value": [
+                    {
+                        "pullRequestId": 7,
+                        "status": "active",
+                        "createdBy": {"id": guid, "uniqueName": "agent@acme.example"},
+                    }
+                ]
+            }
+
+        listed = forge.proposal_list_by_author(
+            guid_api, "myorg/myproj/infra", {"author": "agent@acme.example", "limit": 10, "page": 1}
+        )
+        self.assertEqual(listed["count"], 1)
+        self.assertEqual(seen_params[-1].get("searchCriteria.creatorId"), guid)
+        tally = forge.proposal_tally(guid_api, "myorg/myproj/infra", {"author": "agent@acme.example"})
+        self.assertEqual(tally, {"open": 1, "merged": 1, "closed": 1})
+        self.assertTrue(all(p.get("searchCriteria.creatorId") == guid for p in seen_params))
+
+        # 2. Without a GUID (e.g., configured UPN identity), readings never pass an
+        # email to searchCriteria.creatorId and instead filter client-side.
+        configured = self._build(identity="agent@acme.example")
+        client_params = []
+
+        def client_api(_method, _path, *, params=None, **_kw):
+            client_params.append(dict(params or {}))
+            return {
+                "value": [
+                    {
+                        "pullRequestId": 10,
+                        "status": "active",
+                        "createdBy": {"id": guid, "uniqueName": "agent@acme.example"},
+                    },
+                    {
+                        "pullRequestId": 11,
+                        "status": "active",
+                        "createdBy": {"id": "22222222-2222-3333-4444-555555555555", "uniqueName": "other@acme.example"},
+                    },
+                ]
+            }
+
+        listed_client = configured.proposal_list_by_author(
+            client_api, "myorg/myproj/infra", {"author": "agent@acme.example", "limit": 10, "page": 1}
+        )
+        self.assertEqual([p["number"] for p in listed_client["proposals"]], [10])
+        self.assertNotIn("searchCriteria.creatorId", client_params[-1])
+        tally_client = configured.proposal_tally(
+            client_api, "myorg/myproj/infra", {"author": "agent@acme.example"}
+        )
+        self.assertEqual(tally_client, {"open": 1, "merged": 1, "closed": 1})
+        self.assertTrue(all("searchCriteria.creatorId" not in p for p in client_params))
+
+    def test_diff_emits_unified_headers_for_downstream_parsers(self) -> None:
+        import github_scan_gate
+        import post_merge_check
+
+        forge = self._build()
+
+        def fake_api(_method, path, *, params=None, **_kw):
+            if path.endswith("/pullrequests/42"):
+                return {
+                    "pullRequestId": 42,
+                    "title": "Update manifests",
+                    "status": "active",
+                    "lastMergeTargetCommit": {"commitId": "a" * 40},
+                    "lastMergeSourceCommit": {"commitId": "b" * 40},
+                }
+            return {
+                "changes": [
+                    {"changeType": "edit", "item": {"path": "/clusters/prod/deploy.yaml"}},
+                    {"changeType": "add", "item": {"path": "/clusters/prod/pdb.yaml"}},
+                    {"changeType": "delete", "item": {"path": "/clusters/prod/old.yaml"}},
+                    {
+                        "changeType": "rename",
+                        "sourceServerItem": "/clusters/prod/before.yaml",
+                        "item": {"path": "/clusters/prod/after.yaml"},
+                    },
+                    {"changeType": "edit", "item": {"path": "/clusters/prod", "isFolder": True}},
+                ]
+            }
+
+        diff_text = forge.proposal_view(fake_api, "myorg/myproj/infra", {"number": 42, "diff": True})["diff"]
+        self.assertEqual(
+            github_scan_gate._files_from_diff_text(diff_text),
+            [
+                "clusters/prod/deploy.yaml",
+                "clusters/prod/pdb.yaml",
+                "clusters/prod/after.yaml",
+            ],
+        )
+        self.assertEqual(
+            post_merge_check.diff_paths(diff_text),
+            [
+                "clusters/prod/deploy.yaml",
+                "clusters/prod/pdb.yaml",
+                "clusters/prod/old.yaml",
+                "clusters/prod/before.yaml",
+                "clusters/prod/after.yaml",
+            ],
+        )
+
+    def test_proposal_list_closed_pages_past_1000_without_empty_truncated_pages(self) -> None:
+        forge = self._build()
+        # 1,050 closed PRs (more than MAX_CONVERSATION_SIZE=1000).
+        all_rows = [
+            {"pullRequestId": i, "status": "completed", "title": f"PR {i}"}
+            for i in range(1, 1051)
+        ]
+
+        def paged_api(_method, _path, *, params=None, **_kw):
+            skip = int((params or {}).get("$skip", 0))
+            top = int((params or {}).get("$top", 100))
+            return {"value": all_rows[skip : skip + top]}
+
+        page_11 = forge.proposal_list(paged_api, "myorg/myproj/infra", {"state": "closed", "limit": 100, "page": 11})
+        self.assertEqual(page_11["count"], 50)
+        self.assertEqual(page_11["proposals"][0]["number"], 1001)
+        self.assertFalse(page_11["truncated"])
+
+        page_12 = forge.proposal_list(paged_api, "myorg/myproj/infra", {"state": "closed", "limit": 100, "page": 12})
+        self.assertEqual(page_12["count"], 0)
+        self.assertFalse(page_12["truncated"])
+
+    def test_file_url_is_omitted_from_capabilities(self) -> None:
+        forge = self._build()
+        self.assertIsNone(forge.file_url("myorg/myproj/infra"))
+        self.assertNotIn("fileUrl", forge.capabilities("myorg/myproj/infra"))
 
     def test_commit_status_get_maps_states(self) -> None:
         forge = self._build()

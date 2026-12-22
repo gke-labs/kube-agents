@@ -130,8 +130,46 @@ IDENTITY_REFUSED_STATUSES = frozenset({401, 403})
 #: HTTP status for disallowed repository outside allowedPaths.
 HTTP_FORBIDDEN = 403
 
+#: HTTP status for a forge listing that exceeds the broker's read ceiling.
+HTTP_BAD_GATEWAY = 502
+
+#: Sentinel path used in unified diff headers for added or deleted files.
+DIFF_NULL_PATH = "/dev/null"
+
+#: Azure DevOps `diffs/commits` change types handled when formatting diff headers.
+CHANGE_TYPE_ADD = "add"
+CHANGE_TYPE_DELETE = "delete"
+CHANGE_TYPE_RENAME = "rename"
+CHANGE_TYPE_EDIT = "edit"
+
 #: Pattern for a safe author identifier (email, login, or GUID) in query params.
 _AUTHOR_RE = re.compile(r"[A-Za-z0-9._@+-]{1,255}")
+
+#: Pattern for an Azure DevOps user GUID accepted by `searchCriteria.creatorId`.
+_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+
+def _past_the_ceiling() -> WorkspaceError:
+    """The refusal for a listing whose rows exceed the broker's read ceiling."""
+    return WorkspaceError(
+        f"Azure DevOps holds more than {MAX_CONVERSATION_SIZE} pull requests in this "
+        "listing; the broker refuses rather than returning a short count",
+        status=HTTP_BAD_GATEWAY,
+        code="FORGE_CALL_FAILED",
+    )
+
+
+def _matches_author(row: dict[str, Any], author: str) -> bool:
+    """Whether a pull request row's `createdBy` matches `author` (UPN or GUID)."""
+    want = author.casefold()
+    created_by = row.get("createdBy")
+    if translate.actor(created_by).casefold() == want:
+        return True
+    if isinstance(created_by, dict):
+        return str(created_by.get("id") or "").strip().casefold() == want
+    return False
 
 
 def _reading_author(value: Any) -> str:
@@ -238,6 +276,7 @@ class AzureDevOpsForge(Forge):
         self.ca_file = ca_file
         self.ca_source = ca_source
         self.identity = identity.strip()
+        self._resolved_creator_ids: dict[str, str] = {}
 
     def _stored(self, token_path: str) -> StaticFileCredential:
         """A token file, as git and the API are handed it."""
@@ -314,12 +353,17 @@ class AzureDevOpsForge(Forge):
         user = answer.get("authenticatedUser")
         if not isinstance(user, dict):
             return ""
+        user_id = str(user.get("id") or "").strip()
         props = user.get("properties")
         if isinstance(props, dict):
             account = props.get("Account")
             if isinstance(account, dict) and account.get("$value"):
-                return str(account["$value"]).strip()
-        return str(user.get("id") or "").strip()
+                account_value = str(account["$value"]).strip()
+                if account_value:
+                    if _UUID_RE.fullmatch(user_id):
+                        self._resolved_creator_ids[account_value.casefold()] = user_id
+                    return account_value
+        return user_id
 
     # -- repository addressing ----------------------------------------------
 
@@ -354,9 +398,16 @@ class AzureDevOpsForge(Forge):
         org, project, name = _split_repo(repo)
         return f"https://{self.host}/{org}/{project}/{GIT_PATH_SEGMENT}/{name}"
 
-    def file_url(self, repo: str) -> str:
-        org, project, name = _split_repo(repo)
-        return f"https://{self.host}/{org}/{project}/{GIT_PATH_SEGMENT}/{name}?path={{path}}&version=GC{{ref}}"
+    def file_url(self, repo: str) -> str | None:
+        """No single `{ref}` file URL template exists on Azure DevOps.
+
+        Azure DevOps requires a type-discriminated `version=` prefix (`GC` for a
+        commit SHA, `GB` for a branch, `GT` for a tag), so a static template
+        hard-coding `GC{ref}` breaks branch-name and `HEAD` links. Returning
+        `None` omits `fileUrl` from `capabilities` per the `Forge.file_url`
+        contract.
+        """
+        return None
 
     @staticmethod
     def _repo_api(repo: str) -> str:
@@ -425,19 +476,31 @@ class AzureDevOpsForge(Forge):
             rows = [row for row in (answer.get("value") or []) if isinstance(row, dict)]
             items = [translate.proposal(row, repo, web_base) for row in rows[:limit]]
             return listing(items, limit, "proposals", returned=len(rows))
-        # Azure DevOps splits closed PRs into `completed` and `abandoned`; read
-        # `all` and filter out `active` rows so both outcomes are included.
-        params["$top"] = MAX_CONVERSATION_SIZE
-        answer = api("GET", path, params=params) or {}
-        rows = [row for row in (answer.get("value") or []) if isinstance(row, dict)]
-        closed_items = [
-            item
-            for item in (translate.proposal(row, repo, web_base) for row in rows)
-            if item["state"] != translate.STATE_OPEN
-        ]
+        # Azure DevOps splits closed PRs into `completed` and `abandoned`; page
+        # `all` with `$skip` and filter out `active` rows so both outcomes are
+        # included and pages past the first 1,000 rows remain reachable.
         start = (page - 1) * limit
+        need = start + limit + 1
+        scan_limit = start + limit + MAX_CONVERSATION_SIZE
+        closed_items: list[dict[str, Any]] = []
+        skip = 0
+        scanned = 0
+        while len(closed_items) < need and scanned < scan_limit:
+            page_params = {**params, "$top": PAGE_SIZE, "$skip": skip}
+            answer = api("GET", path, params=page_params) or {}
+            rows = [row for row in (answer.get("value") or []) if isinstance(row, dict)]
+            if not rows:
+                break
+            scanned += len(rows)
+            for row in rows:
+                item = translate.proposal(row, repo, web_base)
+                if item["state"] != translate.STATE_OPEN:
+                    closed_items.append(item)
+            if len(rows) < PAGE_SIZE:
+                break
+            skip += len(rows)
         chunk = closed_items[start : start + limit]
-        more = len(closed_items) > start + limit or len(rows) >= MAX_CONVERSATION_SIZE
+        more = len(closed_items) > start + limit
         return listing(chunk, limit, "proposals", returned=limit if more else 0)
 
     def proposal_view(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
@@ -497,13 +560,50 @@ class AzureDevOpsForge(Forge):
         changes = [c for c in (answer.get("changes") or []) if isinstance(c, dict)]
         if not changes:
             return ""
-        lines = []
+        lines: list[str] = []
         for entry in changes:
-            change_type = str(entry.get("changeType") or "edit")
             item = entry.get("item") if isinstance(entry.get("item"), dict) else {}
+            if item.get("isFolder"):
+                continue
             file_path = str(item.get("path") or "").lstrip("/")
-            if file_path:
-                lines.append(f"{change_type}: {file_path}")
+            if not file_path:
+                continue
+            change_type = str(entry.get("changeType") or CHANGE_TYPE_EDIT).lower()
+            old_path = str(entry.get("sourceServerItem") or "").lstrip("/")
+            if change_type == CHANGE_TYPE_ADD:
+                lines.extend(
+                    (
+                        f"diff --git a/{file_path} b/{file_path}",
+                        f"--- {DIFF_NULL_PATH}",
+                        f"+++ b/{file_path}",
+                    )
+                )
+            elif change_type == CHANGE_TYPE_DELETE:
+                lines.extend(
+                    (
+                        f"diff --git a/{file_path} b/{file_path}",
+                        f"--- a/{file_path}",
+                        f"+++ {DIFF_NULL_PATH}",
+                    )
+                )
+            elif CHANGE_TYPE_RENAME in change_type and old_path:
+                lines.extend(
+                    (
+                        f"diff --git a/{old_path} b/{file_path}",
+                        f"rename from {old_path}",
+                        f"rename to {file_path}",
+                        f"--- a/{old_path}",
+                        f"+++ b/{file_path}",
+                    )
+                )
+            else:
+                lines.extend(
+                    (
+                        f"diff --git a/{file_path} b/{file_path}",
+                        f"--- a/{file_path}",
+                        f"+++ b/{file_path}",
+                    )
+                )
         return "\n".join(lines) + ("\n" if lines else "")
 
     def proposal_comment(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
@@ -636,46 +736,105 @@ class AzureDevOpsForge(Forge):
 
     # -- the readings sweep's calls -----------------------------------------
 
+    def _creator_id(self, payload: Mapping[str, Any], author: str) -> str | None:
+        """User GUID for `searchCriteria.creatorId`, or None if only a UPN/email is known."""
+        author_id = payload.get("authorId")
+        if isinstance(author_id, str) and _UUID_RE.fullmatch(author_id.strip()):
+            return author_id.strip()
+        if _UUID_RE.fullmatch(author):
+            return author
+        return self._resolved_creator_ids.get(author.casefold())
+
+    def _page_all_for_author(
+        self, api: Callable, path: str, ado_status: str, author: str
+    ) -> list[dict[str, Any]]:
+        """Read up to `MAX_CONVERSATION_SIZE` PRs and filter client-side by `author`.
+
+        Refuses with `_past_the_ceiling()` when unread rows remain past the cap
+        so neither listings nor tallies silently return a short answer.
+        """
+        matched: list[dict[str, Any]] = []
+        scanned = 0
+        skip = 0
+        while True:
+            answer = api(
+                "GET",
+                path,
+                params={
+                    "api-version": API_VERSION,
+                    "searchCriteria.status": ado_status,
+                    "$top": PAGE_SIZE,
+                    "$skip": skip,
+                },
+            ) or {}
+            batch = [row for row in (answer.get("value") or []) if isinstance(row, dict)]
+            if not batch:
+                break
+            scanned += len(batch)
+            matched.extend(row for row in batch if _matches_author(row, author))
+            if len(batch) < PAGE_SIZE:
+                break
+            if scanned >= MAX_CONVERSATION_SIZE:
+                raise _past_the_ceiling()
+            skip += len(batch)
+        return matched
+
     def proposal_list_by_author(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         author = _reading_author(payload.get("author"))
         limit = validate_limit(payload.get("limit"))
         page = validate_page(payload.get("page"))
-        answer = api(
-            "GET",
-            f"{self._repo_api(repo)}/pullrequests",
-            params={
-                "api-version": API_VERSION,
-                "searchCriteria.status": "all",
-                "searchCriteria.creatorId": author,
-                "$top": limit,
-                "$skip": (page - 1) * limit,
-            },
-        ) or {}
-        rows = [row for row in (answer.get("value") or []) if isinstance(row, dict)]
+        path = f"{self._repo_api(repo)}/pullrequests"
         web_base = self._web_base(repo)
-        proposals = [translate.authored(row, repo, web_base) for row in rows[:limit]]
+        creator_id = self._creator_id(payload, author)
+        if creator_id is not None:
+            answer = api(
+                "GET",
+                path,
+                params={
+                    "api-version": API_VERSION,
+                    "searchCriteria.status": "all",
+                    "searchCriteria.creatorId": creator_id,
+                    "$top": limit,
+                    "$skip": (page - 1) * limit,
+                },
+            ) or {}
+            rows = [row for row in (answer.get("value") or []) if isinstance(row, dict)]
+            proposals = [translate.authored(row, repo, web_base) for row in rows[:limit]]
+            return {
+                "proposals": proposals,
+                "count": len(proposals),
+                "truncated": len(rows) >= limit,
+                "total": None,
+            }
+        own = self._page_all_for_author(api, path, "all", author)
+        window = own[(page - 1) * limit : page * limit]
+        proposals = [translate.authored(row, repo, web_base) for row in window]
         return {
             "proposals": proposals,
             "count": len(proposals),
-            "truncated": len(rows) >= limit,
+            "truncated": len(own) > page * limit,
             "total": None,
         }
 
     def proposal_tally(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         author = _reading_author(payload.get("author"))
+        creator_id = self._creator_id(payload, author)
         tally: dict[str, int] = {}
         path = f"{self._repo_api(repo)}/pullrequests"
         for neutral, ado_status in TALLY_STATUSES.items():
+            if creator_id is None:
+                tally[neutral] = len(self._page_all_for_author(api, path, ado_status, author))
+                continue
             total_for_state = 0
             skip = 0
-            while total_for_state < MAX_CONVERSATION_SIZE:
+            while True:
                 answer = api(
                     "GET",
                     path,
                     params={
                         "api-version": API_VERSION,
                         "searchCriteria.status": ado_status,
-                        "searchCriteria.creatorId": author,
+                        "searchCriteria.creatorId": creator_id,
                         "$top": PAGE_SIZE,
                         "$skip": skip,
                     },
@@ -686,8 +845,10 @@ class AzureDevOpsForge(Forge):
                 total_for_state += len(batch)
                 if len(batch) < PAGE_SIZE:
                     break
+                if total_for_state >= MAX_CONVERSATION_SIZE:
+                    raise _past_the_ceiling()
                 skip += len(batch)
-            tally[neutral] = min(total_for_state, MAX_CONVERSATION_SIZE)
+            tally[neutral] = total_for_state
         return tally
 
     def proposal_reviews(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:

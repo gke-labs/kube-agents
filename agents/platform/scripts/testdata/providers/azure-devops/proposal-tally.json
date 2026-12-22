@@ -1,6 +1,7 @@
 {
   "payload": {
-    "author": "platform-agent@acme.example"
+    "author": "platform-agent@acme.example",
+    "authorId": "11111111-2222-3333-4444-555555555555"
   },
   "responses": [
     {
