@@ -1087,7 +1087,7 @@ func TestTheStockoutCanaryDelegatesRecordsAndMergesOnce(t *testing.T) {
 		"starting FLEET_STOCKOUT_RECORD, so never copy it into your reply",
 		"each child's report has a line `Saved verbatim to <path>`",
 		"Never copy a child's quoted text",
-		"--merge-records <project>/<location>/<cluster>=<that child's saved path> ... > " + stockoutManifestFile + "`",
+		"--scope-projects <every in-scope cluster's project, comma-separated> --merge-records <project>/<location>/<cluster>=<that child's saved path> ... > " + stockoutManifestFile + "`",
 		"name an empty file, `/dev/null`, for it",
 		"Run that merge once",
 		"never edit a saved file or run the merge again",
@@ -1100,8 +1100,18 @@ func TestTheStockoutCanaryDelegatesRecordsAndMergesOnce(t *testing.T) {
 	if strings.Count(prompt, "--project-reads") != 1 || strings.Contains(withoutReads, "--project-reads") || !strings.Contains(withReads, " --project-reads ") {
 		t.Errorf("the stockout canary's prompt names --project-reads %d times, want once, on the first child's form", strings.Count(prompt, "--project-reads"))
 	}
-	merge := prompt[strings.Index(prompt, "--merge-records"):]
+	// The whole merge command, from its python3 to its closing backtick, so a refused flag
+	// anywhere in it, before --merge-records too, is seen.
+	start := "`python3 " + stockoutCollector + " --scope-projects"
+	at := strings.Index(prompt, start)
+	if at < 0 {
+		t.Fatalf("the stockout canary's prompt has no merge command starting %q", start)
+	}
+	merge := prompt[at+1:]
 	merge = merge[:strings.Index(merge, "`")]
+	if !strings.Contains(merge, " --merge-records ") {
+		t.Fatalf("the stockout canary's merge command %q has no --merge-records", merge)
+	}
 	for _, refused := range []string{"--project ", "--config-connector", "--primary-region"} {
 		if strings.Contains(merge, refused) {
 			t.Errorf("the stockout merge %q passes %s, which the collector refuses with --merge-records", merge, refused)
