@@ -281,7 +281,7 @@ channel, or the Slack or Google Chat home a gateway learned, read from its proje
 `A2A_BRIDGE_SLACK_HOME_CHANNEL`, `A2A_BRIDGE_GCHAT_HOME_CHANNEL`, `A2A_BRIDGE_SLACK_HOME_FILE`,
 `A2A_BRIDGE_GCHAT_HOME_FILE`; or a channel the operator's schedule destinations table names for
 the request's platform), stores it with session-kv's `POST /v1/incidents` under the address its own lookup reads, and
-answers under `chat.incident.reply.gateway.`. A request naming any other channel is refused.
+answers under `chat.incident.reply.gateway.`. A request naming any other channel is refused. So is a keep under `a2a-triage` whose report offers no options (`lib.ActionableReport`); one under it is written without `replace`, so the thread keeps its first.
 The bridge reads the table at `/etc/kube-agents/schedule-destinations/destinations.json`, a fixed
 path that no environment variable changes, on each request for a channel that is not the home
 channel. A table that is missing or does not parse names no channel, and neither does a value
@@ -532,7 +532,7 @@ message steered into the thread's running task empties them once the steer is on
 turn after falls back to the lookup below, and an alert's triage report is hidden for that one turn
 and no longer; a click on a choice button is not such a turn: it carries the report the gateway kept
 as the message the click was made on, or none, whatever the newest is, so a click on an alert's option
-falls back to the lookup below and reads the alert's own triage report); the bridge frames that text and looks nothing up. The part can name the incident source of the run that posted the report (`incidentSource`: `a2a-alert` on the post of an alert route's run): the bridge frames the report the same way, and it writes the source on the log line of the attach under the key `source`, the key that the attach of a stored row uses. The part can also name the source the kanban notifier's card relay named for a card's report (`cardSource`: `kanban-triage` on a completed card's report that offers options, sent as `a2a notify --report --source kanban-triage`; `lib.PushedReport.Source` reads either field). The gateway keeps any other value as no source. A gateway or a notifier from before the field sends none, and the report is relayed with no source. The relay outranks the store by design: the gateway posted the report, so what it kept is what
+falls back to the lookup below and reads the alert's own triage report); the bridge frames that text and looks nothing up. The part can name the incident source of the run that posted the report (`incidentSource`: `a2a-alert` on the post of an alert route's run, `a2a-triage` on a triage trigger's thread delivery that passed the gateway's gate): the bridge frames the report the same way, and it writes the source on the log line of the attach under the key `source`, the key that the attach of a stored row uses. The part can also name the source the kanban notifier's card relay named for a card's report (`cardSource`: `kanban-triage` on a completed card's report that offers options, sent as `a2a notify --report --source kanban-triage`; `lib.PushedReport.Source` reads either field). The gateway keeps any other value as no source. A gateway or a notifier from before the field sends none, and the report is relayed with no source. The relay outranks the store by design: the gateway posted the report, so what it kept is what
 the person read; it holds reports only, and when two reports share one root (two cards from one
 turn) or one thread a typed reply carries the newest. This is how a card filed in a delegated
 child's turn is answered: its row is in the child's pod's session-kv, which the pod answering the
@@ -576,7 +576,7 @@ writes it as `source` on the log line of the attach. Under any reply but an `app
 prompt as typed; a steer queued during the task is not looked up, since its session has read the
 report, and a later message on the conversation is a new task and is.
 
-When the opening reply under the kanban notifier's report of a triage card is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
+When the opening reply under a report on the apply list (below) is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
 `_is_apply`, typed `apply`, `apply Option B` or `apply B: <option text>`, plus an option led by its label,
 `<label> — apply Option B` whose label is the title of the option it names, or `<label> — apply` whose label is the
 report's single proposed fix, both read from the report's "What to do" bullets as the buttons are made; a title the
@@ -597,8 +597,8 @@ without `replace`, first one kept, after checking `lib.ActionableReport` itself)
 `To authorize:` call to action (`lib.ActionableReport`, the kanban notifier's `actionable_report`). Under any other
 report, the gateway's own posted reports included, the `apply` is not recorded and the report is not attached: the
 turn gets the user's words under the line `lib.IncidentReportNothingToApply`. Any other reply gets the report as
-before. session-kv holds `POST /v1/incidents/apply` to the same rule, answering 409. A relayed report is
-acted on only under its own source, and the store is not read for an `apply` under one that is not on the list. Under a relayed `a2a-triage` report the `apply` acts on the stored row that offers a fix instead, and is refused when there is none: the gateway relays each triage report that passes its gate, while the store keeps the thread's first. The
+before. session-kv holds `POST /v1/incidents/apply` to the same rule, answering 409. A relayed report
+other than `a2a-triage` is acted on under its own source, and the store is not read for an `apply` under one that is not on the list. Under a relayed `a2a-triage` report the `apply` acts instead on the stored `a2a-triage` row at the home thread, where the gateway keeps it, when that row offers a fix, and is refused otherwise: the gateway relays each triage report that passes its gate, while the store keeps the thread's first. Another row in the thread, the kanban notifier's card included, is not acted on under it. The
 relayed report's source is the one the gateway kept with the post (`lib.PushedReport.Source`): a kanban card's
 report carries the card relay's `kanban-triage`, so an `apply` under a triage card's relayed report on the A2A path
 is acted on. Under a

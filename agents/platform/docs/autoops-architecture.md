@@ -190,9 +190,11 @@ This is what makes follow-up work: an engineer replies _"apply Option B"_ hours 
 knows what Option B was. Four paths write it: the cron report relay, in-process; `send_notification`, when
 the session row names a thread, whether or not the report was posted into it; the kanban notifier, when it delivers a card whose result carries
 a fix a reply could authorise into one; and the hermes-bridge, for each report the A2A gateway posts
-into a home-channel thread (a scheduled report, the report of an alert route's run, a thread delivery's result), asked over the bus (`chat.incident`). Only the kanban notifier is on the event-triage path, and it is the only one
-that gates on the report's shape rather than on where the write came from — the notifier cannot tell an
-event-triage card from an ordinary one by the time it runs, so the artifact is the test.
+into a home-channel thread (a scheduled report, the report of an alert route's run, a thread delivery's result), asked over the bus (`chat.incident`). Two of them gate on the report's shape rather than on where the write came from. The kanban notifier is on
+the event-triage path and cannot tell an event-triage card from an ordinary one by the time it runs, so the
+artifact is the test. The gateway and the hermes-bridge hold an `a2a-triage` write (a triage trigger's report
+posted into the alert's thread) to the same: the gateway keeps it only for a completed run whose report offers
+options, and the bridge and `POST /v1/incidents` refuse one that offers none.
 
 The remote writers go through `POST /v1/incidents`, which keeps the first report per thread by default: later chatter in the
 thread cannot overwrite the decision record. The one exception is a write under a source an `apply` acts on (the kanban notifier's `kanban-triage`, and the A2A gateway's `a2a-triage`), which takes over a row whose source is '' (a `send_notification` post, or a row from before the sources); its own rows and every other named row stay first-write-wins. The hermes-bridge sends `replace: true` with the source of the report's kind: `a2a-schedule` for a scheduled report, because a schedule posts
