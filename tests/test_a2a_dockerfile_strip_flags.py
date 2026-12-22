@@ -27,14 +27,20 @@ EXPECTED_GO_DOCKERFILES = frozenset(
     }
 )
 RUN_INSTRUCTION_RE = re.compile(r"^RUN\s+(.*)$", re.IGNORECASE)
-GO_BUILD_RE = re.compile(r"\bgo\s+(?:-C(?:=|\s+)\S+\s+)?build\b")
+GO_BUILD_RE = re.compile(
+    r"""\bgo\s+(?:--?C(?:=|\s+)(?:"[^"]*"|'[^']*'|\S+)\s+)?build\b"""
+)
 GO_BUILD_TOKEN = "go"
-GO_CHDIR_FLAG = "-C"
-GO_CHDIR_PREFIX = "-C="
+GO_CHDIR_FLAGS = frozenset({"-C", "--C"})
+GO_CHDIR_PREFIXES = ("-C=", "--C=")
 GO_CHDIR_ARG_STEP = 2
 BUILD_SUBCOMMAND = "build"
 END_OF_FLAGS = "--"
 COMMENT_PREFIX = "#"
+SINGLE_QUOTE = "'"
+DOUBLE_QUOTE = '"'
+BACKSLASH = "\\"
+WORD_START_DELIMITERS = frozenset({" ", "\t", ";", "|", "&", "("})
 DEFAULT_SOURCE = "<dockerfile>"
 UTF8_ENCODING = "utf-8"
 LDFLAGS_FLAG = "-ldflags"
@@ -42,15 +48,32 @@ LDFLAGS_PREFIX = "-ldflags="
 DOUBLE_DASH_LDFLAGS_FLAG = "--ldflags"
 DOUBLE_DASH_LDFLAGS_PREFIX = "--ldflags="
 REQUIRED_STRIP_FLAGS = frozenset({"-s", "-w"})
-# Build-stage tool in a2a/Dockerfile.worker; not copied into the runtime stage.
-UNSHIPPED_BUILD_PACKAGES = frozenset({"github.com/google/go-licenses/v2"})
+# Exact build-stage-only `go build` commands whose output is never copied into a runtime stage.
+UNSHIPPED_BUILD_COMMANDS = frozenset(
+    {
+        (
+            "a2a/Dockerfile.worker",
+            (
+                "go",
+                "-C",
+                "/licenses",
+                "build",
+                "-o",
+                "/usr/local/bin/go-licenses",
+                "github.com/google/go-licenses/v2",
+            ),
+        ),
+    }
+)
 COMMAND_SEPARATORS = frozenset({"&&", "||", ";", "|", "&", "(", ")"})
 LINE_CONTINUATION_RE = re.compile(r"\\[ \t]*\n(?:[ \t]*\n)*")
 
 
 def _dockerfile_run_commands(text: str) -> list[str]:
-    """Return joined RUN shell bodies, ignoring comment lines."""
-    uncommented = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(COMMENT_PREFIX))
+    """Return joined RUN shell bodies, ignoring full-line comments."""
+    uncommented = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith(COMMENT_PREFIX)
+    )
     joined = LINE_CONTINUATION_RE.sub(" ", uncommented)
     bodies: list[str] = []
     for raw in joined.splitlines():
@@ -60,13 +83,45 @@ def _dockerfile_run_commands(text: str) -> list[str]:
     return bodies
 
 
-def _tokenize_shell(body: str) -> list[str]:
-    """Split a POSIX shell command line, separating unspaced operators like `&&` and `;`.
+def _strip_inline_comment(body: str) -> str:
+    """Drop an unquoted POSIX shell `#` comment starting at a word boundary."""
+    in_single = False
+    in_double = False
+    escaped = False
+    at_word_start = True
+    for idx, ch in enumerate(body):
+        if escaped:
+            escaped = False
+            at_word_start = False
+            continue
+        if in_single:
+            if ch == SINGLE_QUOTE:
+                in_single = False
+            continue
+        if ch == BACKSLASH:
+            escaped = True
+            at_word_start = False
+            continue
+        if in_double:
+            if ch == DOUBLE_QUOTE:
+                in_double = False
+            continue
+        if ch == COMMENT_PREFIX and at_word_start:
+            return body[:idx]
+        if ch == SINGLE_QUOTE:
+            in_single = True
+            at_word_start = False
+        elif ch == DOUBLE_QUOTE:
+            in_double = True
+            at_word_start = False
+        else:
+            at_word_start = ch in WORD_START_DELIMITERS
+    return body
 
-    Leave `commenters` empty because Python's `shlex` treats `#` inside a word
-    (such as `${FOO#v}` or `${#FOO}`) as a comment start, unlike POSIX shell.
-    """
-    lexer = shlex.shlex(body, posix=True, punctuation_chars=True)
+
+def _tokenize_shell(body: str) -> list[str]:
+    """Split a POSIX shell command line after stripping unquoted word-start `#` comments."""
+    lexer = shlex.shlex(_strip_inline_comment(body), posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
     return list(lexer)
@@ -74,17 +129,17 @@ def _tokenize_shell(body: str) -> list[str]:
 
 def _go_build_args_start(tokens: list[str], idx: int) -> int | None:
     """If `tokens[idx:]` starts a `go [-C dir] build` command, return the index after `build`."""
-    if tokens[idx] != GO_BUILD_TOKEN:
+    if idx >= len(tokens) or tokens[idx] != GO_BUILD_TOKEN:
         return None
     cursor = idx + 1
-    while cursor < len(tokens):
+    if cursor < len(tokens):
         tok = tokens[cursor]
-        if tok == GO_CHDIR_FLAG:
+        if tok in GO_CHDIR_FLAGS:
+            if cursor + 1 >= len(tokens) or tokens[cursor + 1] in COMMAND_SEPARATORS:
+                return None
             cursor += GO_CHDIR_ARG_STEP
-        elif tok.startswith(GO_CHDIR_PREFIX):
+        elif tok.startswith(GO_CHDIR_PREFIXES):
             cursor += 1
-        else:
-            break
     if cursor < len(tokens) and tokens[cursor] == BUILD_SUBCOMMAND:
         return cursor + 1
     return None
@@ -94,11 +149,14 @@ def _go_build_commands(text: str, *, source: str = DEFAULT_SOURCE) -> list[list[
     """Extract argv slices for each shipped `go build` invocation inside a RUN line."""
     commands: list[list[str]] = []
     for body in _dockerfile_run_commands(text):
+        stripped = _strip_inline_comment(body)
         try:
-            tokens = _tokenize_shell(body)
+            tokens = _tokenize_shell(stripped)
         except ValueError as exc:
-            if GO_BUILD_RE.search(body):
-                raise AssertionError(f"{source}: failed to parse RUN containing `go build`: {exc}") from exc
+            if GO_BUILD_RE.search(stripped):
+                raise AssertionError(
+                    f"{source}: failed to parse RUN containing `go build`: {exc}"
+                ) from exc
             continue
         idx = 0
         while idx < len(tokens):
@@ -108,7 +166,7 @@ def _go_build_commands(text: str, *, source: str = DEFAULT_SOURCE) -> list[list[
                 while end < len(tokens) and tokens[end] not in COMMAND_SEPARATORS:
                     end += 1
                 argv = tokens[idx:end]
-                if not UNSHIPPED_BUILD_PACKAGES.intersection(argv[args_start - idx :]):
+                if (source, tuple(argv)) not in UNSHIPPED_BUILD_COMMANDS:
                     commands.append(argv)
                 idx = end
                 continue
@@ -177,29 +235,53 @@ class GoDockerfileStripFlagsTest(unittest.TestCase):
         sample = (
             """
         # go build -o /ignored .
-        RUN echo "unterminated's ok without go build"
+        RUN echo "unterminated without target
+        RUN echo ok # replaced go build
         RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
         RUN V=${FOO#v} CGO_ENABLED=0 go build -trimpath -o /out/a ./cmd/a """
-            + "\\ \n"
+            + "\\ \n\n"
             + """         && CGO_ENABLED=0 go build -trimpath -ldflags="-s" -o /out/b ./cmd/b \\
          && CGO_ENABLED=0 go build -trimpath --ldflags "-w -s -X main.v=1" -o /out/c ./cmd/c \\
-         && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -ldflags="-s" -o /out/d ./cmd/d;go -C /src build -o /out/e .
+         && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -ldflags="-s" -o /out/d ./cmd/d;go -C /src build -ldflags="-s -w" -o /out/e .
+        RUN go --C=/src build -o /out/e2 .
         RUN go build -- -ldflags="-s -w" .
-        RUN go build --ldflags="-s -w" -o /out/f .
+        RUN go build --ldflags="-s -w" -o /out/f . # don't strip
+        RUN go build -o /out/g . # TODO: -ldflags="-s -w"
+        RUN echo "#" && echo 'it' && echo \\# && go build -o /out/h .
+        RUN go -C /licenses build -o /out/ ./cmd/app github.com/google/go-licenses/v2
         """
         )
-        cmds = _go_build_commands(sample)
-        self.assertEqual(len(cmds), 7)
-        self.assertEqual(_missing_strip_flags(cmds[0]), {"-s", "-w"})
-        self.assertEqual(_missing_strip_flags(cmds[1]), {"-w"})
-        self.assertEqual(_missing_strip_flags(cmds[2]), set())
-        self.assertEqual(_missing_strip_flags(cmds[3]), {"-w"})
-        self.assertEqual(_missing_strip_flags(cmds[4]), {"-s", "-w"})
-        self.assertEqual(_missing_strip_flags(cmds[5]), {"-s", "-w"})
-        self.assertEqual(_missing_strip_flags(cmds[6]), set())
-        self.assertEqual(_missing_strip_flags(["go", "build", "-ldflags", "'unclosed"]), {"-s", "-w"})
+        cmds = _go_build_commands(sample, source="a2a/Dockerfile.worker")
+        expected = [
+            {"-s", "-w"},  # a
+            {"-w"},  # b
+            set(),  # c
+            {"-w"},  # d
+            set(),  # e (go -C /src build -ldflags="-s -w")
+            {"-s", "-w"},  # e2 (go --C=/src build)
+            {"-s", "-w"},  # -- stops flag scan
+            set(),  # f (inline comment with apostrophe stripped)
+            {"-s", "-w"},  # g (inline comment does not supply -ldflags)
+            {"-s", "-w"},  # h (quoted/escaped # does not truncate)
+            {"-s", "-w"},  # multi-package with go-licenses is NOT exempt
+        ]
+        self.assertEqual([_missing_strip_flags(cmd) for cmd in cmds], expected)
+
+        # Unshipped exemption is scoped strictly to a2a/Dockerfile.worker.
+        go_licenses_line = (
+            "RUN go -C /licenses build -o /usr/local/bin/go-licenses"
+            " github.com/google/go-licenses/v2\n"
+        )
+        self.assertEqual(
+            len(_go_build_commands(go_licenses_line, source="a2a/Dockerfile.gateway")), 1
+        )
+        self.assertEqual(_go_build_commands("RUN echo go -C && build\n"), [])
+        self.assertEqual(_missing_strip_flags([]), {"-s", "-w"})
+        self.assertEqual(
+            _missing_strip_flags(["go", "build", "-ldflags", "'unclosed"]), {"-s", "-w"}
+        )
         with self.assertRaises(AssertionError):
-            _go_build_commands('RUN go build -o "unclosed .')
+            _go_build_commands('RUN go -C "my dir" build -o "unclosed .')
 
 
 if __name__ == "__main__":
