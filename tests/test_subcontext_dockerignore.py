@@ -14,11 +14,11 @@ import re
 import unittest
 from pathlib import Path
 
-from test_images_ship_no_tests_or_lockfiles import ignore_rules, ignored
+from test_images_ship_no_tests_or_lockfiles import _tracked, ignore_rules, ignored
 
 _REPO = Path(__file__).resolve().parents[1]
 _DOCKERIGNORE_NAME = ".dockerignore"
-_GO_GLOB = "*.go"
+_GO_SUFFIX = ".go"
 _GO_TEST_SUFFIX = "_test.go"
 _GO_EMBED_DIRECTIVE = re.compile(r"^\s*//go:embed[ \t]+(.+)$")
 _GO_EMBED_TOKEN = re.compile(r'`([^`]*)`|("(?:\\.|[^"\\])*")|(\S+)')
@@ -32,7 +32,9 @@ _A2A_KEPT = (
     "LICENSE",
     "go.mod",
     "go.sum",
+    "cmd/gateway/main.go",
 )
+_A2A_SKIP_PREFIXES = ("docs",)
 _A2A_EXPECTED_EMBEDS = frozenset({
     "cmd/web-console/static/index.html",
 })
@@ -58,10 +60,14 @@ _OPERATOR_KEPT = (
     "LICENSE",
     "go.mod",
     "go.sum",
+    "cmd/main.go",
     "hack/go_fetch_retry.sh",
     "config/admission/unattended_writes_policy.go",
-    "config/admission/fallback/agentschedule-creator-policy-paramless.yaml",
 )
+# Synthetic paths checked only against `ignored()` (not `is_file()`), so nested
+# `!config/admission/` retention is guarded without coupling to an uncompiled file.
+_OPERATOR_SYNTHETIC_KEPT = ("config/admission/nested/policy.yaml",)
+_OPERATOR_SKIP_PREFIXES = ("testing", "internal/testing", "examples")
 _OPERATOR_EXPECTED_EMBEDS = frozenset({
     "config/admission/unattended-writes-policy.yaml",
     "internal/busmigrate/fresh_streams.json",
@@ -69,6 +75,11 @@ _OPERATOR_EXPECTED_EMBEDS = frozenset({
     "internal/cronmigrate/builtin_jobs.json",
 })
 _OPERATOR_EXCLUDED = (
+    ".git/config",
+    "cover.out",
+    "x.test",
+    ".DS_Store",
+    "nested/.DS_Store",
     "foo_test.go",
     "nested/bar_test.go",
     "testdata/fixture.json",
@@ -112,14 +123,25 @@ def _split_embed_patterns(raw: str) -> list[str]:
     return patterns
 
 
-def _embedded_files(context_dir: Path) -> set[str]:
-    """Return context-relative POSIX paths matched by `//go:embed` in non-test Go files."""
+def _embedded_files(
+    subdir: str,
+    context_dir: Path,
+    skip_prefixes: tuple[str, ...],
+) -> set[str]:
+    """Return context-relative POSIX paths matched by `//go:embed` in tracked non-test Go files."""
+    prefix = f"{subdir}/"
+    tracked = {rel.removeprefix(prefix) for rel in _tracked([subdir]) if rel.startswith(prefix)}
     found: set[str] = set()
-    for go_file in sorted(context_dir.rglob(_GO_GLOB)):
-        if go_file.name.endswith(_GO_TEST_SUFFIX):
+    for rel_go in sorted(tracked):
+        if not rel_go.endswith(_GO_SUFFIX) or rel_go.endswith(_GO_TEST_SUFFIX):
             continue
-        rel_parts = go_file.relative_to(context_dir).parts
+        if any(rel_go == sp or rel_go.startswith(f"{sp}/") for sp in skip_prefixes):
+            continue
+        go_file = context_dir / rel_go
+        rel_parts = Path(rel_go).parts
         if any(part in _SKIP_DIRS for part in rel_parts[:-1]):
+            continue
+        if not go_file.is_file():
             continue
         text = go_file.read_text(encoding="utf-8")
         for line in text.splitlines():
@@ -134,8 +156,10 @@ def _embedded_files(context_dir: Path) -> set[str]:
                 matched = False
                 for entry in sorted(go_file.parent.glob(pattern)):
                     if entry.is_file():
-                        found.add(entry.relative_to(context_dir).as_posix())
-                        matched = True
+                        entry_rel = entry.relative_to(context_dir).as_posix()
+                        if entry_rel in tracked:
+                            found.add(entry_rel)
+                            matched = True
                     elif entry.is_dir():
                         for child in sorted(entry.rglob(_ALL_GLOB)):
                             if not child.is_file():
@@ -146,8 +170,10 @@ def _embedded_files(context_dir: Path) -> set[str]:
                                 for part in child_rel
                             ):
                                 continue
-                            found.add(child.relative_to(context_dir).as_posix())
-                            matched = True
+                            child_ctx_rel = child.relative_to(context_dir).as_posix()
+                            if child_ctx_rel in tracked:
+                                found.add(child_ctx_rel)
+                                matched = True
                 if not matched:
                     raise AssertionError(
                         f"{go_file.relative_to(_REPO)}: //go:embed {token!r} matched no files"
@@ -162,11 +188,13 @@ class SubcontextDockerignoreTest(unittest.TestCase):
         kept: tuple[str, ...],
         expected_embeds: frozenset[str],
         excluded: tuple[str, ...],
+        skip_prefixes: tuple[str, ...],
+        synthetic_kept: tuple[str, ...] = (),
     ) -> None:
         context_dir = _REPO / subdir
         rules = ignore_rules((context_dir / _DOCKERIGNORE_NAME).read_text(encoding="utf-8"))
 
-        embeds = _embedded_files(context_dir)
+        embeds = _embedded_files(subdir, context_dir, skip_prefixes)
         self.assertTrue(
             expected_embeds <= embeds,
             f"{subdir}: missing expected //go:embed targets: "
@@ -184,6 +212,13 @@ class SubcontextDockerignoreTest(unittest.TestCase):
                     f"{subdir}/{_DOCKERIGNORE_NAME} must keep {rel}",
                 )
 
+        for rel in synthetic_kept:
+            with self.subTest(subdir=subdir, synthetic_kept=rel):
+                self.assertFalse(
+                    ignored(rel, rules),
+                    f"{subdir}/{_DOCKERIGNORE_NAME} must keep {rel}",
+                )
+
         for rel in excluded:
             with self.subTest(subdir=subdir, excluded=rel):
                 self.assertTrue(
@@ -192,7 +227,13 @@ class SubcontextDockerignoreTest(unittest.TestCase):
                 )
 
     def test_a2a_dockerignore(self) -> None:
-        self._check_context(_A2A_DIR, _A2A_KEPT, _A2A_EXPECTED_EMBEDS, _A2A_EXCLUDED)
+        self._check_context(
+            _A2A_DIR,
+            _A2A_KEPT,
+            _A2A_EXPECTED_EMBEDS,
+            _A2A_EXCLUDED,
+            _A2A_SKIP_PREFIXES,
+        )
 
     def test_k8s_operator_dockerignore(self) -> None:
         self._check_context(
@@ -200,6 +241,8 @@ class SubcontextDockerignoreTest(unittest.TestCase):
             _OPERATOR_KEPT,
             _OPERATOR_EXPECTED_EMBEDS,
             _OPERATOR_EXCLUDED,
+            _OPERATOR_SKIP_PREFIXES,
+            synthetic_kept=_OPERATOR_SYNTHETIC_KEPT,
         )
 
 
