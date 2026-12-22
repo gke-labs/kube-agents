@@ -199,7 +199,8 @@ type TriggerSubmit struct {
 	// schedule/<stream>, origin builtin, stream the schedule's report
 	// stream, and script the profile script a script run executes, absent on
 	// a prompt run. An event source's (#6572): name <source>/<kind>, origin
-	// builtin, no stream or script.
+	// builtin, no stream or script. A migrated schedule's (#9880): name
+	// schedule/<name>, origin migrated, no stream or script.
 	Trigger TriggerClaim `json:"trigger"`
 	// IdempotencyKey names the run: schedule/<ns>/<name>/<slot-unix> or
 	// run-now/<ns>/<name>/<token> for a schedule, <source>/<kind>/<token>
@@ -232,8 +233,8 @@ type TriggerSubmit struct {
 	// requester the schedule tool stamped on it (its
 	// kubeagents.x-k8s.io/created-by-backend and created-by-subject
 	// annotations), the person whose tier the run goes at. Required on an
-	// origin user submission, and never on a built-in one, which runs at the
-	// unattended tier for no person.
+	// origin user submission, and never on a built-in or migrated one, which
+	// runs at the unattended tier for no person.
 	Creator *TriggerCreator `json:"creator,omitempty"`
 }
 
@@ -272,7 +273,8 @@ const (
 
 // ValidateTriggerSubmit reports the first way s is malformed for source, or
 // nil. It checks the shape and the trigger's binding to the source: for the
-// schedule source, to its schedule (validateScheduleSubmit); for any other
+// schedule source, to its schedule (validateScheduleSubmit, or
+// validateMigratedScheduleSubmit for a migrated one); for any other
 // source, an event source, to an event kind (validateEventSubmit). Whether
 // the gateway admits the source at all, and whether the profile exists and
 // admits the unattended tier, is the gateway's to answer.
@@ -280,11 +282,18 @@ func ValidateTriggerSubmit(source string, s TriggerSubmit) error {
 	if !ValidSubjectToken(source) {
 		return fmt.Errorf("trigger source %q is not a dot-free DNS-1123 label", source)
 	}
-	if s.Trigger.Origin == TriggerOriginUser {
+	if s.Trigger.Origin == TriggerOriginMigrated {
+		// A migrated schedule's run (#9880): a schedule's trigger with no
+		// stream and no script, from the schedule source alone, naming no
+		// creator. Which schedules may submit it is the gateway's to check.
+		if err := validateMigratedScheduleSubmit(source, s); err != nil {
+			return err
+		}
+	} else if s.Trigger.Origin == TriggerOriginUser {
 		// A user schedule's run (#5624): its tier is its creator's, so it
 		// binds no trigger to its grant and runs no script and writes no
 		// report stream; ValidateTrigger, which every holder of a trigger
-		// shares, stays builtin-only.
+		// shares, takes builtin and migrated but never the user origin.
 		if err := validateUserScheduleSubmit(source, s); err != nil {
 			return err
 		}
@@ -348,6 +357,27 @@ func validateScheduleSubmit(source string, s TriggerSubmit) error {
 	}
 	if s.Schedule.Name != name {
 		return fmt.Errorf("trigger %q does not name schedule %q", s.Trigger.Name, s.Schedule.Name)
+	}
+	return validateIdempotencyKey(s.IdempotencyKey, s.Schedule)
+}
+
+// validateMigratedScheduleSubmit checks a migrated schedule's submission: the
+// schedule source only; a trigger ValidateTrigger admits for the migrated
+// origin (schedule/<name>, no stream, no script); the schedule it names and a
+// key for a run of it; and no creator.
+func validateMigratedScheduleSubmit(source string, s TriggerSubmit) error {
+	if source != TriggerSourceSchedule {
+		return fmt.Errorf("an origin %s submission comes from the %s source only, not %q", TriggerOriginMigrated, TriggerSourceSchedule, source)
+	}
+	if err := ValidateTrigger(s.Trigger.Name, s.Trigger.Origin, s.Trigger.Stream, s.Trigger.Script); err != nil {
+		return err
+	}
+	_, name, _ := strings.Cut(s.Trigger.Name, "/")
+	if !validDNS1123Label(s.Schedule.Namespace) || s.Schedule.Name != name {
+		return fmt.Errorf("trigger %q does not name schedule %s/%s", s.Trigger.Name, s.Schedule.Namespace, s.Schedule.Name)
+	}
+	if s.Creator != nil {
+		return fmt.Errorf("a %s schedule's submission names no creator", TriggerOriginMigrated)
 	}
 	return validateIdempotencyKey(s.IdempotencyKey, s.Schedule)
 }
@@ -590,7 +620,8 @@ type TriggerStatusReply struct {
 	// State is the task's A2A state, and Terminal whether it has ended. A
 	// completed run the gateway fails for want of its stored report answers
 	// failed, with Reason no-stored-report (no-cluster-in-scope when the
-	// install's scope definitely holds no cluster); until such a run's record has
+	// install's scope definitely holds no cluster, scope-listing-unavailable
+	// when the run's cluster listing was unavailable); until such a run's record has
 	// decided, its terminal is held back for at most three minutes
 	// (working, not Terminal). See a2a/gateway/trigger_ingress.go
 	// handleTriggerStatus.
@@ -609,8 +640,9 @@ type TriggerStatusReply struct {
 	// `reason: <token>[ - detail]` terminal message, never its detail, and
 	// only a token the gateway knows (its reason tables); or, on a completed
 	// run the gateway fails for want of its stored report, no-stored-report,
-	// or no-cluster-in-scope when the install's scope definitely holds no
-	// cluster. Omitted otherwise.
+	// or in its place no-cluster-in-scope when the install's scope definitely
+	// holds no cluster and scope-listing-unavailable when the run's cluster
+	// listing was unavailable. Omitted otherwise.
 	// The reconciler stores it on the run (AgentScheduleRun.reason).
 	Reason string `json:"reason,omitempty"`
 	// DeliveryReason is why the report was not posted, or may not have been:

@@ -4,7 +4,9 @@ import json
 import re
 import sqlite3
 import sys
+import os
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -14,6 +16,21 @@ import post_merge_check
 
 NOW = datetime(2026, 11, 12, 9, 0, tzinfo=timezone.utc)
 REPO = "https://github.com/acme/fleet"
+
+
+# fleet_scope_targets refuses a profile worker's task that names no scope
+# render, and a worker's shell carries the variable that marks one; these
+# tests read the scope as the agent pod does, so run them without it.
+_NOT_ON_A_PROFILE_WORKER = unittest.mock.patch.dict(os.environ)
+
+
+def setUpModule():
+    _NOT_ON_A_PROFILE_WORKER.start()
+    os.environ.pop("CREDENTIAL_PROXY_TASK_TOKEN_FILE", None)
+
+
+def tearDownModule():
+    _NOT_ON_A_PROFILE_WORKER.stop()
 
 
 def schema() -> str:
@@ -722,6 +739,16 @@ class WatchHealthTest(unittest.TestCase):
         self.cluster.budgets = [{"metadata": {"name": "checkout-pdb"}, "spec": {"selector": {"matchLabels": {"app": "checkout"}}}}]
         self.assertEqual(self.tick(2)["applied"], [f"{REPO}/pull/1"])
         self.assertTrue(self.row()["sync_state"].startswith("observed"), self.row()["sync_state"])
+
+    def test_direct_observation_requires_recorded_budget_name(self):
+        self.conn.execute("UPDATE post_merge_records SET budget = 'checkout-pdb' WHERE number = 1")
+        self.cluster.apps = [argo_app(namespace="elsewhere")]
+        self.cluster.budgets = [{"metadata": {"name": "handmade-pdb"}, "spec": {"selector": {"matchLabels": {"app": "checkout"}}}}]
+        self.assertEqual(self.tick(1)["waiting"], [f"{REPO}/pull/1"])
+        self.assertIn("no budget checkout-pdb selects the workload yet", self.row()["sync_state"])
+        self.cluster.budgets.append({"metadata": {"name": "checkout-pdb"}, "spec": {"selector": {"matchLabels": {"app": "checkout"}}}})
+        self.assertEqual(self.tick(2)["applied"], [f"{REPO}/pull/1"])
+        self.assertIn("budget checkout-pdb selects the workload", self.row()["sync_state"])
 
     def test_a_deleted_workload_fails_with_the_reason_and_is_not_read_again(self):
         self.cluster.apps = [argo_app()]
@@ -1752,6 +1779,55 @@ class RiskPostMergeCheckTest(unittest.TestCase):
         self.assertEqual(seen["closed"], [url])
         self.assertIsNone(self.conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,)).fetchone())
 
+    def test_notice_merges_default_lookup_resolves_the_cluster_under_either_home(self):
+        # The cron ticker runs the check with HERMES_HOME set to the platform
+        # profile's home; a hand run has the data root there. PLATFORM_AGENT_HOME
+        # is the data root in both, also when that root sits inside a directory
+        # that is itself named like the profiles directory.
+        import os
+        import tempfile
+        from unittest import mock
+
+        import gitops_workspace
+        import profile_scaffold
+
+        classify = lambda repo, number, proposal: {
+            "risk_level": "low",
+            "supported": True,
+            "effective_changes": True,
+            "reasons": [{"code": "WORKLOAD_REPLICA_BUMP"}],
+            "resources": [{"file": "clusters/dev-us/shop/web.yaml", "kind": "Deployment", "namespace": "shop", "name": "web"}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_root = Path(tmp) / "data"
+            nested_root = profile_scaffold.profiles_base(Path(tmp)) / "data"
+            for root in (plain_root, nested_root):
+                cluster_home = profile_scaffold.profiles_base(root) / "cluster-proj-a-dev-us-us-central1"
+                cluster_home.mkdir(parents=True)
+                (cluster_home / "config.yaml").write_text(
+                    "cluster_identity:\n  project: proj-a\n  cluster: dev-us\n  location: us-central1\n", encoding="utf-8"
+                )
+                (profile_scaffold.profiles_base(root) / "platform").mkdir()
+            homes = {
+                "data root": (plain_root, plain_root),
+                "platform profile home": (plain_root, profile_scaffold.profiles_base(plain_root) / "platform"),
+                "data root under a directory named like the profiles directory": (nested_root, nested_root),
+            }
+            for number, (name, (root, hermes_home)) in enumerate(homes.items(), start=120):
+                env = {"PLATFORM_AGENT_HOME": str(root), "HERMES_HOME": str(hermes_home)}
+                with self.subTest(home=name), mock.patch.dict(os.environ, env), mock.patch.dict(sys.modules):
+                    # board_snapshot binds its paths from HERMES_HOME at import; each
+                    # case is a new process in production, so nothing may carry over.
+                    sys.modules.pop("board_snapshot", None)
+                    self.assertEqual(gitops_workspace.agent_home(), str(root))
+                    url = self._insert_pending(number)
+                    forge = FakeForge({number: {"state": "merged", "closed": NOW.isoformat(), "mergeCommit": "abc", "labels": []}})
+                    seen = post_merge_check.notice_merges(self.conn, forge, NOW, classify_risk=classify)
+                    self.assertEqual(seen["merged"], [url])
+                    self.assertEqual(seen["closed"], [])
+                    row = dict(self.conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,)).fetchone())
+                    self.assertEqual(row["kind"], "risk:WORKLOAD_REPLICA_BUMP")
+                    self.assertEqual((row["cluster"], row["project"], row["location"]), ("dev-us", "proj-a", "us-central1"))
 
 if __name__ == "__main__":
     unittest.main()

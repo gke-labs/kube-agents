@@ -113,7 +113,7 @@ func (g *Gateway) postMessage(conversation string, m OutMessage) {
 	last := len(chunks) - 1
 	for i, chunk := range chunks[:last] {
 		if _, err := g.postChunk(conversation, chunk, i > 0); err != nil {
-			g.log.Error("post failed", "conversation", conversation, "err", err)
+			g.log.Error("post failed", "conversation", conversation, ratedLogKey(m.Feedback), m.Feedback, "err", err)
 			return
 		}
 	}
@@ -121,7 +121,7 @@ func (g *Gateway) postMessage(conversation string, m OutMessage) {
 	// (postTextOnly); one whose API refuses them leaves the chunk to Post.
 	if _, err := g.adapter.PostMessage(conversation, OutMessage{Text: chunks[last], Feedback: m.Feedback, Continues: last > 0}); err != nil {
 		g.log.Warn("posting an answer's last chunk with its rating controls failed; posting it as text",
-			"conversation", conversation, "err", err)
+			"conversation", conversation, ratedLogKey(m.Feedback), m.Feedback, "err", err)
 		g.post(conversation, chunks[last])
 	}
 }
@@ -263,7 +263,7 @@ func (g *Gateway) renderLine(conversation, messageID, line string, rs *relayStat
 	}
 	// The line shows a layout it should not any more: replace it whole.
 	if err := g.adapter.EditMessage(conversation, messageID, OutMessage{Text: line, Stop: stop}); err != nil {
-		g.log.Warn("rolling line edit failed", "conversation", conversation, "err", err)
+		g.log.Warn("rolling line edit failed", "conversation", conversation, taskAttr(stop), "err", err)
 		return false
 	}
 	rs.lineLaidOut = false

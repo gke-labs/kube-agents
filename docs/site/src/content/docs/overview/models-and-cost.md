@@ -38,6 +38,6 @@ For current model rates, consult your provider's published pricing page (for exa
 
 ## Where to go next
 
-- [Inference gateway](/kube-agents/concepts/inference-gateway/) — detailed configuration for Vertex AI Workload Identity, Anthropic, OpenAI, SAP AI Core, and vLLM.
-- [Quick start (GKE)](/kube-agents/install/quickstart-gke/) — install with your preferred model provider.
-- [Fleet sizing](/kube-agents/deploy/fleet-sizing/) — compute sizing profiles (`small`, `medium`, `fleet`) for your cluster count.
+- [Inference gateway](/concepts/inference-gateway/) — detailed configuration for Vertex AI Workload Identity, Anthropic, OpenAI, SAP AI Core, and vLLM.
+- [Quick start (GKE)](/install/quickstart-gke/) — install with your preferred model provider.
+- [Fleet sizing](/deploy/fleet-sizing/) — compute sizing profiles (`small`, `medium`, `fleet`) for your cluster count.

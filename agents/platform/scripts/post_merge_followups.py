@@ -22,6 +22,16 @@ the step-down's marker, so the customer is told and ``post_merge_stepdown.py``
 treats the fix as handled. A record needs its ``environment`` first; one
 without it waits.
 
+A ``retry`` whose answer carries :data:`RATE_LIMITED_CODE` failed only because
+the forge refused for rate limit, or the broker held the call. It does not use
+up an attempt. The next attempt waits for the time the answer names
+(:data:`RETRY_AT_KEY`), or for the next run when it names none; the wait is
+kept in ``followup_detail``. :data:`FOLLOWUP_WINDOW` still ends it. Within one
+run the records last refused that way are run after the others, so they cannot
+use up the run's limit ahead of a record that would succeed, and once a
+repository's follow-up is refused that way its other records wait for the next
+run, so a forge that is refusing is asked once a repository a run.
+
 :func:`notice_reverts` stamps ``reverted_at`` once the revert a step-down
 opened has merged. The ``post-merge-check`` cron job runs both
 (``post_merge_outcome.tick``). No model is involved.
@@ -76,6 +86,11 @@ FAILED = "failed"
 #: under ``draftRefused`` the pull requests the forge opened ready for review although draft mode
 #: is on, and the next attempt is told (``--draft-refused``), so it does not take them for its own.
 DRAFT_REFUSED_NAMES = ("revert", "stepDown")
+#: ``post_merge_stepdown.RATE_LIMITED_CODE``, ``CODE_KEY`` and ``RETRY_AT_KEY``; equal, as a test
+#: pins. A script from a sandbox image that does not report the code is counted as before.
+RATE_LIMITED_CODE = "FORGE_RATE_LIMITED"
+CODE_KEY = "code"
+RETRY_AT_KEY = "retryAt"
 
 FOLLOWUP_COLUMNS = ("url", "repo", "number", "kind", "environment", "outcome", "outcome_at", "followup_state",
                     "followup_attempts", "followup_detail")
@@ -205,6 +220,22 @@ def _draft_refused(answer: dict) -> list[str]:
     return [name for name in DRAFT_REFUSED_NAMES if isinstance(listed, list) and name in listed]
 
 
+def _rate_limited(answer: dict) -> bool:
+    """Whether ``answer`` says the attempt failed on rate-limit refusals alone: by the code, never the text."""
+    return answer.get(CODE_KEY) == RATE_LIMITED_CODE
+
+
+def _retry_at(detail: dict) -> datetime | None:
+    """The time a rate-limited ``detail`` says to try again at, or None when it names none it can read."""
+    stamp = detail.get(RETRY_AT_KEY)
+    if not _rate_limited(detail) or not isinstance(stamp, int) or isinstance(stamp, bool):
+        return None
+    try:
+        return datetime.fromtimestamp(stamp, timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def _detail(answer: dict) -> str:
     """``answer`` as ``followup_detail``: whole JSON within :data:`DETAIL_CHARS`, never cut mid-document."""
     bounded = {key: (value[:FIELD_CHARS] if isinstance(value, str) else value) for key, value in answer.items()}
@@ -217,6 +248,10 @@ def _detail(answer: dict) -> str:
     keep = {key: bounded[key] for key in ("action", "revert", "stepDown", "gaveUp") if isinstance(bounded.get(key), str)}
     if _draft_refused(bounded):
         keep["draftRefused"] = _draft_refused(bounded)
+    if _rate_limited(bounded):
+        keep[CODE_KEY] = RATE_LIMITED_CODE
+        if _retry_at(bounded) is not None:
+            keep[RETRY_AT_KEY] = bounded[RETRY_AT_KEY]
     return json.dumps({**keep, "reason": _reason(answer)}, sort_keys=True)
 
 
@@ -238,15 +273,21 @@ def run_followups(conn: sqlite3.Connection, script: SandboxScript = sandbox_scri
     retried, ``failed`` once given up), ``followup_attempts`` and
     ``followup_detail``. At most ``limit`` records are acted on a call. A
     step-down still in ``retry`` when its outcome turns :data:`FOLLOWUP_WINDOW`
-    old is given up as if capped, and its give-up comment posted.
+    old is given up as if capped, and its give-up comment posted. A ``retry``
+    for rate limit alone leaves ``followup_attempts`` as it was, and the record
+    is listed under ``waiting`` until the time it was told to try again at, and
+    in a run where an earlier record of its repository was refused that way.
     """
     now = now or datetime.now(timezone.utc)
     seen: dict[str, list[str]] = {
         "stepped-down": [], "offered": [], "none": [], RETRY: [], FAILED: [], "waiting": [], "errors": []
     }
     ran = 0
-    for values in conn.execute(FOLLOWUP_SQL).fetchall():
-        record = dict(zip(FOLLOWUP_COLUMNS, values))
+    refusing: set[str] = set()  # the repositories whose forge refused a follow-up for rate limit in this run
+    rows = [dict(zip(FOLLOWUP_COLUMNS, values)) for values in conn.execute(FOLLOWUP_SQL).fetchall()]
+    # Newest first, as read, with the records last refused for rate limit after all the others.
+    rows.sort(key=lambda row: _rate_limited(_load_detail(row["followup_detail"])))
+    for record in rows:
         url, attempts = record["url"], int(record["followup_attempts"] or 0)
         # An outcome_at that cannot be read counts as old: never acted on fresh, never retried for ever.
         age = _since(record["outcome_at"], now)
@@ -254,6 +295,13 @@ def run_followups(conn: sqlite3.Connection, script: SandboxScript = sandbox_scri
         if expired and record["followup_state"] != RETRY:
             continue  # an old outcome is not followed up, so turning the switch on does not act on history
         if record["environment"] is None:
+            seen["waiting"].append(url)
+            continue
+        wait_until = _retry_at(_load_detail(record["followup_detail"]))
+        runs_script = not expired and attempts < FOLLOWUP_ATTEMPTS
+        if runs_script and (record["repo"] in refusing or (wait_until is not None and now < wait_until)):
+            # Refused for rate limit: not run before the time the refusal named, nor again in a run
+            # that has just had the refusal for this repository. The record stays as it is.
             seen["waiting"].append(url)
             continue
         if ran >= limit:
@@ -284,7 +332,10 @@ def run_followups(conn: sqlite3.Connection, script: SandboxScript = sandbox_scri
                 logger.warning("post-merge check: the follow-up for %s failed: %r", url, exc)
                 action, answer = RETRY, {"reason": str(exc)}
             if action == RETRY:
-                attempts += 1
+                if _rate_limited(answer):
+                    refusing.add(record["repo"])  # a rate-limit refusal alone does not use up an attempt
+                else:
+                    attempts += 1
                 # A revert an earlier attempt opened stays named, whatever this attempt answered.
                 earlier = _load_detail(record["followup_detail"]).get("revert")
                 if isinstance(earlier, str) and earlier and not answer.get("revert"):

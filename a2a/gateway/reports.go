@@ -135,8 +135,8 @@ const (
 )
 
 // pushedReports is the cache: per conversation, its last reports in order,
-// each with the root of the task it reported on and the id of the message
-// it was posted as.
+// each with the root of the task it reported on, the id of the message it
+// was posted as, and the incident source of the run that posted it.
 type pushedReports struct {
 	mu             sync.Mutex
 	byConversation map[string][]pushedReport
@@ -216,8 +216,56 @@ type reportHit struct {
 
 type pushedReport struct {
 	root, message, text string
-	seq                 uint64
-	postedAt            time.Time
+	// incidentSource is the incident source of the run that posted the
+	// report (lib.PushedReport.IncidentSource), for the post of an alert
+	// route's run or a plant that the plant route marked as one; or the card
+	// relay's source for a kanban card's report (lib.CardReportSource,
+	// lib.PushedReport.CardSource); "" for each other report.
+	incidentSource string
+	seq            uint64
+	postedAt       time.Time
+}
+
+// keptReport is a kept report as a read hands it to a turn: its text, and
+// the incident source of the run that posted it, read in the same step as
+// the text so that a report never goes out without the mark it was kept
+// with.
+type keptReport struct {
+	text           string
+	incidentSource string
+}
+
+// kept is r as a read hands it to a turn.
+func (r pushedReport) kept() keptReport {
+	return keptReport{text: r.text, incidentSource: r.incidentSource}
+}
+
+// pushed is k as the part a turn carries, on taskID's behalf ("" for a
+// thread's report): a card relay's source goes out as CardSource, any
+// other as IncidentSource (reportSources).
+func (k keptReport) pushed(taskID string) lib.PushedReport {
+	incident, card := reportSources(k.incidentSource)
+	return lib.PushedReport{TaskID: taskID, Text: k.text, IncidentSource: incident, CardSource: card}
+}
+
+// reportSources splits the source a report is kept with into the incident
+// source and the card source that its row and its part carry: a source on
+// lib.CardReportSources is the card source, any other the incident source.
+func reportSources(source string) (incident, card string) {
+	if card := lib.CardReportSource(source); card != "" {
+		return "", card
+	}
+	return source, ""
+}
+
+// keptSource is the source a report read back from rec is kept with: the
+// row's incident source, else its card source when that is on
+// lib.CardReportSources (one off the list reads as none).
+func keptSource(rec *lib.ReportRecord) string {
+	if rec.IncidentSource != "" {
+		return rec.IncidentSource
+	}
+	return lib.CardReportSource(rec.CardSource)
 }
 
 // reportStanding is where the report posted as a clicked message stands
@@ -269,9 +317,17 @@ func reportWriteAddress(conversation, root string) (lib.ReportAddress, bool) {
 // put keeps text as a report posted into conversation as message on root's
 // behalf, cut to the cap, forgets what the bounds no longer hold, and stores
 // the report in the bucket when there is one. The stored row names message
-// (lib.ReportRecord.MessageID).
+// (lib.ReportRecord.MessageID). The report is kept with no incident source
+// (putAs).
 func (p *pushedReports) put(conversation, root, message, text string) {
-	if store, _ := p.keepMemory(conversation, root, message, text); store != nil {
+	p.putAs(conversation, root, message, text, "")
+}
+
+// putAs is put with the incident source of the run that posted the report
+// (lib.PushedReport.IncidentSource), or the card relay's source of a kanban
+// card's report, kept in memory and on the stored row (reportSources).
+func (p *pushedReports) putAs(conversation, root, message, text, incidentSource string) {
+	if store, _ := p.keepMemoryAs(conversation, root, message, text, incidentSource); store != nil {
 		store()
 	}
 }
@@ -282,8 +338,17 @@ func (p *pushedReports) put(conversation, root, message, text string) {
 // undoes the memory write if the post itself fails to go out. The notify route
 // can thus record the report before emitting a frame or answering the
 // requester, roll it back if emitting the frame fails, and write the bucket
-// after answering. The stored row names message.
+// after answering. The stored row names message. The report is kept with no
+// incident source (keepMemoryAs).
 func (p *pushedReports) keepMemory(conversation, root, message, text string) (store, rollback func()) {
+	return p.keepMemoryAs(conversation, root, message, text, "")
+}
+
+// keepMemoryAs is keepMemory with the incident source of the run that posted
+// the report, or the card relay's source of a kanban card's report, kept in
+// memory and on the stored row (lib.ReportRecord.IncidentSource or
+// CardSource, reportSources).
+func (p *pushedReports) keepMemoryAs(conversation, root, message, text, incidentSource string) (store, rollback func()) {
 	if len(text) > lib.PushedReportTextCap {
 		// truncateRunes appends its one-rune mark, so the budget leaves room
 		// for it as well as the note.
@@ -296,7 +361,7 @@ func (p *pushedReports) keepMemory(conversation, root, message, text string) (st
 		first := posts[0]
 		evicted = &first
 	}
-	seq := p.keepLocked(conversation, root, message, text, postedAt)
+	seq := p.keepLocked(conversation, root, message, text, incidentSource, postedAt)
 	// The note of the thread's newest kept report, under the key of the
 	// thread's row; a conversation with no thread address gets none.
 	thread, threaded := threadRowKey(conversation)
@@ -334,10 +399,12 @@ func (p *pushedReports) keepMemory(conversation, root, message, text string) (st
 		p.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), reportRowTimeout)
 		defer cancel()
+		incident, card := reportSources(incidentSource)
 		err := p.durable.PutReport(ctx, &lib.ReportRecord{
 			Text: text, Source: lib.ReportSourceRelay, PostedAt: postedAt,
 			Conversation: strings.TrimSpace(conversation), Root: root,
 			ChatID: addr.ChatID, ThreadID: addr.ThreadID, MessageID: message,
+			IncidentSource: incident, CardSource: card,
 		})
 		if err != nil {
 			p.logger().Warn("pushed report not stored; it is kept in memory alone and a restart forgets it",
@@ -472,14 +539,15 @@ func (p *pushedReports) unkeepMemory(conversation string, seq uint64, evicted *p
 // keepLocked appends a report to conversation's and forgets what the bounds
 // no longer hold, returning the report's number. message is the id of the
 // message the report was posted as; "" for a row read back from the bucket,
-// which is kept under none. Under p.mu.
-func (p *pushedReports) keepLocked(conversation, root, message, text string, postedAt time.Time) uint64 {
+// which is kept under none. incidentSource is the incident source of the run
+// that posted the report, "" for most. Under p.mu.
+func (p *pushedReports) keepLocked(conversation, root, message, text, incidentSource string, postedAt time.Time) uint64 {
 	if p.byConversation == nil {
 		p.byConversation = map[string][]pushedReport{}
 	}
 	posts, known := p.byConversation[conversation]
 	p.seq++
-	posts = append(posts, pushedReport{root: root, message: message, text: text, seq: p.seq, postedAt: postedAt})
+	posts = append(posts, pushedReport{root: root, message: message, text: text, incidentSource: incidentSource, seq: p.seq, postedAt: postedAt})
 	p.bytes += len(text)
 	if len(posts) > pushedReportsPerConversation {
 		p.bytes -= len(posts[0].text)
@@ -506,38 +574,40 @@ func (p *pushedReports) forgetOldest() {
 // latest is the newest report kept for conversation, whatever task it was
 // on (what the next human turn that opens in a chat thread is under), and
 // that report's number, for forgetThrough once that turn is on the bus.
-func (p *pushedReports) latest(conversation string) (string, uint64, bool) {
+func (p *pushedReports) latest(conversation string) (keptReport, uint64, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	posts := p.byConversation[conversation]
 	if len(posts) == 0 {
-		return "", 0, false
+		return keptReport{}, 0, false
 	}
 	newest := posts[len(posts)-1]
-	return newest.text, newest.seq, true
+	return newest.kept(), newest.seq, true
 }
 
 // latestOrStored is latest, and when memory has nothing for conversation,
 // the thread's stored row (lib.ReportAddresses with no task), unless this
 // process already forgot a report posted as late (consumed). A row read
 // back is kept in memory as the conversation's report, numbered like any
-// other, so forgetThrough forgets it once the turn is on the bus.
-func (p *pushedReports) latestOrStored(conversation string) (string, uint64, bool) {
-	if text, seq, ok := p.latest(conversation); ok || p.durable == nil {
-		return text, seq, ok
+// other, so forgetThrough forgets it once the turn is on the bus. It is kept
+// with the incident source that its row names.
+func (p *pushedReports) latestOrStored(conversation string) (keptReport, uint64, bool) {
+	if report, seq, ok := p.latest(conversation); ok || p.durable == nil {
+		return report, seq, ok
 	}
 	rec, ok := p.stored(conversation, "", func(*lib.ReportRecord) bool { return true }, true)
 	if !ok {
-		return "", 0, false
+		return keptReport{}, 0, false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if posts := p.byConversation[conversation]; len(posts) > 0 {
 		// A report kept while the row was read is newer: memory's stands.
 		newest := posts[len(posts)-1]
-		return newest.text, newest.seq, true
+		return newest.kept(), newest.seq, true
 	}
-	return rec.Text, p.keepLocked(conversation, rec.Root, "", rec.Text, rec.PostedAt), true
+	seq := p.keepLocked(conversation, rec.Root, "", rec.Text, keptSource(rec), rec.PostedAt)
+	return keptReport{text: rec.Text, incidentSource: keptSource(rec)}, seq, true
 }
 
 // byMessage is the report kept for conversation that was posted as message
@@ -546,19 +616,19 @@ func (p *pushedReports) latestOrStored(conversation string) (string, uint64, boo
 // message is under. An empty message names none. Memory alone is read: the
 // bucket is not read for the report of a click, and a row read back is kept
 // under no message.
-func (p *pushedReports) byMessage(conversation, message string) (string, uint64, bool) {
+func (p *pushedReports) byMessage(conversation, message string) (keptReport, uint64, bool) {
 	if message == "" {
-		return "", 0, false
+		return keptReport{}, 0, false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	posts := p.byConversation[conversation]
 	for i := len(posts) - 1; i >= 0; i-- {
 		if posts[i].message == message {
-			return posts[i].text, posts[i].seq, true
+			return posts[i].kept(), posts[i].seq, true
 		}
 	}
-	return "", 0, false
+	return keptReport{}, 0, false
 }
 
 // clickedStanding is where the report posted as message stands among the
@@ -706,7 +776,7 @@ func (p *pushedReports) clickedStanding(conversation, message string) reportStan
 // platform route before may have a consumed note). Nothing is forgotten and
 // nothing read back is kept in memory, so every turn reads it again; the
 // bucket read is cached (hits).
-func (p *pushedReports) current(conversation string) (string, bool) {
+func (p *pushedReports) current(conversation string) (keptReport, bool) {
 	horizon := p.clock().Add(-reportRetention)
 	p.mu.Lock()
 	posts := p.byConversation[conversation]
@@ -717,19 +787,19 @@ func (p *pushedReports) current(conversation string) (string, bool) {
 		// which a session-routed thread doesn't have today; memory stands,
 		// as it does in latestOrStored.
 		if !newest.postedAt.After(horizon) {
-			return "", false
+			return keptReport{}, false
 		}
-		return newest.text, true
+		return newest.kept(), true
 	}
 	p.mu.Unlock()
 	if p.durable == nil {
-		return "", false
+		return keptReport{}, false
 	}
 	rec, ok := p.stored(conversation, "", func(rec *lib.ReportRecord) bool { return rec.PostedAt.After(horizon) }, false)
 	if !ok {
-		return "", false
+		return keptReport{}, false
 	}
-	return rec.Text, true
+	return keptReport{text: rec.Text, incidentSource: keptSource(rec)}, true
 }
 
 // stored is the first row at lib.ReportAddresses(conversation, "", root)
@@ -997,34 +1067,49 @@ func (p *pushedReports) forgetLocked(conversation string) {
 	p.order = slices.DeleteFunc(p.order, func(c string) bool { return c == conversation })
 }
 
-// byRoot is the newest report kept for conversation on root's behalf.
+// byRoot is the text of the newest report kept for conversation on root's
+// behalf (keptByRoot).
 func (p *pushedReports) byRoot(conversation, root string) (string, bool) {
+	report, ok := p.keptByRoot(conversation, root)
+	return report.text, ok
+}
+
+// keptByRoot is the newest report kept for conversation on root's behalf,
+// with the source it was kept with, read in the same step as its text.
+func (p *pushedReports) keptByRoot(conversation, root string) (keptReport, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	posts := p.byConversation[conversation]
 	for i := len(posts) - 1; i >= 0; i-- {
 		if posts[i].root == root {
-			return posts[i].text, true
+			return posts[i].kept(), true
 		}
 	}
-	return "", false
+	return keptReport{}, false
 }
 
-// byRootOrStored is byRoot, and when memory has nothing on root, the first
+// byRootOrStored is the text of keptByRootOrStored's report.
+func (p *pushedReports) byRootOrStored(conversation, root string) (string, bool) {
+	report, ok := p.keptByRootOrStored(conversation, root)
+	return report.text, ok
+}
+
+// keptByRootOrStored is keptByRoot, and when memory has nothing on root, the first
 // stored row on root at lib.ReportAddresses(conversation, "", root): the
 // console row (conversation, conversation#root), then the thread's own row
 // when conversation is a thread and its newest report was on root. Nothing
 // is kept in memory from the read; a console reply may name the same root
-// again, and reads it again.
-func (p *pushedReports) byRootOrStored(conversation, root string) (string, bool) {
-	if text, ok := p.byRoot(conversation, root); ok || p.durable == nil {
-		return text, ok
+// again, and reads it again. The report is read with the source it was
+// kept with, as latestOrStored reads a thread's.
+func (p *pushedReports) keptByRootOrStored(conversation, root string) (keptReport, bool) {
+	if report, ok := p.keptByRoot(conversation, root); ok || p.durable == nil {
+		return report, ok
 	}
 	rec, ok := p.stored(conversation, root, func(rec *lib.ReportRecord) bool { return rec.Root == root }, true)
 	if !ok {
-		return "", false
+		return keptReport{}, false
 	}
-	return rec.Text, true
+	return keptReport{text: rec.Text, incidentSource: keptSource(rec)}, true
 }
 
 // relayedReport is the kept report a human turn on rec's conversation is
@@ -1063,6 +1148,18 @@ func (p *pushedReports) byRootOrStored(conversation, root string) (string, bool)
 // on a session pod with no report kept as its message
 // (unreportedOptionClick): that turn would carry the option reply alone.
 //
+// A report goes out with the source that it was kept with, read in the
+// same step as its text, from memory or from the stored row: the alert
+// runs' own for the post of an alert route's run
+// (lib.PushedReport.IncidentSource), and the card relay's for a kanban
+// card's report, in a chat thread or on a console task
+// (lib.PushedReport.CardSource, keptReport.pushed). A console report has no
+// incident source: the post of a run is kept under a thread's key with no
+// root. A plant has none,
+// unless the plant route marked it as the post of an alert route's run
+// (plantReportRequest.AlertRun): it then goes out with the alert runs'
+// source.
+//
 // A thread on the session-pod route (rec.SessionRouted) is under its newest
 // report within reportRetention on every typed turn (current), and the
 // number is 0, so the turn forgets nothing: the pod frames a report once
@@ -1073,18 +1170,18 @@ func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string, click bool, 
 			return lib.PushedReport{}, 0, false
 		}
 		if click {
-			text, seq, ok := g.reports.byMessage(rec.Key, clicked)
+			report, seq, ok := g.reports.byMessage(rec.Key, clicked)
 			if rec.SessionRouted {
 				seq = 0
 			}
-			return lib.PushedReport{Text: text}, seq, ok
+			return report.pushed(""), seq, ok
 		}
 		if rec.SessionRouted {
-			text, ok := g.reports.current(rec.Key)
-			return lib.PushedReport{Text: text}, 0, ok
+			report, ok := g.reports.current(rec.Key)
+			return report.pushed(""), 0, ok
 		}
-		text, seq, ok := g.reports.latestOrStored(rec.Key)
-		return lib.PushedReport{Text: text}, seq, ok
+		report, seq, ok := g.reports.latestOrStored(rec.Key)
+		return report.pushed(""), seq, ok
 	}
 	root, _ := rec.observedAs(replyTo)
 	// A planted root is read from the plant route's own cache alone, so a
@@ -1093,9 +1190,9 @@ func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string, click bool, 
 	// eval's test plant and must not outlive the run, so it is never written
 	// to, or read from, the durable store.
 	if strings.HasPrefix(root, plantRootPrefix) {
-		text, ok := g.planted.byRoot(rec.Key, root)
-		return lib.PushedReport{TaskID: root, Text: text}, 0, ok
+		report, ok := g.planted.keptByRoot(rec.Key, root)
+		return lib.PushedReport{TaskID: root, Text: report.text, IncidentSource: report.incidentSource}, 0, ok
 	}
-	text, ok := g.reports.byRootOrStored(rec.Key, root)
-	return lib.PushedReport{TaskID: root, Text: text}, 0, ok
+	report, ok := g.reports.keptByRootOrStored(rec.Key, root)
+	return report.pushed(root), 0, ok
 }

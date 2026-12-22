@@ -1290,7 +1290,7 @@ Scheduled runs and kanban wake turns do not read this block. Hermes builds their
 `tools/terminal_scope.build_profile_terminal_scope`, from the profile's own `.env` and
 `config.yaml` only, so `deploy/shared/terminal_env_pin.py` copies the block's
 Hermes keys into each profile's `.env` and asks Hermes to confirm they resolve: at
-start-up (entrypoint step 4b; [Container entrypoint](/kube-agents/deploy/docker-images/#container-entrypoint)
+start-up (entrypoint step 4b; [Container entrypoint](https://kubeagents.dev/deploy/docker-images/#container-entrypoint)
 says which failures stop the container) and when `cluster_agent_profile.py` scaffolds a profile. The image build's
 `--build-check` fails when a Hermes bump breaks the copy, and warns once Hermes
 resolves the managed backend without it. The same check reads the terminal tool's
@@ -2565,7 +2565,7 @@ the script deleted. An operator back-fills a card with no subscription with the 
 `agents/platform/skills/fleet-audit/references/on-demand.md`. Both spell it
 `/opt/hermes/.venv/bin/hermes`, which is absent from the sandbox twice over. The other
 matches across `agents/` are either prose mentioning the binary or agent-side processes
-that stay put; `agentplugins/gke-stockout-investigator/scenarios/lib/common.sh:617`
+that stay put; `tests/e2e/stockout_scenarios/lib/common.sh:810`
 runs `hermes kanban ls --json` and has not been classified.
 
 Installing `hermes` in the sandbox image is ruled out. The command needs
@@ -3097,7 +3097,7 @@ agent's own content out and still shipped the whole Hermes image: Node, a browse
 compilers and about 150 Python distributions, none of which the proxy runs, all of
 them in reach of a process holding the install's tokens.
 
-It builds on the `python` base image instead, the one the inventory already pins for
+It builds on the `ubuntu` base image instead, the one the inventory pins for
 the shell sandbox. A `proxy-tools` stage adds what the proxy runs and nothing else:
 the Python packages `deploy/docker/credential-proxy-requirements.txt` pins by hash;
 `gcloud`, `kubectl`, `gh` and `git`, the first three at stated versions; the Envoy
@@ -3110,15 +3110,16 @@ Three things are kept because something outside the image depends on them. Uid 1
 keeps the name, group and home the Hermes image gave it, since the operator runs
 every container of this image as that uid. `/opt/hermes/.venv/bin/python3` stays as
 a symlink to the interpreter, for the tests and tools that `kubectl exec` that path
-in a running container. `procps` stays for `start-services`. `curl` does not stay: the
+in a running container, and for the scope publisher's Job, which the operator starts
+from this image with that path. `procps` stays for `start-services`. `curl` does not stay: the
 build downloads with it and then removes it.
 
 Three consequences. `/opt/defaults/scripts` is filled by two separate lists that have
 to agree rather than by one image being the other, which
 `scripts/test_check_prompt_assets.py` asserts. `platform`, not `credential-proxy`, is
 the deepest chain shipped, so `scripts/check_image_layers.py` measures that one. And
-the proxy's package set is declared rather than inherited: an import the broker gains
-needs a line in `credential-proxy-requirements.in`, and
+the proxy's package set is declared rather than inherited: an import the broker or
+the scope publisher gains needs a line in `credential-proxy-requirements.in`, and
 `tests/test_credential_proxy_requirements.py` fails until it has one. The two images
 share no base layer, so a node pulls the proxy's base and packages separately from the
 agent image's.

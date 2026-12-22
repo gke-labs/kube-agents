@@ -31,6 +31,11 @@ import (
 // lib.PushedReportOf), which needs no store; the lookup serves a reply the
 // relay did not.
 const (
+	// incidentSourceLogKey is the key of the attach log lines for the
+	// incident source of the attached report: the source of the stored row,
+	// or the one the gateway relayed (lib.PushedReport.IncidentSource). One
+	// key, so a reader of the log finds the source on either path.
+	incidentSourceLogKey = "source"
 	// incidentPath is session-kv's lookup, by the chat and thread a report
 	// was stored against.
 	incidentPath = "/v1/incidents/by-thread"
@@ -195,7 +200,8 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 	addrs := incidentAddresses(key, sessionID, replyTo)
 	if report, ok := b.relayedReport(env, parts); ok {
 		b.cfg.Logger.Info("pushed report attached from the gateway's relay",
-			"task", env.TaskID, "session", sessionID, "conversation", key, "reportTask", report.TaskID, "bytes", len(report.Text))
+			"task", env.TaskID, "session", sessionID, "conversation", key, "reportTask", report.TaskID, "bytes", len(report.Text),
+			incidentSourceLogKey, report.Source())
 		if lib.IsIncidentApply(prompt, report.Text) {
 			b.recordIncidentApply(ctx, env, sessionID, key)
 		}
@@ -216,7 +222,7 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		}
 		b.cfg.Logger.Info("pushed report attached to the reply under it",
 			"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID,
-			"bytes", len(incident.report), "source", incident.source)
+			"bytes", len(incident.report), incidentSourceLogKey, incident.source)
 		if lib.IsIncidentApply(prompt, incident.report) {
 			b.recordIncidentApply(ctx, env, sessionID, key)
 		}

@@ -25,6 +25,8 @@ from _seams import SCRIPTS_DIR
 
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 
 class FakeRelay:
     """Queue-backed stand-in for one GoogleChatRelay instance."""
@@ -61,7 +63,7 @@ class A2AChatIngressSeam(unittest.TestCase):
         self.addCleanup(setattr, CredentialProxyHandler, "chat_relay", None)
         self.addCleanup(setattr, CredentialProxyHandler, "a2a_chat_relay", None)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.base = f"http://127.0.0.1:{self.server.server_port}"
