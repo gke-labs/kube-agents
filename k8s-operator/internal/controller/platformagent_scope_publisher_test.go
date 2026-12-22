@@ -235,8 +235,18 @@ func TestTheScopePublisherJob(t *testing.T) {
 	}
 
 	c := pod.Containers[0]
-	if strings.Join(c.Command, " ") != scopePublisherPython+" "+scopePublisherScript {
-		t.Errorf("command %v", c.Command)
+	if strings.Join(c.Command, " ") != "/usr/local/bin/python3 /opt/defaults/scripts/scope_publisher.py" {
+		t.Errorf("command %v, want the broker image's interpreter and the publisher script", c.Command)
+	}
+	// The Job runs from the broker image, which is not built on Hermes, and
+	// not from the agent image.
+	if c.Image != "ghcr.io/gke-labs/kube-agents/credential-proxy:latest" {
+		t.Errorf("image %q, want the broker image", c.Image)
+	}
+	tagged := agent.DeepCopy()
+	tagged.Spec.Deployment.Image = "example/platform-agent:v2"
+	if got := buildScopePublisherJob(tagged, start, hash).Spec.Template.Spec.Containers[0].Image; got != "example/credential-proxy:v2" {
+		t.Errorf("image %q for the agent image example/platform-agent:v2, want example/credential-proxy:v2", got)
 	}
 	wantEnv := map[string]string{
 		"KUBEAGENTS_SCOPE_FILE":               "/etc/kube-agents/scope.json",

@@ -45,7 +45,10 @@ SCRIPT_SOURCES = (
 )
 # The scripts start-services.sh runs, plus the two helpers the broker runs by
 # path (credential_proxy.py FORGE_REFRESH_HELPER_DIR, providers/credentials.py
-# TOKEN_FILE_HELPER). The import closure starts from these.
+# TOKEN_FILE_HELPER), plus the scope publisher, which the operator's Job runs
+# from this image (OPERATOR_JOB_ENTRY_MODULES). The import closure starts from
+# these.
+OPERATOR_JOB_ENTRY_MODULES = ("scope_publisher",)
 ENTRY_MODULES = (
     "credential_proxy",
     "wif_credentials",
@@ -54,7 +57,19 @@ ENTRY_MODULES = (
     "findings_listener",
     "github_token_refresh",
     "git_credential_token_file",
+    *OPERATOR_JOB_ENTRY_MODULES,
 )
+# Where the operator names the command of the scope publisher Job: the
+# interpreter and the script, both paths in this image.
+SCOPE_PUBLISHER_GO = (
+    REPO_ROOT
+    / "k8s-operator"
+    / "internal"
+    / "controller"
+    / "platformagent_scope_publisher.go"
+)
+SCOPE_PUBLISHER_PYTHON_RE = re.compile(r'^\s*scopePublisherPython\s*=\s*"([^"]+)"$', re.MULTILINE)
+SCOPE_PUBLISHER_SCRIPT_RE = re.compile(r'^\s*scopePublisherScript\s*=\s*"([^"]+)"$', re.MULTILINE)
 ENTRY_SCRIPT_RE = re.compile(r"/opt/defaults/scripts/(\w+)\.py")
 
 # The package that provides each third-party module the closure imports, by the
@@ -88,9 +103,17 @@ GUARDED_ABSENT_IMPORTS = frozenset({"hermes_cli.kanban_db"})
 # read_platform_agent and management_watch). Its fleet-scope path imports
 # fleet_scope_targets, which the agent pod runs, and its script mode imports
 # report_status, which a2a/Dockerfile.worker ships beside it in the worker image.
+# The scope publisher imports cluster_agent_reconcile for its lookups, and with
+# it cluster_agent_profile, whose profile seeding imports four helpers of
+# deploy/shared (one of them imports Hermes). The agent pod runs that seeding;
+# the publisher creates no profile.
 UNTAKEN_IMPORTS = frozenset({
     ("fleet_scope_targets", "agents/platform/scripts/sa_role_watch.py"),
     ("report_status", "agents/platform/scripts/sa_role_watch.py"),
+    ("otel_config", "agents/platform/scripts/cluster_agent_profile.py"),
+    ("profile_overlay", "agents/platform/scripts/cluster_agent_profile.py"),
+    ("profile_plugins", "agents/platform/scripts/cluster_agent_profile.py"),
+    ("terminal_env_pin", "agents/platform/scripts/cluster_agent_profile.py"),
 })
 
 # A pinned requirement: the name, then the version. pip-compile, which Dependabot
@@ -331,6 +354,17 @@ class RequirementsCoverTheImportsTest(unittest.TestCase):
         )
         self.assertLessEqual(launched, set(ENTRY_MODULES))
         self.assertLessEqual(set(ENTRY_MODULES), set(_local_modules()))
+
+    def test_the_closure_starts_from_the_script_the_scope_publisher_job_runs(self) -> None:
+        # The operator runs the Job from this image, so the script it names is
+        # an entry of the closure, and its interpreter is the one that holds
+        # the packages of the lock.
+        source = SCOPE_PUBLISHER_GO.read_text(encoding="utf-8")
+        (script,) = SCOPE_PUBLISHER_SCRIPT_RE.findall(source)
+        (python,) = SCOPE_PUBLISHER_PYTHON_RE.findall(source)
+        self.assertEqual(ENTRY_SCRIPT_RE.findall(script), list(OPERATOR_JOB_ENTRY_MODULES))
+        self.assertEqual(python, f"{BIN_DIR}/python3")
+        self.assertIn(PYTHON3_SYMLINK, _stage_body(DOCKERFILE.read_text(encoding="utf-8"), PROXY_TOOLS_STAGE))
 
     def test_every_third_party_import_has_a_declared_package(self) -> None:
         declared = set(_pins(REQUIREMENTS_IN))
