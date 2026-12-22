@@ -66,13 +66,17 @@ func TestEachHeldPartOfAPinPolicyIsHeldEnvtest(t *testing.T) {
 			if err := admin.Get(ctx, key, &rendered); err != nil {
 				t.Fatal(err)
 			}
-			inForce := func(when string) {
+			// The API server's admission takes up a stored policy a moment
+			// after the write, and the dry-run runs what it has taken up, so
+			// the rendered policy is waited for.
+			inForce := func(t *testing.T, when string) {
 				t.Helper()
-				if read := checker.read(ctx, pinTestNS, c.pin); !read.inForce() {
-					t.Fatalf("%s: the policy as rendered reads not in force: %q", when, read.notInForce)
-				}
+				pinEventually(t, when+": the policy as rendered reads in force", func() (bool, string) {
+					read := checker.read(ctx, pinTestNS, c.pin)
+					return read.inForce(), read.notInForce
+				})
 			}
-			inForce("before the changes")
+			inForce(t, "before the changes")
 			cases := append(heldPartPinCases(c.pin), pinCase{
 				name: "a repository variable declared again at the end",
 				policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
@@ -98,7 +102,7 @@ func TestEachHeldPartOfAPinPolicyIsHeldEnvtest(t *testing.T) {
 							t.Fatalf("the API server refuses the change: %v", err)
 						}
 						t.Logf("the API server refuses the change: %v", err)
-						inForce("after a refused change")
+						inForce(t, "after a refused change")
 						return
 					}
 					stored++
@@ -112,7 +116,7 @@ func TestEachHeldPartOfAPinPolicyIsHeldEnvtest(t *testing.T) {
 					if err := admin.Update(ctx, &live); err != nil {
 						t.Fatalf("restore the rendered policy: %v", err)
 					}
-					inForce("after the policy is restored")
+					inForce(t, "after the policy is restored")
 				})
 			}
 			t.Logf("%d of %d changes stored by the API server", stored, len(cases))
