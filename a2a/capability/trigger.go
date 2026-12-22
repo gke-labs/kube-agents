@@ -12,8 +12,9 @@ import (
 )
 
 // Trigger is the unattended trigger a grant binds (#4685): Name is
-// "schedule/<name>" or a bare source, Origin is "builtin" (the one origin
-// today: a user's schedule runs at its creator's tier with no trigger), and
+// "schedule/<name>" or a bare source, Origin is "builtin" or "migrated"
+// (#9880: schedule/<name>, no stream or script; a user's schedule runs at its
+// creator's tier with no trigger), and
 // Stream is the report stream the grant binds, which can only be the
 // schedule's own name, empty when it binds none. The
 // same shape travels in the envelope's authority block (TriggerFromAuthority)

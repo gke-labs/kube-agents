@@ -5739,3 +5739,42 @@ func TestCheckConflictingActiveGuardsPrecedenceAndScope(t *testing.T) {
 		t.Fatalf("expected conflict [DEC-2026-307 DEC-2026-308], got %+v", got)
 	}
 }
+
+// propose and resolve answer only on SubjectMemoryQuery, whatever the
+// action's case or surrounding space: HandleQuery dispatches on the action
+// lowercased and trimmed, so the subject guard compares it the same way.
+func TestProposeAndResolveAreRefusedOnAnExtraQuerySubjectInAnyCase(t *testing.T) {
+	const extra = "a2a.memory.query.extra"
+	t.Setenv("CURATOR_QUERY_SUBJECT", extra)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	natsURL := startEmbeddedJetStream(t)
+	client, err := lib.Connect(ctx, natsURL, lib.WithName("query-action-case-test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	storeDir := t.TempDir()
+	cur, err := NewCurator(CuratorConfig{
+		RepoDir:         storeDir,
+		VerifiedRepoDir: storeDir,
+		RepoID:          "acme/gitops",
+		Client:          client,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cur.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer cur.Stop()
+
+	for _, action := range []string{"propose", "resolve", "PROPOSE", "Resolve", " propose ", "rEsOlVe"} {
+		_, replied, err := requestMemoryQuerySubject(ctx, client, extra, MemoryQueryRequest{Action: action, Repo: "acme/gitops"})
+		if !replied || err == nil || !strings.Contains(err.Error(), "restricted to "+SubjectMemoryQuery) {
+			t.Errorf("%q on %s: want a refusal naming %s, got replied=%v err=%v", action, extra, SubjectMemoryQuery, replied, err)
+		}
+	}
+}

@@ -71,8 +71,11 @@ func AgentSchedulesEnabled() bool {
 
 // The Accepted condition's reasons.
 const (
-	agentScheduleReasonValid             = "ScheduleValid"
-	agentScheduleReasonInvalidSchedule   = "InvalidSchedule"
+	agentScheduleReasonValid           = "ScheduleValid"
+	agentScheduleReasonInvalidSchedule = "InvalidSchedule"
+	// agentScheduleReasonUnknownTimeZone: spec.timeZone names a zone the
+	// operator's time zone database doesn't hold.
+	agentScheduleReasonUnknownTimeZone   = "UnknownTimeZone"
 	agentScheduleReasonProfileNotFound   = "ProfileNotFound"
 	agentScheduleReasonProfileDisallowed = "ProfileTierDisallowed"
 	agentScheduleReasonNoPlatformAgent   = "NoPlatformAgent"
@@ -378,6 +381,10 @@ type AgentScheduleReconciler struct {
 	// (creatorPolicyInPlace): the operator may get it by name and nothing
 	// more, so a cached read, which lists and watches, would be refused.
 	APIReader client.Reader
+	// TiersUnreadable is the operator's role refusing to read Tiers: the
+	// schedule's profile is then narrowed against the built-in tiers alone,
+	// as the AgentProfile controller's is (renderedUnattendedTier).
+	TiersUnreadable bool
 	// CreatorPolicySignalled, when set, replaces the chart's signal that it
 	// rendered the creator admission policy (A2A_AGENTSCHEDULE_CREATOR_POLICY).
 	// Tests set it.
@@ -399,10 +406,11 @@ func (r *AgentScheduleReconciler) now() time.Time {
 }
 
 // parseAgentSchedule reads a schedule as the CronJob controller does: five
-// standard fields, no seconds, in UTC.
+// standard fields, no seconds, in UTC. A zone comes from spec.timeZone
+// (parseAgentScheduleIn), never a prefix on the expression.
 func parseAgentSchedule(expr string) (cron.Schedule, error) {
 	if strings.Contains(expr, "TZ=") {
-		return nil, fmt.Errorf("a schedule is read in UTC and takes no time zone prefix")
+		return nil, fmt.Errorf("a schedule takes no time zone prefix: set spec.timeZone")
 	}
 	return cron.ParseStandard(expr)
 }
@@ -553,16 +561,7 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		return ctrl.Result{}, r.writeStatus(ctx, &sched, pass)
 	}
-	if sched.Status.NextScheduleTime != nil && sched.Status.Schedule != sched.Spec.Schedule {
-		// A new cron expression (an edit, a re-time through the
-		// PlatformAgent's overrides): the next slot follows it, from now,
-		// rather than waiting out the old one's. Keyed on the expression,
-		// not the generation, so an edit to anything else (the prompt, say)
-		// keeps a due slot, and an edit made while not accepted still
-		// takes effect once it is.
-		sched.Status.NextScheduleTime = ptrTime(cronSched.Next(r.now()))
-	}
-	sched.Status.Schedule = sched.Spec.Schedule
+	syncNextSlot(&sched, cronSched, r.now())
 	return r.fire(ctx, &sched, cronSched, agent, pass)
 }
 
@@ -597,7 +596,13 @@ func (r *AgentScheduleReconciler) forgetNamespace(namespace string) {
 func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alpha1.AgentSchedule, pass *schedulePass) (cron.Schedule, *agentv1alpha1.PlatformAgent, bool, error) {
 	cond := metav1.Condition{Type: agentv1alpha1.AgentScheduleConditionAccepted, ObservedGeneration: sched.Generation}
 	sched.Status.ObservedGeneration = sched.Generation
-	cronSched, perr := parseAgentSchedule(sched.Spec.Schedule)
+	cronSched, perr := parseAgentScheduleIn(sched.Spec.Schedule, sched.Spec.TimeZone)
+	if errors.Is(perr, errUnknownTimeZone) {
+		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonUnknownTimeZone
+		cond.Message = fmt.Sprintf("spec.timeZone %q: %v", sched.Spec.TimeZone, errUnknownTimeZone)
+		meta.SetStatusCondition(&sched.Status.Conditions, cond)
+		return nil, nil, false, nil
+	}
 	if perr == nil && cronSched.Next(r.now()).IsZero() {
 		// A schedule no date matches (the 30th of February): the parser's
 		// Next gives up and returns the zero time, which would read as a
@@ -607,6 +612,9 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	if perr != nil {
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonInvalidSchedule
 		cond.Message = fmt.Sprintf("schedule %q does not parse: %v", sched.Spec.Schedule, perr)
+		if errors.Is(perr, errLocalTimeZone) {
+			cond.Message = fmt.Sprintf("spec.timeZone: %v", perr)
+		}
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
 		return nil, nil, false, nil
 	}
@@ -633,6 +641,12 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	}
 	origin := agentScheduleOrigin(sched, agent, r.builtinNames(agent))
 	pass.origin = origin
+	if origin == agentv1alpha1.AgentScheduleOriginBuiltin && scheduleZone(sched.Spec.TimeZone) != "" {
+		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonInvalidSchedule
+		cond.Message = fmt.Sprintf("a built-in schedule is read in UTC and takes no spec.timeZone (%q): the operator renders its schedule", sched.Spec.TimeZone)
+		meta.SetStatusCondition(&sched.Status.Conditions, cond)
+		return nil, nil, false, nil
+	}
 	if msg := agentScheduleScriptProblem(sched, origin); msg != "" {
 		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, agentScheduleReasonInvalidSchedule, msg
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
@@ -663,15 +677,30 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	}
 	var profile agentv1alpha1.AgentProfile
 	err = r.Get(ctx, types.NamespacedName{Namespace: sched.Namespace, Name: sched.Spec.ProfileRef.Name}, &profile)
+	var tier string
+	if err == nil {
+		if tier, err = r.renderedUnattendedTier(ctx, agent, &profile); err != nil {
+			return nil, nil, false, err
+		}
+	}
 	switch {
 	case apierrors.IsNotFound(err):
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileNotFound
 		cond.Message = fmt.Sprintf("AgentProfile %q does not exist in this namespace", sched.Spec.ProfileRef.Name)
 	case err != nil:
 		return nil, nil, false, err
-	case !slices.Contains(profile.AllowedTierList(), agentv1alpha1.AgentProfileTierUnattended):
+	// By mode (#9769): the built-in unattended, or a Tier resource of that
+	// mode the profile lists and the operator renders (renderedUnattendedTier).
+	case tier == "":
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileDisallowed
-		cond.Message = fmt.Sprintf("AgentProfile %q does not allow the unattended tier", profile.Name)
+		cond.Message = fmt.Sprintf("AgentProfile %q does not allow an unattended-mode tier", profile.Name)
+	// A run at a Tier resource of the unattended mode names a cluster, or
+	// the gateway refuses it: the report credential a run with none needs is
+	// granted at the built-in tier alone (#9769). The target is the
+	// profile's pin, or the schedule's cluster parameter.
+	case tier != agentv1alpha1.AgentProfileTierUnattended && profile.Spec.ClusterRef == nil && sched.Spec.Parameters["cluster"] == "":
+		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileDisallowed
+		cond.Message = fmt.Sprintf("AgentProfile %q runs scheduled work at tier %q, a Tier resource, which needs a cluster target; the profile is pinned to none and the schedule names no cluster", profile.Name, tier)
 	case sched.Spec.Script != "" && !slices.ContainsFunc(profile.Spec.Scripts, func(s agentv1alpha1.AgentProfileScript) bool {
 		return s.Name == sched.Spec.Script
 	}):
@@ -1502,8 +1531,9 @@ func (r *AgentScheduleReconciler) schedulesForProfile(ctx context.Context, obj c
 	return reqs
 }
 
-// schedulesInNamespace maps a PlatformAgent event to every schedule beside
-// it, so a schedule created before its install is accepted once it exists.
+// schedulesInNamespace maps a PlatformAgent or Tier event to every schedule
+// beside it: a schedule created before its install is accepted once it
+// exists, and a built-in schedule follows a change to its profile's Tier.
 func (r *AgentScheduleReconciler) schedulesInNamespace(ctx context.Context, obj client.Object) []reconcile.Request {
 	var list agentv1alpha1.AgentScheduleList
 	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
@@ -1532,7 +1562,7 @@ func (r *AgentScheduleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			r.Stopper = bus
 		}
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+	bld := ctrl.NewControllerManagedBy(mgr).
 		For(&agentv1alpha1.AgentSchedule{}).
 		// Only spec changes matter here (a profile's tiers, an install
 		// appearing): status writes, which the operator makes often, don't
@@ -1545,9 +1575,20 @@ func (r *AgentScheduleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// one created, deleted, adopted (annotated) or re-timed re-queues the
 		// others. Status writes change none of these, so they don't fan out.
 		Watches(&agentv1alpha1.AgentSchedule{}, handler.EnqueueRequestsFromMapFunc(r.userSchedulesInNamespace),
-			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}, predicate.LabelChangedPredicate{}))).
-		Named("agentschedule").
-		Complete(r)
+			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}, predicate.LabelChangedPredicate{})))
+	// A built-in schedule is accepted by its profile's unattended-mode tier,
+	// read from the Tiers (renderedUnattendedTier, #9769): a Tier created,
+	// edited or deleted re-queues the schedules in its namespace, as it
+	// re-reconciles the profiles there. Registered under the AgentProfile
+	// controller's conditions: the role can read Tiers and the CRD is served.
+	tierGVK := agentv1alpha1.GroupVersion.WithKind("Tier")
+	if !r.TiersUnreadable && mgr.GetRESTMapper() != nil {
+		if _, err := mgr.GetRESTMapper().RESTMapping(tierGVK.GroupKind(), tierGVK.Version); err == nil {
+			bld = bld.Watches(&agentv1alpha1.Tier{}, handler.EnqueueRequestsFromMapFunc(r.schedulesInNamespace),
+				builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+		}
+	}
+	return bld.Named("agentschedule").Complete(r)
 }
 
 // maxUserSchedules and userScheduleMinInterval are design section 6's limits
@@ -1572,6 +1613,19 @@ var (
 	userScheduleIntervalSpan = (366 + 365 + 1) * 24 * time.Hour
 	shortestIntervalCache    sync.Map // expression -> time.Duration
 )
+
+// renderedUnattendedTier is the unattended-mode tier the operator renders for
+// p, "" for none. A profile as stored carries no tier modes: p is narrowed as
+// its renderers narrow it (renderableAgentProfiles), against the Tier
+// resources, so a Tier resource counts only at the mode the operator renders
+// it at, and the built-in unattended by name.
+func (r *AgentScheduleReconciler) renderedUnattendedTier(ctx context.Context, agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.AgentProfile) (string, error) {
+	narrowed, _, err := renderableAgentProfiles(ctx, r.Client, agent, []agentv1alpha1.AgentProfile{*p}, r.TiersUnreadable)
+	if err != nil || len(narrowed) == 0 {
+		return "", err
+	}
+	return unattendedTierOf(&narrowed[0]), nil
+}
 
 // userScheduleProblem is a user schedule's Accepted reason and message:
 // NeedsAdoption with no creator in the gateway's form, UserLimitExceeded past the floor,
@@ -1744,6 +1798,16 @@ func validCreatorSubject(s string) bool {
 // first gap under the floor. A schedule that fires once or never in the span
 // reads as the span.
 func shortestFireInterval(expr string, s cron.Schedule) time.Duration {
+	// The floor is the expression's on the wall clock, whatever its zone:
+	// a DST change only merges slots or moves one to after its gap, so it
+	// never adds a fire (agentschedule_timezone.go). A moved slot can still
+	// land closer to the next one than any wall-clock gap, once at the
+	// change: in Australia/Lord_Howe, whose change is half an hour,
+	// "20,47 * * * *" fires at 02:47 and 02:50 on the morning it moves.
+	// Forbid concurrency keeps the two runs apart.
+	if z, ok := s.(zonedSchedule); ok {
+		s = z.wall
+	}
 	if v, ok := shortestIntervalCache.Load(expr); ok {
 		return v.(time.Duration)
 	}
@@ -1845,7 +1909,7 @@ func userScheduleAdmissible(o *agentv1alpha1.AgentSchedule, agent *agentv1alpha1
 	if migratedSchedule(o) && (migratedWaitsForAdoption(o) != "" || !unattended[o.Spec.ProfileRef.Name]) {
 		return false
 	}
-	cs, err := parseAgentSchedule(o.Spec.Schedule)
+	cs, err := parseAgentScheduleIn(o.Spec.Schedule, o.Spec.TimeZone)
 	if err != nil || cs.Next(now).IsZero() {
 		return false
 	}

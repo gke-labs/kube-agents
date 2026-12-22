@@ -363,6 +363,12 @@ SOURCES: dict[str, Source] = {
         "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml",
         ("kube-agents.a2aGatewayPodPolicyEnabled", "policyName"),
     ),
+    # The fleet-audit profile's content pin (#10332): a chart
+    # ValidatingAdmissionPolicy in the shape of the helpers profile's.
+    "chart_fleet_audit_policy": Source(
+        "charts/kube-agents/templates/fleet-audit-admission-policy.yaml",
+        ("name: kube-agents-fleet-audit-shape", "validationActions: [\"Deny\"]"),
+    ),
     # C3 reads the AgentProfile CRD's rule holding the chart's helper
     # profiles to scriptsOnly when they list unattended, in the generated CRD
     # and the chart's copy.
@@ -474,6 +480,15 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/testing/testdata/platform/expected/"
         "platformagent-tagged.yaml",
         ("kind: Deployment",),
+    ),
+    # platformagent-tagged.yaml with spec.harness.tuning.triage.watcherSubmit
+    # on: the one render that projects the agent-api-auth bus audience, so
+    # the rows on who holds it compare something. The anchors are that
+    # projection and its user in the identity map.
+    "golden_triage_watchers": Source(
+        "k8s-operator/internal/testing/testdata/platform/expected/"
+        "platformagent-triage-watchers.yaml",
+        ("audience: a2a-bus-agent-api-auth", '"user": "triage-watchers"'),
     ),
     # One external MCP server on, beside the exec tier. Not in _GOLDEN_KEYS: a
     # test that wants it reads it by name. The anchors are the server's Secret
@@ -885,6 +900,10 @@ SOURCES: dict[str, Source] = {
     # authenticates through the callout, so it is in no served config, and
     # its publish list is appended to a per-profile slice that the identity
     # reader above can't parse; the writer tests read its body directly.
+    "a2a_sessionrevoke_server_go": Source(
+        "a2a/sessionrevoke/server.go",
+        ("const BusUser =", "func InboxOwner("),
+    ),
     "a2a_identities": Source(
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         (
@@ -1091,6 +1110,23 @@ SOURCES: dict[str, Source] = {
         "a2a/worker-adapter/delegate.go",
         ("func validateDelegate(", "text is too long for a delegation"),
     ),
+    # A script run's delegate socket: the wire spelled once in a2a/lib,
+    # the worker's side, and the helper scripts' Python client. Go and Python
+    # share no constant, so only a conformance test can hold the request kind,
+    # the reply's fields and the environment names equal across the two.
+    "a2a_lib_scriptdelegate": Source(
+        "a2a/lib/scriptdelegate.go",
+        ('const ScriptDelegateKindWait = ', "type ScriptDelegateReply struct {", "type ScriptChildResult struct {",
+         'const EnvScriptDelegateTargetsFile = '),
+    ),
+    "a2a_worker_adapter_scriptdelegate": Source(
+        "a2a/worker-adapter/scriptdelegate.go",
+        ("func (s *scriptDelegator) take(", "func serveScriptDelegateConn(", "func (a *adapter) startScriptDelegate("),
+    ),
+    "delegate_client_py": Source(
+        "agents/platform/scripts/delegate_client.py",
+        ("WAIT_KIND = ", "SOCKET_ENV = ", "TARGETS_FILE_ENV = ", "def wait("),
+    ),
     # The MCP tool schema the session's harness is actually handed. It cannot
     # reference lib.DelegateRequest's json tags -- it is a map[string]any
     # literal, by necessity, since that is what go over stdio as the tool
@@ -1292,6 +1328,7 @@ _GOLDEN_KEYS = (
     "golden_scoped_sa",
     "golden_egress_allowlist",
     "golden_ha",
+    "golden_triage_watchers",
 )
 
 
@@ -1454,11 +1491,11 @@ def helm_rendered(*sets: str) -> tuple[dict, ...]:
 def golden_documents() -> dict[str, tuple[dict, ...]]:
     """The rendered PlatformAgent object sets, keyed by fixture name.
 
-    Five fixtures cover five spec shapes the operator renders: the default
+    Six fixtures cover six spec shapes the operator renders: the default
     layout, the same with a pinned image tag, the scoped service-account pool,
-    the egress allowlist, and the above-one-replica deployment. An invariant
-    about the rendered output has to hold on all five or it is a property of
-    one configuration.
+    the egress allowlist, the above-one-replica deployment, and the watchers'
+    own trigger principal. An invariant about the rendered output has to hold
+    on all six or it is a property of one configuration.
 
     The split-broker fixture was the third of these until #913 deleted it: the
     broker is its own Deployment unconditionally now, so the layout it covered

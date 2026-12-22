@@ -74,7 +74,7 @@ var errNotifyKept = errors.New("kept for the digest")
 // alert-<event session>).
 const notifyUpdateMax = 128
 
-const notifyUsage = `usage: a2a notify --platform <platform> [--thread <thread> | --conversation <key> --context <id>] [--blocks-file <path> | --chat-file <path>] [--update <key>] [--answer-to <key>] [--reply-to <task>] [--report] [--timeout <d>] [--] [text]
+const notifyUsage = `usage: a2a notify --platform <platform> [--thread <thread> | --conversation <key> --context <id>] [--blocks-file <path> | --chat-file <path>] [--update <key>] [--answer-to <key>] [--reply-to <task>] [--report [--source <name>]] [--timeout <d>] [--] [text]
 
 Post text to the install's chat home channel through the A2A gateway: a new
 thread, or a reply on --thread, which must be a thread of the home channel.
@@ -90,6 +90,12 @@ by its update key: the gateway draws the rating controls on it.
 on; the console passes it on so its client can join the post to that turn.
 --report, with --conversation, marks the post as a card's report, the one the
 gateway keeps for a reply under it and the one a console client offers a reply under.
+--source, with --report, names the incident source the sender stored the
+card's report under (the kanban notifier's card relay sends kanban-triage). The
+gateway keeps the report with it and relays it on the reply under the report
+only when it is one the gateway lists; it keeps any other value as no source,
+and posts as it would with none. A gateway from before the flag drops it and
+keeps the report with no source.
 Reads the text from stdin when it is omitted, or "-" with no "--" before it.
 Prints the gateway's answer as JSON (message_id, the field hermes send --json
 prints, thread_id, and chat_id on a home post). Exits 1 when nothing was posted, 3 when the gateway
@@ -114,6 +120,7 @@ func runNotify(args []string) error {
 	answerTo := fs.String("answer-to", "", "the update key of the plan whose ask this post answers (with --conversation): rating controls go on it")
 	replyTo := fs.String("reply-to", "", "the gateway task whose turn filed the work this reports on (with --conversation)")
 	report := fs.Bool("report", false, "mark the post as a card's report, kept by the gateway for a reply under it (with --conversation)")
+	source := fs.String("source", "", "the incident source the card's report was stored under (with --report)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -144,6 +151,9 @@ func runNotify(args []string) error {
 	}
 	if *report && *conversation == "" {
 		return errors.New("notify: --report goes with --conversation")
+	}
+	if *source != "" && !*report {
+		return errors.New("notify: --source goes with --report")
 	}
 	// flag drops the "--" it stops at, so whether one was given is read from
 	// the raw arguments: after it, a lone "-" is text, not "read stdin".
@@ -178,6 +188,7 @@ func runNotify(args []string) error {
 	req.AnswerTo = *answerTo
 	req.ReplyTo = *replyTo
 	req.Report = *report
+	req.Source = *source
 	body, err := json.Marshal(req)
 	if err != nil {
 		return err

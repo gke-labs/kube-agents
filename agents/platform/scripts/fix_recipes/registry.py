@@ -37,7 +37,9 @@ The verification fields, all optional:
 - `applied`: how the post-merge check sees the fix on the cluster when no
   GitOps reconciler can say. `object_present`: an object of
   `applied_resource` in the record's namespace, one whose selector selects the
-  workload when the record names a workload, else the object the record names.
+  workload when the record names a workload (and whose `metadata.name` matches
+  `budget` when the record carries a non-empty `budget`), else the object the
+  record names.
   `field_equals`: the object the record names, read as `applied_resource`, has
   `applied_field` (a dotted path of plain keys: no list index, and no key with a
   `.` in it) equal to `applied_value`. That object must exist before the fix,
