@@ -313,22 +313,12 @@ func helpersImageRepositories() (harness, persona string, set, ok bool) {
 	return pins.Images.Harness, pins.Images.Persona, true, true
 }
 
-// helpersProfileLiveMatch is the helpers pin's live check: the profile's
-// pins in the helpers entry of the chart's pin document
-// (helpersPinFailures), for the sa-role-watch script, less the two that
-// say whether a gated row may render (the profile shipped by the chart, the
-// policy rendering): the pin read checks the policy itself.
+// helpersProfileLiveMatch is the helpers pin's live check: the profile as a
+// whole against the helpers entry of the chart's pin document
+// (profilePinVerdict).
 func helpersProfileLiveMatch(profile *agentv1alpha1.AgentProfile, _, _ string) string {
 	doc, _, _ := readProfilePins()
-	row := builtinSchedule{Spec: agentv1alpha1.AgentScheduleSpec{ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: helpersProfileName}, Script: saRoleWatchScript}}
-	failed, err := helpersPinFailures(doc[helpersProfileName], profile, row)
-	if err != nil {
-		return fmt.Sprintf(profilePinBadRepositories, profilePinsEnv, profile.Name)
-	}
-	failed = slices.DeleteFunc(failed, func(f string) bool {
-		return strings.HasPrefix(f, "profile-not-shipped:") || strings.HasPrefix(f, "no-admission-policy:")
-	})
-	if len(failed) > 0 {
+	if pass, failed := profilePinVerdict(doc, profile); !pass {
 		return fmt.Sprintf(profilePinFailsPinsFormat, profile.Name, strings.Join(failed, profilePinPartSeparator))
 	}
 	return ""
