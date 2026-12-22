@@ -1150,8 +1150,8 @@ What a reviewer should weigh, stated without softening:
    written (its KV revision), from at most 500 records; `more` says records were left unread.
    **Paging (#10223).** When `more` is set the answer carries `next`, an opaque cursor naming
    the last record the page read, and an ask with `before` set to it gets the page after. A
-   cursor pages the two report asks only, and one that isn't the gateway's is `malformed`,
-   never the first page. A page can be empty with a `next`, when its 500 records were all ones
+   cursor pages the two report asks only, and one that doesn't parse as a report cursor is `malformed`,
+   never the first page; a well-formed cursor at any revision just pages below it. A page can be empty with a `next`, when its 500 records were all ones
    the asker may not read. A cursor grants nothing: every record is checked as before. Pages
    follow write order, not `finishedAt`, so a record rewritten while someone pages (its post
    settling, a late terminal) moves to the head: a later page never repeats it, and doesn't

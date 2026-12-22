@@ -34,7 +34,7 @@ const (
 	ConsoleReadScheduled = "scheduled"
 	ConsoleReadAlerts    = "alerts"
 
-	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation key.
+	// ConsoleReadMaxBytes bounds an ask: a login token, a conversation key or a report cursor.
 	ConsoleReadMaxBytes = 32 << 10
 	// ConsoleTurnReplyTokenLen is the length of a console turn's reply
 	// token: 32 lowercase hex digits, 128 random bits the web console mints

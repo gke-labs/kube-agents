@@ -182,7 +182,7 @@ func TestACursorMovesPastAStretchTheAskerMayNotRead(t *testing.T) {
 	}
 }
 
-// A cursor that isn't the gateway's, or one on an op that doesn't page, is
+// A value that isn't a report cursor, or one on an op that doesn't page, is
 // malformed: never the first page.
 func TestABadCursorIsMalformedNeverTheFirstPage(t *testing.T) {
 	keys := newCRKeys(t)
