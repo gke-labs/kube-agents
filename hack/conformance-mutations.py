@@ -3860,8 +3860,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-relay-handler-forwards-the-callers-query",
         "agents/platform/scripts/credential_proxy.py",
-        ('        query = strip_credential_query_keys(parts.query)\n',
-         '        query = parts.query\n'),
+        ('        query = anchored_query if anchored_query is not None else strip_credential_query_keys(parts.query)\n',
+         '        query = anchored_query if anchored_query is not None else parts.query\n'),
         "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
         "forward the query as the caller wrote it and keep the strip itself, "
         "so each test of the function stays green while no key is removed",
@@ -3881,9 +3881,60 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         (' and exclusions.log_exclusion_clause() is not None:\n',
          ' and False:\n'),
-        "test_A3_a_profile_gets_no_monitoring_or_trace_read_while_the_install_excludes_a_cluster",
+        "test_A3_a_profile_gets_no_unfiltered_monitoring_or_trace_read_while_the_install_excludes_a_cluster",
         "pass a Monitoring or Trace read while the install excludes a cluster, "
         "so the task of a neighbour cluster reads the excluded cluster's series and traces",
+    ),
+    Mutation(
+        "A3-profile-timeseries-skips-the-anchor",
+        "agents/platform/scripts/monitoring_exclusion.py",
+        ('    refusal = filter_refusal(seen["filter"][0], project, location, cluster)\n',
+         '    refusal = None\n'),
+        "test_A3_a_profile_timeseries_read_is_anchored_to_its_cluster_while_the_install_excludes_one",
+        "admit any filter on a timeSeries read while the install excludes a cluster, "
+        "so a reducer merges an excluded cluster's samples into a series that names no cluster",
+    ),
+    Mutation(
+        "A3-profile-timeseries-skips-the-cluster-group-by",
+        "agents/platform/scripts/monitoring_exclusion.py",
+        ('        if missing:\n', '        if False:\n'),
+        "test_A3_a_profile_timeseries_read_is_anchored_to_its_cluster_while_the_install_excludes_one",
+        "admit a reducer that doesn't group by the three cluster labels, so an "
+        "answer's series can't be attributed to a cluster",
+    ),
+    Mutation(
+        "A3-profile-timeseries-answer-not-cut",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if rule_id == monitoring_exclusion.TIMESERIES_RULE:\n        return target, None\n',
+         '    if rule_id == monitoring_exclusion.TIMESERIES_RULE:\n        return None, None\n'),
+        "test_A3_a_profile_timeseries_answer_keeps_only_its_clusters_series",
+        "relay a timeSeries answer whole while the install excludes a cluster",
+    ),
+    Mutation(
+        "A3-profile-descriptors-answer-not-cut",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if rule_id == monitoring_exclusion.METRIC_DESCRIPTORS_RULE:\n        return target, None\n',
+         '    if rule_id == monitoring_exclusion.METRIC_DESCRIPTORS_RULE:\n        return None, None\n'),
+        "test_A3_a_profile_timeseries_answer_keeps_only_its_clusters_series",
+        "relay the metric descriptors whole while the install excludes a cluster, "
+        "so a workload metric's name from an excluded cluster reaches the task",
+    ),
+    Mutation(
+        "A3-profile-timeseries-answer-passes-an-unlabelled-series",
+        "agents/platform/scripts/monitoring_exclusion.py",
+        ('    if not isinstance(labels, dict):\n        return False\n',
+         '    if not isinstance(labels, dict):\n        return True\n'),
+        "test_A3_a_profile_timeseries_answer_keeps_only_its_clusters_series",
+        "pass a series with no resource labels, which can't be attributed to the task's cluster",
+    ),
+    Mutation(
+        "A3-profile-answer-skips-the-scope-reread",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        exclusions.check(target.project, target.location, target.cluster)\n'
+         '        if exclusions.log_exclusion_clause() is None:\n',
+         '        if exclusions.log_exclusion_clause() is None:\n'),
+        "test_A3_a_profile_timeseries_answer_keeps_only_its_clusters_series",
+        "relay an answer whose target an edit excluded or held during the read",
     ),
     Mutation(
         "A3-relay-body-skips-the-profile-log-clause",
