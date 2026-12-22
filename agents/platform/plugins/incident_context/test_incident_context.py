@@ -36,6 +36,11 @@ _spec.loader.exec_module(ic)
 APPLY_CASES = json.loads((_HERE / "testdata" / "apply_cases.json").read_text(encoding="utf-8"))
 # The reports kanban_notifier.actionable_report and every copy of it are tested on.
 ACTIONABLE_REPORTS = json.loads((_HERE / "testdata" / "actionable_reports.json").read_text(encoding="utf-8"))
+# The reports in the triage persona's formats, which the A2A gateway keeps
+# under a2a-triage: the corpus the Go gate and the bench contract test read too.
+TRIAGE_REPORTS = json.loads(
+    (_HERE.parents[3] / "agents" / "triage" / "testdata" / "triage_reports.json").read_text(encoding="utf-8")
+)
 # A What to do section that offers a fix, appended to a report so an apply
 # under it is acted on; the kanban notifier's source, the one an apply acts on.
 OFFER = "\n## What to do\n- **To authorize:** reply 'apply' to open a pull request.\n"
@@ -575,6 +580,15 @@ class ApplyOnlyUnderAReportThatOffersAFixTest(unittest.TestCase):
                 self.assertEqual(ic._offers_options(case["report"]), case["actionable"])
                 self.assertEqual(ic._offers_fix(TRIAGE, case["report"]), case["actionable"])
                 self.assertFalse(ic._offers_fix("", case["report"]))
+
+    def test_the_triage_report_corpus(self):
+        # Kept for an apply under a2a-triage exactly when labelled actionable,
+        # as lib.ActionableReport and kanban_notifier.actionable_report answer.
+        self.assertTrue(TRIAGE_REPORTS["cases"])
+        for case in TRIAGE_REPORTS["cases"]:
+            with self.subTest(case["name"]):
+                self.assertEqual(ic._offers_options(case["text"]), case["actionable"])
+                self.assertEqual(ic._offers_fix("a2a-triage", case["text"]), case["actionable"])
 
 
 class FailOpenTest(unittest.TestCase):
