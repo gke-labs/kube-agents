@@ -128,7 +128,8 @@ func TestTheCRDRefusesTheHermesTeamsBackend(t *testing.T) {
 
 // TestNoHermesTeamsPathIsRendered: with Teams enabled the gateway carries the
 // Teams backend and the Hermes side renders none of its own: no Teams env on
-// the agent container, no Teams key in the managed .env, and the Hermes teams
+// the agent container, no Teams key in the managed .env but the relay URL
+// pinned empty, and the Hermes teams
 // platform off in config.yaml, so one consumer pulls the broker's queue. That
 // holds with the retired operator switch off and for a stored object that
 // still holds backend "hermes"; the broker keeps the app credential.
@@ -159,7 +160,7 @@ func TestNoHermesTeamsPathIsRendered(t *testing.T) {
 				}
 			}
 			for _, line := range strings.Split(renderManagedEnv(agent), "\n") {
-				if strings.HasPrefix(line, teamsTestHermesEnvPrefix) {
+				if strings.HasPrefix(line, teamsTestHermesEnvPrefix) && line != teamsRelayURLEnvVar+"=" {
 					t.Errorf("the managed .env pins a Hermes Teams key: %q", line)
 				}
 			}
@@ -172,6 +173,47 @@ func TestNoHermesTeamsPathIsRendered(t *testing.T) {
 			}
 			if _, ok := brokerEnvOf(agent)["TEAMS_APP_ID"]; !ok {
 				t.Error("the broker lost its TEAMS_APP_ID")
+			}
+		})
+	}
+}
+
+// TestTheManagedEnvPinsTheTeamsRelayURLEmpty: the managed .env holds the line
+// TEAMS_RELAY_URL= with an empty value, once and as its last line, on each
+// render: with Teams on, with Teams off, with no integration, for a stored
+// "hermes" backend, and with a plugin set. Two renders give the same text.
+func TestTheManagedEnvPinsTheTeamsRelayURLEmpty(t *testing.T) {
+	plugins := []*agentv1alpha1.AgentPlugin{pubsubPlugin("stockout", stockoutPluginConfig)}
+	teamsInProject := agentInProject("my-gcp-project")
+	teamsInProject.Spec.Integration = teamsTestAgent(true).Spec.Integration
+	for _, tc := range []struct {
+		name    string
+		agent   *agentv1alpha1.PlatformAgent
+		plugins []*agentv1alpha1.AgentPlugin
+	}{
+		{"teams on", teamsTestAgent(true), nil},
+		{"teams off", teamsTestAgent(false), nil},
+		{"no integration", a2aTestAgent(), nil},
+		{"a stored hermes backend", teamsBackendAgent(teamsTestBackendHermes), nil},
+		{"teams on, a plugin set", teamsInProject, plugins},
+		{"no integration, a plugin set", agentInProject("my-gcp-project"), plugins},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			managed := buildConfigMapData(tc.agent, tc.plugins)[managedEnvKey]
+			var pinned []string
+			for _, line := range strings.Split(managed, "\n") {
+				if key, _, _ := strings.Cut(line, "="); key == teamsRelayURLEnvVar {
+					pinned = append(pinned, line)
+				}
+			}
+			if want := []string{teamsRelayURLEnvVar + "="}; !reflect.DeepEqual(pinned, want) {
+				t.Errorf("the managed .env lines for %s = %q, want %q:\n%s", teamsRelayURLEnvVar, pinned, want, managed)
+			}
+			if !strings.HasSuffix(managed, "\n"+teamsRelayURLEnvVar+"=\n") {
+				t.Errorf("%s is not the last line of the managed .env:\n%s", teamsRelayURLEnvVar, managed)
+			}
+			if again := buildConfigMapData(tc.agent, tc.plugins)[managedEnvKey]; again != managed {
+				t.Errorf("two renders of the managed .env differ:\n%s\n---\n%s", managed, again)
 			}
 		})
 	}

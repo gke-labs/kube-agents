@@ -102,6 +102,9 @@ const (
 	// on the HERMES_HOME_MODE env var for why 0700 does not work here and why a chmod
 	// is not an alternative.
 	hermesHomeMode = "2770"
+	// teamsRelayURLEnvVar is the agent's key for the Teams relay URL, which the
+	// managed .env pins (renderManagedEnvForPlugins).
+	teamsRelayURLEnvVar = "TEAMS_RELAY_URL"
 	// auditFileName is the file the tool_call_audit plugin and the chat_message_audit
 	// hook append their records to under a profile's logs/ directory: AUDIT_FILE_NAME
 	// in agents/chat/defaults/plugins/common/audit_sink.py, which
@@ -835,7 +838,8 @@ func dialAdmins(agent *agentv1alpha1.PlatformAgent) string {
 }
 
 // renderManagedEnvForPlugins pins the settings the agent must not answer for itself, for
-// the ones that have no config.yaml equivalent. No chat platform key is among them now:
+// the ones that have no config.yaml equivalent. No chat platform key is among them now
+// but the Teams relay URL, pinned empty:
 // the A2A gateway is the one consumer of Google Chat, Slack and Teams, so the text below
 // about chat keys describes how a pin works, not a key this file holds.
 //
@@ -1037,9 +1041,14 @@ func renderManagedEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agentPlugins
 	add(pubsubRelayURLEnvVar, pubsubRelayURL(agent, agentPlugins))
 	add(pubsubRelayProjectEnvVar, pubsubRelayProject(agent))
 
-	// Google Chat, Slack and Teams have no pins: the A2A gateway is their
+	// The A2A gateway is the one consumer of Microsoft Teams, so the operator
+	// pins the Teams relay URL of the agent empty, as it does for the Pub/Sub
+	// relay URL.
+	add(teamsRelayURLEnvVar, "")
+
+	// Google Chat, Slack and Teams have no other pin: the A2A gateway is their
 	// one consumer, so the Hermes google_chat, slack and teams platforms
-	// never run (a2aChatArmed, a2aSlackArmed, a2aTeamsArmed), and a pin
+	// never run (a2aChatArmed, a2aSlackArmed, a2aTeamsArmed), and another pin
 	// would pin a platform that does not run.
 	return strings.Join(lines, "\n") + "\n"
 }

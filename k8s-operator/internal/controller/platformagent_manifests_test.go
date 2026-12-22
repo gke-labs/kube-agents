@@ -4188,7 +4188,8 @@ func TestManagedConfigPinsModelAndPlatformsButNotHomeChannel(t *testing.T) {
 // the PVC .env (also override=True) beats, so the CR value seeds the home channel and
 // `/sethome` wins from then on.
 //
-// The Chat, Slack and Teams keys are not among the pins: the A2A gateway
+// The Chat, Slack and Teams keys are not among the pins, but for the Teams
+// relay URL, pinned empty: the A2A gateway
 // consumes all three and the Hermes google_chat, slack and teams platforms
 // render nothing for them (TestTheLegacyChatConsumerIsNotRendered,
 // TestTheLegacySlackConsumerIsNeverRendered, TestNoHermesTeamsPathIsRendered),
@@ -4200,12 +4201,15 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 	env := renderManagedEnv(teams)
 	for _, key := range []string{
 		"SLACK_RELAY_URL", "SLACK_ALLOWED_USERS", "SLACK_ALLOW_ALL_USERS",
-		"TEAMS_RELAY_URL", "TEAMS_ALLOWED_USERS", "TEAMS_ALLOW_ALL_USERS", "TEAMS_TENANT_ID",
+		"TEAMS_ALLOWED_USERS", "TEAMS_ALLOW_ALL_USERS", "TEAMS_TENANT_ID",
 		"GATEWAY_ALLOWED_USERS", "GATEWAY_ALLOW_ALL_USERS",
 	} {
 		if strings.Contains(env, key+"=") {
 			t.Errorf("%s is pinned for a platform Hermes does not run:\n%s", key, env)
 		}
+	}
+	if got, ok := managedEnvValue(env, teamsRelayURLEnvVar); !ok || got != "" {
+		t.Errorf("%s = %q (pinned: %v) with Teams enabled, want it pinned empty:\n%s", teamsRelayURLEnvVar, got, ok, env)
 	}
 	for _, key := range []string{"GOOGLE_CHAT_HOME_CHANNEL", "SLACK_HOME_CHANNEL", "SLACK_HOME_CHANNEL_NAME"} {
 		if strings.Contains(env, key+"=") {
@@ -4214,7 +4218,7 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 		}
 	}
 
-	// A deployment with no chat integration pins no PLATFORM key — an agent with no chat
+	// A deployment with no chat integration pins no other PLATFORM key — an agent with no chat
 	// integration has no platform credential worth freezing, and a pin invented for one
 	// would only be a key the agent is refused permission to set. What survives is the
 	// fifteen unconditional pins, none of which is about chat: the loopback bearer (see
@@ -4223,6 +4227,7 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 	// management-project override, the dial's admin list, empty, the stall watch's three
 	// knobs, empty, the incident count's two settings, empty, the
 	// Pub/Sub platform relay URL, empty, and the project that qualifies its routes.
+	// The one chat key follows them: the Teams relay URL, empty, on every render.
 	bare := renderManagedEnv(newTestPlatformAgent())
 	want := "API_SERVER_KEY=" + loopbackAgentAPIKey + "\n" +
 		"HERMES_HOME_MODE=" + hermesHomeMode + "\n" +
@@ -4241,7 +4246,8 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 		envIncidentTriageOpenPullRequest + "=\n" +
 		envIncidentTriageMaxOpenPullRequests + "=\n" +
 		pubsubRelayURLEnvVar + "=\n" +
-		pubsubRelayProjectEnvVar + "=" + pubsubRelayProject(newTestPlatformAgent()) + "\n"
+		pubsubRelayProjectEnvVar + "=" + pubsubRelayProject(newTestPlatformAgent()) + "\n" +
+		teamsRelayURLEnvVar + "=\n"
 	if bare != want {
 		t.Errorf("renderManagedEnv with no integration = %q, want %q", bare, want)
 	}
@@ -4282,7 +4288,8 @@ func TestManagedEnvPinsTheLoopbackKeyUnconditionally(t *testing.T) {
 // disagreement is not a warning, it is the container env silently losing.
 func TestManagedEnvAgreesWithContainerEnv(t *testing.T) {
 	// All three chat platforms on: the gateway holds them, so none of their
-	// keys is pinned, and the pins left are compared with the container env.
+	// keys is pinned but the Teams relay URL, and the pins left are compared
+	// with the container env.
 	teamsAgent := func() *agentv1alpha1.PlatformAgent {
 		agent := chatAgent()
 		agent.Spec.Integration.Teams = &agentv1alpha1.TeamsSpec{Enabled: ptr.To(true), AllowedUsers: []string{"alice@example.com"}}
@@ -4309,8 +4316,10 @@ func assertManagedEnvAgrees(t *testing.T, agent *agentv1alpha1.PlatformAgent) {
 	// would be a second answer to a question that must have exactly one. The stall
 	// watch's knobs take the same single path to stall_watch.py, the
 	// earned-autonomy switches theirs to kubeagents_switches.py, and the dial's
-	// admin list its own to session-kv's dial actions.
+	// admin list its own to session-kv's dial actions. The Teams relay URL is
+	// pinned empty, and the container env has no entry for it.
 	pinnedOnly := map[string]bool{
+		teamsRelayURLEnvVar:               true,
 		kubeagentsModeEnvKey:              true,
 		stallWatchExcludeNamespacesEnvKey: true,
 		stallWatchMinAgeEnvKey:            true,

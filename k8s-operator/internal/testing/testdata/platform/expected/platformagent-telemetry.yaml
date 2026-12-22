@@ -440,6 +440,7 @@ data:
     INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS=
     PUBSUB_RELAY_URL=
     PUBSUB_RELAY_PROJECT=example-project
+    TEAMS_RELAY_URL=
   profile-platform.overlay.yaml: |
     memory:
       provider: ""
