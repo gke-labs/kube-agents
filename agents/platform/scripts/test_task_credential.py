@@ -1193,3 +1193,34 @@ class ReportCredentialModeTest(unittest.TestCase):
                 self.assertEqual(want_report, replace(report, tier=tier).report_only)
                 self.assertEqual(want_other, replace(claims_only, tier=tier).claims_only)
                 self.assertEqual(want_other, replace(repo_read, tier=tier).repo_read_only)
+
+    def test_one_credential_is_classified_once_whatever_the_file_does_next(self):
+        # Every check in one request reads the same answer: the tier's mode is
+        # read when the claims are built, not on each property read, so a
+        # tiers file swapped mid-request can't turn an admitted report
+        # credential into a full task at a later gate.
+        self.define(("nightly", "unattended"))
+        trigger = task_credential.TaskTrigger("schedule/a", "builtin", "a")
+        report = task_credential.TaskClaims(
+            task="task-1", profile="auditor", tier="nightly", pod="auditor-nightly-x7k2p",
+            pod_uid="0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", expires=2, issued_at=1, jti="j", issuer="i",
+            target=None, trigger=trigger,
+        )
+        requester = task_credential.TaskRequester("slack", "hmac:0123456789abcdef0123456789abcdef")
+        claims_only = replace(report, trigger=None, requester=requester, interactive=True)
+        repo_read = replace(report, trigger=None, repo_read=True)
+        # At an unattended-mode tier the guards keep both shapes off.
+        self.assertFalse(claims_only.claims_only)
+        self.assertFalse(repo_read.repo_read_only)
+        self.assertTrue(report.report_only)
+        with patch.object(task_credential.tier_modes, "tier_mode", side_effect=AssertionError("re-read")):
+            self.assertTrue(report.report_only)
+            self.assertFalse(report.claims_only)
+            self.assertFalse(report.repo_read_only)
+        self.define(("nightly", "interactive"))
+        self.assertTrue(report.report_only, "the same claims, the same answer")
+        self.assertFalse(claims_only.claims_only, "the guard keeps its answer too")
+        self.assertFalse(repo_read.repo_read_only, "the guard keeps its answer too")
+        # Claims built after the change, or rebuilt with another tier, read it.
+        self.assertFalse(replace(report, tier="nightly").report_only)
+        self.assertFalse(replace(report, tier="oncall").report_only)

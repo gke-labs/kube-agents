@@ -44,7 +44,7 @@ import base64
 import binascii
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from typing import Any, Iterable, Mapping
 
 # The Ed25519 primitive. The credential-proxy image installs `cryptography`
@@ -326,6 +326,14 @@ class TaskClaims:
     child_script: str = ""
     # The repository-read claim (#8290), False when absent.
     repo_read: bool = False
+    # Whether the tier runs in unattended mode (``unattended``), read once
+    # when the claims are built, so every check in one request sees the same
+    # answer even if the tiers file changes mid-request. Not an init field:
+    # ``dataclasses.replace`` with another tier works it out again.
+    tier_unattended: bool = dataclass_field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tier_unattended", unattended(self.tier))
 
     @property
     def report_only(self) -> bool:
@@ -337,7 +345,7 @@ class TaskClaims:
         """
         return (
             self.target is None
-            and unattended(self.tier)
+            and self.tier_unattended
             and self.trigger is not None
             and not self.repo_read
         )
@@ -362,7 +370,7 @@ class TaskClaims:
             and self.scheduled_run is None
             and not self.child_script
             and not self.repo_read
-            and not unattended(self.tier)
+            and not self.tier_unattended
         )
 
     @property
@@ -383,7 +391,7 @@ class TaskClaims:
             and not self.interactive
             and self.scheduled_run is None
             and not self.child_script
-            and not unattended(self.tier)
+            and not self.tier_unattended
         )
 
 

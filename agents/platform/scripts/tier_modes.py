@@ -159,7 +159,9 @@ def parse_tier_file(raw: bytes) -> list[tuple[str, str]]:
 
 
 def _valid_label(name: str) -> bool:
-    return len(name.encode("utf-8")) <= _DNS_LABEL_MAX and _DNS_LABEL.fullmatch(name) is not None
+    # _DNS_LABEL is ASCII-only, so a full match's length is its byte length;
+    # never encode first: a lone surrogate from json.loads can't be encoded.
+    return len(name) <= _DNS_LABEL_MAX and _DNS_LABEL.fullmatch(name) is not None
 
 
 def load_tiers(definitions: list[tuple[str, str]]) -> dict[str, str]:

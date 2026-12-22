@@ -550,6 +550,15 @@
         "developer-team": null,
         "nightly": null
       }
+    },
+    {
+      "name": "a lone surrogate escape in a name skips that definition and keeps the rest",
+      "file": "{\"tiers\":[{\"name\":\"bad\\ud800\",\"mode\":\"unattended\"},{\"name\":\"nightly\",\"mode\":\"unattended\"}]}",
+      "modes": {
+        "nightly": "unattended",
+        "unattended": "unattended",
+        "read": "interactive"
+      }
     }
   ]
 }
