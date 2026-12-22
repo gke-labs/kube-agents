@@ -176,9 +176,20 @@ func TestTriageQuoteBreaksFencesAndBluntsTokens(t *testing.T) {
 // normalised view spells the token.
 func TestTriageDefangHoldsItsVerdictUnderEquivalentForms(t *testing.T) {
 	placeholder := []triageToken{{regexp.MustCompile(`(?i)<\|zzplaceholder\|>`), "[PLACEHOLDER]"}}
+	// The test's own view, independent of the code under test: compatibility
+	// decomposition, combining marks dropped, composition.
+	view := func(s string) string {
+		d := strings.Map(func(r rune) rune {
+			if unicode.In(r, unicode.Mn, unicode.Me) {
+				return -1
+			}
+			return r
+		}, norm.NFKD.String(s))
+		return norm.NFKC.String(d)
+	}
 	spells := func(out string) bool {
-		v := triageTokenView(out)
-		return triageBluntWith(placeholder, v) != v
+		v := view(out)
+		return placeholder[0].re.MatchString(v)
 	}
 	base := "<|zzplaceholder|>"
 	var forms []string
