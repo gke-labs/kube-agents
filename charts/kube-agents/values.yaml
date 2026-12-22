@@ -199,7 +199,8 @@ operator:
   # below, so a
   # mirrored install does not need to hand-write them; anything set here is
   # appended afterwards and therefore still wins. The one exception is
-  # HELPERS_PROFILE_IMAGE_REPOSITORIES: an entry of that name fails the render.
+  # HELPERS_PROFILE_IMAGE_REPOSITORIES and FLEET_AUDIT_PROJECT_PROFILE_IMAGE_REPOSITORIES:
+  # an entry of either name fails the render.
   extraEnv: []
   image:
     repository: ghcr.io/gke-labs/kube-agents/k8s-operator

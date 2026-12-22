@@ -90,6 +90,12 @@ type builtinSchedule struct {
 	// pass), and is deleted otherwise. Only that row may set it: the verdict withholds any
 	// other row that does, rather than check it against sa-role-watch's pins.
 	SARoleWatchGate bool
+	// ProjectProfileGate marks a row on the fleet-audit-project profile, whose built-in runs get
+	// a project credential (#10275): it renders only where fleetAuditProjectVerdict says so (the
+	// release namespace, a fleet-audit-project profile that still passes the chart's admission
+	// policy pins, checked on every pass), and is deleted otherwise. Only the rows named in
+	// fleetAuditProjectGatedRows may set it.
+	ProjectProfileGate bool
 	// Spec is what the schedule runs. Its Suspend is the default for a row no override names.
 	Spec agentv1alpha1.AgentScheduleSpec
 }
@@ -316,9 +322,10 @@ func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
 	}, {
-		Name:         gceComputeFleetAuditCanaryName,
-		Canary:       true,
-		StoredReport: true,
+		Name:               gceComputeFleetAuditCanaryName,
+		Canary:             true,
+		StoredReport:       true,
+		ProjectProfileGate: true,
 		Spec: agentv1alpha1.AgentScheduleSpec{
 			Schedule:              gceComputeFleetAuditCanarySchedule,
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProjectProfileName},
@@ -330,6 +337,10 @@ func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 }
 
 func ptrInt64(v int64) *int64 { return &v }
+
+// gated reports a row under a pin gate (SARoleWatchGate or ProjectProfileGate): it renders only
+// where its gate's verdict says so, and is deleted otherwise (gatedRowVerdict).
+func (b builtinSchedule) gated() bool { return b.SARoleWatchGate || b.ProjectProfileGate }
 
 // The BuiltinSchedules condition's reasons.
 const (
@@ -350,9 +361,10 @@ const (
 	// one of its platforms, is left out of the destinations table
 	// (platformagent_schedule_destinations.go).
 	builtinSchedulesReasonDestinationNotHonoured = "DestinationNotHonoured"
-	// builtinSchedulesReasonWithheld: the sa-role-watch row's profile is installed but the
-	// row isn't rendered (withheldSARoleWatchRows), or a withheld row couldn't be removed
-	// (withdrawSARoleWatchRow): the profile couldn't be read or fails a pin, or the
+	// builtinSchedulesReasonWithheld: a gated row's profile (helpers for sa-role-watch,
+	// fleet-audit-project for its rows) is installed but the row isn't rendered
+	// (withheldSARoleWatchRows), or a withheld row couldn't be removed
+	// (withdrawGatedBuiltinRows): the profile couldn't be read or fails a pin, or the
 	// PlatformAgent or the operator lacks what the row needs. The message says which.
 	builtinSchedulesReasonWithheld = "BuiltinWithheld"
 )
@@ -620,9 +632,9 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 		}
 	}
 	gated, withheld := r.withheldSARoleWatchRows(ctx, agent, r.builtinScheduleRows(agent))
-	// A withheld sa-role-watch row is deleted first, before any schedule read or write here
-	// can fail the pass and leave it in place (withdrawSARoleWatchRow, at the top of
-	// Reconcile, has already tried).
+	// A withheld gated row is deleted first, before any schedule read or write here can fail
+	// the pass and leave it in place (withdrawGatedBuiltinRows, at the top of Reconcile, has
+	// already tried).
 	withdrawn, conflicted, err := r.deleteWithheldSARoleWatchRows(ctx, agent, gated, refused)
 	if err != nil {
 		return nil, 0, err
@@ -713,7 +725,7 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 	return unattended.onto(agent, builtinSchedulesConditionWithheld(agent, rows, replaced, forbidden, shipped, destinations, withheld)), requeue, nil
 }
 
-// deleteWithheldSARoleWatchRows deletes the operator's own schedule for each SARoleWatchGate
+// deleteWithheldSARoleWatchRows deletes the operator's own schedule for each gated
 // row of the table that kept doesn't hold, ahead of every other read and write the renderer
 // makes. A delete refused with a 403 goes to refused and the pass goes on; one that fails its
 // UID precondition (the schedule was replaced since the read) is reported as conflicted, for
@@ -722,7 +734,7 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 func (r *PlatformAgentReconciler) deleteWithheldSARoleWatchRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, kept []builtinSchedule, refused func(verb, name string, err error) bool) (withdrawn map[string]bool, conflicted bool, err error) {
 	withdrawn = map[string]bool{}
 	for _, row := range r.builtinScheduleRows(agent) {
-		if !row.SARoleWatchGate || slices.ContainsFunc(kept, func(k builtinSchedule) bool { return k.Name == row.Name }) {
+		if !row.gated() || slices.ContainsFunc(kept, func(k builtinSchedule) bool { return k.Name == row.Name }) {
 			continue
 		}
 		withdrawn[row.Name] = true

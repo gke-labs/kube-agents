@@ -101,11 +101,16 @@ func saRoleWatchRow(agent *agentv1alpha1.PlatformAgent) builtinSchedule {
 	}
 }
 
-// helpersImageRepositories reads helpersImageRepositoriesEnv. set is false when it is unset
-// or empty; ok is false too when it isn't the JSON object the chart writes, or leaves either
-// repository empty.
+// helpersImageRepositories reads helpersImageRepositoriesEnv (imageRepositoriesFromEnv).
 func helpersImageRepositories() (harness, persona string, set, ok bool) {
-	raw := strings.TrimSpace(os.Getenv(helpersImageRepositoriesEnv))
+	return imageRepositoriesFromEnv(helpersImageRepositoriesEnv)
+}
+
+// imageRepositoriesFromEnv reads a profile's image repositories from env, as the chart writes
+// them for a profile its admission policy pins. set is false when it is unset or empty; ok is
+// false too when it isn't the JSON object the chart writes, or leaves either repository empty.
+func imageRepositoriesFromEnv(env string) (harness, persona string, set, ok bool) {
+	raw := strings.TrimSpace(os.Getenv(env))
 	if raw == "" {
 		return "", "", false, false
 	}
@@ -186,17 +191,18 @@ func (r *PlatformAgentReconciler) saRoleWatchNoPolicyNoted(ctx context.Context, 
 // saRoleWatchValueCap caps a value a namespace admin wrote in the condition message.
 const saRoleWatchValueCap = 200
 
-// withheldSARoleWatchRows is rows less each SARoleWatchGate row that may not render, and
-// why, one entry per row withheld with a reason (a row withheld silently has none). It fails
-// closed: a row it withholds is not rendered, and one already rendered is deleted
-// (deleteWithheldSARoleWatchRows, and withdrawSARoleWatchRow at the top of every pass).
+// withheldSARoleWatchRows is rows less each gated row (SARoleWatchGate or ProjectProfileGate)
+// that may not render, and why, one entry per row withheld with a reason (a row withheld
+// silently has none). It fails closed: a row it withholds is not rendered, and one already
+// rendered is deleted (deleteWithheldSARoleWatchRows, and withdrawGatedBuiltinRows at the top
+// of every pass).
 func (r *PlatformAgentReconciler) withheldSARoleWatchRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule) (kept []builtinSchedule, withheld []string) {
 	for _, row := range rows {
-		if !row.SARoleWatchGate {
+		if !row.gated() {
 			kept = append(kept, row)
 			continue
 		}
-		reason, render := r.saRoleWatchVerdict(ctx, agent, row)
+		reason, render := r.gatedRowVerdict(ctx, agent, row)
 		if render {
 			kept = append(kept, row)
 			continue
@@ -275,49 +281,101 @@ func (r *PlatformAgentReconciler) saRoleWatchVerdict(ctx context.Context, agent 
 	return "", true
 }
 
-// saRoleWatchWithdrawRequeue is how soon a pass looks again after withdrawSARoleWatchRow
+// gatedRowVerdict is the verdict of the gate the row is under: saRoleWatchVerdict for
+// SARoleWatchGate, fleetAuditProjectVerdict for ProjectProfileGate. A row under neither renders.
+func (r *PlatformAgentReconciler) gatedRowVerdict(ctx context.Context, agent *agentv1alpha1.PlatformAgent, row builtinSchedule) (reason string, render bool) {
+	switch {
+	case row.SARoleWatchGate:
+		return r.saRoleWatchVerdict(ctx, agent, row)
+	case row.ProjectProfileGate:
+		return r.fleetAuditProjectVerdict(ctx, agent, row)
+	}
+	return "", true
+}
+
+// gatedBuiltinRowNames is every gated row, by name: the ones withdrawGatedBuiltinRows looks for
+// at the top of every pass, whether or not the table still holds them.
+func gatedBuiltinRowNames() []string {
+	return append([]string{saRoleWatchCanaryName}, fleetAuditProjectGatedRows...)
+}
+
+// saRoleWatchWithdrawRequeue is how soon a pass looks again after withdrawGatedBuiltinRows
 // could not finish: a read or delete that failed. The retry comes from this requeue alone,
-// never from a status write: the condition is written once per fault (saRoleWatchWithdrawFailed),
+// never from a status write: the condition is written once per fault (gatedWithdrawFailed),
 // so a delete refused for good costs one pass a minute, not a loop.
 const saRoleWatchWithdrawRequeue = time.Minute
 
-// withdrawSARoleWatchRow runs first in every PlatformAgent pass, before any stage that can
-// fail or park it: it deletes the operator's own sa-role-watch-canary when the row may not
-// render (saRoleWatchVerdict), so a pass that stops early, before reconcileBuiltinSchedules,
-// never leaves a withheld row in place to fire. It touches no other schedule, and nothing
-// that isn't the operator's (ownedBuiltinSchedule). It never stops the pass: a failure is
-// logged, written to the BuiltinSchedules condition, and answered with a requeue (the
-// returned duration; zero when it finished).
+// withdrawSARoleWatchRow is withdrawGatedBuiltinRows for the sa-role-watch row alone.
 func (r *PlatformAgentReconciler) withdrawSARoleWatchRow(ctx context.Context, agent *agentv1alpha1.PlatformAgent) time.Duration {
+	return r.withdrawGatedBuiltinRows(ctx, agent, saRoleWatchCanaryName)
+}
+
+// gatedWithdrawFailure is one read or delete withdrawGatedRow could not do.
+type gatedWithdrawFailure struct {
+	name, op, why string
+	err           error
+}
+
+// withdrawGatedBuiltinRows runs first in every PlatformAgent pass, before any stage that can
+// fail or park it: for each named gated row, it deletes the operator's own schedule of that name
+// when the row may not render (gatedRowVerdict), so a pass that stops early, before
+// reconcileBuiltinSchedules, never leaves a withheld row in place to fire. It touches no other
+// schedule, and nothing that isn't the operator's (ownedBuiltinSchedule). It never stops the
+// pass: a failure is logged, written to the BuiltinSchedules condition (one write for every
+// failure of the pass, gatedWithdrawFailed), and answered with a requeue (the returned duration;
+// zero when it finished).
+func (r *PlatformAgentReconciler) withdrawGatedBuiltinRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, names ...string) time.Duration {
 	if r.schedulesUnreadable {
 		// No AgentSchedule CRD, or a role that can't read schedules: there is no row to see.
 		return 0
 	}
+	table := r.builtinScheduleRows(agent)
+	var requeue time.Duration
+	soon := func(d time.Duration) {
+		if d > 0 && (requeue == 0 || d < requeue) {
+			requeue = d
+		}
+	}
+	var failures []gatedWithdrawFailure
+	for _, name := range names {
+		d, failure := r.withdrawGatedRow(ctx, agent, name, table)
+		soon(d)
+		if failure != nil {
+			failures = append(failures, *failure)
+		}
+	}
+	if len(failures) > 0 {
+		soon(r.gatedWithdrawFailed(ctx, agent, failures))
+	}
+	return requeue
+}
+
+// withdrawGatedRow deletes the operator's own schedule of that name when its row may not render,
+// or is no longer in table. It returns a requeue for a schedule replaced since the read, and the
+// read or delete that failed, if one did.
+func (r *PlatformAgentReconciler) withdrawGatedRow(ctx context.Context, agent *agentv1alpha1.PlatformAgent, name string, table []builtinSchedule) (time.Duration, *gatedWithdrawFailure) {
 	log := logf.FromContext(ctx)
 	var sched agentv1alpha1.AgentSchedule
-	err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: saRoleWatchCanaryName}, &sched)
+	err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: name}, &sched)
 	switch {
 	case apierrors.IsNotFound(err):
-		return 0
+		return 0, nil
 	case err != nil:
-		return r.saRoleWatchWithdrawFailed(ctx, agent, saRoleWatchWithdrawRead, "", err)
+		return 0, &gatedWithdrawFailure{name: name, op: saRoleWatchWithdrawRead, err: err}
 	case !ownedBuiltinSchedule(&sched, agent) || sched.DeletionTimestamp != nil:
-		return 0
-	}
-	var row *builtinSchedule
-	for _, candidate := range r.builtinScheduleRows(agent) {
-		if candidate.Name == saRoleWatchCanaryName {
-			row = &candidate
-			break
-		}
+		return 0, nil
 	}
 	reason := "it is no longer in the built-in table"
-	if row != nil {
-		why, render := r.saRoleWatchVerdict(ctx, agent, *row)
+	for _, candidate := range table {
+		if candidate.Name != name {
+			continue
+		}
+		why, render := r.gatedRowVerdict(ctx, agent, candidate)
 		if render {
-			return 0
+			return 0, nil
 		}
 		reason = why
+		break
 	}
 	// The UID precondition: a schedule deleted and created again under the name since the
 	// read is not this one, and is left for the next pass to judge.
@@ -325,39 +383,44 @@ func (r *PlatformAgentReconciler) withdrawSARoleWatchRow(ctx context.Context, ag
 		if apierrors.IsConflict(err) {
 			// Replaced since the read: not a failure to report. The next pass judges the
 			// schedule now under the name.
-			log.Info("the built-in sa-role-watch schedule was replaced since it was read; looking again soon", "schedule", saRoleWatchCanaryName)
-			return builtinSchedulesPendingRequeue
+			log.Info("a withheld built-in schedule was replaced since it was read; looking again soon", "schedule", name)
+			return builtinSchedulesPendingRequeue, nil
 		}
 		if reason == "" {
 			reason = "it may not render here"
 		}
-		return r.saRoleWatchWithdrawFailed(ctx, agent, saRoleWatchWithdrawDelete, reason, err)
+		return 0, &gatedWithdrawFailure{name: name, op: saRoleWatchWithdrawDelete, why: reason, err: err}
 	}
-	log.Info("deleted the built-in sa-role-watch schedule, which may not render", "schedule", saRoleWatchCanaryName, "reason", reason)
-	return 0
+	log.Info("deleted a built-in schedule, which may not render", "schedule", name, "reason", reason)
+	return 0, nil
 }
 
-// saRoleWatchWithdrawFailed logs what withdrawSARoleWatchRow could not do, and asks for
-// another look. It writes the BuiltinSchedules condition at once, since the pass may stop
-// before the status write at its end, but only when the stored condition doesn't already
-// cover the row (saRoleWatchConditionCovers): the renderer reports the same refused delete
-// as WritesForbidden, and every status write enqueues another pass (the PlatformAgent watch
-// has no generation predicate), so writing over it would loop. A failed status write is
-// logged and goes no further.
-func (r *PlatformAgentReconciler) saRoleWatchWithdrawFailed(ctx context.Context, agent *agentv1alpha1.PlatformAgent, op, why string, err error) time.Duration {
-	message := saRoleWatchWithdrawPrefix(op, err) + fmt.Sprintf("%v", err)
-	if why != "" {
-		message = saRoleWatchWithdrawPrefix(op, err) + fmt.Sprintf("it is withheld (%s); %v", why, err)
+// gatedWithdrawFailed logs what withdrawGatedBuiltinRows could not do, and asks for another
+// look. It writes the BuiltinSchedules condition at once, since the pass may stop before the
+// status write at its end, but only when the stored condition doesn't already cover every
+// failure (gatedConditionCovers): the renderer reports the same refused delete as
+// WritesForbidden, and every status write enqueues another pass (the PlatformAgent watch has no
+// generation predicate), so writing over it would loop. All the pass's failures go in one
+// write, so two rows failing at once don't write over each other in turn. A failed status
+// write is logged and goes no further.
+func (r *PlatformAgentReconciler) gatedWithdrawFailed(ctx context.Context, agent *agentv1alpha1.PlatformAgent, failures []gatedWithdrawFailure) time.Duration {
+	messages := make([]string, 0, len(failures))
+	for _, f := range failures {
+		message := gatedWithdrawPrefix(f.name, f.op, f.err) + fmt.Sprintf("%v", f.err)
+		if f.why != "" {
+			message = gatedWithdrawPrefix(f.name, f.op, f.err) + fmt.Sprintf("it is withheld (%s); %v", f.why, f.err)
+		}
+		logf.FromContext(ctx).Info("could not withdraw a withheld built-in schedule; looking again", "schedule", f.name, "message", message)
+		messages = append(messages, message)
 	}
-	logf.FromContext(ctx).Info("could not withdraw the built-in sa-role-watch schedule; looking again", "message", message)
 	want := &metav1.Condition{
 		Type:               builtinSchedulesConditionType,
 		Status:             metav1.ConditionFalse,
 		Reason:             builtinSchedulesReasonWithheld,
-		Message:            message,
+		Message:            strings.Join(messages, "; "),
 		ObservedGeneration: agent.Generation,
 	}
-	if !saRoleWatchConditionCovers(agent, op, err) {
+	if !gatedConditionCovers(agent, failures) {
 		setBuiltinSchedulesCondition(agent, want, metav1.Now())
 		if err := r.Status().Update(ctx, agent); err != nil {
 			logf.FromContext(ctx).Info("could not write the BuiltinSchedules condition", "err", err)
@@ -366,39 +429,53 @@ func (r *PlatformAgentReconciler) saRoleWatchWithdrawFailed(ctx context.Context,
 	return saRoleWatchWithdrawRequeue
 }
 
-// The operations withdrawSARoleWatchRow reports a failure of.
+// The operations withdrawGatedRow reports a failure of.
 const (
 	saRoleWatchWithdrawRead   = "read"
 	saRoleWatchWithdrawDelete = "deleted"
 )
 
-// saRoleWatchWithdrawPrefix opens the step's own BuiltinWithheld message for a failed op:
-// the row, the op, and the API status reason of err (Unknown for an error that carries
-// none). saRoleWatchWithdrawFailed writes it and saRoleWatchConditionCovers matches it, so
-// the two can't drift apart; the error text after it may change from pass to pass.
+// saRoleWatchWithdrawPrefix is gatedWithdrawPrefix for the sa-role-watch row.
 func saRoleWatchWithdrawPrefix(op string, err error) string {
+	return gatedWithdrawPrefix(saRoleWatchCanaryName, op, err)
+}
+
+// gatedWithdrawPrefix opens the step's own BuiltinWithheld message for a failed op on the
+// named row: the row, the op, and the API status reason of err (Unknown for an error that
+// carries none). gatedWithdrawFailed writes it and gatedConditionCovers matches it, so the two
+// can't drift apart; the error text after it may change from pass to pass.
+func gatedWithdrawPrefix(name, op string, err error) string {
 	reason := string(apierrors.ReasonForError(err))
 	if reason == "" {
 		reason = string(metav1.StatusReasonUnknown)
 	}
-	return fmt.Sprintf("%s could not be %s (%s): ", saRoleWatchCanaryName, op, reason)
+	return fmt.Sprintf("%s could not be %s (%s): ", name, op, reason)
 }
 
-// saRoleWatchConditionCovers reports a stored BuiltinSchedules condition that is already
-// what this failure (op, err) would produce, its error text aside: the step's own
-// BuiltinWithheld for the same op and status reason, or, for a refused (403) delete, the
-// renderer's WritesForbidden entry for deleting this row. Anything else, a stale condition
-// about another failure included, is written over.
-func saRoleWatchConditionCovers(agent *agentv1alpha1.PlatformAgent, op string, err error) bool {
+// gatedConditionCovers reports a stored BuiltinSchedules condition that already says what
+// every one of these failures would, their error text aside: the step's own BuiltinWithheld
+// holding each failure's prefix (same row, op and status reason), or, when every failure is a
+// refused (403) delete, the renderer's WritesForbidden naming each of those deletes. Anything
+// else, a stale condition about another failure included, is written over.
+func gatedConditionCovers(agent *agentv1alpha1.PlatformAgent, failures []gatedWithdrawFailure) bool {
 	existing := meta.FindStatusCondition(agent.Status.Conditions, builtinSchedulesConditionType)
-	switch {
-	case existing == nil:
+	if existing == nil {
 		return false
-	case existing.Reason == builtinSchedulesReasonWithheld:
-		return strings.HasPrefix(existing.Message, saRoleWatchWithdrawPrefix(op, err))
-	case existing.Reason == builtinSchedulesReasonForbidden:
-		return op == saRoleWatchWithdrawDelete && apierrors.IsForbidden(err) &&
-			strings.Contains(existing.Message, builtinRefusedWritePrefix("delete", saRoleWatchCanaryName))
 	}
-	return false
+	for _, f := range failures {
+		switch existing.Reason {
+		case builtinSchedulesReasonWithheld:
+			if !strings.Contains(existing.Message, gatedWithdrawPrefix(f.name, f.op, f.err)) {
+				return false
+			}
+		case builtinSchedulesReasonForbidden:
+			if f.op != saRoleWatchWithdrawDelete || !apierrors.IsForbidden(f.err) ||
+				!strings.Contains(existing.Message, builtinRefusedWritePrefix("delete", f.name)) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }

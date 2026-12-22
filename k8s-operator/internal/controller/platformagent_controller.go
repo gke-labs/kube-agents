@@ -910,6 +910,10 @@ type PlatformAgentReconciler struct {
 	// (saRoleWatchVerdict): one line per operator process, no condition.
 	saRoleWatchNoPolicyLogged atomic.Bool
 
+	// fleetAuditProjectNoPolicyLogged is the same for the fleet-audit-project profile's rows
+	// (fleetAuditProjectVerdict).
+	fleetAuditProjectNoPolicyLogged atomic.Bool
+
 	// tiersUnreadable is the same for Tiers (TierAccessDenied): the Tier
 	// watch is skipped and the tiers file renders an empty list, which serves
 	// the compiled-in tiers, rather than listing a kind whose informer would
@@ -1365,11 +1369,12 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			result.RequeueAfter = d
 		}
 	}()
-	// 0. The sa-role-watch row, before every other stage: a withheld one is deleted
-	// here, so a stage below that fails or parks the pass cannot leave it in place to
-	// fire (withdrawSARoleWatchRow). It never stops the pass; a failure asks for another
-	// look, which an error or a sooner requeue below takes precedence over.
-	if d := r.withdrawSARoleWatchRow(ctx, instance); d > 0 {
+	// 0. The gated rows (sa-role-watch, and the fleet-audit-project profile's), before
+	// every other stage: a withheld one is deleted here, so a stage below that fails or
+	// parks the pass cannot leave it in place to fire (withdrawGatedBuiltinRows). It never
+	// stops the pass; a failure asks for another look, which an error or a sooner requeue
+	// below takes precedence over.
+	if d := r.withdrawGatedBuiltinRows(ctx, instance, gatedBuiltinRowNames()...); d > 0 {
 		defer func() {
 			if retErr != nil || result.Requeue {
 				return

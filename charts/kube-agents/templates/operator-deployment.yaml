@@ -259,6 +259,24 @@ spec:
             - name: HELPERS_PROFILE_IMAGE_REPOSITORIES
               value: {{ include "kube-agents.helpersProfileImageRepositories" . | quote }}
             {{- end }}
+            {{- /* The same for the fleet-audit-project profile: its harness and
+                   persona image repositories, from
+                   kube-agents.fleetAuditProjectProfileImageRepositories, the
+                   helper the kube-agents-fleet-audit-project-shape admission
+                   policy renders its repositories from, and under the guard
+                   that policy ships under, so the operator checks the live
+                   profile against exactly what the policy pins before it
+                   renders a built-in row on it (#10241). Unset, no row on the
+                   profile renders. operator.extraEnv may not name it either. */}}
+            {{- range $e := (.Values.operator.extraEnv | default list) }}
+            {{- if eq (toString (index ($e | default dict) "name")) "FLEET_AUDIT_PROJECT_PROFILE_IMAGE_REPOSITORIES" }}
+            {{- fail "operator.extraEnv sets FLEET_AUDIT_PROJECT_PROFILE_IMAGE_REPOSITORIES. The chart sets it itself, from the fleet-audit-project profile's image values, where the kube-agents-fleet-audit-project-shape admission policy ships. Remove the entry." }}
+            {{- end }}
+            {{- end }}
+            {{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
+            - name: FLEET_AUDIT_PROJECT_PROFILE_IMAGE_REPOSITORIES
+              value: {{ include "kube-agents.fleetAuditProjectProfileImageRepositories" . | quote }}
+            {{- end }}
             {{- /* Operator flags set by first-class values (operator.mcpServer.enabled,
                    operator.profileDispatcher.enabled, operator.agentSchedules.enabled,
                    operator.slackTestUsers). */}}

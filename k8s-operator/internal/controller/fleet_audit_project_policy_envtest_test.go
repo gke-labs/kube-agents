@@ -176,63 +176,22 @@ func fapPolicyCases(t *testing.T, file string) {
 			t.Errorf("%s: %v, want the refusal %q", what, err, want)
 		}
 	}
-	params := func(ps ...agentv1alpha1.AgentProfileParameter) func(*agentv1alpha1.AgentProfile) {
-		return func(p *agentv1alpha1.AgentProfile) { p.Spec.Parameters = ps }
-	}
-	for what, mutate := range map[string]func(*agentv1alpha1.AgentProfile){
-		"an optional project":  params(agentv1alpha1.AgentProfileParameter{Name: "project"}, agentv1alpha1.AgentProfileParameter{Name: "dry_run"}),
-		"a location parameter": params(agentv1alpha1.AgentProfileParameter{Name: "project", Required: true}, agentv1alpha1.AgentProfileParameter{Name: "location"}),
-		"a cluster parameter":  params(agentv1alpha1.AgentProfileParameter{Name: "project", Required: true}, agentv1alpha1.AgentProfileParameter{Name: "dry_run"}, agentv1alpha1.AgentProfileParameter{Name: "cluster"}),
-		"no project":           params(agentv1alpha1.AgentProfileParameter{Name: "dry_run"}),
-		"no parameters":        params(),
-		"a required dry_run":   params(agentv1alpha1.AgentProfileParameter{Name: "project", Required: true}, agentv1alpha1.AgentProfileParameter{Name: "dry_run", Required: true}),
-	} {
-		refusedCreate(fapProfile("fleet-audit-project", worker, persona, mutate), fapParametersRefusal, what)
-	}
-	refusedCreate(fapProfile("fleet-audit-project", worker, persona, func(p *agentv1alpha1.AgentProfile) {
-		p.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
-	}), fapPinnedRefusal, "a pin")
-	// A namespace target shape on this profile's spec is refused by the CRD's
-	// own rules before the policy runs, so only yieldToPinned is reached here;
-	// the conformance row holds the policy's targetShape clause.
-	refusedCreate(fapProfile("fleet-audit-project", worker, persona, func(p *agentv1alpha1.AgentProfile) {
-		p.Spec.YieldToPinned = true
-	}), fapPinnedRefusal, "yieldToPinned")
-	for what, mutate := range map[string]func(*agentv1alpha1.AgentProfile){
-		"delegates":       delegating,
-		"repositoryReads": func(p *agentv1alpha1.AgentProfile) { p.Spec.RepositoryReads = true },
-		"a tools image": func(p *agentv1alpha1.AgentProfile) {
-			p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "py", Image: "registry.example/tools:1"}}
-		},
-		"scriptsOnly": func(p *agentv1alpha1.AgentProfile) { p.Spec.ScriptsOnly = true },
-		"a script": func(p *agentv1alpha1.AgentProfile) {
-			p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{{Name: "x", Path: "/opt/kube-agents/scripts/x.py", TimeoutSeconds: 60}}
-		},
-	} {
-		refusedCreate(fapProfile("fleet-audit-project", worker, persona, mutate), fapWidenRefusal, what)
-	}
-	refusedCreate(fapProfile("fleet-audit-project", worker, persona, func(p *agentv1alpha1.AgentProfile) {
-		p.Spec.AllowedTiers = []string{"read", "operator"}
-	}), fapTiersRefusal, "an operator tier")
-	for what, mutate := range map[string]func(*agentv1alpha1.AgentProfile){
-		"a publish topic":   func(p *agentv1alpha1.AgentProfile) { p.Spec.Bus.PublishTopics = []string{"shared.reports"} },
-		"a subscribe topic": func(p *agentv1alpha1.AgentProfile) { p.Spec.Bus.SubscribeTopics = []string{"shared.reports"} },
-		"a ServiceAccount": func(p *agentv1alpha1.AgentProfile) {
-			p.Spec.Identity.ServiceAccountName = "elsewhere"
-			p.Spec.AllowedTiers = []string{"unattended"}
-		},
-	} {
-		refusedCreate(fapProfile("fleet-audit-project", worker, persona, mutate), fapBusRefusal, what)
-	}
-	for _, image := range []string{harnessRepo, harnessRepo + "-evil:1", "registry.example/elsewhere:1", harnessRepo + ":1/x"} {
-		refusedCreate(fapProfile("fleet-audit-project", image, persona), fapHarnessRefusal, "harness image "+image)
-	}
-	for _, image := range []string{personaRepo, personaRepo + "-evil:1", "registry.example/elsewhere:1"} {
-		refusedCreate(fapProfile("fleet-audit-project", worker, image), fapPersonaRefusal, "persona image "+image)
+	// Every shape the policy refuses, the operator's own pin check refuses too
+	// (fleetAuditProjectPinFailures, which gates the profile's built-in rows where
+	// the policy doesn't ship or a profile predates it), naming the same pin.
+	for _, c := range fapRefusedShapes(harnessRepo, personaRepo) {
+		p := fapProfile("fleet-audit-project", worker, persona, c.mutate)
+		refusedCreate(p, c.refusal, c.what)
+		if failed := fleetAuditProjectPinFailures(p, harnessRepo, personaRepo); !fapPinFailuresName(failed, c.pin) {
+			t.Errorf("%s: the policy refuses it, and the operator's pin check says %q, want it to name %s", c.what, failed, c.pin)
+		}
 	}
 	// The chart's shape is admitted, and a tag or digest change alone passes.
 	if err := admin.Create(ctx, fapProfile("fleet-audit-project", worker, persona)); err != nil {
 		t.Fatalf("the chart's own shape: %v", err)
+	}
+	if failed := fleetAuditProjectPinFailures(fapProfile("fleet-audit-project", worker, persona), harnessRepo, personaRepo); len(failed) > 0 {
+		t.Errorf("the chart's own shape fails the operator's pin check: %q", failed)
 	}
 	var stored agentv1alpha1.AgentProfile
 	if err := admin.Get(ctx, client.ObjectKey{Namespace: fleetAuditProjectPolicyNamespace, Name: "fleet-audit-project"}, &stored); err != nil {
@@ -241,6 +200,9 @@ func fapPolicyCases(t *testing.T, file string) {
 	stored.Spec.Harness.Image = harnessRepo + ":2.0.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	if err := admin.Update(ctx, &stored); err != nil {
 		t.Errorf("a tag and digest change alone: %v", err)
+	}
+	if failed := fleetAuditProjectPinFailures(&stored, harnessRepo, personaRepo); len(failed) > 0 {
+		t.Errorf("a tag and digest change alone fails the operator's pin check: %q", failed)
 	}
 	// An update that widens it is refused too.
 	if err := admin.Get(ctx, client.ObjectKey{Namespace: fleetAuditProjectPolicyNamespace, Name: "fleet-audit-project"}, &stored); err != nil {
@@ -330,4 +292,78 @@ func TestTheFleetAuditProjectPolicyLetsADeleteFinish(t *testing.T) {
 		}
 		time.Sleep(fapPoll)
 	}
+}
+
+// fapRefusedShape is one spec the fleet-audit-project policy refuses: what it
+// is, the change to the chart's shape, the policy's refusal, and the pin
+// fleetAuditProjectPinFailures names for it.
+type fapRefusedShape struct {
+	what, refusal, pin string
+	mutate             func(*agentv1alpha1.AgentProfile)
+}
+
+// fapRefusedShapes is every spec the policy envtest refuses, for the policy
+// and for the operator's pin check alike.
+func fapRefusedShapes(harnessRepo, personaRepo string) []fapRefusedShape {
+	params := func(ps ...agentv1alpha1.AgentProfileParameter) func(*agentv1alpha1.AgentProfile) {
+		return func(p *agentv1alpha1.AgentProfile) { p.Spec.Parameters = ps }
+	}
+	required := func(name string) agentv1alpha1.AgentProfileParameter {
+		return agentv1alpha1.AgentProfileParameter{Name: name, Required: true}
+	}
+	optional := func(name string) agentv1alpha1.AgentProfileParameter {
+		return agentv1alpha1.AgentProfileParameter{Name: name}
+	}
+	out := []fapRefusedShape{
+		{"an optional project", fapParametersRefusal, "parameters:", params(optional("project"), optional("dry_run"))},
+		{"a location parameter", fapParametersRefusal, "parameters:", params(required("project"), optional("location"))},
+		{"a cluster parameter", fapParametersRefusal, "parameters:", params(required("project"), optional("dry_run"), optional("cluster"))},
+		{"no project", fapParametersRefusal, "parameters:", params(optional("dry_run"))},
+		{"no parameters", fapParametersRefusal, "parameters:", params()},
+		{"a required dry_run", fapParametersRefusal, "parameters:", params(required("project"), required("dry_run"))},
+		{"a pin", fapPinnedRefusal, "clusterRef:", func(p *agentv1alpha1.AgentProfile) {
+			p.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+		}},
+		// A namespace target shape on this profile's spec is refused by the
+		// CRD's own rules before the policy runs, so only yieldToPinned is
+		// reached here; the conformance row holds the policy's targetShape
+		// clause, and the gate's unit test the operator's.
+		{"yieldToPinned", fapPinnedRefusal, "yieldToPinned:", func(p *agentv1alpha1.AgentProfile) { p.Spec.YieldToPinned = true }},
+		{"delegates", fapWidenRefusal, "delegates:", func(p *agentv1alpha1.AgentProfile) { p.Spec.Delegates = true }},
+		{"repositoryReads", fapWidenRefusal, "repositoryReads:", func(p *agentv1alpha1.AgentProfile) { p.Spec.RepositoryReads = true }},
+		{"a tools image", fapWidenRefusal, "tools:", func(p *agentv1alpha1.AgentProfile) {
+			p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "py", Image: "registry.example/tools:1"}}
+		}},
+		{"scriptsOnly", fapWidenRefusal, "scriptsOnly:", func(p *agentv1alpha1.AgentProfile) { p.Spec.ScriptsOnly = true }},
+		{"a script", fapWidenRefusal, "scripts:", func(p *agentv1alpha1.AgentProfile) {
+			p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{{Name: "x", Path: "/opt/kube-agents/scripts/x.py", TimeoutSeconds: 60}}
+		}},
+		{"an operator tier", fapTiersRefusal, "allowedTiers:", func(p *agentv1alpha1.AgentProfile) { p.Spec.AllowedTiers = []string{"read", "operator"} }},
+		{"a publish topic", fapBusRefusal, "bus:", func(p *agentv1alpha1.AgentProfile) { p.Spec.Bus.PublishTopics = []string{"shared.reports"} }},
+		{"a subscribe topic", fapBusRefusal, "bus:", func(p *agentv1alpha1.AgentProfile) { p.Spec.Bus.SubscribeTopics = []string{"shared.reports"} }},
+		{"a ServiceAccount", fapBusRefusal, "identity:", func(p *agentv1alpha1.AgentProfile) {
+			p.Spec.Identity.ServiceAccountName = "elsewhere"
+			p.Spec.AllowedTiers = []string{"unattended"}
+		}},
+	}
+	for _, image := range []string{harnessRepo, harnessRepo + "-evil:1", "registry.example/elsewhere:1", harnessRepo + ":1/x"} {
+		out = append(out, fapRefusedShape{"harness image " + image, fapHarnessRefusal, "harness image:", func(p *agentv1alpha1.AgentProfile) { p.Spec.Harness.Image = image }})
+	}
+	for _, image := range []string{personaRepo, personaRepo + "-evil:1", "registry.example/elsewhere:1"} {
+		out = append(out, fapRefusedShape{"persona image " + image, fapPersonaRefusal, "persona image:", func(p *agentv1alpha1.AgentProfile) { p.Spec.Persona.Image = image }})
+	}
+	return out
+}
+
+// fapPinFailuresName reports failures naming pin and no other.
+func fapPinFailuresName(failures []string, pin string) bool {
+	if len(failures) == 0 {
+		return false
+	}
+	for _, f := range failures {
+		if !strings.HasPrefix(f, pin) {
+			return false
+		}
+	}
+	return true
 }

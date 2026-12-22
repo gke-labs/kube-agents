@@ -1253,8 +1253,10 @@ func TestAStoredReportRowIsNotRewrittenOncePut(t *testing.T) {
 // With the shipped table and none of its profiles (each is off by default), no built-in renders,
 // and a row renders once its own profile is installed and not before.
 func TestNoShippedBuiltinRendersWithoutItsProfile(t *testing.T) {
-	// The sa-role-watch canary also needs what its pins check (TestSARoleWatchRendersOnAPinnedProfile).
+	// The gated canaries also need what their pins check (TestSARoleWatchRendersOnAPinnedProfile,
+	// TestTheGCECanaryRendersOnAPinnedProjectProfile).
 	withHelpersImageRepositories(t)
+	withFleetAuditProjectImageRepositories(t)
 	agent := saRoleWatchTestAgent()
 	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).Build()
 	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules, OperatorNamespace: builtinTestNS}
@@ -1290,6 +1292,9 @@ func TestNoShippedBuiltinRendersWithoutItsProfile(t *testing.T) {
 		profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace}}
 		if name == helpersProfileName {
 			profile = passingHelpersProfile(agent.Namespace)
+		}
+		if name == fleetAuditProjectProfileName {
+			profile = passingFleetAuditProjectProfile(agent.Namespace)
 		}
 		if err := c.Create(context.Background(), profile); err != nil {
 			t.Fatal(err)
