@@ -660,6 +660,8 @@ def load_mapping(text: str | None) -> dict | None:
 # mappings and lists, one-line flow lists, RecordMeta's keys but declares, intent and phases, lower-case extra
 # keys, scalars no YAML 1.1 resolver reads as other than text, double-quoted text with escapes both read
 # alike, single-quoted text, and comments. Outside it, the file's ids are uncertain (RecordSet.unsure). What proposal writes is inside.
+# With plan, the grammar is a plan's: type plan, a plan id, intent, and the phases block plan_proposal writes
+# (_fm_phases); the other keys are as above, and declares is still outside. plan_read leaves out a file outside it.
 
 _FM_ID = r"(?:DEC|LES)-[0-9]{4}-[0-9]{3,71}"  # reSafeDocRecordID keeps 80 characters; a longer id is renamed
 _FM_ODD = "\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029\\ufeff\\ufffe\\uffff\\ud800-\\udfff"
@@ -703,8 +705,8 @@ def _fm_uncomment(v: str | None) -> str | None:
     if m:
         rest = v[m.end():]
         return m.group(0) if re.fullmatch(r"(?: +#.*)?", rest) else v
-    if v.startswith("#"):
-        return None
+    if not v.strip(" ") or v.lstrip(" ").startswith("#"):
+        return None  # `key: `, `key:  ` and `key:  # note` are null, with any number of spaces
     cut = v.find(" #")
     return v[:cut].rstrip(" ") if cut >= 0 else v
 
@@ -766,8 +768,9 @@ def _fm_lines(head: str) -> list[str]:
     return [ln for ln in head.split("\n") if ln.strip(" ") and not re.fullmatch(r" *#.*", ln)]
 
 
-def frontmatter_outside_grammar(head: str) -> str:
-    """"" when every line of the frontmatter fits the grammar, else the first reason it doesn't."""
+def frontmatter_outside_grammar(head: str, plan: bool = False) -> str:
+    """"" when every line of the frontmatter fits the grammar, else the first reason it doesn't. With plan,
+    the grammar is a plan's: type plan, a plan id, and the intent and phases plan_proposal writes."""
     if _FM_NOT_LF.search(head):
         return "a control character or a line break other than LF"
     lines = _fm_lines(head)
@@ -785,7 +788,14 @@ def frontmatter_outside_grammar(head: str) -> str:
         body = []
         while i < len(lines) and lines[i].startswith((" ", "-")):
             body.append(lines[i]); i += 1
-        if key in _FM_SCALARS:
+        if plan and key in _FM_PLAN_SCALARS:
+            if body or val is None or not _FM_PLAN_SCALARS[key](val):
+                return f"{key} value {val!r}"
+        elif plan and key == "phases":
+            why = _fm_phases(val, body)
+            if why:
+                return f"phases: {why}"
+        elif key in _FM_SCALARS:
             if body or val is None or not _FM_SCALARS[key](val):
                 return f"{key} value {val!r}"
         elif key in _FM_BLOCKS:
@@ -800,6 +810,62 @@ def frontmatter_outside_grammar(head: str) -> str:
                 return f"extra {key} value"
         else:
             return f"key {key!r}"
+    return ""
+
+
+_FM_PLAN_ID = r"PLN-[0-9]{4}-[0-9]+"  # plan_problems refuses a malformed one, as the curator does
+_FM_PLAN_SCALARS = {"type": lambda v: v == "plan",
+                    "id": lambda v: bool(re.fullmatch(rf"{_FM_PLAN_ID}|'{_FM_PLAN_ID}'|\"{_FM_PLAN_ID}\"", v)),
+                    "intent": _fm_text}
+
+
+def _fm_unquoted(v: str) -> str:
+    """A text value as written, quotes off: the gate kinds are compared with it (escapes keep it out of the set)."""
+    return v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"" else v
+
+
+def _fm_phases(val, body):
+    """The phases block plan_proposal writes: each phase `- name:`, `approved: true|false` and `gate:`, in that
+    order, and each gate item `- kind:` first, then ref, cites or days, each once."""
+    if val is not None or not body:
+        return "shape"
+    pre = re.match(r" *", body[0]).group(0)
+    if len(pre) not in (0, 2):
+        return "indent"
+    i = 0
+    while i < len(body):
+        heads = [re.fullmatch(re.escape(pre) + pat, body[i + k]) if i + k < len(body) else None
+                 for k, pat in enumerate((r"- name: (.*)", r"  approved: (true|false)(?: +#.*)?", r"  gate:(?: +#.*)?"))]
+        if not all(heads):
+            return f"phase at {body[i][:50]!r}"
+        name = _fm_uncomment(heads[0].group(1))
+        if name is None or not _fm_text(name):
+            return "name"
+        i += 3
+        items = 0
+        # The gate list sits under `gate:` at the key's indent or two more, the same for every item.
+        item_pre = pre + ("    " if i < len(body) and body[i].startswith(pre + "    - ") else "  ")
+        while i < len(body) and body[i].startswith(item_pre + "- "):
+            m = re.fullmatch(re.escape(item_pre) + r"- kind: (.*)", body[i])
+            kind = _fm_uncomment(m.group(1)) if m else None
+            if kind is None or not _fm_text(kind):  # an unknown kind is plan_problems' to refuse
+                return f"gate item at {body[i][:50]!r}"
+            i += 1
+            seen = set()
+            while i < len(body) and body[i].startswith(item_pre + "  ") and not body[i].startswith(item_pre + "   "):
+                m = re.fullmatch(re.escape(item_pre) + r"  (ref|cites|days): (.*)", body[i])
+                v = _fm_uncomment(m.group(2)) if m else None
+                if v is None or m.group(1) in seen:
+                    return f"gate key at {body[i][:50]!r}"
+                seen.add(m.group(1))
+                if m.group(1) == "days" and not re.fullmatch(r"[1-9][0-9]{0,2}", v):
+                    return "days"
+                if m.group(1) != "days" and not _fm_text(v):
+                    return m.group(1)
+                i += 1
+            items += 1
+        if not items:
+            return "a phase without gate items"
     return ""
 
 
@@ -904,11 +970,11 @@ NO_FRONTMATTER = "no-frontmatter"   # the curator skips it too
 UNREADABLE = "unreadable"           # it has frontmatter the review couldn't load: maybe a record the curator reads
 
 
-def record_meta(text: str | None, strict: bool = False) -> dict | str:
+def record_meta(text: str | None, strict: bool = False, plan: bool = False) -> dict | str:
     """A record file's frontmatter as the curator's ParseRecord finds it
     (a2a/memory/types.go: a leading BOM dropped, `---` and a newline first,
     the frontmatter up to the next newline-`---`), else NO_FRONTMATTER or UNREADABLE, or MERGED when strict
-    and the frontmatter is outside the grammar."""
+    and the frontmatter is outside the grammar (a plan's grammar with plan)."""
     if text is None:
         return UNREADABLE
     trimmed = text[1:] if text.startswith("\ufeff") else text
@@ -919,10 +985,10 @@ def record_meta(text: str | None, strict: bool = False) -> dict | str:
     if end < 0:
         return NO_FRONTMATTER
     # Nothing between the fences decodes to an empty record for the curator, which validation then refuses.
-    meta = {} if strict and not rest[:end].strip() else load_mapping(rest[:end])
+    meta = {} if not rest[:end].strip() else load_mapping(rest[:end])
     if meta is None:
         return UNREADABLE
-    if strict and frontmatter_outside_grammar(rest[:end]):
+    if strict and frontmatter_outside_grammar(rest[:end], plan):
         return MERGED
     return as_curator_keys(meta)
 
@@ -1082,8 +1148,7 @@ class Git:
 
 def linked_on_the_way(git: Git, path: str) -> bool | None:
     """Whether any directory on ``path``'s way, or ``path`` itself, is a link (None: git couldn't say).
-    The curator reads a broker snapshot, whose unpack drops every link, so record_set reads a record folder behind
-    one as holding nothing; intent.yaml and the plan paths read as #9697 reads them, until #10408."""
+    The curator reads a broker snapshot, whose unpack drops every link, so a path behind one holds nothing."""
     parts = path.split("/")
     for i in range(1, len(parts) + 1):
         mode = git.mode("/".join(parts[:i]))
@@ -1102,27 +1167,51 @@ def record_roots(git: Git) -> tuple[list[str], bool]:
     couldn't be told for sure."""
     intent_path = ".kube-agents/intent.yaml"
     linked = linked_on_the_way(git, intent_path)
-    if linked is not False:
+    if linked is None:
         return ["knowledge"], True
+    if linked:
+        return ["knowledge"], False  # the snapshot drops it
     found = git.entry(intent_path)
     if found is None:
         return ["knowledge"], True
     mode, size = found
-    if mode in FILE_MODES and (size is None or size > RECORD_FILE_MAX_BYTES):
+    if mode in FILE_MODES and size is None:
         return ["knowledge"], True
+    if mode in FILE_MODES and size > RECORD_FILE_MAX_BYTES:
+        return ["knowledge"], False  # the snapshot drops it
     text = git.read(intent_path) if mode in FILE_MODES else None
     if mode in FILE_MODES and text is None:
         return ["knowledge"], True
-    roots = []
-    intent = load_mapping(text)
-    if text is not None and intent is None and text.strip():
-        # The curator falls back to knowledge on a file it can't read too; this one may be one it can.
+    if text is None or not text.strip():
+        return ["knowledge"], False
+    # The review is sure of one shape, the one intent files are written in: a `paths` key holding a list of
+    # text, in the frontmatter grammar, and comments. Anything else (another key, which the curator's decode
+    # must still read; a key in another case, which it matches; a value it might decode otherwise or fail
+    # on) makes the roots uncertain.
+    # A line break other than LF, even inside a comment, starts a line both readers read and the lines below
+    # never see, as in the frontmatter grammar.
+    if _FM_NOT_LF.search(text) or "\ufffd" in text:
         return ["knowledge"], True
-    if intent and isinstance(intent.get("paths"), list):
-        for raw in intent["paths"]:
-            clean = _plain(raw).strip("/") if isinstance(raw, str) else ""
-            if clean and clean != "." and ".." not in clean and clean not in roots:
-                roots.append(clean)
+    lines = _fm_lines(text)
+    if not lines:
+        return ["knowledge"], False
+    m = re.fullmatch(r"paths:(?: (.*))?", lines[0])
+    if not m:
+        return ["knowledge"], True
+    value, body = _fm_uncomment(m.group(1)), lines[1:]
+    if value is None and not body:
+        return ["knowledge"], False  # paths: with nothing is null, which reads knowledge
+    if not _fm_text_list(value, body, 0):
+        return ["knowledge"], True
+    intent = load_mapping(text)
+    paths = intent.get("paths") if isinstance(intent, dict) else None
+    if not isinstance(paths, list) or not all(isinstance(raw, str) for raw in paths):
+        return ["knowledge"], True
+    roots = []
+    for raw in paths:
+        clean = _plain(raw).strip("/")
+        if clean and clean != "." and ".." not in clean and clean not in roots:
+            roots.append(clean)
     return roots or ["knowledge"], False
 
 
@@ -1153,31 +1242,43 @@ def plan_folders(roots: list[str]) -> list[str]:
 
 def plan_files(git: Git) -> tuple[list[str], int]:
     """The plan files the curator reads, at most PLAN_FILES_MAX of them, and how
-    many the review left out: past a bound, behind a link, or unreadable."""
+    many the review left out: past the file count, an unlistable folder or one git can't tell is linked, or
+    roots intent.yaml leaves uncertain. A link, a file over 4 MiB, or a path the snapshot doesn't carry holds
+    nothing: the snapshot drops it."""
     roots, uncertain = record_roots(git)
     found, left_out = [], int(uncertain)
+    plan_dirs = frozenset(plan_folders(roots))
     for folder in plan_folders(roots):
         linked = linked_on_the_way(git, folder)
-        if linked is not False:
+        if linked is None:
             left_out += 1
             continue
-        if git.entry(folder) == ("", None):
-            continue  # no such folder: nothing to list
+        if linked or git.entry(folder) == ("", None):
+            continue  # no such folder in the snapshot: nothing to list
         listed = git.files(folder)
         if listed is None:
             left_out += 1
             continue
-        files, links = listed
-        left_out += links
+        files, _links = listed
         for path, size in files:
             name = path.rsplit("/", 1)[-1]
-            if not name.endswith(".md") or name.lower() in SKIP_RECORD_FILES or path in found:
+            # Lowered as the curator's strings.ToLower lowers it; a path the snapshot doesn't carry holds nothing.
+            if "\ufffd" in path:
+                left_out += 1  # a name that isn't UTF-8 (git's listing read with replacement): it may be any file
                 continue
-            if size > RECORD_FILE_MAX_BYTES or len(found) >= PLAN_FILES_MAX:
+            if not name.endswith(".md") or go_lower(name) in SKIP_RECORD_FILES or path in found:
+                continue
+            if not snapshot_admits(path, plan_dirs):
+                continue
+            if size > RECORD_FILE_MAX_BYTES:
+                continue  # the snapshot drops it
+            if len(found) >= PLAN_FILES_MAX:
                 left_out += 1
                 continue
             found.append(path)
-    return found, left_out
+    # The curator's order (plan.go LoadPlanRecords sorts by path, byte-wise, which for UTF-8 is code point
+    # order), not intent.yaml's: a read stopped partway then holds what the curator would keep of twins.
+    return sorted(found), left_out
 
 
 class ManagedUnreadable(Exception):
@@ -1269,6 +1370,7 @@ class Evidence:
     def __init__(self, managed: dict[str, str], forge: Forge, deadline: float):
         self.managed, self.forge, self.deadline = managed, forge, deadline
         self._states: dict[tuple[str, str], str | None] = {}
+        self.git: Git | None = None
 
     def state(self, kind: str, ref: str, repo: str) -> str | None:
         if (kind, ref) not in self._states:
@@ -1643,31 +1745,53 @@ def plan_results(repo: Path | None, managed: list[str], forge: Forge, rev: str =
 
 
 def plan_read(repo: Path | None, managed: list[str], forge: Forge, rev: str = "HEAD", git_for=Git) -> tuple[dict, bool]:
-    """plan_results, and whether every plan file was read: a file left out or unreadable, a bound or the
-    deadline reached, or a --repo that isn't a directory, and a plan missing here may only be unread."""
+    """plan_results, and whether every plan file was read. No plan is read when a file is left out (past the
+    bound, unlistable, a name that isn't UTF-8), unreadable or outside the plan form, since it may be a twin the
+    curator keeps in place of one read here; when intent.yaml leaves the roots uncertain; when the tree may not
+    fit one broker snapshot or its size can't be read; or when --repo isn't a directory. The deadline or the git
+    budget reached mid-read stops the reads, and the plans already read stand. A plan missing here may only be unread."""
     if repo is None or not repo.is_dir():
         return {}, False
     deadline = time.monotonic() + RUN_SECONDS_MAX
     evidence = Evidence(managed_names(managed), forge, deadline)
     try:
         git = git_for(repo, rev, deadline)
+        evidence.git = git
+        fits = tree_fits_snapshot(git)
+        if not fits:
+            why = "the project tree may not fit one broker snapshot" if fits is False else "the project tree's size couldn't be read"
+            _log(f"{why}; no plan was read")
+            return {}, False
         paths, left_out = plan_files(git)
     except TooMany as exc:
         _log(f"{exc}; no plan was read")
+        return {}, False
+    if left_out:
+        # A file left out may be a twin of a plan read here that the curator keeps instead, and uncertain roots
+        # may be other folders entirely: no plan is read, and each keeps its last result.
+        _log(f"{left_out} plan files or folders past the bound of {PLAN_FILES_MAX} files, unreadable, or roots "
+             "intent.yaml leaves uncertain; no plan was read")
         return {}, False
     seen: dict[str, int] = {}
     found = {}
     complete = True
     for path in paths:
         try:
-            meta = record_meta(git.read(path))
+            text = git.read(path)
+            meta = record_meta(text, strict=True, plan=True)
         except TooMany as exc:
             _log(f"{exc}; the plans left were not read")
             complete = False
             break
-        if meta == UNREADABLE:
-            left_out += 1
-            continue
+        if isinstance(meta, dict) and "\ufffd" in _frontmatter_head(text):
+            meta = UNREADABLE  # git's bytes weren't UTF-8 (read with replacement), which the curator's decode refuses
+        if meta == MERGED and isinstance(record_meta(text, strict=True), dict):
+            continue  # a decision or lesson in the record form: surely no plan
+        if meta in (UNREADABLE, MERGED):
+            # Outside the plan form: the review isn't sure how the curator reads it, and it may be a twin the
+            # curator keeps in place of one read here, so no plan is read.
+            _log(f"{path} is unreadable or outside the plan form; no plan was read")
+            return {}, False
         if not isinstance(meta, dict) or meta.get("type") != "plan" or plan_problems(meta):
             continue
         plan_id = record_id(meta)
@@ -1690,11 +1814,8 @@ def plan_read(repo: Path | None, managed: list[str], forge: Forge, rev: str = "H
             "of": len(results),
             "unknown": sorted({ref for result, ref in items if result == GATE_UNKNOWN}),
         }
-    if left_out:
-        _log(f"{left_out} plan files or folders past the bounds ({PLAN_FILES_MAX} files, {RECORD_FILE_MAX_BYTES} bytes each),"
-             " behind a link, or unreadable were not read")
     # Two files claiming one id: the review can't tell which the curator kept, so it reports neither.
-    return {plan_id: result for plan_id, result in found.items() if seen[plan_id] == 1}, complete and not left_out
+    return {plan_id: result for plan_id, result in found.items() if seen[plan_id] == 1}, complete
 
 
 def changed_plans(previous: dict, current: dict) -> list[str]:
@@ -1947,7 +2068,8 @@ def plan_proposal(plan_id: str, title: str, intent: str, sources: list[dict], ph
             first = True
             for key in ("kind", "ref", "days", "cites"):
                 if key in item:
-                    value = item[key] if key == "days" else _yaml_text(_go_trim(item[key]))
+                    # A whole-valued float (7.0) passes the gate check; the plan form takes digits only.
+                    value = int(item[key]) if key == "days" else _yaml_text(_go_trim(item[key]))
                     lines.append(f"      {'- ' if first else '  '}{key}: {value}")
                     first = False
     text = "\n".join(lines) + "\n---\n\n" + body.strip() + "\n"
