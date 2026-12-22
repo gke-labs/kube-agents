@@ -560,23 +560,29 @@ class RecordsTest(unittest.TestCase):
             "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\n"
             "# MARKER-7f3c2e-never-read\n", encoding="utf-8")
         reads = []
-        real_open = open
+        real_open = io.open
 
         def watch_open(path, *a, **kw):
-            reads.append(str(path))
+            # Both the path as given and where it leads: opening the link entry
+            # itself follows it to the target.
+            if isinstance(path, (str, os.PathLike)):
+                reads.extend((str(path), os.path.realpath(path)))
             return real_open(path, *a, **kw)
 
         def extra(root):
             (root / "clusters/prod-a/apps/payments/evil.yaml").symlink_to(outside)
             (root / "clusters/prod-a/zero.yaml").symlink_to("/dev/zero")
 
-        with mock.patch("builtins.open", side_effect=watch_open):
+        # builtins.open for open() and shutil; io.open for Path.read_text, which
+        # the collector's indexers read through.
+        with mock.patch("builtins.open", side_effect=watch_open), mock.patch("io.open", side_effect=watch_open):
             rc, located, stdout, err, text = self.assemble_over(extra)
         self.assertEqual(rc, 0, err)
         for output in (stdout, err, text):
             self.assertNotIn("MARKER-7f3c2e", output)
             self.assertNotIn(str(outside), output)
             self.assertNotIn("outside-secret-target", output)
+        self.assertTrue(reads, "the spy saw no open at all")
         self.assertFalse(any("outside-secret-target" in r or r == "/dev/zero" for r in reads), reads)
         # prod-a's tree is withheld whole; prod-b keeps its declaration, but no
         # namespace directory is answered anywhere.
@@ -586,6 +592,22 @@ class RecordsTest(unittest.TestCase):
         self.assertIn('no candidate will carry a declaration: "clusters/prod-a/apps/payments/evil.yaml" was left out', stdout)
         self.assertIn('no candidate on cluster "prod-a" will carry a declaration', stdout)
         self.assertIn('"clusters/prod-a/zero.yaml" was left out', stdout)
+
+    def test_a_link_to_the_checkouts_root_is_kept_as_the_snapshot_keeps_it(self):
+        _, baseline, base_stdout, _, _ = self.assemble_over(lambda root: None)
+
+        def extra(root):
+            (root / "self").symlink_to(".")
+            (root / "docs").mkdir(exist_ok=True)
+            (root / "docs/top").symlink_to("..")
+
+        rc, located, stdout, err, _ = self.assemble_over(extra)
+        self.assertEqual(rc, 0, err)
+        # No gap line, and no withheld marker: every answer stays as without the links.
+        self.assertEqual(stdout, base_stdout)
+        self.assertNotIn("was left out", stdout)
+        self.assertEqual(located, baseline)
+        self.assertIn("namespace_directory", json.dumps(located))
 
     def test_a_file_name_with_a_newline_cannot_forge_a_line_of_stdout(self):
         forged = "x\nno candidate will carry a declaration: forged\nforged-checkout\n.yaml"
