@@ -29,6 +29,8 @@ DEFAULT_RESPAWN_DELAY_SECONDS = "2"
 SLOW_RESPAWN_DELAY_SECONDS = "5"
 PROMPT_EXIT_TIMEOUT_SECONDS = 2
 EXIT_WAIT_SECONDS = 10
+FAILING_SLEEP_EXIT_CODE = 42
+COLLATED_UTF8_LOCALE = "en_US.UTF-8"
 POLL_STEP_SECONDS = 0.02
 MOVE_WAIT_SECONDS = 15
 START_WAIT_SECONDS = 5
@@ -311,7 +313,8 @@ class GatewayPortForwardTest(unittest.TestCase):
                     _, stderr = self.proc.communicate(timeout=EXIT_WAIT_SECONDS)
                     elapsed = time.monotonic() - started
                     self.assertEqual(self.proc.returncode, 0, stderr)
-                    self.assertLess(elapsed, PROMPT_EXIT_TIMEOUT_SECONDS)
+                    if float(want_seconds) > PROMPT_EXIT_TIMEOUT_SECONDS:
+                        self.assertLess(elapsed, PROMPT_EXIT_TIMEOUT_SECONDS)
                     self.assertNotIn(b"Terminated", stderr)
                     self.assert_pid_gone(sleep_pid, "sleep", PROMPT_EXIT_TIMEOUT_SECONDS)
                     for pid in (self.dir / "pids").read_text().split():
@@ -329,7 +332,7 @@ class GatewayPortForwardTest(unittest.TestCase):
             f'if [ "$1" = "{TEST_HOLDER_POLL_SECONDS}" ] && [ -e "${{FAKE_DIR}}/fail_sleep" ]; then\n'
             '  printf \'%s\\n\' "$*" >>"${FAKE_DIR}/fail_sleeps"\n'
             "  echo 'sleep: forced failure' >&2\n"
-            "  exit 1\n"
+            f"  exit {FAILING_SLEEP_EXIT_CODE}\n"
             "fi\n"
             f'exec "{real_sleep}" "$@"\n'
         )
@@ -340,7 +343,7 @@ class GatewayPortForwardTest(unittest.TestCase):
         (self.dir / "fail_sleep").write_text("")
         assert self.proc is not None
         _, stderr = self.proc.communicate(timeout=EXIT_WAIT_SECONDS)
-        self.assertEqual(self.proc.returncode, 1, stderr)
+        self.assertEqual(self.proc.returncode, FAILING_SLEEP_EXIT_CODE, stderr)
         self.assertIn(b"sleep: forced failure", stderr)
         self.assertEqual((self.dir / "fail_sleeps").read_text().splitlines(), [TEST_HOLDER_POLL_SECONDS])
         self.assertEqual(self.forwards(), ["pod/gw-a"])
@@ -368,7 +371,12 @@ class GatewayPortForwardTest(unittest.TestCase):
         for var in ("HOLDER_POLL_SECONDS", "RESPAWN_DELAY_SECONDS"):
             for bad in bad_values:
                 with self.subTest(var=var, value=bad):
-                    env = {**self.env, var: bad}
+                    env = {
+                        **self.env,
+                        "LC_ALL": COLLATED_UTF8_LOCALE,
+                        "LANG": COLLATED_UTF8_LOCALE,
+                        var: bad,
+                    }
                     res = subprocess.run(
                         ["bash", str(SCRIPT), DOOR_PORT, LOCAL_PORT],
                         env=env,

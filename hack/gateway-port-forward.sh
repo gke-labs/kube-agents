@@ -187,9 +187,6 @@ interruptible_sleep() {
   local rc=0
   wait "${sleep_pid}" 2>/dev/null || rc=$?
   sleep_pid=""
-  if [ -n "${stopping}" ]; then
-    stop_and_exit 0
-  fi
   if [ "${rc}" -ne 0 ]; then
     stop_and_exit "${rc}"
   fi
