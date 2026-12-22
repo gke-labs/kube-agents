@@ -26,8 +26,9 @@ package controller
 // no Service, no NetworkPolicy rule) and nothing for the broker's relay to it
 // (no address, no token).
 //
-// What this file holds is the other half: the listener's names are reserved,
-// so mergeCredentialProxyEnv drops them from spec.deployment.env.
+// What this file holds is the other half: the listener's names and the
+// broker's two names for the findings read are reserved, so
+// mergeCredentialProxyEnv drops them from spec.deployment.env.
 
 const (
 	// On agent-api-auth: the switch start-services.sh reads, the one subject
@@ -41,6 +42,13 @@ const (
 	// (findings_key.py) derives the value from the Session KV key and sets it
 	// for the listener's process alone.
 	findingsListenerKeyEnv = "FINDINGS_LISTENER_API_KEY"
+
+	// On the broker: the name the broker reads the listener's address from
+	// (FINDINGS_LISTENER_URL_ENV in credential_proxy.py).
+	findingsListenerURLEnv = "FINDINGS_LISTENER_URL"
+	// And the name it reads the read allowlist from: the pairs of a profile
+	// and a stream whose runs may read findings (FINDINGS_READ_PAIRS_ENV).
+	findingsReadPairsEnv = "CREDENTIAL_PROXY_FINDINGS_READ_PAIRS"
 )
 
 // findingsListenerEnvNames are reserved in mergeCredentialProxyEnv:
@@ -52,4 +60,13 @@ var findingsListenerEnvNames = []string{
 	findingsListenerAllowedSubjectEnv,
 	findingsListenerAllowedPodPrefixEnv,
 	findingsListenerKeyEnv,
+}
+
+// findingsReadEnvNames are the broker's two names, reserved in
+// mergeCredentialProxyEnv on every install: spec.deployment.env reaches the
+// broker and its exec tier, and a CR names neither the listener's address
+// nor the pairs that read findings.
+var findingsReadEnvNames = []string{
+	findingsListenerURLEnv,
+	findingsReadPairsEnv,
 }

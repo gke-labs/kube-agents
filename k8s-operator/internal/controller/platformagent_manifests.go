@@ -5824,6 +5824,11 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 	for _, name := range findingsListenerEnvNames {
 		reserved[name] = struct{}{}
 	}
+	// And the broker's two names for it: the listener's address and the read
+	// allowlist (findingsReadEnvNames).
+	for _, name := range findingsReadEnvNames {
+		reserved[name] = struct{}{}
+	}
 	reserved[credentialProxyPlannerProfileEnv] = struct{}{}
 	reserved[credentialProxyStandbyEnv] = struct{}{}
 	reserved[credentialProxyControlFileEnv] = struct{}{}

@@ -47,16 +47,19 @@ func TestFindingsListenerIsNotRendered(t *testing.T) {
 	}
 }
 
-// A CR cannot set the listener's names through spec.deployment.env.
+// A CR cannot set a name of the listener, or of the broker's two, through
+// spec.deployment.env.
 func TestFindingsListenerEnvIsReserved(t *testing.T) {
 	const fromTheCR = "from-the-cr"
+	names := append(append([]string{}, findingsListenerEnvNames...), findingsReadEnvNames...)
+	if len(findingsListenerEnvNames) != 4 || len(findingsReadEnvNames) != 2 {
+		t.Fatalf("the reserved names are %q and %q, want the switch, the subject, the prefix and the key, then the address and the allowlist",
+			findingsListenerEnvNames, findingsReadEnvNames)
+	}
 	agent := reportStoreAgent("")
 	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{}
-	for _, name := range findingsListenerEnvNames {
+	for _, name := range names {
 		agent.Spec.Deployment.Env = append(agent.Spec.Deployment.Env, corev1.EnvVar{Name: name, Value: fromTheCR})
-	}
-	if len(agent.Spec.Deployment.Env) != 4 {
-		t.Fatalf("findingsListenerEnvNames has %d names, want the switch, the subject, the prefix and the key", len(agent.Spec.Deployment.Env))
 	}
 	for _, env := range [][]corev1.EnvVar{buildAgentAPIAuthEnv(agent), buildCredentialProxyContainer(agent).Env} {
 		for _, e := range env {
