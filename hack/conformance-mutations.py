@@ -3851,8 +3851,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-relay-handler-forwards-the-callers-query",
         "agents/platform/scripts/credential_proxy.py",
-        ('        query = strip_credential_query_keys(parts.query)\n',
-         '        query = parts.query\n'),
+        ('        query = anchored_query if anchored_query is not None else strip_credential_query_keys(parts.query)\n',
+         '        query = anchored_query if anchored_query is not None else parts.query\n'),
         "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
         "forward the query as the caller wrote it and keep the strip itself, "
         "so each test of the function stays green while no key is removed",
@@ -3872,9 +3872,60 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         (' and exclusions.log_exclusion_clause() is not None:\n',
          ' and False:\n'),
-        "test_A3_a_profile_gets_no_monitoring_or_trace_read_while_the_install_excludes_a_cluster",
+        "test_A3_a_profile_gets_no_unfiltered_monitoring_or_trace_read_while_the_install_excludes_a_cluster",
         "pass a Monitoring or Trace read while the install excludes a cluster, "
         "so the task of a neighbour cluster reads the excluded cluster's series and traces",
+    ),
+    Mutation(
+        "A3-profile-timeseries-skips-the-anchor",
+        "agents/platform/scripts/monitoring_exclusion.py",
+        ('    refusal = filter_refusal(seen["filter"][0], project, location, cluster)\n',
+         '    refusal = None\n'),
+        "test_A3_a_profile_timeseries_read_is_anchored_to_its_cluster_while_the_install_excludes_one",
+        "admit any filter on a timeSeries read while the install excludes a cluster, "
+        "so a reducer merges an excluded cluster's samples into a series that names no cluster",
+    ),
+    Mutation(
+        "A3-profile-timeseries-skips-the-cluster-group-by",
+        "agents/platform/scripts/monitoring_exclusion.py",
+        ('        if missing:\n', '        if False:\n'),
+        "test_A3_a_profile_timeseries_read_is_anchored_to_its_cluster_while_the_install_excludes_one",
+        "admit a reducer that doesn't group by the three cluster labels, so an "
+        "answer's series can't be attributed to a cluster",
+    ),
+    Mutation(
+        "A3-profile-timeseries-answer-not-cut",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if rule_id == monitoring_exclusion.TIMESERIES_RULE:\n        return target, None\n',
+         '    if rule_id == monitoring_exclusion.TIMESERIES_RULE:\n        return None, None\n'),
+        "test_A3_a_profile_timeseries_answer_keeps_only_its_clusters_series",
+        "relay a timeSeries answer whole while the install excludes a cluster",
+    ),
+    Mutation(
+        "A3-profile-descriptors-answer-not-cut",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if rule_id == monitoring_exclusion.METRIC_DESCRIPTORS_RULE:\n        return target, None\n',
+         '    if rule_id == monitoring_exclusion.METRIC_DESCRIPTORS_RULE:\n        return None, None\n'),
+        "test_A3_a_profile_timeseries_answer_keeps_only_its_clusters_series",
+        "relay the metric descriptors whole while the install excludes a cluster, "
+        "so a workload metric's name from an excluded cluster reaches the task",
+    ),
+    Mutation(
+        "A3-profile-timeseries-answer-passes-an-unlabelled-series",
+        "agents/platform/scripts/monitoring_exclusion.py",
+        ('    if not isinstance(labels, dict):\n        return False\n',
+         '    if not isinstance(labels, dict):\n        return True\n'),
+        "test_A3_a_profile_timeseries_answer_keeps_only_its_clusters_series",
+        "pass a series with no resource labels, which can't be attributed to the task's cluster",
+    ),
+    Mutation(
+        "A3-profile-answer-skips-the-scope-reread",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        exclusions.check(target.project, target.location, target.cluster)\n'
+         '        if exclusions.log_exclusion_clause() is None:\n',
+         '        if exclusions.log_exclusion_clause() is None:\n'),
+        "test_A3_a_profile_timeseries_answer_keeps_only_its_clusters_series",
+        "relay an answer whose target an edit excluded or held during the read",
     ),
     Mutation(
         "A3-relay-body-skips-the-profile-log-clause",
@@ -4769,7 +4820,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/session_kv_server.py",
         ('"/v1/board/actions", dependencies=[Depends(verify_api_key)])',
          '"/v1/board/actions", dependencies=[Depends(verify_findings_key)])'),
-        "test_A3_the_findings_key_opens_the_findings_routes_alone",
+        "test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone",
         "let the findings key through on the route that moves the autonomy dial, so a path "
         "check in front of that key is again the only limit of what it reaches",
     ),
@@ -4778,14 +4829,14 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/session_kv_server.py",
         ('"/v1/findings/ranked", dependencies=[Depends(verify_findings_key)])',
          '"/v1/findings/ranked")'),
-        "test_A3_the_findings_key_opens_the_findings_routes_alone",
+        "test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone",
         "drop the key check from a findings route, serving the ranked queue to any caller on the pod's loopback",
     ),
     Mutation(
         "A3-findings-key-from-an-empty-key",
         "agents/platform/scripts/findings_key.py",
         ('    if not key:\n        return ""\n', ''),
-        "test_A3_no_findings_key_derives_from_an_empty_key",
+        "test_A3_no_findings_or_events_key_derives_from_an_empty_key",
         "derive a findings key from an empty session-KV key: a fixed value anyone can compute. "
         "NOISY by construction against the listener-start row, which holds that an empty key "
         "gives the listener no environment",
@@ -4793,8 +4844,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-key-is-the-session-kv-key",
         "agents/platform/scripts/findings_key.py",
-        ('return hmac.new(key.encode(TEXT_ENCODING), LABEL, hashlib.sha256).hexdigest()', 'return key'),
-        "test_A3_no_findings_key_derives_from_an_empty_key",
+        ('return hmac.new(key.encode(TEXT_ENCODING), label, hashlib.sha256).hexdigest()', 'return key'),
+        "test_A3_no_findings_or_events_key_derives_from_an_empty_key",
         "make the findings key the session-KV key itself, which every route takes. "
         "NOISY by construction against the listener-start row, which holds that the findings key "
         "in the listener's environment is not the session-KV key",
@@ -4804,18 +4855,62 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/findings_listener.py",
         ('    Route("PUT", ("publication", None), body=True),\n)',
          '    Route("PUT", ("publication", None), body=True),\n    Route("DELETE", (None,)),\n)'),
-        "test_A3_the_findings_listener_forwards_the_findings_routes_alone",
+        "test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone",
         "add a delete of one finding to the listener's allowlist, a route Session KV does not "
         "declare -- the allowlist is then wider than the findings routes",
     ),
     Mutation(
         "A3-findings-listener-forwards-the-callers-path",
         "agents/platform/scripts/findings_listener.py",
-        ('            return route, FINDINGS_PREFIX + "".join("/" + segment for segment in segments)\n',
-         '            return route, raw_path.decode("ascii").split("?", 1)[0]\n'),
-        "test_A3_the_findings_listener_forwards_the_findings_routes_alone",
+        ('            return route, family.prefix + "".join("/" + segment for segment in segments), family\n',
+         '            return route, raw_path.decode("ascii").split("?", 1)[0], family\n'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone",
         "forward the path as the caller wrote it, since its segments passed the check -- the path "
         "that goes to Session KV is then the caller's text and not one built from the findings prefix",
+    ),
+    Mutation(
+        "A3-events-read-takes-the-session-kv-key",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/events", dependencies=[Depends(verify_events_key)])',
+         '"/v1/events", dependencies=[Depends(verify_api_key)])'),
+        "test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone",
+        "put the events read under the session-KV check, which every caller on the pod already passes -- "
+        "the listener's events key then opens nothing, and the route takes the key that opens every route",
+    ),
+    Mutation(
+        "A3-events-check-takes-the-findings-key",
+        "agents/platform/scripts/session_kv_server.py",
+        ("    if not findings_key.matches_events(_presented_api_key(authorization, x_api_key), expected):\n",
+         "    if not findings_key.matches(_presented_api_key(authorization, x_api_key), expected):\n"),
+        "test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone",
+        "compare the findings key on the events read, one key for the listener -- the findings key "
+        "then reaches a route outside /v1/findings",
+    ),
+    Mutation(
+        "A3-events-key-is-the-findings-key",
+        "agents/platform/scripts/findings_key.py",
+        ('EVENTS_LABEL = b"kube-agents-events-key-v1"', 'EVENTS_LABEL = LABEL'),
+        "test_A3_no_findings_or_events_key_derives_from_an_empty_key",
+        "derive the events key under the findings label -- the two keys are then one, and each opens "
+        "the other's routes",
+    ),
+    Mutation(
+        "A3-findings-listener-forwards-the-events-read-with-the-findings-key",
+        "agents/platform/scripts/findings_listener.py",
+        ('    if family is EVENTS:\n        return os.environ.get(LISTENER_EVENTS_KEY_ENV, "").strip()\n',
+         '    if family is EVENTS:\n        return os.environ.get(LISTENER_KEY_ENV, "").strip()\n'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone",
+        "forward the events read with the findings key, the one key the listener had -- the findings key "
+        "is then sent to a route that is not a findings route",
+    ),
+    Mutation(
+        "A3-findings-listener-events-read-takes-another-parameter",
+        "agents/platform/scripts/findings_listener.py",
+        ('EVENTS_ROUTES = (Route("GET", (), query=("since", "since_id", "limit")),)',
+         'EVENTS_ROUTES = (Route("GET", (), query=("since", "since_id", "limit", "cluster")),)'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone",
+        "admit a cluster filter on the events read, which Session KV does not take -- the allowlist is "
+        "then wider than the route it fronts",
     ),
     Mutation(
         "A3-impersonation-flags",
@@ -9023,8 +9118,8 @@ Mutation(
     Mutation(
         "C1-findings-listener-reads-the-session-kv-key",
         "agents/platform/scripts/findings_listener.py",
-        ('findings_api_key = os.environ.get(LISTENER_KEY_ENV, "").strip()',
-         'findings_api_key = (os.environ.get(LISTENER_KEY_ENV, "") or os.environ.get("SESSION_KV_API_KEY", "")).strip()'),
+        ('        return os.environ.get(LISTENER_KEY_ENV, "").strip()\n',
+         '        return (os.environ.get(LISTENER_KEY_ENV, "") or os.environ.get("SESSION_KV_API_KEY", "")).strip()\n'),
         "test_C1_the_findings_listener_reads_only_reserved_env",
         "fall back to the Session KV key when the listener has no findings key -- the listener "
         "then forwards with the key that every route of Session KV takes",
@@ -9037,6 +9132,14 @@ Mutation(
         "test_C1_the_findings_listener_reads_only_reserved_env",
         "leave the pod-prefix name off the reserved list since nothing renders it -- "
         "spec.deployment.env can then name the pod-name prefix the listener accepts",
+    ),
+    Mutation(
+        "C1-findings-listener-events-key-unreserved",
+        "k8s-operator/internal/controller/findings_listener.go",
+        ("\tfindingsListenerKeyEnv,\n\tfindingsListenerEventsKeyEnv,\n", "\tfindingsListenerKeyEnv,\n"),
+        "test_C1_the_findings_listener_reads_only_reserved_env",
+        "leave the events key's name off the reserved list since the listener's start sets it -- "
+        "spec.deployment.env can then set the key the listener forwards the events read with",
     ),
     Mutation(
         "C1-findings-listener-session-kv-address-from-env",
@@ -9064,6 +9167,14 @@ Mutation(
         "test_C1_the_findings_listener_starts_without_the_session_kv_key",
         "copy the whole environment for the listener and add the findings key -- the listener's "
         "process then holds the Session KV key as well",
+    ),
+    Mutation(
+        "C1-findings-listener-environment-without-the-events-key",
+        "agents/platform/scripts/findings_key.py",
+        ("    child[LISTENER_EVENTS_KEY_ENV] = derive_events(session_kv_key)\n", ""),
+        "test_C1_the_findings_listener_starts_without_the_session_kv_key",
+        "leave the events key out of the listener's environment, the findings routes being all it "
+        "forwarded before -- the events read then has no key, or one the container set",
     ),
     Mutation(
         "C1-findings-listener-environment-for-an-empty-key",
