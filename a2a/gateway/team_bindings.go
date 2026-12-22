@@ -135,7 +135,8 @@ func readTeamBindingsFile(path string) ([]byte, error) {
 // refused at each depth. An empty list is no error: it is the file of an
 // install that has no binding, and it gives no bindings. Each binding must be
 // whole: a name, a member list in
-// which each entry names a backend that a tier member can name and a user,
+// which each entry names a backend that a tier member can name (other than
+// the console, teamBindingBackends) and a user,
 // and a cluster list in which each entry has a name, the three parts of a
 // cluster and a namespace list with no empty entry. The operator renders the
 // file from objects that the API server validated, so a file of another form
@@ -186,8 +187,8 @@ func teamBindingOf(b teamBindingDocument, ps *Pseudonymizer) (teamBinding, error
 	}
 	members := make([]TierMember, 0, len(b.Members))
 	for _, m := range b.Members {
-		if !slices.Contains(tierMemberBackends, m.Backend) {
-			return teamBinding{}, fmt.Errorf("%s: a member names backend %q; want one of %s", b.Name, m.Backend, strings.Join(tierMemberBackends, ", "))
+		if !slices.Contains(teamBindingBackends, m.Backend) {
+			return teamBinding{}, fmt.Errorf("%s: a member names backend %q; want one of %s", b.Name, m.Backend, strings.Join(teamBindingBackends, ", "))
 		}
 		if strings.TrimSpace(m.User) == "" {
 			return teamBinding{}, fmt.Errorf("%s: a member on %s has no user", b.Name, m.Backend)
@@ -205,7 +206,7 @@ func teamBindingOf(b teamBindingDocument, ps *Pseudonymizer) (teamBinding, error
 			return teamBinding{}, fmt.Errorf("%s: cluster %s has no namespaces or an empty one", b.Name, c.Name)
 		}
 	}
-	keyed := buildTierMembers(members, ps)
+	keyed := buildTierMembers(members, ps, "")
 	out := teamBinding{Name: b.Name, Clusters: b.Clusters, members: make(map[TaskRequester]bool, len(keyed))}
 	for requester := range keyed {
 		out.members[requester] = true

@@ -679,7 +679,9 @@ request would pass without anything being written to the cache. So:
   "Pinning and baselines");
 - the key includes a version hash of the normalizer, so answers saved by a different normalizer
   never match;
-- the proxy's files, in `hack/replay-proxy/`, need eval-crew approval in `hack/OWNERS`.
+- the proxy's files, in `hack/replay-proxy/`, need eval-crew approval in `hack/OWNERS`, and so do
+  the call-log hook the key leaves out (`charts/kube-agents/files/OWNERS`) and the tests that guard
+  it (`tests/OWNERS`).
 
 Shadow mode (rollout step 1) doesn't follow the first rule yet: CI builds its proxy from the commit
 under test. That's acceptable while it serves nothing, since a pull request that changed the proxy
@@ -720,12 +722,19 @@ the `litellm-config` ConfigMap itself (`hack/replay-proxy/litellm_key.py`) and k
   a stream LiteLLM cuts off still reaches the client, and what LiteLLM sends after a fallback in the
   middle of a stream hasn't been ruled out, so they stay keyed;
 - the source of every ConfigMap file except the caller-auth hook and the trace logger, each neutral
-  only while its sha256 is the one it was classified at. The thinking-replay and cache-marker hooks
+  only while its sha256 is the one it was classified at, and the call-log hook (below). The thinking-replay and cache-marker hooks
   rewrite requests, the OAuth2 and session-affinity hooks write into them, and a file nobody has
   classified is keyed too. Data files no pin can hold are always keyed: `redactor.py` and
   `redaction.yaml` through the redaction component while the hook is on and by their bytes
   otherwise, and the trace logger's rule file by its bytes. A test fails if a keyed hook's source
-  ever names them;
+  ever names them. The call-log hook is the one departure from keying by default: its source is
+  out of the key whatever its bytes, so an edit to it costs no cache miss. Tests stand in for a
+  pin: it overrides only LiteLLM's observe-only hooks and the registered object adds none of its
+  own, leaves every request, answer and stream chunk it is handed as it was and in order, changes
+  nothing it imports (through the imported name, a name bound from it, `vars()` or a dynamic
+  import), and no keyed file imports it. They catch the likely slips in a logger rather than
+  everything Python can do, so an edit to it is still reviewed as a key change, and needs an
+  eval-crew approval. Its callback's place among the callbacks stays keyed;
 - the image without its digest when its tag is a whole release version (`v?<major>.<minor>[.<patch>]`, optionally `-stable`). The version tag
   stays in, since a LiteLLM release can translate a request to Gemini differently, and release tags
   are assumed never to move. A reference with no tag, a tag that moves by design (`latest`, `main`,
@@ -1133,7 +1142,7 @@ before stage 3 of the rollout (turning replay on):
    as the nightly does. The fetch keeps the job's builds out of every night by its name, so the
    replay lane and presubmit fetches pool each as `uncompared` beside the nightly and never anchor
    on it. It counts only lines of the presubmit that replays, answered by the recording's model. It
-   records at most four times a day and never in the two hours before the nightly's checkout, and is turned on only once the pre-record check is enforced on it. The mechanics
+   records at most four times a day and never in the two hours before the nightly's checkout, and is turned on only once the pre-record check is enforced on it (on what can reach the answer path; the IAM check reports before it claims). The mechanics
    are in
    [Re-recording after main's prompts move](../../hack/replay-proxy/README.md#re-recording-after-mains-prompts-move).
 

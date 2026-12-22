@@ -19,7 +19,10 @@ import (
 // (PostNotifyFrame), and is kept under a root the door mints, which the
 // caller names as the turn's replyTo; the turn then carries it as a
 // pushedReport part exactly as a turn under a card's report does
-// (Gateway.relayedReport). A click on a planted report names the id of its
+// (Gateway.relayedReport). A plant that the request marks as the post of an
+// alert route's run (plantReportRequest.AlertRun) is carried with the alert
+// runs' incident source, so an eval can send a turn or a click under such a
+// report. A click on a planted report names the id of its
 // post (injectRequest.Clicked), and the door reads the root from its own
 // record of its plants (clickedRoot).
 //
@@ -39,6 +42,15 @@ const plantReportSuffix = "/plant-report"
 // the gateway gives a task, so a planted root names no task's chain.
 const plantRootPrefix = "planted-"
 
+// plantAlertRunLogKey is the key, on the door's log line of a plant, that
+// says if the plant stands for the post of an alert route's run
+// (plantReportRequest.AlertRun).
+const plantAlertRunLogKey = "alertRun"
+
+// plantMarkSet is the one JSON value of a plant body's alertRun that sets
+// the mark (plantMark).
+const plantMarkSet = "true"
+
 // The 400s of a click through the door (injectRequest.Clicked), one for each
 // thing that the door refuses beside a malformed id.
 const (
@@ -52,22 +64,49 @@ const (
 // ReportKeeper keeps a planted report under its root, for the next human
 // turn naming that root, in a cache of its own apart from the reports the
 // notify route keeps (gatewayConversations.KeepPlantedReport), so plants
-// can never evict a real conversation's kept report.
+// can never evict a real conversation's kept report. alertRun says that the
+// plant stands for the post of an alert route's run
+// (plantReportRequest.AlertRun): the keeper then keeps it with the alert
+// runs' incident source, and each other plant with none. The keeper takes
+// no source word.
 type ReportKeeper interface {
-	KeepPlantedReport(conversation, root, text string)
+	KeepPlantedReport(conversation, root, text string, alertRun bool)
+}
+
+// plantMark is the alertRun mark of a plant body. Only the JSON value true
+// sets it. Each other value reads as no mark and is no error, as an absent
+// key does: a door from before the field ignores the key, so the route
+// refuses no body that it took before.
+type plantMark bool
+
+// UnmarshalJSON sets the mark for the JSON value true alone.
+func (m *plantMark) UnmarshalJSON(value []byte) error {
+	*m = plantMark(string(value) == plantMarkSet)
+	return nil
 }
 
 // plantReportRequest is the POST /conversations/<key>/plant-report body.
 type plantReportRequest struct {
 	Text string `json:"text"`
+	// AlertRun plants the report as the post of an alert route's run: a
+	// turn or a click under its root carries it with the alert runs'
+	// incident source (lib.IncidentSourceAlert), as a turn under such a
+	// post in a chat thread does. The gateway sets that one fixed word, and
+	// the door takes no source of the caller. Absent, false or any other
+	// value is a plant with no incident source (plantMark).
+	AlertRun plantMark `json:"alertRun,omitempty"`
 }
 
 // plantReportResponse is its reply: the root the report is kept under,
-// which a turn under it names in replyTo, and the transcript entry's id.
+// which a turn under it names in replyTo, the transcript entry's id, and
+// AlertRun as the door kept it. A door from before the field answers
+// without it, so a caller that asked for the mark and reads none knows
+// that the plant has none.
 type plantReportResponse struct {
 	Conversation string `json:"conversation"`
 	Root         string `json:"root"`
 	MessageID    string `json:"messageId"`
+	AlertRun     bool   `json:"alertRun,omitempty"`
 }
 
 // SetReportKeeper arms the plant route with the gateway's report keeper.
@@ -118,19 +157,20 @@ func (a *InjectAdapter) handlePlantReport(w http.ResponseWriter, r *http.Request
 		return
 	}
 	root := plantRootPrefix + randHex(messageIDHexWidth)
+	alertRun := bool(req.AlertRun)
 	// Kept and recorded first, then the entry: a reader that sees the entry
 	// can send the turn under it, or the click on it, at once. notePlant
 	// runs as an argument of the post. This adapter's post returns no error
 	// today; if it did, the plant would stay kept and recorded with no
 	// transcript entry, and the record would drop it at its bound.
-	keeper.KeepPlantedReport(key, root, req.Text)
+	keeper.KeepPlantedReport(key, root, req.Text, alertRun)
 	messageID, err := a.PostNotifyFrame(key, a.notePlant(key, root), req.Text, root, true, false)
 	if err != nil {
 		injectError(w, http.StatusInternalServerError, "transcript entry: "+err.Error())
 		return
 	}
-	a.log.Info("inject door planted a report", "conversation", key, "root", root, "bytes", len(req.Text))
-	writeJSON(w, http.StatusOK, plantReportResponse{Conversation: key, Root: root, MessageID: messageID})
+	a.log.Info("inject door planted a report", "conversation", key, "root", root, "bytes", len(req.Text), plantAlertRunLogKey, alertRun)
+	writeJSON(w, http.StatusOK, plantReportResponse{Conversation: key, Root: root, MessageID: messageID, AlertRun: alertRun})
 }
 
 // injectPlant is one plant in a conversation's record
