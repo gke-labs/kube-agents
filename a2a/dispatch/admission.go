@@ -266,6 +266,13 @@ func (d *Dispatcher) admit(ctx context.Context, log *slog.Logger, del lib.Delive
 		}
 		script = &sc
 	}
+	// A migrated schedule's run (#9880) is no report run: it binds no
+	// report stream, so it takes a cluster for its credential, or there is
+	// nothing for the broker to confine it to. Refused here, with its reason,
+	// rather than failing at the mint on every offer.
+	if trigger != nil && trigger.Origin == lib.TriggerOriginMigrated && cluster == nil {
+		return admitted{}, &refusal{ReasonParametersInvalid, "a migrated schedule's run names no cluster for its credential; only a built-in schedule's run goes without one"}, nil
+	}
 	// The permit is for what the verifier was asked: this ref, this target,
 	// this trigger and these run claims.
 	// The stream keeps one submission per subject and a newer one replaces

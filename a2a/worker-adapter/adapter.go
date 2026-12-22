@@ -318,6 +318,17 @@ type Config struct {
 	// disables the listener, and the harness has no way to delegate.
 	DelegateSocket string
 
+	// ProfileScriptsOnly is a profile worker whose AgentProfile sets
+	// spec.scriptsOnly (lib.EnvProfileScriptsOnly, ProfileScriptsOnly). It is
+	// one of the gates on a script run's delegate socket (scriptdelegate.go):
+	// a profile whose pods may run model turns never opens one.
+	ProfileScriptsOnly bool
+	// ScriptDelegateRoot is the directory a script run's per-task delegate
+	// directory is made in: the worker's workdir (A2A_WORKDIR, /scratch in
+	// the pod, mounted by the worker container alone). Empty is the
+	// directory of DelegateSocket.
+	ScriptDelegateRoot string
+
 	// DelegationResultDir is where a dispatched task's delegated results
 	// are also written as files when its wait settles (#8359): one per
 	// child, named in the delivery turn. Empty writes none.
@@ -700,11 +711,6 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	if err := cfg.validate(); err != nil {
 		return Result{}, err
 	}
-	b, closeBus, err := dialBus(ctx, cfg)
-	if err != nil {
-		return Result{}, err
-	}
-	defer closeBus()
 	// A pod that starts with a task writes on that task's logger from here:
 	// it has the task id, and the keys of the envelope once the fetch has
 	// it. A warm pod has no task yet.
@@ -712,6 +718,12 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	if !cfg.Warm {
 		startLog = withTaskKey(cfg.Logger, cfg.TaskID)
 	}
+	dial, logOfTask := podDial(cfg, startLog)
+	b, closeBus, err := dialBusWith(ctx, dial, nil, logOfTask)
+	if err != nil {
+		return Result{}, err
+	}
+	defer closeBus()
 	// A file an earlier process of this pod left goes before anything waits
 	// or runs.
 	removeTurnCredential(cfg.TurnCredentialFile, startLog)
@@ -764,25 +776,46 @@ var rawConnTestOptions []nats.Option
 // the one it makes. Set it before dialBus.
 var newRawRedial = lib.NewRawRedial
 
-// dialBus opens the pod's two bus connections with its credential.
+// podDial is cfg for the dial of a session pod's bus, and whether its logger
+// is the logger of a task. A pod of one task dials with startLog, the logger
+// of its task: its bus connections live as long as its task, so their lines
+// are the task's. A session pod with reuse runs each later task on the same
+// connections, and a warm pod dials with no task: both dial with the pod's
+// logger.
+func podDial(cfg Config, startLog *slog.Logger) (Config, bool) {
+	if cfg.Warm || cfg.SessionReuse {
+		return cfg, false
+	}
+	cfg.Logger = startLog
+	return cfg, true
+}
+
+// dialBus opens the pod's two bus connections with its credential, on the
+// pod's logger.
 func dialBus(ctx context.Context, cfg Config) (*busConns, func(), error) {
-	return dialBusWith(ctx, cfg, nil)
+	return dialBusWith(ctx, cfg, nil, false)
 }
 
 // dialTaskBus opens a profile worker's task connections (#3889): the pod's
 // bus token with the dispatcher's task credential, under the task's stem.
+// cfg has the logger of the task (start).
 func dialTaskBus(ctx context.Context, cfg Config, credential string) (*busConns, func(), error) {
 	auth, err := lib.TaskCredentialNATSOptions(cfg.BusTokenFile, credential, cfg.PodName, cfg.TaskID)
 	if err != nil {
 		return nil, nil, err
 	}
-	return dialBusWith(ctx, cfg, auth)
+	return dialBusWith(ctx, cfg, auth, true)
 }
 
 // dialBusWith is dialBus with auth replacing the credential cfg names, when
-// it's set.
-func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns, func(), error) {
+// it's set. logOfTask says that cfg.Logger is the logger of a task: the
+// library client then passes no task key of its own (lib.WithTaskLogger).
+func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option, logOfTask bool) (*busConns, func(), error) {
 	log := cfg.Logger
+	libLog := lib.WithLogger(log)
+	if logOfTask {
+		libLog = lib.WithTaskLogger(log)
+	}
 	natsOpts := []nats.Option{
 		nats.Name("worker-adapter-" + cfg.Addressee()),
 		// Permission violations are asynchronous, and under the callout that
@@ -829,7 +862,7 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 			// measured on the install, not inferred.
 			nats.CustomInboxPrefix("_INBOX."+cfg.NATSUser))
 	}
-	c, err := lib.Connect(ctx, cfg.NATSURL, lib.WithLogger(log), lib.WithNATSOptions(natsOpts...))
+	c, err := lib.Connect(ctx, cfg.NATSURL, libLog, lib.WithNATSOptions(natsOpts...))
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect (lib): %w", err)
 	}
@@ -1229,6 +1262,26 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		}
 		env = append(slices.Clone(base), EnvActiveSkillFile+"="+cfg.ActiveSkillFile)
 	}
+
+	// The declared-part files whose scope takes in tool children, built
+	// from the origin envelope alone and written before the harness starts,
+	// in a directory of this run's own that goes when the run returns. The
+	// harness hands its environment, filtered, to every tool child alike
+	// (declaredfiles.go), so only a delegating turn whose every MCP server
+	// is shipped gets them (declaredToolChildrenRefusal), each entry only for
+	// its own profiles (the scopeClusterSet entry: fleet-audit). Any such name the pod's environment
+	// carries is dropped, so only a file this run wrote is ever named.
+	var declEnv []string
+	if reason := declaredToolChildrenRefusal(ds, cfg.PersonaMCP); reason != "" {
+		if wouldDeclare(declaredFiles, origin, declaredToolChildren, cfg.Profile) {
+			log.Info("declared-part files left out of this turn", "reason", reason)
+		}
+	} else {
+		var closeDeclared func()
+		declEnv, closeDeclared = openDeclaredFiles(declaredFiles, origin, declaredToolChildren, cfg.Profile, log)
+		defer closeDeclared()
+	}
+	env = withDeclaredEnv(declaredFiles, env, declEnv)
 
 	// The listener is up before the harness starts, so the tool can never
 	// race it, and down when this task returns, so an ask from this task's
@@ -1759,13 +1812,14 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						if answerscrub.OpensWithUnstructuredReasoning(ev.Text) {
 							break
 						}
-						// The step line is the result's button, not prose: the
-						// last text block repeats on progress, where a reader
-						// takes its last line, so it goes there without it
-						// (chatanswer.VisibleText), as the result's text does.
-						// A streamed piece can end partway into a step line
-						// that the next piece finishes, so an open one at its end
-						// waits for it.
+						// The step line is the result's button, not prose, and a
+						// confirm marker is plumbing the gateway reads off the
+						// result: the last text block repeats on progress, where a
+						// reader takes its last line, so it goes there without
+						// either (chatanswer.ProgressText). A streamed piece can
+						// end partway into a step or marker line that the next
+						// piece finishes, so an open one at its end waits for it,
+						// with the step lines above it (chatanswer.HeldStepTail).
 						// A whole block publishes a tail an earlier piece held
 						// first, so the two go out in order.
 						piece := ev.Text
@@ -2391,22 +2445,23 @@ func (a *adapter) publishArtifactChunk(ctx context.Context, name string, part li
 }
 
 // publishProgress publishes a piece of the model's prose as progress,
-// scrubbed and without a step line at its end (chatanswer.VisibleText), as
-// the result's text is: the step line is the result's button, and a reader
-// of progress takes its last line.
+// scrubbed and without a step line or a confirm marker at its end
+// (chatanswer.ProgressText): the step line is the result's button, the
+// marker the gateway's Confirm control, and a reader of progress takes its
+// last line.
 func (a *adapter) publishProgress(ctx context.Context, piece string) {
 	if piece == "" {
 		return
 	}
-	if text := chatanswer.VisibleText(a.scrub(piece)); text != "" {
+	if text := chatanswer.ProgressText(a.scrub(piece)); text != "" {
 		a.publishArtifactChunks(ctx, lib.ArtifactProgress, progressParts(text, a.askKind), false)
 	}
 }
 
 // flushProgressTail publishes a held progress tail on its own, at the turn's
-// next tool call or result, or when the stream ends: a step line held whole
-// comes off there (chatanswer.VisibleText), since nothing followed it, and
-// any other line goes out as it was written.
+// next tool call or result, or when the stream ends: a step line or a
+// marker held whole comes off there (chatanswer.ProgressText), since nothing
+// followed it, and any other line goes out as it was written.
 func (a *adapter) flushProgressTail(ctx context.Context) {
 	tail := a.progressTail
 	a.progressTail = ""

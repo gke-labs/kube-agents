@@ -201,7 +201,7 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 	if report, ok := b.relayedReport(env, parts); ok {
 		b.cfg.Logger.Info("pushed report attached from the gateway's relay",
 			"task", env.TaskID, "session", sessionID, "conversation", key, "reportTask", report.TaskID, "bytes", len(report.Text),
-			incidentSourceLogKey, report.IncidentSource)
+			incidentSourceLogKey, report.Source())
 		if lib.IsIncidentApply(prompt, report.Text) {
 			b.recordIncidentApply(ctx, env, sessionID, key)
 		}

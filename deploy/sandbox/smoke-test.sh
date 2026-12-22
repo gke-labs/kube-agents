@@ -542,8 +542,7 @@ check "and so does a skill script that imports across trees" "ok" \
 # The failure this replaces named an interpreter, not a script: four of these
 # started `#!/opt/hermes/.venv/bin/python3`, a path that exists in the agent image
 # and not in this one, so `./audit_report.py` died with "no such file or
-# directory" pointing at a venv. python:3.14-slim has no /usr/bin/python3 either,
-# so there is nothing to fall through to.
+# directory" pointing at a venv. Every script must resolve python3 via PATH.
 check_absent "no script names an interpreter this image does not have" "/opt/hermes/" \
   "$("${SSH[@]}" 'grep -rh "^#!" /opt/data/scripts /opt/data/skills | sort -u' 2>&1)"
 # And the shebang actually dispatches, rather than only looking right. bash reports
@@ -1042,8 +1041,8 @@ check "a describe of several objects runs with --show-events=true" "describe pod
   "$("${SSH[@]}" "$KUBERC_PROBE 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'" 2>&1)"
 check "a KUBERC the session exports does not replace it" "describe pods -n smoke -v=5 --show-events=true" \
   "$("${SSH[@]}" "printf '$KUBERC_SESSION_BODY' >$KUBERC_SESSION_FILE; KUBERC=$KUBERC_SESSION_FILE $KUBERC_PROBE 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'; rm -f $KUBERC_SESSION_FILE" 2>&1)"
-# kubectl reads no preferences at all when KUBECTL_KUBERC is false, and looks there
-# before it looks at KUBERC; the wrapper unsets it.
+# A kubectl before 1.38 reads no preferences at all when KUBECTL_KUBERC is false, and
+# looks there before it looks at KUBERC; the wrapper unsets it.
 check "nor does a KUBECTL_KUBERC=false the session exports turn it off" "describe pods -n smoke -v=5 --show-events=true" \
   "$("${SSH[@]}" "KUBECTL_KUBERC=false $KUBERC_PROBE 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'" 2>&1)"
 check_absent "an explicit --show-events=false still wins" "--show-events=true" \

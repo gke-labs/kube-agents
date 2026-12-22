@@ -10,7 +10,7 @@ AI agent execution is typically stateless and triggered on-demand. To support pr
 
 This server acts as a bridge between the **GKE Event Watcher** (monitoring target clusters) and the **Hermes Gateway** (running the LLM reasoning turns). The **drift detector** is a second producer on the watcher's side of that bridge, posting out-of-band cluster changes to the same routes; see [the second producer](#the-second-producer-gitops-drift). The `stall-watch` cron script is a third, posting namespaces whose controllers stopped making progress; see [the third producer](#the-third-producer-controller-stall). The turn it starts runs on the gateway's default profile — the **Planning Agent** — which delegates the diagnosis on the kanban board to the **Cluster Agent** of the cluster that raised the event, so the agent that investigates the failure is the one scoped to the cluster it happened on.
 
-It binds loopback rather than `0.0.0.0` because every one of its callers shares this Pod's network namespace: the event watcher and the drift detector, both in the `agent-api-auth` sidecar, the Platform MCP server, the `incident_context` plugin, the gateway's kanban notifier, and the chat adapter's scheduled-report relay, the two findings scripts, the `stall-watch` cron script, and the hermes-bridge sidecar, which records a gateway conversation's route (`PUT /v1/sessions/{id}/route`), stops that conversation's kanban cards (`POST /v1/sessions/{id}/cards/stop`, below), reads the report stored for a conversation a reply arrives on (`GET /v1/incidents/by-thread`, the `incident_context` read on the `api` executor's path), records a human's `apply` under an alert's report (`POST /v1/incidents/apply` with the card's `card_chat_id` and `card_thread_id`, the hook's record on the same path), stores each scheduled report the A2A gateway posted against its thread (`POST /v1/incidents` with `replace: true` and its own `source`, asked over the bus), relays the Slack Home tab's board (`GET /v1/board`), and reads the kanban cards a console, MCP or A2A-door turn waits on (`POST /v1/kanban/session-cards`, the query in `kanban_session_cards.py`). The hermes-bridge also records a session's origin (`PUT /v1/sessions/{id}/origin`). The work-origin callers are the rest ([below](#work-origin-tables)): the board's insert-time stamp (`deploy/docker/patches/kanban_origin.py`) reads a turn's origin (`GET /v1/sessions/{id}/origin`) and redeems stamp tickets; the bootstrap hand-off and the GitHub scan gate mint those tickets through it; the cron scheduler's origin patch (`deploy/docker/patches/cron_job_template.py`) reads and records a job's origin; the `pr_opened` plugin writes the proposals ledger and, with `KUBEAGENTS_POST_MERGE_CHECK` not `off`, the post-merge records; and the `chat_metrics` plugin reads its counts. The `session_store` plugin writes the `origin` keys of `session_metadata` straight into the database, not through a route, and `post_merge_check.py notice`, `health` and `report`, `post_merge_edited.py fill`, `post_merge_environment.py fill` and `post_merge_followups.py` update `post_merge_records` the same way. No count here on purpose: the list keeps growing and a stated total is what goes stale first. Every route except `/healthz` also requires a bearer token from the `SESSION_KV_API_KEY` key of the agent's Secret (the ten routes under `/v1/findings` also take a second key, the findings key, which is derived from that key by `findings_key.py`, stored nowhere, and taken by no other route; the findings listener, `findings_listener.py`, forwards with that key, and the operator does not set its switch) — the rows it serves carry chat identifiers, and loopback inside a shared namespace is not on its own an authorization boundary. Deliberately not `API_SERVER_KEY`, which is the non-secret sentinel `cluster-internal-trusted` and would authenticate nothing. When the key is absent the server answers `503` to every authenticated route and logs why; see [the credential-isolation design](../../../docs/credential-isolation-design.md#the-loopback-only-exception).
+It binds loopback rather than `0.0.0.0` because every one of its callers shares this Pod's network namespace: the event watcher and the drift detector, both in the `agent-api-auth` sidecar, the Platform MCP server, the `incident_context` plugin, the gateway's kanban notifier, and the chat adapter's scheduled-report relay, the two findings scripts, the `stall-watch` cron script, and the hermes-bridge sidecar, which records a gateway conversation's route (`PUT /v1/sessions/{id}/route`), stops that conversation's kanban cards (`POST /v1/sessions/{id}/cards/stop`, below), reads the report stored for a conversation a reply arrives on (`GET /v1/incidents/by-thread`, the `incident_context` read on the `api` executor's path), records a human's `apply` under an alert's report (`POST /v1/incidents/apply` with the card's `card_chat_id` and `card_thread_id`, the hook's record on the same path), stores each scheduled report the A2A gateway posted against its thread (`POST /v1/incidents` with `replace: true` and its own `source`, asked over the bus), relays the Slack Home tab's board (`GET /v1/board`), and reads the kanban cards a console, MCP or A2A-door turn waits on (`POST /v1/kanban/session-cards`, the query in `kanban_session_cards.py`). The hermes-bridge also records a session's origin (`PUT /v1/sessions/{id}/origin`). The work-origin callers are the rest ([below](#work-origin-tables)): the board's insert-time stamp (`deploy/docker/patches/kanban_origin.py`) reads a turn's origin (`GET /v1/sessions/{id}/origin`) and redeems stamp tickets; the bootstrap hand-off and the GitHub scan gate mint those tickets through it; the cron scheduler's origin patch (`deploy/docker/patches/cron_job_template.py`) reads and records a job's origin; the `pr_opened` plugin writes the proposals ledger and, with `KUBEAGENTS_POST_MERGE_CHECK` not `off`, the post-merge records; and the `chat_metrics` plugin reads its counts. The `session_store` plugin writes the `origin` keys of `session_metadata` straight into the database, not through a route, and `post_merge_check.py notice`, `health` and `report`, `post_merge_edited.py fill`, `post_merge_environment.py fill` and `post_merge_followups.py` update `post_merge_records` the same way. No count here on purpose: the list keeps growing and a stated total is what goes stale first. Every route except `/healthz` and `GET /v1/events` also requires a bearer token from the `SESSION_KV_API_KEY` key of the agent's Secret (the ten routes under `/v1/findings` also take a second key, the findings key, which is derived from that key by `findings_key.py`, stored nowhere, and taken by no other route; `GET /v1/events`, a read of the events ledger for the weekday recap, takes only a third key, the events key, derived the same way under a label of its own, and refuses the other two; the findings listener, `findings_listener.py`, forwards the findings routes with the findings key and that read with the events key, and the operator does not set its switch) — the rows it serves carry chat identifiers, and loopback inside a shared namespace is not on its own an authorization boundary. Deliberately not `API_SERVER_KEY`, which is the non-secret sentinel `cluster-internal-trusted` and would authenticate nothing. When the key is absent the server answers `503` to every authenticated route and logs why; see [the credential-isolation design](../../../docs/credential-isolation-design.md#the-loopback-only-exception).
 
 ### Key Responsibilities:
 
@@ -239,22 +239,30 @@ The request is the inject body with `session_id` beside it, and `X-Watcher-Featu
 `submit-triage`. The bearer is the same `SESSION_KV_API_KEY`, so the route gives a caller nothing
 the inject did not. It serves `k8s-event` and `gitops-drift` and answers `400` for every other kind,
 and for a payload field its replay fingerprint reads (`TRIAGE_GATE_TEXT_FIELDS`) that is not a string.
+A `session_id` here, and in the inject route's path, must be letters, digits, `.`, `_` or `-`,
+start with a letter or digit (`INJECT_SESSION_ID_RE`), and be at most 200 characters
+(`TRIAGE_GATE_SESSION_ID_MAX_CHARS`); any other id
+is answered `400`.
+It answers `413` for an event whose payload, as the row stores it, is over
+`GATE_MESSAGE_MAX_BYTES` (1 MiB) of UTF-8, and `400` for a payload nested deeper than
+`GATE_PAYLOAD_MAX_DEPTH` (64) objects and lists; the watchers send at most four.
 
 It runs the inject path's gates in the same order and writes the same ledger row. Then it posts the
 alert of an admitted event, and starts no triage. A `200` is a decision: `decision` (`allow`,
 `folded`, `filtered` or `suppressed`), `reason`, `duplicate_of`, `pull_request`, `ledger_row_id`
 and `session_id`. An `allow` adds `alert`, with its `status`, `gateway_held` and `thread_id`, and on a
-gateway-held `posted` alert on Slack or Google Chat its `platform` and `chat_id`. The
+gateway-held `posted` alert on Slack, Google Chat or a Teams channel its `platform` and `chat_id`. The
 answer carries nothing the task is built from: no prompt, profile, parameters or key.
 
 The alert's `status`:
 
 - `posted`: the alert reached a thread. `gateway_held` is true when the gateway's chat route posted
-  it. On Slack and Google Chat the gateway also records the thread, so the watcher may deliver the
-  result there. The alert then also carries `platform` and `chat_id`, the chat the gateway named
-  for that thread and keeps on its record, so a delivery into the thread names all three. Both are
-  left out together on Teams, where the gateway records no thread and takes no delivery into one,
-  when the gateway named no chat (an older gateway), and whenever `gateway_held` is false.
+  it. On Slack, Google Chat and Teams the gateway also records the thread, so the watcher may
+  deliver the result there. The alert then also carries `platform` and `chat_id`, the chat the
+  gateway named for that thread and keeps on its record, so a delivery into the thread names all
+  three. A Teams thread is the channel id with `;messageid=` and the root post's id. Both are left
+  out together on any other platform, on a Teams group or personal chat home (no threads), when the gateway named no chat (an older gateway), and
+  whenever `gateway_held` is false.
 - `queued`: the alert goes to a platform the gateway does not route. `hermes send` there can take
   minutes, so the post runs after the answer, as the inject path's does. A post that later fails is
   this store's to log.
@@ -262,7 +270,10 @@ The alert's `status`:
   them. None of these, nor `queued`, has a thread.
 
 A routed send is bounded by what is left of an 8-second budget, under the watcher's 10, and isn't
-retried. A send with no answer reads as `sent_without_thread`, since it may have landed. When the
+retried. A send with no answer reads as `sent_without_thread`, since it may have landed. A send
+that finds the gateway's route not there (a gateway rollout) posted nothing: that platform is left
+untried, and when no other platform takes the alert it is `queued`, and the post after the answer
+waits the route out as the inject path's does. When the
 gates before it leave too little of the budget, the post is queued instead. A gate that fails
 answers `503` with `{"detail": {"reason": "failed"}}` and releases the row's fold anchor, so the
 watcher's retry is gated again rather than folded.
@@ -295,7 +306,15 @@ The watcher then reports one of two things:
 
 - `POST /v1/triage-gate/{row}/started` with its `task_id`, once the task is submitted;
 - `POST /v1/triage-gate/{row}/legacy`, which starts this store's own triage for the row without
-  posting the alert again.
+  posting the alert again. On a row answered `queued` whose post is still running, it marks the
+  row handed back (`"handed_back": true` in its `gate_record`, kept afterwards) and answers at once.
+  The row stays `gate-allowed`, but no claim, replay or expiry takes it. Its start follows when the
+  post ends, with its thread, as `/inject`'s start follows its post; a post that fails still starts
+  it. The expiry sweep starts a waiting row whose post is no longer running: one a restart left, or
+  one whose post has run longer than every send its walk can make (each attempt killed at its
+  timeout, after the route retries, plus one sweep). A release without the flag reads the row as
+  `gate-allowed`, so its expiry starts it. A second `/legacy` or a `/started` on a handed-back row
+  answers `409`.
 
 Each answers `404` for an unknown row and `409` for a row not waiting to start. A row neither
 reaches within 15 minutes is handed to that start by the store's one expiry sweep, which looks
@@ -534,17 +553,19 @@ CREATE TABLE post_merge_records(    -- POST /v1/post-merge/records
   health_at TEXT, health_checked_at TEXT,
   human_edited INTEGER, reverted_at TEXT, outcome TEXT, outcome_at TEXT,
   outcome_detail TEXT, reported_at TEXT, followup_state TEXT, followup_attempts INTEGER,
-  followup_detail TEXT, changed_paths TEXT, risk_level TEXT, reason_codes TEXT
+  followup_detail TEXT, changed_paths TEXT, risk_level TEXT, reason_codes TEXT,
+  budget TEXT
 );
 ```
 
 One row per pull request the post-merge check follows, the first record of a url standing. The
 `pr_opened` plugin writes it when it claims a proposal while the install's `KUBEAGENTS_POST_MERGE_CHECK`
 switch is not `off`; with the switch off nothing is written. For a recipe fix whose record names the
-finding it fixes (the fleet audit sets it for a one-workload `no-pdb` fix), the server derives `kind`
+finding it fixes (the fleet audit sets it for a one-workload `no-pdb` fix, with `budget` set to the
+fix's `PodDisruptionBudget` name when parsed from the staged YAML), the server derives `kind`
 from the finding id's first segment (the kinds in `scripts/fix_recipes/`, which the server and the
 plugin both read) and ignores any kind the caller sends. For non-recipe proposals (`track_risk: true`),
-the server stores `kind = 'risk:pending'` and ignores any opener-supplied classification or target
+the server stores `kind = 'risk:pending'` and `budget = ''` and ignores any opener-supplied classification or target
 fields; `post_merge_check.py notice` classifies merged `risk:pending` rows through the credential
 broker's `proposal-classify-risk` and populates `kind = 'risk:<PRIMARY_REASON_CODE>'`, `risk_level`,
 `reason_codes`, and target coordinates (dropping non-trackable rows). `project` and `location` come from the Cluster Agent profile
@@ -578,7 +599,7 @@ path narrows the namespace matches and never empties them, and a diff it cannot 
 no file naming the workload, is said as `the workload's files unknown` in `sync_state`), asking the broker
 (`revision-contains`) whether a later applied commit contains the merge; with none, or when the broker cannot say, it looks for the
 object the fix adds, by the `applied` probe its kind's `recipe.yaml` declares (`fix_recipes/probes.py`; for
-`no-pdb`, `object_present`: a PodDisruptionBudget selecting the workload). The reading goes in
+`no-pdb`, `object_present`: a PodDisruptionBudget selecting the workload, matching `metadata.name == budget` when `budget` is recorded). The reading goes in
 `sync_state`. A kind whose recipe declares `health: none` holds no health window: its record passes on the run after it is applied, and a workload is read only when the record names one, for the `object_present` match. Once applied it records `applied_at` and the Ready pods' restart counts
 (`health_baseline`), with the counts of pods not Ready yet kept apart (`~`-prefixed keys) so a restart from
 before the apply is never counted. Every later run reads the workload again: the first reading that is not healthy fails it at once, and it passes only after `HEALTH_SAMPLES` (2) healthy readings, each on its own run, with the last one past the window, which is `HEALTH_WINDOW` (5 minutes for `no-pdb`) and never under `HEALTHY_AFTER_SYNC` (60 seconds) after the apply. Healthy means the rollout is complete, every pod of the workload (other than one being deleted, or one that has ended in phase `Failed` or `Succeeded`, such as an evicted pod) is Ready, and no container, sidecars and init containers included, restarted past its baseline or was OOMKilled since the apply. A workload scaled to zero replicas is healthy with no pods. A rollout or scale still under way, or a pod that was not Ready at the apply and is still starting, is not settled rather than red: the run waits and the count starts again. A pod that was Ready at the apply, or has been seen Ready since (it then joins `health_baseline`), and is not Ready fails it, even while another pod is starting. The count is kept in `health_detail` while sampling; the result goes in `health_result`, the reason in `health_detail` and the time in `health_at`. A workload that is gone, an unreadable restart baseline or an unreadable apply time fails at once with the reason. Any other read failure is kept, resets the count and is retried. From `HEALTH_SETTLE_LIMIT` (30 minutes) past the window, a run whose own reading is not settled, or fails, fails it as not settled; a healthy reading still counts.
@@ -596,7 +617,10 @@ starts with a fixed category (`apply`, `health`, `re-check`, `unreadable`, `out 
 `scope unknown`).
 
 - `verified_fixed`: the health window passed and the fleet audit's check (`recheck.py`, imported from
-  the image's copy of the skill) no longer fires (recipe fixes).
+  the image's copy of the skill) no longer fires (recipe fixes). When `budget` is recorded,
+  `post_merge_scope.sandbox_recheck` passes it as `recheck.Target.budget` so a `no-pdb` re-check
+  requires that specific `PodDisruptionBudget` rather than any covering PDB; if another PDB covers
+  the workload instead, `recheck.py` returns `unchecked` and the record ends as `applied_not_rechecked`.
 - `verified_healthy`: the reconciler applied a `risk:` change and its health window passed (no recipe
   audit re-check applies).
 - `still_broken`: the health window failed, including a workload whose own reading is still not
@@ -763,15 +787,15 @@ CREATE TABLE intercepted_events(
   backlog     INTEGER NOT NULL DEFAULT 0,  -- drift backlog: 1 owed a digest, 2 digested, 3 filed as a board card (no chat platform), 4 carded
   principal   TEXT NOT NULL DEFAULT '',    -- written on drift backlog rows only, for the digest's count
   payload     TEXT NOT NULL DEFAULT '',    -- drift backlog rows only: the record, to decide its digest and to card it from
-  triage_state TEXT NOT NULL DEFAULT '',   -- pending when the triage start is queued, then started or aborted; gate-allowed while a row the triage gate allowed waits for the watcher's start or its hand-off; '' when no start was queued (filtered, suppressed, or written before this column)
+  triage_state TEXT NOT NULL DEFAULT '',   -- pending when the triage start is queued, then started or aborted; gate-allowed while a row the triage gate allowed waits for the watcher's start or its hand-off, and while a handed-back row waits for its queued alert post; '' when no start was queued (filtered, suppressed, or written before this column)
   duplicate_of INTEGER,                    -- the admitted row this event was folded into; NULL otherwise
   fold_key    TEXT NOT NULL DEFAULT '',    -- what the row folds on: a pod's owning workload (context.controller_ref; a Deployment's as its bare name, others as <Kind>/<name>) or, without one, the workload of a pod named like a Deployment's; a non-Pod object's name; '' when it cannot fold or anchor, was released, or predates the last server start
   workload_key TEXT NOT NULL DEFAULT '',   -- the workload an incident's fix belongs to (_incident_branch_workload); never cleared
   pull_request TEXT NOT NULL DEFAULT '',   -- the open fix pull request a recurrence was held for; '' otherwise
   excluded    INTEGER NOT NULL DEFAULT 0,  -- 1 on a row an alert-exclude rule held back in the watcher (POST /v1/excluded-events); 0 otherwise
-  triage_route TEXT NOT NULL DEFAULT '',   -- who starts the row's triage: '' (the inject path), watcher (the triage gate allowed it) or legacy (handed back to the store's own start)
+  triage_route TEXT NOT NULL DEFAULT '',   -- who starts the row's triage: '' (the inject path), watcher (the triage gate allowed it) or legacy (started by the store's own start; a row handed back while its alert post runs keeps watcher until then)
   triage_task_id TEXT NOT NULL DEFAULT '', -- the watcher's task id, once POST /v1/triage-gate/{row}/started reports it
-  gate_record TEXT NOT NULL DEFAULT '',    -- the triage gate's answer, payload, notice and alert (JSON), which a retry replays and /legacy starts from
+  gate_record TEXT NOT NULL DEFAULT '',    -- the triage gate's answer, payload, notice and alert (JSON), which a retry replays and the store's start reads; "handed_back": true once /legacy handed the row back while its alert post ran
   gate_fingerprint TEXT NOT NULL DEFAULT '' -- what a retry of the gate's event matches on; never cleared at start-up, unlike fold_key
 );
 CREATE INDEX IF NOT EXISTS idx_intercepted_events_session_id

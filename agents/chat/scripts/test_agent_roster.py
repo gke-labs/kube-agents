@@ -11,6 +11,7 @@ import os
 import sys
 import time
 import unittest
+import unittest.mock
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -67,6 +68,21 @@ ROSTER_ENV_NAMES = (
 )
 # The one description every scaffolded Cluster Agent shares.
 CLUSTER_ROLE = "One cluster's runtime state.\n"
+
+
+# fleet_scope_targets refuses a profile worker's task that names no scope
+# render, and a worker's shell carries the variable that marks one; these
+# tests read the scope as the agent pod does, so run them without it.
+_NOT_ON_A_PROFILE_WORKER = unittest.mock.patch.dict(os.environ)
+
+
+def setUpModule():
+    _NOT_ON_A_PROFILE_WORKER.start()
+    os.environ.pop("CREDENTIAL_PROXY_TASK_TOKEN_FILE", None)
+
+
+def tearDownModule():
+    _NOT_ON_A_PROFILE_WORKER.stop()
 
 
 @contextmanager

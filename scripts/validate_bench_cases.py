@@ -2077,6 +2077,89 @@ def _door_ask_directive(spec: dict[str, Any], problems: list[str]) -> None:
         )
 
 
+# The console-ask directive's parser (#10581), loaded by path like the door's.
+CONSOLE_DIRECTIVE_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "console_directive.py"
+CONSOLE_DIRECTIVE_MODULE_NAME = "bench_console_directive"
+
+
+def console_directive_reader() -> Any:
+    """console_directive, loaded once by path."""
+    if CONSOLE_DIRECTIVE_MODULE_NAME in sys.modules:
+        return sys.modules[CONSOLE_DIRECTIVE_MODULE_NAME]
+    spec = importlib.util.spec_from_file_location(CONSOLE_DIRECTIVE_MODULE_NAME, CONSOLE_DIRECTIVE_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{CONSOLE_DIRECTIVE_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[CONSOLE_DIRECTIVE_MODULE_NAME] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _console_ask_directive(spec: dict[str, Any], problems: list[str]) -> None:
+    """A prompt that opens with [bench:console] parses as the harness reads it
+    (console_directive), and the directive opens the prompt, or it reaches the
+    agent as text. The console transport records no trajectory (the console's
+    transcript carries a tool's name and an argument preview, not its call), so
+    as for a door ask the lint refuses a check that reads tool calls."""
+    prompt = spec.get("prompt")
+    console = console_directive_reader()
+    is_console = isinstance(prompt, str) and console.is_console_ask(prompt)
+    scopes: list[str] = []
+
+    def scope_walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                scope_walk(item)
+        elif isinstance(node, dict):
+            if node.get("type") == "report_contains":
+                scopes.append(str(node.get("scope", "final")))
+            for key in CHECK_CHILD_KEYS:
+                scope_walk(node.get(key))
+
+    for entry in spec.get("verification_spec") or []:
+        if isinstance(entry, dict):
+            scope_walk(entry.get("check"))
+    # scope: turn reads the console transport's turn reply, which no other
+    # transport records, so outside a console ask it errors on every run.
+    if not is_console and "turn" in scopes:
+        problems.append("verification_spec: report_contains scope: turn reads the console's turn reply; only a [bench:console] ask has one")
+    # On a console ask, a final or full scope would read the folded card
+    # reports, which a gateway-door console may not list (history needs the
+    # login): such a check would grade the turn as though nothing came after
+    # it. scope: turn grades what the turn itself said.
+    if is_console and any(s != "turn" for s in scopes):
+        problems.append("verification_spec: report_contains on a [bench:console] ask must use scope: turn; the card reports after the turn may not be readable")
+    if not isinstance(prompt, str) or console.DIRECTIVE not in prompt:
+        return
+    if not console.is_console_ask(prompt):
+        problems.append(f"prompt: {console.DIRECTIVE}{console.DIRECTIVE_END} must open the prompt, or it reaches the agent as text")
+        return
+    try:
+        console.parse(prompt)
+    except ValueError as exc:
+        problems.append(f"prompt: {exc}")
+    used: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            if isinstance(node.get("type"), str):
+                used.add(node["type"])
+            for key in CHECK_CHILD_KEYS:
+                walk(node.get(key))
+
+    for entry in spec.get("verification_spec") or []:
+        if isinstance(entry, dict):
+            walk(entry.get("check"))
+    for found in sorted(used & DOOR_ASK_TRACE_CHECK_TYPES):
+        problems.append(
+            f"verification_spec: a {found} check on a console ask ({console.DIRECTIVE}{console.DIRECTIVE_END}) reads tool calls "
+            "its trajectory never carries; grade it with the answer or the cluster"
+        )
+
+
 def _profile_directive(spec: dict[str, Any], problems: list[str]) -> None:
     """A prompt that opens with [bench:profile ...] parses as the harness reads
     it (profile_hook). A malformed one errors every run before the agent sees
@@ -2644,6 +2727,7 @@ def validate_case(
     _fleet_prompt_placeholders(asked, problems, name in FIXTURE_NOT_READY)
     _profile_directive(asked, problems)
     _door_ask_directive(asked, problems)
+    _console_ask_directive(asked, problems)
     _delegating_profile(name, asked, problems)
     for entry_name, field, text, derived, stored in shortened_phrase_misses(spec):
         if (name, text) not in SHORTENED_PHRASE_OK:

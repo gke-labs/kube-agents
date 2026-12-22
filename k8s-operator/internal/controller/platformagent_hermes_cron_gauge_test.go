@@ -139,7 +139,7 @@ func TestHermesCronLiveRowProblems(t *testing.T) {
 
 func TestHermesCronYieldConfigMapRendersMarkAndVersion(t *testing.T) {
 	withMarkRelease(t, "0.70.0", "0.68.0", "compliance-audit", "0.69.0")
-	cm, err := hermesCronYieldConfigMap(hermesCronAgent(hermesCronOff, 3), []string{"compliance-audit", "stall-watch"})
+	cm, err := hermesCronYieldConfigMap(hermesCronAgent(hermesCronOff, 3), []string{"compliance-audit", "stall-watch"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestHermesCronYieldConfigMapRendersMarkAndVersion(t *testing.T) {
 		t.Fatalf("yield list %v", doc)
 	}
 	hermesCronThisRelease = func() string { return "latest" }
-	cm, _ = hermesCronYieldConfigMap(hermesCronAgent(hermesCronOff, 3), nil)
+	cm, _ = hermesCronYieldConfigMap(hermesCronAgent(hermesCronOff, 3), nil, nil, nil)
 	if got := cm.Data[hermesCronYieldKey]; !strings.Contains(got, `"mark":[]`) || !strings.Contains(got, `"yield":[]`) {
 		t.Fatalf("empty lists must render as [], never null: %s", got)
 	}
@@ -370,7 +370,7 @@ func TestHermesCronRemaining(t *testing.T) {
 		{"all yield, the agent counts none", []string{"a", "b"}, &hermesCronGauge{Counted: true}, "0"},
 		{"the larger of the two", []string{"a"}, &hermesCronGauge{Counted: true}, "1"},
 	} {
-		if got := value(hermesCronRemaining(tc.yield, tc.gauge)); got != tc.want {
+		if got := value(hermesCronRemaining(tc.yield, tc.gauge, 0)); got != tc.want {
 			t.Errorf("%s: remaining %s, want %s", tc.name, got, tc.want)
 		}
 	}
@@ -464,7 +464,7 @@ func TestParseHermesCronGaugeSkipsLongLinesAndClamps(t *testing.T) {
 	if err != nil || !got.Counted || got.Running != math.MaxInt32 || got.Paused != math.MaxInt32 {
 		t.Fatalf("gauge %+v, %v", got, err)
 	}
-	if n := hermesCronRemaining([]string{"compliance-audit"}, got); n == nil || *n != math.MaxInt32 {
+	if n := hermesCronRemaining([]string{"compliance-audit"}, got, 0); n == nil || *n != math.MaxInt32 {
 		t.Fatalf("remaining %v, want clamped to MaxInt32, never wrapped", n)
 	}
 }

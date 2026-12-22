@@ -86,7 +86,8 @@ func TestAThreadDeliveryIsRefusedUnlessEveryCheckHolds(t *testing.T) {
 		{"a source the install does not trust for it", untrusted, threadSubmit(nil), ""},
 		{"an install with no home channel", noHome, threadSubmit(nil), ""},
 		{"another platform", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.Platform = lib.NotifyPlatformGchat }), ""},
-		{"a platform with no thread form (Teams)", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.Platform = lib.NotifyPlatformTeams }), ""},
+		{"Teams, on an install with no Teams home channel", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.Platform = lib.NotifyPlatformTeams }), ""},
+		{"a platform with no thread form (the console)", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.Platform = lib.NotifyPlatformConsole }), ""},
 		{"a chat that is not the home channel, though on the record", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.ChatID = otherChannelID }), ""},
 		{"a thread qualified by another channel", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.ThreadID = otherChannelID + "/" + alertThreadTS }), ""},
 		// Worth a retry: a thread the gateway just opened may not be on

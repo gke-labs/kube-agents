@@ -18,10 +18,15 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -46,6 +51,18 @@ import (
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/controller"
 )
 
+const (
+	// How many times the API server and manager are started before the test
+	// fails on a webhook port that something else took: each attempt is given
+	// another port, and losing one is rare (#10738), so losing three in a row
+	// is a different fault.
+	admissionEnvtestStartAttempts = 3
+	// How long the manager's webhook server has to answer once started, and
+	// how often it is asked.
+	webhookServingWait = 30 * time.Second
+	webhookServingPoll = 50 * time.Millisecond
+)
+
 // admissionEnvtest is an API server running this package's PlatformAgent
 // webhooks from the operator's own manifest, served by a manager in the test.
 type admissionEnvtest struct {
@@ -55,12 +72,49 @@ type admissionEnvtest struct {
 	scheme *runtime.Scheme
 }
 
+// startAdmissionEnvtest starts the API server and the manager that serves the
+// webhooks, and returns once the webhook server answers.
 func startAdmissionEnvtest(t *testing.T) *admissionEnvtest {
+	t.Helper()
+	return startAdmissionEnvtestWith(t, nil)
+}
+
+// startAdmissionEnvtestWith is startAdmissionEnvtest with beforeManager, when
+// set, called on each attempt after envtest has chosen the webhook port and
+// before the manager binds it.
+//
+// envtest chooses the port by listening on port 0 and closing that listener
+// (addr.Suggest), and writes it into the webhook registrations; the manager
+// binds it only after the CRDs and the registrations are installed. Its port
+// files keep other envtest processes off the port, and nothing else: a
+// listener on port 0 in any process, or an outbound loopback connection the
+// kernel gives that source port, takes it in between, and the manager then
+// stops with "bind: address already in use". The port is in the
+// registrations by then, so an attempt that loses it is torn down and started
+// again, on the port the next attempt is given.
+func startAdmissionEnvtestWith(t *testing.T, beforeManager func(attempt int, host string, port int)) *admissionEnvtest {
 	t.Helper()
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("KUBEBUILDER_ASSETS is unset: run through `make -C k8s-operator test`, or export it from `bin/setup-envtest use -p path`")
 	}
 	logf.SetLogger(logr.Discard())
+	var err error
+	for attempt := 1; attempt <= admissionEnvtestStartAttempts; attempt++ {
+		var e *admissionEnvtest
+		if e, err = tryStartAdmissionEnvtest(t, attempt, beforeManager); err == nil {
+			return e
+		}
+		t.Logf("attempt %d of %d: the webhook port was taken before the manager bound it: %v", attempt, admissionEnvtestStartAttempts, err)
+	}
+	t.Fatalf("the webhook port was taken on each of %d attempts, last: %v", admissionEnvtestStartAttempts, err)
+	return nil
+}
+
+// tryStartAdmissionEnvtest is one attempt. It returns an error only when the
+// manager could not bind the webhook port because it was in use, with the
+// attempt's API server stopped; any other failure ends the test.
+func tryStartAdmissionEnvtest(t *testing.T, attempt int, beforeManager func(attempt int, host string, port int)) (*admissionEnvtest, error) {
+	t.Helper()
 	env := &envtest.Environment{
 		CRDDirectoryPaths:     []string{"../../config/crd/bases"},
 		ErrorIfCRDPathMissing: true,
@@ -70,11 +124,18 @@ func startAdmissionEnvtest(t *testing.T) *admissionEnvtest {
 	if err != nil {
 		t.Fatalf("envtest start: %v", err)
 	}
-	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
-			t.Errorf("envtest stop: %v", err)
-		}
-	})
+	// Registered before anything else can fail, so no exit leaves the API
+	// server and etcd running; the retry path stops them early through the
+	// same guard. The manager's cleanup is registered later and so runs first.
+	var stopOnce sync.Once
+	stopEnv := func() {
+		stopOnce.Do(func() {
+			if err := env.Stop(); err != nil {
+				t.Errorf("envtest stop: %v", err)
+			}
+		})
+	}
+	t.Cleanup(stopEnv)
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(agentv1alpha1.AddToScheme(scheme))
@@ -87,14 +148,47 @@ func startAdmissionEnvtest(t *testing.T) *admissionEnvtest {
 		WebhookServer:          ctrlwebhook.NewServer(ctrlwebhook.Options{Host: wo.LocalServingHost, Port: wo.LocalServingPort, CertDir: wo.LocalServingCertDir}),
 	})
 	if err != nil {
+		stopEnv()
 		t.Fatal(err)
 	}
 	if err := SetupPlatformAgentWebhookWithManager(mgr, ""); err != nil {
+		stopEnv()
 		t.Fatal(err)
+	}
+	if beforeManager != nil {
+		beforeManager(attempt, wo.LocalServingHost, wo.LocalServingPort)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- mgr.Start(ctx) }()
+	// The manager reports a failed bind only by stopping, so wait here until
+	// the webhook server answers or the manager has stopped.
+	serving := mgr.GetWebhookServer().StartedChecker()
+	deadline := time.Now().Add(webhookServingWait)
+	for {
+		select {
+		case err := <-done:
+			cancel()
+			stopEnv()
+			if errors.Is(err, syscall.EADDRINUSE) {
+				return nil, err
+			}
+			t.Fatalf("manager stopped before the webhook server answered: %v", err)
+		default:
+		}
+		notServing := serving(nil)
+		if notServing == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			stopEnv()
+			t.Fatalf("the webhook server did not answer within %s: %v", webhookServingWait, notServing)
+		}
+		time.Sleep(webhookServingPoll)
+	}
+	// Cleanups run last-registered first: the manager stops, then the API server.
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -105,7 +199,7 @@ func startAdmissionEnvtest(t *testing.T) *admissionEnvtest {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &admissionEnvtest{t: t, ctx: ctx, client: direct, scheme: scheme}
+	return &admissionEnvtest{t: t, ctx: ctx, client: direct, scheme: scheme}, nil
 }
 
 // retry runs f until it succeeds, for up to 30s: the webhook server and a
@@ -291,5 +385,40 @@ func TestASecondStoredAgentReconcilesAndNamesTheFirstEnvtest(t *testing.T) {
 	c := apimeta.FindStatusCondition(got.Status.Conditions, "SinglePlatformAgent")
 	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != "OtherPlatformAgents" || !strings.Contains(c.Message, "single-first/first") {
 		t.Fatalf("SinglePlatformAgent %+v, want False OtherPlatformAgents naming single-first/first", c)
+	}
+}
+
+// The manager's webhook server starts on another port when something else
+// holds the one envtest chose first, and admission then runs through it.
+func TestAdmissionEnvtestStartsAgainWhenTheWebhookPortIsTakenEnvtest(t *testing.T) {
+	var attempts int
+	e := startAdmissionEnvtestWith(t, func(attempt int, host string, port int) {
+		attempts = attempt
+		if attempt > 1 {
+			return
+		}
+		held, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+		if errors.Is(err, syscall.EADDRINUSE) {
+			// Something else took it first, which holds it just as well.
+			return
+		}
+		if err != nil {
+			t.Fatalf("take the webhook port of the first attempt: %v", err)
+		}
+		t.Cleanup(func() { _ = held.Close() })
+	})
+	// At least the second: a later attempt may lose its own port to a
+	// neighbour, which is the case the helper is there to take.
+	if attempts < 2 {
+		t.Fatalf("started on attempt %d, want a later one: the first attempt's port was held", attempts)
+	}
+	refused := envtestAgent("port-taken", "agent")
+	refused.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
+		ExtraVolumes: []corev1.Volume{{Name: "host", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var"}}}},
+	}
+	e.namespaces(refused.Namespace)
+	err := e.client.Create(e.ctx, refused, client.DryRunAll)
+	if err == nil || !strings.Contains(err.Error(), "hostPath") {
+		t.Fatalf("create through admission: %v, want the webhook's hostPath refusal", err)
 	}
 }

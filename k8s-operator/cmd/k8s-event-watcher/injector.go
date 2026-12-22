@@ -340,10 +340,11 @@ const injectStatusFolded = "folded"
 
 // sessionIDPattern is the shape of a session id the daemon issues
 // (`k8s-evt-<hex>`, and the operator's own id in shared mode): letters,
-// digits, dot, underscore and hyphen. A session id reaches the inject URL
+// digits, dot, underscore and hyphen, starting with a letter or digit, as
+// the daemon's INJECT_SESSION_ID_RE accepts. A session id reaches the inject URL
 // from the daemon's own answer or from the dedup snapshot on disk, and the
 // check keeps a hand-edited snapshot from steering the POST anywhere else.
-var sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+var sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 // injectStatusUnrouted is the daemon's answer to a k8s-event-followup for a
 // session with neither a chat thread nor a card: accepted, nothing posted,

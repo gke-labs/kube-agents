@@ -454,6 +454,10 @@ type usageScrapedPod struct {
 	// Clusters is the watcher's cluster gauges, nil for any pod but a gateway's.
 	// Not folded: the poll projects the largest reading as it stands.
 	Clusters *usageClusterGauges
+	// FleetShape is the watcher's fleet-shape probe totals (nodes, node pools,
+	// controllers, pods, largest cluster pods), non-nil when at least one
+	// cluster was counted.
+	FleetShape *usageFleetShape
 	// Readings and ReadingsPresent are the readings the pod's target asked
 	// for: the broker's proposal readings or the A2A gateway's people reading,
 	// nil for any other pod. Not folded either: the poll projects the largest
@@ -474,6 +478,11 @@ type usageScrapedPod struct {
 	// pod but that broker's. Not folded either: the poll projects it into the
 	// ForgeConnected condition as it stands (usageForgesForPoll).
 	Forges *usageForgeReading
+	// Pace is the stateful broker's pace reading, nil for any other pod and
+	// for a broker that predates the series. Not folded either: a poll that
+	// reads none leaves the two pace conditions as they stand
+	// (usageForgePaceForPoll).
+	Pace *usageForgePaceReading
 	// SlackConnected is the A2A gateway's kubeagents_a2a_gateway_slack_connected
 	// gauge reading; nil when the body did not export the series.
 	SlackConnected *bool

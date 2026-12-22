@@ -1110,10 +1110,10 @@ func (g *Gateway) scopeHoldsNoCluster() bool {
 
 // scopeListingUnavailable reports whether a scopeClusters page says its
 // listing was unavailable (#9652): it lists no cluster, and it is Unknown (no
-// resolved document, one without its clusters map, as when the publisher
-// drops it for size, or a scope that declares no boundary, which no listing
-// can cover) or names projects in scope as unlisted (an empty map among
-// them). With no cluster counted a page is Truncated only when it is
+// resolved document, one with no cluster listing served, as when the
+// publisher wrote none or it couldn't be read (#10680), or a scope that
+// declares no boundary, which no listing can cover) or names projects in
+// scope as unlisted (an empty map among them). With no cluster counted a page is Truncated only when it is
 // Unknown, so Truncated needs no test of its own. A page with any cluster is
 // not this: the run had a target. Nor is a page that is known and empty with
 // nothing unlisted (a parent scoped to a cluster out of scope, or a scope
