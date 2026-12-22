@@ -2813,9 +2813,10 @@ type ForgeSpec struct {
 	// HTTP access token. The broker sends it as `Authorization: Bearer`. Git
 	// gets it with the username `x-token-auth` on Cloud, and as a bearer on
 	// Data Center.
-	// For Azure DevOps the Secret holds a personal access token (PAT) or
-	// bearer token under the key `token`, with an optional read-only token
-	// under `read-token` for context repositories.
+	// For Azure DevOps the Secret holds a pre-minted Microsoft Entra bearer
+	// token under the key `token`, with an optional read-only bearer token
+	// under `read-token` for context repositories. The broker sends it as
+	// `Authorization: Bearer` to the API and via `authtype=Bearer` to git.
 	// +optional
 	CredentialsRef *ForgeCredentialsRef `json:"credentialsRef,omitempty"`
 
@@ -2853,7 +2854,7 @@ type ForgeSpec struct {
 	// Center it is the username of the account the token acts as; a project or
 	// repository token needs none, because the instance names its user in every
 	// answer. On Azure DevOps it is the account ID or unique name (email) the
-	// PAT acts as, when the token cannot read connectionData. GitHub, GitLab
+	// token acts as, when the token cannot read connectionData. GitHub, GitLab
 	// and Gitea name the account through their own API, so they refuse the
 	// field.
 	// +kubebuilder:validation:MaxLength=255

@@ -4,7 +4,7 @@
 401 from the REST API is a stored token that expired or was revoked. Nothing
 in this broker refreshes an Azure DevOps token: an administrator replaces it
 in the Secret. Note that Azure DevOps Services may also return HTTP 203 with
-sign-in HTML for an expired PAT; because `HTTPTransport` treats 2xx responses
+sign-in HTML for an expired token; because `HTTPTransport` treats 2xx responses
 as success and fails JSON decoding with 502 `FORGE_CALL_FAILED`, only HTTP
 error statuses are overridden here.
 

@@ -4,9 +4,8 @@
 One class serves dev.azure.com (Azure DevOps Services) and self-hosted Azure
 DevOps Server instances: the registry builds one instance per configured host.
 The transport is the broker's in-process HTTP client; the credential is a
-static token (a scoped PAT or pre-minted Entra bearer token) stored in a
-Secret, presented as `Authorization: Bearer` to the API and to git via
-`StaticFileCredential`. `allowed_paths` narrows the token to the organizations
+static pre-minted Microsoft Entra bearer token stored in a Secret, presented
+as `Authorization: Bearer` to the API and to git via `StaticFileCredential`. `allowed_paths` narrows the token to the organizations
 (`<org>`) or projects (`<org>/<project>`) this install acts on before the token
 is spent. A second, read-only token in the same Secret (`read-token`), when
 present, is used for context repository clones (`read_credential`).
@@ -150,6 +149,7 @@ DIFF_NO_NEWLINE_MARKER = r"\ No newline at end of file"
 DIFF_RAW_MEDIA_TYPE = "text/plain"
 DIFF_BINARY_SENTINEL = "\x00"
 DIFF_VERSION_TYPE_COMMIT = "commit"
+DIFF_COMMON_COMMIT_TRUE = "true"
 
 #: Azure DevOps `diffs/commits` change types handled when formatting diff headers.
 CHANGE_TYPE_ADD = "add"
@@ -664,6 +664,7 @@ class AzureDevOpsForge(Forge):
         changes: list[dict[str, Any]] = []
         skip = 0
         truncated_note = ""
+        common_commit = ""
         while len(changes) < DIFF_MAX_FILES:
             answer = api(
                 "GET",
@@ -674,10 +675,15 @@ class AzureDevOpsForge(Forge):
                     "baseVersionType": DIFF_VERSION_TYPE_COMMIT,
                     "targetVersion": target_commit,
                     "targetVersionType": DIFF_VERSION_TYPE_COMMIT,
+                    "diffCommonCommit": DIFF_COMMON_COMMIT_TRUE,
                     "$top": PAGE_SIZE,
                     "$skip": skip,
                 },
             ) or {}
+            if not common_commit and isinstance(answer, dict):
+                reported = str(answer.get("commonCommit") or "").strip()
+                if reported:
+                    common_commit = reported
             batch = [c for c in (answer.get("changes") or []) if isinstance(c, dict)]
             all_included = answer.get("allChangesIncluded")
             if not batch:
@@ -704,6 +710,7 @@ class AzureDevOpsForge(Forge):
                 break
         if not changes and not truncated_note:
             return ""
+        old_commit = common_commit or base_commit
         lines: list[str] = []
         size = 0
         for entry in changes:
@@ -718,7 +725,7 @@ class AzureDevOpsForge(Forge):
             is_rename = CHANGE_TYPE_RENAME in tokens and bool(old_path) and not is_add and not is_delete
 
             old_text: str | None = "" if is_add else self._fetch_item_text(
-                api, repo, old_path if is_rename else file_path, base_commit
+                api, repo, old_path if is_rename else file_path, old_commit
             )
             new_text: str | None = "" if is_delete else self._fetch_item_text(
                 api, repo, file_path, target_commit

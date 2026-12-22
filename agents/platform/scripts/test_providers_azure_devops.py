@@ -703,22 +703,40 @@ class AzureDevOpsForgeTest(unittest.TestCase):
     def test_unified_hunks_preserves_no_newline_marker_on_double_dash_or_plus_lines(self) -> None:
         import subprocess
         from pathlib import Path
-        from providers.azure_devops.forge import _unified_hunks
 
+        forge = self._build(identity="agent@acme.example")
         old_text = "select 1;\n-- end"
         new_text = "select 1;\n++ end"
-        hunks = _unified_hunks(old_text, new_text, "a/query.sql", "b/query.sql")
-        self.assertIn("--- end", hunks)
-        self.assertIn("+++ end", hunks)
-        self.assertEqual(hunks.count("\\ No newline at end of file"), 2)
 
-        patch = "\n".join(
-            [
-                "diff --git a/query.sql b/query.sql",
-                *hunks,
-                "",
-            ]
-        )
+        def fake_api(_method, path, **kw):
+            if path.endswith("/pullrequests/42"):
+                return {
+                    "pullRequestId": 42,
+                    "status": "active",
+                    "lastMergeTargetCommit": {"commitId": "aaaa111"},
+                    "lastMergeSourceCommit": {"commitId": "bbbb222"},
+                }
+            if path.endswith("/diffs/commits"):
+                return {
+                    "allChangesIncluded": True,
+                    "commonCommit": "aaaa111",
+                    "changes": [{"changeType": "edit", "item": {"path": "/query.sql"}}],
+                }
+            if path.endswith("/items"):
+                params = kw.get("params") or {}
+                if params.get("versionDescriptor.version") == "aaaa111":
+                    return old_text
+                if params.get("versionDescriptor.version") == "bbbb222":
+                    return new_text
+            return {}
+
+        viewed = forge.proposal_view(fake_api, "myorg/myproj/infra", {"number": 42, "diff": True})
+        patch = viewed["diff"]
+        diff_lines = patch.splitlines()
+        self.assertIn("--- end", diff_lines)
+        self.assertIn("+++ end", diff_lines)
+        self.assertEqual(diff_lines.count("\\ No newline at end of file"), 2)
+
         with tempfile.TemporaryDirectory() as repo_dir:
             root = Path(repo_dir)
             subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
@@ -735,6 +753,53 @@ class AzureDevOpsForgeTest(unittest.TestCase):
             )
             self.assertEqual(applied.returncode, 0, applied.stderr)
             self.assertEqual((root / "query.sql").read_text(encoding="utf-8"), old_text)
+
+    def test_proposal_diff_uses_common_commit_when_target_branch_advanced(self) -> None:
+        forge = self._build(identity="agent@acme.example")
+        commit_a = "aaaa111111111111111111111111111111111111"
+        commit_b = "bbbb222222222222222222222222222222222222"
+        commit_c = "cccc333333333333333333333333333333333333"
+        diff_params_seen: list[dict] = []
+        item_versions_seen: list[str] = []
+
+        files_by_commit = {
+            commit_a: "replicas: 1\nenv: prod\n",
+            commit_b: "replicas: 1\nenv: prod\nmain-only: true\n",
+            commit_c: "replicas: 2\nenv: prod\n",
+        }
+
+        def fake_api(_method, path, **kw):
+            params = kw.get("params") or {}
+            if path.endswith("/pullrequests/55"):
+                return {
+                    "pullRequestId": 55,
+                    "status": "active",
+                    "lastMergeTargetCommit": {"commitId": commit_b},
+                    "lastMergeSourceCommit": {"commitId": commit_c},
+                }
+            if path.endswith("/diffs/commits"):
+                diff_params_seen.append(dict(params))
+                return {
+                    "allChangesIncluded": True,
+                    "baseCommit": commit_b,
+                    "commonCommit": commit_a,
+                    "targetCommit": commit_c,
+                    "changes": [{"changeType": "edit", "item": {"path": "/apps/x.yaml"}}],
+                }
+            if path.endswith("/items"):
+                version = params.get("versionDescriptor.version")
+                item_versions_seen.append(version)
+                return files_by_commit[version]
+            return {}
+
+        viewed = forge.proposal_view(fake_api, "myorg/myproj/infra", {"number": 55, "diff": True})
+        diff = viewed["diff"]
+        self.assertEqual(len(diff_params_seen), 1)
+        self.assertEqual(diff_params_seen[0].get("diffCommonCommit"), "true")
+        self.assertEqual(item_versions_seen, [commit_a, commit_c])
+        self.assertIn("-replicas: 1", diff)
+        self.assertIn("+replicas: 2", diff)
+        self.assertNotIn("main-only", diff)
 
     def test_vcs_readings_rereads_open_azure_devops_pr_when_updated_unchanged(self) -> None:
         import vcs_readings

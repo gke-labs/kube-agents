@@ -15,15 +15,15 @@ Repositories use three-segment paths (`<org>/<project>/<repo>` on Services, `<co
 
 Create the GitOps repository in Azure DevOps with a default branch and at least one commit. Confirm that branch policies allow the token account to create branches under `platform-agent/*` and open pull requests against the default branch.
 
-Create a Personal Access Token (PAT) or pre-minted Microsoft Entra bearer token scoped to **Code (Read & Write)** on the target organization or project. For a dedicated read-only context repository credential, create a second token scoped to **Code (Read)**.
+Create a pre-minted Microsoft Entra bearer token scoped to **Code (Read & Write)** on the target organization or project. The broker presents the token as `Authorization: Bearer` to the Azure DevOps REST API and via `authtype=Bearer` to git. For a dedicated read-only context repository credential, create a second bearer token scoped to **Code (Read)**.
 
 Store the token in a Kubernetes Secret in the `PlatformAgent` namespace under the key `token`. Optionally store the read-only token under `read-token` in the same Secret:
 
 ```bash
 kubectl create secret generic azure-devops-forge-token \
   --namespace kubeagents-system \
-  --from-literal=token='<YOUR_PAT>' \
-  --from-literal=read-token='<OPTIONAL_READ_ONLY_PAT>'
+  --from-literal=token='<YOUR_ENTRA_BEARER_TOKEN>' \
+  --from-literal=read-token='<OPTIONAL_READ_ONLY_ENTRA_BEARER_TOKEN>'
 ```
 
 ## Configure PlatformAgent

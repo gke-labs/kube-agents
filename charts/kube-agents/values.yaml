@@ -2527,7 +2527,7 @@ platformAgent:
     #   - name: azure-devops
     #     provider: azure-devops  # dev.azure.com by default, or a self-hosted Azure DevOps Server host
     #     namespace: my-org/my-project # organization or organization/project
-    #     credentialsRef:         # required: a Secret with a PAT or bearer token under `token`
+    #     credentialsRef:         # required: a Secret with a Microsoft Entra bearer token under `token`
     #       name: azure-devops-token
     #     caBundleRef:            # optional, self-hosted Azure DevOps Server only
     #       name: azure-devops-ca
