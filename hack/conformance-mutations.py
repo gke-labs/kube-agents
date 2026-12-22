@@ -3310,6 +3310,25 @@ MUTATIONS: list[Mutation] = [
         "its seed",
     ),
     Mutation(
+        "A3-seed-written-after-a-completed-run",
+        "agents/platform/scripts/audit_report_store.py",
+        ("        if run_id in kind.kept_runs and _stream_had_builtin_run(root, audit_id, store):\n            # A seed lands only",
+         "        if False:\n            # A seed lands only"),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "keep taking a seed after the stream's first completed run, since no read "
+        "serves it anyway -- the store then holds a seed nothing should ever read, "
+        "one operator step from being served",
+    ),
+    Mutation(
+        "A3-shell-rewrites-a-scheduled-entry",
+        "agents/platform/scripts/audit_report_store.py",
+        ("                _refuse_replacing_a_scheduled_entry(runs_fd, stamp, stamp_writer, audit_id)\n", ""),
+        "test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed",
+        "let any writer rewrite any ring entry, as before the mark -- the shell then "
+        "rewrites a scheduled run's entry in place, so the entry a completed run is "
+        "walked to by names the shell",
+    ),
+    Mutation(
         "A3-mark-on-a-ring-entry-alone",
         "agents/platform/scripts/audit_report_store.py",
         ("                if task is not None and _saved_record(root, store, task):\n",
@@ -3819,12 +3838,31 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-run-record-any-run",
         "agents/platform/scripts/credential_proxy.py",
-        ("                rule = report_run_record_permitted(role, task, report_route_kind(path), segments[-1])\n",
+        ("                rule = report_run_record_permitted(role, task, report_route_kind(path), segments[-1], segments[3])\n",
          "                pass\n"),
         "test_A3_only_a_runs_own_task_or_the_shell_seed_writes_its_state_and_report",
         "let a scheduled task write any run's state or report record, since the run "
         "write's stream and key rules already hold it to its own stream -- a task "
         "then overwrites the baseline the next run starts from, or the seed",
+    ),
+    Mutation(
+        "A3-shell-seeds-any-stream",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return None if audit_id == REPORT_SEED_STREAM else RULE_REPORT_SEED_STREAM\n",
+         "        return None\n"),
+        "test_A3_only_a_runs_own_task_or_the_shell_seed_writes_its_state_and_report",
+        "let the shell seed any stream, since a seed is write-once anyway -- a "
+        "stream that should start from its own first run then starts from "
+        "whatever the shell wrote before it",
+    ),
+    Mutation(
+        "A3-shell-seeds-by-prefix",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return None if audit_id == REPORT_SEED_STREAM else RULE_REPORT_SEED_STREAM\n",
+         "        return None if str(audit_id).startswith(REPORT_SEED_STREAM) else RULE_REPORT_SEED_STREAM\n"),
+        "test_A3_only_a_runs_own_task_or_the_shell_seed_writes_its_state_and_report",
+        "match the seeded stream by prefix, to cover its canary -- the canary "
+        "and any stream named after it then take a seed",
     ),
     Mutation(
         "A3-declared-intent-body-accepted",
