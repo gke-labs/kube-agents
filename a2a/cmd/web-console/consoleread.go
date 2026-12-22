@@ -83,8 +83,16 @@ func (d *consoleDoor) read(ctx context.Context, op string, ask lib.ConsoleReadAs
 		if ctx.Err() != nil {
 			return answer, ctx.Err()
 		}
+		// Only a wait that ran out, or a bus with no route subscribed (the
+		// server's no-responders status), is the gateway's silence; a closed
+		// connection or a bad subscription is the door's own failure.
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, nats.ErrNoResponders) {
+			return answer, fmt.Errorf("console read: %w", err)
+		}
 		return answer, errConsoleReadSilent
 	}
+	// Decoded leniently on purpose: a newer gateway may add answer fields
+	// (a paging cursor, #10223), which this console then ignores.
 	if err := json.Unmarshal(m.Data, &answer); err != nil {
 		return lib.ConsoleReadAnswer{}, fmt.Errorf("console read: malformed answer: %w", err)
 	}

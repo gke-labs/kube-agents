@@ -53,6 +53,10 @@ const (
 	prFetchTimeout          = 15 * time.Second
 	maxInlineDiffBytes      = 3200
 	maxPRDiffReadBytes      = 10 << 20
+	// maxPRJSONReadBytes caps one 200-OK GitHub PR metadata or /files page JSON body.
+	// It matches maxPRDiffReadBytes because each /files?per_page=100 page includes
+	// JSON-escaped per-file patch hunks.
+	maxPRJSONReadBytes = 10 << 20
 	// prURLPathRegexPattern matches the path after an exact githubPRURLPrefix, anchored at its
 	// start, so the host is never matched by a regular expression that could find it inside
 	// another host or after arbitrary text.
@@ -102,6 +106,10 @@ var (
 	githubSCPRemoteRegex = regexp.MustCompile(githubSCPRemotePattern)
 	githubRepoURLSchemes = map[string]bool{"http": true, "https": true, "ssh": true, "git": true}
 	errInvalidPRRef      = errors.New("invalid pull request reference; provide a GitHub PR URL, owner/repo#number, or PR number")
+	// prHTTPClient isolates GitHub PR requests from mutations to http.DefaultClient and
+	// bounds each request with prFetchTimeout even when fetchPRViaHTTP is called without
+	// a context deadline. Transport stays nil so http.DefaultTransport remains in use.
+	prHTTPClient = &http.Client{Timeout: prFetchTimeout}
 )
 
 // PRFileChange describes a single file modified in a pull request.
@@ -434,6 +442,20 @@ func (e *githubHTTPError) Error() string {
 	return fmt.Sprintf("GitHub API %s returned HTTP %d: %s", e.Endpoint, e.StatusCode, e.Body)
 }
 
+// decodeJSONBody reads up to limit bytes from body and unmarshals JSON into dst.
+// Reading one byte past limit distinguishes an oversized response from an exact-size
+// payload and from a truncated stream without reading unbounded bytes.
+func decodeJSONBody(body io.Reader, limit int64, dst any) error {
+	raw, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) > limit {
+		return fmt.Errorf("response body exceeds %d bytes", limit)
+	}
+	return json.Unmarshal(raw, dst)
+}
+
 func fetchPRViaHTTP(ctx context.Context, apiBaseURL string, repo string, num int, token string) (*PRInspection, error) {
 	prEndpoint := fmt.Sprintf(githubAPIPRFormat, strings.TrimRight(apiBaseURL, "/"), repo, num)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, prEndpoint, nil)
@@ -445,13 +467,13 @@ func fetchPRViaHTTP(ctx context.Context, apiBaseURL string, repo string, num int
 	if token != "" {
 		req.Header.Set(authHeader, bearerPrefix+token)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := prHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxDiffErrorBodyBytes))
 		return nil, &githubHTTPError{Endpoint: prEndpoint, StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(body))}
 	}
 	var payload struct {
@@ -475,8 +497,8 @@ func fetchPRViaHTTP(ctx context.Context, apiBaseURL string, repo string, num int
 			Ref string `json:"ref"`
 		} `json:"base"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, err
+	if err := decodeJSONBody(resp.Body, maxPRJSONReadBytes, &payload); err != nil {
+		return nil, fmt.Errorf("decoding GitHub API %s: %w", prEndpoint, err)
 	}
 
 	// GitHub reports merged PRs as state "closed" with merged=true; a user reading "CLOSED" assumes
@@ -518,7 +540,7 @@ func fetchPRViaHTTP(ctx context.Context, apiBaseURL string, repo string, num int
 		if token != "" {
 			fReq.Header.Set(authHeader, bearerPrefix+token)
 		}
-		fResp, dErr := http.DefaultClient.Do(fReq)
+		fResp, dErr := prHTTPClient.Do(fReq)
 		if dErr != nil {
 			insp.FilesError = fmt.Sprintf("changed files page %d: %v", page+1, dErr)
 			break
@@ -533,7 +555,7 @@ func fetchPRViaHTTP(ctx context.Context, apiBaseURL string, repo string, num int
 		if fResp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(io.LimitReader(fResp.Body, maxDiffErrorBodyBytes))
 			pageErr = &githubHTTPError{Endpoint: filesEndpoint, StatusCode: fResp.StatusCode, Body: strings.TrimSpace(string(body))}
-		} else if err := json.NewDecoder(fResp.Body).Decode(&fileList); err != nil {
+		} else if err := decodeJSONBody(fResp.Body, maxPRJSONReadBytes, &fileList); err != nil {
 			pageErr = fmt.Errorf("decoding: %w", err)
 		}
 		link := fResp.Header.Get(linkHeader)
@@ -564,7 +586,7 @@ func fetchPRViaHTTP(ctx context.Context, apiBaseURL string, repo string, num int
 		if token != "" {
 			diffReq.Header.Set(authHeader, bearerPrefix+token)
 		}
-		diffResp, dErr := http.DefaultClient.Do(diffReq)
+		diffResp, dErr := prHTTPClient.Do(diffReq)
 		switch {
 		case dErr != nil:
 			insp.DiffError = fmt.Sprintf("unified diff download failed: %v", dErr)

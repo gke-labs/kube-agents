@@ -21,15 +21,15 @@ import (
 // EVENT_REPORTS for #alerts, each page newest first and only the reports the
 // asker may read:
 //
-//   - an event run, and a built-in schedule's run: everyone the console
-//     admits;
+//   - an event run, a built-in schedule's run, and a migrated schedule's
+//     run (#9880, #10427): everyone the console admits;
 //   - a user schedule's run: its creator, and people whose tier, from an
 //     explicit membership entry, is the creator's tier. The default tier
 //     every unlisted person gets doesn't count, on either side: it would
-//     mean everyone, and an unlisted creator's run is recorded at it. No
-//     membership entry lists a console login yet, so until one can (#9346)
-//     only the creator, signed in as the identity that made the schedule,
-//     sees it;
+//     mean everyone, and an unlisted creator's run is recorded at it. A
+//     console login is listed by its token's subject (#9346), so a console
+//     person listed at a tier reads that tier's user schedules' reports,
+//     whoever made them and on whichever backend;
 //   - a record from before the origin field: no one. Without its origin it
 //     can't be told from a user schedule's, so it is never shown wider than
 //     its creator would see it, and it ages out with the bucket.
@@ -174,7 +174,13 @@ func scheduledReportVisible(r *ScheduledReport, person TaskRequester, tier strin
 		return false
 	}
 	switch r.Origin {
-	case lib.TriggerOriginBuiltin:
+	case lib.TriggerOriginBuiltin, lib.TriggerOriginMigrated:
+		// A migrated schedule (#9880) is operator-owned and names no person,
+		// as a built-in is, so its reports are read by everyone the console
+		// admits. That can be wider than the Hermes channel the job posted
+		// to, where the console admits more people than that channel had.
+		// A job imported with local delivery posted to no channel, and the
+		// console lists its reports to everyone it admits too.
 		return true
 	case lib.TriggerOriginUser:
 		if r.Creator == nil || r.Creator.Subject == "" {

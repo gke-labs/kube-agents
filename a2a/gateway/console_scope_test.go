@@ -185,8 +185,10 @@ func TestTheConsoleScopeSaysWhenThePublisherLeftListingsOut(t *testing.T) {
 	// A run that wrote no cluster listing: too big for its ConfigMap, or its
 	// write refused. A malformed mark counts too.
 	for name, mark := range map[string]func(*resolvedScope){
-		"overflow":  func(d *resolvedScope) { d.ClustersListingOverflow = json.RawMessage(`3`) },
-		"unwritten": func(d *resolvedScope) { d.ClustersListingUnwritten = json.RawMessage(`{"code":"forbidden","projects":3}`) },
+		"overflow": func(d *resolvedScope) { d.ClustersListingOverflow = json.RawMessage(`3`) },
+		"unwritten": func(d *resolvedScope) {
+			d.ClustersListingUnwritten = json.RawMessage(`{"code":"forbidden","projects":3}`)
+		},
 		"malformed": func(d *resolvedScope) { d.ClustersListingOverflow = json.RawMessage(`"x"`) },
 	} {
 		doc := &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, MemberHash: memberHash(decl)}

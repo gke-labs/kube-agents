@@ -50,6 +50,7 @@ func TestOperatorSecretNameFormsIsTheListOfTheForms(t *testing.T) {
 		{"<name>-credential-proxy-control", false},
 		{"<name>-profile-identities", false},
 		{"<name>-bus-run-<run>", false},
+		{"<name>-hermes-cron-originals-<profilehash>", false},
 	}
 	var got []row
 	for _, form := range OperatorSecretNameForms() {
@@ -67,15 +68,16 @@ func TestOperatorSecretNameFormsIsTheListOfTheForms(t *testing.T) {
 func TestEachOperatorSecretNameHasOneFormOfTheList(t *testing.T) {
 	for _, agent := range []string{testMCPAgentName, "a", strings.Repeat("a", 60)} {
 		names := map[string]string{
-			InferenceKeySecretName(agent, "agent"):      "<name>-inference-key-<class>",
-			InferenceCallerKeysSecretName:               "litellm-caller-keys",
-			A2AMCPTokenSecretName(agent):                "<name>-a2a-mcp-token",
-			A2AInjectName(agent):                        "<name>-a2a-inject",
-			A2ADoorName(agent):                          "<name>-a2a-door",
-			KubeProxyTLSSecretName(agent):               "<name>-kube-proxy-tls",
-			CredentialProxyControlSecretName(agent):     "<name>-credential-proxy-control",
-			ProfileIdentitiesSecretName(agent):          "<name>-profile-identities",
-			agent + BusRunSecretInfix + "20261207t0101": "<name>-bus-run-<run>",
+			InferenceKeySecretName(agent, "agent"):                "<name>-inference-key-<class>",
+			InferenceCallerKeysSecretName:                         "litellm-caller-keys",
+			A2AMCPTokenSecretName(agent):                          "<name>-a2a-mcp-token",
+			A2AInjectName(agent):                                  "<name>-a2a-inject",
+			A2ADoorName(agent):                                    "<name>-a2a-door",
+			KubeProxyTLSSecretName(agent):                         "<name>-kube-proxy-tls",
+			CredentialProxyControlSecretName(agent):               "<name>-credential-proxy-control",
+			ProfileIdentitiesSecretName(agent):                    "<name>-profile-identities",
+			agent + BusRunSecretInfix + "20261207t0101":           "<name>-bus-run-<run>",
+			agent + HermesCronOriginalsSecretInfix + "a92c36e66a": "<name>-hermes-cron-originals-<profilehash>",
 		}
 		for _, name := range A2ACredentialSecretNames(agent) {
 			names[name] = "<name>" + strings.TrimPrefix(name, agent)

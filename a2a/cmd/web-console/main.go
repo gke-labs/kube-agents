@@ -783,9 +783,18 @@ type recentSession struct {
 	Console      bool            `json:"console"`
 	Kind         string          `json:"kind"`
 	Summary      *sessionSummary `json:"summary,omitempty"`
+	// Report, on a channel post with the console door on, is the run's
+	// report, shown in place of a transcript.
+	Report *doorReport `json:"report,omitempty"`
 }
 
 func (s *server) handleRecentSessions(w http.ResponseWriter, r *http.Request) {
+	if s.door != nil {
+		// The console door is on: the person's console conversations
+		// from the gateway.
+		s.doorRecentSessions(w, r)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), sessionListTimeout)
 	defer cancel()
 	sessions, failure := s.listSessions(ctx, fmt.Sprintf("/api/sessions?limit=%d", recentSessionsLimit))
@@ -895,6 +904,11 @@ func (s *server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		after = v
+	}
+	if s.door != nil {
+		// The console door is on: the thread is the gateway's conversation.
+		s.doorSessionMessages(w, r, sid, after)
+		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), messagesTimeout)
 	defer cancel()

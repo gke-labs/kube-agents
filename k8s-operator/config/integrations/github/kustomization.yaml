@@ -1,6 +1,7 @@
 resources:
   - serviceaccount.yaml.template
   - configmap.yaml.template
+  - policy-shards.yaml
   - deployment.yaml.template
   - pdb.yaml.template
 

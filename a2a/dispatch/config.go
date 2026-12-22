@@ -135,7 +135,7 @@ type Config struct {
 	// TaskSigningKey, set, is the task-signing key (#3889, a2a/taskcred) the
 	// dispatcher mints each confirmed task's credentials with: a task
 	// credential for the bus and, for a task that names a cluster, an
-	// unattended task a trigger started (a report credential, #5619), or a
+	// unattended task a built-in trigger started (a report credential, #5619), or a
 	// top-level interactive turn whose run claims the verifier checked (a
 	// claims-only credential, #5624), a token for the credential proxy, both
 	// on the confirm. Unset, confirms carry
