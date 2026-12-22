@@ -74,6 +74,7 @@ jobs:
       group: ${{ github.workflow }}-${{ github.event.issue.number || 'sweep' }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       issues: write # add and remove the label
     steps:

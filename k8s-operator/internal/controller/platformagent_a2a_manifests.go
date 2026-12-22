@@ -215,7 +215,7 @@ const (
 	// A bump changes this string, images.json and the docs table together,
 	// and rolls every running bus once.
 	a2aNATSImageEnvVar      = "A2A_NATS_IMAGE"
-	defaultA2ANATSImage     = "nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
+	defaultA2ANATSImage     = "nats:2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055"
 	a2aProvisionImageEnvVar = "A2A_PROVISION_IMAGE"
 	// nats-box carries the nats CLI the provisioning script drives.
 	defaultA2AProvisionImage = "natsio/nats-box:0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f"
@@ -7481,7 +7481,8 @@ func buildA2AGatewayServiceAccount(agent *agentv1alpha1.PlatformAgent) *corev1.S
 }
 
 // buildA2AGatewayRole carries exactly what the gateway's boot, its session
-// spawning and its "/feedback summary" answer need, and nothing else. Each
+// spawning, its "/feedback summary" answer and its migrated-run gate need,
+// and nothing else. Each
 // rule arrives with its consumer: the owner read shipped with the Deployment
 // that reads it, the pod verbs ship here with the worker image and the
 // A2A_SPAWN_SESSIONS that make the gateway use them, and the PlatformAgent
@@ -7538,8 +7539,10 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 			},
 			// One more read, on one named object: "/feedback summary" prints
 			// the PlatformAgent's status.usage counters, mode, tag and age
-			// (a2a/gateway/feedback_summary.go). resourceNames pins it to this
-			// agent's resource; the gateway cannot list or write any.
+			// (a2a/gateway/feedback_summary.go). The migrated-run gate (#9880)
+			// reads the ProvenancePolicy condition through the same grant.
+			// resourceNames pins it to this agent's resource; the gateway
+			// cannot list or write any.
 			{
 				APIGroups:     []string{agentv1alpha1.GroupVersion.Group},
 				Resources:     []string{"platformagents"},

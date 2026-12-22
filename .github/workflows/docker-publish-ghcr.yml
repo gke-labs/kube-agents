@@ -84,11 +84,16 @@ jobs:
       # Base images and the builder image through mirror.gcr.io, as in
       # docker-build.yml: Docker Hub's per-IP anonymous limit failed five publishes
       # on main on 2026-10-09 (#2870).
+      #
+      # cleanup: false for the reason docker-build.yml gives: the builder
+      # removal frees nothing on a discarded runner. Here it took a median of
+      # 10 seconds (1 to 18 over 19 runs on 2026-12-22).
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           buildkitd-config: .github/buildkitd.toml
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          cleanup: false
 
       # The identity copy-candidate-images.yml writes the candidate repository
       # with. Its credentials file lands in the workspace, which is a build
@@ -152,11 +157,16 @@ jobs:
       # Base images and the builder image through mirror.gcr.io, as in
       # docker-build.yml: Docker Hub's per-IP anonymous limit failed five publishes
       # on main on 2026-10-09 (#2870).
+      #
+      # cleanup: false for the reason docker-build.yml gives: the builder
+      # removal frees nothing on a discarded runner. Here it took a median of
+      # 137 seconds (61 to 258 over 19 runs on 2026-12-22).
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           buildkitd-config: .github/buildkitd.toml
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          cleanup: false
 
       # The identity copy-candidate-images.yml writes the candidate repository
       # with. Its credentials file lands in the workspace, which is a build

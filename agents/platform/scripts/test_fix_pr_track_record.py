@@ -25,6 +25,8 @@ import dial_state
 import vcs_broker
 from fix_recipes import registry
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 NOW = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
 REPO_URL = "https://github.com/acme/fleet"
 CLUSTER = "acme-prod-1/us-central1/fleet-1"
@@ -573,7 +575,7 @@ class DialStateReportTrackRecordTest(unittest.TestCase):
                     pass
 
             server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
             thread.start()
             self.addCleanup(server.shutdown)
             self.addCleanup(server.server_close)
