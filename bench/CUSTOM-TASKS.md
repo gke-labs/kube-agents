@@ -79,8 +79,7 @@ myagent = "your_evals.harness:MyAgentHarness"
 allow-direct-references = true
 
 # Pin the index so that resolution uses public PyPI and not a machine-wide default.
-# UV_DEFAULT_INDEX still outranks it, and so does any extra index (UV_INDEX,
-# UV_EXTRA_INDEX_URL, or a non-default index in a uv.toml).
+# Some uv settings outside this file can still replace or outrank it.
 [[tool.uv.index]]
 name = "pypi"
 url = "https://pypi.org/simple"

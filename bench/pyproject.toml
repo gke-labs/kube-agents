@@ -132,10 +132,9 @@ dev = [
 required-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 
 # Pin the index explicitly, so that resolution uses public PyPI and not a
-# machine-wide default (a corporate mirror, an internal proxy).
-# UV_DEFAULT_INDEX still outranks this index, and so does any extra index
-# (UV_INDEX, UV_EXTRA_INDEX_URL, or a non-default index in a uv.toml).
-# tests/test_uv_lock.py fails a lock that records another index.
+# machine-wide default (a corporate mirror, an internal proxy). Some uv settings
+# outside this file can still replace or outrank it, and tests/test_uv_lock.py
+# fails a lock that records another index.
 [[tool.uv.index]]
 name = "pypi"
 url = "https://pypi.org/simple"

@@ -59,7 +59,7 @@ HARNESS = "devops-bench"
 PYPI = "https://pypi.org/simple"
 #: The lock schema that the uv of each runner reads: UV_VERSION in deploy/docker/Dockerfile (which
 #: the bench-tests job installs, and .evals/setup-kind.sh where the machine has no uv) and
-#: hack/ci-scale-nightly.sh, and the uv of the Prow image.
+#: hack/ci-scale-nightly.sh, and the newest uv, which the Prow jobs install on each run.
 LOCK_SCHEMA = 1
 #: The platform where Prow runs the grader.
 CI_PLATFORM = {"sys_platform": "linux", "platform_machine": "x86_64"}
