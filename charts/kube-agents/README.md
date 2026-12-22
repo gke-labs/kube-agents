@@ -215,8 +215,9 @@ Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream diges
 carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
-therefore wins, except `HELPERS_PROFILE_IMAGE_REPOSITORIES`: an entry of that
-name fails the render.
+therefore wins, except `KUBE_AGENTS_PROFILE_PINS` and the
+`HELPERS_PROFILE_IMAGE_REPOSITORIES` it replaced: an entry of either name fails
+the render.
 
 `global.imagePullSecrets` is the pull identity for a mirror the nodes' own
 credentials cannot read — Harbor or Artifactory with token auth, rather than an
@@ -1864,8 +1865,9 @@ release's operator only: it refuses a change of `status.unattendedWrites` by the
 second release's operator, which then uses no entry of
 `spec.schedules.unattendedWrites`. The second release ships no
 `kube-agents-helpers-script-paths`, so its broker does not serve the
-sa-role-watch or upgrade-readiness watch routes, and its operator gets no
-`HELPERS_PROFILE_IMAGE_REPOSITORIES` and renders no `sa-role-watch-canary`.
+sa-role-watch or upgrade-readiness watch routes, and its operator's
+`KUBE_AGENTS_PROFILE_PINS` marks the helpers profile's `admissionPolicy` false,
+so it renders no `sa-role-watch-canary`.
 
 ### Quota preflight
 
@@ -2163,12 +2165,13 @@ managed repository a live run would dream for, and runs no curator command.
 `sa-role-watch-canary` built-in at 25 minutes past each hour, a shadow run that
 posts nothing. The operator renders that built-in only in the release
 namespace, and only while the live profile passes the policy's pins, checked on
-every pass against the repositories the chart passes it in
-`HELPERS_PROFILE_IMAGE_REPOSITORIES` (set where the policy ships;
-`operator.extraEnv` may not set it). Otherwise it removes it, and where the
+every pass against the pins the chart passes it in `KUBE_AGENTS_PROFILE_PINS`
+(one JSON document keyed by profile name, rendered from the same values as the
+policy; `operator.extraEnv` may not set it). Otherwise it removes it, and where the
 profile is installed says why on the PlatformAgent's `BuiltinSchedules`
-condition. Where the policy doesn't ship, the variable is unset: the operator
-renders no row, sets no condition, and logs that once. Its persona is the `persona-helpers`
+condition. Where the policy doesn't ship, the helpers entry's `admissionPolicy`
+is false, and an older chart sets no document: the operator renders no row, sets
+no condition, and logs that once. Its persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,

@@ -84,12 +84,12 @@ type builtinSchedule struct {
 	// entry to it (platformagent_unattended_writes.go). Empty, as on every row
 	// shipped so far, gives none.
 	WriteCeiling []agentv1alpha1.AgentScheduleWriteFamily
-	// SARoleWatchGate marks the sa-role-watch row, whose script the credential broker grants
-	// reads to: it renders only where saRoleWatchVerdict says so (the release namespace, a
-	// helpers profile that still passes the chart's admission policy pins, checked on every
-	// pass), and is deleted otherwise. Only that row may set it: the verdict withholds any
-	// other row that does, rather than check it against sa-role-watch's pins.
-	SARoleWatchGate bool
+	// PinGate marks a row that renders only while the live AgentProfile it names passes that
+	// profile's pins, from the chart's pin document, checked on every pass (pinGateVerdict:
+	// the release namespace, an installed profile, every pin, and the row's own
+	// requirements). It is deleted otherwise. A profile the document doesn't cover withholds
+	// the row, loudly.
+	PinGate bool
 	// Spec is what the schedule runs. Its Suspend is the default for a row no override names.
 	Spec agentv1alpha1.AgentScheduleSpec
 }
@@ -314,8 +314,8 @@ const (
 	// (platformagent_schedule_destinations.go).
 	builtinSchedulesReasonDestinationNotHonoured = "DestinationNotHonoured"
 	// builtinSchedulesReasonWithheld: the sa-role-watch row's profile is installed but the
-	// row isn't rendered (withheldSARoleWatchRows), or a withheld row couldn't be removed
-	// (withdrawSARoleWatchRow): the profile couldn't be read or fails a pin, or the
+	// row isn't rendered (withheldPinGateRows), or a withheld row couldn't be removed
+	// (withdrawPinGateRows): the profile couldn't be read or fails a pin, or the
 	// PlatformAgent or the operator lacks what the row needs. The message says which.
 	builtinSchedulesReasonWithheld = "BuiltinWithheld"
 )
@@ -582,11 +582,11 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 			requeue = d
 		}
 	}
-	gated, withheld := r.withheldSARoleWatchRows(ctx, agent, r.builtinScheduleRows(agent))
+	gated, withheld := r.withheldPinGateRows(ctx, agent, r.builtinScheduleRows(agent))
 	// A withheld sa-role-watch row is deleted first, before any schedule read or write here
-	// can fail the pass and leave it in place (withdrawSARoleWatchRow, at the top of
+	// can fail the pass and leave it in place (withdrawPinGateRows, at the top of
 	// Reconcile, has already tried).
-	withdrawn, conflicted, err := r.deleteWithheldSARoleWatchRows(ctx, agent, gated, refused)
+	withdrawn, conflicted, err := r.deleteWithheldPinGateRows(ctx, agent, gated, refused)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -648,7 +648,7 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 			}
 		case owned && sched.DeletionTimestamp == nil && !withdrawn[sched.Name]:
 			// Rendered by the operator, and no longer in the table. A withheld row is
-			// deleteWithheldSARoleWatchRows' alone: it already tried, with a UID precondition,
+			// deleteWithheldPinGateRows' alone: it already tried, with a UID precondition,
 			// and a second delete here would send one without it and repeat a refusal.
 			if err := r.Delete(ctx, sched); err != nil && !apierrors.IsNotFound(err) {
 				if refused("delete", sched.Name, err) {
@@ -676,16 +676,16 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 	return unattended.onto(agent, builtinSchedulesConditionWithheld(agent, rows, replaced, forbidden, shipped, destinations, withheld)), requeue, nil
 }
 
-// deleteWithheldSARoleWatchRows deletes the operator's own schedule for each SARoleWatchGate
+// deleteWithheldPinGateRows deletes the operator's own schedule for each PinGate
 // row of the table that kept doesn't hold, ahead of every other read and write the renderer
 // makes. A delete refused with a 403 goes to refused and the pass goes on; one that fails its
 // UID precondition (the schedule was replaced since the read) is reported as conflicted, for
 // a requeue soon; any other failure is returned. withdrawn names every such row, whatever
 // became of its delete, so the renderer's own retired-row delete leaves it alone.
-func (r *PlatformAgentReconciler) deleteWithheldSARoleWatchRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, kept []builtinSchedule, refused func(verb, name string, err error) bool) (withdrawn map[string]bool, conflicted bool, err error) {
+func (r *PlatformAgentReconciler) deleteWithheldPinGateRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, kept []builtinSchedule, refused func(verb, name string, err error) bool) (withdrawn map[string]bool, conflicted bool, err error) {
 	withdrawn = map[string]bool{}
 	for _, row := range r.builtinScheduleRows(agent) {
-		if !row.SARoleWatchGate || slices.ContainsFunc(kept, func(k builtinSchedule) bool { return k.Name == row.Name }) {
+		if !row.PinGate || slices.ContainsFunc(kept, func(k builtinSchedule) bool { return k.Name == row.Name }) {
 			continue
 		}
 		withdrawn[row.Name] = true
@@ -771,7 +771,7 @@ func builtinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, rows []builti
 	return builtinSchedulesConditionWithheld(agent, rows, replaced, forbidden, shipped, destinations, nil)
 }
 
-// builtinSchedulesConditionWithheld is builtinSchedulesCondition with withheldSARoleWatchRows'
+// builtinSchedulesConditionWithheld is builtinSchedulesCondition with withheldPinGateRows'
 // reasons, ranked after a squatter replaced (builtinSchedulesConditionReasons' order).
 func builtinSchedulesConditionWithheld(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, replaced, forbidden, shipped []string, destinations scheduleDestinationProblems, withheld []string) *metav1.Condition {
 	unknown, refused := builtinOverrideProblems(agent, rows, shipped)
