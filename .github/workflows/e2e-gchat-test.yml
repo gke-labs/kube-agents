@@ -49,8 +49,9 @@ jobs:
   e2e-test:
     name: Run GChat E2E Test
     runs-on: ubuntu-latest
-    # Covers gchat_agent_test.py's gateway rollout pre-flight (1500s) plus
-    # TEST_TIMEOUT_SEC (default 120s, operator-configurable) and runner setup.
+    # Covers gchat_agent_test.py's gateway rollout pre-flight (1500s when
+    # kubeconfig is reachable), dispatch input timeout_seconds (default 120s),
+    # and runner setup.
     timeout-minutes: 45
     permissions:
       contents: read
