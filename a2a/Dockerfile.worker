@@ -245,6 +245,11 @@ COPY --chmod=0644 agents/platform/scripts/vcs_client.py \
 # adds), and, from collect.py on, the compliance collector's (below); the RUN
 # below fails the build if one no longer imports from here alone,
 # and tests/test_worker_fleet_audit_scripts.py runs that finish on a document.
+# upgrade_readiness_brief_queue.py and findings_queue.py are the weekly
+# brief's queue read (#10246), for the brief's turn on fleet-audit to run
+# first once its built-in row lands; it reads through credential_proxy_client's
+# findings read routes, a read the broker decides by the run's profile and
+# built-in stream.
 # Every worker carries them; they act only with the task's own confined
 # credential, so a cluster or tse worker gains nothing it couldn't already do.
 # They're under lib.ScriptRoot (/opt/kube-agents/scripts/), the one root a
@@ -276,6 +281,8 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
      agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py \
      agents/platform/skills/fleet-audit/scripts/fleet_waste.py \
      agents/platform/skills/fleet-audit/scripts/patch_readiness.py \
+     agents/platform/scripts/upgrade_readiness_brief_queue.py \
+     agents/platform/scripts/findings_queue.py \
      /opt/kube-agents/scripts/fleet-audit/
 # The helpers profile's scripts (#5622), each a Hermes job's port that a
 # built-in schedule runs as a script-run task: exec'd by path, so the entry
@@ -337,7 +344,7 @@ COPY agents/platform/skills/fleet-upgrade-verification/scripts/readiness_rules/ 
 # deploy/docker/test_script_root_ownership.py can't vouch for.
 RUN chmod -R u=rwX,go=rX /opt/kube-agents/fleet-upgrade-verification
 RUN cd /opt/kube-agents/scripts/fleet-audit \
-    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import report_status, manifest_delta, gitops_workspace, repo_ref, gitops_preflight, credential_proxy_client, vcs_client, declared_intent_search, audit_report, collect; assert collect._upgrade_readiness() is not None" \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import report_status, manifest_delta, gitops_workspace, repo_ref, gitops_preflight, credential_proxy_client, vcs_client, declared_intent_search, audit_report, collect, upgrade_readiness_brief_queue; assert collect._upgrade_readiness() is not None" \
     && PYTHONDONTWRITEBYTECODE=1 python3 audit_report.py finish --help | grep -q -- --dry-run \
     && PYTHONDONTWRITEBYTECODE=1 python3 collect.py --help | grep -q -- compliance-audit \
     && PYTHONDONTWRITEBYTECODE=1 python3 fleet_drift.py --help | grep -q -- --vote-records \
