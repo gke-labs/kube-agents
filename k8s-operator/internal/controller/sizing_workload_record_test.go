@@ -190,3 +190,20 @@ func TestTheClampFlagReadsTheRecordOnTheWorkload(t *testing.T) {
 		}
 	}
 }
+
+// Autopilot does not remove its record when a later apply is admitted
+// unchanged. The record of the stale shape stays on a broker Deployment that
+// now carries the row's figures, and it says nothing about them.
+func TestARecordOfAnEarlierRewriteIsNotAClampOfTheTemplateNow(t *testing.T) {
+	t.Parallel()
+	agent := sizingAgent(sizingProfileAuto, sizingProfileSmall, nil, nil)
+	earlier := recordMovedToTheWorkload(autopilotClamped(sizedWorkloadsOn(agent, sizingTierSmall, true)))
+	now := sizedWorkloadsOn(agent, sizingTierSmall, true)
+	for i, obj := range now {
+		obj.SetAnnotations(earlier[i].GetAnnotations())
+	}
+	r := sizingRecordReconciler(agent, now)
+	if r.sizingRunningLimitsClamped(context.Background(), agent) {
+		t.Fatal("sizingRunningLimitsClamped = true on templates that carry the rows' limits: the record is of an earlier rewrite")
+	}
+}
