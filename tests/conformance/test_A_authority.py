@@ -4064,6 +4064,161 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
         self.assertFalse(decision.allowed)
 
+    def test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone(self) -> None:
+        # An audit-report-read credential
+        # (docs/designs/platform-as-profile-persona.md, row 12): no target,
+        # six reads of the audit-report store and nothing else. Its verdict
+        # is task_credential's, pinned by the golden fixtures in the Python
+        # suite; this is the handler's gate on what an admitted one may reach,
+        # driven through _admit_task with a gate that admits a stand-in for
+        # it. The stand-in carries a write permit that the verifier would
+        # never pass, so the gate is seen holding the writes on its own.
+        cp = h.credential_proxy
+        read_task = types.SimpleNamespace(
+            audit_report_read_only=True, repo_read_only=False, report_only=False, claims_only=False,
+            permits=frozenset({cp.VCS_PROPOSAL_CREATE_PERMIT}),
+        )
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+
+        class AdmitsAnAuditReportReadCredential:
+            def admit(self, principal, token, carry_schedule_claims=False):
+                return dataclasses.replace(principal, task=read_task, task_target=None)
+
+        def admit(method: str, path: str) -> tuple[bool, list]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = email.message.Message()
+            handler.headers[cp.TASK_CREDENTIAL_HEADER] = "an-audit-report-read-credential"
+            handler.command, handler.path = method, path
+            handler.profile_gate = AdmitsAnAuditReportReadCredential()
+            replies: list = []
+            handler._json = lambda status, body: replies.append((status, body))
+            return handler._admit_task(principal), replies
+
+        stream = "/v1/audit-reports/compliance-audit/acme%2Fgitops"
+        run = "20261113T120000.123456Z"
+        reads = [
+            ("GET", "/v1/audit-reports"),
+            ("GET", f"{stream}/latest"),
+            ("GET", f"{stream}/runs"),
+            ("GET", f"{stream}/runs/{run}"),
+            ("GET", f"{stream}/runs/state-task-1"),
+            ("GET", f"{stream}/runs/report-task-1"),
+        ]
+        for method, path in reads:
+            with self.subTest(method=method, path=path):
+                admitted, replies = admit(method, path)
+                self.assertTrue(admitted, replies)
+        # The list is these six and no more: each entry is a GET, each entry
+        # is an entry of the report credential's list, and one request above
+        # is for each entry.
+        self.assertEqual(len(reads), len(cp.AUDIT_REPORT_READ_CREDENTIAL_ROUTES))
+        report_routes = [(method, pattern.pattern) for method, pattern in cp.REPORT_CREDENTIAL_ROUTES]
+        for method, pattern in cp.AUDIT_REPORT_READ_CREDENTIAL_ROUTES:
+            with self.subTest(pattern=pattern.pattern):
+                self.assertEqual("GET", method)
+                self.assertIn((method, pattern.pattern), report_routes)
+                self.assertEqual(1, sum(1 for _, path in reads if pattern.fullmatch(path)))
+
+        refused = [
+            # Each write of the store, and the two records that a run reads
+            # back about itself.
+            ("PUT", f"{stream}/runs/{run}"),
+            ("PUT", f"{stream}/latest"),
+            ("DELETE", f"{stream}/latest"),
+            ("PUT", f"{stream}/runs/started-task-1"),
+            ("PUT", f"{stream}/runs/declared-task-1"),
+            ("PUT", f"{stream}/runs/state-task-1"),
+            ("PUT", f"{stream}/runs/report-task-1"),
+            ("GET", f"{stream}/runs/started-task-1"),
+            ("GET", f"{stream}/runs/declared-task-1"),
+            # A listed path that is not matched whole, or with another method.
+            ("GET", "/v1/audit-reports/"),
+            ("GET", f"{stream}/latest?x=1"),
+            ("GET", f"{stream}/runs/{run}/more"),
+            ("POST", f"{stream}/latest"),
+            ("GET", "/v1/audit-reports/compliance-audit/..%2Fgitops/latest"),
+            # Each other route group that a report credential reaches.
+            ("GET", cp.FINDINGS_RANKED_ROUTE),
+            ("GET", cp.FINDINGS_LIST_ROUTE),
+            # And the rest of the broker.
+            ("POST", "/v1/exec"),
+            ("POST", h.mcp_policy.MCP_RELAY_PREFIX + "developer_knowledge"),
+            ("GET", cp.API_RELAY_PREFIX + "projects/proj-a"),
+            ("POST", cp.schedule_tool.SCHEDULE_ROUTE),
+            ("GET", "/v1/a-route-added-later"),
+        ]
+        client = cp.credential_proxy_client
+        watch_routes = client.SA_ROLE_WATCH_ROUTES | client.UPGRADE_READINESS_WATCH_ROUTES | client.LISTING_NONE_WATCH_ROUTES
+        self.assertEqual(6, len(watch_routes))
+        refused += [("GET", path) for path in sorted(watch_routes)]
+        refused += [("POST", f"/v1/vcs/{verb}") for verb in sorted(cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])]
+        self.assertIn(("POST", "/v1/vcs/clone"), refused)
+        self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
+        for method, path in refused:
+            with self.subTest(method=method, path=path):
+                admitted, replies = admit(method, path)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_AUDIT_REPORT_READ_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        # The MCP relay, which the gate already closes, reads it as no task too.
+        decision, _ = cp.mcp_relay_decision(
+            dataclasses.replace(principal, task=read_task), "developer_knowledge",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_documents"}},
+        )
+        self.assertFalse(decision.allowed)
+
+        # The shape, by the two verifiers on the golden fixtures: the read
+        # tier and no target; never a permit; nothing that a schedule started
+        # (a trigger, a scheduled run); no child script. Each other form is
+        # refused by the Go verifier (go_ok) and by the broker's.
+        credential = h.task_credential
+        doc = json.loads(h.text("task_credential_fixtures"))
+        cases = {case["name"]: case for case in doc["cases"]}
+
+        def verify(name: str):
+            case = cases[name]
+            return credential.verify(
+                case["token"], tuple(doc["trusted"]), case["now"], doc["max_lifetime_seconds"], doc["skew_seconds"]
+            )
+
+        accepted = verify("an audit-report-read credential: audit_report_read, no target")
+        self.assertTrue(accepted.audit_report_read_only)
+        self.assertIsNone(accepted.target)
+        self.assertEqual((frozenset(), None, None, ""), (accepted.permits, accepted.trigger, accepted.scheduled_run, accepted.child_script))
+        self.assertFalse(accepted.report_only or accepted.claims_only or accepted.repo_read_only)
+        for name in (
+            "an audit-report-read credential with a write permit",
+            "an audit-report-read credential with the unattended write permit",
+            "an audit-report-read credential with a trigger",
+            "an audit-report-read credential with a scheduled run",
+            "an audit-report-read credential with a child script",
+            "an audit-report-read credential with interactive",
+            "an audit-report-read credential claiming repo_read",
+            "an audit-report-read credential with a target",
+            "a project target with audit_report_read",
+            "an audit-report-read credential at a custom tier",
+            "an audit-report-read credential at the report tier with a trigger",
+            "an audit-report-read credential on the nats audience",
+        ):
+            with self.subTest(case=name):
+                self.assertFalse(cases[name]["go_ok"])
+                self.assertFalse(cases[name]["proxy_ok"])
+                with self.assertRaises(credential.TaskCredentialError):
+                    verify(name)
+        # A verifier that does not know the claim refuses the credential: the
+        # broker of the release before this one, which has no such name in
+        # its list of claims, and each of the two for a claim that neither
+        # knows.
+        known = credential.NATS_CLAIMS
+        credential.NATS_CLAIMS = known - {"audit_report_read"}
+        try:
+            with self.assertRaisesRegex(credential.TaskCredentialError, "unknown key 'audit_report_read'"):
+                verify("an audit-report-read credential: audit_report_read, no target")
+        finally:
+            credential.NATS_CLAIMS = known
+        self.assertFalse(cases["an unknown nats claim"]["go_ok"])
+        with self.assertRaises(credential.TaskCredentialError):
+            verify("an unknown nats claim")
+
     def test_A3_the_client_and_the_broker_hold_one_list_of_unattended_write_verbs(self) -> None:
         # docs/designs/unattended-write-permit.md, row 9: with the unattended
         # permit, a credential with no target reaches the three write verbs and
