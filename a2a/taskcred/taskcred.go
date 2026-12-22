@@ -376,7 +376,8 @@ const TriggerOriginBuiltin = lib.TriggerOriginBuiltin
 // unattended task a trigger started gets when it names no cluster. It
 // confines nothing, so the broker holds it to the audit-report routes, the
 // version-control read verbs for a schedule it lists, and the sa-role-watch
-// reads for a built-in run of that script on the helpers profile.
+// reads and the weekday recap's events read for a built-in run of that script
+// on the helpers profile.
 // A claims-only credential (ClaimsOnly), the other shape with no Target, is
 // never at this tier.
 // It is capability.TierUnattended, the built-in unattended tier, and the
@@ -849,8 +850,8 @@ func (c Claims) validateRepoRead() error {
 // credential with no target, at ReportTier, that a trigger started. It
 // confines no cluster, and the broker holds it to the audit-report routes,
 // the version-control read verbs for a schedule it lists, and the
-// sa-role-watch reads for a built-in run of that script on the helpers
-// profile.
+// sa-role-watch reads and the weekday recap's events read for a built-in run
+// of that script on the helpers profile.
 func (c Claims) ReportOnly() bool {
 	return c.Audience == AudienceCredentialProxy && c.Target == nil && c.Tier == ReportTier && c.Trigger != nil && !c.RepoRead
 }

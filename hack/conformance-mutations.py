@@ -1735,7 +1735,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-credential-any-route",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
+        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not report_eod_report_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
          "        if False:\n"),
         "test_A3_a_report_credential_reaches_the_audit_report_routes_alone",
         "let a report credential reach every route, since a fleet audit only "
@@ -1832,8 +1832,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-upgrade-readiness-watch-switch-always-rendered",
         "charts/kube-agents/templates/platform-agent-cr.yaml",
-        ('    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n    {{- end }}\n',
-         '    {{- end }}\n    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n'),
+        ('    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n    {{- $env = append $env (dict "name" $eodReportRoutesName "value" "1") }}\n    {{- end }}\n',
+         '    {{- $env = append $env (dict "name" $eodReportRoutesName "value" "1") }}\n    {{- end }}\n    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}\n'),
         "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
         "set the watch's switch on every install, since the gate checks the "
         "claim anyway -- until an install with no admission pin lets a "
@@ -1946,6 +1946,75 @@ MUTATIONS: list[Mutation] = [
         "let the reader fetch any ConfigMap in the namespace, since the code "
         "names only one -- until a changed derivation reads a ConfigMap that "
         "carries a credential",
+    ),
+    Mutation(
+        "A3-eod-report-switch-always-rendered",
+        "charts/kube-agents/templates/platform-agent-cr.yaml",
+        ('    {{- $env = append $env (dict "name" $eodReportRoutesName "value" "1") }}\n    {{- end }}\n',
+         '    {{- end }}\n    {{- $env = append $env (dict "name" $eodReportRoutesName "value" "1") }}\n'),
+        "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
+        "set the recap's switch on every install, since the gate checks the "
+        "claim anyway -- until an install with no admission pin lets a "
+        "repointed helpers entry read the event ledger",
+    ),
+    Mutation(
+        "A3-eod-report-path-unpinned",
+        "charts/kube-agents/templates/_helpers.tpl",
+        ('{"eod-event-watcher-daily-report":"/opt/kube-agents/scripts/helpers/eod_report_generator.py",',
+         "{"),
+        "test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships",
+        "leave the recap's entry unpinned, since the image puts the script at "
+        "one path anyway -- until a helpers entry by that name points at any "
+        "file and still reads the event ledger through the broker",
+    ),
+    Mutation(
+        "A3-eod-report-switch-ignored",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not eod_report_routes_on():\n        return False\n",
+         "    if False:\n        return False\n"),
+        "test_A3_the_eod_report_read_admits_that_scripts_report_credential_alone",
+        "serve the read whatever the switch says, since the claim is checked "
+        "anyway -- until an install with no admission pin on the helpers "
+        "profile lets a repointed entry read the event ledger",
+    ),
+    Mutation(
+        "A3-eod-report-any-script",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if getattr(trigger, "script", "") != EOD_REPORT_SCRIPT:\n',
+         '    if False:\n'),
+        "test_A3_the_eod_report_read_admits_that_scripts_report_credential_alone",
+        "let any built-in helper run on the profile read the ledger, since every "
+        "helper there is the install's own -- until another script entry on "
+        "the profile reads every event message the watcher forwarded",
+    ),
+    Mutation(
+        "A3-eod-report-any-profile",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if (getattr(task, "profile", None) or "") != EOD_REPORT_PROFILE:\n        return False\n',
+         '    if False:\n        return False\n'),
+        "test_A3_the_eod_report_read_admits_that_scripts_report_credential_alone",
+        "key the read on the script name alone, since names are unique -- "
+        "until a profile an admin wrote carries a script of that name",
+    ),
+    Mutation(
+        "A3-eod-report-any-query",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if form is None or not form.fullmatch(value):\n            return None\n",
+         "        if form is None:\n            continue\n"),
+        "test_A3_the_eod_report_read_admits_that_scripts_report_credential_alone",
+        "pass the query on as the script wrote it, since the listener rebuilds "
+        "it anyway -- until a parameter the read never takes, or a value "
+        "outside its form, reaches the listener on the broker's token",
+    ),
+    Mutation(
+        "A3-eod-report-route-ungated",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if task is None or not getattr(task, "report_only", False) or not report_eod_report_permits(task, self.command, self.path) or target is None:\n',
+         '        if target is None:\n'),
+        "test_A3_the_eod_report_read_admits_that_scripts_report_credential_alone",
+        "trust the task gate in front of the route, since a report credential "
+        "is held there -- until a caller with no task credential, or a task "
+        "with a target, reads the ledger through the route",
     ),
     Mutation(
         "A3-report-vcs-read-any-schedule",
@@ -3035,8 +3104,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-full-read-stopped-at-the-gate",
         "agents/platform/scripts/credential_proxy.py",
-        (" and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
-         " and not report_upgrade_readiness_watch_permits(task, self.command, self.path):\n"),
+        (" and not report_eod_report_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):\n",
+         " and not report_eod_report_permits(task, self.command, self.path):\n"),
         "test_A3_a_builtin_scheduled_run_of_a_listed_pair_reads_the_whole_findings_queue",
         "hold a report credential to the audit-report routes and the listed "
         "version-control reads again -- a built-in scheduled run of a listed "

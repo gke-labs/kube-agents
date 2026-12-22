@@ -71,7 +71,7 @@ imagePullSecrets:
 
 {{/* doc: docs/helpers.md#kube-agentshelpersscriptpaths */}}
 {{- define "kube-agents.helpersScriptPaths" -}}
-{"sa-role-watch":"/opt/kube-agents/scripts/helpers/sa_role_watch.py","upgrade-readiness-watch":"/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"}
+{"eod-event-watcher-daily-report":"/opt/kube-agents/scripts/helpers/eod_report_generator.py","sa-role-watch":"/opt/kube-agents/scripts/helpers/sa_role_watch.py","upgrade-readiness-watch":"/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"}
 {{- end }}
 
 {{/* doc: docs/helpers.md#kube-agentshelpersprofileships */}}

@@ -110,7 +110,7 @@ const (
 
 // pinGateRetiredRows are gated rows' names that may still be rendered from an earlier
 // release though their row has left the table: the withdraw deletes them too.
-var pinGateRetiredRows = []string{saRoleWatchCanaryName}
+var pinGateRetiredRows = []string{saRoleWatchCanaryName, eodReportCanaryName}
 
 // withdrawPinGateRows runs first in every PlatformAgent pass, before any stage that can fail
 // or park it: it deletes the operator's own schedule for each PinGate row that may not render

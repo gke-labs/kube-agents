@@ -241,7 +241,7 @@ var toolChildWithheldOnPurpose = map[string]string{
 	// own environment, never a tool child's.
 	"SESSION_KV_ENDPOINT":      "the findings nudge's queue endpoint on the platform agent; a profile pod is given no Session KV address",
 	"SESSION_KV_API_KEY":       "the findings nudge's queue key on the platform agent; a profile pod is given no Session KV key",
-	"SESSION_KV_DB_PATH":       "chat_notify.py's Session KV database on the platform agent, imported by the findings nudge; a profile pod has none",
+	"SESSION_KV_DB_PATH":       "chat_notify.py's Session KV database on the platform agent, imported by the findings nudge, and eod_report_generator.py's database path there; a profile pod has none, and the recap's script mode reads the ledger through the broker",
 	"FINDINGS_NUDGE_HOME":      "the findings nudge's state-home override on the platform agent; a profile run keeps no state file there",
 	"A2A_NOTIFY_PLATFORM":      "chat_notify.py's home-channel routing on the platform agent, imported by the findings nudge; a profile pod posts no home message",
 	"A2A_NOTIFY_CONVERSATIONS": "chat_notify.py's home-channel routing on the platform agent, imported by the findings nudge; a profile pod posts no home message",
@@ -250,6 +250,12 @@ var toolChildWithheldOnPurpose = map[string]string{
 	"A2A_BUS_USER":             "chat_notify.py's bus identity on the platform agent, imported by the findings nudge; a tool child gets no bus credential",
 	"NATS_CA_FILE":             "chat_notify.py's bus CA on the platform agent, imported by the findings nudge; a tool child gets no bus credential",
 	"KAGE_SLACK_UX":            "the platform agent's Slack presentation switch, read by slack_presenter.py where the findings nudge imports it; unset means on",
+	// eod_report_generator.py ships in the image as the helpers profile's
+	// script entry too, on the same terms: script mode hands it its own
+	// environment, not a tool child's.
+	"EOD_EXCLUDE_NAMESPACES": "read by eod_report_generator.py from its own environment on the platform agent; script mode's (script.go's scriptHandoffEnv plus KA_PARAM_<NAME>) does not carry it, so a script run takes the default; the script is not run as a tool child",
+	"KA_PARAM_CLUSTER_NAME":  "a script-mode parameter (script.go's scriptParamPrefix), the row's cluster_name, which script mode hands eod_report_generator.py itself; the script is not run as a tool child",
+	"CLUSTER_NAME":           "read by eod_report_generator.py from its own environment on the platform agent for the recap's header; a script run reads it from its cluster_name row parameter instead; the script is not run as a tool child",
 }
 
 var (

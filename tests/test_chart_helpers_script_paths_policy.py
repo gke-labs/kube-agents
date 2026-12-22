@@ -1,8 +1,8 @@
 """The chart's helpers profile admission policy pins what the chart's helpers profile is (#5622).
 
 charts/kube-agents/templates/helpers-script-paths-admission-policy.yaml refuses an
-AgentProfile named helpers whose sa-role-watch entry names another path than the
-worker image's, whose spec.scriptsOnly is not true, that lists spec.tools, or whose harness or persona
+AgentProfile named helpers whose sa-role-watch or eod-event-watcher-daily-report entry
+names another path than the worker image's, whose spec.scriptsOnly is not true, that lists spec.tools, or whose harness or persona
 image is outside the repository the chart renders for the profile. It is chart-native:
 the repositories come from the profile's own values. This renders the chart under
 default, registry-overridden and customized values and holds, for each, the policy's
@@ -48,11 +48,15 @@ OLD_OPERATOR_REPOS_ENV = "HELPERS_PROFILE_IMAGE_REPOSITORIES"
 CONTROLLER = REPO_ROOT / "k8s-operator" / "internal" / "controller"
 # The upgrade-readiness watch's switch (#5622), set under the same guard.
 UR_SWITCH = "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES"
-SWITCHES = (SWITCH, UR_SWITCH)
+# The broker's weekday recap read switch (#10605), set under the same guard.
+EOD_SWITCH = "CREDENTIAL_PROXY_EOD_REPORT_ROUTES"
+SWITCHES = (SWITCH, UR_SWITCH, EOD_SWITCH)
 TEMPLATE = "templates/helpers-script-paths-admission-policy.yaml"
 TESTDATA = CONTROLLER / "testdata"
 SCRIPT_PATH = "/opt/kube-agents/scripts/helpers/sa_role_watch.py"
 UR_SCRIPT_PATH = "/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"
+EOD_SCRIPT_PATH = "/opt/kube-agents/scripts/helpers/eod_report_generator.py"
+PINNED = {"sa-role-watch": SCRIPT_PATH, "upgrade-readiness-watch": UR_SCRIPT_PATH, "eod-event-watcher-daily-report": EOD_SCRIPT_PATH}
 DEFAULT_WORKER = "ghcr.io/gke-labs/kube-agents/a2a-worker"
 DEFAULT_PERSONA = "ghcr.io/gke-labs/kube-agents/persona-helpers"
 # Each case: its values, and the repositories the policy and the profile must both name.
@@ -119,13 +123,14 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 self.assertEqual(1, len(named(docs, "ValidatingAdmissionPolicyBinding", POLICY)))
                 found = variables(policies[0])
                 pinned = pinned_map(policies[0])
-                self.assertEqual({"sa-role-watch": SCRIPT_PATH, "upgrade-readiness-watch": UR_SCRIPT_PATH}, pinned)
+                self.assertEqual(PINNED, pinned)
                 self.assertEqual((worker, persona), (json.loads(found["harnessRepository"]), json.loads(found["personaRepository"])))
                 profile = named(docs, "AgentProfile", "helpers")
                 self.assertEqual(1, len(profile))
                 spec = profile[0]["spec"]
                 scripts = {s["name"]: s["path"] for s in spec["scripts"]}
                 self.assertEqual(SCRIPT_PATH, scripts["sa-role-watch"])
+                self.assertEqual(EOD_SCRIPT_PATH, scripts["eod-event-watcher-daily-report"])
                 # Pinned before the profile carries it: an entry by that name
                 # must have that path, whoever adds it.
                 self.assertEqual(UR_SCRIPT_PATH, scripts.get("upgrade-readiness-watch", UR_SCRIPT_PATH))
@@ -174,9 +179,9 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
         return subprocess.run(args, capture_output=True, text=True)
 
     def test_the_broker_switch_and_the_policy_render_together(self) -> None:
-        """The broker's sa-role-watch and upgrade-readiness watch switches are
-        set on the PlatformAgent exactly where the policy renders: one guard
-        (kube-agents.helpersScriptPinShips)."""
+        """The broker's sa-role-watch, upgrade-readiness watch and weekday recap
+        switches are set on the PlatformAgent exactly where the policy renders:
+        one guard (kube-agents.helpersScriptPinShips)."""
         for sets, kube, ships in (
             ((), None, True),
             (("admissionPolicy.enabled=false",), None, False),
@@ -229,7 +234,7 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                     helpers["images"],
                 )
                 self.assertEqual(pinned_map(policy), helpers["scriptPaths"])
-                self.assertEqual({"sa-role-watch": SCRIPT_PATH, "upgrade-readiness-watch": UR_SCRIPT_PATH}, helpers["scriptPaths"])
+                self.assertEqual(PINNED, helpers["scriptPaths"])
                 self.assertIs(True, helpers["admissionPolicy"])
                 self.assertIs(True, helpers["scriptsOnly"])
                 self.assertEqual("none", helpers["tools"])
@@ -270,14 +275,15 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
         """The operator takes the pins, script paths included, from the
         variable the chart sets, and holds no copy of the paths."""
         source = "\n".join(f.read_text() for f in sorted(CONTROLLER.glob("*.go")) if not f.name.endswith("_test.go"))
-        self.assertNotIn(f'"{SCRIPT_PATH}"', source)
+        for path in PINNED.values():
+            self.assertNotIn(f'"{path}"', source)
         self.assertEqual([OPERATOR_PINS_ENV], re.findall(r'^\s*profilePinsEnv\s*=\s*"([^"]+)"', source, re.M))
 
     def test_the_helpers_script_paths_are_one_define(self) -> None:
         """The chart writes the pinned paths in kube-agents.helpersScriptPaths
         alone: the policy and the profile render them from it."""
         templates = REPO_ROOT / CHART / "templates"
-        for path in (SCRIPT_PATH, UR_SCRIPT_PATH):
+        for path in PINNED.values():
             holders = sorted(f.name for f in templates.iterdir() if f.is_file() and path in f.read_text())
             self.assertEqual(["_helpers.tpl"], holders, path)
 

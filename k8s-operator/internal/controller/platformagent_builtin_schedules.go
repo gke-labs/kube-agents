@@ -248,8 +248,9 @@ var upgradeRetroCanaryPrompt = "Run the upgrade-retrospective fleet audit (audit
 	"Finish once, after the merge: run no other collector pass and no finish before it, since the run's state is saved once."
 
 // builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
+// The weekday recap's row is in it only where its findings listener renders (eodReportRows).
 func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
-	return []builtinSchedule{{
+	return append([]builtinSchedule{{
 		Name:         complianceAuditCanaryName,
 		Canary:       true,
 		StoredReport: true,
@@ -289,7 +290,7 @@ func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Prompt:                upgradeRetroCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
-	}, feedbackPromptRow(agent), memoryDreamRow(agent), saRoleWatchRow(agent)}
+	}, feedbackPromptRow(agent), memoryDreamRow(agent), saRoleWatchRow(agent)}, eodReportRows(agent)...)
 }
 
 func ptrInt64(v int64) *int64 { return &v }

@@ -15,15 +15,20 @@
 
 """Unit tests for the deterministic k8s-event-watcher daily activity summary."""
 
+import base64
 import contextlib
 import datetime
 import io
+import json
 import os
 import re
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -2105,6 +2110,356 @@ class TestTheLoaderReadsTheExcludedMarker(unittest.TestCase):
     def test_the_column_name_matches_the_writer(self):
         source = (Path(__file__).resolve().parent / "session_kv_server.py").read_text()
         self.assertIn('("excluded", "excluded INTEGER NOT NULL DEFAULT 0")', source)
+
+
+# The read session_kv_server.list_events makes, without the INDEXED BY its
+# ledger's index allows: TestScriptMode's stand-in broker serves the same rows
+# from the same database, and test_the_stand_in_reads_as_the_server_reads pins
+# the copy to the server's statement.
+SERVER_EVENTS_WHERE = "WHERE created_at >= ? AND id > ? AND reason NOT IN (?, ?) ORDER BY id ASC LIMIT ?"
+SERVER_TOLERATED = (("delivery_error", ""), ("duplicate_of", None), ("excluded", 0))
+TASK_CREDENTIAL_HEADER = "X-Kube-Agents-Task-Credential"
+
+
+class LedgerBroker:
+    """The broker's events read as the script sees it, served from a ledger database.
+
+    It answers the route as Session KV's GET /v1/events would through the
+    listener: the window from `since`, oldest first, from `since_id`, at most
+    `limit` rows, with `truncated` and `next_since_id`. `answers` replaces the
+    page with (status, body) pairs, one per request, for the failure cases.
+    """
+
+    def __init__(self, db_path, answers=None):
+        self.db_path = db_path
+        self.answers = list(answers or [])
+        self.seen = []
+        broker = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(self, status, body):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):  # noqa: N802
+                broker.seen.append((self.path, self.headers.get(TASK_CREDENTIAL_HEADER), self.headers.get("Authorization")))
+                if broker.answers:
+                    return self.answer(*broker.answers.pop(0))
+                route, _, query = self.path.partition("?")
+                if route != "/v1/helpers/eod-event-watcher-daily-report/events":
+                    return self.answer(404, {"error": "not found"})
+                params = dict(urllib.parse.parse_qsl(query, strict_parsing=True))
+                since_id, limit = int(params.get("since_id", 0)), int(params.get("limit", 500))
+                conn = sqlite3.connect(broker.db_path)
+                conn.row_factory = sqlite3.Row
+                try:
+                    cursor = conn.execute(
+                        "SELECT * FROM intercepted_events " + SERVER_EVENTS_WHERE,
+                        (params["since"], since_id, eod_report_generator.DRIFT_LEDGER_REASON,
+                         eod_report_generator.STALL_LEDGER_REASON, limit + 1),
+                    )
+                    present = {c[0] for c in cursor.description}
+                    rows = cursor.fetchall()
+                finally:
+                    conn.close()
+                events = [
+                    {
+                        **{k: row[k] for k in row.keys() if k not in dict(SERVER_TOLERATED)},
+                        **{k: (row[k] if k in present else absent) for k, absent in SERVER_TOLERATED},
+                    }
+                    for row in rows[:limit]
+                ]
+                self.answer(200, {
+                    "events": events,
+                    "truncated": len(rows) > limit,
+                    "next_since_id": max([since_id] + [e["id"] for e in events]),
+                })
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server.server_port}"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def report_credential():
+    """A report credential of the recap script's built-in run, as the worker hands it over (unsigned)."""
+    def segment(value):
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+
+    script = "eod-event-watcher-daily-report"
+    nats = {"type": "task", "task": "task-1", "tier": "unattended", "trigger": {
+        "name": f"schedule/{script}", "origin": "builtin", "stream": script, "script": script}}
+    return f"{segment({'typ': 'JWT'})}.{segment({'jti': 'J', 'nats': nats})}.c2ln"
+
+
+class TestScriptMode(unittest.TestCase):
+    """Script mode reads the window through the broker, and the same rows give the same report."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "session_kv.db")
+        conn = sqlite3.connect(self.db)
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE intercepted_events (
+                    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cluster        TEXT NOT NULL DEFAULT '',
+                    namespace      TEXT NOT NULL DEFAULT '',
+                    workload       TEXT NOT NULL DEFAULT '',
+                    object_uid     TEXT NOT NULL DEFAULT '',
+                    object_kind    TEXT NOT NULL DEFAULT '',
+                    reason         TEXT NOT NULL DEFAULT '',
+                    message        TEXT NOT NULL DEFAULT '',
+                    severity       TEXT NOT NULL DEFAULT '',
+                    occurrences    INTEGER NOT NULL DEFAULT 1,
+                    notified       INTEGER NOT NULL DEFAULT 0,
+                    created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    delivery_error TEXT NOT NULL DEFAULT '',
+                    duplicate_of   INTEGER,
+                    excluded       INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            # The index session_kv_server.init_db makes, which both reads walk:
+            # the database read backwards, so a tie on created_at is the
+            # higher id first.
+            conn.execute("CREATE INDEX idx_intercepted_events_created_at ON intercepted_events (created_at)")
+            rows = [
+                # cluster, ns, workload, uid, reason, message, severity, occurrences, notified, age, delivery_error, duplicate_of, excluded
+                ("", "prod", "api", "u1", "BackOff", "first message", "Info", 1, 0, "-2 hours", "", None, 0),
+                ("", "prod", "api", "u2", "BackOff", "second message", "Info", 1, 0, "-2 hours", "", None, 0),
+                ("", "prod", "api", "u3", "BackOff", "third message", "Info", 1, 0, "-3 hours", "", None, 0),
+                ("other", "prod", "web", "u4", "Pulled", "image pulled", "Info", 1, 0, "-4 hours", "", None, 0),
+                ("", "prod", "db", "u5", "OOMKilled", "oom", "Critical", 1, 1, "-5 hours", "", None, 0),
+                ("", "prod", "db", "u6", "OOMKilled", "oom", "Critical", 1, 0, "-5 hours", "", None, 0),
+                ("", "prod", "db", "u7", "OOMKilled", "oom", "Critical", 1, 0, "-6 hours", "chat refused", None, 0),
+                ("", "prod", "db", "u8", "OOMKilled", "oom", "Critical", 1, 0, "-6 hours", "", 5, 0),
+                ("", "prod", "cache", "u9", "BackOff", "headless", "Warning", 1, 2, "-7 hours", "", None, 0),
+                ("", "kube-system", "dns", "u10", "BackOff", "kube noise", "Info", 1, 0, "-7 hours", "", None, 0),
+                ("", "payments", "pay", "u11", "BackOff", "muted", "Warning", 4, 0, "-8 hours", "", None, 1),
+                ("", "prod", "gone", "u12", "BackOff", "out of window", "Info", 1, 0, "-30 hours", "", None, 0),
+                ("", "prod", "drifted", "u13", eod_report_generator.DRIFT_LEDGER_REASON, "drift", "Warning", 1, 1, "-2 hours", "", None, 0),
+                ("", "prod", "stalled", "u14", eod_report_generator.STALL_LEDGER_REASON, "stall", "Warning", 1, 1, "-2 hours", "", None, 0),
+            ] + [
+                ("", "batch", f"job-{i}", f"j{i}", "Completed", f"done {i}", "Info", 1, 0, f"-{9 + i % 3} hours", "", None, 0)
+                for i in range(14)
+            ]
+            for r in rows:
+                conn.execute(
+                    "INSERT INTO intercepted_events (cluster, namespace, workload, object_uid, object_kind, reason, "
+                    "message, severity, occurrences, notified, created_at, delivery_error, duplicate_of, excluded) "
+                    "VALUES (?, ?, ?, ?, 'Pod', ?, ?, ?, ?, ?, datetime('now', ?), ?, ?, ?)",
+                    r,
+                )
+            # Two rows of one second, inserted out of id order relative to an older one.
+            conn.execute(
+                "UPDATE intercepted_events SET created_at = (SELECT created_at FROM intercepted_events WHERE id = 1) "
+                "WHERE id IN (2, 3)"
+            )
+        conn.close()
+        Path(self.tmp.name, "task-token").write_text(report_credential())
+        Path(self.tmp.name, "broker-token").write_text("broker-token\n")
+        self.env = {
+            "CREDENTIAL_PROXY_TASK_TOKEN_FILE": str(Path(self.tmp.name, "task-token")),
+            "CREDENTIAL_PROXY_TOKEN_FILE": str(Path(self.tmp.name, "broker-token")),
+        }
+
+    def broker(self, answers=None):
+        broker = LedgerBroker(self.db, answers)
+        self.addCleanup(broker.close)
+        return broker
+
+    def through_broker(self, broker, **kwargs):
+        problems = []
+        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stderr(io.StringIO()):
+            events = eod_report_generator.load_events_through_broker(broker.url, problems=problems, **kwargs)
+        return events, problems
+
+    def test_the_same_rows_give_the_same_report(self):
+        broker = self.broker()
+        for page in (500, 4, 1):
+            with self.subTest(page=page), mock.patch.object(eod_report_generator, "EVENTS_PAGE_LIMIT", page):
+                broker.seen.clear()
+                direct_problems, broker_events = [], None
+                direct = load_intercepted_events(self.db, window_hours=24, problems=direct_problems)
+                broker_events, problems = self.through_broker(broker, window_hours=24)
+                self.assertEqual(([], []), (direct_problems, problems))
+                self.assertEqual(direct, broker_events)
+                self.assertEqual(
+                    recap(direct, window_hours=24)[1],
+                    recap(broker_events, window_hours=24)[1],
+                )
+                # The window's 25 rows in pages of `page`: an answer is
+                # truncated only while a row is left after it.
+                self.assertEqual(25, len(direct))
+                self.assertEqual(-(-25 // page), len(broker.seen))
+        self.assertNotIn("gone", [e["workload"] for e in broker_events])
+        self.assertNotIn("drifted", [e["workload"] for e in broker_events])
+        # Three rows of one second in one group: the newest id's message, as the database read gives it.
+        self.assertIn("*Issue:* third message", recap(broker_events)[1])
+
+    def test_the_reads_carry_the_credential_and_the_three_parameters_alone(self):
+        broker = self.broker()
+        now = datetime.datetime(2026, 12, 21, 21, 0, 0, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(eod_report_generator, "EVENTS_PAGE_LIMIT", 10):
+            self.through_broker(broker, now=now)
+        self.assertEqual(3, len(broker.seen))
+        for i, (path, credential, authorization) in enumerate(broker.seen):
+            route, _, query = path.partition("?")
+            self.assertEqual("/v1/helpers/eod-event-watcher-daily-report/events", route)
+            pairs = urllib.parse.parse_qsl(query, strict_parsing=True)
+            self.assertEqual(["since", "since_id", "limit"], [name for name, _ in pairs])
+            # Monday: the window reaches back over the weekend.
+            self.assertEqual("2026-12-18 21:00:00", dict(pairs)["since"])
+            self.assertEqual("10", dict(pairs)["limit"])
+            self.assertEqual(report_credential(), credential)
+            self.assertEqual("Bearer broker-token", authorization)
+        self.assertEqual("0", dict(urllib.parse.parse_qsl(broker.seen[0][0].partition("?")[2]))["since_id"])
+
+    def test_a_refused_read_is_the_read_failure_card(self):
+        for answer, want in (
+            ((503, {"detail": "the events ledger cannot be read"}), "HTTP 503: the events ledger cannot be read"),
+            ((403, {"rule": "caller.eod-report-route", "message": "This read is the weekday recap helper script's"}), "HTTP 403"),
+            ((502, {"error": "the findings listener failed\n`oops`"}), "HTTP 502: the findings listener failed oops"),
+            ((200, {"events": "no"}), "not a page of the events ledger"),
+            ((200, {"events": [{"id": "1"}], "truncated": False, "next_since_id": 1}), "not a page of the events ledger"),
+            ((200, {"events": [], "truncated": True, "next_since_id": 0}), "cursor did not advance"),
+        ):
+            with self.subTest(answer=answer):
+                events, problems = self.through_broker(self.broker([answer]))
+                self.assertEqual([], events)
+                self.assertEqual(1, len(problems))
+                self.assertIn(want, problems[0])
+                self.assertTrue(problems[0].startswith("`/v1/helpers/eod-event-watcher-daily-report/events` — "))
+                _, report = recap(events, problems=problems)
+                self.assertTrue(report.startswith("🔴"))
+                self.assertIn("could not read the event ledger", report)
+
+    def test_a_partly_read_window_is_no_window(self):
+        page = {"events": [{"id": 1, "created_at": "2026-12-18 22:00:00", "reason": "BackOff", "severity": "Info"}],
+                "truncated": True, "next_since_id": 1}
+        events, problems = self.through_broker(self.broker([(200, page), (503, {"detail": "busy"})]))
+        self.assertEqual([], events)
+        self.assertIn("HTTP 503: busy", problems[0])
+
+    def test_no_broker_is_the_read_failure_card(self):
+        broker = self.broker()
+        url = broker.url
+        broker.close()
+        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stderr(io.StringIO()):
+            problems = []
+            self.assertEqual([], eod_report_generator.load_events_through_broker(url, window_hours=24, problems=problems))
+        self.assertIn("the broker could not be read", problems[0])
+
+    def test_the_run_prints_the_report_and_writes_nothing(self):
+        broker = self.broker()
+        for dry_run in ("", "true", "false"):
+            with self.subTest(dry_run=dry_run):
+                env = {**self.env, "CREDENTIAL_PROXY_URL": broker.url, "KA_PARAM_DRY_RUN": dry_run}
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, env):
+                    self.assertEqual(0, eod_report_generator.run_script(out, err), err.getvalue())
+                self.assertIn("k8s-event-watcher Daily Activity Recap", out.getvalue())
+                self.assertIn("third message", out.getvalue())
+        self.assertTrue(all(path.startswith("/v1/helpers/") for path, _, _ in broker.seen))
+
+    def test_the_run_titles_the_recap_with_the_cluster_name_parameter(self):
+        broker = self.broker()
+        base = {**self.env, "CREDENTIAL_PROXY_URL": broker.url, "KA_PARAM_DRY_RUN": "true"}
+        cleared = {k: v for k, v in os.environ.items() if k not in ("GKE_CLUSTER_NAME", "CLUSTER_NAME", "KA_PARAM_CLUSTER_NAME")}
+        for param, want in (("prod-east", "`prod-east`"), ("  prod-east  ", "`prod-east`"), ("", "`kubernetes-cluster`"), (None, "`kubernetes-cluster`")):
+            with self.subTest(param=param):
+                env = dict(base) if param is None else {**base, "KA_PARAM_CLUSTER_NAME": param}
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, {**cleared, **env}, clear=True):
+                    self.assertEqual(0, eod_report_generator.run_script(out, err), err.getvalue())
+                title = out.getvalue().splitlines()[0]
+                self.assertIn(want, title)
+
+    def test_the_run_takes_the_default_exclusions_and_reads_no_settings_file(self):
+        """A script run's exclusions are DEFAULT_EXCLUDE_NAMESPACES: it reads
+        no EOD_EXCLUDE_NAMESPACES (the worker never hands it one) and no
+        schedule settings file, whatever one says (#10787 brings that)."""
+        broker = self.broker()
+        settings = Path(self.tmp.name, "settings.json")
+        settings.write_text(json.dumps({"v": 1, "settings": {"eodEventWatcherDailyReport": {"excludeNamespaces": ["prod"]}}}))
+        cleared = {k: v for k, v in os.environ.items() if k != "EOD_EXCLUDE_NAMESPACES"}
+        env = {**cleared, **self.env, "CREDENTIAL_PROXY_URL": broker.url, "KA_PARAM_DRY_RUN": "true", "KA_SCHEDULE_SETTINGS_FILE": str(settings)}
+        out, err = io.StringIO(), io.StringIO()
+        real_open = open
+        opened = []
+
+        def watching_open(file, *args, **kwargs):
+            opened.append(str(file))
+            return real_open(file, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("builtins.open", watching_open):
+            self.assertEqual(0, eod_report_generator.run_script(out, err), err.getvalue())
+        self.assertNotIn(str(settings), opened)
+        self.assertIn("third message", out.getvalue())
+        self.assertNotIn("kube noise", out.getvalue())
+        self.assertEqual(
+            frozenset({"kube-system", "kube-public", "kube-node-lease"}), eod_report_generator.DEFAULT_EXCLUDE_NAMESPACES
+        )
+
+    def test_a_run_that_cannot_start_prints_nothing(self):
+        for env, want in (
+            ({"CREDENTIAL_PROXY_URL": "http://127.0.0.1:1", "KA_PARAM_DRY_RUN": "maybe"}, "KA_PARAM_DRY_RUN"),
+            ({"CREDENTIAL_PROXY_URL": ""}, "CREDENTIAL_PROXY_URL"),
+        ):
+            with self.subTest(env=env):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, {**self.env, **env}):
+                    self.assertEqual(2, eod_report_generator.run_script(out, err))
+                self.assertEqual("", out.getvalue())
+                self.assertIn(want, err.getvalue())
+
+    def test_main_runs_script_mode_with_no_arguments_alone(self):
+        with mock.patch.object(eod_report_generator, "run_script", return_value=0) as run, \
+                mock.patch.object(sys, "argv", ["eod_report_generator.py"]), \
+                mock.patch.dict(os.environ, self.env):
+            with self.assertRaises(SystemExit) as caught:
+                eod_report_generator.main()
+        self.assertEqual(0, caught.exception.code)
+        run.assert_called_once_with()
+        # A Hermes run has no task credential file, and a hand-run passes arguments:
+        # both read the database file.
+        for argv, env in ((["eod_report_generator.py"], {}), (["eod_report_generator.py", "--db", self.db], self.env)):
+            with self.subTest(argv=argv), mock.patch.object(eod_report_generator, "run_script") as run, \
+                    mock.patch.object(sys, "argv", argv), \
+                    mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "CREDENTIAL_PROXY_TASK_TOKEN_FILE"} | env, clear=True), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                eod_report_generator.main()
+            run.assert_not_called()
+
+    def test_the_stand_in_reads_as_the_server_reads(self):
+        """The copies above are pinned to session_kv_server.py's own, read as text."""
+        source = (Path(__file__).resolve().parent / "session_kv_server.py").read_text()
+        for line in (
+            f'"{SERVER_EVENTS_WHERE}"',
+            "EVENTS_READ_TOLERATED_COLUMNS = (" + ", ".join(f'("{k}", {json.dumps(v) if v is not None else "None"})' for k, v in SERVER_TOLERATED) + ")",
+            f'FEED_EVENTS_SINCE_FORMAT = "{eod_report_generator.LEDGER_TIME_FORMAT}"',
+            f"FEED_EVENTS_MAX_LIMIT = {eod_report_generator.EVENTS_PAGE_LIMIT}",
+            "EVENTS_READ_MAX_LIMIT = FEED_EVENTS_MAX_LIMIT",
+            f"EVENTS_READ_MAX_AGE_HOURS = {eod_report_generator.WEEKEND_WINDOW_HOURS}",
+        ):
+            with self.subTest(line=line):
+                self.assertTrue(line in source, f"session_kv_server.py has no line {line!r}")
 
 
 if __name__ == "__main__":
