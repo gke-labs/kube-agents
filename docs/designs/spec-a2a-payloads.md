@@ -1258,8 +1258,9 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
 - **The worker writes it to a file, `KA_SCOPE_CLUSTER_SET_FILE`.** A split merge reads it through
   `--cluster-set "$KA_SCOPE_CLUSTER_SET_FILE"` (`cluster_set.py`). The security-patch merge
   (`patch_readiness.py --merge-records`) does: it judges `fleet-spread` and names the fleet's
-  notification topic only when the set covers every project of the run with a collected record from
-  each listed cluster, and otherwise leaves `fleet-spread` unevaluated with the reason. The other
+  notification topic only when the set names no project the run doesn't and covers every project of
+  the run with a good record (collected, or out of scope) from each listed cluster, and otherwise
+  leaves `fleet-spread` unevaluated with the reason. The other
   merges take it in a later step. See "Declared-part files" below.
 
 **Declared-part files.** Some parts are for a command the task runs, not for the model to read. The

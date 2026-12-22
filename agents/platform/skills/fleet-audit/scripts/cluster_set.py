@@ -241,8 +241,9 @@ class ClusterSet:
     ) -> tuple[bool, str]:
         """True only when status(project) is complete and every listed cluster
         is in `collected`: the (location, name) of each cluster whose record
-        is valid and was collected (a gate-failed, refused or entry-less
-        record doesn't count), each a 2-sequence of str; anything else is a
+        is valid (collected, or out of scope where the check leaves such a
+        cluster out; a gate-failed, refused or entry-less record doesn't
+        count), each a 2-sequence of str; anything else is a
         caller bug: TypeError. Collected clusters the list doesn't name are
         allowed: they only add evidence. Otherwise False and the reason: the
         status's REASON_* (REASON_NOT_LISTED for an absent project), or

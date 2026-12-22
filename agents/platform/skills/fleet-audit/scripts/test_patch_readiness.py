@@ -5779,10 +5779,11 @@ class MergeRecordsTest(SplitCase):
 
 class MergeClusterSetTest(SplitCase):
     """The merge with the scope's cluster set (cluster_set.py): only a set
-    that is known, carries every project of the run, lists each complete and
-    fresh, and whose every listed cluster came back collected lets the merge
+    that is known, names no project outside the run's, carries every project
+    of the run, lists each complete and fresh, and whose every listed cluster
+    came back with a good record (collected, or out of scope) lets the merge
     make the sweep's two fleet-wide claims (3.3 and 3.10's topic hint).
-    Anything short of that leaves 3.3 unevaluated with covers_all's reason."""
+    Anything short of that leaves 3.3 unevaluated with the reason."""
 
     AT = "2026-01-15T00:00:00Z"
 
@@ -5792,11 +5793,12 @@ class MergeClusterSetTest(SplitCase):
         self.n = 0
 
     def document(self):
-        """The set the gateway would write for SplitFleet's collected clusters."""
+        """The set the gateway would write for SplitFleet: every cluster the
+        project lists, the PROVISIONING one (out of scope) included."""
         return {
             "projects": [
                 {"project": "alpha", "at": self.AT, "complete": True, "clusters": [["us-central1", "lag"], ["us-east1", "quiet"]]},
-                {"project": "beta", "at": self.AT, "complete": True, "clusters": [["us-central1", "edge"]]},
+                {"project": "beta", "at": self.AT, "complete": True, "clusters": [["us-central1", "edge"], ["us-central1", "fresh"]]},
             ]
         }
 
@@ -5847,6 +5849,57 @@ class MergeClusterSetTest(SplitCase):
         self.assertNotIn("fleet-spread", json.dumps([e.get("checks_unevaluated", []) for e in merged["clusters"]]))
         self.assertNotIn('"_', json.dumps(merged))
 
+    def test_an_out_of_scope_listed_cluster_counts_as_present(self):
+        """fresh is PROVISIONING: its child's record is good and says out of
+        scope, as the sweep's row does, and the sweep's 3.3 just leaves it
+        out. So it is present for coverage, and the merge judges 3.3."""
+        merged = pr.merge_records(self.fleet.results(), cluster_set=self.loaded(self.document()))
+        got = by_target(merged)
+        self.assertEqual(got["beta/us-central1/fresh"]["outcome"], pr.OUTCOME_OUT_OF_SCOPE)
+        self.assertIn("fleet-spread", {c["check"] for c in got["alpha/us-central1/lag"]["candidates"]})
+        self.assertNotIn("fleet-spread", json.dumps([e.get("checks_unevaluated", []) for e in merged["clusters"]]))
+
+    def test_an_out_of_scope_listed_cluster_whose_record_failed_refuses(self):
+        """The same cluster with no record is a gate-failed row: no
+        evidence, so beta isn't covered."""
+        results = [(t, "" if t == "beta/us-central1/fresh" else text) for t, text in self.fleet.results()]
+        merged = pr.merge_records(results, cluster_set=self.loaded(self.document()))
+        self.assertEqual(by_target(merged)["beta/us-central1/fresh"]["outcome"], pr.OUTCOME_GATE_FAILED)
+        self.assert_unjudged(merged, f"beta: {cluster_set.REASON_NOT_DELEGATED} (1 of 2 missing)")
+
+    def test_a_set_naming_a_project_the_run_doesn_t_refuses(self):
+        """The declared scope (typed from a possibly short scope page) names
+        alpha alone, but the set lists alpha and beta, both complete: the
+        run's projects are short of the fleet, so no fleet-wide claim."""
+        pr.declared_scope.set("alpha", None)
+        with redirect_stderr(io.StringIO()):
+            merged = pr.merge_records(self.fleet.results(), cluster_set=self.loaded(self.document()))
+        self.assert_unjudged(merged, pr.CLUSTER_SET_REASON_PROJECT_NOT_RUN.format(project="beta"))
+
+    def test_a_set_naming_projects_the_run_doesn_t_names_the_smallest(self):
+        pr.declared_scope.set("alpha", None)
+        doc = self.document()
+        doc["notCarried"] = ["zeta", "gamma"]
+        with redirect_stderr(io.StringIO()):
+            merged = pr.merge_records(self.fleet.results(), cluster_set=self.loaded(doc))
+        self.assert_unjudged(merged, pr.CLUSTER_SET_REASON_PROJECT_NOT_RUN.format(project="beta"))
+
+    def test_a_reconciling_laggard_is_left_out_of_the_spread_as_in_the_sweep(self):
+        """lag mid-upgrade (RECONCILING): §3's suppression gate drops it from
+        the 3.3 computation, so the sweep finds no spread. The merge carries
+        each child's status back, so it finds none either and equals the
+        sweep."""
+        listings = SplitFleet.default_listings()
+        listings["alpha"][0]["status"] = "RECONCILING"
+        self.fleet = SplitFleet(listings)
+        self.addCleanup(self.fleet.close)
+        sweep = self.sweep()
+        merged = pr.merge_records(self.fleet.results(), cluster_set=self.loaded(self.document()))
+        self.assertEqual(self.fleet.unmodelled, [])
+        self.assertNotIn("fleet-spread", {c["check"] for c in by_target(sweep)["alpha/us-central1/lag"]["candidates"]})
+        self.assertEqual(by_target(merged), by_target(sweep))
+        self.assertEqual(manifest_delta.manifest_digest(merged), manifest_delta.manifest_digest(sweep))
+
     def test_a_confirmed_set_passes_audit_report_s_cross_check(self):
         merged = pr.merge_records(self.fleet.results(), cluster_set=self.loaded(self.document()))
         draft = audit_report.draft_findings(merged, pr.AUDIT_ID)
@@ -5894,7 +5947,7 @@ class MergeClusterSetTest(SplitCase):
         results = [(t, "" if t == "beta/us-central1/edge" else text) for t, text in self.fleet.results()]
         merged = pr.merge_records(results, cluster_set=self.loaded(self.document()))
         self.assertEqual(by_target(merged)["beta/us-central1/edge"]["outcome"], pr.OUTCOME_GATE_FAILED)
-        self.assert_unjudged(merged, f"beta: {cluster_set.REASON_NOT_DELEGATED} (1 of 1 missing)")
+        self.assert_unjudged(merged, f"beta: {cluster_set.REASON_NOT_DELEGATED} (1 of 2 missing)")
 
     def test_a_set_listed_after_the_run_started_is_stale(self):
         """An `at` past the run's start (plus the clock-skew allowance) reads
@@ -5942,7 +5995,14 @@ class MergeClusterSetTest(SplitCase):
             path.write_text(text, encoding="utf-8")
             paths.append(f"{target}={path}")
         out = io.StringIO()
-        with mock.patch.dict(os.environ, environ), redirect_stdout(out), redirect_stderr(io.StringIO()):
+        # The merge reads no fleet, so every reading path raises.
+        refuse = AssertionError("the merge read the fleet")
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, environ))
+            stack.enter_context(redirect_stdout(out))
+            stack.enter_context(redirect_stderr(io.StringIO()))
+            for name in ("default_run", "collect_fleet", "cluster_record"):
+                stack.enter_context(mock.patch.object(pr, name, side_effect=refuse))
             rc = pr.main(["--scope-projects", "alpha,beta", "--merge-records", *paths, *extra])
         self.assertEqual(rc, 0)
         return json.loads(out.getvalue())
