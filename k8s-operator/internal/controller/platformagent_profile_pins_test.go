@@ -231,7 +231,8 @@ func pinDryRunRefusal(profile string) error {
 
 // structuralPinCases are the policy and binding changes both pins share: each
 // part the operator holds of the chart's render, changed one at a time.
-func structuralPinCases(t *testing.T, pin profilePin) []pinCase {
+func structuralPinCases(t *testing.T, pin profilePin, policyFile string) []pinCase {
+	harnessRepository, _ := helpersPolicyRepositories(t, policyFile)
 	autopilot := &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
 		Key: corev1.LabelMetadataName, Operator: metav1.LabelSelectorOpNotIn, Values: []string{"kube-system", "gke-managed-system"},
 	}}}
@@ -336,6 +337,10 @@ func structuralPinCases(t *testing.T, pin profilePin) []pinCase {
 			editPinVariable(t, p, profilePinPersonaRepositoryName, "object.spec.persona.image")
 			return true
 		}, why: "its variable personaRepository is not the one string"},
+		{name: "a repository variable that is an expression giving the same string", policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
+			editPinVariable(t, p, profilePinHarnessRepositoryName, `"`+harnessRepository+`" + ""`)
+			return true
+		}, why: "its variable harnessRepository is not the one string"},
 		{name: "a repository variable removed", policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
 			p.Spec.Variables = slices.DeleteFunc(p.Spec.Variables, func(v admissionregistrationv1.Variable) bool { return v.Name == profilePinHarnessRepositoryName })
 			return true
@@ -396,7 +401,7 @@ func runPinCases(t *testing.T, pin profilePin, policyFile string, profile func(t
 // against each pin the operator checks (saRoleWatchPinFailures); and with
 // the dry-run update refused or failed.
 func TestTheHelpersPinIsInForceOnlyAsTheChartRendersIt(t *testing.T) {
-	cases := append(structuralPinCases(t, helpersProfilePin),
+	cases := append(structuralPinCases(t, helpersProfilePin, helpersPinPolicyFile),
 		pinCase{name: "a harness image outside the repository", profile: func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Harness.Image = "registry.example/elsewhere:1"
 		}, why: "harness image: \"registry.example/elsewhere:1\""},
@@ -424,7 +429,7 @@ func TestTheHelpersPinIsInForceOnlyAsTheChartRendersIt(t *testing.T) {
 // added) is in force here unless the API server refuses the dry-run, which
 // the envtest shows it does.
 func TestTheFleetAuditPinIsInForceOnlyAsTheChartRendersIt(t *testing.T) {
-	cases := append(structuralPinCases(t, fleetAuditProfilePin),
+	cases := append(structuralPinCases(t, fleetAuditProfilePin, fleetAuditPinPolicyFile),
 		pinCase{name: "a harness image outside the repository", profile: func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Harness.Image = "registry.example/elsewhere:1"
 		}, why: "harness image: \"registry.example/elsewhere:1\""},
