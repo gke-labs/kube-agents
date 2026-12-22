@@ -545,10 +545,10 @@ func TestTheWithdrawalConditionGuardIsTheFailureItself(t *testing.T) {
 // not a failure to report: the step writes no condition and looks again soon, and the
 // renderer goes on and asks for a pass soon rather than failing this one.
 func TestAReplacedScheduleIsLookedAtAgainNotReported(t *testing.T) {
-	// The rig's check doesn't see delete options, so the two deletes that carry the UID
-	// precondition (the step's, then the renderer's withheld delete) are the first two, and
-	// only they conflict. The renderer's later delete of an owned row not in the table carries
-	// no precondition and goes through.
+	// The rig's check doesn't see delete options. Both deletes of the row carry the UID
+	// precondition (the step's, then the renderer's withheld delete), and both conflict; the
+	// renderer's retired-row delete skips a row it has just handled as withheld
+	// (deleteWithheldPinGateRows returns it), so no third delete reaches it.
 	conflicts := 0
 	conflict := func(op string, obj client.Object) error {
 		if op == "delete" && obj.GetName() == saRoleWatchCanaryName && conflicts < 2 {
