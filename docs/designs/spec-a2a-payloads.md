@@ -1358,7 +1358,9 @@ bucket outlives a gateway restart
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). `incidentSource` is the incident
 source of the run that posted the report: `a2a-alert` (`lib.IncidentSourceAlert`) on the post of an
 alert route's run, and on a report that the inject door planted with the mark of such a post
-(`alertRun`, `spec-chatops-gateway.md`). It is absent on each other report, from a gateway from
+(`alertRun`, `spec-chatops-gateway.md`); `a2a-triage` (`lib.IncidentSourceTriage`) on a triage run's
+thread delivery under that source that the gateway also keeps as an incident row (a completed run of a
+triage trigger whose report offers options; [`scheduling-on-profiles.md`](scheduling-on-profiles.md#4-where-an-unattended-result-goes) item 5). It is absent on each other report, from a gateway from
 before the field, and on a report that the gateway reads back from a row stored before the field
 (a row lives 14 days). The
 gateway keeps it with the report, in memory and on the stored row, so each turn that carries the

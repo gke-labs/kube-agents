@@ -590,8 +590,10 @@ ask the gateway composes around the quoted message (`InboundMessage.Quoted`), th
 so nothing in it reads as an `apply`. That fails closed: no fix is recorded and the recurrence is announced.
 
 An `apply` acts only on a report that offers a fix (`lib.IncidentOffersFix`): the row's source, or the relayed
-report's `IncidentSource`, is on the apply list (`lib.IncidentApplySources`, today only the kanban notifier's
-`kanban-triage`), and the report carries a "What to do" heading followed by a lettered option or the
+report's `IncidentSource`, is on the apply list (`lib.IncidentApplySources`: the kanban notifier's
+`kanban-triage`, and `a2a-triage`, the gateway's triage report in an alert's thread, which the gateway keeps and
+relays under that source only for a completed triage run whose report offers options, and which this bridge stores
+without `replace`, first one kept, after checking `lib.ActionableReport` itself), and the report carries a "What to do" heading followed by a lettered option or the
 `To authorize:` call to action (`lib.ActionableReport`, the kanban notifier's `actionable_report`). Under any other
 report, the gateway's own posted reports included, the `apply` is not recorded and the report is not attached: the
 turn gets the user's words under the line `lib.IncidentReportNothingToApply`. Any other reply gets the report as
