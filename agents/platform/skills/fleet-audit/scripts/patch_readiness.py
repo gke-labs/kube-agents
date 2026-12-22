@@ -185,6 +185,13 @@ import broker_admission  # noqa: E402
 # on a fix whose object Config Connector does not apply.
 import kcc_health  # noqa: E402
 import upgrade_readiness  # noqa: E402
+# The scope's cluster set, which tells the merge whether its records are every
+# cluster of the run's projects, so it can make the sweep's fleet-wide claims.
+import cluster_set  # noqa: E402
+
+# covers_all's reason when the merge was given no set; merge_records' own
+# parameter shadows the module's name there.
+CLUSTER_SET_REASON_NO_SET = cluster_set.REASON_NO_SET
 
 # The scope this collector was handed, set by main from the scope flags.
 declared_scope = fleet_scope_args.DeclaredScope()
@@ -3296,9 +3303,10 @@ def candidate_summary(manifest: dict) -> list[str]:
 # its two fleet passes, and the private fields those passes read. The parent
 # (`--merge-records`) reads nothing from the fleet and prints the sweep's
 # manifest, so `audit_report.py precheck` and `finish --manifest-file` read it
-# unchanged. It makes neither of the sweep's fleet-wide claims, 3.3's spread
-# and 3.10's incumbent topic, until it has the fleet's cluster set as an input
-# of its own (#10284): 3.3 is unevaluated on every row and no hint is added.
+# unchanged. It makes the sweep's fleet-wide claims, 3.3's spread and 3.10's
+# incumbent topic, only when the scope's cluster set (`--cluster-set`) confirms
+# its collected records are every cluster of the run; otherwise 3.3 is
+# unevaluated on every row, with the reason, and no hint is added.
 # fleet_drift.py's and fleet_stockout.py's splits are the pattern.
 #
 # The served order is the parent's. A child writes no stamp, and its record
@@ -3331,9 +3339,9 @@ RECORD_KEYS = frozenset({
     "reporter_started", "excerpts_dropped", "config_connector_read",
 })
 # The inputs of the sweep's two fleet passes, as a collected entry's
-# underscored fields hold them (`collect_project`). The merge does not run
-# those passes yet (#10284), but a record still carries them, validated, for
-# the merge that will once it has the fleet's cluster set.
+# underscored fields hold them (`collect_project`). The merge puts them back
+# and runs those passes when the scope's cluster set confirms it holds every
+# cluster of the run (`merge_records`).
 RECORD_PRIVATE_KEYS = ("master_version", "status", "notification_topic", "bare_name")
 RECORD_OUTCOMES = frozenset({OUTCOME_COLLECTED, OUTCOME_OUT_OF_SCOPE})
 RECORD_COMMAND_KEYS = frozenset({"check", "command", "rc", "duration_s", "output_sha256"})
@@ -3346,8 +3354,8 @@ RECORD_ENTRY_KEYS = frozenset({
     "checks_unevaluated", DIAGNOSIS_INSIGHT_NOTES_KEY, kcc_health.CLUSTER_STATUS_FIELD, kcc_health.ADDON_FIELD, *RECORD_KCC_FIELDS,
 })
 RECORD_NOT_COLLECTED_ENTRY_KEYS = frozenset({"name", "project", "location", "autopilot", "outcome", "error"})
-# One record's private fields would reach other clusters' rows once the merge
-# runs the fleet passes (3.3's laggard, 3.10's fleet topic; #10284), so each is
+# One record's private fields reach other clusters' rows when the merge runs
+# the fleet passes (3.3's laggard, 3.10's fleet topic), so each is
 # held to the shape `collect_project` writes it in, not only to its type, by
 # the record_* rules both sides share. The statuses a collected cluster can carry:
 # GKE's enum less the ones `out_of_scope_reason` rules out.
@@ -3843,27 +3851,54 @@ def _write_back_stamps(good: dict[str, dict], targets: list[str], run_start: dat
         _write_last_run(_state_dir(project), project, project_stamps)
 
 
-# Until the merge has the fleet's cluster set as an input of its own, its
-# targets are the parent's scope page, which can be stale or silently short
-# (#10284): it cannot confirm it holds every cluster, so it makes neither of
-# the sweep's fleet-wide claims. 3.3 is marked unevaluated on every collected
-# row, with this reason, and `finish` then requires the document to name it in
-# `limitations` and refuses it in `checks_run`.
+# The merge's targets are the parent's scope page, which can be stale or
+# silently short, so it makes the sweep's fleet-wide claims only when the
+# scope's cluster set (`--cluster-set`, cluster_set.py) confirms its collected
+# records are every cluster of the run's projects. Otherwise 3.3 is marked
+# unevaluated on every collected row with this reason, `{reason}` being
+# covers_all's (or cluster_set.REASON_NO_SET with no set), and `finish` then
+# requires the document to name it in `limitations` and refuses it in
+# `checks_run`.
 MERGE_FLEET_SPREAD_UNEVALUATED_REASON = (
-    "the merge can't confirm it holds every cluster of the fleet (#10284), so the fleet's version spread isn't judged"
+    "the merge can't confirm it holds every cluster of the fleet, so the fleet's version spread isn't judged: {reason}"
 )
 
 
-def _unjudge_fleet_spread(entry: dict) -> None:
+def _unjudge_fleet_spread(entry: dict, reason: str) -> None:
     """3.3 on a merged row: not run, so out of `commands` (the record carries
     the sweep's `clusters list` evidence for it), no candidate, and in
-    `checks_unevaluated` with MERGE_FLEET_SPREAD_UNEVALUATED_REASON."""
+    `checks_unevaluated` with MERGE_FLEET_SPREAD_UNEVALUATED_REASON for
+    `reason`."""
     entry["commands"] = [c for c in entry["commands"] if c.get("check") != "fleet-spread"]
     entry["candidates"] = [c for c in entry["candidates"] if c.get("check") != "fleet-spread"]
-    entry.setdefault("checks_unevaluated", []).append({"check": "fleet-spread", "reason": MERGE_FLEET_SPREAD_UNEVALUATED_REASON})
+    entry.setdefault("checks_unevaluated", []).append(
+        {"check": "fleet-spread", "reason": MERGE_FLEET_SPREAD_UNEVALUATED_REASON.format(reason=reason)}
+    )
 
 
-def merge_records(results: list[tuple[str, str]], *, project: str | None = None, run_start: datetime | None = None) -> dict:
+def _fleet_claims_reason(entries: list[dict], run_projects: frozenset[str], cs, now: datetime) -> str:
+    """Why the merge can't make the sweep's fleet-wide claims over
+    `entries`, or "" when it can: covers_all's answer for the (location,
+    name) of each collected row, by project, over `run_projects`, at `now`
+    (the run's start). No set is cluster_set.REASON_NO_SET."""
+    if cs is None:
+        return CLUSTER_SET_REASON_NO_SET
+    collected: dict[str, list[tuple[str, str]]] = {}
+    for entry in entries:
+        if entry.get("outcome") == OUTCOME_COLLECTED:
+            _, location, name = entry["name"].split(QUALIFIED_TARGET_SEPARATOR)
+            collected.setdefault(entry["project"], []).append((location, name))
+    ok, why = cs.covers_all(collected, projects=run_projects, now=now)
+    return "" if ok else why
+
+
+def merge_records(
+    results: list[tuple[str, str]],
+    *,
+    project: str | None = None,
+    run_start: datetime | None = None,
+    cluster_set: cluster_set.ClusterSet | None = None,
+) -> dict:
     """The manifest a parent writes from its children's records.
 
     `results` pairs each cluster the parent delegated with that child's result
@@ -3871,11 +3906,17 @@ def merge_records(results: list[tuple[str, str]], *, project: str | None = None,
     cluster (no record, a refused or cut one, a record for another cluster,
     two records, a second result for the same cluster, one over the size a
     result carries, a record that holds no cluster) makes that cluster a
-    `gate-failed` row and touches no other cluster's own checks. The two
-    fleet passes `collect_fleet` runs after its sweep are not run: 3.3 is
-    unevaluated on every collected row (`_unjudge_fleet_spread`) and no 3.10
-    topic hint is added, since the merge cannot confirm it holds every
-    cluster of the fleet (#10284). The clusters are ordered by
+    `gate-failed` row and touches no other cluster's own checks.
+
+    The two fleet passes `collect_fleet` runs after its sweep, 3.3's spread
+    and 3.10's incumbent topic, run only when `cluster_set` (the scope's set,
+    `cluster_set.load`) covers every project of the run (`--project`, the
+    declared scope, else the projects the records name) with a collected
+    record from each listed cluster, as of `run_start`: each collected row's
+    private fields go back on it and the passes take them off again, so the
+    merge makes the sweep's claims. Otherwise, with no set too, 3.3 is
+    unevaluated on every collected row with covers_all's reason
+    (`_unjudge_fleet_spread`) and no topic hint is added. The clusters are ordered by
     project, location and name, so two merges of the same records are the
     same in any order; the scope row is the sweep's (`_merge_scope`).
 
@@ -3904,6 +3945,7 @@ def merge_records(results: list[tuple[str, str]], *, project: str | None = None,
         results = [(t, text) for t, text in results if tuple(t.split(QUALIFIED_TARGET_SEPARATOR)) not in declared_scope.excluded_clusters]
     good, refused, targets = _read_results(results)
     entries: list[dict] = []
+    privates: list[tuple[dict, dict]] = []
     for target in sorted(targets, key=_target_sort_key):
         body = good.get(target)
         if body is None:
@@ -3913,11 +3955,27 @@ def merge_records(results: list[tuple[str, str]], *, project: str | None = None,
         else:
             entry = json.loads(json.dumps(body["entry"]))
             if entry.get("outcome") == OUTCOME_COLLECTED:
-                _unjudge_fleet_spread(entry)
+                privates.append((entry, body["private"]))
             entries.append(entry)
-    # No 3.10 hint either: the incumbent topic is a claim about the rest of
-    # the fleet, which the merge cannot confirm it holds, and no hint is no
-    # claim (§3.10's naming rule stands, as on a fleet nobody has enrolled).
+    run_projects = projects if projects is not None else frozenset(t.split(QUALIFIED_TARGET_SEPARATOR)[0] for t in targets)
+    why = _fleet_claims_reason(entries, run_projects, cluster_set, run_start)
+    if why:
+        # No 3.10 hint either: the incumbent topic is a claim about the rest
+        # of the fleet, which the merge can't confirm it holds, and no hint is
+        # no claim (§3.10's naming rule stands, as on a fleet nobody has
+        # enrolled).
+        for entry, _ in privates:
+            _unjudge_fleet_spread(entry, why)
+    else:
+        # Every cluster of the run is here: each row gets back the fields
+        # its child took off (`_private_fields`), held to the collector's
+        # shape by `_private_problem`, and the sweep's two passes read and
+        # remove them, so no underscored field reaches the manifest.
+        for entry, private in privates:
+            for key in RECORD_PRIVATE_KEYS:
+                entry[f"_{key}"] = private[key]
+        attach_fleet_spread(entries)
+        attach_incumbent_topic(entries)
     if partial:
         entries.append(
             {
@@ -3994,6 +4052,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--location", help="with --cluster-record: the cluster's location")
     parser.add_argument("--cluster", help="with --cluster-record: the cluster's name")
     parser.add_argument("--run-start", help="with --merge-records: the parent's start, YYYY-MM-DDTHH:MM:SSZ in UTC, that the stamps it writes count from; default the merge's own start")
+    cluster_set.add_argument(parser)
     args = parser.parse_args(argv)
     if args.cluster_record and not (args.project and args.location and args.cluster):
         parser.error("--cluster-record needs --project, --location and --cluster")
@@ -4001,6 +4060,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--location and --cluster go with --cluster-record")
     if args.run_start is not None and not args.merge_records:
         parser.error("--run-start goes with --merge-records")
+    if args.cluster_set is not None and not args.merge_records:
+        parser.error("--cluster-set goes with --merge-records: only the merge makes the fleet-wide claims")
     run_start = None
     if args.run_start is not None:
         try:
@@ -4036,7 +4097,7 @@ def main(argv: list[str] | None = None) -> int:
                 log(f"WARNING: {path}: {exc}")
                 text = ""
             results.append((target, text))
-        manifest = merge_records(results, project=args.project, run_start=run_start)
+        manifest = merge_records(results, project=args.project, run_start=run_start, cluster_set=cluster_set.load(args.cluster_set))
         print(json.dumps(manifest, indent=2))
         if manifest.get("error"):
             log(f"WARNING: {manifest['error']}")
