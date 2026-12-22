@@ -479,8 +479,10 @@ leave open:
   The [unattended write permit](unattended-write-permit.md) design names version-control
   routes on both lists for a run that holds its permit. The worker's list has them already; the broker's list is as stated here until its gate reads the permit.
   Any other task with a trigger and no cluster gets no `proxyToken`, and the dispatcher logs the
-  trigger as dropped. The tier must be `unattended` exactly, because that's the only tier a grant
-  binds a trigger at. When the submission's
+  trigger as dropped. The tier must be `unattended` exactly. A grant binds a trigger at any
+  unattended-mode tier (#9769), but taskcred and the broker grant a report credential at the
+  built-in one alone, so the gateway refuses a trigger run at a Tier resource of that mode that
+  names no cluster. When the submission's
   `taskParameters.changeRequested` is true, the `proxyToken` also carries
   `permits: ["vcs:proposal-create"]`, which admits the worker's version-control writes at the
   broker (#3993). A permit-carrying task runs in its own one-pod Job, never on a pool pod, at
@@ -527,11 +529,11 @@ leave open:
   The script runs with no shell and a cleared environment. It gets the worker's `PATH`, `HOME` and three
   broker hand-off variables (`CREDENTIAL_PROXY_URL`, `CREDENTIAL_PROXY_TOKEN_FILE`,
   `CREDENTIAL_PROXY_TASK_TOKEN_FILE`), plus the task's parameters as `KA_PARAM_<NAME>`. On the
-  helpers profile only, a script whose entry sets `bus: true` (#9951) also gets the worker's own
+  helpers profile's unattended tier only, a script whose entry sets `bus: true` (#9951) also gets the worker's own
   `NATS_URL`, `NATS_CA_FILE` and bus token path (`A2A_BUS_TOKEN_FILE`), and the pod name as
   `A2A_BUS_USER`, so the curator client the worker image ships connects as the pod. The script runs as
   the worker's user and can already read that token file, so the variables only point at it; what the
-  connection may do is the callout's grant to helpers pods. A script run on
+  connection may do is the callout's grant to the helpers profile's unattended-tier pods. A script run on
   a scriptsOnly profile with delegates on also gets `A2A_DELEGATE_SOCKET` and `KA_DELEGATE_TARGETS_FILE`
   when it isn't a delegated child: the socket it asks for script children through, and the targets
   file it reads them from ([the script's delegate socket](profile-worker-hooks.md)). (A model

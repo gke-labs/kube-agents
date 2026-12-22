@@ -4963,7 +4963,10 @@ def _headline_sentence(final_message: str, headline: str) -> tuple[str, str]:
             "headline is a sentence could not be evaluated"
         )
     slack_presenter, slack_moments = loaded
-    text = slack_moments.visible_text(chat_shape.answer_text(final_message))
+    # The confirm marker the gateway takes from the posted text is no part of the layout: the chat
+    # message is laid out without it (slack_moments.without_posted_offer), so the headline is read
+    # from the same text.
+    text = slack_moments.visible_text(slack_moments.without_posted_offer(chat_shape.answer_text(final_message)))
     if slack_presenter.split_answer(text)[0] != headline:
         return "", (
             "the answer text the run recorded does not give the chat message's headline, so the "
