@@ -1405,5 +1405,38 @@ class PoolPressureArtifactContractTest(unittest.TestCase):
         self.assertNotIn("0 of", rendered)
 
 
+class MultiConversationReplyAuthorContractTest(unittest.TestCase):
+    """Every `reply_author:` in a `[bench:multi-conversation]` task must be admitted by the operator's inject principal map."""
+
+    MANIFESTS = REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
+    TASKS_DIR = REPO_ROOT / "bench/tasks"
+
+    def test_reply_authors_are_admitted_in_inject_principal_map(self) -> None:
+        import yaml
+
+        src = self.MANIFESTS.read_text(encoding="utf-8")
+        admitted: set[str] = set()
+        for name in ("a2aInjectAuthor", "a2aInjectSecondaryAuthor"):
+            m = re.search(rf'\b{name}\s*=\s*"([^"]+)"', src)
+            self.assertIsNotNone(m, f"{name} constant missing from {self.MANIFESTS}")
+            assert m is not None
+            admitted.add(m.group(1))
+
+        for task_yaml in sorted(self.TASKS_DIR.glob("*/task.yaml")):
+            data = yaml.safe_load(task_yaml.read_text(encoding="utf-8"))
+            prompt = str((data or {}).get("prompt") or "")
+            if not prompt.strip().startswith("[bench:multi-conversation]"):
+                continue
+            for line in prompt.splitlines():
+                key, sep, value = line.partition(":")
+                if sep and key.strip() == "reply_author":
+                    author = value.strip()
+                    self.assertIn(
+                        author,
+                        admitted,
+                        f"{task_yaml}: reply_author {author!r} is not admitted in {self.MANIFESTS} ({sorted(admitted)})",
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

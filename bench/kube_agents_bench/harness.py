@@ -175,8 +175,10 @@ it reads):
               -n kubeagents-system -o jsonpath='{.data.token}' | base64 --decode)
 
     AGENT_INJECT_AUTHOR: The author id the message is sent as, resolved
-        through the door's own principal map (default ``devops-bench``, the
-        entry the operator renders).
+        through the door's own principal map. The operator renders
+        ``devops-bench`` (default) and ``eval-user-b`` (used by
+        ``[bench:multi-conversation]``'s ``reply_author:`` for cross-user
+        isolation, overriding this variable for the final turn).
     AGENT_INJECT_TIMEOUT: Seconds one task may run before the harness reads
         the conversation's record and classifies it (default ``1800``). This
         is the whole task's budget, not a request's: on the api transport
@@ -591,9 +593,14 @@ class _InjectFollowUp:
     message clicks, sent as the POST's ``clicked`` (:data:`inject.CLICKED_FIELD`).
 
     ``opening`` marks the conversation's first turn sent this way (a
-    planted-report reply): it is handled as any opening -- a budget below
-    the gateway's floor refused, the queue's full backstop, its turn timing
-    written -- and skips only the directive reads and the delegation wait."""
+    planted-report reply, or a ``multi_conversation`` follow-up): it is handled
+    as any opening -- a budget below the gateway's floor refused, the queue's
+    full backstop, its turn timing written -- and skips only the directive
+    reads and the delegation wait. ``author``, when non-empty, overrides
+    ``AGENT_INJECT_AUTHOR`` for the turn; ``record_timing=False`` suppresses
+    ``_write_turn_timing`` and ``_note_opening_return`` on follow-up
+    ``opening=True`` turns so ``turn1_s`` stays the first conversation's
+    opening latency."""
 
     conversation: str
     run_id: str
@@ -614,6 +621,8 @@ class _InjectFollowUp:
     # Per-invocation memory isolation scope carried from the opening turn to
     # the second conversation in a [bench:multi-conversation] run.
     memory_scope: str = ""
+    author: str = ""
+    record_timing: bool = True
 # The three budgets both transports share, named here rather than spelled at
 # each _numeric_env call: one default per knob, or the two doors disagree
 # about how long a case may take.
@@ -7710,7 +7719,7 @@ class KubeAgentsHarness(AgentHarness):
         *,
         memory_scope: str = "",
     ) -> AgentResult:
-        """Send ``replay.reply`` in a distinct conversation after ``opening`` completes."""
+        """Send optional ``replay.middles`` and ``replay.reply`` in distinct conversations after ``opening`` completes."""
         if exchange.fold.terminal != inject.STATE_COMPLETED:
             opening.errors.append(
                 f"{multi_conversation.DIRECTIVE}: the opening turn ended "
@@ -7722,25 +7731,69 @@ class KubeAgentsHarness(AgentHarness):
                 f"{multi_conversation.DIRECTIVE}: the opening turn on {exchange.conversation} completed but its "
                 f"exchange ended {exchange.outcome}, so the second conversation was not started"
             )
+        run_id = str(opening.metadata.get("run_id") or "")
+        case_id = str(opening.metadata.get("case_id") or "")
+        repetition = str(opening.metadata.get("repetition") or "")
+        middles: list[AgentResult] = []
+        middle_convs: list[str] = []
+        for n, middle_text in enumerate(replay.middles, start=1):
+            middle_conv = multi_conversation.middle_conversation(exchange.conversation, n)
+            middle = self._execute_inject(
+                middle_text,
+                follow_up=_InjectFollowUp(
+                    conversation=middle_conv,
+                    run_id=run_id,
+                    case_id=case_id,
+                    repetition=repetition,
+                    suffix=multi_conversation.middle_suffix(n),
+                    opening=True,
+                    memory_scope=memory_scope,
+                    record_timing=False,
+                ),
+            )
+            if middle.metadata.get("infra_failure") is not None:
+                return middle
+            middle_terminal = middle.metadata.get("terminal_state")
+            if middle_terminal != inject.STATE_COMPLETED:
+                partial = multi_conversation.merge_turns(opening, [*middles, middle])
+                partial.errors.append(
+                    f"{multi_conversation.DIRECTIVE}: middle turn {n} ended "
+                    f"{middle_terminal or middle.metadata.get('outcome') or _NO_TERMINAL}, "
+                    "so the final conversation was not started"
+                )
+                return partial
+            if middle.metadata.get("outcome") != inject.OUTCOME_TERMINAL:
+                return _infra_failure(
+                    f"{multi_conversation.DIRECTIVE}: middle turn {n} on {middle_conv} completed but its "
+                    f"exchange ended {middle.metadata.get('outcome')}, so the final conversation was not started"
+                )
+            middles.append(middle)
+            middle_convs.append(middle_conv)
+
         reply_conv = exchange.conversation + multi_conversation.CONVERSATION_SUFFIX
         reply = self._execute_inject(
             replay.reply,
             follow_up=_InjectFollowUp(
                 conversation=reply_conv,
-                run_id=str(opening.metadata.get("run_id") or ""),
-                case_id=str(opening.metadata.get("case_id") or ""),
-                repetition=str(opening.metadata.get("repetition") or ""),
+                run_id=run_id,
+                case_id=case_id,
+                repetition=repetition,
                 suffix=multi_conversation.REPLY_SUFFIX,
                 opening=True,
                 memory_scope=memory_scope,
+                author=replay.reply_author,
+                record_timing=False,
             ),
         )
         if reply.metadata.get("infra_failure") is not None:
             return reply
-        if reply.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED:
-            return reply
-        traj_entry = multi_conversation.entry(exchange.conversation, reply_conv)
-        return multi_conversation.merge(opening, reply, traj_entry)
+        traj_entry = multi_conversation.entry(
+            exchange.conversation,
+            reply_conv,
+            middle_conversations=middle_convs,
+            reply_author=replay.reply_author,
+        )
+        return multi_conversation.merge(opening, reply, traj_entry, middles=middles)
 
     def _execute_card_wake(self, replay: card_wake.Replay, workspace_path: Path | None) -> AgentResult:
         """Send a planted card's wake and the user's answer, or only the wake for a block replay.
@@ -7864,10 +7917,12 @@ class KubeAgentsHarness(AgentHarness):
         and identity, so nothing is minted anew, plus the message-id suffix
         the door tells the two apart by. Such a turn parses no directive,
         writes no turn timing and waits on no delegation; it returns once
-        its own task has ended. One marked ``opening`` (a planted-report
-        reply) is the conversation's first turn, so it keeps the opening's
-        budget refusal, queue backstop and turn timing; it still parses no
-        directive and waits on no delegation.
+        its own task has ended. One marked ``opening`` (a planted-report reply, or a
+        ``multi_conversation`` follow-up) is the conversation's first turn, so
+        it keeps the opening's budget refusal and queue backstop (and writes
+        turn timing unless ``follow_up.record_timing`` is ``False``); it still
+        parses no directive and waits on no delegation. ``follow_up.author``,
+        when non-empty, overrides ``AGENT_INJECT_AUTHOR`` for the turn.
 
         Mirrors ``_execute``'s retry classes. The tunnel to the inject Service
         gets the same bounded establishment retry; an exchange that never
@@ -7950,7 +8005,9 @@ class KubeAgentsHarness(AgentHarness):
 
         agent_service = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME)
         service = os.environ.get("AGENT_INJECT_SERVICE") or (agent_service + _INJECT_SERVICE_SUFFIX)
-        author = os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
+        author = (
+            follow_up.author if follow_up is not None and follow_up.author else ""
+        ) or os.environ.get("AGENT_INJECT_AUTHOR", inject.DEFAULT_AUTHOR)
         token = os.environ.get("AGENT_INJECT_TOKEN", "").strip()
         if not token:
             # Infrastructure rather than an error: a run with no token never
@@ -8368,6 +8425,7 @@ class KubeAgentsHarness(AgentHarness):
         # An opening sent as a follow-up (``_InjectFollowUp.opening``) is
         # still the conversation's opening turn.
         opening_turn = follow_up is None or follow_up.opening
+        record_timing = follow_up is None or follow_up.record_timing
         refused_listener = False
         try:
             try:
@@ -8408,6 +8466,7 @@ class KubeAgentsHarness(AgentHarness):
             opening_took = opening_ended - opening_accepted[0] if opening_accepted else None
             if (
                 opening_turn
+                and record_timing
                 and opening_took is not None
                 and opening_took < timeout
                 and exchange.outcome == inject.OUTCOME_TERMINAL
@@ -8424,7 +8483,7 @@ class KubeAgentsHarness(AgentHarness):
                 # infrastructure.
                 _write_turn_timing(opening_took)
             result = _graded_inject_result(task, exchange, identity, timeout, timed_out, stop_pending)
-            if opening_turn:
+            if opening_turn and record_timing:
                 self._note_opening_return(result, opening_ended)
 
             if stop is not None:
@@ -8500,21 +8559,25 @@ class KubeAgentsHarness(AgentHarness):
                 )
         finally:
             if multi is not None and memory_scope and not refused_listener:
-                try:
-                    _transport_retrying(
-                        lambda: inject.reset_inject_memory(
-                            base_url, token, author=author, memory_scope=memory_scope
-                        ),
-                        what=f"memory reset for {author} ({memory_scope})",
-                        respawn=_tunnel,
-                    )
-                except Exception as exc:  # noqa: BLE001 - best-effort eval cleanup
-                    _log.warning(
-                        "inject: memory reset for author=%s scope=%s failed: %s",
-                        author,
-                        memory_scope,
-                        exc,
-                    )
+                reset_authors = [author]
+                if multi.reply_author and multi.reply_author != author:
+                    reset_authors.append(multi.reply_author)
+                for reset_author in reset_authors:
+                    try:
+                        _transport_retrying(
+                            lambda a=reset_author: inject.reset_inject_memory(
+                                base_url, token, author=a, memory_scope=memory_scope
+                            ),
+                            what=f"memory reset for {reset_author} ({memory_scope})",
+                            respawn=_tunnel,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - best-effort eval cleanup
+                        _log.warning(
+                            "inject: memory reset for author=%s scope=%s failed: %s",
+                            reset_author,
+                            memory_scope,
+                            exc,
+                        )
 
         if delegation_timeout > 0:
             # The seam for delegated work, and it is the case runner's rather
