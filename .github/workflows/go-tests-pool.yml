@@ -191,6 +191,7 @@ jobs:
               - "k8s-operator/go.sum"
               - "k8s-operator/api/v1alpha1/session_resources.go"
               - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
+              - "k8s-operator/api/v1alpha1/platformagent_park_reasons.go"
               - "k8s-operator/internal/controller/agentprofile_pool.go"
               - "agents/platform/scripts/delegate_client.py"
               - "charts/kube-agents/crds/kubeagents.x-k8s.io_platformagents.yaml"

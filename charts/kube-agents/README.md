@@ -312,7 +312,7 @@ operator as `A2A_NATS_HOP_IMAGES`, comma-separated `version=image` pairs, each
 image rendered like the four above but under the mirror as
 `<prefix>/<name>:<tag>`, the copy `make mirror-images` writes. An unset or empty
 list takes the chart's pins (`kube-agents.a2aBusHopImageDefaults`), which
-`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin. A list that leaves out or adds a version, or whose tag says another, isn't used: a step whose image the StatefulSet already names keeps it when the list or the operator's registry path names its repository, and any other step takes the operator's own hop. An `A2ABusHopImagesIgnored` Warning event says why, and so does the `A2ABusServerVersion` condition while the bus steps.
+`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin. A list set in values names the same versions as the chart's pins, so when a release moves a pin, move the list's entry to the new version. A list that leaves out or adds a version, or whose tag says another, isn't used: a step whose image the StatefulSet already names keeps it when the list or the operator's registry path names its repository, and any other step takes the operator's own hop. An `A2ABusHopImagesIgnored` Warning event says why, and so does the `A2ABusServerVersion` condition while the bus steps.
 
 ### LiteLLM gateway
 
@@ -1664,8 +1664,9 @@ only the operator's ServiceAccount create an `AgentSchedule` carrying the
 included, may add, remove or change either. On a schedule carrying them, anyone
 but the operator may change nothing in its spec but `spec.suspend`, and only the
 operator or an admin may add or change `run-now`. A schedule without them is
-held only to not gaining them or the `migrated-paused`, `migrated-timezone` and
-`migrated-deliver` annotations, which only the operator's create may carry. The marks name the Hermes cron job a migrated schedule came from; the
+held only to not gaining them or the import's annotations (`migrated-paused`,
+`migrated-timezone`, `migrated-deliver`, `migrated-store-only`, `migrated-original`
+and `migrated-original-sha256`), which only the operator's create may carry. The marks name the Hermes cron job a migrated schedule came from; the
 import that writes them hasn't shipped yet.
 
 Another, `kube-agents-operator-rbac`, is generated from
