@@ -424,6 +424,10 @@ const (
 	// submissions and onboarding's first inventory producing records. Its
 	// records carry no collection stamp, so they vouch for nothing.
 	auditItemSealCmd = "python3 " + testAuditScript + " record --audit compliance-audit --file /tmp/fleet-audit-record.json --seal"
+	// stockoutCmd is the stockout audit's cluster child with every optional
+	// part (#10269); stockoutBareCmd is the same child with none.
+	stockoutCmd     = stockoutBareCmd + " --project-reads --scope-projects p1 --config-connector"
+	stockoutBareCmd = "python3 " + lib.ScriptRoot + "fleet-audit/fleet_stockout.py --cluster-record --project p1 --location us-central1 --cluster c1"
 )
 
 // shippedVerbatim is the allowlist file the worker image ships.
@@ -449,7 +453,10 @@ func TestTheShippedAllowlistQualifiesOnlyTheExactSeal(t *testing.T) {
 	for name, cmd := range map[string]string{
 		"the drift record":                  driftCmd,
 		"the retrospective review":          retroCmd,
-		"the stockout record":               "python3 " + lib.ScriptRoot + "fleet-audit/fleet_stockout.py --cluster-record --project p1 --location us-central1 --cluster c1 --project-reads --scope-projects p1 --config-connector",
+		"the stockout record":               stockoutCmd,
+		"the stockout record, bare":         stockoutBareCmd,
+		"a stockout domain-scoped project":  strings.Replace(stockoutBareCmd, "--project p1", "--project example.com:p1", 1),
+		"a stockout scope of two projects":  strings.Replace(stockoutCmd, "--scope-projects p1", "--scope-projects p1,p2", 1),
 		"the compliance seal":               auditSealCmd,
 		"the ai-security seal":              strings.Replace(auditSealCmd, "compliance-audit", "ai-security-audit", 1),
 		"a domain-scoped project":           strings.Replace(auditSealCmd, "p1/", "example.com:p1/", 1),
@@ -497,6 +504,18 @@ func TestTheShippedAllowlistQualifiesOnlyTheExactSeal(t *testing.T) {
 		"collect, another record":            strings.Replace(auditCollectCmd, "/tmp/fleet-audit-record.json", "/tmp/other.json", 1),
 		"collect without the file":           strings.Replace(auditCollectCmd, " --file /tmp/fleet-audit-record.json", "", 1),
 		"collect after the cluster":          "python3 " + testAuditScript + " record --audit compliance-audit --file /tmp/fleet-audit-record.json --cluster p1/us-central1/c1 --collect --seal",
+		// The stockout child: exactly its one form.
+		"stockout, an extra token":        stockoutCmd + " --verbose",
+		"stockout, a token in the middle": strings.Replace(stockoutCmd, " --cluster c1", " --cluster c1 extra", 1),
+		"stockout, a quoted value":        strings.Replace(stockoutBareCmd, "--cluster c1", "--cluster 'c1'", 1),
+		"stockout, a $VAR value":          strings.Replace(stockoutBareCmd, "--cluster c1", "--cluster $CLUSTER", 1),
+		"stockout, a ; chain":             stockoutCmd + "; echo FLEET_STOCKOUT_RECORD {}",
+		"stockout, an && chain":           stockoutCmd + " && echo FLEET_STOCKOUT_RECORD {}",
+		"stockout, a second line":         stockoutCmd + "\necho FLEET_STOCKOUT_RECORD {}",
+		"stockout, a value led by a dash": strings.Replace(stockoutBareCmd, "--cluster c1", "--cluster -c1", 1),
+		"stockout, flags out of order":    strings.Replace(stockoutBareCmd, "--location us-central1 --cluster c1", "--cluster c1 --location us-central1", 1),
+		"stockout, the merge":             "python3 " + lib.ScriptRoot + "fleet-audit/fleet_stockout.py --merge-records p1/us-central1/c1=/tmp/r.json",
+		"stockout, no --cluster-record":   strings.Replace(stockoutBareCmd, "--cluster-record ", "", 1),
 	} {
 		if got := v.match(cmd); got != nil {
 			t.Errorf("%s: %q qualifies under %+v, want it not to", name, cmd, *got)
