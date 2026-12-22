@@ -272,9 +272,9 @@ const (
 	// below this limit puts the limit back under the caps there, and the
 	// install's default cluster type is where the eviction returns. The render
 	// therefore writes the request, equal to the limit
-	// (withEphemeralStorageRequest), and does not leave it to the API server's
-	// default: a Deployment admitted when the limit was 2Gi keeps the 2Gi
-	// request that default wrote, no field manager owns it so no apply of the
+	// (withEphemeralStorageRequest), and does not leave it to admission: on a
+	// Deployment admitted when the limit was 2Gi, Autopilot wrote a 2Gi request
+	// into the template, no field manager owns it so no apply of the
 	// operator's removes it, and Autopilot lowers the 8Gi limit to it. 8Gi
 	// stays inside the 10Gi Autopilot admits per pod.
 	credentialProxyCPULimit              = "2"
@@ -388,17 +388,6 @@ func credentialProxyMinimumMemoryLimitBytes(outputCapBytes int64) int64 {
 		credentialProxyMinimumAdmittedRequests*credentialProxyRequestCostBytes(outputCapBytes)
 }
 
-// resolveCredentialProxyResources merges the CR's override over the tier's
-// row (credentialProxyTierResources; the small row is the defaults).
-//
-// Per key rather than wholesale, which is the opposite of what
-// spec.deployment.resources does for the agent container, and on purpose: the
-// one setting an install reaches for is the memory limit (#2324), and a
-// wholesale replacement would make "raise the limit to 2Gi" silently drop the
-// CPU request Autopilot sizes the pod by and the ephemeral-storage limit that
-// bounds the vcs scratch. Each key the override carries wins; each it
-// omits keeps the operator's value. Claims, the fourth map on
-// ResourceRequirements, are not carried: the proxy pod names no ResourceClaim.
 // withEphemeralStorageRequest is resources with an ephemeral-storage request
 // equal to its ephemeral-storage limit where it has the limit and no request
 // (credentialProxyEphemeralStorageLimit says why the render states it). A
@@ -415,6 +404,17 @@ func withEphemeralStorageRequest(resources corev1.ResourceRequirements) corev1.R
 	return resources
 }
 
+// resolveCredentialProxyResources merges the CR's override over the tier's
+// row (credentialProxyTierResources; the small row is the defaults).
+//
+// Per key rather than wholesale, which is the opposite of what
+// spec.deployment.resources does for the agent container, and on purpose: the
+// one setting an install reaches for is the memory limit (#2324), and a
+// wholesale replacement would make "raise the limit to 2Gi" silently drop the
+// CPU request Autopilot sizes the pod by and the ephemeral-storage limit that
+// bounds the vcs scratch. Each key the override carries wins; each it
+// omits keeps the operator's value. Claims, the fourth map on
+// ResourceRequirements, are not carried: the proxy pod names no ResourceClaim.
 func resolveCredentialProxyResources(deployment *agentv1alpha1.DeploymentSpec, tier sizingTier) corev1.ResourceRequirements {
 	return resolveCredentialProxyResourcesFor(deployment, false, tier)
 }

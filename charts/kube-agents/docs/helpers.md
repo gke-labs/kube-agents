@@ -2066,7 +2066,7 @@ The credential proxy's footprint entry with platformAgent.deployment.credentialP
 merged over it, per key, as resolveCredentialProxyResources does in the operator
 (k8s-operator/internal/controller/credential_proxy_manifests.go): a key the override
 carries replaces that number, a key it omits keeps footprint.yaml's -- with the exceptions below. The first
-follows the API server rather than the operator. The operator renders a CPU and a
+is the ephemeral-storage request. The operator renders a CPU and a
 memory request explicitly, so an override that raises only the limit leaves the request where
 the operator put it. It renders the ephemeral-storage request equal to the limit: the 8Gi
 request in footprint.yaml is that limit (scripts/generate_chart_footprint.py counts an absent
@@ -2324,7 +2324,7 @@ _before the define, above:_ `{{- define "kube-agents.sizingTierFootprintEntry" -
 A footprint entry at a sizing tier: the entry's six numbers with the tier row's
       requests and limits written over them, parsed as the footprint records them, so the
       override helpers merge over the row the operator renders. An ephemeral-storage
-      limit in a row sets the request too (the API server defaults it so). Takes
+      limit in a row sets the request too (the pod requests its limit). Takes
       (dict "workload" <footprint entry> "tier" <name> "container" <key> "autopilot"
       <bool>) and returns the entry as JSON. With autopilot set, a row's
       autopilotRequests are written in place of its requests; the quota preflight

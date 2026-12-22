@@ -99,8 +99,8 @@ func sizingRecordReconciler(agent client.Object, workloads []client.Object) *Pla
 }
 
 // The broker's rows limit ephemeral-storage and do not request it. A
-// Deployment admitted when the limit was lower keeps the request the API
-// server defaulted then, which no field manager owns, and Autopilot lowers
+// Deployment admitted when the limit was lower keeps the request Autopilot's
+// admission wrote then, which no field manager owns, and Autopilot lowers
 // the new limit to it. The render states the request so the operator's apply
 // owns the field and moves it with the limit.
 func TestTheBrokerContainerRequestsItsEphemeralStorageLimit(t *testing.T) {
@@ -138,6 +138,8 @@ func TestResourcesWithNoEphemeralStorageLimitGetNoRequest(t *testing.T) {
 
 // The template the render writes settles at its own tier, and the stale
 // shape does not: its broker runs under the row's ephemeral-storage limit.
+// This holds without the rendered request too; it keeps the settled check
+// from counting the stale shape as the row's.
 func TestATierSettlesOnTheRenderedTemplateAndNotOnAStaleEphemeralStorageRequest(t *testing.T) {
 	t.Parallel()
 	for _, tier := range []sizingTier{sizingTierSmall, sizingTierMedium, sizingTierFleet} {
