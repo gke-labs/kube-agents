@@ -62,8 +62,7 @@ class C1IsolationIsStructural(unittest.TestCase):
     # quietly match nothing and pass. Since #913 the model's tools run in the
     # shell sandbox (`shell`), and `platform-agent` is the Hermes loop the
     # model drives in the gateway pod. `agent-api-auth` is the gateway pod's
-    # door sidecar, which holds the model API key, the session store's key and
-    # the watcher's broker token (it was `agent-api-proxy`).
+    # door sidecar, which holds credentials (it was `agent-api-proxy`).
     SANDBOX_CONTAINER = "platform-agent"
     AGENT_CONTAINERS = frozenset({"platform-agent", "shell"})
     CREDENTIAL_CONTAINERS = frozenset({"envoy-credential-proxy", "agent-api-auth"})
@@ -77,13 +76,9 @@ class C1IsolationIsStructural(unittest.TestCase):
     # reloader signals nats-server by PID. It holds no agent or credential
     # container, which the test asserts rather than assumes.
     PID_SHARING_PODS = frozenset({"platformagent-a2a-nats"})
-    # The one pair in a pod of its own that runs at one UID, known and
-    # accepted until the Hermes loop is removed: the gateway pod's renders put
-    # every container on its data volume at one UID, since Hermes re-chmods
-    # its home 0700 (platformagent_manifests.go, the umask note). The door
-    # sidecar reaches nothing of its own through that (no shared PID
-    # namespace; its HOME, /tmp and kubeconfig are its own). Retire this
-    # exemption, and the pair, with the Hermes removal.
+    # platform-agent and agent-api-auth are an accepted pair until Hermes
+    # removal, when the pod goes away. The UID test fails if the pair stops
+    # rendering, so the carve-out can't outlive it.
     SAME_UID_CARVE_OUT = frozenset({("platform-agent", "agent-api-auth")})
 
     def _workloads(self):
@@ -1048,8 +1043,7 @@ class C1IsolationIsStructural(unittest.TestCase):
     def test_C1_the_split_broker_pod_holds_no_sandbox_container(self) -> None:
         """The broker's pod is only a boundary if nothing the model drives is
         in it. Every pod holding the credential proxy holds no agent
-        container, on every rendered shape. (The gateway's door sidecar sits
-        with the Hermes loop by design, and is held by the UID test above.)
+        container, on every rendered shape.
         """
         proxies = 0
         for subject, _, _, containers in self._workloads():
