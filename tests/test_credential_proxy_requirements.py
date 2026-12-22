@@ -70,6 +70,12 @@ SCOPE_PUBLISHER_GO = (
 )
 SCOPE_PUBLISHER_PYTHON_RE = re.compile(r'^\s*scopePublisherPython\s*=\s*"([^"]+)"$', re.MULTILINE)
 SCOPE_PUBLISHER_SCRIPT_RE = re.compile(r'^\s*scopePublisherScript\s*=\s*"([^"]+)"$', re.MULTILINE)
+# The publisher, the module it takes its lookups from and the name it imports
+# that module under, and the module whose profile seeding it must not reach.
+SCOPE_PUBLISHER = REPO_ROOT / "agents" / "platform" / "scripts" / "scope_publisher.py"
+RECONCILE = REPO_ROOT / "agents" / "platform" / "scripts" / "cluster_agent_reconcile.py"
+RECONCILE_ALIAS = "rec"
+PROFILE_MODULE = "cluster_agent_profile"
 ENTRY_SCRIPT_RE = re.compile(r"/opt/defaults/scripts/(\w+)\.py")
 
 # The package that provides each third-party module the closure imports, by the
@@ -163,6 +169,9 @@ CLIENT_PACKAGE = "google-api-python-client"
 LOCK_INSTALL_FLAG = "--require-hashes"
 LOCK_NAME = REQUIREMENTS_LOCK.name
 HERMES_VENV_PYTHON = "/opt/hermes/.venv/bin/python3"
+# The line that makes that path a symlink to the image's interpreter, for the
+# scope publisher Job, whose command names the path.
+HERMES_VENV_SYMLINK = f"ln -s /usr/local/bin/python3 {HERMES_VENV_PYTHON}"
 
 
 def _normalise(name: str) -> str:
@@ -363,8 +372,56 @@ class RequirementsCoverTheImportsTest(unittest.TestCase):
         (script,) = SCOPE_PUBLISHER_SCRIPT_RE.findall(source)
         (python,) = SCOPE_PUBLISHER_PYTHON_RE.findall(source)
         self.assertEqual(ENTRY_SCRIPT_RE.findall(script), list(OPERATOR_JOB_ENTRY_MODULES))
-        self.assertEqual(python, f"{BIN_DIR}/python3")
-        self.assertIn(PYTHON3_SYMLINK, _stage_body(DOCKERFILE.read_text(encoding="utf-8"), PROXY_TOOLS_STAGE))
+        # The Job names the path every released image of this lineage has. In
+        # this image it is the symlink the proxy-tools stage makes to the
+        # interpreter that start-services uses.
+        self.assertEqual(python, HERMES_VENV_PYTHON)
+        tools = _stage_body(DOCKERFILE.read_text(encoding="utf-8"), PROXY_TOOLS_STAGE)
+        self.assertIn(HERMES_VENV_SYMLINK, tools)
+        self.assertIn(PYTHON3_SYMLINK, tools)
+
+    def test_the_scope_publisher_reaches_no_profile_seeding(self) -> None:
+        # The four untaken imports of cluster_agent_profile.py sit in its
+        # profile seeding. The publisher reaches that module only through the
+        # functions and classes of cluster_agent_reconcile it uses, so none of
+        # them, nor one they use in turn, may name a symbol the reconcile
+        # imports from it.
+        publisher = ast.parse(SCOPE_PUBLISHER.read_text(encoding="utf-8"))
+        reconcile = ast.parse(RECONCILE.read_text(encoding="utf-8"))
+        definitions = {
+            node.name: node
+            for node in reconcile.body
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+        }
+        profile_names = {
+            alias.asname or alias.name
+            for node in reconcile.body
+            if isinstance(node, ast.ImportFrom) and node.module == PROFILE_MODULE
+            for alias in node.names
+        }
+        self.assertTrue(profile_names, f"{RECONCILE.name} imports nothing from {PROFILE_MODULE}; the walk is stale")
+        todo = [
+            node.attr
+            for node in ast.walk(publisher)
+            if isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == RECONCILE_ALIAS
+        ]
+        self.assertTrue(
+            set(todo) & set(definitions),
+            f"the publisher uses no function of {RECONCILE.name} as `{RECONCILE_ALIAS}.<name>`; the walk is stale",
+        )
+        reached: set[str] = set()
+        while todo:
+            name = todo.pop()
+            if name in reached or name not in definitions:
+                continue
+            reached.add(name)
+            todo += [node.id for node in ast.walk(definitions[name]) if isinstance(node, ast.Name)]
+        for name in sorted(reached):
+            named = {node.id for node in ast.walk(definitions[name]) if isinstance(node, ast.Name)}
+            with self.subTest(function=name):
+                self.assertFalse(named & profile_names)
 
     def test_every_third_party_import_has_a_declared_package(self) -> None:
         declared = set(_pins(REQUIREMENTS_IN))

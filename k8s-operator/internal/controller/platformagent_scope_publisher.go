@@ -106,10 +106,13 @@ const (
 	// (agents/platform/scripts/scope_publisher.py, shipped under
 	// /opt/defaults/scripts like the rest of the platform scripts). The
 	// broker image holds the same script directory as the agent image and is
-	// not built on Hermes, so the Job does not need the agent image.
-	// tests/test_credential_proxy_requirements.py holds that image's Python
-	// packages to what the publisher imports.
-	scopePublisherPython = "/usr/local/bin/python3"
+	// not built on Hermes, so the Job does not need the agent image. Every
+	// released broker image has the interpreter at this path: a symlink to
+	// its own interpreter since the image stopped being built on Hermes, the
+	// Hermes venv before that. tests/test_credential_proxy_requirements.py
+	// holds the symlink, and that image's Python packages to what the
+	// publisher imports.
+	scopePublisherPython = "/opt/hermes/.venv/bin/python3"
 	scopePublisherScript = "/opt/defaults/scripts/scope_publisher.py"
 
 	// The publisher container's env, read by scope_publisher.py.
@@ -662,7 +665,7 @@ func buildScopePublisherJob(agent *agentv1alpha1.PlatformAgent, start time.Time,
 					Containers: []corev1.Container{{
 						Name:            scopePublisherContainer,
 						Image:           resolveCredentialProxyImage(agent.Spec.Deployment),
-						ImagePullPolicy: scopePublisherPullPolicy(agent),
+						ImagePullPolicy: credentialProxyImagePullPolicy(agent),
 						Command:         []string{scopePublisherPython, scopePublisherScript},
 						Env:             scopePublisherContainerEnv(agent),
 						VolumeMounts: []corev1.VolumeMount{
@@ -687,15 +690,6 @@ func scopeManagementProject(agent *agentv1alpha1.PlatformAgent) string {
 		return ""
 	}
 	return agent.Spec.Harness.ProjectID
-}
-
-// scopePublisherPullPolicy is the broker image's pull policy, as the broker
-// takes it: spec.deployment.imagePullPolicy, else Always.
-func scopePublisherPullPolicy(agent *agentv1alpha1.PlatformAgent) corev1.PullPolicy {
-	if agent.Spec.Deployment != nil && agent.Spec.Deployment.ImagePullPolicy != nil {
-		return *agent.Spec.Deployment.ImagePullPolicy
-	}
-	return corev1.PullAlways
 }
 
 // scopePublishDecision is what the schedule decides for one pass: whether to

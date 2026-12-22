@@ -215,7 +215,7 @@ func TestTheScopePublisherJob(t *testing.T) {
 		t.Errorf("pod security context %+v, want the broker's UID and group", pod.SecurityContext)
 	}
 	if len(pod.ImagePullSecrets) != 1 || pod.ImagePullSecrets[0].Name != "registry-creds" {
-		t.Errorf("pull secrets %v, want the agent image's registry-creds", pod.ImagePullSecrets)
+		t.Errorf("pull secrets %v, want the broker image's registry-creds", pod.ImagePullSecrets)
 	}
 	if pod.ServiceAccountName != "test-agent-scope-publisher" || pod.RestartPolicy != corev1.RestartPolicyNever ||
 		pod.AutomountServiceAccountToken == nil || *pod.AutomountServiceAccountToken {
@@ -235,8 +235,8 @@ func TestTheScopePublisherJob(t *testing.T) {
 	}
 
 	c := pod.Containers[0]
-	if strings.Join(c.Command, " ") != "/usr/local/bin/python3 /opt/defaults/scripts/scope_publisher.py" {
-		t.Errorf("command %v, want the broker image's interpreter and the publisher script", c.Command)
+	if strings.Join(c.Command, " ") != scopePublisherPython+" "+scopePublisherScript {
+		t.Errorf("command %v", c.Command)
 	}
 	// The Job runs from the broker image, which is not built on Hermes, and
 	// not from the agent image.
