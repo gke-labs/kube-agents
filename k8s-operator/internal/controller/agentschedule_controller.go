@@ -477,12 +477,15 @@ func agentScheduleOrigin(sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha
 // script is accept()'s check, once it has read the profile. spec.writes is
 // held the same way: the operator alone copies write families to a built-in
 // (platformagent_unattended_writes.go), so any other schedule that carries
-// them is not accepted.
+// them is not accepted. spec.settings likewise: the operator alone copies the
+// install's helper settings onto a built-in (platformagent_schedule_settings.go).
 func agentScheduleScriptProblem(sched *agentv1alpha1.AgentSchedule, origin string) string {
 	hasPrompt, hasScript := sched.Spec.Prompt != "", sched.Spec.Script != ""
 	switch {
 	case len(sched.Spec.Writes) > 0 && origin != agentv1alpha1.AgentScheduleOriginBuiltin:
 		return "spec.writes names write families, which only a built-in schedule the PlatformAgent renders may carry"
+	case sched.Spec.Settings != nil && origin != agentv1alpha1.AgentScheduleOriginBuiltin:
+		return "spec.settings carries helper settings, which only a built-in schedule the PlatformAgent renders may carry"
 	case hasPrompt == hasScript:
 		return "exactly one of spec.prompt and spec.script must be set"
 	case hasScript && (len(sched.Spec.Skills) > 0 || sched.Spec.MaxTurns != nil):
