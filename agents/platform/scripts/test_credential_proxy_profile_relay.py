@@ -6,7 +6,8 @@ that the broker makes for such a caller
 (credential_proxy.profile_api_relay_refusal): the listed entries and no other,
 a task credential with a target, the project of the task named by its ID, no
 query key that can name another project, a target that is not excluded or
-held, and no Monitoring or Trace read while the install excludes a cluster.
+held, and no unfiltered Monitoring or Trace read while the install excludes
+a cluster.
 They also hold the log rule in the relay's body step
 (CredentialProxyHandler._api_relay_body): a profile caller's Logging filter
 gets the clause that leaves out the container logs of the profile namespace
