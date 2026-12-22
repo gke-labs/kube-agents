@@ -77,6 +77,11 @@ def test_a_no_task_answer_without_a_steer_ack_is_the_turns_answer(monkeypatch, n
     assert reply.trajectory[-1]["status"] == "completed"
     assert not any(harness.INFRA_FAILURE_MARKER in e for e in reply.errors)
     assert reply.errors == [], "the door's 'started no task' line is not an error of an answered turn"
+    # It ran no task: the metadata says so, with nothing left of the refusal.
+    assert reply.metadata["outcome"] == inject.OUTCOME_ANSWERED_WITHOUT_TASK
+    assert "refusal" not in reply.metadata and "refusal_error" not in reply.metadata
+    assert reply.metadata["terminal_state"] is None
+    assert harness._turn_session_pod(reply, CONVERSATION) == ""
 
 
 @pytest.mark.parametrize("ack", inject.STEER_ACKS)
@@ -89,13 +94,37 @@ def test_a_no_task_answer_with_a_steer_ack_is_retried_then_infrastructure(monkey
     assert "was absorbed as a steer 3 times" in failure.errors[0]
 
 
+RUNNING_TASK_TEXTS = {
+    "profile-while-running": "not started: a task is still running here; stop it or wait for it before asking an agent profile",
+    "confirm-while-running": "not started: a task is still running here; stop it or wait for it before confirming a change",
+    "fan-out": "⚠️ 3 delegated tasks are running. Say stop to cancel them.",
+    "fan-out-one": "⚠️ 1 delegated task is running. Say stop to cancel it.",
+    "delegation": "🚫 not allowed to reach cluster from here",
+    "change-requested": inject.RUNNING_TASK_NOTICES[5],
+    "not-requester": inject.RUNNING_TASK_NOTICES[6],
+    "owner-cleared": inject.RUNNING_TASK_NOTICES[7],
+    "tier": "⚠️ not sent: the running task is at tier admin and you're at tier read; ask someone at that tier to pass it on, or ask in a new thread",
+    "steer-not-sent": "⚠️ could not send that to the running task; it is still working on the original instruction",
+}
+
+
+@pytest.mark.parametrize("text", list(RUNNING_TASK_TEXTS.values()), ids=list(RUNNING_TASK_TEXTS))
+def test_a_notice_that_a_task_is_still_running_is_retried_then_infrastructure(monkeypatch, text):
+    """A confirm in the relay-clear window gets a "still running" notice, not a steer ack;
+    it is the same race, so it is sent again, and after the attempts it is infrastructure."""
+    reply, failure, sent = _send(monkeypatch, [_no_task(text)])
+    assert reply is None
+    assert sent == ["/reply", "/reply-2", "/reply-3"]
+    assert failure.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+
+
 def test_a_steer_ack_beside_other_text_is_still_a_steer(monkeypatch):
     reply, failure, sent = _send(monkeypatch, [_no_task(REFUSED_NOTE, inject.STEER_ACKS[1])])
     assert reply is None and len(sent) == 3
 
 
 def test_a_no_task_answer_with_no_text_keeps_todays_retry(monkeypatch):
-    """A deduped or silent no-task answer shows nothing: it is read as a steer, as before."""
+    """An answer whose entries show no text (only reports, task entries, empty posts) is read as a steer, as before."""
     answered = AgentResult(
         output="done", trajectory=[], tokens={}, errors=[],
         metadata={"final_message": "done", "task_id": "task-2", "outcome": inject.OUTCOME_TERMINAL},
@@ -146,6 +175,51 @@ def _gateway_acks(source: Path) -> tuple[str, ...]:
     )
 
 
+# Each running-task notice: its Go file and constant, in RUNNING_TASK_NOTICES' order.
+NOTICE_CONSTANTS = (
+    ("profiles.go", "noticeProfileWhileRunning"),
+    ("profiles.go", "noticeConfirmWhileRunning"),
+    ("fanout.go", "noticeFanOutSteer"),
+    ("fanout.go", "noticeFanOutSteerOne"),
+    ("delegation.go", "noticeDelegationNotAllowed"),
+    ("gateway.go", "noticeSteerChangeRequested"),
+    ("gateway.go", "noticeSteerNotRequester"),
+    ("gateway.go", "noticeSteerOwnerCleared"),
+    ("tier_membership.go", "noticeSteerTierDiffers"),
+    ("gateway.go", "noticeSteerNotSent"),
+)
+
+
+def _go_string_any(source: Path, name: str) -> str:
+    """As :func:`_go_string`, for a constant declared alone (``const name = "..."``) too."""
+    found = re.search(rf'^\s*(?:const\s+)?{name}\s*=\s*"([^"]*)"$', source.read_text(encoding="utf-8"), re.MULTILINE)
+    assert found, f"{name} is gone from {source.name}"
+    return found.group(1)
+
+
+def _longest_fixed_text(value: str) -> str:
+    return max(re.split(r"%[sdv]", value), key=len)
+
+
+def _gateway_notices(root: Path) -> tuple[str, ...]:
+    return tuple(_longest_fixed_text(_go_string_any(root / f, name)) for f, name in NOTICE_CONSTANTS)
+
+
+def test_the_running_task_notices_are_the_gateways():
+    """A reworded notice must fail here, not quietly turn a race into a graded answer."""
+    assert inject.RUNNING_TASK_NOTICES == _gateway_notices(GATEWAY)
+
+
+def test_a_reworded_running_task_notice_fails_the_check(tmp_path):
+    for f, _ in NOTICE_CONSTANTS:
+        (tmp_path / f).write_text((GATEWAY / f).read_text(encoding="utf-8"), encoding="utf-8")
+    profiles = tmp_path / "profiles.go"
+    profiles.write_text(
+        profiles.read_text(encoding="utf-8").replace("before confirming a change", "before you confirm"), encoding="utf-8"
+    )
+    assert inject.RUNNING_TASK_NOTICES != _gateway_notices(tmp_path)
+
+
 def test_the_steer_acks_are_the_gateways():
     """The harness tells a steer from the gateway's own answer by these texts. A
     reworded ack must fail here, not quietly turn steers into graded answers."""
@@ -169,3 +243,44 @@ def test_the_answer_reaches_the_merged_record(monkeypatch):
     assert merged.output == COMMIT_NOTE
     assert merged.metadata["final_message"] == COMMIT_NOTE
     assert merged.trajectory[-1]["name"] == inject.ANSWERED_WITHOUT_TASK_ENTRY
+
+
+def test_the_door_answers_entries_reach_the_follow_up_result(monkeypatch):
+    """The wiring: a real InjectTask's answer entries become the follow-up's answer texts."""
+    from kube_agents_bench import pushed_report
+
+    class OfflineTask(inject.InjectTask):
+        def preflight(self):
+            return inject.Probe(grace_seconds=1.0)
+
+    def request(url, timeout, token, payload=None):
+        return {
+            "conversation": CONVERSATION,
+            "refusal": inject.REFUSAL_NO_TASK,
+            "note": "answered without a task",
+            "entries": [
+                {"seq": 4, "kind": inject.ENTRY_POST, "text": COMMIT_NOTE},
+                {"seq": 5, "kind": inject.ENTRY_POST, "text": "a relayed report", inject.ENTRY_REPORT_FIELD: True},
+            ],
+        }
+
+    monkeypatch.setenv("AGENT_TRANSPORT", "inject")
+    monkeypatch.setenv("AGENT_INJECT_TOKEN", "tok")
+    monkeypatch.setenv("AGENT_INJECT_URL", "http://127.0.0.1:1")
+    monkeypatch.setattr(inject, "_request", request)
+    monkeypatch.setattr(harness.inject, "InjectTask", OfflineTask)
+    monkeypatch.setattr(harness, "_inject_identity", lambda: pytest.fail("a follow-up minted a new identity"))
+    follow_up = harness._InjectFollowUp(
+        conversation=CONVERSATION, run_id="r", case_id="c", repetition="1", suffix=pushed_report.REPLY_SUFFIX,
+    )
+    got = harness.KubeAgentsHarness()._execute_inject("Confirm proposal 1A2B3C", follow_up=follow_up)
+    assert got.metadata["outcome"] == inject.OUTCOME_NOT_ACCEPTED
+    assert got.metadata["answer_texts"] == [COMMIT_NOTE]
+
+
+def test_option_click_reads_the_no_first_event_ack_as_a_steer():
+    """option_click shares the acks now, so the third one, the no-first-event ack, counts too."""
+    texts = [{"kind": inject.ENTRY_POST, "text": "✏️ steering sent — task `t-9` has shown nothing on its event stream yet"}]
+    got = option_click.refused_entry(texts, inject.REFUSAL_NO_TASK, "")
+    assert got["args"]["steer_acknowledged"] is True
+    assert got["status"] == "error"

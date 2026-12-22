@@ -7266,16 +7266,17 @@ class KubeAgentsHarness(AgentHarness):
                 and reply.metadata.get("refusal") == inject.REFUSAL_NO_TASK
             )
             texts = [t for t in reply.metadata.get(_ANSWER_TEXTS_KEY) or [] if t]
-            if no_task and texts and not inject.holds_steer_ack(texts):
-                # The gateway answered the message without starting a task
-                # and without taking it as a steer: a typed confirm (its
-                # commit line or its refusal), a refused steer, a status
+            if no_task and texts and not inject.landed_on_a_running_task(texts):
+                # The gateway answered the message itself without starting a
+                # task: a typed confirm's commit line or refusal, a status
                 # answer. That answer is the turn's: it is never retried,
                 # and never infrastructure.
                 return self._answered_without_task(reply, conversation, texts), None
-            # A steer the relay absorbed shows the gateway's steer ack. An
-            # answer with no shown text at all (a deduped or silent one) is
-            # still read as one, as before.
+            # The message landed while the earlier task was still active (a
+            # steer ack, or a notice that a task is still running) and is
+            # sent again once the relay has released that record. An answer
+            # whose entries show no text (only reports, task entries or empty
+            # posts) is still read that way, as before.
             absorbed = no_task
             if not absorbed:
                 break
@@ -7320,7 +7321,19 @@ class KubeAgentsHarness(AgentHarness):
         refusal_error = reply.metadata.pop(_REFUSAL_ERROR_KEY, None)
         reply.errors = [e for e in reply.errors if e != refusal_error]
         reply.output = note
-        reply.metadata["final_message"] = note
+        # It ran no task: no terminal state and no session pod, set rather
+        # than left out so a merge doesn't carry the earlier turn's over it
+        # (``""`` is the pod read's "found none"; None would read as a read
+        # that failed).
+        reply.metadata.pop("refusal", None)
+        reply.metadata.update(
+            {
+                "final_message": note,
+                "outcome": inject.OUTCOME_ANSWERED_WITHOUT_TASK,
+                "terminal_state": None,
+                "session_pod": "",
+            }
+        )
         reply.trajectory.append(inject.answered_without_task_entry(conversation, note))
         return reply
 

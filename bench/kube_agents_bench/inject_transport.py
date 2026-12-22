@@ -64,6 +64,7 @@ from typing import Any
 
 __all__ = [
     "ANSWERED_WITHOUT_TASK_ENTRY",
+    "OUTCOME_ANSWERED_WITHOUT_TASK",
     "answered_without_task_entry",
     "CANCEL_SUFFIX",
     "DEFAULT_AUTHOR",
@@ -127,8 +128,10 @@ __all__ = [
     "parse_reason",
     "refusal_detail",
     "shows_a_run",
+    "RUNNING_TASK_NOTICES",
     "STEER_ACKS",
     "holds_steer_ack",
+    "landed_on_a_running_task",
     "shown_texts",
 ]
 
@@ -359,6 +362,10 @@ ROUTE_ENTRY = "harness_door_route"
 #: confirm's commit line or refusal, a refused steer. ``result.note`` is what
 #: the gateway said, which is also the turn's answer.
 ANSWERED_WITHOUT_TASK_ENTRY = "harness_answered_without_task"
+#: The ``outcome`` of a follow-up the gateway answered without a task
+#: (:data:`ANSWERED_WITHOUT_TASK_ENTRY`): it ran no task, so it has no
+#: terminal state and no session pod.
+OUTCOME_ANSWERED_WITHOUT_TASK = "answered-without-task"
 # How many child tasks the chain minted, every delegation counted, so two to
 # platform read 2 where ``childAddressees`` names platform once. Sent on every
 # read like the addressees: ``0`` when nothing was delegated, ``null`` for a
@@ -664,6 +671,32 @@ STEER_ACKS = (
     "✏️ steering sent — the worker picks it up at its next turn boundary if the task is still running",
     "✏️ steering sent — task `",
 )
+# The gateway's answers to a message that lands while an earlier task is still
+# the conversation's active one, other than a steer it sent: a profile ask or
+# a confirm refused while a task runs (``noticeProfileWhileRunning`` and
+# ``noticeConfirmWhileRunning`` in ``profiles.go``), text refused while
+# delegated tasks run (``noticeFanOutSteer`` and ``noticeFanOutSteerOne`` in
+# ``fanout.go``), a steer refused (``noticeDelegationNotAllowed`` in
+# ``delegation.go``, ``noticeSteerChangeRequested``, ``noticeSteerNotRequester``
+# and ``noticeSteerOwnerCleared`` in ``gateway.go``, ``noticeSteerTierDiffers``
+# in ``tier_membership.go``), and a steer that could not be sent
+# (``noticeSteerNotSent``, a transient store or publish failure). Each is
+# matched by its longest text between format verbs. A follow-up answered
+# with one of them landed before the relay released the earlier task's
+# record, the window a steer ack also shows, so it is retried the same way.
+# A test holds these to the Go source.
+RUNNING_TASK_NOTICES = (
+    "a task is still running here; stop it or wait for it before asking an agent profile",
+    "a task is still running here; stop it or wait for it before confirming a change",
+    " delegated tasks are running. Say stop to cancel them.",
+    "⚠️ 1 delegated task is running. Say stop to cancel it.",
+    "🚫 not allowed to reach ",
+    "⚠️ not sent: the running task is making a confirmed change, and what it's asked to do can't change while it runs. Stop it, then send what you want as a new confirm.",
+    "⚠️ not sent: the running task was asked for by someone else, and only they can add to it while it runs. Ask for what you need in a new message once it's done.",
+    "⚠️ not sent: the running task has been going long enough that it no longer takes more input. Ask for what you need in a new message once it's done.",
+    "; ask someone at that tier to pass it on, or ask in a new thread",
+    "⚠️ could not send that to the running task; it is still working on the original instruction",
+)
 # What each one means, in the words the run's record carries. The publish
 # failure is its own class rather than part of the refusal above because it
 # says something different about the install: the door and the principal map
@@ -863,6 +896,12 @@ def answered_without_task_entry(conversation: str, note: str) -> dict[str, Any]:
 def holds_steer_ack(texts: Any) -> bool:
     """Whether any of ``texts`` holds one of the gateway's :data:`STEER_ACKS`."""
     return any(ack in str(text) for ack in STEER_ACKS for text in texts or [])
+
+
+def landed_on_a_running_task(texts: Any) -> bool:
+    """Whether ``texts`` show the message landed while an earlier task was still
+    active: a steer ack (:data:`STEER_ACKS`) or one of :data:`RUNNING_TASK_NOTICES`."""
+    return holds_steer_ack(texts) or any(n in str(t) for n in RUNNING_TASK_NOTICES for t in texts or [])
 
 def conversation_key(run_id: str, case_id: str, repetition: str) -> str:
     """The conversation key for one case's repetition in one run, unprefixed."""
