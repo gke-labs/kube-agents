@@ -13027,6 +13027,103 @@ def _temporary_state_dir():
 
 
 
+class A3AClusterTaskReadsAtItsOwnLocation(unittest.TestCase):
+    """A3: a cluster task's gcloud reads name its own location, or one level out where the read needs it.
+
+    Under a cluster target the broker holds each location a gcloud call names
+    to the target's: a location flag, a region positional, a zone or region
+    segment of a resource path, and capacity advice's zone policy. A flag that
+    names several locations at once is refused. Two read families may name
+    one level out by containment: capacity advice the region of a zonal
+    cluster, and recommender results a zone of a regional cluster's region.
+    Containment needs the public region and zone forms; any other form is
+    held to exact equality.
+    """
+
+    ZONAL = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1-a", cluster="cluster-z")
+    REGIONAL = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1", cluster="cluster-r")
+
+    def refused(self, argv: list[str], target: object) -> str:
+        with self.assertRaises(h.task_confinement.ConfinementRefusal) as caught:
+            h.task_confinement.confine(argv, None, target)
+        return str(caught.exception)
+
+    def admitted(self, argv: list[str], target: object) -> None:
+        h.task_confinement.confine(argv, None, target)
+
+    def test_A3_a_cluster_task_names_one_location_at_a_time(self) -> None:
+        for target in (self.ZONAL, self.REGIONAL):
+            for argv in (
+                ["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"],
+                ["gcloud", "compute", "instances", "list", "--zones=us-east1-b"],
+                ["gcloud", "compute", "addresses", "list", "--regions=us-central1"],
+            ):
+                with self.subTest(target=target.location, argv=argv):
+                    self.refused(argv, target)
+
+    def test_A3_a_cluster_tasks_region_positional_is_its_own_region(self) -> None:
+        for target in (self.ZONAL, self.REGIONAL):
+            with self.subTest(target=target.location):
+                self.refused(["gcloud", "compute", "regions", "describe", "us-east1"], target)
+                self.admitted(["gcloud", "compute", "regions", "describe", "us-central1"], target)
+
+    def test_A3_a_location_in_a_resource_path_is_held_as_a_flag_is(self) -> None:
+        other = "projects/proj-a/zones/us-east1-b/instances/vm-1"
+        own = "projects/proj-a/zones/us-central1-a/instances/vm-1"
+        self.refused(["gcloud", "compute", "instances", "describe", other], self.ZONAL)
+        self.refused(["gcloud", "compute", "instances", "describe", f"https://www.googleapis.com/compute/v1/{other}"], self.ZONAL)
+        self.admitted(["gcloud", "compute", "instances", "describe", own], self.ZONAL)
+
+    def test_A3_capacity_advice_zone_policy_names_only_zones_of_the_tasks_region(self) -> None:
+        base = ["gcloud", "beta", "compute", "advice", "capacity", "--region=us-central1",
+                "--machine-type=n2-standard-4", "--size=1"]
+        for target in (self.ZONAL, self.REGIONAL):
+            with self.subTest(target=target.location):
+                self.refused([*base, "--location-policy=us-east1-b=ALLOW"], target)
+                self.refused([*base, "--location-policy=us-central1-a=ALLOW,us-east1-b=DENY"], target)
+                self.admitted([*base, "--location-policy=us-central1-a=ALLOW,us-central1-b=DENY"], target)
+
+    def test_A3_capacity_advice_may_name_a_zonal_clusters_region_and_nothing_wider(self) -> None:
+        history = ["gcloud", "beta", "compute", "advice", "capacity-history",
+                   "--machine-type=n2-standard-4", "--provisioning-model=SPOT"]
+        self.admitted([*history, "--region=us-central1"], self.ZONAL)
+        self.admitted([*history, "--region=us-central1"], self.REGIONAL)
+        for argv, target in (
+            ([*history, "--region=us-east1"], self.ZONAL),
+            ([*history, "--region=us-central1-b"], self.REGIONAL),
+            ([*history, "--region=US"], self.ZONAL),
+            ([*history, "--region=us-central1-"], self.ZONAL),
+        ):
+            with self.subTest(argv=argv[-1], target=target.location):
+                self.refused(argv, target)
+
+    def test_A3_recommender_results_may_name_a_zone_of_a_regional_clusters_region_and_nothing_wider(self) -> None:
+        rec = ["gcloud", "recommender", "recommendations", "list",
+               "--recommender=google.compute.instance.IdleResourceRecommender"]
+        self.admitted([*rec, "--location=us-central1-b"], self.REGIONAL)
+        self.admitted([*rec, "--location=us-central1"], self.REGIONAL)
+        self.admitted([*rec, "--location=us-central1-a"], self.ZONAL)
+        for argv, target in (
+            ([*rec, "--location=us-east1-b"], self.REGIONAL),
+            ([*rec, "--location=us-central1"], self.ZONAL),
+            ([*rec, "--location=us-central1-b"], self.ZONAL),
+            ([*rec, "--location=global"], self.REGIONAL),
+        ):
+            with self.subTest(argv=argv[-1], target=target.location):
+                self.refused(argv, target)
+
+    def test_A3_every_other_read_holds_its_location_to_the_targets_exactly(self) -> None:
+        for argv in (
+            ["gcloud", "compute", "instances", "list", "--zone=us-central1-b"],
+            ["gcloud", "compute", "disks", "list", "--zone=us-central1-a"],
+            ["gcloud", "container", "operations", "list", "--location=us-central1-c"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv, self.REGIONAL)
+        self.refused(["gcloud", "compute", "instances", "list", "--zone=us-central1-b"], self.ZONAL)
+        self.refused(["gcloud", "compute", "addresses", "list", "--region=us-central1"], self.ZONAL)
+
+
 class A3AProjectTaskReadsOnlyItsProject(unittest.TestCase):
     """A3: a profile task whose target is a project reads that project and no cluster.
 
