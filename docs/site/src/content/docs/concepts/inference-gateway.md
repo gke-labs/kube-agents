@@ -297,7 +297,7 @@ A few fields are left as they came. They are kept only where the provider APIs p
 
 - in the assistant's own turn, a thinking block's text and signature, which the provider checks against each other. The model wrote that text from input the hook had already redacted;
 - redacted thinking and a thought signature, in the same turn;
-- provider-encrypted content, which the provider checks byte for byte. That is a Responses reasoning item's `encrypted_content`, and in the assistant's turn a web search result's `encrypted_content`, the `reasoning_details` data and signature, and the `thought_signature` LiteLLM carries on the message and its tool calls;
+- provider-encrypted content, which the provider checks byte for byte. That is a Responses reasoning item's `encrypted_content`, and in the assistant's turn a web search result's `encrypted_content`, the `reasoning_details` data and signature, and the `thought_signature` LiteLLM carries on the message and its tool calls. A tool call's `extra_content.google.thought_signature` is kept too, when it is shaped as a signature (one base64 string that decodes);
 - binary payloads of a listed type (common images, PDF, audio and video) that decode as base64 and start the way their media type does. A payload of any other type is refused.
 
 A request the hook cannot walk is refused with 400, since the same request is refused every time and a caller shouldn't retry it. That is one with no conversation, input or prompt, a `messages` or `contents` that is not a list of objects, or anything at one of the payload positions above that is not binary base64. JSON nested too deeply for the hook to follow is refused the same way: tool-call arguments too deep to decode, or any value too deep to walk.
@@ -568,13 +568,19 @@ The gateway pod also sets `LITELLM_LOCAL_MODEL_COST_MAP=True` for this provider,
 
 ### A server behind a private CA
 
-`litellm.openaiCompatible.caBundleSecretRef` names a Secret in the release namespace that holds the PEM bundle signing the server's certificate (under `key`, default `ca.crt`). The chart mounts that key read-only into the gateway pod at `/etc/litellm/openai-compatible-ca/` and points `ssl_verify` on this provider's entries at it. The bundle replaces the public roots for those entries, so it must hold every CA the server's chain needs. Nothing else trusts it: no other entry, no other pod, and no global `SSL_CERT_FILE`; the one addition is the [OAuth2 hook](#oauth2-client-credentials), which trusts it beside the system roots for the token URL. Through the installer, create the Secret first and pass its name:
+`litellm.openaiCompatible.caBundleSecretRef` names a Secret in the release namespace that holds the PEM bundle signing the server's certificate (under `key`, default `ca.crt`). The chart mounts that key read-only into the gateway pod at `/etc/litellm/openai-compatible-ca/` and points `ssl_verify` on this provider's entries at it. The bundle replaces the public roots for those entries, so it must hold every CA the server's chain needs. By default nothing else trusts it: no other entry, no other pod, and no global `SSL_CERT_FILE`. The one addition is the [OAuth2 hook](#oauth2-client-credentials), which trusts it beside the system roots for the token URL. Through the installer, create the Secret first and pass its name:
 
 ```bash
 kubectl create secret generic model-server-ca -n kubeagents-system --from-file=ca.crt=./ca.pem
 ```
 
-The [workers'](/operator/harnesses/) requests (AgentProfile workers and chat session pods, which run `core-agent`) come in on LiteLLM's Gemini-native route, which verifies the server against the public roots, not this bundle. So the workers can't reach a server behind a private CA yet; serve it with a public certificate, or in the cluster over plain HTTP.
+The [workers'](/operator/harnesses/) requests (AgentProfile workers and chat session pods, which run `core-agent`) come in on LiteLLM's Gemini-native routes (`generateContent` and `streamGenerateContent`). Those forward no `ssl_verify`, so with the default they verify the server against the public roots and fail on its certificate. For the workers to reach the server, set `litellm.openaiCompatible.trustCAProcessWide: true`.
+
+#### Trusting the CA process-wide
+
+`litellm.openaiCompatible.trustCAProcessWide` is off by default and needs `caBundleSecretRef.name`. Turned on, the bundle also joins the gateway's combined trust file. An init container writes the image's public roots, the outbound proxy's bundle when one is set, and this bundle into one file, which `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` name. The Gemini-native routes verify against that file alone.
+
+This makes the bundle trusted for every upstream the gateway calls, not only the server. The gateway's egress rule for HTTPS to public addresses is not narrowed for this provider, and with `litellm.networkPolicy: false` there is no egress limit, so the CA can vouch for any host the gateway reaches. Use a dedicated issuing CA whose certificate carries X.509 `nameConstraints` limited to the server's names, which OpenSSL enforces, rather than a broad corporate root. The file is written when the pod starts, so restart the gateway after changing the Secret. No other pod trusts it. The installer has no flag for this value; Terraform sets it through `extra_helm_values`.
 
 ### Egress to the server
 

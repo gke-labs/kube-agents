@@ -917,3 +917,25 @@ func TestTheProposeOnlyNoteHandsTheWholeAskToPlatform(t *testing.T) {
 		}
 	}
 }
+
+// Guards the operational-store routing bullet in persona.md against accidental
+// deletion; the live eval (fleet-audit-unfinished-run-reported) verifies
+// routing behaviour.
+func TestPersonaRoutesOperationalStateToPlatform(t *testing.T) {
+	data, err := os.ReadFile(repoPersona)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := string(data)
+	for _, want := range []string{
+		"install-recorded operational state",
+		"event ledger",
+		"first-run report",
+		"past fleet-audit runs",
+		"Route these to `platform`, not `project-planner`",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("persona lacks %q", want)
+		}
+	}
+}

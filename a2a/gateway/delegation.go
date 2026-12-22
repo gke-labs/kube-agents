@@ -222,12 +222,18 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		}
 		g.tellProfileParentNoChild(ctx, rec, session, taskID, reason, wireRound(round), false, false)
 	}
-	// A refusal's notice waits for the delegating turn's terminal, so the
-	// room reads the session's "delegated to platform" first and the
-	// refusal after it.
+	// A refusal's notice waits for the delegating turn's terminal. When the
+	// turn completes on its bare "delegated to platform", that line isn't
+	// posted above it (refusedHandOff), so the notice is the turn's one post.
+	// The line is the refused request's own, whatever its addressees are; a
+	// request that didn't parse has none, and its turn's result posts.
+	handOff := ""
+	if parsed {
+		handOff = req.HandOffLine()
+	}
 	refuse := func(rule, notice string, extra ...any) {
 		log.Warn("delegation refused", append(append([]any{"rule", rule}, audit...), extra...)...)
-		g.deferNotice(taskID, notice)
+		g.deferNotice(taskID, notice, handOff)
 		noChild(refusedEnd(notice))
 	}
 
@@ -389,12 +395,14 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		noChild(notStartedEnd(whyTurnStopped))
 		return
 	}
-	// A batch wider than this gateway's setting is refused whole, naming
-	// the cap, so the session can split it or choose. The adapter holds the
-	// width it was told, so this is a setting changed under a running turn,
-	// or a request from elsewhere.
-	if parsed && req.IsBatch() && len(req.Tasks) > g.cfg.DelegationWidthMax {
-		refuse(ruleDelegationWidth, fmt.Sprintf(noticeDelegationTooWide, len(req.Tasks), g.cfg.DelegationWidthMax), "tasks", len(req.Tasks))
+	// A batch wider than the parent's width (widthFor: the setting, or
+	// scriptDelegationWidth for a script run's parent) is refused whole,
+	// naming the cap, so the session can split it or choose. The adapter
+	// holds the width it was told, so this is a setting changed under a
+	// running turn, a rollback under a script run told the wider width, or a
+	// request from elsewhere.
+	if width := g.widthFor(parent); parsed && req.IsBatch() && len(req.Tasks) > width {
+		refuse(ruleDelegationWidth, fmt.Sprintf(noticeDelegationTooWide, len(req.Tasks), width), "tasks", len(req.Tasks))
 		return
 	}
 	// The adapter holds the same shape and cap and refuses blank text; a
@@ -612,8 +620,11 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 	}
 	if addressee != targetPlatform {
 		tier := capability.Tier(parent.Tier)
-		if profileParent && tier == capability.TierUnattended {
-			// A child of an unattended task (#6744) is minted at the read
+		if profileParent && parent.belowSchedule() {
+			// A child of a scheduled run (#6744), at the built-in tier or a
+			// Tier resource of its mode (#9769), at a tier the table doesn't
+			// hold, or started by a built-in trigger whatever its Tier
+			// resource became since (belowSchedule), is minted at the read
 			// tier, as a fresh root on the parent's scope (the chain checks
 			// below hold it there), and carries no trigger: an unattended
 			// grant is bound to its trigger, and only the parent writes
@@ -655,19 +666,18 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 		}
 		if profileParent && parent.belowSchedule() {
 			// The child runs at read, but for a schedule, with nobody
-			// watching: only a profile whose card lists unattended takes
-			// it, as only such a profile takes the trigger itself. So
+			// watching: only a profile whose card lists an unattended-mode
+			// tier takes it, as only such a profile takes the trigger itself. So
 			// does a grandchild: the mark rides the chain.
-			if card, ok := g.profiles.lookup(route.Profile); !ok || !cardAllowsTier(card, capability.TierUnattended) {
+			if card, ok := g.profiles.lookup(route.Profile); !ok || !cardListsUnattendedMode(card) {
 				return nil, refuseEntry(ruleDelegationUnattendedChild, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnattendedChild, route.Profile), "child", route.Profile)
 			}
-			// And a profile pinned to the child's target must list it
-			// too, as a trigger submitted there directly is held to
-			// (profileRouteFor's checkPinnedTiers at unattended).
+			// And a profile pinned to the child's target must take
+			// scheduled work too, by the mode of a tier it lists (#9769).
 			// resolveProfile already succeeded for this address above.
 			_, target, rerr := resolveProfile(g.profiles, addressee, e.Parameters, routed)
 			if rerr == nil {
-				rerr = g.checkPinnedTiers(route.Profile, target, capability.TierUnattended)
+				rerr = g.checkPinnedScheduledWork(route.Profile, target)
 			}
 			if rerr != nil {
 				return nil, refuseEntry(ruleDelegationUnattendedChild, refusalNotice(noticeDelegationRefusedFor, rerr), "child", route.Profile)
@@ -1557,10 +1567,11 @@ func (g *Gateway) dropFailedWake(ctx context.Context, rec *SessionRecord, childI
 	rec.Tasks = kept
 }
 
-// deferNotice holds a notice for the task until its terminal relays
-// (flushNotices). Render state is cache, so a gateway restart in between
-// loses it; the audit line is the record.
-func (g *Gateway) deferNotice(taskID, notice string) {
+// deferNotice holds a refusal's notice for the task until its terminal relays
+// (flushNotices), with the hand-off line of the request it refused. Render
+// state is cache, so a gateway restart in between loses both; the audit line
+// is the record.
+func (g *Gateway) deferNotice(taskID, notice, handOff string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	rs, ok := g.relays[taskID]
@@ -1569,6 +1580,16 @@ func (g *Gateway) deferNotice(taskID, notice string) {
 		g.relays[taskID] = rs
 	}
 	rs.notices = append(rs.notices, notice)
+	rs.refusedLine = handOff
+}
+
+// heldRefusalLine reports whether result is exactly the hand-off line of the
+// request a held notice refused (deferNotice), so flushNotices has a notice
+// to post in its place.
+func (g *Gateway) heldRefusalLine(rs *relayState, result string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(rs.notices) > 0 && rs.refusedLine != "" && strings.TrimSpace(result) == rs.refusedLine
 }
 
 // flushNotices posts the notices held for a task, once.
@@ -1619,6 +1640,12 @@ func (g *Gateway) wakeSession(ctx context.Context, rec *SessionRecord, child Tas
 	// The delegating turn's request, carried down a longer chain: the
 	// human's question, not an intermediate wake's gateway-authored text.
 	mayDelegate := g.wakeMayDelegate(parent, child, cardsPending)
+	// The child's words reach the session's model here as they reach a
+	// profile parent's .in (publishChildResult): scrubbed first (#9807).
+	result, reason, turns, scrubbed := wakeChildTexts(state, result, reason, turns)
+	if scrubbed {
+		g.noteChildScrubbed(scrubPathWake, child, parent.ID, state)
+	}
 	text := wakeText(state, child.ID, parent.Request, turns, result, reason, wakeAudienceFor(&parent, resultPosted), cardsPending, mayDelegate)
 	// The wake reads the child's result, which steers into the child
 	// shaped, and continues the parent's turn: it carries both entries'

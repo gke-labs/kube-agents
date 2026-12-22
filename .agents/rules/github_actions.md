@@ -204,12 +204,22 @@ a change to one of those three jobs goes into its copy in the same pull request.
 its job and its row in that test; when the last one goes, delete the workflow, the test, its name in
 `WATCHED_WORKFLOWS` (`scripts/notify_flaky_check.py`) and in `_POOL_COPY_WORKFLOWS`
 (`tests/test_gosec_in_module_checks.py`).
+Other workflows hold copies of one hosted workflow each, with a test of their own in `tests/` and a
+header that names the differences from the hosted job: `bench-tests-pool.yml` (`bench-tests` of
+`python-tests.yml`), `bus-nats-server-versions-pool.yml` (both jobs of
+`bus-nats-server-versions.yml`, with no `sudo` and no cache save) and `codeql-pool.yml` (the Go and
+Python legs of `codeql.yml`, with `upload: never` and no write scope, so code scanning keeps one
+analysis for each commit and language). To remove one of these, delete the workflow, its test and
+its name in `WATCHED_WORKFLOWS`.
 To take any other job off the pool, set its `runs-on` back to
 `ubuntu-latest`; nothing else names the pool.
 
 A job on the roster can run on the pool or, in a fork or after a change back, on a hosted runner,
 and both write the same Actions cache keys. That is accepted for the shards: the entries hold pip
-wheels and Go modules, which do not depend on the runner image. A pull request's entry is scoped
+wheels and Go modules, which do not depend on the runner image. The one entry that does, the
+shards' Python toolcache (#10568), is written only from the pool, and its key carries the image's
+OS release and the month, so a hosted run never writes it and a new image or Python patch release
+gets an entry of its own. A pull request's entry is scoped
 to that pull request. A push run on `main` writes its entries in the `main` scope from the pool, and
 every pull request restores them; those runs build merged code only.
 

@@ -143,6 +143,7 @@ class KubectlConfinementTest(unittest.TestCase):
 
     def test_the_server_flag_is_refused(self):
         self.redirect_refused(["kubectl", "get", "pods", "--server", "https://10.0.0.1"], "--server")
+        self.redirect_refused(["kubectl", "get", "pods", "--proxy-url", "http://10.0.0.1:8080"], "--proxy-url")
         self.redirect_refused(["kubectl", "get", "pods", "-s", "https://10.0.0.1"], "-s")
         self.redirect_refused(["kubectl", "get", "pods", "-As", "https://10.0.0.1"], "-s")
 
@@ -2006,7 +2007,8 @@ class ProfileRouteTableTest(unittest.TestCase):
         # on the project of the task, the sa-role-watch reads to that
         # script's report credential (report_sa_role_watch_permits), and the
         # upgrade-readiness watch's reads to its own
-        # (report_upgrade_readiness_watch_permits), and the findings read routes
+        # (report_upgrade_readiness_watch_permits), the listing-none watch's
+        # read to its own (report_listing_none_watch_permits), and the findings read routes
         # to the findings read rule (findings_read_permitted); every other route
         # stays closed to the role.
         reached = {
@@ -2019,6 +2021,7 @@ class ProfileRouteTableTest(unittest.TestCase):
             credential_proxy.API_RELAY_PREFIX,
             credential_proxy.SA_ROLE_WATCH_PREFIX,
             credential_proxy.UPGRADE_READINESS_WATCH_PREFIX,
+            credential_proxy.LISTING_NONE_WATCH_PREFIX,
         }
         for prefix, roles in credential_proxy.ROUTE_ROLES:
             with self.subTest(prefix=prefix):

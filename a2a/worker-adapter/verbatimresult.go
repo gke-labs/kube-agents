@@ -16,7 +16,9 @@ package workeradapter
 // (DefaultVerbatimResultsFile): root-owned under lib.ScriptRoot, held to the
 // script mode's file check, so neither the task's prompt nor the agent can
 // add a command to it. Each entry names a script, the flag that makes it print
-// a record, and the record line's prefix. A command qualifies only when it is
+// a record, the record line's prefix and, optionally, an args pattern its
+// arguments must match whole; no two entries share a prefix. A command
+// qualifies only when it is
 // `python3 <script> <args...>`, the flag among the args, every arg a plain
 // token with no quote, expansion, redirect or separator, and nothing after it
 // but, optionally, one quoted-delimiter heredoc that feeds its stdin. Any
@@ -86,11 +88,17 @@ var (
 	verbatimHeredoc = regexp.MustCompile(`^<<'([A-Z][A-Z0-9_]{0,31})'$`)
 )
 
-// VerbatimCommand is one allowlist entry.
+// VerbatimCommand is one allowlist entry. Args, when set, is a regular
+// expression the command's arguments after the script, joined by single
+// spaces, must match whole: an entry with it qualifies one exact command
+// form, so an appended argument takes a command off the allowlist.
 type VerbatimCommand struct {
 	Script string `json:"script"`
 	Flag   string `json:"flag"`
 	Prefix string `json:"prefix"`
+	Args   string `json:"args,omitempty"`
+
+	args *regexp.Regexp
 }
 
 // VerbatimResults is the loaded allowlist. Nil allows nothing.
@@ -118,6 +126,11 @@ func LoadVerbatimResults(path string, check scriptFileCheck) (*VerbatimResults, 
 	if err != nil {
 		return nil, fmt.Errorf("verbatim-record allowlist: %w", err)
 	}
+	return parseVerbatimResults(path, raw)
+}
+
+// parseVerbatimResults is the allowlist file's body at path, checked.
+func parseVerbatimResults(path string, raw []byte) (*VerbatimResults, error) {
 	if len(raw) > verbatimResultsMaxBytes {
 		return nil, fmt.Errorf("verbatim-record allowlist %s: %d bytes, over %d", path, len(raw), verbatimResultsMaxBytes)
 	}
@@ -132,9 +145,24 @@ func LoadVerbatimResults(path string, check scriptFileCheck) (*VerbatimResults, 
 	if len(doc.Commands) > verbatimMaxEntries {
 		return nil, fmt.Errorf("verbatim-record allowlist %s: %d entries, over %d", path, len(doc.Commands), verbatimMaxEntries)
 	}
-	for _, c := range doc.Commands {
+	seen := map[string]bool{}
+	for i := range doc.Commands {
+		c := &doc.Commands[i]
 		if !lib.ScriptPath.MatchString(c.Script) || !verbatimFlag.MatchString(c.Flag) || !verbatimPrefix.MatchString(c.Prefix) {
-			return nil, fmt.Errorf("verbatim-record allowlist %s: entry %+v is not a script under %s, a --flag and an upper-case record prefix ending in a space", path, c, lib.ScriptRoot)
+			return nil, fmt.Errorf("verbatim-record allowlist %s: entry %+v is not a script under %s, a --flag and an upper-case record prefix ending in a space", path, *c, lib.ScriptRoot)
+		}
+		// One prefix per entry, so a record line names the one script whose
+		// output it can be: no allowlisted command's record passes as another's.
+		if seen[c.Prefix] {
+			return nil, fmt.Errorf("verbatim-record allowlist %s: record prefix %q is on more than one entry", path, c.Prefix)
+		}
+		seen[c.Prefix] = true
+		if c.Args != "" {
+			re, err := regexp.Compile(`^(?:` + c.Args + `)$`)
+			if err != nil {
+				return nil, fmt.Errorf("verbatim-record allowlist %s: entry for %s: args: %w", path, c.Script, err)
+			}
+			c.args = re
 		}
 	}
 	return &VerbatimResults{commands: doc.Commands}, nil
@@ -166,6 +194,9 @@ func (v *VerbatimResults) match(command string) *VerbatimCommand {
 	for i := range v.commands {
 		c := &v.commands[i]
 		if args[1] != c.Script {
+			continue
+		}
+		if c.args != nil && !c.args.MatchString(strings.Join(args[2:], " ")) {
 			continue
 		}
 		for _, a := range args[2:] {
