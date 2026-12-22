@@ -56,16 +56,17 @@ func TestTheScheduleViewReadsTheMigrationMarksAndAccepted(t *testing.T) {
 	}
 }
 
-// The mark names are the operator's own (k8s-operator/internal/cronmigrate),
+// The mark names are the operator's own (k8s-operator/internal/controller,
+// the provenance policy, which cronmigrate also uses),
 // restated here since the gateway doesn't import the operator.
 func TestTheMigrationMarksAreTheOperators(t *testing.T) {
-	src, err := os.ReadFile(filepath.Join("..", "..", "k8s-operator", "internal", "cronmigrate", "cronmigrate.go"))
+	src, err := os.ReadFile(filepath.Join("..", "..", "k8s-operator", "internal", "controller", "agentschedule_provenance_policy.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for name, want := range map[string]string{
-		"MigratedFromLabel": agentScheduleMigratedFromLabel,
-		"JobIDAnnotation":   agentScheduleMigratedJobIDAnnotation,
+		"MigratedFromLabel":       agentScheduleMigratedFromLabel,
+		"MigratedJobIDAnnotation": agentScheduleMigratedJobIDAnnotation,
 	} {
 		found := false
 		for _, line := range strings.Split(string(src), "\n") {
@@ -75,7 +76,7 @@ func TestTheMigrationMarksAreTheOperators(t *testing.T) {
 			}
 		}
 		if !found {
-			t.Errorf("cronmigrate.%s is not %q", name, want)
+			t.Errorf("controller.%s is not %q", name, want)
 		}
 	}
 }
