@@ -104,8 +104,41 @@ func TestATriageSubmissionStartsATaskWithTheDerivedPrompt(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := joinTextParts(m.Parts)
-	if !strings.HasPrefix(text, triagePromptHead) || !strings.Contains(text, "name: checkout") {
-		t.Fatalf("the task's text is not the derived prompt: %q", text)
+	row := triageGoodRow("checkout")
+	want := triagePrompt(triageEpisode{Key: row.Episode, Cluster: row.Cluster, Objects: []lib.TriageRequest{row}})
+	if text != want || !strings.Contains(text, "name: checkout") {
+		t.Fatalf("the task's text is not exactly the derived prompt:\n got %q\nwant %q", text, want)
+	}
+}
+
+// The origin is the schedule's own top-level built-in script run: a prompt
+// run, a user run or a child named as the origin is refused, even with a
+// completed result that yields the episode.
+func TestATriageOriginIsTheSchedulesTopLevelBuiltinScriptRun(t *testing.T) {
+	parts := triageRunRequests(t, triageGoodRow("checkout"))
+	cases := map[string]func(*TaskRef){
+		"a prompt run":        func(r *TaskRef) { r.TriggerScript = "" },
+		"a user-origin run":   func(r *TaskRef) { r.TriggerOrigin = lib.TriggerOriginUser },
+		"a child run":         func(r *TaskRef) { r.Role = taskRoleChild },
+		"a run with a parent": func(r *TaskRef) { r.ParentTaskID = "task-parent" },
+	}
+	for name, edit := range cases {
+		t.Run(name, func(t *testing.T) {
+			tr := startTriageRig(t, triageTermsJSON("unattended"), lib.StateCompleted, parts)
+			ctx := context.Background()
+			rec, err := tr.g.reg.Get(ctx, triageConv)
+			if err != nil || rec == nil {
+				t.Fatalf("record: %v", err)
+			}
+			edit(&rec.Tasks[0])
+			if err := tr.g.reg.Put(ctx, rec); err != nil {
+				t.Fatal(err)
+			}
+			reply := tr.submit(t, lib.TriageTriggerSource, goodTriageSubmit(triageCluster+"/shop/deploy-checkout"))
+			if reply.Refused == nil || reply.TaskID != "" {
+				t.Fatalf("reply = %+v, want a refusal", reply)
+			}
+		})
 	}
 }
 
@@ -142,7 +175,9 @@ func TestATriageSubmissionThatFailsItsOriginCheckIsRefused(t *testing.T) {
 				s.IdempotencyKey = lib.TriageIdempotencyKey(*s.TriageOf)
 			}},
 		{name: "a key that is not the origin's", terms: triageTermsJSON("unattended"), state: lib.StateCompleted, parts: good,
-			edit: func(s *lib.TriggerSubmit) { s.IdempotencyKey = lib.TriageTriggerSource + "/" + lib.TriageKindStallWatch + "/other" }},
+			edit: func(s *lib.TriggerSubmit) {
+				s.IdempotencyKey = lib.TriageTriggerSource + "/" + lib.TriageKindStallWatch + "/other"
+			}},
 		{name: "a parameter beyond the episode's cluster", terms: triageTermsJSON("unattended"), state: lib.StateCompleted, parts: good,
 			edit: func(s *lib.TriggerSubmit) { s.Parameters["namespace"] = "shop" }},
 		{name: "another profile", terms: triageTermsJSON("unattended"), state: lib.StateCompleted, parts: good,
