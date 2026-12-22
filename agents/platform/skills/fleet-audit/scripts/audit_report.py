@@ -24435,7 +24435,9 @@ RECORD_CONTESTED_TEXT = "--record-file names {cluster!r} more than once, so neit
 # of its clusters was delegated. `assemble --listing-unavailable` gives it a
 # `project/<id>` scope entry with this as its limitation, which `finish`
 # publishes as a coverage gap, so the report names why rather than carrying a
-# generic limitation.
+# generic limitation. A project the document already names (the manifest
+# gate-failed it, or the parent's own record skipped it) keeps that entry and
+# its own reason instead.
 CLUSTER_LISTING_UNAVAILABLE = (
     "cluster listing unavailable: the delegate tool listed none of this project's clusters, "
     "so none was delegated or audited"
@@ -24855,24 +24857,53 @@ def assemble_document(
 def add_listing_unavailable(document: dict, projects: list[str], more: str | None = None) -> None:
     """Give each project the delegate tool's page didn't list its clusters for
     a `project/<id>` scope entry carrying CLUSTER_LISTING_UNAVAILABLE, in place.
+    A project the document already names, in scope.clusters or scope.skipped,
+    keeps its entry and gets no second one.
     `more` is the count the page folded into ", and N more" (or "unknown"),
-    named once, on the first entry, so those projects' gap isn't silent."""
+    named once, on the first entry added; when none is added, on the first
+    named project's existing entry, so those projects' gap isn't silent."""
     first = True
     scope = document.setdefault("scope", {})
     clusters = scope.setdefault("clusters", [])
     named = {str(e.get("name")) for e in clusters if isinstance(e, dict)}
+    # A project the manifest gate-failed, or the parent's own record skipped,
+    # already names its gap in scope.skipped; a second entry would put it in
+    # both lists, which the document's validation refuses.
+    skipped_by_name = {str(e.get("cluster")): e for e in scope.get("skipped") or [] if isinstance(e, dict)}
+    named |= set(skipped_by_name)
+    folded = ""
+    if more is not None:
+        count = "an unknown number of" if more == "unknown" else more
+        folded = f"plus {count} more projects not listed by name, whose clusters were not delegated either"
     for project in projects:
         name = f"project/{project}"
         if name in named:
             continue
         limitation = CLUSTER_LISTING_UNAVAILABLE
-        if first and more is not None:
-            count = "an unknown number of" if more == "unknown" else more
-            limitation += f"; plus {count} more projects not listed by name, whose clusters were not delegated either"
+        if first and folded:
+            limitation += f"; {folded}"
         first = False
         clusters.append({"name": name, "project": project, "location": "global", "checks_run": [],
                          "limitations": limitation})
         named.add(name)
+    if first and folded:
+        # Every project named already had an entry, so none was added to carry
+        # the folded count: it goes on the first of those entries instead, a
+        # skipped one's reason or a scope entry's limitations, never dropped
+        # (#10826).
+        listed_by_name = {str(e.get("name")): e for e in clusters if isinstance(e, dict)}
+        for project in projects:
+            name = f"project/{project}"
+            entry, key = (skipped_by_name[name], "reason") if name in skipped_by_name else (listed_by_name.get(name), "limitations")
+            if entry is None:
+                continue
+            had = entry.get(key)
+            if had is None and key == "limitations":
+                entry[key] = folded
+                break
+            if isinstance(had, str) and had:
+                entry[key] = f"{had}; {folded}"
+                break
 
 
 def merge_own_record(document: dict, own: dict) -> list[str]:
@@ -31390,7 +31421,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         metavar="PROJECT",
         help="A project in scope whose clusters the delegate tool's page didn't list: one it names among the projects "
-        "listed elsewhere. Each gets a scope entry naming the gap, `cluster listing unavailable`. Repeat per project; with "
+        "listed elsewhere. Each gets a scope entry naming the gap, `cluster listing unavailable`, unless the document "
+        "already names that project (skipped or gate-failed), whose entry stands. Repeat per project; with "
         "--record-file or --manifest-file, or alone when no cluster was listed.",
     )
     assemble_parser.add_argument(

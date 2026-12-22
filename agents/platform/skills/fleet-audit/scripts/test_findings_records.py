@@ -1180,6 +1180,80 @@ class RecordsTest(unittest.TestCase):
         names = [c["name"] for c in json.loads(out.read_text())["scope"]["clusters"]]
         self.assertEqual(names, ["acme-prod/us-east1/prod-a", "project/acme-dev"])
 
+    def test_listing_unavailable_for_a_project_already_skipped_adds_no_second_entry(self):
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a")])
+        own = self.dir / "own.json"
+        self.record(own, "skipped", {"cluster": "project/acme-dev", "reason": "its project's listing failed: PERMISSION_DENIED"})
+        out = self.dir / "findings.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out), "--own-records", str(own),
+                                   "--record-file", f"acme-prod/us-east1/prod-a={a}", "--listing-unavailable", "acme-dev"])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(out.read_text())
+        self.assertEqual([c["name"] for c in document["scope"]["clusters"]], ["acme-prod/us-east1/prod-a"])
+        self.assertEqual([s["cluster"] for s in document["scope"]["skipped"]], ["project/acme-dev"])
+
+    def test_the_folded_count_rides_on_a_skipped_project_when_every_listed_one_is_skipped(self):
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a")])
+        own = self.dir / "own.json"
+        self.record(own, "skipped", {"cluster": "project/acme-dev", "reason": "its project's listing failed: PERMISSION_DENIED"})
+        out = self.dir / "findings.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out), "--own-records", str(own),
+                                   "--record-file", f"acme-prod/us-east1/prod-a={a}",
+                                   "--listing-unavailable", "acme-dev", "--listing-unavailable-more", "7"])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(out.read_text())
+        self.assertEqual([c["name"] for c in document["scope"]["clusters"]], ["acme-prod/us-east1/prod-a"])
+        (skipped,) = document["scope"]["skipped"]
+        self.assertTrue(skipped["reason"].startswith("its project's listing failed: PERMISSION_DENIED"), skipped["reason"])
+        self.assertIn("plus 7 more projects not listed by name", skipped["reason"])
+        self.assertTrue(any("plus 7 more projects" in g for g in audit_report.coverage_gaps(document)),
+                        audit_report.coverage_gaps(document))
+
+    def test_the_folded_count_goes_on_the_first_entry_added_when_an_earlier_project_is_skipped(self):
+        own = self.dir / "own.json"
+        self.record(own, "skipped", {"cluster": "project/acme-dev", "reason": "its project's listing failed: PERMISSION_DENIED"})
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a")])
+        out = self.dir / "findings.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out), "--own-records", str(own),
+                                   "--record-file", f"acme-prod/us-east1/prod-a={a}", "--listing-unavailable", "acme-dev",
+                                   "--listing-unavailable", "acme-ops", "--listing-unavailable-more", "unknown"])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(out.read_text())
+        added = [c for c in document["scope"]["clusters"] if c["name"] == "project/acme-ops"]
+        self.assertEqual(len(added), 1)
+        self.assertIn("plus an unknown number of more projects", added[0]["limitations"])
+        self.assertNotIn("more projects", document["scope"]["skipped"][0]["reason"])
+
+    def test_the_folded_count_rides_on_a_scope_entry_when_every_listed_project_already_has_one(self):
+        path, _ = self.manifest_file()
+        manifest = json.loads(path.read_text())
+        manifest["clusters"].append({
+            "name": "project/acme-dev", "outcome": "collected", "candidates": [],
+            "commands": [{"check": c, "command": f"kubectl get {c} -A -o json", "rc": 0} for c in audit_report.audit_checks(AUDIT)],
+        })
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        out = self.dir / "findings.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--manifest-file", str(path), "--out", str(out),
+                                   "--listing-unavailable", "acme-dev", "--listing-unavailable-more", "7"])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(out.read_text())
+        entries = [c for c in document["scope"]["clusters"] if c["name"] == "project/acme-dev"]
+        self.assertEqual(len(entries), 1)
+        self.assertIn("plus 7 more projects not listed by name", entries[0]["limitations"])
+
+    def test_listing_unavailable_for_a_project_the_manifest_gate_failed_adds_no_second_entry(self):
+        path, _ = self.manifest_file()
+        manifest = json.loads(path.read_text())
+        manifest["clusters"].append({"name": "project/acme-dev", "outcome": "gate-failed", "error": "clusters list failed: PERMISSION_DENIED"})
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        out = self.dir / "findings.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--manifest-file", str(path), "--out", str(out),
+                                   "--listing-unavailable", "acme-dev"])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(out.read_text())
+        names = [c["name"] for c in document["scope"]["clusters"]] + [s["cluster"] for s in document["scope"].get("skipped") or []]
+        self.assertEqual(names.count("project/acme-dev"), 1, names)
+
     def test_the_folded_count_is_a_plain_positive_number_or_unknown(self):
         for more in ("0", "00005", "²", "١", "-3", "12345678901", "1" * 5000):
             with self.subTest(more=more[:12]):
