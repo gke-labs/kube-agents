@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
 // The gateway publishes on one trigger submit subject, the triage source's,
@@ -54,6 +56,38 @@ func TestTheOperatorKeepsTheScheduleSubmitWithTheGatewaysTriageGrant(t *testing.
 			case p == a2aTriggerTriageSubmit && id.user != a2aGatewayUser:
 				t.Errorf("%s publishes the triage source's submit", id.user)
 			}
+		}
+	}
+}
+
+// With the watchers' submit switch off, and on an install that never set it,
+// the gateway-submitted triage path is off end to end: no triage submit
+// grant, and no triage/stall-watch in the gateway's admitted event kinds, so
+// its ingress refuses a triage submission (gateway's
+// TestATriageSubmissionIsHeldToTheAdmittedEventKinds). With it on, both are
+// there (I-1133: the path rides the existing opt-in).
+func TestTheGatewaySubmittedTriagePathIsOffWithTheSwitch(t *testing.T) {
+	stall := triageGatewaySource + "/" + triageStallWatchKind
+	for _, c := range []struct {
+		name string
+		set  func(*agentv1alpha1.PlatformAgent)
+		on   bool
+	}{
+		{"never set", func(*agentv1alpha1.PlatformAgent) {}, false},
+		{"off", func(a *agentv1alpha1.PlatformAgent) { withTriageWatcherSubmit(a, false) }, false},
+		{"on", func(a *agentv1alpha1.PlatformAgent) { withTriageWatcherSubmit(a, true) }, true},
+	} {
+		agent := a2aTestAgent()
+		c.set(agent)
+		granted := slices.Contains(gatewayIdentity(agent, "kubeagents-system").publish, a2aTriggerTriageSubmit)
+		admitted := false
+		for _, e := range triageWatchersGatewayEnv(agent) {
+			if e.Name == a2aTriggerEventKindsEnvVar && slices.Contains(strings.Split(e.Value, a2aTriggerListSeparator), stall) {
+				admitted = true
+			}
+		}
+		if granted != c.on || admitted != c.on {
+			t.Errorf("switch %s: triage submit grant %t, %s admitted %t; want both %t", c.name, granted, stall, admitted, c.on)
 		}
 	}
 }

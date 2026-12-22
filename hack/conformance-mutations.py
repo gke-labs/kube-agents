@@ -6704,6 +6704,15 @@ MUTATIONS: list[Mutation] = [
         "constant name, so the grant statement reads unchanged",
     ),
     Mutation(
+        "A3-trigger-gateway-triage-kind-off-the-switch",
+        "k8s-operator/internal/controller/platformagent_triage_watchers.go",
+        ("\tif !triageWatcherSubmitEnabled(agent) {\n\t\treturn nil\n\t}\n\tkinds := []string{",
+         "\tkinds := []string{"),
+        "test_A3_the_gateways_triage_kind_is_admitted_only_behind_the_switch",
+        "render the gateway's admitted trigger kinds, triage/stall-watch among "
+        "them, on every install, not only where the watchers' submit switch is on",
+    ),
+    Mutation(
         "A3-trigger-rendered-map-gateway-holds-the-wildcard",
         "a2a/authcallout/testdata/rendered-identity-map-triage-watchers.json",
         ('"a2a.trigger.triage.submit"', '"a2a.trigger.*.submit"'),

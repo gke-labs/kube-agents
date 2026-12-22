@@ -14877,6 +14877,32 @@ class A3EachTriggerSubmitSourceHasItsOneWriter(unittest.TestCase):
         watchers = (h.REPO_ROOT / self._WATCHERS).read_text(encoding="utf-8")
         self.assertRegex(watchers, r'\n\ttriageGatewaySource\s+= "triage"\n', "the gateway's trigger source is not `triage`")
 
+    def test_A3_the_gateways_triage_kind_is_admitted_only_behind_the_switch(self) -> None:
+        """The other half of the gateway's triage path (I-1133): the
+        operator admits `triage/stall-watch` into the gateway's event kinds
+        only where the same switch grants the subject, so with it off the
+        ingress refuses a triage submission as an unadmitted kind."""
+        watchers = A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn._without_comments(
+            (h.REPO_ROOT / self._WATCHERS).read_text(encoding="utf-8")
+        )
+        env = " ".join(h.go_function_body(watchers, "triageWatchersGatewayEnv").split())
+        self.assertTrue(
+            env.startswith("func triageWatchersGatewayEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar { "
+                           "if !triageWatcherSubmitEnabled(agent) { return nil }"),
+            "the gateway's admitted triage kinds no longer render only behind the watchers' submit switch",
+        )
+        self.assertIn('triageGatewaySource + "/" + triageStallWatchKind', env)
+        controller = h.REPO_ROOT / "k8s-operator/internal/controller"
+        spelled = sorted(
+            p.name for p in controller.glob("*.go")
+            if not p.name.endswith("_test.go")
+            and "triageStallWatchKind" in A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn._without_comments(p.read_text(encoding="utf-8"))
+        )
+        self.assertEqual(
+            spelled, ["platformagent_triage_watchers.go"],
+            "the gateway's triage kind is named outside the watchers' file, beyond the switch",
+        )
+
     def test_A3_every_rendered_map_and_the_served_config_hold_each_submit_to_its_writer(self) -> None:
         probes = {
             "a2a.trigger.schedule.submit": {"operator"},
