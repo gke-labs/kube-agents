@@ -37,8 +37,8 @@ kube-agents/
 │                                                  a2a/lib/persona/: the persona
 │                                                  format (+ cmd/persona);
 │                                                  a2a/memory/: OKF Curator (+ cmd/curator)
-├── agentplugins/                                  AgentPlugin charts (plugin READMEs, the
-│                                                  Pub/Sub adapter's, the stockout scenarios')
+├── agentplugins/                                  AgentPlugin charts (plugin READMEs and
+│                                                  the Pub/Sub adapter's)
 ├── agents/                                        agent blueprints (runtime docs)
 │   ├── chat/                                      Planning Agent front door: persona
 │   │                                              docs, onboarding templates,
@@ -103,8 +103,9 @@ kube-agents/
 │                                                  feedback_form/ and testdata/ READMEs
 ├── terraform/                                     companion Terraform modules +
 │                                                  the full-install composition
-├── tests/                                         conformance/, e2e/, integration/ and
-│                                                  scale/ suite READMEs
+├── tests/                                         conformance/, e2e/ (and its stockout
+│                                                  scenarios'), integration/ and scale/
+│                                                  suite READMEs
 └── third_party/google-skills/                     upstream copies behind the mirrored
                                                    gke-* skills (scripts/skill_overlay.py)
 ```
