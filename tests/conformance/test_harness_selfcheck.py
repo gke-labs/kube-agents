@@ -566,18 +566,28 @@ def _invariant_cells(line: str) -> list[str]:
     return [cell.strip() for cell in line.strip().strip("|").split("|")]
 
 
-def _invariant_rows() -> list[str]:
-    """Every table line after the header and its separator: a malformed row
-    is still a row, so it can't drop out of the checks below."""
+def _invariant_header() -> int:
+    """The index of the table's header line in invariants.md."""
     lines = _INVARIANTS_FILE.read_text().splitlines()
-    at = next(i for i, line in enumerate(lines) if line.startswith("| Inv "))
-    return [line for line in lines[at + 2:] if line.startswith("|")]
+    return next(i for i, line in enumerate(lines) if line.startswith("| Inv "))
+
+
+def _invariant_rows() -> list[str]:
+    """Every line after the header and its separator. Nothing else follows
+    the table in invariants.md, so a malformed row, a blank line, stray prose
+    or a merge-conflict marker is still a line here, and the well-formed
+    check below refuses it rather than letting it drop out of every check."""
+    lines = _INVARIANTS_FILE.read_text().splitlines()
+    return lines[_invariant_header() + 2:]
 
 
 def invariant_row_key(line: str) -> tuple:
     """The order invariants.md keeps: invariant (letter, then number), then test, then assertion."""
     cells = _invariant_cells(line)
-    letter, number = _INVARIANT_ROW_RE.match(line).groups()
+    match = _INVARIANT_ROW_RE.match(line)
+    if match is None or len(cells) < 4:
+        return ("", 0, line, "")  # malformed: the well-formed check names it
+    letter, number = match.groups()
     return (letter, int(number), cells[3], cells[1])
 
 
@@ -604,8 +614,11 @@ class TheInvariantTableMergesCleanly(unittest.TestCase):
     """invariants.md stays one well-formed, sorted row per case, each naming a test that exists."""
 
     def test_every_row_is_one_well_formed_line(self) -> None:
-        header = next(line for line in _INVARIANTS_FILE.read_text().splitlines() if line.startswith("| Inv "))
-        self.assertEqual(tuple(_invariant_cells(header)), _INVARIANT_COLUMNS)
+        lines = _INVARIANTS_FILE.read_text().splitlines()
+        at = _invariant_header()
+        self.assertEqual(lines[at], "| " + " | ".join(_INVARIANT_COLUMNS) + " |", "the header is padded or irregular")
+        self.assertEqual(lines[at + 1], "| " + " | ".join("---" for _ in _INVARIANT_COLUMNS) + " |",
+                         "the separator is padded or irregular")
         rows = _invariant_rows()
         self.assertTrue(rows, "invariants.md holds no rows")
         for line in rows:
@@ -644,8 +657,9 @@ class TheInvariantTableMergesCleanly(unittest.TestCase):
 
     def test_the_readme_carries_no_table_rows(self) -> None:
         readme = (Path(__file__).resolve().parent / "README.md").read_text()
-        # Loosely, so a row in the old padded form (`| C1  |`) is caught too.
-        rows = [line for line in readme.splitlines() if re.match(r"^\|\s*[A-D]\d+\s*\|", line)]
+        # Loosely, so a row in the old padded form (`| C1  |`), with a leading
+        # space or with no leading pipe is caught too.
+        rows = [line for line in readme.splitlines() if re.match(r"^\s*\|?\s*[A-D]\d+\s*\|", line)]
         self.assertEqual(rows, [], "invariant rows belong in invariants.md, not the README")
 
 
