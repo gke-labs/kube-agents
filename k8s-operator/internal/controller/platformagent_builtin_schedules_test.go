@@ -833,17 +833,22 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 		"upgrade-retrospective-canary":   "0 18 * * 0",
 	}
 	rows := builtinSchedules(builtinTestAgent())
-	// The fleet-audit canaries, the helpers profile's canaries: feedback-prompt and
-	// memory-dream (TestFeedbackPromptCanaryRow and TestMemoryDreamCanaryRow hold their
-	// shapes), and the run-now-only onboarding canary
-	// (TestTheShippedOnboardingRowIsARunNowOnlyCanary holds its).
-	others := []string{feedbackPromptCanaryName, memoryDreamCanaryName, onboardingCanaryName}
+	// The fleet-audit canaries, the helpers profile's canaries: feedback-prompt,
+	// memory-dream and sa-role-watch (TestFeedbackPromptCanaryRow, TestMemoryDreamCanaryRow
+	// and TestSARoleWatchCanaryRow hold their shapes), and the run-now-only onboarding
+	// canary (TestTheShippedOnboardingRowIsARunNowOnlyCanary holds its).
+	others := []string{feedbackPromptCanaryName, memoryDreamCanaryName, saRoleWatchCanaryName, onboardingCanaryName}
 	if len(rows) != len(want)+len(others) || !slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == feedbackPromptCanaryName }) ||
 		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == memoryDreamCanaryName }) ||
+		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == saRoleWatchCanaryName }) ||
 		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == onboardingCanaryName }) {
 		t.Fatalf("shipped rows %v, want %d fleet-audit canaries and %v", builtinScheduleNames(rows), len(want), others)
 	}
 	for _, row := range rows {
+		// Only sa-role-watch runs a script the broker grants reads to.
+		if row.SARoleWatchGate != (row.Name == saRoleWatchCanaryName) {
+			t.Errorf("%s pinned %v", row.Name, row.SARoleWatchGate)
+		}
 		if slices.Contains(others, row.Name) {
 			continue
 		}
@@ -1235,9 +1240,11 @@ func TestAStoredReportRowIsNotRewrittenOncePut(t *testing.T) {
 // With the shipped table and none of its profiles (each is off by default), no built-in renders,
 // and a row renders once its own profile is installed and not before.
 func TestNoShippedBuiltinRendersWithoutItsProfile(t *testing.T) {
-	agent := builtinTestAgent()
+	// The sa-role-watch canary also needs what its pins check (TestSARoleWatchRendersOnAPinnedProfile).
+	withHelpersImageRepositories(t)
+	agent := saRoleWatchTestAgent()
 	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).Build()
-	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules}
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules, OperatorNamespace: builtinTestNS}
 	rendered := func() map[string]bool {
 		t.Helper()
 		if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
@@ -1268,6 +1275,9 @@ func TestNoShippedBuiltinRendersWithoutItsProfile(t *testing.T) {
 	installed := map[string]bool{}
 	for _, name := range profiles {
 		profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace}}
+		if name == helpersProfileName {
+			profile = passingHelpersProfile(agent.Namespace)
+		}
 		if err := c.Create(context.Background(), profile); err != nil {
 			t.Fatal(err)
 		}

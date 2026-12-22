@@ -175,7 +175,8 @@ func (d Discoverer) describe(ctx context.Context, id Identity) (*container.Clust
 // from BrokerFromEnv when nil as DiscoverAndBuild fills it, else the GKE API
 // with this process's own credentials. For a caller that wants a field of the
 // description after discovery (the event watcher's fleet-shape probe reads
-// CurrentNodeCount every interval) without re-reading the profiles directory;
+// CurrentNodeCount and counts NodePools every interval) without re-reading the
+// profiles directory;
 // both the broker and direct GKE API paths return only the projected fields
 // (describeClusterFields, matching the broker's cluster projection).
 func (d Discoverer) DescribeCluster(ctx context.Context, id Identity) (*container.Cluster, error) {

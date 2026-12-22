@@ -198,7 +198,8 @@ operator:
   # A2A bus images from global.thirdPartyImageRegistry) and the image values
   # below, so a
   # mirrored install does not need to hand-write them; anything set here is
-  # appended afterwards and therefore still wins.
+  # appended afterwards and therefore still wins. The one exception is
+  # HELPERS_PROFILE_IMAGE_REPOSITORIES: an entry of that name fails the render.
   extraEnv: []
   image:
     repository: ghcr.io/gke-labs/kube-agents/k8s-operator
@@ -692,11 +693,27 @@ litellm:
     # them, because a NetworkPolicy cannot name a DNS name.
     egressCIDRs: []
     # Optional Secret holding a CA bundle (PEM) that signs the server's TLS
-    # certificate. Trusted for this endpoint only; every other upstream keeps
-    # the public roots.
+    # certificate. Trusted for this endpoint only (ssl_verify on its entries)
+    # and the OAuth2 token URL; every other upstream keeps the public roots.
+    # core-agent's requests (AgentProfile workers, chat sessions) use LiteLLM's
+    # Gemini-native route, which ignores ssl_verify, so they need
+    # trustCAProcessWide below.
     caBundleSecretRef:
       name: ""
       key: "ca.crt"
+    # Opt-in, openai_compatible only: also append caBundleSecretRef's bundle
+    # to the gateway's combined trust file beside the public roots, which
+    # LiteLLM's Gemini-native routes read. Needed for core-agent to reach a
+    # server behind a private CA. Turned on, every upstream the gateway calls
+    # trusts this CA, not only the server.
+    # The gateway's egress rule for HTTPS to public addresses is not narrowed
+    # for this provider, and with litellm.networkPolicy: false there is no
+    # egress limit at all, so the CA can vouch for any host the gateway
+    # reaches. Use a dedicated issuing CA whose certificate carries X.509
+    # nameConstraints limited to the server's names, which OpenSSL enforces,
+    # rather than a broad corporate root. Restart the gateway after changing
+    # the Secret. Needs caBundleSecretRef.name.
+    trustCAProcessWide: false
   # Keep in step with the kustomize base
   # (k8s-operator/config/integrations/litellm/base/deployment.yaml), which is
   # the dev copy of this gateway.
@@ -2011,8 +2028,10 @@ platformAgent:
     # The preset the credential proxy, the agent-api-auth sidecar and the shell
     # container start from, forwarded to the CR as spec.deployment.sizingProfile
     # when set: small (the operator's defaults, and what an unset value means),
-    # medium, fleet, or auto, which sets a cluster-count floor (medium at 10
-    # clusters, fleet at 25) and steps up on sustained utilization (>= 75% for 5m)
+    # medium, fleet, or auto, which sets a floor from the fleet's shape
+    # (clusters, nodes, node pools, controllers, pods and open remediation pull
+    # requests; the sizing guide's tier table has the thresholds) and steps up on
+    # sustained utilization (>= 75% for 5m)
     # or steps down one tier at a time to the floor (<= 55% for 25m after a
     # 30m cooldown). Only auto enables active-standby RollingUpdate on
     # credential-proxy (default and fixed profiles keep Recreate). Under auto the
@@ -2773,6 +2792,21 @@ plugins:
 # docs/site/src/content/docs/deploy/web-console.mdx.
 webConsole:
   enabled: false
+  # Send the console's turns to the A2A gateway on the bus instead of the
+  # agent API door (#9346), with each person's login token. Off by default.
+  # On, the web console pod gets the bus's address and CA, and the
+  # PlatformAgent's spec.integration.console.webConsoleBus, which admits pods
+  # in this namespace with the web console's name and release labels to the
+  # bus's client port; what one may do there is its bus identity's grants,
+  # and only the web console's ServiceAccount holds that identity. A turn
+  # then goes on chat.console.<id>.in and its answer comes back on a reply
+  # subject the turn names, which needs a gateway that answers there: an
+  # older one still runs the turn but answers where the console can't read,
+  # so the page says the gateway isn't answering and to check the
+  # conversation before sending again. Roll the gateway before turning this
+  # on. Replies into the agent's own
+  # sessions (event triage, scheduled checks) stay on the agent API door.
+  gatewayTurns: false
   # GET /api/environment and PlatformAgent state: versions, install and
   # last-rollout dates, and counts of nodes, namespaces, pods and controllers
   # for feedback reports, the PlatformAgent's status.usage block (counters,
@@ -3057,13 +3091,15 @@ profiles:
   # script, run by a built-in schedule: feedback-prompt, by the
   # feedback-prompt-canary built-in (13:00 UTC daily, a shadow run that posts
   # nothing), and memory-dream, by the memory-dream-canary built-in (hourly, a
-  # shadow run that runs no curator command). It also holds sa-role-watch (no
-  # schedule runs it yet), and the kube-agents-helpers-script-paths admission
-  # policy pins that entry, scriptsOnly, an empty spec.tools and its harness and
-  # persona image repositories. It always sets scriptsOnly (not a value), so the
-  # gateway refuses a prompt task on it.
+  # shadow run that runs no curator command). It also holds sa-role-watch, run
+  # hourly by the sa-role-watch-canary built-in (a shadow run that posts
+  # nothing) only where the policy below ships and the live profile passes its
+  # pins. The kube-agents-helpers-script-paths admission policy pins that entry,
+  # scriptsOnly, an empty spec.tools and its harness and persona image
+  # repositories. It always sets scriptsOnly (not a value), so the gateway
+  # refuses a prompt task on it.
   # Enabling it needs this chart's AgentProfile CRD: apply crds/ first, since
-  # helm upgrade doesn't. Off until the first helper schedule runs on it.
+  # helm upgrade doesn't. Off by default.
   helpers:
     enabled: false
     description: >-
