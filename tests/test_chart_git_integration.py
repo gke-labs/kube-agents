@@ -1098,8 +1098,41 @@ class ChartGiteaForgeTest(unittest.TestCase):
         result = _render(_CR_TEMPLATE, *_forge(0, name="gogs", provider="gogs"))
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(
-            f'{_P}forges[0].provider is "gogs"; must be one of github, gitlab, gitea, bitbucket, bitbucket-datacenter',
+            f'{_P}forges[0].provider is "gogs"; must be one of github, gitlab, gitea, bitbucket, bitbucket-datacenter, azure-devops',
             result.stderr)
+
+    def test_azure_devops_forges_render_and_validate(self):
+        result = _render(
+            _CR_TEMPLATE,
+            *_forge(
+                0,
+                name="ado",
+                provider="azure-devops",
+                namespace="myorg/myproj",
+                identity="agent@example.com",
+                **{"credentialsRef.name": "ado-token"},
+            ),
+            *_forge(
+                1,
+                name="ado-server",
+                provider="azure-devops",
+                host="ado.example.com",
+                namespace="DefaultCollection/myproj",
+                **{"credentialsRef.name": "ado-srv-token", "caBundleRef.name": "ado-ca"},
+            ),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        bad_cases = (
+            ("ado without secret", ("name=ado", "provider=azure-devops", "namespace=myorg"), "credentialsRef"),
+            ("ado ca on default host", ("name=ado", "provider=azure-devops", "credentialsRef.name=t", "caBundleRef.name=ca"), "caBundleRef"),
+            ("ado ca on dev.azure.com", ("name=ado", "provider=azure-devops", "host=dev.azure.com", "credentialsRef.name=t", "caBundleRef.name=ca"), "caBundleRef"),
+            ("ado bad namespace depth", ("name=ado", "provider=azure-devops", "namespace=a/b/c", "credentialsRef.name=t"), "namespace"),
+        )
+        for label, args, want in bad_cases:
+            with self.subTest(case=label):
+                bad = _render(_CR_TEMPLATE, *_forge(0, **dict(a.split("=", 1) for a in args)))
+                self.assertNotEqual(bad.returncode, 0, bad.stdout)
+                self.assertIn(want, bad.stderr)
 
 
 if __name__ == "__main__":

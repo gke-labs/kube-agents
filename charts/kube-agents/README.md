@@ -1000,8 +1000,8 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   `platformAgent.integration.repositories` the repositories on them (`forge`,
   `repository`, optional `namespace`, and `role`: `gitops` for the one the
   agent publishes to, `managed` for others it may change, `context` for
-  read-only reference). `provider` is `github`, `gitlab`, `gitea`, `bitbucket` (Bitbucket Cloud) or `bitbucket-datacenter`. If you omit it, it is `github`. A forge at a host other than github.com must name it. `credentialsRef` is
-  ignored for `github` and required for `gitlab`, `gitea`, `bitbucket` and `bitbucket-datacenter`: a Secret holding the access
+  read-only reference). `provider` is `github`, `gitlab`, `gitea`, `bitbucket` (Bitbucket Cloud), `bitbucket-datacenter`, or `azure-devops` (Azure DevOps Services or Server). If you omit it, it is `github`. A forge at a host other than github.com must name it. `credentialsRef` is
+  ignored for `github` and required for `gitlab`, `gitea`, `bitbucket`, `bitbucket-datacenter`, and `azure-devops`: a Secret holding the access
   token under the key `token`, mounted into the credential broker only. A
   `gitlab` forge's `host` is gitlab.com by default or a self-managed instance,
   never a GitHub name, and one `gitlab` forge per host. A `github` forge's
@@ -1036,9 +1036,13 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   `bitbucket` forge per install. A `bitbucket-datacenter` forge needs `host`
   (the instance, served at the root path on port 443, so no `port` and no
   `scheme: http`), may set `caBundleRef`, and its `namespace` is a project key.
-  `identity` is for these two providers only: the account the token acts as,
+  `identity` is for `bitbucket`, `bitbucket-datacenter`, and `azure-devops` only: the account the token acts as,
   1 to 255 letters, digits and `. _ @ + { } -`; on `bitbucket` it is the
   account UUID, which a workspace, project or repository access token needs.
+  An `azure-devops` forge defaults to `dev.azure.com` or targets a self-hosted
+  Azure DevOps Server hostname (with optional `caBundleRef`), its `namespace` is
+  `<org>` or `<org>/<project>`, and repositories use `<org>/<project>/<repo>`
+  (pasted `/_git/` URLs are normalized).
   A repository must name a declared forge.
   `platformAgent.integration.github.org` / `.gitRepo` remain as a deprecated
   alias for one GitHub forge and its gitops repository — set the lists or the

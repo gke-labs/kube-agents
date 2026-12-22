@@ -3442,6 +3442,7 @@
                   <option value="bitbucket-datacenter">
                     Bitbucket Data Center
                   </option>
+                  <option value="azure-devops">Azure DevOps</option>
                 </select>
                 <input
                   type="text"
@@ -3532,6 +3533,7 @@
                   <option value="bitbucket-datacenter">
                     Bitbucket Data Center
                   </option>
+                  <option value="azure-devops">Azure DevOps</option>
                 </select>
                 <input
                   type="text"
@@ -3626,6 +3628,7 @@
                   <option value="bitbucket-datacenter">
                     Bitbucket Data Center
                   </option>
+                  <option value="azure-devops">Azure DevOps</option>
                 </select>
                 <input
                   type="text"
@@ -3708,6 +3711,7 @@
                   <option value="bitbucket-datacenter">
                     Bitbucket Data Center
                   </option>
+                  <option value="azure-devops">Azure DevOps</option>
                 </select>
                 <input
                   type="text"
@@ -9096,6 +9100,7 @@
             <option value="gitea" ${data.provider === "gitea" ? "selected" : ""}>Gitea</option>
             <option value="bitbucket" ${data.provider === "bitbucket" ? "selected" : ""}>Bitbucket Cloud</option>
             <option value="bitbucket-datacenter" ${data.provider === "bitbucket-datacenter" ? "selected" : ""}>Bitbucket Data Center</option>
+            <option value="azure-devops" ${data.provider === "azure-devops" ? "selected" : ""}>Azure DevOps</option>
           </select>
           <input type="text" class="input-box custom-repo-path" aria-label="Repository" value="${escapeHtml(data.repository || "")}" placeholder="org/repo or URL" style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" />
           <input type="text" class="input-box custom-repo-branch" aria-label="Base branch" value="${escapeHtml(isContext ? "" : data.base_branch || "main")}" placeholder="${isContext ? `n/a (${data.role})` : "main"}" ${isContext ? "disabled" : ""} style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" title="Base branch" />
