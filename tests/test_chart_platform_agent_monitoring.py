@@ -705,17 +705,13 @@ class MonitoringRenderTest(unittest.TestCase):
         # namespace admitted to the agent API.
         for entry in ('{"podLabels":{}}', '{"podLabels":null}', '{"podLabel":{"app":"x"}}', '"app=x"'):
             with self.subTest(entry=entry):
-                proc = subprocess.run(
-                    [
-                        "helm", "template", "test-release", str(_CHART),
-                        *_REQUIRED, *_ON_PROMETHEUS,
-                        "--set", "platformAgent.monitoringScraperNamespace=monitoring",
-                        "--set-json", f'platformAgent.networkPolicy={{"agentAPIClients":[{entry}]}}',
-                    ],
-                    capture_output=True, text=True,
+                returncode, stdout, stderr = _helm_template(
+                    *_ON_PROMETHEUS,
+                    "--set", "platformAgent.monitoringScraperNamespace=monitoring",
+                    "--set-json", f'platformAgent.networkPolicy={{"agentAPIClients":[{entry}]}}',
                 )
-                self.assertNotEqual(proc.returncode, 0, proc.stdout[-500:])
-                self.assertIn("non-empty podLabels", proc.stderr)
+                self.assertNotEqual(returncode, 0, stdout[-500:])
+                self.assertIn("non-empty podLabels", stderr)
 
     def test_monitoring_scraper_namespace_pattern_validation(self):
         # Valid DNS-1123 labels succeed
