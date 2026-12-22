@@ -5250,8 +5250,8 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # on its Hermes job's name (security-patch-orchestrator), which its built-in
 # row will carry once a later release adds it, a release before that audit's
 # flip. No canary is listed: neither
-# compliance-audit-canary nor the security-patch audit's planned canary
-# (security-patch-orchestrator-canary, not yet a row), so a canary run's
+# compliance-audit-canary nor the security-patch audit's canary
+# (security-patch-orchestrator-canary), so a canary run's
 # report credential keeps the audit-report routes alone.
 REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({
     "compliance-audit": "fleet-audit",
