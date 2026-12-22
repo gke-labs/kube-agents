@@ -10,6 +10,7 @@ scripts and the plugins can import it as it is.
 """
 
 import re
+import unicodedata
 
 # Tab and newline are the only control characters kept: they carry layout.
 KEPT_CONTROL_CODES = frozenset({9, 10})
@@ -76,3 +77,28 @@ def strip_unsafe(text: str) -> str:
     text = text.replace("\r", "")
     text = ANSI_ESCAPE_RE.sub("", text)
     return "".join(ch for ch in text if is_safe_char(ch))
+
+
+def fold_marks(text: str) -> str:
+    """`text` as a marker check should read it: decomposed, with combining
+    marks and format characters dropped, then recomposed under NFKC. Two
+    spellings that differ only by those characters, or that are equal under
+    NFKC, read the same here."""
+    if not text:
+        return ""
+    decomposed = unicodedata.normalize("NFKD", text)
+    kept = "".join(ch for ch in decomposed if unicodedata.category(ch) not in ("Mn", "Me", "Cf"))
+    return unicodedata.normalize("NFKC", kept)
+
+
+def sub_folded(pattern: re.Pattern[str], replacement: str, text: str) -> str:
+    """`pattern` replaced in `text`, read the way `fold_marks` reads it.
+
+    `text` comes back with its own matches replaced and its characters as
+    they were, unless a match is still left in the folded view of that: then
+    the folded view is returned with every match replaced, so a token
+    spelled with marks or lookalike forms is replaced like the plain one."""
+    replaced = pattern.sub(replacement, text)
+    if not pattern.search(fold_marks(replaced)):
+        return replaced
+    return pattern.sub(replacement, fold_marks(text))

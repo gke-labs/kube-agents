@@ -2492,6 +2492,23 @@ class TestCollectorOutputSanitization(unittest.TestCase):
             )
 
 
+class TestSanitizeCellReadsTheFoldedView(unittest.TestCase):
+    """Each collector's sanitize_cell strips its marker through
+    untrusted_text.sub_folded. Shown with a placeholder pattern, not the
+    real marker: a spelling with a combining mark is replaced like the
+    plain one, and other text keeps its characters."""
+
+    def test_each_collector_strips_through_the_folded_view(self):
+        import kcc_fleet_audit
+
+        placeholder = __import__("re").compile(r"keep[\W_]*out", __import__("re").IGNORECASE)
+        for module in (audit_storage, audit_certificates, audit_networking, kcc_fleet_audit):
+            with self.subTest(module=module.__name__), mock.patch.object(module, "STOP_MARKER_RE", placeholder):
+                self.assertEqual(module.sanitize_cell("a ke\u0301ep_out b"), f"a {module.REDACTED_STOP_MARKER} b")
+                self.assertEqual(module.sanitize_cell("caf\u00e9 keep-out"), f"caf\u00e9 {module.REDACTED_STOP_MARKER}")
+                self.assertEqual(module.sanitize_cell("caf\u00e9"), "caf\u00e9")
+
+
 class TestTheShimIsToldItsRetryDeadline(unittest.TestCase):
     """Each collector caps one brokered kubectl at one admission wait plus one run, so it tells
     the shim a retry deadline under which no retry fits, the way cluster_preflight.sh does."""

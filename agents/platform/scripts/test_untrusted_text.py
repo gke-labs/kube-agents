@@ -76,5 +76,43 @@ class NoticeMarkerPatternTest(unittest.TestCase):
                 self.assertEqual(apply_delimiter_tokens(text), text)
 
 
+# A placeholder token, not any real marker: the property is the helper's.
+PLACEHOLDER_RE = re.compile(r"keep[\W_]*out", re.IGNORECASE)
+PLACEHOLDER_REPL = "[TOKEN]"
+
+
+def fullwidth(text):
+    return "".join(chr(ord(ch) + 0xFEE0) if "!" <= ch <= "~" else ch for ch in text)
+
+
+class SubFoldedTest(unittest.TestCase):
+    def sub(self, text):
+        return untrusted_text.sub_folded(PLACEHOLDER_RE, PLACEHOLDER_REPL, text)
+
+    def test_the_plain_token_is_replaced_and_other_text_is_left_as_written(self):
+        self.assertEqual(self.sub("a keep_out b"), "a [TOKEN] b")
+        self.assertEqual(self.sub("caf\u00e9 keep-out"), "caf\u00e9 [TOKEN]")
+        self.assertEqual(self.sub("caf\u00e9 \uff41"), "caf\u00e9 \uff41")
+        self.assertEqual(self.sub(""), "")
+
+    def test_an_nfkc_equivalent_spelling_is_replaced(self):
+        for text in (fullwidth("keep_out"), "keep_ou" + fullwidth("t"), "\uff4beep out"):
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(self.sub(text), PLACEHOLDER_REPL)
+
+    def test_a_spelling_with_combining_marks_is_replaced(self):
+        for text in ("ke\u0301ep_out", "keep_ou" + fullwidth("t") + "\u0307", "keep_o\u0353ut", "k\u20ddeep out"):
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(self.sub(text), PLACEHOLDER_REPL)
+
+    def test_a_spelling_with_default_ignorables_is_replaced(self):
+        for text in ("ke\u200bep_out", "keep\u2060out", "kee\u00adp_out", "k\u034feep_out"):
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(self.sub(text), PLACEHOLDER_REPL)
+
+    def test_fold_marks_reads_lookalikes_and_marks_as_the_base_letter(self):
+        self.assertEqual(untrusted_text.fold_marks(fullwidth("Ab") + "e\u0301\u200b"), "Abe")
+
+
 if __name__ == "__main__":
     unittest.main()

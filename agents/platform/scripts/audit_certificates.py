@@ -25,6 +25,10 @@ import sys
 import time
 import unicodedata
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from untrusted_text import sub_folded  # noqa: E402
+
 CERT_MANAGER_GROUP = "cert-manager.io"
 CERTIFICATES_CRD = "certificates.cert-manager.io"
 ISSUERS_CRD = "issuers.cert-manager.io"
@@ -138,7 +142,7 @@ def sanitize_cell(value: object, limit: int = MAX_CELL_CHARS) -> str:
     raw = unicodedata.normalize("NFKC", "" if value is None else str(value))
     stripped = "".join(ch for ch in ANSI_ESCAPE_RE.sub("", raw) if _is_printable_cell_char(ch))
     flat = " ".join(stripped.split())
-    safe = STOP_MARKER_RE.sub(REDACTED_STOP_MARKER, flat)
+    safe = sub_folded(STOP_MARKER_RE, REDACTED_STOP_MARKER, flat)
     return safe[:limit] if limit else safe
 
 
