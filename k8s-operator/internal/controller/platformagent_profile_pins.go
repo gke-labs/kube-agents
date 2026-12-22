@@ -239,8 +239,12 @@ const (
 	// document is not set on the operator.
 	profilePinScheduleWaitingFormat = profilePinNoDocument + ", so no scheduled run or run-now of this schedule on the %s AgentProfile runs; the operator looks again every 2 minutes"
 	profilePinRoutesOff             = "the credential broker's sa-role-watch and upgrade-readiness watch routes are off"
-	profilePinPartSeparator         = "; "
-	profilePinNameSeparator         = ", "
+	// profilePinNotShipped is why a pin the document says doesn't ship is
+	// not in force, where something still asks for it: the helper route
+	// switches.
+	profilePinNotShipped    = "the chart's pin document says the policy doesn't render on this install"
+	profilePinPartSeparator = "; "
+	profilePinNameSeparator = ", "
 )
 
 // `get` on the two pins' admission policies and bindings, by name: the reads
@@ -729,7 +733,8 @@ func admissionMatchesEveryWrite(mc *admissionregistrationv1.MatchResources, name
 // broker's env: read only while spec.deployment.env names a helper route
 // switch, and the zero reading, not in force, otherwise. Where the pin
 // document says the helpers policy does not ship, the reading is not
-// expected and the switches pass as they would without the pin.
+// expected, which is not in force: the switches stay off, as the chart sets
+// them only where the policy ships.
 func (r *PlatformAgentReconciler) helpersPinForBroker(ctx context.Context, agent *agentv1alpha1.PlatformAgent) profilePinRead {
 	if !helperRoutesRequested(agent) {
 		return profilePinRead{}
@@ -807,7 +812,13 @@ func (p profilePinProblems) requeue() time.Duration {
 // helpersRoutes adds the helpers pin to the problems when spec.deployment.env
 // names a helper route switch and the broker step read the pin not in force.
 func (p profilePinProblems) helpersRoutes(agent *agentv1alpha1.PlatformAgent, read profilePinRead) profilePinProblems {
-	if helperRoutesRequested(agent) && read.reportable() {
+	if !helperRoutesRequested(agent) {
+		return p
+	}
+	if read.notExpected {
+		read = profilePinRead{checked: true, notInForce: profilePinNotShipped}
+	}
+	if read.reportable() {
 		return p.add(helpersProfilePin, read, profilePinRoutesOff)
 	}
 	return p
@@ -875,8 +886,10 @@ func (r *PlatformAgentReconciler) rowsWithProfilePins(ctx context.Context, agent
 
 // scheduleProfilePinRefusal is why sched may not run at this pass, or "":
 // its spec.profileRef names a pinned profile whose pin is expected
-// (profilePinGateFor) and not in force. A schedule on any other profile is
-// refused nothing here and the pin document is not read for it. A profile not
+// (profilePinGateFor) and not in force. A schedule on the helpers profile is
+// refused too while the helper route switches are requested and the
+// document says the helpers policy doesn't ship. A schedule on any other
+// profile is refused nothing here and the pin document is not read for it. A profile not
 // in the cluster is no refusal here: the schedule's own checks refuse it for
 // that.
 func scheduleProfilePinRefusal(ctx context.Context, checker profilePinChecker, agent *agentv1alpha1.PlatformAgent, sched *agentv1alpha1.AgentSchedule) string {
@@ -886,6 +899,7 @@ func scheduleProfilePinRefusal(ctx context.Context, checker profilePinChecker, a
 		}
 		read := checker.read(ctx, agent.Namespace, pin)
 		switch {
+		case read.notExpected && pin.profile == helpersProfileName && helperRoutesRequested(agent):
 		case read.notExpected, read.inForce(), read.noProfile:
 			continue
 		case read.waiting:

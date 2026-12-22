@@ -279,8 +279,10 @@ func TestAFleetAuditPinReadThatFailsRefusesTheSchedule(t *testing.T) {
 }
 
 // A schedule on the helpers profile is refused while the pin document says
-// the helpers policy ships and it is not in force, route switches or not, and
-// runs while it is in force, or where the document says it doesn't ship.
+// the helpers policy ships and it is not in force, route switches or not, or
+// while the route switches are requested and the document says it doesn't
+// ship; it runs while the policy is in force, or where the document says it
+// doesn't ship and no route switch is requested.
 func TestAScheduleOnHelpersFollowsTheHelpersPin(t *testing.T) {
 	onHelpers := func(s *agentv1alpha1.AgentSchedule) {
 		s.Spec.ProfileRef.Name = helpersProfileName
@@ -305,7 +307,8 @@ func TestAScheduleOnHelpersFollowsTheHelpersPin(t *testing.T) {
 		"routes requested, in force":         {env: pinRoutes(), policy: helpersPinPolicyFile},
 		"routes not requested, not in force": {refused: true},
 		"routes not requested, in force":     {policy: helpersPinPolicyFile},
-		"not expected":                       {env: pinRoutes(), notExpected: true},
+		"not expected, routes requested":     {env: pinRoutes(), notExpected: true, refused: true},
+		"not expected":                       {notExpected: true},
 	} {
 		f, _ := pinScheduleFixture(t, onHelpers, c.policy, c.env...)
 		withHelpersProfile(t, f)

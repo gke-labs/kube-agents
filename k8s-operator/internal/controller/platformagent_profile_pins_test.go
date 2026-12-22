@@ -680,8 +680,8 @@ func TestAPinReadThatCannotSeeTheObjects(t *testing.T) {
 // broker only while the pin is in force, and a pass that does not ask for
 // them reads nothing, changes nothing and doesn't look again. A pass that
 // asks for them looks again in profilePinRetry, in force or not. Where the
-// pin document says the helpers policy doesn't ship, they reach it as they
-// would without the pin.
+// pin document says the helpers policy doesn't ship they never reach it: the
+// chart sets them only where it does.
 func TestTheHelperRoutesReachTheBrokerOnlyWhileTheHelpersPinIsInForce(t *testing.T) {
 	pinRepositories(t)
 	routes := pinRoutes()
@@ -696,7 +696,7 @@ func TestTheHelperRoutesReachTheBrokerOnlyWhileTheHelpersPinIsInForce(t *testing
 		"requested, in force":     {requested, inForce, 1},
 		"requested, not in force": {requested, notInForce, 0},
 		"requested, not read":     {requested, credentialProxyProfileConfig{}, 0},
-		"requested, not expected": {requested, credentialProxyProfileConfig{HelpersPin: profilePinRead{notExpected: true}}, 1},
+		"requested, not expected": {requested, credentialProxyProfileConfig{HelpersPin: profilePinRead{notExpected: true}}, 0},
 		"requested, waiting":      {requested, credentialProxyProfileConfig{HelpersPin: profilePinRead{checked: true, waiting: true, notInForce: profilePinNoDocument}}, 0},
 		"not requested":           {pinTestAgent(), inForce, 0},
 	} {
@@ -736,6 +736,39 @@ func TestTheHelperRoutesReachTheBrokerOnlyWhileTheHelpersPinIsInForce(t *testing
 
 // The agent-api-auth container serves no helper route: the switches never
 // reach it, whatever the pin, while the rest of spec.deployment.env does.
+// Where the pin document says the helpers policy doesn't ship, route
+// switches in spec.deployment.env reach neither the broker nor
+// agent-api-auth, with the policy, its binding and a pinned profile in the
+// cluster all the same, and the condition says why the routes are off.
+func TestTheHelperRoutesStayOffWhereTheHelpersPolicyDoesNotShip(t *testing.T) {
+	pinRepositories(t, pinAdmissionPolicy(helpersProfileName, false), pinAdmissionPolicy(fleetAuditProfileName, false))
+	agent := pinTestAgent(pinRoutes()...)
+	policy, binding := pinPolicyObjects(t, helpersPinPolicyFile)
+	r, _ := pinReader(t, pinFaults{}, policy, binding, pinnedHelpersProfileFor(t))
+	read := r.helpersPinForBroker(context.Background(), agent)
+	if !read.notExpected {
+		t.Fatalf("read = %+v, want not expected", read)
+	}
+	broker := buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, credentialProxyProfileConfig{HelpersPin: read})
+	auth := buildAgentAPIAuthEnv(agent)
+	for _, route := range helperRoutesEnv {
+		if _, count := envValueCount(broker, route); count != 0 {
+			t.Errorf("the broker has %s", route)
+		}
+		if _, count := envValueCount(auth, route); count != 0 {
+			t.Errorf("agent-api-auth has %s", route)
+		}
+	}
+	g, _ := newPinRig(t, agent, pinFaults{})
+	cond, _, err := g.r.reconcileBuiltinSchedules(withHelpersPinRead(context.Background(), read), g.agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cond == nil || !strings.Contains(cond.Message, "pins the helpers profile is not in force: "+profilePinNotShipped) || !strings.Contains(cond.Message, profilePinRoutesOff) {
+		t.Errorf("condition = %+v, want it to say the routes are off and why", cond)
+	}
+}
+
 func TestTheHelperRoutesNeverReachAgentAPIAuth(t *testing.T) {
 	agent := pinTestAgent(append(pinRoutes(), corev1.EnvVar{Name: "SOME_SETTING", Value: "x"})...)
 	env := buildAgentAPIAuthEnv(agent)

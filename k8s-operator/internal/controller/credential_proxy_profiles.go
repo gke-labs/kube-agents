@@ -121,8 +121,8 @@ type credentialProxyProfileConfig struct {
 	// helpers profile (helpersPinForBroker), read only while
 	// spec.deployment.env names a helper route switch. Not part of the
 	// profile role either: the broker's env takes the switches only while it
-	// is in force, or is not expected. The zero value, not read, is not in
-	// force.
+	// is in force. The zero value, not read, is not in force, and so is a
+	// reading that the pin is not expected.
 	HelpersPin profilePinRead
 }
 

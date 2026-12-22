@@ -5526,10 +5526,10 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 			custom = withoutProxyEnv(custom)
 		}
 		// The helper route switches, only while the admission policy that
-		// pins the helpers profile is in force, or where the chart's pin
-		// document says that policy does not ship
-		// (platformagent_profile_pins.go).
-		if !profiles.HelpersPin.inForce() && !profiles.HelpersPin.notExpected {
+		// pins the helpers profile is in force (platformagent_profile_pins.go):
+		// never where the chart's pin document says that policy doesn't
+		// ship, since the chart sets the switches only where it does.
+		if !profiles.HelpersPin.inForce() {
 			custom = withoutHelperRoutes(custom)
 		}
 		envVars = mergeCredentialProxyEnv(envVars, custom)
