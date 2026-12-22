@@ -222,12 +222,18 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		}
 		g.tellProfileParentNoChild(ctx, rec, session, taskID, reason, wireRound(round), false, false)
 	}
-	// A refusal's notice waits for the delegating turn's terminal, so the
-	// room reads the session's "delegated to platform" first and the
-	// refusal after it.
+	// A refusal's notice waits for the delegating turn's terminal. When the
+	// turn completes on its bare "delegated to platform", that line isn't
+	// posted above it (refusedHandOff), so the notice is the turn's one post.
+	// The line is the refused request's own, whatever its addressees are; a
+	// request that didn't parse has none, and its turn's result posts.
+	handOff := ""
+	if parsed {
+		handOff = req.HandOffLine()
+	}
 	refuse := func(rule, notice string, extra ...any) {
 		log.Warn("delegation refused", append(append([]any{"rule", rule}, audit...), extra...)...)
-		g.deferNotice(taskID, notice)
+		g.deferNotice(taskID, notice, handOff)
 		noChild(refusedEnd(notice))
 	}
 
@@ -1557,10 +1563,11 @@ func (g *Gateway) dropFailedWake(ctx context.Context, rec *SessionRecord, childI
 	rec.Tasks = kept
 }
 
-// deferNotice holds a notice for the task until its terminal relays
-// (flushNotices). Render state is cache, so a gateway restart in between
-// loses it; the audit line is the record.
-func (g *Gateway) deferNotice(taskID, notice string) {
+// deferNotice holds a refusal's notice for the task until its terminal relays
+// (flushNotices), with the hand-off line of the request it refused. Render
+// state is cache, so a gateway restart in between loses both; the audit line
+// is the record.
+func (g *Gateway) deferNotice(taskID, notice, handOff string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	rs, ok := g.relays[taskID]
@@ -1569,6 +1576,16 @@ func (g *Gateway) deferNotice(taskID, notice string) {
 		g.relays[taskID] = rs
 	}
 	rs.notices = append(rs.notices, notice)
+	rs.refusedLine = handOff
+}
+
+// heldRefusalLine reports whether result is exactly the hand-off line of the
+// request a held notice refused (deferNotice), so flushNotices has a notice
+// to post in its place.
+func (g *Gateway) heldRefusalLine(rs *relayState, result string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(rs.notices) > 0 && rs.refusedLine != "" && strings.TrimSpace(result) == rs.refusedLine
 }
 
 // flushNotices posts the notices held for a task, once.
