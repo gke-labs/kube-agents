@@ -893,6 +893,37 @@ class ArrayHygieneTest(unittest.TestCase):
                     f"{case} is measured well above the 200s default and must carry an explicit unit_cost_hint",
                 )
 
+    def test_every_observe_window_case_is_priced_at_least_its_window(self):
+        # A stopped-ask case waits out the `observe=` window its prompt names
+        # (stop_hook.py), so no repetition is shorter than that window. At
+        # the 200s default it launched in the last cost tier, where a 6-hour
+        # cut took its third repetition (session-stop-fanout-reaches-card on
+        # the 12-22 nightly, #10868). Every nightly case with a window carries
+        # a price of at least the window, and the measured ones their floor.
+        hint_fn = lifted_block(r"^unit_cost_hint\(\) \{.*?^\}$")
+        windows = {}
+        for name in eval_rosters.nightly_cases():
+            text = (TASKS_DIR / name / "task.yaml").read_text(encoding="utf-8")
+            found = re.search(r"\[bench:stop-[a-z-]+\][^\n]*\bobserve=(\d+)", text)
+            if found:
+                windows[name] = int(found.group(1))
+        self.assertIn("session-stop-fanout-reaches-card", windows)
+        measured = {
+            "session-stop-fanout-reaches-card": 600,
+            "chat-stop-mid-turn-files-no-card": 700,
+            "chat-stop-during-card-wait-a2a-door": 1050,
+        }
+        for case, window in sorted(windows.items()):
+            with self.subTest(case=case):
+                result = run_bash(f"{hint_fn}\nunit_cost_hint {case}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                floor = max(window, measured.get(case, 0))
+                self.assertGreaterEqual(
+                    int(result.stdout.strip()),
+                    floor,
+                    f"{case} waits observe={window}s and must carry an explicit unit_cost_hint of at least {floor}",
+                )
+
 
 def exclusions_block() -> str:
     """The inject lane's exclusion step (#2039): the read, the existence
