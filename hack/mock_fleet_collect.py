@@ -88,6 +88,9 @@ LOG_TIME_FORMAT = "%Y/%m/%d %H:%M:%S"
 LOG_TIME_CHARS = 19
 LOG_WATCH_START_RE = re.compile(r"k8s-event-watcher: watching (\d+) cluster\(s\)")
 LOG_INFORMER_SYNCED_RE = re.compile(r"k8s-event-watcher: \[([^\]]+)\] informer synced")
+# The watcher starts a cluster that a profile rescan finds with no new start
+# line, so that cluster's sync is not part of the start the figure measures.
+LOG_RESCAN_START_RE = re.compile(r"k8s-event-watcher: profile \S+ found on rescan")
 # start-services.sh prints this each time the watcher process ends; the loop
 # there starts it again, so the container does not restart.
 LOG_WATCHER_EXITED = "start-services: k8s-event-watcher exited after"
@@ -193,14 +196,21 @@ def watcher_sync_seconds(log: str) -> float:
     Refused until N distinct clusters have synced after that line: a figure
     taken while the watcher still syncs, or with a cluster that never syncs,
     is the time to the last cluster so far and not the time to a synced fleet.
+    Refused also when a profile rescan started a cluster after that line: its
+    sync would stand in for a cluster of the start, or move the figure to the
+    time of the rescan.
     """
     started = None
     expected = 0
+    rescanned = False
     synced: dict[str, datetime] = {}
     for line in log.splitlines():
         start = LOG_WATCH_START_RE.search(line)
         if start is not None:
-            started, expected, synced = _log_time(line), int(start.group(1)), {}
+            started, expected, synced, rescanned = _log_time(line), int(start.group(1)), {}, False
+            continue
+        if started is not None and LOG_RESCAN_START_RE.search(line) is not None:
+            rescanned = True
             continue
         done = LOG_INFORMER_SYNCED_RE.search(line)
         if done is not None and started is not None:
@@ -209,6 +219,13 @@ def watcher_sync_seconds(log: str) -> float:
         raise CollectError('the watcher log has no "watching N cluster(s)" line; it may have rotated')
     if expected == 0:
         raise CollectError("the watcher watches no cluster")
+    if rescanned:
+        raise CollectError(
+            "a profile rescan started a cluster after the watcher started; "
+            "restart the gateway when the fleet is complete"
+        )
+    if len(synced) > expected:
+        raise CollectError(f"{len(synced)} clusters have synced and the watcher started with {expected}")
     if len(synced) < expected:
         raise CollectError(
             f"{len(synced)} of {expected} clusters have synced (the watcher logs a cluster by name, "

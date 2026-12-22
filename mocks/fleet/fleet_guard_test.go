@@ -1072,3 +1072,23 @@ func TestPlainHTTPProxy_RefusesAnUnmockedHostBeforeAuth(t *testing.T) {
 		t.Errorf("a cluster host with a token: status %d, want 200", got)
 	}
 }
+
+// A host cluster entry is answered as the cluster object of a get, so a null
+// value or an empty name is a broken config and not a cluster.
+func TestAHostClusterEntryWithNoObjectOrNoNameIsRefused(t *testing.T) {
+	for name, entry := range map[string]map[string]map[string]any{
+		"null value": {"install-host": nil},
+		"empty name": {"": {"name": ""}},
+	} {
+		cfg := defaultFleetConfig()
+		cfg.HostClusters = entry
+		if err := validateFleetConfig(cfg); err == nil {
+			t.Errorf("%s: validateFleetConfig accepted %v", name, entry)
+		}
+	}
+	cfg := defaultFleetConfig()
+	cfg.HostClusters = map[string]map[string]any{"install-host": {"name": "install-host"}}
+	if err := validateFleetConfig(cfg); err != nil {
+		t.Errorf("a host cluster with an object was refused: %v", err)
+	}
+}

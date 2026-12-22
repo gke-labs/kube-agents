@@ -181,6 +181,31 @@ class WatcherSyncTest(unittest.TestCase):
         with self.assertRaisesRegex(collect.CollectError, "1 of 2"):
             collect.watcher_sync_seconds(log)
 
+    def test_a_cluster_that_a_rescan_started_gives_no_figure(self):
+        start = "2026/12/21 21:32:52 k8s-event-watcher: watching 2 cluster(s) → daemon http://127.0.0.1:8699\n"
+        rescan = (
+            "2026/12/21 22:32:52 k8s-event-watcher: profile cluster-p-c-0003-r found on rescan; "
+            "starting a watcher for p/r/c-0003\n"
+            "2026/12/21 22:33:00 k8s-event-watcher: [c-0003] informer synced, now watching\n"
+        )
+        first = "2026/12/21 21:32:55 k8s-event-watcher: [c-0001] informer synced, now watching\n"
+        second = "2026/12/21 21:32:56 k8s-event-watcher: [c-0002] informer synced, now watching\n"
+        for name, log in (
+            ("late cluster after a full start", start + first + second + rescan),
+            ("late cluster in place of one that never synced", start + first + rescan),
+        ):
+            with self.subTest(name), self.assertRaisesRegex(collect.CollectError, "rescan"):
+                collect.watcher_sync_seconds(log)
+
+    def test_more_synced_clusters_than_the_start_line_names_give_no_figure(self):
+        log = (
+            "2026/12/21 21:32:52 k8s-event-watcher: watching 1 cluster(s) → daemon http://127.0.0.1:8699\n"
+            "2026/12/21 21:32:55 k8s-event-watcher: [c-0001] informer synced, now watching\n"
+            "2026/12/21 21:32:56 k8s-event-watcher: [c-0002] informer synced, now watching\n"
+        )
+        with self.assertRaisesRegex(collect.CollectError, "2 clusters have synced"):
+            collect.watcher_sync_seconds(log)
+
     def test_a_watcher_with_no_cluster_is_refused(self):
         with self.assertRaises(collect.CollectError):
             collect.watcher_sync_seconds("2026/12/21 21:32:52 k8s-event-watcher: watching 0 cluster(s) → daemon x\n")

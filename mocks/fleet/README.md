@@ -21,7 +21,7 @@ these hosts:
   pull requests, comments, labels and search.
 
 The Container API also describes each real cluster that the config names under `host_clusters`,
-a map from a cluster name to the JSON of `gcloud container clusters describe`. A get of that name
+a map from a cluster name to the JSON of `gcloud container clusters describe`. The mock refuses an entry with an empty name or with no object. A get of that name
 at any location returns the JSON, and the list does not include the cluster. An install that sends its Container
 API calls to the mock reads its own host cluster this way
 ([Put an install behind the mocks](../../docs/designs/mock-fleet-scale-twin.md#put-an-install-behind-the-mocks)).

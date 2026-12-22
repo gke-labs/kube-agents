@@ -171,7 +171,7 @@ A measurement that the install cannot give is not in the file, and the script na
 
 The watcher runs in a loop in its container, so an exit of the watcher does not restart the container. The script counts each `k8s-event-watcher exited after` line of the current log as a restart. A restart count is for the life of a pod, so a restart from before the run is in the figure.
 
-`watcher_sync_seconds` is not in the file until each of the N clusters has an `informer synced` line. It comes from the log of the current gateway pod. Restart the gateway after the fleet is complete, so that one start of the watcher syncs every cluster. The watcher logs a cluster by its name. Two clusters with one name in two projects count as one, and the script then gives no figure.
+`watcher_sync_seconds` is not in the file until each of the N clusters has an `informer synced` line. It comes from the log of the current gateway pod. Restart the gateway after the fleet is complete, so that one start of the watcher syncs every cluster. The watcher logs a cluster by its name. Two clusters with one name in two projects count as one, and the script then gives no figure. The script also gives no figure when a profile rescan started a cluster after the watcher started.
 
 ## What ships
 
