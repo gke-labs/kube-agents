@@ -9,8 +9,14 @@ LDFLAGS ?= -ldflags "-X github.com/gke-labs/kube-agents/k8s-operator/internal/co
 YEAR ?= $(shell date +%Y)
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set).
-# Resolved lazily so targets that never read GOBIN do not spawn `go env`.
-GOBIN ?= $(eval GOBIN := $(or $(shell go env GOBIN),$(shell go env GOPATH)/bin))$(GOBIN)
+# Resolved lazily and memoized in a separate cache variable so targets that
+# never read GOBIN do not spawn `go env`, exported empty GOBIN="" still runs
+# default discovery, GNU Make 3.81 does not self-redefine GOBIN during
+# expansion, and `#` or `$` in paths are preserved literally.
+_GOBIN_SET :=
+ifeq ($(strip $(GOBIN)),)
+GOBIN = $(if $(_GOBIN_SET),,$(eval _GOBIN_VAL := $$(or $$(shell go env GOBIN),$$(shell go env GOPATH)/bin))$(eval _GOBIN_SET := 1))$(_GOBIN_VAL)
+endif
 
 # CONTAINER_TOOL defines the container tool to be used for building images.
 CONTAINER_TOOL ?= docker
@@ -20,8 +26,13 @@ CONTAINER_TOOL ?= docker
 # invocation, so behind an authenticated mirror it can fail even though
 # prettier is installed and on PATH. CI installs the pinned version before
 # running the manifests gate (see .github/workflows/k8s-operator-test.yml).
-# Resolved lazily so targets that never run prettier do not spawn a subshell.
-PRETTIER ?= $(eval PRETTIER := $(shell command -v prettier 2>/dev/null || echo npx prettier))$(PRETTIER)
+# Resolved lazily and memoized so targets that never run prettier do not spawn
+# a subshell, exported empty PRETTIER="" still runs default discovery, and `#`
+# or `$` in the resolved path are preserved literally.
+_PRETTIER_SET :=
+ifeq ($(strip $(PRETTIER)),)
+PRETTIER = $(if $(_PRETTIER_SET),,$(eval _PRETTIER_VAL := $$(shell command -v prettier 2>/dev/null || echo npx prettier))$(eval _PRETTIER_SET := 1))$(_PRETTIER_VAL)
+endif
 
 # The CRD field reference pages on the docs site are generated from the API
 # types in api/v1alpha1, and the PlatformAgent conditions table from
@@ -237,49 +248,70 @@ undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.
 require-var = @test -n "$${$(1)}" || { echo "$(1) is not set. Export it; the reference lives in $(2)." >&2; exit 1; }
 
 # The third-party images default to their upstream pin straight from the
-# inventory, so the documented manual sequences (INSTALL.md Step 5, README
-# below) keep working without exporting anything. Checking `$(origin ...)` lets
-# an environment or command-line override win for a mirrored deploy without
-# invoking jq. Resolving here rather than hardcoding keeps images.json the only
-# place any of these pins is written; if jq is missing or the entry is gone the
-# variable stays empty and require-var reports it by name.
+# inventory, so the documented manual sequences (INSTALL.md Step 5,
+# k8s-operator/README.md) keep working without exporting anything. Checking
+# `$(origin ...)` lets an environment, command-line, or file override win for a
+# mirrored deploy without invoking jq. Resolving here rather than hardcoding
+# keeps images.json the only place any of these pins is written; if jq is
+# missing or the entry is gone the variable stays empty and require-var reports
+# it by name.
 #
-# Each default is memoized lazily on first expansion and exported only on the
-# targets that read it through the shell (envsubst and require-var). Exporting
+# Each default is memoized lazily in a separate cache pair on first expansion
+# (avoiding GNU Make 3.81 self-redefining variable corruption and keeping
+# `#`/`$` in jq output literal) and exported only on the targets that read it
+# through the shell (envsubst and require-var) when undefined. Exporting
 # recursive `$(shell jq ...)` variables globally forces GNU Make to re-run jq
 # when building the environment for every recipe and `$(shell ...)` call, even
-# in unrelated targets like `help` and `envtest-k8s-version`.
+# in unrelated targets like `help` and `envtest-k8s-version`. When a variable
+# is already defined (including `origin == file`, such as `--eval=` or an
+# including Makefile), the `else` branch keeps it exported without invoking jq.
 #
-# Each `_..._DEFAULT` invokes `$(shell jq ...)` directly instead of calling a
-# shared recursive macro: under GNU Make 4.4+, `$(shell ...)` builds the target
-# environment while expanding the first exported variable (`HINDSIGHT_API_IMAGE`
-# and `HINDSIGHT_POSTGRES_IMAGE` share `deploy-hindsight`), so a shared macro
-# would already be marked `expanding` and return empty for the second variable.
+# Each jq-backed default (_LITELLM_IMAGE_DEFAULT, _HINDSIGHT_*_DEFAULT, and
+# GITHUB_MINTER_REPOSITORY) invokes `$(shell jq ...)` directly instead of
+# calling a shared recursive macro: under GNU Make 4.4+, `$(shell ...)` builds
+# the target environment while expanding the first exported variable
+# (`HINDSIGHT_API_IMAGE` and `HINDSIGHT_POSTGRES_IMAGE` share
+# `deploy-hindsight`), so a shared macro would already be marked `expanding`
+# and return empty for the second variable.
 IMAGES_JSON ?= $(CURDIR)/../images.json
 IMAGE_JQ_FILTER := .images[] | select(.name == $$n) | "\(.repository):\(.tag)"
 # The GitHub token minter is an image this project builds, so its inventory
 # entry has a repository and no tag: the tag is VERSION, as for IMG.
 REPOSITORY_JQ_FILTER := .images[] | select(.name == $$n) | .repository // empty
-GITHUB_MINTER_REPOSITORY ?= $(eval GITHUB_MINTER_REPOSITORY := $(shell jq -r --arg n "github-token-minter" '$(REPOSITORY_JQ_FILTER)' "$(IMAGES_JSON)" 2>/dev/null))$(GITHUB_MINTER_REPOSITORY)
-_LITELLM_IMAGE_DEFAULT = $(eval _LITELLM_IMAGE_DEFAULT := $(shell jq -r --arg n "litellm" '$(IMAGE_JQ_FILTER)' "$(IMAGES_JSON)" 2>/dev/null))$(_LITELLM_IMAGE_DEFAULT)
+_GITHUB_MINTER_REPOSITORY_SET :=
+ifeq ($(strip $(GITHUB_MINTER_REPOSITORY)),)
+GITHUB_MINTER_REPOSITORY = $(if $(_GITHUB_MINTER_REPOSITORY_SET),,$(eval _GITHUB_MINTER_REPOSITORY_VAL := $$(shell jq -r --arg n "github-token-minter" '$$(REPOSITORY_JQ_FILTER)' "$$(IMAGES_JSON)" 2>/dev/null))$(eval _GITHUB_MINTER_REPOSITORY_SET := 1))$(_GITHUB_MINTER_REPOSITORY_VAL)
+endif
+_LITELLM_IMAGE_DEFAULT_SET :=
+_LITELLM_IMAGE_DEFAULT = $(if $(_LITELLM_IMAGE_DEFAULT_SET),,$(eval _LITELLM_IMAGE_DEFAULT_VAL := $$(shell jq -r --arg n "litellm" '$$(IMAGE_JQ_FILTER)' "$$(IMAGES_JSON)" 2>/dev/null))$(eval _LITELLM_IMAGE_DEFAULT_SET := 1))$(_LITELLM_IMAGE_DEFAULT_VAL)
 _GITHUB_MINTER_IMAGE_DEFAULT = $(if $(GITHUB_MINTER_REPOSITORY),$(GITHUB_MINTER_REPOSITORY):$(VERSION))
-_HINDSIGHT_API_IMAGE_DEFAULT = $(eval _HINDSIGHT_API_IMAGE_DEFAULT := $(shell jq -r --arg n "hindsight-api" '$(IMAGE_JQ_FILTER)' "$(IMAGES_JSON)" 2>/dev/null))$(_HINDSIGHT_API_IMAGE_DEFAULT)
-_HINDSIGHT_POSTGRES_IMAGE_DEFAULT = $(eval _HINDSIGHT_POSTGRES_IMAGE_DEFAULT := $(shell jq -r --arg n "hindsight-postgresql" '$(IMAGE_JQ_FILTER)' "$(IMAGES_JSON)" 2>/dev/null))$(_HINDSIGHT_POSTGRES_IMAGE_DEFAULT)
+_HINDSIGHT_API_IMAGE_DEFAULT_SET :=
+_HINDSIGHT_API_IMAGE_DEFAULT = $(if $(_HINDSIGHT_API_IMAGE_DEFAULT_SET),,$(eval _HINDSIGHT_API_IMAGE_DEFAULT_VAL := $$(shell jq -r --arg n "hindsight-api" '$$(IMAGE_JQ_FILTER)' "$$(IMAGES_JSON)" 2>/dev/null))$(eval _HINDSIGHT_API_IMAGE_DEFAULT_SET := 1))$(_HINDSIGHT_API_IMAGE_DEFAULT_VAL)
+_HINDSIGHT_POSTGRES_IMAGE_DEFAULT_SET :=
+_HINDSIGHT_POSTGRES_IMAGE_DEFAULT = $(if $(_HINDSIGHT_POSTGRES_IMAGE_DEFAULT_SET),,$(eval _HINDSIGHT_POSTGRES_IMAGE_DEFAULT_VAL := $$(shell jq -r --arg n "hindsight-postgresql" '$$(IMAGE_JQ_FILTER)' "$$(IMAGES_JSON)" 2>/dev/null))$(eval _HINDSIGHT_POSTGRES_IMAGE_DEFAULT_SET := 1))$(_HINDSIGHT_POSTGRES_IMAGE_DEFAULT_VAL)
 ifeq ($(origin LITELLM_IMAGE),undefined)
 LITELLM_IMAGE = $(_LITELLM_IMAGE_DEFAULT)
 deploy-litellm undeploy-litellm: export LITELLM_IMAGE = $(_LITELLM_IMAGE_DEFAULT)
+else
+export LITELLM_IMAGE
 endif
 ifeq ($(origin GITHUB_MINTER_IMAGE),undefined)
 GITHUB_MINTER_IMAGE = $(_GITHUB_MINTER_IMAGE_DEFAULT)
 check-github-minter-image deploy-github undeploy-github: export GITHUB_MINTER_IMAGE = $(_GITHUB_MINTER_IMAGE_DEFAULT)
+else
+export GITHUB_MINTER_IMAGE
 endif
 ifeq ($(origin HINDSIGHT_API_IMAGE),undefined)
 HINDSIGHT_API_IMAGE = $(_HINDSIGHT_API_IMAGE_DEFAULT)
 deploy-hindsight undeploy-hindsight: export HINDSIGHT_API_IMAGE = $(_HINDSIGHT_API_IMAGE_DEFAULT)
+else
+export HINDSIGHT_API_IMAGE
 endif
 ifeq ($(origin HINDSIGHT_POSTGRES_IMAGE),undefined)
 HINDSIGHT_POSTGRES_IMAGE = $(_HINDSIGHT_POSTGRES_IMAGE_DEFAULT)
 deploy-hindsight undeploy-hindsight: export HINDSIGHT_POSTGRES_IMAGE = $(_HINDSIGHT_POSTGRES_IMAGE_DEFAULT)
+else
+export HINDSIGHT_POSTGRES_IMAGE
 endif
 
 LITELLM_VARS = $$NAMESPACE $$MODEL_PROVIDER $$MODEL_DEFAULT_NAME $$LITELLM_IMAGE
