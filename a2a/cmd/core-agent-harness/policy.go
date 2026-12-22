@@ -254,6 +254,11 @@ func logRefusal(w io.Writer, tool, callID string, err error) {
 		reason = "needs an approval no one can give"
 	case errors.Is(err, permissions.ErrSandboxDenied), errors.Is(err, permissions.ErrCredentialFile):
 		reason = "the sandbox"
+	case errors.Is(err, permissions.ErrControlPlaneWrite):
+		// core-agent 3.3.1 refuses, in every mode, a bash command that
+		// writes a control-plane file (.git/**, AGENTS.md, .agents/,
+		// mcp.json and the like) with no prompter to approve it.
+		reason = "writes a control-plane file"
 	default:
 		for _, r := range refusalReasons {
 			if strings.Contains(err.Error(), r.phrase) {
