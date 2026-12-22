@@ -38,10 +38,13 @@ const triagePySpace = `[\t\n\v\f\r \x{1c}-\x{1f}\x{85}\p{Z}]`
 // chat-template and role markers, each replaced with a bracketed name. The
 // operator's triagesubmit list is the same, and its parity test holds it to
 // the Python one.
-var triagePromptTokens = []struct {
+// triageToken is one token pattern and what replaces it.
+type triageToken struct {
 	re   *regexp.Regexp
 	with string
-}{
+}
+
+var triagePromptTokens = []triageToken{
 	{regexp.MustCompile(`(?i)<\|im_start\|>`), "[token_start]"},
 	{regexp.MustCompile(`(?i)<\|im_end\|>`), "[token_end]"},
 	{regexp.MustCompile(`(?i)<\|endoftext\|>`), "[token_endoftext]"},
@@ -63,8 +66,12 @@ var triagePromptTokens = []struct {
 }
 
 // triageBlunt replaces every prompt token in s.
-func triageBlunt(s string) string {
-	for _, t := range triagePromptTokens {
+func triageBlunt(s string) string { return triageBluntWith(triagePromptTokens, s) }
+
+// triageBluntWith replaces every one of tokens in s: triageBlunt with the
+// token list passed in, so a test can run the steps with a list of its own.
+func triageBluntWith(tokens []triageToken, s string) string {
+	for _, t := range tokens {
 		s = t.re.ReplaceAllString(s, t.with)
 	}
 	return s
@@ -74,10 +81,13 @@ func triageBlunt(s string) string {
 // normalised view spells: the raw tokens first, then, if a token still shows
 // in the view (triageTokenView), the view blunted. A text with no token comes
 // back as it was.
-func triageBluntFolded(s string) string {
-	s = triageBlunt(s)
-	if v := triageTokenView(s); triageBlunt(v) != v {
-		s = triageBlunt(v)
+func triageBluntFolded(s string) string { return triageBluntFoldedWith(triagePromptTokens, s) }
+
+// triageBluntFoldedWith is triageBluntFolded with the token list passed in.
+func triageBluntFoldedWith(tokens []triageToken, s string) string {
+	s = triageBluntWith(tokens, s)
+	if v := triageTokenView(s); triageBluntWith(tokens, v) != v {
+		s = triageBluntWith(tokens, v)
 	}
 	return s
 }
@@ -116,7 +126,10 @@ func triageFieldUnsafe(r rune) bool {
 // A value with none of those comes back as it was: the normalised view is
 // only what the checks read, never what is returned, unless a prompt token
 // shows only through it.
-func TriageDefang(s string) string {
+func TriageDefang(s string) string { return triageDefangWith(triagePromptTokens, s) }
+
+// triageDefangWith is TriageDefang with the token list passed in.
+func triageDefangWith(tokens []triageToken, s string) string {
 	s = strings.ToValidUTF8(s, string(triageFieldReplacedBy))
 	// Cut first, so the cut can't make a token out of what the checks below
 	// read whole.
@@ -130,7 +143,7 @@ func TriageDefang(s string) string {
 		}
 		return r
 	}, s)
-	s = triageBluntFolded(s)
+	s = triageBluntFoldedWith(tokens, s)
 	if cut {
 		s += "…"
 	}

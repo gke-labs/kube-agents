@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"unicode"
@@ -165,5 +166,63 @@ func TestTriageQuoteBreaksFencesAndBluntsTokens(t *testing.T) {
 	TriageQuote(&b, strings.Repeat("q", 50), 10)
 	if !strings.Contains(b.String(), triageQuoteTruncated) {
 		t.Fatalf("a text past max is not marked truncated: %q", b.String())
+	}
+}
+
+// The token check's verdict holds whatever form a token takes. Run with a
+// placeholder token of the test's own, never a real one: a form equal to the
+// token under NFKC, a default-ignorable between its characters, a combining
+// mark after any of them, or a cut anywhere through it, and no output's
+// normalised view spells the token.
+func TestTriageDefangHoldsItsVerdictUnderEquivalentForms(t *testing.T) {
+	placeholder := []triageToken{{regexp.MustCompile(`(?i)<\|zzplaceholder\|>`), "[PLACEHOLDER]"}}
+	spells := func(out string) bool {
+		v := triageTokenView(out)
+		return triageBluntWith(placeholder, v) != v
+	}
+	base := "<|zzplaceholder|>"
+	var forms []string
+	// Each character in its fullwidth form, one at a time and all at once.
+	wide := func(r rune) rune {
+		if r >= '!' && r <= '~' {
+			return r + 0xFEE0
+		}
+		return r
+	}
+	rs := []rune(base)
+	for i := range rs {
+		f := append([]rune{}, rs...)
+		f[i] = wide(f[i])
+		forms = append(forms, string(f))
+	}
+	forms = append(forms, strings.Map(wide, base))
+	// A default-ignorable, and a combining mark, after each character, in
+	// both the plain and the fullwidth spelling.
+	marks := []rune{'\u200b', '\u2060', '\u00ad', '\u0301', '\u0307', '\u0338', '\u0327', '\u20d2'}
+	for _, spelling := range []string{base, strings.Map(wide, base)} {
+		srs := []rune(spelling)
+		for i := range srs {
+			for _, m := range marks {
+				f := append(append(append([]rune{}, srs[:i+1]...), m), srs[i+1:]...)
+				forms = append(forms, string(f))
+			}
+		}
+	}
+	for _, f := range forms {
+		if spells(triageDefangWith(placeholder, "x "+f+" y")) {
+			t.Errorf("a form of the placeholder survives: %q", f)
+		}
+		// A cut anywhere through the form.
+		for pad := triageFieldMaxChars - len([]rune(f)) - 1; pad <= triageFieldMaxChars; pad++ {
+			if pad < 0 {
+				continue
+			}
+			if out := triageDefangWith(placeholder, strings.Repeat("a", pad)+f+"zz"); spells(out) {
+				t.Errorf("pad %d: a cut through %q leaves the placeholder", pad, f)
+			}
+		}
+	}
+	if len(forms) < 100 {
+		t.Fatalf("only %d forms tried", len(forms))
 	}
 }
