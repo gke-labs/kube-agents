@@ -183,6 +183,11 @@ var bitbucketWorkspaceRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 var bitbucketAccountUUIDRegex = regexp.MustCompile(
 	`^(\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$`)
 
+// azureDevOpsIdentityRegex is an Azure DevOps bare account GUID (without
+// braces) or unique name (email). Matches the broker's `_AUTHOR_RE` so a
+// configured identity cannot break ownership checks or readings sweeps.
+var azureDevOpsIdentityRegex = regexp.MustCompile(`^[A-Za-z0-9._@+-]{1,255}$`)
+
 // bitbucketProjectKeyRegex is a Bitbucket Data Center project key: a letter,
 // then letters, digits and `_`. The broker's
 // providers/bitbucket_datacenter package reads a key with the same rule. A
@@ -418,6 +423,7 @@ var gitProviders = map[string]*GitProvider{
 		NeedsCredentials:        true,
 		AcceptsCABundle:         true,
 		AcceptsIdentity:         true,
+		IdentityPattern:         azureDevOpsIdentityRegex,
 		ReservedDomains:         []string{DefaultAzureDevOpsHost, "visualstudio.com"},
 		Schemes:                 map[string]bool{ForgeSchemeHTTPS: true},
 	},

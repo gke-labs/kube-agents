@@ -114,6 +114,31 @@ class AzureDevOpsForgeTest(unittest.TestCase):
             forge.parse("https://dev.azure.com/myorg/_git/myproj"),
             "myorg/myproj/myproj",
         )
+        self.assertEqual(
+            forge.parse("myorg/_git/myproj"),
+            "myorg/myproj/myproj",
+        )
+        # Double `/_git/` and trailing `_git` segments must not be collapsed twice or accepted.
+        server_forge = self._build(host="ado.example.com", allowed_paths=("myorg",))
+        for bad_url in (
+            "https://dev.azure.com/myorg/_git/_git/infra",
+            "dev.azure.com/myorg/_git/_git/infra",
+            "https://dev.azure.com/myorg/_git/_git",
+            "myorg/_git/_git",
+        ):
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(WorkspaceError):
+                    forge.parse(bad_url)
+        with self.assertRaises(WorkspaceError):
+            server_forge.parse("https://ado.example.com/myorg/_git/_git/infra")
+        # Braced GUIDs and braced logins are rejected at forge construction so
+        # ownership checks and readings sweeps never see an unusable identity.
+        for bad_identity in ("{0f3b2c1d-aaaa-bbbb-cccc-0123456789ab}", "user{1}"):
+            with self.subTest(bad_identity=bad_identity):
+                with self.assertRaises(ValueError):
+                    self._build(identity=bad_identity)
+        bare_guid_forge = self._build(identity="0f3b2c1d-aaaa-bbbb-cccc-0123456789ab")
+        self.assertEqual(bare_guid_forge.identity, "0f3b2c1d-aaaa-bbbb-cccc-0123456789ab")
         # Disallowed project
         with self.assertRaises(WorkspaceError) as caught:
             forge.parse("https://dev.azure.com/myorg/otherproj/_git/infra")

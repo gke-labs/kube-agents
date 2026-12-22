@@ -1143,6 +1143,26 @@ class ChartGiteaForgeTest(unittest.TestCase):
                 bad = _render(_CR_TEMPLATE, *_forge(0, **dict(a.split("=", 1) for a in args)))
                 self.assertNotEqual(bad.returncode, 0, bad.stdout)
                 self.assertIn(want, bad.stderr)
+        for bad_identity in ("{0f3b2c1d-aaaa-bbbb-cccc-0123456789ab}", "user{1}"):
+            with self.subTest(identity=bad_identity):
+                bad = _render_values(
+                    _CR_TEMPLATE,
+                    {
+                        "platformAgent": {
+                            "integration": {
+                                "forges": [{
+                                    "name": "ado",
+                                    "provider": "azure-devops",
+                                    "namespace": "myorg/myproj",
+                                    "credentialsRef": {"name": "ado-token"},
+                                    "identity": bad_identity,
+                                }],
+                            },
+                        },
+                    },
+                )
+                self.assertNotEqual(bad.returncode, 0, bad.stdout)
+                self.assertIn("without braces", bad.stderr)
 
 
 if __name__ == "__main__":

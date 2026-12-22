@@ -1339,7 +1339,7 @@ workspace ID as its namespace, a bitbucket-datacenter forge names its host and c
 project key as its namespace, an azure-devops forge defaults to dev.azure.com (or names a self-hosted
 Azure DevOps Server host with optional caBundleRef, refusing caBundleRef on dev.azure.com) with a
 credentialsRef and an `<org>` or `<org>/<project>` namespace, only `bitbucket`, `bitbucket-datacenter`
-and `azure-devops` accept an identity (an account UUID on bitbucket), only a self-managed forge may declare a port or plain http, and a repository must name a
+and `azure-devops` accept an identity (an account UUID on bitbucket; a bare GUID without braces or unique name on azure-devops), only a self-managed forge may declare a port or plain http, and a repository must name a
 declared forge, be neither empty nor the alias's `None`, and be qualified by a
 namespace if it is a bare name; and at most one repository has role gitops. The namespace checks matter beyond the error
 text: a single-forge declaration renders as the alias, so without them the
@@ -1362,7 +1362,7 @@ providers with AcceptsPort set (gitea), the host list mirrors githubHosts, the B
 DevOps reserved domains (`$bitbucketReserved`, `$azureDevOpsReserved`) mirror their providers'
 ReservedDomains, and the GitLab, Gitea, Bitbucket and Azure DevOps namespace and identity patterns
 mirror gitlabNamespaceRegex, giteaNamespaceRegex, bitbucketWorkspaceRegex, bitbucketProjectKeyRegex,
-azureDevOpsNamespaceRegex and bitbucketAccountUUIDRegex, all in k8s-operator/api/v1alpha1.
+azureDevOpsNamespaceRegex, bitbucketAccountUUIDRegex and azureDevOpsIdentityRegex, all in k8s-operator/api/v1alpha1.
 ```
 
 _inside the define, above:_ `{{- $bitbucketReserved := "(^|\\.)(bitbucket\\.org|bitbucket\\.io|atlassian\\.com|atlassian\\.net)$" -}}`

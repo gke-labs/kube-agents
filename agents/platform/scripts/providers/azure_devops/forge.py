@@ -83,10 +83,6 @@ GIT_PATH_SEGMENT = "_git"
 
 #: Segment counts for repository parsing.
 CANONICAL_PATH_DEPTH = 3
-GIT_URL_PATH_DEPTH = 4
-GIT_URL_SEGMENT_INDEX = 2
-DEFAULT_REPO_GIT_DEPTH = 3
-DEFAULT_REPO_GIT_INDEX = 1
 CONTRACT_TWO_SEGMENT_DEPTH = 2
 MAX_ALLOWED_PREFIX_DEPTH = 2
 
@@ -337,6 +333,12 @@ class AzureDevOpsForge(Forge):
         self.ca_file = ca_file
         self.ca_source = ca_source
         self.identity = identity.strip()
+        if self.identity and not _AUTHOR_RE.fullmatch(self.identity):
+            raise ValueError(
+                f"the {self.name} forge's identity {self.identity!r} is not a valid account ID "
+                "or unique name; write a bare GUID (without braces) or email using letters, "
+                "digits and . _ @ + -"
+            )
         self._guid_identity = self.identity if _UUID_RE.fullmatch(self.identity) else ""
         self._identity_probed = bool(self.identity)
         self._resolved_creator_ids: dict[str, str] = {}
@@ -448,16 +450,21 @@ class AzureDevOpsForge(Forge):
     def parse(self, url: str) -> str:
         """`organization/project/repository`, stripping `/_git/` from pasted URLs."""
         try:
-            parts = repo_segments(url, self.hosts)
+            ref = repo_ref.parse(url)
+            if ref.host and ref.host not in self.hosts:
+                raise repo_ref.RepoRefError(url)
+            parts: tuple[str, ...] = ref.segments
+            if not ref.host and len(parts) > 1 and parts[0].lower() in self.hosts:
+                parts = parts[1:]
         except repo_ref.RepoRefError as error:
             raise WorkspaceError(
                 f"{url!r} is not a repository on {self.host}; expected organization/project/repository"
             ) from error
-        if len(parts) == GIT_URL_PATH_DEPTH and parts[GIT_URL_SEGMENT_INDEX] == GIT_PATH_SEGMENT:
-            parts = (parts[0], parts[1], parts[GIT_URL_PATH_DEPTH - 1])
-        elif len(parts) == DEFAULT_REPO_GIT_DEPTH and parts[DEFAULT_REPO_GIT_INDEX] == GIT_PATH_SEGMENT:
-            parts = (parts[0], parts[DEFAULT_REPO_GIT_DEPTH - 1], parts[DEFAULT_REPO_GIT_DEPTH - 1])
-        if len(parts) != CANONICAL_PATH_DEPTH:
+        if ref.host != repo_ref.AZURE_DEVOPS_CANONICAL_HOST:
+            parts = repo_ref.normalize_azure_devops_git_path(parts)
+        if len(parts) != CANONICAL_PATH_DEPTH or any(
+            part.casefold() == GIT_PATH_SEGMENT for part in parts
+        ):
             raise WorkspaceError(
                 f"{url!r} is not a repository on {self.host}; expected organization/project/repository"
             )

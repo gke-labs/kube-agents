@@ -197,7 +197,7 @@ func brokerRepoKey(repoType, rawURL, installHost string) string {
 	if !ok || host == "" || githubHostSpellings[host] {
 		return ""
 	}
-	if repoType == azureDevOpsRepoType {
+	if repoType == azureDevOpsRepoType && host != azureDevOpsCanonicalHost {
 		path = normalizeAzureDevOpsGitPath(path)
 	}
 	if len(strings.Split(path, "/")) < githubRepoPathSegment {

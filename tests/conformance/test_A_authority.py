@@ -11005,7 +11005,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # A github.com entry counts only on a github.com install, and another
         # forge's type on a spelling of github.com never counts.
         self.assertIn('\t\t\tif installHost != githubCanonicalHost {\n\t\t\t\treturn ""\n\t\t\t}\n', key)
-        self.assertIn('if !ok || host == "" || githubHostSpellings[host] || len(strings.Split(path, "/")) < githubRepoPathSegment {', key)
+        self.assertIn('if !ok || host == "" || githubHostSpellings[host] {', key)
+        self.assertIn('if len(strings.Split(path, "/")) < githubRepoPathSegment {', key)
         tests = (h.REPO_ROOT / "a2a/memory/project_query_client_test.go").read_text()
         self.assertIn("func TestConfiguredProjectRepos(", tests)
         self.assertIn("func TestConfiguredManagedRepos(", tests)

@@ -503,6 +503,20 @@
       "github_host": "github.com",
       "broker": "azure-devops:dev.azure.com/org/_git/proj",
       "gateway": null
+    },
+    {
+      "type": "azure-devops",
+      "url": "https://dev.azure.com/org/_git/_git/repo",
+      "github_host": "github.com",
+      "broker": "azure-devops:dev.azure.com/org/_git/repo",
+      "gateway": "azure-devops:dev.azure.com/org/_git/repo"
+    },
+    {
+      "type": "azure-devops",
+      "url": "https://org@dev.azure.com/org/_git/_git/repo",
+      "github_host": "github.com",
+      "broker": "azure-devops:dev.azure.com/org/_git/repo",
+      "gateway": null
     }
   ]
 }

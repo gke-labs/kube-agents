@@ -1342,6 +1342,9 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- if and (eq $provider "bitbucket") (not (regexMatch "^(\\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$" (toString .))) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].identity is %q; on provider bitbucket it is the account UUID the token acts as, with or without its braces" $i (toString .)) -}}
 {{- end -}}
+{{- if and (eq $provider "azure-devops") (not (regexMatch "^[A-Za-z0-9._@+-]{1,255}$" (toString .))) -}}
+{{- fail (printf "platformAgent.integration.forges[%d].identity is %q; on provider azure-devops it is the bare account GUID (without braces) or unique name (email)" $i (toString .)) -}}
+{{- end -}}
 {{- end -}}
 {{- $names = append $names $f.name -}}
 {{- $providers = append $providers $provider -}}

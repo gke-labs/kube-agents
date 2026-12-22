@@ -245,3 +245,43 @@ func TestBrokerForgesCarriesAzureDevOps(t *testing.T) {
 		t.Errorf("BrokerForges()[1:] =\n%s\nexpected\n%s", data, want)
 	}
 }
+
+func TestAzureDevOpsIdentityValidation(t *testing.T) {
+	t.Parallel()
+	for _, valid := range []string{"agent@example.com", "0f3b2c1d-aaaa-bbbb-cccc-0123456789ab"} {
+		spec := &IntegrationSpec{
+			Forges: []ForgeSpec{{
+				Name:           "ado",
+				Provider:       GitProviderAzureDevOps,
+				Namespace:      "myorg/myproj",
+				CredentialsRef: &ForgeCredentialsRef{Name: "ado-token"},
+				Identity:       valid,
+			}},
+		}
+		resolved, err := spec.ResolveGit()
+		if err != nil {
+			t.Fatalf("ResolveGit(%q) error = %v", valid, err)
+		}
+		if problems := resolved.Problems(); len(problems) != 0 {
+			t.Errorf("Problems(%q) = %v, expected none", valid, problems)
+		}
+	}
+	for _, invalid := range []string{"{0f3b2c1d-aaaa-bbbb-cccc-0123456789ab}", "user{1}"} {
+		spec := &IntegrationSpec{
+			Forges: []ForgeSpec{{
+				Name:           "ado",
+				Provider:       GitProviderAzureDevOps,
+				Namespace:      "myorg/myproj",
+				CredentialsRef: &ForgeCredentialsRef{Name: "ado-token"},
+				Identity:       invalid,
+			}},
+		}
+		resolved, err := spec.ResolveGit()
+		if err != nil {
+			t.Fatalf("ResolveGit(%q) error = %v", invalid, err)
+		}
+		if problems := resolved.Problems(); len(problems) == 0 {
+			t.Errorf("expected problem for invalid Azure DevOps identity %q, got none", invalid)
+		}
+	}
+}

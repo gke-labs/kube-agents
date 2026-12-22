@@ -1424,7 +1424,7 @@ def _github_slugs(
 
 def _repo_segments_for_kind(ref: repo_ref.RepoRef, kind: str) -> tuple[str, ...]:
     """Path segments for `ref`, collapsing `/_git/` for `azure-devops` entries."""
-    if kind == AZURE_DEVOPS_REPO_TYPE and ref.host:
+    if kind == AZURE_DEVOPS_REPO_TYPE and ref.host and ref.host != repo_ref.AZURE_DEVOPS_CANONICAL_HOST:
         return repo_ref.normalize_azure_devops_git_path(ref.segments)
     return ref.segments
 
