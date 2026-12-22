@@ -14,7 +14,7 @@
       "script": "/opt/kube-agents/scripts/fleet-audit/audit_report.py",
       "flag": "--seal",
       "prefix": "FLEET_AUDIT_RECORD ",
-      "args": "record --audit (compliance-audit|ai-security-audit|obtainability-audit) --file /tmp/fleet-audit-record\\.json --from-manifest /tmp/fleet-audit-manifest\\.json --cluster [A-Za-z0-9.:-]+/[a-z0-9-]+/[a-z0-9-]+ --seal"
+      "args": "record --audit (compliance-audit|ai-security-audit|obtainability-audit) --file /tmp/fleet-audit-record\\.json (--collect|--from-manifest /tmp/fleet-audit-manifest\\.json) --cluster [A-Za-z0-9.:-]+/[a-z0-9-]+/[a-z0-9-]+ --seal|record --audit (compliance-audit|ai-security-audit) --file /tmp/fleet-audit-record\\.json --seal"
     }
   ]
 }

@@ -59,13 +59,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 __all__ = [
+    "ANSWERED_WITHOUT_TASK_ENTRY",
+    "OUTCOME_ANSWERED_WITHOUT_TASK",
+    "answered_without_task_entry",
     "CANCEL_SUFFIX",
     "DEFAULT_AUTHOR",
     "ENTRY_EDIT",
+    "INJECT_MATCHED_NOTE",
     "ENTRY_POST",
     "ENTRY_TASK",
     "ENTRY_TERMINAL",
@@ -130,6 +134,13 @@ __all__ = [
     "refusal_detail",
     "reset_inject_memory",
     "shows_a_run",
+    "CONFIRM_ANSWERS",
+    "STEER_ACKS",
+    "distinct",
+    "holds_steer_ack",
+    "is_gateway_answer",
+    "settled_lines",
+    "shown_texts",
 ]
 
 _log = logging.getLogger("kube_agents_bench.inject_transport")
@@ -362,6 +373,15 @@ ROUTE_SESSION = "session"
 #: for a case that declares ``requires_route`` (``cases.REQUIRES_ROUTE_KEY``,
 #: #7741). A door that reports no route writes none.
 ROUTE_ENTRY = "harness_door_route"
+#: The trajectory entry the harness writes for a follow-up message the
+#: gateway answered without starting a task with one of its known answers
+#: (:func:`is_gateway_answer`): a typed confirm's outcome line or refusal.
+#: ``result.note`` is what the gateway said, which is also the turn's answer.
+ANSWERED_WITHOUT_TASK_ENTRY = "harness_answered_without_task"
+#: The ``outcome`` of a follow-up the gateway answered without a task
+#: (:data:`ANSWERED_WITHOUT_TASK_ENTRY`): it ran no task, so it has no
+#: terminal state and no session pod.
+OUTCOME_ANSWERED_WITHOUT_TASK = "answered-without-task"
 # How many child tasks the chain minted, every delegation counted, so two to
 # platform read 2 where ``childAddressees`` names platform once. Sent on every
 # read like the addressees: ``0`` when nothing was delegated, ``null`` for a
@@ -652,6 +672,41 @@ REFUSAL_NO_ANSWER = "no-answer"
 REFUSAL_QUEUED = "queued"
 # The cancel route's own: the turn ended without a cancel reaching the bus.
 REFUSAL_NO_CANCEL = "cancel-not-published"
+# The start of the note the door gives a message id it already accepted on the
+# conversation, when it answers from its durable record (``injectMatchedNote``
+# in ``a2a/gateway/inject_recovery.go``). Such an answer is deduplicated: see
+# ``InjectTask.deduplicated``. A test holds this to the Go source.
+INJECT_MATCHED_NOTE = "this message id was already accepted on this conversation; "
+
+# The gateway's acknowledgements of a steer it sent onto a running task
+# (``ackSteerQueued``, ``ackSteerSession`` and ``steerNoFirstEventAck`` in
+# ``a2a/gateway/gateway.go``; the last is a format string, so only its text
+# before the task id is matched). ``option_click`` reads a click answered
+# with one of these as a steer. A test holds these texts to the Go source.
+STEER_ACKS = (
+    "✏️ got it, I'll take that next",
+    "✏️ steering sent — the worker picks it up at its next turn boundary if the task is still running",
+    "✏️ steering sent — task `",
+)
+# The gateway's answers to a typed ``Confirm proposal <code>`` that settle it
+# or refuse it for good, from ``a2a/gateway/confirm.go`` by constant name:
+# ``proposalGoneNotice`` (no such open proposal: lapsed, answered or
+# replaced), ``proposalPressTheCardNotice``, ``proposalNotYoursNotice``,
+# ``proposalLapsedLine``, ``proposalCancelledLine``, ``proposalFailedLine``,
+# and the hook's default commit line, ``"✅ Done."``. A hook's own commit line
+# (a schedule's "✅ Created schedule X.") isn't here: it is recognised by how
+# ``settleProposal`` lays it out instead (:func:`is_gateway_answer`).
+# ``proposalUncheckedLine`` is left out on purpose: it asks to try again, so
+# it is retried like any other answer. A test holds these to the Go source.
+CONFIRM_ANSWERS = (
+    "That proposal has lapsed, been answered, or been replaced. Nothing was changed. Ask again if you still want the change.",
+    "To confirm or cancel, press the button on the proposal itself. Nothing was changed.",
+    "Only the person who asked for this change can confirm or cancel it.",
+    "ℹ️ This proposal lapsed before it was confirmed. Nothing was changed. Ask again for a new one.",
+    "❎ Cancelled. Nothing was changed.",
+    "⚠️ This proposal could not be recorded, so it cannot be confirmed. Nothing was changed.",
+    "✅ Done.",
+)
 # What each one means, in the words the run's record carries. The publish
 # failure is its own class rather than part of the refusal above because it
 # says something different about the install: the door and the principal map
@@ -824,6 +879,57 @@ POLL_PAUSE_SECONDS = 1.0
 RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
 RETRY_AFTER_HEADER = "Retry-After"
 
+
+
+def shown_texts(entries: Any) -> list[str]:
+    """The texts the conversation shows in ``entries``: posts and edits, not a relayed report."""
+    return [
+        str(entry.get("text") or "")
+        for entry in entries or []
+        if isinstance(entry, Mapping)
+        and entry.get("kind") in (ENTRY_POST, ENTRY_EDIT)
+        and entry.get(ENTRY_REPORT_FIELD) is not True
+    ]
+
+
+def answered_without_task_entry(conversation: str, note: str) -> dict[str, Any]:
+    """:data:`ANSWERED_WITHOUT_TASK_ENTRY` for a follow-up on ``conversation``
+    that the gateway answered with ``note`` and no task."""
+    return {
+        "name": ANSWERED_WITHOUT_TASK_ENTRY,
+        "args": {"conversation": conversation},
+        "result": {"note": note},
+        "status": "completed",
+    }
+
+
+def holds_steer_ack(texts: Any) -> bool:
+    """Whether any of ``texts`` holds one of the gateway's :data:`STEER_ACKS`."""
+    return any(ack in str(text) for ack in STEER_ACKS for text in texts or [])
+
+
+def distinct(texts: Any) -> list[str]:
+    """``texts`` with repeats dropped, first occurrence kept, in order."""
+    seen: set[str] = set()
+    return [t for t in texts or [] if not (t in seen or seen.add(t))]
+
+
+def settled_lines(entries: Any) -> list[str]:
+    """The texts that ``entries`` show both as an edit and as a post: how the
+    gateway's ``settleProposal`` answers a text card's typed confirm (it edits
+    the card to the outcome line and posts the same line as the answer)."""
+    shown = [e for e in entries or [] if isinstance(e, Mapping) and e.get(ENTRY_REPORT_FIELD) is not True]
+    edits = {str(e.get("text") or "") for e in shown if e.get("kind") == ENTRY_EDIT}
+    posts = [str(e.get("text") or "") for e in shown if e.get("kind") == ENTRY_POST]
+    return distinct(t for t in posts if t and t in edits)
+
+
+def is_gateway_answer(texts: Any, settled: Any = ()) -> bool:
+    """Whether a follow-up's no-task answer is the gateway's own answer to it:
+    one of :data:`CONFIRM_ANSWERS`, or a settled proposal's outcome line
+    (:func:`settled_lines`). Anything else (a steer, a "still running" notice,
+    a transient refusal) is not, and the caller retries it."""
+    return bool(list(settled or [])) or any(a in str(t) for a in CONFIRM_ANSWERS for t in texts or [])
 
 def conversation_key(run_id: str, case_id: str, repetition: str) -> str:
     """The conversation key for one case's repetition in one run, unprefixed."""
@@ -2009,6 +2115,10 @@ class InjectTask:
         # The entries of the door's answer to the POST. For a turn that
         # started no task, the gateway's reply is in them.
         self.answer_entries: list[dict[str, Any]] = []
+        # Whether the door answered this POST as a repeat of a message id it
+        # already had (``deduplicated``, or its durable "already accepted"
+        # note); answer_entries is then empty.
+        self.deduplicated = False
         # The conversation's session record (its contextId) as the last read
         # the door answered reported it, kept across a transport failure so a
         # caller that has to clean up after the turn still knows its session.
@@ -2156,7 +2266,15 @@ class InjectTask:
         self.note = str(body.get("note") or "")
         self.refusal = str(body.get("refusal") or "")
         self.task_id = str(body.get("taskId") or "")
-        self.answer_entries = [entry for entry in body.get("entries") or [] if isinstance(entry, dict)]
+        # A deduplicated answer (the door answering a repeat of a message id
+        # from the first submission, in memory or from its durable record)
+        # carries the whole transcript, every entry from the start, not this
+        # turn's answer. Its entries say nothing about what this message got,
+        # so none are kept as its answer.
+        self.deduplicated = bool(body.get("deduplicated")) or self.note.startswith(INJECT_MATCHED_NOTE)
+        self.answer_entries = (
+            [] if self.deduplicated else [entry for entry in body.get("entries") or [] if isinstance(entry, dict)]
+        )
         if self.refusal == REFUSAL_QUEUED:
             seqs, notice = [], ""
             for entry in body.get("entries") or []:

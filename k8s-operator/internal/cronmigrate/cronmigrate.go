@@ -4,12 +4,18 @@
 // origin: user AgentSchedule that names no creator and carries the
 // migration's marks. It runs at its profile's unattended tier, as the job ran
 // on Hermes cron, while the provenance admission policy keeps the marks to
-// the operator. A job that was paused, whose schedule was read in another
-// time zone, or whose delivery target can't be carried over, is created
-// suspended and runs only once a person adopts it, whatever its spec.suspend
-// later says (the reconciler keys on the annotations recording each). A
-// person may adopt one through the schedule tool's confirm to run it at
-// their own tier.
+// the operator. A job that was paused, or whose schedule was read in another
+// time zone, is created suspended and runs only once a person adopts it,
+// whatever its spec.suspend later says (the reconciler keys on the
+// annotations recording each). A person may adopt one through the schedule
+// tool's confirm to run it at their own tier. A job whose delivery target a
+// schedule can't post to yet runs anyway: to the home channel if that was a
+// target, else store-only, keeping each run's report and posting nothing.
+// Its original Hermes record is kept in its profile's originals Secret,
+// owned by the PlatformAgent and written by the operator; the agent reads it
+// only on an install that grants it Secret reads (the record came from the
+// agent's own volume). A later release carries the target over exactly
+// (#10780).
 //
 // A jobs.json is on the agent's own volume, which the agent can write, so
 // every field is untrusted input: nothing here runs it, a schedule is created
@@ -54,6 +60,16 @@ const (
 	DeliverAnnotation  = controller.MigratedDeliverAnnotation
 	PausedAnnotation   = controller.MigratedPausedAnnotation
 	DroppedAnnotation  = "kubeagents.x-k8s.io/migrated-dropped"
+	// StoreOnlyAnnotation, OriginalAnnotation and OriginalSHA256Annotation
+	// mark a job kept store-only (its reason's code) and its original Hermes
+	// record: the record's sha256, and the Secret name and key it is kept
+	// under, set only once Run has stored it.
+	StoreOnlyAnnotation      = controller.MigratedStoreOnlyAnnotation
+	OriginalAnnotation       = controller.MigratedOriginalAnnotation
+	OriginalSHA256Annotation = controller.MigratedOriginalSHA256Annotation
+	// OriginalMaxBytes bounds one kept record: a larger one keeps only its
+	// sha256.
+	OriginalMaxBytes   = 64 << 10
 	namePrefix         = "user-"
 	profileNamePartMax = 40
 	nameHashLen        = 10
@@ -178,6 +194,9 @@ type Inputs struct {
 	// that platform by name, or to `all`, delivered to its home channel, which
 	// is what `chat` posts to; with none or several, such a job is noted.
 	ChatPlatforms []string
+	// PlatformAgent is the PlatformAgent whose jobs these are. It names each
+	// profile's originals Secret (OriginalsSecretName).
+	PlatformAgent string
 }
 
 // CapReason is the skip for a job past the install's cap.
@@ -197,6 +216,60 @@ type Outcome struct {
 	// release's template: an edit that is not migrated, so the result
 	// names it for the person (Result.DifferingBuiltins).
 	DifferingBuiltin bool
+	// Original is the job's Hermes record to keep in its profile's
+	// originals Secret, for a job whose delivery the schedule doesn't carry:
+	// Run keeps it before creating Schedule.
+	Original *Original
+}
+
+// Original is a Hermes record kept in its profile's originals Secret
+// (OriginalsSecretName) under Key, the schedule's name. Record is nil when
+// the record is over OriginalMaxBytes, so only its sha256 is kept, on the
+// schedule.
+type Original struct {
+	Key    string
+	Record []byte
+}
+
+// StoreOnlyReason is why a migrated job is kept store-only: a code that
+// notices, tests and the console key on, recorded in StoreOnlyAnnotation.
+// The person-facing words are the Outcome's note.
+type StoreOnlyReason string
+
+// ReasonUncarriedDelivery is a job whose delivery target the schedule can't
+// post to yet (#10780).
+const ReasonUncarriedDelivery StoreOnlyReason = "uncarried-delivery"
+
+// keepOriginal records raw as the job's original: its sha256 on the
+// schedule, and the record itself for Run to store (nil past
+// OriginalMaxBytes, with a note).
+func (o *Outcome) keepOriginal(raw []byte) {
+	sum := sha256.Sum256(raw)
+	o.Schedule.Annotations[OriginalSHA256Annotation] = hex.EncodeToString(sum[:])
+	o.Original = &Original{Key: o.Schedule.Name}
+	if len(raw) > OriginalMaxBytes {
+		o.Notes = append(o.Notes, fmt.Sprintf("its Hermes record is over %d bytes, so only its sha256 is kept", OriginalMaxBytes))
+		return
+	}
+	o.Original.Record = slices.Clone(raw)
+}
+
+// storeOnly keeps o's job store-only for reason: its runs keep their report
+// and post nothing, and when it can't run (runs false) it is created
+// suspended. Its original record is kept (keepOriginal), so a later
+// release can carry it over.
+func (o *Outcome) storeOnly(raw []byte, reason StoreOnlyReason, runs bool) {
+	o.Schedule.Spec.Delivery.Mode = agentv1alpha1.AgentScheduleDeliveryLocal
+	o.Schedule.Spec.Suspend = o.Schedule.Spec.Suspend || !runs
+	o.Schedule.Annotations[StoreOnlyAnnotation] = string(reason)
+	o.keepOriginal(raw)
+}
+
+// OriginalsSecretName is the Secret keeping profile's original Hermes
+// records for PlatformAgent agent: one per profile, named from a hash so any
+// profile name fits.
+func OriginalsSecretName(agent, profile string) string {
+	return agentv1alpha1.HermesCronOriginalsSecretName(agent, profile)
 }
 
 // File is one profile's cron/jobs.json, read whole.
@@ -250,6 +323,7 @@ type hermesJob struct {
 	Enabled        *bool           `json:"enabled"`
 	Deliver        json.RawMessage `json:"deliver"`
 	Origin         json.RawMessage `json:"origin"`
+	FailureDeliver json.RawMessage `json:"failure_deliver"`
 	NoAgent        bool            `json:"no_agent"`
 	Script         string          `json:"script"`
 	State          string          `json:"state"`
@@ -343,8 +417,8 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 
 	var notes []string
 	// A job is created suspended, and the reconciler admits it only once
-	// adopted, if it was paused, if its delivery target can't be carried
-	// over, or if its schedule was read in another time zone: the import
+	// adopted, if it was paused, or if its schedule was read in another
+	// time zone: the import
 	// doesn't set spec.timeZone yet (#9880), so the job would fire at another
 	// hour, and it waits until spec.timeZone names its Hermes zone.
 	suspend := false
@@ -359,9 +433,11 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 	}
 	mode, deliverNote, original := deliveryMode(j.Deliver, j.Origin, in.ChatPlatforms)
 	if deliverNote != "" {
+		// Not a wait: it runs, posting where the schedule can (the home
+		// channel, if that was a target) or store-only, and its record is
+		// kept so a later release carries the rest over (#10780).
 		annotations[DeliverAnnotation] = original
-		notes = append(notes, deliverNote+", so it is suspended and runs only once adopted, choosing where it reports")
-		suspend = true
+		notes = append(notes, deliverNote)
 	}
 	if paused(j) {
 		annotations[PausedAnnotation] = "true"
@@ -410,10 +486,26 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 			MaxTurns:   maxTurns,
 		},
 	}
+	o := Outcome{Profile: profile, JobID: id, Schedule: s, Notes: notes}
+	if deliverNote != "" {
+		if mode == agentv1alpha1.AgentScheduleDeliveryLocal {
+			o.storeOnly(raw, ReasonUncarriedDelivery, true)
+		} else {
+			o.keepOriginal(raw)
+		}
+	}
+	// A failure lane of its own is kept too, so a later release can carry
+	// it (#10800).
+	if note := failureLane(j.FailureDeliver, j.Deliver); note != "" {
+		o.Notes = append(o.Notes, note)
+		if o.Original == nil {
+			o.keepOriginal(raw)
+		}
+	}
 	if b, err := json.Marshal(s); err != nil || len(b) > objectMaxBytes {
 		return skip(id, fmt.Sprintf("the schedule it would make is over %d bytes", objectMaxBytes))
 	}
-	return Outcome{Profile: profile, JobID: id, Schedule: s, Notes: notes}
+	return o
 }
 
 // jobSkills is the job's skill list as cron_job_template.py reads it: a
@@ -487,7 +579,8 @@ func checkExpr(expr string) (string, string) {
 }
 
 // deliveryMode maps Hermes's deliver (a string or list, comma-separated) to
-// the CRD's two modes: local when every target is local, chat otherwise.
+// the CRD's two modes: local when every target is local or none can be
+// posted to yet (store-only), chat when the home channel is among them.
 // note is "" when the mapping loses nothing; original is what the job said.
 //
 // It loses nothing when every target is one the CRD can say: `local`, `chat`
@@ -501,21 +594,11 @@ func checkExpr(expr string) (string, string) {
 // nothing. A deliver that is missing, empty or names no target is local, as
 // Hermes reads it. Any other target (origin, a channel, a thread, another
 // platform, `all` or a bare platform with none or several platforms, a bare
-// platform the job's origin is on) the CRD cannot name, so it is noted.
+// platform the job's origin is on) the CRD cannot name yet, so it is noted,
+// and the job posts only to the home channel when that was one of its
+// targets, or else runs store-only (local).
 func deliveryMode(raw, origin json.RawMessage, platforms []string) (mode, note, original string) {
-	var targets []string
-	if present(raw) {
-		var one string
-		var many []string
-		switch {
-		case json.Unmarshal(raw, &one) == nil:
-			targets = splitTargets([]string{one})
-		case json.Unmarshal(raw, &many) == nil:
-			targets = splitTargets(many)
-		default:
-			targets = []string{"(unreadable)"}
-		}
-	}
+	targets := deliverTargets(raw)
 	original = strings.Join(targets, ",")
 	if !slices.ContainsFunc(targets, func(t string) bool { return t != deliverLocal }) {
 		return agentv1alpha1.AgentScheduleDeliveryLocal, "", original
@@ -532,7 +615,66 @@ func deliveryMode(raw, origin json.RawMessage, platforms []string) (mode, note, 
 	if !slices.ContainsFunc(targets, func(t string) bool { return t != deliverLocal && !homeChannel(t) }) {
 		return agentv1alpha1.AgentScheduleDeliveryChat, "", original
 	}
-	return agentv1alpha1.AgentScheduleDeliveryChat, "it delivered to " + original + " and now reports to the home channel", original
+	// Some target the CRD can't name yet (#10780). The job keeps posting
+	// where it already posted that the CRD can name, the home channel, and
+	// otherwise runs store-only: each run's report is kept, and nothing is
+	// posted anywhere the job didn't post.
+	if slices.ContainsFunc(targets, homeChannel) {
+		return agentv1alpha1.AgentScheduleDeliveryChat, "it delivered to " + original + ", and a schedule can't post to all of that yet, so it reports to the home channel only", original
+	}
+	return agentv1alpha1.AgentScheduleDeliveryLocal, "it delivered to " + original + ", which a schedule can't post to yet, so it runs store-only: each run's report is kept, not posted", original
+}
+
+// deliverTargets is a Hermes delivery value's targets: a string or list,
+// comma-separated, blanks dropped; one that can't be read is one target
+// that no rule matches.
+func deliverTargets(raw json.RawMessage) []string {
+	if !present(raw) {
+		return nil
+	}
+	var one string
+	var many []string
+	switch {
+	case json.Unmarshal(raw, &one) == nil:
+		return splitTargets([]string{one})
+	case json.Unmarshal(raw, &many) == nil:
+		return splitTargets(many)
+	}
+	return []string{"(unreadable)"}
+}
+
+// laneTargets is a delivery's targets as the lane they reach: no target is
+// local, as Hermes reads it; local alongside anything else adds nothing (the
+// run's report is kept either way); order and repeats don't matter.
+func laneTargets(targets []string) []string {
+	if len(targets) == 0 {
+		return []string{deliverLocal}
+	}
+	var out []string
+	for _, t := range targets {
+		if t != deliverLocal && !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return []string{deliverLocal}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// failureLane is a note for a job whose failure notices went somewhere its
+// reports didn't, or "". Hermes sends a failed run's notices to
+// failure_deliver when it names any target, else to deliver. A schedule has
+// no failure route yet (#10800), so a failed run's report goes where its
+// other reports go, and the failure lane gets nothing until a later release
+// carries it from the job's kept record.
+func failureLane(failure, deliver json.RawMessage) string {
+	f := deliverTargets(failure)
+	if len(f) == 0 || slices.Equal(laneTargets(f), laneTargets(deliverTargets(deliver))) {
+		return ""
+	}
+	return "its failure notices went to " + clip(strings.Join(f, ",")) + ", which a schedule can't route yet, so a failed run's report goes where its other reports go"
 }
 
 // originOn is whether the job's origin may be on platform: Hermes posts a
