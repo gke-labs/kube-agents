@@ -481,6 +481,15 @@ SOURCES: dict[str, Source] = {
         "platformagent-tagged.yaml",
         ("kind: Deployment",),
     ),
+    # platformagent-tagged.yaml with spec.harness.tuning.triage.watcherSubmit
+    # on: the one render that projects the agent-api-auth bus audience, so
+    # the rows on who holds it compare something. The anchors are that
+    # projection and its user in the identity map.
+    "golden_triage_watchers": Source(
+        "k8s-operator/internal/testing/testdata/platform/expected/"
+        "platformagent-triage-watchers.yaml",
+        ("audience: a2a-bus-agent-api-auth", '"user": "triage-watchers"'),
+    ),
     # One external MCP server on, beside the exec tier. Not in _GOLDEN_KEYS: a
     # test that wants it reads it by name. The anchors are the server's Secret
     # volume, the variable that names the list of the servers that are on, and
@@ -639,6 +648,24 @@ SOURCES: dict[str, Source] = {
         "a2a/gateway/trigger_ingress.go",
         ("func (g *Gateway) handleTriggerSubmit(", "func (g *Gateway) mintTriggerGrant(", "func triggerScript(",
          "func (g *Gateway) publishTriggerRun("),
+    ),
+    # A project target (#6667, P5): minted only for a built-in schedule's own
+    # run (Mint), resolved only for one (resolveProfile, builtinScheduleRun).
+    "a2a_taskcred_mint": Source(
+        "a2a/taskcred/taskcred.go",
+        ("func Mint(kp nkeys.KeyPair, c Claims) (string, error) {",),
+    ),
+    "a2a_project_target_gate": Source(
+        "a2a/gateway/profiles.go",
+        ("func resolveProfile(", "func takesProjectTarget("),
+    ),
+    "a2a_project_parent_gate": Source(
+        "a2a/gateway/delegation_chain.go",
+        ("func profileParentRefusal(parent TaskRef) (rule, notice string) {",),
+    ),
+    "a2a_project_target_source": Source(
+        "a2a/gateway/trigger_ingress.go",
+        ("func builtinScheduleRun(",),
     ),
     "a2a_plain_root": Source(
         "a2a/gateway/authority.go",
@@ -1319,6 +1346,7 @@ _GOLDEN_KEYS = (
     "golden_scoped_sa",
     "golden_egress_allowlist",
     "golden_ha",
+    "golden_triage_watchers",
 )
 
 
@@ -1481,11 +1509,11 @@ def helm_rendered(*sets: str) -> tuple[dict, ...]:
 def golden_documents() -> dict[str, tuple[dict, ...]]:
     """The rendered PlatformAgent object sets, keyed by fixture name.
 
-    Five fixtures cover five spec shapes the operator renders: the default
+    Six fixtures cover six spec shapes the operator renders: the default
     layout, the same with a pinned image tag, the scoped service-account pool,
-    the egress allowlist, and the above-one-replica deployment. An invariant
-    about the rendered output has to hold on all five or it is a property of
-    one configuration.
+    the egress allowlist, the above-one-replica deployment, and the watchers'
+    own trigger principal. An invariant about the rendered output has to hold
+    on all six or it is a property of one configuration.
 
     The split-broker fixture was the third of these until #913 deleted it: the
     broker is its own Deployment unconditionally now, so the layout it covered

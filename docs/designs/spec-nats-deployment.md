@@ -241,7 +241,7 @@ another `busReplicas` change while one runs.
   stream in order, checked against the operator's policy for it before and after (an attempt that fails partway is
   retried only after the server's cleanup of it has had time to run, and every restored stream
   is checked to be still there at the end), raises it to three replicas, and waits (up to 5 minutes of post-raise wait across all streams) until every replica is
-  current at or above the snapshot's last sequence and every restored durable consumer answers from its leader — immediately deleting, restoring again at one replica, and raising again any stream whose elected leader reports a last sequence below that sequence (without waiting for followers to catch up), within the stream's 30 total restore attempts — before restoring the next stream. Each stream comes back
+  current at or above the snapshot's last sequence and every restored durable consumer answers from its leader with its pre-raise ack floor and delivered sequence intact — immediately deleting, restoring again at one replica, and raising again any stream whose elected leader reports a last sequence below that sequence, or whose raised durable leader loses its pre-raise progress (without waiting for followers to catch up), within the stream's 30 total restore attempts — before restoring the next stream. Each stream comes back
   at the rendered `max_bytes` and `max_age`, and its `max_consumers` is widened to the render's
   but never narrowed: JetStream fixes it when a stream is created, so the restore is the one
   moment it can grow, and a wider stream's consumers must still fit (amended 11/18). The way
@@ -1247,6 +1247,14 @@ Layout:
   the gateway posted in that thread, so within a served channel the gateway's word is taken.
   Core NATS.
 
+- **The session tool-call route.** A session pod's RPC calls to gateway-served tools
+  (`spec-a2a-payloads.md`, "Session tools"). Core NATS, outside `a2a.*` and `_INBOX`. The callout
+  grants each session pod in `APP` publish on `tools.session.ask.{pod}` and subscribe on
+  `tools.session.reply.{pod}.*`; `APP` exports `tools.session.ask.*` to `TRUSTED`, where only
+  `gateway` subscribes; `TRUSTED` (where only `gateway` publishes) exports `tools.session.reply.>`
+  to `APP`, where each session pod subscribes only to its own `tools.session.reply.{pod}.*`. No
+  other principal in `TRUSTED`, `APP`, or `CONSOLE` holds either subject.
+
 - **Bucket access is subject access.** KV and the Object Store ride internal subjects -
   `$KV.{bucket}.>`, `$O.{bucket}.C.>` / `$O.{bucket}.M.>`, plus the `$JS.API` surface for
   their streams - and the deny-by-default map grants them explicitly per role: the
@@ -1281,7 +1289,7 @@ keyed on the agent's own ServiceAccount and carries the blackboard grants and no
 else. The bridge sidecar is **not** among them and cannot be, for the ServiceAccount
 reason in the status section above: it would key to the agent's entry (**amended 12/15:**
 on the bus audience; an extra audience mounted into the bridge alone would not, but
-nothing renders one). Nor is the
+nothing renders one for the bridge). Nor is the
 gateway - also a static `nats.conf` user for now - and there is no audit exporter or
 janitor yet. **Amended 11/16 (#5301):** the gateway has an entry too, keyed on its own
 ServiceAccount. Its grants carry deny lists, a shape the map gained for it: the only thing
@@ -1617,8 +1625,15 @@ render, and that the policy carries its pin. RBAC an install adds outside the op
 such as a GitOps overlay, is outside that check. On those terms it is a boundary between
 the containers of one pod, which the paragraph above says a bus-audience token cannot be,
 and it holds only while every one of them does. The operator reserves `a2a-bus-agent-api-auth`, for the gateway's `agent-api-auth`
-container, in the same two layers as `a2a-bus`. Nothing projects it or maps it yet, and no
-install sets the extra-audience list.
+container, in the same two layers as `a2a-bus`. The operator projects it into
+`agent-api-auth`, sets it as the callout's extra audience and maps it to `triage-watchers`
+(the event watcher's and the drift detector's triage submissions, and nothing else) only
+with `spec.harness.tuning.triage.watcherSubmit` on. `triage-watchers` is in APP and the
+gateway serves the trigger ingress in TRUSTED, so the switch also adds a stream export and
+import for each of its two submit subjects from APP to TRUSTED and each of its two reply
+namespaces back, the verifier's `a2a.cap.verify.*` / `a2a.cap.reply.>` pattern, and denies
+all four to `web`, whose `a2a.>` would otherwise read them in APP. No other trigger subject
+crosses accounts.
 
 The callout service runs in its own `AUTH` account - not `$SYS`, despite subscribing to
 a `$SYS.REQ.*` subject - with 2 replicas, joined in a queue group. The queue group is

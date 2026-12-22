@@ -43,6 +43,9 @@ const (
 	// ruleDelegationParentScopeUnknown refuses when the profile parent's
 	// scope and chain aren't on its record: failing closed, not open.
 	ruleDelegationParentScopeUnknown = "delegation.parent-scope-unknown"
+	// ruleDelegationProjectParent refuses every child of a project task
+	// (#6667, row 10).
+	ruleDelegationProjectParent = "delegation.project-parent"
 	// ruleDelegationParentChainMismatch refuses when an ancestor the record
 	// still holds contradicts the parent's carried chain.
 	ruleDelegationParentChainMismatch = "delegation.parent-chain-mismatch"
@@ -395,12 +398,14 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		noChild(notStartedEnd(whyTurnStopped))
 		return
 	}
-	// A batch wider than this gateway's setting is refused whole, naming
-	// the cap, so the session can split it or choose. The adapter holds the
-	// width it was told, so this is a setting changed under a running turn,
-	// or a request from elsewhere.
-	if parsed && req.IsBatch() && len(req.Tasks) > g.cfg.DelegationWidthMax {
-		refuse(ruleDelegationWidth, fmt.Sprintf(noticeDelegationTooWide, len(req.Tasks), g.cfg.DelegationWidthMax), "tasks", len(req.Tasks))
+	// A batch wider than the parent's width (widthFor: the setting, or
+	// scriptDelegationWidth for a script run's parent) is refused whole,
+	// naming the cap, so the session can split it or choose. The adapter
+	// holds the width it was told, so this is a setting changed under a
+	// running turn, a rollback under a script run told the wider width, or a
+	// request from elsewhere.
+	if width := g.widthFor(parent); parsed && req.IsBatch() && len(req.Tasks) > width {
+		refuse(ruleDelegationWidth, fmt.Sprintf(noticeDelegationTooWide, len(req.Tasks), width), "tasks", len(req.Tasks))
 		return
 	}
 	// The adapter holds the same shape and cap and refuses blank text; a
@@ -1638,6 +1643,12 @@ func (g *Gateway) wakeSession(ctx context.Context, rec *SessionRecord, child Tas
 	// The delegating turn's request, carried down a longer chain: the
 	// human's question, not an intermediate wake's gateway-authored text.
 	mayDelegate := g.wakeMayDelegate(parent, child, cardsPending)
+	// The child's words reach the session's model here as they reach a
+	// profile parent's .in (publishChildResult): scrubbed first (#9807).
+	result, reason, turns, scrubbed := wakeChildTexts(state, result, reason, turns)
+	if scrubbed {
+		g.noteChildScrubbed(scrubPathWake, child, parent.ID, state)
+	}
 	text := wakeText(state, child.ID, parent.Request, turns, result, reason, wakeAudienceFor(&parent, resultPosted), cardsPending, mayDelegate)
 	// The wake reads the child's result, which steers into the child
 	// shaped, and continues the parent's turn: it carries both entries'

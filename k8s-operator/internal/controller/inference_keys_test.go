@@ -2021,3 +2021,29 @@ func TestTheActiveAgentWritesItsKeysBesideAParkedOne(t *testing.T) {
 		t.Fatalf("the parked agent's outcome = %+v, want NotWritten as not the active one", out.condition)
 	}
 }
+
+// An agent alone in its namespace writes no caller keys while an older agent
+// in another namespace is the cluster's active one: its gateway's map would
+// speak for a parked agent.
+func TestAnAgentParkedInTheClusterWritesNoKeys(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	older := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{
+		Name: "zzz-older", Namespace: "other-ns", UID: "older-uid", CreationTimestamp: metav1.NewTime(base),
+	}}
+	r, cl, agent := inferenceKeysFixture(t, older)
+	agent.CreationTimestamp = metav1.NewTime(base.Add(time.Hour))
+	setStoredAgentCreated(t, r, agent)
+	if err := r.Get(ctx, client.ObjectKeyFromObject(agent), agent); err != nil {
+		t.Fatal(err)
+	}
+
+	out := r.reconcileInferenceKeys(ctx, agent)
+	if out.condition == nil || out.condition.Reason != inferenceKeysReasonNotWritten || !strings.Contains(out.condition.Message, "not the active one") {
+		t.Fatalf("the agent parked in the cluster: outcome = %+v, want NotWritten as not the active one", out.condition)
+	}
+	var keys corev1.Secret
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: callerKeysSecretName}, &keys); !apierrors.IsNotFound(err) {
+		t.Fatalf("the agent parked in the cluster: caller keys Secret read = %v, want not found", err)
+	}
+}
