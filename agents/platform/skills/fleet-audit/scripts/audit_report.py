@@ -21662,15 +21662,53 @@ def _shown_reconciler(candidate: dict) -> str:
     return RECONCILER_UNNAMED
 
 
-def route_evidence(manifest: dict | None) -> dict[str, RouteEvidence]:
+def take_assembled_locations(findings: list[dict], *, assembled: bool) -> dict[str, dict]:
+    """Remove LOCATION_KEY from every finding, and return it by finding id
+    when the document is one `--assembled` vouches for; `{}` otherwise.
+
+    Removed in both cases: the key is not part of the published finding, and
+    a document `assemble` did not write could carry one its worker wrote.
+    """
+    taken: dict[str, dict] = {}
+    for finding in findings:
+        location = finding.pop(LOCATION_KEY, None) if isinstance(finding, dict) else None
+        if assembled and isinstance(location, dict):
+            taken[derive_finding_id(finding)] = location
+    return taken
+
+
+def route_evidence(manifest: dict | None, locations: dict[str, dict] | None = None) -> dict[str, RouteEvidence]:
     """Finding id to the location fields of the candidate with that identity.
 
     The same join `adopt_collector_evidence` makes: a candidate keyed as the
     finding it vouches for. Only candidates that carry one of the fields are
     included.
+
+    `locations` is the second source, on the records route: what `assemble
+    --workspace` wrote from the parent's own checkout, by finding id
+    (`take_assembled_locations`). It carries only `declaration` and
+    `namespace_directory`. Not a partial manifest: nothing here feeds the
+    coverage or findings checks. Where a manifest candidate and an assembled
+    location name one finding, the candidate wins: the collector saw the
+    cluster as well as the repository, and adds the release and reconciler.
     """
     evidence: dict[str, RouteEvidence] = {}
+    for fid, location in (locations or {}).items():
+        directory = location.get("namespace_directory")
+        found = RouteEvidence(
+            declaration=_field_path(location, "declaration"),
+            release="",
+            renderer="",
+            namespace_directory=_field_path(location, "namespace_directory"),
+            namespace_source=str(directory.get("source") or "") if isinstance(directory, dict) else "",
+            reconciler="",
+        )
+        if found.declaration or found.namespace_directory:
+            evidence[fid] = found
     for entry, candidate in _candidates(manifest):
+        # The candidate wins even where it carries no field: the collector
+        # then resolved nothing, and that is its answer for this finding.
+        evidence.pop(_candidate_identity(entry, candidate), None)
         release = candidate.get("release_declaration")
         directory = candidate.get("namespace_directory")
         found = RouteEvidence(
@@ -21893,7 +21931,10 @@ def _cut_worker_note(body: str, tail: str, added: str, head: str = "") -> str | 
 
 
 def disclose_manual_remediation_routes(
-    findings: list[dict], manifest: dict | None, skip: set[str] | frozenset[str] = frozenset()
+    findings: list[dict],
+    manifest: dict | None,
+    skip: set[str] | frozenset[str] = frozenset(),
+    locations: dict[str, dict] | None = None,
 ) -> list[str]:
     """Add to each `manual` remediation where its fix belongs, as the collector
     found it. Returns the ids changed.
@@ -21922,6 +21963,11 @@ def disclose_manual_remediation_routes(
     `declaration` is not a claim that no file declares the object, so a note
     that says "not declared" would publish a claim that nobody measured.
 
+    On the records route there is no manifest; `locations` (what this
+    `finish` took off its assembled document, `take_assembled_locations`)
+    gives `declaration` and `namespace_directory` from the parent's own
+    checkout (`route_evidence`).
+
     A finding in `skip` gets no route note (`route_note_skip`): a fix that
     `finish` wrote, that the worker declined with a published reason, or that
     an open pull request carries. Only the route notes that its text copied
@@ -21940,7 +21986,7 @@ def disclose_manual_remediation_routes(
     The pass does not edit the worker's own words. A worker clause that
     contradicts a note stays, and the note beside it is the correction.
     """
-    evidence = route_evidence(manifest)
+    evidence = route_evidence(manifest, locations)
     disclosed: list[str] = []
     for finding in findings:
         fid = str(finding.get("id", ""))
@@ -21976,15 +22022,20 @@ def disclose_manual_remediation_routes(
 
 
 def disclose_manual_routes_and_log(
-    findings: list[dict], manifest: dict | None, skip: set[str] | frozenset[str], prefix: str = ""
+    findings: list[dict],
+    manifest: dict | None,
+    skip: set[str] | frozenset[str],
+    prefix: str = "",
+    locations: dict[str, dict] | None = None,
 ) -> None:
     """Add the route notes, and log each finding that changed.
 
-    A run with no manifest writes no route note, but it still removes the
-    route notes that a worker copied from an earlier ledger.
+    A run with no manifest and no assembled location writes no route note,
+    but it still removes the route notes that a worker copied from an
+    earlier ledger.
     """
     by_id = {str(finding.get("id", "")): finding for finding in findings}
-    for fid in disclose_manual_remediation_routes(findings, manifest, skip):
+    for fid in disclose_manual_remediation_routes(findings, manifest, skip, locations):
         note = str((by_id[fid].get("remediation") or {}).get("note") or "")
         if ROUTE_NOTE_PATTERN.search(note):
             log(f"{prefix}{fid}: its manual remediation now names where the fix belongs, from the collector.")
@@ -24458,6 +24509,56 @@ RECORD_SPLIT_HINT = (
     "Split it: give a long scope entry's checks_run over more `record --scope` calls for the same "
     "cluster (each extends the last), and keep each finding's excerpt to what shows the problem."
 )
+# `workspace` (#10462): the parent's own read-only checkout of the run's GitOps
+# repository, which `assemble --workspace` indexes for where each finding's
+# object is declared. The cluster children cannot read repositories, so on the
+# records route this checkout is the only source of those locations.
+#
+# Every failure is one line on stdout in this form, exit 0: the run goes on
+# without the locations, as a collector run without `--workspace` does.
+WORKSPACE_GAP = "no candidate will carry a declaration: {why}"
+# The vcs client's session key for the checkout, apart from any branch the
+# remediation path clones, so the two never take each other's copy, and per
+# run (`this_run_id`, else this process), so a concurrent run of the same
+# audit never replaces a checkout another run is indexing.
+WORKSPACE_CLONE_KEY_PREFIX = "fleet-audit-declarations-{audit}-"
+WORKSPACE_CLONE_KEY = WORKSPACE_CLONE_KEY_PREFIX + "{run}"
+WORKSPACE_PID_RUN = "pid{pid}"
+# A run id goes into a directory name: anything but these characters becomes
+# `-`, and it is cut to this length.
+WORKSPACE_RUN_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
+WORKSPACE_RUN_MAX_CHARS = 64
+# The most the checkout may hold on disk, history included. `vcs_client.clone`
+# takes no size argument, so the checkout is measured after it lands and
+# discarded when over. Twice the collector's mirror bound (collect.py's
+# MIRROR_MAX_BYTES) because a clone carries its history beside the tree; a
+# literal because collect.py is imported only on first use, and a test holds
+# it to that bound. The broker's refusal code for a clone over its own ceiling
+# and the knob that raises it are collect.py's (CLONE_TOO_LARGE_CODE,
+# BROKER_MAX_CLONE_BYTES_ENV), named in the gap line as `broker_mirror` names it.
+WORKSPACE_MAX_BYTES = 128 << 20
+# The key `assemble --workspace` writes on a finding of the assembled document:
+# where the parent's own checkout declares the finding's object
+# (`declaration`) and where a new object for its namespace belongs
+# (`namespace_directory`), each as the collector's candidate carries it. Only
+# `assemble` writes it, before the digest: a child's record that carries it
+# has it dropped, and `finish` reads it only from a document `--assembled`
+# vouches for.
+LOCATION_KEY = "gitops_location"
+LOCATION_DROPPED_TEXT = (
+    "dropped `{key}` from {count} finding(s): only the parent's own checkout "
+    "(`assemble --workspace`) writes it"
+)
+WORKSPACE_NOT_A_CHECKOUT_WHY = "--workspace {path} is not a git checkout"
+WORKSPACE_OUTSIDE_ROOT_WHY = "--workspace {path} is not under {root}, where `workspace` clones; pass the path it printed"
+# Why `_checkout_view` left an entry of the checkout out of the index.
+WORKSPACE_LINK_REASON = "a link out of the tree, into .git, or through another link"
+WORKSPACE_SPECIAL_REASON = "not a regular file"
+WORKSPACE_DANGLING_REASON = "a link to a file the index dropped"
+WORKSPACE_OVERSIZED_WHY = (
+    "the checkout of {repo} is {size} bytes, over WORKSPACE_MAX_BYTES ({limit} bytes); it was removed "
+    "(the broker's own limit is {knob})"
+)
 
 
 def _record_canonical(value: object) -> str:
@@ -24771,6 +24872,10 @@ def assemble_document(
         if record is None:
             refused.append(f"{path}: {reason[:RECORD_REASON_CHARS]}")
             continue
+        # Not a refusal: the record and its cluster stand, without the key.
+        carried = sum(1 for f in record["findings"] if isinstance(f, dict) and f.pop(LOCATION_KEY, None) is not None)
+        if carried:
+            log(f"assemble: {path}: {LOCATION_DROPPED_TEXT.format(count=carried, key=LOCATION_KEY)}")
         accepted.append((path, names[0], record))
     for _, _, record in accepted:
         for part in RECORD_PARTS:
@@ -25182,6 +25287,294 @@ def _record_and_seal_from_manifest(args: argparse.Namespace, audit_id: str) -> N
     sys.stdout.write(line + "\n")
 
 
+def _collect_module():
+    """collect.py beside this file, imported on first use, as `_manifest_delta` is."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import collect
+
+    return collect
+
+
+class _CheckoutView(NamedTuple):
+    """What `_checkout_view` copied: the directory to index (None when the
+    checkout can't be indexed at all) and one line per gap."""
+
+    tree: Path | None
+    gaps: list[str]
+
+
+def _link_target(vcs_client, root: Path, link: Path, links: set[str]) -> str | None:
+    """The checkout-relative path a link names, or None when the snapshot
+    would not follow it: an absolute or empty target, one out of the tree,
+    one into `.git` (folded, as `vcs_client._is_dotgit` folds it), or one
+    whose walk passes through another link (`links`, every link in the
+    checkout). Walked one component at a time with the snapshot's own
+    `vcs_client._resolve_link`, so `alias/..` through a link is refused
+    where a lexical normpath would drop it. Read with `readlink` only;
+    nothing is opened."""
+    target = os.readlink(link)
+    if not target or target.startswith("/"):
+        return None
+    start = list(link.parent.relative_to(root).parts)
+    resolved, _reason = vcs_client._resolve_link(start, target, links)
+    # An empty path is the checkout's root (`self -> .`, `docs/top -> ..`),
+    # which the snapshot keeps: only None is a refusal.
+    if resolved is None or any(vcs_client._is_dotgit(part) for part in resolved):
+        return None
+    return "/".join(resolved)
+
+
+def _checkout_view(collect, vcs_client, root: Path, dest: Path) -> _CheckoutView:
+    """Copy the YAML the indexes read from the checkout at `root` into `dest`,
+    as collect.py's `broker_mirror` lays out a snapshot, so a clone is read
+    as the broker's snapshot would be.
+
+    A clone keeps what the snapshot leaves out: a link the snapshot will not
+    follow (`_link_target`), a directory laid out as a bare repository (the
+    snapshot's own test, BARE_LAYOUT_SKIPPED), and a special file (a FIFO, a
+    device). Each is skipped without being opened. Its region follows
+    `broker_mirror`'s rule: a YAML-named entry or a bare layout under
+    `clusters/<c>/` drops that cluster's YAML, a
+    link into a dropped file drops its own region too, and any entry left
+    out withholds every release and namespace answer
+    (MIRROR_RELEASES_WITHHELD_MARKER). A link inside the tree, or a chain of
+    them, is copied as the file at its end. More YAML than MIRROR_MAX_FILES,
+    or more bytes than WORKSPACE_MAX_BYTES, indexes nothing.
+    """
+    left_out: dict[str, str] = {}
+    files: dict[str, str] = {}
+    # Every link in the checkout, as the snapshot collects them before it
+    # resolves any: whether a walk passes through one does not depend on order.
+    every_link: list[Path] = []
+    # Links inside a bare-repository layout: never written, but still links
+    # another link's walk can pass through, as in the snapshot.
+    bare_links: list[Path] = []
+    bare: list[Path] = []
+    for directory, subdirs, names in os.walk(root):
+        here = Path(directory)
+        for name in [name for name in subdirs if vcs_client._is_dotgit(name)]:
+            # Packed objects, not manifests; workload_declarations skips them too.
+            subdirs.remove(name)
+        # The snapshot's test for a directory git would discover as a bare
+        # repository (`_check_snapshot_members`): it skips every entry in it.
+        held = {vcs_client._fold(name) for name in (*subdirs, *names)}
+        in_bare = any(here == layout or layout in here.parents for layout in bare)
+        if not in_bare and vcs_client.GIT_DIR_HEAD in held and (
+            {vcs_client.GIT_DIR_OBJECTS, vcs_client.GIT_DIR_REFS} <= held or vcs_client.GIT_DIR_COMMONDIR in held
+        ):
+            bare.append(here)
+            left_out[here.relative_to(root).as_posix()] = vcs_client.BARE_LAYOUT_SKIPPED
+            in_bare = True
+        for name in list(subdirs):
+            if (here / name).is_symlink():
+                # os.walk does not enter it.
+                subdirs.remove(name)
+                (bare_links if in_bare else every_link).append(here / name)
+        for name in names:
+            path = here / name
+            relative = path.relative_to(root).as_posix()
+            mode = path.lstat().st_mode
+            if in_bare:
+                if stat.S_ISLNK(mode):
+                    bare_links.append(path)
+            elif stat.S_ISLNK(mode):
+                every_link.append(path)
+            elif collect._mirrored(name):
+                if stat.S_ISREG(mode):
+                    files[relative] = relative
+                else:
+                    left_out[relative] = WORKSPACE_SPECIAL_REASON
+    link_names = {path.relative_to(root).as_posix() for path in (*every_link, *bare_links)}
+    targets: dict[str, str] = {}
+    for path in every_link:
+        relative = path.relative_to(root).as_posix()
+        target = _link_target(vcs_client, root, path, link_names)
+        if target is None:
+            left_out[relative] = WORKSPACE_LINK_REASON
+        else:
+            targets[relative] = target
+
+    def under_left_out(path: str) -> bool:
+        return any(path == entry or path.startswith(entry + "/") for entry in left_out)
+
+    # Each YAML-named link the snapshot keeps, with the paths its chain of
+    # links passes on the way to the file at its end (the last).
+    links: dict[str, list[str]] = {}
+    for relative, target in targets.items():
+        if not collect._mirrored(relative):
+            continue
+        chain = [target]
+        while chain[-1] in targets and chain[-1] not in chain[:-1] and chain[-1] != relative:
+            chain.append(targets[chain[-1]])
+        end = chain[-1]
+        if under_left_out(end) or any(under_left_out(hop) for hop in chain):
+            # Charged below, as a link into a dropped entry.
+            links[relative] = chain
+        elif end in targets or end == relative or end in link_names or not (root / end).exists():
+            # A cycle, or no target in the repository: a clone reads it the
+            # same way, so it costs nothing.
+            continue
+        elif not stat.S_ISREG((root / end).lstat().st_mode):
+            left_out[relative] = WORKSPACE_SPECIAL_REASON
+        else:
+            links[relative] = chain
+    # A YAML-named entry or a bare layout could each have held a declaration (`broker_mirror`).
+    withheld = {
+        relative
+        for relative, reason in left_out.items()
+        if collect._mirrored(relative) or reason == vcs_client.BARE_LAYOUT_SKIPPED
+    }
+    clusters = {collect._cluster_tree(f"{relative}/-") for relative in withheld} - {None}
+    while True:
+        # A hop the mirror drops: one left out, or a YAML-named one in a dropped cluster.
+        dangling = {
+            relative
+            for relative, chain in links.items()
+            if relative not in left_out
+            and any(under_left_out(hop) or (collect._mirrored(hop) and collect._cluster_tree(hop) in clusters) for hop in chain)
+        }
+        for relative in dangling:
+            left_out[relative] = WORKSPACE_DANGLING_REASON
+            links.pop(relative)
+        added = {collect._cluster_tree(relative) for relative in dangling} - {None} - clusters
+        if not added:
+            break
+        clusters |= added
+    links = {relative: chain[-1] for relative, chain in links.items()}
+    kept = {**files, **links}
+    kept = {relative: source for relative, source in kept.items() if collect._cluster_tree(relative) not in clusters}
+    gaps = []
+    for relative in sorted(left_out):
+        # A YAML-named entry (a dropped link into a dropped file is one) or a
+        # bare layout costs its cluster's tree.
+        region = collect._cluster_tree(f"{relative}/-") if collect._mirrored(relative) or relative in withheld else None
+        # Repository names go out quoted (JSON): a file name can hold a newline,
+        # which unquoted would forge a line of stdout, such as a checkout path.
+        costs = [f"no candidate on cluster {json.dumps(region)} will carry a declaration"] if region else []
+        costs.append("no candidate will carry a namespace_directory")
+        gaps.append(f"{json.dumps(relative)} was left out of the index ({left_out[relative]}); " + ", and ".join(costs))
+    if len(kept) > collect.MIRROR_MAX_FILES:
+        return _CheckoutView(None, [f"the checkout holds more YAML than the collector indexes ({collect.MIRROR_MAX_FILES} files)"])
+    copied = 0
+    for relative, source in sorted(kept.items()):
+        copied += (root / source).lstat().st_size
+        if copied > WORKSPACE_MAX_BYTES:
+            return _CheckoutView(None, [f"the checkout's YAML is over WORKSPACE_MAX_BYTES ({WORKSPACE_MAX_BYTES} bytes)"])
+        (dest / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / source, dest / relative, follow_symlinks=False)
+    if left_out:
+        marker = dest / collect.MIRROR_RELEASES_WITHHELD_MARKER
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    if clusters:
+        marker = dest / collect.MIRROR_CLUSTERS_WITHHELD_MARKER
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("".join(f"{c}\n" for c in sorted(clusters)), encoding="utf-8")
+    return _CheckoutView(dest, gaps)
+
+
+def annotate_locations(document: dict, workspace: str) -> tuple[int, list[str]]:
+    """Write LOCATION_KEY on each finding of `document` whose object the
+    checkout at `workspace` declares, in place, with the collector's own
+    indexes. The count annotated, and one line per gap: why nothing was
+    annotated, or which region of the checkout was left out.
+
+    Only a checkout under the vcs client's scratch root (`vcs_client.ROOT`,
+    where `workspace` clones) is read; any other path annotates nothing.
+
+    The indexes read a copy of the checkout's YAML (`_checkout_view`), never
+    the checkout itself. Any failure while building them (a file nested past
+    the recursion limit, say) annotates nothing: the locations are optional.
+
+    `declaration` and `namespace_directory` are computed as collect.py's
+    `emit()` computes them, keyed by the cluster's GKE name (the last segment
+    of `<project>/<location>/<cluster>`), which is what the repository's
+    `clusters/<name>/` tree is named for. `namespace_directory` is looked up
+    under the finding's namespace and, when that has none, under the cluster's
+    own entry (NAMESPACE_KEY_ANY), as `emit()` does: a namespaced finding can
+    fall back to it, and a cluster-scoped one (no namespace) reaches it on the
+    first lookup. `release_declaration` and
+    `reconciler` are left out: each needs a fact only the cluster shows (the
+    release that installed the workload, the controller holding its spec),
+    and a finding in a record carries neither.
+    """
+    try:
+        import vcs_client
+    except ImportError as exc:
+        return 0, [f"the vcs client is not importable here ({exc})"]
+    # Only where `workspace` clones: a path anywhere else is not the run's
+    # checkout of its GitOps repository, and is not read. Resolved first, so
+    # a link under the root that names a tree elsewhere is refused too.
+    root = Path(workspace).resolve()
+    scratch = Path(vcs_client.ROOT).resolve()
+    if scratch not in root.parents:
+        return 0, [WORKSPACE_OUTSIDE_ROOT_WHY.format(path=workspace, root=vcs_client.ROOT)]
+    if not (root / GIT_DIR_NAME).exists():
+        return 0, [WORKSPACE_NOT_A_CHECKOUT_WHY.format(path=workspace)]
+    try:
+        collect = _collect_module()
+    except Exception as exc:  # noqa: BLE001 -- the locations are optional; the document is not
+        return 0, [f"collect.py's indexes could not be imported ({type(exc).__name__}: {exc})"]
+    try:
+        with tempfile.TemporaryDirectory(prefix=collect.MIRROR_DIR_PREFIX) as holder:
+            view = _checkout_view(collect, vcs_client, root, Path(holder) / collect.MIRROR_TREE_NAME)
+            if view.tree is None:
+                return 0, view.gaps
+            declarations = collect.workload_declarations(view.tree)
+            releases = collect.release_declarations(view.tree)
+            namespaces = collect.namespace_directories(declarations, releases, view.tree)
+    except Exception as exc:  # noqa: BLE001 -- the locations are optional; the document is not
+        return 0, [f"the checkout's indexes could not be built ({type(exc).__name__})"]
+    annotated = 0
+    for finding in document.get("findings") or []:
+        if not isinstance(finding, dict):
+            continue
+        cluster, namespace, obj = (finding.get(field) for field in ("cluster", "namespace", "object"))
+        namespace = namespace if namespace is not None else ""
+        if not (isinstance(cluster, str) and cluster and isinstance(obj, str) and obj and isinstance(namespace, str)):
+            continue
+        name = cluster.rsplit(QUALIFIED_TARGET_SEPARATOR, 1)[-1]
+        location = {}
+        declaration = collect.declaration_for(declarations, name, namespace, obj)
+        if declaration:
+            location["declaration"] = declaration
+        directory = namespaces.get((name, namespace)) or namespaces.get((name, collect.NAMESPACE_KEY_ANY))
+        if directory:
+            location["namespace_directory"] = directory
+        if location:
+            finding[LOCATION_KEY] = location
+            annotated += 1
+    return annotated, view.gaps
+
+
+def discard_workspace(workspace: str, audit_id: str) -> None:
+    """Remove the checkout `workspace` cloned for this audit, once `assemble`
+    has indexed it, rather than leave it to the vcs client's TTL reaper.
+
+    Only a copy the vcs client recorded at `workspace`'s path, under this
+    audit's `workspace` key (WORKSPACE_CLONE_KEY_PREFIX), is discarded:
+    never a remediation branch's copy, and never a directory the client did
+    not make. A failure is logged; the document stands.
+    """
+    try:
+        import vcs_client
+
+        root = Path(workspace).resolve()
+        prefix = WORKSPACE_CLONE_KEY_PREFIX.format(audit=audit_id)
+        sessions = [
+            session
+            for session in vcs_client.all_sessions()
+            if vcs_client.key_of(session).startswith(prefix) and Path(str(session.get("path") or "")).resolve() == root
+        ]
+        for session in sessions:
+            vcs_client.discard(str(session.get("spec") or session["repo"]), key=vcs_client.key_of(session))
+            log(f"assemble: discarded {workspace}, the checkout `workspace` cloned; run `workspace` again to assemble again.")
+    except Exception as exc:  # noqa: BLE001 -- the document is written; the TTL reaper still removes the copy
+        log(f"WARNING: assemble: could not discard {workspace} ({type(exc).__name__}: {exc}); the vcs client's TTL reaper removes it later.")
+
+
 def _existing_record_file(path: str) -> str | None:
     """The text of the regular file at path, opened without following a
     symlink, or None."""
@@ -25243,10 +25636,22 @@ def handle_assemble(args: argparse.Namespace) -> None:
                 results.append((target, path, f"(unreadable: {exc})"))
         document, refused = assemble_document(results, own, audit_id)
     add_listing_unavailable(document, unlisted, more)
+    # Before the digest is written, so `finish --assembled` vouches for the
+    # locations as for the rest of the document.
+    if args.workspace:
+        annotated, gaps = annotate_locations(document, args.workspace)
+        for why in gaps:
+            line = WORKSPACE_GAP.format(why=why)
+            log(f"assemble: {line}")
+            sys.stdout.write(line + "\n")
+        log(f"assemble: {annotated} finding(s) carry where {args.workspace} declares them.")
     for line in refused:
         log(f"assemble: {line}" if line.startswith("--own-records") else f"assemble: refused {line}")
     validate_findings(_with_pending_recommendations(document), audit_id)
     _write_assembled(out, document)
+    # After the write, so an assemble that fails can be run again on the same checkout.
+    if args.workspace:
+        discard_workspace(args.workspace, audit_id)
     pending = _pending_fills(document)
     log(
         f"assemble: wrote {out}: {len(document['scope']['clusters'])} clusters, "
@@ -25287,6 +25692,131 @@ def handle_fill(args: argparse.Namespace) -> None:
     _write_assembled(Path(path), document)
     pending = _pending_fills(document)
     log(f"fill: {args.finding} filled. " + (f"Still to fill: {', '.join(pending)}" if pending else "Every finding is filled; run `finish --assembled`."))
+
+
+def _tree_bytes(root: Path) -> int:
+    """The bytes the regular files under `root` hold, links not followed."""
+    total = 0
+    for directory, _subdirs, names in os.walk(root):
+        for name in names:
+            path = Path(directory, name)
+            if not path.is_symlink():
+                total += path.stat().st_size
+    return total
+
+
+def _workspace_run(audit_id: str) -> str:
+    """This run's part of the checkout's key: its run id, made safe for a
+    directory name, or this process's id when the run can't be told."""
+    try:
+        run = this_run_id(audit_id)
+    except Exception:  # noqa: BLE001 -- an unknown run falls back to this process
+        run = None
+    return _workspace_run_part(run) or WORKSPACE_PID_RUN.format(pid=os.getpid())
+
+
+def _workspace_run_part(run: object) -> str:
+    """A run id made safe for the checkout's key; empty for no run id."""
+    return WORKSPACE_RUN_UNSAFE.sub("-", str(run or ""))[:WORKSPACE_RUN_MAX_CHARS]
+
+
+def discard_run_workspace(audit_id: str, run_id: object, step: str) -> None:
+    """Remove the checkout `workspace` cloned for this run, once the run has
+    ended: a `finish` that stored, or a `precheck` that closed the run as
+    unchanged. These are the ends of every route, including the ones that
+    never call `assemble` (a collector manifest's precheck and finish).
+
+    Only a copy the vcs client recorded under this run's exact `workspace`
+    key is discarded. A checkout keyed by process id (the run could not be
+    told) is left to the vcs client's TTL reaper. A failure is logged and
+    the run's outcome stands.
+    """
+    run = _workspace_run_part(run_id)
+    if not run:
+        return
+    try:
+        import vcs_client
+
+        key = WORKSPACE_CLONE_KEY.format(audit=audit_id, run=run)
+        for session in vcs_client.all_sessions():
+            if vcs_client.key_of(session) == key:
+                vcs_client.discard(str(session.get("spec") or session["repo"]), key=key)
+                log(f"{step}: discarded the checkout `workspace` cloned for this run.")
+    except Exception as exc:  # noqa: BLE001 -- the run has ended; the TTL reaper still removes the copy
+        log(f"WARNING: {step}: could not discard this run's `workspace` checkout ({type(exc).__name__}: {exc}); the vcs client's TTL reaper removes it later.")
+
+
+def declarations_workspace(audit_id: str) -> tuple[str, str]:
+    """The parent's checkout of the run's GitOps repository, as `(path, "")`,
+    or `("", why)` when there is none to give.
+
+    The repository is the one `start` recorded for this run. The broker
+    decides whether this run's credential may clone it: a refusal is a gap,
+    never something to work around. The checkout lands under the vcs client's
+    scratch root, never in the remediation workspace, whose every file
+    `finish` would publish as a fix.
+    """
+    record = read_run_record(audit_id)
+    if record is None:
+        return "", "this run has no run record to read its GitOps repository from; run `start` first"
+    repo = str(record.get("repo") or "")
+    if repo == NO_FORGE_REPO:
+        return "", "no GitOps repository is connected to this run"
+    try:
+        import vcs_client
+    except ImportError as exc:
+        return "", f"the vcs client is not importable here ({exc})"
+    try:
+        collect = _collect_module()
+    except Exception as exc:  # noqa: BLE001 -- without its indexes a checkout is of no use
+        return "", f"collect.py's indexes could not be imported ({type(exc).__name__}: {exc})"
+    if not proxy_endpoint():
+        return "", f"CREDENTIAL_PROXY_URL is unset, so {repo} cannot be cloned"
+    key = WORKSPACE_CLONE_KEY.format(audit=audit_id, run=_workspace_run(audit_id))
+    try:
+        # `force`: the copy under this key is only ever this command's, and it
+        # never holds a commit.
+        cloned = vcs_client.clone(repo, force=True, key=key)
+    except vcs_client.VcsError as exc:
+        if exc.code == collect.CLONE_TOO_LARGE_CODE:
+            return "", f"the broker refused to clone {repo} as too large; raise {collect.BROKER_MAX_CLONE_BYTES_ENV} on the broker"
+        code = f" [{exc.code}]" if exc.code else ""
+        return "", f"the broker did not clone {repo}{code}: {exc}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        # The client runs the sandbox's git with check=True and a timeout:
+        # CalledProcessError and TimeoutExpired are SubprocessErrors.
+        return "", f"cloning {repo} failed: {exc}"
+    path = Path(str(cloned.get("path") or ""))
+    try:
+        size = _tree_bytes(path)
+    except OSError as exc:
+        return "", f"the checkout of {repo} could not be measured: {exc}"
+    if size > WORKSPACE_MAX_BYTES:
+        try:
+            vcs_client.discard(repo, key=key)
+        except (vcs_client.VcsError, OSError):
+            shutil.rmtree(path, ignore_errors=True)
+        return "", WORKSPACE_OVERSIZED_WHY.format(
+            repo=repo, size=size, limit=WORKSPACE_MAX_BYTES, knob=collect.BROKER_MAX_CLONE_BYTES_ENV
+        )
+    return str(path), ""
+
+
+def handle_workspace(args: argparse.Namespace) -> None:
+    """Print the parent's checkout of the GitOps repository, or one gap line.
+
+    Exit 0 either way: the locations it feeds are optional, and the run must
+    not stop for want of them.
+    """
+    audit_id = validate_audit_id(args.audit)
+    path, why = declarations_workspace(audit_id)
+    if path:
+        log(f"workspace: cloned the GitOps repository to {path}; pass it to `assemble --workspace`.")
+        sys.stdout.write(path + "\n")
+        return
+    line = WORKSPACE_GAP.format(why=why)
+    log(f"workspace: {line}")
+    sys.stdout.write(line + "\n")
 
 
 def handle_grep(args: argparse.Namespace) -> None:
@@ -25350,6 +25880,7 @@ def _handle_finish_dry_run(
     manifest: dict | None = None,
     waiver: str = "",
     record: dict | None = None,
+    locations: dict[str, dict] | None = None,
 ) -> None:
     noun = _proposal_noun(_dry_run_repo(audit_id, repo))
     findings = list(data["findings"])
@@ -25420,6 +25951,7 @@ def _handle_finish_dry_run(
         if findings and manifest is not None
         else set(),
         prefix="DRY RUN: ",
+        locations=locations,
     )
     disclose_stalled_kcc_and_log(
         findings,
@@ -27133,6 +27665,7 @@ def _plan_remediation_files(
     listing_may_refuse: bool = False,
     kcc_index: dict[KccKey, KccDeclaration] | None = None,
     requested_at: dict[str, str] | None = None,
+    locations: dict[str, dict] | None = None,
 ) -> _FixPlan:
     """`finish`'s last step before it publishes: refuse an unwritten fix, then write the fixes it derives.
 
@@ -27257,6 +27790,7 @@ def _plan_remediation_files(
         findings,
         manifest,
         route_note_skip(unwritten, declines, planned, pr_carried_fixes(promised, degraded, audit_id, remediation_prs)),
+        locations=locations,
     )
     # The same place, for the same reason: a `manifest` fix whose file
     # declares an object Config Connector does not apply says so on both
@@ -27292,6 +27826,7 @@ def _finish_store_ledger(
     timers: Callable[[], dict],
     scheduled: bool = False,
     kcc_index: dict[KccKey, KccDeclaration] | None = None,
+    locations: dict[str, dict] | None = None,
 ) -> dict | None:
     """Keep the ledger in the report store and chat, and open the fixes on the forge.
 
@@ -27335,7 +27870,7 @@ def _finish_store_ledger(
         audit_id, repo, args, data, findings,
         manifest=manifest, record=record, root=root, probe=probe,
         promised=promised, degraded=degraded, unlisted=unlisted,
-        listing_may_refuse=True, kcc_index=kcc_index,
+        listing_may_refuse=True, kcc_index=kcc_index, locations=locations,
     )
     remediation_prs, sweep_on = fix_plan.remediation_prs, fix_plan.sweep_on
     # A refused listing leaves the fixes unknown: this run opens, syncs and
@@ -27934,6 +28469,7 @@ def handle_finish(args: argparse.Namespace) -> None:
     # record unfinished, and readers say the last run did not finish.
     _mark_finished(audit_id, run_id, stored)
     release_in_flight(audit_id)
+    discard_run_workspace(audit_id, run_id, "finish")
     if getattr(args, "store_only", False):
         # The gate's record is the live stream's; a shadow run leaves it alone.
         return
@@ -28479,6 +29015,7 @@ def _close_from_stored_document(
         _mark_finished(audit_id, run_id, stored)
         release_in_flight(audit_id)
         _record_scheduled_digest(close, audit_id, stored)
+        discard_run_workspace(audit_id, run_id, "precheck")
     finally:
         set_precheck_verdict(None)
     return None
@@ -28614,9 +29151,13 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
     # Read before the checks below tie this run to its `start`: a later
     # `start` can rewrite the run record while this run publishes.
     run_started = run_started_iso(audit_id, datetime.now(timezone.utc))
-    if getattr(args, "assembled", False):
+    assembled = bool(getattr(args, "assembled", False))
+    if assembled:
         check_assembled(args.findings_file)
     data = load_findings(args.findings_file, audit_id, command="finish", expiry_day=run_start_day(audit_id))
+    # The route notes' second source (`route_evidence`), only from a document
+    # the check above vouches for, and off every published finding.
+    locations = take_assembled_locations(data["findings"], assembled=assembled)
     stale_since = findings_predate_run(args.findings_file, audit_id)
     if stale_since:
         raise ValidationError(
@@ -28813,7 +29354,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
 
     if args.dry_run:
         _handle_finish_dry_run(
-            audit_id, data, now, repo=opt_repo, manifest=manifest, waiver=waiver, record=record
+            audit_id, data, now, repo=opt_repo, manifest=manifest, waiver=waiver, record=record, locations=locations
         )
         return
 
@@ -29047,6 +29588,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
             timers=timer_payload,
             scheduled=scheduled,
             kcc_index=kcc_index,
+            locations=locations,
         )
     existing_issue, existing_url, existing_body, existing_title = find_existing_issue(
         repo, audit_id
@@ -29406,6 +29948,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
         manifest=manifest, record=record, root=root, probe=probe,
         promised=promised, degraded=degraded, unlisted=unlisted, kcc_index=kcc_index,
         requested_at=remediate_request_times(early_comments or []),
+        locations=locations,
     )
     remediation_prs, sweep_on = fix_plan.remediation_prs, fix_plan.sweep_on
     unlinked_paths, file_url, file_ref = fix_plan.unlinked_paths, fix_plan.file_url, fix_plan.file_ref
@@ -30945,6 +31488,14 @@ def build_parser() -> argparse.ArgumentParser:
         "named in the gap beside the --listing-unavailable projects.",
     )
     assemble_parser.add_argument("--own-records", metavar="PATH", help="The parent's own working record (skipped, declared, resolved, searched), built with `record`.")
+    assemble_parser.add_argument(
+        "--workspace",
+        metavar="PATH",
+        help="The checkout `workspace` printed: each finding whose object it declares gets "
+        f"`{LOCATION_KEY}`, which `finish` turns into the manual remediation's location note. Pass "
+        "nothing when `workspace` printed a gap line. Once the document is written the checkout is "
+        "removed; run `workspace` again to assemble again.",
+    )
     assemble_parser.add_argument("--out", default=None, help="Write here rather than to the run's findings path.")
     assemble_parser.add_argument("--overwrite", action="store_true", help="Replace an assembled document whose recommendations `fill` already wrote.")
 
@@ -30961,6 +31512,13 @@ def build_parser() -> argparse.ArgumentParser:
     fill_parser.add_argument("--remediation-path", default=None)
     fill_parser.add_argument("--remediation-note", default=None)
     fill_parser.add_argument("--findings-file", default=None, help="The assembled document, if not at the run's findings path.")
+
+    workspace_parser = subparsers.add_parser(
+        "workspace",
+        help="Clone the run's GitOps repository for `assemble --workspace` and print its path, "
+        "or one `no candidate will carry a declaration: <why>` line; exit 0 either way.",
+    )
+    workspace_parser.add_argument("--audit", required=True, help="Audit id.")
 
     list_parser = subparsers.add_parser(
         "list",
@@ -31082,6 +31640,8 @@ def main(argv: list[str] | None = None) -> int:
             handle_assemble(args)
         elif args.subcommand == "fill":
             handle_fill(args)
+        elif args.subcommand == "workspace":
+            handle_workspace(args)
         elif args.subcommand == "precheck":
             handle_precheck(args)
         elif args.subcommand == "remediate":
