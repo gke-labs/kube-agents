@@ -2057,8 +2057,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
     def test_A3_a_profile_quota_read_names_its_tasks_project_as_the_consumer(self) -> None:
         # The quota read's project is its --consumer; the --project the broker
-        # puts on every call does not choose whose quotas come back. So the
-        # consumer must be there, and be the task's.
+        # puts on every call does not choose whose quotas come back. So there
+        # is exactly one consumer, it is the task's project as a whole value,
+        # and the service is the compute one, held by confinement itself.
         refusal = h.task_confinement.ConfinementRefusal
         quota = ["gcloud", "alpha", "services", "quota", "list", "--service=compute.googleapis.com"]
         confined = h.task_confinement.confine([*quota, "--consumer=projects/proj-a"], None, self.TARGET)
@@ -2068,7 +2069,10 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             quota,
             [*quota, "--project=proj-a"],
             [*quota, "--consumer=projects/proj-b"],
+            [*quota, "--consumer=projects/proj-a,proj-b"],
             [*quota, "--consumer=folders/9"],
+            ["gcloud", "alpha", "services", "quota", "list", "--service=iam.googleapis.com",
+             "--consumer=projects/proj-a"],
         ):
             with self.subTest(argv=argv):
                 with self.assertRaises(refusal):

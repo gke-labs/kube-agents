@@ -239,7 +239,7 @@ KUBECTL_HOST_HINT_UNNAMED = (
 # the command passing command_policy). The read is the one
 # capacity-obtainability's "A. Quota Verification" and the stockout SOP's
 # Remediation Feasibility Gate give; keep the three in step. Profile callers
-# never get the line: task confinement admits no `alpha services quota` read.
+# never get the line: their confined run (_execute_confined) does not add it.
 GCLOUD_REGION_QUOTA_HINT_WORDS = ("compute", "regions", "describe")
 # The field the describe's output must carry as a list, in `-o json` or the
 # default YAML. Collectors read an exit-0 describe without one as a failed read

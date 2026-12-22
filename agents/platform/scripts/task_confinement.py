@@ -194,6 +194,17 @@ GCLOUD_IDENTITY_FLAGS = frozenset({
 GCLOUD_ORG_SCOPE_FLAGS = frozenset({"--organization", "--folder", "--billing-account"})
 # A quota consumer selector: projects/<id>, folders/<id> or organizations/<id>.
 GCLOUD_QUOTA_CONSUMER_FLAG = "--consumer"
+# A consumer that names one project: `projects/` and a segment with no further
+# path. This module's own pattern, not the read-only policy's, so widening the
+# policy's consumer pattern for the shell does not widen a profile task.
+_PROJECT_CONSUMER = re.compile(r"\Aprojects/[^/]+\Z")
+# The API whose quotas a quota read returns.
+GCLOUD_QUOTA_SERVICE_FLAG = "--service"
+# The services a profile task's quota read may name. command_policy holds every
+# caller to QUOTA_LIST_ALLOWED_SERVICES as well; this list is the profile's own,
+# so a service added there for the shell reaches no profile task until it is
+# added here too, and the hold stands with the read-only policy stage off.
+GCLOUD_PROFILE_QUOTA_SERVICES = frozenset({"compute.googleapis.com"})
 
 # The location and cluster flags a gcloud read may carry. Each value must be
 # the target's.
@@ -285,9 +296,10 @@ NAMES_BY_POSITIONAL = "positional"  # every positional is the project id (or pro
 NAMES_BY_METRICS_SCOPE = "metrics-scope"  # <id> or locations/<loc>/metricsScopes/<id>
 NAMES_BY_IMAGE = "image"          # <loc>-docker.pkg.dev/<project>/... or [<region>.]gcr.io/<project>/...
 NAMES_BY_SCOPE = "scope"          # --scope=projects/<id>, required
-# --consumer=projects/<id>, required: the read's parent is
+# --consumer=projects/<id>, exactly one: the read's parent is
 # <consumer>/services/<service>, so the consumer, not the --project injected
-# below, names the project whose quotas come back.
+# below, names the project whose quotas come back. Its --service is held to
+# GCLOUD_PROFILE_QUOTA_SERVICES.
 NAMES_BY_CONSUMER = "consumer"
 NAMES_A_CLUSTER = "cluster"       # container clusters: the positional is the cluster (see below)
 
@@ -838,12 +850,11 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Tar
                 f"{name} names a scope above a project; a profile task reaches only its own project"
             )
     # A quota consumer is a project, a folder or an organization. Only a project
-    # consumer can be the task's, and that one is checked below as every
-    # embedded `projects/<id>` is; the other two are scopes above a project.
-    # The policy's own pattern, so a longer path behind the project is refused
-    # here too.
+    # consumer can be the task's, and that one is held to the task's project
+    # below; the other two are scopes above a project, as is a longer path
+    # behind a project.
     for name, value in flags:
-        if name == GCLOUD_QUOTA_CONSUMER_FLAG and not command_policy.QUOTA_PROJECT_CONSUMER_RE.match(value or ""):
+        if name == GCLOUD_QUOTA_CONSUMER_FLAG and not _PROJECT_CONSUMER.match(value or ""):
             raise ConfinementRefusal(
                 f"{name} must name a project (projects/<id>); a folder or organization consumer is a scope "
                 "above a project, and a profile task reaches only its own project"
@@ -960,15 +971,34 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Tar
         raise ConfinementRefusal(
             f"gcloud {' '.join(command)} needs --scope=projects/{target.project} for a profile task"
         )
-    # A consumer that names a project is held to the task's project with every
-    # other `projects/<id>` value (_check_embedded, below); one above a project
-    # was refused at the top. Here it must be present: without it nothing on
-    # this side names the project whose quotas are read.
-    if mode == NAMES_BY_CONSUMER and GCLOUD_QUOTA_CONSUMER_FLAG not in names:
+    # The quota read's project is its consumer: exactly one, and the task's.
+    # Its service is exactly one of the profile's own list. --consumer selects
+    # a quota consumer on no other command. Each is held here, not left to the
+    # read-only policy stage that runs after.
+    consumers = [value for name, value in flags if name == GCLOUD_QUOTA_CONSUMER_FLAG]
+    if mode == NAMES_BY_CONSUMER:
+        if len(consumers) != 1:
+            raise ConfinementRefusal(
+                f"gcloud {' '.join(command)} needs exactly one "
+                f"{GCLOUD_QUOTA_CONSUMER_FLAG}=projects/{target.project} for a profile task"
+            )
+        services = [value for name, value in flags if name == GCLOUD_QUOTA_SERVICE_FLAG]
+        if len(services) != 1 or services[0] not in GCLOUD_PROFILE_QUOTA_SERVICES:
+            allowed = ", ".join(sorted(GCLOUD_PROFILE_QUOTA_SERVICES))
+            raise ConfinementRefusal(
+                f"gcloud {' '.join(command)} for a profile task needs exactly one "
+                f"{GCLOUD_QUOTA_SERVICE_FLAG} from {{{allowed}}}"
+            )
+    elif consumers:
         raise ConfinementRefusal(
-            f"gcloud {' '.join(command)} needs {GCLOUD_QUOTA_CONSUMER_FLAG}=projects/{target.project} "
-            "for a profile task"
+            f"{GCLOUD_QUOTA_CONSUMER_FLAG} selects a quota consumer, which gcloud {' '.join(command)} "
+            "does not take for a profile task"
         )
+    for value in consumers:
+        if value != f"projects/{target.project}":
+            raise ConfinementRefusal(
+                f"{GCLOUD_QUOTA_CONSUMER_FLAG} must be this task's project, projects/{target.project}"
+            )
     if mode == NAMES_BY_POSITIONAL:
         for value in positionals:
             if not _is_target_project(value, target):

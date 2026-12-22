@@ -377,7 +377,7 @@ these families' usage, so report the limit and say the headroom is unknown,
 never `limit - usage`.
 
 Run this read from the Platform Agent itself. A task handed to a per-cluster
-profile cannot run it: task confinement admits no `alpha services quota` read.
+profile can run it only for that task's own project.
 
 #### B. Reservations Check
 

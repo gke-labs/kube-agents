@@ -236,12 +236,33 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-profile-quota-consumer-optional",
         "agents/platform/scripts/task_confinement.py",
-        ("    if mode == NAMES_BY_CONSUMER and GCLOUD_QUOTA_CONSUMER_FLAG not in names:\n",
-         "    if False and mode == NAMES_BY_CONSUMER and GCLOUD_QUOTA_CONSUMER_FLAG not in names:\n"),
+        ("        if len(consumers) != 1:\n", "        if False:\n"),
         "test_A3_a_profile_quota_read_names_its_tasks_project_as_the_consumer",
         "let a profile task's quota read run without --consumer, since the broker "
         "already put the task's --project on it and the read-only policy asks for "
         "a consumer anyway -- --project does not choose whose quotas come back",
+    ),
+    Mutation(
+        "A3-profile-quota-consumer-left-to-the-scan",
+        "agents/platform/scripts/task_confinement.py",
+        ('        if value != f"projects/{target.project}":\n            raise ConfinementRefusal(\n'
+         '                f"{GCLOUD_QUOTA_CONSUMER_FLAG} must be',
+         '        if False:\n            raise ConfinementRefusal(\n'
+         '                f"{GCLOUD_QUOTA_CONSUMER_FLAG} must be'),
+        "test_A3_a_profile_quota_read_names_its_tasks_project_as_the_consumer",
+        "leave the consumer to the scan for projects/<id> in every argument, which "
+        "already refuses another project -- it reads the task's project out of "
+        "a value that names more than one",
+    ),
+    Mutation(
+        "A3-profile-quota-service-left-to-the-policy",
+        "agents/platform/scripts/task_confinement.py",
+        ("        if len(services) != 1 or services[0] not in GCLOUD_PROFILE_QUOTA_SERVICES:\n",
+         "        if False:\n"),
+        "test_A3_a_profile_quota_read_names_its_tasks_project_as_the_consumer",
+        "leave --service to the read-only policy, which holds every caller to the "
+        "compute service already -- a service added there for the shell then "
+        "reaches every profile task too",
     ),
     Mutation(
         "A3-profile-logging-read-clause-dropped",
