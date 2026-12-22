@@ -671,6 +671,30 @@ class ShellAndMarkdownReadingTest(unittest.TestCase):
         )
         self.assertEqual([(f.line, f.rule) for f in md_found], [(1, RULE_UNPAGED), (2, RULE_UNPAGED)])
 
+    def test_uppercase_and_joiner_only_documents_pass_prefilter(self):
+        sh_found = shell_findings(
+            Path("agents/x.sh"),
+            textwrap.dedent(
+                """
+                $KUBECTL get pods -A -o json
+                ${KUBECTL} get svc -A -o json
+                """
+            ),
+        )
+        self.assertEqual([(f.line, f.rule) for f in sh_found], [(2, RULE_UNPAGED), (3, RULE_UNPAGED)])
+
+        joiner_only_md = markdown_findings(
+            Path("agents/x.md"),
+            'Run `k"u"bectl get svc -A -o json`.\n',
+        )
+        self.assertEqual([(f.line, f.rule) for f in joiner_only_md], [(1, RULE_UNPAGED)])
+
+        upper_only_md = markdown_findings(
+            Path("agents/x.md"),
+            "Run `$KUBECTL get pods -A -o json`.\n",
+        )
+        self.assertEqual([(f.line, f.rule) for f in upper_only_md], [(1, RULE_UNPAGED)])
+
 
 class FixtureTree:
     """A `<root>/agents/` tree and an allow-list under one temporary directory."""
