@@ -518,8 +518,8 @@ spec:
                     idleHeld:
                       description: |-
                         IdleHeld: nobody had written to the install for long enough that the
-                        idle hold kept a built-in or migrated schedule's slot from running (the
-                        CRON_IDLE_THROTTLE_DAYS and CRON_IDLE_HIBERNATE_DAYS stages).
+                        idle hold kept a built-in, migrated or chat-made schedule's slot from
+                        running (the CRON_IDLE_THROTTLE_DAYS and CRON_IDLE_HIBERNATE_DAYS stages).
                       format: int64
                       type: integer
                     missedWindow:

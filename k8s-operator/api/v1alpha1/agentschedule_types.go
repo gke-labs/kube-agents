@@ -340,8 +340,8 @@ type AgentScheduleSkipCounts struct {
 	// Suspended: the schedule was suspended.
 	Suspended int64 `json:"suspended"`
 	// IdleHeld: nobody had written to the install for long enough that the
-	// idle hold kept a built-in or migrated schedule's slot from running (the
-	// CRON_IDLE_THROTTLE_DAYS and CRON_IDLE_HIBERNATE_DAYS stages).
+	// idle hold kept a built-in, migrated or chat-made schedule's slot from
+	// running (the CRON_IDLE_THROTTLE_DAYS and CRON_IDLE_HIBERNATE_DAYS stages).
 	// +optional
 	IdleHeld int64 `json:"idleHeld,omitempty"`
 	// GatewayUnavailable: the gateway did not accept the run within the
