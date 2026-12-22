@@ -565,3 +565,60 @@ def test_the_triage_profile_pools_may_come_and_go(chart):
     assert "profiles:deployment/agentprofile-triage-default" in fake.install().workloads()
     assert _run(ws.restore, fake, chart) == 0
     assert "profiles:deployment/agentprofile-triage-default" not in fake.install().workloads()
+
+
+def test_an_unavailable_digest_upgrades_nothing(chart):
+    fake = FakeInstall(chart_on=True)
+    slept = []
+    with pytest.raises(ws.WatcherSubmitError, match="digest is unavailable"):
+        ws.restore(fake.install(), chart, "", sleep=slept.append, clock=lambda: 0, log=lambda _m: None)
+    assert fake.upgrades == []
+
+
+def test_an_unavailable_digest_still_lets_a_clear_restore_read_and_pass(chart):
+    fake = FakeInstall()
+    assert ws.restore(fake.install(), chart, "", sleep=lambda _s: None, clock=lambda: 0, log=lambda _m: None) == 0
+
+
+@pytest.mark.parametrize("description", ["Upgrade complete", ws.DESCRIPTION_PREFIX + "unavailable"])
+def test_a_restore_over_an_unstamped_release_stops_as_infrastructure(chart, description):
+    # A release installed before the stamp, or by a checkout with no digest.
+    fake = FakeInstall(chart_on=True)
+    fake.rows[-1]["description"] = description
+    with pytest.raises(ws.WatcherSubmitError, match="not installed from this chart"):
+        _run(ws.restore, fake, chart)
+    assert fake.upgrades == []
+
+
+@pytest.mark.parametrize(
+    "workload",
+    ["deployment/platform-agent-gateway", "deployment/platform-agent-a2a-callout",
+     "profiles:deployment/agentprofile-triage-unattended"],
+)  # fmt: skip
+def test_what_the_switch_rolls_may_change(workload):
+    install = FakeInstall().install()
+    before = {workload: {"generation": "1", "pods": {}}, "deployment/controller-manager": {"generation": "1", "pods": {}}}
+    after = {workload: {"generation": "2", "pods": {}}, "deployment/controller-manager": {"generation": "1", "pods": {}}}
+    assert install.blast_radius(before, after) == []
+    assert install.rolled(before, after) == [workload]
+
+
+@pytest.mark.parametrize(
+    "workload",
+    ["statefulset/platform-agent-a2a-callout", "deployment/platform-agent-a2a-gateway",
+     "statefulset/platform-agent-a2a-nats",
+     "deployment/platform-agent-a2a-dispatcher", "profiles:deployment/agentprofile-tse-unattended",
+     "deployment/other-gateway"],
+)  # fmt: skip
+def test_nothing_else_may(workload):
+    install = FakeInstall().install()
+    before = {workload: {"generation": "1", "pods": {}}}
+    after = {workload: {"generation": "2", "pods": {}}}
+    assert install.blast_radius(before, after) == [workload]
+
+
+def test_the_apply_logs_what_it_rolled(chart):
+    logs = []
+    _run(ws.apply, FakeInstall(), chart, logs)
+    assert "Watcher submit: workloads rolled by the switch: deployment/platform-agent-gateway, " \
+        "profiles:deployment/agentprofile-triage-default" in logs

@@ -2890,9 +2890,12 @@ echo "Credential-proxy memory limit for this install: ${EVAL_CREDENTIAL_PROXY_ME
 
 HELM_INSTALL_OUT="$(mktemp)"
 HELM_EXIT=0
-# The chart tree's digest on the release (CHART_DIGEST_DESCRIPTION_PREFIX, ci-env.sh),
+# The chart's digest on the release (CHART_DIGEST_DESCRIPTION_PREFIX, ci-env.sh),
 # for the eval's watcher-submit toggle to check before it upgrades the release.
-HELM_RELEASE_DESCRIPTION="${CHART_DIGEST_DESCRIPTION_PREFIX}$(chart_digest ./charts/kube-agents)"
+# Release metadata only: it changes no rendered object. A checkout that cannot
+# give one stamps "unavailable", which the toggle refuses; the install goes on.
+HELM_CHART_DIGEST="$(chart_digest ./charts/kube-agents)" || HELM_CHART_DIGEST="unavailable"
+HELM_RELEASE_DESCRIPTION="${CHART_DIGEST_DESCRIPTION_PREFIX}${HELM_CHART_DIGEST}"
 for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
   # A release uninstall with no wait (the heal of a poisoned record, at lease
   # time in 5a or before a retry below) starts the delete of the chart's

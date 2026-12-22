@@ -3599,8 +3599,9 @@ scope_hold_restore() { # <label> [wait]
 # then every read-back (the CR field, the chart's triage AgentProfile, the
 # watchers' bus identity, the gateway container) must come back clear. Both refuse
 # a release mid-upgrade or made from another chart (the digest ci-deploy.sh
-# stamps, chart_digest in ci-env.sh), and both fail when a workload other than
-# the gateway changed. The helper exits EVAL_WATCHER_SUBMIT_EXIT_UNSUPPORTED,
+# stamps, chart_digest in ci-env.sh) or unstamped, and both fail when a workload
+# changed beyond what the switch is documented to roll (the helper's
+# ROLLING_WORKLOADS) and the triage profile's own pools. The helper exits EVAL_WATCHER_SUBMIT_EXIT_UNSUPPORTED,
 # having upgraded nothing, on an install whose CRD has no such field or whose
 # chart reads no such value; the case then runs on the install as it is and is
 # graded, as a hold's case is. Pinned to AGENT_CLUSTER_CONTEXT as the scope
@@ -3612,7 +3613,9 @@ scope_hold_restore() { # <label> [wait]
 watcher_submit_helper() { # <apply|restore>
   local chart="${SCRIPT_DIR}/../charts/kube-agents" digest
   ensure_helm >&2 || true
-  digest="$(chart_digest "${chart}")" || return 1
+  # Empty when the checkout cannot give one: the helper then refuses any
+  # upgrade, and a restore that finds the switch off needs none.
+  digest="$(chart_digest "${chart}")" || digest=""
   PYTHONPATH="${SCRIPT_DIR}/../bench" python3 -m kube_agents_bench.watcher_submit "$1" \
     --context "${AGENT_CLUSTER_CONTEXT}" --namespace "${TARGET_NAMESPACE}" --name "${AGENT_SERVICE_NAME}" \
     --release "${EVAL_HELM_RELEASE_NAME}" --chart "${chart}" --chart-digest "${digest}"

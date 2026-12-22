@@ -486,8 +486,10 @@ identity in the operator's identity map and the gateway's `agent-api-auth` conta
 restore that does not read back clear stops the run. The EXIT trap and every lease start run the
 restore too, so a run that died with the switch on does not grade the next one under it. Both
 refuse a release that is mid-upgrade or was installed from another chart (the chart digest
-`hack/ci-deploy.sh` stamps on the release, `chart_digest` in `hack/ci-env.sh`), and both fail when
-any Deployment or StatefulSet other than the gateway changed. A switch that does not take effect
+`hack/ci-deploy.sh` stamps on the release from the chart's tracked files only, `chart_digest` in
+`hack/ci-env.sh`), or with no stamp at all, and both fail when any Deployment or StatefulSet in the
+namespace or its `-profiles` namespace changed beyond what the switch rolls (the gateway and the auth
+callout, per the operator's goldens) and the triage profile's own pools. A switch that does not take effect
 is recorded as infrastructure. On an install whose CRD has no such field, or whose chart reads no
 such value, the helper upgrades nothing and the case runs on the install as it is, graded. For a
 local run, see the module's docstring. The validator refuses any value but `true`, a case that

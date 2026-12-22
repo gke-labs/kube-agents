@@ -225,31 +225,79 @@ class ReleaseInSteppingTest(unittest.TestCase):
         install = text[text.index('helm upgrade --install "${HELM_RELEASE_NAME}" ./charts/kube-agents') :]
         install = install[: install.index("HELM_EXIT=")]
         self.assertIn('--description "${HELM_RELEASE_DESCRIPTION}"', install)
-        self.assertIn('HELM_RELEASE_DESCRIPTION="${CHART_DIGEST_DESCRIPTION_PREFIX}$(chart_digest ./charts/kube-agents)"', text)
+        self.assertIn('HELM_CHART_DIGEST="$(chart_digest ./charts/kube-agents)" || HELM_CHART_DIGEST="unavailable"', text)
+        self.assertIn('HELM_RELEASE_DESCRIPTION="${CHART_DIGEST_DESCRIPTION_PREFIX}${HELM_CHART_DIGEST}"', text)
 
-    def test_the_digest_is_stable_and_follows_every_file(self):
-        fn = re.search(r"^chart_digest\(\) \{.*?^\}$", CI_ENV.read_text(encoding="utf-8"), re.DOTALL | re.MULTILINE).group(0)
+    def digest_fn(self) -> str:
+        return re.search(r"^chart_digest\(\) \{.*?^\}$", CI_ENV.read_text(encoding="utf-8"), re.DOTALL | re.MULTILINE).group(0)
+
+    def digest(self, path: pathlib.Path) -> subprocess.CompletedProcess:
+        return run_bash(f"{self.digest_fn()}\nchart_digest {path}")
+
+    def git(self, cwd: pathlib.Path, *args: str) -> None:
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+            cwd=cwd, check=True, capture_output=True,
+        )  # fmt: skip
+
+    def checkout(self, root: pathlib.Path) -> pathlib.Path:
+        """A git repository holding a small chart under charts/c, committed."""
+        chart = root / "charts" / "c"
+        (chart / "templates").mkdir(parents=True)
+        (chart / "Chart.yaml").write_text("name: c\nversion: 0.1.0\n")
+        (chart / "values.yaml").write_text("key: default\n")
+        (chart / "templates" / "a.yaml").write_text("a: {{ .Values.key }}\n")
+        self.git(root, "init", "-q")
+        self.git(root, "add", "-A")
+        self.git(root, "commit", "-q", "-m", "c")
+        return chart
+
+    def test_two_identical_checkouts_stamp_the_same_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
-            chart = pathlib.Path(tmp) / "chart"
-            (chart / "templates").mkdir(parents=True)
-            (chart / "Chart.yaml").write_text("name: c\n")
-            (chart / "templates" / "a.yaml").write_text("a: 1\n")
-
-            def digest(path: pathlib.Path) -> str:
-                proc = run_bash(f"{fn}\nchart_digest {path}")
+            one = self.checkout(pathlib.Path(tmp) / "one")
+            two_root = pathlib.Path(tmp) / "two"
+            subprocess.run(["git", "clone", "-q", str(one.parent.parent), str(two_root)], check=True, capture_output=True)
+            first, again, other = self.digest(one), self.digest(one), self.digest(two_root / "charts" / "c")
+            for proc in (first, again, other):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                return proc.stdout.strip()
+            self.assertRegex(first.stdout.strip(), r"\A[0-9a-f]{64}\Z")
+            self.assertEqual(again.stdout, first.stdout)
+            self.assertEqual(other.stdout, first.stdout)
 
-            first = digest(chart)
-            self.assertRegex(first, r"\A[0-9a-f]{64}\Z")
-            self.assertEqual(digest(chart), first)
-            copy = pathlib.Path(tmp) / "elsewhere"
-            subprocess.run(["cp", "-r", str(chart), str(copy)], check=True)
-            self.assertEqual(digest(copy), first, "the digest must not depend on where the chart sits")
-            (chart / "templates" / "a.yaml").write_text("a: 2\n")
-            self.assertNotEqual(digest(chart), first)
-            (copy / "templates" / "b.yaml").write_text("")
-            self.assertNotEqual(digest(copy), first)
+    def test_a_changed_tracked_file_changes_the_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            chart = self.checkout(pathlib.Path(tmp))
+            first = self.digest(chart).stdout
+            (chart / "templates" / "a.yaml").write_text("a: changed\n")
+            self.assertNotEqual(self.digest(chart).stdout, first)
+
+    def test_values_outside_the_tracked_chart_never_reach_the_digest(self):
+        # What the deploy passes (--set, --set-file, an override file beside the
+        # chart) holds credentials, and a hash of a low-entropy secret leaks it.
+        with tempfile.TemporaryDirectory() as tmp:
+            chart = self.checkout(pathlib.Path(tmp))
+            first = self.digest(chart).stdout
+            (chart / "override-values.yaml").write_text("platformAgent:\n  credentials:\n    data:\n      API_SERVER_KEY: hunter2\n")
+            (chart / "templates" / "secret-values.yaml").write_text("k: v\n")
+            proc = run_bash(f"{self.digest_fn()}\nAPI_SERVER_KEY=hunter2 chart_digest {chart}")
+            self.assertEqual(proc.stdout, first)
+            self.assertEqual(self.digest(chart).stdout, first)
+
+    def test_no_digest_outside_a_git_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            chart = pathlib.Path(tmp) / "c"
+            chart.mkdir()
+            (chart / "Chart.yaml").write_text("name: c\n")
+            proc = self.digest(chart)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, "")
+
+    def test_the_deploy_stamps_unavailable_rather_than_failing(self):
+        text = DEPLOY.read_text(encoding="utf-8")
+        line = next(l for l in text.splitlines() if l.startswith("HELM_CHART_DIGEST="))
+        proc = run_bash(f"set -e\nchart_digest() {{ return 1; }}\nCHART_DIGEST_DESCRIPTION_PREFIX=chart-digest=\n{line}\necho \"$HELM_CHART_DIGEST\"")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "unavailable")
 
 
 class HelmConfinementTest(unittest.TestCase):

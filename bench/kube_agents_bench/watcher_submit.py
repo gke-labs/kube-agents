@@ -58,7 +58,8 @@ Both upgrades are bounded (``--wait --timeout``, never ``--atomic``, whose
 rollback would run a second upgrade nobody asked for), and both check the blast
 radius: every Deployment and StatefulSet in the namespace and in the profiles
 namespace beside it keeps its generation, its pods and their restart counts,
-except the gateway, which the switch rolls (ROLLING_WORKLOADS), and the triage
+except what the switch rolls (ROLLING_WORKLOADS: the gateway and the auth
+callout), and the triage
 profile's own warm pools (TRIAGE_POOL_PREFIX). A change anywhere else is a
 failure.
 
@@ -123,7 +124,16 @@ PROFILES_KEY = "profiles:"
 TRIAGE_POOL_PREFIX = "agentprofile-triage-"
 # The workloads the switch rolls, by suffix on the CR's name; every other
 # Deployment and StatefulSet in the namespace must come through untouched.
-ROLLING_WORKLOADS = (GATEWAY_SUFFIX,)
+# What the switch changes the pod template of, per #10110's operator goldens:
+# the gateway (agent-api-auth's bus-token mount and TRIAGE_SUBMIT) and the auth
+# callout (its extra token audience). By kind and suffix on the CR's name. The
+# CRD's text also names the A2A gateway and the bus, whose templates the
+# goldens leave unchanged; a roll of either fails the step, to be reported and
+# pinned from a live run rather than allowed ahead of one.
+ROLLING_WORKLOADS = (
+    ("deployment", GATEWAY_SUFFIX),
+    ("deployment", "-a2a-callout"),
+)
 # Stamped on each release revision by the deploy and by this helper.
 DESCRIPTION_PREFIX = "chart-digest="
 DEPLOYED, FAILED = "deployed", "failed"
@@ -379,14 +389,21 @@ class Install:
         return state
 
     def rolling(self, key: str) -> bool:
-        """The gateway, which the switch rolls, and the triage profile's own warm
-        pools, which the chart's profile brings and takes away."""
+        """What the switch rolls (ROLLING_WORKLOADS), and the triage profile's own
+        warm pools, which the chart's profile brings and takes away."""
         return any(
-            key == f"deployment/{self.name}{suffix}" for suffix in ROLLING_WORKLOADS
+            key == f"{kind}/{self.name}{suffix}" for kind, suffix in ROLLING_WORKLOADS
         ) or key.startswith(f"{PROFILES_KEY}deployment/{TRIAGE_POOL_PREFIX}")
 
+    def rolled(self, before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+        """The allowed workloads that did change: logged, by name only, so a live
+        run records the set the switch actually rolls."""
+        return sorted(
+            k for k in set(before) | set(after) if self.rolling(k) and before.get(k) != after.get(k)
+        )
+
     def blast_radius(self, before: dict[str, Any], after: dict[str, Any]) -> list[str]:
-        """The workloads other than the gateway that changed between the two reads."""
+        """The workloads outside ROLLING_WORKLOADS and the triage pools that changed between the two reads."""
         return sorted(
             k
             for k in set(before) | set(after)
@@ -439,6 +456,8 @@ def check_release(install: Install, chart_digest: str, allow_failed: bool) -> No
     The digest is read from the newest revision that carries one: helm rewrites
     a failed upgrade's description with its error, so a failed revision is
     vouched for by the one before it."""
+    if not chart_digest:
+        raise WatcherSubmitError("this checkout's chart digest is unavailable (hack/ci-env.sh chart_digest); nothing upgraded")
     rows = install.revisions()
     status = str(rows[-1].get("status") or "")
     if status != DEPLOYED and not (allow_failed and status == FAILED):
@@ -536,7 +555,9 @@ def apply(
         raise WatcherSubmitError(
             f"platformagent/{install.name} does not carry {'.'.join(CR_FIELD)}: true after the upgrade"
         )
-    changed = install.blast_radius(before, install.workloads())
+    after = install.workloads()
+    log(f"Watcher submit: workloads rolled by the switch: {', '.join(install.rolled(before, after)) or 'none'}")
+    changed = install.blast_radius(before, after)
     if changed:
         raise WatcherSubmitError(
             f"the switch changed workloads it must not touch: {', '.join(changed)}"
@@ -570,7 +591,9 @@ def restore(
         raise WatcherSubmitError(
             f"the switch still shows on after the restore: {', '.join(still)}"
         )
-    changed = install.blast_radius(before, install.workloads())
+    after = install.workloads()
+    log(f"Watcher submit: workloads rolled by the restore: {', '.join(install.rolled(before, after)) or 'none'}")
+    changed = install.blast_radius(before, after)
     if changed:
         raise WatcherSubmitError(
             f"the restore changed workloads it must not touch: {', '.join(changed)}"
