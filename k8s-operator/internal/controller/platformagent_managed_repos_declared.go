@@ -105,10 +105,54 @@ func sameRepoToTheBroker(stored, declared agentv1alpha1.ManagedRepoEntry, github
 	return read && storedKey == declaredKey
 }
 
-// namesAnyRepo reports whether stored names one of declared's repositories.
-func namesAnyRepo(stored agentv1alpha1.ManagedRepoEntry, declared []agentv1alpha1.ManagedRepoEntry, githubHost string) bool {
+// declaredRepoLookup answers, for one list of declared repositories, whether
+// a stored entry names one of them: sameRepoToTheBroker(stored, d, githubHost)
+// for some d of the list. It is built once for a list, so a pass over the
+// stored entries reads each declared repository once: comparing every stored
+// entry with every declared one parses both sides each time, and at 2,000
+// entries that took one status pass tens of seconds.
+//
+// The three sets are the three ways sameRepoToTheBroker says yes: the same
+// type and URL as written, the same identity to sameManagedRepo (an identity
+// holds the type), and the same key in the broker's write gate.
+type declaredRepoLookup struct {
+	githubHost string
+	exact      map[agentv1alpha1.ManagedRepoEntry]struct{}
+	identities map[managedRepoIdentity]struct{}
+	brokerKeys map[string]struct{}
+}
+
+func newDeclaredRepoLookup(declared []agentv1alpha1.ManagedRepoEntry, githubHost string) *declaredRepoLookup {
+	lookup := &declaredRepoLookup{
+		githubHost: githubHost,
+		exact:      make(map[agentv1alpha1.ManagedRepoEntry]struct{}, len(declared)),
+		identities: make(map[managedRepoIdentity]struct{}, len(declared)),
+		brokerKeys: make(map[string]struct{}, len(declared)),
+	}
 	for _, d := range declared {
-		if sameRepoToTheBroker(stored, d, githubHost) {
+		lookup.exact[agentv1alpha1.ManagedRepoEntry{Type: d.Type, URL: d.URL}] = struct{}{}
+		if id, ok := seededRepoIdentity(d); ok {
+			lookup.identities[id] = struct{}{}
+		}
+		if key, read := brokerRepoKey(d, githubHost); read {
+			lookup.brokerKeys[key] = struct{}{}
+		}
+	}
+	return lookup
+}
+
+// names reports whether stored names one of the lookup's repositories.
+func (l *declaredRepoLookup) names(stored agentv1alpha1.ManagedRepoEntry) bool {
+	if _, same := l.exact[agentv1alpha1.ManagedRepoEntry{Type: stored.Type, URL: stored.URL}]; same {
+		return true
+	}
+	if id, ok := storedRepoIdentity(stored); ok {
+		if _, same := l.identities[id]; same {
+			return true
+		}
+	}
+	if key, read := brokerRepoKey(stored, l.githubHost); read {
+		if _, same := l.brokerKeys[key]; same {
 			return true
 		}
 	}
@@ -195,12 +239,13 @@ func managedReposWithoutDeclaredContext(stored string, seed map[string]string) (
 		return stored, nil
 	}
 	githubHost := seed[gitopsStateGitHubHostKey]
+	contextRepos, managedRepos := newDeclaredRepoLookup(declaredContext, githubHost), newDeclaredRepoLookup(declaredManaged, githubHost)
 	var removed []int
 	kept := make([][]byte, 0, len(raw))
 	for position, item := range raw {
 		declaredContextOnly := false
 		for _, entry := range repoElementReadings(item) {
-			if namesAnyRepo(entry, declaredContext, githubHost) && !namesAnyRepo(entry, declaredManaged, githubHost) {
+			if contextRepos.names(entry) && !managedRepos.names(entry) {
 				declaredContextOnly = true
 			}
 		}
@@ -310,9 +355,10 @@ func managedReposNotDeclaredMessage(agent *agentv1alpha1.PlatformAgent, configMa
 	if err != nil {
 		return "", false
 	}
+	lookup := newDeclaredRepoLookup(declared, seed[gitopsStateGitHubHostKey])
 	var undeclared []int
 	for i, entry := range entries {
-		if !namesAnyRepo(entry, declared, seed[gitopsStateGitHubHostKey]) {
+		if !lookup.names(entry) {
 			undeclared = append(undeclared, positions[i])
 		}
 	}
