@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,7 +27,8 @@ func (f sessionToolProviderFunc) Tools(rec *SessionRecord, ref TaskRef) []sessio
 
 type sessionToolRig struct {
 	*rig
-	nc *nats.Conn
+	nc     *nats.Conn
+	logBuf *lockedBuffer
 }
 
 func startSessionToolRig(t *testing.T, providers ...sessionToolProvider) *sessionToolRig {
@@ -36,15 +38,16 @@ func startSessionToolRig(t *testing.T, providers ...sessionToolProvider) *sessio
 		prov := p
 		before = append(before, func(g *Gateway) { g.registerSessionToolProvider(prov) })
 	}
+	logBuf := &lockedBuffer{}
 	r := startRigOn(t, startServer(t).ClientURL(), func(c *Config) {
 		c.MintRunClaims, c.SessionClusterView, c.CredentialProxyURL, c.SessionSigningSeedFile = true, true, "http://credential-proxy:8080", "/dev/null"
-	}, nil, before...)
+	}, slog.New(slog.NewTextHandler(logBuf, nil)), before...)
 	nc, err := connectTest(r.url)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	tr := &sessionToolRig{rig: r, nc: nc}
+	tr := &sessionToolRig{rig: r, nc: nc, logBuf: logBuf}
 	if len(providers) > 0 {
 		reply := lib.SessionToolReplySubject("probe-pod", "ready")
 		sub, err := nc.SubscribeSync(reply)
@@ -98,33 +101,49 @@ func (tr *sessionToolRig) submit(t *testing.T, rec *SessionRecord, ts taskStart)
 	return taskID, messageParts(t, env)
 }
 
-func (tr *sessionToolRig) call(t *testing.T, pod, id string, req lib.SessionToolRequest) lib.SessionToolResponse {
-	t.Helper()
+func (tr *sessionToolRig) callErr(pod, id string, req lib.SessionToolRequest) (lib.SessionToolResponse, error) {
 	data, err := lib.MarshalSessionToolRequest(req)
 	if err != nil {
-		t.Fatal(err)
+		return lib.SessionToolResponse{}, err
 	}
-	return tr.callRaw(t, lib.SessionToolAskSubject(pod), lib.SessionToolReplySubject(pod, id), data)
+	return tr.callRawErr(lib.SessionToolAskSubject(pod), lib.SessionToolReplySubject(pod, id), data)
 }
 
-func (tr *sessionToolRig) callRaw(t *testing.T, subject, reply string, data []byte) lib.SessionToolResponse {
-	t.Helper()
+func (tr *sessionToolRig) callRawErr(subject, reply string, data []byte) (lib.SessionToolResponse, error) {
 	sub, err := tr.nc.SubscribeSync(reply)
 	if err != nil {
-		t.Fatal(err)
+		return lib.SessionToolResponse{}, err
 	}
 	defer func() { _ = sub.Unsubscribe() }()
 	_ = tr.nc.Flush()
 	if err := tr.nc.PublishRequest(subject, reply, data); err != nil {
-		t.Fatal(err)
+		return lib.SessionToolResponse{}, err
 	}
 	msg, err := sub.NextMsg(5 * time.Second)
 	if err != nil {
-		t.Fatalf("reply on %s: %v", reply, err)
+		return lib.SessionToolResponse{}, fmt.Errorf("reply on %s: %w", reply, err)
 	}
 	resp, err := lib.ParseSessionToolResponse(msg.Data)
 	if err != nil {
-		t.Fatalf("ParseSessionToolResponse: %v", err)
+		return lib.SessionToolResponse{}, fmt.Errorf("ParseSessionToolResponse: %w", err)
+	}
+	return resp, nil
+}
+
+func (tr *sessionToolRig) call(t *testing.T, pod, id string, req lib.SessionToolRequest) lib.SessionToolResponse {
+	t.Helper()
+	resp, err := tr.callErr(pod, id, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func (tr *sessionToolRig) callRaw(t *testing.T, subject, reply string, data []byte) lib.SessionToolResponse {
+	t.Helper()
+	resp, err := tr.callRawErr(subject, reply, data)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return resp
 }
@@ -387,6 +406,13 @@ func TestSessionTools_ConcurrencyCapCancelAndClamping(t *testing.T) {
 					return strings.Repeat("a", lib.SessionToolResponseMaxBytes+1), nil
 				},
 			},
+			{
+				Decl: lib.SessionToolDecl{Name: "escaped_huge_result", Description: "Escaped huge", ReadOnly: true},
+				Call: func(context.Context, json.RawMessage) (string, error) {
+					// Raw length is below SessionToolResponseMaxBytes, but JSON escaping doubles it past the cap.
+					return strings.Repeat(`"`, lib.SessionToolResponseMaxBytes/2+10), nil
+				},
+			},
 		}
 	})
 	tr := startSessionToolRig(t, prov)
@@ -407,13 +433,18 @@ func TestSessionTools_ConcurrencyCapCancelAndClamping(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if resp := tr.call(t, pods[p], id, lib.SessionToolRequest{TaskID: taskIDs[p], Tool: "block_tool"}); resp.Error != "" || resp.Result != "done" {
-					errs <- fmt.Sprintf("%s: %+v", id, resp)
+				if resp, err := tr.callErr(pods[p], id, lib.SessionToolRequest{TaskID: taskIDs[p], Tool: "block_tool"}); err != nil || resp.Error != "" || resp.Result != "done" {
+					errs <- fmt.Sprintf("%s: resp=%+v err=%v", id, resp, err)
 				}
 			}()
 		}
 		for i := 0; i < sessionToolMaxPerPod; i++ {
-			<-entered
+			select {
+			case <-entered:
+			case e := <-errs:
+				close(release)
+				t.Fatalf("blocked call failed before entering handler: %s", e)
+			}
 		}
 	}
 
@@ -452,6 +483,15 @@ func TestSessionTools_ConcurrencyCapCancelAndClamping(t *testing.T) {
 	if resp := tr.call(t, pod, "e3", lib.SessionToolRequest{TaskID: taskID, Tool: "huge_result"}); resp.Error != sessionToolErrResponseTooLarge {
 		t.Fatalf("huge result = %+v", resp)
 	}
+	if resp := tr.call(t, pod, "e4", lib.SessionToolRequest{TaskID: taskID, Tool: "escaped_huge_result"}); resp.Error != sessionToolErrResponseTooLarge {
+		t.Fatalf("escaped huge result = %+v", resp)
+	}
+	waitFor(t, "escaped_huge_result audit log", func() bool {
+		return strings.Contains(tr.logBuf.String(), `tool=escaped_huge_result outcome=`+sessionToolOutcomeTooLarge)
+	})
+	if strings.Contains(tr.logBuf.String(), `tool=escaped_huge_result outcome=`+sessionToolOutcomeOK) {
+		t.Fatalf("escaped_huge_result logged outcome=ok:\n%s", tr.logBuf.String())
+	}
 
 	cctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -460,8 +500,8 @@ func TestSessionTools_ConcurrencyCapCancelAndClamping(t *testing.T) {
 	defer func() { _ = sub.Unsubscribe() }()
 	_ = tr.nc.Flush()
 	raw, _ := lib.MarshalSessionToolRequest(lib.SessionToolRequest{TaskID: "task-unknown", Tool: "fast_tool"})
-	tr.g.dispatchSessionToolAsk(cctx, pod, &nats.Msg{Subject: lib.SessionToolAskSubject(pod), Reply: reply, Data: raw, Sub: sub})
-	tr.g.dispatchSessionToolAsk(cctx, pod, &nats.Msg{Subject: lib.SessionToolAskSubject(pod), Reply: reply, Data: []byte(`{bad`), Sub: sub})
+	tr.g.dispatchSessionToolAsk(cctx, pod, &nats.Msg{Subject: lib.SessionToolAskSubject(pod), Reply: reply, Data: raw, Sub: sub}, nil)
+	tr.g.dispatchSessionToolAsk(cctx, pod, &nats.Msg{Subject: lib.SessionToolAskSubject(pod), Reply: reply, Data: []byte(`{bad`), Sub: sub}, nil)
 	if m, err := sub.NextMsg(150 * time.Millisecond); err == nil {
 		t.Fatalf("canceled parent ctx published stale reply: %s", m.Data)
 	}

@@ -191,7 +191,7 @@ func (g *Gateway) startSessionToolAsks(ctx context.Context) {
 				if perPod[pod] >= sessionToolMaxPerPod {
 					podMu.Unlock()
 					g.log.Info("session tool ask refused: per-pod concurrency cap reached", "pod", pod)
-					g.replySessionTool(m, lib.SessionToolResponse{Error: sessionToolErrBusy})
+					g.replySessionTool(m, lib.SessionToolResponse{Error: sessionToolErrBusy}, nil)
 					return
 				}
 				select {
@@ -201,19 +201,23 @@ func (g *Gateway) startSessionToolAsks(ctx context.Context) {
 				default:
 					podMu.Unlock()
 					g.log.Info("session tool ask refused: concurrency cap reached", "pod", pod)
-					g.replySessionTool(m, lib.SessionToolResponse{Error: sessionToolErrBusy})
+					g.replySessionTool(m, lib.SessionToolResponse{Error: sessionToolErrBusy}, nil)
 					return
 				}
 				go func() {
-					defer func() {
-						<-sem
-						podMu.Lock()
-						if perPod[pod]--; perPod[pod] <= 0 {
-							delete(perPod, pod)
-						}
-						podMu.Unlock()
-					}()
-					g.dispatchSessionToolAsk(ctx, pod, m)
+					var releaseOnce sync.Once
+					release := func() {
+						releaseOnce.Do(func() {
+							<-sem
+							podMu.Lock()
+							if perPod[pod]--; perPod[pod] <= 0 {
+								delete(perPod, pod)
+							}
+							podMu.Unlock()
+						})
+					}
+					defer release()
+					g.dispatchSessionToolAsk(ctx, pod, m, release)
 				}()
 			})
 			if err == nil {
@@ -245,7 +249,7 @@ func isSessionToolAskRefusal(err error) bool {
 		strings.Contains(text, sessionToolSubViolationText)
 }
 
-func (g *Gateway) dispatchSessionToolAsk(ctx context.Context, pod string, msg *nats.Msg) {
+func (g *Gateway) dispatchSessionToolAsk(ctx context.Context, pod string, msg *nats.Msg, release func()) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -258,7 +262,7 @@ func (g *Gateway) dispatchSessionToolAsk(ctx context.Context, pod string, msg *n
 	req, err := lib.ParseSessionToolRequest(msg.Data)
 	if err != nil {
 		outcome = sessionToolOutcomeBadRequest
-		g.replySessionTool(msg, lib.SessionToolResponse{Error: sessionToolErrBadRequest})
+		g.replySessionTool(msg, lib.SessionToolResponse{Error: sessionToolErrBadRequest}, release)
 		return
 	}
 	taskID, toolName = req.TaskID, req.Tool
@@ -275,12 +279,12 @@ func (g *Gateway) dispatchSessionToolAsk(ctx context.Context, pod string, msg *n
 	}
 	if callCtx.Err() != nil {
 		outcome = sessionToolOutcomeTimeout
-		g.replySessionTool(msg, lib.SessionToolResponse{Error: sessionToolErrTimeout})
+		g.replySessionTool(msg, lib.SessionToolResponse{Error: sessionToolErrTimeout}, release)
 		return
 	}
 	if errMsg != "" {
 		outcome = sessionToolOutcomeForErr(errMsg)
-		g.replySessionTool(msg, lib.SessionToolResponse{Error: errMsg})
+		g.replySessionTool(msg, lib.SessionToolResponse{Error: errMsg}, release)
 		return
 	}
 
@@ -291,7 +295,7 @@ func (g *Gateway) dispatchSessionToolAsk(ctx context.Context, pod string, msg *n
 	if callErr != nil {
 		if callCtx.Err() != nil {
 			outcome = sessionToolOutcomeTimeout
-			g.replySessionTool(msg, lib.SessionToolResponse{Error: sessionToolErrTimeout})
+			g.replySessionTool(msg, lib.SessionToolResponse{Error: sessionToolErrTimeout}, release)
 			return
 		}
 		outcome = sessionToolOutcomeFailed
@@ -299,16 +303,17 @@ func (g *Gateway) dispatchSessionToolAsk(ctx context.Context, pod string, msg *n
 		if errText == "" {
 			errText = sessionToolErrFailed
 		}
-		g.replySessionTool(msg, lib.SessionToolResponse{Error: clampSessionToolError(errText)})
+		g.replySessionTool(msg, lib.SessionToolResponse{Error: clampSessionToolError(errText)}, release)
 		return
 	}
-	if len(result) > lib.SessionToolResponseMaxBytes {
+	data, err := lib.MarshalSessionToolResponse(lib.SessionToolResponse{Result: result})
+	if err != nil {
 		outcome = sessionToolOutcomeTooLarge
-		g.replySessionTool(msg, lib.SessionToolResponse{Error: sessionToolErrResponseTooLarge})
+		g.replySessionTool(msg, lib.SessionToolResponse{Error: sessionToolErrResponseTooLarge}, release)
 		return
 	}
 	outcome = sessionToolOutcomeOK
-	g.replySessionTool(msg, lib.SessionToolResponse{Result: result})
+	g.respondSessionTool(msg, data, release)
 }
 
 func sessionToolOutcomeForErr(errMsg string) string {
@@ -395,7 +400,7 @@ func clampSessionToolError(msg string) string {
 	return msg[:cut] + sessionToolTruncatedSuffix
 }
 
-func (g *Gateway) replySessionTool(msg *nats.Msg, resp lib.SessionToolResponse) {
+func (g *Gateway) replySessionTool(msg *nats.Msg, resp lib.SessionToolResponse, release func()) {
 	data, err := lib.MarshalSessionToolResponse(resp)
 	if err != nil && resp.Error == "" {
 		data, err = lib.MarshalSessionToolResponse(lib.SessionToolResponse{Error: sessionToolErrResponseTooLarge})
@@ -403,6 +408,16 @@ func (g *Gateway) replySessionTool(msg *nats.Msg, resp lib.SessionToolResponse) 
 	if err != nil {
 		g.log.Warn("session tool response not encodable", "subject", msg.Subject, "err", err)
 		return
+	}
+	g.respondSessionTool(msg, data, release)
+}
+
+func (g *Gateway) respondSessionTool(msg *nats.Msg, data []byte, release func()) {
+	// Release the concurrency slot before publishing the reply so a caller that
+	// immediately issues its next call on receiving the reply cannot race its own
+	// already-completed slot.
+	if release != nil {
+		release()
 	}
 	if err := msg.Respond(data); err != nil {
 		g.log.Warn("session tool response publish failed", "subject", msg.Subject, "err", err)
