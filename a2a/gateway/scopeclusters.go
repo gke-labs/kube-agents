@@ -186,10 +186,12 @@ type scopeClustersInput struct {
 // publisher's entry says so (resolvedClustersEntry), its `at` is within the
 // resolved scope's bound and not ahead of this clock past the skew allowed
 // (freshWithin), and the parent's scope holds the whole project with no
-// cluster dropped but by exclude.clusters. A project in scope that no
-// listing carries is in the set with no clusters, not complete. The set is
-// unknown when the page is (no listing, or no boundary), and for a parent
-// scoped to one cluster, whose page reads no listing.
+// cluster dropped but by exclude.clusters; each cluster exclude.clusters
+// dropped that the parent's scope holds is named in the project's
+// excluded. A project in scope that no listing carries is in the set with no
+// clusters, not complete. The set is unknown when the page is (no listing,
+// or no boundary), and for a parent scoped to one cluster, whose page reads
+// no listing.
 func buildScopeView(in scopeClustersInput) scopeClustersView {
 	out := lib.ScopeClusters{Clusters: []lib.ScopeCluster{}}
 	view := scopeClustersView{}
@@ -234,6 +236,9 @@ func buildScopeView(in scopeClustersInput) scopeClustersView {
 		}
 		entry := listing[p]
 		targets := make([]clusterTarget, 0, len(entry.Clusters))
+		// excluded: the listed clusters exclude.clusters names that the
+		// parent's scope holds, for the set to name beside its clusters.
+		var excluded []clusterTarget
 		// whole: every cluster of the listing is offered or excluded.
 		whole := holdsProject(p)
 		for _, pair := range entry.Clusters {
@@ -243,6 +248,13 @@ func buildScopeView(in scopeClustersInput) scopeClustersView {
 			}
 			t := clusterTarget{Project: p, Location: pair[0], Cluster: pair[1]}
 			if clusterExcluded(in.decl, t) {
+				switch {
+				case !validClusterTarget(t):
+					// The set can't name it, so it can't vouch the project whole.
+					whole = false
+				case in.holds(in.parentScope, t.scope()):
+					excluded = append(excluded, t)
+				}
 				continue
 			}
 			if validClusterTarget(t) && in.holds(in.parentScope, t.scope()) {
@@ -251,13 +263,8 @@ func buildScopeView(in scopeClustersInput) scopeClustersView {
 				whole = false
 			}
 		}
-		sort.Slice(targets, func(i, j int) bool {
-			if targets[i].Location != targets[j].Location {
-				return targets[i].Location < targets[j].Location
-			}
-			return targets[i].Cluster < targets[j].Cluster
-		})
-		targets = slices.Compact(targets)
+		targets = sortedClusterTargets(targets)
+		excluded = sortedClusterTargets(excluded)
 		if holdsProject(p) || len(targets) > 0 {
 			e := lib.ScopeClusterSetProject{Project: p, Clusters: make([][]string, 0, len(targets))}
 			// An `at` the part's format doesn't hold exactly (this reader takes
@@ -268,6 +275,9 @@ func buildScopeView(in scopeClustersInput) scopeClustersView {
 				e.Complete = whole && entry.Complete && freshWithin(entry.At, in.now, bound)
 				for _, t := range targets {
 					e.Clusters = append(e.Clusters, []string{t.Location, t.Cluster})
+				}
+				for _, t := range excluded {
+					e.Excluded = append(e.Excluded, []string{t.Location, t.Cluster})
 				}
 			}
 			view.set = append(view.set, e)
@@ -339,6 +349,18 @@ func buildScopeView(in scopeClustersInput) scopeClustersView {
 	slices.SortFunc(view.set, func(a, b lib.ScopeClusterSetProject) int { return strings.Compare(a.Project, b.Project) })
 	view.page = out
 	return view
+}
+
+// sortedClusterTargets is ts in location, then cluster, order with
+// duplicates dropped.
+func sortedClusterTargets(ts []clusterTarget) []clusterTarget {
+	sort.Slice(ts, func(i, j int) bool {
+		if ts[i].Location != ts[j].Location {
+			return ts[i].Location < ts[j].Location
+		}
+		return ts[i].Cluster < ts[j].Cluster
+	})
+	return slices.Compact(ts)
 }
 
 // clusterExcluded reports whether decl's exclude.clusters names t, the one

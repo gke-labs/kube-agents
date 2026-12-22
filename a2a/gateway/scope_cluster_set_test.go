@@ -33,6 +33,14 @@ func setEntry(project, at string, complete bool, clusters ...string) lib.ScopeCl
 	return e
 }
 
+// withExcluded is e with excluded as location, name, location, name, ...
+func withExcluded(e lib.ScopeClusterSetProject, excluded ...string) lib.ScopeClusterSetProject {
+	for i := 0; i+1 < len(excluded); i += 2 {
+		e.Excluded = append(e.Excluded, []string{excluded[i], excluded[i+1]})
+	}
+	return e
+}
+
 // TestResolvedClustersEntryReadsCompleteness: the publisher's `complete`
 // and `missingLocations` (#10388) are read beside `at` and `clusters`.
 // Only a literal `complete: true` with no `missingLocations` is complete;
@@ -124,8 +132,8 @@ func TestScopeClusterSetIsCompleteOnlyWhenListedCompleteFreshAndAdmitted(t *test
 		setEntry("explicit-a", "", false),
 		setEntry("member-a", at["fresh"], true, "us-central1", "a1", "us-central1", "a2"),
 		// Twenty minutes old is inside the bound; the excluded cluster is
-		// dropped and costs nothing.
-		setEntry("member-b", at["inside"], true, "us-east1", "keep"),
+		// dropped, named in excluded, and costs nothing.
+		withExcluded(setEntry("member-b", at["inside"], true, "us-east1", "keep"), "us-east1", "dropped"),
 		setEntry("member-c", at["fresh"], false, "us-east1", "c1"),
 		setEntry("member-d", at["fresh"], false, "us-east1", "d1"),
 		setEntry("member-e", at["fresh"], false, "us-east1", "e1"),
@@ -192,8 +200,9 @@ func TestScopeClusterSetFromAPublisherThatDoesNotSayIsNeverComplete(t *testing.T
 }
 
 // TestScopeClusterSetDropsExcludedClustersAsThePageDoes: a cluster
-// exclude.clusters names is on neither, and the rest of its project is on
-// both.
+// exclude.clusters names is on neither the page nor the set's clusters, and
+// the rest of its project is on both; the set names it in the project's
+// excluded instead.
 func TestScopeClusterSetDropsExcludedClustersAsThePageDoes(t *testing.T) {
 	t.Parallel()
 	decl := scopeFrom(t, scTestScope)
@@ -203,6 +212,61 @@ func TestScopeClusterSetDropsExcludedClustersAsThePageDoes(t *testing.T) {
 	i := slices.IndexFunc(got.set, func(e lib.ScopeClusterSetProject) bool { return e.Project == "member-b" })
 	if i < 0 || !reflect.DeepEqual(got.set[i].Clusters, [][]string{{"us-east1", "keep"}}) {
 		t.Fatalf("member-b in the set = %+v, want only keep", got.set)
+	}
+	if !reflect.DeepEqual(got.set[i].Excluded, [][]string{{"us-east1", "dropped"}}) {
+		t.Fatalf("member-b's excluded = %v, want dropped", got.set[i].Excluded)
+	}
+	for _, e := range got.set {
+		if e.Project != "member-b" && e.Excluded != nil {
+			t.Fatalf("%s names excluded clusters %v; exclude.clusters names none of its", e.Project, e.Excluded)
+		}
+	}
+}
+
+// TestScopeClusterSetExcludedClustersKeepTheProjectComplete: a project
+// whose listing carries an excluded cluster stays complete, names it once in
+// excluded however often the listing does, sorted, and the set's part is
+// accepted. A listed pair exclude.clusters names that isn't a subject token
+// can't be named in excluded, so the project isn't complete; a parent whose
+// scope holds only part of the project gets no excluded pair outside it.
+func TestScopeClusterSetExcludedClustersKeepTheProjectComplete(t *testing.T) {
+	t.Parallel()
+	decl := scopeFrom(t, `{"present":true,"folders":["123"],"exclude":{"clusters":[`+
+		`{"projectId":"member-a","location":"us-east1","clusterName":"old"},`+
+		`{"projectId":"member-a","location":"us-central1","clusterName":"older"},`+
+		`{"projectId":"member-b","location":"us-east1","clusterName":"Bad_Name"}]}}`)
+	now := time.Now()
+	doc := scParseDoc(t, scTestDocument(t, decl, now, false))
+	stamp := now.UTC().Format(time.RFC3339)
+	doc.Clusters = json.RawMessage(`{
+		"member-a": {"at": "` + stamp + `", "clusters": [["us-east1", "old"], ["us-central1", "a1"], ["us-east1", "old"], ["us-central1", "older"]], "complete": true},
+		"member-b": {"at": "` + stamp + `", "clusters": [["us-east1", "Bad_Name"], ["us-east1", "b1"]], "complete": true}
+	}`)
+	got := scBuildView(decl, doc, now, "")
+	want := []lib.ScopeClusterSetProject{
+		withExcluded(setEntry("member-a", stamp, true, "us-central1", "a1"), "us-central1", "older", "us-east1", "old"),
+		setEntry("member-b", stamp, false, "us-east1", "b1"),
+	}
+	var listed []lib.ScopeClusterSetProject
+	for _, e := range got.set {
+		if e.Project == "member-a" || e.Project == "member-b" {
+			listed = append(listed, e)
+		}
+	}
+	if !reflect.DeepEqual(listed, want) {
+		t.Fatalf("the set =\n%+v\nwant\n%+v", listed, want)
+	}
+	set, err := lib.NewScopeClusterSet(got.setUnknown, got.set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lib.ScopeClusterSetPart(set); err != nil {
+		t.Fatalf("the set's part is refused: %v", err)
+	}
+	located := capability.Scope(scopeKindProject + "/member-a/" + scopeKindLocation + "/us-central1")
+	got = scBuildView(decl, doc, now, located)
+	if want := []lib.ScopeClusterSetProject{withExcluded(setEntry("member-a", stamp, false, "us-central1", "a1"), "us-central1", "older")}; !reflect.DeepEqual(got.set, want) {
+		t.Fatalf("a location-scoped parent's set =\n%+v\nwant\n%+v", got.set, want)
 	}
 }
 
