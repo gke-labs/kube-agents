@@ -345,20 +345,29 @@ func TestTokenSpansAreTheOnlyChange(t *testing.T) {
 	}
 }
 
-// The view stays linear: a long value of dropped characters, and one with
-// many tokens, both finish well under a second.
+// The view stays linear: a value of dropped characters, and one with many
+// tokens, take well under quadratic time from n to 4n (a ratio of 16): the
+// check is the growth, not a wall-clock budget, so a slow machine passes.
 func TestTokenViewIsLinear(t *testing.T) {
 	if raceEnabled {
-		t.Skip("a wall-clock budget; -race slows the loop by an order of magnitude")
+		t.Skip("-race slows the loop by an order of magnitude and unevenly")
 	}
-	for name, v := range map[string]string{
-		"all dropped": strings.Repeat("\u0301\u200b\u0903\u0007\ufff9", 40000),
-		"many tokens": strings.Repeat("<|im_start|>a", 20000),
+	timeOf := func(v string) time.Duration {
+		best := time.Duration(1 << 62)
+		for range 3 {
+			start := time.Now()
+			bluntFolded(v)
+			best = min(best, time.Since(start))
+		}
+		return best
+	}
+	for name, unit := range map[string]string{
+		"all dropped": "\u0301\u200b\u0903\u0007\ufff9",
+		"many tokens": "<|im_start|>a",
 	} {
-		start := time.Now()
-		bluntFolded(v)
-		if d := time.Since(start); d > 2*time.Second {
-			t.Errorf("%s: %v for %d bytes", name, d, len(v))
+		small, large := timeOf(strings.Repeat(unit, 2500)), timeOf(strings.Repeat(unit, 10000))
+		if large > 8*small+20*time.Millisecond {
+			t.Errorf("%s: %v for n, %v for 4n", name, small, large)
 		}
 	}
 }
