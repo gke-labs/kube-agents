@@ -441,6 +441,77 @@ func TestTheConditionReadsAnEntryOnTheGitHubEnterpriseHost(t *testing.T) {
 	}
 }
 
+// The credential broker's _parse_repos_json reads the keys `type` and `url`
+// exactly; the operator's parser matches a key in any letter case and keeps
+// the one written last. The condition names an element when either reader
+// reads it as a repository the spec does not declare, so a second key in
+// capitals does not hide the entry the broker grants a write on.
+func TestTheConditionNamesAnEntryEitherReaderReadsAsNotDeclared(t *testing.T) {
+	agent := declaredReposAgent("twins",
+		declaredRepo("infra", agentv1alpha1.RepositoryRoleGitOps),
+		declaredRepo("apps", agentv1alpha1.RepositoryRoleManaged))
+	const (
+		infra = `{"type":"github","url":"https://github.com/test-org/infra"}`
+		named = "ConfigMap twins-gitops-state holds 1 managed_repos entry that spec.integration.repositories does not declare with role gitops, managed or project: managed_repos[1]. "
+	)
+	for _, c := range []struct {
+		name    string
+		element string
+		want    string
+	}{
+		{
+			name:    "the broker reads an undeclared url, the operator a declared URL in capitals",
+			element: `{"type":"github","url":"https://github.com/test-org/rogue","URL":"https://github.com/test-org/infra"}`,
+			want:    named,
+		},
+		{
+			name:    "the broker reads an undeclared url, the operator a blank URL in capitals",
+			element: `{"type":"github","url":"https://github.com/test-org/rogue","URL":""}`,
+			want:    named,
+		},
+		{
+			name:    "the broker reads an undeclared entry, the operator a blank TYPE in capitals",
+			element: `{"type":"github","url":"https://github.com/test-org/rogue","TYPE":""}`,
+			want:    named,
+		},
+		{
+			name:    "the broker reads a declared url, the operator an undeclared URL in capitals",
+			element: `{"type":"github","url":"https://github.com/test-org/infra","URL":"https://github.com/test-org/rogue"}`,
+			want:    named,
+		},
+		{
+			name:    "only the operator reads the entry, from keys in capitals",
+			element: `{"TYPE":"github","URL":"https://github.com/test-org/rogue"}`,
+			want:    named,
+		},
+		{
+			name:    "both readers read a declared repository",
+			element: `{"type":"github","url":"https://github.com/test-org/infra","URL":"https://github.com/test-org/apps"}`,
+		},
+		{
+			name:    "neither reader reads an entry",
+			element: `{"type":"github","url":"","URL":""}`,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stored := "[" + infra + "," + c.element + "]"
+			if _, err := parseManagedRepos(stored); err != nil {
+				t.Fatalf("parseManagedRepos(%s) = %v; the list is to be one CorruptManagedRepos does not report", stored, err)
+			}
+			msg, known := managedReposNotDeclaredMessage(agent, "twins-gitops-state", stored)
+			if !known {
+				t.Fatalf("known = false (message %q)", msg)
+			}
+			if c.want == "" && msg != "" {
+				t.Errorf("message = %q, expected none", msg)
+			}
+			if !strings.Contains(msg, c.want) {
+				t.Errorf("message = %q, expected it to contain %q", msg, c.want)
+			}
+		})
+	}
+}
+
 // Only role context removes an entry: a repository the spec declares with
 // role project stays in managed_repos, where the broker refuses its writes.
 func TestARepositoryDeclaredProjectStaysInManagedRepos(t *testing.T) {

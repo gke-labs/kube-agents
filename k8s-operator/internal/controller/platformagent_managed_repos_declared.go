@@ -325,6 +325,11 @@ func (r *PlatformAgentReconciler) recordManagedReposRemoved(agent *agentv1alpha1
 // an entry the reconcile removes (managedReposWithoutDeclaredContext): the
 // status pass can read the ConfigMap as it was before this pass's update,
 // and would otherwise name, for one pass, an entry that is already gone.
+//
+// The list is read element by element, as the removal reads it: an element is
+// named when either of its readers (repoElementReadings) reads it as a
+// repository the spec does not declare. The broker grants a write on its own
+// reading, and the minter policy sync on the operator's.
 func managedReposNotDeclaredMessage(agent *agentv1alpha1.PlatformAgent, configMapName, stored string) (msg string, known bool) {
 	if agent.Spec.Integration == nil {
 		return "", true
@@ -351,15 +356,26 @@ func managedReposNotDeclaredMessage(agent *agentv1alpha1.PlatformAgent, configMa
 	}
 	seed := buildGitopsStateConfigMap(agent).Data
 	stored, _ = managedReposWithoutDeclaredContext(stored, seed)
-	entries, positions, err := parseManagedRepoEntriesAt(stored)
-	if err != nil {
+	// parseManagedRepoEntriesAt says whether the list parses, as
+	// CorruptManagedRepos does. Its entries are the operator's reading alone,
+	// so the elements are read again below, each by both of its readers.
+	if _, _, err := parseManagedRepoEntriesAt(stored); err != nil {
 		return "", false
+	}
+	var raw []json.RawMessage
+	if list := strings.TrimSpace(stored); list != "" {
+		if err := json.Unmarshal([]byte(list), &raw); err != nil {
+			return "", false
+		}
 	}
 	lookup := newDeclaredRepoLookup(declared, seed[gitopsStateGitHubHostKey])
 	var undeclared []int
-	for i, entry := range entries {
-		if !lookup.names(entry) {
-			undeclared = append(undeclared, positions[i])
+	for position, item := range raw {
+		for _, entry := range repoElementReadings(item) {
+			if !lookup.names(entry) {
+				undeclared = append(undeclared, position)
+				break
+			}
 		}
 	}
 	if len(undeclared) == 0 {
