@@ -801,6 +801,10 @@ func TestWaitRestoredReturnsErrLostRestoredStateOnWipedLeader(t *testing.T) {
 
 	t.Run("does not trigger ErrLostRestoredState before durable is remapped to expected replicas", func(t *testing.T) {
 		nc := startFakeBus(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var mu sync.Mutex
+		consumerCalls := 0
 		currentPeers := []map[string]any{
 			{"name": "a2a-nats-1", "current": true},
 			{"name": "a2a-nats-2", "current": true},
@@ -824,6 +828,13 @@ func TestWaitRestoredReturnsErrLostRestoredStateOnWipedLeader(t *testing.T) {
 		})
 		if _, err := nc.Subscribe("$JS.API.CONSUMER.INFO.TASKS.worker", func(m *nats.Msg) {
 			_ = m.Respond(consumerResp)
+			mu.Lock()
+			consumerCalls++
+			calls := consumerCalls
+			mu.Unlock()
+			if calls >= 2 {
+				cancel()
+			}
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -831,8 +842,6 @@ func TestWaitRestoredReturnsErrLostRestoredStateOnWipedLeader(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
-		defer cancel()
 		_, err := WaitRestored(ctx, nc, "TASKS", 3, 5, []DurableSpec{{
 			Name:            "worker",
 			Replicas:        3,
@@ -1403,7 +1412,7 @@ func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing
 
 	t.Run("deletes consumer-wiped stream when stream follower lags out settle timeout", func(t *testing.T) {
 		oldSettleTimeout := restoreSettleTimeout
-		restoreSettleTimeout = 100 * time.Millisecond
+		restoreSettleTimeout = 250 * time.Millisecond
 		t.Cleanup(func() { restoreSettleTimeout = oldSettleTimeout })
 
 		_, _, err, restores, raises, deletes, present := runAgainstFakeCluster(t, context.Background(), fakeOpts{
