@@ -71,6 +71,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -743,6 +744,11 @@ DRAFT_USAGE_HINT = (
 )
 # `--out -` prints the document instead of writing it: for a person or a test, never for a run.
 DRAFT_STDOUT = "-"
+# Beside the drafted findings file: the sha256 of what `draft` wrote, so a second
+# `draft` replaces a file the worker never changed, whatever manifest it came from.
+DRAFTED_SUFFIX = ".drafted"
+# The field of a `.drafted` or `.assembled` record that holds the digest.
+DIGEST_KEY = "sha256"
 # What one tool call may carry while the worker fills the drafted file. A tool call's arguments do
 # not stream, so the runtime sees silence while they are written and drops the call past its stale
 # bound (agents/platform/config.yaml: 120 s, raised to 300 s for the large prompt an audit has by
@@ -761,6 +767,7 @@ SEVERITY_RANK = {severity: i for i, severity in enumerate(SEVERITIES)}
 REMEDIATION_KINDS = ("manifest", "gcloud", "manual")
 MANIFEST_REMEDIATION_KIND = "manifest"
 MANUAL_REMEDIATION_KIND = "manual"
+GCLOUD_REMEDIATION_KIND = "gcloud"
 # The fields `carry_unchanged_findings` always copies from the previous run.
 # Severity is not in the list: the collector calculates it, so it is not
 # wording. `recommendation` and `remediation` carry together when
@@ -770,12 +777,17 @@ CARRIED_FINDING_FIELDS = ("title", "impact")
 CARRIED_REMEDIATION_FIELDS = ("recommendation", "remediation")
 # The checks whose remediation gives a flag a value that only the cluster's
 # owner can supply, and those flags. The drift SOP forbids a copied range for
-# authorized networks, so a literal one in a carried command is one a run
-# copied. The compliance SOP also leaves `public-control-plane`'s list to a
-# human; that check has no row, so its carried range is not judged.
+# authorized networks, and the compliance SOP (§2.10) leaves
+# `public-control-plane`'s list to a human, so a literal range in either
+# command is one the run invented or copied.
 OWNER_SUPPLIED_FLAGS: dict[str, tuple[str, ...]] = {
     "authorized-networks": ("--master-authorized-networks",),
+    "public-control-plane": ("--master-authorized-networks",),
 }
+# The checks whose evidence is the cluster's own list, so a literal range that
+# the finding's excerpt holds restates it and was not invented. Not the drift
+# check: its evidence holds the peers' ranges, which the SOP forbids copying.
+OWNER_VALUE_FROM_EVIDENCE_CHECKS = ("public-control-plane",)
 # What marks a command argument that is not one part of a cluster target: a
 # placeholder or a shell variable that the reader fills in, or a resource path
 # (`projects/p/locations/l/clusters/c`), which holds all three parts.
@@ -784,6 +796,52 @@ COMMAND_UNCOMPARED_MARKS = ("<", "$", "{", "…", "/")
 CARRY_RULE_OTHER_CLUSTER = "a command for another cluster"
 CARRY_RULE_OWNER_VALUE = "a literal value where the SOP leaves the value to the owner"
 CARRY_RULE_SERVICE_OWNED_RULE = "a delete or update of a firewall rule GKE wrote for a Service"
+# What `withhold_rule_failing_remediations` publishes in place of a text that
+# holds a command failing a carry rule, by rule. Words only, with no command
+# and no placeholder, so the replacement passes every rule.
+RULE_FAILED_NOTES = {
+    CARRY_RULE_OTHER_CLUSTER: (
+        "Make the fix by hand on the cluster this finding names: the audit took out a "
+        "command that named another cluster."
+    ),
+    CARRY_RULE_OWNER_VALUE: (
+        "Choose which address ranges should reach this control plane: the audit took out "
+        "a range that the cluster's owner did not give."
+    ),
+    CARRY_RULE_SERVICE_OWNED_RULE: (
+        "Set the source ranges on the Service instead: the audit took out a change to a "
+        "firewall rule that GKE wrote for the Service and writes back."
+    ),
+}
+# What the guard adds to a `recommendation.risk` that lost a failing command,
+# with the rule's reason in words a reader can act on (the rule names are for
+# the run log).
+RULE_FAILED_RISK = (
+    "The audit took out a command here because {reason}. Read the cluster's current "
+    "settings before you apply any change by hand."
+)
+RULE_FAILED_REASONS = {
+    CARRY_RULE_OTHER_CLUSTER: "it named another cluster",
+    CARRY_RULE_OWNER_VALUE: "it gave an address range that the cluster's owner did not give",
+    CARRY_RULE_SERVICE_OWNED_RULE: "it changed a firewall rule that GKE writes back for a Service",
+}
+# A token in an excerpt that may be an address range.
+EXCERPT_NETWORK_PATTERN = re.compile(r"[0-9A-Fa-f:.]+/\d+")
+# What may be a literal address in any text that names an owner flag
+# (`_text_gives_owner_value`): an IPv4 address and an IPv6 one, each with an
+# optional prefix length. Found anywhere in the text, whatever surrounds it
+# (a quote, `;`, `^DELIM^`, a comma), so no shell or `gcloud` grammar is read;
+# `ipaddress` then says whether a match is an address.
+LITERAL_NETWORK_PATTERNS = (
+    re.compile(r"(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?"),
+    re.compile(r"[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:/\d{1,3})?"),
+)
+# The characters a CommonMark code fence is made of, and the fewest that
+# make one.
+FENCE_CHARS = ("`", "~")
+MIN_FENCE_LENGTH = 3
+# What starts a comment line in a `gcloud` note, which renders as shell.
+SHELL_COMMENT_PREFIX = "# "
 # The networking collector's excerpt clause for a finding whose own rule GKE
 # wrote for a Service (networking_audit.py `SERVICE_CLAUSE` with
 # `SERVICE_SUBJECT_RULE`; test_networking_audit.py holds the two in step).
@@ -932,6 +990,92 @@ _KCC_OBJECT_KINDS: dict[str, tuple[str, ...]] = {
     "Cluster": ("ContainerCluster",),
     "NodePool": ("ContainerNodePool",),
 }
+
+# Object spellings that change a finding's id (#10602). The id derives from
+# `object`, so a hand-composed document that spells the cluster
+# `ContainerCluster/<n>` where the collector writes `Cluster/<n>`, or names a
+# Namespace where the check judges a workload, files one problem as resolved
+# and new at once. Per stream and per check, because the same kind is right
+# elsewhere: compliance 2.12 and 2.22 name Config Connector objects by their
+# own kinds, and 2.6 files `Namespace/<ns>`.
+#
+# The checks whose object is the cluster or a node pool itself, and the kind
+# the collector writes (`_cluster_object`, `NodePool/<pool>` in collect.py).
+# Only the Config Connector spellings are refused there, the ones a run has
+# written (12-19's canary); another kind is not yet.
+CLUSTER_OBJECT_CHECKS: dict[str, dict[str, str]] = {
+    "compliance-audit": {
+        "public-control-plane": "Cluster",
+        "workload-identity-off": "Cluster",
+        "legacy-metadata": "NodePool",
+    },
+}
+# The checks that judge a workload, and the kinds that can't be one. The
+# collector writes only its COMPLIANCE_WORKLOAD_KINDS and drops owned Pods, but
+# the SOP has a hand-written finding name an owned Pod's owning controller, and
+# that can be any kind. So only a deny list, and `Cluster` is not on it: a
+# custom resource of that kind (CloudNativePG's) owns its Pods.
+WORKLOAD_OBJECT_CHECKS: dict[str, frozenset[str]] = {
+    "compliance-audit": frozenset({
+        "privileged-container",
+        "host-namespace",
+        "hostpath-mount",
+        "default-sa-automount",
+        "podsecurity-gaps",
+        "image-floating-tag",
+        "unbound-sa-automount",
+    }),
+}
+# Folded as the id folds the kind (`_object_kind_segment`): lower case, every
+# separator one `-`. The namespace spellings are the join's own
+# (`NAMESPACE_KIND_SPELLINGS`), and the node pool takes its plural.
+# The Config Connector spellings of the cluster and the node pool, singular and
+# plural (`containerclusters`, the resource name), folded: the one set both
+# rules below refuse.
+KCC_RESPELLED_KINDS: dict[str, frozenset[str]] = {
+    want: frozenset(f for k in kinds for f in (k.lower(), f"{k.lower()}s"))
+    for want, kinds in _KCC_OBJECT_KINDS.items()
+}
+NOT_A_WORKLOAD_KINDS = frozenset(
+    {
+        *NAMESPACE_KIND_SPELLINGS,
+        "serviceaccount", "serviceaccounts", "sa",
+        "nodepool", "nodepools",
+        *(kind for kinds in KCC_RESPELLED_KINDS.values() for kind in kinds),
+    }
+)
+
+
+def object_respelling_error(audit_id: str, check: str, obj: str) -> str | None:
+    """Why `obj` is a spelling of `check`'s object that changes the finding's id, or None.
+
+    The kind is read as the id reads it (`_object_kind_segment`), so
+    `ContainerCluster prod`, `containercluster-prod` and `/ContainerCluster/prod`
+    are the one second id `ContainerCluster/prod` is.
+    """
+    kind = _object_kind_segment(obj)
+    if not kind:
+        return None
+    folded = _id_segment(obj)
+    name = folded[len(kind) + 1:] if folded.startswith(kind + "-") else ""
+    want = CLUSTER_OBJECT_CHECKS.get(audit_id, {}).get(check)
+    if want is not None and kind in KCC_RESPELLED_KINDS.get(want, frozenset()):
+        return (
+            f"{obj!r} names the {want.lower()} by its Config Connector kind; "
+            f"{check!r} names it {want}/{name or '<name>'}, as the collector does. The object "
+            "is part of the finding's id, so the other spelling files this finding "
+            "as a new one and the one it replaces as resolved"
+        )
+    if check in WORKLOAD_OBJECT_CHECKS.get(audit_id, frozenset()) and kind in NOT_A_WORKLOAD_KINDS:
+        return (
+            f"{obj!r} is not a workload; {check!r} judges each workload "
+            "(Deployment, StatefulSet, DaemonSet, CronJob, an unowned Pod, or the "
+            "controller that owns one) and names it, as the collector does. "
+            "Report the workload, once per workload"
+        )
+    return None
+
+
 _YAML_SUFFIXES = ("*.yaml", "*.yml")
 # The same two, as `str.endswith` wants them for a path the broker reports.
 _KCC_YAML_EXTENSIONS = (".yaml", ".yml")
@@ -1032,6 +1176,7 @@ _WORD_APOSTROPHE_RE = re.compile(r"(?<=\w)'(?=\w)")
 # The `recommendation` fields that carry a command a reader pastes. `rationale`
 # is argument, never a command, so it is not rewritten.
 COMMAND_BEARING_RECOMMENDATION_FIELDS = ("action", "risk")
+RECOMMENDATION_ACTION_FIELD = "action"
 
 # The `#` line `add_dns_access_command` writes above the command it adds, so a
 # reader who pastes the note sees what the second invocation costs before it
@@ -2418,6 +2563,27 @@ RUN_RECORD_STARTED_KEY = "started_at"
 # cleared finding of it `manual`: a PodDisruptionBudget is fully determined by
 # the workload's selector (obtainability SOP §3.3), which the collector reads.
 GENERATED_FIX_CHECK = "no-pdb"
+# The Kubernetes kind and target key for the PodDisruptionBudget a `no-pdb`
+# remediation writes; extracted from the staged snapshot so post-merge
+# observation and re-check require the fix's own budget.
+PDB_RESOURCE_KIND = "PodDisruptionBudget"
+REMEDIATION_BUDGET_KEY = "budget"
+# DNS-1123 subdomain (same as fix_recipes/no-pdb/fix.py KUBERNETES_NAME_PATTERN),
+# so quoted Helm template expressions like "{{ .Release.Name }}-pdb" are not
+# recorded as literal budget names.
+PDB_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?\Z")
+# DNS-1123 label (Kubernetes namespace syntax), so a PDB with a quoted Helm
+# template or non-string metadata.namespace is treated as ambiguous rather than
+# skipped as another namespace.
+PDB_NAMESPACE_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\Z")
+# PyYAML node tag and manifest keys used when reading raw scalar values via
+# `yaml.compose_all` so YAML 1.1 scalars (`on`, `no`, `123`, `0123`) are not
+# coerced to bool/int before Kubernetes name/namespace validation.
+YAML_NULL_TAG = "tag:yaml.org,2002:null"
+YAML_KIND_KEY = "kind"
+YAML_METADATA_KEY = "metadata"
+YAML_NAMESPACE_KEY = "namespace"
+YAML_NAME_KEY = "name"
 # The extension of the new file `finish` writes beside the workload's
 # declaration; its name is the recipe's (`fix_recipes/no-pdb/fix.py`).
 GENERATED_PDB_EXTENSION = ".yaml"
@@ -6998,6 +7164,10 @@ def _validate_findings_document(data: object, audit_id: str, expiry_day: date | 
                     "digit in it, so it names nothing and cannot carry the "
                     "finding's identity"
                 )
+        if check_ok and object_ok:
+            respelled = object_respelling_error(audit_id, str(finding["check"]), str(finding["object"]))
+            if respelled:
+                raise ValidationError(f"findings[{i}].object: {respelled}")
 
         if check_ok and cluster_ok and object_ok:
             # Identity, computed once its components are valid; a run whose check,
@@ -7234,6 +7404,9 @@ def _validate_findings_document(data: object, audit_id: str, expiry_day: date | 
                     "finding is gone. Say what the command showed — the binding "
                     "deleted, the setting changed — so a reader can weigh it"
                 )
+            respelled = object_respelling_error(audit_id, str(entry["check"]), str(entry["object"]))
+            if respelled:
+                raise ValidationError(f"{where}.object: {respelled}")
             fold_unnamespaced_check(entry)
             full_id = derive_finding_id(entry)
             if full_id in seen_ids:
@@ -7399,6 +7572,9 @@ def _validate_findings_document(data: object, audit_id: str, expiry_day: date | 
             # posture cannot be both. A worker that writes the finding *and*
             # the declaration has not decided, and the ledger would report the
             # object as broken in one section and intended in the next.
+            respelled = object_respelling_error(audit_id, str(entry["check"]), str(entry["object"]))
+            if respelled:
+                raise ValidationError(f"{where}.object: {respelled}")
             fold_unnamespaced_check(entry)
             full_id = derive_finding_id(entry)
             if full_id in seen_ids:
@@ -9013,6 +9189,28 @@ def _harness_wrote_note(remediation: object) -> bool:
     return any(mark in note for note in notes for mark in HARNESS_NOTE_MARKS)
 
 
+def _holds_rule_failed_text(finding: dict) -> bool:
+    """Whether `finding`'s remediation note or a command-bearing recommendation
+    field holds text that `withhold_rule_failing_remediations` wrote.
+
+    The carry does not copy such a pair: the guard runs again after the carry
+    and writes its text again when this run's command fails too, so a copy
+    would put a withheld-command sentence over this run's right text. It is
+    not in `HARNESS_NOTE_MARKS`, because a scheduled close can replay it: the
+    guard leaves its own output alone. The note before the route-note cut
+    (`ROUTE_UNCUT_NOTE_FIELD`) counts too: the carry puts it back as the
+    note."""
+    remediation = finding.get("remediation")
+    recommendation = finding.get("recommendation")
+    texts: list[object] = []
+    if isinstance(remediation, dict):
+        texts += [remediation.get(field) for field in ("note", ROUTE_UNCUT_NOTE_FIELD)]
+    if isinstance(recommendation, dict):
+        texts += [recommendation.get(field) for field in COMMAND_BEARING_RECOMMENDATION_FIELDS]
+    marks = [*RULE_FAILED_NOTES.values(), RULE_FAILED_RISK.split("{", 1)[0]]
+    return any(isinstance(text, str) and mark in text for text in texts for mark in marks)
+
+
 def _remediation_may_carry(before: object, now: object) -> bool:
     """Whether the previous run's remediation can replace this run's.
 
@@ -9076,33 +9274,58 @@ def _command_names_another_cluster(finding: dict, command: str) -> bool:
     )
 
 
-def _is_literal_network(value: str) -> bool:
-    try:
-        ipaddress.ip_network(value.strip(), strict=False)
-    except ValueError:
-        return False
-    return True
-
-
-def _command_gives_owner_value(finding: dict, command: str) -> bool:
-    """Whether `command` gives a literal range to a flag in `OWNER_SUPPLIED_FLAGS`
-    for `finding`'s check. False for a command `shlex` cannot read."""
-    flags = OWNER_SUPPLIED_FLAGS.get(str(finding.get("check") or ""), ())
-    if not flags:
-        return False
-    try:
-        argv = shlex.split(command)
-    except ValueError:
-        return False
-    for index, token in enumerate(argv):
-        key, sep, value = token.partition("=")
-        if key not in flags:
+def _excerpt_networks(finding: dict) -> set:
+    """The address ranges in `finding`'s excerpt, for a check in
+    `OWNER_VALUE_FROM_EVIDENCE_CHECKS`; empty for any other check. A default
+    route is left out: restating it keeps the endpoint open."""
+    evidence = finding.get("evidence")
+    if str(finding.get("check") or "") not in OWNER_VALUE_FROM_EVIDENCE_CHECKS or not isinstance(evidence, dict):
+        return set()
+    networks = set()
+    for token in EXCERPT_NETWORK_PATTERN.findall(str(evidence.get("excerpt") or "")):
+        try:
+            network = ipaddress.ip_network(token, strict=False)
+        except ValueError:
             continue
-        if not sep and index + 1 < len(argv):
-            value = argv[index + 1]
-        if any(_is_literal_network(item) for item in value.split(",")):
-            return True
-    return False
+        if network.prefixlen:
+            networks.add(network)
+    return networks
+
+
+def _literal_networks(text: str) -> set:
+    """Every address or range written as a literal anywhere in `text`
+    (`LITERAL_NETWORK_PATTERNS`), read with no shell or `gcloud` grammar."""
+    networks = set()
+    for pattern in LITERAL_NETWORK_PATTERNS:
+        for token in pattern.findall(text):
+            try:
+                networks.add(ipaddress.ip_network(token, strict=False))
+            except ValueError:
+                continue
+    return networks
+
+
+def _names_owner_flag(finding: dict, text: str) -> bool:
+    """Whether `text` names a flag in `OWNER_SUPPLIED_FLAGS` for `finding`'s check."""
+    return any(flag in text for flag in OWNER_SUPPLIED_FLAGS.get(str(finding.get("check") or ""), ()))
+
+
+def _invented_networks(finding: dict, text: str) -> set:
+    """The literal addresses in `text` that the cluster's own list in the
+    excerpt does not hold (`_excerpt_networks`)."""
+    return _literal_networks(text) - _excerpt_networks(finding)
+
+
+def _text_gives_owner_value(finding: dict, text: str) -> bool:
+    """Whether `text` names a flag in `OWNER_SUPPLIED_FLAGS` for `finding`'s
+    check and holds a literal address anywhere. A range the excerpt holds
+    does not count for a check in `OWNER_VALUE_FROM_EVIDENCE_CHECKS`.
+
+    Fail closed: the text is not split into commands, words or list items,
+    so no way of writing the value (an operator after it, `^DELIM^`, quotes,
+    a comment, a variable set on another line) puts a range out of sight.
+    A literal on another flag of the same text fails it too."""
+    return _names_owner_flag(finding, text) and bool(_invented_networks(finding, text))
 
 
 def _command_changes_service_owned_rule(finding: dict, command: str) -> bool:
@@ -9129,14 +9352,29 @@ def _command_changes_service_owned_rule(finding: dict, command: str) -> bool:
     return bool(rest) and rest[0] in FIREWALL_RULE_WRITE_VERBS and rule in rest[1:]
 
 
-# One row per rule on a carried remediation: its name in the run log, and
-# whether one gcloud command fails it for a finding. A rule answers False
-# where it cannot tell, so a command it cannot read is never refused.
+# One row per rule on a published remediation, carried or this run's: its
+# name in the run log, and whether a text fails it for a finding. The
+# owner-value rule reads a whole text (`_text_gives_owner_value`); the others
+# read one gcloud command at a time and answer False where they cannot tell,
+# so a command they cannot read is not refused.
 CARRY_RULES: tuple[tuple[str, Callable[[dict, str], bool]], ...] = (
     (CARRY_RULE_OTHER_CLUSTER, _command_names_another_cluster),
-    (CARRY_RULE_OWNER_VALUE, _command_gives_owner_value),
+    (CARRY_RULE_OWNER_VALUE, _text_gives_owner_value),
     (CARRY_RULE_SERVICE_OWNED_RULE, _command_changes_service_owned_rule),
 )
+
+
+def _texts_failed_rule(finding: dict, texts: list[object]) -> str:
+    """The first `CARRY_RULES` rule that `texts` fail for `finding`, or `""`:
+    the owner-value rule on each whole text, the others on each gcloud
+    command in them."""
+    strings = [text for text in texts if isinstance(text, str)]
+    commands = [command for text in strings for command, _line in _gcloud_commands(text)]
+    for name, fails in CARRY_RULES:
+        pieces = strings if name == CARRY_RULE_OWNER_VALUE else commands
+        if any(fails(finding, piece) for piece in pieces):
+            return name
+    return ""
 
 
 def _carry_rule_failed(finding: dict, source: dict) -> str:
@@ -9154,16 +9392,179 @@ def _carry_rule_failed(finding: dict, source: dict) -> str:
         texts += [remediation.get(field) for field in ("note", ROUTE_UNCUT_NOTE_FIELD)]
     if isinstance(recommendation, dict):
         texts += [recommendation.get(field) for field in COMMAND_BEARING_RECOMMENDATION_FIELDS]
-    commands = [
-        command
-        for text in texts
-        if isinstance(text, str)
-        for command, _line in _gcloud_commands(text)
-    ]
+    return _texts_failed_rule(finding, texts)
+
+
+def _span_failed_rule(finding: dict, span: str, owner_value_failed: bool) -> str:
+    """The first rule that one logical line `span` of a text fails for
+    `finding`, or `""`. The owner-value rule judges the whole text, so
+    `owner_value_failed` says whether the text failed it; a line then fails
+    it when it names an owner flag or holds a literal address the excerpt
+    does not."""
+    commands = [command for command, _line in _gcloud_commands(span)]
     for name, fails in CARRY_RULES:
-        if any(fails(finding, command) for command in commands):
+        if name == CARRY_RULE_OWNER_VALUE:
+            if owner_value_failed and (
+                _names_owner_flag(finding, span) or _invented_networks(finding, span)
+            ):
+                return name
+        elif any(fails(finding, command) for command in commands):
             return name
     return ""
+
+
+def _prose_lines(text: str) -> str:
+    """`text`, what a `gcloud` note kept with no gcloud command in it, as
+    prose for a `manual` note: blank and fence lines dropped, a `#`
+    comment's mark taken off, the rest joined into one paragraph."""
+    lines = (line.strip() for line in text.split("\n"))
+    return NOTE_SEPARATOR.join(
+        line.removeprefix(SHELL_COMMENT_PREFIX.strip()).strip()
+        for line in lines
+        if line and not _fence_marker(line)
+    )
+
+
+def _fence_marker(line: str) -> str:
+    """The run of fence characters that opens a code fence on `line`, or `""`."""
+    stripped = line.strip()
+    char = stripped[:1]
+    if char not in FENCE_CHARS:
+        return ""
+    run = len(stripped) - len(stripped.lstrip(char))
+    return stripped[:run] if run >= MIN_FENCE_LENGTH else ""
+
+
+def _closes_fence(line: str, marker: str) -> bool:
+    """Whether `line` closes the fence `marker` opened: the same character,
+    at least as many, and nothing else."""
+    stripped = line.strip()
+    return len(stripped) >= len(marker) and stripped == marker[0] * len(stripped)
+
+
+def _drop_empty_fences(text: str) -> str:
+    """`text` without each fenced block whose lines are all blank."""
+    lines = text.split("\n")
+    out: list[str] = []
+    index = 0
+    while index < len(lines):
+        marker = _fence_marker(lines[index])
+        close = next(
+            (end for end in range(index + 1, len(lines)) if marker and _closes_fence(lines[end], marker)),
+            None,
+        )
+        if close is None:
+            out.append(lines[index])
+            index += 1
+            continue
+        if any(line.strip() for line in lines[index + 1 : close]):
+            out.extend(lines[index : close + 1])
+        index = close + 1
+    return "\n".join(out)
+
+
+def _join_guard_text(first: str, second: str) -> str:
+    """`first` and `second`, the guard's sentence and what a text kept, as
+    one text. A fence line with text after it does not close the fence, and
+    one with text before it opens none, so where a fence line meets the
+    join they are a paragraph apart."""
+    if not first or not second:
+        return first or second
+    at_fence = _fence_marker(first.split("\n")[-1]) or _fence_marker(second.split("\n")[0])
+    return (ROUTE_PARAGRAPH_BREAK if at_fence else NOTE_SEPARATOR).join((first, second))
+
+
+def _drop_failing_commands(finding: dict, text: str) -> tuple[str, str]:
+    """`(kept, rule)`: `text` with each logical line that fails a
+    `CARRY_RULES` rule taken out, and the first rule failed; or
+    `(text, "")`.
+
+    A line at a time, so a passing command beside a failing one stays: a
+    `public-control-plane` note holds the IP command and the DNS command, and
+    a wrong range in the first is no reason to drop the second. No line is
+    rewritten. When the text fails the owner-value rule, every line that
+    names an owner flag or holds an invented literal address goes. A failing
+    line goes whole, prose and all, with the `#` comment lines right above
+    it, and a fenced block left empty goes too."""
+    lines = text.split("\n")
+    owner_value_failed = _text_gives_owner_value(finding, text)
+    kept: list[str] = []
+    rule = ""
+    for first, last, _joined in _logical_command_spans(lines):
+        span = "\n".join(lines[first : last + 1])
+        failed = _span_failed_rule(finding, span, owner_value_failed)
+        if not failed:
+            kept.extend(lines[first : last + 1])
+            continue
+        rule = rule or failed
+        while kept and kept[-1].lstrip().startswith(SHELL_COMMENT_PREFIX.strip()):
+            kept.pop()
+    if not rule:
+        return text, ""
+    return _drop_empty_fences("\n".join(kept)).strip(), rule
+
+
+def withhold_rule_failing_remediations(findings: list[dict]) -> list[tuple[str, str]]:
+    """Take out of every published text each line that fails a
+    `CARRY_RULES` rule, and put that rule's `RULE_FAILED_NOTES` entry first.
+
+    `carry_unchanged_findings` never keeps a previous run's command that
+    fails a rule. This holds the same rules to this run's text, so no run
+    publishes a failing command, and no command is rewritten: the rule's
+    note stands where the command was.
+
+    `_drop_failing_commands` does the line work. A `gcloud` note that still
+    holds a gcloud command keeps its kind, with the rule's note as a `#`
+    comment above the rest; one left with none becomes `manual` and holds the
+    rule's note, then what is left as prose (`_prose_lines`), so nothing that
+    is not a command renders as shell. A `manual` or file-backed note keeps
+    its kind and path, with the rule's note before what is left. The note
+    before the route-note cut is dropped, so it cannot come back. A
+    `recommendation.action` that changed gets the rule's note in front, and
+    a `risk` gets `RULE_FAILED_RISK` after what is left. Where a fence line
+    meets the join, the two are a paragraph apart.
+
+    Returns `(id, rule)` for each finding changed, with the first rule a
+    text failed, for the caller to log.
+    """
+    changed: list[tuple[str, str]] = []
+    for finding in findings:
+        first_rule = ""
+        remediation = finding.get("remediation")
+        if isinstance(remediation, dict):
+            texts = [remediation.get(field) for field in ("note", ROUTE_UNCUT_NOTE_FIELD)]
+            failed = [_drop_failing_commands(finding, text) for text in texts if isinstance(text, str)]
+            rule = next((name for _kept, name in failed if name), "")
+            if rule:
+                first_rule = rule
+                note = RULE_FAILED_NOTES[rule]
+                kept, _ = _drop_failing_commands(finding, str(remediation.get("note") or ""))
+                remediation.pop(ROUTE_UNCUT_NOTE_FIELD, None)
+                if remediation.get("kind") != GCLOUD_REMEDIATION_KIND:
+                    remediation["note"] = _join_guard_text(note, kept)
+                elif _gcloud_commands(kept):
+                    remediation["note"] = f"{SHELL_COMMENT_PREFIX}{note}\n{kept}"
+                else:
+                    remediation["kind"] = MANUAL_REMEDIATION_KIND
+                    remediation["note"] = _join_guard_text(note, _prose_lines(kept))
+        recommendation = finding.get("recommendation")
+        if isinstance(recommendation, dict):
+            for field in COMMAND_BEARING_RECOMMENDATION_FIELDS:
+                text = recommendation.get(field)
+                if not isinstance(text, str):
+                    continue
+                kept, rule = _drop_failing_commands(finding, text)
+                if not rule:
+                    continue
+                first_rule = first_rule or rule
+                if field == RECOMMENDATION_ACTION_FIELD:
+                    recommendation[field] = _join_guard_text(RULE_FAILED_NOTES[rule], kept)
+                else:
+                    said = RULE_FAILED_RISK.format(reason=RULE_FAILED_REASONS[rule])
+                    recommendation[field] = _join_guard_text(kept, said)
+        if first_rule:
+            changed.append((str(finding.get("id") or ""), first_rule))
+    return changed
 
 
 def _evidence_for_carry_comparison(evidence: object) -> object:
@@ -9222,9 +9623,10 @@ def carry_unchanged_findings(findings: list[dict], previous: dict | None) -> lis
 
     Evidence says nothing about the remediation, so a wrong one would stay
     for as long as the evidence does. The previous `recommendation` and
-    `remediation` are not kept when they fail a `CARRY_RULES` rule and this
-    run's pass it. When this run's fail too, the previous ones stay: new words
-    that are also wrong are no reason to change the text.
+    `remediation` are not kept when they fail a `CARRY_RULES` rule, whether
+    or not this run's pass: `withhold_rule_failing_remediations`, which runs
+    next, takes out this run's failing text, so a wrong previous
+    pair is never what the run publishes.
 
     The copied text did not go through `validate_findings` in this run, so
     `normalise_finding_commands` runs on it again.
@@ -9251,9 +9653,11 @@ def carry_unchanged_findings(findings: list[dict], previous: dict | None) -> lis
         if before.get("severity") != finding.get("severity"):
             continue
         fields = list(CARRIED_FINDING_FIELDS)
-        if _remediation_may_carry(before.get("remediation"), finding.get("remediation")):
+        if _remediation_may_carry(
+            before.get("remediation"), finding.get("remediation")
+        ) and not _holds_rule_failed_text(before):
             failed = _carry_rule_failed(finding, before)
-            if failed and not _carry_rule_failed(finding, finding):
+            if failed:
                 log(f"{fid}: the previous run's remediation is not carried forward ({failed}).")
             else:
                 fields.extend(CARRIED_REMEDIATION_FIELDS)
@@ -15710,17 +16114,84 @@ def _select_pr_by_head(prs: list[dict], branch: str, alternate: str | None = Non
     return None
 
 
-def remediation_target(group: list[dict]) -> dict | None:
+def _yaml_mapping_get(node: Any, key: str, yaml_mod: Any) -> Any:
+    """Last value node for `key` in a PyYAML MappingNode, or None."""
+    if not isinstance(node, yaml_mod.MappingNode):
+        return None
+    found = None
+    for k_node, v_node in node.value:
+        if isinstance(k_node, yaml_mod.ScalarNode) and k_node.tag != YAML_NULL_TAG and k_node.value == key:
+            found = v_node
+    return found
+
+
+def _remediation_budget(finding: dict, snapshot: dict[str, bytes] | None) -> str:
+    """`metadata.name` of the single PodDisruptionBudget the finding's staged YAML writes, else ""."""
+    if not snapshot:
+        return ""
+    try:
+        import yaml  # noqa: PLC0415 -- optional; absence leaves budget empty
+    except ImportError:
+        return ""
+    finding_ns = str(finding.get("namespace") or "").strip()
+    names: set[str] = set()
+    for path in sorted(_finding_paths(finding)):
+        raw = snapshot.get(path)
+        if not isinstance(raw, bytes):
+            continue
+        try:
+            # compose_all preserves raw scalar strings so PyYAML's YAML 1.1
+            # resolver does not coerce valid Kubernetes names/namespaces like
+            # `on`, `no`, `123`, or `0123` into bool/int before validation.
+            docs = list(yaml.compose_all(raw.decode("utf-8", errors="replace"), Loader=yaml.SafeLoader))
+        except Exception:  # noqa: BLE001 -- malformed or non-YAML file leaves budget empty
+            continue
+        for doc in docs:
+            kind_node = _yaml_mapping_get(doc, YAML_KIND_KEY, yaml)
+            if not (
+                isinstance(kind_node, yaml.ScalarNode)
+                and kind_node.tag != YAML_NULL_TAG
+                and kind_node.value == PDB_RESOURCE_KIND
+            ):
+                continue
+            meta = _yaml_mapping_get(doc, YAML_METADATA_KEY, yaml)
+            if not isinstance(meta, yaml.MappingNode):
+                return ""
+            ns_node = _yaml_mapping_get(meta, YAML_NAMESPACE_KEY, yaml)
+            if ns_node is not None and not (isinstance(ns_node, yaml.ScalarNode) and ns_node.tag == YAML_NULL_TAG):
+                if not isinstance(ns_node, yaml.ScalarNode) or not PDB_NAMESPACE_RE.match(ns_node.value.strip()):
+                    return ""
+                doc_ns = ns_node.value.strip()
+                if finding_ns and doc_ns != finding_ns:
+                    continue
+            name_node = _yaml_mapping_get(meta, YAML_NAME_KEY, yaml)
+            if (
+                not isinstance(name_node, yaml.ScalarNode)
+                or name_node.tag == YAML_NULL_TAG
+                or not PDB_NAME_RE.match(name_node.value.strip())
+            ):
+                return ""
+            names.add(name_node.value.strip())
+    return next(iter(names)) if len(names) == 1 else ""
+
+
+def remediation_target(group: list[dict], snapshot: dict[str, bytes] | None = None) -> dict | None:
     """The finding a group fixes, for the post-merge check, else None.
 
     Only a group of one GENERATED_FIX_CHECK finding: the check re-checks one
-    workload, so a group fixing several is not followed.
+    workload, so a group fixing several is not followed. When `snapshot` holds
+    the fix's PodDisruptionBudget YAML, includes its `metadata.name` as
+    `budget`.
     """
     if len(group) != 1 or str(group[0].get("check", "")) != GENERATED_FIX_CHECK:
         return None
     finding = group[0]
-    return {key: str(finding.get(field) or "") for key, field in
-            (("finding_id", "id"), ("cluster", "cluster"), ("namespace", "namespace"), ("object", "object"))}
+    target = {key: str(finding.get(field) or "") for key, field in
+              (("finding_id", "id"), ("cluster", "cluster"), ("namespace", "namespace"), ("object", "object"))}
+    budget = _remediation_budget(finding, snapshot)
+    if budget:
+        target[REMEDIATION_BUDGET_KEY] = budget
+    return target
 
 
 def remediation_pr_title(audit_id: str, group: list[dict]) -> str:
@@ -18716,7 +19187,7 @@ def open_remediation_pr(
                 "proposal-create",
                 repo,
                 {"source": branch, "target": base, "title": title, "body": body},
-                target=remediation_target(group),
+                target=remediation_target(group, snapshot),
             ).get("proposal") or {}
         except ForgeError:
             # The forge refuses a second pull request from one branch. One is
@@ -23321,7 +23792,12 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
     # Every findings or manifest file a worker wrote for this stream, under
     # any name: a later worker that skips a step finds an earlier run's
     # document beside it and publishes that as its own.
-    for pattern in (f"findings_{audit_id}*.json", f"manifest_{audit_id}*.json", f".manifest_{audit_id}*.partial"):
+    for pattern in (
+        f"findings_{audit_id}*.json",
+        f"findings_{audit_id}*.json{DRAFTED_SUFFIX}",
+        f"manifest_{audit_id}*.json",
+        f".manifest_{audit_id}*.partial",
+    ):
         for stale in Path(SCRATCH_DIR).glob(pattern):
             stale.unlink(missing_ok=True)
 
@@ -23797,53 +24273,79 @@ def handle_draft(args: argparse.Namespace) -> None:
         sys.stdout.write(text)
         return
     out = Path(args.out or findings_path_for(args.audit))
-    if not args.overwrite and _draft_would_erase(out, text):
-        raise SystemExit(
-            f"draft: {out} holds content a second draft would erase: fields you filled, or the draft of "
-            "another manifest. Go on to `finish`, or pass --overwrite to start the document again."
-        )
-    out.write_text(text, encoding="utf-8")
+    refusal = None if args.overwrite else _draft_refusal(out, text)
+    if refusal:
+        raise SystemExit(f"draft: {out} {refusal}")
+    _write_with_digest(out, text, DRAFTED_SUFFIX)
     log(f"draft: wrote {out}: {len(document['findings'])} findings, each with an empty recommendation. {DRAFT_FILL_HINT}")
 
 
-def _draft_would_erase(path: Path, fresh: str) -> bool:
-    """Whether `path` holds anything other than the document `fresh`, the text this draft would write.
+def _draft_refusal(path: Path, fresh: str) -> str | None:
+    """Why a draft writing `fresh` must not replace `path`, or None when nothing would be lost.
 
     The worker fills the drafted file in place, in any field: a recommendation, a remediation,
-    `declared`, `resolved_because`, a scope note. So any difference is content a second draft
-    would erase. `start` removes the stream's findings file, so what is there is this run's work.
+    `declared`, `resolved_because`, a scope note. A file byte for byte what an earlier `draft`
+    wrote (the digest beside it) is an unfilled draft, of this manifest or an earlier one, and is
+    replaced. Any other difference is content a second draft would erase. `start` removes the
+    stream's findings file, so what is there is this run's work.
     """
     try:
-        existing = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
     except OSError:
-        return False
+        return None
     try:
-        return json.loads(existing) != json.loads(fresh)
+        if json.loads(raw) == json.loads(fresh):
+            return None
     except ValueError:
-        return bool(existing.strip())
+        if not raw.strip():
+            return None
+    try:
+        recorded = json.loads(Path(str(path) + DRAFTED_SUFFIX).read_text(encoding="utf-8")).get(DIGEST_KEY)
+    except (OSError, ValueError, AttributeError):
+        recorded = None
+    if not isinstance(recorded, str):
+        return (
+            "differs from this draft and has no record beside it of what `draft` wrote, so a second "
+            "draft could erase fields you filled. If you filled nothing, pass --overwrite; otherwise go on to `finish`."
+        )
+    if recorded == hashlib.sha256(raw).hexdigest():
+        return None
+    return (
+        "holds fields you filled since `draft` wrote it, which a second draft would erase. "
+        "Go on to `finish`, or pass --overwrite to start the document again."
+    )
 
 
 # Findings records (#9572). On the fleet-audit profile the parent used to
 # compose the whole findings document in its own model calls, and a long
 # enough call outlasts the gateway proxy's idle bound and is cut (#9058).
 # These commands take that job away from the model: each `cluster` child
-# builds its part one small item per call (`record`) and prints it sealed
-# (`record --seal`) as its result; the parent merges the results the worker
-# saved verbatim, by path (`assemble`), writes one finding's recommendation
-# per call (`fill`), and `finish --assembled` refuses a document they did not
-# produce. This generalises the upgrade retrospective's sealed reviews
-# (`upgrade_retrospective.py --cluster-review`, `--merge-reviews`) to the
-# findings document itself. Nothing uses these until the persona does.
+# seals its part with one command (`record --from-manifest ... --cluster ...
+# --seal`), whose record the worker returns from its stdout verbatim
+# (verbatim-results.json), with one small item per call (`record`, then
+# `record --seal`) as the fallback; the parent merges the results its worker
+# saved, from `--record-file <project>/<location>/<cluster>=<path>` pairs each
+# bound to the cluster it delegated (`assemble`), writes one finding's
+# recommendation per call (`fill`), and `finish --assembled` refuses a
+# document they did not produce. This generalises the upgrade retrospective's
+# sealed reviews (`upgrade_retrospective.py --cluster-review`,
+# `--merge-reviews`) to the findings document itself. The fleet-audit persona
+# and the compliance, ai-security, drift and upgrade canaries use them.
 RECORD_KIND = "fleet-audit-findings-record"
 RECORD_VERSION = 1
 RECORD_PREFIX = "FLEET_AUDIT_RECORD "
 # One item per call: past this the call is the shape the commands exist to
 # end, so it is refused with how to split it, never cut.
 RECORD_ITEM_MAX_BYTES = 8 * 1024
-# A sealed record travels in the child's result, which the child types as
-# its reply and the worker cuts at lib.ChildResultTextCap (64 KiB). Held well
-# under it, so the reply stays a short call.
-RECORD_MAX_BYTES = 24 * 1024
+# A sealed record travels in the child's result, which the worker returns
+# from the seal command's stdout (verbatim-results.json) and the parent's
+# worker cuts at lib.ChildResultTextCap (64 KiB). Held
+# under it with room for the reply's other lines. A real CI cluster (30-39
+# candidates, about 550 bytes a finding after compaction, an 8 KiB scope
+# entry) needs about 27 KiB; a busier one fills by severity and counts the
+# rest. Carrying records through the store, not the reply, is the fix that
+# scales (#9572).
+RECORD_MAX_BYTES = 48 * 1024
 # The document parts a record carries, in the order the document lists them.
 RECORD_PARTS = ("clusters", "skipped", "findings", "declared", "resolved_because", "declared_intent_searched")
 RECORD_KEYS = frozenset({"kind", "version", "audit", *RECORD_PARTS})
@@ -23858,7 +24360,7 @@ RECORD_ITEM_PARTS = {
 }
 # The scope-entry lists a second `record --scope` for the same cluster extends.
 RECORD_SCOPE_LISTS = ("checks_run", "checks_not_applicable")
-# The parts whose entries name a cluster, which validation holds to the
+# The parts whose entries name a cluster, which validate_record holds to the
 # record's scope entry.
 RECORD_BOUND_PARTS = ("findings", "declared", "resolved_because")
 # Beside the assembled document: its sha256, which `fill` keeps current and
@@ -23870,11 +24372,44 @@ FILL_FIELDS = ("action", "rationale", "risk")
 # already pass.
 RECORD_PENDING_TEXT = "pending: the parent fills this recommendation with audit_report.py fill"
 RECORD_REASON_CHARS = 300
-# A delegated cluster no usable record covered. Which result was meant for it
-# isn't known when its record is refused, so the refusals are logged apart.
+# A delegated cluster no usable record covered: its pair named no saved
+# result, or the result's record was refused. Each refusal's reason is
+# logged with the saved path it was read from.
 RECORD_MISSING_REASON = "no usable findings record came back from its child task"
-# A cluster more than one child's record named: neither is used.
-RECORD_CONTESTED_TEXT = "more than one child's record named {cluster!r}, so neither was used"
+# A cluster `--record-file` names twice: neither result is used.
+RECORD_CONTESTED_TEXT = "--record-file names {cluster!r} more than once, so neither result was used"
+# A project in scope whose clusters the delegate tool's page didn't list: the
+# page names it among the projects listed elsewhere, as it names every project
+# when the resolved scope has no cluster map (its count unknown: #9649). None
+# of its clusters was delegated. `assemble --listing-unavailable` gives it a
+# `project/<id>` scope entry with this as its limitation, which `finish`
+# publishes as a coverage gap, so the report names why rather than carrying a
+# generic limitation.
+CLUSTER_LISTING_UNAVAILABLE = (
+    "cluster listing unavailable: the delegate tool listed none of this project's clusters, "
+    "so none was delegated or audited"
+)
+# A project id, domain-scoped ones (`example.com:proj`) included.
+_PROJECT_ID = re.compile(r"\A(?:[a-z0-9][a-z0-9.-]*[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\Z")
+# `--record-file`'s cluster, spelled as the child's scope entry names it
+# (`<project>/<location>/<cluster>`, the delegate call's parameters), as
+# fleet_drift.py's --vote-records and upgrade_retrospective.py's
+# --merge-reviews take theirs.
+_RECORD_FILE_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+# The project may be domain-scoped (`example.com:proj`), as _PROJECT_ID and
+# the seal's allowlisted --cluster take it.
+RECORD_FILE_TARGET = re.compile(
+    rf"\A(?:[a-z0-9][a-z0-9.-]*[a-z0-9]:)?{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}\Z"
+)
+# A busy cluster's candidates past the sealed record's cap: `record
+# --from-manifest` leaves the least severe out and names how many, by check,
+# in the cluster's limitations; the reserve keeps room for that line.
+RECORD_LEFT_OUT_TEXT = (
+    "{by_severity} findings were left out of this cluster's findings record, over its size cap (by check: {checks})"
+)
+RECORD_LEFT_OUT_RESERVE = 2 * 1024
+# Marks an excerpt or impact `record --from-manifest` cut to fit one item.
+RECORD_CUT_MARK = " [cut to fit the findings record]"
 RECORD_SPLIT_HINT = (
     "Split it: give a long scope entry's checks_run over more `record --scope` calls for the same "
     "cluster (each extends the last), and keep each finding's excerpt to what shows the problem."
@@ -23922,11 +24457,65 @@ def load_record_file(path: str, audit_id: str) -> dict:
     return body
 
 
+def _record_commands(clusters: list) -> dict[str, dict[str, str]]:
+    """Each scope entry's command per check, by cluster name."""
+    return {
+        str(e.get("name")): {
+            str(c.get("check")): str(c.get("command") or "")
+            for c in (e.get("checks_run") if isinstance(e.get("checks_run"), list) else []) if isinstance(c, dict)
+        }
+        for e in clusters if isinstance(e, dict)
+    }
+
+
+def _draft_finding_id(finding: dict) -> str:
+    return f"{finding.get('check')}.{finding.get('cluster')}.{finding.get('namespace') or '_'}.{finding.get('object')}"
+
+
+def compact_record_finding(finding: dict, commands: dict[str, dict[str, str]]) -> dict:
+    """`finding` without what `expand_record_finding` restores exactly: the
+    draft's id and title, an evidence command equal to its cluster's scope
+    command for the check, and the empty recommendation and remediation the
+    parent fills. A record carries more findings in its cap this way, and the
+    document `assemble` writes is the same as from the full findings."""
+    out = copy.deepcopy(finding)
+    if out.get("id") == _draft_finding_id(out):
+        out.pop("id")
+    if out.get("title") == f"{out.get('check')} on {out.get('object')}":
+        out.pop("title")
+    evidence = out.get("evidence")
+    if isinstance(evidence, dict) and evidence.get("command") and evidence.get("command") == commands.get(str(out.get("cluster")), {}).get(str(out.get("check"))):
+        evidence.pop("command")
+    if out.get("recommendation") == DRAFT_RECOMMENDATION:
+        out.pop("recommendation")
+    if out.get("remediation") == DRAFT_REMEDIATION:
+        out.pop("remediation")
+    return out
+
+
+def expand_record_finding(finding: dict, commands: dict[str, dict[str, str]]) -> dict:
+    """A compacted finding whole again (`compact_record_finding`); a whole one unchanged."""
+    if not isinstance(finding, dict):
+        return finding
+    out = copy.deepcopy(finding)
+    if "title" not in out:
+        out["title"] = f"{out.get('check')} on {out.get('object')}"
+    evidence = out.get("evidence")
+    if isinstance(evidence, dict) and "command" not in evidence:
+        evidence["command"] = commands.get(str(out.get("cluster")), {}).get(str(out.get("check")), "")
+    if "id" not in out:
+        out["id"] = _draft_finding_id(out)
+    out.setdefault("recommendation", dict(DRAFT_RECOMMENDATION))
+    out.setdefault("remediation", dict(DRAFT_REMEDIATION))
+    return out
+
+
 def _record_as_document(record: dict) -> dict:
+    commands = _record_commands(record["clusters"])
     return {
         "audit": record["audit"],
         "scope": {"clusters": record["clusters"], "skipped": record["skipped"]},
-        "findings": record["findings"],
+        "findings": [expand_record_finding(f, commands) for f in record["findings"]],
         "declared": record["declared"],
         "resolved_because": record["resolved_because"],
         "declared_intent_searched": record["declared_intent_searched"],
@@ -23962,7 +24551,7 @@ def validate_record(record: dict, audit_id: str) -> None:
     document, its recommendations aside. A record with no scope entry carries
     only skipped clusters, or the parent's own parts, which `assemble` checks
     in the whole document."""
-    in_scope = {e.get("name") for e in record["clusters"] if isinstance(e, dict)}
+    in_scope = {e.get("name") for e in record["clusters"] if isinstance(e, dict) and isinstance(e.get("name"), str)}
     named: set[str] = set()
     for i, entry in enumerate(record["skipped"]):
         problem = _skipped_problem(entry, f"skipped[{i}]")
@@ -23972,6 +24561,25 @@ def validate_record(record: dict, audit_id: str) -> None:
             raise ValidationError(f"skipped[{i}]: {entry['cluster']!r} is already in this record; a cluster is listed once")
         named.add(entry["cluster"])
     if record["clusters"]:
+        # Each finding, declared and resolved entry names a cluster the record
+        # covers: a child's record speaks for its own cluster, never a sibling's.
+        # A finding's id, when it carries one, is the one its fields derive:
+        # the parent restores a left-out id from them, so a supplied id that
+        # differs could stand for another finding than its fields describe.
+        for i, finding in enumerate(record["findings"]):
+            if isinstance(finding, dict) and "id" in finding and finding["id"] != _draft_finding_id(finding):
+                raise ValidationError(
+                    f"findings[{i}]: id {str(finding['id'])[:120]!r} is not the one its check, cluster, namespace and "
+                    "object derive; leave the id out, or give that one"
+                )
+        for part in RECORD_BOUND_PARTS:
+            for i, entry in enumerate(record[part]):
+                cluster = entry.get("cluster") if isinstance(entry, dict) else None
+                if not isinstance(cluster, str) or cluster not in in_scope:
+                    raise ValidationError(
+                        f"{part}[{i}]: names cluster {str(cluster)[:80]!r}, which has no scope entry in this record; "
+                        "a record's entries are for the cluster it covers"
+                    )
         validate_findings(_with_pending_recommendations(_record_as_document(record)), audit_id)
     elif record["findings"]:
         raise ValidationError("a finding needs its cluster's scope entry first: record it with --scope")
@@ -24059,30 +24667,53 @@ def _record_clusters(record: dict) -> list[str]:
     return names + [str(e.get("cluster")) for e in record["skipped"] if isinstance(e, dict)]
 
 
+def parse_record_file_pairs(pairs: list[str]) -> list[tuple[str, str]]:
+    """`--record-file`'s `<project>/<location>/<cluster>=<path>` pairs, as
+    (cluster, path). An empty path is a delegated cluster whose child saved
+    no result (it never started), listed as skipped."""
+    out = []
+    for pair in pairs:
+        target, sep, path = pair.partition("=")
+        if not sep or not RECORD_FILE_TARGET.match(target):
+            raise ValidationError(f"--record-file takes PROJECT/LOCATION/CLUSTER=PATH, not {pair[:200]!r}")
+        out.append((target, path))
+    return out
+
+
 def assemble_document(
-    results: list[tuple[str, str]], own: dict | None, audit_id: str, expected: list[str]
+    results: list[tuple[str, str, str]], own: dict | None, audit_id: str
 ) -> tuple[dict, list[str]]:
     """The findings document merged from the children's saved results
-    (`(path, text)` pairs) and the parent's own record, plus one line per
-    record refused or entry dropped.
+    (`(cluster, path, text)`, one per delegated cluster) and the parent's own
+    record, plus one line per record refused or entry dropped.
 
-    Each record covers the one cluster its child was delegated, and only a
-    cluster in `expected`. A record is bound to no path, since the parent
-    can't tell the worker's files apart by cluster, so a cluster two records
-    name is taken from neither: a child that names a sibling's cluster can
-    leave it uninspected, which the report says, but can't stand in for it.
-    A refused record adds nothing, and every expected cluster no record
-    covers goes to `scope.skipped` with the reason."""
+    Each result is bound to the cluster the parent delegated it: its record
+    must cover exactly that cluster, so a child can't stand in for a sibling.
+    A cluster named twice is taken from neither result. A refused record adds
+    nothing, and every delegated cluster no record covers goes to
+    `scope.skipped` with the reason."""
     merged = empty_record(audit_id)
     refused: list[str] = []
     accepted: list[tuple[str, str, dict]] = []
-    for path, text in results:
+    expected = list(dict.fromkeys(target for target, _, _ in results))
+    claims: dict[str, int] = {}
+    for target, _, _ in results:
+        claims[target] = claims.get(target, 0) + 1
+    contested = {target for target, n in claims.items() if n > 1}
+    for target, path, text in results:
+        if target in contested:
+            refused.append(f"{path}: {RECORD_CONTESTED_TEXT.format(cluster=target[:80])}")
+            continue
         record, reason = parse_record(text, audit_id)
         if record is not None:
             try:
                 validate_record(record, audit_id)
             except ValidationError as exc:
                 record, reason = None, f"the record is refused: {str(exc).splitlines()[0]}"
+            except (TypeError, ValueError, AttributeError):
+                # A shape validation did not foresee: the record is refused,
+                # and only its own cluster is lost, never the run.
+                record, reason = None, "the record is refused: a field has the wrong type"
         if record is not None:
             names = _record_clusters(record)
             if len(names) != 1:
@@ -24091,24 +24722,16 @@ def assemble_document(
                 # Validation binds these to the record's scope entry; a record
                 # with none could name any cluster in them.
                 record, reason = None, "the record skips its cluster but carries findings, declared or resolved entries"
-            elif names[0] not in expected:
-                record, reason = None, f"the record names {names[0][:80]!r}, which was not delegated"
+            elif names[0] != target:
+                record, reason = None, f"the record names {names[0][:80]!r}, not {target!r}, the cluster this result was delegated"
         if record is None:
             refused.append(f"{path}: {reason[:RECORD_REASON_CHARS]}")
             continue
         accepted.append((path, names[0], record))
-    claims: dict[str, int] = {}
-    for _, name, _ in accepted:
-        claims[name] = claims.get(name, 0) + 1
-    contested: set[str] = set()
-    for path, name, record in accepted:
-        if claims[name] > 1:
-            refused.append(f"{path}: {RECORD_CONTESTED_TEXT.format(cluster=name[:80])}")
-            contested.add(name)
-            continue
+    for _, _, record in accepted:
         for part in RECORD_PARTS:
             merged[part].extend(record[part])
-    covered = {name for _, name, _ in accepted if name not in contested}
+    covered = {name for _, name, _ in accepted}
     own_skipped = {e["cluster"] for e in own["skipped"]} if own is not None else set()
     for name in expected:
         if name in contested:
@@ -24122,6 +24745,29 @@ def assemble_document(
     if own is not None:
         refused += merge_own_record(document, own)
     return document, refused
+
+
+def add_listing_unavailable(document: dict, projects: list[str], more: str | None = None) -> None:
+    """Give each project the delegate tool's page didn't list its clusters for
+    a `project/<id>` scope entry carrying CLUSTER_LISTING_UNAVAILABLE, in place.
+    `more` is the count the page folded into ", and N more" (or "unknown"),
+    named once, on the first entry, so those projects' gap isn't silent."""
+    first = True
+    scope = document.setdefault("scope", {})
+    clusters = scope.setdefault("clusters", [])
+    named = {str(e.get("name")) for e in clusters if isinstance(e, dict)}
+    for project in projects:
+        name = f"project/{project}"
+        if name in named:
+            continue
+        limitation = CLUSTER_LISTING_UNAVAILABLE
+        if first and more is not None:
+            count = "an unknown number of" if more == "unknown" else more
+            limitation += f"; plus {count} more projects not listed by name, whose clusters were not delegated either"
+        first = False
+        clusters.append({"name": name, "project": project, "location": "global", "checks_run": [],
+                         "limitations": limitation})
+        named.add(name)
 
 
 def merge_own_record(document: dict, own: dict) -> list[str]:
@@ -24175,12 +24821,16 @@ def _file_sha256(path: Path) -> str:
 
 
 def _write_assembled(path: Path, document: dict) -> None:
-    """Write `document` to `path` and its digest beside it, each through a
-    temporary file so a reader never sees half of either."""
-    text = json.dumps(document, indent=2) + "\n"
-    for target, content in ((path, text), (Path(str(path) + ASSEMBLED_SUFFIX), None)):
-        if content is None:
-            content = json.dumps({"sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}) + "\n"
+    _write_with_digest(path, json.dumps(document, indent=2) + "\n", ASSEMBLED_SUFFIX)
+
+
+def _write_with_digest(path: Path, text: str, suffix: str) -> None:
+    """Write `text` to `path` and its digest beside it under `suffix`, each
+    through a temporary file so a reader never sees half of either. The old
+    digest goes first, so an interrupted write leaves no record, never a wrong one."""
+    digest = json.dumps({DIGEST_KEY: hashlib.sha256(text.encode("utf-8")).hexdigest()}) + "\n"
+    Path(str(path) + suffix).unlink(missing_ok=True)
+    for target, content in ((path, text), (Path(str(path) + suffix), digest)):
         tmp = target.with_name(target.name + ".tmp")
         tmp.write_text(content, encoding="utf-8")
         os.replace(tmp, target)
@@ -24207,10 +24857,10 @@ def check_assembled(path: str) -> None:
     side = Path(path + ASSEMBLED_SUFFIX)
     how = (
         "On the fleet-audit profile the document is built only by `audit_report.py assemble` over the "
-        "children's saved results, then `fill` once per finding; write nothing into it by hand."
+        "children's saved records or a collector manifest, then `fill` once per finding; write nothing into it by hand."
     )
     try:
-        recorded = json.loads(side.read_text(encoding="utf-8")).get("sha256")
+        recorded = json.loads(side.read_text(encoding="utf-8")).get(DIGEST_KEY)
     except (OSError, ValueError, AttributeError):
         raise ValidationError(f"--assembled: {path} was not written by `assemble` (no {side.name} beside it). {how}") from None
     try:
@@ -24231,9 +24881,180 @@ def _read_stdin_item(flag: str) -> object:
         raise ValidationError(f"--{flag}: the item on stdin is not JSON: {exc}") from exc
 
 
+def _sealed_size(record: dict) -> int:
+    """The bytes `seal_record` would print for `record`, without refusing."""
+    body = {**record, "digest": _record_digest(record)}
+    return len((RECORD_PREFIX + _record_canonical(body)).encode("utf-8"))
+
+
+def _item_size(item: dict) -> int:
+    return len(json.dumps(item).encode("utf-8"))
+
+
+def _cut_text(text: str, over: int) -> str:
+    """`text` shortened by at least `over` encoded bytes, with RECORD_CUT_MARK."""
+    data = text.encode("utf-8")
+    keep = max(0, len(data) - over - len(RECORD_CUT_MARK.encode("utf-8")) - 8)
+    return data[:keep].decode("utf-8", errors="ignore") + RECORD_CUT_MARK
+
+
+def _redacted_candidate(finding: dict) -> dict:
+    """`finding` with its evidence excerpt and impact redacted, as `finish`
+    publishes them. Done before the seal, so the record the worker returns
+    verbatim carries no secret the child's scrub would then change, which
+    would break the seal's digest and lose the cluster."""
+    out = copy.deepcopy(finding)
+    if isinstance(out.get("evidence"), dict) and isinstance(out["evidence"].get("excerpt"), str):
+        out["evidence"]["excerpt"] = publishable_text(out["evidence"]["excerpt"])
+    if isinstance(out.get("impact"), str):
+        out["impact"] = publishable_text(out["impact"])
+    return out
+
+
+def _fit_item(finding: dict) -> dict | None:
+    """`finding`, or a copy with the longer of its evidence excerpt and its
+    impact cut, then the other if still needed, to fit the one-item cap,
+    marked as cut. Its id, check, object and
+    severity are kept, so a long excerpt can't take a finding out of the
+    record. None only when it can't fit with both cut to nothing."""
+    over = _item_size(finding) - RECORD_ITEM_MAX_BYTES
+    if over <= 0:
+        return finding
+    out = copy.deepcopy(finding)
+    # Redact before cutting, as trim_excerpt does: a cut through a secret's
+    # block would leave a fragment the redactor no longer recognises.
+    if isinstance(out.get("evidence"), dict) and isinstance(out["evidence"].get("excerpt"), str):
+        out["evidence"]["excerpt"] = publishable_text(out["evidence"]["excerpt"])
+    if isinstance(out.get("impact"), str):
+        out["impact"] = publishable_text(out["impact"])
+    over = _item_size(out) - RECORD_ITEM_MAX_BYTES
+    if over <= 0:
+        return out
+    def text_len(path: tuple[str, ...]) -> int:
+        holder = out.get(path[0]) if len(path) == 2 else out
+        value = holder.get(path[-1]) if isinstance(holder, dict) else None
+        return len(value.encode("utf-8")) if isinstance(value, str) else 0
+
+    # The longer field first, so a short excerpt isn't cut away when the
+    # impact alone is what overflows (the excerpt goes first on a tie).
+    for path in sorted((("evidence", "excerpt"), ("impact",)), key=lambda p: -text_len(p)):
+        holder = out.get(path[0]) if len(path) == 2 else out
+        key = path[-1]
+        if isinstance(holder, dict) and isinstance(holder.get(key), str) and holder[key]:
+            holder[key] = _cut_text(holder[key], over)
+            over = _item_size(out) - RECORD_ITEM_MAX_BYTES
+            if over <= 0:
+                return out
+    return None
+
+
+def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: str) -> dict:
+    """A copy of `record` with what the collector found on `cluster`, drafted
+    as `draft` drafts it: its scope entry and one finding per candidate, each
+    recommendation left for the parent's `fill`, or the cluster as skipped
+    with the collector's error. The manifest's other entries (a one-cluster
+    collection lists its project's other clusters as not read) are left out,
+    since a child's record covers the one cluster it was delegated.
+
+    A busy cluster's candidates can outgrow the sealed record's cap. Then the
+    findings go in by severity until the next would pass it. A candidate over
+    the one-item cap keeps its id, check, object and severity, with its
+    longer of its excerpt and impact cut first, and marked (`_fit_item`); every finding left out
+    is counted, by check, in the scope entry's limitations, which `finish`
+    publishes as a coverage gap. So the record always seals, and no candidate
+    is lost without a count."""
+    entries = [e for e in _manifest_clusters(manifest) if str(e.get("name") or "") == cluster]
+    if not entries:
+        # A project listing that failed leaves only the project's own entry,
+        # with the error that kept the cluster from being read.
+        project = cluster.split("/", 1)[0]
+        failed = [e for e in _manifest_clusters(manifest)
+                  if str(e.get("name") or "") == f"project/{project}" and e.get("outcome") != MANIFEST_OUTCOME_COLLECTED]
+        if len(failed) == 1:
+            reason = str(failed[0].get("error") or failed[0].get("outcome") or "not collected")
+            return add_record_item(record, "skipped", {"cluster": cluster, "reason": f"its project's listing failed: {reason}"[:RECORD_REASON_CHARS]})
+    if len(entries) != 1:
+        names = [str(e.get("name") or "")[:80] for e in _manifest_clusters(manifest)][:5]
+        raise ValidationError(
+            f"--from-manifest: the manifest holds {'no' if not entries else len(entries)} entries for {cluster[:80]!r}, "
+            f"not one (it names {names}). Pass the manifest of the collector run that read your cluster, and "
+            "--cluster spelled <project>/<location>/<cluster> as the collector names it."
+        )
+    document = draft_findings({**manifest, "clusters": entries}, audit_id)
+    out = record
+    for part, items in (("clusters", document["scope"]["clusters"]), ("skipped", document["scope"]["skipped"])):
+        for item in items:
+            out = add_record_item(out, part, item)
+    if _sealed_size(out) > RECORD_MAX_BYTES:
+        raise ValidationError(
+            f"--from-manifest: {cluster[:80]!r}'s scope entry alone is over the {RECORD_MAX_BYTES}-byte sealed record cap"
+        )
+    findings = sorted(document["findings"], key=lambda f: SEVERITY_RANK.get(str(f.get("severity")), len(SEVERITIES)))
+    left_out: dict[str, int] = {}
+    left_out_severity: dict[str, int] = {}
+
+    def leave_out(finding: dict) -> None:
+        left_out[finding["check"]] = left_out.get(finding["check"], 0) + 1
+        severity = str(finding.get("severity") or "unrated")
+        left_out_severity[severity] = left_out_severity.get(severity, 0) + 1
+
+    # Room for the limitation that counts what is left out.
+    budget = RECORD_MAX_BYTES - RECORD_LEFT_OUT_RESERVE
+    base = out
+    commands = _record_commands(out["clusters"])
+    kept: list[dict] = []
+    for drafted in findings:
+        finding = _fit_item(compact_record_finding(_redacted_candidate(drafted), commands))
+        if finding is None:
+            leave_out(drafted)
+            continue
+        trial = add_record_item(out, "findings", finding)
+        if _sealed_size(trial) > budget:
+            leave_out(finding)
+            continue
+        out = trial
+        kept.append(finding)
+    # The note can outgrow its reserve (a scope entry near the cap, or many
+    # checks left out): the least severe kept findings then go too, each
+    # counted in the note, until the record fits. One that can't fit even
+    # with none kept is refused, never sealed without its count.
+    while True:
+        result = copy.deepcopy(out)
+        if left_out and result["clusters"]:
+            entry = result["clusters"][-1]
+            parts = [f"{n} {sev}" for sev, n in sorted(left_out_severity.items(),
+                                                         key=lambda kv: SEVERITY_RANK.get(kv[0], len(SEVERITIES)))]
+            note = RECORD_LEFT_OUT_TEXT.format(
+                by_severity=parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1],
+                checks=", ".join(f"{check} {n}" for check, n in sorted(left_out.items(), key=lambda kv: (-kv[1], kv[0]))),
+            )
+            entry["limitations"] = "; ".join(part for part in (str(entry.get("limitations") or "").strip(), note) if part)
+        if _sealed_size(result) <= RECORD_MAX_BYTES:
+            return result
+        if not kept:
+            raise ValidationError(
+                f"--from-manifest: {cluster[:80]!r}'s scope entry and the count of its findings left out are over the "
+                f"{RECORD_MAX_BYTES}-byte sealed record cap; no record is sealed"
+            )
+        leave_out(kept.pop())
+        out = base
+        for finding in kept:
+            out = add_record_item(out, "findings", finding)
+
+
 def handle_record(args: argparse.Namespace) -> None:
     """Add one item to a working findings record, or print it sealed."""
     audit_id = validate_audit_id(args.audit)
+    if bool(args.from_manifest) != bool(args.cluster):
+        raise ValidationError("--from-manifest and --cluster go together: the manifest, and the cluster you were delegated")
+    items = [flag for flag in RECORD_ITEM_PARTS if getattr(args, flag)]
+    if args.seal and items:
+        raise ValidationError(f"--seal prints the record: give it alone, or with --from-manifest, not with --{items[0]}")
+    if not (args.seal or items or args.from_manifest):
+        raise ValidationError("record: give one item flag, --from-manifest, or --seal")
+    if args.seal and args.from_manifest:
+        _record_and_seal_from_manifest(args, audit_id)
+        return
     record = load_record_file(args.file, audit_id)
     if args.seal:
         validate_record(record, audit_id)
@@ -24244,8 +25065,12 @@ def handle_record(args: argparse.Namespace) -> None:
             )
         sys.stdout.write(seal_record(record) + "\n")
         return
-    flag = next(flag for flag in RECORD_ITEM_PARTS if getattr(args, flag))
-    updated = add_record_item(record, RECORD_ITEM_PARTS[flag], _read_stdin_item(flag))
+    if args.from_manifest:
+        manifest = load_manifest(args.from_manifest, audit_id, command="record")
+        updated = record_from_manifest(record, manifest, args.cluster, audit_id)
+    else:
+        flag = next(flag for flag in RECORD_ITEM_PARTS if getattr(args, flag))
+        updated = add_record_item(record, RECORD_ITEM_PARTS[flag], _read_stdin_item(flag))
     validate_record(updated, audit_id)
     target = Path(args.file)
     tmp = target.with_name(target.name + ".tmp")
@@ -24255,6 +25080,52 @@ def handle_record(args: argparse.Namespace) -> None:
     log(f"record: {args.file} holds {counts}.")
 
 
+def _record_and_seal_from_manifest(args: argparse.Namespace, audit_id: str) -> None:
+    """`record --from-manifest ... --seal`: a cluster child's one command,
+    which the worker returns verbatim (verbatim-results.json). It drafts the
+    record from the manifest, creates `--file` itself and prints the record
+    sealed. The file is created exclusively (O_CREAT|O_EXCL|O_NOFOLLOW): a
+    path that already exists, a symlink included, is refused, so no earlier
+    call can place the record or point it elsewhere."""
+    manifest = load_manifest(args.from_manifest, audit_id, command="record")
+    record = record_from_manifest(empty_record(audit_id), manifest, args.cluster, audit_id)
+    validate_record(record, audit_id)
+    line = seal_record(record)
+    body = json.dumps(record, indent=2) + "\n"
+    try:
+        fd = os.open(args.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError as exc:
+        # The same command run again (a model re-running it to see its
+        # output) finds the file it wrote, holding the record this call drafts
+        # from the same manifest, and prints it again, so the worker's last
+        # run still returns the record. Any other file, or a symlink, is
+        # refused as before.
+        if _existing_record_file(args.file) == body:
+            sys.stdout.write(line + "\n")
+            return
+        raise ValidationError(f"--file: {args.file} already exists; the sealed record is created by this command alone") from exc
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    sys.stdout.write(line + "\n")
+
+
+def _existing_record_file(path: str) -> str | None:
+    """The text of the regular file at path, opened without following a
+    symlink, or None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            return None
+        data = fh.read(RECORD_MAX_BYTES * 4 + 1)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def handle_assemble(args: argparse.Namespace) -> None:
     """Write the findings document from the children's sealed records, or
     from a collector manifest, and its digest beside it."""
@@ -24262,10 +25133,22 @@ def handle_assemble(args: argparse.Namespace) -> None:
     own = load_record_file(args.own_records, audit_id) if args.own_records else None
     if own is not None and (own["clusters"] or own["findings"]):
         raise ValidationError("--own-records: the parent's own record must carry no scope entry or finding; those come from the children's records")
-    if args.manifest_file and args.expect_cluster:
-        raise ValidationError("--expect-cluster: only with --record-file; a manifest names its own clusters")
-    if args.record_file and not args.expect_cluster:
-        raise ValidationError("--expect-cluster: required with --record-file, once per cluster a child was delegated")
+    pairs = parse_record_file_pairs(args.record_file) if args.record_file else []
+    unlisted = list(dict.fromkeys(args.listing_unavailable or []))
+    for project in unlisted:
+        if not _PROJECT_ID.match(project):
+            raise ValidationError(f"--listing-unavailable takes a project id, not {project[:100]!r}")
+    more = args.listing_unavailable_more
+    if more is not None and not unlisted:
+        raise ValidationError("--listing-unavailable-more: only beside --listing-unavailable, for the projects the page folded")
+    if more is not None and more != "unknown" and not re.fullmatch(r"[1-9][0-9]{0,9}", more):
+        raise ValidationError(f"--listing-unavailable-more takes a positive count or `unknown`, not {more[:40]!r}")
+    if not (pairs or args.manifest_file or unlisted):
+        raise ValidationError(
+            "assemble: give --record-file pairs, --manifest-file, or --listing-unavailable. With no cluster in scope "
+            "and no project listed elsewhere there is no document to build: an audit that enumerated no clusters is a "
+            "failure, not a clean run, so end the run saying no cluster was in scope, and write no document by hand."
+        )
     out = Path(args.out or findings_path_for(audit_id))
     if not args.overwrite and _assembled_has_fills(out):
         raise SystemExit(
@@ -24277,12 +25160,16 @@ def handle_assemble(args: argparse.Namespace) -> None:
         refused = merge_own_record(document, own) if own is not None else []
     else:
         results = []
-        for path in args.record_file or []:
+        for target, path in pairs:
+            if not path:
+                results.append((target, f"{target} (no saved result)", ""))
+                continue
             try:
-                results.append((path, Path(path).read_text(encoding="utf-8")))
+                results.append((target, path, Path(path).read_text(encoding="utf-8")))
             except (OSError, UnicodeDecodeError) as exc:
-                results.append((path, f"(unreadable: {exc})"))
-        document, refused = assemble_document(results, own, audit_id, list(args.expect_cluster or []))
+                results.append((target, path, f"(unreadable: {exc})"))
+        document, refused = assemble_document(results, own, audit_id)
+    add_listing_unavailable(document, unlisted, more)
     for line in refused:
         log(f"assemble: {line}" if line.startswith("--own-records") else f"assemble: refused {line}")
     validate_findings(_with_pending_recommendations(document), audit_id)
@@ -27773,6 +28660,10 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
     )
     for fid in carry_unchanged_findings(data["findings"], previous_document):
         log(f"{fid}: unchanged since the previous run; its wording is carried forward.")
+    # After the carry, so a kept command is judged too; before the passes that
+    # write notes, so they write on what the run publishes.
+    for fid, rule in withhold_rule_failing_remediations(data["findings"]):
+        log(f"{fid}: a command in its remediation or recommendation is not published ({rule}).")
     # After the carry: an impact sentence that tells which arm of a check
     # fired is an observation, not wording, so a corrected one must replace
     # a carried one.
@@ -29817,7 +30708,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "The document was built by `assemble` and `fill` (#9572): refuse it if it changed "
-            "after they wrote it. For the fleet-audit profile's record path."
+            "after they wrote it. For the fleet-audit profile's routes, over the children's saved records or a "
+            "collector manifest."
         ),
     )
     # One or the other, never both: a waiver says the collector produced no
@@ -29914,18 +30806,31 @@ def build_parser() -> argparse.ArgumentParser:
     record_parser = subparsers.add_parser(
         "record",
         help="A cluster child's findings record (#9572): add one item, read as JSON on stdin, to the "
-        "working record --file, or print the record sealed with --seal as the task's result.",
+        "working record --file, draft it from a collector manifest with --from-manifest and --cluster (with "
+        "--seal, the child's one command), or print the record sealed with --seal as the task's result.",
     )
     record_parser.add_argument("--audit", required=True, help="Audit id.")
     record_parser.add_argument("--file", required=True, help="The working record, created on the first item.")
-    record_item = record_parser.add_mutually_exclusive_group(required=True)
+    record_item = record_parser.add_mutually_exclusive_group()
     record_item.add_argument("--scope", action="store_true", help="One cluster's scope entry; a second for the same cluster adds checks.")
     record_item.add_argument("--finding", action="store_true", help="One finding, after its cluster's scope entry.")
     record_item.add_argument("--skipped", action="store_true", help='A cluster not inspected: {"cluster": ..., "reason": ...}.')
     record_item.add_argument("--declared", action="store_true", help="One declared posture.")
     record_item.add_argument("--resolved", action="store_true", help="One resolved_because entry.")
     record_item.add_argument("--searched", action="store_true", help="One declared_intent_searched repository, as a JSON string.")
-    record_item.add_argument("--seal", action="store_true", help="Print the record as one sealed line, the task's result.")
+    record_parser.add_argument(
+        "--seal",
+        action="store_true",
+        help="Print the record as one sealed line, the task's result. With --from-manifest, a cluster child's one "
+        "command: draft the record, create --file (refused if it exists) and print it sealed.",
+    )
+    record_item.add_argument(
+        "--from-manifest",
+        metavar="PATH",
+        help="Add what the collector found on --cluster, from the manifest it wrote: the scope entry and one finding "
+        "per candidate, drafted as `draft` does, each recommendation left for the parent's `fill`.",
+    )
+    record_parser.add_argument("--cluster", metavar="PROJECT/LOCATION/CLUSTER", help="With --from-manifest: the cluster you were delegated.")
 
     assemble_parser = subparsers.add_parser(
         "assemble",
@@ -29934,10 +30839,23 @@ def build_parser() -> argparse.ArgumentParser:
         "it with its digest beside it for `fill` and `finish --assembled`.",
     )
     assemble_parser.add_argument("--audit", required=True, help="Audit id.")
-    assemble_source = assemble_parser.add_mutually_exclusive_group(required=True)
-    assemble_source.add_argument("--record-file", action="append", metavar="PATH", help="A child's saved result (the delivery's `Saved verbatim to` path). Repeat per child.")
+    assemble_source = assemble_parser.add_mutually_exclusive_group()
+    assemble_source.add_argument("--record-file", action="append", metavar="PROJECT/LOCATION/CLUSTER=PATH", help="A cluster the parent delegated and its child's saved result (the delivery's `Saved verbatim to` path); the record must cover that cluster, and a delegated cluster with no usable record is listed as skipped. Repeat per delegated cluster, a failed child's included.")
     assemble_source.add_argument("--manifest-file", metavar="PATH", help="A collector manifest, drafted as `draft` does.")
-    assemble_parser.add_argument("--expect-cluster", action="append", metavar="NAME", help="A cluster a child was delegated, spelled exactly as its scope entry names it; one no usable record covers is listed as skipped. Repeat per cluster. Required with --record-file.")
+    assemble_parser.add_argument(
+        "--listing-unavailable",
+        action="append",
+        metavar="PROJECT",
+        help="A project in scope whose clusters the delegate tool's page didn't list: one it names among the projects "
+        "listed elsewhere. Each gets a scope entry naming the gap, `cluster listing unavailable`. Repeat per project; with "
+        "--record-file or --manifest-file, or alone when no cluster was listed.",
+    )
+    assemble_parser.add_argument(
+        "--listing-unavailable-more",
+        metavar="N",
+        help="The count the delegate tool's page folded into \", and N more\" projects listed elsewhere, or `unknown`: "
+        "named in the gap beside the --listing-unavailable projects.",
+    )
     assemble_parser.add_argument("--own-records", metavar="PATH", help="The parent's own working record (skipped, declared, resolved, searched), built with `record`.")
     assemble_parser.add_argument("--out", default=None, help="Write here rather than to the run's findings path.")
     assemble_parser.add_argument("--overwrite", action="store_true", help="Replace an assembled document whose recommendations `fill` already wrote.")

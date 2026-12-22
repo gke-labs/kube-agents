@@ -32,6 +32,7 @@ GO_LIST_PATHS_OPEN = "var fleetShapeListPaths = []fleetShapeListPath{"
 GO_LIST_PATHS_CLOSE = "}"
 GO_DESCRIBE_FIELDS_OPEN = "var describeClusterFields = []googleapi.Field{"
 GO_MASTER_AUTH_FIELD_PREFIX = "masterAuth/"
+GO_NODE_POOL_FIELD_PREFIX = "nodePools/"
 GO_COMMENT = re.compile(r"//.*$", re.MULTILINE)
 # One struct literal and its trailing comma; the fields inside are split on
 # commas, which no field value here carries.
@@ -178,10 +179,13 @@ class FleetShapeCountListParity(unittest.TestCase):
         cluster reads 0 nodes with outcome counted, and nothing else says so."""
         fields = set(GO_DESCRIBED_FIELD.findall(go_source()))
         self.assertTrue(fields, f"{FLEETSHAPE_GO.relative_to(REPO_ROOT)} reads no field off the describe")
+        projected_fields = set(watcher_policy.CLUSTER_FIELDS)
+        if watcher_policy.CLUSTER_NODE_POOL_FIELDS:
+            projected_fields.add("nodePools")
         for field in sorted(fields):
             json_name = field[0].lower() + field[1:]
             self.assertIn(
-                json_name, watcher_policy.CLUSTER_FIELDS,
+                json_name, projected_fields,
                 f"the probe reads described.{field} but the broker's projection drops {json_name!r}; "
                 "through the broker that cluster would read 0 nodes and still count",
             )
@@ -216,11 +220,12 @@ class FleetShapeCountListParity(unittest.TestCase):
             go_fields.add(match.group(1))
         broker_fields = set(watcher_policy.CLUSTER_FIELDS) | {
             f"{GO_MASTER_AUTH_FIELD_PREFIX}{name}" for name in watcher_policy.CLUSTER_MASTER_AUTH_FIELDS
-        }
+        } | {f"{GO_NODE_POOL_FIELD_PREFIX}{name}" for name in watcher_policy.CLUSTER_NODE_POOL_FIELDS}
         self.assertEqual(
             go_fields,
             broker_fields,
-            "endpoint.go describeClusterFields drifted from watcher_policy CLUSTER_FIELDS + CLUSTER_MASTER_AUTH_FIELDS",
+            "endpoint.go describeClusterFields drifted from watcher_policy CLUSTER_FIELDS + "
+            "CLUSTER_MASTER_AUTH_FIELDS + CLUSTER_NODE_POOL_FIELDS",
         )
 
 

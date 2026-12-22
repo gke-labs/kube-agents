@@ -11,7 +11,7 @@ A worker pod runs one harness: the agent loop that holds the model conversation 
 
 Selection is pod configuration only. It isn't on an agent's card, and no bus subject or permission depends on it.
 
-An AgentProfile's workers take `spec.harness.type` ([AgentProfile](/kube-agents/operator/agentprofile-crd/)), and chat session pods take `spec.harness.sessionWorker.type` on the PlatformAgent ([PlatformAgent](/kube-agents/operator/platformagent-crd/)). Leave either field out to get the default, `core-agent`.
+An AgentProfile's workers take `spec.harness.type` ([AgentProfile](/operator/agentprofile-crd/)), and chat session pods take `spec.harness.sessionWorker.type` on the PlatformAgent ([PlatformAgent](/operator/platformagent-crd/)). Leave either field out to get the default, `core-agent`.
 
 The API accepts only `core-agent` and, so that existing objects still validate, `claude-code`. The worker image no longer carries Claude Code, so:
 
@@ -20,7 +20,7 @@ The API accepts only `core-agent` and, so that existing objects still validate, 
 
 ## Each turn
 
-The harness starts as a fresh process for each turn and ends with it, and a shell command left running in the background is stopped when the turn ends. The worker keeps the conversation's history, so the next turn of the same conversation resumes from it for as long as the pod runs. A message sent to a running turn waits, and is delivered as the next turn once that one ends. The model's text reaches the task's progress as it arrives, without a trailing `[next: …]` step line.
+The harness starts as a fresh process for each turn and ends with it, and a shell command left running in the background is stopped when the turn ends. The worker keeps the conversation's history, so the next turn of the same conversation resumes from it for as long as the pod runs. A message sent to a running turn waits, and is delivered as the next turn once that one ends. The model's text reaches the task's progress as it arrives, without a trailing `[next: …]` step line or `[confirm: …]` line. A `[confirm: …]` line offers a change, and only the final reply carries it.
 
 ## Tools
 

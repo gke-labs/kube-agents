@@ -155,6 +155,28 @@ func TestAMigratedRunIsRefusedByAProfileWithoutUnattended(t *testing.T) {
 	}
 }
 
+// A migrated run stays at the built-in unattended tier, the only tier its
+// credential is carried at: a profile whose unattended mode is a Tier
+// resource (#9769) refuses it, where a built-in run there goes at that tier.
+func TestAMigratedRunIsRefusedByAProfileWhoseUnattendedModeIsATierResource(t *testing.T) {
+	loadModeTiers(t)
+	view := migratedSchedule()
+	// On a cluster, so the refusal isn't the one a run naming no cluster
+	// gets at a Tier resource.
+	view.Profile, view.Parameters = "nightlyonly", targetParams("p1", "us-east1", "prod")
+	tr := startMigratedRig(t, view)
+	tr.g.profiles.put("nightlyonly", &lib.AgentCard{Name: "nightlyonly", Tiers: []string{"read", "nightly"}, Parameters: clusterParams})
+	s := migratedSubmit()
+	s.Profile, s.Parameters = "nightlyonly", targetParams("p1", "us-east1", "prod")
+	reply := tr.submit(t, "schedule", s)
+	if reply.Refused == nil || reply.Refused.Reason != lib.TriggerRefusedTierNotAllowed || !strings.Contains(reply.Refused.Detail, "does not allow the unattended tier") {
+		t.Fatalf("reply = %+v; want refused tier_not_allowed for the unattended tier", reply)
+	}
+	if n := len(tr.submissions()); n != 0 {
+		t.Fatalf("a refused run published %d submission(s)", n)
+	}
+}
+
 // The submission's own shape is lib's: a creator, a stream or a script, or an
 // event source, on the migrated origin is refused as malformed.
 func TestAMalformedMigratedSubmissionIsRefused(t *testing.T) {

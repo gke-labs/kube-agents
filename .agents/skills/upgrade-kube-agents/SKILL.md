@@ -40,7 +40,7 @@ Use this skill when asked to upgrade the `kube-agents` Platform Agent or operato
   qualify, even for p0 failures or after they approve a post. In each of these cases, hand over the
   draft with the two places the user can send it: the tracker at
   <https://github.com/gke-labs/kube-agents/issues>, where they open the issue themselves, and the
-  feedback form at <https://gke-labs.github.io/kube-agents/feedback>, which needs no GitHub account
+  feedback form at <https://kubeagents.dev/feedback>, which needs no GitHub account
   and is the only path for an enterprise-managed account; do not submit the form for them.
   Eligibility does not grant missing GitHub API permissions; handle denied writes with the
   draft/partial-write fallback below.
@@ -186,6 +186,14 @@ Use a SemVer release tag or the full 40-character commit SHA behind a validated 
 refs such as `latest` and `main` are rejected so the upgrade scripts and container images stay on
 the same revision. A copy of the script carrying no baked version — one built from `main` — has no
 default, and there the flag is the only way to name a revision.
+
+The registry the install pulls from must hold the images at that revision: `ghcr.io` holds releases
+only, so a commit SHA needs `REGISTRY_PREFIX` set to a registry that holds that commit's images.
+Before its first write the run asks the registry (GHCR, or Artifact Registry with the `gcloud`
+login) for each image at the target tag. It stops, with each missing reference listed and nothing
+changed, when an image the install uses is not there; `--plan` reports the same as a warning. Do
+not pass `--skip-image-check` to get past that refusal unless the user confirms the cluster can
+pull those images.
 
 Two flags change what the run targets, and both read differently depending on whether the copy of
 the script carries a baked version. A release copy's version is in place before any flag is parsed,

@@ -466,7 +466,7 @@ func TestPostHomeReportHandsTheCardToTheRoute(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := n.postHomeReport(ctx, testHome, "", "Compliance audit.", json.RawMessage(storedCard))
+		_, err := n.postHomeReport(ctx, testHome, "", "Compliance audit.", json.RawMessage(storedCard), "")
 		done <- err
 	}()
 	var job notifyJob

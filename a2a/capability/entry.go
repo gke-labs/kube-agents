@@ -9,7 +9,8 @@
 // written a key; and every reference pins a revision, so an entry rewritten
 // after it was resolved no longer resolves. The gateway also signs the entries
 // it mints, and the verifier checks a signature when an entry carries one
-// (signing.go); an unsigned entry is still accepted.
+// (signing.go); an unsigned entry is still accepted, below the signed-since
+// gate (gate.go).
 //
 // The package holds the data shapes and the rules. The chain walk is in
 // verify.go and is the verification service's alone — 09 §4 is explicit that no
@@ -136,7 +137,8 @@ type Entry struct {
 	Profile string `json:"profile,omitempty"`
 
 	// Trigger is the unattended trigger the gateway minted this grant for
-	// (#4685, Track 2). It is set only at the unattended tier, and only on
+	// (#4685, Track 2). It is set only at a tier of the unattended mode (the
+	// built-in unattended or a Tier resource of that mode, #9769), and only on
 	// a grant a trigger's submission started. profile.run is refused unless
 	// the request names this same trigger, or none when this is nil, so the
 	// trigger the dispatcher puts in the task credential is the grant's. A
@@ -320,8 +322,10 @@ func (e Entry) Validate() error {
 		return refuse("entry carries a requester whose shape is not valid")
 	case e.ScheduledRun != nil && e.ScheduledRun.validate() != nil:
 		return refuse("entry carries a scheduled run whose shape is not valid")
-	case e.Trigger != nil && e.Tier != TierUnattended:
-		return refuse("entry names a trigger at a tier that is not unattended")
+	// By verb set too (#9769): a trigger runs at the unattended-mode tier its
+	// profile lists, the built-in unattended or a Tier resource of that mode.
+	case e.Trigger != nil && !t.unattendedProfile(e.Tier):
+		return refuse("entry names a trigger at a tier that is not of the unattended mode")
 	case e.Trigger != nil && e.Trigger.validate() != nil:
 		return refuse("entry carries a trigger whose shape is not valid")
 	// The child-script claim (#8282): read tier only, on a profile grant,
