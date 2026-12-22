@@ -209,6 +209,7 @@ jobs:
               - "agents/platform/skills/version-control/scripts/vcs.py"
               - "agents/platform/scripts/mcp_policy.py"
               - "agents/fleet-audit/persona/**"
+              - "agents/fleet-audit-project/persona/**"
               - "agents/*/persona/**"
               - ".github/workflows/docker-publish-ghcr.yml"
               - "agents/platform/skills/fleet-audit/references/findings-document.md"
