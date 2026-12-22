@@ -182,6 +182,10 @@ const (
 	// onboardingReasonNotStarted is a first-boot run-now the schedule dropped without starting
 	// a task.
 	onboardingReasonNotStarted = "NotStarted"
+
+	// onboardingReasonSuperseded is a first-boot run-now a person's run-now replaced before
+	// the record saw its task.
+	onboardingReasonSuperseded = "Superseded"
 )
 
 // onboardingStatus is the status.onboarding this pass writes, from the operator's onboarding
@@ -222,7 +226,8 @@ func (r *PlatformAgentReconciler) onboardingStatus(ctx context.Context, agent *a
 // record nor lend it its own run's outcome. A first-boot run-now the schedule dropped without
 // starting a task (a gateway refusal such as profile_unknown, or the gateway unreachable past
 // the starting deadline) ends Failed with onboardingReasonNotStarted: the row runs only by
-// run-now, so nothing tries it again.
+// run-now, so nothing tries it again. One a person's run-now replaced before the record saw
+// its task ends Failed with onboardingReasonSuperseded.
 func onboardingStatusFor(have *agentv1alpha1.PlatformAgentOnboardingStatus, sched *agentv1alpha1.AgentSchedule, now time.Time) *agentv1alpha1.PlatformAgentOnboardingStatus {
 	if have != nil && (have.Phase == onboardingPhaseSucceeded || have.Phase == onboardingPhaseFailed) {
 		return have
@@ -233,7 +238,15 @@ func onboardingStatusFor(have *agentv1alpha1.PlatformAgentOnboardingStatus, sche
 	}
 	handled := st.LastHandledRunNow == onboardingFirstBootToken
 	if !handled && sched.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] != onboardingFirstBootToken {
-		return have
+		if have == nil || (st.PendingSlot != nil && st.PendingSlot.RunNow == onboardingFirstBootToken) {
+			return have
+		}
+		// A person's run-now replaced the first-boot one before this record saw a task: the
+		// schedule ran theirs instead, or adopted the first-boot task under their token, so
+		// no task can be told apart as the first-boot run's.
+		out := have.DeepCopy()
+		out.Phase, out.Reason, out.CompletedAt = onboardingPhaseFailed, onboardingReasonSuperseded, ptrTime(now)
+		return out
 	}
 	out := &agentv1alpha1.PlatformAgentOnboardingStatus{Phase: onboardingPhaseRequested, RequestedAt: metav1.NewTime(now)}
 	if have != nil {

@@ -4063,11 +4063,16 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # I-145: a report credential also reaches the seven read verbs a
         # repository-read credential reaches, but only for a built-in run of a
         # schedule REPORT_VCS_READ_SCHEDULES lists, on the profile listed for
-        # it. The table ships empty, so the readers are inert until a later
-        # release names a schedule. Driven through _admit_task with a gate
-        # that admits a stand-in, with one schedule listed for the test.
+        # it. The table lists the compliance audit on the fleet-audit profile,
+        # and nothing else. Driven through _admit_task with a gate that
+        # admits a stand-in: first the table as shipped, then one schedule
+        # listed for the test.
         cp = h.credential_proxy
-        self.assertEqual({}, dict(cp.REPORT_VCS_READ_SCHEDULES), "the readers ship before any schedule is listed")
+        self.assertEqual(
+            {"compliance-audit": "fleet-audit"},
+            dict(cp.REPORT_VCS_READ_SCHEDULES),
+            "the table names the compliance audit, on the fleet-audit profile, and nothing else",
+        )
         principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
 
         def tick(**over):
@@ -4101,12 +4106,49 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
         reads = [("POST", f"/v1/vcs/{verb}") for verb in sorted(cp.REPO_READ_VCS_VERBS)]
         self.assertEqual(7, len(reads))
-        # Shipped empty: a tick of any schedule gets no version-control read verb.
-        for method, path in reads:
-            with self.subTest(table="shipped", path=path):
-                admitted, replies = admit(tick(), method, path)
+        refused = [
+            ("POST", "/v1/exec"),
+            ("POST", h.mcp_policy.MCP_RELAY_PREFIX + "gke"),
+            ("GET", cp.API_RELAY_PREFIX + "projects/proj-a"),
+            ("GET", "/v1/a-route-added-later"),
+            ("GET", "/v1/vcs/clone"),
+            ("POST", "/v1/vcs/clone?x=1"),
+            ("POST", "/v1/vcs/issue_list"),
+            ("POST", "/v1/vcs/capabilities"),
+        ]
+        refused += [("POST", f"/v1/vcs/{verb}") for verb in sorted(
+            cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE] - cp.REPO_READ_VCS_VERBS
+        )]
+        self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
+        self.assertIn(("POST", "/v1/vcs/publish"), refused)
+        # As shipped: the compliance audit's built-in run reaches the reads on
+        # the fleet-audit profile, and no write, exec or relay. Its canary,
+        # another schedule, and the compliance audit on another profile get
+        # no version-control read verb.
+        compliance = dict(name="schedule/compliance-audit", origin="builtin", stream="compliance-audit")
+        listed = tick(trigger=compliance, profile="fleet-audit")
+        for method, path in reads + [("GET", "/v1/audit-reports/compliance-audit/no_forge%2Flocal/latest")]:
+            with self.subTest(table="shipped", listed=path):
+                admitted, replies = admit(listed, method, path)
+                self.assertTrue(admitted, replies)
+        for method, path in refused:
+            with self.subTest(table="shipped", listed_refused=path):
+                admitted, replies = admit(listed, method, path)
                 self.assertFalse(admitted)
                 self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        for name, task in (
+            ("its canary", tick(profile="fleet-audit", trigger=dict(
+                name="schedule/compliance-audit-canary", stream="compliance-audit-canary"))),
+            ("another fleet audit", tick(profile="fleet-audit", trigger=dict(
+                name="schedule/ai-security-audit", stream="ai-security-audit"))),
+            ("another profile", tick(trigger=compliance, profile="cluster")),
+            ("not a built-in", tick(profile="fleet-audit", trigger=dict(compliance, origin="user"))),
+        ):
+            for method, path in reads:
+                with self.subTest(table="shipped", refused=name, path=path):
+                    admitted, replies = admit(task, method, path)
+                    self.assertFalse(admitted)
+                    self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
         original = cp.REPORT_VCS_READ_SCHEDULES
         cp.REPORT_VCS_READ_SCHEDULES = types.MappingProxyType({"project-review": "project-planner"})
         try:
@@ -4114,21 +4156,6 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 with self.subTest(listed=path):
                     admitted, replies = admit(tick(), method, path)
                     self.assertTrue(admitted, replies)
-            refused = [
-                ("POST", "/v1/exec"),
-                ("POST", h.mcp_policy.MCP_RELAY_PREFIX + "gke"),
-                ("GET", cp.API_RELAY_PREFIX + "projects/proj-a"),
-                ("GET", "/v1/a-route-added-later"),
-                ("GET", "/v1/vcs/clone"),
-                ("POST", "/v1/vcs/clone?x=1"),
-                ("POST", "/v1/vcs/issue_list"),
-                ("POST", "/v1/vcs/capabilities"),
-            ]
-            refused += [("POST", f"/v1/vcs/{verb}") for verb in sorted(
-                cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE] - cp.REPO_READ_VCS_VERBS
-            )]
-            self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
-            self.assertIn(("POST", "/v1/vcs/publish"), refused)
             for method, path in refused:
                 with self.subTest(listed_refused=path):
                     admitted, replies = admit(tick(), method, path)
@@ -10456,9 +10483,12 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # under the curator's _R_.> grant too.
         manifests = (h.REPO_ROOT / self._MANIFESTS).read_text()
         app = manifests[manifests.index("  APP {\n    exports [\n"):]
-        exports = app[: app.index("\n    ]\n")]
+        # The list closes on its own line, or straight after the last
+        # appended helper's call.
+        exports = app[: re.search(r"[\n`]    \]\n", app).start()]
         self.assertNotIn("service:", exports)
-        calls = re.findall(r"\b(a2a\w+)\(\)", exports)
+        # Every helper appended to the list, with or without the agent.
+        calls = re.findall(r"\b(\w+ExportLines)\((?:agent)?\)", exports)
         self.assertIn("a2aMemoryProjectExportLines", calls)
         services = []
         for fn in calls:
@@ -13070,7 +13100,7 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         body = h.go_function_body(src, "consoleRead")
         # The person comes from the token the gateway verified, never the ask.
         self.assertIn("subject, err := identity.Verify(ctx, ask.Token)", body)
-        self.assertIn("consolePersonPrefix+subject", body)
+        self.assertIn("consolePersonPrefix+consolePersonID(identity.Issuer(), subject)", body)
         # Owned is the owner, exactly, on a console conversation.
         self.assertIn("rec != nil && rec.Owner != nil && *rec.Owner == person && strings.HasPrefix(rec.Key, consoleKeyPrefix)", body)
         self.assertIn("if !owned(rec) {\n\t\t\treturn notFound", body)
@@ -13092,6 +13122,40 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         self.assertIn("\t\t\tg.postConsoleRefusal(msg, notice)\n\t\t\treturn\n\t\t}\n\t\tg.takeConsoleReply(", route)
         check = route.index("g.consoleOwnerCheck(rec, msg)")
         self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
+
+
+class A3AConsoleTurnRunsAboveReadOnlyForAVerifiedListedPerson(unittest.TestCase):
+    """A console person's tier (#9346), read as source.
+
+    The first path for a console turn above read. A membership entry names a
+    console person by the login token's subject, keyed under the issuer of
+    the gateway's own login check. The person's id on a turn is set only
+    after that check verifies the token. The console's shared principal can
+    never match an entry, and with no check no console entry is keyed at all.
+    """
+
+    _CONSOLE = "a2a/gateway/console.go"
+    _TIERS = "a2a/gateway/tier_membership.go"
+    _GATEWAY = "a2a/gateway/gateway.go"
+
+    def test_A3_a_console_person_is_named_only_after_the_gateway_verifies_the_token(self) -> None:
+        src = (h.REPO_ROOT / self._CONSOLE).read_text()
+        verify = src.index("subject, err := a.identity.Verify(ctx, f.Token)")
+        refuse = src.index("if err != nil || !consoleSubjectUsable(subject) {", verify)
+        person = src.index("msg.ConsolePerson = consolePersonID(a.identity.Issuer(), subject)", verify)
+        self.assertLess(refuse, person, "the person must be set only after a refusal returns")
+        self.assertIn("return issuer + \" \" + subject", h.go_function_body(src, "consolePersonID"))
+
+    def test_A3_a_console_member_is_keyed_under_the_login_checks_issuer_or_not_at_all(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._TIERS).read_text(), "buildTierMembers")
+        self.assertIn("if consoleIssuer == \"\" {\n\t\t\t\tcontinue", body)
+        self.assertIn("id = consolePersonPrefix + consolePersonID(consoleIssuer, strings.TrimSpace(id))", body)
+        gw = (h.REPO_ROOT / self._GATEWAY).read_text()
+        self.assertIn("consoleIssuer = consoleIdentity.Issuer()", gw)
+        self.assertIn("tierMembers := buildTierMembers(o.Config.TierMembership, ps, consoleIssuer)", gw)
+        tier = h.go_function_body((h.REPO_ROOT / self._TIERS).read_text(), "tierOf")
+        self.assertIn("if t, ok := g.tierMembers[r]; ok {", tier)
+        self.assertIn("return capability.TierRead", tier)
 
 
 class A3TheWebConsoleReachesTheBusOnlyWithItsSwitchOn(unittest.TestCase):

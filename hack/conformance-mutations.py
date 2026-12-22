@@ -1994,14 +1994,34 @@ MUTATIONS: list[Mutation] = [
         "reviewed -- until its model output publishes a branch or calls /v1/exec",
     ),
     Mutation(
-        "A3-report-vcs-read-table-ships-a-schedule",
+        "A3-report-vcs-read-table-lists-the-canary",
         "agents/platform/scripts/credential_proxy.py",
-        ("REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({})\n",
-         "REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({\"project-review\": \"project-planner\"})\n"),
+        ("    \"compliance-audit\": \"fleet-audit\",\n})\n",
+         "    \"compliance-audit\": \"fleet-audit\",\n    \"compliance-audit-canary\": \"fleet-audit\",\n})\n"),
         "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
-        "list the schedule in the same release as the readers, to save one -- "
-        "so a rollback of the broker alone leaves a table entry the older "
-        "client and verifiers never shipped beside",
+        "list the canary beside its audit, since it runs the same checks -- "
+        "so a shadow run reads every managed repository though no flip "
+        "listed it",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-lists-another-fleet-audit",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"compliance-audit\": \"fleet-audit\",\n})\n",
+         "    \"compliance-audit\": \"fleet-audit\",\n    \"ai-security-audit\": \"fleet-audit\",\n})\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "list every fleet audit at once, to save a pull request per flip -- "
+        "so an audit whose flip isn't prepared reads every managed repository "
+        "a release early",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-drops-the-profile-pin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    \"compliance-audit\": \"fleet-audit\",\n",
+         "    \"compliance-audit\": \"cluster\",\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "pin the audit to another profile in the table and not the schedule "
+        "-- so the fleet-audit run is refused its reads and another "
+        "profile's run of that schedule gets them",
     ),
     Mutation(
         "A3-repo-read-credential-any-route",
@@ -2604,6 +2624,15 @@ MUTATIONS: list[Mutation] = [
         "test_A3_app_exports_one_service_the_project_query",
         "export a second service from APP -- its requesters' replies land under "
         "_R_. too, where the curator's grant reaches them",
+    ),
+    Mutation(
+        "A3-app-exports-a-service-through-an-agent-helper",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ('fmt.Fprintf(&b, "      { stream: %q, accounts: [ TRUSTED ] }\\n", subject)\n\t}\n\treturn b.String()\n}\n\nfunc triageWatchersTrustedImportLines(',
+         'fmt.Fprintf(&b, "      { service: %q, accounts: [ TRUSTED ] }\\n", subject)\n\t}\n\treturn b.String()\n}\n\nfunc triageWatchersTrustedImportLines('),
+        "test_A3_app_exports_one_service_the_project_query",
+        "export the watchers' submit subjects from APP as services, from a helper "
+        "that takes the agent -- the row must read those helpers too",
     ),
     Mutation(
         "A3-curator-publishes-a-chat-subject",
@@ -5706,6 +5735,19 @@ Mutation(
         "project agent-api-auth's bus audience on the Hermes container's token "
         "to reuse a volume -- the model's container then authenticates as "
         "agent-api-auth's own bus principal",
+    ),
+    Mutation(
+        "C1-agent-api-auth-bus-token-mounted-in-platform-agent",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-triage-watchers.yaml",
+        ('              name: agent-credential-proxy-token\n              readOnly: true\n',
+         '              name: agent-credential-proxy-token\n              readOnly: true\n'
+         '            - mountPath: /var/run/secrets/a2a-bus-agent-api-auth\n'
+         '              name: a2a-bus-agent-api-auth-token\n'
+         '              readOnly: true\n'),
+        "test_C1_the_agent_api_auth_bus_token_stays_out_of_the_agent_container",
+        "mount the watchers' bus token beside the chat token in platform-agent so "
+        "a skill can submit a triage run itself -- the model's container then "
+        "authenticates as triage-watchers",
     ),
     Mutation(
         "C1-rendered-role-grants-token-create",
@@ -8869,6 +8911,31 @@ Mutation(
         "post the refusal and let the turn carry on, since the person was told "
         "-- the non-owner's text then reaches the agent and the owner's "
         "transcript",
+    ),
+    Mutation(
+        "A3-console-person-before-the-check",
+        "a2a/gateway/console.go",
+        ("\t\tsubject, err := a.identity.Verify(ctx, f.Token)\n",
+         "\t\tsubject, err := a.identity.Verify(ctx, f.Token)\n\t\tmsg.ConsolePerson = consolePersonID(a.identity.Issuer(), subject)\n"),
+        "test_A3_a_console_person_is_named_only_after_the_gateway_verifies_the_token",
+        "name the person as soon as the token is read, since a refused one returns "
+        "anyway -- until a code path between the two uses the unverified subject",
+    ),
+    Mutation(
+        "A3-console-member-keyed-without-a-check",
+        "a2a/gateway/tier_membership.go",
+        ("\t\t\tif consoleIssuer == \"\" {\n\t\t\t\tcontinue\n\t\t\t}\n", ""),
+        "test_A3_a_console_member_is_keyed_under_the_login_checks_issuer_or_not_at_all",
+        "key console members with no login check, since no turn verifies anyway "
+        "-- the key then names an issuer-less person a later check could match",
+    ),
+    Mutation(
+        "A3-console-member-keyed-on-sub-alone",
+        "a2a/gateway/tier_membership.go",
+        ("id = consolePersonPrefix + consolePersonID(consoleIssuer, strings.TrimSpace(id))", "id = consolePersonPrefix + strings.TrimSpace(id)"),
+        "test_A3_a_console_member_is_keyed_under_the_login_checks_issuer_or_not_at_all",
+        "key a console member by subject alone, since one issuer is configured "
+        "-- the same subject from another issuer is then the same person",
     ),
     Mutation(
         "A3-web-console-bus-peer-always",

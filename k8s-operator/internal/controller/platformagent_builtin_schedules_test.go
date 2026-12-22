@@ -1302,6 +1302,11 @@ func TestEveryFleetAuditCanaryGivesEachClusterTasksText(t *testing.T) {
 			continue
 		}
 		seen++
+		// The onboarding canary's prompt takes the record route with #10424 (its children's
+		// CLUSTER_INVENTORY_RECORD steps); until then it is a shadow run that stores no report.
+		if row.Name == onboardingCanaryName {
+			continue
+		}
 		if !strings.Contains(row.Spec.Prompt, "cluster task's text: ") {
 			t.Errorf("%s's prompt doesn't say what each cluster task's text is, so the persona would add its own record steps", row.Name)
 		}

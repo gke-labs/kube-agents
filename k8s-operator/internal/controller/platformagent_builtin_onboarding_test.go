@@ -45,7 +45,8 @@ func (g *builtinRig) runNow(t *testing.T) string {
 }
 
 // The shipped row: run-now only, a canary storing its report, on the fleet-audit profile, and
-// the table's only first-boot row.
+// the table's only first-boot row. Its first-boot run-now ships on with the record route, which
+// lets the run store its report.
 func TestTheShippedOnboardingRowIsARunNowOnlyCanary(t *testing.T) {
 	var first []string
 	for _, row := range builtinSchedules(builtinTestAgent()) {
@@ -326,6 +327,31 @@ func TestOnboardingStatusFollowsTheFirstBootRun(t *testing.T) {
 		LastHandledRunNow: onboardingFirstBootToken, LastTaskID: "t1", LastOutcome: agentv1alpha1.AgentScheduleOutcomeSucceeded, LastCompletionTime: &later}), now)
 	if ok.Phase != onboardingPhaseSucceeded || ok.Reason != "" {
 		t.Fatalf("succeeded: %+v", ok)
+	}
+}
+
+// A run-now a person sets before the record sees the first-boot task ends the record Failed
+// Superseded rather than Requested forever, whether the schedule ran theirs instead or
+// adopted the first-boot task under their token.
+func TestAFirstBootRunNowReplacedBeforeItsTaskEndsSuperseded(t *testing.T) {
+	now := onboardingTestNow
+	req := onboardingStatusFor(nil, onboardingSchedule(onboardingFirstBootToken, agentv1alpha1.AgentScheduleStatus{}), now)
+	for name, st := range map[string]agentv1alpha1.AgentScheduleStatus{
+		"theirs set before first-boot was claimed": {},
+		"theirs claimed instead":                   {LastHandledRunNow: "by-hand", PendingSlot: &agentv1alpha1.AgentSchedulePendingSlot{RunNow: "by-hand"}},
+		"first-boot's task adopted under theirs":   {LastHandledRunNow: "by-hand", ActiveTaskID: "t1"},
+		"first-boot's task ended under theirs":     {LastHandledRunNow: "by-hand", LastTaskID: "t1", LastOutcome: agentv1alpha1.AgentScheduleOutcomeSucceeded},
+	} {
+		got := onboardingStatusFor(req, onboardingSchedule("by-hand", st), now.Add(time.Minute))
+		if got == nil || got.Phase != onboardingPhaseFailed || got.Reason != onboardingReasonSuperseded || got.CompletedAt == nil || got.TaskID != "" || !got.RequestedAt.Time.Equal(now) {
+			t.Fatalf("%s: %+v", name, got)
+		}
+	}
+	// First-boot's slot still pending under the gateway's retries is still requested.
+	pending := onboardingStatusFor(req, onboardingSchedule("by-hand", agentv1alpha1.AgentScheduleStatus{
+		PendingSlot: &agentv1alpha1.AgentSchedulePendingSlot{RunNow: onboardingFirstBootToken}}), now.Add(time.Minute))
+	if pending != req {
+		t.Fatalf("a pending first-boot slot ended the record: %+v", pending)
 	}
 }
 

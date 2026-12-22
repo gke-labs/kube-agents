@@ -192,7 +192,7 @@ paths, to do the same work. The operator renders both volumes into the pod; the 
 names them and declares no volume of its own. The webhook refuses a mount of either on any
 other CR container, and on an init container or `extraVolumeMounts`, and the render leaves such
 a mount out of the Pod (`VolumesDropped` names it). The operator's other credential volumes
-(`event-watcher-ksa-token`, `event-watcher-kubeconfig`, `sandbox-ssh-secret`) are refused on
+(`event-watcher-ksa-token`, `event-watcher-kubeconfig`, `a2a-bus-agent-api-auth-token`, `sandbox-ssh-secret`) are refused on
 every CR container, the declared bridge included.
 
 The bridge starts no Hermes process: each task is a request to the agent container's API
