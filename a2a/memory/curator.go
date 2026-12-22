@@ -3257,8 +3257,8 @@ func (c *Curator) HandleQuery(ctx context.Context, req MemoryQueryRequest) (resp
 
 // queryRecordIndex returns the curator's own records and the two maps a
 // recall's passes look a hit up in (lookupRecordForRecallResult): the records
-// by id, then by document id. It takes c.mu for the read of the records
-// alone, so the caller must not hold it.
+// by id and by document id. It takes c.mu for the read of the records alone,
+// so the caller must not hold it.
 func (c *Curator) queryRecordIndex() ([]repoScopedRecord, map[string]Record, map[string]Record) {
 	c.mu.Lock()
 	scopedRecords := c.collectQueryRecordsLocked()

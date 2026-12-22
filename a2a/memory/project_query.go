@@ -21,10 +21,11 @@ import (
 // The project memory query (slice 2 of the project planner). The gateway asks
 // it on behalf of the named planner profile; the curator answers from
 // ProjectBankID, or, for a request whose records field says decisions, with
-// the shared bank's decision records (answerDecisionRecords), which is off
-// unless ProjectQueryDecisionsEnvVar turns it on. Its subject, request and
-// reply are separate from a2a.memory.query's, and a request names no bank and
-// no tag: the curator fixes both for each kind of record.
+// the shared bank's records under the shared tag (the decision records,
+// answerDecisionRecords), which is off unless ProjectQueryDecisionsEnvVar
+// turns it on. Its subject, request and reply are separate from
+// a2a.memory.query's, and a request names no bank and no tag: the curator
+// fixes both for each kind of record.
 const (
 	// SubjectProjectQuery is the project memory query's request/reply subject.
 	SubjectProjectQuery = "a2a.memory.project"
@@ -36,10 +37,17 @@ const (
 
 	// ProjectQueryRecordsProject and ProjectQueryRecordsDecisions are the two
 	// values a request's records field takes: the project records of the
-	// listed project repositories, or the shared bank's decision records. A
-	// request without the field asks for ProjectQueryRecordsProject.
+	// listed project repositories, or the shared bank's records under the
+	// shared tag (the decision records). A request without the field asks for
+	// ProjectQueryRecordsProject.
 	ProjectQueryRecordsProject   = "project"
 	ProjectQueryRecordsDecisions = "decisions"
+
+	// projectBackendOff and projectBackendHindsight are the backend a project
+	// reply names: off when nothing is asked of Hindsight, hindsight when the
+	// answer is its recall.
+	projectBackendOff       = "off"
+	projectBackendHindsight = "hindsight"
 
 	maxProjectRequestBytes    = 8 << 10
 	maxProjectQueryBytes      = 2 << 10
@@ -74,8 +82,8 @@ type ProjectQueryRequest struct {
 	Query      string `json:"query"`
 	MaxRecords int    `json:"max_records,omitempty"`
 	// Records says which records the query answers: ProjectQueryRecordsProject
-	// (also when absent) or ProjectQueryRecordsDecisions. Any other value is
-	// refused.
+	// (also when absent, empty or null) or ProjectQueryRecordsDecisions. Any
+	// other value is refused.
 	Records string `json:"records,omitempty"`
 	// Task is the asking task's id, for the curator's log line only, so it
 	// must look like one (reProjectTaskID): free text never reaches a log.
@@ -259,19 +267,21 @@ func (c *Curator) HandleProjectQuery(ctx context.Context, raw []byte) MemoryQuer
 // records: the shared bank's records under the shared tag, with or without a
 // project repository listed. The bank and the tag are fixed here; of the
 // request, only the query text, the record cap and the task id (for the log)
-// get in. The hits take the passes the shared query's Hindsight recall takes
-// (HandleQuery): a project record is never answered, and a record from an
-// untrusted source is framed as data. A hit carries no repository and no
-// sources, which are a project record's fields. With the branch switched off
+// get in. The bank is the shared bank's fixed name, not the bank the curator's
+// Hindsight client was started with, which HandleQuery reads. The hits take
+// the passes the shared query's Hindsight recall takes (HandleQuery): a
+// project record is never answered, and a record from an untrusted source is
+// framed as data. A hit carries no repository and no sources, which are a
+// project record's fields. With the branch switched off
 // (projectQueryDecisionsEnabled), or with no Hindsight, the answer is backend
 // "off" and says no more.
 func (c *Curator) answerDecisionRecords(ctx context.Context, resp MemoryQueryResponse, query string, maxRecords int, task string) MemoryQueryResponse {
 	resp.Bank = DefaultBankID
 	if !projectQueryDecisionsEnabled() || c.cfg.Hindsight == nil {
-		resp.Backend = "off"
+		resp.Backend = projectBackendOff
 		return resp
 	}
-	resp.Backend = "hindsight"
+	resp.Backend = projectBackendHindsight
 	hits, err := c.cfg.Hindsight.RecallScoped(ctx, DefaultBankID, RecallQuery{
 		Query: query, Tags: []string{SharedTag}, TagsMatch: tagsMatchAllStrict,
 	})
@@ -280,14 +290,18 @@ func (c *Curator) answerDecisionRecords(ctx context.Context, resp MemoryQueryRes
 		c.log.Warn("curator: decision recall failed", "task", task, "reason", "recall")
 		return resp
 	}
-	// The index HandleQuery gives the same two passes.
-	_, byID, byDocID := c.queryRecordIndex()
-	hits = dropProjectRecallResults(hits, c.cfg.RepoID, byID, byDocID)
-	if len(hits) > maxRecords {
-		hits = hits[:maxRecords]
-	}
+	// With no hit, neither pass has a record to look up, and the index (a
+	// read of the curator's records) is not built.
 	if len(hits) > 0 {
-		resp.Results = FrameRecallResultsForRepo(hits, c.cfg.RepoID, byID, byDocID)
+		// The index HandleQuery gives the same two passes.
+		_, byID, byDocID := c.queryRecordIndex()
+		hits = dropProjectRecallResults(hits, c.cfg.RepoID, byID, byDocID)
+		if len(hits) > maxRecords {
+			hits = hits[:maxRecords]
+		}
+		if len(hits) > 0 {
+			resp.Results = FrameRecallResultsForRepo(hits, c.cfg.RepoID, byID, byDocID)
+		}
 	}
 	c.log.Info("curator: project query answered", "task", task, "records", ProjectQueryRecordsDecisions, "results", len(resp.Results))
 	return resp

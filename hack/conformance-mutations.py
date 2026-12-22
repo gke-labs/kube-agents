@@ -2715,8 +2715,9 @@ MUTATIONS: list[Mutation] = [
          "docs, err := hs.ListDocumentsTagged(ctx, DefaultBankID, []string{repoTag})"),
         "test_A3_project_memory_lives_in_its_own_bank",
         "read a project record's sources from the shared bank's documents, "
-        "now that the file reads that bank for decision records -- a shared "
-        "document's metadata then passes as a project record's sources",
+        "now that the file reads that bank for decision records -- a project "
+        "record then answers with the sources of a shared document that has "
+        "its tag and id, or with none",
     ),
     Mutation(
         "A3-project-query-decisions-tags-from-request",

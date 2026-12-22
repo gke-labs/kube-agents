@@ -10588,7 +10588,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # Slice 2's project store (Go, read as source). Hindsight has no
         # per-caller auth, so the bank split guards against mistakes; the
         # boundary is the broker's gate and the subject grants. What this row
-        # pins is that no code path crosses the split.
+        # pins is that no code path crosses the split but one: the project
+        # query's function that answers decision records from the shared bank.
         curator = (h.REPO_ROOT / "a2a/memory/curator.go").read_text()
         hindsight = (h.REPO_ROOT / "a2a/memory/hindsight.go").read_text()
         query = (h.REPO_ROOT / "a2a/memory/project_query.go").read_text()

@@ -450,10 +450,11 @@ func TestTheProjectQueryDecodesStrictly(t *testing.T) {
 	}
 }
 
-// The query asks the project bank alone, for each listed repository's
-// active records, and answers each hit with its repository, tags, capped text
-// and sources as indexed ([] when the document has none). Hits from another
-// repository or not active are dropped, whatever the bank answered.
+// For project records, the query asks the project bank alone, for each listed
+// repository's active records, and answers each hit with its repository, tags,
+// capped text and sources as indexed ([] when the document has none). Hits
+// from another repository or not active are dropped, whatever the bank
+// answered.
 func TestTheProjectQueryAnswersFromTheProjectBank(t *testing.T) {
 	listProject(t, "acme/plans", "ACME/Plans")
 	const repo = "acme/plans"
@@ -708,9 +709,9 @@ func TestDecisionRecordsAreOffUnlessTheSwitchIsSet(t *testing.T) {
 // the shared bank alone, under the shared tag alone, whatever project
 // repositories the install lists. The hits take the shared recall's passes: a
 // project record is dropped, by its tags or by what the curator knows of its
-// document, and a record from an untrusted source is framed. No hit carries a
-// project record's fields, even when Hindsight's answer has keys by those
-// names.
+// document, and a record from an untrusted source is framed, by its tags or by
+// the curator's own record of it. No hit carries a project record's fields,
+// even when Hindsight's answer has keys by those names.
 func TestADecisionsQueryReadsTheSharedBankUnderTheSharedTag(t *testing.T) {
 	t.Setenv(ProjectQueryDecisionsEnvVar, "true")
 	listProject(t, "acme/plans")
@@ -721,6 +722,7 @@ func TestADecisionsQueryReadsTheSharedBankUnderTheSharedTag(t *testing.T) {
 		{"id": "LES-2026-303", "document_id": "okf:other/repo:LES-2026-303", "text": "project text by role", "tags": []string{SharedTag, "Role:Project"}},
 		{"id": "LES-2026-304", "document_id": "okf:Acme/Project:LES-2026-304", "text": "project text by document", "tags": []string{SharedTag, "kind:lesson"}},
 		{"id": "LES-2026-305", "document_id": "okf:acme/context:LES-2026-305", "text": "context lesson", "tags": []string{SharedTag, roleContextTag}},
+		{"id": "LES-2026-307", "document_id": "okf:acme/external:LES-2026-307", "text": "external lesson", "tags": []string{SharedTag, "kind:lesson"}},
 		{"id": "DEC-2026-306", "document_id": "okf:acme/gitops:DEC-2026-306", "text": "over the record cap", "tags": []string{SharedTag, "kind:decision"}},
 	}}
 	srv := httptest.NewServer(http.HandlerFunc(hs.serve))
@@ -731,9 +733,11 @@ func TestADecisionsQueryReadsTheSharedBankUnderTheSharedTag(t *testing.T) {
 	}
 	cur.mu.Lock()
 	cur.indexedRepoRecords = map[string][]Record{testProjectRepo: {projectRecord("LES-2026-304", goodPR)}}
+	// Untrusted by the curator's own record alone: the hit's tags don't say so.
+	cur.indexedRepoRecords["acme/external"] = []Record{{Meta: RecordMeta{ID: "LES-2026-307", Untrusted: true}}}
 	cur.mu.Unlock()
 
-	resp := cur.HandleProjectQuery(context.Background(), projectQuery(t, map[string]any{"records": "decisions", "max_records": 2, "task": "t-1"}))
+	resp := cur.HandleProjectQuery(context.Background(), projectQuery(t, map[string]any{"records": "decisions", "max_records": 3, "task": "t-1"}))
 	if resp.Error != "" || resp.Backend != "hindsight" || resp.Schema != ProjectReplySchema || resp.Bank != DefaultBankID {
 		t.Fatalf("%+v", resp)
 	}
@@ -750,8 +754,8 @@ func TestADecisionsQueryReadsTheSharedBankUnderTheSharedTag(t *testing.T) {
 			t.Errorf("a decision record carries project fields: %+v", r)
 		}
 	}
-	if !slices.Equal(ids, []string{"DEC-2026-301", "LES-2026-305"}) {
-		t.Fatalf("results %v, want the two shared records under the cap of 2, with no project record", ids)
+	if !slices.Equal(ids, []string{"DEC-2026-301", "LES-2026-305", "LES-2026-307"}) {
+		t.Fatalf("results %v, want the three shared records under the cap of 3, with no project record", ids)
 	}
 	if first := resp.Results[0]; first.Text != "shared decision" || first.Untrusted {
 		t.Errorf("first result %+v, want the record as recalled", first)
@@ -760,6 +764,11 @@ func TestADecisionsQueryReadsTheSharedBankUnderTheSharedTag(t *testing.T) {
 		!strings.HasPrefix(framed.Text, untrustedNoticeOpenPrefix) || !strings.HasSuffix(framed.Text, untrustedMemoryFooter) ||
 		!strings.Contains(framed.Text, "context lesson") {
 		t.Errorf("a context record came back unframed: %+v", framed)
+	}
+	if framed := resp.Results[2]; !framed.Untrusted || framed.UntrustedSource != UntrustedSourceExternal ||
+		!strings.HasPrefix(framed.Text, untrustedNoticeOpenPrefix) || !strings.HasSuffix(framed.Text, untrustedMemoryFooter) ||
+		!strings.Contains(framed.Text, "external lesson") {
+		t.Errorf("a record the curator knows as untrusted came back unframed: %+v", framed)
 	}
 	out, _ := json.Marshal(resp)
 	if bytes.Contains(out, []byte(`"source"`)) || bytes.Contains(out, []byte(`"repo"`)) {
