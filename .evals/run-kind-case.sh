@@ -14,11 +14,15 @@ readonly GITEA_ORG="eval"
 readonly GITEA_REPO="fleet-gitops"
 readonly GITEA_TOKEN_SECRET="gitea-forge-token"
 readonly GITEA_READY_ATTEMPTS=20
+readonly LOOPBACK_NO_PROXY="127.0.0.1,localhost"
 mkdir -p "${OUT_DIR}/logs"
 
 GITEA_PF_PID=""
 cleanup() {
-  [ -n "${GITEA_PF_PID}" ] && kill "${GITEA_PF_PID}" 2>/dev/null || true
+  if [ -n "${GITEA_PF_PID}" ]; then
+    kill "${GITEA_PF_PID}" 2>/dev/null || true
+    wait "${GITEA_PF_PID}" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
 
@@ -62,6 +66,8 @@ if kubectl --context "${CTX}" -n "${NS}" get "svc/${GITEA_SERVICE}" >/dev/null 2
   export BENCH_GITEA_API_ROOT="http://127.0.0.1:${GITEA_LOCAL_PORT}/api/v1"
   export BENCH_GITEA_TOKEN
   export BENCH_GITOPS_REPO="${GITEA_ORG}/${GITEA_REPO}"
+  export NO_PROXY="${NO_PROXY:+${NO_PROXY},}${LOOPBACK_NO_PROXY}"
+  export no_proxy="${no_proxy:+${no_proxy},}${LOOPBACK_NO_PROXY}"
 fi
 
 rm -rf bench/results

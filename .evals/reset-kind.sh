@@ -18,8 +18,13 @@ export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 GITEA_PF_PID=""
 TOKEN_DIR=""
 cleanup() {
-  [ -n "${GITEA_PF_PID}" ] && kill "${GITEA_PF_PID}" 2>/dev/null || true
-  [ -n "${TOKEN_DIR}" ] && rm -rf "${TOKEN_DIR}" || true
+  if [ -n "${GITEA_PF_PID}" ]; then
+    kill "${GITEA_PF_PID}" 2>/dev/null || true
+    wait "${GITEA_PF_PID}" 2>/dev/null || true
+  fi
+  if [ -n "${TOKEN_DIR}" ]; then
+    rm -rf "${TOKEN_DIR}" || true
+  fi
 }
 trap cleanup EXIT
 
@@ -46,11 +51,12 @@ if kubectl --context "${CTX}" -n "${NS}" get "deploy/${GITEA_SERVICE}" >/dev/nul
   done
   [ "${gitea_ready}" = "1" ] || { echo "ERROR: Gitea port-forward did not become ready during reset" >&2; exit 1; }
 
-  GITEA_API_URL="http://127.0.0.1:${GITEA_LOCAL_PORT}/api/v1" \
-  GITEA_TOKEN_FILE="${TOKEN_DIR}/token" \
-  GITEA_REPO_PATH="${GITEA_ORG}/${GITEA_REPO}" \
-  AGENT_BRANCH_PREFIX="${AGENT_BRANCH_PREFIX}" \
-  python3 - <<'PY'
+  env \
+    "GITEA_API_URL=http://127.0.0.1:${GITEA_LOCAL_PORT}/api/v1" \
+    "GITEA_TOKEN_FILE=${TOKEN_DIR}/token" \
+    "GITEA_REPO_PATH=${GITEA_ORG}/${GITEA_REPO}" \
+    "AGENT_BRANCH_PREFIX=${AGENT_BRANCH_PREFIX}" \
+    python3 - <<'PY'
 import json
 import os
 import pathlib
@@ -63,6 +69,8 @@ token = pathlib.Path(os.environ["GITEA_TOKEN_FILE"]).read_text(encoding="utf-8")
 repo = os.environ["GITEA_REPO_PATH"]
 prefix = os.environ["AGENT_BRANCH_PREFIX"]
 
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 def req(method, path, body=None, allow=(200, 201, 204)):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Authorization": f"token {token}", "Accept": "application/json"}
@@ -70,7 +78,7 @@ def req(method, path, body=None, allow=(200, 201, 204)):
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(api + path, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=30) as resp:
+        with opener.open(request, timeout=30) as resp:
             raw = resp.read().decode("utf-8", "replace")
             return resp.status, (json.loads(raw) if raw.strip() else None)
     except urllib.error.HTTPError as exc:
@@ -88,7 +96,7 @@ _, branches = req("GET", f"/repos/{repo}/branches?limit=50")
 for branch in branches or []:
     name = str(branch.get("name") or "")
     if name.startswith(prefix):
-        encoded = urllib.parse.quote(name, safe="")
+        encoded = urllib.parse.quote(name, safe="/")
         req("DELETE", f"/repos/{repo}/branches/{encoded}", allow=(204, 404))
 PY
 fi

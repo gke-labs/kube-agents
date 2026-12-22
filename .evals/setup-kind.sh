@@ -38,8 +38,13 @@ export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 KEY_DIR=""
 GITEA_PF_PID=""
 cleanup() {
-  [ -n "${GITEA_PF_PID}" ] && kill "${GITEA_PF_PID}" 2>/dev/null || true
-  [ -n "${KEY_DIR}" ] && rm -rf "${KEY_DIR}" || true
+  if [ -n "${GITEA_PF_PID}" ]; then
+    kill "${GITEA_PF_PID}" 2>/dev/null || true
+    wait "${GITEA_PF_PID}" 2>/dev/null || true
+  fi
+  if [ -n "${KEY_DIR}" ]; then
+    rm -rf "${KEY_DIR}" || true
+  fi
 }
 trap cleanup EXIT
 on_err() {
@@ -309,13 +314,14 @@ EOF
   done
   [ "${gitea_ready}" = "1" ] || { echo "ERROR: Gitea port-forward did not become ready" | tee -a "${LOG_FILE}" >&2; exit 1; }
 
-  GITEA_API_URL="http://127.0.0.1:${GITEA_LOCAL_PORT}/api/v1" \
-  GITEA_TOKEN_FILE="${KEY_DIR}/gitea_token" \
-  GITEA_ORG="${GITEA_ORG}" \
-  GITEA_REPO="${GITEA_REPO}" \
-  GITEA_SEED_PATH="clusters/${CLUSTER}/${DEMO_NS}/${DEMO_WORKLOAD}.yaml" \
-  GITEA_SEED_FILE="${KEY_DIR}/${DEMO_WORKLOAD}.yaml" \
-  python3 - >>"${LOG_FILE}" 2>&1 <<'PY'
+  env \
+    "GITEA_API_URL=http://127.0.0.1:${GITEA_LOCAL_PORT}/api/v1" \
+    "GITEA_TOKEN_FILE=${KEY_DIR}/gitea_token" \
+    "GITEA_ORG=${GITEA_ORG}" \
+    "GITEA_REPO=${GITEA_REPO}" \
+    "GITEA_SEED_PATH=clusters/${CLUSTER}/${DEMO_NS}/${DEMO_WORKLOAD}.yaml" \
+    "GITEA_SEED_FILE=${KEY_DIR}/${DEMO_WORKLOAD}.yaml" \
+    python3 - >>"${LOG_FILE}" 2>&1 <<'PY'
 import base64
 import json
 import os
@@ -330,6 +336,8 @@ repo = os.environ["GITEA_REPO"]
 seed_path = os.environ["GITEA_SEED_PATH"]
 seed_content = pathlib.Path(os.environ["GITEA_SEED_FILE"]).read_bytes()
 
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 def req(method, path, body=None, allow=(200, 201)):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Authorization": f"token {token}", "Accept": "application/json"}
@@ -337,7 +345,7 @@ def req(method, path, body=None, allow=(200, 201)):
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(api + path, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=30) as resp:
+        with opener.open(request, timeout=30) as resp:
             return resp.status
     except urllib.error.HTTPError as exc:
         if exc.code in allow:

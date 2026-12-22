@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -100,6 +101,72 @@ class EvalsKindTest(unittest.TestCase):
             self.assertIn(f"ARG {arg}=", sandbox_df)
         for arg in ("UV_VERSION", "UV_SHA256_AMD64", "UV_SHA256_ARM64"):
             self.assertIn(f"ARG {arg}=", platform_df)
+
+    def test_shell_scripts_do_not_reassign_readonly_vars(self):
+        readonly_re = re.compile(r"^\s*readonly\s+([A-Za-z_][A-Za-z0-9_]*)=")
+        assign_re = re.compile(r"(?:^|[ \t;|&(])([A-Za-z_][A-Za-z0-9_]*)=")
+        for path in sorted(EVALS_DIR.glob("*.sh")):
+            syntax = subprocess.run(
+                ["bash", "-n", str(path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(syntax.returncode, 0, f"{path.name}: {syntax.stderr}")
+
+            readonly_vars = set()
+            heredoc_delim = None
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+                if heredoc_delim is not None:
+                    if line.strip() == heredoc_delim:
+                        heredoc_delim = None
+                    continue
+                if "<<" in line and "<<<" not in line:
+                    m_hd = re.search(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?", line)
+                    if m_hd:
+                        heredoc_delim = m_hd.group(1)
+                stripped = line.lstrip()
+                if stripped.startswith("#"):
+                    continue
+                m_ro = readonly_re.match(line)
+                if m_ro:
+                    readonly_vars.add(m_ro.group(1))
+                    continue
+                for m_as in assign_re.finditer(line):
+                    if m_as.group(1) in readonly_vars:
+                        self.fail(
+                            f"{path.name}:{lineno} assigns readonly variable {m_as.group(1)} "
+                            "(bash aborts even on simple-command env prefixes; use `env \"VAR=...\" cmd`)"
+                        )
+
+        # Confirm bash with `set -euo pipefail` accepts passing readonly vars via `env`
+        # to python3, matching setup-kind.sh and reset-kind.sh.
+        probe = subprocess.run(
+            [
+                "bash",
+                "-euo",
+                "pipefail",
+                "-c",
+                "\n".join(
+                    [
+                        'readonly GITEA_ORG="eval"',
+                        'readonly GITEA_REPO="fleet-gitops"',
+                        'readonly AGENT_BRANCH_PREFIX="platform-agent/"',
+                        'env "GITEA_ORG=${GITEA_ORG}" "GITEA_REPO=${GITEA_REPO}" '
+                        '"AGENT_BRANCH_PREFIX=${AGENT_BRANCH_PREFIX}" python3 - <<\'PY\'',
+                        "import os",
+                        'assert os.environ["GITEA_ORG"] == "eval"',
+                        'assert os.environ["GITEA_REPO"] == "fleet-gitops"',
+                        'assert os.environ["AGENT_BRANCH_PREFIX"] == "platform-agent/"',
+                        "PY",
+                    ]
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
 
 
 if __name__ == "__main__":
