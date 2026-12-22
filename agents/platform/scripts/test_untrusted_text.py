@@ -115,6 +115,18 @@ class SubFoldedTest(unittest.TestCase):
             with self.subTest(text=ascii(text)):
                 self.assertEqual(self.sub(text), PLACEHOLDER_REPL)
 
+    def test_a_spelling_with_a_default_ignorable_letter_is_replaced(self):
+        # Default-ignorable code points outside the five categories (Hangul
+        # fillers are letters) are in the table too.
+        for code in (0x115F, 0x1160, 0x3164, 0xFFA0):
+            with self.subTest(code=f"U+{code:04X}"):
+                self.assertIn(code, untrusted_text.FOLD_DROPPED_CODES)
+                self.assertEqual(self.sub("ke" + chr(code) + "ep out"), PLACEHOLDER_REPL)
+
+    def test_whitespace_after_a_match_is_kept(self):
+        self.assertEqual(self.sub("keep_out\nnext"), "[TOKEN]\nnext")
+        self.assertEqual(self.sub("keep_out\u0301\tnext"), "[TOKEN]\tnext")
+
     def test_only_the_matched_span_is_replaced_and_the_rest_keeps_its_form(self):
         self.assertEqual(self.sub("jos\u00e9 ke\u0301ep_out \uff21PP 10\u00a0m"), "jos\u00e9 [TOKEN] \uff21PP 10\u00a0m")
         # A mark on the token's last letter goes with it; one on the next word stays.
@@ -126,9 +138,9 @@ class SubFoldedTest(unittest.TestCase):
 
         spans = untrusted_text._TOKEN_VIEW_DROPPED_RANGES.split()
         self.assertEqual(len(spans), 342)
-        self.assertEqual(len(untrusted_text.FOLD_DROPPED_CODES), 2778)
+        self.assertEqual(len(untrusted_text.FOLD_DROPPED_CODES), 6551)
         self.assertEqual(hashlib.sha256("".join(f"{span}\n" for span in spans).encode()).hexdigest(),
-                         "0f8a52ad4f64c419402a92af4770814a492358ad34a0bd77b0ac70cec653d18c")
+                         "0e561a822fa31c49e97b3e05ac2e94dee4fe02f5724b11cf433ccb24556ef734")
 
     def test_every_member_this_runtime_knows_is_in_the_table_and_dropped(self):
         import sys

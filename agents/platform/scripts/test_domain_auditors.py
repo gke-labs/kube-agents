@@ -2497,7 +2497,8 @@ class TestSanitizeCellReadsTheFoldedView(unittest.TestCase):
     """Each collector's sanitize_cell strips its marker through
     untrusted_text.sub_folded. Shown with a placeholder pattern, not the
     real marker: a spelling with a combining mark is replaced like the
-    plain one, and other text keeps its characters."""
+    plain one, and other text comes back as sanitize_cell's NFKC step
+    leaves it (an accented letter is unchanged)."""
 
     def test_each_collector_strips_through_the_folded_view(self):
         import kcc_fleet_audit
