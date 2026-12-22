@@ -3973,6 +3973,12 @@ _OPTION_CLICK_SUFFIX = "/click"
 #: have the click. It answers a second POST of it with the whole transcript,
 #: or it delivers the click again (``answerDuplicate`` and ``handleInject`` in
 #: ``a2a/gateway/inject.go``). Neither is its first answer to the click.
+# The failure text of a click whose answer the door gave from the click's
+# first submission (a deduplicated answer).
+_CLICK_ANSWER_DEDUPLICATED = (
+    "the door answered the click as a repeat of its message id, so its answer is the whole transcript "
+    "and what the click got is unknown"
+)
 _CLICK_REPLY_LOST = "the reply to the click was lost, so the first answer of the door is not known; the click was not sent again"
 _KEPT_REPORT_POLL_SECONDS = 5
 #: How long the inject door may take to answer after the restart.
@@ -5858,6 +5864,13 @@ class KubeAgentsHarness(AgentHarness):
             if not click_task and clicker.refusal in (inject.REFUSAL_PUBLISH_FAILED, inject.REFUSAL_UNVERIFIED_AUTHOR):
                 # The door did not hand the click to the gateway.
                 return _infra_failure(f"{directive}: the click started no task ({clicker.refusal_text}): {clicker.note}")
+            if not click_task and clicker.deduplicated:
+                # The door answered a repeat of the click's message id from
+                # its first submission, so its entries are the whole
+                # transcript and what the click got is unknown. A repeat
+                # would be answered the same way, so it is not sent again,
+                # and nothing here is graded.
+                return _infra_failure(f"{directive}: {_CLICK_ANSWER_DEDUPLICATED}: {clicker.note}")
             did = ""
             if click_task:
                 # The case requests no work from a task that the click opened.

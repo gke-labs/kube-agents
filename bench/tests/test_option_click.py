@@ -1269,6 +1269,29 @@ def test_a_click_with_no_reply_that_opened_a_task_gets_that_task_stopped(door, r
     assert _cancelled(door) == [CLICK_TASK, FIRST_TASK]
 
 
+@pytest.mark.parametrize("answer", ["refuse", "steer"])
+def test_a_deduplicated_click_answer_is_unknown_so_infrastructure_never_graded(door, answer):
+    """A click the door answers as a repeat of its message id (its first answer was
+    lost) carries the whole transcript: what the click got is unknown, so the run is
+    infrastructure, and no refused entry is graded on old text."""
+    door.click_while_running = answer
+    submit = door.submit
+
+    def deduplicated(request):
+        status, body = submit(request)
+        if inject.CLICKED_FIELD in request:
+            body = {**body, "deduplicated": True}
+        return status, body
+
+    door.submit = deduplicated
+    got = _run(CLICK_WHILE_RUNNING)
+    reason = _infra(got)
+    assert DIRECTIVE in reason and "answered the click as a repeat of its message id" in reason
+    assert not any(e.get("name") == option_click.REFUSED_ENTRY for e in got.trajectory if isinstance(e, dict))
+    assert len(_clicks(door)) == 1
+    assert _cancelled(door) == [FIRST_TASK]
+
+
 @pytest.mark.parametrize("fault", [PROXY_502, PROXY_504])
 def test_a_click_after_an_error_answer_that_is_not_of_a_standby_is_not_sent_again(door, respawns, fault):
     """The retry set covers the status, but only a standby says that the door
