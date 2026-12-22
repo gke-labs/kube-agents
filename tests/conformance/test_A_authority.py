@@ -34,6 +34,7 @@ import textwrap
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -7288,22 +7289,119 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             with self.subTest(case="another cluster is held", read=read[0]):
                 self.assertIsNone(self._relay_refusal(read, exclusions=self._relay_exclusions(held=(other,))))
 
-    def test_A3_a_profile_gets_no_monitoring_or_trace_read_while_the_install_excludes_a_cluster(self) -> None:
+    # A timeSeries read anchored to the task's cluster (cluster-a of proj-a),
+    # its reducer grouped by the three cluster labels.
+    ANCHORED_TIMESERIES_QUERY = (
+        "filter=" + urllib.parse.quote(
+            'metric.type="kubernetes.io/container/cpu/core_usage_time" AND resource.type="k8s_container"'
+            ' AND resource.labels.project_id="proj-a" AND resource.labels.location="us-central1"'
+            ' AND resource.labels.cluster_name="cluster-a"'
+        )
+        + "&aggregation.crossSeriesReducer=REDUCE_SUM"
+        + "".join(
+            "&aggregation.groupByFields=resource.labels." + label
+            for label in ("project_id", "location", "cluster_name")
+        )
+    )
+
+    def test_A3_a_profile_gets_no_unfiltered_monitoring_or_trace_read_while_the_install_excludes_a_cluster(self) -> None:
         # The broker has no filter for these reads that leaves an excluded cluster
         # out, so the task of another cluster of the project must not read them.
+        # A timeSeries read is admitted only anchored to the task's own cluster
+        # (#10271), and the metric descriptors carry no series.
         cp = h.credential_proxy
         other = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1", cluster="cluster-b")
         exclusions = self._relay_exclusions(excluded=(other,))
         for read in self.RELAY_READS:
             with self.subTest(read=read[0]):
-                if read[2] is None:
+                if read[0] == "gcp.api.monitoring.timeseries-list":
+                    self.assertEqual(
+                        cp.RULE_PROFILE_MONITORING_UNANCHORED,
+                        self._relay_refusal(read, exclusions=exclusions)[0],
+                    )
+                    self.assertIsNone(
+                        self._relay_refusal(read, exclusions=exclusions, query=self.ANCHORED_TIMESERIES_QUERY)
+                    )
+                elif read[0] == "gcp.api.monitoring.metricdescriptors-list" or read[2] is not None:
+                    # The Logging read stays: the broker adds the clause to its filter.
+                    self.assertIsNone(self._relay_refusal(read, exclusions=exclusions))
+                else:
                     self.assertEqual(
                         (cp.scope_exclude.RULE_EXCLUDED_CLUSTER, cp.PROFILE_API_RELAY_UNFILTERED),
                         self._relay_refusal(read, exclusions=exclusions),
                     )
-                else:
-                    # The Logging read stays: the broker adds the clause to its filter.
-                    self.assertIsNone(self._relay_refusal(read, exclusions=exclusions))
+
+    def test_A3_a_profile_timeseries_read_is_anchored_to_its_cluster_while_the_install_excludes_one(self) -> None:
+        # A filter that doesn't pin the task's project, location and cluster, or
+        # a reducer that doesn't group by all three, would let a reducer merge an
+        # excluded cluster's samples into a series that names no cluster.
+        cp = h.credential_proxy
+        read = self.RELAY_READS[0]
+        other = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1", cluster="cluster-b")
+        exclusions = self._relay_exclusions(excluded=(other,))
+        for name, query in (
+            ("no cluster anchor", self.ANCHORED_TIMESERIES_QUERY.replace("cluster_name%3D%22cluster-a%22", "pod_name%3D%22p%22")),
+            ("another cluster", self.ANCHORED_TIMESERIES_QUERY.replace("cluster-a", "cluster-b")),
+            ("an OR", self.ANCHORED_TIMESERIES_QUERY.replace("%20AND%20resource.type", "%20OR%20resource.type")),
+            ("a custom metric", self.ANCHORED_TIMESERIES_QUERY.replace("kubernetes.io", "custom.googleapis.com")),
+            ("no cluster group-by", self.ANCHORED_TIMESERIES_QUERY.replace("&aggregation.groupByFields=resource.labels.cluster_name", "")),
+        ):
+            with self.subTest(query=name):
+                self.assertEqual(
+                    cp.RULE_PROFILE_MONITORING_UNANCHORED,
+                    self._relay_refusal(read, exclusions=exclusions, query=query)[0],
+                )
+
+    def test_A3_a_profile_timeseries_answer_keeps_only_its_clusters_series(self) -> None:
+        # The answer is held too: a series passes only when its labels name the
+        # task's project, location and cluster, and the scope and hold files are
+        # read again when it comes.
+        cp = h.credential_proxy
+        other = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1", cluster="cluster-b")
+        principal = cp.Principal(
+            workload="system:serviceaccount:ns:profile", role=cp.CALLER_ROLE_PROFILE,
+            task=types.SimpleNamespace(report_only=False), task_target=self.TARGET,
+        )
+        rule = "gcp.api.monitoring.timeseries-list"
+        target, refusal = cp.profile_answer_refusal(principal, rule, self._relay_exclusions(excluded=(other,)))
+        self.assertEqual((self.TARGET, None), (target, refusal))
+
+        def series(cluster: str | None) -> dict:
+            labels = {"project_id": "proj-a", "location": "us-central1"}
+            if cluster is not None:
+                labels["cluster_name"] = cluster
+            return {"resource": {"labels": labels}, "points": []}
+
+        answer = json.dumps({"timeSeries": [series("cluster-a"), series("cluster-b"), series(None), {"points": []}]})
+        kept = json.loads(cp.monitoring_exclusion.filtered_answer(answer.encode(), "proj-a", "us-central1", "cluster-a"))
+        self.assertEqual([series("cluster-a")], kept["timeSeries"])
+        for case, exclusions, expected in (
+            ("the target excluded mid-read", self._relay_exclusions(excluded=(other, self.TARGET)),
+             cp.scope_exclude.RULE_EXCLUDED_CLUSTER),
+            ("the target held mid-read", self._relay_exclusions(excluded=(other,), held=(self.TARGET,)),
+             cp.scope_exclude.RULE_HELD_CLUSTER),
+        ):
+            with self.subTest(case=case):
+                self.assertEqual(expected, cp.profile_answer_refusal(principal, rule, exclusions)[1][0])
+        # The metric descriptors are cut to Google's own metrics: a descriptor a
+        # workload's first write created names that workload's metric.
+        descriptors = "gcp.api.monitoring.metricdescriptors-list"
+        self.assertEqual(
+            (self.TARGET, None),
+            cp.profile_answer_refusal(principal, descriptors, self._relay_exclusions(excluded=(other,))),
+        )
+        listed = json.dumps({"metricDescriptors": [
+            {"type": "kubernetes.io/container/cpu/core_usage_time"}, {"type": "prometheus.googleapis.com/app/gauge"},
+        ]}).encode()
+        self.assertEqual(
+            [{"type": "kubernetes.io/container/cpu/core_usage_time"}],
+            json.loads(cp.monitoring_exclusion.filtered_descriptors(listed))["metricDescriptors"],
+        )
+        # A Trace read that an exclusion met mid-read has no filter: refused.
+        self.assertEqual(
+            (cp.scope_exclude.RULE_EXCLUDED_CLUSTER, cp.PROFILE_API_RELAY_UNFILTERED),
+            cp.profile_answer_refusal(principal, "gcp.api.cloudtrace.traces-list", self._relay_exclusions(excluded=(other,)))[1],
+        )
 
     def test_A3_a_profile_log_read_through_the_relay_leaves_out_the_installs_two_namespaces(self) -> None:
         # The log rule on the relay: the body's filter gets the clause that

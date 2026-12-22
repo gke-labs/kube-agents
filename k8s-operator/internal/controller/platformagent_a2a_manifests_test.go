@@ -3911,6 +3911,8 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"credential.session.turn.*",
 		// The broker's schedule tool asks (cron epic #4685, piece 4), read only.
 		"credential.schedule.ask.*",
+		// Session pods' tool-call asks, read only.
+		"tools.session.ask.*",
 		"_INBOX.gateway.>",
 	}; !reflect.DeepEqual(sub, want) {
 		t.Errorf("gateway subscribe allow-list changed.\n got: %q\nwant: %q", sub, want)
@@ -3962,6 +3964,9 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// The answer to the broker's schedule tool ask, in its own reply
 		// namespace; the gateway is its one writer.
 		"credential.schedule.reply.>",
+		// The answer to a session pod's tool-call ask, in its own reply
+		// namespace; the gateway is its one writer.
+		"tools.session.reply.>",
 	}
 	want = append(want, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read: the directory's subject list and a
@@ -5199,6 +5204,11 @@ func grantNamespaceAllowed(g string) bool {
 	if g == a2aScheduleAskWildcard || g == a2aScheduleReplyWildcard {
 		return true
 	}
+	// Session pods' tool-call asks and the gateway's answers, admitted as two
+	// exact subjects for the same reason.
+	if g == a2aSessionToolAskWildcard || g == a2aSessionToolReplyWildcard {
+		return true
+	}
 	first, _, _ := strings.Cut(g, ".")
 	return slices.Contains([]string{"a2a", "agents", "$JS", "$KV", "_INBOX"}, first)
 }
@@ -5250,6 +5260,13 @@ func TestGrantNamespaceCheckRefusesChatBeyondTheDoor(t *testing.T) {
 		{"credential.session.>", false},
 		{"credential.session.turn.>", false},
 		{"credential.session.turnreply.*", false},
+		// tools.* admits the two exact session tool-call subjects alone.
+		{"tools.session.ask.*", true},
+		{"tools.session.reply.>", true},
+		{"tools.>", false},
+		{"tools.session.>", false},
+		{"tools.session.ask.>", false},
+		{"tools.session.reply.*", false},
 		{"chat.discord.*.in", false},
 		{"chat.console.*.status", false},
 		{"chat.console.*.in.x", false},
