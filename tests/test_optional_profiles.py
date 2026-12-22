@@ -665,6 +665,20 @@ class HelmFleetAuditProjectProfileTest(unittest.TestCase):
             self.assertNotIn(key, spec, f"the fleet-audit-project card renders {key}")
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_large_integers_render_as_integers(self):
+        # A date tag or a million-second deadline: a JSON round trip of the
+        # values would print them in exponent form.
+        stdout = self._render(
+            "--set", "profiles.fleetAuditProject.enabled=true",
+            "--set", "profiles.fleetAuditProject.persona.image.tag=20261222",
+            "--set", "profiles.fleetAuditProject.lifecycle.activeDeadlineSeconds=1000000",
+        )
+        self.assertNotIn("e+0", stdout)
+        spec = self._profile(stdout)["spec"]
+        self.assertTrue(spec["persona"]["image"].endswith("persona-fleet-audit-project:20261222"), spec["persona"]["image"])
+        self.assertEqual(spec["lifecycle"]["activeDeadlineSeconds"], 1000000)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_delegates_and_repository_reads_are_not_values(self):
         # Neither can be switched on through values: the template never
         # renders them, and the schema refuses them.

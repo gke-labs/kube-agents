@@ -8782,6 +8782,23 @@ Mutation(
         "-- it then reads any stream, KV_session-state included, past the tier",
     ),
     Mutation(
+        "A3-project-profile-may-take-a-namespace-target",
+        "charts/kube-agents/templates/fleet-audit-project-admission-policy.yaml",
+        ("        !has(object.spec.clusterRef) && !has(object.spec.targetShape) &&\n",
+         "        !has(object.spec.clusterRef) &&\n"),
+        "test_A3_the_project_profiles_policy_pins_each_widening_field",
+        "let a hand-edit give the project-shaped profile a namespace target shape "
+        "-- its card then routes a task somewhere its project credential was never meant for",
+    ),
+    Mutation(
+        "A3-project-profile-may-yield-to-pinned",
+        "charts/kube-agents/templates/fleet-audit-project-admission-policy.yaml",
+        ("        (!has(object.spec.yieldToPinned) || object.spec.yieldToPinned == false)\n      message: \"the fleet-audit-project AgentProfile must not be pinned",
+         "        true\n      message: \"the fleet-audit-project AgentProfile must not be pinned"),
+        "test_A3_the_project_profiles_policy_pins_each_widening_field",
+        "let a hand-edit set yieldToPinned on the project-shaped profile",
+    ),
+    Mutation(
         "A3-project-profile-may-delegate",
         "charts/kube-agents/templates/fleet-audit-project-admission-policy.yaml",
         ("        (!has(object.spec.delegates) || object.spec.delegates == false) &&\n", ""),

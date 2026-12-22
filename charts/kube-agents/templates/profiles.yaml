@@ -293,7 +293,10 @@ helpersScriptPinShips. */}}
 {{- /* values.yaml's profiles.fleetAuditProject block, under what the install
 sets, as for fleet-audit above; tests/test_optional_profiles.py holds the
 defaults here equal to values.yaml's. */}}
-{{- $fap := include "kube-agents.fleetAuditProjectProfileValues" . | fromJson -}}
+{{- /* Its own merge, without kube-agents.fleetAuditProjectProfileValues'
+JSON round trip, so its integers render as integers (a date tag, a lifecycle
+of a million seconds), as fleet-audit's do. */}}
+{{- $fap := mergeOverwrite (include "kube-agents.fleetAuditProjectProfileDefaults" . | fromYaml) (deepCopy .Values.profiles.fleetAuditProject) -}}
 {{- $personaImage := include "kube-agents.profileImage" (dict "root" . "repository" $fap.persona.image.repository "tag" $fap.persona.image.tag "name" "persona-fleet-audit-project") | fromJson -}}
 {{- $workerImage := include "kube-agents.profileImage" (dict "root" . "repository" $fap.harness.image.repository "tag" $fap.harness.image.tag "name" "a2a-worker") | fromJson }}
 ---

@@ -16,7 +16,8 @@ else's. This is a content pin instead.
 WHAT IT CHECKS, for a CREATE or UPDATE of an AgentProfile named
 `fleet-audit-project` in this release's namespace, by anyone:
   1. spec.parameters is exactly project (required) and dry_run;
-  2. no spec.clusterRef;
+  2. no spec.clusterRef or spec.targetShape, and spec.yieldToPinned absent or
+     false;
   3. spec.delegates, spec.repositoryReads and spec.scriptsOnly are absent or
      false, and spec.tools and spec.scripts absent or empty;
   3b. no spec.bus topics, published or subscribed, and no
@@ -89,8 +90,10 @@ spec:
         variables.parameters.exists(p, p.name == 'dry_run' && (!has(p.required) || p.required == false))
       message: "the fleet-audit-project AgentProfile's parameters must be project (required) and dry_run, with neither location nor cluster"
       reason: Forbidden
-    - expression: "!has(object.spec.clusterRef)"
-      message: "the fleet-audit-project AgentProfile must not be pinned to a cluster"
+    - expression: >-
+        !has(object.spec.clusterRef) && !has(object.spec.targetShape) &&
+        (!has(object.spec.yieldToPinned) || object.spec.yieldToPinned == false)
+      message: "the fleet-audit-project AgentProfile must not be pinned to a cluster, take a namespace target, or yield to a pinned profile"
       reason: Forbidden
     - expression: >-
         (!has(object.spec.delegates) || object.spec.delegates == false) &&
