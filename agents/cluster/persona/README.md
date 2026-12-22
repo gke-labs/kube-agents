@@ -39,7 +39,11 @@ is its `agents/cluster/skills` source with only the edits
 `a2a/lib/persona/coreagent/cluster_persona_test.go` lists, except
 `version-control`, which has no cluster source: its `SKILL.md` is written for a
 profile, which reaches a narrower set of the broker's verbs than the platform
-agent, and `cluster_persona_vcs_test.go` holds it to that set. Every other file
+agent, and `cluster_persona_vcs_test.go` holds it to that set, and
+`gke-stockout-investigator`, whose source is the platform agent's
+`agentplugins/gke-stockout-investigator` plugin skill: the persona's copy only
+diagnoses and reports, runs only the reads a profile task is allowed, and
+`cluster_persona_stockout_test.go` holds it to both. Every other file
 is a byte-identical copy: the assets of the same path under
 `agents/cluster/skills`, and the four scripts of
 `agents/platform/scripts/stall_report.py`,
@@ -70,6 +74,7 @@ What it holds:
   [`gke-observability`](skills/gke-observability/SKILL.md),
   [`gke-reliability`](skills/gke-reliability/SKILL.md),
   [`gke-stall-detection`](skills/gke-stall-detection/SKILL.md),
+  [`gke-stockout-investigator`](skills/gke-stockout-investigator/SKILL.md),
   [`gke-storage`](skills/gke-storage/SKILL.md),
   [`gke-workload-scaling`](skills/gke-workload-scaling/SKILL.md),
   [`gke-workload-security`](skills/gke-workload-security/SKILL.md),
