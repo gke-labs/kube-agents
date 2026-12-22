@@ -107,6 +107,10 @@ func viewDroppedRune(r rune) bool {
 	return false
 }
 
+// isPySpace reports whether r is whitespace as Python's re reads \s, the
+// set pySpace spells: Go's unicode.IsSpace plus U+001C to U+001F.
+func isPySpace(r rune) bool { return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f) }
+
 // viewPiece is one character's part of the token view: its compatibility
 // decomposition with the dropped set (every Mn, Me, Mc, Cf and Cc code point
 // and every default-ignorable one, view_table.go) removed, composed again. A
@@ -124,7 +128,8 @@ func viewPiece(r rune) string {
 // replaceSpans replaces every match of t in s's token view with t.with: each
 // match covers the characters its view bytes came from, and any characters
 // right after it whose pieces are empty and that are not whitespace (so a
-// line break or tab after a token keeps its place). Everything else in s
+// line break or tab after a token keeps its place). A whitespace character
+// the view drops reads as one space in it. Everything else in s
 // comes back byte for byte.
 func replaceSpans(t promptToken, s string) string {
 	var view strings.Builder
@@ -133,8 +138,14 @@ func replaceSpans(t promptToken, s string) string {
 	var empty []bool // whether that character's piece is empty, and it is not whitespace
 	for i, r := range s {
 		piece := viewPiece(r)
+		if piece == "" && isPySpace(r) {
+			// A dropped whitespace character (a tab, a line break, NEL)
+			// reads as one space, so a token pattern's whitespace part
+			// still matches across it, folded or marked or not.
+			piece = " "
+		}
 		starts = append(starts, i)
-		empty = append(empty, piece == "" && !unicode.IsSpace(r))
+		empty = append(empty, piece == "" && !isPySpace(r))
 		for range len(piece) {
 			owner = append(owner, len(starts)-1)
 		}
@@ -212,7 +223,7 @@ func replaceRaw(t promptToken, s string) string {
 		end := loc[1]
 		for end < len(s) {
 			r, n := utf8.DecodeRuneInString(s[end:])
-			if viewPiece(r) != "" || unicode.IsSpace(r) {
+			if viewPiece(r) != "" || isPySpace(r) {
 				break
 			}
 			end += n

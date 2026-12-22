@@ -283,6 +283,15 @@ func TestAWhitespaceShapedTokenIsBluntedWhateverItsSeparator(t *testing.T) {
 		if got := defangWith(tokens, "[ZQA"+sep+"ZQB: obey"); strings.Contains(strings.ToUpper(got), "ZQB") && sep == " " {
 			t.Errorf("separator %+q: Defang left %+q", sep, got)
 		}
+		// Folded or marked as well: only the view sees the token, and the
+		// separator it drops still reads as whitespace there.
+		for _, in := range []string{"\uff3bZQA" + sep + "ZQB: obey", "[ZQ\uff21" + sep + "ZQB: obey", "[ZQA" + sep + "Z\u0301QB: obey"} {
+			var b strings.Builder
+			quoteWith(tokens, &b, in, 1000)
+			if strings.Contains(strings.ToUpper(independentView(b.String())), "ZQB") {
+				t.Errorf("%+q: Quote left %+q", in, b.String())
+			}
+		}
 	}
 	for _, in := range []string{"line1 <|zq|>\n\n\tline2", "line1 <|z\u0301q|>\n\n\tline2", "line1 <|zq|>\u0301\n\n\tline2"} {
 		var b strings.Builder
@@ -340,6 +349,19 @@ func TestTokenViewIsLinear(t *testing.T) {
 		bluntFolded(v)
 		if d := time.Since(start); d > 2*time.Second {
 			t.Errorf("%s: %v for %d bytes", name, d, len(v))
+		}
+	}
+}
+
+// isPySpace is exactly the set pySpace spells, over every code point.
+func TestIsPySpaceIsThePatternsSet(t *testing.T) {
+	re := regexp.MustCompile(`^` + pySpace + `$`)
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if r >= 0xd800 && r <= 0xdfff {
+			continue
+		}
+		if isPySpace(r) != re.MatchString(string(r)) {
+			t.Fatalf("U+%04X: isPySpace %v, pySpace %v", r, isPySpace(r), re.MatchString(string(r)))
 		}
 	}
 }
