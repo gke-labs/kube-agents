@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 from datetime import datetime, timedelta, timezone
 import io
+import json
 from pathlib import Path
 import random
 import subprocess
@@ -2540,6 +2541,203 @@ class TestTheShimIsToldItsRetryDeadline(unittest.TestCase):
                 for env in envs:
                     self.assertEqual(str(module.SHIM_RETRY_DEADLINE_SECONDS), env[module.SHIM_RETRY_DEADLINE_ENV])
                     self.assertTrue(env["PATH"].startswith(module.CREDENTIAL_PROXY_BIN + ":"))
+
+
+class TestDomainAuditorPagination(unittest.TestCase):
+    """Domain auditors page large built-in kinds through `kubectl get --raw` and pass `--chunk-size=500` on CRDs."""
+
+    def test_list_kinds_paginate_across_continue_tokens_and_merge_items(self):
+        cases = (
+            (audit_networking, ["get", "svc", "-A"], "/api/v1/services"),
+            (audit_networking, ["get", "ingress", "-A"], "/apis/networking.k8s.io/v1/ingresses"),
+            (audit_storage, ["get", "pvc", "-A"], "/api/v1/persistentvolumeclaims"),
+            (audit_storage, ["get", "pv"], "/api/v1/persistentvolumes"),
+            (audit_storage, ["get", "sc"], "/apis/storage.k8s.io/v1/storageclasses"),
+        )
+        for mod, args, collection in cases:
+            with self.subTest(module=mod.__name__, args=args):
+                seen_cmds: list[list[str]] = []
+
+                def fake_run(cmd, **kwargs):
+                    seen_cmds.append(list(cmd))
+                    if len(seen_cmds) == 1:
+                        body = {
+                            "metadata": {"continue": "tok-page-2"},
+                            "items": [
+                                {"metadata": {"name": "obj-1", "namespace": "ns-a", "managedFields": [{"manager": "k"}]}},
+                            ],
+                        }
+                    else:
+                        body = {
+                            "metadata": {},
+                            "items": [
+                                {"metadata": {"name": "obj-2", "namespace": "ns-b"}},
+                            ],
+                        }
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(body), "")
+
+                with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                    code, data = mod.run_kubectl_json(args, {})
+
+                self.assertEqual(code, 0)
+                self.assertEqual(
+                    seen_cmds,
+                    [
+                        ["kubectl", "get", "--raw", f"{collection}?limit=500"],
+                        ["kubectl", "get", "--raw", f"{collection}?limit=500&continue=tok-page-2"],
+                    ],
+                )
+                names = [item["metadata"]["name"] for item in data["items"]]
+                self.assertEqual(names, ["obj-1", "obj-2"])
+                self.assertNotIn("managedFields", data["items"][0]["metadata"])
+
+    def test_paged_list_fails_closed_when_later_page_fails_or_truncates(self):
+        for mod, args in (
+            (audit_networking, ["get", "svc", "-A"]),
+            (audit_storage, ["get", "pvc", "-A"]),
+        ):
+            for mode in ("exit_error", "proxy_truncated"):
+                with self.subTest(module=mod.__name__, mode=mode):
+                    calls = 0
+
+                    def fake_run(cmd, **kwargs):
+                        nonlocal calls
+                        calls += 1
+                        if calls == 1:
+                            return subprocess.CompletedProcess(
+                                cmd,
+                                0,
+                                json.dumps({"metadata": {"continue": "tok-2"}, "items": [{"metadata": {"name": "a"}}]}),
+                                "",
+                            )
+                        if mode == "exit_error":
+                            return subprocess.CompletedProcess(cmd, 1, "", "Error from server (Expired)")
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            json.dumps({"items": []}),
+                            "credential proxy output truncated at 8388608 bytes\n",
+                        )
+
+                    with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                        code, data = mod.run_kubectl_json(args, {})
+
+                    self.assertNotEqual(code, 0)
+                    self.assertNotIn("items", data)
+                    if mode == "exit_error":
+                        self.assertIn("Expired", data["error"])
+                    else:
+                        self.assertIn("credential proxy output truncated", data["error"])
+
+    def test_non_list_kinds_and_projected_pods_pass_chunk_size(self):
+        cases = (
+            (audit_networking, ["get", "gateways.gateway.networking.k8s.io", "-A"]),
+            (audit_storage, ["get", "volumeattachments"]),
+            (audit_certificates, ["get", "certificates.cert-manager.io", "-A"]),
+        )
+        for mod, args in cases:
+            with self.subTest(module=mod.__name__, args=args):
+                seen: list[list[str]] = []
+
+                def fake_run(cmd, **kwargs):
+                    seen.append(list(cmd))
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"items": []}), "")
+
+                with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                    code, data = mod.run_kubectl_json(args, {})
+
+                self.assertEqual(code, 0)
+                self.assertEqual(data, {"items": []})
+                self.assertEqual(len(seen), 1)
+                self.assertIn("--chunk-size=500", seen[0])
+
+        with self.subTest("audit_storage.run_kubectl_pods"):
+            seen_pods: list[list[str]] = []
+
+            def fake_pods(cmd, **kwargs):
+                seen_pods.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, f"{audit_storage.POD_CLAIMS_HEADER}\n", "")
+
+            with mock.patch.object(audit_storage.subprocess, "run", side_effect=fake_pods):
+                code, data = audit_storage.run_kubectl_pods({})
+
+            self.assertEqual(code, 0)
+            self.assertEqual(data, {"items": []})
+            self.assertIn("--chunk-size=500", seen_pods[0])
+
+    def test_namespaced_kind_without_all_namespaces_does_not_widen_to_cluster_raw_read(self):
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"items": []}), "")
+
+        with mock.patch.object(audit_networking.subprocess, "run", side_effect=fake_run):
+            code, data = audit_networking.run_kubectl_json(["get", "svc"], {})
+
+        self.assertEqual(code, 0)
+        self.assertEqual(data, {"items": []})
+        self.assertEqual(seen, [["kubectl", "get", "svc", "--chunk-size=500", "-o", "json"]])
+
+    def test_paged_list_enforces_shared_timeout_deadline_across_pages(self):
+        for mod, args in (
+            (audit_networking, ["get", "svc", "-A"]),
+            (audit_storage, ["get", "pvc", "-A"]),
+        ):
+            with self.subTest(module=mod.__name__):
+                clock = iter([100.0, 100.5, 100.0 + mod.KUBECTL_TIMEOUT_SECONDS + 1.0])
+                seen: list[list[str]] = []
+
+                def fake_run(cmd, **kwargs):
+                    seen.append(list(cmd))
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        json.dumps({"metadata": {"continue": "tok-2"}, "items": [{"metadata": {"name": "obj-1"}}]}),
+                        "",
+                    )
+
+                with mock.patch.object(audit_networking.collector_run.time, "monotonic", side_effect=lambda: next(clock)), \
+                        mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                    code, data = mod.run_kubectl_json(args, {})
+
+                self.assertNotEqual(code, 0)
+                self.assertEqual(len(seen), 1)
+                self.assertIn("exceeded", data["error"])
+
+    def test_paged_list_timeout_expired_elides_continue_token_and_preserves_reason(self):
+        long_token = "tok-" + ("a" * 180)
+        for mod, args in (
+            (audit_networking, ["get", "svc", "-A"]),
+            (audit_storage, ["get", "pvc", "-A"]),
+        ):
+            with self.subTest(module=mod.__name__):
+                calls = 0
+
+                def fake_run(cmd, **kwargs):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            json.dumps({"metadata": {"continue": long_token}, "items": [{"metadata": {"name": "obj-1"}}]}),
+                            "",
+                        )
+                    raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+                with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                    code, data = mod.run_kubectl_json(args, {})
+
+                expected_budget_error = mod.collector_run.PAGED_BUDGET_EXHAUSTED_FORMAT.format(
+                    timeout=mod.KUBECTL_TIMEOUT_SECONDS
+                )
+                self.assertNotEqual(code, 0)
+                self.assertEqual(calls, 2)
+                self.assertIn(f"continue={mod.collector_run.CONTINUE_ELIDED}", data["error"])
+                self.assertNotIn(long_token, data["error"])
+                self.assertIn(expected_budget_error, data["error"])
+                self.assertLessEqual(len(data["error"]), mod.UNREAD_REASON_MAX_CHARS)
 
 
 if __name__ == "__main__":

@@ -2621,7 +2621,7 @@ type IntegrationSpec struct {
 	// context_repos, and the project ones into project_repos. Seeding only adds; an entry removed here stays in the
 	// ConfigMap until an administrator removes it there too.
 	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:MaxItems=2000
 	// +kubebuilder:validation:XValidation:rule="self.filter(r, r.role == 'gitops').size() <= 1",message="at most one repository may have role gitops"
 	// +optional
 	Repositories []RepositorySpec `json:"repositories,omitempty"`
