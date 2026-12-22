@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import pathlib
 import re
+import tempfile
 import unittest
+from unittest import mock
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _BUS_REL = "a2a/lib/held.go"
@@ -52,7 +54,7 @@ _SEMICOLON = ";"
 _TYPE_PREFIX_KEYWORDS = frozenset({"chan", "func", "interface", "map", "struct"})
 _NON_NEWLINE_RE = re.compile(r"[^\n]")
 _TYPE_LITERAL_RE = re.compile(r"\b(?:struct|interface)\s*$")
-_TRAILING_TOKEN_RE = re.compile(r"(\w+|[\)\]\}]|\S)\s*$")
+_TRAILING_TOKEN_RE = re.compile(r"(\w+|\S)\s*$")
 _FUNC_DECL_TEMPLATE = r"\bfunc\s+{name}\s*(?=[\(\[])"
 
 
@@ -183,16 +185,18 @@ def extract_go_function(source: str, name: str, label: str) -> str:
     return source[match.start() : body_close + 1]
 
 
+def _read_source(path: pathlib.Path) -> str:
+    """Read a Go source file as UTF-8 without translating CR or CRLF."""
+    with path.open(encoding=_ENCODING, newline="") as handle:
+        return handle.read()
+
+
 class HeldConfigTamperedParityTest(unittest.TestCase):
     maxDiff = None
 
     def test_both_copies_match_byte_for_byte(self) -> None:
-        bus_fn = extract_go_function(
-            _BUS_COPY.read_text(encoding=_ENCODING, newline=""), _FUNCTION_NAME, _BUS_REL
-        )
-        operator_fn = extract_go_function(
-            _OPERATOR_COPY.read_text(encoding=_ENCODING, newline=""), _FUNCTION_NAME, _OPERATOR_REL
-        )
+        bus_fn = extract_go_function(_read_source(_BUS_COPY), _FUNCTION_NAME, _BUS_REL)
+        operator_fn = extract_go_function(_read_source(_OPERATOR_COPY), _FUNCTION_NAME, _OPERATOR_REL)
         self.assertEqual(
             bus_fn,
             operator_fn,
@@ -200,8 +204,31 @@ class HeldConfigTamperedParityTest(unittest.TestCase):
             "so the operator and dispatcher reject the exact same tampered consumer configs",
         )
 
+    def test_disk_reads_preserve_cr_and_crlf(self) -> None:
+        lf_src = f'package p\nfunc {_FUNCTION_NAME}() string {{\n\treturn ""\n}}\n'.encode(_ENCODING)
+        crlf_src = lf_src.replace(b"\n", b"\r\n")
+        bare_cr_src = (
+            f'package p\n// note\rfunc {_FUNCTION_NAME}() string {{ return "decoy" }}\n'
+            f'var s = "a\rb"\nfunc {_FUNCTION_NAME}() string {{ return "ok" }}\r\n'
+        ).encode(_ENCODING)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            lf_path = root / "lf.go"
+            crlf_path = root / "crlf.go"
+            cr_path = root / "cr.go"
+            lf_path.write_bytes(lf_src)
+            crlf_path.write_bytes(crlf_src)
+            cr_path.write_bytes(bare_cr_src)
+            with (
+                mock.patch.dict(globals(), {"_BUS_COPY": lf_path, "_OPERATOR_COPY": crlf_path}),
+                self.assertRaisesRegex(AssertionError, "differs between"),
+            ):
+                self.test_both_copies_match_byte_for_byte()
+            with mock.patch.dict(globals(), {"_BUS_COPY": cr_path, "_OPERATOR_COPY": cr_path}):
+                self.test_both_copies_match_byte_for_byte()
+
     def test_one_token_and_comment_mutations_fail_while_doc_comment_may_differ(self) -> None:
-        source = _BUS_COPY.read_text(encoding=_ENCODING, newline="")
+        source = _read_source(_BUS_COPY)
         original = extract_go_function(source, _FUNCTION_NAME, _BUS_REL)
         for old, new in (
             ("cc.MaxDeliver > 0", "cc.MaxDeliver >= 0"),
