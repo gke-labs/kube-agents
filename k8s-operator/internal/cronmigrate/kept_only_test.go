@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/types"
+
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/controller"
 )
@@ -35,7 +37,7 @@ func assertKeptOnly(t *testing.T, o Outcome, code StoreOnlyReason, why string) {
 	if s.Labels[MigratedFromLabel] != MigratedFromHermesCron || s.Annotations[JobIDAnnotation] == "" {
 		t.Errorf("labels %v annotations %v, want the migration's marks", s.Labels, s.Annotations)
 	}
-	if s.Spec.Schedule != keptOnlySchedule || !strings.Contains(s.Spec.Prompt, "kept from Hermes cron and is not run") || !strings.Contains(s.Spec.Prompt, s.Name) {
+	if s.Spec.Schedule != keptOnlySchedule || !strings.Contains(s.Spec.Prompt, "kept from Hermes cron and is not run") || !strings.Contains(s.Spec.Prompt, OriginalAnnotation) || !strings.Contains(s.Spec.Prompt, s.Name) {
 		t.Errorf("schedule %q prompt %q, want the placeholders naming its record", s.Spec.Schedule, s.Spec.Prompt)
 	}
 	if s.Spec.Script != "" || len(s.Spec.Skills) > 0 || s.Spec.MaxTurns != nil {
@@ -507,5 +509,64 @@ func TestADuplicateIDsRecordHasItsOwnJobID(t *testing.T) {
 	out := Plan([]File{{Profile: "ops", Data: jobsFileOf(userJob, withField(userJob, "prompt", `"second"`))}}, Inputs{Namespace: "ns", Profiles: []string{"ops"}})
 	if out[1].Schedule.Annotations[JobIDAnnotation] == "nightly-drift" {
 		t.Fatalf("the duplicate's record shares the first job's id")
+	}
+}
+
+// Two jobs whose names are both taken never share a kept record: two with
+// no id, and a job with its duplicate, each keep a name of their own, so
+// neither is dropped as "already there".
+func TestTakenNamesKeepJobsApart(t *testing.T) {
+	noID1 := withField(withField(userJob, "id", ""), "prompt", `"first"`)
+	noID2 := withField(withField(userJob, "id", ""), "prompt", `"second"`)
+	dup := withField(userJob, "prompt", `"duplicate"`)
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(noID1, noID2, userJob, dup)))
+	plan := Plan([]File{{Profile: "ops", Data: jobsFileOf(noID1, noID2, userJob, dup)}}, inputs(0))
+	foreign := map[string]*agentv1alpha1.AgentSchedule{}
+	for i, o := range plan {
+		f := &agentv1alpha1.AgentSchedule{}
+		f.Name, f.UID = o.Schedule.Name, types.UID(fmt.Sprintf("uid-%d", i))
+		foreign[o.Schedule.Name] = f
+	}
+	cr := &fakeCreator{made: map[string]bool{}, foreign: foreign}
+	var out bytes.Buffer
+	_, res := Run(context.Background(), dir, inputs(0), "", cr, &out)
+	if res.Created != 4 || res.Existed != 0 || len(cr.all) != 4 {
+		t.Fatalf("%+v, %d made, want all four kept under names of their own:\n%s", res, len(cr.all), out.String())
+	}
+	ids := map[string]bool{}
+	for _, s := range cr.all {
+		if s.Annotations[StoreOnlyAnnotation] != string(ReasonNameTaken) {
+			t.Errorf("%s: code %q, want name-taken", s.Name, s.Annotations[StoreOnlyAnnotation])
+		}
+		ids[s.Annotations[JobIDAnnotation]] = true
+	}
+	if len(ids) != 4 {
+		t.Errorf("job ids %v, want four distinct", ids)
+	}
+}
+
+// An unreadable file past the bound fits the record past the bound even at
+// its full 64 KiB: its first OverBoundFileBytes are kept, with its size and
+// sha256.
+func TestABigUnreadableFilePastTheBoundIsKept(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < MaxKeptRecords; i++ {
+		writeProfile(t, dir, fmt.Sprintf("p%03d", i), `{"jobs": [`)
+	}
+	big := `{"jobs": "` + strings.Repeat("x", OriginalMaxBytes+100)
+	writeProfile(t, dir, "zz-big", big)
+	cr := &fakeCreator{made: map[string]bool{}}
+	Run(context.Background(), dir, inputs(0), "", cr, &bytes.Buffer{})
+	data, ok := overBoundData(cr, "zz-big")
+	var r struct {
+		Files []struct {
+			Bytes  []byte
+			Size   int
+			SHA256 string
+		}
+	}
+	if !ok || json.Unmarshal(data, &r) != nil || len(r.Files) != 1 || len(r.Files[0].Bytes) != OverBoundFileBytes || r.Files[0].Size != OriginalMaxBytes || r.Files[0].SHA256 == "" {
+		t.Fatalf("record past the bound = %d bytes, files %+v, want the big file's first %d bytes with its size and hash", len(data), len(r.Files), OverBoundFileBytes)
 	}
 }

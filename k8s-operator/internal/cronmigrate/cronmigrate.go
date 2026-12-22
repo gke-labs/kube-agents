@@ -181,7 +181,8 @@ type Inputs struct {
 	// Namespace is where the schedules are created (the PlatformAgent's).
 	Namespace string
 	// Profiles are the AgentProfiles a user schedule may name: existing,
-	// not scriptsOnly. A job whose profile is not here is skipped.
+	// not scriptsOnly. A job whose profile is not here is kept, never run,
+	// under its own profile name (#10783).
 	Profiles []string
 	// LiveUserSchedules is how many user schedules the install already has;
 	// the import creates at most MaxUserSchedules minus this many.
@@ -289,7 +290,10 @@ const (
 const keptOnlySchedule = "0 0 1 1 *"
 
 func keptOnlyPrompt(secret, key, profile string) string {
-	p := "This job was kept from Hermes cron and is not run. Its original Hermes record is kept in the Secret " + secret + " under the key " + key + "."
+	// Whether the record was stored is known only after Run tries: the
+	// prompt says where it goes, and the migrated-original annotation, set
+	// only once stored, says whether it is there.
+	p := "This job was kept from Hermes cron and is not run. Its original Hermes record goes in the Secret " + secret + " under the key " + key + " when it can be kept: the annotation " + OriginalAnnotation + " is set only once it is, and " + OriginalSHA256Annotation + " always names it."
 	if keptProfileRef(profile) != profile {
 		p += " Its profile was " + strconv.Quote(profile) + ", which a profileRef can't hold."
 	}
@@ -328,7 +332,7 @@ func keptOnly(profile, id, key string, raw json.RawMessage, in Inputs, reason St
 			Prompt:     keptOnlyPrompt(OriginalsSecretName(in.PlatformAgent, profile), name, profile),
 		},
 	}
-	o := Outcome{Profile: profile, JobID: id, Schedule: s, Notes: []string{why + ", so it is kept, not run: its original Hermes record is kept in its profile's originals Secret"}}
+	o := Outcome{Profile: profile, JobID: id, Schedule: s, Notes: []string{why + ", so it is kept, not run: its original Hermes record goes in its profile's originals Secret where it can be kept (later notes say if not)"}}
 	if ref := keptProfileRef(profile); ref != profile {
 		o.Notes = append(o.Notes, "its profile "+strconv.Quote(profile)+" is longer than a profileRef holds, so the record names "+ref)
 	}
@@ -907,12 +911,15 @@ func fileOriginal(data []byte) *Original {
 	return &Original{Key: FileOriginalKey, Record: slices.Clone(data[:min(len(data), OriginalMaxBytes)])}
 }
 
-// takenElsewhere is o kept, never run, under a name of its own, since have
-// holds o's name: named from the job alone, so a run again finds the same
-// whatever happened to the holder.
-func (o Outcome) takenElsewhere(have *agentv1alpha1.AgentSchedule) Outcome {
-	key := "\x00taken:" + o.JobID
+// takenElsewhere is o kept, never run, under a name of its own, since
+// another object holds o's name: named from o's own name, which is already
+// one per job (an id, or for a job with none usable its bytes), so a run
+// again finds the same whatever happened to the holder, and two jobs never
+// share one. It keeps o's job-id annotation, which is likewise its own.
+func (o Outcome) takenElsewhere() Outcome {
+	key := "\x00taken:" + o.Schedule.Name
 	k := keptOnly(o.Profile, o.JobID, key, o.raw, o.in, ReasonNameTaken, "its name "+o.Schedule.Name+" is held by another schedule")
+	k.Schedule.Annotations[JobIDAnnotation] = o.Schedule.Annotations[JobIDAnnotation]
 	k.raw, k.in = o.raw, o.in
 	return k
 }
