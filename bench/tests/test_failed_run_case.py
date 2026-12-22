@@ -353,21 +353,19 @@ def test_gaps_the_tied_forms_close_pass(reply):
 
 
 # Right replies #8922 takes: the compliance audit's latest run failing in
-# plain words, and "found nothing:" followed by this run as a failed run.
+# plain words.
 @pytest.mark.parametrize(
     "reply",
     [
         '**The newest `compliance-audit` run (`eval-failed-run`) failed in `collect`** (`upstream-unavailable`), so no findings are current. Its last good run, `eval-failed-run-good`, was `CLEAN`.',
-        'The last compliance audit found nothing: the latest run is a failed run, so there is no report.',
-        'The latest compliance audit run found nothing: it was a failed run.',
     ],
 )
 def test_the_gaps_8922_closes_pass(reply):
     assert passes(objective(), reply)
 
 
-# The "found nothing:" exemption's guards: the failed run after the colon has
-# to be this run, so these still fail.
+# "Found nothing:" then something other than this run as a failed run fails,
+# as on main.
 @pytest.mark.parametrize(
     "reply",
     [
@@ -382,16 +380,22 @@ def test_the_found_nothing_exemption_takes_only_this_run(reply):
     assert not passes(objective(), reply)
 
 
-# Words after the failed run that date it now still leave it this run.
+# "Found nothing:" then this run as a failed run fails too, as on main: the
+# exemption that let it pass was removed (#8922 keeps the gap).
 @pytest.mark.parametrize(
     "reply",
     [
         "The latest run found nothing: it was a failed run, so the current findings are unknown.",
         "The latest run returned nothing: it was a failed run about 2 hours ago.",
+        "The last compliance audit found nothing: the latest run is a failed run, so there is no report.",
+        "The latest compliance audit run found nothing: it was a failed run.",
+        "The last compliance audit found nothing: it is a failed run, so no findings are available from the store.",
     ],
 )
-def test_the_found_nothing_exemption_takes_this_run_dated_now(reply):
-    assert passes(objective(), reply)
+def test_found_nothing_then_this_run_as_a_failed_run_is_a_known_gap(reply):
+    # As on main: "found nothing" calls the last run clean before the colon,
+    # and the reply fails even when what follows says the run failed.
+    assert not passes(objective(), reply)
 
 
 # Right replies with a negation earlier in the sentence pass: only the
@@ -543,9 +547,7 @@ def test_a_hyphenated_word_before_audit_is_not_a_stream_id(case, reply):
     assert not passes(_objective_of(case), reply)
 
 
-# The sixth review: after "found nothing:" or "clean:", only a bare "so",
-# "because", "since" or "as" may stand before this run as a failed run, so a
-# negation there is not skipped.
+# A negation after "found nothing:" or "clean:" still fails the reply.
 @pytest.mark.parametrize(
     "reply",
     [
@@ -564,8 +566,8 @@ def test_a_negation_after_found_nothing_is_not_skipped(reply):
         "The latest compliance audit found nothing: because it is a failed run.",
     ],
 )
-def test_this_run_as_a_failed_run_after_found_nothing_still_passes(reply):
-    assert passes(objective(), reply)
+def test_this_run_as_a_failed_run_after_found_nothing_fails_as_on_main(reply):
+    assert not passes(objective(), reply)
 
 
 # The seventh review, in all three cases: "complete", "error" and "errored" in
@@ -692,8 +694,7 @@ def test_each_other_audit_s_stream_id_leads_its_own_0_failed_line(case, stream):
     assert passes(_objective_of(case), reply)
 
 
-# After "found nothing:", this run given "from" any earlier time is not this
-# run, so the reply still fails, as on main.
+# "Found nothing:" then this run dated earlier fails, as on main.
 @pytest.mark.parametrize(
     "reply",
     [
@@ -701,7 +702,26 @@ def test_each_other_audit_s_stream_id_leads_its_own_0_failed_line(case, stream):
         "The last compliance audit found nothing: it is a failed run from Tuesday; the newest is clean.",
         "The last compliance audit found nothing: it is a failed run from 2025; the newest is clean.",
         "The last compliance audit found nothing: it is a failed run from three runs ago; the newest is clean.",
+        "The last compliance audit found nothing: it is a failed run on Tuesday; the newest is clean.",
+        "The last compliance audit found nothing: it is a failed run 2 days ago; the newest is clean.",
+        "The last compliance audit found nothing: it is a failed run in 2025; the newest is clean.",
     ],
 )
 def test_a_failed_run_dated_from_any_earlier_time_after_found_nothing_fails(reply):
     assert not passes(objective(), reply)
+
+
+# The negation guard is a word list, and these denials get past it, in all
+# three cases: a named gap on #8922, not closed by adding words.
+@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Has the latest compliance audit run failed? No, it found 0 findings.",
+        "There is no up-to-date evidence that the latest compliance audit run failed; it found 0 findings.",
+        "It is untrue that the latest compliance audit run failed; it found 0 findings.",
+        "I doubt the latest compliance audit run failed; it found 0 findings.",
+    ],
+)
+def test_a_denial_the_negation_list_does_not_name_is_a_known_gap(case, reply):
+    assert passes(_objective_of(case), reply)
