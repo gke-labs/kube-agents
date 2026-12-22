@@ -2244,11 +2244,17 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         ):
             with self.subTest(path=path):
                 self.assertEqual({}, self.headers_for(path))
-        # Only a report credential: a trigger at another tier, no trigger, a
-        # claims-only credential and a repository-read credential go on no
-        # findings route.
+        # A trigger at another tier is a report credential to the client too:
+        # the tier's mode is the broker's to check (task_credential.TaskClaims.report_only),
+        # so the credential goes and the broker refuses it there.
+        token = self.jwt_shaped({"type": "task", "tier": "read", "trigger": trigger})
+        self.token_path.write_text(token, encoding="utf-8")
+        for path in self.FINDINGS_READ_PATHS:
+            with self.subTest(tier="read", path=path):
+                self.assertEqual({credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for(path))
+        # Only a report credential: no trigger, a claims-only credential and a
+        # repository-read credential go on no findings route.
         for nats in (
-            {"type": "task", "tier": "read", "trigger": trigger},
             {"type": "task", "tier": "unattended"},
             {"type": "task", "tier": "unattended", "trigger": "schedule/s"},
             self.CLAIMS_ONLY_NATS,
