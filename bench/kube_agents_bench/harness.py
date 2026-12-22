@@ -260,7 +260,7 @@ from devops_bench.agents.result import empty_tokens
 from kube_agents_bench import console_transport as console
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, console_directive, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, multi_conversation, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, templated_reply, transcript, worker_memory, worker_trajectory
+from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, console_directive, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, multi_conversation, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, templated_reply, transcript, web_searches, worker_memory, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -410,6 +410,7 @@ _FRONT_DOOR_NON_ACTION_TOOLS = frozenset({
     inject.EVENT_ENTRY_STATUS,
     inject.EVENT_ENTRY_ACTIVITY,
     inject.ROUTE_ENTRY,
+    web_searches.ENTRY,
     worker_trajectory.GAP_ENTRY,
     worker_trajectory.NO_WORKER_CALLS_ENTRY,
 })
@@ -4460,6 +4461,7 @@ def _bound_stray(task: inject.InjectTask, exchange: inject.Exchange) -> tuple[bo
             exchange.fold.usage = settled.fold.usage
             exchange.fold.child_usage = settled.fold.child_usage
             exchange.fold.usage_partial = settled.fold.usage_partial
+            exchange.fold.web_searches = settled.fold.web_searches
         if timed_out:
             # Why the buckets are null, when they are: the settle's read if
             # it made one, and otherwise the cancel no terminal confirmed.
@@ -4859,6 +4861,8 @@ def _inject_result(exchange: inject.Exchange, identity: dict[str, Any]) -> Agent
     arrived without its input takes it from the session pod's own capture
     (:func:`_fill_session_args`), and a session turn gets one more entry,
     its opening calls from the same capture (:func:`_session_opening_entry`).
+    A turn whose usage names one or more web searches gets that count as
+    one entry (:mod:`kube_agents_bench.web_searches`).
     Tokens are the front door's usage as the probe reported it, null when
     the harness holds none (:func:`_inject_tokens`), and ``metadata`` says which
     buckets mean what and why they are null (:func:`_inject_tokens_note`).
@@ -4873,13 +4877,17 @@ def _inject_result(exchange: inject.Exchange, identity: dict[str, Any]) -> Agent
     _fill_session_args(exchange, session_capture)
     opening = _session_opening_entry(exchange, session_capture)
     fold = exchange.fold
+    # Only for a turn whose usage names one or more web searches
+    # (web_searches.ENTRY); every other turn's record has no such entry.
+    searched = web_searches.entry(exchange.task_id, fold) if exchange.task_id else None
     return AgentResult(
         output=fold.deliverable,
         # The door's front door, when it reported one, as an entry the
         # scorer reads (inject.ROUTE_ENTRY): the record keeps no metadata.
         trajectory=list(fold.trajectory)
         + ([{"name": inject.ROUTE_ENTRY, "args": {"route": fold.route}, "status": "completed"}] if fold.route else [])
-        + ([opening] if opening else []),
+        + ([opening] if opening else [])
+        + ([searched] if searched else []),
         tokens=_inject_tokens(fold.usage, fold.child_usage, fold.usage_partial),
         errors=[],
         metadata={

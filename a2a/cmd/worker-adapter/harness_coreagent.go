@@ -69,6 +69,9 @@ func (coreAgentBuilder) command(spec harnessSpec) []string {
 	if coreAgentPersonaRequired(os.Getenv) {
 		argv = append(argv, "--persona-required")
 	}
+	if spec.routeProvider != "" && spec.routeModel != "" {
+		argv = append(argv, "--route-provider", spec.routeProvider, "--route-model", spec.routeModel)
+	}
 	return append(argv, spec.extra...)
 }
 

@@ -173,12 +173,18 @@ type Event struct {
 }
 
 // Usage is one turn's token counts, summed over its model responses in
-// int64 so a long turn's total can't wrap.
+// int64 so a long turn's total can't wrap, and its web search count.
 type Usage struct {
 	Input    int64 `json:"input"`
 	Output   int64 `json:"output"`
 	Cached   int64 `json:"cached,omitempty"`
 	Thoughts int64 `json:"thoughts,omitempty"`
+	// WebSearches is how many search queries the model's server-side Google
+	// Search ran in the turn, as the model's responses report them (the
+	// grounding metadata's query list). The model provider runs the
+	// searches, so this is the harness's reading of the responses, not a
+	// record of calls it made.
+	WebSearches int64 `json:"web_searches,omitempty"`
 }
 
 // RefusalLogPrefix starts the one line the harness writes to its stderr for
@@ -206,6 +212,13 @@ const ModelCutRetryLogPrefix = "model stream cut before any content after "
 // carries no request or answer text. The worker forwards
 // such lines to its own log, so a failed stream says what it had emitted.
 const ModelStreamErrorLogPrefix = "model stream ended in an error after "
+
+// WebSearchRefusedLogLine is the one line the harness writes to its stderr,
+// once a turn, when the route behind the model alias refuses a request that
+// carried Google Search and the harness sends that request, and the rest of
+// the turn's, without it. The whole line is fixed: it carries no request or
+// answer text. The worker forwards it to its own log.
+const WebSearchRefusedLogLine = "web search refused by the model route; sending the turn's model calls without it"
 
 // IsHistoryBoundary reports whether a conversation event is a compaction
 // summary or a checkpoint. core-agent marks one in its custom metadata and

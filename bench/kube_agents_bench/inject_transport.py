@@ -410,6 +410,11 @@ USAGE_READ_ANSWERED = "answered"
 USAGE_READ_CANCEL_UNCONFIRMED = "cancel-unconfirmed"
 USAGE_INPUT_KEY = "inputTokens"
 USAGE_OUTPUT_KEY = "outputTokens"
+# How many web searches the worker counted for the turns a usage sums
+# (``Usage.WebSearches`` in ``a2a/lib/payload.go``): above zero, and absent
+# when the worker counted none or is older than the field. Read apart from
+# the token counts (:func:`_web_searches`), so their buckets stay two.
+USAGE_WEB_SEARCHES_KEY = "webSearches"
 # The keys of one activity part, as the executors publish them, and the two
 # status words with a meaning here: the api shape's default for a call the
 # part gives no status for (``ToolCall.status`` before a result is folded
@@ -1064,6 +1069,17 @@ def _usage_counts(raw: Any) -> dict[str, int | None] | None:
     }
 
 
+def _web_searches(raw: Any) -> int | None:
+    """A usage object's web search count (:data:`USAGE_WEB_SEARCHES_KEY`),
+    one or more, by the rule of the token counts (:func:`_readable_count`).
+    ``None`` for every other input: ``raw`` is no object, it has no such key
+    (what a worker that searched nothing sends), or the key holds zero or a
+    value that cannot be read."""
+    if not isinstance(raw, dict):
+        return None
+    return _readable_count(raw.get(USAGE_WEB_SEARCHES_KEY))
+
+
 def budget_floor(grace_seconds: float) -> float:
     """The smallest budget that can be classified: the grace plus the margin."""
     return grace_seconds + GRACE_MARGIN_SECONDS
@@ -1199,6 +1215,10 @@ class Fold:
     usage: dict[str, int | None] | None = None
     child_usage: dict[str, int | None] | None = None
     usage_partial: bool = False
+    # The front door's web search count from the same read's ``usage``
+    # (:func:`_web_searches`), one or more: ``None`` until that read answers
+    # with a usage that names a search.
+    web_searches: int | None = None
     # How that read went (:data:`USAGE_READ_NOT_MADE` and its siblings).
     usage_read: str = USAGE_READ_NOT_MADE
     # Whom the chain delegated to (:data:`PROBE_CHILD_ADDRESSEES_KEY`), from
@@ -1766,6 +1786,9 @@ class Probe:
     # The same for ``childUsage``, and the body's ``usagePartial``.
     child_usage: dict[str, int | None] | None = None
     usage_partial: bool = False
+    # The web search count of the body's ``usage`` (:func:`_web_searches`),
+    # one or more: ``None`` when the body's usage names no search.
+    web_searches: int | None = None
     # The body's ``childAddressees`` (:data:`PROBE_CHILD_ADDRESSEES_KEY`):
     # ``None`` when the key was absent, null, or not a list of strings.
     child_addressees: list[str] | None = None
@@ -1847,6 +1870,7 @@ class Probe:
             usage=_usage_counts(raw.get(PROBE_USAGE_KEY)),
             child_usage=_usage_counts(raw.get(PROBE_CHILD_USAGE_KEY)),
             usage_partial=raw.get(PROBE_USAGE_PARTIAL_KEY) is True,
+            web_searches=_web_searches(raw.get(PROBE_USAGE_KEY)),
             child_addressees=_child_addressees(raw.get(PROBE_CHILD_ADDRESSEES_KEY)),
             child_count=_child_count(raw.get(PROBE_CHILD_COUNT_KEY)),
             children=_children(raw.get(PROBE_CHILDREN_KEY)),
@@ -2633,6 +2657,7 @@ class InjectTask:
             fold.usage = answered.usage
             fold.child_usage = answered.child_usage
             fold.usage_partial = answered.usage_partial
+            fold.web_searches = answered.web_searches
             if not answered.usage_partial:
                 return
             _log.info("inject: the usage of %s is partial; reading it once more", task_id)

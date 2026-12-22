@@ -157,6 +157,14 @@ type Usage struct {
 	OutputTokens int64   `json:"outputTokens,omitempty"`
 	CostUsd      float64 `json:"costUsd,omitempty"`
 	DurationMs   int64   `json:"durationMs,omitempty"`
+	// WebSearches is how many search queries the model's server-side web
+	// search ran in the turn, as the worker read them off the model's
+	// responses. The model provider runs the searches, and the count is the
+	// worker's own word: no reader may trust it, and no alert and no product
+	// gate reads it (the eval harness reads it for its own cases). It is
+	// carried only on a part that a token, cost or time figure makes a
+	// usage part: the count alone is no figure (hasFigure).
+	WebSearches int64 `json:"webSearches,omitempty"`
 }
 
 // hasFigure reports whether u carries at least one figure; a model name
@@ -168,7 +176,7 @@ func (u Usage) hasFigure() bool {
 // negative reports whether any figure is below zero, which no producer can
 // have measured.
 func (u Usage) negative() bool {
-	return u.InputTokens < 0 || u.OutputTokens < 0 || u.CostUsd < 0 || u.DurationMs < 0
+	return u.InputTokens < 0 || u.OutputTokens < 0 || u.CostUsd < 0 || u.DurationMs < 0 || u.WebSearches < 0
 }
 
 // UsagePart is u as the ArtifactUsage data part: the object itself, as an
@@ -223,6 +231,7 @@ func UsageTotal(turns []Usage) Usage {
 		total.OutputTokens += u.OutputTokens
 		total.CostUsd += u.CostUsd
 		total.DurationMs += u.DurationMs
+		total.WebSearches += u.WebSearches
 	}
 	return total
 }

@@ -14,6 +14,12 @@ type harnessSpec struct {
 	// The budget is fixed once at startup and becomes agy's --print-timeout,
 	// so it is not recomputed from the time left on the task deadline.
 	turnBudget time.Duration
+	// routeProvider and routeModel are the provider and the model behind
+	// model when model is the install's alias (defaultModel) and the
+	// operator stated both (routeProviderEnv, routeModelEnv); both empty
+	// otherwise. core-agent's builder passes them on; the harness sends web
+	// search under the alias only on a route it knows to offer it.
+	routeProvider, routeModel string
 }
 
 // harnessBuilder renders a harnessSpec as one harness's argv, and the pod's
