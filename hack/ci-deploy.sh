@@ -2430,7 +2430,11 @@ A2A_OPERATOR_ENV_ARGS=(
 # install, not a change to the chart's defaults.
 EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"
 FLEET_AUDIT_LANE_HELM_SETS=()
-case "${EVAL_FLEET_AUDIT_LANE}" in
+# DO NOT MERGE: twin-only. ci-env.sh exports EVAL_FLEET_AUDIT_LANE=false on a
+# presubmit, so the install's switches read their own variable, always on here;
+# the eval side (ci-eval-pr.sh) still reads the exported false.
+TWIN_FLEET_AUDIT_LANE_DEPLOY="true"
+case "${TWIN_FLEET_AUDIT_LANE_DEPLOY}" in
   false) ;;
   true)
     # The next free operator env index: the array above also carries the
@@ -2447,6 +2451,9 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
     )
     FLEET_AUDIT_LANE_HELM_SETS=(
       --set "profiles.fleetAudit.enabled=true"
+      # DO NOT MERGE: twin-only for #11016: the stall watch's helper profiles.
+      --set "profiles.helpers.enabled=true"
+      --set "profiles.helpersCluster.enabled=true"
       --set "profiles.cluster.allowedTiers={read,unattended}"
       --set-string "platformAgent.schedules.overrides[0].name=compliance-audit-canary"
       --set "platformAgent.schedules.overrides[0].suspend=true"
