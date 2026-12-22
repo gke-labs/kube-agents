@@ -5870,6 +5870,18 @@ class MergeClusterSetTest(SplitCase):
         self.assertEqual(undated(merged), undated(sweep))
         self.assertNotIn("fleet-spread", json.dumps([e.get("checks_unevaluated", []) for e in merged["clusters"]]))
 
+    def test_a_set_excluding_a_cluster_the_run_doesnt_leaves_3_3_unjudged(self):
+        """The set names alpha's old in excluded, but the run's declared scope
+        excludes nothing: a sweep of that scope would judge old, which no
+        child collected, so the merge can't take the set as covering alpha
+        and refuses with REASON_EXCLUDED."""
+        doc = self.document()
+        doc["excludedNamed"] = True
+        doc["projects"][0]["excluded"] = [["us-west1", "old"]]
+        with redirect_stderr(io.StringIO()):
+            merged = pr.merge_records(self.fleet.results(), cluster_set=self.loaded(doc))
+        self.assert_unjudged(merged, "alpha: " + cluster_set.REASON_EXCLUDED.format(cluster="us-west1/old"))
+
     def test_an_out_of_scope_listed_cluster_counts_as_present(self):
         """fresh is PROVISIONING: its child's record is good and says out of
         scope, as the sweep's row does, and the sweep's 3.3 just leaves it
