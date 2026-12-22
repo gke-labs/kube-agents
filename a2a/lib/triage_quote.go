@@ -115,9 +115,7 @@ func triageFieldUnsafe(r rune) bool {
 // character or a line break; no prompt token, read through a normalised view.
 // A value with none of those comes back as it was: the normalised view is
 // only what the checks read, never what is returned, unless a prompt token
-// shows only through it. Go's case-insensitive match folds case as Unicode's
-// simple folding does, which differs from Python's for the dotted and dotless
-// i; no model's real token holds either.
+// shows only through it.
 func TriageDefang(s string) string {
 	s = strings.ToValidUTF8(s, string(triageFieldReplacedBy))
 	// Cut first, so the cut can't make a token out of what the checks below
