@@ -401,6 +401,8 @@ starting it.
 | `a2a.trigger.reply.{source}.{id}`             | Added 11/14 (#5617). The gateway's answer (`lib.TriggerSubmitReply`: a task ID or a refusal), gateway to the one source that asked. A namespace of its own, not the caller's `_INBOX`, for the reason `a2a.cap.reply` is: a grant to publish into callers' inboxes would reach where they read their JetStream replies. A submission naming any other reply subject is dropped unanswered.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `credential.session.turn.{pod}`               | Added 12/5 (#7878). A session pod's ask for the credential its turn's submission couldn't carry (`lib.SessionTurnCredentialAsk`), core request/reply, the pod to the elected gateway. `{pod}` is the asking pod, and the callout grants each pod its own subject alone. Outside `a2a.*`, beyond every `a2a.>` grant.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `credential.session.turnreply.{pod}.{id}`     | Added 12/5 (#7878). The gateway's answer (`lib.SessionTurnCredentialAnswer`: the credential, or a refusal that may be marked `retry`), gateway to the one pod that asked. A namespace of its own, not the pod's `_INBOX`, and outside `a2a.*`: the answer carries a credential.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `tools.session.ask.{pod}`                     | A session pod's tool invocation ask (`lib.SessionToolRequest`), core request/reply, the pod to the elected gateway. `{pod}` is the asking pod, and the callout grants each pod its own subject alone. Outside `a2a.*` and `_INBOX`, beyond every `a2a.>` grant.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `tools.session.reply.{pod}.{id}`              | The gateway's tool invocation answer (`lib.SessionToolResponse`: `result` or `error`, never both), gateway to the one pod that asked. `{id}` is one subject token, and the callout grants each pod `tools.session.reply.{pod}.*` alone. A namespace of its own, outside `a2a.*` and `_INBOX`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `a2a.agents.{profile}`                        | `agent-card` when a profile is created, `agent-closed` tombstone on delete - published by the profile's owner (the operator once profiles are CRs), not by workers. Chat sessions are not discoverable services and publish no card.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `agents.hb.{agentType}.{owner}.{session}`     | Core-NATS heartbeat every 15 s, Synadia-compatible shape, outside the stream. `owner` is the owning scope/account name - a single fixed value until the multi-scope split is exercised.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
@@ -1115,12 +1117,26 @@ session's history while it still holds its credential publishes its end then too
 history if that publish fails. A publish that fails is logged and tried again on the turn's next
 path to its end; if none comes, that credential lasts until it expires.
 
+**Session tools.** A task submitted to a session pod may carry
+`{"sessionTools": {"tools": [{"name", "description", "parameters"?, "readOnly"?}, …]}}`
+(`lib.SessionToolsPayload`), listing the gateway-served tools authorized for that turn. Each tool
+name matches `^[a-z][a-z0-9_]{0,63}$` and is unique within the part; descriptions are non-empty and
+capped at 2048 bytes; optional `parameters` is a JSON object capped at 8 KiB; the list holds at most
+32 tools and the whole part is capped at 32 KiB. Readers decode it strictly (`lib.SessionToolsOf`):
+at most one `sessionTools` part, exact single-key wrapper, no unknown fields, and a non-null `tools`
+list. At runtime, the session pod invokes a declared tool with a core-NATS request on
+`tools.session.ask.{pod}` carrying `lib.SessionToolRequest` (`{"taskId", "tool", "args"?}`, capped
+at 32 KiB, `args` a JSON object when set) and receives `lib.SessionToolResponse`
+(`{"result"?}` or `{"error"?}`, never both, capped at 96 KiB with `error` at most 512 bytes) on
+`tools.session.reply.{pod}.{id}`.
+
 **Scope clusters.** Beside its `delegateTargets` part, a delegating profile's own task (the same
 gate: a card that says it delegates, no `via`, a route set) carries
 `{"scopeClusters": {"count", "clusters": [{"project", "location", "cluster"}, …], "truncated", "cursor", "unknown"?, "unlistedProjects"?, "unlistedCount"?, "oldestListing"?, "parentScoped"?, "unbounded"?}}`:
 one page of the clusters a `cluster` child delegation from that task would be accepted for, as far as
 the install's scope decides it. Both a task started from a turn and a scheduled run carry it. The
-source is the resolved scope document's `clusters` map, which the scope publisher writes for member
+source is the cluster listing the resolved scope document points to (its own ConfigMap, #9662; the
+document carries no map of its own, #10680), which the scope publisher writes for member
 projects (`{project: {at, clusters: [[location, name], …], complete, missingLocations?}}`,
 `scope_publisher.py`; `complete` is false, with the locations that did not answer, for a listing
 some locations did not respond to, #10388, and the page does not read it yet) and the gateway
@@ -1136,19 +1152,19 @@ can't be read, gets an empty page with a known `count` of 0.
   cluster) order, so it is one batch of targets. `count` is every accepted cluster with a published
   listing, and `truncated` is `count` past the page.
 - `cursor` is reserved for a later paging contract and is always empty; a reader ignores it.
-- `unknown` is set when the document has no `clusters` map to count from: no document, one that
-  isn't `ok`, or one the publisher wrote without the map (it drops the map, after the display-only
-  `retiring` list, when the document would pass its 900 KiB budget, and writes none when it has nothing listed). `count` is then only
-  the clusters the gateway knows of, and `truncated` is always set. A dropped map is marked in the
-  document as `clustersOmitted`, the number of projects whose listings went (#9649). The operator
-  reports it as `ScopeClustersListed=False/TooLarge`, and the gateway logs it once per document. The
-  map's entries are read one by one, as the publisher reads a previous document's: an entry that
-  isn't whole (an `at` not in the publisher's time format, a pair that isn't two strings) is left
-  out, and its project reads as one no probe has listed. Since #9662 the map is read from the
-  cluster listings' own ConfigMap (`A2A_SCOPE_CLUSTERS_CONFIGMAP`) when the document's `clustersRef`
-  names it for this run and the gzip bytes' sha256 matches. A listing the gateway can't read, can't
-  trust or isn't allowed to read falls back to the document's own map, and is logged once per
-  document.
+- `unknown` is set when there is no cluster listing to count from: no document, one that isn't
+  `ok`, or one with no listing the gateway can use. The listing is read only from the cluster
+  listings' own ConfigMap (`A2A_SCOPE_CLUSTERS_CONFIGMAP`, #9662), when the document's `clustersRef`
+  names it for this run and the gzip bytes' sha256 matches; the document carries no map of its own
+  (#10680), and a `clusters` map left in one from an older publisher is not read. `count` is then
+  only the clusters the gateway knows of, and `truncated` is always set. A listing the gateway
+  can't read, can't trust or isn't allowed to read is logged once per document. A document with no
+  pointer may say why: `clustersListingOverflow` (the listing would not fit one ConfigMap) or
+  `clustersListingUnwritten` (its write was refused, with a fixed code); the operator reports them
+  as `ScopeClustersListed=False/ListingTooLarge` or `False/ListingNotWritten`, and the gateway logs
+  either once per document. The listing's entries are read one by one, as the publisher reads a
+  previous run's: an entry that isn't whole (an `at` not in the publisher's time format, a pair
+  that isn't two strings) is left out, and its project reads as one no probe has listed.
 - `unlistedProjects` names the projects in scope whose clusters no map entry carries, "listed
   elsewhere": a member no probe has listed yet, and, from a publisher that predates #7107, an
   explicitly declared project and the management project, which it never probes (from #7107 the
@@ -1173,6 +1189,71 @@ can't be read, gets an empty page with a known `count` of 0.
   checked when a task is delegated. A reader that finds a part breaking these bounds ignores it
   (`lib.ScopeClustersOf`), and a worker that predates the part ignores it too: it reads text parts
   and its own data keys only.
+
+**Scope cluster set.** Beside the `scopeClusters` page, and only where the page goes (the same
+parents, from the same build), the gateway attaches
+`{"scopeClusterSet": {"unknown"?, "projects": [{"project", "at"?, "complete", "clusters": [[location, name], …]}, …], "notCarried"?: [project, …]}}`:
+the whole cluster set of each project the scope admits for that parent, for a split audit's merge
+to judge the checks that need every cluster of a project (#10284). It reads nothing the page doesn't.
+
+```json
+{
+  "scopeClusterSet": {
+    "projects": [
+      {
+        "project": "team-a",
+        "at": "2026-12-18T10:00:00Z",
+        "complete": true,
+        "clusters": [
+          ["us-central1-a", "prod"],
+          ["us-east1", "web"]
+        ]
+      },
+      {
+        "project": "team-b",
+        "at": "2026-12-18T09:45:00Z",
+        "complete": false,
+        "clusters": [["europe-west1", "edge"]]
+      },
+      { "project": "team-d", "complete": false, "clusters": [] }
+    ],
+    "notCarried": ["team-z"]
+  }
+}
+```
+
+- `projects` is in strictly increasing project order. Each entry's `clusters` are the ones the page would offer from
+  that project, every one rather than a page's worth: a cluster `exclude.clusters` names is dropped,
+  as on the page. `at` is the listing's own stamp in the publisher's time format
+  (`2006-01-02T15:04:05Z`). An entry whose `at` isn't exactly that (fractional seconds, say) is
+  listed as though no listing carried it, so one bad entry never costs the whole set.
+- `complete` is true only when all of these hold: the publisher's entry says `complete: true` with
+  no `missingLocations` (#10388), its `at` is within the resolved scope's freshness bound and not
+  ahead of the gateway's clock past the skew allowed, and the parent's scope holds the whole project
+  with no cluster dropped except by `exclude.clusters`. Otherwise it is false, and the clusters are
+  still listed. An entry from a publisher that writes no `complete` reads as not complete, as does
+  a malformed one. A project the scope admits but no listing carries, one the page names in
+  `unlistedProjects`, is an entry with no `at`, no clusters and `complete: false`. A complete
+  listing of no clusters is complete.
+- `notCarried` names projects left out whole because they didn't fit the caps: at most 1,024
+  clusters in all (`ScopeClusterSetMaxClusters`), and at most 256 KiB encoded
+  (`ScopeClusterSetMaxBytes`). Projects are carried in order, each one whole or not at all. A project
+  that doesn't fit goes to `notCarried`, and a later one that fits is still carried. A project in
+  `notCarried`, or absent from the set, is not complete.
+- `unknown` is set as the page's is: the gateway has no listing to build from (the set then names
+  every project in scope, none complete), or the scope declares no boundary. It is also set for a
+  parent scoped to one cluster, whose set is empty. An empty set with no `unknown` means the gateway
+  read a listing and the scope admitted nothing for that parent, or that the parent gets an empty,
+  known page (a delegation it refuses outright, or past the depth limit).
+- Under an unbounded scope, `unknown` comes with per-project entries that may be complete: only
+  projects with a listing are listed, so `unknown` there means the set of projects is open, not that
+  no project's clusters are known.
+- Names are DNS-1123 labels, projects are unique, a project lists a cluster at most once, and
+  `complete` or a non-empty `clusters` needs an `at`. A reader refuses a value past 256 KiB before
+  decoding it, and refuses a part that breaks these bounds, or a second part (`lib.ScopeClusterSetOf`).
+  Older readers select their parts by key, so they skip it.
+- **Nothing reads it yet.** A later step has the worker adapter write it to a file for the parent's
+  merge.
 
 **Reply to.** A turn that answers a card's report carries `{"replyTo": {"taskId": "<task>"}}`: the
 gateway task whose turn filed the card, which the report's console frame named as `replyTo` (the
@@ -1288,7 +1369,7 @@ word with an ellipsis when no clause fits, the rest as `detail`, or under `fold`
 to five listed options to take carries them as `choices`, its opening paragraph, each
 option's label and first sentence (when every option has one) and the question as `detail`, and the rest under `fold`,
 by the rule `slack_moments.answer_choices` applied on the Hermes Slack platform; an answer that instead
-declares its one next step on a last line of its own, `[next: <label>]`, carries that
+declares its one next step on a last line of its own, `[next: <label>]` (or on the line just above a final `[confirm: …]` marker), carries that
 step as its only choice, `next` and not `primary`, and leaves the line out of `headline`, `detail`
 and `fold`, by `slack_moments.next_step`'s rule; a step that rule refuses for its length or a
 bracket (`slack_moments.refused_step`, a scrubbed `[redacted]` in it, say), or that the gateway
@@ -1310,8 +1391,8 @@ terminal keeps its default. A session's delegated child waits on its cards in th
 once that wait settles them nothing is left running and its terminal keeps the default too. The worker adapter lays out a completed turn's `result` the
 same way (`a2a/lib/chatanswer`, `publishResult`), from the scrubbed answer, with the step line
 left out of its text; a script run's output carries none, since it is tool output and not a model
-answer. It puts the prompt's `mark.ask` on each `progress` heartbeat as the bridge does and sends
-no mark-only terminal. The kanban notifier, in the Hermes gateway process where the
+answer. The worker adapter puts the prompt's `mark.ask` on each `progress` heartbeat as the bridge does and sends
+no mark-only terminal. A `[confirm: <summary>]` line that the gateway takes as an offer from the posted text is plumbing too (#4429). One finder decides it for the layout and the gateway alike (`chatanswer.PostedOffer`, `slack_moments.posted_offer`): the posted text is the text fallback's (`chatanswer.VisibleOr`, trailing step lines off), and the gateway's rule (`chatanswer.OfferMarker`) reads one marker line there, last and outside any fenced block, with a well-formed summary. Both layouts then leave it out of `headline`, `detail` and `fold` and make no choice of it, wherever the step lines around it are, since the gateway draws the offer's Confirm control; the text keeps it last for the gateway to read, with the step lines above it left out. A marker line the gateway won't take is prose, shown as written. `progress` never carries a marker at its end: only the result needs it. The kanban notifier, in the Hermes gateway process where the
 board is, sends a card's work through `a2a notify --chat-file <object> --update <key>`
 with these keys: `plan-<first card>-<serial>` for a plan, `question-<card>-<blocked event>`
 for a card's question and its answered form, and `alert-<event session>` for an incident's

@@ -379,8 +379,10 @@ const TriggerOriginBuiltin = lib.TriggerOriginBuiltin
 // reads for a built-in run of that script on the helpers profile.
 // A claims-only credential (ClaimsOnly), the other shape with no Target, is
 // never at this tier.
-// It is capability.TierUnattended, the only tier a grant may bind a trigger
-// at, and the Python verifier's REPORT_TIER.
+// It is capability.TierUnattended, the built-in unattended tier, and the
+// Python verifier's REPORT_TIER. A grant may bind a trigger at any tier of
+// the unattended mode (#9769), but the gateway starts a run naming no cluster
+// only at this one.
 const ReportTier = "unattended"
 
 // ChildScriptTier is the one tier a credential's child script may appear at

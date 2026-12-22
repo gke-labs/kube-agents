@@ -421,15 +421,21 @@ which lists through the broker's GKE relay first, reads the relay's `missingZone
 the silent locations it creates nothing for. An entry with no
 `complete`, as a publisher from before #10388 wrote it, is not known complete, and readers that
 predate the field ignore it. A probe that fails keeps the previous entry, `at` and completeness
-included, and never writes an empty list for a project it could not read. The `projects` rows don't change with it. The map counts toward the 900 KiB budget, but it is
-dropped before any row (after the display-only `retiring` list, below): a document whose rows fit is published without it rather than as `too-large`, marked `clustersOmitted` with
-the number of projects whose listings went (#9649). The operator reads only whether the map is present and that mark, for its
-`ScopeClustersListed` condition (`False`/`TooLarge` on a drop); the gateway logs the drop too. Since #9662 the publisher also writes the map
-to its own ConfigMap, `<agent>-scope-clusters`, as gzip JSON under one `binaryData` key, before the document. The document
+included, and never writes an empty list for a project it could not read. The `projects` rows don't change with it. The publisher
+writes the map to its own ConfigMap, `<agent>-scope-clusters`, as gzip JSON under one `binaryData` key, before the document
+(#9662), and since #10680 only there: the document carries no copy, so the map never counts toward its 900 KiB budget. The document
 points to it with `clustersRef`: that object's name, the run's `resolvedAt`, and a sha256 of the gzip bytes. Readers (the gateway's
 `scopeClusters` page and `fleet_scope_targets.list_scope_clusters` through an optional mount) use the listing when its bytes and
-run match the pointer, and otherwise fall back to the document's own map, which this release still writes while it fits. A listing
+run match the pointer; otherwise they have none, and every member's clusters read as unread, never as no clusters. The two
+ConfigMaps are separate volumes the kubelet refreshes apart, so just after a run the helpers' document and listing files can
+be from different runs: on a digest mismatch the helpers read both again every 10 seconds for up to 90 before reading
+unread (the Slack Home tab's snapshot, built inside a request, doesn't wait). A listing
 over about 700 KiB of gzip (some 30,000 clusters at one per project), or that would inflate past the 16 MiB readers allow, is not written, and the document is marked `clustersListingOverflow` instead.
+A listing whose write is refused is marked `clustersListingUnwritten`, with a fixed code (`forbidden`, `not-found` or `api-error`,
+never the API's message) and the number of projects; the next run that writes clears it. The operator reads only the pointer and
+those two marks, for its `ScopeClustersListed` condition (`Listed`, `False`/`ListingTooLarge`, `False`/`ListingNotWritten`), and
+the gateway logs either mark once per document. A previous run's listings, which carry each project's last good probe forward, are
+read back from the object the previous document pointed to.
 For the web console's scope page on the gateway path (#10228), the document also carries three
 optional keys, which every other reader ignores. `containers` lists each folder, organization,
 Shared VPC host and selector the declaration names, with this run's outcome and member count, in
@@ -448,7 +454,7 @@ show as retiring for a run.
 A retiring project is never a row. Readers admit on `projects` rows alone, and a row with a state
 would read as admissible to every reader that predates the state, so an id is in one list or the
 other, never both. `retiring` is display only: when the document would pass its budget it goes
-first, before the `clusters` map, marked `retiringOmitted` with the count.
+first, long before a row, marked `retiringOmitted` with the count.
 The operator applies that ConfigMap empty and owns it. The operator starts
 it as a Job every 15 minutes, when the membership fields change, and at creation. The broker's
 `scope` caller role admits only the lookups' five argv shapes, each on an argument the broker's

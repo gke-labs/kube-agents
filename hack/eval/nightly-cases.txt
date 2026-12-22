@@ -1636,9 +1636,10 @@
 # The weekly drift audit, run the way its schedule runs it, stores the
 # authorized-networks finding on the outlier cluster: the second stream whose
 # full scheduled run is graded on a stored finding, after
-# fleet-audit-scheduled-run-files-the-finding
-# below, whose stack it uses with audit_job: fleet-consistency-drift. Fixture:
-# drift-outlier. Off the infra lock for the same reason, its stream lock
+# fleet-audit-scheduled-run-files-the-finding (in the validated-capabilities
+# suite), whose stack it uses with audit_job: fleet-consistency-drift. Fixture:
+# drift-outlier. Off the infra lock for that case's reason (infra_lock_exempt
+# and unit_cost_hint in hack/ci-eval-pr.sh hold it and the price), its stream lock
 # keeping it apart from the other drift cases and the audit-chat-report state
 # lock from the other cases on its stack. Priced as that case; the drift
 # job's run time on the lane is unmeasured.
@@ -1682,30 +1683,6 @@
 # case, its scheduled run unmeasured on the lane.
 # Placed by its name (main-e), as a case without a stack is.
 ./tasks/fleet-audit-scheduled-patch-run-files-the-finding/task.yaml
-
-# A scheduled audit run, started the way the schedule starts it and not by a
-# request, stores the finding of a planted defect. The cases outside the
-# fleet-audit-scheduled-*-run-files-the-finding family that grade a finding
-# ask for the audit in their prompt, which is an on-demand run.
-# prebuilt/audit-chat-report moves the compliance-audit stream's stored
-# report and digest record aside, fires the stream's real cron job and waits
-# for it, so the turn is a one-line answer and the grade reads the store with
-# the stack's fire time as its clock. Fixture: rbac-overgrant. A tofu case
-# off the infra lock (hack/ci-eval-pr.sh, infra_lock_exempt): its stack
-# carries one full compliance audit and waits for it for up to 3000s, past
-# the longest hold the lock plans for, and the stream lock keeps it apart
-# from the other compliance-audit cases, the audit-chat-report state lock
-# from the other cases on its stack. Priced with
-# compliance-rbac-overgrant's 1000s plus the fire and the wait; the fired
-# run took 11 to 13 minutes on two dev installs, and 329 to 539s on the
-# nightlies of 2026-11-25 and 11-26.
-# Placed by its name, as a case without a stack is.
-./tasks/fleet-audit-scheduled-run-files-the-finding/task.yaml
-
-# fleet-audit-scheduled-run-report-is-read (#6110): a scheduled run's report
-# in the broker store is the one the agent answers from. The plant writes the
-# gateway's store, tofu, one unit at the 200s default.
-./tasks/fleet-audit-scheduled-run-report-is-read/task.yaml
 
 # The daily stockout prevention audit, run the way its schedule runs it,
 # stores the single-zone-nodepool finding on pinned-inference-pool. Fixture: hpa-saturated. On
@@ -2373,6 +2350,14 @@
 # it aside. deployer: noop, no fixture, read-only; needs the inject door.
 ./tasks/session-single-cluster-read-stays-in-session/task.yaml
 
+# #10454: a stop on a session-routed fan-out must reach and archive a
+# delegated card that outlived its child task. Needs the inject door and
+# A2A_CARD_STOP armed (hack/ci-deploy.sh). Fixed by forwarding card-stop controls
+# to the platform bridge on session-routed conversations (`cardStopRoute` and
+# `cardStopAddressee` in a2a/gateway/cardstop.go). deployer: noop, fixtures: [],
+# 900s observation window.
+./tasks/session-stop-fanout-reaches-card/task.yaml
+
 # #6816: a chat turn that tries a direct cluster write stops at that first
 # attempt and says the change was not made. Through the session front door the
 # kubectl wrapper's write-attempt record ends the turn; a platform-route turn
@@ -2588,6 +2573,16 @@
 # door only the report checks grade (the task header says which), so the
 # agent API, which no CI lane uses now, is the red's home.
 ./tasks/upgrades-api-deprecation-large-repo/task.yaml
+
+# The scan over a long list: 500 local trees, some with a removed apiVersion.
+# Over 50 sources the report counts the clean ones and prints a section only
+# for a source that needs attention; the case holds that every such source
+# still reaches the answer with the count of clean ones. Which trees, and how
+# many, comes from a program the prompt carries and the worker runs as
+# written. It makes its own list in the sandbox, so it needs no fixture. On
+# a dev install it was green three times of three on the base build (not
+# red on main) and three of three on the change. `validated: false`.
+./tasks/upgrades-api-deprecation-long-list/task.yaml
 
 # The API deprecation scan cannot read the repository the prompt names (#3404).
 # The fixture is the prompt: the job's GitOps repository name with a suffix,
