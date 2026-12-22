@@ -10,7 +10,7 @@ every Node package finding in a scan of the image. The final stage is now the
 Ubuntu 26.04 LTS base images.json pins, removes Ubuntu's stock UID/GID 1000
 `ubuntu` user, and creates the `node` user itself.
 
-These tests hold four things about the final stage, read as instructions and
+These tests hold five things about the final stage, read as instructions and
 shell commands, so a comment or a quoted string can neither fail nor satisfy
 them:
 
@@ -21,7 +21,10 @@ them:
 - it removes Ubuntu's stock `ubuntu` user, creates group and user `node` with
   id 1000 and home /home/node, runs as that user, and sets HOME to that
   directory;
-- its apt layer runs `apt-get upgrade` between the update and the install.
+- its apt layer runs `apt-get upgrade` between the update and the install;
+- a build step makes the broker client's relay session as the worker's user,
+  with an endpoint alone, in a RUN that is not before the install of
+  python3-requests and that has no `||` to hide a failed step.
 
 Each check also runs against changed copies of the Dockerfile that break it, so
 a reader that matches nothing cannot pass.
@@ -120,6 +123,14 @@ _FROM_FLAG = "--from="
 _GUARD_LOOP_RE = re.compile(r"for\s+\w+\s+in\s+([^;]+);\s*do\b")
 _GUARD_FAILS_RE = re.compile(r"^.*?command\s+-v\b.*?\bexit\s+1\b.*?\bdone\b", re.DOTALL)
 _GUARD_INSTALL_RE = re.compile(r"\bapt-get\b[^&|;]*\binstall\b")
+# The build step that makes the broker client's relay session: the call, the
+# package the call imports, and the program that runs the call.
+_SESSION_CALL = "credential_proxy_client.ApiSession("
+_SESSION_PACKAGE = "python3-requests"
+_SESSION_PROGRAM_PREFIX = "python3"
+_SWITCH_USER = "su"
+# After a command, the shell word that lets the commands behind it run when the command failed.
+_OR_OPERATOR = "||"
 _MOVED = "a2a/Dockerfile.worker no longer spells this line as the changed copies below expect"
 
 
@@ -423,6 +434,69 @@ def _guard_problems(dockerfile_text: str) -> list[str]:
     return []
 
 
+def _relay_session_problems(dockerfile_text: str) -> list[str]:
+    """What is wrong with the build step for the broker client's relay session; empty when a
+    RUN, not before the install of the package, makes the session as the worker's user with an
+    endpoint alone, and no `||` in that RUN can hide a failed step.
+
+    The session imports `requests` only when it gets no session of its own, and the worker runs
+    as its own user, so each of these is what makes the step fail a build without the package.
+    The step is as the worker's user only when the `su` command's own script holds the call: a
+    `su` in front of a call that the shell runs itself does not count. The check reads the
+    Dockerfile; only a build shows that the import works.
+    """
+    stage = _stages(_instructions(dockerfile_text))[-1][2]
+    runs = _stage_commands(stage)
+    scripts = [
+        arguments for keyword, arguments in stage if keyword in _SHELL_INSTRUCTIONS
+    ]
+    installs = [
+        index
+        for index, run in enumerate(runs)
+        if any(
+            tuple(command[:2]) == _INSTALL and _SESSION_PACKAGE in command
+            for command in run
+        )
+    ]
+    if not installs:
+        return [f"no RUN of the final stage installs {_SESSION_PACKAGE}"]
+    steps = []
+    for index, run in enumerate(runs):
+        for position, command in enumerate(run):
+            if (
+                Path(command[0]).name.startswith(_SESSION_PROGRAM_PREFIX)
+                and _COMMAND_STRING_FLAG in command[:-1]
+            ):
+                program = command[command.index(_COMMAND_STRING_FLAG) + 1]
+                if _SESSION_CALL in program:
+                    as_worker = any(
+                        other[:2] == [_SWITCH_USER, _USER]
+                        and _COMMAND_STRING_FLAG in other[:-1]
+                        and _SESSION_CALL
+                        in other[other.index(_COMMAND_STRING_FLAG) + 1]
+                        for other in run[:position]
+                    )
+                    steps.append((index, program, as_worker))
+    if not steps:
+        return ["no RUN of the final stage makes the relay session"]
+    problems = []
+    for index, program, as_worker in steps:
+        arguments = program.split(_SESSION_CALL, 1)[1].split(")", 1)[0]
+        if "," in arguments or "=" in arguments:
+            problems.append(
+                "the step gives the session more than an endpoint, so `requests` is not imported"
+            )
+        if not as_worker:
+            problems.append("the step does not run as the worker's user")
+        if index < max(installs):
+            problems.append(f"the step runs before the install of {_SESSION_PACKAGE}")
+        if _OR_OPERATOR in scripts[index]:
+            problems.append(
+                f"a `{_OR_OPERATOR}` in the step's RUN can hide a failed step, so the build goes on"
+            )
+    return problems
+
+
 class WorkerImageBaseTest(unittest.TestCase):
     def setUp(self) -> None:
         self.text = _WORKER_DOCKERFILE.read_text(encoding="utf-8")
@@ -443,6 +517,9 @@ class WorkerImageBaseTest(unittest.TestCase):
     def test_the_apt_layer_upgrades_before_it_installs(self) -> None:
         self.assertEqual(_upgrade_problems(self.text), [])
 
+    def test_a_build_step_makes_the_relay_session_as_the_worker(self) -> None:
+        self.assertEqual(_relay_session_problems(self.text), [])
+
 
 class ChangedCopiesTest(unittest.TestCase):
     """Each check, against copies of the Dockerfile changed to break it."""
@@ -457,6 +534,9 @@ class ChangedCopiesTest(unittest.TestCase):
     )
     _UPGRADE_LINE = "    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \\\n"
     _INSTALL_LINE = "    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml python3-requests jq git \\\n"
+    _SESSION_STEP_START = "    && su node -s /bin/sh -c 'python3 -I -B -c \"import sys; sys.path.insert(0, "
+    _SESSION_STEP_CALL = 'credential_proxy_client.ApiSession(\\"http://credential-proxy.invalid\\")'
+    _SESSION_STEP_AS_WORKER = "su node -s /bin/sh -c"
     _USER_LINE = "USER node\n"
     _HOME_LINE = "ENV HOME=/home/node \\\n"
     _ENTRYPOINT = 'ENTRYPOINT ["/usr/local/bin/worker-adapter"]\n'
@@ -757,6 +837,84 @@ class ChangedCopiesTest(unittest.TestCase):
             with self.subTest(change=name):
                 self.assertNotEqual(text, self.text, _MOVED)
                 self.assertNotEqual(_guard_problems(text), [])
+
+    def test_a_missing_or_changed_relay_session_step_is_a_problem(self) -> None:
+        step = next(
+            (
+                line + "\n"
+                for line in self.text.splitlines()
+                if line.startswith(self._SESSION_STEP_START)
+            ),
+            "",
+        )
+        self.assertEqual(self.text.count(step), 1, _MOVED)
+        self.assertEqual(step.count(self._SESSION_STEP_CALL), 1, _MOVED)
+        self.assertEqual(step.count(self._SESSION_STEP_AS_WORKER), 1, _MOVED)
+        without = self.text.replace(step, "")
+        final_from = without.rindex("\nFROM ")
+        after_from = without.index("\n", final_from + 1) + 1
+        early = (
+            "RUN su node -s /bin/sh -c 'python3 -I -B -c \"import credential_proxy_client; "
+            + self._SESSION_STEP_CALL
+            + "\"'\n"
+        )
+        for case, text, expected in (
+            (
+                "before the install",
+                without[:after_from] + early + without[after_from:],
+                "before the install",
+            ),
+            (
+                "the worker's user runs another command",
+                self.text.replace(
+                    step,
+                    "    && su node -s /bin/sh -c true \\\n"
+                    + step.replace(self._SESSION_STEP_AS_WORKER, "/bin/sh -c"),
+                ),
+                "as the worker's user",
+            ),
+            (
+                "a failure the shell ignores",
+                self.text.replace(
+                    step,
+                    step.replace(
+                        self._SESSION_STEP_CALL + '"',
+                        self._SESSION_STEP_CALL + '" || true',
+                    ),
+                ),
+                "can hide a failed step",
+            ),
+            ("no step", self.text.replace(step, ""), "makes the relay session"),
+            (
+                "a session argument",
+                self.text.replace(
+                    step,
+                    step.replace(
+                        self._SESSION_STEP_CALL,
+                        self._SESSION_STEP_CALL[:-1] + ", object())",
+                    ),
+                ),
+                "more than an endpoint",
+            ),
+            (
+                "not the worker's user",
+                self.text.replace(
+                    step, step.replace(self._SESSION_STEP_AS_WORKER, "/bin/sh -c")
+                ),
+                "as the worker's user",
+            ),
+            (
+                "no package",
+                self.text.replace(" " + _SESSION_PACKAGE + " ", " "),
+                f"installs {_SESSION_PACKAGE}",
+            ),
+        ):
+            with self.subTest(case=case):
+                self.assertNotEqual(text, self.text, _MOVED)
+                problems = _relay_session_problems(text)
+                self.assertTrue(
+                    any(expected in problem for problem in problems), problems
+                )
 
     def test_no_apt_install_at_all_is_a_problem(self) -> None:
         text = self.text.replace("apt-get install", "apt-get download")
