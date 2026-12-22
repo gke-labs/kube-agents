@@ -3097,7 +3097,7 @@ agent's own content out and still shipped the whole Hermes image: Node, a browse
 compilers and about 150 Python distributions, none of which the proxy runs, all of
 them in reach of a process holding the install's tokens.
 
-It builds on the `python` base image instead, the one the inventory already pins for
+It builds on the `ubuntu` base image instead, the one the inventory pins for
 the shell sandbox. A `proxy-tools` stage adds what the proxy runs and nothing else:
 the Python packages `deploy/docker/credential-proxy-requirements.txt` pins by hash;
 `gcloud`, `kubectl`, `gh` and `git`, the first three at stated versions; the Envoy

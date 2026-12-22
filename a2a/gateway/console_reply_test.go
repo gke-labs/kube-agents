@@ -200,7 +200,7 @@ func TestOnlyAnAdmittedConsoleTurnSetsTheReplySubject(t *testing.T) {
 	const aliceReply, bobReply = "a2a.console.reply.0123456789abcdef0123456789abcdef", "a2a.console.reply.fedcba9876543210fedcba9876543210"
 	turn := func(sub, id, reply string) InboundMessage {
 		return InboundMessage{Conversation: conv, Backend: consoleBackend, Kind: "dm",
-			AuthorID: consolePersonPrefix + sub, ConsolePerson: sub, MessageID: id, Text: "hello from " + sub, ConsoleReplySubject: reply}
+			AuthorID: consolePersonPrefix + consolePersonID(crIssuer, sub), ConsolePerson: consolePersonID(crIssuer, sub), MessageID: id, Text: "hello from " + sub, ConsoleReplySubject: reply}
 	}
 	r.adapter.inbox <- turn("alice", "m1", aliceReply)
 	waitFor(t, "alice's subject taken", func() bool { g := sink.got(); return len(g) == 1 && g[0] == conv+" "+aliceReply })
@@ -267,7 +267,7 @@ func TestTheGatewayClearsOrTakesTheReplySubject(t *testing.T) {
 	const sub = "a2a.console.reply.0123456789abcdef0123456789abcdef"
 	verified := func(conv, id, reply string) InboundMessage {
 		return InboundMessage{Conversation: conv, Backend: consoleBackend, Kind: "dm",
-			AuthorID: consolePersonPrefix + "alice", ConsolePerson: "alice", MessageID: id, Text: "hi " + id, ConsoleReplySubject: reply}
+			AuthorID: consolePersonPrefix + consolePersonID(crIssuer, "alice"), ConsolePerson: consolePersonID(crIssuer, "alice"), MessageID: id, Text: "hi " + id, ConsoleReplySubject: reply}
 	}
 	r.adapter.inbox <- verified(owned, "m1", sub)
 	waitFor(t, "the subject taken", func() bool { g := sink.got(); return len(g) == 1 && g[0] == owned+" "+sub })
@@ -327,7 +327,7 @@ func TestARetryThatClaimsTheConversationRetakesItsReplySubject(t *testing.T) {
 	g.capQueue = []*capWaiter{{key: key}}
 	const aliceReply, bobReply = "a2a.console.reply.0123456789abcdef0123456789abcdef", "a2a.console.reply.fedcba9876543210fedcba9876543210"
 	turn := func(sub string, retry uint64, reply string) InboundMessage {
-		return InboundMessage{Backend: consoleBackend, ConsolePerson: sub, AuthorID: consolePersonPrefix + sub, capRetry: retry, ConsoleReplySubject: reply}
+		return InboundMessage{Backend: consoleBackend, ConsolePerson: consolePersonID(crIssuer, sub), AuthorID: consolePersonPrefix + consolePersonID(crIssuer, sub), capRetry: retry, ConsoleReplySubject: reply}
 	}
 	rec := &SessionRecord{Key: key}
 	admit := func(m InboundMessage) {

@@ -400,16 +400,17 @@ func (r *AgentProfileReconciler) busResult(busErr error) (ctrl.Result, error) {
 	return ctrl.Result{RequeueAfter: agentProfileResync}, nil
 }
 
-// boundAgent finds the profile's PlatformAgent: the active one in its
-// namespace (activeAgentOf). A newer agent in the same namespace is parked and
-// never binds a profile, so its existence changes nothing here.
+// boundAgent finds the profile's PlatformAgent: the cluster's active one, when
+// it is in this namespace (activeAgent). A newer agent, in this namespace or
+// another, is parked and never binds a profile, so its existence changes
+// nothing here.
 func (r *AgentProfileReconciler) boundAgent(ctx context.Context, namespace string) (*agentv1alpha1.PlatformAgent, string, string, error) {
 	active, err := activeAgent(ctx, r, namespace)
 	if err != nil {
 		return nil, "", "", err
 	}
 	if active == nil {
-		return nil, reasonAgentProfileNoAgent, "no PlatformAgent in namespace " + namespace + "; an AgentProfile binds to the one in its namespace", nil
+		return nil, reasonAgentProfileNoAgent, "no active PlatformAgent in namespace " + namespace + ": there is none, or the one there is parked behind the cluster's active agent; an AgentProfile binds to the active one in its namespace", nil
 	}
 	return active, "", "", nil
 }
@@ -914,10 +915,17 @@ func (r *AgentProfileReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				return profileServiceAccountRequests(ctx, mgr.GetClient(), obj)
 			}),
 		).
+		// Any PlatformAgent's create or delete can move the cluster's active
+		// agent to another namespace (activeAgent), so it re-queues the
+		// profiles of every namespace holding one.
 		Watches(
 			&agentv1alpha1.PlatformAgent{},
 			handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
-				return enqueueProfilesIn(ctx, obj.GetNamespace())
+				var reqs []reconcile.Request
+				for _, ns := range platformAgentNamespaces(ctx, mgr.GetClient(), obj.GetNamespace()) {
+					reqs = append(reqs, enqueueProfilesIn(ctx, ns)...)
+				}
+				return reqs
 			}),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
 		).

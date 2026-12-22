@@ -88,12 +88,12 @@ import vcs_client
 
 LOGGER = logging.getLogger(__name__)
 
-#: How many proposals, comments or commits one read asks for. The verbs cap a
+#: How many proposals or commits one paged read asks for. The verbs cap a
 #: page at 100 and report `truncated` rather than silently cutting the list.
-#: For the conversation that is the ceiling — see `list_comments`, which
-#: refuses a truncated one. For the two listings the sweep has to read to the
-#: end, the proposals and a proposal's commits, a truncated page is followed by
-#: the next: see `BrokerProvider._pages`.
+#: For the two listings the sweep has to read to the end, the proposals and a
+#: proposal's commits, a truncated page is followed by the next: see
+#: `BrokerProvider._pages`. Conversation reads use `MAX_CONVERSATION_SIZE`
+#: instead — see `list_comments`.
 PAGE_SIZE = 100
 
 #: How many pages `_pages` will walk before it stops and says so. Ten pages of
@@ -106,6 +106,17 @@ MAX_PAGES = 10
 
 #: The most items one listing reads, in the words the operator warning uses.
 LISTING_CEILING = PAGE_SIZE * MAX_PAGES
+
+#: How many comments one `proposal-view` conversation read asks for. Matches
+#: `providers.validate.MAX_CONVERSATION_SIZE` on the broker side, which pages
+#: the forge's comment endpoints up to this ceiling and sets
+#: `commentsTruncated` if any endpoint fills it — see `list_comments`, which
+#: refuses a truncated conversation rather than reading a partial thread.
+#: Declared here rather than imported from `providers.validate` because this
+#: module is staged into `/opt/vcs/libexec/platform/` in the sandbox image
+#: without the broker's `providers` package; `test_forge.py` pins the two
+#: values equal.
+MAX_CONVERSATION_SIZE = 1000
 
 #: The branch prefix the agent's own pull requests carry. Code writes it in
 #: several places — `audit_report.group_branch_for` among them — and `submit-suggestion`'s
@@ -175,11 +186,12 @@ SANDBOX_FORGE = "/opt/vcs/libexec/platform/forge.py"
 #: larger constant.
 FORWARD_TIMEOUT_S = 90
 
-#: A conversation that does not fit one page. Its own code because it is not a
-#: fault anywhere -- the forge answered, the credential worked, the pull request
-#: is fine -- and an operator reading `REPO_UNREACHABLE` would go looking in the
-#: wrong three places. What it means is that this thread has outgrown what one
-#: verb call can read, and the sweep is holding rather than guessing.
+#: A conversation that exceeds `MAX_CONVERSATION_SIZE`. Its own code because
+#: it is not a fault anywhere -- the forge answered, the credential worked, the
+#: pull request is fine -- and an operator reading `REPO_UNREACHABLE` would go
+#: looking in the wrong three places. What it means is that this thread has
+#: outgrown what one verb call can read, and the sweep is holding rather than
+#: guessing.
 REASON_CONVERSATION_TRUNCATED = "CONVERSATION_TRUNCATED"
 
 #: The verb did not come back: ssh could not connect, the hop timed out, or the
@@ -1210,15 +1222,15 @@ class BrokerProvider:
         """
         answer = self._verb(
             "proposal-view",
-            {"number": pr.number, "comments": True, "limit": PAGE_SIZE},
+            {"number": pr.number, "comments": True, "limit": MAX_CONVERSATION_SIZE},
             repo,
             retry_transient=True,
         )
         if answer.get("commentsTruncated"):
             raise ForgeError(
                 REASON_CONVERSATION_TRUNCATED,
-                f"{repo}#{pr.number} has more comments than one page of "
-                f"{PAGE_SIZE} and cannot be read completely",
+                f"{repo}#{pr.number} has more comments than the "
+                f"{MAX_CONVERSATION_SIZE}-comment ceiling and cannot be read completely",
             )
         out: list[Comment] = []
         for node in answer.get("comments") or []:

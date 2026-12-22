@@ -3,49 +3,56 @@ package gateway
 import (
 	"context"
 	"errors"
-	"net"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/gke-labs/kube-agents/a2a/internal/busproxy"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
-// busLostRig is a gateway on an embedded server that a test can stop and
-// start again on the same port and store, so the gateway's client loses the
-// bus and gets it back.
+const (
+	busLostClientName = "gateway-test"
+	streamWaitLogMsg  = "waiting for the stream to be created"
+)
+
+// busLostRig is a gateway behind a local busproxy in front of an embedded
+// server, so a test can cut and restore the gateway client's bus connection
+// without releasing the listening port.
 type busLostRig struct {
 	g       *Gateway
 	client  *lib.Client
 	url     string
+	busURL  string
 	mapFile string
-	opts    *natsserver.Options
-	srv     *natsserver.Server
+	proxy   *busproxy.Proxy
 }
 
-func newBusLostRig(t *testing.T) *busLostRig {
+func newBusLostRig(t *testing.T, clientOpts ...lib.ClientOption) *busLostRig {
 	t.Helper()
-	r := &busLostRig{opts: &natsserver.Options{Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true}}
-	r.start(t)
-	// Every restart takes the port the first start picked.
-	r.opts.Port = r.srv.Addr().(*net.TCPAddr).Port
-	r.url = r.srv.ClientURL()
-	provision(t, r.url)
+	r := &busLostRig{busURL: busproxy.StartBareBus(t)}
+	r.proxy, r.url = busproxy.Start(t, r.busURL)
+	provision(t, r.busURL)
 	mapFile := filepath.Join(t.TempDir(), "principal-map")
 	if err := os.WriteFile(mapFile, []byte("1001 test:bnaylor\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	client, err := lib.Connect(ctx, r.url, lib.WithName("gateway-test"), lib.WithAgreementPolicy(SupervisorAgreement(nil)))
+	opts := append([]lib.ClientOption{
+		lib.WithName(busLostClientName),
+		lib.WithAgreementPolicy(SupervisorAgreement(nil)),
+	}, clientOpts...)
+	client, err := lib.Connect(ctx, r.url, opts...)
 	if err != nil {
 		t.Fatalf("gateway client: %v", err)
 	}
@@ -82,39 +89,25 @@ func (r *busLostRig) newGateway(t *testing.T) *Gateway {
 	return r.gatewayOn(t, client)
 }
 
-func (r *busLostRig) start(t *testing.T) {
-	t.Helper()
-	s, err := natsserver.NewServer(r.opts)
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	go s.Start()
-	if !s.ReadyForConnections(10 * time.Second) {
-		t.Fatal("nats-server not ready")
-	}
-	t.Cleanup(s.Shutdown)
-	r.srv = s
-}
-
 // stop takes the bus away and waits until the gateway's client has noticed.
 func (r *busLostRig) stop(t *testing.T) {
 	t.Helper()
-	r.srv.Shutdown()
-	r.srv.WaitForShutdown()
+	r.proxy.Shut.Store(true)
+	r.proxy.DropAll()
 	waitFor(t, "the gateway's client to lose the bus", func() bool { return !r.client.Connected() })
 }
 
 // restart brings the bus back and waits until the client has reconnected.
 func (r *busLostRig) restart(t *testing.T) {
 	t.Helper()
-	r.start(t)
+	r.proxy.Shut.Store(false)
 	waitFor(t, "the gateway's client to reconnect", r.client.Connected)
 }
 
 // term reads the registry's term marker straight from the bus.
 func (r *busLostRig) term(t *testing.T) uint64 {
 	t.Helper()
-	nc, err := nats.Connect(r.url)
+	nc, err := nats.Connect(r.busURL)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -315,13 +308,38 @@ func TestAFullOutageCyclesTheLeaseAndWritesNoTerm(t *testing.T) {
 	}
 }
 
+// logSignal is an slog.Handler that closes seen the first time a record's
+// message equals want.
+type logSignal struct {
+	want string
+	once sync.Once
+	seen chan struct{}
+}
+
+func newLogSignal(want string) *logSignal {
+	return &logSignal{want: want, seen: make(chan struct{})}
+}
+
+func (h *logSignal) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *logSignal) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == h.want {
+		h.once.Do(func() { close(h.seen) })
+	}
+	return nil
+}
+
+func (h *logSignal) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *logSignal) WithGroup(string) slog.Handler      { return h }
+
 // A give-up while the relay's bind is still waiting (here for a TASKS that
 // doesn't exist yet) is reported as the give-up, not as the bind's failure
 // on the cancel: the bind error would be fatal rather than a lost leadership.
 func TestAGiveUpDuringTheBindIsTheGiveUp(t *testing.T) {
 	shortBusWatch(t, time.Second)
-	r := newBusLostRig(t)
-	nc, err := nats.Connect(r.url)
+	waiting := newLogSignal(streamWaitLogMsg)
+	r := newBusLostRig(t, lib.WithLogger(slog.New(waiting)))
+	nc, err := nats.Connect(r.busURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,14 +351,13 @@ func TestAGiveUpDuringTheBindIsTheGiveUp(t *testing.T) {
 		t.Fatalf("delete TASKS: %v", err)
 	}
 	nc.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	done := make(chan error, 1)
-	go func() { done <- r.g.RunWith(context.Background(), RunOptions{BusDownLimit: termWaitBusMax}) }()
-	waitFor(t, "the relay to wait for its stream", func() bool {
-		_, why := r.g.Readiness()
-		return strings.Contains(why, "waiting for stream")
-	})
+	go func() { done <- r.g.RunWith(ctx, RunOptions{BusDownLimit: termWaitBusMax}) }()
+	receive(t, waiting.seen, busproxy.Wait, "the relay to wait for its stream")
 	r.stop(t)
-	err = receive(t, done, 10*time.Second, "the run to give up during the bind")
+	err = receive(t, done, busproxy.Wait, "the run to give up during the bind")
 	if !errors.Is(err, ErrTermBusLost) {
 		t.Fatalf("run that gave up during the bind = %v, want ErrTermBusLost", err)
 	}

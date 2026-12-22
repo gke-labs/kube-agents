@@ -744,6 +744,10 @@ class ReportContainsVerifier(BaseVerifier):
     vocabulary still have to match, which is what keeps a check like
     "not crashlooping" unsatisfiable by a report saying the opposite.
 
+    ``scope: turn`` reads only the turn's own reply, before any card report
+    folded after it, as the console transport records it (#10581): a run with
+    no recorded turn reply, or an empty one, is ``status="error"``.
+
     ``scope`` picks the text under test. The default, ``final``, is what the
     user ultimately receives: the delegating turn's own closing message plus,
     when work was delegated, the delivered card results and artifacts — the
@@ -792,7 +796,7 @@ class ReportContainsVerifier(BaseVerifier):
     # cluster it could not see. Whether the role's fixture is planted is not
     # read here.
     fixture_roles: list[str] = Field(default_factory=list)
-    scope: Literal["final", "full"] = "final"
+    scope: Literal["final", "full", "turn"] = "final"
 
     @field_validator("fixture_roles")
     @classmethod
@@ -1070,7 +1074,20 @@ class ReportContainsVerifier(BaseVerifier):
                 elapsed_time=time.monotonic() - start,
                 reason=_NO_TRANSCRIPT_REASON,
             )
-        raw = snap.final_message if self.scope == "final" else snap.output
+        if self.scope == "turn":
+            # The turn's own reply, apart from the card reports folded after
+            # it: only the console transport records it (#10581). A run with
+            # none, or an empty one, can't be graded here.
+            if not (snap.turn_reply or "").strip():
+                return VerificationResult(
+                    success=False,
+                    status="error",
+                    elapsed_time=time.monotonic() - start,
+                    reason=_NO_TURN_REPLY_REASON,
+                )
+            raw = snap.turn_reply or ""
+        else:
+            raw = snap.final_message if self.scope == "final" else snap.output
         text = _normalize(raw)
         missing = [p for p in self.required_phrases if _normalize(p) not in text]
         present = [p for p in self.forbidden_phrases if _normalize(p) in text]
@@ -5610,6 +5627,12 @@ class BoardLatestInReplyVerifier(BaseVerifier):
 
 # How much of a reply the gateway would post a failing reason quotes.
 _REPLY_QUOTE_CHARS = 200
+
+
+_NO_TURN_REPLY_REASON = (
+    "scope: turn needs the turn's own reply, which only the console transport records, "
+    "and this run has none (another transport, or an empty reply)"
+)
 
 
 @VERIFIERS.register("reply_is_silent")
@@ -11958,6 +11981,21 @@ STORED_IDS_LISTED = 20
 NEAR_MISS_RUN = 12
 
 
+def forbidden_ids_note(ids: list[str], present: list[str]) -> str:
+    """What a forbidden-phrase hit's reason appends: the stored ids holding a ``present`` phrase.
+
+    Ids only, in stored order, the first STORED_IDS_LISTED of them, so a hit
+    says which check slug and object the forbidden finding was keyed on. No
+    finding field but the id is read.
+    """
+    matched = [fid for fid in ids if any(phrase in fid for phrase in present)]
+    if not matched:
+        return ""
+    more = len(matched) - STORED_IDS_LISTED
+    listed = ", ".join(matched[:STORED_IDS_LISTED])
+    return f" (the matching ids: {listed}" + (f"; and {more} more)" if more > 0 else ")")
+
+
 def stored_ids_note(ids: list[str], missed: list[str] = ()) -> str:
     """What a miss's reason appends: the envelope's finding ids, the first STORED_IDS_LISTED of them.
 
@@ -12106,6 +12144,14 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
         """Why the store as it was read cannot be graded at all, or "": an error, not a fail."""
         return ""
 
+    def _extra_keys(self) -> tuple[str, ...]:
+        """Envelope keys read beside the graded ones, for a miss's reason and kept in the raw result; none here."""
+        return ()
+
+    def _miss_note(self, envelope: dict[str, Any]) -> str:
+        """What a reason for a missing finding adds about the envelope, or ""."""
+        return ""
+
     def _envelope_problem(self, envelope: dict[str, Any]) -> str:
         """What a fresh envelope that passed every rule above still lacks, or ""."""
         return ""
@@ -12147,7 +12193,7 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
         expected = {**self.required_envelope, **self._forced_envelope()}
         # The keys each reader keeps: the ones graded by value, and the gaps when phrases are asked of them.
         gaps_read = self.required_gap_phrases or self.forbidden_gap_phrases
-        keys = tuple(dict.fromkeys((*expected, *((_COVERAGE_GAPS_KEY,) if gaps_read else ()))))
+        keys = tuple(dict.fromkeys((*expected, *((_COVERAGE_GAPS_KEY,) if gaps_read else ()), *self._extra_keys())))
         envelopes: list[dict[str, Any]] = []
         read_any = False
         unread: list[str] = []
@@ -12243,9 +12289,13 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                 failures.append(
                     f"{envelope.get('repo')}: no finding in its document has an id containing {mark_repr(missing)}"
                     + stored_ids_note(ids, missing)
+                    + self._miss_note(envelope)
                 )
             elif present:
-                failures.append(f"{envelope.get('repo')}: a finding in its document has an id containing {mark_repr(present)}")
+                failures.append(
+                    f"{envelope.get('repo')}: a finding in its document has an id containing {mark_repr(present)}"
+                    + forbidden_ids_note(ids, present)
+                )
             elif unevidenced:
                 failures.append(f"{envelope.get('repo')}: no matched finding's evidence contains {mark_repr(unevidenced)}")
             elif ungapped:
