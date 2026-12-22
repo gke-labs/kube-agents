@@ -43,7 +43,14 @@ func startTriageRig(t *testing.T, terms string, state lib.TaskState, parts []lib
 		c.TriggerEventKinds = []string{lib.TriageTriggerSource + "/" + lib.TriageKindStallWatch}
 	})
 	tr.g.profiles.put("triage", &lib.AgentCard{Name: "triage", Tiers: []string{"read", "unattended"}, Parameters: clusterParams})
-	tr.g.schedules = settledSource(triageScheduleView(terms))
+	view := triageScheduleView(terms)
+	if terms == "not-builtin" {
+		// A user row with the annotation: the view never reads it, and a
+		// row that isn't a built-in grants no triage whatever it says.
+		view = triageScheduleView(triageTermsJSON("unattended"))
+		view.Builtin = false
+	}
+	tr.g.schedules = settledSource(view)
 	ctx := context.Background()
 	if err := tr.g.reg.Put(ctx, &SessionRecord{Key: triageConv, ContextID: "ctx-stall", Addressee: "helpers", Kind: "trigger",
 		Tasks: []TaskRef{
@@ -116,6 +123,7 @@ func TestATriageSubmissionThatFailsItsOriginCheckIsRefused(t *testing.T) {
 	}{
 		{name: "the run has not completed", terms: triageTermsJSON("unattended"), state: lib.StateFailed, parts: good},
 		{name: "the run's row grants no triage", terms: "", state: lib.StateCompleted, parts: good},
+		{name: "the run's row is not a built-in", terms: "not-builtin", state: lib.StateCompleted, parts: good},
 		{name: "the row's tier is not unattended", terms: triageTermsJSON("read"), state: lib.StateCompleted, parts: good},
 		{name: "the run carries no requests", terms: triageTermsJSON("unattended"), state: lib.StateCompleted, parts: []lib.Part{{Kind: "text", Text: "done"}}},
 		{name: "no such episode", terms: triageTermsJSON("unattended"), state: lib.StateCompleted, parts: good,
@@ -175,10 +183,16 @@ func TestATriageSubmissionCarryingAPromptIsRefused(t *testing.T) {
 // submission without one.
 func TestATriageOriginBelongsToTheTriageSourceAlone(t *testing.T) {
 	tr := startTriageRig(t, triageTermsJSON("unattended"), lib.StateCompleted, triageRunRequests(t, triageGoodRow("checkout")))
+	tr.g.cfg.TriggerEventKinds = append(tr.g.cfg.TriggerEventKinds, "event-watcher/k8s-event")
 	ev := goodEventSubmit("k8s-event", "k8s-evt-1")
 	ev.TriageOf = &lib.TriggerTriageOrigin{Conversation: triageConv, TaskID: triageRunID, Episode: "e"}
 	if reply := tr.submit(t, "event-watcher", ev); reply.Refused == nil {
 		t.Fatalf("an event submission with a triage origin: %+v", reply)
+	}
+	// The same event without one is admitted: the refusal above is the
+	// origin's.
+	if reply := tr.submit(t, "event-watcher", goodEventSubmit("k8s-event", "k8s-evt-2")); reply.Refused != nil {
+		t.Fatalf("the event submission without a triage origin is refused: %+v", reply)
 	}
 	s := goodTriageSubmit(triageCluster + "/shop/deploy-checkout")
 	s.TriageOf = nil
