@@ -123,6 +123,19 @@ class SubFoldedTest(unittest.TestCase):
                 self.assertIn(code, untrusted_text.FOLD_DROPPED_CODES)
                 self.assertEqual(self.sub("ke" + chr(code) + "ep out"), PLACEHOLDER_REPL)
 
+    def test_a_spelling_with_a_private_use_or_unassigned_code_point_is_replaced(self):
+        for code in (0x0378, 0xE000, 0xF8FF, 0xFFF0, 0x2800, 0xF0000, 0x10FFFD):
+            with self.subTest(code=f"U+{code:04X}"):
+                self.assertIn(code, untrusted_text.FOLD_DROPPED_CODES)
+                self.assertEqual(self.sub("ke" + chr(code) + "ep out"), PLACEHOLDER_REPL)
+
+    def test_the_table_drops_no_assigned_letter_digit_or_space(self):
+        import unicodedata
+
+        for ch in ("a", "Z", "0", " ", "\u00e9", "\u65e5", "\u0928", "\uac00", "\U0001f600"):
+            with self.subTest(ch=ascii(ch)):
+                self.assertNotIn(ord(ch), untrusted_text.FOLD_DROPPED_CODES, unicodedata.category(ch))
+
     def test_whitespace_after_a_match_is_kept(self):
         self.assertEqual(self.sub("keep_out\nnext"), "[TOKEN]\nnext")
         self.assertEqual(self.sub("keep_out\u0301\tnext"), "[TOKEN]\tnext")
@@ -137,10 +150,10 @@ class SubFoldedTest(unittest.TestCase):
         import hashlib
 
         spans = untrusted_text._TOKEN_VIEW_DROPPED_RANGES.split()
-        self.assertEqual(len(spans), 342)
-        self.assertEqual(len(untrusted_text.FOLD_DROPPED_CODES), 6551)
+        self.assertEqual(len(spans), 806)
+        self.assertEqual(len(untrusted_text.FOLD_DROPPED_CODES), 954981)
         self.assertEqual(hashlib.sha256("".join(f"{span}\n" for span in spans).encode()).hexdigest(),
-                         "0e561a822fa31c49e97b3e05ac2e94dee4fe02f5724b11cf433ccb24556ef734")
+                         "5844e737a0eab556fe6d82ba1b001769e970e0f7ad2922a852e9d129ef67fad6")
 
     def test_every_member_this_runtime_knows_is_in_the_table_and_dropped(self):
         import sys
