@@ -1195,13 +1195,14 @@ can't be read, gets an empty page with a known `count` of 0.
 
 **Scope cluster set.** Beside the `scopeClusters` page, and only where the page goes (the same
 parents, from the same build), the gateway attaches
-`{"scopeClusterSet": {"unknown"?, "projects": [{"project", "at"?, "complete", "clusters": [[location, name], …], "excluded"?: [[location, name], …]}, …], "notCarried"?: [project, …]}}`:
+`{"scopeClusterSet": {"unknown"?, "excludedNamed"?, "projects": [{"project", "at"?, "complete", "clusters": [[location, name], …], "excluded"?: [[location, name], …]}, …], "notCarried"?: [project, …]}}`:
 the whole cluster set of each project the scope admits for that parent, for a split audit's merge
 to judge the checks that need every cluster of a project (#10284). It reads nothing the page doesn't.
 
 ```json
 {
   "scopeClusterSet": {
+    "excludedNamed": true,
     "projects": [
       {
         "project": "team-a",
@@ -1238,6 +1239,16 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
   that the listed clusters aren't all of them. `cluster_set.py` refuses such a project by default
   (`excluded_ok`). A listed cluster that `exclude.clusters` names but that isn't a subject token
   can't be named here, so its project is not `complete`.
+- `excludedNamed: true` says the set names every project's `excluded` clusters, so a project
+  without `excluded` has none. The gateway sets it on every set it builds (`lib.NewScopeClusterSet`).
+  It is a bool when present. The worker doesn't pass the part through as bytes: it decodes it into
+  its own struct and re-marshals that into the file (see "Declared-part files" below), so a field
+  an older worker doesn't know is dropped on the way. A set that went through a worker built
+  before `excluded` has lost it, and the marker with it, and a set from an older gateway never had
+  either. `cluster_set.py` therefore reads a set without the marker as one whose exclusions are
+  unknown: a caller that doesn't pass `excluded_ok=True` gets no project complete from it, with
+  the reason "the cluster set doesn't say which of this project's clusters the scope excludes (an
+  older gateway or worker wrote it)". A caller passing `excluded_ok=True` reads it as before.
 - `complete` is true only when all of these hold: the publisher's entry says `complete: true` with
   no `missingLocations` (#10388), its `at` is within the resolved scope's freshness bound and not
   ahead of the gateway's clock past the skew allowed, and the parent's scope holds the whole project
@@ -1266,7 +1277,8 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
   that cap goes to `notCarried`. A reader refuses a value past 256 KiB before decoding it, and
   refuses a part that breaks these bounds, or a second part (`lib.ScopeClusterSetOf`). Older readers
   select their parts by key, so they skip it. A Go reader built before `excluded` decodes a set
-  carrying it and ignores the field, as `encoding/json` ignores any key a struct doesn't name. A
+  carrying it and ignores the field, as `encoding/json` ignores any key a struct doesn't name;
+  the same holds for `excludedNamed`. A
   `cluster_set.py` from before `excluded` refuses any key it doesn't know, so it reads a set
   carrying `excluded` as no set, and its merge makes no claim the set would back.
 - **The worker writes it to a file, `KA_SCOPE_CLUSTER_SET_FILE`.** A split merge reads it through
@@ -1275,7 +1287,9 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
   notification topic only when the set names no project the run doesn't and covers every project of
   the run with a good record (collected, or out of scope) from each listed cluster, and otherwise
   leaves `fleet-spread` unevaluated with the reason. A project's `excluded` clusters don't count
-  against it (`excluded_ok`): its sweep drops them too. The other
+  against it (`excluded_ok`) when each is one the run's own `--scope-exclude-clusters` names, since
+  its sweep drops exactly those; a set excluding any other cluster leaves `fleet-spread`
+  unevaluated. The other
   merges take it in a later step. See "Declared-part files" below.
 
 **Declared-part files.** Some parts are for a command the task runs, not for the model to read. The
@@ -1287,9 +1301,9 @@ may be left unset, restricting nothing, only on a `script`-only entry; a `tool-c
 reaches other processes, so it must name its profiles, which the validation checks. A test holds
 every named profile to the chart's reserved names. The first and only entry so far:
 
-| Part              | Variable                    | File                                                                                                                         | Scope                        |
-| ----------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
-| `scopeClusterSet` | `KA_SCOPE_CLUSTER_SET_FILE` | `scope-cluster-set.json`: the part's value (`{"projects": [...], "notCarried"?: [...], "unknown"?: true}`) as canonical JSON | `tool-children` and `script` |
+| Part              | Variable                    | File                                                                                                                                                                           | Scope                        |
+| ----------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------- |
+| `scopeClusterSet` | `KA_SCOPE_CLUSTER_SET_FILE` | `scope-cluster-set.json`: the part's value (`{"unknown"?: true, "excludedNamed"?: true, "projects": [...], "notCarried"?: [...]}`) decoded and re-marshalled as canonical JSON | `tool-children` and `script` |
 
 - **Origin only.** A builder reads only the origin envelope: the submission the gateway published,
   which the worker fetches before any model turn or script starts. Nothing later feeds it: not a
