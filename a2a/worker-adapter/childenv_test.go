@@ -26,8 +26,8 @@ func TestToolChildrenGetOnlyTheAllowlistMinusCredentials(t *testing.T) {
 		"SOME_FUTURE_SECRET", "SOME_NEW_SETTING", "api_key", "apiKey",
 		// allowlisted prefixes, overridden by a credential word
 		"PROFILE_TASK_API_KEY", "PROFILE_TRIGGER_TOKEN",
-		// #9852's script-only delegate targets file: never a tool child's.
-		// Hypothetical until #9852 lands; it stands in for that entry.
+		// #9852's script-only delegate targets file (scriptdelegate.go): never a
+		// tool child's.
 		"KA_DELEGATE_TARGETS_FILE",
 	}
 	keep := []string{
@@ -62,8 +62,8 @@ func TestToolChildrenGetOnlyTheAllowlistMinusCredentials(t *testing.T) {
 // sciontool alike), and a script-only one, such as #9852's targets file,
 // reaches none, even when the pod's own environment carries it.
 func TestDeclaredFileVariablesReachToolChildrenOnlyByScope(t *testing.T) {
-	// A hypothetical script-only entry, standing in for #9852's future
-	// targets file, which is not on this branch.
+	// A test-only script-only entry, shaped like #9852's targets file, which
+	// scriptdelegate.go writes itself rather than through declaredFiles.
 	scriptOnly := declaredFile{name: "delegate-targets.json", env: "KA_DELEGATE_TARGETS_FILE", scope: declaredScript,
 		build: func(*lib.Envelope) ([]byte, bool) { return nil, false }}
 	for _, e := range append(slices.Clone(declaredFiles), scriptOnly) {

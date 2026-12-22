@@ -43,7 +43,8 @@ import (
 //
 // The script gets a cleared environment: the worker's own PATH and HOME and
 // the broker hand-off (all rendered by the operator), plus the task's
-// parameters as KA_PARAM_<NAME> and nothing else from the task; a script
+// parameters as KA_PARAM_<NAME>, and the declared-part files its profile is
+// allowed (declaredfiles.go), and nothing else from the task; a script
 // that may ask for script children also gets its delegate socket and targets
 // file (A2A_DELEGATE_SOCKET and KA_DELEGATE_TARGETS_FILE, scriptdelegate.go),
 // only when every gate there holds. Its stdout,

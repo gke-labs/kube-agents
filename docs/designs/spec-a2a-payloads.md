@@ -1303,7 +1303,7 @@ every named profile to the chart's reserved names. The first and only entry so f
 - **`script` scope.** The variable is added to the script's environment, beside the hand-off variables
   and `KA_PARAM_<NAME>`, for a script run of a profile the entry allows: for `scopeClusterSet`, the
   fleet-audit profile only, as for tool children. A `script`-only entry with no profile set (as
-  #9852's targets file will be) applies to a script run of any profile. A script's environment is
+  #9852's targets file would be, were it moved into the table) applies to a script run of any profile. A script's environment is
   exact, so no other process gets it.
 - **Threat scope.** The model runs in the same pod, likely as the same user. So the origin-only,
   write-before-run, env-named-path design guards against relay mix-ups and model-typed lists, not a

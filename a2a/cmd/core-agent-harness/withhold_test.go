@@ -65,8 +65,8 @@ func TestAToolChildGetsNoCredentialTheHarnessCarries(t *testing.T) {
 // tell its shell from its other tool children, so a declared file the
 // adapter exports to tool children (workeradapter.EnvScopeClusterSetFile)
 // reaches both the shell tool's command and an MCP stdio server, through a
-// real turn; a script-only one (KA_DELEGATE_TARGETS_FILE, a hypothetical
-// standing in for #9852's future entry, not on this branch), even
+// real turn; a script-only one (KA_DELEGATE_TARGETS_FILE, #9852's script
+// delegate targets file), even
 // when the harness's own environment carries it, reaches neither.
 func TestADeclaredFileVariableReachesEveryToolChildByScope(t *testing.T) {
 	const declared, scriptOnly = workeradapter.EnvScopeClusterSetFile, "KA_DELEGATE_TARGETS_FILE"

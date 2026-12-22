@@ -498,7 +498,7 @@ func TestDeclaredFileProfilesAreReservedByTheChart(t *testing.T) {
 
 // Each entry's profile set holds its files: the scopeClusterSet entry is
 // written for fleet-audit alone, script run or turn; a script-only entry
-// with no profile set (standing in for #9852's future targets file) is
+// with no profile set (a test entry shaped like #9852's targets file) is
 // written for a script run of any profile, and never for tool children.
 func TestEachEntrysProfilesHoldItsFiles(t *testing.T) {
 	t.Setenv(EnvDeclaredFileRoot, t.TempDir())

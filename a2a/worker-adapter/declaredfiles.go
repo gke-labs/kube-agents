@@ -85,6 +85,34 @@ const (
 	declaredScopeAll = declaredScript | declaredToolChildren
 )
 
+// declaredFiles is the allowlist. A part no entry builds from is ignored.
+var declaredFiles = []declaredFile{
+	{name: "scope-cluster-set.json", env: EnvScopeClusterSetFile, scope: declaredToolChildren | declaredScript, profiles: declaredFileProfiles, build: scopeClusterSetFile},
+}
+
+// declaredFileProfiles are the profiles the scopeClusterSet entry is held
+// to, for tool children and scripts alike: the shipped fleet-audit profile,
+// whose MCP servers are all the worker's own. The name is the AgentProfile's, as the
+// operator renders it into the pod (PROFILE), not anything a task or the
+// model says. A user can still make an AgentProfile of the same name, so a
+// turn must also run only shipped MCP servers (declaredFileShippedMCPServers).
+//
+// Only fleet-audit, the one whose name the chart reserves
+// (charts/kube-agents/templates/profiles.yaml's reserved list), so a
+// profiles.custom entry can't take it (TestDeclaredFileProfilesAreReservedByTheChart).
+// fleet-audit-project joins with #6667 part 2, a parent delegating a project
+// child: until then it can't take a delegating turn, and the gateway attaches
+// scopeClusterSet only where the page goes, so the name would do nothing.
+// Whoever adds it reserves it in the chart too, or that test fails.
+var declaredFileProfiles = map[string]bool{"fleet-audit": true}
+
+// declaredFileShippedMCPServers are the MCP servers, by name, that the image
+// ships and a turn may run while its tool children get a declared file: the
+// worker's own delegate server (persona.ReservedServer, which no persona may
+// declare). A turn with any other server, a broker relay to an external
+// server included, gets none.
+var declaredFileShippedMCPServers = []string{persona.ReservedServer}
+
 // declaredFile is one allowlisted entry: the file's name in the run's
 // directory, the variable naming its path, where that variable goes, the
 // profiles whose runs get it, and the builder that renders the file from
@@ -102,11 +130,6 @@ type declaredFile struct {
 // allows reports whether a run of profile gets e.
 func (e declaredFile) allows(profile string) bool {
 	return e.profiles == nil || e.profiles[profile]
-}
-
-// declaredFiles is the allowlist. A part no entry builds from is ignored.
-var declaredFiles = []declaredFile{
-	{name: "scope-cluster-set.json", env: EnvScopeClusterSetFile, scope: declaredToolChildren | declaredScript, profiles: declaredFileProfiles, build: scopeClusterSetFile},
 }
 
 // validateDeclaredFiles holds each entry to a plain file name, an env name,
@@ -260,7 +283,7 @@ func openDeclaredFiles(entries []declaredFile, origin *lib.Envelope, scope decla
 		return nil, func() {}
 	}
 	closeDir := func() {
-		err := os.Chmod(dir, declaredDirMode)
+		err := os.Chmod(dir, declaredDirMode) // #nosec G302 -- a directory needs its search bit; 0700 is owner-only and the directory is about to be removed
 		if rerr := os.RemoveAll(dir); rerr != nil || err != nil {
 			log.Warn("could not remove the run's declared-file directory", "dir", dir, "err", errors.Join(err, rerr))
 		}
@@ -298,29 +321,6 @@ func withDeclaredEnv(entries []declaredFile, base, files []string) []string {
 	})
 	return append(out, files...)
 }
-
-// declaredFileProfiles are the profiles the scopeClusterSet entry is held
-// to, for tool children and scripts alike: the shipped fleet-audit profile,
-// whose MCP servers are all the worker's own. The name is the AgentProfile's, as the
-// operator renders it into the pod (PROFILE), not anything a task or the
-// model says. A user can still make an AgentProfile of the same name, so a
-// turn must also run only shipped MCP servers (declaredFileShippedMCPServers).
-//
-// Only fleet-audit, the one whose name the chart reserves
-// (charts/kube-agents/templates/profiles.yaml's reserved list), so a
-// profiles.custom entry can't take it (TestDeclaredFileProfilesAreReservedByTheChart).
-// fleet-audit-project joins with #6667 part 2, a parent delegating a project
-// child: until then it can't take a delegating turn, and the gateway attaches
-// scopeClusterSet only where the page goes, so the name would do nothing.
-// Whoever adds it reserves it in the chart too, or that test fails.
-var declaredFileProfiles = map[string]bool{"fleet-audit": true}
-
-// declaredFileShippedMCPServers are the MCP servers, by name, that the image
-// ships and a turn may run while its tool children get a declared file: the
-// worker's own delegate server (persona.ReservedServer, which no persona may
-// declare). A turn with any other server, a broker relay to an external
-// server included, gets none.
-var declaredFileShippedMCPServers = []string{persona.ReservedServer}
 
 // delegatesWithTargets reports whether ds, the turn's delegate server as
 // turnDelegateServer built it, is there and carries the submission's
