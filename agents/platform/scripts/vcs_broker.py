@@ -177,6 +177,9 @@ _SHORT_REF_PREFIXES = ("refs/heads/", "heads/")
 # `refs/heads/` so nothing here can be confused with a branch, and so a publish
 # of a leftover ref cannot happen by naming a plausible branch.
 _INCOMING = "refs/vcs/incoming"
+# What the identity check of `publish` answers for a list of commits that the
+# runner cut short, or that has a line that is no pair of addresses.
+COMMIT_LIST_NOT_COMPLETE = "the list of commits is not complete"
 DECISION_MEMORY_BLOCKED = "DECISION_MEMORY_BLOCKED"
 DECISION_MEMORY_CHECK_FAILED = "DECISION_MEMORY_CHECK_FAILED"
 DECISION_MEMORY_HEADING = "### Prior decisions and lessons"
@@ -2920,6 +2923,15 @@ class VcsBroker:
                 status=403,
                 code="FORBIDDEN_COMMIT_IDENTITY",
             )
+        listed = (commits_res.stdout or "").splitlines()
+        if getattr(commits_res, "truncated", False) or any("\x00" not in line for line in listed):
+            # A list that the runner cut short, or that has a line that is no
+            # pair of addresses, is refused.
+            raise WorkspaceError(
+                f"could not verify commit identities before pushing: {COMMIT_LIST_NOT_COMPLETE}",
+                status=403,
+                code="FORBIDDEN_COMMIT_IDENTITY",
+            )
         try:
             viewer = self._viewer(bound)
         except Exception:  # noqa: BLE001 — best-effort viewer lookup for app noreply address
@@ -2930,9 +2942,7 @@ class VcsBroker:
             for addr in self._allowed_commit_emails(host, viewer)
             if str(addr).strip()
         }
-        for line in (commits_res.stdout or "").splitlines():
-            if "\x00" not in line:
-                continue
+        for line in listed:
             ae, ce = line.split("\x00", 1)
             author_email = ae.strip().casefold()
             committer_email = ce.strip().casefold()
