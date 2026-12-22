@@ -128,9 +128,10 @@ const (
 	a2aKeyIDBytes = 6
 	// a2aKeyMessageValueMaxRunes caps, in runes (fmt's precision for a
 	// string), an annotation value or key type quoted into a condition
-	// message or an error (truncatedValue). Whoever can
-	// write the Secret sets them, and a condition message has a size limit
-	// that every status write must stay under.
+	// message or an error (truncatedValue). Whoever can write the Secret
+	// sets them. The cap bounds the input, not the quoted output: %q can
+	// escape one rune to ten bytes, so a quoted value stays under about
+	// 650 bytes, far inside a condition message's 32768-byte limit.
 	a2aKeyMessageValueMaxRunes = 64
 )
 
