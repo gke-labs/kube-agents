@@ -984,6 +984,10 @@ func (f *filter) failedSchedulingGate(ev TriageEvent, now time.Time) (gate filte
 			ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(ev.LastSeen).Round(time.Second))
 		return gateFailedSchedulingStale
 	}
+	// Kept as a flag instead of returning inside case scaleUpTriggered so
+	// autopilotScaleToZero stays ahead of the pass-through if its
+	// Verdict == scaleUpNone precondition is ever relaxed; the two are mutually
+	// exclusive today.
 	pastScaleUpHold := false
 	var firstAt time.Time
 	var sinceFirst time.Duration

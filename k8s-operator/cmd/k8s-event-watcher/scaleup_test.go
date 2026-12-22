@@ -652,4 +652,40 @@ func TestScaleUpMemoEvictsByFirstTriggerAtCap(t *testing.T) {
 	if got := tie.Lookup("ns-b", "b-live"); got.Verdict != scaleUpTriggered {
 		t.Errorf("ns-b lost a still-holding pod across a namespace tie: %+v", got)
 	}
+
+	// Equal eviction timestamps inside the same namespace break ties
+	// deterministically by lexicographically lower key, even when the stored
+	// At timestamps differ (repeat across map-order iterations).
+	tiedFirst := now.Add(-40 * time.Minute)
+	const tieTrials = 32
+	t.Run("equal_evictAt_triggered", func(t *testing.T) {
+		for trial := range tieTrials {
+			tm := newScaleUpMemo(24*time.Hour, 2)
+			tm.now = func() time.Time { return now }
+			tm.RecordWithFirst("default", "a-tie", scaleUpTriggered, tiedFirst, now.Add(-time.Minute))
+			tm.RecordWithFirst("default", "b-tie", scaleUpTriggered, tiedFirst, now.Add(-10*time.Minute))
+			tm.Record("default", "c-new", scaleUpTriggered, now)
+			if got := tm.Lookup("default", "a-tie"); got.Verdict != scaleUpNone || !got.FirstAt.IsZero() {
+				t.Fatalf("trial %d: a-tie survived equal-evictAt tie-break: %+v", trial, got)
+			}
+			if got := tm.Lookup("default", "b-tie"); got.Verdict != scaleUpTriggered {
+				t.Fatalf("trial %d: b-tie was evicted instead of lexicographically lower a-tie: %+v", trial, got)
+			}
+		}
+	})
+	t.Run("equal_evictAt_mixed_verdict", func(t *testing.T) {
+		for trial := range tieTrials {
+			tm := newScaleUpMemo(24*time.Hour, 2)
+			tm.now = func() time.Time { return now }
+			tm.RecordWithFirst("default", "a-trig", scaleUpTriggered, tiedFirst, now.Add(-time.Minute))
+			tm.Record("default", "b-dec", scaleUpDeclined, tiedFirst)
+			tm.Record("default", "c-new", scaleUpTriggered, now)
+			if got := tm.Lookup("default", "a-trig"); got.Verdict != scaleUpNone || !got.FirstAt.IsZero() {
+				t.Fatalf("trial %d: a-trig survived equal-evictAt cross-verdict tie-break: %+v", trial, got)
+			}
+			if got := tm.Lookup("default", "b-dec"); got.Verdict != scaleUpDeclined {
+				t.Fatalf("trial %d: b-dec was evicted instead of lexicographically lower a-trig: %+v", trial, got)
+			}
+		}
+	})
 }

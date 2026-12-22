@@ -297,15 +297,21 @@ func (m *scaleUpMemo) Record(namespace, uid string, verdict scaleUpVerdict, at t
 // Both Kubernetes event recorders preserve the first occurrence of each
 // repeated event object keyed on the pod's UID (firstTimestamp on core/v1,
 // eventTime on events.k8s.io/v1), so passing FirstSeen lets a restarted
-// watcher recover the original first attempt for a same-message retry loop —
-// and for a multi-message loop whenever the earliest event object is still
-// inside the API server's event TTL — even when firstAt is older than the
-// memo's TTL while at is still fresh. A TriggeredScaleUp whose firstAt is
-// older than the pod's recorded FirstAt moves FirstAt back even when its at
-// is older than the latest verdict, without replacing that verdict. Only when
-// the autoscaler's message changed and the earlier object already expired from
-// the API server does FirstAt start later than the real first attempt (delaying
-// the alert, never bringing it forward).
+// watcher recover the original first attempt for a same-message retry loop
+// (one object still held by the API server whose latest stamp is within the
+// memo's TTL) — and for a multi-message loop whenever the earliest event
+// object's latest stamp is still inside both the API server's event TTL and
+// the memo's TTL — even when firstAt is older than the memo's TTL while at is
+// still fresh. A TriggeredScaleUp whose firstAt is older than the pod's
+// recorded FirstAt moves FirstAt back even when its at is older than the
+// latest verdict, without replacing that verdict. Only when the autoscaler's
+// message changed and the earlier object already expired from the API server
+// or its latest stamp aged past the memo's TTL (for example when the memo TTL
+// is shorter than the API server's event TTL, such as 30m under the binary's
+// 5m default dedup window against a 1h event TTL) does FirstAt start later
+// than the real first attempt (delaying the alert, never bringing it forward).
+// A same-message object whose latest stamp aged past the memo's TTL is dropped
+// outright.
 func (m *scaleUpMemo) RecordWithFirst(namespace, uid string, verdict scaleUpVerdict, firstAt, at time.Time) {
 	key := scaleUpMemoKey(namespace, uid)
 	if m == nil || key == "" || verdict == scaleUpNone {
