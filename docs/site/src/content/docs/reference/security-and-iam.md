@@ -531,7 +531,7 @@ adds the `kube-agents:auto-merge` label, with the code `DIAL_AUTOMERGE_OFF`.
 
 Session KV reports the stored level (defaulting to Propose fixes) with the agent Pod's chat-role token, on startup and every minute while `KUBEAGENTS_DIAL` is `on`, and the Slack Home tab raises or lowers it.
 
-The broker also serves `POST /v1/automerge-switch`, under the same chat-role-only guard. For one
+The broker also serves `POST /v1/automerge-switch`, which only the agent Pod's chat role may call. For one
 repository, fix kind and environment, it closes each open pull request of the install from the dial's
 **Request auto-merge** or **Stop** button for the opposite state. It deletes the branch of each one
 when the checks of the broker's branch delete pass; else the branch stays. The caller names no branch
