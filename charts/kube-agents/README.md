@@ -709,7 +709,8 @@ full.
 ### GitHub token minter
 
 `githubMinter.*` renders the minty Deployment, Service, NetworkPolicy,
-Workload Identity KSA, and rule ConfigMap, plus the `github-app-credentials`
+Workload Identity KSA, and rule ConfigMaps (`github-token-minter-config`, and
+`github-token-minter-config-1` to `-8`, rendered empty for the operator to fill), plus the `github-app-credentials`
 Secret when `githubMinter.appId` is set (leave it empty to manage that Secret
 yourself). `enabled` defaults to `false`; `org` and `repo` are required when
 it is on, and `org` must be a GitHub **organization**: Minty resolves App
@@ -1264,8 +1265,9 @@ predates the field.
 `platformAgent.deployment.sizingProfile` picks the preset the credential proxy,
 the `agent-api-auth` sidecar and the shell container start from, forwarded to the
 CR's `spec.deployment.sizingProfile` when set: `small` (the operator's defaults,
-and what an unset value means), `medium`, `fleet`, or `auto`, which sets a cluster-count
-floor (`medium` at 10, `fleet` at 25), promotes proactively when sustained utilization
+and what an unset value means), `medium`, `fleet`, or `auto`, which sets a floor from the
+fleet's shape (clusters, nodes, node pools, controllers, pods and open remediation pull
+requests; the sizing guide's tier table has the thresholds), promotes proactively when sustained utilization
 hits 75%, steps back on quota refusal or unschedulable surge pods, and steps down one
 tier at a time when shrinking dimensions remain at or below 55% of the lower row. The
 [`spec.deployment` section of the CRD reference](https://kubeagents.dev/operator/platformagent-crd/#specdeployment)
@@ -1739,7 +1741,7 @@ comes from the chart's values; it has no copy under `k8s-operator/config`. On a
 create or update of an `AgentProfile` named `helpers`, it refuses a
 `spec.scripts` entry named `sa-role-watch` or `upgrade-readiness-watch` whose
 path isn't the one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
-`spec.tools` entry (a tools image's `bin/` goes ahead on the script's `PATH`), and a
+`spec.tools` entry (a tools image's `bin/` would add commands to the script's `PATH`), and a
 `spec.harness.image` or `spec.persona.image` outside the repository the chart
 renders for the profile (`profiles.helpers.harness.image.repository` and
 `profiles.helpers.persona.image.repository`, through `global.imageRegistry`).
