@@ -3444,12 +3444,12 @@ ROLE_VCS_VERBS: dict[str, frozenset[str]] = {
 VCS_PROPOSAL_CREATE_PERMIT = "vcs:proposal-create"
 
 # The unattended write permit (task_credential.PERMIT_VCS_UNATTENDED_WRITE),
-# spelled here for the same reason; a test holds the two equal. A request whose
-# task credential carries it is also held to a pod read made for that request
-# (PodAddressBinding.check_live).
+# spelled here for the same reason; a test holds the two equal.
 VCS_UNATTENDED_WRITE_PERMIT = "vcs:unattended-write"
 # The write permits whose credential is re-checked against a live pod on
-# every request (_require_live_pod_for_write_permit).
+# every request (_require_live_pod_for_write_permit): a request whose task
+# credential carries either is also held to a pod read made for that request
+# (PodAddressBinding.check_live).
 WRITE_PERMITS_NEEDING_A_LIVE_POD = (VCS_UNATTENDED_WRITE_PERMIT, VCS_PROPOSAL_CREATE_PERMIT)
 
 # The profile role's write verbs, each admitted only when the caller's verified
@@ -8693,6 +8693,11 @@ class PodAddressBinding:
     next request reads the pod again. Requests for the same pod that arrive
     while it is being read wait for that one read (refused alike if it is
     refused) rather than each making their own.
+
+    ``check_live``, for a request whose task credential carries a write permit
+    (WRITE_PERMITS_NEEDING_A_LIVE_POD), reads the pod again for that request,
+    without the cache or a shared read, and also refuses a pod with
+    deletionTimestamp set.
     """
 
     def __init__(
@@ -8796,7 +8801,8 @@ class PodAddressBinding:
     def check_live(self, principal: Principal, peer: str | None) -> None:
         """``check``, against a pod read made now, that also refuses a terminating pod.
 
-        For a request whose task credential carries VCS_UNATTENDED_WRITE_PERMIT.
+        For a request whose task credential carries a write permit
+        (WRITE_PERMITS_NEEDING_A_LIVE_POD).
         It neither reads nor fills the cache, and shares no read with another
         request, so a pod that stopped or began terminating since the last
         read is refused at once. Raises AuthenticationError on any failure,

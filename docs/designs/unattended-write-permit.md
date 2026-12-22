@@ -162,6 +162,7 @@ Three steps, in three releases:
    opts in, so this step changes no credential by itself. A condition of this step
    ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)):
    "before the unattended permit's mint ships, confirm a finished task's credential stops working: the Job pod exits and the pod binding refuses it, or the broker refuses a `jti` whose task has ended."
+   Met by #10094: the broker refuses a write-permit credential whose pod is gone, stopped or terminating, by reading the pod again for each request.
    A second condition of this step is the newer-to-older test of row 3; the list of other pairs
    below states it, with the time of the two rollback runs beside it: before the change that adds
    the opt-in list merged.
