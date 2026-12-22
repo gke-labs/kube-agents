@@ -10669,9 +10669,9 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("hs.ListDocumentsTagged(ctx, ProjectBankID, []string{ProjectTagPrefix + repo})", sync)
         self.assertIn("hs.DeleteDocumentInBank(ctx, ProjectBankID, doc.ID)", sync)
         self.assertNotIn("ProjectBankID", body(curator, "func SyncRecordListToHindsight("))
-        # The project query: strict decode, the project bank alone, active
-        # records of a listed repository only, and the project-only fields
-        # never carried by a shared recall.
+        # The project query: strict decode, the project bank alone for project
+        # records, active records of a listed repository only, and the
+        # project-only fields never carried by a shared recall.
         decode = body(query, "func decodeProjectQuery(")
         self.assertIn("dec.DisallowUnknownFields()", decode)
         self.assertIn("if req.Schema != ProjectQuerySchema {", decode)
@@ -10681,7 +10681,14 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("hs.RecallScoped(ctx, ProjectBankID, RecallQuery{", each)
         self.assertIn('Tags: []string{repoTag, "status:" + string(StatusActive)}, TagsMatch: tagsMatchAllStrict,', each)
         self.assertIn("!strings.HasPrefix(hit.DocumentID, prefix)", handle)
-        self.assertNotIn("DefaultBankID", query)
+        # Decision records (records: decisions) are the one answer from the
+        # shared bank: the file names that bank in the body of the decision
+        # branch's one function and nowhere else, and every tag list in that
+        # body is the shared tag, fixed, with no value of the request.
+        decisions = body(query, "func (c *Curator) answerDecisionRecords(")
+        self.assertEqual(query.count("DefaultBankID"), decisions.count("DefaultBankID"))
+        self.assertEqual(re.findall(r"\bTags:([^\n]*)", decisions),
+                         [" []string{SharedTag}, TagsMatch: tagsMatchAllStrict,"])
         recall = body(hindsight, "func (h *HindsightClient) RecallScoped(")
         self.assertIn('resp.Results[i].Repo, resp.Results[i].Source = "", nil', recall)
 

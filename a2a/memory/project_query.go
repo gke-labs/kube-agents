@@ -20,8 +20,10 @@ import (
 
 // The project memory query (slice 2 of the project planner). The gateway asks
 // it on behalf of the named planner profile; the curator answers from
-// ProjectBankID alone. Its subject, request and reply are separate from
-// a2a.memory.query's so neither path can be asked for the other's records.
+// ProjectBankID, or, for a request whose records field says decisions, with
+// the shared bank's decision records (answerDecisionRecords). Its subject,
+// request and reply are separate from a2a.memory.query's, and a request names
+// no bank and no tag: the curator fixes both for each kind of record.
 const (
 	// SubjectProjectQuery is the project memory query's request/reply subject.
 	SubjectProjectQuery = "a2a.memory.project"
@@ -30,6 +32,13 @@ const (
 	// ProjectReplySchema marks a reply as the project query's, so the gateway
 	// refuses a shared-path reply arriving on this subject.
 	ProjectReplySchema = "kube-agents.memory.project-reply.v1"
+
+	// ProjectQueryRecordsProject and ProjectQueryRecordsDecisions are the two
+	// values a request's records field takes: the project records of the
+	// listed project repositories, or the shared bank's decision records. A
+	// request without the field asks for ProjectQueryRecordsProject.
+	ProjectQueryRecordsProject   = "project"
+	ProjectQueryRecordsDecisions = "decisions"
 
 	maxProjectRequestBytes    = 8 << 10
 	maxProjectQueryBytes      = 2 << 10
@@ -55,11 +64,15 @@ const (
 
 // ProjectQueryRequest is the project memory query. It names no repository,
 // tags, bank or action: the curator searches every repository the install's
-// project_repos lists, with tags it fixes itself.
+// project_repos lists, or the decision records, with tags it fixes itself.
 type ProjectQueryRequest struct {
 	Schema     string `json:"schema"`
 	Query      string `json:"query"`
 	MaxRecords int    `json:"max_records,omitempty"`
+	// Records says which records the query answers: ProjectQueryRecordsProject
+	// (also when absent) or ProjectQueryRecordsDecisions. Any other value is
+	// refused.
+	Records string `json:"records,omitempty"`
 	// Task is the asking task's id, for the curator's log line only, so it
 	// must look like one (reProjectTaskID): free text never reaches a log.
 	Task string `json:"task,omitempty"`
@@ -97,6 +110,8 @@ func decodeProjectQuery(raw []byte) (ProjectQueryRequest, error) {
 		return ProjectQueryRequest{}, fmt.Errorf("query exceeds %d bytes", maxProjectQueryBytes)
 	case req.MaxRecords < 0 || req.MaxRecords > maxProjectRecords:
 		return ProjectQueryRequest{}, fmt.Errorf("max_records must be between 0 and %d", maxProjectRecords)
+	case req.Records != "" && req.Records != ProjectQueryRecordsProject && req.Records != ProjectQueryRecordsDecisions:
+		return ProjectQueryRequest{}, fmt.Errorf("records must be %q or %q", ProjectQueryRecordsProject, ProjectQueryRecordsDecisions)
 	case len(req.Task) > maxProjectTaskBytes:
 		return ProjectQueryRequest{}, fmt.Errorf("task exceeds %d bytes", maxProjectTaskBytes)
 	case req.Task != "" && !reProjectTaskID.MatchString(req.Task):
@@ -105,6 +120,9 @@ func decodeProjectQuery(raw []byte) (ProjectQueryRequest, error) {
 	if req.MaxRecords == 0 {
 		req.MaxRecords = defaultProjectRecords
 	}
+	if req.Records == "" {
+		req.Records = ProjectQueryRecordsProject
+	}
 	return req, nil
 }
 
@@ -112,7 +130,7 @@ func decodeProjectQuery(raw []byte) (ProjectQueryRequest, error) {
 var reProjectTaskID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]*$`)
 
 // projectQueryKeys are the request's keys, spelled exactly.
-var projectQueryKeys = map[string]bool{"schema": true, "query": true, "max_records": true, "task": true}
+var projectQueryKeys = map[string]bool{"schema": true, "query": true, "max_records": true, "records": true, "task": true}
 
 // checkProjectQueryKeys refuses a request whose top-level object has a key
 // not spelled exactly as the schema names it, or any key twice.
@@ -163,7 +181,9 @@ func configuredProjectRepoKeys() ([]string, error) {
 // active records of every listed project repository, each with its
 // repository, tags, text (capped) and sources as indexed. With no Hindsight,
 // or no project repository listed, project memory is off: backend "off" and
-// no results. Logs carry ids and counts only, never the query, text or tags.
+// no results. A request for decision records is answered by
+// answerDecisionRecords instead, whatever the project repository list holds.
+// Logs carry ids and counts only, never the query, text or tags.
 func (c *Curator) HandleProjectQuery(ctx context.Context, raw []byte) MemoryQueryResponse {
 	resp := MemoryQueryResponse{Schema: ProjectReplySchema, Bank: ProjectBankID, Results: []HindsightRecallResult{}}
 	req, err := decodeProjectQuery(raw)
@@ -171,6 +191,9 @@ func (c *Curator) HandleProjectQuery(ctx context.Context, raw []byte) MemoryQuer
 		resp.Error = err.Error()
 		c.log.Info("curator: project query refused", "reason", "decode")
 		return resp
+	}
+	if req.Records == ProjectQueryRecordsDecisions {
+		return c.answerDecisionRecords(ctx, resp, req.Query, req.MaxRecords, req.Task)
 	}
 	if c.cfg.Hindsight == nil {
 		resp.Backend = "off"
@@ -225,6 +248,64 @@ func (c *Curator) HandleProjectQuery(ctx context.Context, raw []byte) MemoryQuer
 		}
 	}
 	c.log.Info("curator: project query answered", "task", req.Task, "repos", len(repos), "results", len(resp.Results))
+	return resp
+}
+
+// answerDecisionRecords answers a project query that asks for decision
+// records: the shared bank's records under the shared tag, with or without a
+// project repository listed. The bank and the tag are fixed here; of the
+// request, only the query text, the record cap and the task id (for the log)
+// get in. The hits take the passes the shared query's Hindsight recall takes
+// (HandleQuery): a project record is never answered, and a record from an
+// untrusted source is framed as data. A hit carries no repository and no
+// sources, which are a project record's fields. With no Hindsight the answer
+// is backend "off".
+func (c *Curator) answerDecisionRecords(ctx context.Context, resp MemoryQueryResponse, query string, maxRecords int, task string) MemoryQueryResponse {
+	resp.Bank = DefaultBankID
+	if c.cfg.Hindsight == nil {
+		resp.Backend = "off"
+		return resp
+	}
+	resp.Backend = "hindsight"
+	hits, err := c.cfg.Hindsight.RecallScoped(ctx, DefaultBankID, RecallQuery{
+		Query: query, Tags: []string{SharedTag}, TagsMatch: tagsMatchAllStrict,
+	})
+	if err != nil {
+		resp.Error = "decision recall failed"
+		c.log.Warn("curator: decision recall failed", "task", task, "reason", "recall")
+		return resp
+	}
+	// The curator's own records, keyed as HandleQuery keys them for the same
+	// two passes.
+	c.mu.Lock()
+	scoped := c.collectQueryRecordsLocked()
+	c.mu.Unlock()
+	byID := make(map[string]Record, len(scoped))
+	byDocID := make(map[string]Record, len(scoped))
+	for _, entry := range scoped {
+		rec := entry.rec
+		if strings.TrimSpace(rec.Meta.Repo) == "" && strings.TrimSpace(entry.repoID) != "" {
+			rec.Meta.Repo = strings.TrimSpace(entry.repoID)
+		}
+		byDocID[rec.DocumentID(entry.repoID)] = rec
+		if canonRepo := CanonicalRepoID(entry.repoID); canonRepo != "" {
+			byDocID[rec.DocumentID(canonRepo)] = rec
+		}
+		isPrimary := strings.TrimSpace(entry.repoID) == "" || SameRepoSlug(entry.repoID, c.cfg.RepoID)
+		if isPrimary {
+			byID[rec.Meta.ID] = rec
+		} else if _, exists := byID[rec.Meta.ID]; !exists && strings.TrimSpace(c.cfg.RepoID) == "" {
+			byID[rec.Meta.ID] = rec
+		}
+	}
+	hits = dropProjectRecallResults(hits, c.cfg.RepoID, byID, byDocID)
+	if len(hits) > maxRecords {
+		hits = hits[:maxRecords]
+	}
+	if len(hits) > 0 {
+		resp.Results = FrameRecallResultsForRepo(hits, c.cfg.RepoID, byID, byDocID)
+	}
+	c.log.Info("curator: project query answered", "task", task, "records", ProjectQueryRecordsDecisions, "results", len(resp.Results))
 	return resp
 }
 
