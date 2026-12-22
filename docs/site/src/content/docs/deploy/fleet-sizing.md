@@ -213,26 +213,32 @@ table above means there:
   proxy's 8 GiB is the largest declared; raising `limits.ephemeral-storage` past 10 GiB leaves
   the pod unschedulable.
 
-Under `sizingProfile: auto`, Autopilot bills the requests of the tier the install runs at. The
-table sums them for the stack in [the pod table](#what-each-pod-needs), without the A2A stack.
-The tiers differ in three requests: the credential proxy's, the `agent-api-auth` sidecar's and
-the shell sandbox's.
+Under `sizingProfile: auto`, what Autopilot bills follows the tier the install runs at. The
+table sums the declared requests of the stack in [the pod table](#what-each-pod-needs), without
+the A2A stack, at each tier. The tiers differ in the requests of the credential proxy, the
+`agent-api-auth` sidecar and the shell sandbox.
 
-| Tier under `auto` | Requests billed (vCPU / GiB) | A month (modeled) |
-| ----------------- | ---------------------------- | ----------------- |
-| `small`           | 4.306 / 12.875               | about $260        |
-| `medium`          | 4.956 / 18                   | about $300        |
-| `fleet`           | 7.956 / 26                   | about $425        |
+| Tier under `auto` | Declared requests (vCPU / GiB) | A month (modeled) |
+| ----------------- | ------------------------------ | ----------------- |
+| `small`           | 4.306 / 12.875                 | about $260        |
+| `medium`          | 4.956 / 18                     | about $300        |
+| `fleet`           | 7.956 / 26                     | about $425        |
 
 The month is 730 hours at `us-central1` list prices for general-purpose Pods and includes the
-cluster fee. It leaves out the disks and the requested ephemeral storage, which Autopilot bills
-at under $5 a month for this stack.
-While the operator rolls the proxy under `auto`, a second proxy pod runs beside the first and is
-billed for those minutes.
+cluster fee. Autopilot bills more than the declared sum where the rules above raise a request.
+With Pod bursting that is LiteLLM, whose CPU request rises to about 0.315 vCPU a replica: about
+0.43 vCPU and $14 a month on every row. Without bursting, the per-pod minimums raise the smaller
+pods too.
 
-The fleet column of the pod table, which is the example values file and not the `auto` row, bills
-about 7 vCPU and 23 GiB, plus 328 GiB of `pd-balanced`: about $400 to $500 a month with the
-cluster fee. Every figure here is modeled, so check the pricing calculator against your region.
+The month leaves out storage. The persistent disks are in the pod table's last column. Autopilot
+bills the requested ephemeral storage as well, under $5 a month for this stack. While the
+operator rolls the proxy under `auto`, a second proxy pod runs beside the first and is billed for
+those minutes.
+
+The fleet column of the pod table is the example values file plus the one field it cannot set,
+not the `auto` row. It bills about 7 vCPU and 23 GiB, plus 328 GiB of `pd-balanced`: about $400
+to $500 a month with the cluster fee. Every figure here is modeled, so check the pricing
+calculator against your region.
 
 ### Option B: GKE Standard
 
