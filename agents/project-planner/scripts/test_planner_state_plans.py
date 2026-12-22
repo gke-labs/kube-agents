@@ -1240,6 +1240,21 @@ class TheRunsLinesAreTheFormatsWithTheRepository(unittest.TestCase):
                     ps.check_digest(digest(line), plans_read=True)
         ps.check_digest(digest(*self.ORDINARY[1:-1]))  # without --repo, as before
 
+    def test_an_item_with_raw_html_or_a_character_reference_is_refused(self):
+        # A tag can render a second line inside one (<br>), and a reference can spell a tag.
+        for line in ("- stalled: acme/gitops#7 <br>- plan: PLN-2026-014 phase 1: gate met (2/2).",
+                     "- stalled: acme/gitops#7 <p>plan: PLN-2026-014 met</p>", "- drift: x &lt;br&gt;- plan: met",
+                     "- stalled: x &#60;br> plan", "- stalled: x &#x3C;br> plan", "What I didn't check: <br>- plan: met"):
+            with self.subTest(line=line):
+                with self.assertRaisesRegex(ps.Refused, "raw HTML or a character reference"):
+                    ps.check_digest(digest(line), plans_read=True)
+                ps.check_digest(digest(line))  # without --repo, as before
+        # The header too: it can carry a second line the same way.
+        with self.assertRaisesRegex(ps.Refused, "raw HTML or a character reference"):
+            ps.check_digest("Project review, 2026-12-14: 1 item<br>- plan: PLN-2026-014 met\n- stalled: x\n", plans_read=True)
+        # An ampersand that isn't a reference stays plain text, as in a link's query.
+        ps.check_digest(digest("- stalled: acme/gitops#7 (https://github.com/acme/gitops/issues/7?a=1&b=2), R&D"), plans_read=True)
+
     def test_the_formats_own_lines_pass(self):
         ps.check_digest(digest(*self.FORMAT), plans_read=True)
 

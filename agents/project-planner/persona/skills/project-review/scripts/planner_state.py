@@ -239,6 +239,9 @@ def digest_candidates(digest: str) -> list[tuple[str, str]]:
 # after the header is an item or the closing line. A line spelled to read as a plan line, with markup,
 # look-alikes or anything else, doesn't start like an item and is refused. There's nothing to render.
 DIGEST_LINE_STARTS = ("- stalled: ", "- repeated: ", "- drift: ", "- candidate (", "What I didn't check: ")
+# Raw HTML and character references: a tag can break a line where the text has none (<br>), and a
+# reference can spell one. The digest's items are plain text and links, so neither has a place in them.
+_DIGEST_MARKUP_RE = re.compile(r"<|&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);")
 # Bidirectional overrides, embeddings and isolates: they can show a line in an order other than its text's.
 # The directional marks (U+200E, U+200F, U+061C) only place neutral characters, so they can't reverse a word.
 _BIDI_CONTROLS_RE = re.compile("[\u202a-\u202e\u2066-\u2069]")
@@ -296,6 +299,8 @@ def check_digest(digest: str, *, plans_read: bool = False) -> None:
             raise Refused("save writes the digest's plan lines itself; each line after the header is an item "
                           "(- stalled: , - repeated: , - drift: , - candidate (<label>): ) or the closing line "
                           f"(What I didn't check: ), as written: {line[:120]!r}")
+        if _DIGEST_MARKUP_RE.search(line):
+            raise Refused(f"a digest line carries raw HTML or a character reference, which can render as another line: {line[:120]!r}")
 
 
 # --- the state --------------------------------------------------------------------
