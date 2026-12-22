@@ -80,8 +80,8 @@ Which sweeps need a read of a project with no cluster:
   quotas, reservations, the release-channel baseline, operations). With one task for each
   cluster, a project with N clusters gets each such read N times, and a read that needs
   `--zone` or `--region` fails when that is not the target's location, past the two
-  containment cases of row 5's table entry (capacity advice at a zonal target's region, the
-  recommender at a zone of a regional target's region).
+  containment cases in the class table's "One project, no cluster" row (capacity advice at a
+  zonal target's region, the recommender at a zone of a regional target's region).
 - The compliance, obtainability, AI security and consistency-drift audits need only cluster
   reads and a join of the results, after the cluster list exists.
 - From the inventory's rows, not from the scripts: the stall watch reads clusters and is not
