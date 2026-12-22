@@ -80,12 +80,13 @@ func batchShare(n int) int {
 
 // cutBatchText is a child's text as its entry in a wake of n carries it:
 // backtick runs broken (so its fence stays bounded), then cut on a rune
-// boundary to its share, the cut named: a result's as posted whole in the
+// boundary to its share, the cut named (also when the scrub's window had
+// already cut it, windowCut): a result's as posted whole in the
 // conversation, a question's as posted nowhere (wakeBatchQuestionCutNote).
-func cutBatchText(text string, n int, question bool) string {
+func cutBatchText(text string, n int, question, windowCut bool) string {
 	text = breakBacktickRuns(strings.TrimSpace(text), wakeFenceMax-1)
 	share := batchShare(n)
-	if len(text) <= share {
+	if len(text) <= share && !windowCut {
 		return text
 	}
 	note := fmt.Sprintf(wakeBatchCutNote, n)
@@ -154,7 +155,10 @@ func batchWakeText(ask string, kids []TaskRef, audience wakeAudience, cards, may
 			end = *k.BatchEnd
 		}
 		asked = asked || end.State == lib.StateInputRequired
-		body := end.Text
+		// Scrubbed again, uncounted: an end a gateway from before #9807
+		// recorded holds its text raw. One this gateway recorded was
+		// scrubbed before its cut, and a second pass only fails closed.
+		body := gatewayScrub(end.Text)
 		if strings.TrimSpace(body) == "" {
 			body = wakeBatchNoText
 		}
@@ -215,7 +219,15 @@ func (g *Gateway) batchChildEnded(ctx context.Context, rec *SessionRecord, child
 		}
 		return
 	}
-	end.Text = cutBatchText(end.Text, max(parent.BatchSize, len(parent.Children)), end.State == lib.StateInputRequired)
+	// The child's words reach the session's model in the batch's wake, so
+	// they're scrubbed first, over the window a single child's wake reads
+	// (lib.DelegateTextCap), then cut to its share (#9807).
+	n := max(parent.BatchSize, len(parent.Children))
+	text, scrubbed, windowCut := scrubWindow(strings.TrimSpace(end.Text), lib.DelegateTextCap)
+	if scrubbed {
+		g.noteChildScrubbed(scrubPathFanOut, child, child.ParentTaskID, end.State)
+	}
+	end.Text = cutBatchText(text, n, end.State == lib.StateInputRequired, windowCut)
 	rec.setBatchEnd(child.ID, &end)
 	left := 0
 	if known {

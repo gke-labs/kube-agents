@@ -175,22 +175,10 @@ func validateDelegateFor(req lib.DelegateRequest, width int) string {
 }
 
 // delegatedTo is how a published request reads in the turn's reply and
-// result: the addressee for one child, the count and the distinct addressees
-// for a batch.
+// result (lib.DelegateRequest.HandOffLine): the gateway matches that exact
+// text to hold back the bare hand-off line (#8908).
 func delegatedTo(req lib.DelegateRequest) string {
-	entries := req.Entries()
-	// The addressee as the gateway dispatches it, trimmed: the gateway
-	// matches this exact text to hold back the bare hand-off line (#8908).
-	if len(entries) == 1 {
-		return "delegated to " + strings.TrimSpace(entries[0].Addressee)
-	}
-	var names []string
-	for _, e := range entries {
-		if name := strings.TrimSpace(e.Addressee); !slices.Contains(names, name) {
-			names = append(names, name)
-		}
-	}
-	return fmt.Sprintf("delegated %d tasks to %s", len(entries), strings.Join(names, ", "))
+	return req.HandOffLine()
 }
 
 // taskSocketSuffixBytes is the random part of a reused pod's per-turn

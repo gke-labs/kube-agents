@@ -268,6 +268,17 @@ const (
 	// at clusterUpMonitored the clusters monitored.
 	clusterUpSeries    = "k8s_event_watcher_cluster_up"
 	clusterUpMonitored = 1
+	// Fleet-shape gauges exported by k8s-event-watcher (fleetshape.go), read
+	// alongside cluster_up into usageFleetShape once at least one cluster is
+	// counted (fleetShapeClustersSeries{outcome="counted"} > 0).
+	fleetNodesSeries          = "k8s_event_watcher_fleet_nodes"
+	fleetNodePoolsSeries      = "k8s_event_watcher_fleet_node_pools"
+	fleetControllersSeries    = "k8s_event_watcher_fleet_controllers"
+	fleetPodsSeries           = "k8s_event_watcher_fleet_pods"
+	fleetMaxClusterPodsSeries = "k8s_event_watcher_fleet_max_cluster_pods"
+	fleetShapeClustersSeries  = "k8s_event_watcher_fleet_shape_clusters"
+	fleetShapeOutcomeLabel    = "outcome"
+	fleetShapeOutcomeCounted  = "counted"
 	// watchSetReadySeries is 0 while buildWatchSet is assembling the initial
 	// watch set and watchSetReadyDone once every initial cluster's cluster_up
 	// series is published. A value below watchSetReadyDone suppresses
@@ -738,6 +749,7 @@ type usageReading struct {
 	Samples         map[string]int64
 	StartTime       *float64
 	Clusters        *usageClusterGauges
+	FleetShape      *usageFleetShape
 	Readings        map[string]int64
 	ReadingsPresent map[usageReadingKind]bool
 	// DataVolume is the watcher's data volume reading, nil when the body
@@ -868,6 +880,19 @@ type usageClusterGauges struct {
 	// one per Registered; read by the ScopeUndeclared condition (usage_scope.go).
 	// The values are the peer's text, unvalidated here.
 	Refs []usageClusterRef
+}
+
+// usageFleetShape is the watcher's fleet-shape totals in one body, populated
+// when k8s_event_watcher_fleet_shape_clusters{outcome="counted"} > 0.
+type usageFleetShape struct {
+	Nodes     int64
+	NodePools int64
+	// NodePoolsSeen is whether the body carried the node pool series. A
+	// watcher older than that series carries the others without it.
+	NodePoolsSeen  bool
+	Controllers    int64
+	Pods           int64
+	MaxClusterPods int64
 }
 
 // usageClusterRef is one cluster_up series' labels: the cluster's name, project
@@ -1038,6 +1063,8 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 	// each through its own filter: the broker's tool counter is read into
 	// two, over disjoint statuses.
 	var clusters *usageClusterGauges
+	var fleetShape *usageFleetShape
+	var fleetShapeCounted int64
 	// volume collects the data volume series; a reading needs both kinds.
 	var volume map[string]float64
 	// dispatcher collects the kanban dispatcher's failing boards, for the
@@ -1074,8 +1101,11 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 		}
 		if family == eventsInjectedSeries {
 			clusters = &usageClusterGauges{}
+			fleetShape = &usageFleetShape{}
 			volume = map[string]float64{}
-			wanted = append(wanted, clusterUpSeries, watchSetReadySeries, dataVolumeSeries)
+			wanted = append(wanted, clusterUpSeries, watchSetReadySeries, dataVolumeSeries,
+				fleetNodesSeries, fleetNodePoolsSeries, fleetControllersSeries,
+				fleetPodsSeries, fleetMaxClusterPodsSeries, fleetShapeClustersSeries)
 		}
 		if family == kanbanGaveUpSeries {
 			dispatcher = &usageDispatcherReading{}
@@ -1294,6 +1324,49 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 						})
 						continue
 					}
+					if fleetShape != nil {
+						switch name {
+						case fleetNodesSeries:
+							if value >= float64(math.MaxInt64) {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+							}
+							fleetShape.Nodes = int64(value)
+							continue
+						case fleetNodePoolsSeries:
+							if value >= float64(math.MaxInt64) {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+							}
+							fleetShape.NodePools = int64(value)
+							fleetShape.NodePoolsSeen = true
+							continue
+						case fleetControllersSeries:
+							if value >= float64(math.MaxInt64) {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+							}
+							fleetShape.Controllers = int64(value)
+							continue
+						case fleetPodsSeries:
+							if value >= float64(math.MaxInt64) {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+							}
+							fleetShape.Pods = int64(value)
+							continue
+						case fleetMaxClusterPodsSeries:
+							if value >= float64(math.MaxInt64) {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+							}
+							fleetShape.MaxClusterPods = int64(value)
+							continue
+						case fleetShapeClustersSeries:
+							if usageLabelValue(metric, fleetShapeOutcomeLabel) == fleetShapeOutcomeCounted {
+								if value >= float64(math.MaxInt64) {
+									return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+								}
+								fleetShapeCounted = int64(value)
+							}
+							continue
+						}
+					}
 					if pairs != nil && name == toolInvocationsSeries {
 						// Into the table and on to the counters the same
 						// series feeds.
@@ -1335,9 +1408,13 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 	}
 	if watchSetStarting {
 		clusters = nil
+		fleetShape = nil
 		volume = nil
 	}
-	out := usageReading{Samples: samples, StartTime: start, Clusters: clusters, DataVolume: usageDataVolumeReading(volume), Dispatcher: dispatcher, SlackConnected: slackConnected}
+	if fleetShapeCounted <= 0 {
+		fleetShape = nil
+	}
+	out := usageReading{Samples: samples, StartTime: start, Clusters: clusters, FleetShape: fleetShape, DataVolume: usageDataVolumeReading(volume), Dispatcher: dispatcher, SlackConnected: slackConnected}
 	if forges != nil {
 		out.Forges = &usageForgeReading{}
 		for _, provider := range slices.Sorted(maps.Keys(forges)) {

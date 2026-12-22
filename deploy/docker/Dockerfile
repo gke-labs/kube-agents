@@ -3883,9 +3883,9 @@ ENV PYTHONUNBUFFERED=1 \
 # vendored library's single module named `test.py` (chardet, crcmod, fasteners)
 # stays, because no name here is `test.py`.
 ARG GCLOUD_VERSION=595.0.0
-ARG KUBECTL_VERSION=1.36.8
-ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
-ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
+ARG KUBECTL_VERSION=1.38.0
+ARG KUBECTL_SHA256_AMD64=1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd
+ARG KUBECTL_SHA256_ARM64=221b7e17e75568a6b65f8c73e8c2db5392784c0083328b83e9c80e603817eee0
 ARG GH_VERSION
 # The license files of the software here that no Debian package brings, under
 # /usr/share/licenses/<name>. kubectl's are the LICENSES tree of
@@ -3906,7 +3906,7 @@ ARG GH_VERSION
 # ENVOY_VERSION pins the image by tag and digest (v1.2.3@sha256:...); the tag
 # half is the release the two files are read from.
 ARG ENVOY_VERSION
-ARG KUBERNETES_TAR_SHA256=bb8a1a397e444de470f559a0e4089bd73f0357ae2bf89331d34878133d3e007e
+ARG KUBERNETES_TAR_SHA256=b6ce0b9ed3e26ef809c057b5397e43370cf163d0d2f042d5e0790042d3a98b76
 ARG GH_LICENSE_SHA256=6da4adc42392c8485e40b4251c7e332fc3352df1947c9ffade71dd60b14a7a4f
 ARG ENVOY_LICENSE_SHA256=cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
 ARG ENVOY_NOTICE_SHA256=329d90738f1ee3633da8e7439ea6f9624ec6274a9cbd72437aafa0e8df9de32e
@@ -4184,6 +4184,19 @@ COPY --chown=root:root --chmod=0755 \
      deploy/shared/sqlite_journal_migrate.py \
      deploy/shared/terminal_env_pin.py \
      /opt/defaults/scripts/
+
+# The command policy above knows each global flag of the kubectl proxy-tools
+# installs. The broker reads every kubectl command line with the tables of
+# command_policy.py: a global flag in none of them is one it cannot read, and
+# one that changes where the request goes (`--proxy-url`, new in kubectl 1.37)
+# would not be refused. deploy/sandbox/check_kubectl_global_flags.py runs
+# `kubectl options` on the installed binary and fails the build, with the names
+# of the flags, for one no table has, so a kubectl version change that brings a
+# flag stops here. -B, so the check writes no bytecode into
+# /opt/defaults/scripts; the script is mounted for the RUN and is in no layer,
+# which the RUN leaves empty.
+RUN --mount=type=bind,source=deploy/sandbox/check_kubectl_global_flags.py,target=/tmp/check_kubectl_global_flags.py \
+    python3 -I -B /tmp/check_kubectl_global_flags.py /usr/local/bin/kubectl /opt/defaults/scripts/command_policy.py
 
 # No lockfile ships, and no test of this repository or test/`requirements*.txt`
 # of gsutil, as in the agent image (the comment above hermes-cleaned says why).

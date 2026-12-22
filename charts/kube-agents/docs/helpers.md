@@ -2117,8 +2117,11 @@ merged over it, per key, as resolveShellSandboxResources does in the operator
 the credential proxy's, including the ephemeral-storage rule: the shell declares no
 ephemeral-storage at all (footprint.yaml carries 0 on both sides), so an override of
 limits.ephemeral-storage alone is a request of that size too, by the API server's
-defaulting. Takes (dict "workload" <footprint entry> "override" <resources block>) and
-returns the entry's six numbers and pod count as JSON.
+defaulting. Takes (dict "workload" <footprint entry> "override" <resources block>
+"autopilot" <bool> "tier" <small|medium|fleet>) and returns the entry's six numbers and
+pod count as JSON. autopilot and tier go to kube-agents.overriddenPodFootprint with the
+container shellSandbox, so on GKE Autopilot the entry starts from the tier's Autopilot
+requests.
 ```
 
 ## kube-agents.shellSandboxOverrideRefused
@@ -2152,14 +2155,21 @@ _before the define, above:_ `{{- define "kube-agents.overriddenPodFootprint" -}}
 The arithmetic behind the two footprint helpers above: a footprint entry with a
       per-key resources override merged over it, the ephemeral-storage request following
       an override of the limit unless set explicitly. The caller has run the container's
-      shape check on the override first, so every quantity here parses.
+      shape check on the override first, so every quantity here parses. Takes "autopilot",
+      "tier" and "container" (credentialProxy when absent, else shellSandbox) beside the
+      entry and the override. A limit set alone below the request lowers the request to
+      it, and on GKE Autopilot a CPU request the override does not set is lowered to
+      1 vCPU per GiB of the memory request, in 250m steps, as the operator clamps it
+      (clampAutopilotOverrideRequests).
 ```
 
 _inside the define, above:_ `{{- if .autopilot -}}`
 
 ```text
 On Autopilot the operator's default requests are the Autopilot pair, not the
-      Standard pair footprint.yaml was summed from.
+      Standard pair footprint.yaml was summed from: the proxy's from its defaults with
+      the tier laid over them, any other container's from the tier row's
+      autopilotRequests, which the small tier does not carry.
 ```
 
 _inside the define, above:_ `{{- with include "kube-agents.declaredQuantity" (dict "value" (index $req "cpu") "fallback" "") -}}`
@@ -2255,11 +2265,15 @@ _before the define, above:_ `{{- define "kube-agents.sizingTierRows" -}}`
 The medium and fleet rows for the three sized containers: for each, the keys
       the row changes from the small row (the defaults above and in footprint.yaml).
       Copies of the credentialProxyMedium*, credentialProxyFleet*,
-      agentAPIAuthMediumMemoryLimit, agentAPIAuthFleetMemoryLimit and
-      shellSandboxFleetMemoryLimit constants in
+      agentAPIAuthMediumMemoryLimit, agentAPIAuthFleetMemoryLimit,
+      shellSandboxFleetMemoryLimit, agentAPIAuth{Medium,Fleet}Autopilot*Request and
+      shellSandbox{Medium,Fleet}Autopilot*Request constants in
       k8s-operator/internal/controller/sizing_profile.go;
       tests/test_sizing_profile_parity.py holds them equal. autopilotRequests are
-      the proxy's requests on GKE Autopilot, as in credentialProxyDefaults.
+      a container's requests on GKE Autopilot: the proxy's as in
+      credentialProxyDefaults, and the sidecar's and the shell's 500m and 2Gi on
+      medium, 1 CPU and 4Gi on fleet. The sidecar and the shell have no Standard
+      requests in a row: off Autopilot they keep the small row's.
 ```
 
 ## kube-agents.sizingTierOverlay
@@ -2311,8 +2325,11 @@ A footprint entry at a sizing tier: the entry's six numbers with the tier row's
       requests and limits written over them, parsed as the footprint records them, so the
       override helpers merge over the row the operator renders. An ephemeral-storage
       limit in a row sets the request too (the API server defaults it so). Takes
-      (dict "workload" <footprint entry> "tier" <name> "container" <key>) and returns the
-      entry as JSON. The small tier returns the entry unchanged.
+      (dict "workload" <footprint entry> "tier" <name> "container" <key> "autopilot"
+      <bool>) and returns the entry as JSON. With autopilot set, a row's
+      autopilotRequests are written in place of its requests; the quota preflight
+      passes false and leaves the Autopilot requests to the two footprint helpers.
+      The small tier returns the entry unchanged.
 ```
 
 ## kube-agents.gkeAutopilot
@@ -2607,7 +2624,9 @@ The row the override merges over: the small defaults with the release's sizing
         tier laid over them (kube-agents.agentAPIAuthRow), as resolveAgentAPIAuthResources
         starts from the tier's row in the operator. Under small the row is the defaults
         and the delta is the override's alone; under medium or fleet the row's raised
-        memory limit is part of the delta on every key the override leaves alone.
+        memory limit is part of the delta on every key the override leaves alone, and
+        on GKE Autopilot so are the row's autopilotRequests. The refusal rule is read
+        against the Standard row, as the operator's validator reads it.
 ```
 
 _inside the define, above:_ `{{- $mCpuReq := $rowCpuReq -}}{{- with include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "cpu") "fallba`
@@ -2773,9 +2792,10 @@ _inside the define, above:_ `{{- $sizingTier := include "kube-agents.sizingTier"
 platformAgent.deployment.sizingProfile: the proxy's and the shell's footprint
         entries are the small row, so under medium or fleet each entry is first taken
         to the tier's row (kube-agents.sizingTierFootprintEntry), and the override, the
-        Autopilot requests and the refusal rule are then read against that row, as the
-        operator reads them. auto counts as small: the operator promotes it later behind
-        its own ResourceQuota check.
+        Autopilot requests (the proxy's, and under medium or fleet the shell's) and the
+        refusal rule are then read against that row, as the operator reads them. auto
+        counts as small: the operator promotes it later behind its own ResourceQuota
+        check.
 ```
 
 _inside the define, above:_ `{{- /* footprint.yaml counts the bus at the default three NATS servers. With`

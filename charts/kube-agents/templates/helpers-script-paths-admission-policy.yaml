@@ -21,8 +21,9 @@ WHAT IT CHECKS, for a CREATE or UPDATE of an AgentProfile named `helpers` by any
   1. every spec.scripts entry whose name is a key of `pinned` has exactly that key's path,
      which is where a2a/Dockerfile.worker puts the script;
   2. spec.scriptsOnly is true;
-  3. spec.tools is absent or empty: each tools image's bin/ goes on the worker's PATH ahead of
-     the image's own, which the script's run gets, so a tool could stand in for a command;
+  3. spec.tools is absent or empty: each tools image's bin/ goes on the worker's PATH, after
+     the image's own, which the script's run gets, so a tool could still add a command the
+     image lacks;
   4. spec.harness.image and spec.persona.image are in the repositories the chart renders for
      the helpers profile (profiles.helpers.{harness,persona}.image.repository over the helpers
      defaults, through global.imageRegistry, as kube-agents.profileImage renders them),

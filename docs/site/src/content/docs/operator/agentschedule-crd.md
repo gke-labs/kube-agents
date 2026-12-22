@@ -20,7 +20,7 @@ metadata:
 spec:
   schedule: "20 6 * * *" # 5 fields, UTC
   profileRef:
-    name: fleet-audit # must allow the unattended tier
+    name: fleet-audit # must allow a tier of the unattended mode
   prompt: Run the daily compliance audit.
   delivery:
     mode: chat # or local
@@ -45,7 +45,7 @@ spec:
 
 - `schedule` is a standard 5-field cron expression, as a Kubernetes `CronJob` reads it, read in `timeZone` or, with none, in UTC. It takes no time zone prefix.
 - `timeZone` is an IANA time zone name, such as `Europe/Paris`, as `CronJob`'s `spec.timeZone` takes. `UTC` is the same as none, and `Local` reads `Accepted=False` (`InvalidSchedule`). A name the operator's time zone database doesn't hold reads `Accepted=False` (`UnknownTimeZone`) and never fires. Every local time `schedule` matches fires once, as Hermes' scheduler fired it. A time a daylight-saving change repeats fires at its first occurrence. A time a change skips fires as far past the gap as it was into it: in America/New_York, `30 2 * * *` fires at 03:30 on the day 02:00 becomes 03:00. So an hourly schedule doesn't fire in the repeated hour. A built-in schedule is read in UTC: a `timeZone` naming another zone reads `InvalidSchedule`.
-- `profileRef` names an `AgentProfile` in the same namespace. A built-in schedule's profile must list `unattended` in `allowedTiers`; a user schedule's profile must exist and not set `scriptsOnly`, and a migrated schedule's must also list `unattended`. A schedule whose profile is missing, a built-in or migrated schedule whose profile doesn't allow `unattended`, or a user schedule on a scriptsOnly profile reads `Accepted=False` and never fires.
+- `profileRef` names an `AgentProfile` in the same namespace. A built-in schedule's profile must list a tier of the unattended mode in `allowedTiers`: `unattended`, or a [`Tier`](/operator/tier-crd/) whose mode is unattended; a user schedule's profile must exist and not set `scriptsOnly`, and a migrated schedule's must also list `unattended`. A schedule whose profile is missing, a built-in schedule whose profile lists no unattended-mode tier, a migrated one whose profile doesn't list `unattended`, or a user schedule on a scriptsOnly profile reads `Accepted=False` and never fires.
 - `concurrencyPolicy` is `Forbid`, the only value: a slot that comes due while the last run is still going is skipped and counted in `status.skipCounts.alreadyRunning`.
 - The operator renders the built-in schedules while schedules are on. Eight ship, each a shadow run that posts nothing:
   - `compliance-audit-canary`, `fleet-consistency-drift-canary`, `ai-security-audit-canary` and `upgrade-retrospective-canary` run the compliance, fleet drift, AI workload security and upgrade retrospective audits. They keep their reports in the report store, and render only while the chart's `profiles.fleetAudit` is enabled (off by default).
