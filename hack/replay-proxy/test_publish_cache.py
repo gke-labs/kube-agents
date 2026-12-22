@@ -1,11 +1,13 @@
 """Publishing a nightly's recorded answers: every one a graded run gave, passing or failing, each name written once."""
 
+import csv
 import json
 import os
 import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import publish_cache as P
 from test_run_attribution import World, created, front, worker
@@ -30,6 +32,8 @@ class FakeBucket:
         # Command kinds (the Publisher's: publish, publish_record) that fail.
         self.fail_kinds = set()
         self.calls = []
+        # Each call's timeout, by kind, in call order.
+        self.timeouts = []
 
     def path(self, url):
         assert url.startswith("gs://"), url
@@ -37,16 +41,28 @@ class FakeBucket:
 
     def __call__(self, kind, cmd, timeout, input=None, env=None):
         self.calls.append((kind, list(cmd)))
+        self.timeouts.append((kind, timeout))
         assert cmd[:3] == ["gcloud", "storage", "cp"] and "--no-clobber" in cmd, cmd
         if self.fail or kind in self.fail_kinds:
             return None
         if "-I" in cmd:
             dest = self.path(cmd[-1])
             os.makedirs(dest, exist_ok=True)
+            rows = []
             for src in filter(None, input.decode().split("\n")):
                 target = os.path.join(dest, os.path.basename(src))
+                rows.append((src, "skip" if os.path.exists(target) else "OK"))
                 if not os.path.exists(target):
                     shutil.copyfile(src, target)
+            manifest = next((a.split("=", 1)[1] for a in cmd if a.startswith("--manifest-path=")), None)
+            if manifest is not None:
+                # As `gcloud storage cp --manifest-path` writes it, sources as given.
+                with open(manifest, "w", newline="") as handle:
+                    writer = csv.writer(handle)
+                    writer.writerow(["Source", "Destination", "Start", "End", "Md5", "Source Size",
+                                     "Bytes Transferred", "Result", "Description"])
+                    for src, result in rows:
+                        writer.writerow([src, f"gs://dest/{os.path.basename(src)}", "", "", "", "", "", result, ""])
         else:
             target = self.path(cmd[-1])
             os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -55,10 +71,13 @@ class FakeBucket:
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
     def objects(self):
+        """Every object but the bundles (`*.tar.gz`), by key under the bucket, as text."""
         out = {}
         for dirpath, _, names in os.walk(self.root):
             for name in names:
                 full = os.path.join(dirpath, name)
+                if name.endswith(P.BUNDLE_SUFFIX):
+                    continue
                 with open(full) as handle:
                     out[os.path.relpath(full, os.path.join(self.root, BUCKET))] = handle.read()
         return out
@@ -737,6 +756,181 @@ class PublishTest(unittest.TestCase):
                 self.assertIsNone(pattern.match(good + "\n"))
         self.assertFalse(P.valid_bucket_and_build(BUCKET + "\n", "1790000000000000000"))
         self.assertFalse(P.valid_bucket_and_build(BUCKET, "1790000000000000000\n"))
+
+    def graded_alternate_slot_variant_message(self):
+        """One graded alternate, a slot to its key, a variant and a stored message, all on one call."""
+        a = "a" * 64
+        self.world.run("case-a", 1, "pass", ["t_11111111"])
+        self.world.request(worker("t_11111111"), fp(1), recorded=True, answer=a)
+        self.alternate(1, a)
+        self.cache_file(f"slots/{fp(10)}.json", json.dumps(fp(1)))
+        self.cache_file(f"variants/{fp(20)}/{'c' * 16}.json", "")
+        self.cache_file(f"messages/{'d' * 16}.json", json.dumps("text"))
+        self.write_logs()
+        return [f"alts/{fp(1)}-{a}.json", f"slots/{fp(10)}.json", f"variants/{fp(20)}-{'c' * 16}.json"]
+
+    def bundle_members(self, record):
+        """The bundle a record names, read from the bucket: member -> bytes."""
+        import tarfile
+        path = self.bucket.path(f"gs://{BUCKET}/replay-cache/bundles/1790000000000000000/{record['bundle']['name']}")
+        with open(path, "rb") as handle:
+            self.assertEqual(P.hashlib.sha256(handle.read()).hexdigest(), record["bundle"]["sha256"])
+        self.assertEqual(os.path.getsize(path), record["bundle"]["bytes"])
+        with tarfile.open(path, "r:gz") as archive:
+            return {m.name: archive.extractfile(m).read() for m in archive.getmembers()}
+
+    def test_a_call_bundles_the_served_objects_its_record_confirms_and_no_message(self):
+        served = self.graded_alternate_slot_variant_message()
+        self.publisher.publish(final=True)
+        record = self._records()[-1]
+        bundle = record["bundle"]
+        self.assertRegex(bundle["name"], P.BUNDLE_NAME_RE)
+        self.assertEqual(bundle["name"][len("bundle-"):-len(".tar.gz")],
+                         [n for n in self.bucket.objects() if "/publish-" in n][-1].rsplit("publish-")[1][:-5],
+                         "named by the record's own time")
+        expected = sorted(f"{VERSION}/{name}" for name in served)
+        self.assertEqual(bundle["members"], expected, "no stored message")
+        members = self.bundle_members(record)
+        self.assertEqual(sorted(members), expected)
+        objects = self.bucket.objects()
+        for name in served:
+            self.assertEqual(members[f"{VERSION}/{name}"].decode(), objects[f"replay-cache/{VERSION}/{name}"],
+                             "each member is the object that went up")
+        sizes = {o["name"]: o["bytes"] for o in record["objects"][VERSION]}
+        self.assertEqual({n: len(members[f"{VERSION}/{n}"]) for n in served}, {n: sizes[n] for n in served})
+
+    def test_a_bundle_is_written_once_under_bundles_never_under_builds(self):
+        self.graded_alternate_slot_variant_message()
+        self.publisher.publish(final=True)
+        [cmd] = [cmd for kind, cmd in self.bucket.calls if kind == "publish_bundle"]
+        self.assertIn("--no-clobber", cmd, "write-once: never replaces an object at its key")
+        self.assertEqual(cmd[-1], f"gs://{BUCKET}/replay-cache/bundles/1790000000000000000/"
+                                  f"{self._records()[-1]['bundle']['name']}",
+                         "a fetch from before bundles refuses any key under builds/ that is not a record")
+
+    def test_a_record_names_no_bundle_when_the_bundle_did_not_go_up(self):
+        self.graded_alternate_slot_variant_message()
+        self.bucket.fail_kinds = {"publish_bundle"}
+        self.publisher.publish(final=True)
+        record = self._records()[-1]
+        self.assertNotIn("bundle", record)
+        self.assertEqual(len(record["objects"][VERSION]), 4, "the objects are still confirmed one by one")
+
+    def test_a_call_that_confirms_only_messages_writes_no_bundle(self):
+        self.world.run("case-a", 1, "pass", ["t_11111111"])
+        self.cache_file(f"messages/{'d' * 16}.json", json.dumps("text"))
+        self.write_logs()
+        self.publisher.publish(final=True)
+        self.assertNotIn("bundle", self._records()[-1])
+        self.assertNotIn("publish_bundle", [kind for kind, _ in self.bucket.calls])
+
+    def test_objects_whose_record_failed_go_in_the_next_calls_bundle(self):
+        served = self.graded_alternate_slot_variant_message()
+        self.bucket.fail_kinds = {"publish_record"}
+        self.publisher.publish(final=False)
+        self.bucket.fail_kinds = set()
+        self.publisher.publish(final=True)
+        record = self._records()[-1]
+        self.assertEqual(record["bundle"]["members"], sorted(f"{VERSION}/{name}" for name in served))
+        self.assertEqual(sorted(self.bundle_members(record)), record["bundle"]["members"])
+
+    def test_a_file_copied_over_since_it_went_up_is_left_out_of_the_bundle(self):
+        served = self.graded_alternate_slot_variant_message()
+        self.bucket.fail_kinds = {"publish_record"}
+        self.publisher.publish(final=False)
+        self.bucket.fail_kinds = set()
+        # The slot's local copy now points elsewhere, at another size than the record gives.
+        self.cache_file(f"slots/{fp(10)}.json", json.dumps(fp(123456)) + " ")
+        self.publisher.publish(final=True)
+        members = self._records()[-1]["bundle"]["members"]
+        self.assertNotIn(f"{VERSION}/{served[1]}", members)
+        self.assertIn(f"{VERSION}/{served[0]}", members)
+
+    def test_a_bundle_cut_short_by_an_error_is_abandoned_whole(self):
+        import tarfile
+        self.graded_alternate_slot_variant_message()
+        original = tarfile.TarFile.addfile
+        calls = []
+
+        def addfile(archive, info, fileobj=None):
+            calls.append(info.name)
+            if len(calls) == 2:
+                # A member's header and part of its data are out when the read fails.
+                archive.fileobj.write(b"x" * tarfile.BLOCKSIZE)
+                raise OSError("unexpected end of data")
+            return original(archive, info, fileobj)
+
+        with mock.patch.object(tarfile.TarFile, "addfile", addfile):
+            report = self.publisher.publish(final=True)
+        self.assertEqual(len(calls), 2, "nothing after the failed member is added")
+        self.assertNotIn("bundle", self._records()[-1])
+        self.assertNotIn("publish_bundle", [kind for kind, _ in self.bucket.calls])
+        self.assertEqual(report["bundle"], P.BUNDLE_FAILED)
+
+    def test_a_bundle_upload_has_its_own_bound_and_leaves_the_record_its_time(self):
+        for left, expected in ((None, P.BUNDLE_UPLOAD_TIMEOUT_SECONDS), (1000.0, P.BUNDLE_UPLOAD_TIMEOUT_SECONDS),
+                               (60.0, 60.0 - P.BUNDLE_RECORD_RESERVE_SECONDS)):
+            with self.subTest(left=left):
+                self.setUp()
+                self.publisher.time_left = lambda: left
+                self.graded_alternate_slot_variant_message()
+                report = self.publisher.publish(final=True)
+                self.assertEqual([t for kind, t in self.bucket.timeouts if kind == "publish_bundle"], [expected])
+                self.assertEqual(report["bundle"], P.BUNDLE_UPLOADED)
+                self.assertIn("bundle", self._records()[-1])
+
+    def test_the_time_writing_the_bundle_took_is_counted_before_its_upload(self):
+        # Time enough before the bundle is written; past the reserve once it is.
+        lefts = iter([1000.0, P.BUNDLE_RECORD_RESERVE_SECONDS + P.BUNDLE_MIN_UPLOAD_SECONDS - 1])
+        self.publisher.time_left = lambda: next(lefts)
+        self.graded_alternate_slot_variant_message()
+        report = self.publisher.publish(final=True)
+        self.assertNotIn("publish_bundle", [kind for kind, _ in self.bucket.calls])
+        self.assertNotIn("bundle", self._records()[-1])
+        self.assertEqual(report["bundle"], P.BUNDLE_SKIPPED_DEADLINE)
+
+    def test_a_bundle_upload_is_bound_by_the_time_left_after_it_was_written(self):
+        lefts = iter([1000.0, 55.0])
+        self.publisher.time_left = lambda: next(lefts)
+        self.graded_alternate_slot_variant_message()
+        self.publisher.publish(final=True)
+        self.assertEqual([t for kind, t in self.bucket.timeouts if kind == "publish_bundle"],
+                         [55.0 - P.BUNDLE_RECORD_RESERVE_SECONDS])
+
+    def test_a_call_near_its_deadline_writes_its_record_without_a_bundle(self):
+        self.publisher.time_left = lambda: P.BUNDLE_RECORD_RESERVE_SECONDS + P.BUNDLE_MIN_UPLOAD_SECONDS - 1
+        self.graded_alternate_slot_variant_message()
+        report = self.publisher.publish(final=True)
+        self.assertNotIn("publish_bundle", [kind for kind, _ in self.bucket.calls])
+        record = self._records()[-1]
+        self.assertNotIn("bundle", record)
+        self.assertEqual(len(record["objects"][VERSION]), 4)
+        self.assertEqual(report["bundle"], P.BUNDLE_SKIPPED_DEADLINE)
+
+    def test_an_object_an_earlier_night_wrote_stays_out_of_the_bundle(self):
+        served = self.graded_alternate_slot_variant_message()
+        earlier = self.bucket.path(f"gs://{BUCKET}/replay-cache/{VERSION}/{served[0]}")
+        os.makedirs(os.path.dirname(earlier))
+        with open(earlier, "w") as handle:
+            handle.write("an earlier night's copy, which --no-clobber keeps")
+        self.publisher.publish(final=True)
+        record = self._records()[-1]
+        self.assertIn(served[0], [o["name"] for o in record["objects"][VERSION]], "still confirmed in the bucket")
+        self.assertEqual(record["bundle"]["members"], sorted(f"{VERSION}/{n}" for n in served[1:]),
+                         "the fetch downloads the bucket's copy of it on its own")
+        self.assertNotIn(f"{VERSION}/{served[0]}", self.bundle_members(record))
+
+    def test_an_upload_whose_manifest_cannot_be_read_names_nothing_written(self):
+        stage = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, stage, ignore_errors=True)
+        items = {f"alts/{fp(1)}-{'a' * 64}.json": "/x"}
+        self.assertEqual(P.written_names(os.path.join(stage, "missing.csv"), items), set())
+        manifest = os.path.join(stage, "m.csv")
+        with open(manifest, "w") as handle:
+            handle.write("Source,Result\n")
+            handle.write(f"file://{stage}/{fp(1)}-{'a' * 64}.json,OK\n")
+            handle.write(f"{stage}/other.json,OK\n")
+        self.assertEqual(P.written_names(manifest, items), set(items), "a file:// source counts by its base name")
 
     def _records(self):
         out = []

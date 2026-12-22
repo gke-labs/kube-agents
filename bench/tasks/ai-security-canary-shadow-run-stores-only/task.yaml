@@ -10,7 +10,7 @@
 # `--store-only`, the report on the canary's own stream and nowhere else.
 #
 # How the case makes the run. The stack prebuilt/ai-security-canary-run-now
-# plants the ai-security case's defective AI workload on the host cluster
+# plants prebuilt/ai-model-defects' defective AI workload on the host cluster
 # (prebuilt/ai-model-defects: a zero-replica vllm/vllm-openai:latest
 # Deployment carrying a fake HF_TOKEN literal), then fires the canary's
 # AgentSchedule once and waits it out (prebuilt/builtin-schedule-run-now). The

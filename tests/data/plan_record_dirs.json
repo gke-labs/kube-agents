@@ -85,6 +85,16 @@
       "name": "the intent directory itself is left out",
       "intent": "paths: [.kube-agents]\n",
       "dirs": []
+    },
+    {
+      "name": "a list entry fails the whole file, which reads as knowledge",
+      "intent": "paths:\n- [a]\n- docs\n",
+      "dirs": ["knowledge/plan", "knowledge/plans"]
+    },
+    {
+      "name": "a mapping entry fails the whole file, which reads as knowledge",
+      "intent": "paths:\n- {a: b}\n- docs\n",
+      "dirs": ["knowledge/plan", "knowledge/plans"]
     }
   ]
 }

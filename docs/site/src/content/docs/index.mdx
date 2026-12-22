@@ -1,18 +1,18 @@
 ---
 title: kube-agents
-description: An open-source GKE operations teammate in the gke-labs organization. Read-only fleet audits, upgrade readiness, and reviewed GitOps pull requests.
+description: An open-source GKE operations teammate in the gke-labs organization. Read-only in your clusters, reviewed GitOps pull requests with opt-in post-merge verification, proactive fleet audits, and fast triage.
 template: splash
 tableOfContents: false
 hero:
   title: kube-agents
-  tagline: An always-on GKE operations teammate. Read-only in your clusters, every fix a reviewed pull request, and your choice of model tokens.
+  tagline: Read-only in your clusters, delivering reviewed GitOps changes around the clock with opt-in post-merge verification. Works alongside coding agents and defaults to Gemini.
   actions:
     - text: Quick start
-      link: /kube-agents/install/quickstart-gke/
+      link: /install/quickstart-gke/
       icon: right-arrow
       variant: primary
     - text: Explore docs
-      link: /kube-agents/overview/what-is-kube-agents/
+      link: /overview/what-is-kube-agents/
       icon: right-arrow
       variant: secondary
     - text: Watch demos
@@ -28,8 +28,6 @@ hero:
 import ChatDemo from "../../components/ChatDemo.astro";
 import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
 
-<ChatDemo />
-
 <section class="ka-section not-content">
   <div class="ka-section-header">
     <span class="ka-eyebrow">What platform owners are measured on</span>
@@ -42,26 +40,30 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
   <div class="ka-grid-3">
     <div class="ka-card">
       <span class="ka-card-tag">A · Priority 1</span>
-      <h3>Keep production healthy</h3>
+      <h3>Ship reviewed production changes</h3>
       <p>
-        Checks every cluster against upgrade-readiness rules and watches drift,
-        stalled controllers, crash loops, security posture, and capacity around the clock.
+        Coding agents accelerate code changes. kube-agents delivers routine GKE fixes
+        as reviewed GitOps pull requests, checks upgrade readiness, and verifies merged
+        supported changes with opt-in post-merge health checks.
       </p>
     </div>
     <div class="ka-card">
       <span class="ka-card-tag">B · Priority 2</span>
-      <h3>Developer velocity</h3>
+      <h3>Proactive fleet health</h3>
       <p>
-        Developers ask in Google Chat, Slack, or the Web Console why a pod is failing or
-        how to scale a service, and get a grounded answer or a pull request to approve.
+        Runs scheduled audits including security, reliability, capacity, and network
+        checks plus weekly upgrade-patch readiness across every cluster. Daily automated
+        patching, additional fix recipes, and risk-based auto-merge beyond dev/test
+        remain on the roadmap.
       </p>
     </div>
     <div class="ka-card">
       <span class="ka-card-tag">C · Priority 3</span>
-      <h3>Team efficiency</h3>
+      <h3>Faster triage &amp; less toil</h3>
       <p>
-        Takes on routine upgrade checks, security patches, and repeat triage across your
-        fleet so platform engineers focus on architecture and hard incidents.
+        Developers ask in Google Chat, Slack, Microsoft Teams, or the Web Console why a
+        pod is failing or how to scale a service and receive a grounded answer or a pull
+        request to review.
       </p>
     </div>
   </div>
@@ -71,6 +73,8 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
     pull request in Git.
   </div>
 </section>
+
+<ChatDemo />
 
 <section class="ka-section" id="see-it-in-action">
   <span id="demo-reliability" aria-hidden="true"></span>
@@ -166,8 +170,9 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
       <h3>Three autonomy levels</h3>
       <p>
         Run in <strong>Explain</strong> (read-only audits), <strong>Propose fixes</strong>
-        (reviewed GitOps PRs, default), or opt-in non-prod <strong>Auto-merge</strong>
-        gated by repository policy and post-merge checks.
+        (reviewed GitOps PRs, default), or opt-in <strong>Auto-merge</strong> (<code>no-pdb</code>
+        in any environment an allow rule names; <code>max_risk</code> in dev/test) gated by
+        repository policy, with opt-in post-merge verification.
       </p>
     </div>
   </div>
@@ -195,7 +200,8 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
       <div class="ka-metric-val">BYOT</div>
       <div class="ka-metric-label">One gateway, any model</div>
       <div class="ka-metric-sub">
-        Gemini (default), Anthropic Claude, OpenAI GPT, SAP AI Core, or self-hosted Gemma.
+        Gemini (API key) is the default; Vertex AI Workload Identity (keyless),
+        Claude, GPT, SAP AI Core, or self-hosted Gemma are supported.
       </div>
     </div>
     <div class="ka-metric">
@@ -217,16 +223,16 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
     </p>
   </div>
   <div class="ka-doc-grid">
-    <a class="ka-doc-card" href="/kube-agents/overview/what-is-kube-agents/">
+    <a class="ka-doc-card" href="/overview/what-is-kube-agents/">
       <div>
         <h3>Why kube-agents</h3>
         <p>
-          Platform goals, why home-built SRE agents stall, and urgent care vs. preventive fleet care alongside IDE coding agents.
+          Reviewed GitOps change loops alongside coding agents, proactive fleet audits, and why home-built SRE agents stall.
         </p>
       </div>
       <span class="ka-doc-link">Read overview →</span>
     </a>
-    <a class="ka-doc-card" href="/kube-agents/overview/models-and-cost/">
+    <a class="ka-doc-card" href="/overview/models-and-cost/">
       <div>
         <h3>Models, cost, and BYOT</h3>
         <p>
@@ -235,7 +241,7 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
       </div>
       <span class="ka-doc-link">Compare providers →</span>
     </a>
-    <a class="ka-doc-card" href="/kube-agents/overview/trust-and-autonomy/">
+    <a class="ka-doc-card" href="/overview/trust-and-autonomy/">
       <div>
         <h3>Trust, security, and autonomy</h3>
         <p>
@@ -244,16 +250,16 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
       </div>
       <span class="ka-doc-link">Review boundaries →</span>
     </a>
-    <a class="ka-doc-card" href="/kube-agents/overview/day-in-the-life/">
+    <a class="ka-doc-card" href="/overview/day-in-the-life/">
       <div>
         <h3>A day with kube-agents</h3>
         <p>
-          From hour-one fleet scan to day-one audits, team memory, and pull requests across real operational scenarios.
+          From hour-one fleet scan to an opt-in post-merge verified disruption-budget fix, day-one audits, team memory, and pull requests across end-to-end scenarios.
         </p>
       </div>
       <span class="ka-doc-link">Follow the scenarios →</span>
     </a>
-    <a class="ka-doc-card" href="/kube-agents/overview/architecture/">
+    <a class="ka-doc-card" href="/overview/architecture/">
       <div>
         <h3>Architecture</h3>
         <p>
@@ -262,7 +268,7 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
       </div>
       <span class="ka-doc-link">See the diagram →</span>
     </a>
-    <a class="ka-doc-card" href="/kube-agents/skills/">
+    <a class="ka-doc-card" href="/skills/">
       <div>
         <h3>Skill catalog</h3>
         <p>
@@ -273,7 +279,7 @@ import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
     </a>
   </div>
   <div class="ka-control-bar">
-    <strong>GKE-first today:</strong> shipping skills, install workflows, and MCP integrations target GKE. The operator, inference gateway, and ChatOps architecture can extend to other Kubernetes distributions as skills and toolsets are added.
+    <strong>Built for GKE:</strong> Apache 2.0 open source in <code>gke-labs</code>. Shipping skills, install workflows, and MCP integrations target GKE Standard and Autopilot.
   </div>
 </section>
 
@@ -308,7 +314,7 @@ cd "kube-agents-${VER}" && ./install.sh
 ```
 
     <p class="ka-install-foot not-content">
-      See <a href="/kube-agents/install/quickstart-gke/">Quick start (GKE)</a> for prerequisites, existing-cluster options, and non-interactive flags.
+      See <a href="/install/quickstart-gke/">Quick start (GKE)</a> for prerequisites, existing-cluster options, and non-interactive flags.
     </p>
   </div>
 </section>

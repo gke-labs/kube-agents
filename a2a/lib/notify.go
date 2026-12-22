@@ -139,7 +139,13 @@ type NotifyRequest struct {
 type NotifyReply struct {
 	MessageID string `json:"message_id,omitempty"`
 	ThreadID  string `json:"thread_id,omitempty"`
-	Error     string `json:"error,omitempty"`
+	// ChatID is the channel a home post landed in (the home channel, or a
+	// scheduled report's destination), so a caller that keeps the thread
+	// for later replies keeps the chat it belongs to with it. Empty on a
+	// conversation's answer, whose thread is the conversation, and on a
+	// refusal.
+	ChatID string `json:"chat_id,omitempty"`
+	Error  string `json:"error,omitempty"`
 	// Retry marks a refusal that says nothing about the request: the gateway
 	// is stopping, or couldn't read the conversation's record in time.
 	// Nothing was posted, and the same request may land later, so a sender

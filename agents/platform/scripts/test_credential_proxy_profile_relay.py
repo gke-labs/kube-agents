@@ -19,6 +19,10 @@ The last tests hold the answer: for a caller of REDACTED_OUTPUT_ROLES the
 handler relays a body of the JSON type alone, passes it through
 redact_reply_body and sends its own `Content-Type` with it, and the shell
 role gets the upstream's type and bytes.
+Two tests join the client and the handler: a read that the `ApiSession` of a
+profile worker sends, with the task credential file of the worker, is
+forwarded for each entry of the set, and the same read with no task
+credential file is refused.
 Each test runs on the shipped route table, which admits the profile role on
 the relay.
 """
@@ -37,12 +41,15 @@ import tempfile
 import threading
 import types
 import unittest
+import urllib.parse
 from http.server import ThreadingHTTPServer
 from unittest import mock
 
 import api_policy
 import credential_proxy
+import credential_proxy_client
 import instance_metadata
+import monitoring_exclusion
 import scope_exclude
 import task_confinement
 import task_credential
@@ -75,6 +82,34 @@ CALLER_FILTER = "severity>=ERROR"
 # Every caller's Logging read also leaves out Compute Engine audit entries
 # other than the kept methods (instance_metadata), ANDed on last.
 INSERTS = instance_metadata.COMPUTE_AUDIT_CLAUSE
+
+
+ANCHORED_QUERY = urllib.parse.urlencode(
+    [
+        (
+            "filter",
+            'metric.type="kubernetes.io/container/cpu/core_usage_time" AND resource.type="k8s_container"'
+            f' AND resource.labels.project_id="{TARGET.project}" AND resource.labels.location="{TARGET.location}"'
+            f' AND resource.labels.cluster_name="{TARGET.cluster}"',
+        ),
+        ("aggregation.crossSeriesReducer", "REDUCE_SUM"),
+        ("aggregation.groupByFields", "resource.labels.project_id"),
+        ("aggregation.groupByFields", "resource.labels.location"),
+        ("aggregation.groupByFields", "resource.labels.cluster_name"),
+    ],
+    quote_via=urllib.parse.quote,
+)
+
+
+def series_of(target: ClusterTarget) -> dict:
+    """A timeSeries entry whose resource labels name ``target``."""
+    return {
+        "resource": {
+            "type": "k8s_container",
+            "labels": {"project_id": target.project, "location": target.location, "cluster_name": target.cluster},
+        },
+        "points": [{"value": {"int64Value": "1"}}],
+    }
 
 
 def get_paths(project: str) -> dict[str, tuple[str, str]]:
@@ -419,14 +454,39 @@ class ProfileApiRelayRefusalTest(unittest.TestCase):
             with self.subTest(rule=rule_id):
                 self.assertIsNone(self.refusal(rule_id, path, resource, exclusions=exclusions))
 
-    def test_each_get_entry_is_refused_while_the_install_excludes_a_cluster(self):
+    def test_each_unfiltered_get_entry_is_refused_while_the_install_excludes_a_cluster(self):
         exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
         for rule_id, (_, path) in get_paths(TARGET.project).items():
+            if rule_id in (monitoring_exclusion.TIMESERIES_RULE, monitoring_exclusion.METRIC_DESCRIPTORS_RULE):
+                continue
             with self.subTest(rule=rule_id):
                 self.assertEqual(
                     (scope_exclude.RULE_EXCLUDED_CLUSTER, credential_proxy.PROFILE_API_RELAY_UNFILTERED),
                     self.refusal(rule_id, path, exclusions=exclusions),
                 )
+
+    def test_a_timeseries_read_must_be_anchored_while_the_install_excludes_a_cluster(self):
+        exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
+        _, path = get_paths(TARGET.project)[monitoring_exclusion.TIMESERIES_RULE]
+        for query in ("", "filter=" + urllib.parse.quote('metric.type="kubernetes.io/x"'), ANCHORED_QUERY + "&fields=x"):
+            with self.subTest(query=query):
+                rule, message = self.refusal(
+                    monitoring_exclusion.TIMESERIES_RULE, path, exclusions=exclusions, query=query,
+                )
+                self.assertEqual(credential_proxy.RULE_PROFILE_MONITORING_UNANCHORED, rule)
+                self.assertTrue(message.startswith(credential_proxy.PROFILE_API_RELAY_UNANCHORED), message)
+        self.assertIsNone(self.refusal(
+            monitoring_exclusion.TIMESERIES_RULE, path, exclusions=exclusions, query=ANCHORED_QUERY,
+        ))
+        # With no cluster excluded, the read is held to nothing more than before.
+        self.assertIsNone(self.refusal(monitoring_exclusion.TIMESERIES_RULE, path, query=""))
+
+    def test_the_metric_descriptors_pass_while_the_install_excludes_a_cluster(self):
+        _, path = get_paths(TARGET.project)[monitoring_exclusion.METRIC_DESCRIPTORS_RULE]
+        self.assertIsNone(self.refusal(
+            monitoring_exclusion.METRIC_DESCRIPTORS_RULE, path,
+            exclusions=exclusions_for(self, excluded=(OTHER_CLUSTER,)),
+        ))
 
     def test_the_logging_entry_passes_while_the_install_excludes_another_cluster(self):
         # Its body gets the clause that leaves the excluded cluster out (_api_relay_body).
@@ -489,6 +549,47 @@ class _RecordingRelay:
     def fetch(self, host, target, authorization, **kwargs):
         self.fetches.append((host, target, kwargs))
         return self.answer
+
+
+def _json_bytes(body) -> bytes:
+    return json.dumps(body).encode("utf-8")
+
+
+class _SocketHttp:
+    """Stands in for the `requests` session of `ApiSession`: it sends each request to its URL over a socket.
+
+    `requests` is not in requirements-test.txt, and a test that needs it is
+    skipped where the package is absent. This has the two calls that
+    `ApiSession` makes, keeps the headers that the session gave it, and
+    answers with `status_code`, `headers`, `content` and `json()`.
+    """
+
+    def __init__(self):
+        self.sent = []
+
+    def _send(self, method, url, headers, data=None):
+        parts = urllib.parse.urlsplit(url)
+        self.sent.append({"method": method, "url": url, "headers": dict(headers or {})})
+        connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=30)
+        try:
+            target = f"{parts.path}?{parts.query}" if parts.query else parts.path
+            connection.request(method, target, body=data, headers=dict(headers or {}))
+            response = connection.getresponse()
+            raw = response.read()
+            return types.SimpleNamespace(
+                status_code=response.status, headers=dict(response.getheaders()), content=raw,
+                json=lambda: json.loads(raw),
+            )
+        finally:
+            connection.close()
+
+    def get(self, url, *, params=None, headers=None, timeout=None):
+        if params:
+            url = f"{url}{'&' if '?' in url else '?'}{urllib.parse.urlencode(params, doseq=True)}"
+        return self._send("GET", url, headers)
+
+    def post(self, url, *, json=None, headers=None, timeout=None):
+        return self._send("POST", url, {**(headers or {}), "Content-Type": "application/json"}, _json_bytes(json))
 
 
 class ProfileApiRelayRouteTest(unittest.TestCase):
@@ -611,6 +712,95 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         host, target, kwargs = self.relay.fetches[0]
         self.assertEqual((LOGGING_HOST, f"/{LOGGING_PATH}"), (host, target))
         self.assertEqual([f"projects/{TARGET.project}"], json.loads(kwargs["body"])[api_policy.LOGGING_RESOURCE_NAMES])
+
+    # -- the client: the `ApiSession` of a profile worker against this handler --
+
+    def client_session(self, task_token=VALID["token"]):
+        """An `ApiSession` at this handler and its transport, with the two token files of a worker.
+
+        With `task_token` None the task credential file is absent, as it is
+        outside a task.
+        """
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        caller_file = os.path.join(folder.name, "caller-token")
+        task_file = os.path.join(folder.name, "task-token")
+        with open(caller_file, "w", encoding="utf-8") as stream:
+            stream.write("caller-token\n")
+        if task_token is not None:
+            with open(task_file, "w", encoding="utf-8") as stream:
+                stream.write(task_token + "\n")
+        environment = mock.patch.dict(os.environ, {
+            "CREDENTIAL_PROXY_TOKEN_FILE": caller_file,
+            credential_proxy_client.TASK_TOKEN_FILE_ENV: task_file,
+            # The handler is pinned to the default domain in `setUp`; the client reads these two names.
+            credential_proxy_client.GOOGLE_CLOUD_UNIVERSE_DOMAIN_ENV: "",
+            credential_proxy_client.CLOUDSDK_UNIVERSE_DOMAIN_ENV: "",
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+        transport = _SocketHttp()
+        session = credential_proxy_client.ApiSession(f"http://127.0.0.1:{self.server.server_port}", http=transport)
+        return session, transport
+
+    def recorded_profile_checks(self):
+        """Each answer that `profile_api_relay_refusal` gives the handler from here on."""
+        answers = []
+        check = credential_proxy.profile_api_relay_refusal
+
+        def recording(*args, **kwargs):
+            answer = check(*args, **kwargs)
+            answers.append(answer)
+            return answer
+
+        patcher = mock.patch.object(credential_proxy, "profile_api_relay_refusal", recording)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return answers
+
+    def test_each_entry_of_the_set_through_the_client_session_is_forwarded(self):
+        """The client and the handler together: `ApiSession` sends the task credential of the worker, the task
+        names the cluster, the read names the project of the task by its ID, and the install excludes no cluster.
+        The profile check refuses no entry of the set."""
+        session, transport = self.client_session()
+        checks = self.recorded_profile_checks()
+        reads = [(rule_id, host, path, None) for rule_id, (host, path) in get_paths(TARGET.project).items()]
+        reads.append((
+            api_policy.LOGGING_ENTRIES_LIST_RULE, LOGGING_HOST, LOGGING_PATH,
+            {api_policy.LOGGING_RESOURCE_NAMES: [f"projects/{TARGET.project}"], api_policy.LOGGING_FILTER: CALLER_FILTER},
+        ))
+        self.assertEqual(credential_proxy.PROFILE_API_RELAY_RULES, {rule_id for rule_id, *_ in reads})
+        # One read has a query, sent with `params=` as each caller of the session sends it.
+        params = {"filter": 'metric.type="a"', "interval.endTime": "2026-01-01T00:00:00Z", "pageSize": "5"}
+        query = "filter=metric.type%3D%22a%22&interval.endTime=2026-01-01T00%3A00%3A00Z&pageSize=5"
+        for rule_id, host, path, body in reads:
+            with self.subTest(rule=rule_id):
+                self.relay.fetches.clear()
+                transport.sent.clear()
+                checks.clear()
+                url = f"https://{host}/{path}"
+                with_query = rule_id == "gcp.api.monitoring.timeseries-list"
+                if body is not None:
+                    answer = session.post(url, json=body)
+                else:
+                    answer = session.get(url, params=params if with_query else None)
+                self.assertEqual(200, answer.status_code, answer.content)
+                [sent] = transport.sent
+                self.assertEqual("Bearer caller-token", sent["headers"].get("Authorization"))
+                self.assertEqual(VALID["token"], sent["headers"].get(credential_proxy_client.TASK_CREDENTIAL_HEADER))
+                self.assertEqual([None], checks, "the profile check did not run one time, or it refused the read")
+                [(to_host, target, _)] = self.relay.fetches
+                self.assertEqual((host, f"/{path}?{query}" if with_query else f"/{path}"), (to_host, target))
+
+    def test_a_read_through_the_client_session_with_no_task_credential_file_is_refused(self):
+        session, transport = self.client_session(task_token=None)
+        checks = self.recorded_profile_checks()
+        host, path = get_paths(TARGET.project)["gcp.api.monitoring.timeseries-list"]
+        answer = session.get(f"https://{host}/{path}")
+        [sent] = transport.sent
+        self.assertNotIn(credential_proxy_client.TASK_CREDENTIAL_HEADER, sent["headers"])
+        self.assert_refused((answer.status_code, answer.json()), task_confinement.RULE_TASK_TARGET)
+        self.assertEqual([(task_confinement.RULE_TASK_TARGET, credential_proxy.PROFILE_API_RELAY_NO_TASK)], checks)
 
     # -- the log rule: the container logs of the profile and platform namespaces stay out --
 
@@ -782,11 +972,114 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         self.assert_refused(self.get("gcp.api.cloudtrace.traces-get"), scope_exclude.RULE_HELD_CLUSTER)
         self.assert_refused(self.logging_read(), scope_exclude.RULE_HELD_CLUSTER)
 
-    def test_a_get_entry_is_refused_while_the_install_excludes_another_cluster(self):
+    def test_an_unfiltered_get_entry_is_refused_while_the_install_excludes_another_cluster(self):
         CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
         for rule_id in get_paths(TARGET.project):
+            if rule_id in (monitoring_exclusion.TIMESERIES_RULE, monitoring_exclusion.METRIC_DESCRIPTORS_RULE):
+                continue
             with self.subTest(rule=rule_id):
                 self.assert_refused(self.get(rule_id), scope_exclude.RULE_EXCLUDED_CLUSTER)
+        self.assert_refused(
+            self.get(monitoring_exclusion.TIMESERIES_RULE), credential_proxy.RULE_PROFILE_MONITORING_UNANCHORED,
+        )
+
+    def timeseries_answer(self, answer):
+        self.relay.answer = credential_proxy.ApiRelayResponse(
+            status=200, content_type="application/json", body=_json_bytes(answer),
+        )
+
+    def test_an_anchored_timeseries_read_is_forwarded_rebuilt_and_its_answer_cut_to_the_target(self):
+        CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
+        target_series = series_of(TARGET)
+        self.timeseries_answer({
+            "timeSeries": [target_series, series_of(OTHER_CLUSTER), {"points": []}],
+            "nextPageToken": "next",
+            "other": "x",
+        })
+        # The caller's bytes: `+` for a space, and the keys in its own order.
+        status, body = self.get(monitoring_exclusion.TIMESERIES_RULE, query=ANCHORED_QUERY.replace("%20", "+"))
+        self.assertEqual(200, status, body)
+        self.assertEqual({"timeSeries": [target_series], "nextPageToken": "next"}, body)
+        (host, target, _), = self.relay.fetches
+        _, path = get_paths(TARGET.project)[monitoring_exclusion.TIMESERIES_RULE]
+        self.assertEqual((MONITORING_HOST, f"/{path}?{ANCHORED_QUERY}"), (host, target))
+
+    def test_a_timeseries_answer_is_not_cut_when_no_cluster_is_excluded(self):
+        answer = {"timeSeries": [series_of(OTHER_CLUSTER), {"points": []}], "other": "x"}
+        self.timeseries_answer(answer)
+        status, body = self.get(monitoring_exclusion.TIMESERIES_RULE, query="filter=x")
+        self.assertEqual((200, answer), (status, body))
+        self.assertEqual("/" + get_paths(TARGET.project)[monitoring_exclusion.TIMESERIES_RULE][1] + "?filter=x",
+                         self.relay.fetches[0][1])
+
+    def test_a_timeseries_answer_not_of_the_apis_shape_is_a_502(self):
+        CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
+        for answer in ([], {"timeSeries": {}}, {"timeSeries": ["x"]}):
+            with self.subTest(answer=answer):
+                self.timeseries_answer(answer)
+                status, body = self.get(monitoring_exclusion.TIMESERIES_RULE, query=ANCHORED_QUERY)
+                self.assertEqual(502, status, body)
+
+    def test_the_scope_is_read_again_when_the_answer_comes(self):
+        # An edit that lands during the read: the target excluded, the file
+        # unreadable, or a first exclusion while an unanchored read was out.
+        for name, after, rule in (
+            ("target excluded", lambda: exclusions_for(self, excluded=(OTHER_CLUSTER, TARGET)),
+             scope_exclude.RULE_EXCLUDED_CLUSTER),
+            ("target held", lambda: exclusions_for(self, excluded=(OTHER_CLUSTER,), held=(TARGET,)),
+             scope_exclude.RULE_HELD_CLUSTER),
+            ("unreadable", lambda: scope_exclude.Exclusions(
+                path=lambda: "/nonexistent/scope.json", holds=scope_exclude.Holds(path=lambda: "")),
+             scope_exclude.RULE_EXCLUDE_UNREADABLE),
+        ):
+            with self.subTest(edit=name):
+                CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
+                swapped = after()
+                self.relay.fetches.clear()
+                self.relay.fetch = self._swap_then_answer(swapped)
+                status, body = self.get(monitoring_exclusion.TIMESERIES_RULE, query=ANCHORED_QUERY)
+                self.assertEqual(403, status, body)
+                self.assertEqual(rule, body.get("rule"), body)
+        CredentialProxyHandler.exclusions = exclusions_for(self)
+        self.relay.fetch = self._swap_then_answer(exclusions_for(self, excluded=(OTHER_CLUSTER,)))
+        status, body = self.get("gcp.api.cloudtrace.traces-list")
+        self.assertEqual((403, scope_exclude.RULE_EXCLUDED_CLUSTER), (status, body.get("rule")), body)
+        self.timeseries_answer({"timeSeries": [series_of(OTHER_CLUSTER)]})
+        self.relay.fetch = self._swap_then_answer(exclusions_for(self, excluded=(OTHER_CLUSTER,)))
+        CredentialProxyHandler.exclusions = exclusions_for(self)
+        status, body = self.get(monitoring_exclusion.TIMESERIES_RULE, query="filter=x")
+        # The query went up unanchored: its answer can't be attributed by its labels alone.
+        self.assertEqual((403, credential_proxy.RULE_PROFILE_MONITORING_UNANCHORED), (status, body.get("rule")), body)
+
+    def _swap_then_answer(self, exclusions):
+        relay = self.relay
+
+        def fetch(host, target, authorization, **kwargs):
+            CredentialProxyHandler.exclusions = exclusions
+            relay.fetches.append((host, target, kwargs))
+            return relay.answer
+
+        return fetch
+
+    def test_the_metric_descriptors_are_forwarded_while_the_install_excludes_another_cluster(self):
+        CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
+        kept = {"type": "kubernetes.io/container/cpu/core_usage_time"}
+        self.relay.answer = credential_proxy.ApiRelayResponse(
+            status=200, content_type="application/json",
+            body=_json_bytes({"metricDescriptors": [kept, {"type": "prometheus.googleapis.com/app/gauge"}]}),
+        )
+        status, body = self.get(monitoring_exclusion.METRIC_DESCRIPTORS_RULE)
+        self.assertEqual((200, {"metricDescriptors": [kept]}), (status, body))
+        self.assertEqual(1, len(self.relay.fetches))
+
+    def test_each_2xx_timeseries_answer_is_cut(self):
+        CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
+        self.relay.answer = credential_proxy.ApiRelayResponse(
+            status=203, content_type="application/json",
+            body=_json_bytes({"timeSeries": [series_of(TARGET), series_of(OTHER_CLUSTER)]}),
+        )
+        status, body = self.get(monitoring_exclusion.TIMESERIES_RULE, query=ANCHORED_QUERY)
+        self.assertEqual((203, {"timeSeries": [series_of(TARGET)]}), (status, body))
 
     def test_the_logging_read_of_a_profile_leaves_out_the_cluster_that_the_install_excludes(self):
         # The check passes the Logging entry while a cluster is excluded only

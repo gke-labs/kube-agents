@@ -130,6 +130,24 @@ const (
 	// The one source of these words: the queued notice of a retry from the
 	// session cap's line carries them too (session_cap_queue.go).
 	noticeOptionClickNoReport = "this button does not work in this thread; say what to apply in your own words"
+	// noticeOptionClickNewerReport refuses a click on an incident option
+	// that carries the mark of a card held to its thread's newest report
+	// (InboundMessage.NewestOnly) when a newer report is in the thread
+	// (heldClickRefusal): the click starts nothing. The message of a direct
+	// click keeps its buttons; a retry from the session cap's line lost its
+	// buttons when the click took its place in the line. The newest report
+	// may have no buttons left, or none at all, so the line also names the
+	// way of each refused click: the person's own words. The one source of
+	// these words: the queued notice of a retry from the session cap's line
+	// carries them too (session_cap_queue.go).
+	noticeOptionClickNewerReport = "the card you clicked is from an earlier report and a newer report is in this thread; use the buttons of the newest report, or say what to apply in your own words"
+	// noticeOptionClickCardUntied refuses the same marked click when the
+	// gateway can tie it to no report: it holds none as the clicked message,
+	// and the thread's stored row is gone, names no message or could not be
+	// read, or the gateway has no bucket. The age of the card is one cause
+	// among these, so the line names none. The buttons are as for the line
+	// above.
+	noticeOptionClickCardUntied = "the card you clicked can no longer be acted on; say what to apply in your own words"
 	// noticeProfileNoCapability refuses a profile task whose grant couldn't
 	// be minted: its grant carries the tier and target the dispatcher checks.
 	noticeProfileNoCapability = "⚠️ not started: could not mint this task's capability"
@@ -815,7 +833,9 @@ func (g *Gateway) profileRouteRunning(addressee string, params map[string]string
 // yield to pinned profiles keeps its persona there, but not a tier the pin
 // refuses (spec-profiles-dispatch.md, "Tiers and identity"). A pin only ever
 // narrows, so every profile pinned to the target is checked, and a card with
-// no tiers (an operator from before them) isn't.
+// no tiers (an operator from before them) isn't. The tier is matched by name:
+// a task runs with its tier's identity, so a pin that lists one tier of a mode
+// doesn't admit another of the same mode (#9769).
 func (g *Gateway) checkPinnedTiers(profile string, target *clusterTarget, tier capability.Tier) error {
 	if target == nil {
 		return nil
@@ -826,6 +846,28 @@ func (g *Gateway) checkPinnedTiers(profile string, target *clusterTarget, tier c
 		}
 		if card, ok := g.profiles.lookup(pin); ok && len(card.Tiers) > 0 && !slices.Contains(card.Tiers, string(tier)) {
 			return refused(noticePinnedTier, *target, pin, tier)
+		}
+	}
+	return nil
+}
+
+// checkPinnedScheduledWork holds every profile pinned to target, other than
+// profile, to taking scheduled work: a tier of the unattended mode on its
+// card, by mode, whatever it is called (#9769). It is the scheduled-child
+// rule's pin check alone: that child runs at read, with read's identity, which
+// checkPinnedTiers holds to each pin, so only the pin's consent to scheduled
+// work is asked here, not a tier the child never runs at. A card with no
+// tiers isn't checked, as in checkPinnedTiers.
+func (g *Gateway) checkPinnedScheduledWork(profile string, target *clusterTarget) error {
+	if target == nil {
+		return nil
+	}
+	for _, pin := range g.profiles.pinnedTo(*target) {
+		if pin == profile {
+			continue
+		}
+		if card, ok := g.profiles.lookup(pin); ok && len(card.Tiers) > 0 && !cardListsUnattendedMode(card) {
+			return refused(noticePinnedTier, *target, pin, capability.TierUnattended)
 		}
 	}
 	return nil
@@ -1082,13 +1124,22 @@ func (g *Gateway) parentEnded(ctx context.Context, parent TaskRef) bool {
 }
 
 // publishChildResult writes the childResult message on the parent's .in.
+//
+// The text goes through the gateway's scrub first (gatewayScrub), as defence in depth
+// behind the executor's own scrub (#9807): a credential an executor let
+// through is masked here before the parent's model reads it. The scrub runs
+// before the cut, over the part of the text that can survive it, and knows
+// nothing of sealed records: a sealed line it changes fails its digest at
+// the parent, which refuses the record (fail-closed). A changed text is
+// logged at Warn, naming the child and its profile, never the text.
 func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, parent, child TaskRef, state lib.TaskState, result, reason string) error {
 	text := reason
 	if state == lib.StateCompleted {
 		text = result
 	}
-	if len(text) > lib.ChildResultTextCap {
-		text = truncateBytes(text, lib.ChildResultTextCap-len(childResultCutNote)) + childResultCutNote
+	text, scrubbed := childResultText(text)
+	if scrubbed {
+		g.noteChildScrubbed(scrubPathChildResult, child, parent.ID, state)
 	}
 	if g.childResultFails != nil && g.childResultFails() {
 		return errors.New("publish: failed by the test hook")
@@ -1118,6 +1169,64 @@ func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, pa
 		return fmt.Errorf("publish: %w", err)
 	}
 	return nil
+}
+
+// childResultText is a child's text as a profile parent's childResult
+// carries it, and whether the gateway's scrub changed it: scrubbed over the
+// part of it that can survive the cut (scrubWindow), then cut to
+// lib.ChildResultTextCap with childResultCutNote.
+func childResultText(text string) (string, bool) {
+	return childResultTextWith(text, gatewayScrub)
+}
+
+// childResultTextWith is childResultText with the scrub passed in, for tests.
+func childResultTextWith(text string, scrub func(string) string) (string, bool) {
+	out, changed, cut := scrubWindowWith(text, lib.ChildResultTextCap, scrub)
+	return capWithNote(out, cut, lib.ChildResultTextCap, childResultCutNote), changed
+}
+
+// wakeChildTexts is a child's result, reason and earlier turns' answers as a
+// session parent's wake carries them, each through scrubWakePiece, and
+// whether any the wake carries changed.
+func wakeChildTexts(state lib.TaskState, result, reason string, turns []string) (string, string, []string, bool) {
+	piece := scrubWakePiece
+	// Both are scrubbed, but only the one wakeText carries counts: the
+	// other never reaches the parent, so a change to it is no signal.
+	result, resultChanged := piece(result)
+	reason, reasonChanged := piece(reason)
+	scrubbed := resultChanged
+	if wakeCarriesReason(state) {
+		scrubbed = reasonChanged
+	}
+	if len(turns) > 0 {
+		out := make([]string, len(turns))
+		for i, t := range turns {
+			var changed bool
+			out[i], changed = piece(t)
+			scrubbed = scrubbed || changed
+		}
+		turns = out
+	}
+	return result, reason, turns, scrubbed
+}
+
+// scrubWakePiece is one piece of a child's words as a session parent's wake
+// carries it, and whether the scrub changed it: scrubbed over
+// lib.DelegateTextCap, the most of it a wake can carry (scrubWindow), and cut
+// there with wakeTruncatedNote; fenceWakeBody cuts it to the wake's budget.
+func scrubWakePiece(text string) (string, bool) {
+	out, changed, cut := scrubWindow(text, lib.DelegateTextCap)
+	return capWithNote(out, cut, lib.DelegateTextCap, wakeTruncatedNote), changed
+}
+
+// wakeCarriesReason is whether a wake for a child that ended in state
+// carries the child's reason rather than its result, as wakeText chooses.
+func wakeCarriesReason(state lib.TaskState) bool {
+	switch state {
+	case lib.StateFailed, lib.StateCanceled, lib.StateRejected:
+		return true
+	}
+	return false
 }
 
 // truncateBytes cuts s to at most n bytes without splitting a UTF-8 rune.
