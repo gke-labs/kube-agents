@@ -82,3 +82,41 @@ func TestBrokerRepoKeyMatchesTheSharedRows(t *testing.T) {
 		}
 	}
 }
+
+// TestRepoShadowMatchesTheSharedRows verifies that repoShadow matches the path
+// the broker keys for every row in tests/data/managed_repo_keys.json where the
+// broker produces a key, including entries the gateway leaves uncounted (such
+// as Azure DevOps clone URLs carrying userinfo and `/_git/`).
+func TestRepoShadowMatchesTheSharedRows(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "data", "managed_repo_keys.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Cases []struct {
+			Type       string  `json:"type"`
+			URL        string  `json:"url"`
+			GitHubHost string  `json:"github_host"`
+			Broker     *string `json:"broker"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range doc.Cases {
+		if c.Broker == nil {
+			continue
+		}
+		// Broker key format: "<type>:<host>/<path>". Strip "<type>:" using c.Type
+		// because c.Type itself may contain ":" in adversarial rows.
+		rest := strings.TrimPrefix(*c.Broker, c.Type+":")
+		_, brokerPath, ok := strings.Cut(rest, "/")
+		if !ok {
+			t.Fatalf("unexpected broker key %q for type %q", *c.Broker, c.Type)
+		}
+		shadow := repoShadow(c.Type, c.URL, c.GitHubHost)
+		if !shadow.Matches(brokerPath) {
+			t.Errorf("repoShadow(%q, %q, %q) = %+v, does not match broker path %q", c.Type, c.URL, c.GitHubHost, shadow, brokerPath)
+		}
+	}
+}

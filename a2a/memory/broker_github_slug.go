@@ -43,6 +43,17 @@ var (
 	// githubHostSpellings are repo_ref.GITHUB_HOSTS: a github_host value naming
 	// one of them is github.com.
 	githubHostSpellings = map[string]bool{"github.com": true, "www.github.com": true, "ssh.github.com": true}
+	// nonAzureDevOpsHostedDomains are hosted domains of other forges where
+	// `/_git/` is a literal path segment rather than Azure DevOps URL syntax.
+	nonAzureDevOpsHostedDomains = map[string]bool{
+		"github.com":        true,
+		"www.github.com":    true,
+		"ssh.github.com":    true,
+		"gitlab.com":        true,
+		"www.gitlab.com":    true,
+		"bitbucket.org":     true,
+		"www.bitbucket.org": true,
+	}
 )
 
 // brokerGitHubSlug is the lower-cased owner/name the broker keys a
@@ -125,14 +136,29 @@ func brokerRepoRef(raw string, port bool) (host, path string, ok bool) {
 			return "", "", false
 		}
 	}
+	path = normalizeAzureDevOpsGitPath(host, path)
+	return host, path, true
+}
+
+// normalizeAzureDevOpsGitPath collapses Azure DevOps `/_git/` URL paths
+// (<org>/<project>/_git/<repo> -> <org>/<project>/<repo> and
+// <org>/_git/<project> -> <org>/<project>/<project>) when host is non-empty
+// and not one of the other forges' hosted domains, matching
+// repo_ref._normalize_azure_devops_git_path.
+func normalizeAzureDevOpsGitPath(host, path string) string {
+	if host == "" || nonAzureDevOpsHostedDomains[host] {
+		return path
+	}
+	segments := strings.Split(path, "/")
 	switch {
 	case len(segments) == azureDevOpsGitPathDepth && segments[azureDevOpsGitSegmentIndex] == azureDevOpsGitSegment:
-		path = segments[0] + "/" + segments[1] + "/" + segments[azureDevOpsGitPathDepth-1]
+		return segments[0] + "/" + segments[1] + "/" + segments[azureDevOpsGitPathDepth-1]
 	case len(segments) == azureDevOpsDefaultRepoDepth && segments[azureDevOpsDefaultRepoIndex] == azureDevOpsGitSegment:
 		project := segments[azureDevOpsDefaultRepoDepth-1]
-		path = segments[0] + "/" + project + "/" + project
+		return segments[0] + "/" + project + "/" + project
+	default:
+		return path
 	}
-	return host, path, true
 }
 
 // brokerRepoKey is the key the broker's managed-repository gate gives one

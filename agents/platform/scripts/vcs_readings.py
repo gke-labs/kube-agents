@@ -750,6 +750,12 @@ class ReadingsSweep:
         self._interval = interval
         # (forge host, casefolded repository, number) -> what step 2 read.
         self._cache: dict[tuple[str, str, int], ProposalRecord] = {}
+        # Monotonic refresh sequence for open proposals on forges whose
+        # `updated` timestamp does not track activity (e.g. Azure DevOps),
+        # so repeated refreshes rotate in least-recently-refreshed order.
+        self._refresh_seq = 0
+        self._refreshed_at: dict[tuple[str, str, int], int] = {}
+        self._refresh_candidates: list[tuple[str, tuple[str, str, int], dict]] = []
         # Per managed repository, for the process: the login, the numeric id
         # where the forge filters by it, and the install's commit addresses.
         self._logins: dict[str, str] = {}
@@ -826,6 +832,7 @@ class ReadingsSweep:
         self._bound = {}
         self._held = set()
         self._cut_read = set()
+        self._refresh_candidates = []
         self._hold_waited = 0.0
         self._hold_waits = 0
         listing = self._proposal_listing() if self._proposal_listing is not None else None
@@ -889,6 +896,7 @@ class ReadingsSweep:
                 self._whole.add(key)
             else:
                 details_whole = False
+        self._refresh_open_proposals(listing)
         self._evict_unmanaged(managed)
         if self._hold_waits:
             LOGGER.info(
@@ -1365,11 +1373,9 @@ class ReadingsSweep:
                 record is not None
                 and record.updated == proposal.get("updated")
                 and record.state == proposal.get("state")
-                and (
-                    record.state != STATE_OPEN
-                    or getattr(bound.forge, "proposal_updated_tracks_activity", True)
-                )
             ):
+                if record.state == STATE_OPEN and not getattr(bound.forge, "proposal_updated_tracks_activity", True):
+                    self._refresh_candidates.append((repo, key, proposal))
                 continue
             cut = (key,) == first and quota not in self._cut_read
             if not cut and (unread == REASON_HELD or (self._naming and (quota, STEP_DETAILS) in self._held)):
@@ -1394,6 +1400,8 @@ class ReadingsSweep:
                 else:
                     self._cache[key] = self._details(repo, proposal)
                     self._uncut(quota, key)
+                self._refresh_seq += 1
+                self._refreshed_at[key] = self._refresh_seq
             except WorkspaceError as exc:
                 reason = _reason(exc)
                 if reason == REASON_RATE_LIMITED:
@@ -1407,6 +1415,42 @@ class ReadingsSweep:
             finally:
                 self._budget -= self._calls - before
         return unread
+
+    def _refresh_open_proposals(self, listing: Any) -> None:
+        """Rotate step-2 refreshes across already-cached open proposals on
+        forges whose `updated` timestamp does not track activity. Runs after
+        all repositories have had their unread/changed proposals served, using
+        only remaining sweep budget in least-recently-refreshed order."""
+        if not self._refresh_candidates or self._budget <= 0:
+            return
+        candidates = sorted(self._refresh_candidates, key=lambda item: self._refreshed_at.get(item[1], 0))
+        for repo, key, proposal in candidates:
+            if self._budget <= 0:
+                break
+            bound = self._bound.get(repo)
+            if bound is None:
+                continue
+            quota = bound.quota_key
+            naming = self._names_job(repo, listing)
+            if (naming and (quota, STEP_DETAILS) in self._held) or self._quota_stopped(bound):
+                continue
+            before = self._calls
+            self._naming = naming
+            try:
+                with self._named(naming):
+                    self._cache[key] = self._details(repo, proposal)
+                self._refresh_seq += 1
+                self._refreshed_at[key] = self._refresh_seq
+            except WorkspaceError as exc:
+                reason = _reason(exc)
+                if reason == REASON_RATE_LIMITED:
+                    self._pause_if_spent(bound)
+                elif reason == REASON_HELD:
+                    self._held.add((quota, STEP_DETAILS))
+            except Exception:  # noqa: BLE001 -- keep the cached record on transient refresh failure
+                continue
+            finally:
+                self._budget -= self._calls - before
 
     def _uncut(self, quota: tuple[str, str], key: tuple[str, str, int]) -> None:
         """`key` no longer waits for an unnamed read on `quota`."""
@@ -1577,6 +1621,7 @@ class ReadingsSweep:
         listed = {int(p.get("number")) for p in proposals}
         for key in [k for k in self._cache if k[:2] == scope and k[2] not in listed]:
             del self._cache[key]
+            self._refreshed_at.pop(key, None)
 
     def _evict_unmanaged(self, managed: list[str]) -> None:
         """A repository no longer managed takes its proposals out of the readings.
@@ -1595,6 +1640,7 @@ class ReadingsSweep:
             live.add((_host(forge), path.casefold()))
         for key in [k for k in self._cache if k[:2] not in live]:
             del self._cache[key]
+            self._refreshed_at.pop(key, None)
         keep = set(managed)
         for kept in (self._kept, self._connections):
             for key in [k for k in kept if k not in keep]:

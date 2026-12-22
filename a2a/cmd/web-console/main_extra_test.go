@@ -67,6 +67,9 @@ func TestRepositoryURLHandlesEveryRemoteSpelling(t *testing.T) {
 		{repositoryInfo{Provider: "azure-devops", Repository: "https://dev.azure.com/myorg/myproj/infra"}, "https://dev.azure.com/myorg/myproj/_git/infra"},
 		{repositoryInfo{Provider: "azure-devops", Repository: "https://dev.azure.com/myorg/_git/myproj"}, "https://dev.azure.com/myorg/myproj/_git/myproj"},
 		{repositoryInfo{Provider: "azure-devops", Repository: "myorg/_git/myproj"}, "https://dev.azure.com/myorg/myproj/_git/myproj"},
+		{repositoryInfo{Provider: "azure-devops", Repository: "dev.azure.com/myorg/myproj/infra"}, "https://dev.azure.com/myorg/myproj/_git/infra"},
+		{repositoryInfo{Provider: "azure-devops", Repository: "acme.corp/myproj/infra"}, "https://dev.azure.com/acme.corp/myproj/_git/infra"},
+		{repositoryInfo{Provider: "azure-devops", Repository: "acme.corp/myproj/_git/infra"}, "https://dev.azure.com/acme.corp/myproj/_git/infra"},
 	}
 	for _, c := range cases {
 		if got := repositoryURL(c.in); got != c.want {

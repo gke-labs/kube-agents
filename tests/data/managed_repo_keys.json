@@ -419,6 +419,34 @@
       "github_host": "github.com",
       "broker": "azure-devops:dev.azure.com/org/proj/proj",
       "gateway": "azure-devops:dev.azure.com/org/proj/proj"
+    },
+    {
+      "type": "azure-devops",
+      "url": "https://org@dev.azure.com/Org/Proj/_git/Repo",
+      "github_host": "github.com",
+      "broker": "azure-devops:dev.azure.com/org/proj/repo",
+      "gateway": null
+    },
+    {
+      "type": "azure-devops",
+      "url": "https://org@dev.azure.com/Org/_git/Proj",
+      "github_host": "github.com",
+      "broker": "azure-devops:dev.azure.com/org/proj/proj",
+      "gateway": null
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.com/acme/sub/_git/infra",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.com/acme/sub/_git/infra",
+      "gateway": "gitlab:gitlab.com/acme/sub/_git/infra"
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.com/acme/_git/infra",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.com/acme/_git/infra",
+      "gateway": "gitlab:gitlab.com/acme/_git/infra"
     }
   ]
 }

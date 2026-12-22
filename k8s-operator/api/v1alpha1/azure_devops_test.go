@@ -157,6 +157,11 @@ func TestAzureDevOpsHostCABundleAndCredentialsRules(t *testing.T) {
 			t.Errorf("ValidateHost(%q) accepted a disallowed host", host)
 		}
 	}
+	for _, ns := range []string{"_git", "myorg/_git", "myorg/_GIT"} {
+		if err := provider.ValidateNamespace(ns); err == nil {
+			t.Errorf("ValidateNamespace(%q) accepted reserved _git segment", ns)
+		}
+	}
 	// Other self-managed providers refuse Azure DevOps domains.
 	for _, name := range []string{GitProviderGitHub, GitProviderGitLab, GitProviderBitbucketDataCenter} {
 		other, err := LookupGitProvider(name)

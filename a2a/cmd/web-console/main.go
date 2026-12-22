@@ -438,7 +438,9 @@ func repositoryURL(r repositoryInfo) string {
 		}
 	} else if m := scpRemotePattern.FindStringSubmatch(repo); m != nil && !portPathPattern.MatchString(m[2]) {
 		host, repo = browseHost(r.Provider, m[1]), m[2]
-	} else if first, rest, ok := strings.Cut(repo, "/"); ok && strings.Contains(first, ".") && strings.Contains(rest, "/") && (host == "" || browseHost(r.Provider, first) == host) {
+	} else if first, rest, ok := strings.Cut(repo, "/"); ok && strings.Contains(first, ".") && strings.Contains(rest, "/") &&
+		((host == "" && (r.Provider != providerAzureDevOps || browseHost(r.Provider, first) == azureDevOpsHost)) ||
+			(host != "" && browseHost(r.Provider, first) == host)) {
 		host, repo = browseHost(r.Provider, first), rest
 	}
 	scheme := "https"

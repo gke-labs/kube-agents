@@ -108,6 +108,7 @@ func repoShadow(repoType, rawURL, installHost string) RepoShadow {
 	if path == "" {
 		return RepoShadow{}
 	}
+	path = normalizeAzureDevOpsGitPath(host, path)
 	return RepoShadow{Host: host, Path: path}
 }
 

@@ -880,16 +880,21 @@ class AzureDevOpsForgeTest(unittest.TestCase):
         ]
 
         # Sweep 1: both open and merged PRs are read.
+        readings._refresh_candidates = []
         readings._warm(repo_key, proposals)
+        readings._refresh_open_proposals(None)
         open_key = ("dev.azure.com", "myorg/myproj/infra", 42)
         self.assertEqual(detail_calls["open"], 1)
         self.assertEqual(detail_calls["merged"], 1)
         self.assertEqual(readings._cache[open_key].touches, {})
 
-        # Sweep 2: same `updated` timestamp; open PR is re-read and picks up the new vote,
+        # Sweep 2: same `updated` timestamp; open PR is re-read via refresh and picks up the new vote,
         # while the merged PR stays cached.
         sweep_index["n"] = 1
-        readings._warm(repo_key, proposals)
+        readings._refresh_candidates = []
+        unread = readings._warm(repo_key, proposals)
+        self.assertEqual(unread, "")
+        readings._refresh_open_proposals(None)
         self.assertEqual(detail_calls["open"], 2)
         self.assertEqual(detail_calls["merged"], 1)
         self.assertEqual(
@@ -898,6 +903,121 @@ class AzureDevOpsForgeTest(unittest.TestCase):
             ),
             1,
         )
+
+    def test_vcs_readings_open_pr_refresh_budget_rotates_and_does_not_starve(self) -> None:
+        import vcs_readings
+
+        forge = self._build(identity="agent@acme.example")
+        reads_per_pr: dict[int, int] = {n: 0 for n in range(1, 7)}
+        repo2_reads: dict[int, int] = {101: 0}
+
+        def make_api(counter: dict[int, int], readings_ref: list):
+            def fake_api(_method, path, **_kw):
+                readings_ref[0]._calls += 1
+                parts = path.rstrip("/").split("/")
+                # .../pullrequests/<num> or .../pullrequests/<num>/<subresource>
+                pr_idx = parts.index("pullrequests") + 1
+                num = int(parts[pr_idx])
+                if path.endswith("/reviewers"):
+                    counter[num] += 1
+                    return {"value": []}
+                if path.endswith("/threads") or path.endswith("/commits"):
+                    return {"value": []}
+                return {
+                    "pullRequestId": num,
+                    "status": "active",
+                    "sourceRefName": f"refs/heads/fix-{num}",
+                    "targetRefName": "refs/heads/main",
+                }
+            return fake_api
+
+        readings_box: list = []
+        readings = vcs_readings.ReadingsSweep(
+            registry=providers.Registry({"forges": []}),
+            transport_for=lambda _f, _p: None,
+            metrics=None,
+            managed_repositories=lambda: frozenset(),
+        )
+        readings_box.append(readings)
+        repo1 = "https://dev.azure.com/myorg/myproj/repo1"
+        repo2 = "https://dev.azure.com/myorg/myproj/repo2"
+        readings._bound[repo1] = vcs_readings._Repository(
+            key=repo1, forge=forge, path="myorg/myproj/repo1", host="dev.azure.com",
+            transport=None, api=make_api(reads_per_pr, readings_box),
+        )
+        readings._bound[repo2] = vcs_readings._Repository(
+            key=repo2, forge=forge, path="myorg/myproj/repo2", host="dev.azure.com",
+            transport=None, api=make_api(repo2_reads, readings_box),
+        )
+        for rk in (repo1, repo2):
+            readings._logins[rk] = "agent@acme.example"
+            readings._emails[rk] = frozenset()
+
+        repo1_proposals = [
+            {"number": n, "state": "open", "updated": "2026-10-01T12:00:00Z", "created": "2026-10-01T12:00:00Z"}
+            for n in range(1, 7)
+        ]
+        repo2_proposals = [
+            {"number": 101, "state": "open", "updated": "2026-10-01T12:00:00Z", "created": "2026-10-01T12:00:00Z"}
+        ]
+
+        # Each PR detail read takes 4 API calls (reviewers, view, threads, commits).
+        # Give a budget of 16 calls per sweep (4 PRs), smaller than the 6 open PRs in repo1.
+        # Pass 1: repo1 reads PRs 1..4 (16 calls), PRs 5..6 hit budget -> warming.
+        readings._budget = 16
+        readings._refresh_candidates = []
+        self.assertEqual(readings._warm(repo1, repo1_proposals), vcs_readings.REASON_WARMING)
+        self.assertEqual(readings._warm(repo2, repo2_proposals), vcs_readings.REASON_WARMING)
+        readings._refresh_open_proposals(None)
+        self.assertEqual([reads_per_pr[n] for n in range(1, 7)], [1, 1, 1, 1, 0, 0])
+        self.assertEqual(repo2_reads[101], 0)
+
+        # Pass 2: repo1 reads unread PRs 5..6 (8 calls), repo2 reads unread PR 101 (4 calls)
+        # BEFORE repo1 refreshes any cached PR! Remaining 4 calls refresh PR 1 (oldest).
+        readings._budget = 16
+        readings._refresh_candidates = []
+        self.assertEqual(readings._warm(repo1, repo1_proposals), "")
+        self.assertEqual(readings._warm(repo2, repo2_proposals), "")
+        readings._refresh_open_proposals(None)
+        self.assertEqual([reads_per_pr[n] for n in range(1, 7)], [2, 1, 1, 1, 1, 1])
+        self.assertEqual(repo2_reads[101], 1)
+
+        # Pass 3: all PRs cached (no warming); remaining budget refreshes the next 4 least-recently
+        # refreshed PRs (2, 3, 4, 5), advancing rotation past the head of the list.
+        readings._budget = 16
+        readings._refresh_candidates = []
+        self.assertEqual(readings._warm(repo1, repo1_proposals), "")
+        self.assertEqual(readings._warm(repo2, repo2_proposals), "")
+        readings._refresh_open_proposals(None)
+        self.assertEqual([reads_per_pr[n] for n in range(1, 7)], [2, 2, 2, 2, 2, 1])
+
+        # Pass 4: rotation reaches PR 6 and repo2's PR 101, then wraps around.
+        readings._budget = 16
+        readings._refresh_candidates = []
+        self.assertEqual(readings._warm(repo1, repo1_proposals), "")
+        self.assertEqual(readings._warm(repo2, repo2_proposals), "")
+        readings._refresh_open_proposals(None)
+        self.assertGreaterEqual(reads_per_pr[6], 2)
+        self.assertGreaterEqual(repo2_reads[101], 2)
+
+    def test_schemeless_self_hosted_default_repo_and_gitlab_git_subgroup(self) -> None:
+        import repo_ref
+
+        # Schemeless self-hosted Azure DevOps Server default-repo shorthand reaches the forge intact.
+        ref = repo_ref.parse("ado.example.com/myorg/_git/myproj")
+        self.assertEqual(ref.host, "")
+        self.assertEqual(ref.path, "ado.example.com/myorg/_git/myproj")
+
+        server_forge = self._build(host="ado.example.com", identity="agent@acme.example")
+        self.assertEqual(server_forge.parse("ado.example.com/myorg/_git/myproj"), "myorg/myproj/myproj")
+
+        # GitLab repositories with a `_git` subgroup are not rewritten by repo_ref.parse.
+        gl_ref_4 = repo_ref.parse("https://gitlab.com/acme/sub/_git/infra")
+        self.assertEqual(gl_ref_4.host, "gitlab.com")
+        self.assertEqual(gl_ref_4.path, "acme/sub/_git/infra")
+        gl_ref_3 = repo_ref.parse("https://gitlab.com/acme/_git/infra")
+        self.assertEqual(gl_ref_3.host, "gitlab.com")
+        self.assertEqual(gl_ref_3.path, "acme/_git/infra")
 
 
 if __name__ == "__main__":

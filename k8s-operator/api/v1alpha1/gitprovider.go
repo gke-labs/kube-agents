@@ -667,6 +667,9 @@ func (p *GitProvider) ValidateNamespace(namespace string) error {
 		return fmt.Errorf("invalid %s namespace %q", p.Name, trimmed)
 	}
 	for _, segment := range strings.Split(trimmed, pathSeparator) {
+		if p.GitPathSegment != "" && lowerASCII(segment) == p.GitPathSegment {
+			return fmt.Errorf("invalid %s namespace %q: %q is reserved for URL syntax", p.Name, trimmed, p.GitPathSegment)
+		}
 		for _, suffix := range p.ReservedSegmentSuffixes {
 			if strings.HasSuffix(lowerASCII(segment), suffix) {
 				return fmt.Errorf("invalid %s namespace %q: a segment may not end in %q", p.Name, trimmed, suffix)

@@ -1321,6 +1321,9 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- if regexMatch "(?i)\\.git(/|$)" $namespace -}}
 {{- fail (printf "platformAgent.integration.forges[%d].namespace is %q; an Azure DevOps organization or project segment may not end in .git" $i $namespace) -}}
 {{- end -}}
+{{- if regexMatch "(?i)(^|/)_git(/|$)" $namespace -}}
+{{- fail (printf "platformAgent.integration.forges[%d].namespace is %q; _git is reserved for Azure DevOps URL syntax" $i $namespace) -}}
+{{- end -}}
 {{- $first := lower (first (splitList "/" $namespace)) -}}
 {{- if or (has $first $reservedHosted) (eq $first (lower ($host | default "dev.azure.com"))) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].namespace is %q, which starts with the forge host %q; name the organization alone" $i $namespace $first) -}}

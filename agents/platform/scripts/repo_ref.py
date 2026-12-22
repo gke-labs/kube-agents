@@ -141,6 +141,18 @@ KNOWN_HOSTS = frozenset(
     }
 )
 
+#: Hosted domains of non-Azure-DevOps forges, where `/_git/` is a literal path
+#: segment (for example a GitLab subgroup named `_git`) rather than Azure DevOps
+#: URL syntax.
+NON_AZURE_DEVOPS_HOSTED_DOMAINS = GITHUB_HOSTS | frozenset(
+    {
+        GITLAB_CANONICAL_HOST,
+        "www." + GITLAB_CANONICAL_HOST,
+        BITBUCKET_CANONICAL_HOST,
+        "www." + BITBUCKET_CANONICAL_HOST,
+    }
+)
+
 #: Matches `forge.RepoUnparseable`, whose reason codes are operator-facing.
 REASON_UNPARSEABLE = "GIT_REPO_UNPARSEABLE"
 
@@ -225,8 +237,16 @@ def _trim(path: str) -> str:
     return path.strip(PATH_SEPARATOR)
 
 
-def _normalize_azure_devops_git_path(segments: list[str]) -> str:
-    """Collapse Azure DevOps `/_git/` URL paths to canonical `<org>/<project>/<repo>`."""
+def _normalize_azure_devops_git_path(host: str, segments: list[str]) -> str:
+    """Collapse Azure DevOps `/_git/` URL paths to canonical `<org>/<project>/<repo>`.
+
+    Only runs when `host` is non-empty and not one of the other forges' hosted
+    domains, so schemeless self-hosted paths (`ado.example.com/org/_git/proj`)
+    reach the forge adapter intact and GitLab/Bitbucket `_git` subgroups are not
+    rewritten.
+    """
+    if not host or host in NON_AZURE_DEVOPS_HOSTED_DOMAINS:
+        return PATH_SEPARATOR.join(segments)
     if (
         len(segments) == AZURE_DEVOPS_GIT_PATH_DEPTH
         and segments[AZURE_DEVOPS_GIT_SEGMENT_INDEX] == AZURE_DEVOPS_GIT_SEGMENT
@@ -301,8 +321,9 @@ def parse(value: object) -> RepoRef:
     segments = path.split(PATH_SEPARATOR)
     if not all(_safe_segment(s) for s in segments):
         raise RepoRefError(value)
-    path = _normalize_azure_devops_git_path(segments)
-    return RepoRef(host=host.lower(), path=path, host_inferred=inferred)
+    host_lower = host.lower()
+    path = _normalize_azure_devops_git_path(host_lower, segments)
+    return RepoRef(host=host_lower, path=path, host_inferred=inferred)
 
 
 def try_parse(value: object) -> RepoRef | None:

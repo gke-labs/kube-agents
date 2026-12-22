@@ -1129,6 +1129,8 @@ class ChartGiteaForgeTest(unittest.TestCase):
             ("ado bad namespace depth", ("name=ado", "provider=azure-devops", "namespace=a/b/c", "credentialsRef.name=t"), "namespace"),
             ("ado .git org namespace", ("name=ado", "provider=azure-devops", "namespace=myorg.git", "credentialsRef.name=t"), ".git"),
             ("ado .git project namespace", ("name=ado", "provider=azure-devops", "namespace=myorg/myproj.git", "credentialsRef.name=t"), ".git"),
+            ("ado _git org namespace", ("name=ado", "provider=azure-devops", "namespace=_git", "credentialsRef.name=t"), "_git"),
+            ("ado _git project namespace", ("name=ado", "provider=azure-devops", "namespace=myorg/_git", "credentialsRef.name=t"), "_git"),
             ("ado host-prefixed namespace", ("name=ado", "provider=azure-devops", "namespace=dev.azure.com/myproj", "credentialsRef.name=t"), "starts with the forge host"),
             ("ado custom host-prefixed namespace", ("name=ado", "provider=azure-devops", "host=ado.example.com", "namespace=ado.example.com/myproj", "credentialsRef.name=t"), "starts with the forge host"),
             ("ado other forge host namespace", ("name=ado", "provider=azure-devops", "namespace=github.com/myproj", "credentialsRef.name=t"), "starts with the forge host"),
