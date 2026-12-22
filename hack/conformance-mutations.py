@@ -8760,6 +8760,24 @@ Mutation(
         "project's clusters",
     ),
     Mutation(
+        "A3-delegation-assigns-builtin-schedule-run",
+        "a2a/gateway/delegation.go",
+        ("\t\tvar routed routeAuthors\n",
+         "\t\tvar routed routeAuthors\n\t\trouted.BuiltinScheduleRun = true\n"),
+        "test_A3_only_the_trigger_ingress_marks_a_route_as_a_builtin_schedule_run",
+        "set the flag by assignment on a delegation's route -- a keyed-literal "
+        "search misses it, and the child resolves a project target",
+    ),
+    Mutation(
+        "A3-gateway-turn-unkeyed-route-authors",
+        "a2a/gateway/gateway.go",
+        ("\t\t\t\t\trouteAuthors{Authors: authors, Unknown: unknown, Approximate: approximate})\n",
+         "\t\t\t\t\trouteAuthors{authors, unknown, approximate, true})\n"),
+        "test_A3_only_the_trigger_ingress_marks_a_route_as_a_builtin_schedule_run",
+        "write the turn's route as an unkeyed literal -- the flag is set by "
+        "position without being named",
+    ),
+    Mutation(
         "A3-gateway-turn-marked-builtin-schedule-run",
         "a2a/gateway/gateway.go",
         ("\t\t\t\t\trouteAuthors{Authors: authors, Unknown: unknown, Approximate: approximate})\n",

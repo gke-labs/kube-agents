@@ -1508,19 +1508,37 @@ class A3AProjectTaskReachesNoCluster(unittest.TestCase):
         # The flag resolveProfile reads is set in one place, from the
         # trigger the run's grant binds: a turn, a delegation or any other
         # route that set it would resolve a project target.
-        setters = []
+        # Every code line that names the flag, not only keyed literals: a
+        # field assignment or an unkeyed routeAuthors literal sets it too, so
+        # the whole set is pinned. The declaration and resolveProfile's read
+        # sit in profiles.go; the one setter is the trigger ingress.
+        references = []
         for path in sorted((h.REPO_ROOT / "a2a" / "gateway").glob("*.go")):
             if path.name.endswith("_test.go"):
                 continue
             for line in path.read_text(encoding="utf-8").splitlines():
-                if "BuiltinScheduleRun:" in line and not line.lstrip().startswith("//"):
-                    setters.append((path.name, " ".join(line.split())))
+                code = line.split("//", 1)[0]
+                if "BuiltinScheduleRun" in code:
+                    references.append((path.name, " ".join(code.split())))
         self.assertEqual(
-            setters,
-            [("trigger_ingress.go", "route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script, "
-              "routeAuthors{BuiltinScheduleRun: builtinScheduleRun(s.Trigger)})")],
-            "a route other than the trigger ingress marks itself a built-in schedule's run",
+            references,
+            [
+                ("profiles.go", "BuiltinScheduleRun bool"),
+                ("profiles.go", "if !authors.BuiltinScheduleRun {"),
+                ("trigger_ingress.go", "route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script, "
+                 "routeAuthors{BuiltinScheduleRun: builtinScheduleRun(s.Trigger)})"),
+            ],
+            "the built-in schedule run flag is set or read somewhere new: only the trigger ingress may set it",
         )
+        # An unkeyed routeAuthors literal sets every field by position, the
+        # flag included, without naming it.
+        for path in sorted((h.REPO_ROOT / "a2a" / "gateway").glob("*.go")):
+            if path.name.endswith("_test.go"):
+                continue
+            code = re.sub(r"//[^\n]*", "", path.read_text(encoding="utf-8"))
+            with self.subTest(file=path.name):
+                self.assertNotRegex(code, r"routeAuthors\{\s*[^}\s:][^}:]*\}",
+                                    "an unkeyed routeAuthors literal can set the built-in schedule run flag unnamed")
 
     def test_A3_the_gateway_resolves_a_project_target_for_a_builtin_schedule_run_alone(self) -> None:
         code = self._code(h.text("a2a_project_target_gate"), "resolveProfile")
