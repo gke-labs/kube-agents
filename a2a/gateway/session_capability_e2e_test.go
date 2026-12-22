@@ -547,24 +547,25 @@ func startWarmSessionPod(t *testing.T, r *rig, spawn *fakeSpawner, name string, 
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = ln.Close() })
 	ready := ln.Addr().String()
-	_ = ln.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
 		_, err := workeradapter.Run(ctx, workeradapter.Config{
-			NATSURL:        r.url,
-			Profile:        sessionPodProfile,
-			Session:        name,
-			Scope:          scope,
-			HarnessCommand: harness,
-			HarnessEnv:     os.Environ(),
-			Driver:         stubCoreAgentDriver(),
-			TaskDeadline:   sessionPodTaskDeadline,
-			KillGrace:      sessionPodKillGrace,
-			SessionReuse:   true,
-			Warm:           true,
-			WarmStatusAddr: ready,
+			NATSURL:            r.url,
+			Profile:            sessionPodProfile,
+			Session:            name,
+			Scope:              scope,
+			HarnessCommand:     harness,
+			HarnessEnv:         os.Environ(),
+			Driver:             stubCoreAgentDriver(),
+			TaskDeadline:       sessionPodTaskDeadline,
+			KillGrace:          sessionPodKillGrace,
+			SessionReuse:       true,
+			Warm:               true,
+			WarmStatusAddr:     ready,
+			WarmStatusListener: ln,
 		})
 		done <- err
 	}()
