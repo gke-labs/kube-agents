@@ -282,6 +282,18 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	case !event && (g.cfg.Namespace == "" || s.Schedule.Namespace != g.cfg.Namespace):
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "schedule "+s.Schedule.Namespace+"/"+s.Schedule.Name+" is not in the install's namespace")
 	}
+	// A triage submission (source lib.TriageTriggerSource, which only the
+	// gateway publishes) carries no prompt: it is held to the scheduled
+	// script run it names, and its prompt is derived from that run's own
+	// requests, never taken from the submission (triageOriginCheck). It
+	// takes this check in place of the schedule check, and every gate below.
+	if source == lib.TriageTriggerSource {
+		prompt, reason, detail := g.triageOriginCheck(ctx, s)
+		if reason != "" {
+			return g.triggerRefused(s.Trigger.Name, reason, detail)
+		}
+		s.Prompt = prompt
+	}
 	key := triggerConversationKey(source, s.Schedule)
 	bucket := key
 	if event {

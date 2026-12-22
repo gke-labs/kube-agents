@@ -1,6 +1,9 @@
 package lib
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -235,6 +238,50 @@ type TriggerSubmit struct {
 	// origin user submission, and never on a built-in one, which runs at the
 	// unattended tier for no person.
 	Creator *TriggerCreator `json:"creator,omitempty"`
+	// TriageOf names the scheduled script run a triage submission is for
+	// (#10779): required on source TriageTriggerSource, which only the
+	// gateway publishes, and refused on every other. A triage submission
+	// carries no prompt: the gateway derives it from that run's own requests.
+	TriageOf *TriggerTriageOrigin `json:"triageOf,omitempty"`
+}
+
+// TriggerTriageOrigin is a triage submission's originating run: the
+// schedule conversation that holds it, its task id, and the episode key of
+// the rows the triage run is for.
+type TriggerTriageOrigin struct {
+	Conversation string `json:"conversation"`
+	TaskID       string `json:"taskId"`
+	Episode      string `json:"episode"`
+}
+
+// TriageIdempotencyKey is the one idempotency key a triage submission for
+// origin may carry: the pair's name, the run's task id and a digest of the
+// episode key, so each episode of a run submits once.
+func TriageIdempotencyKey(origin TriggerTriageOrigin) string {
+	sum := sha256.Sum256([]byte(origin.Episode))
+	return TriageTriggerSource + "/" + TriageKindStallWatch + "/" + origin.TaskID + "." + hex.EncodeToString(sum[:8])
+}
+
+// validateTriageOrigin holds a triage submission to its shape: an origin
+// naming a schedule conversation, a task id and an episode within the
+// triage requests' bounds, its own idempotency key, and no prompt.
+func validateTriageOrigin(s TriggerSubmit) error {
+	o := s.TriageOf
+	switch {
+	case o == nil:
+		return errors.New("a triage submission names its originating run")
+	case !strings.HasPrefix(o.Conversation, "trigger:schedule/") || len(o.Conversation) > 256:
+		return errors.New("a triage submission's origin is not a schedule conversation")
+	case o.TaskID == "" || len(o.TaskID) > 128 || strings.ContainsAny(o.TaskID, "/ .\t\r\n"):
+		return errors.New("a triage submission's origin names no task id")
+	case o.Episode == "" || len(o.Episode) > triageEpisodeMaxBytes:
+		return errors.New("a triage submission's origin names no episode")
+	case s.Prompt != "":
+		return errors.New("a triage submission carries no prompt: the gateway derives it")
+	case s.IdempotencyKey != TriageIdempotencyKey(*o):
+		return errors.New("a triage submission's idempotency key is not its origin's")
+	}
+	return nil
 }
 
 // TriggerCreator is a user schedule's creator: a backend and the install's
@@ -306,11 +353,20 @@ func ValidateTriggerSubmit(source string, s TriggerSubmit) error {
 	if !ValidSubjectToken(s.Profile) {
 		return fmt.Errorf("profile %q is not a DNS-1123 label", s.Profile)
 	}
-	// Characters, as the CRD's maxLength counts them, not bytes: a prompt
-	// of non-ASCII text the API server admitted would otherwise be refused
-	// at every slot.
-	if strings.TrimSpace(s.Prompt) == "" || utf8.RuneCountInString(s.Prompt) > TriggerSubmitPromptMaxLen {
-		return fmt.Errorf("prompt is empty or longer than %d characters", TriggerSubmitPromptMaxLen)
+	if source == TriageTriggerSource {
+		if err := validateTriageOrigin(s); err != nil {
+			return err
+		}
+	} else {
+		if s.TriageOf != nil {
+			return fmt.Errorf("a %s submission names no triage origin", source)
+		}
+		// Characters, as the CRD's maxLength counts them, not bytes: a
+		// prompt of non-ASCII text the API server admitted would otherwise
+		// be refused at every slot.
+		if strings.TrimSpace(s.Prompt) == "" || utf8.RuneCountInString(s.Prompt) > TriggerSubmitPromptMaxLen {
+			return fmt.Errorf("prompt is empty or longer than %d characters", TriggerSubmitPromptMaxLen)
+		}
 	}
 	if len(s.Skills) > TriggerSubmitSkillsMax {
 		return fmt.Errorf("%d skills, at most %d", len(s.Skills), TriggerSubmitSkillsMax)

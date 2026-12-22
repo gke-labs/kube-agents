@@ -724,6 +724,9 @@ type Gateway struct {
 	// fails relayTerminal's replay of the task's stream, as a transport
 	// error would.
 	terminalReplayHook func(taskID string) error
+	// triageReplay is an optional test hook: when set, the triage origin
+	// check reads the originating run's fold from it, not from the stream.
+	triageReplay func(ctx context.Context, addressee, taskID string) (*lib.Task, error)
 	// fanOutReplayHook is an optional test hook, called with the task id each
 	// time a fan-out path replays a task's stream in full (fanOutReplay),
 	// so a test can tell those reads from the direct gets that open no

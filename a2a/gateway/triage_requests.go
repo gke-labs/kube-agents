@@ -12,6 +12,7 @@ package gateway
 // on the design rulings and on #9950 R1.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -217,4 +218,92 @@ func triagePrompt(ep triageEpisode) string {
 	}
 	b.WriteString(triagePromptTail + "\n")
 	return b.String()
+}
+
+// triageOriginCheck holds a triage submission (source lib.TriageTriggerSource,
+// which only the gateway publishes) to the run it names, and derives the
+// prompt: the submission carries none. The named record holds the task, a
+// top-level built-in schedule-trigger script run whose stream shows it
+// completed; its row is a built-in carrying triage terms whose kind, profile
+// and unattended tier are the submission's; its triageRequests part, read
+// from that stream and planned against its children and the scope now,
+// yields the named episode; and the submission's cluster parameters name
+// that episode's cluster. It returns the derived prompt, or a refusal.
+func (g *Gateway) triageOriginCheck(ctx context.Context, s lib.TriggerSubmit) (prompt, reason, detail string) {
+	o := s.TriageOf
+	refused := func(d string) (string, string, string) { return "", lib.TriggerRefusedInvalid, "triage origin: " + d }
+	rec, err := g.reg.Get(ctx, o.Conversation)
+	if err != nil {
+		return "", lib.TriggerRefusedUnavailable, "triage origin: the run's record could not be read"
+	}
+	if rec.Key != o.Conversation || !isScheduleConversation(rec.Key) {
+		return refused("not a schedule conversation")
+	}
+	run, ok := rec.TaskRefFor(o.TaskID)
+	if !ok || run.Role != "" || run.ParentTaskID != "" {
+		return refused("no top-level run with that task id")
+	}
+	if run.TriggerScript == "" || run.TriggerOrigin != lib.TriggerOriginBuiltin {
+		return refused("the run is not a built-in script run")
+	}
+	name, ok := scheduleNameOfConversation(rec.Key, g.cfg.Namespace)
+	if !ok || g.schedules == nil || !g.schedules.synced() {
+		return "", lib.TriggerRefusedUnavailable, "triage origin: the run's schedule is not known yet"
+	}
+	sched, ok := g.schedules.get(name)
+	if !ok || !sched.Builtin || sched.TriageTerms == "" {
+		return refused("the run's schedule is not a built-in row that grants triage")
+	}
+	terms, err := parseTriageTerms(sched.TriageTerms)
+	if err != nil {
+		return refused(err.Error())
+	}
+	if s.Trigger.Name != lib.TriageTriggerSource+"/"+terms.Source || s.Profile != terms.Profile || terms.Tier != string(capability.TierUnattended) {
+		return refused("the submission is not the row's triage source, profile and tier")
+	}
+	replay := g.replayForTerminal
+	if g.triageReplay != nil {
+		replay = g.triageReplay
+	}
+	task, err := replay(ctx, rec.AddresseeFor(o.TaskID), o.TaskID)
+	if err != nil || task == nil {
+		return "", lib.TriggerRefusedUnavailable, "triage origin: the run's stream could not be read"
+	}
+	if task.State != lib.StateCompleted {
+		return refused("the run has not completed")
+	}
+	art := task.Artifact(lib.ArtifactResult)
+	if art == nil {
+		return refused("the run has no result")
+	}
+	reqs, found, err := lib.TriageRequestsOf(art.Parts)
+	if err != nil || !found {
+		return refused("the run's result carries no usable triage requests")
+	}
+	decl, derr := loadScope(g.cfg.ScopeFile)
+	inScope := func(cluster string) bool {
+		t, ok := scopeCluster(capability.Scope(cluster))
+		return ok && derr == nil && g.checkScope(decl, t) == nil
+	}
+	eps, _ := planTriage(reqs, rec.triageChildClusters(run), inScope, terms)
+	for _, ep := range eps {
+		if ep.Key != o.Episode {
+			continue
+		}
+		t, ok := scopeCluster(capability.Scope(ep.Cluster))
+		if !ok {
+			return refused("the episode's cluster is not a cluster")
+		}
+		want := map[string]string{"project": t.Project, "location": t.Location, "cluster": t.Cluster}
+		if len(s.Parameters) != len(want) {
+			return refused("the submission's parameters are not the episode's cluster")
+		}
+		for k, v := range want {
+			if s.Parameters[k] != v {
+				return refused("the submission's parameters are not the episode's cluster")
+			}
+		}
+		return triagePrompt(ep), "", ""
+	}
+	return refused("the run's requests yield no such episode now")
 }

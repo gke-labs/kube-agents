@@ -86,12 +86,16 @@ type scheduleView struct {
 	// (agentScheduleStoredReportAnnotation): its runs store their report.
 	// Always false on a user schedule, whatever it is annotated.
 	StoredReportRequired bool
-	Profile              string
-	Prompt               string
-	Script               string
-	Skills               []string
-	Parameters           map[string]string
-	Suspend              bool
+	// TriageTerms is a built-in's triage-terms annotation
+	// (triageTermsAnnotation), verbatim; empty on a user schedule, whose
+	// annotation is ignored.
+	TriageTerms string
+	Profile     string
+	Prompt      string
+	Script      string
+	Skills      []string
+	Parameters  map[string]string
+	Suspend     bool
 	// Delivery is the spec's, before the operator's defaults.
 	Delivery lib.ScheduleDelivery
 	// ActiveDeadlineSeconds and MaxTurns are the spec's, zero when unset.
@@ -405,6 +409,9 @@ func scheduleViewOf(u *unstructured.Unstructured) (scheduleView, bool) {
 		CreatedBySubject: u.GetAnnotations()[agentScheduleCreatedBySubjectAnnotation],
 	}
 	v.StoredReportRequired = v.Builtin && u.GetAnnotations()[agentScheduleStoredReportAnnotation] == agentScheduleStoredReportRequired
+	if v.Builtin {
+		v.TriageTerms = u.GetAnnotations()[triageTermsAnnotation]
+	}
 	if d := o.Spec.ActiveDeadlineSeconds; d != nil {
 		v.ActiveDeadlineSeconds = *d
 	}
