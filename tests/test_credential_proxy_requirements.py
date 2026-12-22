@@ -411,6 +411,14 @@ class RequirementsCoverTheImportsTest(unittest.TestCase):
             set(todo) & set(definitions),
             f"the publisher uses no function of {RECONCILE.name} as `{RECONCILE_ALIAS}.<name>`; the walk is stale",
         )
+        # The two direct ways, which the walk below does not see: a symbol of
+        # the profile module taken through the reconcile's own namespace, and
+        # an import of the profile module in the publisher itself.
+        self.assertFalse(set(todo) & profile_names)
+        self.assertNotIn(
+            PROFILE_MODULE,
+            {module.split(".")[0] for node in ast.walk(publisher) for module in _imported_modules(node)},
+        )
         reached: set[str] = set()
         while todo:
             name = todo.pop()
