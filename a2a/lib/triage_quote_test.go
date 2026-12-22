@@ -172,11 +172,9 @@ func TestTriageQuoteBreaksFencesAndBluntsTokens(t *testing.T) {
 	}
 }
 
-// The token check's verdict holds whatever form a token takes. Run with a
-// placeholder token of the test's own, never a real one: a form equal to the
-// token under NFKC, a default-ignorable between its characters, a combining
-// mark after any of them, or a cut anywhere through it, and no output's
-// normalised view spells the token.
+// The token check's verdict holds under equivalent forms of a placeholder
+// token of the test's own, never a real one: no output's normalised view
+// spells the token.
 func TestTriageDefangHoldsItsVerdictUnderEquivalentForms(t *testing.T) {
 	placeholder := []triageToken{{regexp.MustCompile(`(?i)<\|zzplaceholder\|>`), "[PLACEHOLDER]"}}
 	spells := func(out string) bool {
@@ -198,8 +196,7 @@ func TestTriageDefangHoldsItsVerdictUnderEquivalentForms(t *testing.T) {
 		forms = append(forms, string(f))
 	}
 	forms = append(forms, strings.Map(wide, base))
-	// A default-ignorable, and a combining mark, after each character, in
-	// both the plain and the fullwidth spelling.
+	// A character the view drops after each character, in both spellings.
 	marks := []rune{'\u200b', '\u2060', '\u00ad', '\u0301', '\u0307', '\u0338', '\u0327', '\u20d2'}
 	for _, spelling := range []string{base, strings.Map(wide, base)} {
 		srs := []rune(spelling)
