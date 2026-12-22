@@ -1079,7 +1079,7 @@ func (d *dispatcher) RecordScaleUpMark(ev TriageEvent) bool {
 	if d.filter.Decide(ev) != gateScaleUpMark {
 		return false
 	}
-	d.scaleUps.Record(ev.Namespace, ev.Key.UID, scaleUpVerdictFor(ev.Key.Reason), ev.LastSeen)
+	d.scaleUps.RecordWithFirst(ev.Namespace, ev.Key.UID, scaleUpVerdictFor(ev.Key.Reason), ev.FirstSeen, ev.LastSeen)
 	return true
 }
 
@@ -1187,7 +1187,7 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 		}
 		if gate == gateScaleUpMark {
 			verdict := scaleUpVerdictFor(ev.Key.Reason)
-			d.scaleUps.Record(ev.Namespace, ev.Key.UID, verdict, ev.LastSeen)
+			d.scaleUps.RecordWithFirst(ev.Namespace, ev.Key.UID, verdict, ev.FirstSeen, ev.LastSeen)
 			if allowed, suppressed := d.filter.allowPodDispatchLog(dispatchLogScaleUpMark, ev, "", verdict.String(), now); allowed {
 				logDispatch(ev.Cluster, suppressed, dispatchLogScaleUpMarkFormat,
 					ev.Key.Reason, ev.Namespace, ev.Name, verdict, ev.Message)

@@ -237,7 +237,8 @@ const (
 	defaultFailedSchedulingMinSpan = 2 * time.Minute
 	// defaultScaleUpHold is cluster-autoscaler's default max-node-provision-time.
 	// A scale-up the autoscaler has not delivered by then is one it has given
-	// up on, so a pod still pending past it is reported on the count.
+	// up on, so a pod still pending past it is forwarded without the count or
+	// span backstops.
 	defaultScaleUpHold = 15 * time.Minute
 	// failedSchedulingStaleAfter is how long the scheduler can go without
 	// re-emitting a pod's FailedScheduling before the event describes a pod

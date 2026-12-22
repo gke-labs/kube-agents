@@ -418,9 +418,11 @@ The GKE-events path is live end to end:
   [README](../../../k8s-operator/cmd/k8s-event-watcher/README.md) rule 1 is canonical for the
   list). The same list admits two more, cluster-autoscaler's
   `TriggeredScaleUp` and `NotTriggerScaleUp`, which the watcher records against the pod and never
-  forwards: a `FailedScheduling` is held while a scale-up for its pod is in progress, passed at any
-  count once the autoscaler has declined to help, and otherwise held until its fifth repeat and
-  two minutes between its first and last sighting. A pod waiting for a node the cluster is
+  forwards: a `FailedScheduling` is held for up to `--scaleup-hold` (15 minutes by default) from the
+  pod's first `TriggeredScaleUp` while a scale-up is in progress, forwarded at any count and span
+  once that hold has elapsed or once the autoscaler has declined to help (on a sighting after the
+  decline), and otherwise held until its fifth repeat and two minutes between its first and last
+  sighting. A pod waiting for a node the cluster is
   already adding opens no card, nor does the replacement for a pod a node scale-down evicted,
   placed seconds later; a pod nothing will place opens one. On an Autopilot cluster the event is also held, at any count, when the message is
   `no nodes available to schedule pods` and the autoscaler has recorded no verdict on the pod — an

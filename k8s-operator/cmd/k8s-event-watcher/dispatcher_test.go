@@ -21,12 +21,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 func TestDispatcherDispatch_NewIncidentAndFollowUp(t *testing.T) {
@@ -1707,16 +1711,19 @@ func TestDispatcherAutopilotScaleToZeroHoldIsUnchanged(t *testing.T) {
 	}
 }
 
-// TestDispatcherRestartReplaysRetryLoopsWithoutABurst is the restart. The
-// memo is in-process, so a restarted watcher learns a pod's marks from what
-// the API server still holds: one object per message, each with only its
-// latest stamp. The first attempt it reads is therefore never earlier than
-// the real one, and the replay forwards nothing the live watcher would not
-// have: ten pods 14 minutes into a retry loop are held on the replay and
-// fire once each, later than they would have live; a pod whose older
-// message is still on record fires when it would have live; and pods that
-// scheduled while the watcher was down open nothing. Nothing is persisted
-// across the restart here, the worst case.
+// TestDispatcherRestartReplaysRetryLoopsWithoutABurst covers a restart where
+// the autoscaler's message changed and the earlier TriggeredScaleUp objects
+// already expired from the API server (so each surviving single-occurrence
+// object carries only its latest stamp, FirstSeen unset). Because the memo is
+// in-process, the first attempt read back is never earlier than the real one,
+// and the replay forwards nothing the live watcher would not have: ten pods
+// with surviving stamps 30s old are held on the replay and fire once each
+// 15m01s later; a pod whose older message is still on record fires when it
+// would have live (even delivered newest-first); and pods that scheduled
+// while the watcher was down open nothing. Nothing is persisted across the
+// restart here. See TestDispatcherRestartRecoversFirstAttemptFromEventFirstSeen
+// for repeated objects carrying core/v1 firstTimestamp or events.k8s.io/v1
+// eventTime.
 func TestDispatcherRestartReplaysRetryLoopsWithoutABurst(t *testing.T) {
 	restart := time.Unix(1_700_000_000, 0)
 	now := restart
@@ -1770,6 +1777,153 @@ func TestDispatcherRestartReplaysRetryLoopsWithoutABurst(t *testing.T) {
 				t.Fatalf("%dm after the restart: %d injects; want %d, once per looping pod", k, *injectCount, 1+len(loops))
 			}
 		}
+	}
+}
+
+// TestDispatcherRestartRecoversFirstAttemptFromEventFirstSeen verifies that
+// after a restart the watcher recovers a pod's first scale-up attempt from
+// core/v1 firstTimestamp and events.k8s.io/v1 eventTime (both read into
+// FirstSeen by toTriageEvent), across both RecordScaleUpMark (list/relist)
+// and Dispatch (watch), without firing before 15m01s from the real first
+// attempt and without re-alerting pods already recorded in persisted dedup.
+func TestDispatcherRestartRecoversFirstAttemptFromEventFirstSeen(t *testing.T) {
+	restart := time.Unix(1_700_000_000, 0)
+	now := restart
+	dedupPath := filepath.Join(t.TempDir(), "dedup.json")
+	cluster := targetCluster{Name: "test-cluster"}
+
+	newCoreTrigger := func(uid, reason string, first, last time.Time, count int32) TriageEvent {
+		return toTriageEvent(&corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: uid + "-ev"},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:      "Pod",
+				Namespace: "default",
+				Name:      uid,
+				UID:       types.UID(uid),
+			},
+			Reason:         reason,
+			Message:        "pod triggered scale-up",
+			Type:           corev1.EventTypeNormal,
+			Source:         corev1.EventSource{Component: scaleUpReporter},
+			FirstTimestamp: metav1.NewTime(first),
+			LastTimestamp:  metav1.NewTime(last),
+			Count:          count,
+		}, cluster)
+	}
+	newSeriesTrigger := func(uid string, first, last time.Time, count int32) TriageEvent {
+		return toTriageEvent(&corev1.Event{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: uid + "-ev"},
+			InvolvedObject: corev1.ObjectReference{
+				Kind:      "Pod",
+				Namespace: "default",
+				Name:      uid,
+				UID:       types.UID(uid),
+			},
+			Reason:              reasonTriggeredScaleUp,
+			Message:             "pod triggered scale-up",
+			Type:                corev1.EventTypeNormal,
+			ReportingController: scaleUpReporter,
+			EventTime:           metav1.NewMicroTime(first),
+			Series: &corev1.EventSeries{
+				Count:            count,
+				LastObservedTime: metav1.NewMicroTime(last),
+			},
+		}, cluster)
+	}
+
+	ctx := context.Background()
+
+	// Pre-restart watcher: pod-alerted started 25m ago and already alerted;
+	// snapshot its dedup state so the restarted watcher loads it.
+	preDisp, _, preInjects := newScaleUpDispatcher(t, filterThresholds{}, &now)
+	preDedup, err := newDedupCache(24*time.Hour, dedupPath)
+	if err != nil {
+		t.Fatalf("newDedupCache pre: %v", err)
+	}
+	preDedup.now = func() time.Time { return now }
+	preDisp.dedup = preDedup
+	preDisp.now = func() time.Time { return now }
+	now = restart.Add(-25 * time.Minute)
+	preDisp.Dispatch(ctx, newCoreTrigger("pod-alerted", reasonTriggeredScaleUp, now, now, 1))
+	now = restart.Add(-9*time.Minute - 59*time.Second)
+	preDisp.Dispatch(ctx, newChurnedFailedScheduling("pod-alerted", 1, now, 3*time.Second))
+	if *preInjects != 1 {
+		t.Fatalf("pre-restart pod-alerted fired %d injects; want 1", *preInjects)
+	}
+	if err := preDedup.Snapshot(); err != nil {
+		t.Fatalf("snapshot dedup: %v", err)
+	}
+
+	// Post-restart watcher with persisted dedup and fresh in-process scaleUpMemo.
+	now = restart
+	disp, _, injectCount := newScaleUpDispatcher(t, filterThresholds{}, &now)
+	postDedup, err := newDedupCache(24*time.Hour, dedupPath)
+	if err != nil {
+		t.Fatalf("newDedupCache post: %v", err)
+	}
+	postDedup.now = func() time.Time { return now }
+	disp.dedup = postDedup
+	disp.now = func() time.Time { return now }
+	const shortTTL = 30 * time.Minute
+	disp.scaleUps = newScaleUpMemo(shortTTL, 0)
+	disp.scaleUps.now = func() time.Time { return now }
+
+	firstAt := restart.Add(-14*time.Minute - 30*time.Second)
+	lastAt := restart.Add(-30 * time.Second)
+
+	// Relist via RecordScaleUpMark for core/v1, events.k8s.io/v1, already-alerted,
+	// scheduled-inside-hold, and a decline whose FirstTimestamp is old.
+	disp.RecordScaleUpMark(newCoreTrigger("pod-core", reasonTriggeredScaleUp, firstAt, lastAt, 15))
+	disp.RecordScaleUpMark(newSeriesTrigger("pod-series", firstAt, lastAt, 15))
+	disp.RecordScaleUpMark(newCoreTrigger("pod-alerted", reasonTriggeredScaleUp, restart.Add(-25*time.Minute), lastAt, 25))
+	disp.RecordScaleUpMark(newCoreTrigger("pod-done", reasonTriggeredScaleUp, restart.Add(-20*time.Minute), restart.Add(-6*time.Minute), 14))
+	disp.RecordScaleUpMark(newCoreTrigger("pod-declined", reasonNotTriggerScaleUp, restart.Add(-25*time.Minute), lastAt, 5))
+
+	// Watch delivery directly through Dispatch (not RecordScaleUpMark).
+	disp.Dispatch(ctx, newCoreTrigger("pod-watch", reasonTriggeredScaleUp, firstAt, lastAt, 15))
+
+	if got := disp.scaleUps.Lookup("default", "pod-declined"); !got.FirstAt.IsZero() {
+		t.Errorf("NotTriggerScaleUp with old FirstTimestamp set FirstAt=%v; want zero", got.FirstAt)
+	}
+
+	// Replay at restart: nothing fires.
+	for _, uid := range []string{"pod-core", "pod-series", "pod-watch"} {
+		disp.Dispatch(ctx, newChurnedFailedScheduling(uid, 1, restart.Add(-10*time.Second), 3*time.Second))
+	}
+	disp.Dispatch(ctx, newChurnedFailedScheduling("pod-alerted", 2, restart.Add(-10*time.Second), 3*time.Second))
+	disp.Dispatch(ctx, failedSchedulingEvent("pod-done", 10, restart.Add(-6*time.Minute)))
+	if *injectCount != 0 {
+		t.Fatalf("replay at restart fired %d injects; want 0", *injectCount)
+	}
+
+	// 14m59s and 15m00s from the recovered FirstAt: still held (never early).
+	for _, at := range []time.Time{firstAt.Add(defaultScaleUpHold - time.Second), firstAt.Add(defaultScaleUpHold)} {
+		now = at
+		for _, uid := range []string{"pod-core", "pod-series", "pod-watch"} {
+			disp.Dispatch(ctx, newChurnedFailedScheduling(uid, 1, now, 3*time.Second))
+		}
+		if *injectCount != 0 {
+			t.Fatalf("at %s after recovered FirstAt fired %d injects; want 0", at.Sub(firstAt), *injectCount)
+		}
+	}
+
+	// 15m01s from the recovered FirstAt: all three fire without waiting a fresh 15m.
+	now = firstAt.Add(defaultScaleUpHold + time.Second)
+	for _, uid := range []string{"pod-core", "pod-series", "pod-watch"} {
+		disp.Dispatch(ctx, newChurnedFailedScheduling(uid, 1, now, 3*time.Second))
+	}
+	// Already-alerted pod stays suppressed by persisted dedup on a fresh sighting too.
+	disp.Dispatch(ctx, newChurnedFailedScheduling("pod-alerted", 3, now, 3*time.Second))
+	if *injectCount != 3 {
+		t.Fatalf("at 15m01s after recovered FirstAt fired %d injects; want 3", *injectCount)
+	}
+
+	// A repeated event whose FirstTimestamp is older than the memo TTL (30m)
+	// while its LastTimestamp is fresh stays live and keeps the old FirstAt.
+	disp.RecordScaleUpMark(newCoreTrigger("pod-long", reasonTriggeredScaleUp, now.Add(-45*time.Minute), now.Add(-30*time.Second), 45))
+	disp.Dispatch(ctx, newChurnedFailedScheduling("pod-long", 1, now, 3*time.Second))
+	if *injectCount != 4 {
+		t.Fatalf("pod-long (FirstTimestamp 45m ago > 30m TTL, LastTimestamp 30s ago) fired %d total injects; want 4", *injectCount)
 	}
 }
 

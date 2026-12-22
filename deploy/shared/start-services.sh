@@ -599,7 +599,7 @@ normalize_duration WATCHER_FAILEDSCHEDULING_MIN_SPAN "${WATCHER_FAILEDSCHEDULING
 # last sighting, so the autoscaler's retries do not extend it. A ceiling on the
 # hold, not a delay on the alert: 15m is cluster-autoscaler's default
 # node-provision timeout, and a pod still pending past it is reported at any
-# count whatever the autoscaler last said. Raise it on a cluster whose node
+# count and span whatever the autoscaler last said. Raise it on a cluster whose node
 # pools take longer to provision.
 readonly WATCHER_SCALEUP_HOLD_DEFAULT=15m
 WATCHER_SCALEUP_HOLD="${WATCHER_SCALEUP_HOLD:-${WATCHER_SCALEUP_HOLD_DEFAULT}}"

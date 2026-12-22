@@ -894,18 +894,38 @@ func TestDispatcherRetryLoopPassLogsFromTheFirstAttempt(t *testing.T) {
 	ctx := context.Background()
 
 	disp.Dispatch(ctx, autoscalerEvent("pod-loop", reasonTriggeredScaleUp, t0))
+	now = t0.Add(10*time.Minute - time.Second)
+	disp.Dispatch(ctx, autoscalerEvent("pod-loop", reasonTriggeredScaleUp, now))
+	now = t0.Add(10 * time.Minute)
+	disp.Dispatch(ctx, fsSighting(now, "test-cluster", "pod-loop", 1))
 	now = t0.Add(defaultScaleUpHold)
 	disp.Dispatch(ctx, autoscalerEvent("pod-loop", reasonTriggeredScaleUp, now))
 	now = now.Add(time.Second)
 	disp.Dispatch(ctx, fsSighting(now, "test-cluster", "pod-loop", 1))
 
-	if *injectCount != 1 {
-		t.Fatalf("a retry loop 15m01s from its first attempt fired %d injects; want 1", *injectCount)
+	// Also verify a replayed pass line where sighting lags now reports both
+	// durations distinctly against FirstAt.
+	replayNow := t0.Add(20 * time.Minute)
+	now = replayNow
+	disp.Dispatch(ctx, autoscalerEvent("pod-replay", reasonTriggeredScaleUp, t0))
+	disp.Dispatch(ctx, autoscalerEvent("pod-replay", reasonTriggeredScaleUp, t0.Add(15*time.Minute)))
+	disp.Dispatch(ctx, fsSighting(t0.Add(defaultScaleUpHold+time.Second), "test-cluster", "pod-replay", 1))
+
+	if *injectCount != 2 {
+		t.Fatalf("fired %d injects; want 2", *injectCount)
 	}
 	out := logs.String()
+	wantHeld := "held FailedScheduling pod=default/pod-loop (count=1): cluster-autoscaler first triggered a scale-up 10m0s ago, 10m0s before this sighting, holding up to 15m0s"
+	if !strings.Contains(out, wantHeld) {
+		t.Errorf("missing hold line %q in:\n%s", wantHeld, out)
+	}
 	want := "pass FailedScheduling pod=default/pod-loop (count=1): cluster-autoscaler first triggered a scale-up 15m1s ago, 15m1s before this sighting, past the 15m0s hold; bypassing the count and span backstops"
 	if !strings.Contains(out, want) {
 		t.Errorf("missing pass line %q in:\n%s", want, out)
+	}
+	wantReplay := "pass FailedScheduling pod=default/pod-replay (count=1): cluster-autoscaler first triggered a scale-up 20m0s ago, 15m1s before this sighting, past the 15m0s hold; bypassing the count and span backstops"
+	if !strings.Contains(out, wantReplay) {
+		t.Errorf("missing replay pass line %q in:\n%s", wantReplay, out)
 	}
 	if strings.Contains(out, "held FailedScheduling pod=default/pod-loop (count=1 <") {
 		t.Errorf("a pass past the hold also logged a count-backstop hold:\n%s", out)
