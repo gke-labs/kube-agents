@@ -95,6 +95,11 @@ func TestTriageRequestRefusalReadsEachRowBound(t *testing.T) {
 		"episode of another ns":  func(r *TriageRequest) { r.Episode = triageTestCluster + "/other/x" },
 		"episode with no slash":  func(r *TriageRequest) { r.Episode = triageTestCluster + "/shop" },
 		"long episode":           func(r *TriageRequest) { r.Episode = triageTestCluster + "/shop/" + strings.Repeat("e", 256) },
+		"empty episode key":      func(r *TriageRequest) { r.Episode = triageTestCluster + "/shop/" },
+		"episode key with blank": func(r *TriageRequest) { r.Episode = triageTestCluster + "/shop/a b" },
+		"episode key with tick":  func(r *TriageRequest) { r.Episode = triageTestCluster + "/shop/a`b" },
+		"episode key with lf":    func(r *TriageRequest) { r.Episode = triageTestCluster + "/shop/a\nb" },
+		"episode key non-ascii":  func(r *TriageRequest) { r.Episode = triageTestCluster + "/shop/a\u00e9" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := triageTestRow()

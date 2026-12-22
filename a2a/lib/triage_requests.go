@@ -42,7 +42,8 @@ type TriageRequest struct {
 	// Since is when the condition was first seen, RFC3339 in UTC.
 	Since string `json:"since"`
 	// Episode groups rows the gateway folds into one triage run. It starts
-	// with the row's own cluster and namespace, then a slash.
+	// with the row's own cluster and namespace, then a slash, then a token of
+	// letters, digits, dots, dashes and underscores.
 	Episode string `json:"episode"`
 }
 
@@ -78,6 +79,9 @@ var (
 	// An object name: a DNS-1123 subdomain's characters. Kubernetes names
 	// are at most this permissive.
 	triageNameRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
+	// An episode key's part after its cluster and namespace: a token of
+	// letters, digits, dots, dashes and underscores, never text.
+	triageEpisodeSuffixRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 )
 
 // TriageRequestsPart is t as a data part, refused when t breaks the bounds.
@@ -182,6 +186,8 @@ func TriageRequestRefusal(r TriageRequest) string {
 		return "since is not an RFC3339 UTC time"
 	case len(r.Episode) > triageEpisodeMaxBytes || !strings.HasPrefix(r.Episode, r.Cluster+"/"+r.Namespace+"/"):
 		return "episode does not start with its cluster and namespace"
+	case !triageEpisodeSuffixRE.MatchString(strings.TrimPrefix(r.Episode, r.Cluster+"/"+r.Namespace+"/")):
+		return "episode key is not a token after its cluster and namespace"
 	}
 	return ""
 }
