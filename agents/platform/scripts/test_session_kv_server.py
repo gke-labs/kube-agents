@@ -1,6 +1,7 @@
 import copy
 import importlib
 import json
+import re
 import os
 import shutil
 import sqlite3
@@ -4653,6 +4654,91 @@ class TestFrontDoorDelegation(unittest.TestCase):
         self.assertIn("`goal_mode`: leave it unset", query)
         self.assertIn("**Leave `goal_mode` off.**", query)
         self.assertLess(query.index("Leave `goal_mode` off"), query.index("--- BEGIN TASK BODY"))
+
+
+class TestTheFieldDefangsHoldTheirVerdictUnderEquivalentForms(unittest.TestCase):
+    """For a placeholder token list and placeholder marker words (stand-ins,
+    not the real ones), no equivalent spelling of a token or of the words
+    survives the event, drift and copy-line defangs where a reader's
+    normalised view would still see it: each character in its full-width
+    form, a combining mark or a default-ignorable after a character, and
+    those together."""
+
+    TOKENS = ("<|zq|>", "<<QZ>>")
+    WORDS = ("zqa", "zqb")
+    MARKS = ("", "\u0301", "\u0338", "\u20d2", "\u0353", "\u200b", "\u2060", "\ufe0f")
+
+    def setUp(self):
+        token_res = tuple(
+            (re.compile(re.escape(t), re.IGNORECASE), "[placeholder]") for t in self.TOKENS
+        )
+        words_re = re.compile(self.WORDS[0] + r"[\W_]+" + self.WORDS[1], re.IGNORECASE)
+        control_re = re.compile(re.escape(self.TOKENS[0]), re.IGNORECASE)
+        for name, value in (
+            ("_EVENT_PROMPT_TOKENS", token_res),
+            ("_EVENT_MARKER_WORDS_RE", words_re),
+            ("_CONTROL_TOKEN_RE", control_re),
+        ):
+            patcher = patch.object(session_kv_server, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.token_res = [r for r, _ in token_res]
+        self.control_re = control_re
+        self.words_re = words_re
+
+    @staticmethod
+    def view(text):
+        # Written again here, so a bug in the module's own view can't hide.
+        decomposed = unicodedata.normalize("NFKD", text)
+        return unicodedata.normalize(
+            "NFKC", "".join(ch for ch in decomposed if unicodedata.category(ch) not in ("Mn", "Me"))
+        )
+
+    def spellings(self, text):
+        def wide(ch):
+            return chr(ord(ch) + 0xFEE0) if 0x21 <= ord(ch) <= 0x7E else ch
+
+        for i in range(len(text)):
+            for widen in (False, True):
+                for mark in self.MARKS:
+                    out = []
+                    for j, ch in enumerate(text):
+                        out.append(wide(ch) if (j == i and widen) else ch)
+                        if j == i:
+                            out.append(mark)
+                    yield "".join(out)
+
+    def test_no_spelling_of_a_token_survives(self):
+        defangs = {
+            "event field": (session_kv_server._defang_event_field, self.token_res),
+            "copy line": (session_kv_server._guard_copy_line, self.token_res),
+            "drift field": (session_kv_server._defang_drift_field, [self.control_re]),
+        }
+        for token in self.TOKENS:
+            for spelling in self.spellings(token):
+                for name, (defang, patterns) in defangs.items():
+                    if name == "drift field" and not self.control_re.fullmatch(token):
+                        continue
+                    seen = self.view(defang("x " + spelling + " y"))
+                    with self.subTest(defang=name, spelling=spelling):
+                        self.assertFalse(any(r.search(seen) for r in patterns), seen)
+
+    def test_no_spelling_of_the_marker_words_survives(self):
+        phrase = self.WORDS[0] + " " + self.WORDS[1]
+        for spelling in self.spellings(phrase):
+            for name, defang in (
+                ("event field", session_kv_server._defang_event_field),
+                ("copy line", session_kv_server._guard_copy_line),
+            ):
+                seen = self.view(defang("--- " + spelling + " ---"))
+                with self.subTest(defang=name, spelling=spelling):
+                    self.assertIsNone(self.words_re.search(seen), seen)
+
+    def test_an_ordinary_accented_value_keeps_its_form(self):
+        for value in ("caf\u00e9", "Stra\u00dfe-\u00e9t\u00e9", "\uff41pp"):
+            with self.subTest(value=value):
+                self.assertEqual(session_kv_server._defang_drift_field(value), value)
+                self.assertEqual(session_kv_server._guard_copy_line(value), value)
 
 
 class TestEventTriagePromptsDefangTheEventsFields(unittest.TestCase):

@@ -4225,6 +4225,24 @@ def _blunt_markers(text: str) -> str:
     return _EVENT_MARKER_WORDS_RE.sub("task-body", text)
 
 
+def _token_view(text: str) -> str:
+    """The form of `text` the token and marker-word checks read: its
+    compatibility decomposition with every combining mark (Mn, Me) dropped,
+    composed again (NFKC), so neither a compatibility form nor a mark can
+    hide a token or a marker word from the check."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    unmarked = "".join(ch for ch in decomposed if unicodedata.category(ch) not in ("Mn", "Me"))
+    return unicodedata.normalize("NFKC", unmarked)
+
+
+def _view_shows_token_or_marker_word(view: str) -> bool:
+    """Whether `view` (a _token_view) holds a prompt token, a control token or
+    the marker's words."""
+    if _CONTROL_TOKEN_RE.search(view) or _EVENT_MARKER_WORDS_RE.search(view):
+        return True
+    return any(pattern.search(view) for pattern, _ in _EVENT_PROMPT_TOKENS)
+
+
 # The lines of a copy-verbatim query the guard leaves alone: the markers, and
 # a Markdown rule on a line of its own. A field cannot make a line of its own
 # (_defang_drift_field replaces its line breaks), so these come only from the
@@ -4253,9 +4271,15 @@ def _guard_copy_line(line: str) -> str:
     # remove a whole escape sequence, and the text inside it, from the view.
     raw = _COPY_LINE_CONTROLS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, _NFKC_BACKTICK_RE.sub(DRIFT_DEFANG_PLACEHOLDER, line))
     view = _EVENT_IGNORABLE_RE.sub("", unicodedata.normalize("NFKC", untrusted_text.strip_unsafe(raw)))
-    guarded = _blunt_markers(view)
-    if guarded == view:
-        return line
+    # A token or the marker's words that only the token view shows (a mark
+    # composed into, or placed inside, the text) is guarded through that view.
+    token_view = _token_view(view)
+    if _view_shows_token_or_marker_word(token_view):
+        guarded = _blunt_markers(_token_view(_shorten_line_runs(view)))
+    else:
+        guarded = _blunt_markers(view)
+        if guarded == view:
+            return line
     guarded = _CONTROL_TOKEN_RE.sub("[token]", guarded)
     for pattern, replacement in _EVENT_PROMPT_TOKENS:
         guarded = pattern.sub(replacement, guarded)
@@ -4280,6 +4304,13 @@ def _defang_event_field(value: Any, max_chars: int = EVENT_FIELD_MAX_CHARS) -> s
     # Before the token list, so a character that renders as nothing cannot
     # split a token past it and rejoin it when removed later.
     text = _EVENT_IGNORABLE_RE.sub("", text)
+    # A token or the marker's words that only the token view shows is
+    # filtered through that view; an ordinary value keeps its own form.
+    # Line runs are shortened first, since the view drops the combining
+    # horizontal marks a spaced overline or macron leaves behind.
+    view = _token_view(text)
+    if view != text and _view_shows_token_or_marker_word(view):
+        text = _token_view(_shorten_line_runs(text))
     for pattern, replacement in _EVENT_PROMPT_TOKENS:
         text = pattern.sub(replacement, text)
     text = _EVENT_UNSAFE_CHARS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, text)
@@ -5182,6 +5213,12 @@ def _defang_drift_field(value: Any) -> str:
     if value is None:
         return ""
     text = value if isinstance(value, str) else str(value)
+    # A control token that only the token view shows (a compatibility form
+    # or a combining mark) is removed through that view; an ordinary value
+    # keeps its own form, since this output is also stored and matched on.
+    view = _token_view(text)
+    if view != text and _CONTROL_TOKEN_RE.search(view):
+        text = view
     text = _CONTROL_TOKEN_RE.sub("[token]", text)
     text = _DRIFT_UNSAFE_CHARS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, text)
     if len(text) > DRIFT_MAX_FIELD_CHARS:
