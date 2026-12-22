@@ -74,7 +74,10 @@ RELOCK = "bench/uv.lock is stale: run `cd bench && uvx uv@<newest> lock` and com
 
 
 def _package(name: str) -> dict:
-    return next(p for p in LOCK["package"] if canonicalize_name(p["name"]) == canonicalize_name(name))
+    """The lock's one entry for name. A universal lock can hold several, one per resolution fork."""
+    entries = [p for p in LOCK["package"] if canonicalize_name(p["name"]) == canonicalize_name(name)]
+    assert len(entries) == 1, f"uv.lock holds {len(entries)} entries for {name}"
+    return entries[0]
 
 
 def _sha(url: str) -> str:
@@ -133,9 +136,10 @@ def test_an_included_group_is_read_as_its_requirements():
 
 
 def test_the_locked_devops_bench_is_the_pinned_commit():
-    pinned = _sha(next(Requirement(d).url for d in PROJECT["dependencies"] if Requirement(d).name == HARNESS))
-    required = _sha(next(e["git"] for e in _package(PROJECT["name"])["metadata"]["requires-dist"] if e["name"] == HARNESS))
-    assert (required, set(SHA_RE.findall(_package(HARNESS)["source"]["git"]))) == (pinned, {pinned}), RELOCK
+    pinned = {_sha(Requirement(d).url) for d in PROJECT["dependencies"] if Requirement(d).name == HARNESS}
+    required = {_sha(e["git"]) for e in _package(PROJECT["name"])["metadata"]["requires-dist"] if e["name"] == HARNESS}
+    assert len(pinned) == 1, f"pyproject.toml pins {HARNESS} to {len(pinned)} commits"
+    assert (required, set(SHA_RE.findall(_package(HARNESS)["source"]["git"]))) == (pinned, pinned), RELOCK
 
 
 def test_the_lock_holds_the_requires_python_of_pyproject():
@@ -143,8 +147,8 @@ def test_the_lock_holds_the_requires_python_of_pyproject():
 
 
 def test_every_locked_package_comes_from_pypi():
-    registries = {p["name"]: p["source"]["registry"] for p in LOCK["package"] if "registry" in p["source"]}
-    elsewhere = {name: url for name, url in registries.items() if url != PYPI}
+    registries = [(p["name"], p.get("version"), p["source"]["registry"]) for p in LOCK["package"] if "registry" in p["source"]]
+    elsewhere = [(name, version, url) for name, version, url in registries if url != PYPI]
     assert registries and not elsewhere, f"locked from another index (UV_DEFAULT_INDEX, UV_INDEX, UV_EXTRA_INDEX_URL, a uv.toml index?): {elsewhere}"
 
 
