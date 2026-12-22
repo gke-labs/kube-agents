@@ -275,29 +275,8 @@ func (c *Curator) answerDecisionRecords(ctx context.Context, resp MemoryQueryRes
 		c.log.Warn("curator: decision recall failed", "task", task, "reason", "recall")
 		return resp
 	}
-	// The curator's own records, keyed as HandleQuery keys them for the same
-	// two passes.
-	c.mu.Lock()
-	scoped := c.collectQueryRecordsLocked()
-	c.mu.Unlock()
-	byID := make(map[string]Record, len(scoped))
-	byDocID := make(map[string]Record, len(scoped))
-	for _, entry := range scoped {
-		rec := entry.rec
-		if strings.TrimSpace(rec.Meta.Repo) == "" && strings.TrimSpace(entry.repoID) != "" {
-			rec.Meta.Repo = strings.TrimSpace(entry.repoID)
-		}
-		byDocID[rec.DocumentID(entry.repoID)] = rec
-		if canonRepo := CanonicalRepoID(entry.repoID); canonRepo != "" {
-			byDocID[rec.DocumentID(canonRepo)] = rec
-		}
-		isPrimary := strings.TrimSpace(entry.repoID) == "" || SameRepoSlug(entry.repoID, c.cfg.RepoID)
-		if isPrimary {
-			byID[rec.Meta.ID] = rec
-		} else if _, exists := byID[rec.Meta.ID]; !exists && strings.TrimSpace(c.cfg.RepoID) == "" {
-			byID[rec.Meta.ID] = rec
-		}
-	}
+	// The index HandleQuery gives the same two passes.
+	_, byID, byDocID := c.queryRecordIndex()
 	hits = dropProjectRecallResults(hits, c.cfg.RepoID, byID, byDocID)
 	if len(hits) > maxRecords {
 		hits = hits[:maxRecords]
