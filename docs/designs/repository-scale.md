@@ -7,8 +7,9 @@ walk and its one listing on the per-repository path (sections 7 and 6.3), the ba
 6.1 with section 6.6's per-repository answers, which the issue poll calls (section 6.8) and no
 other job yet, the shared listing's refresh on GitLab's combined request (section 6.7),
 the lag and listing-age series of section 9, the web console of section 8, as section 8.1
-describes it, the pinned-bases file of section 4, and the two warnings on the assumed figure
-(section 5, "When the assumed figure is wrong"); nothing else in this document is. It extends
+describes it, the pinned-bases file of section 4, the two warnings on the assumed figure
+(section 5, "When the assumed figure is wrong"), and the limit, which section 17 records as built
+at 2,000 where sections 1 to 16 say 800; nothing else in this document is. It extends
 section 6 of [`version-control-support.md`](version-control-support.md), which
 owns the `forges` and `repositories` lists, and it changes five statements of
 [`proposal-outcome-readings.md`](proposal-outcome-readings.md), listed in section 6.4.
@@ -17,7 +18,7 @@ owns the `forges` and `repositories` lists, and it changes five statements of
 
 | Decision              | What changes                                                                                                                                                                                                                                                                                                                     | Section |
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| The limit             | `spec.integration.repositories` accepts 800 entries instead of 64.                                                                                                                                                                                                                                                               | 4       |
+| The limit             | `spec.integration.repositories` accepts 2,000 entries instead of 64. Sections 1 to 16 were written for 800; section 17 says what changed.                                                                                                                                                                                        | 4, 17   |
 | One budget            | The credential broker counts every forge API call the agent's jobs make against the forge's rate limit, spreads what is left over the window, and makes less important jobs wait first.                                                                                                                                          | 5       |
 | Fewer calls           | One request covers many repositories on GitLab; unchanged listings are free on GitHub, if section 6.2 holds with minted tokens; on the per-repository path the poll makes one issue call instead of two; two jobs share one listing of open proposals, and the readings sweep lists a repository only when that listing changed. | 6       |
 | Each job              | The issue poll, the conversation sweep, the readings sweep, the incident pull request count, the runbook lookup, the fleet audit's declared-intent search and the preflight printout each change as section 7 says.                                                                                                              | 7       |
@@ -1920,10 +1921,8 @@ warnings name only repositories with a fault.
 
 ### 8.1 The web console as built
 
-The console is built for a list of 2,000 repositories: its constant is 2,000. The CRD's limit is 64
-today and section 4 names 800. Another open pull request (gke-labs/kube-agents#10181) proposes
-raising the CRD's limit to 2,000; that is not decided here. Whatever the CRD's limit becomes, up to
-2,000 the console is not the reason to stop lower.
+The console is built for a list of 2,000 repositories: its constant is 2,000. The CRD's limit is
+2,000 too (section 17), so the console is not a reason to stop lower.
 
 **Where the list comes from.** A console with a Kubernetes client
 (`webConsole.environment.enabled: true`, the default) reads the list from the PlatformAgent on each
@@ -2196,11 +2195,12 @@ fleet-audit cases that read declared intent keep passing on the folder.
 3. The background job that keeps the folder, and the runbook lookup and the fleet audit's
    declared-intent search on it.
 4. The preflight printout with its instruction text, and the web console.
-5. The limit, 64 to 800, with the docs table and the scale run as its evidence.
+5. The limit, 64 to 2,000, with the tests section 17 names as its evidence. The docs table of
+   sections 9 and 10 and the scale run of section 12 were not made.
 
-The limit is last, so that an install is not invited past 64 while any consumer of the list
-cannot take it. Until step 5 an install stays at 64 or fewer and gets the changes of steps 2 to
-4 as they land, the older dashboard reading of section 6.4 and the kept folder included.
+The limit went last. Section 17's "Order of merging" names the steps it waited for. Until step 5
+an install stays at 64 or fewer and gets the changes of steps 2 to 4 as they land, the older
+dashboard reading of section 6.4 and the kept folder included.
 
 ## 14. Alternatives considered
 
@@ -2534,3 +2534,128 @@ The broker already keeps a third set, `project_repos`, beside the managed and co
 changes how many it holds and how the list is walked. A repository in any role counts toward the
 same limit of 800, and a job that walks the project set takes a priority and a position like the
 ones here.
+
+## 17. The limit as built: 2,000
+
+Sections 2 and 4 set the limit at 800 because the token minter's policies lived in one ConfigMap.
+The operator now spreads them across nine ConfigMaps, so the limit as built is 2,000 for every
+forge. This section replaces the limit number. The figures sections 1 to 16 computed for 800 were
+not recomputed for 2,000. The scale run of section 12 and the docs table of sections 9 and 10 were
+not made; the evidence for 2,000 is the tests this section names.
+
+### Why 2,000
+
+Nothing larger was asked for, and the consumers of the list were sized and tested at 2,000. The
+schema would take more: the API server estimates the cost of each validation rule from `maxItems`,
+and an offline run of its own check accepts the PlatformAgent CRD up to 18,148 entries, where the
+rule "every repository names a declared forge" reaches its budget. With `maxItems` removed it
+refuses the CRD, 51.8 times over on a `baseBranch` rule. The proof for 2,000 is the API server
+itself: on envtest 1.36.0 it installs the CRD, accepts a PlatformAgent with exactly 2,000
+repositories that each name the last of 16 forges, and refuses 2,001.
+
+### What fits with the GitHub token minter
+
+The operator writes one policy per same-organisation GitHub repository. Each policy lives on one
+of eight hashed ConfigMaps, `github-token-minter-config-1` to `-8`, fixed by the repository's
+name, and on `github-token-minter-config` (shard 0) too while that has room. The API server holds
+each ConfigMap to 1 MiB of data and 256 KiB of annotations. With the chart's base policy (757
+bytes), measured from the operator's own rendering:
+
+| Repository name length | Managed policy | Read-only policy (context, project) |
+| ---------------------- | -------------- | ----------------------------------- |
+| 10 characters          | 769 bytes      | 278 bytes                           |
+| 40 characters          | 859 bytes      | 308 bytes                           |
+| 100 characters         | 1,039 bytes    | 368 bytes                           |
+
+The eight hashed ConfigMaps hold about 10,000 repositories. A test puts 2,000 managed repositories
+with 10-character names through the policy sync, with the minter reading the hashed ConfigMaps:
+every repository has its policy, none is withheld, and the fullest ConfigMap holds 266 policies
+in 204,554 bytes of data, 19.5% of its limit. That is under the 75% at which
+`MinterPolicyNearLimit` is set.
+
+Nothing refuses a list for the minter's size. While the minter's Deployment does not yet read the
+hashed ConfigMaps (its rollout has not finished, or its manifest predates them), it reads shard 0
+alone: a repository shard 0 holds no policy for cannot be minted for, and `Degraded` reads
+`MinterPolicyOverLimit` with the count until the Deployment reads them all.
+[Token minter](../site/src/content/docs/deploy/token-minter.md) has the layout.
+
+### A CRD raised by hand
+
+`helm upgrade` does not update CRDs, so the upgrade applies `charts/kube-agents/crds/` first.
+`upgrade.sh` forces its apply, which replaces a hand-raised `maxItems`. A server-side apply run by
+hand stops on a conflict with the patch's field manager unless it is forced too:
+`kubectl apply --server-side --force-conflicts -f charts/kube-agents/crds/`.
+
+- Raised to 2,000 or lower: nothing to do. The patch is no longer needed.
+- Raised higher, with 2,000 repositories or fewer stored: nothing to do.
+- Raised higher, with more than 2,000 stored: the stored PlatformAgent is still read and
+  reconciled. On Kubernetes 1.30 or later, status writes, the operator's finalizer and annotation
+  writes, and edits elsewhere in the spec are accepted, because the API server holds a write to
+  `maxItems` only when the write changes the list (CRD validation ratcheting; observed on envtest
+  1.36.0 only). The chart allows Kubernetes 1.29, where ratcheting is off by default: that was not
+  tested, and there a write that carries the over-long list, changed or not, can be refused until
+  the list is 2,000 or fewer. The list can be saved again only at 2,000 or fewer. Re-applying the hand patch after the upgrade keeps the higher number,
+  and stays unsupported.
+
+### Other things that grow with the list
+
+Measured at 2,000 repositories on a stored-token forge, with names of about 20 characters. A KiB
+here is 1,024 bytes:
+
+| Thing                                     | At 2,000                                                                     | Limit                                            | Owner                                                                                                                  |
+| ----------------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| The PlatformAgent object                  | 125 KiB                                                                      | 1.5 MiB a request                                | Fits                                                                                                                   |
+| `kubectl apply`'s last-applied annotation | about 125 KiB                                                                | 256 KiB of annotations                           | Fits; past about 130 bytes an entry, use server-side apply                                                             |
+| The gitops-state ConfigMap                | 133 KiB                                                                      | 1 MiB of data                                    | Fits; past about 520 bytes an entry it would not                                                                       |
+| The broker's pinned bases                 | 152 KiB when every repository sets a base                                    | 1 MiB a ConfigMap                                | Fits, as a mounted file (section 4); past 64 KiB the variable carries a notice in its place                            |
+| The web console's `GITOPS_REPOS`          | 291 KiB                                                                      | 128 KiB an environment variable                  | Not rendered for a console with a Kubernetes client, the default (section 8.1); without one the chart refuses the list |
+| The web console's save of the list        | 2,000 entries                                                                | 2,000 entries a save                             | Fits (section 8.1)                                                                                                     |
+| The Helm release record                   | 83 KiB more than with no list; 123 KiB more while `GITOPS_REPOS` is rendered | 1,024 KiB, of which the chart uses about 792 KiB | Fits; a long list with long names is the first thing to cross it                                                       |
+| One reconcile                             | 3.5 to 4.1 seconds in the test                                               | none                                             | Fits; 43.7 seconds before the lookups below                                                                            |
+
+The Helm figures are an estimate: the record was rebuilt from `helm template` and the packaged
+chart in Helm's storage encoding, with the chart's two largest default-off renders on.
+
+The web console's admission policy holds at the limit too. Its costliest evaluation is two forges
+that declare one host, which makes it compare every repository of either forge, old against new.
+With 2,000 such repositories of 560 characters, about the longest the 1.5 MiB object limit leaves
+room for, the API server admits the console's save, so the evaluation is inside its cost budget
+(envtest 1.36.0). The field's own limit of 2,048 characters cannot be reached by 2,000 entries at
+once.
+
+The reconcile row is a change this step carries. The merge of the declared repositories into the
+lists compared every declared entry with every stored one, parsing both, which is 4 million
+comparisons at 2,000 entries: the test's settled pass took 43.7 seconds against a first pass of
+3.7. The merge now looks each declared repository up instead, first by its exact spelling, which
+finds every entry of a list the operator wrote, and then by what the entry resolves to (its type,
+host and path), with each stored entry resolved once. The second lookup gives the answer the
+comparison gave, for a stored entry in another spelling (`org/repo`, a `.git` suffix, a remote)
+and for a repository the list does not hold yet.
+
+With only the exact lookup, a declared repository with no exact match was still compared with
+every stored entry, and with every repository added before it. Measured on the development machine
+with other work running, at 2,000 declared GitHub repositories:
+
+| Stored lists                              | Merge, exact lookup only | Merge, both lookups |
+| ----------------------------------------- | ------------------------ | ------------------- |
+| None (a first install)                    | 0.02 s                   | 0.02 s              |
+| An empty list, `[]`                       | 16.4 s                   | 0.05 s              |
+| 1,000 of them, as the operator wrote them | 12.1 s                   | 0.04 s              |
+| All 2,000 as `org/repo`                   | 15.2 s                   | 0.04 s              |
+| All 2,000 with a `.git` suffix            | 20.1 s                   | 0.04 s              |
+| All 2,000 as the operator wrote them      | 0.02 s                   | 0.02 s              |
+
+The reconcile paid that time on each pass. The test that holds the merge to this counts
+allocations at two list sizes, so it does not depend on the machine.
+
+The two environment variables were asserted in tests as expected failures that named their step.
+Both steps have merged, so both are plain assertions now.
+
+### Order of merging
+
+This step merges last, after every step that makes 2,000 safe: the pinned bases, the web console's
+caps and its `GITOPS_REPOS`, the agent-read outputs, the forge pace default, and the combined
+GitLab request. Merged earlier, it would let an install declare a list those consumers cannot
+take.
+
+A later design adds selection of repositories by group or subgroup. Nothing here blocks it.

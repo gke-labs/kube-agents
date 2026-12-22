@@ -279,6 +279,25 @@ func TestAgentsGolden(t *testing.T) {
 				return &controller.PlatformAgentReconciler{Client: c, Scheme: s, OperatorNamespace: goldenOperatorNamespace}
 			},
 		},
+		{
+			// spec.harness.tuning.triage.watcherSubmit on. Diff this against
+			// platformagent-tagged.yaml and the whole of what the field renders
+			// is the agent-api-auth container's bus token, CA and env on the
+			// gateway pod, the triage-watchers identity map entry, the
+			// callout's extra audience, nats.conf's four stream crossings
+			// between APP and TRUSTED for the watchers' submit and reply
+			// subjects, and those subjects on the web user's deny list (the
+			// A2A gateway's two trigger lists
+			// are not in a first-pass render). Off, every other golden stays
+			// byte-identical but for the callout's identity-map schema.
+			name:         "PlatformAgentTriageWatchers",
+			inputPath:    filepath.Join("testdata", "platform", "platformagent-triage-watchers.yaml"),
+			expectedPath: filepath.Join("testdata", "platform", "expected", "platformagent-triage-watchers.yaml"),
+			newAgent:     func() client.Object { return &agentv1alpha1.PlatformAgent{} },
+			newReconciler: func(c client.Client, s *runtime.Scheme) reconcile.Reconciler {
+				return &controller.PlatformAgentReconciler{Client: c, Scheme: s, OperatorNamespace: goldenOperatorNamespace}
+			},
+		},
 	}
 
 	for _, tt := range tests {
