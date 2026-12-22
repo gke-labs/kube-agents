@@ -551,6 +551,13 @@ _CHAIN_STOP_POLL_SECONDS = 5.0
 # many times in all, this long apart.
 _PUSHED_REPLY_ATTEMPTS = 3
 _PUSHED_REPLY_RETRY_SECONDS = 10.0
+# The not-accepted follow-up's keys: what the door's answer showed the
+# conversation, the lines it showed as a settled proposal's, and the refusal
+# line it put on the errors.
+_ANSWER_TEXTS_KEY = "answer_texts"
+_REFUSAL_ERROR_KEY = "refusal_error"
+_SETTLED_LINES_KEY = "settled_lines"
+_DEDUPLICATED_KEY = "deduplicated_answer"
 # The words of a follow-up message's failure texts: what the message is, and
 # the turn whose record the relay holds while it absorbs the message.
 _MESSAGE_REPLY = "reply"
@@ -3972,6 +3979,12 @@ _OPTION_CLICK_SUFFIX = "/click"
 #: have the click. It answers a second POST of it with the whole transcript,
 #: or it delivers the click again (``answerDuplicate`` and ``handleInject`` in
 #: ``a2a/gateway/inject.go``). Neither is its first answer to the click.
+# The failure text of a click whose answer the door gave from the click's
+# first submission (a deduplicated answer).
+_CLICK_ANSWER_DEDUPLICATED = (
+    "the door answered the click as a repeat of its message id, so its answer is the whole transcript "
+    "and what the click got is unknown"
+)
 _CLICK_REPLY_LOST = "the reply to the click was lost, so the first answer of the door is not known; the click was not sent again"
 _KEPT_REPORT_POLL_SECONDS = 5
 #: How long the inject door may take to answer after the restart.
@@ -5882,6 +5895,13 @@ class KubeAgentsHarness(AgentHarness):
             if not click_task and clicker.refusal in (inject.REFUSAL_PUBLISH_FAILED, inject.REFUSAL_UNVERIFIED_AUTHOR):
                 # The door did not hand the click to the gateway.
                 return _infra_failure(f"{directive}: the click started no task ({clicker.refusal_text}): {clicker.note}")
+            if not click_task and clicker.deduplicated:
+                # The door answered a repeat of the click's message id from
+                # its first submission, so its entries are the whole
+                # transcript and what the click got is unknown. A repeat
+                # would be answered the same way, so it is not sent again,
+                # and nothing here is graded.
+                return _infra_failure(f"{directive}: {_CLICK_ANSWER_DEDUPLICATED}: {clicker.note}")
             did = ""
             if click_task:
                 # The case requests no work from a task that the click opened.
@@ -7291,10 +7311,25 @@ class KubeAgentsHarness(AgentHarness):
                     **address,
                 ),
             )
-            absorbed = (
+            no_task = (
                 reply.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED
                 and reply.metadata.get("refusal") == inject.REFUSAL_NO_TASK
             )
+            texts = [t for t in reply.metadata.get(_ANSWER_TEXTS_KEY) or [] if t]
+            deduplicated = bool(reply.metadata.get(_DEDUPLICATED_KEY))
+            if no_task and not deduplicated and inject.is_gateway_answer(texts, reply.metadata.get(_SETTLED_LINES_KEY)):
+                # One of the gateway's known answers to the message itself,
+                # without a task: a typed confirm's outcome line or refusal.
+                # That answer is the turn's: it is never retried, and never
+                # infrastructure.
+                return self._answered_without_task(reply, conversation, texts), None
+            # Any other no-task answer (a steer the relay absorbed, a notice
+            # that a task is still running, a transient "not started"
+            # refusal, entries with no text, or a deduplicated answer, whose
+            # entries are the whole transcript rather than this message's)
+            # is sent again under a fresh id, and after the attempts it is
+            # infrastructure, as before.
+            absorbed = no_task
             if not absorbed:
                 break
             _log.warning(
@@ -7323,6 +7358,40 @@ class KubeAgentsHarness(AgentHarness):
             # beside an infrastructure failure.
             return None, reply
         return reply, None
+
+    @staticmethod
+    def _answered_without_task(reply: AgentResult, conversation: str, texts: list[str]) -> AgentResult:
+        """``reply``, a follow-up the gateway answered itself without a task, as the turn's result.
+
+        The gateway's note is the turn's answer: the result's output and
+        final message, so a case grades it (a confirm's commit line, a
+        refusal's notice). :data:`inject.ANSWERED_WITHOUT_TASK_ENTRY` records it on
+        the trajectory, and the door's refusal line, which said only that no
+        task started, leaves the errors.
+        """
+        # settleProposal edits the card and posts the same line, so a text
+        # can be shown twice; the answer says it once.
+        note = "\n\n".join(inject.distinct(texts))
+        refusal_error = reply.metadata.pop(_REFUSAL_ERROR_KEY, None)
+        reply.metadata.pop(_SETTLED_LINES_KEY, None)
+        reply.metadata.pop(_DEDUPLICATED_KEY, None)
+        reply.errors = [e for e in reply.errors if e != refusal_error]
+        reply.output = note
+        # It ran no task: no terminal state and no session pod, set rather
+        # than left out so a merge doesn't carry the earlier turn's over it
+        # (``""`` is the pod read's "found none"; None would read as a read
+        # that failed).
+        reply.metadata.pop("refusal", None)
+        reply.metadata.update(
+            {
+                "final_message": note,
+                "outcome": inject.OUTCOME_ANSWERED_WITHOUT_TASK,
+                "terminal_state": None,
+                "session_pod": "",
+            }
+        )
+        reply.trajectory.append(inject.answered_without_task_entry(conversation, note))
+        return reply
 
     def _confirm_live_offer(
         self,
@@ -8397,9 +8466,16 @@ class KubeAgentsHarness(AgentHarness):
             if follow_up is not None:
                 if exchange.outcome == inject.OUTCOME_NOT_ACCEPTED:
                     result.metadata["refusal"] = task.refusal
-                    result.errors.append(
-                        f"{task.refusal_text}, on {exchange.conversation}: {task.note}"
-                    )
+                    # What the conversation was shown in the door's answer, each
+                    # text once, and the lines it shows as both an edit and a
+                    # post: _send_follow_up_turn keeps a follow-up the gateway
+                    # answered itself, and retries any other no-task answer.
+                    result.metadata[_ANSWER_TEXTS_KEY] = inject.distinct(inject.shown_texts(task.answer_entries))
+                    result.metadata[_SETTLED_LINES_KEY] = inject.settled_lines(task.answer_entries)
+                    result.metadata[_DEDUPLICATED_KEY] = bool(getattr(task, "deduplicated", False))
+                    refusal_error = f"{task.refusal_text}, on {exchange.conversation}: {task.note}"
+                    result.metadata[_REFUSAL_ERROR_KEY] = refusal_error
+                    result.errors.append(refusal_error)
                 return result
 
             if target is not None and target.confirm_offer:
