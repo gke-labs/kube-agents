@@ -346,17 +346,36 @@ jobs:
       contents: read
 
     steps:
+      # The job stays `always()` so a cancelled required check fails closed
+      # instead of reporting skipped=success. When the run or `test-shard` was
+      # cancelled, no complete shard coverage exists, so skip checkout, Python
+      # setup, pip install, and both artifact downloads (plus their 60s retry
+      # wait). Exiting 0 here leaves the final `always()` guard as the sole
+      # failing step (avoiding a second `ci:flaky` step name). A standalone
+      # `bench-tests` timeout leaves `cancelled()` false and `test-shard`
+      # intact, so coverage is still merged and reported before the guard fails.
+      - name: Skip coverage join when cancelled
+        id: cancel-check
+        if: ${{ cancelled() || needs.test-shard.result == 'cancelled' }}
+        run: |
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+          echo "Skipping checkout and coverage join because the run or test-shard was cancelled."
+
       - name: Checkout code
+        if: ${{ steps.cancel-check.outputs.skip != 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # diff-cover diffs against the merge base, which a shallow clone
-          # does not have.
-          fetch-depth: 0
+          # diff-cover diffs against the merge base, which a shallow clone does
+          # not have; it runs only on pull_request, so non-PR runs stay at depth
+          # 1. Quoted because unquoted 0 is falsy in Actions expressions and
+          # `&& 0 || 1` would always evaluate to 1.
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
           persist-credentials: false
 
       # No pip cache: the shards' cache holds the whole test set, and this job
       # installs two packages.
       - name: Set up Python
+        if: ${{ steps.cancel-check.outputs.skip != 'true' }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: ".python-version"
@@ -366,6 +385,7 @@ jobs:
       # between the shards' install and this one could change the data
       # schema; combine then fails, which fails the check closed.
       - name: Install coverage and diff-cover
+        if: ${{ steps.cancel-check.outputs.skip != 'true' }}
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install coverage diff-cover
@@ -393,6 +413,7 @@ jobs:
       # re-run.
       - name: Download the shards' coverage
         id: download
+        if: ${{ steps.cancel-check.outputs.skip != 'true' }}
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -417,12 +438,14 @@ jobs:
       # After "Re-run failed jobs" the download holds a re-run shard from two
       # attempts. Keep the latest of each, under the name coverage-merge reads.
       - name: Keep each shard's latest attempt
+        if: ${{ steps.cancel-check.outputs.skip != 'true' }}
         run: python3 scripts/coverage_shard_attempts.py .coverage-data
 
       # COVERAGE_STRICT=1: fail when any shard's sweep had a failing file. The
       # target also fails when a shard's directory, data or failing-file list
       # is missing, so a shard that wrote nothing reads as red, not green.
       - name: Join the shards' coverage
+        if: ${{ steps.cancel-check.outputs.skip != 'true' }}
         run: make coverage-merge COVERAGE_SHARD_COUNT=5 COVERAGE_STRICT=1
 
       # !cancelled() rather than success(): COVERAGE_STRICT makes the step
@@ -443,7 +466,7 @@ jobs:
       # otherwise a PR adding uncovered lines under an excluded path reads
       # 100% on the diff while dragging down a total the floor is blind to.
       - name: Diff coverage against the merge base
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        if: ${{ !cancelled() && steps.cancel-check.outputs.skip != 'true' && github.event_name == 'pull_request' }}
         continue-on-error: true
         env:
           # Through the environment rather than interpolated into the script:
@@ -471,7 +494,7 @@ jobs:
       # merge-queue runs: neither has a PR to hand off to, and the poster
       # ignores runs without one.
       - name: Write the comment hand-off data
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        if: ${{ !cancelled() && steps.cancel-check.outputs.skip != 'true' && github.event_name == 'pull_request' }}
         continue-on-error: true
         env:
           PR: ${{ github.event.pull_request.number }}
@@ -482,7 +505,7 @@ jobs:
             > coverage-total.txt
 
       - name: Upload the diff coverage report
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.cancel-check.outputs.skip != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: diff-cover-report
