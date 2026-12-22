@@ -47,7 +47,37 @@ LDFLAGS_FLAG = "-ldflags"
 LDFLAGS_PREFIX = "-ldflags="
 DOUBLE_DASH_LDFLAGS_FLAG = "--ldflags"
 DOUBLE_DASH_LDFLAGS_PREFIX = "--ldflags="
+FLAG_PREFIX = "-"
+DOUBLE_FLAG_PREFIX = "--"
+EQUALS_SIGN = "="
+GO_BOOL_TRUE_VALUES = frozenset({"1", "t", "T", "true", "TRUE", "True"})
 REQUIRED_STRIP_FLAGS = frozenset({"-s", "-w"})
+# Common value-taking `cmd/link` flags so a following `-s`/`-w` argument is not misread as stripping.
+LINK_VALUE_FLAGS = frozenset(
+    {
+        "-B",
+        "-E",
+        "-H",
+        "-I",
+        "-L",
+        "-R",
+        "-T",
+        "-X",
+        "-buildid",
+        "-buildmode",
+        "-extar",
+        "-extld",
+        "-extldflags",
+        "-importcfg",
+        "-installsuffix",
+        "-k",
+        "-linkmode",
+        "-o",
+        "-pluginpath",
+        "-r",
+        "-tmpdir",
+    }
+)
 # Exact build-stage-only `go build` commands whose output is never copied into a runtime stage.
 UNSHIPPED_BUILD_COMMANDS = frozenset(
     {
@@ -65,7 +95,7 @@ UNSHIPPED_BUILD_COMMANDS = frozenset(
         ),
     }
 )
-COMMAND_SEPARATORS = frozenset({"&&", "||", ";", "|", "&", "(", ")"})
+COMMAND_SEPARATOR_CHARS = frozenset({";", "|", "&", "(", ")"})
 LINE_CONTINUATION_RE = re.compile(r"\\[ \t]*\n(?:[ \t]*\n)*")
 
 
@@ -127,6 +157,11 @@ def _tokenize_shell(body: str) -> list[str]:
     return list(lexer)
 
 
+def _is_command_separator(token: str) -> bool:
+    """True when a shlex token consists solely of shell command-separator characters."""
+    return bool(token) and all(ch in COMMAND_SEPARATOR_CHARS for ch in token)
+
+
 def _go_build_args_start(tokens: list[str], idx: int) -> int | None:
     """If `tokens[idx:]` starts a `go [-C dir] build` command, return the index after `build`."""
     if idx >= len(tokens) or tokens[idx] != GO_BUILD_TOKEN:
@@ -135,7 +170,7 @@ def _go_build_args_start(tokens: list[str], idx: int) -> int | None:
     if cursor < len(tokens):
         tok = tokens[cursor]
         if tok in GO_CHDIR_FLAGS:
-            if cursor + 1 >= len(tokens) or tokens[cursor + 1] in COMMAND_SEPARATORS:
+            if cursor + 1 >= len(tokens) or _is_command_separator(tokens[cursor + 1]):
                 return None
             cursor += GO_CHDIR_ARG_STEP
         elif tok.startswith(GO_CHDIR_PREFIXES):
@@ -163,7 +198,7 @@ def _go_build_commands(text: str, *, source: str = DEFAULT_SOURCE) -> list[list[
             args_start = _go_build_args_start(tokens, idx)
             if args_start is not None:
                 end = args_start
-                while end < len(tokens) and tokens[end] not in COMMAND_SEPARATORS:
+                while end < len(tokens) and not _is_command_separator(tokens[end]):
                     end += 1
                 argv = tokens[idx:end]
                 if (source, tuple(argv)) not in UNSHIPPED_BUILD_COMMANDS:
@@ -176,7 +211,8 @@ def _go_build_commands(text: str, *, source: str = DEFAULT_SOURCE) -> list[list[
 
 def _missing_strip_flags(argv: list[str]) -> set[str]:
     """Return whichever of `-s` / `-w` are absent from a `go build` command's -ldflags."""
-    # For unpatterned flags, Go's flag package uses the last -ldflags/--ldflags value.
+    # For unpatterned flags, Go's flag package uses the last -ldflags/--ldflags value;
+    # patterned values (`pattern=...`) are rejected conservatively below.
     args_start = _go_build_args_start(argv, 0)
     if args_start is None:
         return set(REQUIRED_STRIP_FLAGS)
@@ -194,11 +230,43 @@ def _missing_strip_flags(argv: list[str]) -> set[str]:
             last_ldflags = argv[idx + 1]
             idx += 1
         idx += 1
+    # A non-flag prefix (including `pattern = ...` or leading quotes) scopes or invalidates -ldflags.
+    if not last_ldflags.lstrip().startswith(FLAG_PREFIX):
+        return set(REQUIRED_STRIP_FLAGS)
     try:
-        link_tokens = set(shlex.split(last_ldflags, comments=False, posix=True))
+        link_tokens = shlex.split(last_ldflags, comments=False, posix=True)
     except ValueError:
         return set(REQUIRED_STRIP_FLAGS)
-    return set(REQUIRED_STRIP_FLAGS) - link_tokens
+    enabled: set[str] = set()
+    idx = 0
+    while idx < len(link_tokens):
+        tok = link_tokens[idx]
+        if tok == END_OF_FLAGS:
+            break
+        if not tok.startswith(FLAG_PREFIX):
+            idx += 1
+            continue
+        name_and_val = (
+            tok[len(DOUBLE_FLAG_PREFIX) :]
+            if tok.startswith(DOUBLE_FLAG_PREFIX)
+            else tok[len(FLAG_PREFIX) :]
+        )
+        if EQUALS_SIGN in name_and_val:
+            name, raw_val = name_and_val.split(EQUALS_SIGN, 1)
+            canonical = f"{FLAG_PREFIX}{name}"
+            if canonical in REQUIRED_STRIP_FLAGS:
+                if raw_val in GO_BOOL_TRUE_VALUES:
+                    enabled.add(canonical)
+                else:
+                    enabled.discard(canonical)
+        else:
+            canonical = f"{FLAG_PREFIX}{name_and_val}"
+            if canonical in REQUIRED_STRIP_FLAGS:
+                enabled.add(canonical)
+            elif canonical in LINK_VALUE_FLAGS:
+                idx += 1
+        idx += 1
+    return set(REQUIRED_STRIP_FLAGS) - enabled
 
 
 class GoDockerfileStripFlagsTest(unittest.TestCase):
@@ -249,6 +317,18 @@ class GoDockerfileStripFlagsTest(unittest.TestCase):
         RUN go build -o /out/g . # TODO: -ldflags="-s -w"
         RUN echo "#" && echo 'it' && echo \\# && go build -o /out/h .
         RUN go -C /licenses build -o /out/ ./cmd/app github.com/google/go-licenses/v2
+        RUN (cd /src && go build -o /out/i .); go build -ldflags="-s -w" -o /out/j .
+        RUN (cd /src && go build -ldflags="-s -w" -o /out/k .)&& go build -o /out/l .
+        RUN go build -ldflags="-s -w -s=false" -o /out/m .
+        RUN go build -ldflags="-s -w --w=false" -o /out/n .
+        RUN go build -ldflags="-s=false -s -w" -o /out/o .
+        RUN go build -ldflags="other/pkg=-X a=b -s -w" -o /out/p .
+        RUN go build -ldflags="other/pkg = -s -w" -o /out/p2 .
+        RUN go build -ldflags="-w -extldflags -s" -o /out/p3 .
+        RUN go build -ldflags="-s=true --w=1" -o /out/p4 .
+        RUN go build -ldflags="--s --w" -o /out/p5 .
+        RUN go build -ldflags="-s -- -w" -o /out/q .
+        RUN go build 2>&1 -ldflags="-s -w" -o /out/r .
         """
         )
         cmds = _go_build_commands(sample, source="a2a/Dockerfile.worker")
@@ -264,6 +344,20 @@ class GoDockerfileStripFlagsTest(unittest.TestCase):
             {"-s", "-w"},  # g (inline comment does not supply -ldflags)
             {"-s", "-w"},  # h (quoted/escaped # does not truncate)
             {"-s", "-w"},  # multi-package with go-licenses is NOT exempt
+            {"-s", "-w"},  # i: compound `);` separator splits subshell from next build
+            set(),  # j: build after `);` is parsed independently
+            set(),  # k: compound `)&&` separator splits subshell from next build
+            {"-s", "-w"},  # l: unstripped build after `)&&` is caught
+            {"-s"},  # m: -s=false cancels earlier -s
+            {"-w"},  # n: --w=false cancels earlier -w
+            set(),  # o: later -s re-enables earlier -s=false
+            {"-s", "-w"},  # p: patterned -ldflags rejected conservatively
+            {"-s", "-w"},  # p2: patterned -ldflags with spaces around `=` rejected
+            {"-s"},  # p3: -s consumed as -extldflags argument is not counted as stripping
+            set(),  # p4: explicit =true/=1 boolean values enable stripping
+            set(),  # p5: double-dash --s/--w enable stripping
+            {"-w"},  # q: -- stops linker flag scan
+            set(),  # r: leading 2>&1 redirection does not split before -ldflags
         ]
         self.assertEqual([_missing_strip_flags(cmd) for cmd in cmds], expected)
 
@@ -276,9 +370,13 @@ class GoDockerfileStripFlagsTest(unittest.TestCase):
             len(_go_build_commands(go_licenses_line, source="a2a/Dockerfile.gateway")), 1
         )
         self.assertEqual(_go_build_commands("RUN echo go -C && build\n"), [])
+        self.assertEqual(_go_build_commands("RUN (echo go -C); build\n"), [])
         self.assertEqual(_missing_strip_flags([]), {"-s", "-w"})
         self.assertEqual(
             _missing_strip_flags(["go", "build", "-ldflags", "'unclosed"]), {"-s", "-w"}
+        )
+        self.assertEqual(
+            _missing_strip_flags(["go", "build", "-ldflags", "-s 'unclosed"]), {"-s", "-w"}
         )
         with self.assertRaises(AssertionError):
             _go_build_commands('RUN go -C "my dir" build -o "unclosed .')
