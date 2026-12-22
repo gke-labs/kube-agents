@@ -1365,10 +1365,14 @@ func inferenceKeysFingerprint(doc []byte, pods []*corev1.Pod) string {
 //
 // Step 12a's record write moves the stored PlatformAgent's version on the
 // render copy, and agent (the pass's instance) takes that version only when
-// the A2A step succeeds. A pass that fails between them would see its own
-// write as a conflict here. On a conflict the change alone is applied to the
-// PlatformAgent as read past the cache, with a bounded retry; agent's
-// version is left as it is, so the writers after this one behave as before.
+// the A2A step succeeds. A pass that fails between them, or one raced by a
+// concurrent status writer, sees a conflict here. On a conflict the change
+// alone is applied to the PlatformAgent as read past the cache, with a
+// bounded retry. Once that succeeds (or the stored object already matches),
+// agent adopts the stored status and version, as adoptStoredStatus does, so
+// trailing deferred writers (syncProxyProfileMapLoaded,
+// syncDispatcherJobMode) neither hit a guaranteed conflict nor overwrite
+// concurrent status writes (such as step 12a's record) with stale status.
 func (r *PlatformAgentReconciler) syncInferenceKeysServed(ctx context.Context, agent *agentv1alpha1.PlatformAgent, verdict *metav1.Condition) error {
 	if verdict == nil {
 		return nil
@@ -1397,9 +1401,13 @@ func (r *PlatformAgentReconciler) syncInferenceKeysServed(ctx context.Context, a
 		if err := r.a2aReader().Get(ctx, client.ObjectKeyFromObject(agent), live); err != nil {
 			return err
 		}
-		if !apply(live) {
-			return nil
+		if apply(live) {
+			if err := r.Status().Update(ctx, live); err != nil {
+				return err
+			}
 		}
-		return r.Status().Update(ctx, live)
+		agent.Status = live.Status
+		agent.ResourceVersion = live.ResourceVersion
+		return nil
 	})
 }

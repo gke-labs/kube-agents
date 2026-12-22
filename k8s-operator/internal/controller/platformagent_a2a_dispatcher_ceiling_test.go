@@ -35,6 +35,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -242,6 +243,60 @@ func TestTheDispatcherCeilingWarnsOncePerTransition(t *testing.T) {
 	}
 	if meta.FindStatusCondition(agent.Status.Conditions, dispatcherCeilingCondition) != nil {
 		t.Error("switched off, the condition stayed")
+	}
+}
+
+func TestSyncDispatcherCeilingSkipsWarningOnConflict(t *testing.T) {
+	t.Parallel()
+	scheme := setupScheme()
+	agent := a2aTestAgent()
+	conflicts := 1
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if conflicts > 0 {
+					conflicts--
+					return apierrors.NewConflict(platformAgentGroupResource, obj.GetName(), nil)
+				}
+				return c.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		}).Build()
+	rec := record.NewFakeRecorder(16)
+	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: rec}
+	ctx := context.Background()
+	verdict := &metav1.Condition{
+		Type:    dispatcherCeilingCondition,
+		Status:  metav1.ConditionTrue,
+		Reason:  dispatcherCeilingReasonNear,
+		Message: "near budget",
+	}
+
+	if err := r.syncDispatcherCeiling(ctx, agent, verdict); !apierrors.IsConflict(err) {
+		t.Fatalf("first sync err = %v, want conflict", err)
+	}
+	if got := len(rec.Events); got != 0 {
+		t.Fatalf("conflicting sync recorded %d events, want 0", got)
+	}
+
+	// Next reconcile reads the unchanged stored object without the condition.
+	fresh := &agentv1alpha1.PlatformAgent{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), fresh); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if err := r.syncDispatcherCeiling(ctx, fresh, verdict); err != nil {
+			t.Fatalf("sync %d after conflict: %v", i, err)
+		}
+	}
+	if got := len(rec.Events); got != 1 {
+		t.Fatalf("recorded %d events after retry, want 1", got)
+	}
+	if got := <-rec.Events; !strings.Contains(got, "Warning DispatcherNearBudget") {
+		t.Errorf("event = %q, want Warning DispatcherNearBudget", got)
+	}
+	if c := meta.FindStatusCondition(fresh.Status.Conditions, dispatcherCeilingCondition); c == nil || c.Reason != dispatcherCeilingReasonNear {
+		t.Errorf("condition = %+v, want %s", c, dispatcherCeilingReasonNear)
 	}
 }
 
