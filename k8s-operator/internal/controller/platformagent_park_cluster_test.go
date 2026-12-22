@@ -491,6 +491,21 @@ func TestAPlatformAgentEventRequeuesEveryAgentNamespace(t *testing.T) {
 	}
 }
 
+// A Tier event re-queues the schedules of its own namespace alone: only a
+// PlatformAgent's create or delete can move the cluster's active agent.
+func TestATierEventRequeuesOnlyItsNamespacesSchedules(t *testing.T) {
+	older, newer := clusterParkPair("team-b")
+	mine := &agentv1alpha1.AgentSchedule{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: older.Namespace}}
+	other := &agentv1alpha1.AgentSchedule{ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: newer.Namespace}}
+	tier := &agentv1alpha1.Tier{ObjectMeta: metav1.ObjectMeta{Name: "unattended", Namespace: older.Namespace}}
+	cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(newer, older, mine, other, tier).Build()
+	r := &AgentScheduleReconciler{Client: cl}
+	reqs := r.schedulesInNamespace(context.Background(), tier)
+	if len(reqs) != 1 || reqs[0].Namespace != mine.Namespace || reqs[0].Name != mine.Name {
+		t.Errorf("a Tier event in %s re-queued %v; want %s/%s alone", tier.Namespace, reqs, mine.Namespace, mine.Name)
+	}
+}
+
 // An agent parked across the cluster leaves alone an object it controls whose
 // name a newer agent in its own namespace also renders (agents "x" and
 // "x-a2a" both render "x-a2a-gateway"), as a park in its own namespace does:
