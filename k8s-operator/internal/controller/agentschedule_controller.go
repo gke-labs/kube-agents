@@ -543,12 +543,7 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 	if !accepted && pass.pinRefused {
-		// Refused for its profile's pin, whatever its origin: a run-now asked
-		// for meanwhile is marked handled, so it doesn't fire once the pin is
-		// in force again, and the schedule is looked at again soon, since
-		// nothing watches the policy.
-		r.ignoreRunNowWhilePinNotInForce(&sched)
-		return ctrl.Result{RequeueAfter: profilePinRetry}, r.writeStatus(ctx, &sched, pass)
+		return r.refuseForProfilePin(ctx, &sched, cronSched, pass)
 	}
 	if !accepted {
 		// A user schedule that isn't admitted runs no run-now: its token is
@@ -676,7 +671,9 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, agentScheduleReasonProfilePinNotInForce, why
 		pass.pinRefused = true
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
-		return nil, nil, false, nil
+		// The schedule, parsed: the refusal still moves a claimed cadence
+		// slot to the next one (dropPending).
+		return cronSched, nil, false, nil
 	}
 	if origin != agentv1alpha1.AgentScheduleOriginBuiltin {
 		cond.Status = metav1.ConditionFalse
@@ -818,6 +815,37 @@ func (r *AgentScheduleReconciler) ignoreUserRunNow(sched *agentv1alpha1.AgentSch
 		r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventRunNowIgnored,
 			"run-now %q ignored: %s, so a run-now on a user schedule doesn't run", token, why)
 	}
+}
+
+// refuseForProfilePin is the pass of a schedule refused for its profile's
+// pin, whatever its origin. A run already in flight is still tracked and
+// still stopped by a stop token: the refusal starts nothing, and ends
+// nothing an admin can end. A slot claimed before the refusal is dropped,
+// not sent once the pin is in force again, and so is a run-now asked for
+// meanwhile. The schedule is looked at again soon, since nothing watches the
+// policy.
+func (r *AgentScheduleReconciler) refuseForProfilePin(ctx context.Context, sched *agentv1alpha1.AgentSchedule, cronSched cron.Schedule, pass *schedulePass) (ctrl.Result, error) {
+	st := &sched.Status
+	now := r.now()
+	r.trackDeliveries(ctx, sched, now, pass)
+	if st.ActiveTaskID != "" {
+		r.trackActive(ctx, sched, now, pass)
+	}
+	stopRetry, err := r.handleStop(ctx, sched, pass)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if st.PendingSlot != nil {
+		logf.FromContext(ctx).Info("dropped a claimed slot: the schedule's profile pin is not in force",
+			"schedule", sched.Name, "slot", st.PendingSlot.SlotTime.UTC(), "runNow", st.PendingSlot.RunNow)
+		r.dropPending(sched, cronSched, now)
+	}
+	r.ignoreRunNowWhilePinNotInForce(sched)
+	requeue := profilePinRetry
+	if stopRetry && agentScheduleRetry < requeue {
+		requeue = agentScheduleRetry
+	}
+	return ctrl.Result{RequeueAfter: requeue}, r.writeStatus(ctx, sched, pass)
 }
 
 // ignoreRunNowWhilePinNotInForce marks the schedule's unhandled run-now

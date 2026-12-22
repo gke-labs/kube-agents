@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -272,4 +273,94 @@ func TestAScheduleOnAFleetAuditProfileBeingDeletedIsRefused(t *testing.T) {
 	f.at(t, hourAt(0, 45))
 	f.at(t, hourAt(1, 0))
 	pinRefused(t, f, "profile being deleted", fleetAuditProfilePinPolicyName)
+}
+
+// pinRemovePolicy takes the policy and binding out of the fixture's API
+// reader.
+func pinRemovePolicy(t *testing.T, f *scheduleFixture, policyFile string) {
+	t.Helper()
+	policy, binding := pinPolicyObjects(t, policyFile)
+	writer := f.r.APIReader.(client.Client)
+	for _, obj := range []client.Object{policy, binding} {
+		if err := writer.Delete(context.Background(), obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A run in flight on the fleet-audit profile when its pin stops being in
+// force is still tracked and still stopped: an admin's stop token ends it
+// through the gateway, and its canceled terminal settles it, while the
+// schedule reads ProfilePinNotInForce throughout.
+func TestAnAdminStopEndsARunInFlightWhileItsPinIsNotInForce(t *testing.T) {
+	f, _ := pinScheduleFixture(t, nil, fleetAuditPinPolicyFile, pinEnv(fleetAuditProfilePinExpectedEnv))
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(1, 0))
+	active := f.get(t).Status.ActiveTaskID
+	if active == "" {
+		t.Fatal("in force: no run in flight")
+	}
+	pinRemovePolicy(t, f, fleetAuditPinPolicyFile)
+	f.gw.sends = nil
+	f.annotateStop(t, "s1")
+	f.at(t, hourAt(1, 2))
+	pinRefused(t, f, "a stop, not in force", fleetAuditProfilePinPolicyName)
+	if s := f.get(t); len(f.stopper.stops) != 1 || f.stopper.stops[0] != active || s.Status.LastHandledStop != "s1" {
+		t.Fatalf("a stop, not in force: stops = %v, lastHandledStop = %q, want %s stopped and the token handled", f.stopper.stops, s.Status.LastHandledStop, active)
+	}
+	f.tracker.state = ScheduleTaskState{Found: true, Terminal: true, Outcome: scheduleOutcomeFor(a2aStateCanceled), CompletedAt: hourAt(1, 4)}
+	f.at(t, hourAt(1, 5))
+	pinRefused(t, f, "the canceled terminal, not in force", fleetAuditProfilePinPolicyName)
+	if s := f.get(t); s.Status.ActiveTaskID != "" || len(s.Status.RecentRuns) != 1 || s.Status.RecentRuns[0].Outcome != agentv1alpha1.AgentScheduleOutcomeCancelled {
+		t.Fatalf("the canceled terminal, not in force: status = %+v, want the run settled Cancelled", s.Status)
+	}
+}
+
+// A slot claimed while the pin was in force, and not yet taken by the gateway
+// when the pin stops being in force, is dropped at the refusal: it is not
+// sent once the pin is in force again, and the schedule's next slot is the
+// one after it. A run-now claimed the same way is marked handled.
+func TestAClaimedSlotIsDroppedWhenItsPinStopsBeingInForce(t *testing.T) {
+	for _, runNow := range []bool{false, true} {
+		name := map[bool]string{false: "a cadence slot", true: "a run-now"}[runNow]
+		t.Run(name, func(t *testing.T) {
+			f, _ := pinScheduleFixture(t, nil, fleetAuditPinPolicyFile, pinEnv(fleetAuditProfilePinExpectedEnv))
+			f.at(t, hourAt(0, 45))
+			f.gw.err = fmt.Errorf("dial: %w", ErrScheduleGatewayUnavailable)
+			if runNow {
+				pinAnnotateRunNow(t, f)
+				f.at(t, hourAt(0, 50))
+			} else {
+				f.at(t, hourAt(1, 0))
+			}
+			if f.get(t).Status.PendingSlot == nil {
+				t.Fatal("in force, the gateway down: no slot claimed")
+			}
+			pinRemovePolicy(t, f, fleetAuditPinPolicyFile)
+			f.gw.err = nil
+			f.gw.sends = nil
+			f.at(t, hourAt(1, 1))
+			pinRefused(t, f, "the claim, not in force", fleetAuditProfilePinPolicyName)
+			s := f.get(t)
+			if s.Status.PendingSlot != nil {
+				t.Fatalf("the claim, not in force: PendingSlot = %+v, want it dropped", s.Status.PendingSlot)
+			}
+			if runNow && s.Status.LastHandledRunNow != pinRunNowToken {
+				t.Errorf("the run-now claim, not in force: lastHandledRunNow = %q, want %q", s.Status.LastHandledRunNow, pinRunNowToken)
+			}
+
+			pinInstallPolicy(t, f, fleetAuditPinPolicyFile)
+			f.at(t, hourAt(1, 30))
+			if cond := acceptedOf(t, f); cond == nil || cond.Status != metav1.ConditionTrue {
+				t.Fatalf("in force again: Accepted = %+v, want True", cond)
+			}
+			if len(f.gw.sends) != 0 {
+				t.Fatalf("in force again: sends = %v, want the dropped claim not sent", f.gw.sends)
+			}
+			f.at(t, hourAt(2, 0))
+			if want := slotKey(f.get(t), hourAt(2, 0)); len(f.gw.sends) != 1 || f.gw.sends[0] != want {
+				t.Fatalf("the next slot: sends = %v, want [%s]", f.gw.sends, want)
+			}
+		})
+	}
 }
