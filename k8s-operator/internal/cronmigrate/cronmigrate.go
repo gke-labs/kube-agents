@@ -269,8 +269,7 @@ func (o *Outcome) storeOnly(raw []byte, reason StoreOnlyReason, runs bool) {
 // records for PlatformAgent agent: one per profile, named from a hash so any
 // profile name fits.
 func OriginalsSecretName(agent, profile string) string {
-	sum := sha256.Sum256([]byte(profile))
-	return agent + "-hermes-cron-originals-" + hex.EncodeToString(sum[:])[:nameHashLen]
+	return agentv1alpha1.HermesCronOriginalsSecretName(agent, profile)
 }
 
 // File is one profile's cron/jobs.json, read whole.
@@ -580,7 +579,8 @@ func checkExpr(expr string) (string, string) {
 }
 
 // deliveryMode maps Hermes's deliver (a string or list, comma-separated) to
-// the CRD's two modes: local when every target is local, chat otherwise.
+// the CRD's two modes: local when every target is local or none can be
+// posted to yet (store-only), chat when the home channel is among them.
 // note is "" when the mapping loses nothing; original is what the job said.
 //
 // It loses nothing when every target is one the CRD can say: `local`, `chat`
@@ -643,6 +643,26 @@ func deliverTargets(raw json.RawMessage) []string {
 	return []string{"(unreadable)"}
 }
 
+// laneTargets is a delivery's targets as the lane they reach: no target is
+// local, as Hermes reads it; local alongside anything else adds nothing (the
+// run's report is kept either way); order and repeats don't matter.
+func laneTargets(targets []string) []string {
+	if len(targets) == 0 {
+		return []string{deliverLocal}
+	}
+	var out []string
+	for _, t := range targets {
+		if t != deliverLocal && !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return []string{deliverLocal}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // failureLane is a note for a job whose failure notices went somewhere its
 // reports didn't, or "". Hermes sends a failed run's notices to
 // failure_deliver when it names any target, else to deliver. A schedule has
@@ -651,10 +671,10 @@ func deliverTargets(raw json.RawMessage) []string {
 // carries it from the job's kept record.
 func failureLane(failure, deliver json.RawMessage) string {
 	f := deliverTargets(failure)
-	if len(f) == 0 || slices.Equal(f, deliverTargets(deliver)) {
+	if len(f) == 0 || slices.Equal(laneTargets(f), laneTargets(deliverTargets(deliver))) {
 		return ""
 	}
-	return "its failure notices went to " + strings.Join(f, ",") + ", which a schedule can't route yet, so a failed run's report goes where its other reports go"
+	return "its failure notices went to " + clip(strings.Join(f, ",")) + ", which a schedule can't route yet, so a failed run's report goes where its other reports go"
 }
 
 // originOn is whether the job's origin may be on platform: Hermes posts a

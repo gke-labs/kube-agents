@@ -209,3 +209,54 @@ func TestAFailureLaneOfItsOwnKeepsTheRecord(t *testing.T) {
 		}
 	}
 }
+
+// The failure lane is compared as the lane it reaches, as deliveryMode reads
+// deliver: no target is local, local beside another target adds nothing, and
+// order doesn't matter. Only a lane the reports didn't reach is noted.
+func TestAFailureLaneThatReachesTheReportsLaneIsNotNoted(t *testing.T) {
+	for _, tc := range []struct {
+		deliver, failure string
+		noted            bool
+	}{
+		{``, `"local"`, false},
+		{`""`, `"local"`, false},
+		{`"chat,local"`, `"local,chat"`, false},
+		{`"chat"`, `"chat,local"`, false},
+		{`"chat"`, `["local","chat","chat"]`, false},
+		{`"local"`, `"slack:C1"`, true},
+		{``, `"chat"`, true},
+	} {
+		raw := withField(withField(userJob, "deliver", tc.deliver), "failure_deliver", tc.failure)
+		o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(raw)}}, inputs(0))
+		if o.Schedule == nil {
+			t.Fatalf("%s / %s: skipped: %s", tc.deliver, tc.failure, o.Skipped)
+		}
+		noted := strings.Contains(strings.Join(o.Notes, "; "), "its failure notices went to")
+		if noted != tc.noted || (o.Original != nil) != tc.noted {
+			t.Errorf("deliver %s, failure %s: noted %v, record kept %v; want %v", tc.deliver, tc.failure, noted, o.Original != nil, tc.noted)
+		}
+	}
+}
+
+// failure_deliver is the agent's to write and not otherwise bounded: the
+// note quotes it clipped, so a long value can't flood the log.
+func TestALongFailureLaneIsClippedInTheNote(t *testing.T) {
+	long := `"slack:` + strings.Repeat("C", 4000) + `"`
+	raw := withField(withField(userJob, "deliver", `"local"`), "failure_deliver", long)
+	o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(raw)}}, inputs(0))
+	for _, n := range o.Notes {
+		if strings.Contains(n, "its failure notices went to") && len(n) > 400 {
+			t.Fatalf("the note is %d bytes; want the value clipped", len(n))
+		}
+	}
+}
+
+// The originals Secret's name is one of the operator's Secret name forms, so
+// no external MCP server's credentialsRef may name it: its keys hold job
+// prompts and chat or DM ids.
+func TestTheOriginalsSecretIsAnOperatorSecretName(t *testing.T) {
+	name := OriginalsSecretName("pa", "ops")
+	if !agentv1alpha1.IsOperatorSecretName(name) || !agentv1alpha1.IsExternalMCPReservedSecretName(name) {
+		t.Fatalf("%s isn't an operator Secret name form", name)
+	}
+}

@@ -17,6 +17,8 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"slices"
 	"strings"
 )
@@ -43,6 +45,10 @@ const (
 	// builds the name from it, and ends a name that is too long in a hash
 	// in place of the run.
 	BusRunSecretInfix = "-bus-run-" // #nosec G101 -- Part of a Secret name, not a credential
+	// HermesCronOriginalsSecretInfix names the Secret keeping one profile's
+	// original Hermes cron records, <name>-hermes-cron-originals-<profile hash>
+	// (the cron import, #10780): records hold job prompts and chat or DM ids.
+	HermesCronOriginalsSecretInfix = "-hermes-cron-originals-" // #nosec G101 -- Part of a Secret name, not a credential
 
 	// operatorSecretNameAgent stands for the agent's name in the written
 	// form of a name form.
@@ -51,6 +57,9 @@ const (
 	// behind the infix in the written form of the two infix forms.
 	operatorSecretNameClass = "<class>"
 	operatorSecretNameRun   = "<run>"
+	// operatorSecretNameProfileHash stands for a profile's name hash behind
+	// the cron originals infix.
+	operatorSecretNameProfileHash = "<profile-hash>"
 )
 
 // operatorSecretNameKind says how a name form is made.
@@ -150,6 +159,7 @@ func OperatorSecretNameForms() []OperatorSecretNameForm {
 		ending(credentialProxyControlSecretSuffix, operatorSecretNameOther),
 		ending(profileIdentitiesSecretSuffix, operatorSecretNameOther),
 		infix(BusRunSecretInfix, operatorSecretNameRun, operatorSecretNameOther),
+		infix(HermesCronOriginalsSecretInfix, operatorSecretNameProfileHash, operatorSecretNameOther),
 	)
 }
 
@@ -252,3 +262,16 @@ func SharedCredentialsSecretKeys() []string {
 func IsSharedCredentialsSecretKey(name, key string) bool {
 	return name == SharedCredentialsSecretName && slices.Contains(sharedCredentialsSecretKeys, key)
 }
+
+// HermesCronOriginalsSecretName is the Secret keeping profile's original
+// Hermes cron records for the PlatformAgent agentName (the cron import,
+// #10780): one per profile, named from a hash of the profile so any profile
+// name fits.
+func HermesCronOriginalsSecretName(agentName, profile string) string {
+	sum := sha256.Sum256([]byte(profile))
+	return agentName + HermesCronOriginalsSecretInfix + hex.EncodeToString(sum[:])[:hermesCronOriginalsHashLen]
+}
+
+// hermesCronOriginalsHashLen is how much of the profile's hash names its
+// originals Secret.
+const hermesCronOriginalsHashLen = 10
