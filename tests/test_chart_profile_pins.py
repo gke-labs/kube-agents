@@ -53,6 +53,12 @@ PINS = {
     "helpers": ("helpersProfilePinExpectedEnv", "helpersProfilePinPolicyName", "kube-agents.helpersScriptPinShips"),
     "fleet-audit": ("fleetAuditProfilePinExpectedEnv", "fleetAuditProfilePinPolicyName", "kube-agents.fleetAuditPinShips"),
 }
+# The templates that render under each pin's guard: its policy, the
+# PlatformAgent, and for helpers the operator's image repositories.
+GUARD_CALLERS = {
+    "helpers": ["helpers-script-paths-admission-policy.yaml", "operator-deployment.yaml", "platform-agent-cr.yaml"],
+    "fleet-audit": ["fleet-audit-admission-policy.yaml", "platform-agent-cr.yaml"],
+}
 # (sets, kube version, whether the pins ship).
 GUARD_CASES = (
     ((), None, True),
@@ -143,8 +149,7 @@ class TheProfilePinsAreTheChartsAndTheOperatorsAlike(unittest.TestCase):
         for pin, (_, _, define) in PINS.items():
             with self.subTest(pin=pin):
                 callers = sorted(f.name for f in TEMPLATES.iterdir() if f.is_file() and f'include "{define}"' in f.read_text())
-                self.assertIn("platform-agent-cr.yaml", callers)
-                self.assertEqual(2, len(callers), callers)
+                self.assertEqual(GUARD_CALLERS[pin], callers)
                 setters = sorted(f.name for f in TEMPLATES.iterdir() if f.is_file() and f'"{self.entry(pin)}"' in f.read_text())
                 self.assertEqual(["_helpers.tpl"], setters, f"{self.entry(pin)} is set outside the reserved list")
 

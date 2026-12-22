@@ -44,9 +44,11 @@ the policy to the chart's helpers profile.
 
 Rendered under kube-agents.helpersScriptPinShips, the one guard platform-agent-cr.yaml also
 sets the broker's CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES and
-CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES, and KUBEAGENTS_HELPERS_PROFILE_PIN_EXPECTED,
-under: the broker serves those routes only where this policy ships, and the operator passes them
-to the broker only while this policy is in force.
+CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES and KUBEAGENTS_HELPERS_PROFILE_PIN_EXPECTED
+under, and operator-deployment.yaml the operator's HELPERS_PROFILE_IMAGE_REPOSITORIES: the
+broker serves those routes, and the operator renders sa-role-watch-canary, only where this
+policy ships, and the operator passes the routes to the broker only while this policy is in
+force.
 
 Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
 */}}
