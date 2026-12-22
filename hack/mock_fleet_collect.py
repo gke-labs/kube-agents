@@ -89,10 +89,9 @@ WATCHER_POD_UID = "watcher-pod-uid"
 WATCHER_AUDIENCE = "watcher-aud"
 SHELL_AUDIENCE = "shell-aud"
 CHAT_AUDIENCE = "chat-aud"
-MOCK_SA_TOKEN = "mock-sa-token\n"
-MOCK_ADC_CLIENT_ID = "mock-client"
-MOCK_ADC_CLIENT_SECRET = "mock-secret"
-MOCK_ADC_REFRESH_TOKEN = "mock-refresh"
+MOCK_BEARER_PLACEHOLDER = "mock-sa-placeholder\n"
+MOCK_ADC_CLIENT_LABEL = "mock-client"
+MOCK_ADC_PLACEHOLDER = "mock-placeholder"
 MOCK_POLICY_BLOCKED_MESSAGE = "blocked"
 
 BINARY_MOCK_FLEET = "mock-fleet"
@@ -516,7 +515,7 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
 
         ca_cert = tmp_path / "mock-fleet-ca.crt"
         token_file = tmp_path / "sa.token"
-        token_file.write_text(MOCK_SA_TOKEN, encoding="utf-8")
+        token_file.write_text(MOCK_BEARER_PLACEHOLDER, encoding="utf-8")
         adc_file = tmp_path / "adc.json"
         policy_file = tmp_path / "policy.json"
         policy_file.write_text(
@@ -562,16 +561,15 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
             clusters = int(applied_cfg["clusters"])
             cluster_domain = str(applied_cfg.get("cluster_domain") or DEFAULT_CLUSTER_DOMAIN)
 
-            adc_file.write_text(
-                json.dumps({
-                    "type": "authorized_user",
-                    "client_id": MOCK_ADC_CLIENT_ID,
-                    "client_secret": MOCK_ADC_CLIENT_SECRET,
-                    "refresh_token": MOCK_ADC_REFRESH_TOKEN,
-                    "quota_project_id": project_id,
-                }),
-                encoding="utf-8",
-            )
+            # Synthetic ADC fixture for local mock-fleet oauth2 stub; no real credential.
+            adc_payload = {
+                "type": "authorized_user",
+                "client_id": MOCK_ADC_CLIENT_LABEL,
+                "client_secret": MOCK_ADC_PLACEHOLDER,
+                "refresh_token": MOCK_ADC_PLACEHOLDER,
+                "quota_project_id": project_id,
+            }
+            adc_file.write_text(json.dumps(adc_payload), encoding="utf-8")
 
             profiles_dir = tmp_path / "profiles"
             write_cluster_profiles(profiles_dir, project_id=project_id, location=location, clusters=clusters)
