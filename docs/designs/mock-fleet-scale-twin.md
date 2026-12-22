@@ -177,7 +177,7 @@ The mock fleet, the mock LLM, the profiles, the manifests and the runner exist a
 
 - No continuous integration lane and no `make` target runs a profile.
 - No script configures a kube-agents install to use the mocks. [Put an install behind the mocks](#put-an-install-behind-the-mocks) has the settings.
-- No shipped profile has been run against an install, so the limits in the profiles are starting values, not measured ones.
+- One run has put an install behind the mocks, with `l3-enterprise` and a scope of two projects, so the install saw 120 clusters. One run does not calibrate a profile: the limits in the profiles are starting values.
 
 ## Limitations
 
