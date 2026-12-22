@@ -1916,7 +1916,7 @@ class BridgeImageBuildTest(unittest.TestCase):
             ["FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS build", "FROM ${DISTROLESS_IMAGE}:${DISTROLESS_VERSION}"],
         )
         self.assertRegex(dockerfile, r"(?m)^ARG DISTROLESS_IMAGE=gcr\.io/distroless/static$")
-        self.assertIn("go build -trimpath -o /out/hermes-bridge ./cmd/hermes-bridge", dockerfile)
+        self.assertIn('go build -trimpath -ldflags="-s -w" -o /out/hermes-bridge ./cmd/hermes-bridge', dockerfile)
         # At the path the image always had it, for a declared sidecar's `command`.
         self.assertIn("COPY --from=build /out/hermes-bridge /usr/local/bin/hermes-bridge", dockerfile)
         # The binary is the ENTRYPOINT: there is no shell for an entrypoint
