@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"testing"
 	"time"
@@ -210,5 +211,45 @@ func TestTheTriageGateReadsTheRunsState(t *testing.T) {
 	report.State = lib.StateFailed
 	if why := r.g.triageIncidentRefusal(report); why == "" {
 		t.Fatal("a failed run's report taken")
+	}
+}
+
+// teamsThreadedReporter is a threadedReporter on Teams, whose posts the
+// bridge keeps no incident row for (incidentKeptOn).
+type teamsThreadedReporter struct{ threadedReporter }
+
+func (f *teamsThreadedReporter) homeChannel() string { return teamsHomeID }
+
+func (f *teamsThreadedReporter) Backend() string { return lib.NotifyPlatformTeams }
+
+func (f *teamsThreadedReporter) postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage, incidentSource string) (homePost, error) {
+	post, err := f.threadedReporter.postHomeReport(ctx, home, thread, text, chat, incidentSource)
+	post.Platform = lib.NotifyPlatformTeams
+	return post, err
+}
+
+// TestATeamsTriageReportIsNotRelayedUnderTheTriageSource: the bridge keeps
+// no Teams incident row, so a triage report posted into a Teams thread,
+// though it passes the gate, is relayed with no source: an apply under it
+// is never framed as one with a row to act on.
+func TestATeamsTriageReportIsNotRelayedUnderTheTriageSource(t *testing.T) {
+	t.Parallel()
+	r, _, incidents := triageRig(t, "event-watcher")
+	home := &teamsThreadedReporter{}
+	d := threadDelivery()
+	d.Platform, d.ChatID, d.ThreadID = lib.NotifyPlatformTeams, teamsHomeID, teamsAlertThread
+	d.IncidentSource = lib.IncidentSourceTriage
+	report := ScheduledReport{Text: triageOffers, TriggerName: "event-watcher/k8s-event", State: lib.StateCompleted, JobKey: "job", TaskID: "task-000000000000a005"}
+	if why := r.g.triageIncidentRefusal(report); why != "" {
+		t.Fatalf("the report does not pass the gate: %s", why)
+	}
+	if _, err := r.g.postThreadDelivery(context.Background(), home, teamsHomeID, d, report, "corr-1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := home.relayedSources(); len(got) != 1 || got[0] != "" {
+		t.Errorf("relayed under %q, want none", got)
+	}
+	if got := incidents.keptSources(); len(got) != 0 {
+		t.Errorf("kept under %v, want none", got)
 	}
 }

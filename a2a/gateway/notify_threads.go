@@ -228,10 +228,11 @@ func (g *Gateway) postThreadDelivery(ctx context.Context, reporter homeReporter,
 	// the delivery's own source below, which is never the alert runs'
 	// (lib.ValidIncidentSource). A triage report is relayed under the
 	// triage source, which an apply acts on, only when its row would be
-	// kept (triageIncidentRefusal); else as any other report, so a failure
-	// notice is never framed as a report to apply.
+	// kept (triageIncidentRefusal, on a platform the bridge keeps a row
+	// for, incidentKeptOn); else as any other report, so a failure notice,
+	// or a Teams post no row can back, is never framed as a report to apply.
 	relayed := postedIncidentSource(report)
-	if d.IncidentSourceOf() == lib.IncidentSourceTriage && g.triageIncidentRefusal(report) == "" {
+	if d.IncidentSourceOf() == lib.IncidentSourceTriage && incidentKeptOn(d.Platform) && g.triageIncidentRefusal(report) == "" {
 		relayed = lib.IncidentSourceTriage
 	}
 	post, err := reporter.postHomeReport(ctx, home, thread, report.Text, report.Chat, relayed)

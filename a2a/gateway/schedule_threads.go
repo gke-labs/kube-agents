@@ -323,7 +323,7 @@ func (g *Gateway) keepIncidentAs(ctx context.Context, post homePost, report Sche
 		g.log.Debug("no incident writer; the posted report is not kept for replies", logArgs...)
 		return
 	}
-	if post.Platform != lib.NotifyPlatformSlack && post.Platform != lib.NotifyPlatformGchat {
+	if !incidentKeptOn(post.Platform) {
 		g.log.Debug("the bridge keeps no incident on this platform; the posted report is not kept for replies", append(logArgs, "platform", post.Platform)...)
 		return
 	}
@@ -334,6 +334,12 @@ func (g *Gateway) keepIncidentAs(ctx context.Context, post homePost, report Sche
 	if err := g.reportIncidents.keepReportIncident(context.WithoutCancel(ctx), post.Platform, post.ChatID, thread, report.Text, source); err != nil {
 		g.log.Warn("posted report not kept for replies in its thread", append(logArgs, "err", err)...)
 	}
+}
+
+// incidentKeptOn reports whether the bridge keeps an incident row for a
+// post on platform: Slack and Google Chat. It keeps no Teams incident.
+func incidentKeptOn(platform string) bool {
+	return platform == lib.NotifyPlatformSlack || platform == lib.NotifyPlatformGchat
 }
 
 // triageIncidentRefusal is why report may not be kept or relayed under
