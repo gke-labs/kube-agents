@@ -157,7 +157,7 @@ func collectorChildSealCommand(audit string) string {
 // collectorChildRecordSteps is the record route for an audit whose collector, collect.py, reads
 // one cluster (#9572). Each child collects its own cluster and returns its collection as a
 // sealed record (`record --from-manifest ... --seal`), which carries the audit's check roster,
-// so neither prompt has to. The seal runs as its own plain command, so it qualifies for the
+// so no canary's prompt has to. The seal runs as its own plain command, so it qualifies for the
 // worker's verbatim allowlist (#5620): the worker returns the record from that call's stdout,
 // and the model never retypes it. The parent merges the records by the saved paths, each bound
 // to the cluster it delegated. It has no collector manifest of its own, so it finishes with the

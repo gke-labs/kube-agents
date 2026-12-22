@@ -990,7 +990,7 @@ func TestTheRetrospectiveCanaryAssemblesFromTheMergesManifest(t *testing.T) {
 }
 
 // The collector canaries' children collect their own cluster and return a sealed record built
-// from the collector's manifest, so neither prompt carries the check roster; the parent merges
+// from the collector's manifest, so no canary's prompt carries the check roster; the parent merges
 // the records by saved path, each bound to its delegated cluster, and finishes with the waiver,
 // since it holds no collector manifest of its own.
 // The seal a cluster child runs, placeholders filled, qualifies under the shipped verbatim
@@ -1019,7 +1019,13 @@ func TestTheChildsSealCommandIsTheOneTheWorkerReturnsVerbatim(t *testing.T) {
 	var audits []string
 	for _, row := range builtinSchedules(builtinTestAgent()) {
 		for _, m := range sealed.FindAllStringSubmatch(row.Spec.Prompt, -1) {
-			if strings.Contains(row.Spec.Prompt, collectorChildSealCommand(m[1])) && !slices.Contains(audits, m[1]) {
+			// A seal spelled any other way than the helper's would never qualify for the
+			// worker's verbatim route, so it fails here rather than drop out of the scan.
+			if !strings.Contains(row.Spec.Prompt, collectorChildSealCommand(m[1])) {
+				t.Errorf("%s: its prompt runs a %s seal that isn't collectorChildSealCommand's", row.Name, m[1])
+				continue
+			}
+			if !slices.Contains(audits, m[1]) {
 				audits = append(audits, m[1])
 			}
 		}
