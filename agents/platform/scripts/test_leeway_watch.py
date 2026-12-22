@@ -5246,6 +5246,24 @@ class ScriptRunStateTests(unittest.TestCase):
         self.assertIn(watch.RECOVERED_LINE, out)
         self.assertIsNone(self.store.state()["last_failure"])
 
+    def test_a_record_that_cannot_be_loaded_is_a_failed_tick_that_saves_nothing(self) -> None:
+        # The store's refusal of a superseded seed (#10820), and any other
+        # load failure, is a failed tick named by its class: never an empty
+        # ledger, which would post every open finding as new.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "fleet-audit" / "scripts"))
+        import report_status  # noqa: PLC0415 - the store client, for its error
+
+        for error in (report_status.SeedSuperseded("seed superseded", 409), report_status.ReportStoreError("refused", 403)):
+            with self.subTest(error=type(error).__name__):
+                self.store = FakeHelperState(load_error=error)
+                fleet = self.ok_fleet()
+                out, err = self.run_main(fleet)
+                self.assertIn(watch.FAILED_REASON_LEDGER, out)
+                self.assertNotIn("pod placement problem", out)
+                self.assertIn(f"loading its run record: {type(error).__name__}", err)
+                self.assertEqual([], self.store.saves)
+                self.assertEqual([], fleet.rounds)
+
     def test_a_run_that_never_reached_a_round_keeps_the_loaded_state(self) -> None:
         self.run_main(self.ok_fleet())
         loaded_state = self.store.state()

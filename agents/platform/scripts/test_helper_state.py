@@ -61,6 +61,10 @@ class FakeBroker:
         self.unavailable = False
         # Answer a state record's PUT 409 as the listener does for a store path it can't use.
         self.path_conflict = False
+        # The listener's had-builtin-run mark (#10820): a stream gets it once
+        # a builtin run's ring entry or latest and that run's saved record are
+        # both there, and keeps it. A marked stream's seed read is refused 409.
+        self.marks: set[str] = set()
         broker = self
         prefix = "/v1/audit-reports/"
 
@@ -102,6 +106,8 @@ class FakeBroker:
                 if routed is None:
                     return None
                 stream, rest, _ = routed
+                if rest == ["runs", "state-seed"] and broker.mark_if_due(stream):
+                    return self.answer(409, report_status.LISTENER_SEED_SUPERSEDED)
                 if rest == ["latest"] and stream in broker.latest:
                     data, writer = broker.latest[stream]
                     return self.answer(200, writer=writer, raw=data)
@@ -138,8 +144,10 @@ class FakeBroker:
                     if (stream, name) in broker.records and broker.records[(stream, name)] != data:
                         return self.answer(409, {"error": "written already"})
                     broker.records[(stream, name)] = data
+                    broker.mark_if_due(stream)
                     return self.answer(204)
                 broker.ring[(stream, name)] = (data, writer)
+                broker.mark_if_due(stream)
                 return self.answer(204)
 
             def log_message(self, *args):
@@ -151,6 +159,17 @@ class FakeBroker:
     @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self.server.server_port}"
+
+    def mark_if_due(self, stream: str) -> bool:
+        """Whether `stream` has the mark, leaving it when a builtin entry's task has a saved record."""
+        if stream not in self.marks:
+            writers = [w for (s, _), (_, w) in self.ring.items() if s == stream]
+            if stream in self.latest:
+                writers.append(self.latest[stream][1])
+            prefix = f"builtin-schedule:{stream}:"
+            if any(w.startswith(prefix) and (stream, f"state-{w[len(prefix):]}") in self.records for w in writers):
+                self.marks.add(stream)
+        return stream in self.marks
 
     def close(self):
         self.server.shutdown()
@@ -311,6 +330,43 @@ class LoadTest(HelperStateTestCase):
     def test_a_record_shaped_seed_loads(self):
         seed = {"run_id": "seed", "v": 1, "state": {"n": 0}, "failure": None}
         self.broker.records[(STREAM, "state-seed")] = json.dumps(seed).encode()
+        self.assertEqual(("seed", seed), helper_state.load(STREAM))
+
+    def test_a_marked_stream_loads_its_runs_record_not_the_seed(self):
+        # #10820: once a run saved and published, the listener refuses the
+        # seed, and load returns the run's record without reading it.
+        seed = {"run_id": "seed", "v": 1, "state": {"n": 0}, "failure": None}
+        self.broker.records[(STREAM, "state-seed")] = json.dumps(seed).encode()
+        self.run_ok("task-1", {"n": 1})
+        self.assertIn(STREAM, self.broker.marks)
+        self.as_task("task-2")
+        self.assertEqual(
+            ("task-1", {"run_id": "task-1", "v": 1, "state": {"n": 1}, "failure": None}),
+            helper_state.load(STREAM),
+        )
+
+    def test_a_marked_stream_with_no_reachable_record_raises_seed_superseded(self):
+        # The mark stays after the run's record is gone: the seed is not a
+        # fallback, so load fails closed rather than roll the stream back.
+        seed = {"run_id": "seed", "v": 1, "state": {"n": 0}, "failure": None}
+        self.broker.records[(STREAM, "state-seed")] = json.dumps(seed).encode()
+        self.run_ok("task-1", {"n": 1})
+        del self.broker.records[(STREAM, "state-task-1")]
+        self.as_task("task-2")
+        with self.assertRaises(report_status.SeedSuperseded):
+            helper_state.load(STREAM)
+
+    def test_a_run_whose_record_save_failed_leaves_the_stream_unmarked(self):
+        # The record is written before the ring entry, so a failed save
+        # publishes nothing and the next run still starts from the seed.
+        seed = {"run_id": "seed", "v": 1, "state": {"n": 0}, "failure": None}
+        self.broker.records[(STREAM, "state-seed")] = json.dumps(seed).encode()
+        self.broker.path_conflict = True
+        with self.assertRaises(report_status.ReportStoreError):
+            self.run_ok("task-1", {"n": 1})
+        self.broker.path_conflict = False
+        self.assertNotIn(STREAM, self.broker.marks)
+        self.as_task("task-2")
         self.assertEqual(("seed", seed), helper_state.load(STREAM))
 
     def test_a_publish_key_that_cannot_be_read_fails_closed(self):
@@ -556,7 +612,7 @@ class SaveFailedTest(HelperStateTestCase):
 
         for mutant in (mutated_state, emptied_state):
             with self.subTest(mutant=mutant.__name__):
-                self.broker.records.clear(), self.broker.ring.clear(), self.broker.latest.clear()
+                self.broker.records.clear(), self.broker.ring.clear(), self.broker.latest.clear(), self.broker.marks.clear()
                 with mock.patch.object(helper_state, "_publish", mutant), self.assertRaises(AssertionError):
                     self.assert_carries_the_loaded_state()
 
