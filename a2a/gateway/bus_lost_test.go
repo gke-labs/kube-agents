@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"k8s.io/client-go/kubernetes/fake"
@@ -22,10 +21,8 @@ import (
 )
 
 const (
-	busLostHost         = "127.0.0.1"
-	busLostStartTimeout = 10 * time.Second
-	busLostClientName   = "gateway-test"
-	streamWaitLogMsg    = "waiting for the stream to be created"
+	busLostClientName = "gateway-test"
+	streamWaitLogMsg  = "waiting for the stream to be created"
 )
 
 // busLostRig is a gateway behind a local busproxy in front of an embedded
@@ -35,17 +32,16 @@ type busLostRig struct {
 	g       *Gateway
 	client  *lib.Client
 	url     string
+	busURL  string
 	mapFile string
 	proxy   *busproxy.Proxy
-	srv     *natsserver.Server
 }
 
 func newBusLostRig(t *testing.T, clientOpts ...lib.ClientOption) *busLostRig {
 	t.Helper()
-	r := &busLostRig{}
-	r.start(t)
-	r.proxy, r.url = busproxy.Start(t, r.srv.ClientURL())
-	provision(t, r.srv.ClientURL())
+	r := &busLostRig{busURL: busproxy.StartBareBus(t)}
+	r.proxy, r.url = busproxy.Start(t, r.busURL)
+	provision(t, r.busURL)
 	mapFile := filepath.Join(t.TempDir(), "principal-map")
 	if err := os.WriteFile(mapFile, []byte("1001 test:bnaylor\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -93,27 +89,6 @@ func (r *busLostRig) newGateway(t *testing.T) *Gateway {
 	return r.gatewayOn(t, client)
 }
 
-func (r *busLostRig) start(t *testing.T) {
-	t.Helper()
-	s, err := natsserver.NewServer(&natsserver.Options{
-		Host:      busLostHost,
-		Port:      -1,
-		JetStream: true,
-		StoreDir:  t.TempDir(),
-		NoLog:     true,
-		NoSigs:    true,
-	})
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	go s.Start()
-	if !s.ReadyForConnections(busLostStartTimeout) {
-		t.Fatal("nats-server not ready")
-	}
-	t.Cleanup(s.Shutdown)
-	r.srv = s
-}
-
 // stop takes the bus away and waits until the gateway's client has noticed.
 func (r *busLostRig) stop(t *testing.T) {
 	t.Helper()
@@ -132,7 +107,7 @@ func (r *busLostRig) restart(t *testing.T) {
 // term reads the registry's term marker straight from the bus.
 func (r *busLostRig) term(t *testing.T) uint64 {
 	t.Helper()
-	nc, err := nats.Connect(r.srv.ClientURL())
+	nc, err := nats.Connect(r.busURL)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -364,7 +339,7 @@ func TestAGiveUpDuringTheBindIsTheGiveUp(t *testing.T) {
 	shortBusWatch(t, time.Second)
 	waiting := newLogSignal(streamWaitLogMsg)
 	r := newBusLostRig(t, lib.WithLogger(slog.New(waiting)))
-	nc, err := nats.Connect(r.srv.ClientURL())
+	nc, err := nats.Connect(r.busURL)
 	if err != nil {
 		t.Fatal(err)
 	}
