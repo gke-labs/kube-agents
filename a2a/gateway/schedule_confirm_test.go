@@ -296,15 +296,15 @@ func TestScheduleContent_NormalizesAndRefuses(t *testing.T) {
 		"duplicate skill": func(c *scheduleContent) { c.Skills = []string{"s", "s"} },
 		"stream param":    func(c *scheduleContent) { c.Parameters = map[string]string{"stream": "AUDIT"} },
 		// What the operator or the CRD would refuse after the confirm.
-		"cron out of range":  func(c *scheduleContent) { c.Schedule = "99 99 99 99 99" },
-		"cron words":         func(c *scheduleContent) { c.Schedule = "every monday at nine am" },
-		"no date matches":    func(c *scheduleContent) { c.Schedule = "0 0 30 2 *" },
-		"time zone prefix":   func(c *scheduleContent) { c.Schedule = "TZ=UTC 0 * * *" },
-		"schedule too long":  func(c *scheduleContent) { c.Schedule = "0 9 * * " + strings.Repeat("1,", 60) + "1" },
-		"prompt too long":    func(c *scheduleContent) { c.Prompt = strings.Repeat("é", scheduleMaxPromptLen+1) },
-		"profile too long":   func(c *scheduleContent) { c.Profile = strings.Repeat("a", 64) },
-		"too many params":    func(c *scheduleContent) { c.Parameters = manyParameters(scheduleMaxParameters + 1) },
-		"too many skills":    func(c *scheduleContent) { c.Skills = manySkills(scheduleMaxSkills + 1) },
+		"cron out of range": func(c *scheduleContent) { c.Schedule = "99 99 99 99 99" },
+		"cron words":        func(c *scheduleContent) { c.Schedule = "every monday at nine am" },
+		"no date matches":   func(c *scheduleContent) { c.Schedule = "0 0 30 2 *" },
+		"time zone prefix":  func(c *scheduleContent) { c.Schedule = "TZ=UTC 0 * * *" },
+		"schedule too long": func(c *scheduleContent) { c.Schedule = "0 9 * * " + strings.Repeat("1,", 60) + "1" },
+		"prompt too long":   func(c *scheduleContent) { c.Prompt = strings.Repeat("é", scheduleMaxPromptLen+1) },
+		"profile too long":  func(c *scheduleContent) { c.Profile = strings.Repeat("a", 64) },
+		"too many params":   func(c *scheduleContent) { c.Parameters = manyParameters(scheduleMaxParameters + 1) },
+		"too many skills":   func(c *scheduleContent) { c.Skills = manySkills(scheduleMaxSkills + 1) },
 	} {
 		c := ok
 		change(&c)

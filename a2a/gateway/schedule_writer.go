@@ -52,8 +52,8 @@ import (
 // The actions act on the requester's own schedules alone: a user schedule
 // (not a built-in: no builtin origin label and no PlatformAgent controller)
 // whose creator annotations name the verified requester. Create and update
-// are refused until the person's explicit confirm of the exact schedule lands
-// (I-453 A); nothing is written for them.
+// only propose: the write happens when the person confirms the exact
+// schedule (I-453 A, schedule_confirm.go), and nothing is written before.
 
 const (
 	// scheduleAskRetry paces the subscription's retries.
@@ -86,13 +86,6 @@ const (
 // isn't registered on it (it isn't the replica serving the asks) or it
 // doesn't know the creator policy's uid.
 const scheduleConfirmNotAvailableText = "creating or changing a schedule needs your explicit confirm of the exact schedule, and this gateway can't ask for that confirm right now; nothing was written. Listing, running, pausing, resuming and deleting your own schedules still work."
-
-// scheduleRunNowAnnotation asks the operator for one run now: a token the
-// schedule's status hasn't handled yet starts a run, or joins the one in
-// flight (docs/designs/scheduling-on-profiles.md, section 7). The creator
-// admission policy lets the namespace's listed gateway change it alone on a
-// creator-named schedule (#9233).
-const scheduleRunNowAnnotation = "kubeagents.x-k8s.io/run-now"
 
 // scheduleNow is the clock run's active-run check reads; tests replace it.
 var scheduleNow = time.Now
@@ -683,7 +676,11 @@ func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, a
 		if annotations == nil {
 			annotations = map[string]string{}
 		}
-		annotations[scheduleRunNowAnnotation] = scheduleRunToken()
+		// The run-now annotation (agentScheduleRunNowAnnotation) asks the
+		// operator for one run now; the creator admission policy lets the
+		// namespace's listed gateway change it alone on a creator-named
+		// schedule (#9233).
+		annotations[agentScheduleRunNowAnnotation] = scheduleRunToken()
 		u.SetAnnotations(annotations)
 		if err := g.scheduleStore.Update(ctx, u); err != nil {
 			g.log.Warn("schedule run-now write failed", "action", action, "name", u.GetName(), "err", err)

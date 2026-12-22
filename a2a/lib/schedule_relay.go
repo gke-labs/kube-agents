@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -104,7 +105,8 @@ const (
 const MaxScheduleAskBytes = 64 << 10
 
 // ParseScheduleAsk reads an ask, refusing anything over MaxScheduleAskBytes,
-// unknown fields, or an empty credential or action.
+// unknown fields, anything after the one JSON value, or an empty credential
+// or action.
 func ParseScheduleAsk(data []byte) (ScheduleAsk, error) {
 	var ask ScheduleAsk
 	if len(data) > MaxScheduleAskBytes {
@@ -114,6 +116,9 @@ func ParseScheduleAsk(data []byte) (ScheduleAsk, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&ask); err != nil {
 		return ScheduleAsk{}, fmt.Errorf("the ask: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return ScheduleAsk{}, fmt.Errorf("the ask has data after its one JSON value")
 	}
 	if ask.Credential == "" || ask.Action == "" {
 		return ScheduleAsk{}, fmt.Errorf("the ask needs a credential and an action")

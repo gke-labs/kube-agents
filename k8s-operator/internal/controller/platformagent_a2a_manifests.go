@@ -56,7 +56,6 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
-	authenticationv1 "k8s.io/api/authentication/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -11109,26 +11108,13 @@ func (r *PlatformAgentReconciler) agentScheduleCreatorPolicyUID(ctx context.Cont
 }
 
 // creatorPolicyOperator is the operator's own username, for the creator
-// policy check: OperatorUsername when set (tests), otherwise asked of the
-// API server once and kept.
+// policy check: OperatorUsername when set (tests), otherwise operatorUsername,
+// asked of the API server once and kept.
 func (r *PlatformAgentReconciler) creatorPolicyOperator(ctx context.Context) (string, error) {
 	if r.OperatorUsername != nil {
 		return r.OperatorUsername(ctx)
 	}
-	r.selfMu.Lock()
-	defer r.selfMu.Unlock()
-	if r.selfName != "" {
-		return r.selfName, nil
-	}
-	review := &authenticationv1.SelfSubjectReview{}
-	if err := r.Create(ctx, review); err != nil {
-		return "", err
-	}
-	if review.Status.UserInfo.Username == "" {
-		return "", fmt.Errorf("the API server reported no username")
-	}
-	r.selfName = review.Status.UserInfo.Username
-	return r.selfName, nil
+	return r.operatorUsername(ctx)
 }
 
 // withA2AGatewayScheduleCreate adds create on AgentSchedules to role, the

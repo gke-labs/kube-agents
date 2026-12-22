@@ -492,13 +492,13 @@ func TestScheduleAsk_RunWritesTheRunNowAnnotationAlone(t *testing.T) {
 		t.Fatalf("run mine = %+v, want ok", ans)
 	}
 	after := r.store.items["mine"]
-	token := after.GetAnnotations()[scheduleRunNowAnnotation]
+	token := after.GetAnnotations()[agentScheduleRunNowAnnotation]
 	if !strings.HasPrefix(token, "chat-") {
 		t.Fatalf("run-now = %q, want a fresh chat- token", token)
 	}
 	// Everything but the run-now annotation is as it was.
 	gotAnn := after.GetAnnotations()
-	delete(gotAnn, scheduleRunNowAnnotation)
+	delete(gotAnn, agentScheduleRunNowAnnotation)
 	if !equality.Semantic.DeepEqual(gotAnn, before.GetAnnotations()) {
 		t.Fatalf("run changed other annotations: %v, was %v", gotAnn, before.GetAnnotations())
 	}
@@ -512,7 +512,7 @@ func TestScheduleAsk_RunWritesTheRunNowAnnotationAlone(t *testing.T) {
 	if ans := r.call(t, r.pod, "run", "mine"); ans.Code != lib.ScheduleCodeOK {
 		t.Fatalf("second run = %+v", ans)
 	}
-	if next := r.store.items["mine"].GetAnnotations()[scheduleRunNowAnnotation]; next == token {
+	if next := r.store.items["mine"].GetAnnotations()[agentScheduleRunNowAnnotation]; next == token {
 		t.Fatalf("the second run repeated the token %q", token)
 	}
 	writes := len(r.store.written())

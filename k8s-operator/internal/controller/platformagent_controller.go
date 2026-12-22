@@ -642,8 +642,6 @@ type PlatformAgentReconciler struct {
 	// for the AgentSchedule creator policy check (creatorPolicyOperator);
 	// nil asks the API server.
 	OperatorUsername func(context.Context) (string, error)
-	selfMu           sync.Mutex
-	selfName         string
 
 	// prunedUsageStatus records, per CR, when the served CRD was last seen to
 	// drop status.usage on a write: the operator is running ahead of its CRD.
