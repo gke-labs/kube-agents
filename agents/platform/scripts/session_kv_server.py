@@ -423,6 +423,11 @@ GATE_CLOSED_KEY = "closed"
 # the note is sent, or found to have no thread, once.
 # Spelled `json_extract(gate_record, '$.close_noted')` in the queries.
 GATE_CLOSE_NOTED_KEY = "close_noted"
+# Set in a queued row's gate_record when `_post_alert_queued` finishes (to
+# `{platform, chat_id, thread_id}` when the alert landed in a thread, or an
+# empty object `{}` when it did not), so a `/closed` after the post ends reads
+# that row's own destination instead of a stale shared-session routing entry.
+GATE_POSTED_ALERT_KEY = "posted_alert"
 # Who started a row's triage (`triage_route`): '' for the inject path's own
 # start, `watcher` for a row the gate allowed, `legacy` for one the gate
 # allowed and the watcher (or the expiry) handed back to that start.
@@ -6242,6 +6247,7 @@ _PROFILE_SEGMENT_RE = re.compile(r"\A(?!\.{1,2}\Z)[\w.-]+\Z")
 # stricter scrub than the report body does: the body is posted to the user's
 # channel as written, but a label is never prose and has no such claim on being
 # preserved.
+_LABEL_TOKEN_REPLACEMENT = "[token]"
 _LABEL_NEWLINE_RE = re.compile(r"[\r\n\t]+")
 _LABEL_TOKEN_RE = re.compile(
     r"<\|(?:im_start|im_end|endoftext|system|user|assistant)\|>"
@@ -6273,7 +6279,7 @@ def _sanitize_label(value: str) -> str:
     a line that is otherwise one sentence.
     """
     flattened = _LABEL_NEWLINE_RE.sub(" ", value or "").strip()
-    neutralised = _LABEL_TOKEN_RE.sub("[token]", flattened)
+    neutralised = _LABEL_TOKEN_RE.sub(_LABEL_TOKEN_REPLACEMENT, flattened)
     if len(neutralised) > CRON_REPORT_MAX_LABEL_CHARS:
         neutralised = neutralised[:CRON_REPORT_MAX_LABEL_CHARS].rstrip() + "…"
     return neutralised
@@ -9126,7 +9132,7 @@ TRIAGE_GATE_FAILED = "failed"
 TRIAGE_GATE_DECIDING_RETRY_AFTER_S = 30
 # A routed send is not started with less than this left of the budget.
 TRIAGE_GATE_MIN_SEND_S = 2.0
-# How long an allowed row waits for /started or /legacy before the store hands
+# How long an allowed row waits for /started, /legacy or /closed before the store hands
 # it to its own triage start. Past the watcher's worst submit (three tries and
 # its breaker's longest cooldown, 300 s), and inside the card watchdog's hour.
 TRIAGE_GATE_EXPIRY_SECONDS = 15 * SECONDS_PER_MINUTE
@@ -9355,6 +9361,12 @@ def _queued_gate_post_running(row_id: int) -> bool:
         return entry is not None and not entry.overdue()
 
 
+def _queued_gate_post_present(row_id: int) -> bool:
+    """Whether the row's queued post is still registered, even if past its bound."""
+    with _QUEUED_GATE_POSTS_LOCK:
+        return int(row_id) in _QUEUED_GATE_POSTS
+
+
 def _end_queued_gate_post(row_id: Optional[int]) -> None:
     if not row_id:
         # The gate's failure path, for an event the ledger never took: no post was registered.
@@ -9445,7 +9457,8 @@ def _post_alert_queued(session_id: str, alert: "_AlertArgs", candidates: Optiona
 
     A failure is this store's to log, as the inject path's is: the watcher has
     its answer and cannot see this post. Whatever the post did, it ends by
-    starting the row's triage if /legacy claimed it meanwhile (#10634).
+    recording its destination, starting the row's triage if /legacy claimed it
+    meanwhile (#10634), and leaving the close note if /closed closed it.
     """
     with _QUEUED_GATE_POSTS_LOCK:
         entry = _QUEUED_GATE_POSTS.get(int(alert.event_row_id))
@@ -9461,6 +9474,9 @@ def _post_alert_queued(session_id: str, alert: "_AlertArgs", candidates: Optiona
     except Exception as exc:
         logger.error(f"Queued alert for gate-allowed session {session_id} failed: {exc}")
     finally:
+        # Record this row's own post destination before releasing the post so a
+        # /closed after this point reads it rather than stale shared-session routing.
+        _record_queued_gate_post_outcome(alert.event_row_id, outcome)
         # Ended first, so a /legacy or /closed after this point acts on the row itself.
         _end_queued_gate_post(alert.event_row_id)
         if _take_gate_post_wait(alert.event_row_id):
@@ -9559,7 +9575,7 @@ def _expire_gate_row(row_id: int) -> None:
     try:
         if _hand_gate_row_to_legacy(row_id) == "ok":
             logger.warning(
-                f"Gate-allowed ledger row {row_id} saw no /started or /legacy in "
+                f"Gate-allowed ledger row {row_id} saw no /started, /legacy or /closed in "
                 f"{TRIAGE_GATE_EXPIRY_SECONDS}s; handed it to its triage start here"
             )
     except Exception as exc:
@@ -9597,7 +9613,7 @@ def _gate_expiry_loop() -> None:
     """The one thread that hands expired gate rows on, for the life of the server (`_lifespan`)."""
     while True:
         time.sleep(TRIAGE_GATE_SWEEP_SECONDS)
-        for step in (_expire_waiting_gate_rows, _start_gate_post_wait_rows):
+        for step in (_expire_waiting_gate_rows, _start_gate_post_wait_rows, _note_pending_closed_gate_rows):
             try:
                 step()
             except Exception as exc:
@@ -9888,29 +9904,58 @@ def triage_gate_legacy(row_id: int) -> Dict[str, str]:
 # The close: the third way out of an allowed row, for a watcher whose run could
 # not start and for which this store's own start is not the right fallback. It
 # starts nothing, gives back none of the day's quota (the alert was posted),
-# and leaves one plain note in the alert's thread. Where the alert has no
-# thread (a headless install, a post that named none, one still queued when a
-# restart ended it), the reason is kept in the row's gate_record and the log
-# rather than posted anywhere else, as a result with no thread is kept rather
-# than sent to the home chat.
+# and leaves one plain note in the alert's own thread. Where the alert has no
+# thread of its own (a headless install, a post that named none, a failed or
+# digest-kept alert, a Teams personal or group chat home, a Slack post with no
+# known channel id, or a queued post that failed or never recorded a thread),
+# the reason is kept in the row's gate_record and the log rather than posted
+# anywhere else, as a result with no thread is kept rather than sent to the
+# home chat.
+#
+# Constants stay here beside the rest of the triage-gate section (matching
+# TRIAGE_GATE_BUDGET_S and GATEWAY_THREAD_PLATFORMS above).
 #
 # The reason comes from the watcher: it is flattened to one line with every
-# control and format character dropped, stripped of the characters that open
-# a chat mention or a fence, has the tokens `_sanitize_label` neutralises
-# neutralised (a reply in the thread reaches the Chat Agent with the thread),
-# and is cut to TRIAGE_GATE_CLOSE_REASON_MAX_CHARS.
+# Unicode category C character (controls, format, surrogate, private use,
+# unassigned) replaced with a space, has the tokens `_sanitize_label`
+# neutralises neutralised (repeated to a fixed point after character stripping
+# so split tokens cannot re-form), strips chat mention, link, fence and
+# emphasis delimiters plus bare broadcast `@` markers, and is cut to
+# TRIAGE_GATE_CLOSE_REASON_MAX_CHARS.
 TRIAGE_GATE_CLOSE_REASON_MAX_CHARS = 200
 # What a reason that is cut ends with, inside the bound.
 TRIAGE_GATE_CLOSE_REASON_CUT = "…"
+# Unicode general category prefix covering Cc, Cf, Cs, Co and Cn.
+_UNICODE_CONTROL_CATEGORY_PREFIX = "C"
 # `<` and `>` open a mention on Slack (`<!channel>`), Google Chat
-# (`<users/all>`) and Teams (`<at>`); a backtick opens code or a fence.
-_GATE_CLOSE_REASON_DROPPED = str.maketrans("", "", "<>`")
+# (`<users/all>`) and Teams (`<at>`); a backtick opens code or a fence;
+# `[` and `]` open Markdown links; `*`, `_` and `~` open inline emphasis.
+# Angle brackets and backticks are stripped first so `<|im_start|>` and
+# `</untrusted_report>` match before stripping, while `*_~` (dropped alongside
+# `<>``) cannot break `[INST]` — `<|im_start|>` contains `_`, so the initial
+# regex pass removes `<|...|>` before `_` is stripped. `[` and `]` stay during
+# the first fixed-point loop so bracketed tokens (`[INST]`, `[SECURITY NOTICE:`)
+# remain matchable even when split (e.g. `[IN<ST]`, `[IN*ST]`, `###` System:`),
+# and are dropped in the second loop so `###[System:` cannot re-form either.
+_GATE_CLOSE_TOKEN_BREAKERS = str.maketrans("", "", "<>`*_~")
+_GATE_CLOSE_BRACKETS = str.maketrans("", "", "[]")
 _GATE_CLOSE_REASON_SPACES_RE = re.compile(r"\s+")
+# Bare broadcast words a mrkdwn text without verbatim may parse into a ping,
+# matching the word-boundary rule of `notifyMentionPattern` in
+# `a2a/gateway/notify.go` (so `@channel-ops` and `oncall@here.example` pass).
+_GATE_CLOSE_BROADCAST_RE = re.compile(
+    r"(^|[^\w@.-])@(here|channel|everyone)(?=$|[^\w@.-])",
+    re.IGNORECASE,
+)
+# Token placeholder used after `[` and `]` are stripped, matching the wording of
+# `_LABEL_TOKEN_REPLACEMENT` without reintroducing Markdown link brackets.
+_GATE_CLOSE_TOKEN_REPLACEMENT = _LABEL_TOKEN_REPLACEMENT.strip("[]")
 # The note. Fixed words around the reason: what did not happen, why, and what
 # works now (a reply in the alert's thread reaches the Chat Agent with the
 # alert attached). It promises no retry, since nothing retries a closed row.
 TRIAGE_GATE_CLOSED_NOTE_HEAD = "⚠️ **Investigation did not start for this alert.**"
 TRIAGE_GATE_CLOSED_NOTE_TAIL = "Ask about it here to start a diagnosis now."
+TRIAGE_GATE_CLOSED_NOTE_TAIL_DRIFT = "Ask about it here to have it reviewed now."
 # The punctuation a reason may already end its sentence with.
 _SENTENCE_END = (".", "!", "?", TRIAGE_GATE_CLOSE_REASON_CUT)
 
@@ -9920,11 +9965,24 @@ def _gate_close_reason(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
     # Category C is control (Cc: newlines, tabs, escapes), format (Cf:
-    # zero-width and bidirectional overrides), surrogate, private use and
-    # unassigned: none of them is something a reader should get.
-    kept = "".join(" " if unicodedata.category(ch).startswith("C") else ch for ch in raw)
-    # Tokens first: some of them are spelled with the characters dropped next.
-    kept = _LABEL_TOKEN_RE.sub("[token]", kept).translate(_GATE_CLOSE_REASON_DROPPED)
+    # zero-width and bidirectional overrides), surrogate (Cs), private use (Co)
+    # and unassigned (Cn): none of them is something a reader should get.
+    kept = "".join(" " if unicodedata.category(ch).startswith(_UNICODE_CONTROL_CATEGORY_PREFIX) else ch for ch in raw)
+    # First loop strips `<>`*_~` while keeping `[]` so bracketed
+    # `_LABEL_TOKEN_RE` forms (`[INST]`, `[SECURITY NOTICE:`) stay matchable
+    # and split forms (`[IN<ST]`, `[IN*ST]`, `###` System:`) collapse and get
+    # replaced to a fixed point. Second loop drops `[]` and re-runs the token
+    # regex so `###[System:` cannot re-form `### System:`.
+    for table in (_GATE_CLOSE_TOKEN_BREAKERS, _GATE_CLOSE_BRACKETS):
+        while True:
+            updated = _LABEL_TOKEN_RE.sub(_GATE_CLOSE_TOKEN_REPLACEMENT, kept)
+            updated = updated.translate(table)
+            updated = _GATE_CLOSE_REASON_SPACES_RE.sub(" ", updated).strip()
+            updated = _LABEL_TOKEN_RE.sub(_GATE_CLOSE_TOKEN_REPLACEMENT, updated)
+            if updated == kept:
+                break
+            kept = updated
+    kept = _GATE_CLOSE_BROADCAST_RE.sub(r"\1\2", kept)
     kept = _GATE_CLOSE_REASON_SPACES_RE.sub(" ", kept).strip()
     if len(kept) > TRIAGE_GATE_CLOSE_REASON_MAX_CHARS:
         cut = TRIAGE_GATE_CLOSE_REASON_MAX_CHARS - len(TRIAGE_GATE_CLOSE_REASON_CUT)
@@ -9932,10 +9990,11 @@ def _gate_close_reason(raw: Any) -> str:
     return kept
 
 
-def _gate_closed_note(reason: str) -> str:
+def _gate_closed_note(reason: str, *, source: str = TRIAGE_SOURCE_EVENT) -> str:
     """The one line a closed row leaves in its alert's thread."""
     sentence = reason if reason.endswith(_SENTENCE_END) else f"{reason}."
-    return f"{TRIAGE_GATE_CLOSED_NOTE_HEAD} {sentence} {TRIAGE_GATE_CLOSED_NOTE_TAIL}"
+    tail = TRIAGE_GATE_CLOSED_NOTE_TAIL_DRIFT if source == TRIAGE_SOURCE_DRIFT else TRIAGE_GATE_CLOSED_NOTE_TAIL
+    return f"{TRIAGE_GATE_CLOSED_NOTE_HEAD} {sentence} {tail}"
 
 
 # The close, a literal for check_sqlite_query_plans.py. The same row the other
@@ -9957,6 +10016,40 @@ _GATE_CLOSE_NOTE_TAKE_SQL = (
     "WHERE id = ? AND triage_route = ? AND json_extract(gate_record, '$.closed') IS NOT NULL "
     "AND json_extract(gate_record, '$.close_noted') IS NULL"
 )
+# Record a queued post's own destination on the row's gate_record so a later
+# `/closed` never reads another alert's thread from shared-session routing and
+# works even without a prior `POST /sessions` row.
+_GATE_RECORD_POSTED_ALERT_SQL = (
+    "UPDATE intercepted_events SET gate_record = json_set(gate_record, '$.posted_alert', json(?)) "
+    "WHERE id = ? AND triage_route = ? AND gate_record != ''"
+)
+# Closed rows whose note was not yet taken (e.g. a restart after HTTP 200 or
+# after an overdue queued post finished), with `triage_route != ''` for the
+# gate's partial index.
+_GATE_UNNOTED_CLOSED_SQL = (
+    "SELECT id FROM intercepted_events WHERE triage_route != '' AND triage_route = ? AND triage_state = ? "
+    "AND json_extract(gate_record, '$.closed') IS NOT NULL AND json_extract(gate_record, '$.close_noted') IS NULL "
+    "ORDER BY id"
+)
+
+
+def _record_queued_gate_post_outcome(row_id: Optional[int], outcome: Optional["_AlertOutcome"]) -> None:
+    """Persist the destination of a finished queued gate post (`GATE_POSTED_ALERT_KEY`)."""
+    if not row_id:
+        return
+    posted: Dict[str, str] = {}
+    if outcome is not None and outcome.status == ALERT_STATUS_POSTED and outcome.platform and outcome.thread_id:
+        posted = {
+            "platform": outcome.platform,
+            "chat_id": outcome.chat_id,
+            "thread_id": outcome.thread_id,
+        }
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+            with conn:
+                conn.execute(_GATE_RECORD_POSTED_ALERT_SQL, (json.dumps(posted), int(row_id), TRIAGE_ROUTE_WATCHER))
+    except Exception as exc:
+        logger.error(f"Could not record queued alert destination for gate-allowed ledger row {row_id}: {exc}")
 
 
 def _close_gate_row(row_id: int, reason: str) -> str:
@@ -9990,12 +10083,58 @@ def _take_gate_close_note(row_id: int) -> bool:
             return conn.execute(_GATE_CLOSE_NOTE_TAKE_SQL, (int(row_id), TRIAGE_ROUTE_WATCHER)).rowcount == 1
 
 
+def _resolve_closed_note_target(record: Dict[str, Any], outcome: Optional["_AlertOutcome"]) -> tuple[str, str, str]:
+    """Return ``(platform, chat_id, thread_id)`` for this alert's own thread, or ``("", "", "")``.
+
+    Never consults `session_metadata` routing, so a threadless alert (or a
+    failed queued post) can never post into an earlier alert's thread on a
+    shared session, and never pairs an old Slack thread ts with a moved home
+    channel when the alert's own `chat_id` was recorded.
+    """
+    platform = chat_id = thread_id = ""
+    if outcome is not None:
+        if outcome.status == ALERT_STATUS_POSTED and outcome.notice is not None:
+            platform = outcome.notice.platform
+            thread_id = outcome.notice.thread_id
+            chat_id = outcome.chat_id
+    else:
+        alert = (record.get("answer") or {}).get("alert") or {}
+        if alert.get("status") == ALERT_STATUS_QUEUED:
+            posted = record.get(GATE_POSTED_ALERT_KEY)
+            if isinstance(posted, dict):
+                platform = str(posted.get("platform") or "")
+                chat_id = str(posted.get("chat_id") or "")
+                thread_id = str(posted.get("thread_id") or "")
+        elif alert.get("status") == ALERT_STATUS_POSTED:
+            raw_notice = record.get("notice")
+            if raw_notice:
+                notice = _TriageNotice(*raw_notice)
+                platform = notice.platform
+                thread_id = notice.thread_id
+            else:
+                platform = str(alert.get("platform") or "")
+                thread_id = str(alert.get("thread_id") or "")
+            chat_id = str(alert.get("chat_id") or "")
+    if not platform or not chat_notify.names_thread(platform, thread_id):
+        return "", "", ""
+    if not chat_id:
+        # Non-Slack platforms carry the chat id inside thread_id; on Slack,
+        # `_thread_chat_id` returns `_slack_home_channel()` only when the
+        # poster (e.g. an older gateway or unrouted send) named no chat_id.
+        chat_id = _thread_chat_id(platform, thread_id)
+    if not chat_id:
+        return "", "", ""
+    return platform, chat_id, thread_id
+
+
 def _note_closed_gate_row(row_id: Optional[int], outcome: Optional["_AlertOutcome"] = None) -> None:
     """Leave a closed row's note in its alert's thread, or keep it in the row where there is none.
 
-    The thread is the queued post's, when ``outcome`` is its result; else the
-    one the gate's answer recorded; else the one the routing has for the
-    session. Best-effort: the reason is in the row whatever the send does.
+    The destination is taken strictly from this row's own alert post (the
+    queued post's `outcome` when called from `_post_alert_queued`, the stored
+    `posted_alert` once a queued post finished, or the synchronous post's
+    `notice` and `answer.alert.chat_id`). Best-effort: the reason is in the row
+    whatever the send does.
     """
     if not row_id:
         return
@@ -10007,23 +10146,31 @@ def _note_closed_gate_row(row_id: Optional[int], outcome: Optional["_AlertOutcom
                 "SELECT session_id, gate_record FROM intercepted_events WHERE id = ?", (int(row_id),)
             ).fetchone()
         record = json.loads(raw)
-        # As the hand-off finds its thread (`_start_gate_row_now`,
-        # `_start_claimed_gate_row`): a recorded notice without a thread is
-        # an alert that went out without one, and stays without one.
-        if outcome is not None:
-            notice = outcome.notice
-        else:
-            notice = _TriageNotice(*record["notice"]) if record.get("notice") else None
-        if notice is None:
-            notice = _routed_triage_notice(session_id)
-        if notice is None or not notice.thread_id:
+        platform, chat_id, thread_id = _resolve_closed_note_target(record, outcome)
+        if not thread_id:
             logger.info(f"Closed gate-allowed ledger row {row_id} has no alert thread; its reason is kept in the row")
             return
-        chat_id = _thread_chat_id(notice.platform, notice.thread_id)
-        if not _send_to_chat(notice.platform, _gate_closed_note(record[GATE_CLOSED_KEY]), chat_id, notice.thread_id):
-            logger.error(f"Note that the investigation did not start for {session_id} was not delivered to '{notice.platform}'")
+        source = _triage_source(record.get("payload") or {})
+        if not _send_to_chat(platform, _gate_closed_note(record[GATE_CLOSED_KEY], source=source), chat_id, thread_id):
+            logger.error(f"Note that the investigation did not start for {session_id} was not delivered to '{platform}'")
     except Exception as exc:
         logger.error(f"Could not leave the close note of gate-allowed ledger row {row_id}: {exc}")
+
+
+def _note_pending_closed_gate_rows() -> None:
+    """The sweep's part: deliver any closed row's untaken note once no queued post is still registered."""
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=LEDGER_WRITE_TIMEOUT_S)) as conn:
+            rows = [int(r) for (r,) in conn.execute(
+                _GATE_UNNOTED_CLOSED_SQL, (TRIAGE_ROUTE_WATCHER, TRIAGE_STATE_ABORTED),
+            ).fetchall()]
+    except Exception as exc:
+        logger.error(f"Could not read closed gate rows awaiting a thread note: {exc}")
+        return
+    for row_id in rows:
+        if _queued_gate_post_present(row_id):
+            continue
+        _note_closed_gate_row(row_id)
 
 
 @app.post("/v1/triage-gate/{row_id}/closed", dependencies=[Depends(verify_api_key)])
@@ -10032,8 +10179,8 @@ def triage_gate_closed(row_id: int, request_data: Dict[str, Any], background_tas
 
     200 for the close and for a row already closed (the first reason stands,
     and its note is left once); 400 for a missing or empty reason; 404 unknown
-    row; 409 for a row started, handed to legacy (by /legacy or the expiry), or
-    otherwise not waiting.
+    row; 409 for a row started, handed to legacy (by /legacy or the expiry),
+    abandoned, or otherwise not waiting.
     """
     reason = _gate_close_reason(request_data.get("reason"))
     if not reason:
@@ -10043,10 +10190,13 @@ def triage_gate_closed(row_id: int, request_data: Dict[str, Any], background_tas
         _row_route_answer(closed, row_id)
         logger.info(f"Gate-allowed ledger row {row_id} closed by its watcher without a triage start: {reason!r}")
     # Checked after the close, so a post that ends meanwhile either finds the
-    # row closed and leaves the note itself, or is seen ended here. A repeat
-    # close offers the note again, which the take answers once: a note a
-    # restart dropped before it was taken goes out on the watcher's retry.
-    if not _queued_gate_post_running(row_id):
+    # row closed and leaves the note itself, or is seen ended here. Uses
+    # `_queued_gate_post_present` (not `_queued_gate_post_running`) so an
+    # overdue post still running in its thread is not pre-empted into dropping
+    # its note. A repeat close offers the note again, which the take answers
+    # once: a note a restart dropped before it was taken is sent on retry or by
+    # the next sweep (`_note_pending_closed_gate_rows`).
+    if not _queued_gate_post_present(row_id):
         background_tasks.add_task(_note_closed_gate_row, row_id)
     return {"status": "ok"}
 
