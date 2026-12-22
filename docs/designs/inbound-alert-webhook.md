@@ -98,7 +98,7 @@ Each adapter turns one notice into one record of this form.
 - `severity` is `critical`, `warning`, `info` or `unknown`.
 - `target` names where the alert is. The adapter reads it from the label names that the sender's configuration gives.
 - `source` holds the identifiers that a later read of the source needs. Its names are shared with the read path ([§10](#10-the-border-with-the-read-path)).
-- Each text field has a length limit, and the label map has a limit on its count. The adapter removes control characters. A field over its limit is cut and marked as cut. The task text and the record together must fit the ingress limit of 16384 characters for a prompt.
+- Each text field has a length limit, and the label map has a limit on its count. The adapter removes control characters. A free text over its limit (the title, the summary, the value of a label) is cut and marked as cut. A name is not cut, because a cut name is the name of another thing: a `dedupeId` that is over its limit, or that the removal of control characters would change, becomes a digest of the whole identifier, and each other name over its limit becomes empty. A label over the limits of the map is left out. The names of the fields that changed in these ways come beside the record; the record has no field for them. The task text and the record together must fit the ingress limit of 16384 characters for a prompt.
 
 ## 5. The incident key
 
