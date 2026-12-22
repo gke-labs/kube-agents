@@ -20,12 +20,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -145,7 +147,9 @@ func TestASecondGatedHelpersRowGoesThroughTheSameGate(t *testing.T) {
 	profile.Spec.Scripts = append(profile.Spec.Scripts, agentv1alpha1.AgentProfileScript{Name: "other-watch", Path: otherPath})
 	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, profile).Build()
 	other := gatedRow("other-watch-canary", helpersProfileName, "other-watch")
-	table := func(a *agentv1alpha1.PlatformAgent) []builtinSchedule { return []builtinSchedule{saRoleWatchRow(a), other} }
+	table := func(a *agentv1alpha1.PlatformAgent) []builtinSchedule {
+		return []builtinSchedule{saRoleWatchRow(a), other}
+	}
 	if _, _, err := saRoleWatchReconciler(c, table).reconcileBuiltinSchedules(context.Background(), agent); err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +193,9 @@ func TestTwoFailingWithdrawalsWriteTheConditionOnce(t *testing.T) {
 	}
 	writes := 0
 	r, cl := withdrawRig(t, agent, refused, failingHelpersProfile(agent.Namespace), ownedOther)
-	r.BuiltinSchedules = func(a *agentv1alpha1.PlatformAgent) []builtinSchedule { return []builtinSchedule{saRoleWatchRow(a), other} }
+	r.BuiltinSchedules = func(a *agentv1alpha1.PlatformAgent) []builtinSchedule {
+		return []builtinSchedule{saRoleWatchRow(a), other}
+	}
 	before, _ := agentRV(t, cl, agent)
 	if d := r.withdrawPinGateRows(context.Background(), agent); d != pinGateWithdrawRequeue {
 		t.Fatalf("requeue %v, want %v", d, pinGateWithdrawRequeue)
@@ -206,5 +212,51 @@ func TestTwoFailingWithdrawalsWriteTheConditionOnce(t *testing.T) {
 	r.withdrawPinGateRows(context.Background(), agent)
 	if again, _ := agentRV(t, cl, agent); again != after {
 		t.Fatal("a second pass with the same failures wrote the condition again")
+	}
+}
+
+// Every gated row in the table is on pinGateRetiredRows, so the withdraw at the top of each
+// pass still deletes its schedule after a later release drops the row from the table.
+func TestEveryGatedRowIsOnTheRetiredList(t *testing.T) {
+	r := &PlatformAgentReconciler{}
+	for _, row := range r.builtinScheduleRows(saRoleWatchTestAgent()) {
+		if row.PinGate && !slices.Contains(pinGateRetiredRows, row.Name) {
+			t.Errorf("%s sets PinGate but isn't on pinGateRetiredRows", row.Name)
+		}
+	}
+}
+
+// A row that has left the table is still withdrawn at the top of the pass when its name is
+// on the retired list.
+func TestARetiredGatedRowIsWithdrawn(t *testing.T) {
+	agent := brokerPodAgent()
+	r, cl := withdrawRig(t, agent, nil, passingHelpersProfile(agent.Namespace))
+	r.BuiltinSchedules = func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return nil }
+	if d := r.withdrawPinGateRows(context.Background(), agent); d != 0 {
+		t.Fatalf("requeue %v", d)
+	}
+	if scheduleIn(t, cl, agent.Namespace, saRoleWatchCanaryName) != nil {
+		t.Fatal("a gated row that left the table stayed")
+	}
+}
+
+// On a role that can't read AgentProfiles no informer runs, so the verdict makes no read and
+// says nothing.
+func TestThePinGateOnAnUnreadableProfilesRoleIsSilent(t *testing.T) {
+	withHelpersImageRepositories(t)
+	agent := saRoleWatchTestAgent()
+	reads := 0
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, passingHelpersProfile(agent.Namespace)).
+		WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentProfile); ok {
+				reads++
+			}
+			return c.Get(ctx, key, obj, opts...)
+		}}).Build()
+	r := saRoleWatchReconciler(c, saRoleWatchOnly)
+	r.agentProfilesUnreadable = true
+	reason, render := r.pinGateVerdict(context.Background(), agent, saRoleWatchRow(agent))
+	if render || reason != "" || reads != 0 {
+		t.Fatalf("render %v, reason %q, %d profile reads, want withheld silently with no read", render, reason, reads)
 	}
 }

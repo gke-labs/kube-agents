@@ -2170,7 +2170,8 @@ every pass against the pins the chart passes it in `KUBE_AGENTS_PROFILE_PINS`
 policy; `operator.extraEnv` may not set it). Otherwise it removes it, and where the
 profile is installed says why on the PlatformAgent's `BuiltinSchedules`
 condition. Where the policy doesn't ship, the helpers entry's `admissionPolicy`
-is false, and an older chart sets no document: the operator renders no row, sets
+is false: the row isn't rendered, and the condition says `no-admission-policy`.
+Under an older chart, which sets no document, the operator renders no row, sets
 no condition, and logs that once. Its persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed

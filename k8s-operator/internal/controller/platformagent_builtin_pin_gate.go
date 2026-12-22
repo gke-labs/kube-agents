@@ -77,8 +77,9 @@ var pinRowRequirements = map[string]func(row builtinSchedule) string{
 }
 
 // readProfilePins reads profilePinsEnv: set is false when it is unset or blank, and err
-// non-nil when it isn't a JSON object (empty included: a chart that sets the variable
-// always writes an object, so an empty one is a fault, said loudly).
+// non-nil when it isn't a JSON object, or is null. An empty object is a document that
+// covers no profile, as the chart writes with no gated profile installed: each gated row
+// is then withheld as one its document doesn't cover.
 func readProfilePins() (doc map[string]json.RawMessage, set bool, err error) {
 	raw := strings.TrimSpace(os.Getenv(profilePinsEnv))
 	if raw == "" {
