@@ -831,8 +831,14 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 		"fleet-consistency-drift-canary": "20 8 * * 1",
 		"ai-security-audit-canary":       "50 8 * * *",
 		"upgrade-retrospective-canary":   "0 18 * * 0",
+		"gce-compute-fleet-audit-canary": "45 7 * * *",
 	}
-	rows := builtinSchedules(builtinTestAgent())
+	// The project-shaped canaries run on the fleet-audit-project profile, for the
+	// install's management project; the rest on fleet-audit.
+	projectRows := map[string]bool{"gce-compute-fleet-audit-canary": true}
+	agent := builtinTestAgent()
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{ProjectID: "mgmt-project"}
+	rows := builtinSchedules(agent)
 	// The fleet-audit canaries, and the helpers profile's canaries: feedback-prompt,
 	// memory-dream and sa-role-watch (TestFeedbackPromptCanaryRow, TestMemoryDreamCanaryRow
 	// and TestSARoleWatchCanaryRow hold their shapes).
@@ -840,7 +846,7 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 	if len(rows) != len(want)+len(helpers) || !slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == feedbackPromptCanaryName }) ||
 		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == memoryDreamCanaryName }) ||
 		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == saRoleWatchCanaryName }) {
-		t.Fatalf("shipped rows %v, want %d fleet-audit canaries and %v", builtinScheduleNames(rows), len(want), helpers)
+		t.Fatalf("shipped rows %v, want %d audit canaries and %v", builtinScheduleNames(rows), len(want), helpers)
 	}
 	for _, row := range rows {
 		// Only sa-role-watch runs a script the broker grants reads to.
@@ -855,8 +861,17 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 			t.Errorf("row %+v, want one of the fleet-audit canaries, storing its report, not run-now-only", row)
 			continue
 		}
-		if row.Spec.ProfileRef.Name != "fleet-audit" || row.Spec.Schedule != schedule {
-			t.Errorf("%s runs %q at %q, want fleet-audit at the Hermes job's %s", row.Name, row.Spec.ProfileRef.Name, row.Spec.Schedule, schedule)
+		profile := "fleet-audit"
+		if projectRows[row.Name] {
+			profile = "fleet-audit-project"
+			if got, want := row.Spec.Parameters["project"], "mgmt-project"; got != want {
+				t.Errorf("%s runs for project %q, want the management project %q", row.Name, got, want)
+			}
+		} else if _, ok := row.Spec.Parameters["project"]; ok {
+			t.Errorf("%s names a project, %q, on a cluster-shaped profile", row.Name, row.Spec.Parameters["project"])
+		}
+		if row.Spec.ProfileRef.Name != profile || row.Spec.Schedule != schedule {
+			t.Errorf("%s runs %q at %q, want %s at the Hermes job's %s", row.Name, row.Spec.ProfileRef.Name, row.Spec.Schedule, profile, schedule)
 		}
 		audit := strings.TrimSuffix(row.Name, "-canary")
 		if !strings.Contains(row.Spec.Prompt, "(audit id "+audit+")") {
@@ -1306,5 +1321,26 @@ func TestEveryFleetAuditCanaryGivesEachClusterTasksText(t *testing.T) {
 	}
 	if seen == 0 {
 		t.Fatal("no built-in schedule runs on the fleet-audit profile")
+	}
+}
+
+// The GCE compute canary's prompt names its audit id, the collector the worker image carries,
+// one project by --project-id with the matching --scope-projects, and the manifest it hands
+// finish: everything the fleet-audit-project persona takes from the request.
+func TestTheGCEComputeCanaryNamesItsCollectorForOneProject(t *testing.T) {
+	for _, part := range []string{
+		"(audit id gce-compute-fleet-audit)",
+		"python3 /opt/kube-agents/scripts/fleet-audit/compute_fleet_audit.py --project-id <your project> --scope-projects <your project>",
+		"--output /tmp/manifest-gce-compute-fleet-audit.json",
+		"passing that manifest",
+	} {
+		if !strings.Contains(gceComputeFleetAuditCanaryPrompt, part) {
+			t.Errorf("the GCE compute canary's prompt doesn't name %q", part)
+		}
+	}
+	for _, banned := range []string{"delegate", "cluster task", "kubectl"} {
+		if strings.Contains(gceComputeFleetAuditCanaryPrompt, banned) {
+			t.Errorf("the GCE compute canary's prompt says %q, which a project task has no use for", banned)
+		}
 	}
 }

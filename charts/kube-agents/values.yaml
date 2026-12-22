@@ -3094,7 +3094,9 @@ profiles:
   # refused. It never delegates and reads no repository (neither is a value),
   # and the chart's admission policy pins those fields and its images.
   # Enabling it with admission policies off, or on Kubernetes before 1.30,
-  # fails the render, so it never renders unpinned. Off by default.
+  # fails the render, so it never renders unpinned. Off by default; while on,
+  # the operator runs the gce-compute-fleet-audit-canary built-in (a shadow
+  # run, for the install's management project) on it.
   fleetAuditProject:
     enabled: false
     description: >-

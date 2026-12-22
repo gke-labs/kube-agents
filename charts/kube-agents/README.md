@@ -2279,7 +2279,9 @@ control its spec. With admission policies on (Kubernetes 1.30 or later), the cha
 in the release's namespace to that shape and to the chart's persona and worker image
 repositories, whether or not the profile is enabled, so a hand edit can't widen it.
 The profile never renders unpinned: enabling it with admission policies off, or on
-Kubernetes before 1.30, fails the render. No built-in schedule runs it yet.
+Kubernetes before 1.30, fails the render. With it enabled and the operator's schedules on, the
+operator runs the `gce-compute-fleet-audit-canary` built-in on it daily, for the install's
+management project: a shadow run that keeps its report in the report store and posts nothing.
 
 The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
 `tse`, `cluster`, `fleet-audit`, `fleet-audit-project`, `helpers`, `helpers-cluster`, `project-planner`, `platform` or `session`. An entry takes no

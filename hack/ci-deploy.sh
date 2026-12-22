@@ -2429,7 +2429,8 @@ A2A_OPERATOR_ENV_ARGS=(
 # canaries' built-in schedules (compliance-audit-canary and
 # ai-security-audit-canary daily, and fleet-consistency-drift-canary and
 # upgrade-retrospective-canary weekly, all rendered with the fleet-audit
-# profile) are suspended: their crons would otherwise fire real runs in the
+# profile, and gce-compute-fleet-audit-canary daily, rendered with the
+# fleet-audit-project profile, which the lane turns on too) are suspended: their crons would otherwise fire real runs in the
 # middle of the shard, and a case fires one by run-now, which runs a
 # suspended schedule. This is a CI opt-in for this install, not a
 # change to the chart's defaults.
@@ -2452,6 +2453,7 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
     )
     FLEET_AUDIT_LANE_HELM_SETS=(
       --set "profiles.fleetAudit.enabled=true"
+      --set "profiles.fleetAuditProject.enabled=true"
       --set "profiles.cluster.allowedTiers={read,unattended}"
       --set-string "platformAgent.schedules.overrides[0].name=compliance-audit-canary"
       --set "platformAgent.schedules.overrides[0].suspend=true"
@@ -2461,8 +2463,10 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
       --set "platformAgent.schedules.overrides[2].suspend=true"
       --set-string "platformAgent.schedules.overrides[3].name=upgrade-retrospective-canary"
       --set "platformAgent.schedules.overrides[3].suspend=true"
+      --set-string "platformAgent.schedules.overrides[4].name=gce-compute-fleet-audit-canary"
+      --set "platformAgent.schedules.overrides[4].suspend=true"
     )
-    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit, drift, ai-security-audit and upgrade-retrospective canaries' crons (a case fires one by run-now)"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit and fleet-audit-project profiles, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit, drift, ai-security-audit, upgrade-retrospective and gce-compute-fleet-audit canaries' crons (a case fires one by run-now)"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2

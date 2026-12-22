@@ -214,6 +214,31 @@ const (
 var aiSecurityAuditCanaryPrompt = "Run the ai-security-audit fleet audit (audit id ai-security-audit) on every cluster the delegate tool lists as in scope.\n\n" +
 	collectorChildRecordSteps("ai-security-audit")
 
+// The gce-compute-fleet-audit canary (#10241): the GCE compute and MIG audit in shadow, the
+// first row on the fleet-audit-project profile. Its targets are projects, not clusters, so it
+// runs as one project task, with no children: the profile's card takes project (required) and a
+// built-in schedule's own run gets a credential that reaches that one project, read-only
+// (#10275). Its project is the install's management project, the one project a scheduled run's
+// project target is always admitted for; a declared scope's other projects aren't swept yet. It
+// runs at the Hermes job's time (agents/platform/cron/jobs.json: gce-compute-fleet-audit,
+// "45 7 * * *") so the two runs see the same project.
+const (
+	fleetAuditProjectProfileName       = "fleet-audit-project"
+	gceComputeFleetAuditCanaryName     = "gce-compute-fleet-audit" + builtinCanarySuffix
+	gceComputeFleetAuditCanarySchedule = "45 7 * * *"
+	gceComputeFleetAuditCollector      = "/opt/kube-agents/scripts/fleet-audit/compute_fleet_audit.py"
+	builtinProjectParameter            = "project"
+	gceComputeFleetAuditCanaryManifest = "/tmp/manifest-gce-compute-fleet-audit.json"
+)
+
+// gceComputeFleetAuditCanaryPrompt names the audit, its collector and its scope flags, which is
+// all the fleet-audit-project persona takes from the request: it runs start, the collector, the
+// evaluation and finish itself, with --store-only in a shadow run.
+var gceComputeFleetAuditCanaryPrompt = "Run the gce-compute-fleet-audit audit (audit id gce-compute-fleet-audit) for your project.\n\n" +
+	"Its collector: `python3 " + gceComputeFleetAuditCollector + " --project-id <your project> --scope-projects <your project> --output " + gceComputeFleetAuditCanaryManifest + "`, " +
+	"after the skill's `start`; the manifest it writes is the collector manifest. " +
+	"Evaluate the checks the manifest lists for your project, from the manifest alone, and finish with the skill's `audit_report.py`, passing that manifest."
+
 // The upgrade-retrospective canary (#5620): the weekly upgrade retrospective in shadow on the
 // fleet-audit profile, beside the Hermes job. The collector keeps state (a ledger and guards) in the
 // report store, which only the parent reaches, and its review reads more of a cluster than a
@@ -288,6 +313,17 @@ func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Schedule:              upgradeRetroCanarySchedule,
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
 			Prompt:                upgradeRetroCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}, {
+		Name:         gceComputeFleetAuditCanaryName,
+		Canary:       true,
+		StoredReport: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              gceComputeFleetAuditCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProjectProfileName},
+			Prompt:                gceComputeFleetAuditCanaryPrompt,
+			Parameters:            map[string]string{builtinProjectParameter: scopeManagementProject(agent)},
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
 	}, feedbackPromptRow(agent), memoryDreamRow(agent), saRoleWatchRow(agent)}
