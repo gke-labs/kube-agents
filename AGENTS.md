@@ -41,7 +41,7 @@ Tests live in many places. **Decide by whether a model call is in the loop:**
 - **Yes, and you plant the defect it has to find** — it is an eval in
   `bench/tasks/<name>/task.yaml` and runs in CI. [`bench-case-format.md`](docs/designs/bench-case-format.md)
   is the contract (`make bench-case-check`, `scripts/test_task_registration.py`). **A change to
-  agent behaviour starts from one:** red, implement, three greens, registered, or exempt:
+  agent behaviour starts from one:** red, implement, three greens, registered, or exempt/deferred:
   [`eval_driven_development.md`](.agents/rules/eval_driven_development.md).
 - **Yes, and it checks an install you already have** — it is a critical user journey in
   `bench/cuj/` ([its README](bench/cuj/README.md)). Manual by design: it grades a live
@@ -191,7 +191,7 @@ user" clauses here. Agents with a user in the loop follow this file.
 - **Show a user-facing change:** a PR changing what a user sees carries a screenshot under **UX
   change**; CI checks it ([mechanics](.agents/rules/pre_pr_review.md#ux-change)).
 - **Live-test the change before opening a PR:** fill in **Testing → Live validation** with how it
-  ran against a running installation, the eval loop or exemption record for agent
+  ran on a live install, the eval loop, exemption or deferral for agent
   behaviour changes, or "Not live-tested" and why. Mechanics:
   [`pre_pr_review.md`](.agents/rules/pre_pr_review.md); what the section may carry:
   [`public_surfaces.md`](.agents/rules/public_surfaces.md).
