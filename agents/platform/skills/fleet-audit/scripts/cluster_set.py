@@ -32,8 +32,12 @@ The pattern each merge follows:
 
 A project whose clusters the install's exclude.clusters dropped is not
 complete by default (REASON_EXCLUDED): its project-level objects may belong
-to an excluded cluster. A merge whose sweep drops the same clusters passes
-excluded_ok=True to status, covers, covers_all, locations_named and judgeable.
+to an excluded cluster. Nor is any project of a set without the
+`excludedNamed` marker (REASON_EXCLUSIONS_UNKNOWN): an older gateway names no
+exclusions, and an older worker re-marshals the set without them, so its
+silence isn't "none". A merge whose sweep drops the same clusters passes
+excluded_ok=True to status, covers, covers_all, locations_named and judgeable,
+and the marker doesn't matter to it.
 """
 
 from __future__ import annotations
@@ -63,6 +67,9 @@ REASON_INCOMPLETE = "this project's cluster listing is incomplete"
 REASON_STALE = "this project's cluster listing is older than this check allows"
 # `{cluster}` is the smallest excluded cluster, as location/name.
 REASON_EXCLUDED = "{cluster} is excluded from the scope, so this project's clusters aren't all here"
+REASON_EXCLUSIONS_UNKNOWN = (
+    "the cluster set doesn't say which of this project's clusters the scope excludes (an older gateway or worker wrote it)"
+)
 # An `at` this far past the caller's `now` reads as stale: a publisher clock
 # ahead of ours can't make a listing look fresher than it is.
 CLOCK_SKEW_ALLOWANCE = timedelta(minutes=5)
@@ -81,7 +88,7 @@ _AT_RE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0
 # The only keys the gateway writes. Go matches keys case-insensitively (with
 # Unicode folding, the last match winning), so a variant spelling could read
 # one way there and another here: any other key refuses the set.
-_SET_KEYS = frozenset({"projects", "notCarried", "unknown"})
+_SET_KEYS = frozenset({"projects", "notCarried", "unknown", "excludedNamed"})
 _ENTRY_KEYS = frozenset({"project", "at", "complete", "clusters", "excluded"})
 
 # RFC 3339 as GCE returns it (2026-12-18T02:00:00.123-08:00), or the set's Z form.
@@ -173,8 +180,18 @@ class _Entry:
 class ClusterSet:
     """A validated scopeClusterSet. Build one with `load`."""
 
-    def __init__(self, *, unknown: bool, projects: Mapping[str, _Entry], not_carried: frozenset[str]):
+    def __init__(
+        self,
+        *,
+        unknown: bool,
+        projects: Mapping[str, _Entry],
+        not_carried: frozenset[str],
+        excluded_named: bool = False,
+    ):
         self._unknown = unknown
+        # The gateway's `excludedNamed`: each entry's excluded pairs are all
+        # of them. Without it, an entry's lack of them says nothing.
+        self._excluded_named = excluded_named
         self._projects = dict(projects)
         self._not_carried = not_carried
 
@@ -188,12 +205,14 @@ class ClusterSet:
 
     def _marshalled_size(self) -> int:
         """The set's size as Go's json.Marshal writes it: compact, `complete`
-        on every entry, `at` only when set, `excluded`, `unknown` and
-        `notCarried` only when non-empty or true. Names are DNS-1123 and `at` is ASCII, so
+        on every entry, `at` only when set, `unknown`, `excludedNamed`,
+        `excluded` and `notCarried` only when true or non-empty. Names are DNS-1123 and `at` is ASCII, so
         nothing needs Go's HTML escaping."""
         doc: dict[str, object] = {}
         if self._unknown:
             doc["unknown"] = True
+        if self._excluded_named:
+            doc["excludedNamed"] = True
         entries = []
         for name, e in self._projects.items():
             entry: dict[str, object] = {"project": name}
@@ -224,11 +243,13 @@ class ClusterSet:
         Not complete, with its REASON_*: the whole set unknown (REASON_NO_SET),
         on notCarried, absent (REASON_NOT_LISTED), complete false, or older
         than max_age or too far in the future (REASON_STALE), or otherwise
-        complete but with clusters exclude.clusters dropped (`excluded`) and
-        excluded_ok False (REASON_EXCLUDED, naming the smallest): a caller
-        that judges objects any cluster of the project may own can't tell
-        an excluded cluster's from an orphan. A caller whose own run drops
-        the same clusters passes excluded_ok=True. max_age None
+        complete but, with excluded_ok False, from a set without the
+        `excludedNamed` marker (REASON_EXCLUSIONS_UNKNOWN) or with clusters
+        exclude.clusters dropped (`excluded`; REASON_EXCLUDED, naming the
+        smallest): a caller that judges objects any cluster of the project
+        may own can't tell an excluded cluster's from an orphan. A caller
+        whose own run drops the same clusters passes excluded_ok=True, and
+        the marker doesn't matter to it. max_age None
         adds no bound beyond the gateway's own freshness guarantee; a bound
         that overflows the calendar (timedelta.max, say) is no bound. A naive
         `now` is a caller bug: TypeError."""
@@ -257,6 +278,8 @@ class ClusterSet:
                 stale = False
             if stale:
                 return ProjectStatus(False, clusters, at, REASON_STALE, excluded)
+        if not excluded_ok and not self._excluded_named:
+            return ProjectStatus(False, clusters, at, REASON_EXCLUSIONS_UNKNOWN, excluded)
         if excluded and not excluded_ok:
             location, name = min(excluded)
             return ProjectStatus(False, clusters, at, REASON_EXCLUDED.format(cluster=f"{location}/{name}"), excluded)
@@ -370,7 +393,8 @@ def load(path: str | None, *, environ: Mapping[str, str] = os.environ) -> Cluste
     Go validator (DNS-1123 names, unique projects in increasing order, no
     duplicate cluster in a project, `at` exactly %Y-%m-%dT%H:%M:%SZ,
     `complete`/clusters/excluded need `at`, excluded pairs unique and none
-    listed, notCarried valid, unique and disjoint, at most 1024 clusters and
+    listed, `unknown` and `excludedNamed` bools when present, notCarried
+    valid, unique and disjoint, at most 1024 clusters and
     1024 excluded pairs, at most 256 KiB as Go re-marshals it), or has any
     key but the ones the gateway writes. A FIFO, a symlink or anything but a
     regular file is not read. Never raises."""
@@ -403,6 +427,11 @@ def _validated(doc: object) -> ClusterSet | None:
     if unknown is None:
         unknown = False
     if not isinstance(unknown, bool):
+        return None
+    excluded_named = doc.get("excludedNamed")
+    if excluded_named is None:
+        excluded_named = False
+    if not isinstance(excluded_named, bool):
         return None
     entries = doc.get("projects")
     if not isinstance(entries, list):
@@ -475,4 +504,4 @@ def _validated(doc: object) -> ClusterSet | None:
         if not _dns1123_label(name) or name in left_out or name in projects:
             return None
         left_out.add(name)
-    return ClusterSet(unknown=unknown, projects=projects, not_carried=frozenset(left_out))
+    return ClusterSet(unknown=unknown, projects=projects, not_carried=frozenset(left_out), excluded_named=excluded_named)

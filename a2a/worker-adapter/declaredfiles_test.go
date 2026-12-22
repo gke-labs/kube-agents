@@ -174,6 +174,23 @@ func TestTheScopeClusterSetBuilder(t *testing.T) {
 	}
 }
 
+// The builder re-marshals the part from lib's struct, the hop where an
+// older worker drops a field it doesn't know: a gateway-built set's
+// excludedNamed marker and a project's excluded pairs reach the file intact.
+func TestTheScopeClusterSetBuilderKeepsExcludedAndTheMarker(t *testing.T) {
+	part, err := lib.PackScopeClusterSetPart(false, []lib.ScopeClusterSetProject{
+		{Project: "team-a", At: "2026-12-18T10:00:00Z", Complete: true, Clusters: [][]string{{"us-central1", "prod"}}, Excluded: [][]string{{"us-east1", "old"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := scopeClusterSetFile(originWith(t, part))
+	want := `{"excludedNamed":true,"projects":[{"project":"team-a","at":"2026-12-18T10:00:00Z","complete":true,"clusters":[["us-central1","prod"]],"excluded":[["us-east1","old"]]}]}`
+	if !ok || string(got) != want {
+		t.Fatalf("builder = %s %v, want %s", got, ok, want)
+	}
+}
+
 // The table is valid: each entry has a plain file name, an env name, a
 // builder and a scope; every name is unique; a tool-children entry's
 // variable passes the tool-child allowlist and a script-only one is

@@ -1143,10 +1143,19 @@ func ScopeClustersOf(parts []Part) (ScopeClusters, bool, error) {
 //
 // The worker adapter writes it to a file named by KA_SCOPE_CLUSTER_SET_FILE
 // (worker-adapter/declaredfiles.go); no merge reads that file yet.
+//
+// ExcludedNamed says the writer names each project's excluded clusters
+// (ScopeClusterSetProject.Excluded), so a project with none has none.
+// NewScopeClusterSet, the gateway's one way to build a set, always sets it.
+// The worker adapter re-marshals the part from this struct into its file,
+// so a worker built before a field existed drops it: a set without the
+// marker may have lost its excluded pairs on the way, and a reader that
+// judges a project's objects can't take its silence as "none".
 type ScopeClusterSet struct {
-	Unknown    bool                     `json:"unknown,omitempty"`
-	Projects   []ScopeClusterSetProject `json:"projects"`
-	NotCarried []string                 `json:"notCarried,omitempty"`
+	Unknown       bool                     `json:"unknown,omitempty"`
+	ExcludedNamed bool                     `json:"excludedNamed,omitempty"`
+	Projects      []ScopeClusterSetProject `json:"projects"`
+	NotCarried    []string                 `json:"notCarried,omitempty"`
 }
 
 // ScopeClusterSetProject is one project's entry in a scopeClusterSet.
@@ -1258,13 +1267,15 @@ func validateScopeClusterSet(s ScopeClusterSet) error {
 // ScopeClusterSetMaxExcluded or ScopeClusterSetMaxBytes goes to NotCarried, and a later one that still
 // fits is carried. The byte count is exact, and reserves room for every
 // project not yet carried to be named in NotCarried, so the set always fits.
+// The set is marked ExcludedNamed: the caller names each project's excluded
+// clusters, or it has none.
 // It is an error when the projects' names alone don't fit, or the result
 // breaks a bound (a bad name, say).
 func NewScopeClusterSet(unknown bool, projects []ScopeClusterSetProject) (ScopeClusterSet, error) {
-	out := ScopeClusterSet{Unknown: unknown, Projects: []ScopeClusterSetProject{}}
+	out := ScopeClusterSet{Unknown: unknown, ExcludedNamed: true, Projects: []ScopeClusterSetProject{}}
 	entries := make([]int, len(projects))
 	names := make([]int, len(projects))
-	head, _ := json.Marshal(ScopeClusterSet{Unknown: unknown, Projects: []ScopeClusterSetProject{}})
+	head, _ := json.Marshal(ScopeClusterSet{Unknown: unknown, ExcludedNamed: true, Projects: []ScopeClusterSetProject{}})
 	// Every project starts named in NotCarried: `,"notCarried":[` + `]`.
 	const notCarriedKey = len(`,"notCarried":[]`)
 	size := len(head)

@@ -170,3 +170,49 @@ func TestScopeClusterSetExcludedOlderReaderIgnoresIt(t *testing.T) {
 		t.Fatalf("an older reader read %+v, want %+v", wrapped.Set, want)
 	}
 }
+
+// TestScopeClusterSetExcludedNamedMarker: every set NewScopeClusterSet packs
+// (the gateway's one way to build a set) says it names each project's
+// excluded clusters, first on the wire after `unknown`, so a reader can tell
+// "no exclusions" from a set an older worker re-marshalled without them. A
+// set built any other way carries the marker only when it says so; the
+// reader takes it back as it went, and refuses a marker that isn't a bool.
+func TestScopeClusterSetExcludedNamedMarker(t *testing.T) {
+	t.Parallel()
+	for _, unknown := range []bool{false, true} {
+		s, err := NewScopeClusterSet(unknown, []ScopeClusterSetProject{csProject("team-a", 1, true)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !s.ExcludedNamed {
+			t.Fatalf("NewScopeClusterSet(%v, ...) has no excludedNamed", unknown)
+		}
+	}
+	part, err := PackScopeClusterSetPart(false, []ScopeClusterSetProject{csExcluded("team-a", 1, []string{"us-east1", "old"})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBytes := `{"scopeClusterSet":{"excludedNamed":true,"projects":[` +
+		`{"project":"team-a","at":"2026-12-18T10:00:00Z","complete":true,"clusters":[["us-central1","c-0000"]],"excluded":[["us-east1","old"]]}]}}`
+	if string(part.Data) != wantBytes {
+		t.Fatalf("part =\n%s\nwant\n%s", part.Data, wantBytes)
+	}
+	got, ok, err := ScopeClusterSetOf([]Part{part})
+	if err != nil || !ok || !got.ExcludedNamed || got.Projects[0].Excluded == nil {
+		t.Fatalf("ScopeClusterSetOf = %+v %v %v, want the marker and the excluded pair back", got, ok, err)
+	}
+	again, err := json.Marshal(got)
+	if err != nil || `{"scopeClusterSet":`+string(again)+`}` != wantBytes {
+		t.Fatalf("re-marshalled as %s, %v; want the part's bytes, marker and excluded kept", again, err)
+	}
+	plain, err := ScopeClusterSetPart(ScopeClusterSet{Projects: []ScopeClusterSetProject{csProject("team-a", 1, true)}})
+	if err != nil || strings.Contains(string(plain.Data), "excludedNamed") {
+		t.Fatalf("a set not built by NewScopeClusterSet carries the marker: %s, %v", plain.Data, err)
+	}
+	for _, v := range []string{`"yes"`, `1`, `[]`, `{}`} {
+		raw := `{"scopeClusterSet":{"excludedNamed":` + v + `,"projects":[]}}`
+		if _, ok, err := ScopeClusterSetOf([]Part{{Kind: "data", Data: json.RawMessage(raw)}}); !ok || err == nil {
+			t.Errorf("excludedNamed %s: ok %v err %v, want found and refused", v, ok, err)
+		}
+	}
+}

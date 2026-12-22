@@ -377,6 +377,9 @@ func TestTheScopeClusterSetRidesWithThePage(t *testing.T) {
 	if set.Unknown || len(set.NotCarried) != 0 {
 		t.Fatalf("the set: %+v", set)
 	}
+	if !set.ExcludedNamed {
+		t.Fatal("the set doesn't say it names each project's excluded clusters (excludedNamed)")
+	}
 	all := setClusters(set.Projects)
 	if len(all) != page.Count {
 		t.Fatalf("the set lists %d clusters, the page counts %d", len(all), page.Count)
