@@ -2416,17 +2416,20 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             self.assertEqual("SECURITY_POLICY_BLOCKED", answer.get("code"), answer)
             self.assertEqual([], calls, "a refused call reached the executor")
 
-    def test_A3_only_the_chat_role_reports_the_dial(self) -> None:
+    def test_A3_only_the_chat_role_and_session_kv_report_the_dial(self) -> None:
         # The handler row holds that the role table refuses a profile caller on
         # the dial route. This row names the dial. The table gives the route to
-        # the chat role alone. The route's own handler refuses each other
-        # caller, also one with no role, which the table admits on every route.
-        # A refused report stores no level: a dial that a profile task or the
-        # shell could move is no dial.
+        # two roles alone: the chat role, and the session-kv role, which is
+        # Session KV's own (the row below holds what that role reaches). The
+        # route's own handler refuses each other caller, also one with no role,
+        # which the table admits on every route. A refused report stores no
+        # level: a dial that a profile task or the shell could move is no dial.
         cp = h.credential_proxy
         broker = cp.vcs_broker
         chat = cp.CALLER_ROLE_CHAT
-        self.assertIn((cp.DIAL_PATH, (chat,)), cp.ROUTE_ROLES)
+        reporters = (chat, cp.CALLER_ROLE_SESSION_KV)
+        self.assertEqual(reporters, cp.SESSION_KV_REPORT_ROLES)
+        self.assertIn((cp.DIAL_PATH, reporters), cp.ROUTE_ROLES)
 
         def principal_of(role: str) -> object:
             return cp.Principal(workload="w", uid="u", role=role, pod="p", pod_uid="u")
@@ -2454,7 +2457,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         for role in cp.CALLER_ROLES:
             with self.subTest(table=role):
                 admitted, replies = authenticated(role)
-                if role == chat:
+                if role in reporters:
                     self.assertIsNotNone(admitted, replies)
                     continue
                 self.assertIsNone(admitted)
@@ -2470,8 +2473,10 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             stack.enter_context(mock.patch.object(broker, "_dial_reported", False))
             status, answer = reported(principal_of(chat), broker.DIAL_PROPOSE)
             self.assertEqual((200, broker.DIAL_PROPOSE), (status, answer.get("level")), answer)
-            others = [role for role in cp.CALLER_ROLES if role != chat]
+            others = [role for role in cp.CALLER_ROLES if role not in reporters]
             self.assertIn(cp.CALLER_ROLE_PROFILE, others)
+            # The session role's name is the start of the session-kv role's name.
+            self.assertIn(cp.CALLER_ROLE_SESSION, others)
             callers = [(role, principal_of(role)) for role in others]
             callers += [("a caller with no role", principal_of("")), ("no principal", None)]
             for case, principal in callers:
@@ -2481,6 +2486,178 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertEqual(broker.DIAL_PROPOSE, broker.dial_level())
                     with open(stored, encoding="utf-8") as level:
                         self.assertEqual(broker.DIAL_PROPOSE, level.read().strip())
+
+    def test_A3_the_session_kv_role_reaches_its_two_reports_alone(self) -> None:
+        # The session-kv role is Session KV's own (the design
+        # platform-as-profile-operator-side.md, question 1). Its route list is
+        # the two routes that Session KV calls with its own token: POST on the
+        # dial route and POST on the track-record route. The role table names
+        # the role on these two entries and on no other. The handler's
+        # authentication step admits it by POST on the two exact paths. It
+        # refuses the role each other method, each longer path, each other
+        # entry of the table, and a path that the table does not name, which
+        # each other role reaches. The two handlers store its report, and the
+        # track-record handler refuses each caller that is not one of the two
+        # report roles, as the dial row holds for the dial handler.
+        #
+        # The role comes from one fixed audience of the broker. A broker with
+        # the variables of an operator that renders nothing for Session KV
+        # confers it, so the broker accepts the audience one release before an
+        # operator renders the token. No variable sets or removes the
+        # audience: the operator reserves each audience variable against a CR
+        # entry, and it reserves none for this role. An operator audience of
+        # the same value keeps its own role. A token of the chat audience is
+        # the chat role, and a token of both audiences is refused. The audience
+        # has no callers list, so the row holds who it admits: a caller that a
+        # binding holds to its own audience is refused with this audience as
+        # with the chat one, a session pod among them.
+        cp = h.credential_proxy
+        broker = cp.vcs_broker
+        chat, session_kv = cp.CALLER_ROLE_CHAT, cp.CALLER_ROLE_SESSION_KV
+        routes = (cp.DIAL_PATH, cp.TRACK_RECORD_PATH)
+        self.assertEqual(("/v1/dial", "/v1/track-record"), routes)
+        self.assertEqual(frozenset(routes), cp.SESSION_KV_ROLE_ROUTES)
+        self.assertEqual("POST", cp.SESSION_KV_ROLE_METHOD)
+        self.assertIn(session_kv, cp.CALLER_ROLES)
+        self.assertEqual(list(routes), [prefix for prefix, roles in cp.ROUTE_ROLES if session_kv in roles])
+        self.assertEqual((chat, session_kv), cp.required_roles(cp.TRACK_RECORD_PATH))
+
+        def principal_of(role: str) -> object:
+            return cp.Principal(workload="w", uid="u", role=role, pod="p", pod_uid="u")
+
+        principal = principal_of(session_kv)
+
+        def authenticated(method: str, path: str, caller: object = principal) -> tuple[object, list]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.authenticator = types.SimpleNamespace(authenticate=lambda headers: caller)
+            handler.headers = email.message.Message()
+            handler.command, handler.path, handler.profile_gate = method, path, None
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            return handler._authenticated(), replies
+
+        for path in routes:
+            with self.subTest(reached=path):
+                admitted, replies = authenticated("POST", path)
+                self.assertIs(principal, admitted, replies)
+        others = [prefix for prefix, _ in cp.ROUTE_ROLES if prefix not in routes]
+        for prefix in (
+            "/v1/chat/", "/v1/chat/api", "/v1/exec", "/v1/vcs/", h.mcp_policy.MCP_RELAY_PREFIX,
+            cp.watcher_policy.PLATFORM_PUBSUB_PREFIX, cp.AUDIT_REPORTS_PREFIX,
+        ):
+            self.assertIn(prefix, others)
+        unnamed = "/v1/a-path-that-the-table-does-not-name"
+        self.assertEqual((), cp.required_roles(unnamed))
+        refused = [("POST", prefix) for prefix in others] + [("GET", prefix) for prefix in others]
+        refused += [("POST", unnamed), ("GET", unnamed), ("POST", cp.HEALTHZ_PATH)]
+        for path in routes:
+            refused += [("GET", path), ("PUT", path), ("DELETE", path)]
+            refused += [("POST", path + "/"), ("POST", path + "/more"), ("POST", path + "s"), ("POST", path + "?level=automerge")]
+        for method, path in refused:
+            with self.subTest(refused=(method, path)), self.assertLogs(cp.LOGGER, level="WARNING"):
+                admitted, replies = authenticated(method, path)
+                self.assertIsNone(admitted)
+                self.assertEqual((403, "CALLER_ROLE_FORBIDDEN"), (replies[0][0], replies[0][1]["code"]), replies)
+        # The control: the chat role reaches the path that the table does not
+        # name, and both report routes by GET, as it did before this role.
+        chat_caller = principal_of(chat)
+        for method, path in (("POST", unnamed), ("GET", cp.DIAL_PATH), ("GET", cp.TRACK_RECORD_PATH)):
+            with self.subTest(chat=(method, path)):
+                self.assertIs(chat_caller, authenticated(method, path, chat_caller)[0])
+
+        def posted(handle: str, path: str, caller: object, payload: dict) -> tuple[int, dict]:
+            body = json.dumps(payload).encode()
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = {"Content-Length": str(len(body))}
+            handler.rfile, handler.path = io.BytesIO(body), path
+            replies: list = []
+            handler._json = lambda status, data: replies.append((int(status), data))
+            getattr(handler, handle)(caller)
+            return replies[0]
+
+        repository, kind = "https://github.com/acme/fleet", "no-pdb"
+        counts = {"counts": [{"repo_key": "github.com/acme/fleet", "kind": kind, "clean": 2, "reverted": 0, "total": 2}]}
+        with contextlib.ExitStack() as stack:
+            folder = stack.enter_context(tempfile.TemporaryDirectory())
+            stack.enter_context(mock.patch.dict("os.environ", {broker.DIAL_ENV: "on", broker.WRITE_MODE_ENV: ""}))
+            stack.enter_context(mock.patch.object(broker, "DIAL_STATE_FILE", f"{folder}/dial-level"))
+            stack.enter_context(mock.patch.object(broker, "_dial_level", None))
+            stack.enter_context(mock.patch.object(broker, "_dial_reported", False))
+            stack.enter_context(mock.patch.object(broker, "TRACK_RECORD_STATE_FILE", f"{folder}/track-record.json"))
+            stack.enter_context(mock.patch.object(broker, "_track_record", None))
+            status, answer = posted("_handle_dial_post", cp.DIAL_PATH, principal, {"level": broker.DIAL_PROPOSE})
+            self.assertEqual((200, broker.DIAL_PROPOSE), (status, answer.get("level")), answer)
+            self.assertEqual(broker.DIAL_PROPOSE, broker.dial_level())
+            self.assertEqual(
+                (200, {"entries": 1}), posted("_handle_track_record_post", cp.TRACK_RECORD_PATH, principal, counts)
+            )
+            callers = [(role, principal_of(role)) for role in cp.CALLER_ROLES if role not in (chat, session_kv)]
+            self.assertIn(cp.CALLER_ROLE_SHELL, [role for role, _ in callers])
+            callers += [("a caller with no role", principal_of("")), ("no principal", None)]
+            for case, caller in callers:
+                with self.subTest(track_record=case), self.assertLogs(cp.LOGGER, level="WARNING"):
+                    status, answer = posted("_handle_track_record_post", cp.TRACK_RECORD_PATH, caller, {"counts": []})
+                    self.assertEqual((403, "CALLER_ROLE_FORBIDDEN"), (status, answer.get("code")), answer)
+                    self.assertEqual((2, 0, 2), broker.read_track_record(repository, kind))
+
+        # The audience. `base` is what an operator renders for a broker, with
+        # nothing for Session KV.
+        audience = "kubeagents-credential-proxy-session-kv"
+        self.assertEqual(audience, cp.DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE)
+        agent, sandbox = "system:serviceaccount:ns:agent", "system:serviceaccount:ns:agent-shell-sandbox"
+        session_pod = "system:serviceaccount:ns:agent-a2a-session"
+        base = {
+            "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
+            "CREDENTIAL_PROXY_ALLOWED_CALLERS": f"{agent},{sandbox},{session_pod}",
+            "CREDENTIAL_PROXY_AUDIENCE": "shell-aud", "CREDENTIAL_PROXY_CHAT_AUDIENCE": "chat-aud",
+            "KUBERNETES_SERVICE_HOST": "127.0.0.1",
+        }
+
+        def built(**extra: str) -> object:
+            with mock.patch.dict("os.environ", {**base, **extra}, clear=True):
+                return cp.build_authenticator()
+
+        def holders(authenticator: object) -> list:
+            return [name for name, role in authenticator.audience_roles.items() if role == session_kv]
+
+        authenticator = built()
+        self.assertEqual(
+            {"shell-aud": cp.CALLER_ROLE_SHELL, "chat-aud": chat, audience: session_kv}, authenticator.audience_roles
+        )
+        for value in ("another-aud", "", "chat-aud"):
+            with self.subTest(variable=value):
+                self.assertEqual([audience], holders(built(CREDENTIAL_PROXY_SESSION_KV_AUDIENCE=value)))
+        for name, role in (
+            ("CREDENTIAL_PROXY_CHAT_AUDIENCE", chat),
+            ("CREDENTIAL_PROXY_SESSION_AUDIENCE", cp.CALLER_ROLE_SESSION),
+            ("CREDENTIAL_PROXY_WATCHER_AUDIENCE", cp.CALLER_ROLE_WATCHER),
+        ):
+            with self.subTest(repeated=name), self.assertLogs(cp.LOGGER, level="WARNING"):
+                repeated = built(**{name: audience})
+                self.assertEqual([], holders(repeated))
+                self.assertEqual(role, repeated.audience_roles[audience])
+
+        def review(username: str, *audiences: str) -> dict:
+            return {"status": {"authenticated": True, "audiences": list(audiences), "user": {"username": username, "uid": "u"}}}
+
+        def role_of(authority: object, username: str, *audiences: str) -> str | None:
+            try:
+                return authority._principal_from(review(username, *audiences)).role
+            except cp.AuthenticationError:
+                return None
+
+        self.assertEqual(session_kv, role_of(authenticator, agent, audience))
+        self.assertEqual(chat, role_of(authenticator, agent, "chat-aud"))
+        self.assertEqual(cp.CALLER_ROLE_SHELL, role_of(authenticator, sandbox, "shell-aud"))
+        self.assertIsNone(role_of(authenticator, agent, "chat-aud", audience))
+        self.assertIsNone(role_of(authenticator, "system:serviceaccount:other:stranger", audience))
+        # With the session pods' binding as the operator renders it, a session
+        # pod gets neither the chat role nor the session-kv role.
+        bound = built(CREDENTIAL_PROXY_SESSION_AUDIENCE="session-aud", CREDENTIAL_PROXY_SESSION_CALLERS=session_pod)
+        self.assertEqual(cp.CALLER_ROLE_SESSION, role_of(bound, session_pod, "session-aud"))
+        self.assertIsNone(role_of(bound, session_pod, "chat-aud"))
+        self.assertIsNone(role_of(bound, session_pod, audience))
+        self.assertEqual(session_kv, role_of(bound, agent, audience))
 
     def test_A3_the_session_role_does_not_reach_the_api_relay(self) -> None:
         # The route row holds the routes of the profile role, the Cloud API

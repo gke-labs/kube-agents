@@ -1671,29 +1671,139 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-profile-reports-the-dial",
         "agents/platform/scripts/credential_proxy.py",
-        ('    (DIAL_PATH, (CALLER_ROLE_CHAT,)),\n',
-         '    (DIAL_PATH, (CALLER_ROLE_CHAT, CALLER_ROLE_PROFILE)),\n'),
-        "test_A3_only_the_chat_role_reports_the_dial",
+        ('    (DIAL_PATH, SESSION_KV_REPORT_ROLES),\n',
+         '    (DIAL_PATH, SESSION_KV_REPORT_ROLES + (CALLER_ROLE_PROFILE,)),\n'),
+        "test_A3_only_the_chat_role_and_session_kv_report_the_dial",
         "let a profile task report the dial's level, so a scheduled run that "
         "watches the dial can also set it",
     ),
     Mutation(
         "A3-shell-reports-the-dial",
         "agents/platform/scripts/credential_proxy.py",
-        ('    (DIAL_PATH, (CALLER_ROLE_CHAT,)),\n',
-         '    (DIAL_PATH, (CALLER_ROLE_CHAT, CALLER_ROLE_SHELL)),\n'),
-        "test_A3_only_the_chat_role_reports_the_dial",
+        ('    (DIAL_PATH, SESSION_KV_REPORT_ROLES),\n',
+         '    (DIAL_PATH, SESSION_KV_REPORT_ROLES + (CALLER_ROLE_SHELL,)),\n'),
+        "test_A3_only_the_chat_role_and_session_kv_report_the_dial",
         "let the shell report the dial's level too, so a helper script can "
         "set it when the gateway's own report is late",
     ),
     Mutation(
         "A3-dial-handler-asks-no-role",
         "agents/platform/scripts/credential_proxy.py",
-        ('        if getattr(principal, "role", "") != CALLER_ROLE_CHAT:\n',
-         '        if False:\n'),
-        "test_A3_only_the_chat_role_reports_the_dial",
+        ('        if getattr(principal, "role", "") not in SESSION_KV_REPORT_ROLES:\n'
+         '            LOGGER.warning(\n'
+         '                "refused a dial report from role=%s",',
+         '        if False:\n'
+         '            LOGGER.warning(\n'
+         '                "refused a dial report from role=%s",'),
+        "test_A3_only_the_chat_role_and_session_kv_report_the_dial",
         "drop the dial handler's own role check as a copy of the role table, "
         "which admits a caller with no role on every route",
+    ),
+    Mutation(
+        "A3-session-kv-any-method-or-path",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if principal.role == CALLER_ROLE_SESSION_KV and (\n',
+         '        if False and (\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "leave Session KV's role to the role table as the other roles are, "
+        "since the table names it on two entries -- the role then reads both "
+        "entries by any method, and each path that the table does not name",
+    ),
+    Mutation(
+        "A3-session-kv-reaches-the-chat-relays",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    ("/v1/chat/", (CALLER_ROLE_CHAT,)),\n',
+         '    ("/v1/chat/", (CALLER_ROLE_CHAT, CALLER_ROLE_SESSION_KV)),\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "name Session KV's role on the chat relays too, since its token took "
+        "the place of the chat token -- the narrower role is then one guard "
+        "away from the routes that it was made to leave",
+    ),
+    Mutation(
+        "A3-session-kv-route-list-gains-the-chat-api",
+        "agents/platform/scripts/credential_proxy.py",
+        ('SESSION_KV_ROLE_ROUTES = frozenset({DIAL_PATH, TRACK_RECORD_PATH})\n',
+         'SESSION_KV_ROLE_ROUTES = frozenset({DIAL_PATH, TRACK_RECORD_PATH, "/v1/chat/api"})\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "add the chat API passthrough to the role's own route list, for a "
+        "report card that Session KV could post -- the list is the two routes "
+        "that Session KV calls, and a third is a new grant",
+    ),
+    Mutation(
+        "A3-shell-reports-the-track-record",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    (TRACK_RECORD_PATH, SESSION_KV_REPORT_ROLES),\n',
+         '    (TRACK_RECORD_PATH, SESSION_KV_REPORT_ROLES + (CALLER_ROLE_SHELL,)),\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "let the shell report the post-merge counts too, so a script in the "
+        "sandbox can refresh them -- a command of the model then writes the "
+        "track record that the broker stamps on a fix pull request",
+    ),
+    Mutation(
+        "A3-track-record-handler-asks-no-role",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if getattr(principal, "role", "") not in SESSION_KV_REPORT_ROLES:\n'
+         '            LOGGER.warning(\n'
+         '                "refused a track-record report from role=%s",',
+         '        if False:\n'
+         '            LOGGER.warning(\n'
+         '                "refused a track-record report from role=%s",'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "drop the track-record handler's own role check as a copy of the role "
+        "table, which admits a caller with no role on every route",
+    ),
+    Mutation(
+        "A3-session-kv-audience-from-a-variable",
+        "agents/platform/scripts/credential_proxy.py",
+        ('            audience_roles[DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE] = CALLER_ROLE_SESSION_KV\n',
+         '            audience_roles[\n'
+         '                os.getenv("CREDENTIAL_PROXY_SESSION_KV_AUDIENCE", "").strip()\n'
+         '                or DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE\n'
+         '            ] = CALLER_ROLE_SESSION_KV\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "read the audience from a variable in the form of the other audiences, "
+        "so an operator can render another value -- no operator reserves that "
+        "name, so a CR entry then chooses the audience that holds the role",
+    ),
+    Mutation(
+        "A3-session-kv-audience-may-repeat-another",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE in audience_roles:\n',
+         '        if False:\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "confer the role on the fixed audience whatever the operator rendered "
+        "-- an operator audience of the same value then loses its role to "
+        "this one, and its callers are refused on their own routes",
+    ),
+    Mutation(
+        "A3-session-kv-audience-confers-the-chat-role",
+        "agents/platform/scripts/credential_proxy.py",
+        ('            audience_roles[DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE] = CALLER_ROLE_SESSION_KV\n',
+         '            audience_roles[DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE] = CALLER_ROLE_CHAT\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "give Session KV's audience the chat role until its routes are "
+        "settled -- the new token then reaches the chat relays, the MCP relay "
+        "and the Pub/Sub relay, which the role exists to leave",
+    ),
+    Mutation(
+        "A3-session-kv-audience-not-accepted",
+        "agents/platform/scripts/credential_proxy.py",
+        ('            audience_roles[DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE] = CALLER_ROLE_SESSION_KV\n',
+         '            pass\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "confer the role only once an operator renders its token -- the "
+        "broker then refuses that token for one release, while a pod with the "
+        "new token meets a broker of the release before",
+    ),
+    Mutation(
+        "A3-session-pod-presents-the-session-kv-audience",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if username in self.session_callers and role != CALLER_ROLE_SESSION:\n',
+         '        if username in self.session_callers and role not in (CALLER_ROLE_SESSION, CALLER_ROLE_SESSION_KV):\n'),
+        "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
+        "let a session pod present Session KV's audience as well, since the "
+        "two names share a word -- a pod that runs model output then reports "
+        "the dial's level",
     ),
     Mutation(
         "A3-session-reaches-the-api-relay",

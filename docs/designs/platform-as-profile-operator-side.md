@@ -218,7 +218,8 @@ becomes the build issues of #9808.
    its own container; the new probe (rows 1 to 5, 7 to 11 and 13). Closes lines 1 and 2. The new broker
    role of Session KV comes on the two terms of the answer to question 1: the broker admits it only on
    the routes that Session KV calls, and the broker accepts the new audience one release before the
-   operator renders the token.
+   operator renders the token. The build lists two routes for that role: `POST /v1/dial`, the report
+   of the dial's level, and `POST /v1/track-record`, the report of the post-merge counts.
 2. Operator: remove the subjects of the agent's pod from the bindings; narrow the NetworkPolicy; remove
    the agent Service (rows 14 to 17). Closes lines 3 and 4.
 3. Bus: the board relay with no task path to Hermes, and its narrower bus grants (rows 25 to 27). Closes
