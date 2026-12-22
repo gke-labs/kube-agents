@@ -623,21 +623,28 @@ def _names_a_test(cited: str, functions: set[str], classes: set[str]) -> bool:
     return any(c.startswith(cited) and c[len(cited)].isupper() for c in classes if len(c) > len(cited))
 
 
+_TEST_CELL_GRAMMAR = re.compile(r"`[A-Za-z_]\w*`(, `[A-Za-z_]\w*`)*( \(docstring\))?")
+
+
 def _test_cell_problem(cell: str) -> str:
-    """Why a Test cell can't be checked, or "" when it can. Every backticked
-    span must be a bare name the checks below can look up, and a cell that
-    cites nothing must say so with a leading dash: a qualified span, a call,
-    or a bare test name with no backticks would otherwise pass unchecked."""
-    spans = re.findall(r"`([^`]*)`", cell)
-    for span in spans:
-        if not re.fullmatch(r"[A-Za-z_]\w*", span):
-            return f"`{span}` is not a bare test name"
+    """Why a Test cell doesn't match its grammar, or "" when it does.
+
+    A cell is one or more backticked bare names separated by ", ", with an
+    optional " (docstring)" after them. A cell that cites no test starts with
+    a dash and may hold backticked bare names in its prose. Matching the whole
+    cell, rather than looking for bad shapes inside it, means nothing in a
+    cell goes unchecked: an unclosed backtick, a qualified name, a call or an
+    unquoted name all fail it.
+    """
+    if cell.count("`") % 2:
+        return "has an unclosed backtick"
     if cell.startswith("—"):
+        for span in re.findall(r"`([^`]*)`", cell):
+            if not re.fullmatch(r"[A-Za-z_]\w*", span):
+                return f"`{span}` is not a bare name"
         return ""
-    if not spans:
-        return "cites no test in backticks, and doesn't start with a dash"
-    if re.search(r"\btest_\w+", re.sub(r"`[^`]*`", "", cell)):
-        return "names a test outside backticks"
+    if not _TEST_CELL_GRAMMAR.fullmatch(cell):
+        return "is not backticked test names separated by \", \" (optionally then \" (docstring)\")"
     return ""
 
 
