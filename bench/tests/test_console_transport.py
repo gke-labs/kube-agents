@@ -414,7 +414,7 @@ class TestHistoryUnavailable:
         assert exchange.history_unavailable == console.HISTORY_NEEDS_LOGIN
         assert exchange.reports == [] and exchange.steps == []
 
-    def test_the_door_on_403_body_is_read_as_history_needs_login(self, fake):
+    def test_the_door_on_403_body_is_read_as_history_needs_login(self):
         # The body doorreads.go writes: {"error": "history_needs_login", "detail": ...}.
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args: Any) -> None:
@@ -440,7 +440,7 @@ class TestHistoryUnavailable:
         finally:
             server.shutdown()
 
-    def test_any_other_403_is_still_infrastructure(self, fake, monkeypatch):
+    def test_any_other_403_is_still_infrastructure(self):
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args: Any) -> None:
                 pass
@@ -517,3 +517,40 @@ def test_reports_read_before_a_refused_transcript_are_kept(fake, monkeypatch):
                            timeout=5, report_wait=1, clock=_ticking(), sleep=lambda s: None)
     assert [m["content"] for m in exchange.reports] == ["a late card report"]
     assert exchange.steps == [] and exchange.history_unavailable == console.HISTORY_NEEDS_LOGIN
+
+
+class TestHistoryToleranceIsNarrow:
+    """Only a session history read tolerates the refusal, and only with the
+    exact code in a JSON body: a body that isn't UTF-8, or the same refusal on
+    /api/status, is infrastructure as before."""
+
+    def _serve(self, status: int, body: bytes):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server, console.ConsoleClient("127.0.0.1", server.server_address[1])
+
+    def test_a_403_body_that_isnt_utf8_is_infrastructure(self):
+        server, client = self._serve(403, b"{\"error\": \"\xc3\x28\"}")
+        try:
+            with pytest.raises(console.ConsoleUnavailable, match="HTTP 403"):
+                client.messages("web-console-" + "1" * 32, 0)
+        finally:
+            server.shutdown()
+
+    def test_the_refusal_on_api_status_is_infrastructure(self):
+        server, client = self._serve(403, json.dumps({"error": console.HISTORY_NEEDS_LOGIN}).encode())
+        try:
+            with pytest.raises(console.ConsoleUnavailable, match="HTTP 403"):
+                client.door()
+        finally:
+            server.shutdown()

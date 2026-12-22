@@ -21,11 +21,11 @@ DIRECTIVE_END = "]"
 
 
 def is_console_ask(prompt: str) -> bool:
-    """Whether the prompt's first line opens with :data:`DIRECTIVE` as a whole
-    token: followed by its close or by a space, so a longer directive name
-    (``[bench:console-x]``) is not read as this one."""
-    text = prompt.lstrip()
-    return text.startswith(DIRECTIVE) and text[len(DIRECTIVE):][:1] in (DIRECTIVE_END, " ", "\t")
+    """Whether the prompt's first line opens with :data:`DIRECTIVE`. A
+    malformed one (unclosed, or a longer name such as ``[bench:console-x]``)
+    is a console ask too, so :func:`parse` refuses it rather than the prompt
+    reaching the agent as text."""
+    return prompt.lstrip().startswith(DIRECTIVE)
 
 
 def parse(prompt: str) -> str | None:
@@ -40,6 +40,8 @@ def parse(prompt: str) -> str | None:
     if not text.startswith(DIRECTIVE):
         return None
     rest = text[len(DIRECTIVE):]
+    if rest[:1] not in (DIRECTIVE_END, " ", "\t", "\n", ""):
+        raise ValueError(f"{DIRECTIVE}{rest.split(chr(10), 1)[0][:40]} is not {DIRECTIVE}{DIRECTIVE_END}: another directive name")
     if not rest.startswith(DIRECTIVE_END):
         line = rest.split("\n", 1)[0]
         if DIRECTIVE_END not in line:

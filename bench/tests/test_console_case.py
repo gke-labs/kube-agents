@@ -53,9 +53,19 @@ class TestRouting:
         result = harness.KubeAgentsHarness()._execute(f"{console_directive.DIRECTIVE} x]\nask")
         assert result.errors and "takes no fields" in result.errors[0]
 
-    def test_a_longer_directive_name_is_not_a_console_ask(self):
-        assert not console_directive.is_console_ask("[bench:console-x]\nask")
-        assert console_directive.is_console_ask(f"{D}\nask")
+    def test_a_malformed_or_longer_directive_is_refused_not_sent(self, monkeypatch):
+        # An unclosed directive, or a longer name with the same prefix, is a
+        # console ask that parse refuses: the prompt never reaches the agent
+        # as text on the lane's transport.
+        monkeypatch.setattr(harness, "_execute_console", lambda prompt: pytest.fail("sent"))
+        monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject",
+                            lambda self, prompt, **kw: pytest.fail("sent on the lane's transport"))
+        for prompt, why in [("[bench:console-x]\nask", "another directive name"),
+                            ("[bench:console\nask", "no closing"),
+                            (f"{console_directive.DIRECTIVE} caller=x\nask", "no closing")]:
+            assert console_directive.is_console_ask(prompt)
+            result = harness.KubeAgentsHarness()._execute(prompt)
+            assert result.errors and why in result.errors[0], (prompt, result.errors)
 
     def test_a_console_ask_takes_a_fixed_path(self):
         assert harness._skips_agent_transport(f"{D}\nask")

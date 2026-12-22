@@ -264,7 +264,7 @@ class ConsoleClient:
             headers.update({CONSOLE_HEADER: CONSOLE_HEADER_VALUE, "Content-Type": "application/json"})
         return headers
 
-    def _get_json(self, path: str) -> dict[str, Any]:
+    def _get_json(self, path: str, *, history: bool = False) -> dict[str, Any]:
         conn = self._connection(self.timeout)
         try:
             conn.request("GET", path, headers=self._headers(post=False))
@@ -274,23 +274,17 @@ class ConsoleClient:
             raise ConsoleUnavailable(f"GET {path}: {exc!r}") from exc
         finally:
             conn.close()
-        if resp.status == 403:
+        if history and resp.status in (403, 404):
+            # Only a session history read: /api/status and the turn have no
+            # such refusal, and one there is infrastructure as before.
             try:
-                code = json.loads(body).get("error")
-            except (json.JSONDecodeError, AttributeError):
+                parsed_error = json.loads(body)
+                code = parsed_error.get("error") if isinstance(parsed_error, dict) else None
+            except ValueError:  # not JSON, or not UTF-8 (UnicodeDecodeError)
                 code = None
-            if code == HISTORY_NEEDS_LOGIN:
+            if resp.status == 403 and code == HISTORY_NEEDS_LOGIN:
                 raise HistoryUnavailable(path)
-        if resp.status == 404:
-            # A console that sends turns through the gateway door but predates
-            # its own history reads there looks the session up in Hermes by
-            # the console's id, while the turn ran in the gateway's session:
-            # not found. The history is not available, as above.
-            try:
-                code = json.loads(body).get("error")
-            except (json.JSONDecodeError, AttributeError):
-                code = None
-            if code == SESSION_NOT_FOUND:
+            if resp.status == 404 and code == SESSION_NOT_FOUND:
                 raise HistoryUnavailable(path, SESSION_NOT_FOUND)
         if resp.status != 200:
             raise ConsoleUnavailable(f"GET {path}: HTTP {resp.status}: {body[:200]!r}")
@@ -352,7 +346,7 @@ class ConsoleClient:
         of objects, so nothing past this point reads a field of the wrong type.
         Anything else is infrastructure.
         """
-        rows = self._get_json(path).get("messages")
+        rows = self._get_json(path, history=True).get("messages")
         if rows is None:
             return []
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
