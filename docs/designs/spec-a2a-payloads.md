@@ -1131,8 +1131,13 @@ same rules as the session set, and answers `GET /check?kind=task&jti=…&iat=…
 check; any other kind, a repeated one or a malformed query is a 400. A disconnect is a gap in both
 sets; a slow-consumer drop, a missing or stale heartbeat or a new term is a gap only in the set
 whose subject it is on. After a gap, the task check refuses every credential issued before it, for
-that credential's life. The broker doesn't call the task check yet; the follow-up that enforces it
-does, behind `A2A_TASK_REVOCATIONS=1`.
+that credential's life.
+
+So that a credential minted just after a dispatcher restart isn't caught by that rule, the
+dispatcher doesn't offer a task whose credential would carry a permit until `taskcred.Skew` plus 5
+seconds after its first confirmed heartbeat, and again after a heartbeat silence longer than the
+stale bound, and during one. Tasks without a permit aren't held. The broker doesn't call the task
+check yet; the follow-up that enforces it does, behind `A2A_TASK_REVOCATIONS=1`.
 
 **Session tools.** A task submitted to a session pod may carry
 `{"sessionTools": {"tools": [{"name", "description", "parameters"?, "readOnly"?}, …]}}`

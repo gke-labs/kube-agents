@@ -910,6 +910,9 @@ func TestNoPermitIsMintedForAPoolPod(t *testing.T) {
 	ti.pool.SetUID("tse", "read", "tse-0", "uid-0")
 	kp, pub := signingKey(t)
 	d, _, _ := b.runKeyed(ti, kp, 0)
+	// A permit is minted only once the first heartbeat is confirmed
+	// (permitHeld, checked at the mint).
+	waitFor(t, 5*time.Second, "the first heartbeat", func() bool { return d.firstBeat.Load() != 0 })
 	h := &holding{profile: "tse", tier: "read", taskID: "task-1", changeRequested: true,
 		cluster: &taskcred.Target{Project: "proj-1", Location: "us-central1", Cluster: "prod-1"}}
 	for _, onJob := range []bool{false, true} {
