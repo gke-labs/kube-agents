@@ -533,7 +533,8 @@ repository, fix kind and environment, it closes each open pull request of the in
 when the checks of the broker's branch delete pass; else the branch stays. The caller names no branch
 and no pull request. The buttons do not call this route: they still run the switch in the shell
 sandbox. The route answers only while `KUBEAGENTS_DIAL` is `on` and the write mode is not `none`, and
-only for a repository that the install manages.
+only for a repository that the install manages. It answers a request for the state `on` only at
+Auto-merge proven fixes.
 
 At Propose fixes, a green `kube-agents/auto-merge` status already on a pull request is set back to
 pending when the broker next judges it. At Explain the broker refuses the judgement too, as it does

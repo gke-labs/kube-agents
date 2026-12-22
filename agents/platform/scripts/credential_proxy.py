@@ -2244,6 +2244,16 @@ AUTOMERGE_SWITCH_WRITE_MODE_REFUSAL = {
     "code": "WRITE_MODE_NONE",
     "rule": RULE_VCS_WRITE_MODE,
 }
+# The answer to a request for the state `on` while the dial is below
+# Auto-merge, with the code of the label refusal at that level
+# (vcs_broker.refuse_dial_gated_labels).
+AUTOMERGE_SWITCH_LEVEL_REFUSAL = {
+    "error": (
+        "the autonomy dial is not at Auto-merge proven fixes, so the per-kind "
+        "auto-merge switch cannot be turned on."
+    ),
+    "code": "DIAL_AUTOMERGE_OFF",
+}
 AUTOMERGE_SWITCH_VCS_UNAVAILABLE = {
     "error": "version control is not available on this broker",
     "code": "VCS_UNAVAILABLE",
@@ -2270,6 +2280,7 @@ AUTOMERGE_SWITCH_STDERR_LOG_CHARS = 2000
 AUTOMERGE_SWITCH_NO_ROLE = "none"
 AUTOMERGE_SWITCH_ROLE_LOG = "refused a switch run from role=%s"
 AUTOMERGE_SWITCH_WRITE_MODE_LOG = "switch run refused by the write mode rule=%s"
+AUTOMERGE_SWITCH_LEVEL_LOG = "switch run refused: the state on needs the dial at Auto-merge"
 AUTOMERGE_SWITCH_BODY_LOG = "switch run body not received type=%s"
 AUTOMERGE_SWITCH_ABANDONED_LOG = "switch run abandoned: %s"
 AUTOMERGE_SWITCH_GIT_LOG = "switch run failed rc=%s: %s"
@@ -27307,6 +27318,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         each with the answer that it has today: the dial switch (the dial
         route's 409 DIAL_OFF), then the write mode and the managed-repository
         list (the answers of the version-control dispatch for a write verb).
+        Between the last two, one gate of the route's own: the state `on`
+        below the Auto-merge level gets 403 DIAL_AUTOMERGE_OFF.
 
         Then writes the request's one tool-execution audit record, as the
         version-control route does (`_handle_vcs_post`), whichever exit the
@@ -27352,7 +27365,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             if content_length <= 0 or content_length > AUTOMERGE_SWITCH_MAX_REQUEST_BYTES:
                 raise ValueError(AUTOMERGE_SWITCH_SIZE_ERROR)
             payload = json.loads(self.rfile.read(content_length))
-            repo = vcs_broker.switch_run_request(payload)[0]
+            repo, _, _, state = vcs_broker.switch_run_request(payload)
         except (json.JSONDecodeError, TypeError, ValueError, RecursionError) as exc:
             # RecursionError: a body of deeply nested brackets, inside the size limit.
             self._json(HTTPStatus.BAD_REQUEST, {AUTOMERGE_SWITCH_ERROR_KEY: str(exc)})
@@ -27374,6 +27387,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             if detail := vcs_broker.write_mode_detail(raw):
                 refusal[AUTOMERGE_SWITCH_DETAIL_KEY] = detail
             self._json(HTTPStatus.FORBIDDEN, refusal)
+            return TOOL_STATUS_BLOCKED
+        if state == vcs_broker.SWITCH_STATE_ON and not vcs_broker.dial_allows_automerge():
+            LOGGER.warning(AUTOMERGE_SWITCH_LEVEL_LOG)
+            self._json(HTTPStatus.FORBIDDEN, AUTOMERGE_SWITCH_LEVEL_REFUSAL)
             return TOOL_STATUS_BLOCKED
         if self.vcs is None:
             self._json(HTTPStatus.NOT_FOUND, AUTOMERGE_SWITCH_VCS_UNAVAILABLE)

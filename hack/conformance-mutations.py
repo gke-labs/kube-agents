@@ -1808,6 +1808,16 @@ MUTATIONS: list[Mutation] = [
         "that the install did not register",
     ),
     Mutation(
+        "A3-switch-run-turns-on-below-auto-merge",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if state == vcs_broker.SWITCH_STATE_ON and not vcs_broker.dial_allows_automerge():\n',
+         '        if False:\n'),
+        "test_A3_the_switch_run_turns_on_only_at_the_auto_merge_level",
+        "leave the dial level to Session KV, which asks it before it calls "
+        "-- the broker then runs a switch run for the state on with the "
+        "dial at Propose",
+    ),
+    Mutation(
         "A3-session-reaches-the-api-relay",
         "agents/platform/scripts/credential_proxy.py",
         ("    (API_RELAY_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE)),\n",

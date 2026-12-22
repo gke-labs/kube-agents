@@ -8702,7 +8702,7 @@ class AutomergeSwitchRouteTest(unittest.TestCase):
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
-        vcs_broker.set_dial_level(vcs_broker.DIAL_PROPOSE)
+        vcs_broker.set_dial_level(vcs_broker.DIAL_AUTOMERGE)
         # Each call that could reach the forge or spend the credential, and each run of the operation.
         self.spent: list = []
         self.runs: list = []
@@ -8875,6 +8875,27 @@ class AutomergeSwitchRouteTest(unittest.TestCase):
                     self.assertEqual(case != "the env says none", "detail" in answer[1])
                     self.assertTrue(any("switch run refused by the write mode" in line for line in logs.output))
         self.assert_nothing_ran()
+
+    def test_the_state_on_is_refused_below_the_auto_merge_level(self):
+        on, off = {**self.AUDIT_BODY, "state": "on"}, {**self.AUDIT_BODY, "state": "off"}
+        vcs_broker.set_dial_level(vcs_broker.DIAL_PROPOSE)
+        with mock.patch.object(credential_proxy, "managed_repositories", side_effect=lambda: self.spent.append("list")):
+            replies, audits = self._audited(on)
+        self.assertEqual([(HTTPStatus.FORBIDDEN, credential_proxy.AUTOMERGE_SWITCH_LEVEL_REFUSAL)], replies)
+        self.assertEqual("DIAL_AUTOMERGE_OFF", replies[0][1]["code"])
+        self.assert_one_audit(audits, credential_proxy.TOOL_STATUS_BLOCKED)
+        self.assertEqual(["WARNING:credential-proxy:switch run refused: the state on needs the dial at Auto-merge"], self.warned)
+        self.assert_nothing_ran()
+        # The state `off` at the same level, and the state `on` at Auto-merge, reach the operation.
+        for level, body in ((vcs_broker.DIAL_PROPOSE, off), (vcs_broker.DIAL_AUTOMERGE, on)):
+            with self.subTest(level=level, state=body["state"]):
+                vcs_broker.set_dial_level(level)
+                self.runs.clear()
+                replies, audits = self._audited(body)
+                self.assertEqual([(HTTPStatus.OK, self.answer)], replies)
+                self.assertEqual([body], self.runs)
+                self.assert_one_audit(audits, credential_proxy.TOOL_STATUS_SUCCESS)
+        self.assertEqual([], self.spent)
 
     def test_a_broker_with_no_version_control_gets_the_answer_of_the_dispatch(self):
         answer = self._post(vcs=None)

@@ -2495,7 +2495,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
     def _switch_run(
         self, body: object = None, role: str | None = "chat", proposals: tuple = (), *, managed: bool = True,
-        environ: dict | None = None, level: str = "propose", login: str = "kube-agents[bot]",
+        environ: dict | None = None, level: str = "automerge", login: str = "kube-agents[bot]",
     ) -> tuple[tuple[int, dict], list]:
         """One switch run request through the route's own handler and the real
         VcsBroker.automerge_switch_run, against a stand-in forge: the reply,
@@ -2708,6 +2708,28 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 if expected[1] == "WRITE_MODE_NONE":
                     self.assertEqual(cp.RULE_VCS_WRITE_MODE, answer.get("rule"))
                     self.assertEqual(1, warned.call_count, "the refusal by the write mode is logged once")
+
+    def test_A3_the_switch_run_turns_on_only_at_the_auto_merge_level(self) -> None:
+        # Session KV starts a switch to the state `on` only with the dial at
+        # Auto-merge, and the route holds the same rule itself: below that
+        # level it refuses a request for the state `on`. A refused request
+        # reaches no forge. The controls: the state `off` at the same level,
+        # and the state `on` at Auto-merge, each close the pending proposal.
+        cp = h.credential_proxy
+        vb = cp.vcs_broker
+        for_on = (self._switch_proposal(7, "platform-agent/automerge-switch-off-no-pdb-dev-20261111000000"),)
+        for_off = (self._switch_proposal(8, "platform-agent/automerge-switch-on-no-pdb-dev-20261111000000"),)
+        with mock.patch.object(cp.LOGGER, "warning") as warned:
+            (status, answer), calls = self._switch_run(proposals=for_on, level=vb.DIAL_PROPOSE)
+        self.assertEqual((403, "DIAL_AUTOMERGE_OFF"), (status, answer.get("code")), answer)
+        self.assertEqual([], calls, "a refused request reached the forge")
+        self.assertEqual(1, warned.call_count, "the refusal by the dial level is logged once")
+        (status, answer), calls = self._switch_run(
+            {**self._SWITCH_BODY, "state": "off"}, proposals=for_off, level=vb.DIAL_PROPOSE
+        )
+        self.assertEqual((200, [8]), (status, [entry["number"] for entry in answer["switch"]["closed"]]), answer)
+        (status, answer), calls = self._switch_run(proposals=for_on, level=vb.DIAL_AUTOMERGE)
+        self.assertEqual((200, [7]), (status, [entry["number"] for entry in answer["switch"]["closed"]]), answer)
 
     def test_A3_the_session_role_does_not_reach_the_api_relay(self) -> None:
         # The route row holds the routes of the profile role, the Cloud API
