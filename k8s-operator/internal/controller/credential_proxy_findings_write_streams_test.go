@@ -196,6 +196,19 @@ func TestFindingsWriteStreamsTheAgentAndTheSandboxGetNoTable(t *testing.T) {
 	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: findingsWriteStreamsAttempt}
 	agentSpec := buildPodTemplateSpec(agent, "c", "f", "s", "p", nil, renderOptions{imageVolumeSupported: true}).Spec
 	shellSpec := buildShellSandboxStatefulSet(agent, "keys", "http://broker", "s").Spec.Template.Spec
+	// agent-api-auth runs the broker's image beside the agent; it serves no
+	// findings write and must never hold the table, also when a
+	// spec.deployment.env entry tried to set it. Fail if the pod stops carrying
+	// it, so the loop below can't pass on an empty pod.
+	sawAgentAPIAuth := false
+	for _, container := range agentSpec.Containers {
+		if container.Name == agentAPIAuthContainerName {
+			sawAgentAPIAuth = true
+		}
+	}
+	if !sawAgentAPIAuth {
+		t.Fatalf("the agent pod has no %q container to check", agentAPIAuthContainerName)
+	}
 	for pod, spec := range map[string]corev1.PodSpec{"agent": agentSpec, "shell sandbox": shellSpec} {
 		for _, container := range append(append([]corev1.Container{}, spec.Containers...), spec.InitContainers...) {
 			if value, count := envValueCount(container.Env, testFindingsWriteStreamsEnv); count != 0 {
