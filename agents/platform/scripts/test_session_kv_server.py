@@ -4691,7 +4691,7 @@ def _token_view_sample(categories, count):
 class TestTheTokenViewTable(unittest.TestCase):
     """The token view's dropped set is a literal Unicode 17.0 table (five
     categories and the Default_Ignorable_Code_Point property), the same
-    ranges the gateway's Go copy holds. These tests ran under Python's Unicode
+    ranges any other copy in the tree is pinned to. These tests ran under Python's Unicode
     15.1.0 and 16.0.0 tables."""
 
     COUNT = 6551
@@ -4710,6 +4710,42 @@ class TestTheTokenViewTable(unittest.TestCase):
             and not session_kv_server._token_view_dropped(chr(cp))
         ]
         self.assertEqual(missing, [], "Unicode added a member: regenerate the table")
+
+
+class TestTheDriftFieldReadsABoundedWindow(unittest.TestCase):
+    """The drift field defang cuts a value to a bounded window before its
+    per-character view, and keeps the same first characters it always did.
+    A placeholder pattern stands in for the control tokens."""
+
+    TOKEN = "<|zq|>"
+
+    def setUp(self):
+        patcher = patch.object(session_kv_server, "_CONTROL_TOKEN_RE", re.compile(re.escape(self.TOKEN)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_the_view_reads_at_most_the_window(self):
+        cap = session_kv_server.DRIFT_MAX_FIELD_CHARS
+        seen = []
+        real = session_kv_server._blunt_through_view
+
+        def spy(text, patterns):
+            seen.append(len(text))
+            return real(text, patterns)
+
+        with patch.object(session_kv_server, "_blunt_through_view", spy):
+            session_kv_server._defang_drift_field("caf\u00e9 " * 200_000)
+        self.assertEqual(seen, [cap * 8])
+
+    def test_a_huge_value_keeps_its_first_characters_and_its_verdict(self):
+        cap = session_kv_server.DRIFT_MAX_FIELD_CHARS
+        value = "caf\u00e9 " * 200_000
+        self.assertEqual(session_kv_server._defang_drift_field(value), value[:cap] + "\u2026")
+        hidden = "a" * 50 + self.TOKEN + "\u00e9" * 500_000
+        out = session_kv_server._defang_drift_field(hidden)
+        self.assertNotIn(self.TOKEN, out)
+        self.assertTrue(out.startswith("a" * 50 + "[token]"))
+        self.assertEqual(len(out), cap + 1)
 
 
 class TestTheFieldDefangsHoldTheirVerdictUnderEquivalentForms(unittest.TestCase):

@@ -4243,8 +4243,8 @@ def _blunt_markers(text: str) -> str:
 # The dropped set: every code point in Mn, Me, Mc, Cf or Cc, or with the
 # Default_Ignorable_Code_Point property, as of Unicode 17.0.0, as inclusive
 # hex ranges. It is a literal so every runtime drops the same set whatever
-# Unicode version its own tables are at, and the gateway's Go copy holds the
-# same ranges. Tests pin its count (6551 code points)
+# Unicode version its own tables are at, and any other copy in the tree is
+# pinned to the same SHA-256. Tests pin its count (6551 code points)
 # and the SHA-256 of its "XXXX-YYYY\n" lines (0e561a822fa31c49e97b3e05ac2e94dee4fe02f5724b11cf433ccb24556ef734),
 # and fail ("Unicode added a member: regenerate the table") when this
 # runtime's category tables hold a member it lacks (Python has no
@@ -5342,6 +5342,11 @@ def _defang_drift_field(value: Any) -> str:
     if value is None:
         return ""
     text = value if isinstance(value, str) else str(value)
+    # Cut to a bounded window first: only the first DRIFT_MAX_FIELD_CHARS
+    # characters are kept, and the view below is a per-character pass, so a
+    # huge value is not read at full length. The window leaves room for the
+    # replacements and dropped characters before the final cut.
+    text = text[: DRIFT_MAX_FIELD_CHARS * 8]
     text = _CONTROL_TOKEN_RE.sub("[token]", text)
     # Through the token view too (see _blunt_through_view): a control token
     # hidden by a mark, a format or control character or a compatibility
