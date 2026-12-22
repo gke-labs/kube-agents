@@ -53,6 +53,8 @@ NAMESPACE = "kubeagents-system"
 ADMISSION_GROUP = "admissionregistration.k8s.io"
 POLICY_RESOURCES = ["validatingadmissionpolicies", "validatingadmissionpolicybindings"]
 HOOK_ANNOTATION = "helm.sh/hook"
+# The operator env the chart's pin document reaches the operator in.
+PINS_ENV = "KUBE_AGENTS_PROFILE_PINS"
 # The entry the helpers pin had before its route switches became its
 # expectation: nothing renders it.
 DROPPED_HELPERS_ENTRY = "KUBEAGENTS_HELPERS_PROFILE_PIN_EXPECTED"
@@ -67,10 +69,11 @@ PINS = {
 }
 # The templates that render under each pin's guard: its policy, the
 # PlatformAgent, and for helpers the pin document (kube-agents.profilePins in
-# _helpers.tpl), for fleet-audit the operator's image repositories.
+# _helpers.tpl), for fleet-audit the pin document too and the operator's image
+# repositories.
 GUARD_CALLERS = {
     "helpers": ["_helpers.tpl", "helpers-script-paths-admission-policy.yaml", "platform-agent-cr.yaml"],
-    "fleet-audit": ["fleet-audit-admission-policy.yaml", "operator-deployment.yaml", "platform-agent-cr.yaml"],
+    "fleet-audit": ["_helpers.tpl", "fleet-audit-admission-policy.yaml", "operator-deployment.yaml", "platform-agent-cr.yaml"],
 }
 # The operator env each pin's repositories reach the operator in, and the
 # operator's constant name for it.
@@ -348,6 +351,54 @@ class TheProfilePinsAreTheChartsAndTheOperatorsAlike(unittest.TestCase):
         env = self.operator_env(docs_of(out), env_name)
         self.assertEqual(1, len(env))
         self.assertEqual(FLEET_AUDIT_REPOS_CASES["default"][1:], tuple(json.loads(env[0]["value"])[k] for k in ("harness", "persona")))
+
+
+    def pin_document(self, docs: list) -> dict:
+        env = self.operator_env(docs, PINS_ENV)
+        self.assertEqual(1, len(env), env)
+        return json.loads(env[0]["value"])
+
+    def test_the_pin_documents_fleet_audit_entry_follows_the_policys_guard(self) -> None:
+        """The pin document on the operator, a regular resource, carries a
+        fleet-audit entry always, also in a render of regular resources alone,
+        with admissionPolicy true exactly where the policy renders."""
+        for sets, kube, ships in GUARD_CASES:
+            for regular_only in (True, False):
+                with self.subTest(sets=sets, kube=kube, regular_only=regular_only):
+                    out = render(*sets, kube=kube, regular_only=regular_only)
+                    self.assertEqual(0, out.returncode, out.stderr)
+                    docs = docs_of(out)
+                    deployment = next(d for d in docs if d.get("kind") == "Deployment" and d["metadata"]["name"].endswith("controller-manager"))
+                    self.assertNotIn(HOOK_ANNOTATION, (deployment["metadata"].get("annotations") or {}), "the operator must be a regular resource")
+                    entry = self.pin_document(docs)["fleet-audit"]
+                    self.assertEqual({"admissionPolicy", "images"}, set(entry))
+                    self.assertIs(ships, entry["admissionPolicy"])
+                    self.assertEqual(1 if ships else 0, len(named(docs, "ValidatingAdmissionPolicy", self.policy("fleet-audit"))))
+
+    def test_the_pin_documents_fleet_audit_images_are_the_policys(self) -> None:
+        """The entry's images are the repositories the fleet-audit policy pins,
+        rendered from the same define, under each set of values."""
+        for case, (sets, worker, persona) in FLEET_AUDIT_REPOS_CASES.items():
+            with self.subTest(case=case):
+                out = render(*sets)
+                self.assertEqual(0, out.returncode, out.stderr)
+                docs = docs_of(out)
+                policy = named(docs, "ValidatingAdmissionPolicy", self.policy("fleet-audit"))[0]
+                found = {v["name"]: v["expression"] for v in policy["spec"]["variables"]}
+                images = self.pin_document(docs)["fleet-audit"]["images"]
+                self.assertEqual({"harness": worker, "persona": persona}, images)
+                self.assertEqual((worker, persona), (json.loads(found["harnessRepository"]), json.loads(found["personaRepository"])))
+
+    def test_a_hand_made_fleet_audit_profile_has_an_entry(self) -> None:
+        """With the chart's fleet-audit profile off and policies on, the policy
+        still renders, to pin a hand-made profile of that name, and so does the
+        entry, with admissionPolicy true."""
+        out = render("profiles.fleetAudit.enabled=false")
+        self.assertEqual(0, out.returncode, out.stderr)
+        docs = docs_of(out)
+        self.assertEqual([], named(docs, "AgentProfile", "fleet-audit"))
+        self.assertEqual(1, len(named(docs, "ValidatingAdmissionPolicy", self.policy("fleet-audit"))))
+        self.assertIs(True, self.pin_document(docs)["fleet-audit"]["admissionPolicy"])
 
 
 if __name__ == "__main__":

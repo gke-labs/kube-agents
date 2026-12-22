@@ -200,8 +200,8 @@ _before the define, above:_ `{{- define "kube-agents.profilePins" -}}`
 The pins of the profiles gated built-in rows run on, as one compact JSON object
 keyed by profile name: operator-deployment.yaml sets it, always, as the
 operator's KUBE_AGENTS_PROFILE_PINS (it replaced HELPERS_PROFILE_IMAGE_REPOSITORIES).
-Today only "helpers", present always: the admission policy can pin a hand-made
-helpers profile even where the chart ships none. The helpers entry:
+"helpers", present always: the admission policy can pin a hand-made helpers
+profile even where the chart ships none. The helpers entry:
   admissionPolicy  true where kube-agents.helpersScriptPinShips holds, else false
   profileShips     true where kube-agents.helpersProfileShips holds, else false
   images           {harness, persona}: kube-agents.helpersProfileImageRepositories,
@@ -211,6 +211,13 @@ helpers profile even where the chart ships none. The helpers entry:
   scriptPaths      kube-agents.helpersScriptPaths
 The operator withholds a gated row whose profile has no entry, or whose entry's
 admissionPolicy is false, or whose live profile doesn't match the entry.
+"fleet-audit", present always, whether or not profiles.fleetAudit.enabled (its
+admission policy renders either way, and pins a hand-made fleet-audit profile):
+  admissionPolicy  true where kube-agents.fleetAuditPinShips holds, else false
+  images           {harness, persona}: kube-agents.fleetAuditProfileImageRepositories,
+                   the repositories the kube-agents-fleet-audit-shape policy pins
+While its admissionPolicy is true, the operator runs AgentSchedules on the
+fleet-audit profile only while that policy is in force.
 ```
 
 ## kube-agents.thirdPartyImage

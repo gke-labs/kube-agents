@@ -99,6 +99,9 @@ imagePullSecrets:
   "scriptsOnly" true
   "tools" "none"
   "scriptPaths" (include "kube-agents.helpersScriptPaths" . | fromJson)) -}}
+{{- $_ := set $pins "fleet-audit" (dict
+  "admissionPolicy" (eq (include "kube-agents.fleetAuditPinShips" .) "true")
+  "images" (include "kube-agents.fleetAuditProfileImageRepositories" . | fromJson)) -}}
 {{- $pins | toJson -}}
 {{- end }}
 
