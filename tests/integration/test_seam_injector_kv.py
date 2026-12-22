@@ -47,9 +47,9 @@ GO_TEST_TIMEOUT_SECONDS = 300
 GO_TEST_COMPILE_ARGS = ("test", "-c", "-o")
 GO_TEST_COMPILE_LABEL = f"-c {WATCHER_PACKAGE}"
 GO_TEST_RUN_FLAG = "-test.run"
-# Compiled test binaries never cache results; `-test.count=1` keeps execution
-# explicit (and fixes the 4th test omitting `GOFLAGS=-count=1`), while
-# `-test.v` preserves per-test output on captured failures.
+# Compiled test binaries never cache results; `-test.count=1` keeps the run
+# count explicit and `-test.v` emits per-test RUN/PASS lines as they run
+# (Go already prints failure details without `-test.v`).
 GO_TEST_BINARY_FLAGS = ("-test.count=1", "-test.v")
 # Python's HTTPServer.serve_forever defaults to a 0.5s poll interval, stalling
 # shutdown() for up to half a second after a request completes.
@@ -158,7 +158,7 @@ class InjectorKVSeamTest(unittest.TestCase):
                 text=True,
                 timeout=GO_TEST_TIMEOUT_SECONDS,
             )
-            if build.returncode != 0:
+            if build.returncode != 0 or not cls.test_binary.is_file():
                 raise AssertionError(_go_test_output(GO_TEST_COMPILE_LABEL, build))
         except BaseException:
             # unittest does not call tearDownClass when setUpClass raises.
