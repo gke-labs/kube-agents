@@ -67,13 +67,20 @@ var onboardingCanaryPrompt = "Run the onboarding inventory fleet audit (audit id
 	" In each `fill`, rank the finding by the scoring in section 5 of the skill's onboarding reference (`/var/lib/agent-persona/skills/fleet-audit/references/onboarding-audit.md`): `--rationale` names B, L, detect, recover and C and their product, " +
 	"and `--risk` says what that product means for this cluster. The severity stays the collector's."
 
+// onboardingFirstBootShipped turns the row's first-boot run-now on. It ships off until the
+// onboarding eval case (onboarding-canary-merges-sealed-child-records) has had three green
+// nights: a first-boot run that fails leaves a Failed status.onboarding, and that record keeps
+// the PlatformAgent from onboarding again. Tests of the first-boot path turn it on with
+// withFirstBootShipped; none of them run in parallel.
+var onboardingFirstBootShipped = false
+
 // onboardingRow is the onboarding built-in's row.
 func onboardingRow() builtinSchedule {
 	return builtinSchedule{
 		Name:            onboardingCanaryName,
 		Canary:          true,
 		RunNowOnly:      true,
-		FirstBootRunNow: true,
+		FirstBootRunNow: onboardingFirstBootShipped,
 		StoredReport:    true,
 		Spec: agentv1alpha1.AgentScheduleSpec{
 			Schedule:              onboardingNominalSchedule,

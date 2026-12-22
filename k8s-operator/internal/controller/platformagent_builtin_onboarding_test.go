@@ -44,10 +44,37 @@ func (g *builtinRig) runNow(t *testing.T) string {
 	return s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation]
 }
 
-// The shipped row: run-now only, a canary storing its report, on the fleet-audit profile, and
-// the table's only first-boot row. Its first-boot run-now ships on with the record route, which
-// lets the run store its report.
+// withFirstBootShipped turns the onboarding row's first-boot run-now on for t.
+func withFirstBootShipped(t *testing.T) {
+	t.Helper()
+	was := onboardingFirstBootShipped
+	onboardingFirstBootShipped = true
+	t.Cleanup(func() { onboardingFirstBootShipped = was })
+}
+
+// The row ships with its first-boot run-now off: until the record route lands, every run would
+// end Failed no-stored-report and that record would keep the PlatformAgent from onboarding
+// again. A session-route first boot sets no run-now and records nothing.
+func TestTheOnboardingRowShipsWithItsFirstBootRunNowOff(t *testing.T) {
+	if onboardingFirstBootShipped {
+		t.Fatal("the onboarding row ships with its first-boot run-now on")
+	}
+	for _, row := range builtinSchedules(builtinTestAgent()) {
+		if row.FirstBootRunNow {
+			t.Fatalf("shipped first-boot row %s", row.Name)
+		}
+	}
+	g := newOnboardingRig(t, onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession))
+	g.pass(t)
+	if got := g.runNow(t); got != "" {
+		t.Fatalf("run-now = %q on a shipped row, want none", got)
+	}
+}
+
+// The row, with its first-boot run-now on: run-now only, a canary storing its report, on the
+// fleet-audit profile, and the table's only first-boot row.
 func TestTheShippedOnboardingRowIsARunNowOnlyCanary(t *testing.T) {
+	withFirstBootShipped(t)
 	var first []string
 	for _, row := range builtinSchedules(builtinTestAgent()) {
 		if row.FirstBootRunNow {
@@ -68,6 +95,7 @@ func TestTheShippedOnboardingRowIsARunNowOnlyCanary(t *testing.T) {
 // A session-route install's first boot sets the first-boot run-now on the schedule it creates,
 // once: a token handled and then removed isn't set again.
 func TestASessionRouteFirstBootRunsOnboardingOnce(t *testing.T) {
+	withFirstBootShipped(t)
 	g := newOnboardingRig(t, onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession))
 	g.pass(t)
 	if got := g.runNow(t); got != onboardingFirstBootToken {
@@ -91,6 +119,7 @@ func TestASessionRouteFirstBootRunsOnboardingOnce(t *testing.T) {
 
 // A run-now someone else set (a person running onboarding by hand) is left as it is.
 func TestAnotherRunNowOnTheOnboardingScheduleIsLeftAlone(t *testing.T) {
+	withFirstBootShipped(t)
 	g := newOnboardingRig(t, onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession))
 	g.pass(t)
 	s, _ := g.get(t, onboardingCanaryName)
@@ -107,6 +136,7 @@ func TestAnotherRunNowOnTheOnboardingScheduleIsLeftAlone(t *testing.T) {
 // The platform route renders the row and leaves it alone: oobe onboards that install. A route
 // that becomes session within the window onboards on the existing schedule.
 func TestThePlatformRouteDoesNotOnboardUntilTheRouteIsSession(t *testing.T) {
+	withFirstBootShipped(t)
 	agent := onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRoutePlatform)
 	g := newOnboardingRig(t, agent)
 	g.pass(t)
@@ -123,6 +153,7 @@ func TestThePlatformRouteDoesNotOnboardUntilTheRouteIsSession(t *testing.T) {
 // The route that counts is the one rendered: a session route held on platform (a session cap
 // below one) doesn't onboard.
 func TestASessionRouteHeldOnPlatformDoesNotOnboard(t *testing.T) {
+	withFirstBootShipped(t)
 	agent := onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession)
 	agent.Status.EffectiveSessionCap = ptr.To(0)
 	if onboardingRunNowDue(agent, onboardingRow(), nil, onboardingTestNow) {
@@ -134,6 +165,7 @@ func TestASessionRouteHeldOnPlatformDoesNotOnboard(t *testing.T) {
 // (a release adding the row, the profile enabled later, the schedule deleted and created
 // again) doesn't onboard.
 func TestAScheduleCreatedOnAnOlderPlatformAgentDoesNotOnboard(t *testing.T) {
+	withFirstBootShipped(t)
 	g := newOnboardingRig(t, onboardingTestAgent(onboardingFirstBootWindow+time.Minute, agentv1alpha1.DefaultRouteSession))
 	g.pass(t)
 	if got := g.runNow(t); got != "" {
@@ -152,6 +184,7 @@ func TestAScheduleCreatedOnAnOlderPlatformAgentDoesNotOnboard(t *testing.T) {
 // A PlatformAgent deleted and created again (a reinstall, a GitOps re-apply) has a new
 // creation time, so it onboards again.
 func TestARecreatedPlatformAgentOnboardsAgain(t *testing.T) {
+	withFirstBootShipped(t)
 	old := onboardingTestAgent(48*time.Hour, agentv1alpha1.DefaultRouteSession)
 	if onboardingRunNowDue(old, onboardingRow(), nil, onboardingTestNow) {
 		t.Fatal("onboarding due on a two-day-old install")
@@ -164,6 +197,7 @@ func TestARecreatedPlatformAgentOnboardsAgain(t *testing.T) {
 
 // The operator's clock behind the API server's reads a new PlatformAgent as just created.
 func TestAClockBehindTheCreationTimeStillOnboards(t *testing.T) {
+	withFirstBootShipped(t)
 	agent := onboardingTestAgent(-time.Second, agentv1alpha1.DefaultRouteSession)
 	if !onboardingRunNowDue(agent, onboardingRow(), nil, onboardingTestNow) {
 		t.Fatal("a creation time a second ahead of the clock didn't onboard")
@@ -176,6 +210,7 @@ func TestAClockBehindTheCreationTimeStillOnboards(t *testing.T) {
 
 // An override suspending onboarding stops its run-now; suspendAll doesn't.
 func TestASuspendingOverrideStopsOnboarding(t *testing.T) {
+	withFirstBootShipped(t)
 	g := newOnboardingRig(t, onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession,
 		agentv1alpha1.AgentScheduleOverride{Name: onboardingCanaryName, Suspend: true}))
 	g.pass(t)
@@ -216,6 +251,7 @@ func (g *builtinRig) note(t *testing.T) (string, bool) {
 // The schedule says why it is idle, so a suspended schedule that never runs reads as meant to,
 // and the note follows what the operator did.
 func TestTheOnboardingScheduleSaysWhyItIsIdle(t *testing.T) {
+	withFirstBootShipped(t)
 	for name, tc := range map[string]struct {
 		agent *agentv1alpha1.PlatformAgent
 		want  string
@@ -238,6 +274,7 @@ func TestTheOnboardingScheduleSaysWhyItIsIdle(t *testing.T) {
 // The note is put back when it's edited or removed, and a route that becomes session updates it
 // in the same write that sets the run-now.
 func TestTheOnboardingNoteIsKeptCurrent(t *testing.T) {
+	withFirstBootShipped(t)
 	agent := onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRoutePlatform)
 	g := newOnboardingRig(t, agent)
 	g.pass(t)
@@ -431,12 +468,15 @@ func TestAFirstBootRunSettledInTheSamePassAsALaterRunNowStillEnds(t *testing.T) 
 // A refused read of the onboarding schedule leaves status.onboarding as it is and doesn't fail
 // the pass: the BuiltinSchedules condition shows a refused read.
 func TestARefusedOnboardingScheduleReadLeavesTheStatus(t *testing.T) {
+	withFirstBootShipped(t)
 	agent := onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession)
 	g := newOnboardingRig(t, agent)
 	g.pass(t)
+	refused := 0
 	g.r.Client = interceptor.NewClient(g.c.(client.WithWatch), interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if _, ok := obj.(*agentv1alpha1.AgentSchedule); ok {
+				refused++
 				return apierrors.NewForbidden(schema.GroupResource{Resource: "agentschedules"}, key.Name, errors.New("denied"))
 			}
 			return c.Get(ctx, key, obj, opts...)
@@ -445,11 +485,15 @@ func TestARefusedOnboardingScheduleReadLeavesTheStatus(t *testing.T) {
 	if got, err := g.r.onboardingStatus(context.Background(), agent); err != nil || got != nil {
 		t.Fatalf("a refused read: %+v, %v", got, err)
 	}
+	if refused == 0 {
+		t.Fatal("onboardingStatus never read the onboarding schedule")
+	}
 }
 
 // A PlatformAgent that has onboarded doesn't onboard again when its schedule is deleted and
 // created again, inside its first day too.
 func TestARecordedOnboardingStopsAnotherFirstBootRun(t *testing.T) {
+	withFirstBootShipped(t)
 	agent := onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession)
 	agent.Status.Onboarding = &agentv1alpha1.PlatformAgentOnboardingStatus{Phase: onboardingPhaseSucceeded}
 	g := newOnboardingRig(t, agent)
@@ -464,6 +508,7 @@ func TestARecordedOnboardingStopsAnotherFirstBootRun(t *testing.T) {
 
 // The pass reads the operator's own onboarding schedule only.
 func TestOnboardingStatusReadsOnlyTheOperatorsSchedule(t *testing.T) {
+	withFirstBootShipped(t)
 	agent := onboardingTestAgent(time.Hour, agentv1alpha1.DefaultRouteSession)
 	g := newOnboardingRig(t, agent)
 	if got, err := g.r.onboardingStatus(context.Background(), agent); err != nil || got != nil {
@@ -508,38 +553,6 @@ func TestAPrunedOnboardingStatusIsNotWrittenAgain(t *testing.T) {
 	}
 	if setOnboardingStatus(agent, nil); agent.Status.Onboarding == nil {
 		t.Fatal("nil cleared the record")
-	}
-}
-
-// The child's command is the one the worker's allowlist returns verbatim (verbatimresult_test's
-// inventoryCmd).
-func TestTheOnboardingChildsCommandIsTheOneTheWorkerReturnsVerbatim(t *testing.T) {
-	const inventoryCmd = "python3 /opt/kube-agents/scripts/fleet-audit/cluster_inventory_collect.py --record --project p1 --location us-central1 --cluster c1"
-	filled := strings.NewReplacer("<project>", "p1", "<location>", "us-central1", "<cluster>", "c1").Replace(onboardingChildCommand)
-	if filled != inventoryCmd {
-		t.Errorf("the child's command = %q, want the worker test's %q", filled, inventoryCmd)
-	}
-}
-
-func TestTheOnboardingCanaryRunsTheRecordRoute(t *testing.T) {
-	for _, part := range []string{
-		"audit id onboarding",
-		"as its own command, exactly `" + onboardingChildCommand + "`",
-		"the worker returns the record that command prints",
-		"each child's report has a line `Saved verbatim to <path>`",
-		"Never copy a child's quoted text",
-		"--merge-records <project>/<location>/<cluster>=<that child's saved path> ... --out /tmp/manifest-onboarding.json",
-		"never edit a saved file or run the merge again",
-		"references/onboarding-audit.md",
-	} {
-		if !strings.Contains(onboardingCanaryPrompt, part) {
-			t.Errorf("the onboarding canary's prompt doesn't say %q", part)
-		}
-	}
-	assertTheRecordRoute(t, "onboarding", onboardingCanaryPrompt, "onboarding",
-		"--manifest-file /tmp/manifest-onboarding.json", "--manifest-file /tmp/manifest-onboarding.json")
-	if m, a := strings.Index(onboardingCanaryPrompt, "--merge-records"), strings.Index(onboardingCanaryPrompt, "`assemble "); m < 0 || a < m {
-		t.Error("the onboarding canary's prompt doesn't merge before it assembles")
 	}
 }
 
@@ -602,5 +615,37 @@ func TestTheOnboardingScheduleStatusMovesEnqueueThePlatformAgent(t *testing.T) {
 				t.Error("another schedule's status move enqueued the PlatformAgent")
 			}
 		})
+	}
+}
+
+// The child's command is the one the worker's allowlist returns verbatim (verbatimresult_test's
+// inventoryCmd).
+func TestTheOnboardingChildsCommandIsTheOneTheWorkerReturnsVerbatim(t *testing.T) {
+	const inventoryCmd = "python3 /opt/kube-agents/scripts/fleet-audit/cluster_inventory_collect.py --record --project p1 --location us-central1 --cluster c1"
+	filled := strings.NewReplacer("<project>", "p1", "<location>", "us-central1", "<cluster>", "c1").Replace(onboardingChildCommand)
+	if filled != inventoryCmd {
+		t.Errorf("the child's command = %q, want the worker test's %q", filled, inventoryCmd)
+	}
+}
+
+func TestTheOnboardingCanaryRunsTheRecordRoute(t *testing.T) {
+	for _, part := range []string{
+		"audit id onboarding",
+		"as its own command, exactly `" + onboardingChildCommand + "`",
+		"the worker returns the record that command prints",
+		"each child's report has a line `Saved verbatim to <path>`",
+		"Never copy a child's quoted text",
+		"--merge-records <project>/<location>/<cluster>=<that child's saved path> ... --out /tmp/manifest-onboarding.json",
+		"never edit a saved file or run the merge again",
+		"references/onboarding-audit.md",
+	} {
+		if !strings.Contains(onboardingCanaryPrompt, part) {
+			t.Errorf("the onboarding canary's prompt doesn't say %q", part)
+		}
+	}
+	assertTheRecordRoute(t, "onboarding", onboardingCanaryPrompt, "onboarding",
+		"--manifest-file /tmp/manifest-onboarding.json", "--manifest-file /tmp/manifest-onboarding.json")
+	if m, a := strings.Index(onboardingCanaryPrompt, "--merge-records"), strings.Index(onboardingCanaryPrompt, "`assemble "); m < 0 || a < m {
+		t.Error("the onboarding canary's prompt doesn't merge before it assembles")
 	}
 }
