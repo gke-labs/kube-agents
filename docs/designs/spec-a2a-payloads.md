@@ -239,8 +239,10 @@ delegation the wake asks for meets the gateway's checks as any turn's does.
 
 `authority.trigger` (added 11/11, #4685) is the unattended trigger that submitted the task:
 `{"name": "schedule/compliance-audit", "origin": "builtin", "stream": "compliance-audit"}`.
-`name` is `schedule/<name>` or a bare trigger source, `origin` is `builtin` (the only origin
-today, since a user's schedule runs at its creator's tier and carries no trigger), and `stream` is
+`name` is `schedule/<name>` or a bare trigger source, `origin` is `builtin`, or `migrated`
+(#9880: a migrated schedule's run, `schedule/<name>` with no `stream` or `script` and no run
+claims; readers accept it, and the gateway doesn't submit it yet). A user's schedule runs at its
+creator's tier and carries no trigger. `stream` is
 the report stream the grant binds, absent when it binds none. A stream is only ever the
 schedule's own name: `schedule/<stream>`, nothing else. `script`, absent on a prompt run, names
 the profile script a built-in schedule's run executes (#5622): a DNS-1123 label, never a path,
@@ -1075,7 +1077,7 @@ when the task ends, however it ends. A warm or restarted worker removes a file l
 it waits. A task with neither the part nor a fetched credential runs with no file, and its harness
 isn't told the variable, so it runs exactly as before. Today's broker client sends a credential with no target only on the
 audit-report routes, or on the version-control read verbs when it claims `repo_read` or is a
-report credential (the `unattended` tier with a trigger), or on the verbs of an unattended write or the four read routes of the findings queue when it is a report credential. So it sends none of these yet; the route that reads one will make it.
+report credential (the `unattended` tier with a `builtin` trigger), or on the verbs of an unattended write or the four read routes of the findings queue when it is a report credential. So it sends none of these yet; the route that reads one will make it.
 
 - The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
   ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that

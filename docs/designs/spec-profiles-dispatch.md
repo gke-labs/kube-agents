@@ -438,9 +438,11 @@ leave open:
   worker image. The CRD and the dispatcher's config check both hold paths to it, and
   `deploy/docker/test_script_root_ownership.py` keeps what a Dockerfile puts there root-owned and not
   group- or world-writable (#5622). A task that names no cluster gets
-  no `proxyToken`, except an `unattended` task a trigger started (and a claims-only or
+  no `proxyToken`, except an `unattended` task a `builtin` trigger started (and a claims-only or
   repository-read one, below): it gets a report credential, a
-  `proxyToken` with no cluster that carries the trigger. The broker admits a report credential to
+  `proxyToken` with no cluster that carries the trigger. A migrated schedule's run (#9880) is no
+  report run: with no cluster the dispatcher refuses it at admission (`parameters-invalid`), and
+  with one it gets a `proxyToken` for that cluster carrying its trigger. The broker admits a report credential to
   the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). There are four exceptions. The
   first is the seven version-control read verbs, for a schedule the broker's table (`REPORT_VCS_READ_SCHEDULES`) lists on its
   profile; the table lists the compliance audit, on the fleet-audit profile, ahead of its
@@ -479,8 +481,8 @@ leave open:
   session turn ([spec-a2a-payloads.md](spec-a2a-payloads.md), "Session turn credential").
   The [unattended write permit](unattended-write-permit.md) design names version-control
   routes on both lists for a run that holds its permit. The worker's list has them already; the broker's list is as stated here until its gate reads the permit.
-  Any other task with a trigger and no cluster gets no `proxyToken`, and the dispatcher logs the
-  trigger as dropped. The tier must be `unattended` exactly. A grant binds a trigger at any
+  Any other task with a trigger and no cluster (a migrated one never gets here: admission refuses
+  it) gets no `proxyToken`, and the dispatcher logs the trigger as dropped. The tier must be `unattended` exactly. A grant binds a trigger at any
   unattended-mode tier (#9769), but taskcred and the broker grant a report credential at the
   built-in one alone, so the gateway refuses a trigger run at a Tier resource of that mode that
   names no cluster. When the submission's

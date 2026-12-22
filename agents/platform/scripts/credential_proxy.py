@@ -5224,8 +5224,9 @@ AUDIT_REPORT_STORE_DEADLINE_SECONDS = 15.0
 REPORT_STORE_PATH_SEPARATOR = "%2F"
 REPORT_NO_FORGE_REPO = "no_forge/local"
 REPORT_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+\Z")
-# task_credential.TRIGGER_ORIGINS and TRIGGER_SCHEDULE_SOURCE, mirrored so the
-# decision imports nothing that needs `cryptography`.
+# task_credential.TRIGGER_ORIGIN_BUILTIN and TRIGGER_SCHEDULE_SOURCE, mirrored so
+# the decision imports nothing that needs `cryptography`. The store takes the
+# builtin origin alone: a migrated schedule's trigger (#9880) binds no stream.
 REPORT_TRIGGER_ORIGIN = "builtin"
 REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 
