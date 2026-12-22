@@ -1255,9 +1255,10 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
   `complete` or a non-empty `clusters` needs an `at`. A reader refuses a value past 256 KiB before
   decoding it, and refuses a part that breaks these bounds, or a second part (`lib.ScopeClusterSetOf`).
   Older readers select their parts by key, so they skip it.
-- **The worker writes it to a file, `KA_SCOPE_CLUSTER_SET_FILE`.** No merge reads it yet; each split
-  merge takes `--cluster-set "$KA_SCOPE_CLUSTER_SET_FILE"` in a later step. See "Declared-part
-  files" below.
+- **The worker writes it to a file, `KA_SCOPE_CLUSTER_SET_FILE`.** A split merge takes
+  `--cluster-set "$KA_SCOPE_CLUSTER_SET_FILE"` and reads it through `cluster_set.py`. The waste
+  merge (`fleet_waste.py --merge-records`) reads it now; the other merges take it in later steps.
+  See "Declared-part files" below.
 
 **Declared-part files.** Some parts are for a command the task runs, not for the model to read. The
 worker adapter keeps an allowlist of them (`declaredFiles`, `a2a/worker-adapter/declaredfiles.go`).
