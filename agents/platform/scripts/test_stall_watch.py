@@ -4237,6 +4237,39 @@ class RunRecord(ResolvedScope):
         self.assertEqual(out, stall_watch.RUN_RECORD_SILENT + "\n")
         self.assertEqual(nxt.saves[0]["failure"]["stage"], stall_watch.RUN_RECORD_STAGE_NO_CLUSTER_READ)
 
+    def test_after_an_all_failed_round_the_next_run_reads_the_clusters_behind_it(self):
+        # A failed run keeps the loaded state, cursor included, so each standing
+        # no-cluster-read failure steps the next round one width further on.
+        os.environ["KA_PARAM_DRY_RUN"] = ""
+        third = cid("x")
+        part = dict(FakeDelegateClient.ADVERTISED["delegateTargets"], widthMax=2)
+        # No cursor: the order is the sweep's, so these are the rounds by count.
+        order = sorted([self.c, self.m, third])
+
+        def run(store, answers):
+            client = FakeDelegateClient(answers, advertised={"delegateTargets": part})
+            client.sweep = self.sweep_of(self.c, self.m, third)
+            self.run_script(store, answers, client=client)
+            [round_] = client.rounds
+            return [stall_watch.cluster_id(t["parameters"]["project"], t["parameters"]["cluster"], t["parameters"]["location"]) for t in round_]
+
+        answers = {k: ("completed", self.refused_listing_part(k)) for k in order}
+        first_run = FakeHelperState()
+        self.assertEqual(run(first_run, answers), order[:2])
+        failure = first_run.saves[0]["failure"]
+        self.assertEqual(failure["signature"], stall_watch.RUN_RECORD_STAGE_NO_CLUSTER_READ, "one fingerprint whatever the reasons")
+        self.assertEqual(run(FakeHelperState(failure=dict(failure, runs=1)), answers), [order[2], order[0]])
+        self.assertEqual(run(FakeHelperState(failure=dict(failure, runs=2)), answers), [order[1], order[2]])
+        self.assertEqual(run(FakeHelperState(failure=dict(failure, runs=3)), answers), order[:2], "a full lap wraps to the start")
+        self.assertEqual(run(FakeHelperState(failure=dict(failure)), answers), [order[2], order[0]], "a count it cannot read is one run")
+        # A healthy round after it is a good run.
+        answers[order[2]] = ("completed", child_part_text(order[2], {"storefront": []}))
+        store = FakeHelperState(failure=dict(failure, runs=1))
+        run(store, answers)
+        self.assertIsNone(store.saves[0]["failure"])
+        # Another stage's failure steps nothing.
+        self.assertEqual(run(FakeHelperState(failure=dict(failure, stage=stall_watch.RUN_RECORD_STAGE_DELEGATE, runs=1)), answers), order[:2])
+
     def test_one_failed_cluster_is_counted_not_the_ticks_failure(self):
         answers = self.quiet()
         answers[self.c] = ("completed", self.refused_listing_part(self.c))

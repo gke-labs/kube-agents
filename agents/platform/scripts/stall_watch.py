@@ -3503,6 +3503,11 @@ _child_mode = False
 CHILD_BUDGET_SECONDS = 480
 #: This tick's coverage in record mode: {"read": asked, "sweepable": all}.
 _record_coverage: dict[str, int] = {}
+#: Rounds to step past the saved cursor: the loaded run's count of standing
+#: no-cluster-read failures. A failed run keeps the loaded state, cursor and
+#: all, so without this every run would ask the same clusters again and the
+#: ones behind them would never be read.
+_record_skip_rounds = 0
 #: The cutover seed (iv'): the live row's first runs, while the Hermes job's
 #: alerts are fresh, mark as already raised every open stall the Hermes job
 #: would have alerted on, so the flip does not alert them a second time. The
@@ -3817,7 +3822,12 @@ def delegate_parts(ctx: SweepContext, order: list[str]) -> list[ClusterPart]:
         targets = delegate_client.targets()
         if not script_children_advertised(targets):
             raise DelegateUnavailable(f"the gateway does not advertise {CHILD_SCRIPT} children on {CHILD_PROFILE}")
-        asked = order[: round_width(targets)]
+        width = round_width(targets)
+        # After all-failed rounds the saved cursor has not moved: step one
+        # round past it for each, so the next clusters get their read.
+        step = (_record_skip_rounds * width) % len(order)
+        order = order[step:] + order[:step]
+        asked = order[:width]
         delegate_client.delegate([child_task(cid) for cid in asked])
         results = delegate_client.wait()
     except DelegateUnavailable:
@@ -3983,6 +3993,16 @@ def failure_line(failure: dict) -> str:
     return RUN_RECORD_FAILED_LINE.format(error_class=failure["error_class"])
 
 
+def no_read_rounds(record: dict) -> int:
+    """How many runs in a row the loaded record's failure read no cluster: 0
+    unless its stage is no-cluster-read."""
+    failure = record.get("failure") if isinstance(record, dict) else None
+    if not isinstance(failure, dict) or failure.get("stage") != RUN_RECORD_STAGE_NO_CLUSTER_READ:
+        return 0
+    runs = failure.get("runs")
+    return runs if isinstance(runs, int) and not isinstance(runs, bool) and runs > 0 else 1
+
+
 def never_ran_good(loaded) -> bool:
     """Whether the stream has had no good run: no record, or only failed
     runs' records (a failure and no last good run). A seed is a starting
@@ -4057,7 +4077,7 @@ def run_as_script(dry_run: bool) -> int:
     but saves its ledger there. The --dry-run flag (a hand run) saves
     nothing. A tick that raised is announced once: a standing failure says
     nothing, and the first good run after one says it recovered."""
-    global _record_mode, _settings
+    global _record_mode, _settings, _record_skip_rounds
     import helper_state  # noqa: PLC0415 - in the worker image only
 
     stream = helper_state.stream_name(RUN_RECORD_STREAM)
@@ -4075,6 +4095,7 @@ def run_as_script(dry_run: bool) -> int:
         return 1
     record = loaded[1] if loaded is not None else {}
     ledger = RecordLedger(record.get("state"))
+    _record_skip_rounds = no_read_rounds(record)
     pinned = {
         PROJECT_ENVS[0]: os.environ.get(MANAGEMENT_PROJECT_PARAM_ENV, ""),
         MIN_AGE_ENV: os.environ.get(MIN_AGE_PARAM_ENV, ""),
@@ -4094,6 +4115,10 @@ def run_as_script(dry_run: bool) -> int:
             lines = tick(ledger, dry_run=dry_run or canary, persist=not dry_run, seed_before=cutover_seed_before(loaded, now_iso()))
         except Exception as exc:  # noqa: BLE001 - one line and a failure record, never a traceback
             failure = {"stage": failure_stage(exc), "detail": redacted_detail(f"{type(exc).__name__}: {exc}"), "error_class": type(exc).__name__}
+            if isinstance(exc, NoClusterRead):
+                # One fingerprint whatever the clusters' reasons, so the
+                # failure stands and its run count steps the next round on.
+                failure["signature"] = RUN_RECORD_STAGE_NO_CLUSTER_READ
     finally:
         _record_mode = False
         _settings = None
