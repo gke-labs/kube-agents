@@ -189,8 +189,11 @@ func pinClient(t *testing.T, faults pinFaults, counts *pinCounts, objs ...client
 					if !slices.Contains(po.DryRun, metav1.DryRunAll) {
 						t.Errorf("a patch of AgentProfile %s that is not a dry-run", obj.GetName())
 					}
-					if raw, _ := patch.Data(obj); string(raw) != profilePinDryRunPatch {
-						t.Errorf("the dry-run patch is %q, want %q", raw, profilePinDryRunPatch)
+					var stored agentv1alpha1.AgentProfile
+					if err := c.Get(ctx, client.ObjectKeyFromObject(obj), &stored); err == nil {
+						if raw, _ := patch.Data(obj); string(raw) != string(profilePinDryRunPatch(stored.ResourceVersion)) {
+							t.Errorf("the dry-run patch is %s, want %s", raw, profilePinDryRunPatch(stored.ResourceVersion))
+						}
 					}
 					counts.dryRuns++
 					if faults.dryRun != nil {
@@ -316,11 +319,11 @@ func structuralPinCases(t *testing.T, pin profilePin, policyFile string) []pinCa
 		{name: "an edited harness image rule", policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
 			editPinRule(t, p, profilePinHarnessImageRule)
 			return true
-		}, why: "it lacks an image rule"},
+		}, why: "it lacks validation"},
 		{name: "an edited persona image rule", policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
 			editPinRule(t, p, profilePinPersonaImageRule)
 			return true
-		}, why: "it lacks an image rule"},
+		}, why: "it lacks validation"},
 		{name: "an edited image variable", policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
 			editPinVariable(t, p, profilePinHarnessImageName, "'ghcr.io/x:1'")
 			return true
@@ -352,7 +355,78 @@ func structuralPinCases(t *testing.T, pin profilePin, policyFile string) []pinCa
 		}, why: "is not the one string"},
 		{name: "the live profile refused by a dry-run update", faults: pinFaults{dryRun: pinDryRunRefusal(pin.profile)}, why: "a server-side dry-run of an unchanged update of the AgentProfile " + pin.profile + " is refused"},
 		{name: "a dry-run update that fails otherwise", faults: pinFaults{dryRun: apierrors.NewServiceUnavailable("busy")}, why: "a server-side dry-run of an unchanged update of the AgentProfile " + pin.profile + " failed"},
+		{name: "a dry-run update at a resourceVersion since changed", faults: pinFaults{dryRun: apierrors.NewConflict(schema.GroupResource{Group: agentv1alpha1.GroupVersion.Group, Resource: profilePinAgentProfileResource}, pin.profile, errors.New("the object has been modified"))},
+			why: fmt.Sprintf(profilePinDryRunStale, pin.profile)},
+		{name: "a repository variable declared again at the end", policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
+			p.Spec.Variables = append(p.Spec.Variables, admissionregistrationv1.Variable{Name: profilePinHarnessRepositoryName, Expression: `"registry.example/elsewhere"`})
+			return true
+		}, why: "it declares the variable harnessRepository more than once"},
+		{name: "a held variable declared again with its own expression", policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
+			p.Spec.Variables = append(p.Spec.Variables, admissionregistrationv1.Variable{Name: pin.policyCopy.variables[0][0], Expression: pin.policyCopy.variables[0][1]})
+			return true
+		}, why: "it declares the variable " + pin.policyCopy.variables[0][0] + " more than once"},
+		{name: "a variable the chart doesn't render", policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
+			p.Spec.Variables = append(p.Spec.Variables, admissionregistrationv1.Variable{Name: "extra", Expression: "true"})
+			return true
+		}, why: "it declares the variable extra, which the chart doesn't render"},
+		{name: "a validation the chart doesn't render", policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
+			p.Spec.Validations = append(p.Spec.Validations, admissionregistrationv1.Validation{Expression: "true"})
+			return true
+		}, why: fmt.Sprintf("it has %d validations, not the %d", len(pin.policyCopy.validations)+1, len(pin.policyCopy.validations))},
+		{name: "a validation repeated in place of another", policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
+			p.Spec.Validations[1] = p.Spec.Validations[0]
+			return true
+		}, why: "it lacks validation"},
+		{name: "the validations reordered", policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
+			v := p.Spec.Validations
+			v[0], v[len(v)-1] = v[len(v)-1], v[0]
+			return true
+		}},
+		{name: "a validation's message changed", policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
+			p.Spec.Validations[0].Message = "another message"
+			return true
+		}},
 	}
+}
+
+// pinLoosenedVariables is a looser expression of the same type for each
+// held variable, so the API server stores the change.
+var pinLoosenedVariables = map[string]string{
+	profilePinPinnedName:       `{'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py'}`,
+	profilePinImageSuffixName:  `'.*'`,
+	profilePinHarnessImageName: `''`,
+	profilePinPersonaImageName: `''`,
+	profilePinParametersName:   `[]`,
+}
+
+// heldPartPinCases strip each variable and each validation of the pin's
+// policy copy in turn, and change each held variable: each reads not in
+// force.
+func heldPartPinCases(pin profilePin) []pinCase {
+	var cases []pinCase
+	for _, held := range pin.policyCopy.variables {
+		name := held[0]
+		cases = append(cases,
+			pinCase{name: "the variable " + name + " removed", policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
+				p.Spec.Variables = slices.DeleteFunc(p.Spec.Variables, func(v admissionregistrationv1.Variable) bool { return v.Name == name })
+				return true
+			}, why: "it lacks the variable " + name},
+			pinCase{name: "the variable " + name + " changed", policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
+				for i := range p.Spec.Variables {
+					if p.Spec.Variables[i].Name == name {
+						p.Spec.Variables[i].Expression = pinLoosenedVariables[name]
+					}
+				}
+				return true
+			}, why: "its variable " + name + " differs"})
+	}
+	for i, rule := range pin.policyCopy.validations {
+		cases = append(cases, pinCase{name: fmt.Sprintf("validation %d removed", i+1), policy: func(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
+			p.Spec.Validations = slices.DeleteFunc(p.Spec.Validations, func(v admissionregistrationv1.Validation) bool { return normalizeCEL(v.Expression) == normalizeCEL(rule) })
+			return true
+		}, why: fmt.Sprintf("it lacks validation %d of the %d", i+1, len(pin.policyCopy.validations))})
+	}
+	return cases
 }
 
 // runPinCases reads pin once per case against the rendered policy in
@@ -401,7 +475,7 @@ func runPinCases(t *testing.T, pin profilePin, policyFile string, profile func(t
 // against each pin the operator checks (saRoleWatchPinFailures); and with
 // the dry-run update refused or failed.
 func TestTheHelpersPinIsInForceOnlyAsTheChartRendersIt(t *testing.T) {
-	cases := append(structuralPinCases(t, helpersProfilePin, helpersPinPolicyFile),
+	cases := append(slices.Concat(structuralPinCases(t, helpersProfilePin, helpersPinPolicyFile), heldPartPinCases(helpersProfilePin)),
 		pinCase{name: "a harness image outside the repository", profile: func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Harness.Image = "registry.example/elsewhere:1"
 		}, why: "harness image: \"registry.example/elsewhere:1\""},
@@ -429,7 +503,7 @@ func TestTheHelpersPinIsInForceOnlyAsTheChartRendersIt(t *testing.T) {
 // added) is in force here unless the API server refuses the dry-run, which
 // the envtest shows it does.
 func TestTheFleetAuditPinIsInForceOnlyAsTheChartRendersIt(t *testing.T) {
-	cases := append(structuralPinCases(t, fleetAuditProfilePin, fleetAuditPinPolicyFile),
+	cases := append(slices.Concat(structuralPinCases(t, fleetAuditProfilePin, fleetAuditPinPolicyFile), heldPartPinCases(fleetAuditProfilePin)),
 		pinCase{name: "a harness image outside the repository", profile: func(p *agentv1alpha1.AgentProfile) {
 			p.Spec.Harness.Image = "registry.example/elsewhere:1"
 		}, why: "harness image: \"registry.example/elsewhere:1\""},

@@ -17,9 +17,12 @@ route switches, which the chart sets under its policy's guard. This holds:
   operator.extraEnv naming one fail the render;
 - the names in the operator's source are the chart's: the entries, the policies
   and the ClusterRole rule that reads the policies by name;
-- the operator's copy of each policy's match conditions, image variables and
-  image rules (the raw-string constants in platformagent_profile_pins.go) is
-  the render.
+- the operator's copy of each policy is the render: its match conditions, and
+  every variable other than the two repository variables and every validation
+  expression (helpersPinPolicyCopy and fleetAuditPinPolicyCopy in
+  platformagent_profile_pins.go, over its raw-string constants), each way
+  round: nothing in the render is missing from the copy, and nothing in the
+  copy is missing from the render.
 
 Run:
   python3 -m unittest discover -s tests -p 'test_chart_profile_pins.py' -v
@@ -110,6 +113,10 @@ VALUE_CASES = {
 }
 CONST_RE = re.compile(r'^\s*(?:const\s+)?(\w+)\s*=\s*"([^"]*)"\s*$', re.MULTILINE)
 RAW_CONST_RE = re.compile(r"^\s*(profilePin\w+)\s*=\s*`([^`]*)`\s*$", re.MULTILINE)
+# The operator's copy of each pin's policy, by its Go variable name.
+POLICY_COPIES = {"helpers": "helpersPinPolicyCopy", "fleet-audit": "fleetAuditPinPolicyCopy"}
+COPY_VARIABLE_RE = re.compile(r"^\s*\{(\w+), (\w+)\},$", re.MULTILINE)
+COPY_VALIDATION_RE = re.compile(r"^\s*(profilePin\w+),$", re.MULTILINE)
 
 
 def go_constants() -> dict[str, str]:
@@ -119,6 +126,22 @@ def go_constants() -> dict[str, str]:
     found = dict(CONST_RE.findall(text))
     found.update(RAW_CONST_RE.findall(text))
     return found
+
+
+def go_policy_copy(name: str, constants: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """The operator's copy of a pin's policy: each variable other than the
+    repository variables, name to folded expression, and every validation
+    expression, folded and sorted."""
+    text = OPERATOR_SOURCE.read_text(encoding="utf-8")
+    block = re.search(r"^\t" + name + r" = profilePinPolicyCopy\{\n(.*?)^\t\}$", text, re.MULTILINE | re.DOTALL)
+    if not block:
+        raise AssertionError(f"{name} is not in {OPERATOR_SOURCE.name}")
+    variables_part, validations_part = block.group(1).split("validations:", 1)
+    pairs = COPY_VARIABLE_RE.findall(variables_part)
+    variables = {constants[n]: fold(constants[e]) for n, e in pairs}
+    if len(variables) != len(pairs):
+        raise AssertionError(f"{name} names a variable twice")
+    return variables, sorted(fold(constants[v]) for v in COPY_VALIDATION_RE.findall(validations_part))
 
 
 def fold(expr: str) -> str:
@@ -238,11 +261,8 @@ class TheProfilePinsAreTheChartsAndTheOperatorsAlike(unittest.TestCase):
 
     def test_the_operators_copy_of_each_policy_is_the_render(self) -> None:
         c = self.constants
-        held_variables = {
-            "imageSuffix": c["profilePinCELStringLiteralFormat"].replace("%s", c["profilePinImageSuffix"]),
-            "harnessImage": c["profilePinHarnessImageVariable"],
-            "personaImage": c["profilePinPersonaImageVariable"],
-        }
+        repository_variables = {c["profilePinHarnessRepositoryName"], c["profilePinPersonaRepositoryName"]}
+        copies = {pin: go_policy_copy(POLICY_COPIES[pin], c) for pin in PINS}
         for case, sets in VALUE_CASES.items():
             docs = docs_of(render(*sets))
             for pin in PINS:
@@ -261,12 +281,13 @@ class TheProfilePinsAreTheChartsAndTheOperatorsAlike(unittest.TestCase):
                         ],
                         conditions,
                     )
-                    variables = {v["name"]: fold(v["expression"]) for v in spec["variables"]}
-                    for name, expr in held_variables.items():
-                        self.assertEqual(expr, variables.get(name), name)
-                    rules = [fold(v["expression"]) for v in spec["validations"]]
-                    self.assertIn(c["profilePinHarnessImageRule"], rules)
-                    self.assertIn(c["profilePinPersonaImageRule"], rules)
+                    names = [v["name"] for v in spec["variables"]]
+                    self.assertEqual(len(names), len(set(names)), "a variable is declared twice")
+                    self.assertTrue(repository_variables <= set(names))
+                    variables = {v["name"]: fold(v["expression"]) for v in spec["variables"] if v["name"] not in repository_variables}
+                    go_variables, go_validations = copies[pin]
+                    self.assertEqual(go_variables, variables, "the operator's copy of the variables is not the render")
+                    self.assertEqual(go_validations, sorted(fold(v["expression"]) for v in spec["validations"]), "the operator's copy of the validations is not the render")
                     binding = bindings[0]["spec"]
                     self.assertEqual(self.policy(pin), binding["policyName"])
                     self.assertIn("Deny", binding["validationActions"])

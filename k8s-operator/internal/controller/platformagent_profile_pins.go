@@ -59,15 +59,15 @@ import (
 // cluster; the binding names the policy, denies, takes no params and narrows
 // nothing; the policy fails closed, matches every create and update of an
 // AgentProfile in the PlatformAgent's namespace, carries the match conditions,
-// the image variables and the two image rules the chart renders
-// (profilePin*Rule and the rest below, which
+// and exactly the variables (each name once) and validation expressions the
+// chart renders (helpersPinPolicyCopy, fleetAuditPinPolicyCopy, which
 // tests/test_chart_profile_pins.py holds equal to the render), and its
 // repository variables are the repositories in the pin's operator env
 // (helpersImageRepositoriesEnv, fleetAuditImageRepositoriesEnv), the trusted
 // source; the live profile, not being deleted, passes the pin's own checks
 // against those repositories (for helpers, saRoleWatchPinFailures; for
 // fleet-audit, its images); and a server-side
-// dry-run of the empty merge patch on the live profile is admitted, so the
+// dry-run of a merge patch carrying only the resourceVersion read, on the live profile, is admitted, so the
 // stored profile is one the policy admits. The
 // operator reads the policy and the binding by name with no cache, at each
 // pass that needs them, and the PlatformAgent pass looks again every
@@ -99,6 +99,8 @@ const (
 	profilePinBindingKind             = "ValidatingAdmissionPolicyBinding"
 	profilePinAgentProfileKind        = "AgentProfile"
 	profilePinImageSuffixName         = "imageSuffix"
+	profilePinPinnedName              = "pinned"
+	profilePinParametersName          = "parameters"
 	profilePinHarnessRepositoryName   = "harnessRepository"
 	profilePinPersonaRepositoryName   = "personaRepository"
 	profilePinHarnessImageName        = "harnessImage"
@@ -113,10 +115,12 @@ const (
 	// refuses a schedule for its pin.
 	profilePinRetry = 2 * time.Minute
 
-	// profilePinDryRunPatch is the merge patch the pin check sends, as a
-	// server-side dry-run, on the live pinned AgentProfile: it changes
-	// nothing, and admission still runs the pin's policy on it.
-	profilePinDryRunPatch = `{}`
+	// profilePinDryRunPatchFormat is the merge patch the pin check sends, as
+	// a server-side dry-run, on the live pinned AgentProfile: the
+	// resourceVersion the check read, so it changes nothing, the API server
+	// refuses it with a conflict if the profile changed since, and admission
+	// still runs the pin's policy on it.
+	profilePinDryRunPatchFormat = `{"metadata":{"resourceVersion":%s}}`
 
 	// builtinSchedulesReasonProfilePinNotInForce: the admission policy that
 	// pins a profile is not in force, so the AgentSchedules on the
@@ -126,11 +130,14 @@ const (
 	builtinSchedulesReasonProfilePinNotInForce = "ProfilePinNotInForce"
 )
 
-// The chart's rendering of the parts of each pin that the operator holds,
-// with whitespace runs folded to one space (normalizeCEL). Raw strings on one
-// line each: tests/test_chart_profile_pins.py reads them from this file.
+// The chart's rendering of each policy's match conditions, variables and
+// validation expressions, with whitespace runs folded to one space
+// (normalizeCEL). Raw strings on one line each:
+// tests/test_chart_profile_pins.py reads them from this file, with
+// helpersPinPolicyCopy and fleetAuditPinPolicyCopy, and holds them equal to
+// the render.
 const (
-	profilePinImageSuffix            = `^(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?$`
+	profilePinImageSuffixVariable    = `'^(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?$'`
 	profilePinHarnessImageVariable   = `has(object.spec.harness) && has(object.spec.harness.image) ? object.spec.harness.image : ''`
 	profilePinPersonaImageVariable   = `has(object.spec.persona) && has(object.spec.persona.image) ? object.spec.persona.image : ''`
 	profilePinHarnessImageRule       = `size(variables.harnessImage) > size(variables.harnessRepository) && variables.harnessImage.startsWith(variables.harnessRepository) && variables.harnessImage.substring(size(variables.harnessRepository)).matches(variables.imageSuffix)`
@@ -138,7 +145,66 @@ const (
 	profilePinNameConditionFormat    = `object.metadata.name == '%s'`
 	profilePinNamespaceCondition     = `object.metadata.namespace == '%s'`
 	profilePinFinalizerCondition     = `request.operation != 'UPDATE' || !has(object.metadata.deletionTimestamp) || has(object.spec) != has(oldObject.spec) || (has(object.spec) && object.spec != oldObject.spec)`
-	profilePinCELStringLiteralFormat = `'%s'`
+
+	profilePinHelpersPinnedVariable  = `{'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py', 'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}`
+	profilePinHelpersScriptsRule     = `!has(object.spec.scripts) || object.spec.scripts.all(s, !(s.name in variables.pinned) || s.path == variables.pinned[s.name])`
+	profilePinHelpersScriptsOnlyRule = `has(object.spec.scriptsOnly) && object.spec.scriptsOnly == true`
+	profilePinHelpersToolsRule       = `!has(object.spec.tools) || size(object.spec.tools) == 0`
+
+	profilePinFleetAuditParametersVariable = `has(object.spec.parameters) ? object.spec.parameters : []`
+	profilePinFleetAuditParametersRule     = `variables.parameters.all(p, p.name in ['dry_run', 'report_only'] && (!has(p.required) || p.required == false)) && variables.parameters.exists(p, p.name == 'dry_run')`
+	profilePinFleetAuditTargetRule         = `!has(object.spec.clusterRef) && !has(object.spec.targetShape) && (!has(object.spec.yieldToPinned) || object.spec.yieldToPinned == false)`
+	profilePinFleetAuditContentRule        = `(!has(object.spec.repositoryReads) || object.spec.repositoryReads == false) && (!has(object.spec.scriptsOnly) || object.spec.scriptsOnly == false) && (!has(object.spec.tools) || size(object.spec.tools) == 0) && (!has(object.spec.scripts) || size(object.spec.scripts) == 0)`
+	profilePinFleetAuditBusRule            = `(!has(object.spec.bus) || ((!has(object.spec.bus.publishTopics) || size(object.spec.bus.publishTopics) == 0) && (!has(object.spec.bus.subscribeTopics) || size(object.spec.bus.subscribeTopics) == 0))) && (!has(object.spec.identity) || !has(object.spec.identity.serviceAccountName) || object.spec.identity.serviceAccountName == '')`
+	profilePinFleetAuditTiersRule          = `!has(object.spec.allowedTiers) || object.spec.allowedTiers.all(t, t in ['read', 'unattended'])`
+)
+
+// profilePinPolicyCopy is the operator's copy of what a pin's policy
+// declares, beyond its match conditions and its two repository variables
+// (held to the trusted repositories, profilePinRepositoriesDiffer).
+type profilePinPolicyCopy struct {
+	// variables is each other variable, name and expression.
+	variables [][2]string
+	// validations is every validation expression. A validation's message
+	// does not change what it admits, so it is not held.
+	validations []string
+}
+
+// The copy of each pin's policy. One entry per line:
+// tests/test_chart_profile_pins.py reads these blocks.
+var (
+	helpersPinPolicyCopy = profilePinPolicyCopy{
+		variables: [][2]string{
+			{profilePinPinnedName, profilePinHelpersPinnedVariable},
+			{profilePinImageSuffixName, profilePinImageSuffixVariable},
+			{profilePinHarnessImageName, profilePinHarnessImageVariable},
+			{profilePinPersonaImageName, profilePinPersonaImageVariable},
+		},
+		validations: []string{
+			profilePinHelpersScriptsRule,
+			profilePinHelpersScriptsOnlyRule,
+			profilePinHelpersToolsRule,
+			profilePinHarnessImageRule,
+			profilePinPersonaImageRule,
+		},
+	}
+	fleetAuditPinPolicyCopy = profilePinPolicyCopy{
+		variables: [][2]string{
+			{profilePinImageSuffixName, profilePinImageSuffixVariable},
+			{profilePinHarnessImageName, profilePinHarnessImageVariable},
+			{profilePinPersonaImageName, profilePinPersonaImageVariable},
+			{profilePinParametersName, profilePinFleetAuditParametersVariable},
+		},
+		validations: []string{
+			profilePinFleetAuditParametersRule,
+			profilePinFleetAuditTargetRule,
+			profilePinFleetAuditContentRule,
+			profilePinFleetAuditBusRule,
+			profilePinFleetAuditTiersRule,
+			profilePinHarnessImageRule,
+			profilePinPersonaImageRule,
+		},
+	}
 )
 
 // Why a pin is not in force, as the condition's message gives it.
@@ -148,6 +214,7 @@ const (
 	profilePinReadFailedFormat   = "the operator could not read the %s %s: %v"
 	profilePinDryRunRefused      = "a server-side dry-run of an unchanged update of the AgentProfile %s is refused: %v"
 	profilePinDryRunFailed       = "a server-side dry-run of an unchanged update of the AgentProfile %s failed: %v"
+	profilePinDryRunStale        = "the AgentProfile %s changed while the operator checked it"
 	profilePinNotAsRendered      = "the %s %s is not as the chart renders it: %s"
 	profilePinNoRepositories     = "%s is unset, so there is nothing to check the AgentProfile %s against"
 	profilePinBadRepositories    = "%s is not what the chart writes, so there is nothing to check the AgentProfile %s against"
@@ -198,6 +265,8 @@ type profilePin struct {
 	// repositories reads repositoriesEnv: set is false when it is unset or
 	// empty, ok false too when it isn't what the chart writes.
 	repositories func() (harness, persona string, set, ok bool)
+	// policyCopy is the operator's copy of the pin's policy.
+	policyCopy profilePinPolicyCopy
 	// liveMatch is why the live profile fails the pin's own checks against
 	// the repositories, or "".
 	liveMatch func(profile *agentv1alpha1.AgentProfile, harness, persona string) string
@@ -205,9 +274,9 @@ type profilePin struct {
 
 var (
 	helpersProfilePin = profilePin{profile: helpersProfileName, policy: helpersProfilePinPolicyName, expectedByRoutes: true,
-		repositoriesEnv: helpersImageRepositoriesEnv, repositories: helpersImageRepositories, liveMatch: helpersProfileLiveMatch}
+		repositoriesEnv: helpersImageRepositoriesEnv, repositories: helpersImageRepositories, policyCopy: helpersPinPolicyCopy, liveMatch: helpersProfileLiveMatch}
 	fleetAuditProfilePin = profilePin{profile: fleetAuditProfileName, policy: fleetAuditProfilePinPolicyName, expectedEnv: fleetAuditProfilePinExpectedEnv,
-		repositoriesEnv: fleetAuditImageRepositoriesEnv, repositories: fleetAuditImageRepositories, liveMatch: fleetAuditProfileLiveMatch}
+		repositoriesEnv: fleetAuditImageRepositoriesEnv, repositories: fleetAuditImageRepositories, policyCopy: fleetAuditPinPolicyCopy, liveMatch: fleetAuditProfileLiveMatch}
 )
 
 // scheduleProfilePins are the pins whose built-in rows render suspended
@@ -465,17 +534,29 @@ func (c profilePinChecker) read(ctx context.Context, namespace string, pin profi
 	return profilePinRead{checked: true}
 }
 
-// dryRunRefused sends a server-side dry-run of profilePinDryRunPatch on the
-// live profile and is why it was not admitted, or "". The API server runs
-// the profile's admission policies on it as on any update, so a stored
-// profile the policy would refuse (written while the policy was absent) is
-// refused here (TestAnEmptyDryRunPatchOfAProfileIsHeldToItsPinEnvtest).
+// profilePinDryRunPatch is profilePinDryRunPatchFormat for the
+// resourceVersion read.
+func profilePinDryRunPatch(resourceVersion string) []byte {
+	rv, _ := json.Marshal(resourceVersion)
+	return fmt.Appendf(nil, profilePinDryRunPatchFormat, rv)
+}
+
+// dryRunRefused sends a server-side dry-run of profilePinDryRunPatch, at the
+// resourceVersion read, on the live profile and is why it was not admitted,
+// or "". The API server runs the profile's admission policies on it as on
+// any update, so a stored profile the policy would refuse (written while the
+// policy was absent) is refused here
+// (TestAnEmptyDryRunPatchOfAProfileIsHeldToItsPinEnvtest), and one changed
+// since the read is refused with a conflict: what the check read is not what
+// is stored.
 func (c profilePinChecker) dryRunRefused(ctx context.Context, profile *agentv1alpha1.AgentProfile) string {
 	probe := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Namespace: profile.Namespace, Name: profile.Name}}
-	err := c.profiles.Patch(ctx, probe, client.RawPatch(types.MergePatchType, []byte(profilePinDryRunPatch)), client.DryRunAll)
+	err := c.profiles.Patch(ctx, probe, client.RawPatch(types.MergePatchType, profilePinDryRunPatch(profile.ResourceVersion)), client.DryRunAll)
 	switch {
 	case err == nil:
 		return ""
+	case apierrors.IsConflict(err):
+		return fmt.Sprintf(profilePinDryRunStale, profile.Name)
 	case apierrors.IsForbidden(err), apierrors.IsInvalid(err):
 		return fmt.Sprintf(profilePinDryRunRefused, profile.Name, err)
 	}
@@ -517,14 +598,6 @@ func profilePinMatchConditions(pin profilePin, namespace string) [][2]string {
 	}
 }
 
-// profilePinHeldVariables is each variable of the pin's policy whose
-// expression the operator holds to the chart's.
-var profilePinHeldVariables = [][2]string{
-	{profilePinImageSuffixName, fmt.Sprintf(profilePinCELStringLiteralFormat, profilePinImageSuffix)},
-	{profilePinHarnessImageName, profilePinHarnessImageVariable},
-	{profilePinPersonaImageName, profilePinPersonaImageVariable},
-}
-
 // profilePinPolicyLoosened is why policy is not as the chart renders it for
 // the pin and a profile in namespace, or "".
 func profilePinPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPolicy, pin profilePin, namespace string) string {
@@ -544,21 +617,68 @@ func profilePinPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissio
 			return fmt.Sprintf("its match condition %q differs", c.Name)
 		}
 	}
-	variables := map[string]string{}
-	for _, v := range ps.Variables {
-		variables[v.Name] = v.Expression
+	if why := profilePinVariablesDiffer(ps.Variables, pin.policyCopy); why != "" {
+		return why
 	}
-	for _, held := range profilePinHeldVariables {
-		if expr, ok := variables[held[0]]; !ok || normalizeCEL(expr) != normalizeCEL(held[1]) {
-			return fmt.Sprintf("its variable %s differs", held[0])
+	return profilePinValidationsDiffer(ps.Validations, pin.policyCopy)
+}
+
+// profilePinVariablesDiffer is why variables are not the copy's plus the two
+// repository variables, each declared once, or "". The API server takes a
+// name declared twice, and CEL then reads one of them, so a name declared
+// twice is never as the chart renders it.
+func profilePinVariablesDiffer(variables []admissionregistrationv1.Variable, policyCopy profilePinPolicyCopy) string {
+	declared := map[string]bool{}
+	for _, v := range variables {
+		if declared[v.Name] {
+			return fmt.Sprintf("it declares the variable %s more than once", v.Name)
+		}
+		declared[v.Name] = true
+	}
+	want := map[string]string{}
+	for _, held := range policyCopy.variables {
+		want[held[0]] = held[1]
+	}
+	for _, v := range variables {
+		if v.Name == profilePinHarnessRepositoryName || v.Name == profilePinPersonaRepositoryName {
+			continue
+		}
+		expr, ok := want[v.Name]
+		switch {
+		case !ok:
+			return fmt.Sprintf("it declares the variable %s, which the chart doesn't render", v.Name)
+		case normalizeCEL(v.Expression) != normalizeCEL(expr):
+			return fmt.Sprintf("its variable %s differs", v.Name)
 		}
 	}
-	for _, rule := range []string{profilePinHarnessImageRule, profilePinPersonaImageRule} {
-		if !slices.ContainsFunc(ps.Validations, func(v admissionregistrationv1.Validation) bool {
-			return normalizeCEL(v.Expression) == normalizeCEL(rule)
-		}) {
-			return "it lacks an image rule"
+	for _, held := range policyCopy.variables {
+		if !declared[held[0]] {
+			return fmt.Sprintf("it lacks the variable %s", held[0])
 		}
+	}
+	return ""
+}
+
+// profilePinValidationsDiffer is why the validation expressions are not the
+// copy's, each once, in any order, or "".
+func profilePinValidationsDiffer(validations []admissionregistrationv1.Validation, policyCopy profilePinPolicyCopy) string {
+	got := make([]string, 0, len(validations))
+	for _, v := range validations {
+		got = append(got, normalizeCEL(v.Expression))
+	}
+	want := make([]string, 0, len(policyCopy.validations))
+	for _, rule := range policyCopy.validations {
+		want = append(want, normalizeCEL(rule))
+	}
+	for i, rule := range want {
+		if !slices.Contains(got, rule) {
+			return fmt.Sprintf("it lacks validation %d of the %d the chart renders", i+1, len(want))
+		}
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		return fmt.Sprintf("it has %d validations, not the %d the chart renders", len(got), len(want))
 	}
 	return ""
 }

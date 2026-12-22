@@ -112,7 +112,7 @@ func pinEnvtestSteps(ctx context.Context, admin client.Client, policyFile string
 		}},
 		{name: "the image rule edited", change: func(t *testing.T) {
 			setRule(t, profilePinHarnessImageRule, "true")
-		}, why: "it lacks an image rule"},
+		}, why: "it lacks validation"},
 		{name: "the image rule restored", change: func(t *testing.T) {
 			setRule(t, "true", profilePinHarnessImageRule)
 		}},

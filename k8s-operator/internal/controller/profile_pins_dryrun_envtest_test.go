@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -109,7 +110,10 @@ func TestAnEmptyDryRunPatchOfAProfileIsHeldToItsPinEnvtest(t *testing.T) {
 				}
 				time.Sleep(pinDryRunPoll)
 			}
-			err = pinDryRunPatch(ctx, admin, key, []byte(profilePinDryRunPatch))
+			if err := admin.Get(ctx, key, &live); err != nil {
+				t.Fatal(err)
+			}
+			err = pinDryRunPatch(ctx, admin, key, profilePinDryRunPatch(live.ResourceVersion))
 			if !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) {
 				t.Fatalf("the empty dry-run patch of the loosened profile: %v, want a refusal from the policy", err)
 			}
@@ -126,12 +130,22 @@ func TestAnEmptyDryRunPatchOfAProfileIsHeldToItsPinEnvtest(t *testing.T) {
 			if err := admin.Get(ctx, key, &live); err != nil {
 				t.Fatal(err)
 			}
+			stale := live.DeepCopy()
 			live.Spec = c.pinned.Spec
 			if err := admin.Update(ctx, &live); err != nil {
 				t.Fatalf("restore the pinned shape: %v", err)
 			}
-			if err := pinDryRunPatch(ctx, admin, key, []byte(profilePinDryRunPatch)); err != nil {
+			if err := pinDryRunPatch(ctx, admin, key, profilePinDryRunPatch(live.ResourceVersion)); err != nil {
 				t.Fatalf("the empty dry-run patch of the pinned profile: %v", err)
+			}
+			// The dry-run carries the resourceVersion the check read: a
+			// profile changed since then is refused with a conflict, so what
+			// the check read is never taken for what is stored.
+			if err := pinDryRunPatch(ctx, admin, key, profilePinDryRunPatch(stale.ResourceVersion)); !apierrors.IsConflict(err) {
+				t.Errorf("the dry-run patch at the resourceVersion read before the change: %v, want a conflict", err)
+			}
+			if why := checker.dryRunRefused(ctx, stale); why != fmt.Sprintf(profilePinDryRunStale, c.pin.profile) {
+				t.Errorf("the pin check's dry-run of the profile as read before the change: %q, want %q", why, fmt.Sprintf(profilePinDryRunStale, c.pin.profile))
 			}
 			if read := checker.read(ctx, pinTestNS, c.pin); !read.inForce() {
 				t.Errorf("the pin check of the pinned profile: %+v, want in force", read)
