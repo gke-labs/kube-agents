@@ -497,11 +497,13 @@ jobs:
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      # Refresh the candidate registry login just before signing (parity with
-      # docker-publish-gcp.yml, #6447). The login before the builds holds a
-      # one-hour access token; when the 24 sequential builds run long, signing
-      # starts after it has expired and cosign fails UNAUTHORIZED, leaving the
-      # remaining images unsigned.
+      # Refresh the candidate registry login just before signing (following
+      # docker-publish-gcp.yml, #6447). The initial login holds a one-hour
+      # access token; if the sequential builds finish close to that limit,
+      # Install Cosign and signing would otherwise cross expiry and fail
+      # UNAUTHORIZED, leaving remaining images unsigned. Note: unlike
+      # docker-publish-gcp.yml (where Cloud Build pushes inside GCP), late
+      # sequential build-push-action steps here still share the initial token.
       - name: Authenticate to Google Cloud for signing
         id: candidate-registry-auth-sign
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
