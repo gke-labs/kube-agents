@@ -54,6 +54,11 @@ on:
       # from this file across the module line, so an operator-only edit of the
       # directory or the key has to run it.
       - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
+      # mcpbridge/kube/parked_reasons_test.go holds discovery's park reasons
+      # equal to the operator's PlatformAgentParkedReasons, read from this file
+      # across the module line, so an operator-only edit of a park reason has
+      # to run it.
+      - "k8s-operator/api/v1alpha1/platformagent_park_reasons.go"
       # worker-adapter's scriptdelegate_test.go, childenv_test.go and
       # profile_restart_test.go read the worker pod's env from the operator's
       # pool file, and scriptdelegate_test.go runs the helper scripts' delegate
@@ -206,6 +211,7 @@ jobs:
               - "k8s-operator/go.sum"
               - "k8s-operator/api/v1alpha1/session_resources.go"
               - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
+              - "k8s-operator/api/v1alpha1/platformagent_park_reasons.go"
               - "k8s-operator/internal/controller/agentprofile_pool.go"
               - "agents/platform/scripts/delegate_client.py"
               - "charts/kube-agents/crds/kubeagents.x-k8s.io_platformagents.yaml"
