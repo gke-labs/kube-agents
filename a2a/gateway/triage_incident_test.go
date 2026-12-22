@@ -79,6 +79,38 @@ func TestATriageReportIsKeptOnlyWhenTheRunCompletedAndOffersOptions(t *testing.T
 	}
 }
 
+// TestAFailedTriageRunWhoseNoticeOffersOptionsIsNotKept: a run that did
+// not complete is refused on its state alone. A failed run's notice carries
+// its reason, here a report that offers options, so the posted text passes
+// the report check and only the state keeps it off a2a-triage. (A cancel's
+// notice never carries a report: it is bare or a fixed sentence.)
+func TestAFailedTriageRunWhoseNoticeOffersOptionsIsNotKept(t *testing.T) {
+	t.Parallel()
+	r, home, incidents := triageRig(t, "event-watcher")
+	d := threadDelivery()
+	d.IncidentSource = lib.IncidentSourceTriage
+	const taskID, trigger = "task-000000000000a006", "event-watcher/k8s-event"
+	rec, ref, s := threadRun(taskID, d)
+	rec.Key = triggerConversationPrefix + trigger + "/" + taskID
+	ref.Requester.Subject = trigger
+	s.Status.State = lib.StateFailed
+	s.Status.Message = &lib.Message{Role: "agent", MessageID: "m-" + taskID, Parts: []lib.Part{{Kind: "text", Text: triageOffers}}}
+	r.g.deliverScheduledReport(context.Background(), rec, ref, taskID, s, triageOffers, terminalTry{redeliverable: false, delivery: 1})
+	posts := home.all()
+	if len(posts) != 1 {
+		t.Fatalf("posts = %+v, want the notice posted in the alert's thread", posts)
+	}
+	if !lib.ActionableReport(posts[0].text) {
+		t.Fatalf("the posted notice %q offers no options; the test does not isolate the state check", posts[0].text)
+	}
+	if got := incidents.keptSources(); len(got) != 0 {
+		t.Errorf("kept under %v, want none", got)
+	}
+	if got := home.relayedSources(); len(got) != 1 || got[0] != "" {
+		t.Errorf("relayed under %q, want none", got)
+	}
+}
+
 // TestATriageReportOfAnotherTriggerIsNotKept: a2a-triage is kept only for a
 // triage trigger from a source the install takes a thread delivery from,
 // read where the row is written: a source dropped from
