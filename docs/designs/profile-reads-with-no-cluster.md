@@ -239,8 +239,9 @@ answer. Each other question of #5705 stays with that issue.
   project refuses, and a child below a scheduled run when that pin does not list `unattended`,
   each refused (rows 4 and 10); a person's turn, a session's delegation, and a project child
   below a profile parent that a person's turn started, each refused (row 4); the refusal of a
-  user schedule's run and of an event source's trigger gets its test when that path exists,
-  because no user schedule runs today and no event source has a trigger grant (row 4); a
+  user schedule's run and of an event source's trigger, in
+  `TestABuiltinScheduleRunIsTheOnlyProjectSource` and, for the event case on the bus,
+  `TestABuiltinScheduleRunOfAProjectShapedProfileIsGrantedItsProject` (row 4); a
   profile that takes a project target in the delegate list of a parent with the install's scope
   (row 4); a submission that carries a cluster for such a profile (row 3); a child of a project
   task, refused

@@ -8977,6 +8977,71 @@ Mutation(
         "-- it then reads any stream, KV_session-state included, past the tier",
     ),
     Mutation(
+        "A3-mint-project-target-any-trigger",
+        "a2a/taskcred/taskcred.go",
+        ('\t\tif c.Trigger == nil || c.Trigger.Origin != TriggerOriginBuiltin || !strings.HasPrefix(c.Trigger.Name, lib.TriggerSourceSchedule+"/") {\n',
+         '\t\tif false {\n'),
+        "test_A3_a_project_target_is_minted_only_for_a_builtin_schedule_run",
+        "mint a project target under any trigger, since the gateway already "
+        "resolved it -- a caller that skips the gateway then mints a project "
+        "credential for a person's turn or a child",
+    ),
+    Mutation(
+        "A3-dispatch-project-target-any-source",
+        "a2a/dispatch/admission.go",
+        ("\tif cluster != nil && cluster.IsProject() && (hk.kind != lib.SubmitKindTop || trigger == nil ||\n",
+         "\tif false && (hk.kind != lib.SubmitKindTop || trigger == nil ||\n"),
+        "test_A3_the_dispatcher_admits_a_project_target_for_a_builtin_schedule_run_alone",
+        "admit a project target from any source, since Mint refuses the wrong "
+        "ones -- the task then fails at the mint instead of being refused, and "
+        "the dispatcher's own rule is gone",
+    ),
+    Mutation(
+        "A3-gateway-project-task-delegates",
+        "a2a/gateway/delegation_chain.go",
+        ("\tif capability.Scope(parent.Scope).IsProject() {\n", "\tif false {\n"),
+        "test_A3_the_gateway_refuses_every_child_of_a_project_task",
+        "let a project task delegate at the gateway, since the dispatcher refuses "
+        "the child -- its delegate list and cluster page then offer its "
+        "project's clusters",
+    ),
+    Mutation(
+        "A3-delegation-assigns-builtin-schedule-run",
+        "a2a/gateway/delegation.go",
+        ("\t\tvar routed routeAuthors\n",
+         "\t\tvar routed routeAuthors\n\t\trouted.BuiltinScheduleRun = true\n"),
+        "test_A3_only_the_trigger_ingress_marks_a_route_as_a_builtin_schedule_run",
+        "set the flag by assignment on a delegation's route -- a keyed-literal "
+        "search misses it, and the child resolves a project target",
+    ),
+    Mutation(
+        "A3-gateway-turn-unkeyed-route-authors",
+        "a2a/gateway/gateway.go",
+        ("\t\t\t\t\trouteAuthors{Authors: authors, Unknown: unknown, Approximate: approximate})\n",
+         "\t\t\t\t\trouteAuthors{authors, unknown, approximate, true})\n"),
+        "test_A3_only_the_trigger_ingress_marks_a_route_as_a_builtin_schedule_run",
+        "write the turn's route as an unkeyed literal -- the flag is set by "
+        "position without being named",
+    ),
+    Mutation(
+        "A3-gateway-turn-marked-builtin-schedule-run",
+        "a2a/gateway/gateway.go",
+        ("\t\t\t\t\trouteAuthors{Authors: authors, Unknown: unknown, Approximate: approximate})\n",
+         "\t\t\t\t\trouteAuthors{Authors: authors, Unknown: unknown, Approximate: approximate, BuiltinScheduleRun: true})\n"),
+        "test_A3_only_the_trigger_ingress_marks_a_route_as_a_builtin_schedule_run",
+        "mark a person's turn as a built-in schedule's run, since the turn is "
+        "the install's own -- the turn then resolves a project target",
+    ),
+    Mutation(
+        "A3-gateway-project-target-any-source",
+        "a2a/gateway/profiles.go",
+        ("\t\tif !authors.BuiltinScheduleRun {\n\t\t\treturn \"\", nil, refused(noticeProjectTargetSource, addressee)\n\t\t}\n", ""),
+        "test_A3_the_gateway_resolves_a_project_target_for_a_builtin_schedule_run_alone",
+        "resolve a project target for any route, since the dispatcher and Mint "
+        "refuse the wrong ones -- a person's turn or a child is then granted a "
+        "project scope",
+    ),
+    Mutation(
         "A3-console-read-route-visible-to-a2a-readers",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         ('a2aDispatchStopPrefix + ">", a2aConsoleSubjects}', 'a2aDispatchStopPrefix + ">"}'),
