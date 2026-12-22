@@ -192,6 +192,12 @@ func fapPolicyCases(t *testing.T, file string) {
 	refusedCreate(fapProfile("fleet-audit-project", worker, persona, func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
 	}), fapPinnedRefusal, "a pin")
+	// A namespace target shape on this profile's spec is refused by the CRD's
+	// own rules before the policy runs, so only yieldToPinned is reached here;
+	// the conformance row holds the policy's targetShape clause.
+	refusedCreate(fapProfile("fleet-audit-project", worker, persona, func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.YieldToPinned = true
+	}), fapPinnedRefusal, "yieldToPinned")
 	for what, mutate := range map[string]func(*agentv1alpha1.AgentProfile){
 		"delegates":       delegating,
 		"repositoryReads": func(p *agentv1alpha1.AgentProfile) { p.Spec.RepositoryReads = true },
