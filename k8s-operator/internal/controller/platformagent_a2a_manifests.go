@@ -3184,6 +3184,7 @@ accounts {
       { stream: "a2a.dispatch.*.*.*", accounts: [ APP ] }
       { stream: "a2a.cap.reply.>", accounts: [ APP ] }
       { stream: "credential.session.turnreply.>", accounts: [ APP ] }
+      { stream: "tools.session.reply.>", accounts: [ APP ] }
       { stream: "chat.notify.reply.agent.>", accounts: [ APP ] }
       { stream: "chat.board", accounts: [ APP ] }
       { stream: "chat.incident", accounts: [ APP ] }
@@ -3202,6 +3203,7 @@ accounts {
       { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
       { stream: { account: APP, subject: "a2a.cap.verify.*" } }
       { stream: { account: APP, subject: "credential.session.turn.*" } }
+      { stream: { account: APP, subject: "tools.session.ask.*" } }
       { stream: { account: APP, subject: "chat.notify.gchat" } }
       { stream: { account: APP, subject: "chat.notify.slack" } }
       { stream: { account: APP, subject: "chat.notify.teams" } }
@@ -3244,6 +3246,7 @@ accounts {
       { stream: "a2a.dispatch.*.*.*.lease", accounts: [ TRUSTED ] }
       { stream: "a2a.cap.verify.*", accounts: [ TRUSTED ] }
       { stream: "credential.session.turn.*", accounts: [ TRUSTED ] }
+      { stream: "tools.session.ask.*", accounts: [ TRUSTED ] }
       { stream: "chat.notify.gchat", accounts: [ TRUSTED ] }
       { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
       { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
@@ -3270,6 +3273,7 @@ accounts {
       { stream: { account: TRUSTED, subject: "a2a.dispatch.*.*.*" } }
       { stream: { account: TRUSTED, subject: "a2a.cap.reply.>" } }
       { stream: { account: TRUSTED, subject: "credential.session.turnreply.>" } }
+      { stream: { account: TRUSTED, subject: "tools.session.reply.>" } }
       { stream: { account: TRUSTED, subject: "chat.notify.reply.agent.>" } }
       { stream: { account: TRUSTED, subject: "chat.board" } }
       { stream: { account: TRUSTED, subject: "chat.incident" } }
