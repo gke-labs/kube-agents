@@ -64,8 +64,10 @@ class GoldenFixtureTest(unittest.TestCase):
                     self.assertEqual(bool(want.get("claims_only")), claims.claims_only)
                     self.assertEqual(bool(want.get("repo_read_only")), claims.repo_read_only)
                     self.assertEqual(bool(want.get("repo_read")), claims.repo_read)
-                    # A credential with no target is exactly one of the three.
-                    shapes = [claims.report_only, claims.claims_only, claims.repo_read_only]
+                    self.assertEqual(bool(want.get("audit_report_read_only")), claims.audit_report_read_only)
+                    self.assertEqual(bool(want.get("audit_report_read")), claims.audit_report_read)
+                    # A credential with no target is exactly one of the four.
+                    shapes = [claims.report_only, claims.claims_only, claims.repo_read_only, claims.audit_report_read_only]
                     self.assertEqual(1 if want["target"] is None else 0, sum(shapes))
                     want_trigger = want.get("trigger")
                     self.assertEqual(
@@ -177,6 +179,9 @@ class GoldenFixtureTest(unittest.TestCase):
             *(name for name, _ in CLAIMS_ONLY_REFUSED),
             *REPO_READ_ACCEPTED,
             *(name for name, _ in REPO_READ_REFUSED),
+            *AUDIT_REPORT_READ_ACCEPTED,
+            *(name for name, _ in AUDIT_REPORT_READ_REFUSED),
+            "an unknown nats claim",
             *(name for name, _ in NAMESPACE_TARGET_REFUSED),
             "a null requester",
             "a null scheduled run",
@@ -946,6 +951,144 @@ class RepoReadTest(unittest.TestCase):
         # A report-tier credential with a trigger and repo_read is not a
         # report credential either.
         self.assertFalse(replace(base, tier=task_credential.REPORT_TIER, trigger=trigger).report_only)
+
+
+# The audit-report-read fixtures (docs/designs/platform-as-profile-persona.md
+# row 12) by name: the two that both verifiers take, and each other shape
+# with what its refusal names. No case is minted by taskcred.Mint: Mint
+# refuses the claim in this release.
+AUDIT_REPORT_READ_ACCEPTED = (
+    "an audit-report-read credential: audit_report_read, no target",
+    "an audit-report-read credential with a requester",
+)
+AUDIT_REPORT_READ_REFUSED = (
+    ("an audit-report-read credential at a custom tier", "is not at tier 'read'"),
+    ("an audit-report-read credential at the report tier", "is not at tier 'read'"),
+    ("an audit-report-read credential at the report tier with a trigger", "names a trigger"),
+    ("an audit-report-read credential with a write permit", "carries a permit"),
+    ("an audit-report-read credential with the unattended write permit", "needs a builtin schedule trigger"),
+    ("an audit-report-read credential with a trigger", "names a trigger"),
+    ("an audit-report-read credential with interactive", "is interactive"),
+    ("an audit-report-read credential with a scheduled run", "names a scheduled run"),
+    ("an audit-report-read credential with a report run", "unknown key 'report_run'"),
+    ("an audit-report-read credential with a child script", "names both a child script and audit_report_read"),
+    ("an audit-report-read credential claiming repo_read", "claims repo_read"),
+    ("an audit-report-read credential with a target", "names a target"),
+    ("a project target with audit_report_read", "names a target"),
+    ("audit_report_read false", "present and not true"),
+    ("audit_report_read null", "present and not true"),
+    ("audit_report_read as a string", "present and not true"),
+    ("audit_report_read as a number", "present and not true"),
+    ("a case-variant audit_report_read claim", ""),
+    ("a camelCase auditReportRead claim", ""),
+    ("a duplicate audit_report_read", ""),
+    ("an audit-report-read credential on the nats audience", "may appear only on"),
+)
+
+
+class AuditReportReadTest(unittest.TestCase):
+    """The audit-report-read credential: accepted in its one shape, with no target and never a permit."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = load_fixtures()
+        cls.cases = {case["name"]: case for case in cls.doc["cases"]}
+
+    def verify(self, name):
+        case = self.cases[name]
+        return task_credential.verify(
+            case["token"], tuple(self.doc["trusted"]), case["now"], self.doc["max_lifetime_seconds"], self.doc["skew_seconds"]
+        )
+
+    def test_an_audit_report_read_credential_is_accepted_and_is_no_other_shape(self):
+        for name in AUDIT_REPORT_READ_ACCEPTED:
+            with self.subTest(case=name):
+                self.assertTrue(self.cases[name]["go_ok"] and self.cases[name]["proxy_ok"])
+                claims = self.verify(name)
+                self.assertIsNone(claims.target)
+                self.assertTrue(claims.audit_report_read and claims.audit_report_read_only)
+                self.assertEqual(task_credential.AUDIT_REPORT_READ_TIER, claims.tier)
+                self.assertFalse(claims.permits)
+                self.assertIsNone(claims.trigger)
+                self.assertFalse(claims.claims_only or claims.report_only or claims.repo_read_only)
+
+    def test_each_other_audit_report_read_shape_is_refused_by_name(self):
+        for name, pattern in AUDIT_REPORT_READ_REFUSED:
+            with self.subTest(case=name):
+                self.assertFalse(self.cases[name]["go_ok"])
+                self.assertFalse(self.cases[name]["proxy_ok"])
+                with self.assertRaisesRegex(TaskCredentialError, pattern):
+                    self.verify(name)
+
+    def test_no_credential_of_another_shape_reads_as_one(self):
+        # The old shapes show no change: none claims audit_report_read, and
+        # none is an audit-report-read credential.
+        seen = 0
+        for case in self.doc["cases"]:
+            if not case["proxy_ok"] or case["name"] in AUDIT_REPORT_READ_ACCEPTED:
+                continue
+            with self.subTest(case=case["name"]):
+                claims = self.verify(case["name"])
+                self.assertFalse(claims.audit_report_read)
+                self.assertFalse(claims.audit_report_read_only)
+                seen += 1
+        # The file has more than 30 accepted cases of the other shapes; a
+        # loop that sees few of them shows nothing.
+        self.assertGreater(seen, 30)
+
+    def test_a_verifier_without_the_claim_refuses_it(self):
+        # A term of the credential: a verifier that does not know the claim
+        # refuses it. A broker of the release before this one has no
+        # audit_report_read in NATS_CLAIMS, and it refuses the whole
+        # credential, rather than reading it without the claim.
+        original = task_credential.NATS_CLAIMS
+        task_credential.NATS_CLAIMS = original - {"audit_report_read"}
+        try:
+            for name in AUDIT_REPORT_READ_ACCEPTED:
+                with self.subTest(case=name), self.assertRaisesRegex(TaskCredentialError, "unknown key 'audit_report_read'"):
+                    self.verify(name)
+        finally:
+            task_credential.NATS_CLAIMS = original
+        # And each verifier refuses a claim that neither knows.
+        self.assertFalse(self.cases["an unknown nats claim"]["go_ok"])
+        with self.assertRaisesRegex(TaskCredentialError, "unknown key"):
+            self.verify("an unknown nats claim")
+
+    def test_the_property_states_the_whole_shape(self):
+        # On TaskClaims directly, so each condition of audit_report_read_only
+        # is seen on its own, without the verifier refusing first.
+        requester = task_credential.TaskRequester("slack", "hmac:0123456789abcdef0123456789abcdef")
+        trigger = task_credential.TaskTrigger("schedule/a", "builtin", "a")
+        run = task_credential.TaskScheduledRun("user", "ns/daily")
+        target = task_credential.TaskTarget("proj-a", "us-central1", "cluster-a")
+        base = task_credential.TaskClaims(
+            task="task-1", profile="auditor", tier="read", pod="auditor-read-x7k2p",
+            pod_uid="0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", expires=2, issued_at=1, jti="j", issuer="i",
+            target=None, audit_report_read=True,
+        )
+        self.assertTrue(base.audit_report_read_only)
+        self.assertTrue(replace(base, requester=requester).audit_report_read_only)
+        for name, edit in (
+            ("no audit_report_read", {"audit_report_read": False}),
+            ("a target", {"target": target}),
+            ("a project target", {"target": task_credential.TaskTarget("proj-a", "", "")}),
+            ("a permit", {"permits": frozenset({task_credential.PERMIT_VCS_PROPOSAL_CREATE})}),
+            ("a trigger", {"trigger": trigger}),
+            ("interactive", {"requester": requester, "interactive": True}),
+            ("a scheduled run", {"scheduled_run": run}),
+            ("a child script", {"child_script": "drift-record"}),
+            ("repo_read", {"repo_read": True}),
+            ("a custom tier", {"tier": "nightly"}),
+            ("the report tier", {"tier": task_credential.REPORT_TIER}),
+        ):
+            with self.subTest(edit=name):
+                self.assertFalse(replace(base, **edit).audit_report_read_only)
+        # The claim beside another shape makes that shape none too: no reader
+        # takes such a credential for a report, claims-only or
+        # repository-read one.
+        self.assertFalse(replace(base, tier=task_credential.REPORT_TIER, trigger=trigger).report_only)
+        self.assertFalse(replace(base, requester=requester, interactive=True).claims_only)
+        self.assertFalse(replace(base, repo_read=True).repo_read_only)
 
 
 class ClaimsOnlyTest(unittest.TestCase):

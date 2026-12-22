@@ -5101,6 +5101,44 @@ def repo_read_credential_permits(method: str, path: str) -> bool:
     return any(method == allowed and pattern.fullmatch(path) for allowed, pattern in REPO_READ_CREDENTIAL_ROUTES)
 
 
+# Every (method, path) an audit-report-read credential
+# (task_credential's ``audit_report_read_only``,
+# docs/designs/platform-as-profile-persona.md row 12) reaches, and nothing
+# else: a default-deny allowlist, as the two above. Six reads of the
+# audit-report store: the stream list, one stream's latest, its run index, one
+# run, and one run's state and report records. No PUT and no DELETE is here,
+# and nor is the run-start record or the declared-intent record of a run,
+# which a run reads back about itself. The credential names no target, so it
+# is refused on every route not listed here, by
+# ``audit_report_read_credential_permits``, before any route runs; a route
+# added to the broker later, or to REPORT_CREDENTIAL_ROUTES, is refused to it
+# until it is added here by name. Matched whole against the raw request path:
+# no query string, no trailing slash, no extra segment. Behind the list,
+# report_read_permitted decides the read by the credential's profile.
+AUDIT_REPORT_READ_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("GET", re.compile(AUDIT_REPORTS_PREFIX)),
+    ("GET", re.compile(f"{_REPORT_STREAM}/latest")),
+    ("GET", re.compile(f"{_REPORT_STREAM}/runs")),
+    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_RUN_STAMP}")),
+    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_STATE}")),
+    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),
+)
+
+
+def audit_report_read_credential_permits(method: str, path: str) -> bool:
+    """Whether an audit-report-read credential may make this request (AUDIT_REPORT_READ_CREDENTIAL_ROUTES).
+
+    The request must also be one that a report credential may make
+    (report_credential_permits), which holds the store key of the path to a
+    plain one: this list is never wider than that one.
+    """
+    if not any(
+        method == allowed and pattern.fullmatch(path) for allowed, pattern in AUDIT_REPORT_READ_CREDENTIAL_ROUTES
+    ):
+        return False
+    return report_credential_permits(method, path)
+
+
 # The version-control verbs of an unattended write, each by name: the three
 # write verbs and the reads that a publish needs
 # (docs/designs/unattended-write-permit.md, row 9). No rule of the broker reads
@@ -10482,6 +10520,11 @@ RULE_TASK_CREDENTIAL = "caller.task-credential"
 RULE_REPORT_CREDENTIAL_ROUTE = "caller.report-credential-route"
 # A repository-read credential on a route outside REPO_READ_CREDENTIAL_ROUTES.
 RULE_REPO_READ_CREDENTIAL_ROUTE = "caller.repo-read-credential-route"
+# An audit-report-read credential on a route outside AUDIT_REPORT_READ_CREDENTIAL_ROUTES.
+RULE_AUDIT_REPORT_READ_CREDENTIAL_ROUTE = "caller.audit-report-read-credential-route"
+AUDIT_REPORT_READ_CREDENTIAL_ROUTE_REFUSED = (
+    "An audit-report-read credential names no cluster and reaches only the read routes of the audit-report store."
+)
 # A credential with a namespace target on a route outside NAMESPACE_CREDENTIAL_ROUTES.
 RULE_NAMESPACE_CREDENTIAL_ROUTE = "caller.namespace-credential-route"
 NAMESPACE_CREDENTIAL_ROUTE_REFUSED = "A credential with a namespace target reaches only the documentation relay."
@@ -10557,7 +10600,9 @@ class ProfileTaskGate:
         for a findings read, to FINDINGS_READ_ROUTES. A
         repository-read credential (no target, ``repo_read_only``, #8290) is
         admitted the same way, and the handler holds it to
-        REPO_READ_CREDENTIAL_ROUTES. A credential whose target names a cluster
+        REPO_READ_CREDENTIAL_ROUTES. An audit-report-read credential (no
+        target, ``audit_report_read_only``) likewise, and the handler holds it
+        to AUDIT_REPORT_READ_CREDENTIAL_ROUTES. A credential whose target names a cluster
         and has a namespace is admitted with ``task_namespace`` and no
         ``task_target``, and the handler holds it to
         NAMESPACE_CREDENTIAL_ROUTES; a target with an attribute outside
@@ -10608,6 +10653,8 @@ class ProfileTaskGate:
         if claims.report_only:
             return replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=None)
         if getattr(claims, "repo_read_only", False):
+            return replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=None)
+        if getattr(claims, "audit_report_read_only", False):
             return replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=None)
         if claims.target is None:
             # The verifier admits no other targetless shape; refused here too
@@ -22788,6 +22835,10 @@ def mcp_relay_decision(
     if principal is None or principal.role != CALLER_ROLE_PROFILE:
         return mcp_policy.evaluate(server_name, message), None
     offered = mcp_policy.PROFILE_SERVER_TOOLS.get(server_name, frozenset())
+    # An audit-report-read credential confines nothing, so it is no task here:
+    # the check below then answers as for a caller with no credential.
+    if getattr(principal.task, "audit_report_read_only", False):
+        principal = replace(principal, task=None)
     # A report credential confines nothing, so it is no task here (#5619), and
     # nor is a repository-read one (#8290).
     if principal.task is None or getattr(principal.task, "report_only", False) or getattr(principal.task, "repo_read_only", False):
@@ -23089,9 +23140,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         a findings read, FINDINGS_READ_ROUTES: anything else is
         answered 403 with ``caller.report-credential-route``.
         A repository-read credential likewise to REPO_READ_CREDENTIAL_ROUTES,
-        with ``caller.repo-read-credential-route``, and a credential with a
+        with ``caller.repo-read-credential-route``, an audit-report-read
+        credential to AUDIT_REPORT_READ_CREDENTIAL_ROUTES, with
+        ``caller.audit-report-read-credential-route``, and a credential with a
         namespace target to NAMESPACE_CREDENTIAL_ROUTES, with
-        ``caller.namespace-credential-route``. The line of each of these three
+        ``caller.namespace-credential-route``. The line of each of these four
         refusals carries the tool-execution audit mapping with the rule and
         the task keys of the credential (`_route_policy_audit`).
         """
@@ -23174,6 +23227,31 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_REPO_READ_CREDENTIAL_ROUTE,
                     "message": "A repository-read credential names no cluster and reaches only the version-control read routes.",
+                },
+            )
+            return False
+        if (
+            task is not None
+            and getattr(task, "audit_report_read_only", False)
+            and not audit_report_read_credential_permits(self.command, self.path)
+        ):
+            # Default deny (AUDIT_REPORT_READ_CREDENTIAL_ROUTES): an
+            # audit-report-read credential reaches the read routes of the
+            # audit-report store and nothing else.
+            LOGGER.warning(
+                "refused an audit-report-read credential outside the read routes of the audit-report store method=%s path=%s principal=%s",
+                _sanitize_for_logging(self.command),
+                _sanitize_for_logging(self.path),
+                _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                extra=self._route_policy_audit(RULE_AUDIT_REPORT_READ_CREDENTIAL_ROUTE),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": API_RELAY_REFUSED_STATUS,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                    "rule": RULE_AUDIT_REPORT_READ_CREDENTIAL_ROUTE,
+                    "message": AUDIT_REPORT_READ_CREDENTIAL_ROUTE_REFUSED,
                 },
             )
             return False
