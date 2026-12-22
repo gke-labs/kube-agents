@@ -18,7 +18,11 @@ package alertwebhook
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -215,10 +219,14 @@ func TestTheLabelMapIsHeldToItsLimits(t *testing.T) {
 		t.Errorf("changed %q, want only labels", changed)
 	}
 
-	// A record with no label has an empty map, which is not null in JSON.
+	// A record with no label has an empty map, and the encoded record has {}
+	// for it, not null.
 	got, _, _ = record(nil)
 	if got.Labels == nil || len(got.Labels) != 0 {
 		t.Errorf("the labels of a record with no label: %#v", got.Labels)
+	}
+	if encoded, err := Encode(got); err != nil || !strings.Contains(encoded, `"labels":{}`) {
+		t.Errorf("the encoded record of a record with no label: %s (error %v)", encoded, err)
 	}
 }
 
@@ -436,8 +444,9 @@ func TestTheSenderName(t *testing.T) {
 	}
 }
 
-// A format name is a DNS-1123 label of MaxFormatLen characters at most: the
-// record gets no other text from its caller.
+// A format name is a DNS-1123 label of MaxFormatLen characters at most, as a
+// sender name is: the two texts that Normalize takes as arguments are held
+// to that form, and each other text is cleaned and held to a limit.
 func TestTheFormatName(t *testing.T) {
 	small := Alert{State: StateFiring, Severity: SeverityUnknown, DedupeID: "example-episode-1"}
 	for _, format := range []string{"Generic", strings.Repeat("a", MaxFormatLen+1), "", "generic-", "cloud monitoring", "generic\n"} {
@@ -526,5 +535,155 @@ func TestARecordWithAWrongValueIsRefused(t *testing.T) {
 	}
 	if got, _, err := record(func(a *Alert) { a.State = StateResolved }); err != nil || got.State != StateResolved {
 		t.Errorf("the state %q gives %q and the error %v", StateResolved, got.State, err)
+	}
+}
+
+// nameFields is each name of the record that is held to the limit of a name,
+// with the name that the list of changed fields has for it.
+var nameFields = []struct {
+	name  string
+	limit int
+	set   func(*Alert, string)
+	read  func(Alert) string
+}{
+	{"target.project", MaxNameRunes, func(a *Alert, s string) { a.Target.Project = s }, func(a Alert) string { return a.Target.Project }},
+	{"target.location", MaxNameRunes, func(a *Alert, s string) { a.Target.Location = s }, func(a Alert) string { return a.Target.Location }},
+	{"target.cluster", MaxNameRunes, func(a *Alert, s string) { a.Target.Cluster = s }, func(a Alert) string { return a.Target.Cluster }},
+	{"target.namespace", MaxNameRunes, func(a *Alert, s string) { a.Target.Namespace = s }, func(a Alert) string { return a.Target.Namespace }},
+	{"target.workload", MaxNameRunes, func(a *Alert, s string) { a.Target.Workload = s }, func(a Alert) string { return a.Target.Workload }},
+	{"target.pod", MaxNameRunes, func(a *Alert, s string) { a.Target.Pod = s }, func(a Alert) string { return a.Target.Pod }},
+	{"source.site", MaxNameRunes, func(a *Alert, s string) { a.Source.Site = s }, func(a Alert) string { return a.Source.Site }},
+	{"source.monitorId", MaxNameRunes, func(a *Alert, s string) { a.Source.MonitorID = s }, func(a Alert) string { return a.Source.MonitorID }},
+	{"source.incidentId", MaxNameRunes, func(a *Alert, s string) { a.Source.IncidentID = s }, func(a Alert) string { return a.Source.IncidentID }},
+	{"source.url", MaxURLRunes, func(a *Alert, s string) { a.Source.URL = s }, func(a Alert) string { return a.Source.URL }},
+}
+
+// Each of the ten names has its own row: a value over its limit makes that
+// field empty and no other, and the list names that field and no other. Each
+// field has a text of its own here, so a wrong pair of a name and a field
+// shows. A control character goes out of each name, and that alone is not in
+// the list.
+func TestEachNameIsHeldToItsLimitUnderItsOwnName(t *testing.T) {
+	if len(nameFields) != 10 {
+		t.Fatalf("%d name fields, want the six of the target and the four of the source", len(nameFields))
+	}
+	for i, f := range nameFields {
+		got, changed, err := record(func(a *Alert) {
+			for j, other := range nameFields {
+				other.set(a, fmt.Sprintf("value-%d", j))
+			}
+			f.set(a, strings.Repeat("x", f.limit+1))
+		})
+		if err != nil {
+			t.Fatalf("%s over its limit: %v", f.name, err)
+		}
+		if !reflect.DeepEqual(changed, []string{f.name}) {
+			t.Errorf("%s over its limit: changed %q, want only %q", f.name, changed, f.name)
+		}
+		for j, other := range nameFields {
+			want := fmt.Sprintf("value-%d", j)
+			if j == i {
+				want = ""
+			}
+			if text := other.read(got); text != want {
+				t.Errorf("%s over its limit: %s is %q, want %q", f.name, other.name, text, want)
+			}
+		}
+
+		got, changed, err = record(func(a *Alert) { f.set(a, "na\x00me\x1b-1\n") })
+		if err != nil || f.read(got) != "name-1" || len(changed) != 0 {
+			t.Errorf("%s with control characters: %q, changed %q, error %v", f.name, f.read(got), changed, err)
+		}
+	}
+}
+
+// The limits count characters, as the trigger ingress counts a prompt, and
+// not bytes: a text of two-byte letters has the limit of a text of one-byte
+// letters. This holds for each name, for the identifier of the episode, for
+// a label key and its value, and for the encoded record.
+func TestTheLimitsCountCharactersAndNotBytes(t *testing.T) {
+	for _, f := range nameFields {
+		atLimit := strings.Repeat("é", f.limit)
+		if got, changed, err := record(func(a *Alert) { f.set(a, atLimit) }); err != nil || f.read(got) != atLimit || len(changed) != 0 {
+			t.Errorf("%s of %d two-byte letters: %d bytes kept, changed %q, error %v", f.name, f.limit, len(f.read(got)), changed, err)
+		}
+	}
+
+	id := strings.Repeat("é", MaxDedupeIDRunes)
+	key := strings.Repeat("é", MaxLabelKeyRunes)
+	value := strings.Repeat("é", MaxLabelValueRunes)
+	got, changed, err := record(func(a *Alert) {
+		a.DedupeID = id
+		a.Labels = map[string]string{key: value}
+	})
+	if err != nil || got.DedupeID != id || got.Labels[key] != value || len(changed) != 0 {
+		t.Errorf("a dedupeId, a label key and a label value of two-byte letters at their limits: changed %q, error %v", changed, err)
+	}
+
+	// An encoded record of more than MaxEncodedRunes bytes and fewer
+	// characters keeps each label and its whole summary.
+	labels := map[string]string{}
+	for i := range MaxLabels {
+		labels[fmt.Sprintf("label-%02d", i)] = value
+	}
+	got, changed, err = record(func(a *Alert) {
+		a.Title, a.Summary = strings.Repeat("é", MaxTitleRunes), strings.Repeat("é", MaxSummaryRunes)
+		a.Labels = labels
+	})
+	if err != nil {
+		t.Fatalf("a record of two-byte letters: %v", err)
+	}
+	encoded, _ := Encode(got)
+	if len(encoded) <= MaxEncodedRunes || utf8.RuneCountInString(encoded) > MaxEncodedRunes {
+		t.Fatalf("the case must have over %d bytes and at most that many characters: %d bytes, %d characters", MaxEncodedRunes, len(encoded), utf8.RuneCountInString(encoded))
+	}
+	if len(got.Labels) != MaxLabels || got.Summary != strings.Repeat("é", MaxSummaryRunes) || len(changed) != 0 {
+		t.Errorf("%d labels stay, the summary has %d characters, changed %q", len(got.Labels), utf8.RuneCountInString(got.Summary), changed)
+	}
+}
+
+// An identifier that starts as a digest starts becomes a digest of itself, so
+// that no identifier of a sender is the digest of another one.
+func TestAnIdentifierThatStartsAsADigestBecomesADigest(t *testing.T) {
+	digest, _, err := record(func(a *Alert) { a.DedupeID = "episode\n1" })
+	if err != nil || !strings.HasPrefix(digest.DedupeID, "sha256:") {
+		t.Fatalf("the control: dedupeId %q, error %v", digest.DedupeID, err)
+	}
+	for _, id := range []string{digest.DedupeID, "sha256:", "sha256:another-text"} {
+		got, changed, err := record(func(a *Alert) { a.DedupeID = id })
+		if err != nil {
+			t.Fatalf("dedupeId %q: %v", id, err)
+		}
+		if got.DedupeID == id || got.DedupeID == digest.DedupeID || !strings.HasPrefix(got.DedupeID, "sha256:") {
+			t.Errorf("dedupeId %q gives %q, want a digest of its own", id, got.DedupeID)
+		}
+		if !reflect.DeepEqual(changed, []string{"dedupeId"}) {
+			t.Errorf("dedupeId %q: changed %q, want only dedupeId", id, changed)
+		}
+	}
+	// A text that only holds the prefix further in stays.
+	if got, changed, _ := record(func(a *Alert) { a.DedupeID = "episode-sha256:1" }); got.DedupeID != "episode-sha256:1" || len(changed) != 0 {
+		t.Errorf("dedupeId %q, changed %q", got.DedupeID, changed)
+	}
+}
+
+// The prompt limit of the trigger ingress is in another Go module, so the
+// package has a copy of it. This test reads the declaration in that module's
+// source, so that a change of the limit there turns it red.
+func TestThePromptLimitIsTheOneOfTheTriggerIngress(t *testing.T) {
+	source, err := os.ReadFile(filepath.Join("..", "..", "..", "a2a", "lib", "trigger_submit.go"))
+	if err != nil {
+		t.Fatalf("the source of the trigger ingress limit: %v", err)
+	}
+	found := regexp.MustCompile(`(?m)^\s*TriggerSubmitPromptMaxLen\s*=\s*(\d+)\s*$`).FindSubmatch(source)
+	if found == nil {
+		t.Fatal("the source has no declaration of TriggerSubmitPromptMaxLen")
+	}
+	limit, err := strconv.Atoi(string(found[1]))
+	if err != nil || limit != triggerPromptMaxRunes {
+		t.Errorf("the trigger ingress takes a prompt of %s characters, the package has %d", found[1], triggerPromptMaxRunes)
+	}
+	if MaxEncodedRunes*2 != triggerPromptMaxRunes {
+		t.Errorf("the record takes %d characters, want half of %d", MaxEncodedRunes, triggerPromptMaxRunes)
 	}
 }

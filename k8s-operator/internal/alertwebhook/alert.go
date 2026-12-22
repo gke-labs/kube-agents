@@ -22,20 +22,24 @@ limitations under the License.
 // into a record and gives the record to Normalize. It is a library: it reads
 // no network, no file and no environment.
 //
-// The text of a notice comes from outside the install. Normalize removes
-// control and format characters and holds each field to a limit:
+// The text of a notice comes from outside the install. Normalize cleans each
+// text: control and format characters go out, each white space character
+// becomes a plain space, and the spaces at the two ends go. Then it holds
+// each field to a limit:
 //
 //   - A free text (the title, the summary, a label value) over its limit is
 //     cut, and the cut text ends with CutMarker.
 //   - A name or an identifier is never cut, because a cut name is the name
 //     of another thing. The identifier of the episode (dedupeId) is also
-//     never kept with characters taken out: a dedupeId that is over its
-//     limit, or that the removal of characters would change, becomes a
-//     digest of the whole identifier as it came, so two such identifiers
-//     stay two episodes. Each other name over its limit (a field of the
-//     target or of the source) becomes empty.
+//     never kept in a changed form: a dedupeId that is over its limit, that
+//     the clean would change, or that starts as a digest starts, becomes a
+//     digest of the whole identifier as it came, so two identifiers never
+//     become one. A dedupeId with no character left after the clean names
+//     no episode, and Normalize refuses its record. Each other name over its
+//     limit (a field of the target or of the source) becomes empty.
 //   - A label map over MaxLabels keeps the first labels in key order. A
-//     label whose key is empty or over its limit is left out.
+//     label is left out when its key is empty or over its limit, or when its
+//     key is the key of another label after the clean.
 //   - When the encoded record is still over MaxEncodedRunes, labels go from
 //     the end of the key order, and then the summary gets shorter.
 //
@@ -190,8 +194,8 @@ func Encode(a Alert) (string, error) {
 }
 
 // validSender reports an error for a sender name that is no DNS-1123 label
-// of MaxSenderLen characters at most. The name comes from the configuration
-// of the install, never from a notice.
+// of MaxSenderLen characters at most. The caller gives the name: it is never
+// a text of a notice.
 func validSender(sender string) error {
 	if len(sender) > MaxSenderLen || len(validation.IsDNS1123Label(sender)) > 0 {
 		return fmt.Errorf("the sender name is no DNS-1123 label of %d characters at most", MaxSenderLen)
@@ -200,8 +204,7 @@ func validSender(sender string) error {
 }
 
 // validFormat reports an error for a format name that is no DNS-1123 label
-// of MaxFormatLen characters at most. The name comes from the configuration
-// of the install too.
+// of MaxFormatLen characters at most. The caller gives this name too.
 func validFormat(format string) error {
 	if len(format) > MaxFormatLen || len(validation.IsDNS1123Label(format)) > 0 {
 		return fmt.Errorf("the format name is no DNS-1123 label of %d characters at most", MaxFormatLen)
@@ -266,13 +269,15 @@ func holdToLimits(a Alert) (Alert, []string, error) {
 	note(fieldSummary, did)
 
 	// The identifier of the episode stays as it came, or it becomes a digest
-	// of what came: an identifier with characters taken out can be the
-	// identifier of another episode. An identifier of white space only names
+	// of what came: an identifier that the clean changed can be the
+	// identifier of another episode. An identifier that starts as a digest
+	// starts becomes a digest too, so that no identifier is the digest of
+	// another one. An identifier with no character left after the clean names
 	// no episode.
 	switch id := clean(a.DedupeID); {
 	case id == "":
 		a.DedupeID = ""
-	case id != a.DedupeID || utf8.RuneCountInString(id) > MaxDedupeIDRunes:
+	case id != a.DedupeID || utf8.RuneCountInString(id) > MaxDedupeIDRunes || strings.HasPrefix(id, dedupeDigestPrefix):
 		sum := sha256.Sum256([]byte(a.DedupeID))
 		a.DedupeID = dedupeDigestPrefix + hex.EncodeToString(sum[:])
 		note(fieldDedupeID, true)
@@ -406,23 +411,25 @@ func fitEncoded(a *Alert) ([]string, error) {
 }
 
 // Normalize is a, a record that a caller read from the notice of a sender,
-// as the normalized alert: checked, with the schema of the package, and held
-// to the limits of the package. sender is the configured name of the sender
-// and format the name of its format; the two come from the configuration of
-// the install, and what a has in these two fields and in its schema is
-// dropped.
+// as the normalized alert: checked, with the schema of the package, cleaned
+// and held to the limits of the package (the package comment says how).
+// sender is the name of the sender and format the name of its format; the
+// caller gives the two, and what a has in these two fields and in its schema
+// is dropped. The label map of the result is never nil.
 //
 // The checks, each with an error of its own: sender and format are DNS-1123
 // labels of MaxSenderLen and MaxFormatLen characters at most; the state is
 // one of the two states and the severity one of the four severities; the
-// start time is empty or an RFC 3339 time; the record names an episode
-// (dedupeId). The state, the severity and the start time are checked before
-// the limits, so that a wrong value of any length gets its own error. A
-// start time is written in UTC.
+// start time is empty or a time that the RFC 3339 layout of the time package
+// reads; the record names an episode (dedupeId). The state, the severity and
+// the start time are checked before the limits, so that a wrong value of any
+// length gets its own error. A start time is written in UTC, in whole
+// seconds.
 //
 // The second result is the sorted names of the fields that Normalize changed
-// to hold a limit (the package comment says how), by their JSON names, with
-// "target." or "source." in front for a field of these two objects.
+// to hold a limit, and of a dedupeId that became a digest, by their JSON
+// names, with "target." or "source." in front for a field of these two
+// objects. A field from which the clean only took characters is not named.
 func Normalize(a Alert, sender, format string) (Alert, []string, error) {
 	if err := validSender(sender); err != nil {
 		return Alert{}, nil, err
