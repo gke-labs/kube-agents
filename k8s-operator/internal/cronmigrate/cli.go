@@ -333,7 +333,7 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 	makeKept = func(k Outcome, where string) {
 		differing(k)
 		if keptRoom <= 0 {
-			overBound.add(k.Profile, k.raw, nil)
+			overBound.add(k.Profile, k.raw)
 			res.OverBound++
 			fmt.Fprintf(w, "kept %s with the jobs past the bound: %q\n", where, KeptCapReason)
 			return
@@ -426,7 +426,7 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			}
 			fmt.Fprintf(w, "skipped %s: %q\n", where, o.Skipped)
 			if o.Original != nil && keptRoom <= 0 {
-				overBound.add(o.Profile, nil, o.Original.Record)
+				overBound.addFile(o.Profile, o.Original)
 				res.OverBound++
 				fmt.Fprintf(w, "  note %s: %q\n", where, "what was read of its jobs.json is kept with the jobs past the bound: "+KeptCapReason)
 			} else if o.Original != nil {
@@ -722,17 +722,24 @@ type overBoundFile struct {
 // bound keeps: base64 makes it about 43 KiB, inside OriginalMaxBytes.
 const OverBoundFileBytes = 32 << 10
 
-func (r *overBoundRecord) add(profile string, job json.RawMessage, file []byte) {
+func (r *overBoundRecord) add(profile string, job json.RawMessage) {
+	r.note(profile)
+	r.jobs = append(r.jobs, overBoundJob{Profile: profile, Job: job})
+}
+
+// addFile keeps an unreadable file's first OverBoundFileBytes, with the
+// whole file's length and sha256 from fileOriginal: f.Record is already
+// cut to OriginalMaxBytes, so neither can be taken from it.
+func (r *overBoundRecord) addFile(profile string, f *Original) {
+	r.note(profile)
+	r.files = append(r.files, overBoundFile{Profile: profile, Bytes: f.Record[:min(len(f.Record), OverBoundFileBytes)], Size: f.FileSize, SHA256: f.FileSHA256})
+}
+
+func (r *overBoundRecord) note(profile string) {
 	if r.count == 0 {
 		r.first = profile
 	}
 	r.count++
-	if job != nil {
-		r.jobs = append(r.jobs, overBoundJob{Profile: profile, Job: job})
-	} else {
-		sum := sha256.Sum256(file)
-		r.files = append(r.files, overBoundFile{Profile: profile, Bytes: file[:min(len(file), OverBoundFileBytes)], Size: len(file), SHA256: hex.EncodeToString(sum[:])})
-	}
 }
 
 // bytes is the record to keep, the whole record's sha256 and length, and

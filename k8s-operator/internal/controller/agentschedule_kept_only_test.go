@@ -48,6 +48,31 @@ func TestAKeptOnlyRecordNeverRunsWhateverItsSuspend(t *testing.T) {
 	}
 }
 
+// The KeptOnly message says the original record is in the originals Secret
+// only where the import stored it (the migrated-original mark); otherwise
+// only its sha256 is kept, and the message says so.
+func TestAKeptOnlyMessageSaysWhetherTheRecordIsStored(t *testing.T) {
+	for _, stored := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stored=%v", stored), func(t *testing.T) {
+			f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+				keptOnlyMut("over-cap")(s)
+				if stored {
+					s.Annotations[MigratedOriginalAnnotation] = "user-a"
+				}
+			})
+			f.at(t, hourAt(0, 45))
+			want, not := keptOnlySHA256OnlyNote, keptOnlyStoredNote
+			if stored {
+				want, not = not, want
+			}
+			cond := acceptedOf(t, f)
+			if cond == nil || !strings.HasSuffix(cond.Message, want) || strings.Contains(cond.Message, not) {
+				t.Fatalf("Accepted = %+v, want a message ending %q", cond, want)
+			}
+		})
+	}
+}
+
 // The only code that runs today is a delivery the CRD can't carry yet
 // (I-1013 D): such a record runs store-only and switches to its target once
 // the destination ships. It gets no kept-only hold, and its other holds lift

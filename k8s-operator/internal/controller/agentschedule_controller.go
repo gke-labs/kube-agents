@@ -121,6 +121,11 @@ const (
 	// that: a confirm that brings the job back makes a new schedule from the
 	// kept record.
 	agentScheduleReasonKeptOnly = "KeptOnly"
+	// keptOnlyStoredNote and keptOnlySHA256OnlyNote end a KeptOnly message:
+	// the first only where the import stored the original record
+	// (MigratedOriginalAnnotation set), the second otherwise.
+	keptOnlyStoredNote     = "; its original Hermes record is kept in its profile's originals Secret"
+	keptOnlySHA256OnlyNote = "; only its original Hermes record's sha256 is kept"
 	// agentScheduleReasonUserLimitExceeded: a user schedule beyond the
 	// install's maxUserSchedules oldest, or firing more often than every
 	// userScheduleMinInterval (design section 6; the reconciler is the
@@ -1573,7 +1578,14 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 	// place, or a write in a window with no provenance policy) must not let
 	// it run. Default deny on the store-only code (MigratedStoreOnlyRuns).
 	if code, ok := sched.Annotations[MigratedStoreOnlyAnnotation]; ok && !MigratedStoreOnlyRuns(code) {
-		return agentScheduleReasonKeptOnly, migratedWaitsForAdoption(sched) + "; its original Hermes record is kept in its profile's originals Secret", nil
+		// The import sets the migrated-original mark only once the record is
+		// stored: past the size cap, a full or foreign Secret, or a key that
+		// holds another record, only its sha256 is kept.
+		note := keptOnlySHA256OnlyNote
+		if sched.Annotations[MigratedOriginalAnnotation] != "" {
+			note = keptOnlyStoredNote
+		}
+		return agentScheduleReasonKeptOnly, migratedWaitsForAdoption(sched) + note, nil
 	}
 	migrated := migratedSchedule(sched)
 	if migrated {

@@ -231,10 +231,13 @@ type Outcome struct {
 // Original is a Hermes record kept in its profile's originals Secret
 // (OriginalsSecretName) under Key, the schedule's name. Record is nil when
 // the record is over OriginalMaxBytes, so only its sha256 is kept, on the
-// schedule.
+// schedule. For an unreadable file (fileOriginal), Record is its first
+// OriginalMaxBytes, and FileSize and FileSHA256 describe the whole file.
 type Original struct {
-	Key    string
-	Record []byte
+	Key        string
+	Record     []byte
+	FileSize   int
+	FileSHA256 string
 }
 
 // StoreOnlyReason is why a migrated job is kept store-only: a code that
@@ -440,9 +443,8 @@ func Plan(files []File, in Inputs) []Outcome {
 				// Read but not a jobs file: what was read is kept (#10783),
 				// so no job in it is lost unseen; nothing in it runs.
 				o.Original = fileOriginal(f.Data)
-				sum := sha256.Sum256(f.Data)
 				o.Notes = append(o.Notes, fmt.Sprintf("its first %d of %d bytes are kept under the key %s in its profile's originals Secret (the whole file's sha256 is %s)",
-					len(o.Original.Record), len(f.Data), FileOriginalKey, hex.EncodeToString(sum[:])))
+					len(o.Original.Record), o.Original.FileSize, FileOriginalKey, o.Original.FileSHA256))
 			}
 			out = append(out, o)
 			continue
@@ -926,9 +928,11 @@ func (o Outcome) kept(reason StoreOnlyReason, why string) (Outcome, bool) {
 const FileOriginalKey = "jobs.json"
 
 // fileOriginal is a jobs.json that was read but isn't a jobs file, kept as a
-// free-standing record with no schedule: its first OriginalMaxBytes.
+// free-standing record with no schedule: its first OriginalMaxBytes, with
+// the whole file's length and sha256.
 func fileOriginal(data []byte) *Original {
-	return &Original{Key: FileOriginalKey, Record: slices.Clone(data[:min(len(data), OriginalMaxBytes)])}
+	sum := sha256.Sum256(data)
+	return &Original{Key: FileOriginalKey, Record: slices.Clone(data[:min(len(data), OriginalMaxBytes)]), FileSize: len(data), FileSHA256: hex.EncodeToString(sum[:])}
 }
 
 // takenElsewhere is o kept, never run, under a name of its own, since

@@ -547,8 +547,8 @@ func TestTakenNamesKeepJobsApart(t *testing.T) {
 }
 
 // An unreadable file past the bound fits the record past the bound even at
-// its full 64 KiB: its first OverBoundFileBytes are kept, with its size and
-// sha256.
+// its full 64 KiB: its first OverBoundFileBytes are kept, with the whole
+// file's size and sha256.
 func TestABigUnreadableFilePastTheBoundIsKept(t *testing.T) {
 	dir := t.TempDir()
 	for i := 0; i < MaxKeptRecords; i++ {
@@ -566,7 +566,12 @@ func TestABigUnreadableFilePastTheBoundIsKept(t *testing.T) {
 			SHA256 string
 		}
 	}
-	if !ok || json.Unmarshal(data, &r) != nil || len(r.Files) != 1 || len(r.Files[0].Bytes) != OverBoundFileBytes || r.Files[0].Size != OriginalMaxBytes || r.Files[0].SHA256 == "" {
-		t.Fatalf("record past the bound = %d bytes, files %+v, want the big file's first %d bytes with its size and hash", len(data), len(r.Files), OverBoundFileBytes)
+	sum := sha256.Sum256([]byte(big))
+	if !ok || json.Unmarshal(data, &r) != nil || len(r.Files) != 1 || string(r.Files[0].Bytes) != big[:OverBoundFileBytes] {
+		t.Fatalf("record past the bound = %d bytes, files %d, want the big file's first %d bytes", len(data), len(r.Files), OverBoundFileBytes)
+	}
+	// The whole file's, not the first OriginalMaxBytes read into the Original.
+	if r.Files[0].Size != len(big) || r.Files[0].SHA256 != hex.EncodeToString(sum[:]) {
+		t.Errorf("size %d sha256 %s, want the whole file's %d and %x", r.Files[0].Size, r.Files[0].SHA256, len(big), sum)
 	}
 }
