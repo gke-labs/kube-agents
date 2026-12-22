@@ -1,0 +1,2 @@
+change: "the credential broker's MCP relay answers HTTP 400 for a request body that is shorter than its `Content-Length`"
+meets: "Every install. An MCP relay request whose body ends before the length that its `Content-Length` announces gets HTTP 400 with the error `the request body did not arrive`, and its record has the `status` `rejected`. The broker does not parse the bytes that arrived and sends nothing to the server. A filter on `status` `rejected` alone also matches that record. A request whose body has its whole length is served as before. A rollback is safe."

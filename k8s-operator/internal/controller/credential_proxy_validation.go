@@ -174,7 +174,7 @@ type memoryLimitFloor struct {
 // to the request. A quantity already refused draws no further comparison or
 // warning that would only restate it. The caller returns early when the CR
 // carries no override, so the defaults never reach here.
-func validateContainerResources(override, merged corev1.ResourceRequirements, path *field.Path, accepted []corev1.ResourceName, msgs containerResourceMessages, floor *memoryLimitFloor) (field.ErrorList, admission.Warnings) {
+func validateContainerResources(override, merged, autopilotMerged corev1.ResourceRequirements, path *field.Path, accepted []corev1.ResourceName, msgs containerResourceMessages, floor *memoryLimitFloor) (field.ErrorList, admission.Warnings) {
 	var errs field.ErrorList
 	var warnings admission.Warnings
 
@@ -254,9 +254,9 @@ func validateContainerResources(override, merged corev1.ResourceRequirements, pa
 		}
 	}
 
-	// The band applies to the requests pair only.
-	cpu, hasCPU := merged.Requests[corev1.ResourceCPU]
-	memory, hasMemory := merged.Requests[corev1.ResourceMemory]
+	// The band applies to the Autopilot requests pair only.
+	cpu, hasCPU := autopilotMerged.Requests[corev1.ResourceCPU]
+	memory, hasMemory := autopilotMerged.Requests[corev1.ResourceMemory]
 	cpuPath := boundedResourceFieldPath(path, credentialProxyRequestsField, corev1.ResourceCPU)
 	memoryPath := boundedResourceFieldPath(path, credentialProxyRequestsField, corev1.ResourceMemory)
 	if hasCPU && hasMemory && cpu.Sign() > 0 && memory.Sign() > 0 &&
@@ -273,14 +273,14 @@ func validateContainerResources(override, merged corev1.ResourceRequirements, pa
 	}
 
 	// A limit the override sets without its request: Autopilot without
-	// bursting replaces it with the request.
+	// bursting replaces it with the Autopilot request.
 	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
 		limit, hasLimit := override.Limits[name]
 		if _, hasRequest := override.Requests[name]; !hasLimit || hasRequest {
 			continue
 		}
 		limitPath := boundedResourceFieldPath(path, credentialProxyLimitsField, name)
-		request := merged.Requests[name]
+		request := autopilotMerged.Requests[name]
 		if refused[limitPath.String()] || limit.Cmp(request) == 0 {
 			continue
 		}
@@ -352,7 +352,8 @@ func validateCredentialProxyResourcesAt(deployment *agentv1alpha1.DeploymentSpec
 			return fmt.Sprintf(credentialProxyFloorRefusalFmt, limit.String(), floorBytes/bytesPerMiB, credentialProxyMinimumAdmittedRequests)
 		},
 	}
-	return validateContainerResources(*deployment.CredentialProxy.Resources, resolveCredentialProxyResourcesFor(deployment, true, tier),
+	autopilotMerged := resolveCredentialProxyResourcesFor(deployment, true, tier)
+	return validateContainerResources(*deployment.CredentialProxy.Resources, autopilotMerged, autopilotMerged,
 		path, acceptedContainerResourceNames, credentialProxyMessages, floor)
 }
 
