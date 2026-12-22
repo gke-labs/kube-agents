@@ -166,18 +166,18 @@ func TestTheTicksGateWaitsForEveryOtherGate(t *testing.T) {
 // The removal release can't be chosen while any gate is unmet or without the
 // migration, nor unless the release before it (where a rollback lands) could
 // keep every yielded job off: the marks, the profiles map, the fire path and
-// the zoned marks shipped at least two releases earlier, and every replaced
-// job's row live before removal.
+// the zoned marks and the idle hold shipped at least two releases earlier,
+// and every replaced job's row live before removal.
 func TestTheRemovalReleaseMeetsEveryGate(t *testing.T) {
 	if got := hermesCronRemovalProblems(hermesCronRemovalSince, builtinSchedules(a2aTestAgent()), hermesCronShippedRoster, hermesCronMigrationInRelease,
-		hermesCronRemovalSinces{hermesCronMarkerSince, hermesCronProfilesSince, hermesCronMigratedSince, hermesCronTimeZoneSince}); len(got) != 0 {
+		hermesCronRemovalSinces{hermesCronMarkerSince, hermesCronProfilesSince, hermesCronMigratedSince, hermesCronTimeZoneSince, hermesCronIdleHoldSince}); len(got) != 0 {
 		t.Fatalf("hermesCronRemovalSince %q can't remove Hermes cron in this release:\n%s", hermesCronRemovalSince, strings.Join(got, "\n"))
 	}
 	saved := hermesCronGates["compliance-audit"]
 	t.Cleanup(func() { hermesCronGates["compliance-audit"] = saved })
 	live := []builtinSchedule{{Name: "compliance-audit", ReplacesHermes: true}}
 	roster := []string{"compliance-audit", hermesCronTickJob}
-	ok := hermesCronRemovalSinces{marker: "0.68.0", profiles: "0.67.0", migrated: "0.68.0", timeZone: "0.68.0"}
+	ok := hermesCronRemovalSinces{marker: "0.68.0", profiles: "0.67.0", migrated: "0.68.0", timeZone: "0.68.0", idleHold: "0.68.0"}
 	with := func(f func(*hermesCronRemovalSinces)) hermesCronRemovalSinces { s := ok; f(&s); return s }
 	tick := "unmet: " + hermesCronTickJob + " (after every other job, the migration and the idle hold)"
 	for _, tc := range []struct {
@@ -205,6 +205,15 @@ func TestTheRemovalReleaseMeetsEveryGate(t *testing.T) {
 		{name: "zoned marks unset", removal: "0.70.0", liveSince: "0.69.0", rows: live, migration: true,
 			since: with(func(s *hermesCronRemovalSinces) { s.timeZone = "" }),
 			want:  []string{"hermesCronTimeZoneSince names no release (X.Y.0), so a rollback out of 0.70.0 would run yielded jobs again"}},
+		{name: "no idle-hold release", removal: "0.70.0", liveSince: "0.69.0", rows: live, migration: true,
+			since: with(func(s *hermesCronRemovalSinces) { s.idleHold = "" }),
+			want:  []string{"hermesCronIdleHoldSince names no release (X.Y.0), so a rollback out of 0.70.0 would run idle installs' schedules unheld"}},
+		{name: "the idle hold in the release before", removal: "0.70.0", liveSince: "0.69.0", rows: live, migration: true,
+			since: with(func(s *hermesCronRemovalSinces) { s.idleHold = "0.69.0" }),
+			want:  []string{"hermesCronIdleHoldSince 0.69.0 isn't strictly before 0.69.0, the release a rollback out of 0.70.0 lands on"}},
+		{name: "the idle hold in the removal release", removal: "0.70.0", liveSince: "0.69.0", rows: live, migration: true,
+			since: with(func(s *hermesCronRemovalSinces) { s.idleHold = "0.70.0" }),
+			want:  []string{"hermesCronIdleHoldSince 0.70.0 isn't strictly before 0.69.0, the release a rollback out of 0.70.0 lands on"}},
 		{name: "the replacement goes live in the removal release", removal: "0.70.0", liveSince: "0.70.0", rows: live, migration: true, since: ok,
 			want: []string{`compliance-audit: its replacement isn't live before 0.70.0 (liveSince "0.70.0"), so Off couldn't take effect in 0.69.0`}},
 	} {

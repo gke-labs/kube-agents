@@ -212,6 +212,14 @@ var hermesCronMigrationInRelease = false
 // that ports it.
 var hermesCronIdleHoldInRelease = true
 
+// hermesCronIdleHoldSince is the first release whose operator holds idle
+// installs' schedules (hermesCronIdleHoldInRelease). The release a rollback
+// out of removal lands on may already have the tick off, so its operator
+// must already hold them: removal needs this strictly before that release,
+// like the other removal prerequisites (hermesCronRemovalSinces). "" until
+// that release is cut.
+var hermesCronIdleHoldSince = ""
+
 // hermesCronMarkerSince is the first release whose agent image honours the
 // yield mark (#9913: the cron syncs keep a marked job off while the list marks
 // it, and #10537: they refresh a marked job's recorded enabled, so a lift
@@ -430,9 +438,9 @@ func hermesCronUnmet(rows []builtinSchedule, roster []string, migration, idleHol
 
 // hermesCronRemovalSinces are the releases a removal release depends on: the
 // ones whose operator first writes the yield marks, the profiles map, fires
-// migrated schedules and marks time-zoned jobs.
+// migrated schedules, marks time-zoned jobs and holds idle installs.
 type hermesCronRemovalSinces struct {
-	marker, profiles, migrated, timeZone string
+	marker, profiles, migrated, timeZone, idleHold string
 }
 
 // hermesCronRemovalProblems is why removal can't be the release that removes
@@ -443,8 +451,10 @@ type hermesCronRemovalSinces struct {
 // to keep every yielded job off: its operator writes the marks and the
 // profiles map, fires migrated schedules and marks zoned jobs only when each
 // of those releases is strictly before its own, so each must be at least two
-// releases before removal. And Off must have been able to take effect there,
-// so every replaced job's row must have gone live before removal.
+// releases before removal. With the tick off there, idle installs are held by
+// the operator's idle hold alone, which is under the same rule. And Off must
+// have been able to take effect there, so every replaced job's row must have
+// gone live before removal.
 func hermesCronRemovalProblems(removal string, rows []builtinSchedule, roster []string, migration bool, since hermesCronRemovalSinces) []string {
 	if removal == "" {
 		return nil
@@ -462,14 +472,16 @@ func hermesCronRemovalProblems(removal string, rows []builtinSchedule, roster []
 	for _, u := range hermesCronUnmet(rows, roster, migration, hermesCronIdleHoldInRelease) {
 		problems = append(problems, "unmet: "+u)
 	}
-	for _, s := range []struct{ name, value string }{
-		{"hermesCronMarkerSince", since.marker}, {"hermesCronProfilesSince", since.profiles},
-		{"hermesCronMigratedSince", since.migrated}, {"hermesCronTimeZoneSince", since.timeZone},
+	const yielded, unheld = "run yielded jobs again", "run idle installs' schedules unheld"
+	for _, s := range []struct{ name, value, risk string }{
+		{"hermesCronMarkerSince", since.marker, yielded}, {"hermesCronProfilesSince", since.profiles, yielded},
+		{"hermesCronMigratedSince", since.migrated, yielded}, {"hermesCronTimeZoneSince", since.timeZone, yielded},
+		{"hermesCronIdleHoldSince", since.idleHold, unheld},
 	} {
 		major, minor, ok := hermesCronRowRelease(s.value)
 		switch {
 		case !ok:
-			problems = append(problems, s.name+" names no release (X.Y.0), so a rollback out of "+removal+" would run yielded jobs again")
+			problems = append(problems, s.name+" names no release (X.Y.0), so a rollback out of "+removal+" would "+s.risk)
 		case !hermesCronBefore(major, minor, pMajor, pMinor):
 			problems = append(problems, s.name+" "+s.value+" isn't strictly before "+prior+", the release a rollback out of "+removal+" lands on")
 		}
