@@ -779,10 +779,12 @@ class ConversationRouteTest(unittest.TestCase):
 REPO_ROOT = Path(__file__).resolve().parents[3]
 #: A file that builds an `a2a notify` argv: the subcommand as a string literal,
 #: or the command line spelled out.
-_NOTIFY_ARGV_RE = re.compile(r"""["']notify["']|a2a notify""")
+_NOTIFY_ARGV_RE = re.compile(r"""["']notify["']|\ba2a\s+notify\b""")
 #: The flag in any spelling Go's flag package parses (`--source`, `-source`,
 #: either with `=value`, quoted or bare), or the card relay's constant for it.
 _SOURCE_FLAG_RE = re.compile(r"""(?<![\w-])--?source(?![\w-])|\bSOURCE_FLAG\b""")
+#: A string literal that is the flag itself, with or without `=value` (an argv element).
+_FLAG_LITERAL_RE = re.compile(r"""\s*--?source(?:=\S*)?\s*""")
 #: The one sender of `a2a notify --source`: the kanban notifier's card relay.
 CARD_RELAY = REPO_ROOT / "deploy" / "docker" / "patches" / "kanban_chat_notify.py"
 #: Where the agent images' scripts, skills and persona documents come from.
@@ -855,6 +857,11 @@ class CardSourceCallersTest(unittest.TestCase):
             self.assertTrue(_SOURCE_FLAG_RE.search(text), text)
         for text in ("--source-dir x", "--sources", "resource", "--source_x", "datasource"):
             self.assertFalse(_SOURCE_FLAG_RE.search(text), text)
+        for text in ("a2a notify", "a2a  notify", "a2a\tnotify", "'notify'"):
+            self.assertTrue(_NOTIFY_ARGV_RE.search(text), text)
+        for text in ("-source", "--source=kanban-triage", "--source"):
+            self.assertTrue(_FLAG_LITERAL_RE.fullmatch(text), text)
+        self.assertFalse(_FLAG_LITERAL_RE.fullmatch("pass --source to a2a notify"))
 
     def test_only_the_card_relay_passes_source(self):
         # Scripts by file (an argv builder and the flag anywhere in it); a
@@ -865,12 +872,12 @@ class CardSourceCallersTest(unittest.TestCase):
                 if path.suffix not in (".py", ".sh", ".md") or not path.is_file() or _is_test(path.relative_to(REPO_ROOT)):
                     continue
                 text = path.read_text(encoding="utf-8", errors="replace")
+                # A command continued over lines with a trailing backslash is one line here.
+                joined = re.sub(r"[ \t]*\\\n[ \t]*", " ", text)
                 if path.suffix == ".md":
-                    # A command continued over lines with a trailing backslash is one line here.
-                    joined = re.sub(r"\\\n[ \t]*", " ", text)
-                    hit = any("a2a notify" in line and _SOURCE_FLAG_RE.search(line) for line in joined.splitlines())
+                    hit = any(_NOTIFY_ARGV_RE.search(line) and _SOURCE_FLAG_RE.search(line) for line in joined.splitlines())
                 else:
-                    hit = bool(_NOTIFY_ARGV_RE.search(text) and _SOURCE_FLAG_RE.search(text))
+                    hit = bool(_NOTIFY_ARGV_RE.search(joined) and _SOURCE_FLAG_RE.search(joined))
                 if hit:
                     senders.append(path.relative_to(REPO_ROOT).as_posix())
         self.assertEqual(senders, [CARD_RELAY.relative_to(REPO_ROOT).as_posix()])
@@ -879,8 +886,10 @@ class CardSourceCallersTest(unittest.TestCase):
         # constant once, in ChatNotifyAdapter.send, followed by the fixed
         # CARD_REPORT_SOURCE and nothing else.
         tree = ast.parse(CARD_RELAY.read_text(encoding="utf-8"))
-        literals = [n for n in ast.walk(tree) if isinstance(n, ast.Constant) and n.value == "--source"]
-        self.assertEqual(len(literals), 1)
+        # Any string spelling the flag (`-source`, `--source=x`), not only the exact literal.
+        literals = [n for n in ast.walk(tree)
+                    if isinstance(n, ast.Constant) and isinstance(n.value, str) and _FLAG_LITERAL_RE.fullmatch(n.value)]
+        self.assertEqual([n.value for n in literals], ["--source"])
         assigns = {t.id: n.value.value for n in tree.body if isinstance(n, ast.Assign)
                    for t in n.targets if isinstance(t, ast.Name) and isinstance(n.value, ast.Constant)}
         self.assertEqual(assigns.get("SOURCE_FLAG"), "--source")
