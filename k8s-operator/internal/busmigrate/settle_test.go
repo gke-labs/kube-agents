@@ -1042,7 +1042,7 @@ func TestAssignedDurablesRecordsPreRaiseProgress(t *testing.T) {
 // RaiseReplicas without duplicating drift warnings, stopping with
 // ErrLostRestoredState once restoreRetries attempts are exhausted.
 func TestRestoreAllDirectedRetriesLostRestoredStateUpToRestoreRetries(t *testing.T) {
-	// Serial: swaps package-level restoreSettlePoll, restoreLog, restoreSettleTimeout, restoreDeleteTimeout, abandonedRestoreWait, and verifyRestored.
+	// Serial: swaps package-level restoreSettlePoll, restoreLog, restoreSettleTimeout, restoreDeleteTimeout, abandonedRestoreWait, and verifyRestored, and asserts 1s wall-clock bounds.
 	oldPoll := restoreSettlePoll
 	restoreSettlePoll = 5 * time.Millisecond
 	t.Cleanup(func() { restoreSettlePoll = oldPoll })

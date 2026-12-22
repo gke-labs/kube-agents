@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"net"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -23,9 +25,15 @@ import (
 // fixed ports and refuse to start, or route to each other.
 const (
 	firstSlot, slots = 16251, 3
-	// clusterPortPickAttempts bounds retries when FreePorts picks a port already
-	// reserved by another parallel test whose servers have not bound it yet.
-	clusterPortPickAttempts = 100
+	// clusterRoutePortLow and clusterRoutePortHigh match bustest.FreePorts:
+	// above well-known ports and below Linux's ephemeral range (32768+).
+	clusterRoutePortLow  = 20000
+	clusterRoutePortHigh = 32768
+	// clusterPortPickAttempts bounds probes for free loopback ports outside
+	// ports already reserved by other parallel tests.
+	clusterPortPickAttempts = 1000
+	clusterRouteNetwork     = "tcp"
+	clusterLoopbackHost     = "127.0.0.1"
 )
 
 var (
@@ -33,12 +41,10 @@ var (
 	busPorts   = map[testing.TB][]int{}
 )
 
-func clusterPortsOverlapLocked(candidate []int) bool {
+func isClusterPortReservedLocked(port int) bool {
 	for _, inUse := range busPorts {
-		for _, p := range candidate {
-			if slices.Contains(inUse, p) {
-				return true
-			}
+		if slices.Contains(inUse, port) {
+			return true
 		}
 	}
 	return false
@@ -51,28 +57,42 @@ func reserveClusterPorts(t *testing.T) []int {
 	if ports, ok := busPorts[t]; ok {
 		return ports
 	}
-	for attempt := 0; ; attempt++ {
-		if attempt >= clusterPortPickAttempts {
-			t.Fatalf("could not reserve %d cluster ports distinct from other running tests after %d attempts", slots, attempt)
+	ports := make([]int, 0, slots)
+	held := make([]net.Listener, 0, slots)
+	defer func() {
+		for _, l := range held {
+			_ = l.Close()
 		}
-		candidate := bustest.FreePorts(t, slots)
-		if !clusterPortsOverlapLocked(candidate) {
-			busPorts[t] = candidate
-			t.Cleanup(func() {
-				busPortsMu.Lock()
-				delete(busPorts, t)
-				busPortsMu.Unlock()
-			})
-			return candidate
+	}()
+	for tries := 0; len(ports) < slots; tries++ {
+		if tries >= clusterPortPickAttempts {
+			t.Fatalf("could not reserve %d free loopback ports in [%d, %d) after %d tries", slots, clusterRoutePortLow, clusterRoutePortHigh, tries)
 		}
+		port := clusterRoutePortLow + rand.IntN(clusterRoutePortHigh-clusterRoutePortLow) // #nosec G404 -- a test port pick, not a secret
+		if isClusterPortReservedLocked(port) || slices.Contains(ports, port) {
+			continue
+		}
+		l, err := net.Listen(clusterRouteNetwork, net.JoinHostPort(clusterLoopbackHost, strconv.Itoa(port)))
+		if err != nil {
+			continue
+		}
+		held = append(held, l)
+		ports = append(ports, port)
 	}
+	busPorts[t] = ports
+	t.Cleanup(func() {
+		busPortsMu.Lock()
+		delete(busPorts, t)
+		busPortsMu.Unlock()
+	})
+	return ports
 }
 
 // clusterOf returns this test's cluster name, its route port for slot and
 // the routes to all three slots. The name is the test's own (from its first
 // port), so a route that reaches another run's server, which took a port in
-// the moment between FreePorts and the bind, is refused for its cluster name
-// instead of merging the two clusters.
+// the moment between port reservation and the bind, is refused for its cluster
+// name instead of merging the two clusters.
 func clusterOf(t *testing.T, slot int) (string, int, []string) {
 	t.Helper()
 	if slot < firstSlot || slot >= firstSlot+slots {

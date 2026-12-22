@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,17 +44,23 @@ func restoreTasksUnder(t *testing.T, meta *Metadata, data []byte, policy StreamP
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	var sent atomic.Int32
-	sub, err := nc.Subscribe("$JS.API.STREAM.RESTORE.>", func(*nats.Msg) { sent.Add(1) })
+	sub, err := nc.SubscribeSync("$JS.API.STREAM.RESTORE.>")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sub.Unsubscribe()
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	err = RestoreVerified(context.Background(), nc, meta.Config, meta.State, meta.TakenAt, opener(data), Digest(data), policy)
 	if ferr := nc.Flush(); ferr != nil {
 		t.Fatal(ferr)
 	}
-	return err, int(sent.Load()), nc
+	sent, _, perr := sub.Pending()
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	return err, sent, nc
 }
 
 // The restore sends the rendered max_bytes and max_age, not the snapshot's,
@@ -515,7 +520,7 @@ func TestARestoreWaitsForItsConsumersAssignmentsBeforeTheRaise(t *testing.T) {
 // Consumers the server never assigns fail the restore at the assignment
 // bound, before the raise, and the run turns back like any failed restore.
 func TestARestoreWhoseConsumersAreNeverAssignedFails(t *testing.T) {
-	// Serial: swaps package-level restoreAssignTimeout and listAssigned.
+	// Serial: swaps package-level restoreAssignTimeout and listAssigned, and asserts a 30s wall-clock bound.
 	meta, data := snapshotTasks(t)
 	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
 	base := t.TempDir()

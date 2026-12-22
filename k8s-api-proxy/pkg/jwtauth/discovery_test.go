@@ -243,7 +243,7 @@ func TestAuthenticatorReportsADiscoveryOutage(t *testing.T) {
 func TestAuthenticatorFollowsAMovedKeySet(t *testing.T) {
 	t.Parallel()
 	old := newIssuer(t)
-	moved := newIssuerWithRSAKey(t, sharedTestSecondaryRSAKey(t))
+	moved := newIssuer(t)
 	moved.addRSA(testMovedKeyID)
 	d := newDiscovery(t, old)
 	clock := testNow
@@ -280,7 +280,7 @@ func TestAuthenticatorFollowsAMovedKeySet(t *testing.T) {
 func TestAuthenticatorRefusesAnotherIssuersTokenWithoutFetching(t *testing.T) {
 	t.Parallel()
 	is := newIssuer(t)
-	foreign := newIssuerWithRSAKey(t, sharedTestSecondaryRSAKey(t))
+	foreign := newIssuer(t)
 	foreign.addRSA(testMovedKeyID)
 	d := newDiscovery(t, is)
 	a := newAuth(t, d.config(is))

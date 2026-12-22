@@ -3,7 +3,6 @@ package busmigrate
 import (
 	"context"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,19 +121,25 @@ func TestARestoreRunAgainKeepsAStreamItRestoredWithAWiderMaxAge(t *testing.T) {
 	if info.Config.MaxAge != meta.Config.MaxAge {
 		t.Fatalf("first run restored max_age %s, want the snapshot's %s", info.Config.MaxAge, meta.Config.MaxAge)
 	}
-	var sent atomic.Int32
-	sub, err := nc.Subscribe("$JS.API.STREAM.RESTORE.>", func(*nats.Msg) { sent.Add(1) })
+	sub, err := nc.SubscribeSync("$JS.API.STREAM.RESTORE.>")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sub.Unsubscribe()
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := restoreAll(ctx, nc, []string{"TASKS"}, dir, run, 3); err != nil {
 		t.Fatalf("second run: %v", err)
 	}
 	if err := nc.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if got := sent.Load(); got != 0 {
+	got, _, err := sub.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 0 {
 		t.Errorf("the second run sent %d RESTORE requests for a stream already restored with the snapshot's wider max_age", got)
 	}
 }

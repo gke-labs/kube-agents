@@ -49,9 +49,10 @@ const (
 
 var testNow = time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)
 
-// Shared read-only test keys generated once per process so parallel tests do
-// not each pay RSA key generation; tests that need two distinct RSA keys use
-// the primary and secondary keys.
+// Shared read-only RSA test keys generated once per process so parallel tests
+// do not each pay 2048-bit RSA key generation; tests that need two distinct RSA
+// keys use the primary and secondary keys (P-256 keys are cheap and generated
+// fresh per call).
 var (
 	testPrimaryRSAOnce   sync.Once
 	testPrimaryRSAKey    *rsa.PrivateKey
@@ -59,9 +60,6 @@ var (
 	testSecondaryRSAOnce sync.Once
 	testSecondaryRSAKey  *rsa.PrivateKey
 	testSecondaryRSAErr  error
-	testECKeyOnce        sync.Once
-	testECKey            *ecdsa.PrivateKey
-	testECKeyErr         error
 )
 
 func sharedTestPrimaryRSAKey(t *testing.T) *rsa.PrivateKey {
@@ -86,17 +84,6 @@ func sharedTestSecondaryRSAKey(t *testing.T) *rsa.PrivateKey {
 	return testSecondaryRSAKey
 }
 
-func sharedTestECKey(t *testing.T) *ecdsa.PrivateKey {
-	t.Helper()
-	testECKeyOnce.Do(func() {
-		testECKey, testECKeyErr = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	})
-	if testECKeyErr != nil {
-		t.Fatal(testECKeyErr)
-	}
-	return testECKey
-}
-
 // issuer signs tokens and serves its key set; served counts key set fetches.
 type issuer struct {
 	t      *testing.T
@@ -110,11 +97,16 @@ type issuer struct {
 	srv    *httptest.Server
 }
 
+// newIssuer creates a test issuer whose default testKeyID reuses the
+// process-wide primary RSA key. Tests that need a second issuer with a distinct
+// RSA key under testKeyID must call newIssuerWithRSAKey with
+// sharedTestSecondaryRSAKey(t).
 func newIssuer(t *testing.T) *issuer {
 	t.Helper()
 	return newIssuerWithRSAKey(t, sharedTestPrimaryRSAKey(t))
 }
 
+// newIssuerWithRSAKey creates a test issuer initialized with key under testKeyID.
 func newIssuerWithRSAKey(t *testing.T, key *rsa.PrivateKey) *issuer {
 	t.Helper()
 	is := &issuer{t: t, keys: map[string]any{}}
@@ -147,15 +139,38 @@ func newIssuerWithRSAKey(t *testing.T, key *rsa.PrivateKey) *issuer {
 	return is
 }
 
+// addRSA publishes an additional RS256 signing key under kid. It reuses the
+// process-wide secondary RSA key (distinct from newIssuer's primary key) unless
+// this issuer already holds it, in which case it generates a fresh RSA key so
+// two kids on the same issuer never share key material.
 func (is *issuer) addRSA(kid string) {
 	is.t.Helper()
 	key := sharedTestSecondaryRSAKey(is.t)
+	is.mu.Lock()
+	alreadyUsed := false
+	for _, existing := range is.keys {
+		if existing == key {
+			alreadyUsed = true
+			break
+		}
+	}
+	is.mu.Unlock()
+	if alreadyUsed {
+		var err error
+		key, err = rsa.GenerateKey(rand.Reader, testRSABits)
+		if err != nil {
+			is.t.Fatal(err)
+		}
+	}
 	is.add(kid, key, &key.PublicKey, jose.RS256)
 }
 
 func (is *issuer) addEC(kid string) {
 	is.t.Helper()
-	key := sharedTestECKey(is.t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		is.t.Fatal(err)
+	}
 	is.add(kid, key, &key.PublicKey, jose.ES256)
 }
 
@@ -493,7 +508,10 @@ func TestAuthenticatorSkipsUnusableKeys(t *testing.T) {
 func TestAuthenticatorPicksTheSigningKeyUnderASharedKid(t *testing.T) {
 	t.Parallel()
 	is := newIssuer(t)
-	ec := sharedTestECKey(t)
+	ec, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	is.mu.Lock()
 	is.keys["ec-shared"] = ec
 	is.public.Keys = append([]jose.JSONWebKey{{Key: &ec.PublicKey, KeyID: testKeyID, Algorithm: string(jose.ES256), Use: "sig"}}, is.public.Keys...)
@@ -522,7 +540,10 @@ func TestAuthenticatorFetchesANewKeyTypeUnderAKnownKid(t *testing.T) {
 		t.Fatalf("RSA key: %v", err)
 	}
 
-	ec := sharedTestECKey(t)
+	ec, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	is.mu.Lock()
 	is.public.Keys = append(is.public.Keys, jose.JSONWebKey{Key: &ec.PublicKey, KeyID: testKeyID, Algorithm: string(jose.ES256), Use: "sig"})
 	is.mu.Unlock()
@@ -651,7 +672,7 @@ func TestAuthenticatorBoundsKeySetFetches(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := is.served.Load()
-	other := newIssuerWithRSAKey(t, sharedTestSecondaryRSAKey(t))
+	other := newIssuer(t)
 	for i := range 20 {
 		kid := "unknown-" + string(rune('a'+i))
 		other.addEC(kid)
@@ -861,7 +882,10 @@ func writeCertPEM(t *testing.T, cert *x509.Certificate) string {
 // unrelatedCA is a self-signed CA that signed nothing the tests serve.
 func unrelatedCA(t *testing.T) *x509.Certificate {
 	t.Helper()
-	key := sharedTestECKey(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "unrelated-ca"},

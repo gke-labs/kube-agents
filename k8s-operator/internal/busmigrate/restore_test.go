@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -315,12 +314,14 @@ func TestASnapshotConfigOutsideThePolicySendsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer nc.Close()
-	var sent atomic.Int32
-	sub, err := nc.Subscribe("$JS.API.STREAM.RESTORE.>", func(*nats.Msg) { sent.Add(1) })
+	sub, err := nc.SubscribeSync("$JS.API.STREAM.RESTORE.>")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sub.Unsubscribe()
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	widened := meta.Config
 	widened.Subjects = []string{"a2a.>"}
 	if err := RestoreVerified(ctx, nc, widened, meta.State, meta.TakenAt, opener(buf.Bytes()), Digest(buf.Bytes()), policy); !errors.Is(err, ErrOutsidePolicy) {
@@ -329,7 +330,11 @@ func TestASnapshotConfigOutsideThePolicySendsNothing(t *testing.T) {
 	if err := nc.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if got := sent.Load(); got != 0 {
+	got, _, err := sub.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 0 {
 		t.Errorf("%d RESTORE requests sent for a config outside the policy", got)
 	}
 	if err := RestoreVerified(ctx, nc, meta.Config, meta.State, meta.TakenAt, opener(buf.Bytes()), Digest(buf.Bytes()), policy); err != nil {
