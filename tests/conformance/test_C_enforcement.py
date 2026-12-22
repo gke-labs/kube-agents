@@ -20,12 +20,14 @@ import ast
 import datetime
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 
 import yaml
 from pathlib import Path
@@ -771,6 +773,172 @@ class C1IsolationIsStructural(unittest.TestCase):
                 replies, upstream_steps = answer(route, role, method, f"{target}?{allowed}%3Bx=y")
                 self.assertEqual([], replies)
                 self.assertEqual(1, len(upstream_steps))
+
+    def test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics(self) -> None:
+        """The watcher Cloud Monitoring rule confines queries, scope/holds, and relayed answers.
+
+        Only the watcher role reaches `/v1/watcher/gcp/monitoring.<universe>/...`,
+        never `/v1/pubsub/gcp/`. Project numbers, sibling paths, non-GET verbs,
+        raw or percent-encoded semicolons, duplicate query keys, Stage 1
+        aggregations, Stage 2 reducers, and unanchored filters are refused;
+        `WATCHER_GCP_QUERY_KEYS` stays unchanged for GKE and Pub/Sub; the broker
+        forwards the rebuilt query alone, fails closed on unreadable scope/hold
+        files and `spec.hold.all`, refuses coded or malformed 200 bodies with
+        502, and drops `executionErrors`, foreign-project series, and excluded
+        or held clusters from `timeSeries[]`.
+        """
+        proxy = h.credential_proxy
+        policy = h.watcher_policy
+        project = "kagents-dev"
+        path = f"v3/projects/{project}/timeSeries"
+        s1_filter = (
+            f'metric.type="{policy.MONITORING_METRIC_PENDING_PODS}"'
+            f' AND metric.labels.type="user_pod"'
+            f' AND metric.labels.reason="unable_to_provision"'
+            f' AND resource.type="k8s_entity"'
+            f' AND resource.labels.entity_type="ComputeClass"'
+            f' AND resource.labels.project_id="{project}"'
+            f' AND resource.labels.cluster_name=one_of("fleet-a", "fleet-b")'
+        )
+        s1_query = urllib.parse.urlencode(
+            [
+                ("view", "FULL"),
+                ("interval.endTime", "2026-12-22T18:15:00Z"),
+                ("filter", s1_filter),
+                ("interval.startTime", "2026-12-22T18:00:00Z"),
+            ]
+        )
+        # Non-Monitoring watcher GCP keys stay narrowed to alt and prettyPrint.
+        self.assertEqual(proxy.WATCHER_GCP_QUERY_KEYS, frozenset({"alt", "prettyPrint"}))
+        # /v1/pubsub/gcp/ never reaches Monitoring.
+        self.assertFalse(policy.evaluate_pubsub("GET", policy.MONITORING_HOST, path, b"", frozenset()).allowed)
+        # Project numbers, sibling paths, non-GET, encoded semicolons, Stage 1 aggregations refused.
+        num_query = urllib.parse.urlencode(
+            [
+                ("view", "FULL"),
+                ("interval.endTime", "2026-12-22T18:15:00Z"),
+                ("filter", s1_filter.replace(f'project_id="{project}"', 'project_id="123456789012"')),
+                ("interval.startTime", "2026-12-22T18:00:00Z"),
+            ]
+        )
+        num_decision = policy.evaluate_gcp(
+            "GET", policy.MONITORING_HOST, "v3/projects/123456789012/timeSeries", b"", "", query=num_query
+        )
+        self.assertFalse(num_decision.allowed)
+        self.assertEqual(num_decision.rule_id, policy.RULE_GCP_ROUTE)
+        self.assertFalse(policy.evaluate_gcp("GET", policy.MONITORING_HOST, f"v3/projects/{project}/alertPolicies", b"", "", query=s1_query).allowed)
+        self.assertFalse(policy.evaluate_gcp("POST", policy.MONITORING_HOST, path, b"{}", "", query=s1_query).allowed)
+        self.assertFalse(policy.evaluate_gcp("GET", policy.MONITORING_HOST, path, b"", "", query=s1_query + "&pageToken=a%3Bb").allowed)
+        self.assertFalse(
+            policy.evaluate_gcp(
+                "GET", policy.MONITORING_HOST, path, b"", "", query=s1_query + "&aggregation.perSeriesAligner=ALIGN_SUM"
+            ).allowed
+        )
+        # Drive the handler directly to pin rebuilt query forwarding, scope fail-closed,
+        # coded-body 502 refusal, and response filtering.
+        def run_handler(
+            query_str: str,
+            upstream_resp: object | None,
+            exclusions: object,
+        ) -> tuple[list[tuple[int, dict]], list[str], list[tuple[int, bytes]]]:
+            handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
+            handler.command = "GET"
+            handler.path = f"{policy.WATCHER_GCP_PREFIX}{policy.MONITORING_HOST}/{path}?{query_str}"
+            handler.headers = {}
+            handler.principal = proxy.Principal(workload="system:serviceaccount:ns:watcher", role=proxy.CALLER_ROLE_WATCHER)
+            handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+            handler.watcher_subscription = ""
+            handler.exclusions = exclusions
+            handler.api_relay = object()
+            json_replies: list[tuple[int, dict]] = []
+            forwarded_targets: list[str] = []
+            raw_replies: list[tuple[int, bytes]] = []
+            sent_status: list[int] = []
+            handler._json = lambda status, payload, headers=None: json_replies.append((int(status), payload))
+            handler._relay_authorization = lambda *args: "Bearer broker-token"
+
+            def fake_fetch(_label, _req_id, _host, target, _auth, **_kwargs):
+                forwarded_targets.append(target)
+                return upstream_resp
+
+            handler._relay_fetch = fake_fetch
+            handler.send_response = lambda status: sent_status.append(int(status))
+            handler.send_header = lambda *_args: None
+            handler._end_headers = lambda: None
+            buf = io.BytesIO()
+            handler.wfile = buf
+            handler._handle_watcher_gcp()
+            if sent_status:
+                raw_replies.append((sent_status[0], buf.getvalue()))
+            return json_replies, forwarded_targets, raw_replies
+
+        with tempfile.TemporaryDirectory() as tmp:
+            scope_path = os.path.join(tmp, "scope.json")
+            hold_path = os.path.join(tmp, "hold.json")
+            with open(scope_path, "w", encoding="utf-8") as stream:
+                json.dump(
+                    {"exclude": {"projects": [], "clusters": [{"projectId": project, "location": "us-central1", "clusterName": "fleet-b"}]}},
+                    stream,
+                )
+            with open(hold_path, "w", encoding="utf-8") as stream:
+                json.dump({"all": False, "clusters": []}, stream)
+            excl = proxy.scope_exclude.Exclusions(
+                path=lambda: scope_path,
+                holds=proxy.scope_exclude.Holds(path=lambda: hold_path),
+            )
+            keep_series = {"resource": {"labels": {"project_id": project, "location": "us-central1", "cluster_name": "fleet-a"}}}
+            drop_excl = {"resource": {"labels": {"project_id": project, "location": "us-central1", "cluster_name": "fleet-b"}}}
+            drop_foreign = {"resource": {"labels": {"project_id": "other-proj", "location": "us-central1", "cluster_name": "fleet-a"}}}
+            resp = proxy.ApiRelayResponse(
+                200,
+                "application/json",
+                json.dumps(
+                    {
+                        "timeSeries": [keep_series, drop_excl, drop_foreign],
+                        "nextPageToken": "tok-1",
+                        "executionErrors": [{"code": 7, "message": "other-proj"}],
+                    }
+                ).encode("utf-8"),
+            )
+            json_replies, targets, raw_replies = run_handler(s1_query, resp, excl)
+            self.assertEqual(json_replies, [])
+            self.assertEqual(len(targets), 1)
+            # Rebuilt query starts with filter=metric.type=... and has no raw space inside one_of.
+            self.assertTrue(targets[0].startswith(f"/{path}?filter=metric.type%3D"), targets[0])
+            self.assertIn("one_of%28%22fleet-a%22%2C%22fleet-b%22%29", targets[0])
+            self.assertEqual(len(raw_replies), 1)
+            self.assertEqual(raw_replies[0][0], 200)
+            relayed_doc = json.loads(raw_replies[0][1])
+            self.assertEqual(relayed_doc, {"timeSeries": [keep_series], "nextPageToken": "tok-1"})
+            self.assertNotIn("executionErrors", relayed_doc)
+
+            # Coded upstream body -> 502 UPSTREAM_UNRELAYABLE.
+            coded = proxy.ApiRelayResponse(200, "application/json", b'{"timeSeries":[]}', content_coding="gzip")
+            json_replies, _, raw_replies = run_handler(s1_query, coded, excl)
+            self.assertEqual(raw_replies, [])
+            self.assertEqual(json_replies[0][0], 502)
+            self.assertEqual(json_replies[0][1]["code"], proxy.WATCHER_K8S_UNRELAYABLE_CODE)
+
+            # Unreadable scope.json / hold.json and spec.hold.all fail closed before fetch.
+            unreadable_excl = proxy.scope_exclude.Exclusions(
+                path=lambda: os.path.join(tmp, "missing.json"),
+                holds=proxy.scope_exclude.Holds(path=lambda: hold_path),
+            )
+            json_replies, targets, _ = run_handler(s1_query, resp, unreadable_excl)
+            self.assertEqual(targets, [])
+            self.assertEqual(json_replies[0][0], 403)
+            self.assertEqual(json_replies[0][1]["rule"], proxy.scope_exclude.RULE_EXCLUDE_UNREADABLE)
+
+            with open(hold_path, "w", encoding="utf-8") as stream:
+                json.dump({"all": True, "clusters": []}, stream)
+            held_all_excl = proxy.scope_exclude.Exclusions(
+                path=lambda: scope_path,
+                holds=proxy.scope_exclude.Holds(path=lambda: hold_path),
+            )
+            json_replies, targets, _ = run_handler(s1_query, resp, held_all_excl)
+            self.assertEqual(targets, [])
+            self.assertEqual(json_replies[0][0], 403)
+            self.assertEqual(json_replies[0][1]["rule"], proxy.scope_exclude.RULE_HELD_CLUSTER)
 
     def test_C1_the_watcher_reads_by_name_only_the_reconciler_kinds_the_agent_can_read(self) -> None:
         """The drift join's custom-resource kinds are the agent's own grant.
@@ -4761,6 +4929,16 @@ class C2FailClosed(unittest.TestCase):
                 "GET",
                 "container.googleapis.com",
                 "v1/projects/sample-project/locations/us-central1/clusters/host-cluster",
+                b"",
+                sub,
+                universe_domain=custom,
+            ).allowed
+        )
+        self.assertFalse(
+            h.watcher_policy.evaluate_gcp(
+                "GET",
+                "monitoring.googleapis.com",
+                "v3/projects/sample-project/timeSeries",
                 b"",
                 sub,
                 universe_domain=custom,

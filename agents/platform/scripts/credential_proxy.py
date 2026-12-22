@@ -1209,6 +1209,14 @@ WATCHER_K8S_TIMEOUT_CODE = "UPSTREAM_TIMEOUT"
 WATCHER_K8S_TIMEOUT_ERROR = "the API server did not answer within the relay deadline"
 WATCHER_K8S_UNRELAYABLE_CODE = "UPSTREAM_UNRELAYABLE"
 WATCHER_K8S_UNRELAYABLE_ERROR = "the upstream answer could not be relayed"
+WATCHER_UNREADABLE_SCOPE_RULES = frozenset(
+    {scope_exclude.RULE_EXCLUDE_UNREADABLE, scope_exclude.RULE_HOLD_UNREADABLE}
+)
+WATCHER_GCP_BLOCKED_LOG = "%s blocked request_id=%s rule=%s"
+WATCHER_GCP_SCOPE_REFUSAL_LOG = "%s scope refusal request_id=%s rule=%s"
+WATCHER_GCP_UPSTREAM_CODED_LOG = "%s upstream coded request_id=%s status=%d"
+WATCHER_GCP_MONITORING_UNPARSEABLE_LOG = "%s unparseable monitoring response request_id=%s"
+WATCHER_GCP_CONTENT_TYPE_HEADER = "Content-Type"
 # The header the shim's get-credentials check sends on its one relay read
 # (credential_proxy_client.GET_CREDENTIALS_CHECK_HEADER, held equal by a test).
 # It only narrows: with it, a clusters-get for a cluster that
@@ -26846,7 +26854,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self.wfile.write(reply_body)
 
     def _handle_watcher_gcp(self) -> None:
-        """`/v1/watcher/gcp/<host>/<path>`: one GKE or Pub/Sub call for the watchers.
+        """`/v1/watcher/gcp/<host>/<path>`: one GKE, Pub/Sub or Cloud Monitoring call for the watchers.
 
         The k8s-event-watcher and the drift-detector used to make these calls on
         the gateway pod's own Workload Identity. `watcher_policy.evaluate_gcp`
@@ -26856,12 +26864,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._relay_google_call(
             "watcher gcp",
             watcher_policy.WATCHER_GCP_PREFIX,
-            lambda host, path, body: watcher_policy.evaluate_gcp(
+            lambda host, path, body, query: watcher_policy.evaluate_gcp(
                 self.command,
                 host,
                 path,
                 body,
                 self.watcher_subscription,
+                query=query,
                 universe_domain=self._active_universe_domain(),
             ),
         )
@@ -26878,7 +26887,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._relay_google_call(
             "platform pubsub",
             watcher_policy.PLATFORM_PUBSUB_PREFIX,
-            lambda host, path, body: watcher_policy.evaluate_pubsub(
+            lambda host, path, body, _query: watcher_policy.evaluate_pubsub(
                 self.command,
                 host,
                 path,
@@ -26889,11 +26898,59 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             family="platform Pub/Sub relay",
         )
 
+    def _refuse_watcher_monitoring_scope(
+        self,
+        label: str,
+        request_id: str,
+        monitoring_query: watcher_policy.MonitoringTimeSeriesQuery,
+    ) -> bool:
+        """Enforce project exclusions, `spec.hold.all`, Stage 2 cluster exclusions/holds,
+        and scope/hold file readability; returns True after answering 403 on refusal.
+        """
+        try:
+            self.exclusions.check_project(
+                monitoring_query.project,
+                os.getenv(scope_policy.MANAGEMENT_PROJECT_ENV, "").strip(),
+            )
+            if monitoring_query.stage == watcher_policy.MONITORING_STAGE_FAILED_PROVISIONING:
+                self.exclusions.check(
+                    monitoring_query.project,
+                    monitoring_query.location or "",
+                    monitoring_query.clusters[0],
+                    include_holds=True,
+                )
+        except scope_exclude.ExcludedCluster as exc:
+            LOGGER.warning(WATCHER_GCP_SCOPE_REFUSAL_LOG, label, request_id, exc.rule)
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": AUDIT_STATUS_BLOCKED,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                    "rule": exc.rule,
+                    "message": str(exc),
+                },
+            )
+            return True
+        return False
+
+    def _is_excluded_or_held_cluster(self, project: str, location: str, cluster: str) -> bool:
+        """Whether the install excludes or holds this cluster, for Monitoring response filtering.
+
+        Unreadable `scope.json` or `hold.json` errors propagate fail-closed.
+        """
+        try:
+            self.exclusions.check(project, location, cluster, include_holds=True)
+        except scope_exclude.ExcludedCluster as exc:
+            if exc.rule in WATCHER_UNREADABLE_SCOPE_RULES:
+                raise
+            return True
+        return False
+
     def _relay_google_call(
         self,
         label: str,
         prefix: str,
-        decide: Callable[[str, str, bytes], command_policy.Decision],
+        decide: Callable[[str, str, bytes, str], command_policy.Decision],
         family: str = "watcher relay",
     ) -> None:
         """Forward one `<prefix><host>/<path>` Google call that `decide` allows.
@@ -26937,11 +26994,20 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 self._json(HTTPStatus.BAD_REQUEST, {"error": WATCHER_GCP_BODY_NOT_ARRIVED})
                 return
         # The Cloud API relay's own checks on the query too: its shape and its
-        # length cap, before the key check below narrows it to two keys.
+        # length cap, before the key check below narrows non-Monitoring routes
+        # to alt and prettyPrint.
         problem = api_relay_target_problem(host, path, parts.query)
-        query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
-        if problem is None and not set(query) <= WATCHER_GCP_QUERY_KEYS:
-            problem = (API_RELAY_BAD_QUERY, f"the {family} forwards no query keys but alt and prettyPrint")
+        try:
+            is_watcher_monitoring = (
+                prefix == watcher_policy.WATCHER_GCP_PREFIX
+                and host == watcher_policy.monitoring_host(self._active_universe_domain())
+            )
+        except ValueError:
+            is_watcher_monitoring = False
+        if not is_watcher_monitoring:
+            query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+            if problem is None and not set(query) <= WATCHER_GCP_QUERY_KEYS:
+                problem = (API_RELAY_BAD_QUERY, f"the {family} forwards no query keys but alt and prettyPrint")
         if problem is None and KEY_LISTED_QUERY_REFUSED_SEPARATOR in parts.query:
             problem = (API_RELAY_BAD_QUERY, f"the {family} forwards no query with a raw `;`; percent-encode it")
         if problem is not None:
@@ -26949,19 +27015,36 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             LOGGER.warning("%s rejected request_id=%s code=%s", label, request_id, code)
             self._json(HTTPStatus.BAD_REQUEST, {"error": reason, "code": code})
             return
-        decision = decide(host, path, body)
+        decision = decide(host, path, body, parts.query)
         if not decision.allowed:
-            LOGGER.warning("%s blocked request_id=%s rule=%s", label, request_id, decision.rule_id)
+            LOGGER.warning(WATCHER_GCP_BLOCKED_LOG, label, request_id, decision.rule_id)
             self._json(
                 HTTPStatus.FORBIDDEN,
                 {
-                    "status": "blocked",
-                    "code": "SECURITY_POLICY_BLOCKED",
+                    "status": AUDIT_STATUS_BLOCKED,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
                     "rule": decision.rule_id,
                     "message": decision.message,
                 },
             )
             return
+        monitoring_query: watcher_policy.MonitoringTimeSeriesQuery | None = None
+        if decision.rule_id == watcher_policy.RULE_GCP_MONITORING_TIMESERIES:
+            monitoring_query = watcher_policy.parse_monitoring_timeseries_request(path, parts.query)
+            if monitoring_query is None:
+                LOGGER.warning(WATCHER_GCP_BLOCKED_LOG, label, request_id, watcher_policy.RULE_GCP_QUERY)
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": AUDIT_STATUS_BLOCKED,
+                        "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                        "rule": watcher_policy.RULE_GCP_QUERY,
+                        "message": watcher_policy.MONITORING_QUERY_MESSAGE,
+                    },
+                )
+                return
+            if self._refuse_watcher_monitoring_scope(label, request_id, monitoring_query):
+                return
         if self.api_relay is None:
             self._json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
@@ -26974,10 +27057,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         query_str = parts.query
         if decision.rule_id == watcher_policy.RULE_GCP_CLUSTER_GET:
             query_str = with_enforced_fields_query(query_str, watcher_policy.GKE_CLUSTER_UPSTREAM_FIELDS)
+        elif monitoring_query is not None:
+            query_str = monitoring_query.rebuilt_query
         target = f"/{path}?{query_str}" if query_str else f"/{path}"
         extra: dict[str, Any] = {}
         if self.command == watcher_policy.METHOD_POST:
-            extra = {"body": body, "headers": (("Content-Type", WATCHER_GCP_CONTENT_TYPE),)}
+            extra = {"body": body, "headers": ((WATCHER_GCP_CONTENT_TYPE_HEADER, WATCHER_GCP_CONTENT_TYPE),)}
         if host == watcher_policy.pubsub_host(self._active_universe_domain()):
             extra["max_bytes"] = PUBSUB_RELAY_MAX_RESPONSE_BYTES
         upstream = self._relay_fetch(label, request_id, host, target, authorization, **extra)
@@ -26993,7 +27078,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             self._json(
                 HTTPStatus.BAD_GATEWAY,
-                {"error": "the upstream answer could not be relayed", "code": "UPSTREAM_UNRELAYABLE"},
+                {"error": WATCHER_K8S_UNRELAYABLE_ERROR, "code": WATCHER_K8S_UNRELAYABLE_CODE},
+            )
+            return
+        if monitoring_query is not None and upstream.content_coding and upstream.body:
+            LOGGER.warning(WATCHER_GCP_UPSTREAM_CODED_LOG, label, request_id, upstream.status)
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": WATCHER_K8S_UNRELAYABLE_ERROR, "code": WATCHER_K8S_UNRELAYABLE_CODE},
             )
             return
         relayed = upstream.body
@@ -27004,10 +27096,45 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 LOGGER.warning("%s unparseable cluster request_id=%s", label, request_id)
                 self._json(
                     HTTPStatus.BAD_GATEWAY,
-                    {"error": "the upstream answer could not be relayed", "code": "UPSTREAM_UNRELAYABLE"},
+                    {"error": WATCHER_K8S_UNRELAYABLE_ERROR, "code": WATCHER_K8S_UNRELAYABLE_CODE},
                 )
                 return
             relayed = projected
+        elif monitoring_query is not None and upstream.status == HTTPStatus.OK:
+            # Unlike the profile relay (`monitoring_exclusion.py`), which anchors
+            # a single-cluster task's read to its one target, the event watcher
+            # polls batches of up to 50 clusters per project. Re-check scope and
+            # holds (including when `timeSeries` is absent or empty) and filter
+            # `timeSeries[]` series by series against `path_project`,
+            # `exclude.clusters`, and `spec.hold`.
+            if self._refuse_watcher_monitoring_scope(label, request_id, monitoring_query):
+                return
+            try:
+                filtered = watcher_policy.filter_monitoring_timeseries(
+                    upstream.body,
+                    monitoring_query.project,
+                    self._is_excluded_or_held_cluster,
+                )
+            except scope_exclude.ExcludedCluster as exc:
+                LOGGER.warning(WATCHER_GCP_SCOPE_REFUSAL_LOG, label, request_id, exc.rule)
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": AUDIT_STATUS_BLOCKED,
+                        "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                        "rule": exc.rule,
+                        "message": str(exc),
+                    },
+                )
+                return
+            if filtered is None:
+                LOGGER.warning(WATCHER_GCP_MONITORING_UNPARSEABLE_LOG, label, request_id)
+                self._json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {"error": WATCHER_K8S_UNRELAYABLE_ERROR, "code": WATCHER_K8S_UNRELAYABLE_CODE},
+                )
+                return
+            relayed = filtered
         LOGGER.info(
             "%s forwarded request_id=%s rule=%s status=%d bytes=%d",
             label,
@@ -27017,8 +27144,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             len(relayed),
         )
         self.send_response(upstream.status)
-        if upstream.content_type:
-            self.send_header("Content-Type", sanitize_header(upstream.content_type))
+        if monitoring_query is not None and upstream.status == HTTPStatus.OK:
+            self.send_header(WATCHER_GCP_CONTENT_TYPE_HEADER, WATCHER_GCP_CONTENT_TYPE)
+        elif upstream.content_type:
+            self.send_header(WATCHER_GCP_CONTENT_TYPE_HEADER, sanitize_header(upstream.content_type))
         self.send_header("Content-Length", str(len(relayed)))
         self._end_headers()
         self.wfile.write(relayed)

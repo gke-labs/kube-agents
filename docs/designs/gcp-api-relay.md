@@ -754,6 +754,59 @@ Credentials only when `CREDENTIAL_PROXY_URL` is unset, which is a run outside th
 install's billing export, the first entries to read resources an install's setting names. Its
 consumer is `billing_export_queries.py`.
 
+### Watcher Cloud Monitoring rule (`/v1/watcher/gcp/`)
+
+Separately from `/v1/gcp/`, the watcher relay (`agents/platform/scripts/watcher_policy.py`,
+`CALLER_ROLE_WATCHER` under `/v1/watcher/gcp/`) admits one narrow read-only Cloud Monitoring
+`timeSeries` rule, `RULE_GCP_MONITORING_TIMESERIES` (`gcp.watcher.monitoring-timeseries-list`),
+for ComputeClass stockout detection:
+
+- **Host, method and path:** `GET` only to `monitoring.<universe_domain>`, matching
+  `^v3/projects/{PROJECT}/timeSeries$` where `PROJECT` admits plain and domain-scoped project IDs
+  and refuses numeric project numbers, `:query`, `alertPolicies`, `metricDescriptors`, encoded
+  slashes, dot segments, and non-`GET` methods. Under a custom `universe_domain`, commercial
+  `monitoring.googleapis.com` is refused.
+- **Query allowlist and canonical rebuild:** `WATCHER_GCP_QUERY_KEYS` (`alt`, `prettyPrint`) stays
+  unchanged for `container` and `pubsub` (both `/v1/watcher/gcp/` and `/v1/pubsub/gcp/`). Only
+  this Monitoring rule admits Monitoring query keys; each key may appear at most once (un-decoded
+  exact key names), raw `;` and percent-encoded `%3B`/`%3b` are refused, and the broker rebuilds
+  the upstream query string canonically from validated values rather than forwarding raw caller
+  query bytes:
+  - **Stage 1 (`cluster_pending_pods_per_ccc`):** `filter`, `interval.startTime`,
+    `interval.endTime`, `view=FULL`, optional `pageSize` (`1..20000`, integer only), `pageToken`,
+    `alt=json`, `prettyPrint` (`true`/`false`); any `aggregation.*` key is refused.
+  - **Stage 2 (`cluster_node_provisioning_failed_attempts_count_per_ccc`):** the same keys plus
+    required `aggregation.alignmentPeriod=86400s` and `aggregation.perSeriesAligner=ALIGN_SUM`;
+    `crossSeriesReducer`, `groupByFields`, and any other period or aligner are refused.
+- **Anchored filters:** conjunction of exact `key="value"` clauses (`AND`-separated, no `OR`,
+  `NOT`, `!=`, regex, nested parentheses, or comments), with `resource.labels.project_id` matching
+  the path `{PROJECT}`:
+  - **Stage 1:** `metric.type="kubernetes.io/autoscaler/cluster_pending_pods_per_ccc"`,
+    `metric.labels.type="user_pod"`, `metric.labels.reason="unable_to_provision"`,
+    `resource.type="k8s_entity"`, `resource.labels.entity_type="ComputeClass"`,
+    `resource.labels.project_id="<path_project>"`, and
+    `resource.labels.cluster_name=("<c>"|one_of("c1",...))` (`1..50` clusters).
+  - **Stage 2:**
+    `metric.type="kubernetes.io/autoscaler/cluster_node_provisioning_failed_attempts_count_per_ccc"`,
+    `resource.type="k8s_entity"`, `resource.labels.entity_type="ComputeClass"`,
+    `resource.labels.project_id="<path_project>"`, `resource.labels.location="<loc>"`,
+    `resource.labels.cluster_name="<c>"`, `resource.labels.entity_name="<name>"`.
+- **Exclusions, holds and response filtering:** fails closed on unreadable `scope.json`
+  (`scope.exclude-unreadable`) and `hold.json` (`scope.hold-unreadable`), enforces
+  `exclude.projects`, `spec.hold.all`, and (for Stage 2) single-cluster `exclude.clusters` /
+  `spec.hold` both before calling upstream and before returning a `200` body. Enforces the 8 MiB
+  response cap (`UPSTREAM_UNRELAYABLE`), refuses coded (`Content-Encoding`) or unparseable `200`
+  JSON with `502 UPSTREAM_UNRELAYABLE`, drops `executionErrors` (which can name projects of a
+  metrics scope, matching `monitoring_exclusion.py`), and filters `timeSeries[]` to drop any
+  series with missing cluster labels, `project_id != path_project`, or a cluster matching
+  `exclude.clusters` or `spec.hold`.
+- **Why this differs from the profile relay's refuse-all/single-cluster rule:** the profile relay
+  (`agents/platform/scripts/monitoring_exclusion.py`, `#10271`/`#10500`) serves single-cluster
+  profile tasks and refuses unanchored Monitoring reads while any cluster is excluded, admitting
+  only reads anchored to that one task's cluster. The watcher polls batches of up to 50 clusters
+  per project in Stage 1, so no single cluster can anchor the query; the broker therefore enforces
+  project/hold-all checks up front and filters `timeSeries[]` series by series before replying.
+
 ## Rejected alternatives
 
 - **Keep sampling with proxied `kubectl top`.** Needs nothing new and is already allowed; it
