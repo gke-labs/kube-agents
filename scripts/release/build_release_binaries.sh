@@ -52,8 +52,8 @@ readonly RELEASE_BINARY_SPECS=(
   # .zip handling below turns on when it is added back.
   "kube-agents-mcp|a2a|./cmd/kube-agents-mcp|README.md|${FAILURE_MODE_OPTIONAL}|darwin/amd64 darwin/arm64 linux/amd64 linux/arm64"
 )
-# The same flags deploy/kube-proxy/Dockerfile builds the image's binary with,
-# plus -trimpath so the binary carries no runner path.
+# The same flags deploy/kube-proxy/Dockerfile builds the image's binary with
+# (-trimpath is passed on the go build line below so the binary carries no runner path).
 readonly BINARY_LDFLAGS="-s -w"
 # The variable the release version is stamped into, which --version prints.
 readonly BINARY_VERSION_SYMBOL="main.version"

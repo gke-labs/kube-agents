@@ -184,7 +184,7 @@ CREATE TABLE session_metadata (        CREATE TABLE incidents (
 **`session_metadata`** maps a session to its chat thread, so a reply in that thread routes back to the
 same session instead of starting a new one.
 
-**`incidents`** keeps the first triage report per thread — the one carrying the proposed fix.
+**`incidents`** keeps the first triage report per thread — the one carrying the proposed fix — except that the kanban notifier's report takes over a row that names no source.
 
 This is what makes follow-up work: an engineer replies _"apply Option B"_ hours later, and the agent still
 knows what Option B was. Four paths write it: the cron report relay, in-process; `send_notification`, when
@@ -194,12 +194,12 @@ into a home-channel thread (a scheduled report, the report of an alert route's r
 that gates on the report's shape rather than on where the write came from — the notifier cannot tell an
 event-triage card from an ordinary one by the time it runs, so the artifact is the test.
 
-The remote writers go through `POST /v1/incidents`, which is `INSERT OR IGNORE` by default: later chatter in the
-thread cannot overwrite the decision record. The hermes-bridge sends `replace: true` with the source of the report's kind: `a2a-schedule` for a scheduled report, because a schedule posts
+The remote writers go through `POST /v1/incidents`, which keeps the first report per thread by default: later chatter in the
+thread cannot overwrite the decision record. The one exception is the kanban notifier's write (source `kanban-triage`, the only source an `apply` acts on), which takes over a row whose source is '' (a `send_notification` post, or a row from before the sources); its own rows and every other named row stay first-write-wins. The hermes-bridge sends `replace: true` with the source of the report's kind: `a2a-schedule` for a scheduled report, because a schedule posts
 every report of its UTC day into one thread and a reply there is answered with the newest; `a2a-alert` for the report of an alert route's run; and a thread delivery's own source (`a2a-trigger` when it names none). A replaced row's age
 restarts. A replace updates only a row the same source wrote, so a report another writer stored in that thread
 (the relay, the notifier, a triage card, every row from before the `source` column) stays first-write-wins, and
-replace without a source is refused. The relay writes in-process (`_store_incident_report`) and
+replace without a source is refused. The relay writes in-process (`_store_incident_report`), names its rows `cron-relay`, and
 replaces, so each run of a cron job updates the row for the thread it keeps posting into rather than being
 ignored after the first. Both tables expire on a TTL sweep
 (`SESSION_KV_CLEANUP_TTL_DAYS`, default 14).

@@ -45,6 +45,8 @@ from credential_proxy import (
     ProxyMetrics,
 )
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 # The vocabulary every label value must come from: lower-case words and
 # hyphens for tool, subcommand and status; a route prefix or `other` for the
 # endpoint; three digits for the status code. A caller-supplied string that
@@ -140,7 +142,7 @@ class _BrokerFixture(unittest.TestCase):
         CredentialProxyHandler.authenticator = credential_proxy.NullAuthenticator()
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.endpoint = f"http://127.0.0.1:{self.server.server_port}"
@@ -319,7 +321,7 @@ class AbandonedCommandTest(unittest.TestCase):
         CredentialProxyHandler.enforce_read_only = True
         CredentialProxyHandler.authenticator = credential_proxy.NullAuthenticator()
         server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
@@ -1880,7 +1882,7 @@ class MetricsListenerTest(unittest.TestCase):
         self.addCleanup(setattr, CredentialProxyHandler, "metrics", previous)
         CredentialProxyHandler.metrics = ProxyMetrics()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.endpoint = f"http://127.0.0.1:{self.server.server_port}"
@@ -2282,7 +2284,7 @@ class NeverStartedCommandTest(unittest.TestCase):
         CredentialProxyHandler.authenticator = credential_proxy.NullAuthenticator()
         CredentialProxyHandler._request_slot = lambda handler, klass=None: _refusing_slot(exc)
         server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return urllib.request.Request(
@@ -2342,7 +2344,7 @@ class FaultOutcomeTest(unittest.TestCase):
         CredentialProxyHandler.enforce_read_only = True
         CredentialProxyHandler.authenticator = credential_proxy.NullAuthenticator()
         server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         request = urllib.request.Request(

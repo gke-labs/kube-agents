@@ -6445,7 +6445,9 @@ def _store_incident_report(chat_id: str, thread_id: str, report: str) -> None:
     here, it prepends the stored text to the user's words before the agent sees
     them. Written in-process rather than over `POST /v1/incidents` because this
     is that endpoint's own server — a loopback HTTP call to ourselves inside a
-    background task would only add a way to fail.
+    background task would only add a way to fail. The row names
+    INCIDENT_RELAY_SOURCE, so the kanban notifier's write does not take it
+    over (store_incident).
     """
     if not (chat_id and thread_id):
         return
@@ -6453,8 +6455,8 @@ def _store_incident_report(chat_id: str, thread_id: str, report: str) -> None:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
             with conn:
                 conn.execute(
-                    "INSERT OR REPLACE INTO incidents (chat_id, thread_id, report) VALUES (?, ?, ?)",
-                    (chat_id, thread_id, report),
+                    "INSERT OR REPLACE INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?)",
+                    (chat_id, thread_id, report, INCIDENT_RELAY_SOURCE),
                 )
     except Exception as exc:
         logger.error(f"Failed to store relayed report for thread {thread_id}: {exc}")
@@ -11120,6 +11122,47 @@ def list_sessions(limit: int = 100) -> Dict[str, Any]:
 # A writer's name on the incidents it stores (POST /v1/incidents `source`).
 _INCIDENT_SOURCE_RE = re.compile(r"[a-z0-9-]{1,32}")
 
+# The incident sources whose reports an `apply` acts on (POST
+# /v1/incidents/apply): the kanban notifier's rows (kanban_notifier.INCIDENT_SOURCE).
+# A source is added here, in incident_context.APPLY_SOURCES and in the A2A
+# gateway's incidentApplySources (a2a/lib/incidentoffers.go) together;
+# TestIncidentApplySourcesMatchThePythonCopies holds the three in step.
+INCIDENT_APPLY_SOURCES = frozenset({"kanban-triage"})
+
+# The source the cron relay's in-process write names its rows with
+# (_store_incident_report). Not on INCIDENT_APPLY_SOURCES.
+INCIDENT_RELAY_SOURCE = "cron-relay"
+
+# kanban_notifier.actionable_report's patterns, copied because the notifier is
+# a gateway patch this server cannot import. One shared test table holds both
+# to the same answers.
+_APPLY_WHAT_TO_DO_RE = re.compile(r"^ {0,3}#{1,6} +what to do\b", re.IGNORECASE | re.MULTILINE)
+_APPLY_OPTION_RE = re.compile(r"\bOption [A-Z]\b")
+_APPLY_AUTHORIZE_RE = re.compile(r"(?<![0-9A-Za-z])To authorize[*_]*:")
+
+
+def _report_offers_options(report: object) -> bool:
+    """Whether *report* offers options (kanban_notifier.actionable_report).
+
+    A ``What to do`` heading and, after it, a lettered option or the
+    ``To authorize:`` call to action.
+    """
+    body = str(report or "").strip()
+    heading = _APPLY_WHAT_TO_DO_RE.search(body)
+    if not heading:
+        return False
+    return bool(
+        _APPLY_OPTION_RE.search(body, heading.end()) or _APPLY_AUTHORIZE_RE.search(body, heading.end())
+    )
+
+
+def incident_offers_fix(source: str, report: object) -> bool:
+    """Whether an `apply` acts on *report*, stored under *source*.
+
+    The source is on INCIDENT_APPLY_SOURCES and the report offers options.
+    """
+    return source in INCIDENT_APPLY_SOURCES and _report_offers_options(report)
+
 
 @app.post("/v1/incidents", dependencies=[Depends(verify_api_key)])
 def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
@@ -11130,15 +11173,25 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
     ``replace: true`` and a ``source`` the write replaces the thread's report,
     and restarts its ``created_at`` so the cleanup TTL counts from the newest,
     but only on a row the same source wrote: a row any other writer stored
-    (a relayed cron report, a triage card's, any row from before the column,
-    whose source is '') stays first-write-wins, and the answer says it was
-    kept. That is the A2A gateway's posted reports, each under the source of
+    (the cron relay's, under INCIDENT_RELAY_SOURCE; a triage card's; a
+    ``send_notification`` post or any row from before the column, whose
+    source is '') stays first-write-wins, and the answer says it was kept. That is the A2A gateway's posted reports, each under the source of
     its kind (a2a/hermes-bridge/report_incident.go): a scheduled report under
     ``a2a-schedule``, which posts into one thread per schedule per UTC day and
     whose replies are answered with the newest; the report of an alert
     route's run under ``a2a-alert``; a thread delivery's result under its own
     source. Replace without a source is refused, so it can never reach the ''
     rows.
+
+    One exception to first-write-wins: a write under a source on
+    INCIDENT_APPLY_SOURCES (the kanban notifier's ``kanban-triage``) takes
+    over a row whose source is '' (a row from before the column or from
+    before the notifier and the relay named their rows, or a
+    ``send_notification`` post that landed first), replacing its
+    report and source and restarting its ``created_at``, so an `apply` under
+    the notifier's report is acted on. A row with any other source stays as
+    it was, and the answer is ``stored`` either way, as for any write
+    without ``replace``.
     """
     chat_id, thread_id, report = body.get("chat_id"), body.get("thread_id"), body.get("report")
     if not (chat_id and thread_id and report):
@@ -11151,6 +11204,9 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
         raise HTTPException(status_code=400, detail="source must be 1-32 of a-z, 0-9 and -")
     if replace and not source:
         raise HTTPException(status_code=400, detail="replace needs a source")
+    if source == INCIDENT_RELAY_SOURCE:
+        # The cron relay writes its rows in-process (_store_incident_report).
+        raise HTTPException(status_code=400, detail=f"source {INCIDENT_RELAY_SOURCE} is the cron relay's own")
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         with conn:
             if replace:
@@ -11161,6 +11217,16 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
                     (chat_id, thread_id, report, source),
                 )
                 stored = cur.rowcount > 0
+            elif source in INCIDENT_APPLY_SOURCES:
+                # An apply source's write also takes over a row that names no
+                # source; a row any other writer named stays as it was.
+                conn.execute(
+                    "INSERT INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(chat_id, thread_id) DO UPDATE SET report = excluded.report, "
+                    "source = excluded.source, created_at = CURRENT_TIMESTAMP WHERE incidents.source = ''",
+                    (chat_id, thread_id, report, source),
+                )
+                stored = True
             else:
                 # keep the FIRST report per thread (the one carrying the options)
                 conn.execute(
@@ -11180,7 +11246,10 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
     """Records a human's `apply` in an incident's thread (INCIDENT_APPLY_CARD_WINDOW_S).
 
     404 when the thread has no incident: an `apply` anywhere else asks for
-    nothing the recurrence hold could count.
+    nothing the recurrence hold could count. 409, and nothing recorded, when
+    the thread's report offers nothing to apply (incident_offers_fix): an
+    `apply` acts only on a report whose source is on INCIDENT_APPLY_SOURCES
+    and that offers options.
     """
     chat_id, thread_id = body.get("chat_id"), body.get("thread_id")
     if not (chat_id and thread_id):
@@ -11192,10 +11261,11 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
         raise HTTPException(status_code=400, detail="card_chat_id and card_thread_id go together")
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
         with conn:
-            if not conn.execute(
-                "SELECT 1 FROM incidents WHERE chat_id = ? AND thread_id = ?", (chat_id, thread_id)
-            ).fetchone():
+            row = conn.execute(INCIDENT_REPORT_SOURCE_QUERY, (chat_id, thread_id)).fetchone()
+            if not row:
                 raise HTTPException(status_code=404, detail="no incident for thread")
+            if not incident_offers_fix(row[1], row[0]):
+                raise HTTPException(status_code=409, detail="report has nothing to apply")
             conn.execute(
                 "INSERT INTO incident_applies (chat_id, thread_id, applied_at, card_chat_id, card_thread_id) "
                 "VALUES (?, ?, ?, ?, ?)",
@@ -11208,9 +11278,10 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
 def get_incident(chat_id: str, thread_id: str) -> Dict[str, str]:
     """The report stored for a thread, with the writer's name on its row.
 
-    ``source`` is the row's source, the name its writer gave: '' for a row
-    whose writer named none (the relay's in-process write among them) and for
-    any row from before the column.
+    ``source`` is the row's source, the name its writer gave:
+    INCIDENT_RELAY_SOURCE for the cron relay's in-process write, '' for a row
+    whose writer named none (``send_notification``'s) and for any row from
+    before the column.
     """
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         row = conn.execute(INCIDENT_REPORT_SOURCE_QUERY, (chat_id, thread_id)).fetchone()

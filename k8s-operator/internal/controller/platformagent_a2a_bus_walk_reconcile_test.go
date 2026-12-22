@@ -22,6 +22,8 @@ const (
 	busWalkImage21017 = "nats:2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"
 	busWalkImage21117 = "nats:2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
 	busWalkImage21215 = "nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
+	// The pin before 2.14.11, which no hop lists.
+	busWalkImage21410 = "nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
 )
 
 // walkRig drives guardA2ABusVersion over a busWalkRig, with the walk's clock.
@@ -110,7 +112,7 @@ func (rig *walkRig) record() string {
 func recJSON(v string) string { return `{"version":"` + v + `"}` }
 
 func TestAFreshInstallRendersThePinWithNoWalk(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", "", "")
+	rig := newWalkRig(t, 3, "2.14.11", "", "")
 	if err := rig.cl.Delete(context.Background(), rig.sts()); err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +137,7 @@ func TestABusOn2_11StepsTo2_12AfterTheGateHoldsFourReads(t *testing.T) {
 	if g.image != busWalkImage21215 || rig.record() != "2.12.15" {
 		t.Fatalf("fourth read: image %s record %s, want 2.12.15 rendered and recorded", g.image, rig.record())
 	}
-	for _, want := range []string{"2.14.10", "2.12.15"} {
+	for _, want := range []string{"2.14.11", "2.12.15"} {
 		if !strings.Contains(g.version.message, want) {
 			t.Errorf("message lacks %q: %s", want, g.version.message)
 		}
@@ -175,15 +177,38 @@ func TestTheLastHopRendersTheOperatorsOwnImage(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		g = rig.reconcile()
 	}
-	if g.image != defaultA2ANATSImage || rig.record() != "2.14.10" {
-		t.Fatalf("image %s record %s, want the pin and 2.14.10", g.image, rig.record())
+	if g.image != defaultA2ANATSImage || rig.record() != "2.14.11" {
+		t.Fatalf("image %s record %s, want the pin and 2.14.11", g.image, rig.record())
 	}
-	rig.rolled("2.14.10")
+	rig.rolled("2.14.11")
 	for i := 0; i < 4; i++ {
 		g = rig.reconcile()
 	}
 	if g.image != defaultA2ANATSImage || g.requeue != 0 || g.version.reason != a2aBusVersionReasonCurrent {
 		t.Fatalf("after the walk: guard = %+v, want the pin, no requeue, Current", g)
+	}
+}
+
+// A bus on the pin before this one runs a version no hop lists. It keeps its
+// image until the gate holds, then takes one step, to the operator's image.
+func TestABusOnThePinBeforeStepsOnceToThePin(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", busWalkImage21410, recJSON("2.14.10"))
+	for i := 1; i <= 3; i++ {
+		g := rig.reconcile()
+		if g.image != busWalkImage21410 || g.requeue != a2aBusWalkPoll || g.version.reason != a2aBusVersionReasonStepping {
+			t.Fatalf("read %d: guard = %+v, want 2.14.10 kept, requeue %s, Stepping", i, g, a2aBusWalkPoll)
+		}
+	}
+	g := rig.reconcile()
+	if g.image != defaultA2ANATSImage || rig.record() != "2.14.11" {
+		t.Fatalf("fourth read: image %s record %s, want the pin and 2.14.11", g.image, rig.record())
+	}
+	rig.rolled("2.14.11")
+	for i := 0; i < 4; i++ {
+		g = rig.reconcile()
+	}
+	if g.image != defaultA2ANATSImage || g.requeue != 0 || g.version.reason != a2aBusVersionReasonCurrent {
+		t.Fatalf("after the step: guard = %+v, want the pin, no requeue, Current", g)
 	}
 }
 
@@ -245,7 +270,7 @@ func checkHopStuckFixUp(t *testing.T, msg string) {
 // is what a2aBusHopImage renders.
 func TestAHopImageFixGoesThroughTheRepositoryRule(t *testing.T) {
 	v, _ := parseA2ABusServerVersion("2.12.15")
-	target := "mirror.example/x/nats:2.14.10-alpine"
+	target := "mirror.example/x/nats:2.14.11-alpine"
 	bad := "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine@sha256:" + strings.Repeat("a", 64)
 	fixed := "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine@sha256:" + strings.Repeat("b", 64)
 	other := "registry.example/y/nats:2.12.15-alpine"
@@ -273,8 +298,8 @@ func TestAHopImageFixGoesThroughTheRepositoryRule(t *testing.T) {
 
 func TestAMirroredHopIsRenderedAndNotRefused(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", "mirror.example/x/nats:2.11.17-alpine", recJSON("2.11.17"))
-	t.Setenv(a2aNATSImageEnvVar, "mirror.example/x/nats:2.14.10-alpine")
-	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.12.15=mirror.example/x/nats-hop-2-12-15:2.12.15-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine")
+	t.Setenv(a2aNATSImageEnvVar, "mirror.example/x/nats:2.14.11-alpine")
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.12.15=mirror.example/x/nats-hop-2-12-15:2.12.15-alpine,2.14.11=mirror.example/x/nats-hop-2-14-11:2.14.11-alpine")
 	var g a2aBusGuard
 	for i := 0; i < 4; i++ {
 		g = rig.reconcile()
@@ -375,14 +400,14 @@ func TestABusMigrationWaitsForTheWalk(t *testing.T) {
 	}
 	select {
 	case e := <-recorder.Events:
-		if !strings.Contains(e, "NATS server") || !strings.Contains(e, "2.14.10") {
-			t.Errorf("event %q, want one naming the walk to 2.14.10", e)
+		if !strings.Contains(e, "NATS server") || !strings.Contains(e, "2.14.11") {
+			t.Errorf("event %q, want one naming the walk to 2.14.11", e)
 		}
 	default:
 		t.Error("no Event for the waiting migration")
 	}
-	m.agent.Annotations[a2aBusVersionAnnotation] = recJSON("2.14.10")
-	// On 2.14.10: its roll to it has finished, and a read found every server
+	m.agent.Annotations[a2aBusVersionAnnotation] = recJSON("2.14.11")
+	// On 2.14.11: its roll to it has finished, and a read found every server
 	// on it (#8986).
 	setBusRollout(t, m.cl, types.NamespacedName{Namespace: m.sts.Namespace, Name: m.sts.Name}, 3)
 	m.r.busServersSettled.Store(m.agent.UID, true)
@@ -390,7 +415,7 @@ func TestABusMigrationWaitsForTheWalk(t *testing.T) {
 		t.Fatal(err)
 	}
 	if m.agent.Status.BusMigration == nil {
-		t.Error("no migration started once the bus was on 2.14.10")
+		t.Error("no migration started once the bus was on 2.14.11")
 	}
 }
 
@@ -401,15 +426,15 @@ func TestTheLastStepIsGatedBeforeCurrent(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		rig.reconcile()
 	}
-	if rig.record() != "2.14.10" {
-		t.Fatalf("record %s, want 2.14.10", rig.record())
+	if rig.record() != "2.14.11" {
+		t.Fatalf("record %s, want 2.14.11", rig.record())
 	}
 	// The roll to the pin hasn't finished: servers still report 2.12.15.
 	g := rig.reconcile()
 	if g.version.reason != a2aBusVersionReasonStepping || g.requeue != a2aBusWalkPoll || !rig.poller.r.a2aBusWalking(rig.agent()) {
 		t.Fatalf("mid-roll to the pin: guard = %+v, walking %v; want Stepping, a requeue, still walking", g, rig.poller.r.a2aBusWalking(rig.agent()))
 	}
-	rig.rolled("2.14.10")
+	rig.rolled("2.14.11")
 	for i := 0; i < 3; i++ {
 		if g = rig.reconcile(); g.version.reason != a2aBusVersionReasonStepping {
 			t.Fatalf("read %d on the pin: %+v, want Stepping until the dwell", i, g.version)
@@ -426,7 +451,7 @@ func TestTheLastStepCanBeStuck(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		rig.reconcile()
 	}
-	rig.rolled("2.14.10")
+	rig.rolled("2.14.11")
 	rig.views(metaViews("test-agent-a2a-nats-0"))
 	rig.reconcile()
 	rig.clock = rig.clock.Add(15 * time.Minute)
@@ -439,10 +464,10 @@ func TestTheLastStepCanBeStuck(t *testing.T) {
 // isn't used: the walk keeps the operator's own hops.
 func TestAHopEnvThatSkipsOrMislabelsAHopIsNotUsed(t *testing.T) {
 	for _, s := range []string{
-		"2.14.10=nats:2.14.10-alpine",
-		"2.12.15=nats:2.12.15-alpine,2.14.10=nats:2.14.10-alpine",
-		"2.11.17=nats:2.11.17-alpine,2.12.15=nats:2.14.10-alpine,2.14.10=nats:2.14.10-alpine",
-		"2.11.17=nats:latest,2.12.15=nats:2.12.15-alpine,2.14.10=nats:2.14.10-alpine",
+		"2.14.11=nats:2.14.11-alpine",
+		"2.12.15=nats:2.12.15-alpine,2.14.11=nats:2.14.11-alpine",
+		"2.11.17=nats:2.11.17-alpine,2.12.15=nats:2.14.11-alpine,2.14.11=nats:2.14.11-alpine",
+		"2.11.17=nats:latest,2.12.15=nats:2.12.15-alpine,2.14.11=nats:2.14.11-alpine",
 	} {
 		t.Setenv(a2aNATSHopImagesEnvVar, s)
 		if got := a2aBusHops(); !reflect.DeepEqual(got, defaultA2ANATSHopImages) {
@@ -662,11 +687,11 @@ func TestARecordBelowTheRunningVersionNeverRendersAnOlderImage(t *testing.T) {
 		wantImage          string // "" = held
 		wantRecord         string
 	}{
-		{"2.14.10", defaultA2ANATSImage, "2.11.17", defaultA2ANATSImage, "2.14.10"},
-		{"2.14.10", defaultA2ANATSImage, "2.12.15", defaultA2ANATSImage, "2.14.10"},
+		{"2.14.11", defaultA2ANATSImage, "2.11.17", defaultA2ANATSImage, "2.14.11"},
+		{"2.14.11", defaultA2ANATSImage, "2.12.15", defaultA2ANATSImage, "2.14.11"},
 		{"2.12.15", busWalkImage21215, "2.11.17", busWalkImage21215, "2.12.15"},
 		{"2.13.4", "nats:2.13.4-alpine", "2.11.17", "nats:2.13.4-alpine", "2.13.4"},
-		{"2.14.10", "evil.example/nats:2.14.10-alpine", "2.11.17", defaultA2ANATSImage, "2.14.10"},
+		{"2.14.11", "evil.example/nats:2.14.11-alpine", "2.11.17", defaultA2ANATSImage, "2.14.11"},
 	} {
 		t.Run(c.live+"/"+c.rec, func(t *testing.T) {
 			rig := newWalkRig(t, 3, c.running, c.live, recJSON(c.rec))
@@ -696,7 +721,7 @@ func TestARecordlessBusOnAForeignImageIsHeld(t *testing.T) {
 // A pin the guard refuses (older than the record) doesn't report Pinned: the
 // bus keeps running the recorded server, and A2ABusImageHeld says so.
 func TestARefusedPinIsNotReportedAsRunning(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", defaultA2ANATSImage, recJSON("2.14.11"))
 	t.Setenv(a2aNATSImageEnvVar, "nats:2.10.29-alpine")
 	g := rig.reconcile()
 	if g.message == "" || g.version.reason != "" {
@@ -749,8 +774,8 @@ func TestAForeignImageAtTheRecordedVersionTakesTheNextStep(t *testing.T) {
 func TestTheOperatorsImageSetByHandOverAnOlderBusIsNotAdopted(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.10.29", defaultA2ANATSImage, recJSON("2.10.29"))
 	g := rig.reconcile()
-	if rig.record() == "2.14.10" || g.version.reason == a2aBusVersionReasonCurrent {
-		t.Fatalf("record %s, condition %+v; want no adoption of 2.14.10 and no Current while the servers run 2.10.29", rig.record(), g.version)
+	if rig.record() == "2.14.11" || g.version.reason == a2aBusVersionReasonCurrent {
+		t.Fatalf("record %s, condition %+v; want no adoption of 2.14.11 and no Current while the servers run 2.10.29", rig.record(), g.version)
 	}
 	if g.image == defaultA2ANATSImage {
 		t.Fatalf("rendered %s over servers on 2.10.29, want the walk's own step", g.image)
@@ -761,10 +786,10 @@ func TestTheOperatorsImageSetByHandOverAnOlderBusIsNotAdopted(t *testing.T) {
 // stores can't go back.
 func TestTheRecordFollowsANewerServerThatHasStarted(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.10.29", defaultA2ANATSImage, recJSON("2.10.29"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	rig.reconcile()
-	if rig.record() != "2.14.10" {
-		t.Fatalf("record %s with a server already on 2.14.10, want 2.14.10", rig.record())
+	if rig.record() != "2.14.11" {
+		t.Fatalf("record %s with a server already on 2.14.11, want 2.14.11", rig.record())
 	}
 }
 
@@ -838,7 +863,7 @@ func TestTheOperatorsImageSetByHandBelowTheFirstStepTakesOneStep(t *testing.T) {
 // foreign image newer still, has written the stores at that version: the
 // hold records it, so it isn't forgotten if that server is put back (#8568).
 func TestAHeldBusRecordsTheNewestServerItCantStepFrom(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.10.29", "mirror.example/x/nats:2.14.10-alpine", recJSON("2.10.29"))
+	rig := newWalkRig(t, 3, "2.10.29", "mirror.example/x/nats:2.14.11-alpine", recJSON("2.10.29"))
 	rig.version["test-agent-a2a-nats-2"] = "2.13.4"
 	g := rig.reconcile()
 	if g.image != "" || rig.record() != "2.13.4" {
@@ -853,7 +878,7 @@ func TestAHeldBusRecordsTheNewestServerItCantStepFrom(t *testing.T) {
 func TestAHeldBusUnderAForeignNewerImageAdvisesTheNewestServersVersion(t *testing.T) {
 	// 2.12 → 2.13 is within a released line, so an image at the newest
 	// server is safe for every server and is advised.
-	rig := newWalkRig(t, 3, "2.12.3", "mirror.example/x/nats:2.14.10-alpine", recJSON("2.12.3"))
+	rig := newWalkRig(t, 3, "2.12.3", "mirror.example/x/nats:2.14.11-alpine", recJSON("2.12.3"))
 	rig.version["test-agent-a2a-nats-2"] = "2.13.4"
 	g := rig.reconcile()
 	if strings.Contains(g.message, "Fix the annotation to the version the bus runs") || !strings.Contains(g.message, "set the bus StatefulSet's server container image to one that is NATS server 2.13.4") {
@@ -893,10 +918,10 @@ func TestTheRecordHoldDoesntCallTheOperatorsOwnImageForeign(t *testing.T) {
 // never be held with advice to set an image below that server (#8568 review).
 func TestAStaleRecordUnderAnUnversionedTagNeverAdvisesAnImageBelowARunningServer(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.10.29", "nats:alpine", recJSON("2.10.29"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	g := rig.reconcile()
 	if strings.Contains(g.message, "set the bus StatefulSet's server container image to one that is NATS server 2.10.29") {
-		t.Fatalf("record %s, message = %q; advises an image below a server on 2.14.10", rig.record(), g.message)
+		t.Fatalf("record %s, message = %q; advises an image below a server on 2.14.11", rig.record(), g.message)
 	}
 }
 
@@ -905,10 +930,10 @@ func TestAStaleRecordUnderAnUnversionedTagNeverAdvisesAnImageBelowARunningServer
 // out, the annotation among them.
 func TestAStaleRecordUnderAnUnversionedTagRecordsTheNewestServer(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.10.29", "nats:alpine", recJSON("2.10.29"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	g := rig.reconcile()
-	if g.image != "" || rig.record() != "2.14.10" {
-		t.Fatalf("guard = %+v, record %s; want the bus held with the record at 2.14.10", g, rig.record())
+	if g.image != "" || rig.record() != "2.14.11" {
+		t.Fatalf("guard = %+v, record %s; want the bus held with the record at 2.14.11", g, rig.record())
 	}
 	if !strings.Contains(g.message, "no image is safe for every server") || !strings.Contains(g.message, a2aBusVersionAnnotation) || !strings.Contains(g.message, "loses the bus's data") {
 		t.Fatalf("message = %q; want no image safe, and the annotation named with its data loss", g.message)
@@ -940,7 +965,7 @@ func TestServersNewerThanTheOperatorsVersionRefuseItsOlderImage(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.15.0", "mirror.example/x/nats:2.15.0-alpine", recJSON("2.12.15"))
 	g := rig.reconcile()
 	if g.image == defaultA2ANATSImage || rig.record() != "2.15.0" {
-		t.Fatalf("guard = %+v, record %s; want the record at 2.15.0 and the operator's 2.14.10 image not rendered", g, rig.record())
+		t.Fatalf("guard = %+v, record %s; want the record at 2.15.0 and the operator's 2.14.11 image not rendered", g, rig.record())
 	}
 }
 
@@ -964,11 +989,11 @@ func TestAServerAboveTheRecordUnderTheRecordedStepsImageRaisesTheRecord(t *testi
 // (#8568 review).
 func TestAPinBelowARunningServerIsRefusedThoughAboveTheRecord(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.12.15", busWalkImage21215, recJSON("2.12.15"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	t.Setenv(a2aNATSImageEnvVar, "mirror.example/x/nats:2.12.16-alpine")
 	g := rig.reconcile()
-	if g.image == "mirror.example/x/nats:2.12.16-alpine" || rig.record() != "2.14.10" || !strings.Contains(g.message, "2.14.10") {
-		t.Fatalf("guard = %+v, record %s; want the 2.12.16 pin refused and the record at 2.14.10", g, rig.record())
+	if g.image == "mirror.example/x/nats:2.12.16-alpine" || rig.record() != "2.14.11" || !strings.Contains(g.message, "2.14.11") {
+		t.Fatalf("guard = %+v, record %s; want the 2.12.16 pin refused and the record at 2.14.11", g, rig.record())
 	}
 }
 
@@ -976,7 +1001,7 @@ func TestAPinBelowARunningServerIsRefusedThoughAboveTheRecord(t *testing.T) {
 // that a pod restarting between them could split (#8568 review).
 func TestTheMixedHoldReadsEachServerOnce(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	r := rig.poller.r
 	inner := r.busVarz
 	reads := map[string]int{}
@@ -985,7 +1010,7 @@ func TestTheMixedHoldReadsEachServerOnce(t *testing.T) {
 		return inner(ctx, a, pod)
 	}
 	g := rig.reconcile()
-	if g.image != "" || rig.record() != "2.14.10" {
+	if g.image != "" || rig.record() != "2.14.11" {
 		t.Fatalf("guard = %+v, record %s; want the mixed hold", g, rig.record())
 	}
 	for pod, n := range reads {
@@ -1000,7 +1025,7 @@ func TestTheMixedHoldReadsEachServerOnce(t *testing.T) {
 // behind (#8568 second human review).
 func TestTheMixedHoldLastsPastTheFirstReconcile(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	if g := rig.reconcile(); g.image != "" {
 		t.Fatalf("first pass = %+v, want the hold", g)
 	}
@@ -1015,7 +1040,7 @@ func TestTheMixedHoldLastsPastTheFirstReconcile(t *testing.T) {
 // servers lag more than a released line behind (#8951).
 func TestTheMixedHoldUnderTheOperatorsImageIsNotReportedCurrentOnItsSecondPass(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	for pass := 1; pass <= 2; pass++ {
 		g := rig.reconcile()
 		if g.image != "" || g.message == "" || g.version.reason == a2aBusVersionReasonCurrent {
@@ -1023,7 +1048,7 @@ func TestTheMixedHoldUnderTheOperatorsImageIsNotReportedCurrentOnItsSecondPass(t
 		}
 	}
 	// Once every server runs the record, the bus is steady again.
-	rig.rolled("2.14.10")
+	rig.rolled("2.14.11")
 	pod := &corev1.Pod{}
 	if err := rig.cl.Get(context.Background(), types.NamespacedName{Namespace: "test-ns", Name: "test-agent-a2a-nats-0"}, pod); err != nil {
 		t.Fatal(err)
@@ -1045,7 +1070,7 @@ func TestTheMixedHoldUnderTheOperatorsImageIsNotReportedCurrentOnItsSecondPass(t
 // settles: a hold needs a server that answered behind the record, so an
 // unanswering one alone doesn't keep every reconcile reading (#8951).
 func TestASteadyBusWithAServerThatNeverAnswersStillSettles(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", defaultA2ANATSImage, recJSON("2.14.11"))
 	unreadBusServers(rig, "test-agent-a2a-nats-1")
 	r := rig.poller.r
 	inner := r.busVarz
@@ -1079,7 +1104,7 @@ func TestTheHoldRuleLetsANormalStepRoll(t *testing.T) {
 // leaves advice below the newest server, on either pass.
 func TestTheHoldRuleNeverAdvisesBelowAServerReadLate(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.10.29", "nats:alpine", recJSON("2.10.29"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	r := rig.poller.r
 	inner := r.busVarz
 	failed := false
@@ -1093,11 +1118,11 @@ func TestTheHoldRuleNeverAdvisesBelowAServerReadLate(t *testing.T) {
 	for pass := 1; pass <= 2; pass++ {
 		g := rig.reconcile()
 		if g.image != "" || strings.Contains(g.message, "NATS server 2.10.29;") || strings.Contains(g.message, "one that is NATS server 2.10.29") {
-			t.Fatalf("pass %d = %+v; want the bus held and nothing below 2.14.10 advised", pass, g)
+			t.Fatalf("pass %d = %+v; want the bus held and nothing below 2.14.11 advised", pass, g)
 		}
 	}
-	if rig.record() != "2.14.10" {
-		t.Fatalf("record %s, want 2.14.10 once the server answered", rig.record())
+	if rig.record() != "2.14.11" {
+		t.Fatalf("record %s, want 2.14.11 once the server answered", rig.record())
 	}
 }
 
@@ -1132,15 +1157,15 @@ func TestTheHoldRuleRollsNothingWithAPodMissing(t *testing.T) {
 }
 
 // Hold rule: a pre-release tag says no version, so its 2.15.0 is never taken
-// for one; the operator's image replaces it over servers on 2.14.10.
+// for one; the operator's image replaces it over servers on 2.14.11.
 func TestTheHoldRuleTreatsAPreReleaseTagAsUnversioned(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", "mirror.example/x/nats:2.15.0-rc.1-alpine", recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", "mirror.example/x/nats:2.15.0-rc.1-alpine", recJSON("2.14.11"))
 	if v, ok := a2aBusImageVersion("mirror.example/x/nats:2.15.0-rc.1-alpine"); ok {
 		t.Fatalf("a pre-release tag parsed as %s", v)
 	}
 	for pass := 1; pass <= 2; pass++ {
 		if g := rig.reconcile(); g.image != defaultA2ANATSImage || g.message != "" {
-			t.Fatalf("pass %d = %+v; want the operator's 2.14.10 image, no hold", pass, g)
+			t.Fatalf("pass %d = %+v; want the operator's 2.14.11 image, no hold", pass, g)
 		}
 	}
 }
@@ -1148,7 +1173,7 @@ func TestTheHoldRuleTreatsAPreReleaseTagAsUnversioned(t *testing.T) {
 // Hold rule: a steady bus is not read on every reconcile; a restarted pod
 // triggers a read.
 func TestTheHoldRuleReadsASteadyBusOnlyWhenAPodChanges(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", defaultA2ANATSImage, recJSON("2.14.11"))
 	r := rig.poller.r
 	inner := r.busVarz
 	reads := 0
@@ -1216,19 +1241,19 @@ func TestTheHoldRuleReadsEachServerOnceWhileWalking(t *testing.T) {
 // calling servers on the pin's own line lagging.
 func TestTheHoldRuleJudgesARecordlessPinAgainstTheNewestServer(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.12.15", busWalkImage21215, "")
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	t.Setenv(a2aNATSImageEnvVar, busWalkImage21215)
 	for pass := 1; pass <= 2; pass++ {
 		g := rig.reconcile()
 		if g.image == busWalkImage21215 && g.message == "" {
-			t.Fatalf("pass %d = %+v; want the 2.12.15 pin refused under a server on 2.14.10", pass, g)
+			t.Fatalf("pass %d = %+v; want the 2.12.15 pin refused under a server on 2.14.11", pass, g)
 		}
 		if strings.Contains(g.message, "no image is safe") || strings.Contains(g.message, "test-agent-a2a-nats-0 runs") {
 			t.Fatalf("pass %d message = %q; want the pin called older, no servers called lagging", pass, g.message)
 		}
 	}
-	if rig.record() != "2.14.10" {
-		t.Fatalf("record %s, want 2.14.10", rig.record())
+	if rig.record() != "2.14.11" {
+		t.Fatalf("record %s, want 2.14.11", rig.record())
 	}
 }
 
@@ -1277,12 +1302,12 @@ func unreadBusServers(rig *walkRig, names ...string) {
 // roll back to the record even with a server unread, when that server
 // started on the downgraded image (below the record), on both passes.
 func TestTheHoldRuleRepairsAHandDowngradeWithAServerUnread(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", busWalkImage21215, recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", busWalkImage21215, recJSON("2.14.11"))
 	setBusServerPod(t, rig, "test-agent-a2a-nats-2", busWalkImage21215, true)
 	unreadBusServers(rig, "test-agent-a2a-nats-2")
 	for pass := 1; pass <= 2; pass++ {
 		if g := rig.reconcile(); g.image != defaultA2ANATSImage {
-			t.Fatalf("pass %d = %+v; want the roll back to the recorded 2.14.10", pass, g)
+			t.Fatalf("pass %d = %+v; want the roll back to the recorded 2.14.11", pass, g)
 		}
 	}
 }
@@ -1290,15 +1315,15 @@ func TestTheHoldRuleRepairsAHandDowngradeWithAServerUnread(t *testing.T) {
 // Hold rule amendment: a bus whose servers never started (a broken image
 // that never pulled) is rolled back to the record, on both passes.
 func TestTheHoldRuleRepairsABusWhoseServersNeverStarted(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", "nats:2.14.10-alpin", recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", "nats:2.14.11-alpin", recJSON("2.14.11"))
 	names := []string{"test-agent-a2a-nats-0", "test-agent-a2a-nats-1", "test-agent-a2a-nats-2"}
 	for _, n := range names {
-		setBusServerPod(t, rig, n, "nats:2.14.10-alpin", false)
+		setBusServerPod(t, rig, n, "nats:2.14.11-alpin", false)
 	}
 	unreadBusServers(rig, names...)
 	for pass := 1; pass <= 2; pass++ {
 		if g := rig.reconcile(); g.image != defaultA2ANATSImage {
-			t.Fatalf("pass %d = %+v; want the roll back to the operator's 2.14.10", pass, g)
+			t.Fatalf("pass %d = %+v; want the roll back to the operator's 2.14.11", pass, g)
 		}
 	}
 }
@@ -1306,7 +1331,7 @@ func TestTheHoldRuleRepairsABusWhoseServersNeverStarted(t *testing.T) {
 // Hold rule amendment's guard: an unread server that started on an image
 // above the record blocks the roll to the record, naming it, on both passes.
 func TestTheHoldRuleHoldsARepairWhenAnUnreadServerStartedAboveTheRecord(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", "mirror.example/x/nats:2.15.0-alpine", recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", "mirror.example/x/nats:2.15.0-alpine", recJSON("2.14.11"))
 	setBusServerPod(t, rig, "test-agent-a2a-nats-2", "mirror.example/x/nats:2.15.0-alpine", true)
 	unreadBusServers(rig, "test-agent-a2a-nats-2")
 	for pass := 1; pass <= 2; pass++ {
@@ -1320,8 +1345,8 @@ func TestTheHoldRuleHoldsARepairWhenAnUnreadServerStartedAboveTheRecord(t *testi
 // nothing is known about what ran, so even a roll back to the record is
 // blocked (#8568 review).
 func TestTheHoldRuleBlocksARepairWhenNoServerIsListed(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
-	blockers := rig.poller.r.a2aBusUnreadBlockers(context.Background(), rig.agent(), a2aBusServers{read: true}, mustBusVersion(t, "2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", defaultA2ANATSImage, recJSON("2.14.11"))
+	blockers := rig.poller.r.a2aBusUnreadBlockers(context.Background(), rig.agent(), a2aBusServers{read: true}, mustBusVersion(t, "2.14.11"))
 	if len(blockers) == 0 {
 		t.Fatal("no blocker with no server listed; want the repair blocked")
 	}
@@ -1330,7 +1355,7 @@ func TestTheHoldRuleBlocksARepairWhenNoServerIsListed(t *testing.T) {
 // Hold rule: an unread server that started on an image whose tag says no
 // version blocks the repair.
 func TestTheHoldRuleHoldsARepairOverAnUnversionedStartedServer(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", "nats:latest", recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", "nats:latest", recJSON("2.14.11"))
 	setBusServerPod(t, rig, "test-agent-a2a-nats-2", "nats:latest", true)
 	unreadBusServers(rig, "test-agent-a2a-nats-2")
 	for pass := 1; pass <= 2; pass++ {
@@ -1343,7 +1368,7 @@ func TestTheHoldRuleHoldsARepairOverAnUnversionedStartedServer(t *testing.T) {
 // Hold rule: an image below N over servers more than a line apart says no
 // image is safe, not "set an image at N or later".
 func TestTheHoldRuleSaysNoImageIsSafeForAnOldImageOverServersApart(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", busWalkImage21117, recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", busWalkImage21117, recJSON("2.14.11"))
 	rig.version["test-agent-a2a-nats-1"] = "2.11.17"
 	t.Setenv(a2aNATSImageEnvVar, busWalkImage21117)
 	g := rig.reconcile()
@@ -1355,7 +1380,7 @@ func TestTheHoldRuleSaysNoImageIsSafeForAnOldImageOverServersApart(t *testing.T)
 // Hold rule: an unversioned pin on a bus with no record is rendered as
 // before; it can't be judged by version, and the rule doesn't change it.
 func TestTheHoldRuleLeavesAnUnversionedPinWithNoRecord(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", "example.com/nats:pinned", "")
+	rig := newWalkRig(t, 3, "2.14.11", "example.com/nats:pinned", "")
 	t.Setenv(a2aNATSImageEnvVar, "example.com/nats:pinned")
 	for pass := 1; pass <= 2; pass++ {
 		if g := rig.reconcile(); g.image != "example.com/nats:pinned" || g.message != "" {
@@ -1378,7 +1403,7 @@ func TestTheHoldRuleGivesTheLineJumpMessageForAPinTooFarAbove(t *testing.T) {
 // Hold rule: a status image reported as a bare digest or another tag doesn't
 // block a repair over a server that started at the record.
 func TestTheHoldRuleIgnoresAStatusImageWithNoVersion(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", busWalkImage21215, recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", busWalkImage21215, recJSON("2.14.11"))
 	setBusServerPod(t, rig, "test-agent-a2a-nats-2", busWalkImage21215, true)
 	pod := &corev1.Pod{}
 	if err := rig.cl.Get(context.Background(), types.NamespacedName{Namespace: "test-ns", Name: "test-agent-a2a-nats-2"}, pod); err != nil {
@@ -1394,25 +1419,25 @@ func TestTheHoldRuleIgnoresAStatusImageWithNoVersion(t *testing.T) {
 	}
 	unreadBusServers(rig, "test-agent-a2a-nats-2")
 	if g := rig.reconcile(); g.image != defaultA2ANATSImage {
-		t.Fatalf("guard = %+v; want the repair to 2.14.10, a digest-only status image not blocking it", g)
+		t.Fatalf("guard = %+v; want the repair to 2.14.11, a digest-only status image not blocking it", g)
 	}
 }
 
 // #8687: with one server unread, the record is still raised to the newest
 // server that answered, on the first pass.
 func TestTheRecordIsRaisedFromReadableServersWithOneUnread(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", "nats:alpine", recJSON("2.10.29"))
+	rig := newWalkRig(t, 3, "2.14.11", "nats:alpine", recJSON("2.10.29"))
 	unreadBusServers(rig, "test-agent-a2a-nats-2")
 	rig.reconcile()
-	if rig.record() != "2.14.10" {
-		t.Fatalf("record %s, want 2.14.10 from the two servers that answered", rig.record())
+	if rig.record() != "2.14.11" {
+		t.Fatalf("record %s, want 2.14.11 from the two servers that answered", rig.record())
 	}
 }
 
 // A versioned pin on a bus with no record, where no server answers: the
 // unread hold has no recorded version to name and mustn't panic (#8568).
 func TestTheUnreadHoldWithNoRecordDoesntPanic(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", busWalkImage21215, "")
+	rig := newWalkRig(t, 3, "2.14.11", busWalkImage21215, "")
 	t.Setenv(a2aNATSImageEnvVar, "mirror.example/x/nats:2.15.0-alpine")
 	unreadBusServers(rig, "test-agent-a2a-nats-0", "test-agent-a2a-nats-1", "test-agent-a2a-nats-2")
 	for pass := 1; pass <= 2; pass++ {

@@ -177,7 +177,7 @@ imagePullSecrets:
 {{- define "kube-agents.a2aBusImageDefaults" -}}
 nats:
   repository: docker.io/library/nats
-  tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
+  tag: "2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055"
 natsBox:
   repository: docker.io/natsio/nats-box
   tag: "0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f"
@@ -207,10 +207,10 @@ prometheusExporter:
   name: nats-hop-2-12-15
   repository: docker.io/library/nats
   tag: "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
-- version: "2.14.10"
-  name: nats-hop-2-14-10
+- version: "2.14.11"
+  name: nats-hop-2-14-11
   repository: docker.io/library/nats
-  tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
+  tag: "2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055"
 {{- end }}
 
 {{/* doc: docs/helpers.md#kube-agentsa2abushopimages */}}

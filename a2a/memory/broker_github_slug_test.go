@@ -83,10 +83,13 @@ func TestBrokerRepoKeyMatchesTheSharedRows(t *testing.T) {
 	}
 }
 
-// TestRepoShadowMatchesTheSharedRows verifies that repoShadow matches the path
-// the broker keys for every row in tests/data/managed_repo_keys.json where the
-// broker produces a key, including entries the gateway leaves uncounted (such
-// as Azure DevOps clone URLs carrying userinfo and `/_git/`).
+// TestRepoShadowMatchesTheSharedRows holds repoShadow to the broker column of
+// tests/data/managed_repo_keys.json: every entry the broker keys has a shadow
+// at that key's path, or the shadow of every repository ({"", ""}, an entry
+// the gateway can't read), so an entry the gateway leaves out still counts
+// toward a ref's ambiguity under the path the broker gives it. A type that
+// holds a colon is skipped: its key can't be split back into type, host and
+// path, and no ref names a path with a colon in it.
 func TestRepoShadowMatchesTheSharedRows(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "data", "managed_repo_keys.json"))
 	if err != nil {
@@ -103,20 +106,21 @@ func TestRepoShadowMatchesTheSharedRows(t *testing.T) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
 	}
+	keyed := 0
 	for _, c := range doc.Cases {
-		if c.Broker == nil {
+		if c.Broker == nil || strings.Contains(c.Type, ":") {
 			continue
 		}
-		// Broker key format: "<type>:<host>/<path>". Strip "<type>:" using c.Type
-		// because c.Type itself may contain ":" in adversarial rows.
-		rest := strings.TrimPrefix(*c.Broker, c.Type+":")
-		_, brokerPath, ok := strings.Cut(rest, "/")
-		if !ok {
-			t.Fatalf("unexpected broker key %q for type %q", *c.Broker, c.Type)
+		keyed++
+		got := repoShadow(c.Type, c.URL, c.GitHubHost)
+		if got == (RepoShadow{}) {
+			continue
 		}
-		shadow := repoShadow(c.Type, c.URL, c.GitHubHost)
-		if !shadow.Matches(brokerPath) {
-			t.Errorf("repoShadow(%q, %q, %q) = %+v, does not match broker path %q", c.Type, c.URL, c.GitHubHost, shadow, brokerPath)
+		if want := RepoKeyPath(*c.Broker); got.Path != want {
+			t.Errorf("repoShadow(%q, %q, %q) = %+v, want path %q (broker key %q)", c.Type, c.URL, c.GitHubHost, got, want, *c.Broker)
 		}
+	}
+	if keyed < 20 {
+		t.Fatalf("%d keyed rows, want the whole table", keyed)
 	}
 }
