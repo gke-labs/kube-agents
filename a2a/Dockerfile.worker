@@ -214,6 +214,14 @@ RUN python3 -m compileall -q --invalidation-mode unchecked-hash /opt/credential-
     && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path.insert(0, '/opt/credential-proxy/libexec'); import command_policy" \
     && python3 -v /opt/credential-proxy/libexec/credential-proxy-exec --help 2>&1 \
        | grep "code object from '/opt/credential-proxy/libexec/__pycache__/credential_proxy_client\.cpython-[0-9]*\.pyc'" >/dev/null
+# The command policy knows each global flag of the kubectl installed above
+# (deploy/sandbox/check_kubectl_global_flags.py, as in the sandbox and
+# credential-proxy images): the build fails, with the names of the flags, for a
+# kubectl with one that no table of command_policy.py has. -B, so the check
+# writes no bytecode beside the file. The script is mounted for the RUN and is
+# in no layer.
+RUN --mount=type=bind,source=deploy/sandbox/check_kubectl_global_flags.py,target=/tmp/check_kubectl_global_flags.py \
+    python3 -I -B /tmp/check_kubectl_global_flags.py /usr/local/libexec/kubectl /opt/credential-proxy/libexec/command_policy.py
 # The version-control skill a profile persona carries (its scripts/vcs.py, a
 # copy of agents/platform/skills/version-control/scripts/vcs.py) imports
 # vcs_client from here, beside the broker client: vcs.py appends this directory
