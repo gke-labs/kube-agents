@@ -1,5 +1,5 @@
 {
-  "version": "10a582b127380e30",
+  "version": "f12405995d4aeba0",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -127,7 +127,14 @@
           "$JS.API.STREAM.DELETE.KV_EVENT_REPORTS",
           "$JS.SNAPSHOT.RESTORE.KV_EVENT_REPORTS.>",
           "$JS.API.CONSUMER.NAMES.KV_EVENT_REPORTS",
-          "$JS.API.CONSUMER.INFO.KV_EVENT_REPORTS.*"
+          "$JS.API.CONSUMER.INFO.KV_EVENT_REPORTS.*",
+          "$JS.API.STREAM.INFO.KV_user-memory",
+          "$JS.API.STREAM.RESTORE.KV_user-memory",
+          "$JS.API.STREAM.UPDATE.KV_user-memory",
+          "$JS.API.STREAM.DELETE.KV_user-memory",
+          "$JS.SNAPSHOT.RESTORE.KV_user-memory.>",
+          "$JS.API.CONSUMER.NAMES.KV_user-memory",
+          "$JS.API.CONSUMER.INFO.KV_user-memory.*"
         ],
         "subscribe": [
           "_INBOX.migrate-stream-3-1.>"

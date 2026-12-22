@@ -1048,7 +1048,7 @@ func (rec *SessionRecord) takeCardsPending(rootID string) bool {
 // child's end and the root carries the chain's mark. Nor the active task's
 // entry, nor a stopped task not yet seen to end (CancelUnsent, or Canceled
 // with StopPending), which may still run. A history whose live nodes alone
-// pass the cap keeps them all; a batch holds at most lib.DelegateBatchMax
+// pass the cap keeps them all; a batch holds at most lib.DelegateBatchReadMax
 // children, so that is bounded. It returns the ids it dropped, whose door
 // task entries go with them (doorTaskPrefix).
 func (rec *SessionRecord) trimHistory() []string {

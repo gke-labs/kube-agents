@@ -1016,13 +1016,14 @@ type Config struct {
 	// what runs at once: the dispatcher queues children to each profile's
 	// concurrency.
 	//
-	// Zero means 1, a single child. FromEnv defaults it to 10 and accepts 1
+	// New sets zero to 10, the default FromEnv also uses. FromEnv accepts 1
 	// to 10 (delegationWidthBuiltMax): a batch's results come back in one
 	// wake, and one stop cancels every child of the tree. At the `cluster`
 	// profile's default concurrency of 2, ten children run two at a time,
 	// about five rounds. Tests and embedders that build Config directly may
-	// set up to lib.DelegateBatchMax. FromEnv refuses a value under 1, as it
-	// does the depth bound, and one over 10.
+	// set up to lib.DelegateBatchMax, and New clamps a higher value to it.
+	// FromEnv refuses a value under 1, as it does the depth bound, and one
+	// over 10.
 	DelegationWidthMax int
 
 	// DelegationRoundsMax bounds how many delegate requests one profile

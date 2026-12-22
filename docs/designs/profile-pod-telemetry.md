@@ -152,19 +152,26 @@ As built, the log lines of the adapter, the dispatcher and the gateway name the 
 the correlation id `correlationId`, and the other keys `profile`, `tier`, `trigger` (the trigger's
 name) and `triggerOrigin`. The names are the constants of `a2a/lib/taskkeys.go`. Two more keys
 keep `task` for the task of the line: `otherTask` is the id of a task that is not the task of the
-line, and `post` is the id of a rated post of the agent, which is no task. Eight more keys, on 12
-lines, hold task ids that are not the task of the line either, under names of their own. In the
-gateway, `replyTo` is the sender's word for the task whose report a message answers: the line of
-a message that is steered into a running turn has it cut to a cap and not checked, and the line
-of a console post of the notifier has the root of its chain, or the word as it came when the
-record does not hold it. `root` is the root task of the chain of a pushed report, on the 3 lines
-of the store of pushed reports, and it can be the same word of a sender. A value that can be the
-word of a sender stays under its own name and is not the `task` of a line. `active` is the task
+line, and `post` is the id of a rated post of the agent, which is no task. Eight more keys, on 14
+lines, hold ids that are not the task of the line either, under names of their own. In the
+gateway, `replyTo` is the sender's word for the task whose report a message answers, on 3 lines:
+the line of a message that is steered into a running turn has it cut to a cap and not checked,
+the line of a turn that drops it, because it does not have the form of a task id, has it cut to
+the same cap, and the line of a console post of the notifier has the root of its chain, or the
+word as it came when the record does not hold it. `root` is the root task of the chain of a
+pushed report, on the 3 lines of the store of pushed reports, and it can be the same word of a
+sender; on the line of a report that the inject door plants, it is an id that the door makes for
+the plant, which is no task. A value that can be the word of a sender stays under its own name
+and is not the `task` of a line. `active` is the task
 that holds the conversation of a child that is not woken (2 lines), `wake` is the wake task that
 the end of a child started, and `requesterTaskIds` and `batchTextTaskIds` (one line) are the
 tasks whose kept request and whose kept batch text the ask bound cleared. In the adapter,
 `reportTask` is the task of a pushed report that a turn answers (2 lines), and `earlier` is a
-task that the kube-proxy loopback ends when the next one begins.
+task that the kube-proxy loopback ends when the next one begins. The key `tasks` is not the id of
+one task either: on the 13 lines of a board row in the gateway it holds the ids of the tasks of
+the row, and on 9 lines it is a count of tasks, which are the 7 lines of the gateway that the
+paragraph on its source test names and 2 lines of the adapter for a delegation that a turn
+published. The counts of this paragraph are of `main` at `95f7c6c07`.
 
 A line of the gateway on the event of a child task (its end, its wake, its result for a parent)
 carries the child's id as `task`, with the `correlationId` that the gateway holds for the child,
@@ -184,7 +191,8 @@ Not each line carries the `correlationId`. The places in the code that write `ta
   a pod in `main`, which has the pod's logger and the id that the pod started with. The 4
   functions make a logger with the task id and no key of an envelope: `loop`, for an offer that
   the worker declines; `Run`, for a one-task pod and the first task of a session pod, before the
-  fetch of the envelope; `subjectLog`, for a message that the task watcher of a session pod
+  fetch of the envelope, and for the lines of the bus connections of a one-task pod, which keep
+  that logger after the fetch; `subjectLog`, for a message that the task watcher of a session pod
   skips, with the id of the task that the subject names (the line of a submission for another
   session adds the keys of its envelope); and `startLogger`, for a pod that starts with a task:
   the lines that `main` writes before `Run`. The count of this part is of `main` at `581568654`
@@ -272,6 +280,20 @@ one task, a session pod with reuse, a warm pod and a profile worker. So these li
 and the `correlationId`, also when the call ends after its task. A model call that starts while
 no task runs is not for a task and has no `task`. The proxy's stop line and the lines of its HTTP
 server, which holds no call of a task, are lines of the pod and have no `task`.
+
+The adapter gives the NATS library five lines at the dial of a bus connection, each for the raw
+connection: a refusal by the bus, another asynchronous error of the library, and the drop, the
+return and the last close of the connection. They are on the logger that the dial has, for as
+long as the connection lives. The library client that the same dial opens writes its lines on
+that logger (`a2a/lib/client.go`), and what follows holds for them too. A profile worker opens a
+connection for each task with the logger of that task, so there the five lines carry `task` and
+the `correlationId`. A pod of one task dials with the logger that `Run` makes for its task before
+the fetch of the envelope. Its connection lives as long as its task, so there the five lines
+carry `task`, and no `correlationId`. Each other connection is opened with the pod's logger, and
+its five lines are lines of the pod and have no `task`. The pod connection of a profile worker
+reaches no subject of a task ([`spec-subagent-profiles.md`](spec-subagent-profiles.md)). A warm
+pod dials with no task. A session pod with reuse runs each later task on the same connection, so
+the id at the dial is the id of the first task only.
 
 The write-permit design ([`unattended-write-permit.md`](unattended-write-permit.md)) has a row for
 the broker's line of an admitted unattended write. That line and the record of this document must
