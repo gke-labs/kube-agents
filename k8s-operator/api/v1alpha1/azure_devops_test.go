@@ -85,15 +85,15 @@ func TestAzureDevOpsProviderIsAvailable(t *testing.T) {
 func TestAzureDevOpsResolvesThreeLevelAndGitURLs(t *testing.T) {
 	provider := azureDevOpsProvider(t)
 	for repository, want := range map[string]string{
-		"https://dev.azure.com/myorg/myproj/_git/infra":      "https://dev.azure.com/myorg/myproj/infra",
-		"https://dev.azure.com/myorg/myproj/_git/infra.git":  "https://dev.azure.com/myorg/myproj/infra",
+		"https://dev.azure.com/myorg/myproj/_git/infra":       "https://dev.azure.com/myorg/myproj/infra",
+		"https://dev.azure.com/myorg/myproj/_git/infra.git":   "https://dev.azure.com/myorg/myproj/infra",
 		"https://myorg@dev.azure.com/myorg/myproj/_git/infra": "https://dev.azure.com/myorg/myproj/infra",
-		"https://dev.azure.com/myorg/_git/myproj":            "https://dev.azure.com/myorg/myproj/myproj",
-		"dev.azure.com/myorg/myproj/_git/infra":              "https://dev.azure.com/myorg/myproj/infra",
-		"dev.azure.com/myorg/myproj/infra":                   "https://dev.azure.com/myorg/myproj/infra",
-		"myorg/myproj/_git/infra":                            "https://dev.azure.com/myorg/myproj/infra",
-		"myorg/myproj/infra":                                 "https://dev.azure.com/myorg/myproj/infra",
-		"infra":                                              "https://dev.azure.com/myorg/myproj/infra",
+		"https://dev.azure.com/myorg/_git/myproj":             "https://dev.azure.com/myorg/myproj/myproj",
+		"dev.azure.com/myorg/myproj/_git/infra":               "https://dev.azure.com/myorg/myproj/infra",
+		"dev.azure.com/myorg/myproj/infra":                    "https://dev.azure.com/myorg/myproj/infra",
+		"myorg/myproj/_git/infra":                             "https://dev.azure.com/myorg/myproj/infra",
+		"myorg/myproj/infra":                                  "https://dev.azure.com/myorg/myproj/infra",
+		"infra":                                               "https://dev.azure.com/myorg/myproj/infra",
 	} {
 		ref, err := provider.Resolve("", repository, "myorg/myproj")
 		if err != nil {
@@ -135,7 +135,7 @@ func TestAzureDevOpsResolvesThreeLevelAndGitURLs(t *testing.T) {
 			t.Errorf("ValidateNamespace(%q) = %v", ns, err)
 		}
 	}
-	for _, ns := range []string{"myorg/myproj/extra", "-myorg", "myorg.", "myorg/"} {
+	for _, ns := range []string{"myorg/myproj/extra", "-myorg", "myorg.", "myorg/", "myorg.git", "myorg/myproj.git", "MYORG.GIT"} {
 		if err := provider.ValidateNamespace(ns); err == nil {
 			t.Errorf("ValidateNamespace(%q) accepted invalid namespace", ns)
 		}

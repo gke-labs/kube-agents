@@ -475,6 +475,8 @@ func repositoryURL(r repositoryInfo) string {
 		parts := strings.Split(strings.Trim(repo, "/"), "/")
 		if len(parts) == azureDevOpsGitURLSegments && parts[2] == azureDevOpsGitSegment {
 			parts = []string{parts[0], parts[1], parts[3]}
+		} else if len(parts) == azureDevOpsPathSegments && parts[1] == azureDevOpsGitSegment {
+			parts = []string{parts[0], parts[2], parts[2]}
 		}
 		if len(parts) != azureDevOpsPathSegments || parts[0] == "" || parts[1] == "" || parts[2] == "" {
 			return ""

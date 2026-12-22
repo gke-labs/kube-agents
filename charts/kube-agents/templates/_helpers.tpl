@@ -1281,7 +1281,7 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- end -}}
 {{- /* */ -}}
 {{- $first := lower (first (splitList "/" $namespace)) -}}
-{{- if or (has $first (list "github.com" "www.github.com" "ssh.github.com" "gitlab.com" "www.gitlab.com")) (eq $first (lower ($host | default "gitlab.com"))) -}}
+{{- if or (has $first $reservedHosted) (eq $first (lower ($host | default "gitlab.com"))) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].namespace is %q, which starts with the forge host %q; name the group alone" $i $namespace $first) -}}
 {{- end -}}
 {{- end -}}
@@ -1316,6 +1316,15 @@ kubeagents.x-k8s.io/inference-role: replay-shadow
 {{- end -}}
 {{- if and $namespace (not (regexMatch "^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_-])?(/[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_-])?)?$" $namespace)) -}}
 {{- fail (printf "platformAgent.integration.forges[%d].namespace is %q, which is not an Azure DevOps organization or organization/project path" $i $namespace) -}}
+{{- end -}}
+{{- if $namespace -}}
+{{- if regexMatch "(?i)\\.git(/|$)" $namespace -}}
+{{- fail (printf "platformAgent.integration.forges[%d].namespace is %q; an Azure DevOps organization or project segment may not end in .git" $i $namespace) -}}
+{{- end -}}
+{{- $first := lower (first (splitList "/" $namespace)) -}}
+{{- if or (has $first $reservedHosted) (eq $first (lower ($host | default "dev.azure.com"))) -}}
+{{- fail (printf "platformAgent.integration.forges[%d].namespace is %q, which starts with the forge host %q; name the organization alone" $i $namespace $first) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- /* */ -}}

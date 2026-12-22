@@ -412,13 +412,14 @@ var gitProviders = map[string]*GitProvider{
 		// dev.azure.com serves both the REST API and HTTPS Git clones; a
 		// self-hosted Azure DevOps Server host is added as a literal by
 		// EgressPatterns.
-		Egress:           []string{DefaultAzureDevOpsHost, "*." + DefaultAzureDevOpsHost},
-		SelfManaged:      true,
-		NeedsCredentials: true,
-		AcceptsCABundle:  true,
-		AcceptsIdentity:  true,
-		ReservedDomains:  []string{DefaultAzureDevOpsHost, "visualstudio.com"},
-		Schemes:          map[string]bool{ForgeSchemeHTTPS: true},
+		Egress:                  []string{DefaultAzureDevOpsHost, "*." + DefaultAzureDevOpsHost},
+		SelfManaged:             true,
+		ReservedSegmentSuffixes: []string{".git"},
+		NeedsCredentials:        true,
+		AcceptsCABundle:         true,
+		AcceptsIdentity:         true,
+		ReservedDomains:         []string{DefaultAzureDevOpsHost, "visualstudio.com"},
+		Schemes:                 map[string]bool{ForgeSchemeHTTPS: true},
 	},
 }
 

@@ -1127,6 +1127,12 @@ class ChartGiteaForgeTest(unittest.TestCase):
             ("ado ca on default host", ("name=ado", "provider=azure-devops", "credentialsRef.name=t", "caBundleRef.name=ca"), "caBundleRef"),
             ("ado ca on dev.azure.com", ("name=ado", "provider=azure-devops", "host=dev.azure.com", "credentialsRef.name=t", "caBundleRef.name=ca"), "caBundleRef"),
             ("ado bad namespace depth", ("name=ado", "provider=azure-devops", "namespace=a/b/c", "credentialsRef.name=t"), "namespace"),
+            ("ado .git org namespace", ("name=ado", "provider=azure-devops", "namespace=myorg.git", "credentialsRef.name=t"), ".git"),
+            ("ado .git project namespace", ("name=ado", "provider=azure-devops", "namespace=myorg/myproj.git", "credentialsRef.name=t"), ".git"),
+            ("ado host-prefixed namespace", ("name=ado", "provider=azure-devops", "namespace=dev.azure.com/myproj", "credentialsRef.name=t"), "starts with the forge host"),
+            ("ado custom host-prefixed namespace", ("name=ado", "provider=azure-devops", "host=ado.example.com", "namespace=ado.example.com/myproj", "credentialsRef.name=t"), "starts with the forge host"),
+            ("ado other forge host namespace", ("name=ado", "provider=azure-devops", "namespace=github.com/myproj", "credentialsRef.name=t"), "starts with the forge host"),
+            ("gitlab dev.azure.com namespace", ("name=gl", "provider=gitlab", "namespace=dev.azure.com/grp", "credentialsRef.name=t"), "starts with the forge host"),
             ("gitea at visualstudio.com", ("name=g", "provider=gitea", "host=acme.visualstudio.com", "credentialsRef.name=t"), "host"),
             ("gitea at sub.dev.azure.com", ("name=g", "provider=gitea", "host=sub.dev.azure.com", "credentialsRef.name=t"), "host"),
         )
