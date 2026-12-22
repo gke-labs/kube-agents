@@ -714,23 +714,19 @@ func TestAScriptParentsPageIsOneBatchOfTheScriptWidth(t *testing.T) {
 	}
 	decl := scopeFrom(t, string(declRaw))
 	raw := scScaleDocument(t, decl, time.Now(), 10, 2, true)
-	client := fake.NewSimpleClientset(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "kubeagents-system", Name: scTestConfigMap},
-		Data:       map[string]string{resolvedScopeDataKey: raw},
-	})
 	g := scGateway(nil)
 	g.cfg.ScopeFile = scope
 	g.cfg.DelegationWidthMax = 10
-	g.SetResolvedScope(client, "kubeagents-system", scTestConfigMap)
+	armResolvedScope(t, g, "kubeagents-system", scTestConfigMap, raw)
 	g.cfg.Namespace = chainTestNamespace
 	requester := TaskRequester{Backend: consoleBackend, Subject: "hmac:00"}
 	model := TaskRef{Addressee: "chat", Tier: string(capability.TierRead), Scope: installScope, Requester: &requester}
 	script := model
 	script.TriggerScript = "fleet-audit.py"
-	if got := g.profileScopeClusters(model); got.Count != 20 || len(got.Clusters) != 10 {
+	if got := g.profileScopeClusters(model, "task-1"); got.Count != 20 || len(got.Clusters) != 10 {
 		t.Fatalf("a model parent's page: count %d, %d listed; want 20 and 10", got.Count, len(got.Clusters))
 	}
-	got := g.profileScopeClusters(script)
+	got := g.profileScopeClusters(script, "task-2")
 	if got.Count != 20 || len(got.Clusters) != scriptDelegationWidth {
 		t.Fatalf("a script parent's page: count %d, %d listed; want 20 and %d", got.Count, len(got.Clusters), scriptDelegationWidth)
 	}
