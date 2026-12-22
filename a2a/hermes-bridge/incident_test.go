@@ -898,6 +898,35 @@ func TestAPI_AnApplyPassesOverAStoredRowThatOffersNoFix(t *testing.T) {
 	}
 }
 
+// Looking past a first row that offers no fix resumes after that row's
+// address: the home thread's row is read once, not again on the second scan.
+// A failed second read of an address already read would end the scan before
+// the card's row and refuse a bare apply the card's report takes.
+func TestAPI_LookingPastANoFixRowReadsEachAddressOnce(t *testing.T) {
+	_, url := startServer(t)
+	store := newScheduleAndTriageStore(t, "ctx-once")
+	stub := newAPIStub(t, nil)
+	startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	c := gatewayClient(t, url)
+
+	submitFrom(t, c, "task-once", "ctx-once", "slack:C0HOME/1712.0001", "apply Option B")
+	if task := waitTerminal(t, c, "task-once"); task.State != lib.StateCompleted {
+		t.Fatalf("state = %s, want completed", task.State)
+	}
+	reads := map[[2]string]int{}
+	for _, g := range store.seen() {
+		reads[[2]string{g.chatID, g.threadID}]++
+	}
+	for addr, n := range reads {
+		if n != 1 {
+			t.Fatalf("reads = %v, want each address read once (%v read %d times)", reads, addr, n)
+		}
+	}
+	if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != incidentReply(incidentApplyReport, "apply Option B") {
+		t.Fatalf("prompt = %+v, want the notifier's report framed ahead of the reply", calls)
+	}
+}
+
 // Any other reply under the same rows gets the first row found, the home
 // thread's, as before.
 func TestAPI_AQuestionGetsTheFirstStoredRow(t *testing.T) {
