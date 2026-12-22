@@ -395,11 +395,12 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		noChild(notStartedEnd(whyTurnStopped))
 		return
 	}
-	// A batch wider than this gateway's setting is refused whole, naming
-	// the cap, so the session can split it or choose. The adapter holds the
-	// width it was told, so this is a setting changed under a running turn,
-	// or a request from elsewhere.
-	// A script run's parent is held to its own width (widthFor).
+	// A batch wider than the parent's width (widthFor: the setting, or
+	// scriptDelegationWidth for a script run's parent) is refused whole,
+	// naming the cap, so the session can split it or choose. The adapter
+	// holds the width it was told, so this is a setting changed under a
+	// running turn, a rollback under a script run told the wider width, or a
+	// request from elsewhere.
 	if width := g.widthFor(parent); parsed && req.IsBatch() && len(req.Tasks) > width {
 		refuse(ruleDelegationWidth, fmt.Sprintf(noticeDelegationTooWide, len(req.Tasks), width), "tasks", len(req.Tasks))
 		return
