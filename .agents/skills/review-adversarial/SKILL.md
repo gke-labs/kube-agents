@@ -255,6 +255,17 @@ that would fail if that behaviour regressed. Where there is none, the candidate 
 behaviour, not the absent test — say which regression would ship silently. Bug fixes without a
 regression test, and new error paths nothing exercises, are the usual cases.
 
+**Read a new or changed test for the ways it fails at random**, against
+`.agents/rules/test_flakes.md`. For every wait in it, name the event the test waits for and check
+that it is the effect the assertion reads: a sleep, a deadline of under a few seconds that the
+result depends on, one read straight after an asynchronous step, or one event taken as proof of
+another is a candidate. So is state left behind for the next test, a pipe into `grep -q` under
+`pipefail`, and an upper bound on elapsed time or a port freed and bound again in a test that is
+not serial with its `// Serial:` comment. The failure
+scenario is the loaded CI runner on which the window the test assumes is missed. A line "N of N
+passed under load" in **Testing** does not answer it: that many runs do not see a test that fails
+once in several hundred.
+
 **Do not treat green test suites as proof of correctness**: a passing suite proves only that the
 paths it exercises work on the fixtures it supplies. For every validation check, gate, and error
 path, check whether **negative inputs** (unresolvable identifiers, malformed strings, absent fields)
