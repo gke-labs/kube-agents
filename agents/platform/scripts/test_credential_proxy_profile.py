@@ -145,6 +145,7 @@ class KubectlConfinementTest(unittest.TestCase):
 
     def test_the_server_flag_is_refused(self):
         self.redirect_refused(["kubectl", "get", "pods", "--server", "https://10.0.0.1"], "--server")
+        self.redirect_refused(["kubectl", "get", "pods", "--proxy-url", "http://10.0.0.1:8080"], "--proxy-url")
         self.redirect_refused(["kubectl", "get", "pods", "-s", "https://10.0.0.1"], "-s")
         self.redirect_refused(["kubectl", "get", "pods", "-As", "https://10.0.0.1"], "-s")
 
