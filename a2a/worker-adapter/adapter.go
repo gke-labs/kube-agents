@@ -720,15 +720,8 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	if !cfg.Warm {
 		startLog = withTaskKey(cfg.Logger, cfg.TaskID)
 	}
-	// A pod of one task dials with that logger: its bus connections live as
-	// long as its task, so their lines are the task's. A session pod with
-	// reuse runs each later task on the same connections, and a warm pod
-	// dials with no task: both dial with the pod's logger.
-	dial := cfg
-	if !cfg.Warm && !cfg.SessionReuse {
-		dial.Logger = startLog
-	}
-	b, closeBus, err := dialBus(ctx, dial)
+	dial, logOfTask := podDial(cfg, startLog)
+	b, closeBus, err := dialBusWith(ctx, dial, nil, logOfTask)
 	if err != nil {
 		return Result{}, err
 	}
@@ -785,25 +778,46 @@ var rawConnTestOptions []nats.Option
 // the one it makes. Set it before dialBus.
 var newRawRedial = lib.NewRawRedial
 
-// dialBus opens the pod's two bus connections with its credential.
+// podDial is cfg for the dial of a session pod's bus, and whether its logger
+// is the logger of a task. A pod of one task dials with startLog, the logger
+// of its task: its bus connections live as long as its task, so their lines
+// are the task's. A session pod with reuse runs each later task on the same
+// connections, and a warm pod dials with no task: both dial with the pod's
+// logger.
+func podDial(cfg Config, startLog *slog.Logger) (Config, bool) {
+	if cfg.Warm || cfg.SessionReuse {
+		return cfg, false
+	}
+	cfg.Logger = startLog
+	return cfg, true
+}
+
+// dialBus opens the pod's two bus connections with its credential, on the
+// pod's logger.
 func dialBus(ctx context.Context, cfg Config) (*busConns, func(), error) {
-	return dialBusWith(ctx, cfg, nil)
+	return dialBusWith(ctx, cfg, nil, false)
 }
 
 // dialTaskBus opens a profile worker's task connections (#3889): the pod's
 // bus token with the dispatcher's task credential, under the task's stem.
+// cfg has the logger of the task (start).
 func dialTaskBus(ctx context.Context, cfg Config, credential string) (*busConns, func(), error) {
 	auth, err := lib.TaskCredentialNATSOptions(cfg.BusTokenFile, credential, cfg.PodName, cfg.TaskID)
 	if err != nil {
 		return nil, nil, err
 	}
-	return dialBusWith(ctx, cfg, auth)
+	return dialBusWith(ctx, cfg, auth, true)
 }
 
 // dialBusWith is dialBus with auth replacing the credential cfg names, when
-// it's set.
-func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns, func(), error) {
+// it's set. logOfTask says that cfg.Logger is the logger of a task: the
+// library client then passes no task key of its own (lib.WithTaskLogger).
+func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option, logOfTask bool) (*busConns, func(), error) {
 	log := cfg.Logger
+	libLog := lib.WithLogger(log)
+	if logOfTask {
+		libLog = lib.WithTaskLogger(log)
+	}
 	natsOpts := []nats.Option{
 		nats.Name("worker-adapter-" + cfg.Addressee()),
 		// Permission violations are asynchronous, and under the callout that
@@ -850,7 +864,7 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 			// measured on the install, not inferred.
 			nats.CustomInboxPrefix("_INBOX."+cfg.NATSUser))
 	}
-	c, err := lib.Connect(ctx, cfg.NATSURL, lib.WithLogger(log), lib.WithNATSOptions(natsOpts...))
+	c, err := lib.Connect(ctx, cfg.NATSURL, libLog, lib.WithNATSOptions(natsOpts...))
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect (lib): %w", err)
 	}
@@ -1780,13 +1794,14 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						if answerscrub.OpensWithUnstructuredReasoning(ev.Text) {
 							break
 						}
-						// The step line is the result's button, not prose: the
-						// last text block repeats on progress, where a reader
-						// takes its last line, so it goes there without it
-						// (chatanswer.VisibleText), as the result's text does.
-						// A streamed piece can end partway into a step line
-						// that the next piece finishes, so an open one at its end
-						// waits for it.
+						// The step line is the result's button, not prose, and a
+						// confirm marker is plumbing the gateway reads off the
+						// result: the last text block repeats on progress, where a
+						// reader takes its last line, so it goes there without
+						// either (chatanswer.ProgressText). A streamed piece can
+						// end partway into a step or marker line that the next
+						// piece finishes, so an open one at its end waits for it,
+						// with the step lines above it (chatanswer.HeldStepTail).
 						// A whole block publishes a tail an earlier piece held
 						// first, so the two go out in order.
 						piece := ev.Text
@@ -2412,22 +2427,23 @@ func (a *adapter) publishArtifactChunk(ctx context.Context, name string, part li
 }
 
 // publishProgress publishes a piece of the model's prose as progress,
-// scrubbed and without a step line at its end (chatanswer.VisibleText), as
-// the result's text is: the step line is the result's button, and a reader
-// of progress takes its last line.
+// scrubbed and without a step line or a confirm marker at its end
+// (chatanswer.ProgressText): the step line is the result's button, the
+// marker the gateway's Confirm control, and a reader of progress takes its
+// last line.
 func (a *adapter) publishProgress(ctx context.Context, piece string) {
 	if piece == "" {
 		return
 	}
-	if text := chatanswer.VisibleText(a.scrub(piece)); text != "" {
+	if text := chatanswer.ProgressText(a.scrub(piece)); text != "" {
 		a.publishArtifactChunks(ctx, lib.ArtifactProgress, progressParts(text, a.askKind), false)
 	}
 }
 
 // flushProgressTail publishes a held progress tail on its own, at the turn's
-// next tool call or result, or when the stream ends: a step line held whole
-// comes off there (chatanswer.VisibleText), since nothing followed it, and
-// any other line goes out as it was written.
+// next tool call or result, or when the stream ends: a step line or a
+// marker held whole comes off there (chatanswer.ProgressText), since nothing
+// followed it, and any other line goes out as it was written.
 func (a *adapter) flushProgressTail(ctx context.Context) {
 	tail := a.progressTail
 	a.progressTail = ""

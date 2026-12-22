@@ -2675,11 +2675,28 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-source-managed-list-ignored",
         "a2a/gateway/project_recall.go",
-        ("(a.managedOK && slices.Contains(a.managed, key) || a.projectOK", "(a.projectOK"),
+        ("\t\ta.managed = keys\n", ""),
         "test_A3_project_records_need_a_source_the_asker_can_see",
         "check a cited repository against the project list alone, since the "
         "records come from there -- a record citing a managed repository's "
         "pull request is then dropped",
+    ),
+    Mutation(
+        "A3-project-source-ambiguous-ref-passes",
+        "a2a/gateway/project_recall.go",
+        ("\t\tdefault:\n\t\t\treturn projectSourceRepoAmbiguous\n", '\t\tdefault:\n\t\t\treturn ""\n'),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count a ref that two listed repositories share, a GitHub and a GitLab "
+        "acme/app say, since either could be the one cited -- the record may "
+        "come from the one the planner can't read",
+    ),
+    Mutation(
+        "A3-project-source-one-key-per-path-ignored",
+        "a2a/gateway/project_recall.go",
+        ("if memory.RepoKeyPath(key) == path && !slices.Contains(seen, key) {", "if memory.RepoKeyPath(key) == path && len(seen) == 0 {"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "stop at the first listed repository with the path -- a second one on "
+        "another forge then goes unseen, and an ambiguous ref counts",
     ),
     Mutation(
         "A3-project-source-unreadable-list-passes",
@@ -2695,11 +2712,130 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-list-read-leniently",
         "a2a/memory/project_query_client.go",
-        ("\treturn parseProjectReposStrict(raw, configuredGitHubHost())\n}", "\tentries, _ := parseRepoStateEntries(raw)\n\treturn entries, nil\n}"),
+        ("\tslugs, err := parseProjectReposStrict(raw, host)\n", "\tslugs, _ := parseRepoStateEntries(raw)\n\tvar err error\n"),
         "test_A3_project_records_need_a_source_the_asker_can_see",
         "read project_repos with the curator's parser, as the managed list is "
         "read -- bare names and untyped entries then count as visible, though "
         "the broker lets the planner read none of them",
+    ),
+    Mutation(
+        "A3-managed-list-read-leniently",
+        "a2a/memory/project_query_client.go",
+        ("\tkeys, err := parseManagedReposStrict(raw, host)\n", "\tkeys, _ := parseRepoStateEntries(raw)\n\tvar err error\n"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "keep the managed list on the curator's parser, since the operator "
+        "writes it -- a hand-edited value of bare names then counts as "
+        "managed, though the broker reads it as naming nothing",
+    ),
+    Mutation(
+        "A3-managed-key-another-forge-on-github",
+        "a2a/memory/broker_github_slug.go",
+        ('if !ok || host == "" || githubHostSpellings[host] || len(strings.Split(path, "/")) < githubRepoPathSegment {',
+         'if !ok || host == "" || len(strings.Split(path, "/")) < githubRepoPathSegment {'),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "key a github.com url typed gitlab under gitlab, as the broker does -- "
+        "no forge asks for that key, so the planner can't read the repository "
+        "the gateway counts",
+    ),
+    Mutation(
+        "A3-managed-key-github-on-enterprise",
+        "a2a/memory/broker_github_slug.go",
+        ("\t\t\tif installHost != githubCanonicalHost {\n\t\t\t\treturn \"\"\n\t\t\t}\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "key a github.com managed entry on a GitHub Enterprise install, where "
+        "the broker skips every one",
+    ),
+    Mutation(
+        "A3-managed-key-unserved-forge-counted",
+        "a2a/memory/project_query_client.go",
+        ("\treturn slices.DeleteFunc(keys, func(key string) bool { return !served[repoKeyForge(key)] }), nil", "\treturn keys, nil"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count every managed key, whatever forge it names -- an entry typed "
+        "for a forge the install doesn't serve, or at a host its forge isn't "
+        "served at, counts, though the broker's gate matches it for nothing",
+    ),
+    Mutation(
+        "A3-ref-left-out-twin-ignored",
+        "a2a/gateway/project_recall.go",
+        ("\t\t\tif s.Matches(path) && !s.SameHost(host) {\n\t\t\t\treturn 2\n\t\t\t}\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "admit a hostless ref on the one repository the gateway counts while "
+        "a second with its path sits on a list in a spelling it doesn't key, "
+        "or on a forge it doesn't count as served",
+    ),
+    Mutation(
+        "A3-ref-shadows-unread-as-read",
+        "a2a/gateway/project_recall.go",
+        ("\t\ta.managedOK, a.projectOK = false, false\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "read the lists as readable when their entries' shadows can't be "
+        "read, so a left-out twin goes unseen",
+    ),
+    Mutation(
+        "A3-ref-shadows-skip-entries",
+        "a2a/memory/repo_shadows.go",
+        ("\t\t\tout = append(out, repoShadow(e.repoType, e.url, host))\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "give no list entry a shadow, so no left-out twin makes a ref ambiguous",
+    ),
+    Mutation(
+        "A3-managed-key-decoded-host-not-ascii",
+        "a2a/memory/broker_github_slug.go",
+        ("\t\tif !isASCII(u.Hostname()) {\n\t\t\treturn \"\", \"\", false\n\t\t}\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "key a url whose host is a percent-escape of non-ASCII letters, which "
+        "url.Parse decodes and lower-cases to github.com while the broker "
+        "keys the escaped text",
+    ),
+    Mutation(
+        "A3-project-list-without-github-counted",
+        "a2a/memory/project_query_client.go",
+        ("\tif !served[githubRepoType+\":\"+githubCanonicalHost] {\n\t\treturn nil, nil\n\t}\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count the project list while the broker serves no GitHub at "
+        "github.com, where it lets the planner read none of it",
+    ),
+    Mutation(
+        "A3-served-forges-unreadable-read-as-absent",
+        "a2a/memory/served_forges.go",
+        ("\t\tif errors.Is(err, fs.ErrNotExist) {\n", "\t\tif err != nil {\n"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "read a served_forges value that can't be read as no key -- the "
+        "gateway then counts GitHub at the install's host on a guess, rather "
+        "than refusing every repository source",
+    ),
+    Mutation(
+        "A3-served-forges-shape-ignored",
+        "a2a/memory/served_forges.go",
+        ("\t\tif !servedForgeRE.MatchString(entry) {\n\t\t\treturn nil, errServedForgesShape\n\t\t}\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "take any string in served_forges as a forge -- a hand-edited value "
+        "outside the operator's shape is then read, not refused",
+    ),
+    Mutation(
+        "A3-served-forges-not-mounted",
+        "k8s-operator/internal/controller/project_planner.go",
+        ("\t\t\t\t{Key: gitopsStateServedForgesKey, Path: gitopsStateServedForgesKey},\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "leave served_forges out of the gateway's mount -- the gateway then "
+        "counts GitHub alone, and no other forge's repository attaches",
+    ),
+    Mutation(
+        "A3-served-forges-admin-edit-kept",
+        "k8s-operator/internal/controller/platformagent_controller.go",
+        ("present != wantForgesPresent || haveForges != wantForges {", "present != wantForgesPresent {"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "keep an administrator's edit of served_forges -- a widened list then "
+        "counts repositories of forges the broker isn't handed",
+    ),
+    Mutation(
+        "A3-served-forges-from-another-source",
+        "k8s-operator/internal/controller/project_planner.go",
+        ("return servedForgesJSON(brokerForges(agent)), true", "return servedForgesJSON(nil), true"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "write served_forges from something other than the broker's forge "
+        "configuration -- the gateway then counts by a list the broker "
+        "doesn't build from",
     ),
     Mutation(
         "A3-project-list-ignores-type",
@@ -3715,8 +3851,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-relay-handler-forwards-the-callers-query",
         "agents/platform/scripts/credential_proxy.py",
-        ('        query = strip_credential_query_keys(parts.query)\n',
-         '        query = parts.query\n'),
+        ('        query = anchored_query if anchored_query is not None else strip_credential_query_keys(parts.query)\n',
+         '        query = anchored_query if anchored_query is not None else parts.query\n'),
         "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
         "forward the query as the caller wrote it and keep the strip itself, "
         "so each test of the function stays green while no key is removed",
@@ -3736,9 +3872,60 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         (' and exclusions.log_exclusion_clause() is not None:\n',
          ' and False:\n'),
-        "test_A3_a_profile_gets_no_monitoring_or_trace_read_while_the_install_excludes_a_cluster",
+        "test_A3_a_profile_gets_no_unfiltered_monitoring_or_trace_read_while_the_install_excludes_a_cluster",
         "pass a Monitoring or Trace read while the install excludes a cluster, "
         "so the task of a neighbour cluster reads the excluded cluster's series and traces",
+    ),
+    Mutation(
+        "A3-profile-timeseries-skips-the-anchor",
+        "agents/platform/scripts/monitoring_exclusion.py",
+        ('    refusal = filter_refusal(seen["filter"][0], project, location, cluster)\n',
+         '    refusal = None\n'),
+        "test_A3_a_profile_timeseries_read_is_anchored_to_its_cluster_while_the_install_excludes_one",
+        "admit any filter on a timeSeries read while the install excludes a cluster, "
+        "so a reducer merges an excluded cluster's samples into a series that names no cluster",
+    ),
+    Mutation(
+        "A3-profile-timeseries-skips-the-cluster-group-by",
+        "agents/platform/scripts/monitoring_exclusion.py",
+        ('        if missing:\n', '        if False:\n'),
+        "test_A3_a_profile_timeseries_read_is_anchored_to_its_cluster_while_the_install_excludes_one",
+        "admit a reducer that doesn't group by the three cluster labels, so an "
+        "answer's series can't be attributed to a cluster",
+    ),
+    Mutation(
+        "A3-profile-timeseries-answer-not-cut",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if rule_id == monitoring_exclusion.TIMESERIES_RULE:\n        return target, None\n',
+         '    if rule_id == monitoring_exclusion.TIMESERIES_RULE:\n        return None, None\n'),
+        "test_A3_a_profile_timeseries_answer_keeps_only_its_clusters_series",
+        "relay a timeSeries answer whole while the install excludes a cluster",
+    ),
+    Mutation(
+        "A3-profile-descriptors-answer-not-cut",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if rule_id == monitoring_exclusion.METRIC_DESCRIPTORS_RULE:\n        return target, None\n',
+         '    if rule_id == monitoring_exclusion.METRIC_DESCRIPTORS_RULE:\n        return None, None\n'),
+        "test_A3_a_profile_timeseries_answer_keeps_only_its_clusters_series",
+        "relay the metric descriptors whole while the install excludes a cluster, "
+        "so a workload metric's name from an excluded cluster reaches the task",
+    ),
+    Mutation(
+        "A3-profile-timeseries-answer-passes-an-unlabelled-series",
+        "agents/platform/scripts/monitoring_exclusion.py",
+        ('    if not isinstance(labels, dict):\n        return False\n',
+         '    if not isinstance(labels, dict):\n        return True\n'),
+        "test_A3_a_profile_timeseries_answer_keeps_only_its_clusters_series",
+        "pass a series with no resource labels, which can't be attributed to the task's cluster",
+    ),
+    Mutation(
+        "A3-profile-answer-skips-the-scope-reread",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        exclusions.check(target.project, target.location, target.cluster)\n'
+         '        if exclusions.log_exclusion_clause() is None:\n',
+         '        if exclusions.log_exclusion_clause() is None:\n'),
+        "test_A3_a_profile_timeseries_answer_keeps_only_its_clusters_series",
+        "relay an answer whose target an edit excluded or held during the read",
     ),
     Mutation(
         "A3-relay-body-skips-the-profile-log-clause",
@@ -4633,7 +4820,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/session_kv_server.py",
         ('"/v1/board/actions", dependencies=[Depends(verify_api_key)])',
          '"/v1/board/actions", dependencies=[Depends(verify_findings_key)])'),
-        "test_A3_the_findings_key_opens_the_findings_routes_alone",
+        "test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone",
         "let the findings key through on the route that moves the autonomy dial, so a path "
         "check in front of that key is again the only limit of what it reaches",
     ),
@@ -4642,14 +4829,14 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/session_kv_server.py",
         ('"/v1/findings/ranked", dependencies=[Depends(verify_findings_key)])',
          '"/v1/findings/ranked")'),
-        "test_A3_the_findings_key_opens_the_findings_routes_alone",
+        "test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone",
         "drop the key check from a findings route, serving the ranked queue to any caller on the pod's loopback",
     ),
     Mutation(
         "A3-findings-key-from-an-empty-key",
         "agents/platform/scripts/findings_key.py",
         ('    if not key:\n        return ""\n', ''),
-        "test_A3_no_findings_key_derives_from_an_empty_key",
+        "test_A3_no_findings_or_events_key_derives_from_an_empty_key",
         "derive a findings key from an empty session-KV key: a fixed value anyone can compute. "
         "NOISY by construction against the listener-start row, which holds that an empty key "
         "gives the listener no environment",
@@ -4657,8 +4844,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-findings-key-is-the-session-kv-key",
         "agents/platform/scripts/findings_key.py",
-        ('return hmac.new(key.encode(TEXT_ENCODING), LABEL, hashlib.sha256).hexdigest()', 'return key'),
-        "test_A3_no_findings_key_derives_from_an_empty_key",
+        ('return hmac.new(key.encode(TEXT_ENCODING), label, hashlib.sha256).hexdigest()', 'return key'),
+        "test_A3_no_findings_or_events_key_derives_from_an_empty_key",
         "make the findings key the session-KV key itself, which every route takes. "
         "NOISY by construction against the listener-start row, which holds that the findings key "
         "in the listener's environment is not the session-KV key",
@@ -4668,18 +4855,62 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/findings_listener.py",
         ('    Route("PUT", ("publication", None), body=True),\n)',
          '    Route("PUT", ("publication", None), body=True),\n    Route("DELETE", (None,)),\n)'),
-        "test_A3_the_findings_listener_forwards_the_findings_routes_alone",
+        "test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone",
         "add a delete of one finding to the listener's allowlist, a route Session KV does not "
         "declare -- the allowlist is then wider than the findings routes",
     ),
     Mutation(
         "A3-findings-listener-forwards-the-callers-path",
         "agents/platform/scripts/findings_listener.py",
-        ('            return route, FINDINGS_PREFIX + "".join("/" + segment for segment in segments)\n',
-         '            return route, raw_path.decode("ascii").split("?", 1)[0]\n'),
-        "test_A3_the_findings_listener_forwards_the_findings_routes_alone",
+        ('            return route, family.prefix + "".join("/" + segment for segment in segments), family\n',
+         '            return route, raw_path.decode("ascii").split("?", 1)[0], family\n'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone",
         "forward the path as the caller wrote it, since its segments passed the check -- the path "
         "that goes to Session KV is then the caller's text and not one built from the findings prefix",
+    ),
+    Mutation(
+        "A3-events-read-takes-the-session-kv-key",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/events", dependencies=[Depends(verify_events_key)])',
+         '"/v1/events", dependencies=[Depends(verify_api_key)])'),
+        "test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone",
+        "put the events read under the session-KV check, which every caller on the pod already passes -- "
+        "the listener's events key then opens nothing, and the route takes the key that opens every route",
+    ),
+    Mutation(
+        "A3-events-check-takes-the-findings-key",
+        "agents/platform/scripts/session_kv_server.py",
+        ("    if not findings_key.matches_events(_presented_api_key(authorization, x_api_key), expected):\n",
+         "    if not findings_key.matches(_presented_api_key(authorization, x_api_key), expected):\n"),
+        "test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone",
+        "compare the findings key on the events read, one key for the listener -- the findings key "
+        "then reaches a route outside /v1/findings",
+    ),
+    Mutation(
+        "A3-events-key-is-the-findings-key",
+        "agents/platform/scripts/findings_key.py",
+        ('EVENTS_LABEL = b"kube-agents-events-key-v1"', 'EVENTS_LABEL = LABEL'),
+        "test_A3_no_findings_or_events_key_derives_from_an_empty_key",
+        "derive the events key under the findings label -- the two keys are then one, and each opens "
+        "the other's routes",
+    ),
+    Mutation(
+        "A3-findings-listener-forwards-the-events-read-with-the-findings-key",
+        "agents/platform/scripts/findings_listener.py",
+        ('    if family is EVENTS:\n        return os.environ.get(LISTENER_EVENTS_KEY_ENV, "").strip()\n',
+         '    if family is EVENTS:\n        return os.environ.get(LISTENER_KEY_ENV, "").strip()\n'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone",
+        "forward the events read with the findings key, the one key the listener had -- the findings key "
+        "is then sent to a route that is not a findings route",
+    ),
+    Mutation(
+        "A3-findings-listener-events-read-takes-another-parameter",
+        "agents/platform/scripts/findings_listener.py",
+        ('EVENTS_ROUTES = (Route("GET", (), query=("since", "since_id", "limit")),)',
+         'EVENTS_ROUTES = (Route("GET", (), query=("since", "since_id", "limit", "cluster")),)'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone",
+        "admit a cluster filter on the events read, which Session KV does not take -- the allowlist is "
+        "then wider than the route it fronts",
     ),
     Mutation(
         "A3-impersonation-flags",
@@ -4732,8 +4963,8 @@ MUTATIONS: list[Mutation] = [
         # Indented to pin the sandbox environment the test reads. The
         # unindented spelling occurs first, in `_GIT_PROBE_ENVIRONMENT`,
         # and a one-shot replace aimed there proves nothing.
-        ('            "KUBECTL_KUBERC": "false",',
-         '            "KUBECTL_KUBERC_UNUSED": "false",'),
+        ('            "KUBERC": "off",',
+         '            "KUBERC_UNUSED": "off",'),
         "test_A3_default_path_kuberc_is_disabled",
         "rename the env var while 'tidying', leaving the default-path kuberc "
         "feature on and the protection resting on mount geometry alone",
@@ -8640,6 +8871,35 @@ Mutation(
         "transcript",
     ),
     Mutation(
+        "A3-web-console-bus-peer-always",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\tif in == nil || in.Console == nil || in.Console.WebConsoleBus == nil || in.Console.WebConsoleBus.Instance == \"\" {\n\t\treturn networkingv1.NetworkPolicyPeer{}, false",
+         "\tif in == nil || in.Console == nil || in.Console.WebConsoleBus == nil {\n\t\treturn networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{\"app.kubernetes.io/name\": webConsolePodName}}}, true"),
+        "test_A3_the_web_console_peer_exists_only_with_the_switch_and_only_on_the_client_port",
+        "admit the web console always, since its identity's grants bound it "
+        "anyway -- every install then opens a network path into the bus for "
+        "any pod labelled web-console",
+    ),
+    Mutation(
+        "A3-web-console-door-takes-any-result",
+        "a2a/cmd/web-console/consoledoor.go",
+        ("\t\tcase f.Kind == consoleFrameKindResult && f.InReplyTo == messageID:\n",
+         "\t\tcase f.Kind == consoleFrameKindResult:\n"),
+        "test_A3_a_door_turn_ends_only_on_a_frame_that_names_its_own",
+        "take the first result frame on the reply subject, since the subject "
+        "is this turn's -- the gateway mirrors the conversation's output to "
+        "it, so an earlier turn's answer is shown as this one's",
+    ),
+    Mutation(
+        "A3-web-console-bus-peer-any-instance",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\t\tlabelInstance: in.Console.WebConsoleBus.Instance,\n", ""),
+        "test_A3_the_web_console_peer_exists_only_with_the_switch_and_only_on_the_client_port",
+        "select the web console by name alone, since the release is the only "
+        "one -- another workload labelled web-console in the namespace then "
+        "reaches the bus",
+    ),
+    Mutation(
         "A3-console-reply-subject-any-segment",
         "a2a/lib/console_read.go",
         ("\t\tif (c < '0' || c > '9') && (c < 'a' || c > 'f') {", "\t\tif c == ' ' {"),
@@ -8858,8 +9118,8 @@ Mutation(
     Mutation(
         "C1-findings-listener-reads-the-session-kv-key",
         "agents/platform/scripts/findings_listener.py",
-        ('findings_api_key = os.environ.get(LISTENER_KEY_ENV, "").strip()',
-         'findings_api_key = (os.environ.get(LISTENER_KEY_ENV, "") or os.environ.get("SESSION_KV_API_KEY", "")).strip()'),
+        ('        return os.environ.get(LISTENER_KEY_ENV, "").strip()\n',
+         '        return (os.environ.get(LISTENER_KEY_ENV, "") or os.environ.get("SESSION_KV_API_KEY", "")).strip()\n'),
         "test_C1_the_findings_listener_reads_only_reserved_env",
         "fall back to the Session KV key when the listener has no findings key -- the listener "
         "then forwards with the key that every route of Session KV takes",
@@ -8872,6 +9132,14 @@ Mutation(
         "test_C1_the_findings_listener_reads_only_reserved_env",
         "leave the pod-prefix name off the reserved list since nothing renders it -- "
         "spec.deployment.env can then name the pod-name prefix the listener accepts",
+    ),
+    Mutation(
+        "C1-findings-listener-events-key-unreserved",
+        "k8s-operator/internal/controller/findings_listener.go",
+        ("\tfindingsListenerKeyEnv,\n\tfindingsListenerEventsKeyEnv,\n", "\tfindingsListenerKeyEnv,\n"),
+        "test_C1_the_findings_listener_reads_only_reserved_env",
+        "leave the events key's name off the reserved list since the listener's start sets it -- "
+        "spec.deployment.env can then set the key the listener forwards the events read with",
     ),
     Mutation(
         "C1-findings-listener-session-kv-address-from-env",
@@ -8899,6 +9167,14 @@ Mutation(
         "test_C1_the_findings_listener_starts_without_the_session_kv_key",
         "copy the whole environment for the listener and add the findings key -- the listener's "
         "process then holds the Session KV key as well",
+    ),
+    Mutation(
+        "C1-findings-listener-environment-without-the-events-key",
+        "agents/platform/scripts/findings_key.py",
+        ("    child[LISTENER_EVENTS_KEY_ENV] = derive_events(session_kv_key)\n", ""),
+        "test_C1_the_findings_listener_starts_without_the_session_kv_key",
+        "leave the events key out of the listener's environment, the findings routes being all it "
+        "forwarded before -- the events read then has no key, or one the container set",
     ),
     Mutation(
         "C1-findings-listener-environment-for-an-empty-key",

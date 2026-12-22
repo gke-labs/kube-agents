@@ -580,6 +580,9 @@
                   "type": "string"
                 }
               }
+            },
+            "trustCAProcessWide": {
+              "type": "boolean"
             }
           }
         },
@@ -3018,6 +3021,9 @@
       "additionalProperties": false,
       "properties": {
         "enabled": {
+          "type": "boolean"
+        },
+        "gatewayTurns": {
           "type": "boolean"
         },
         "environment": {
