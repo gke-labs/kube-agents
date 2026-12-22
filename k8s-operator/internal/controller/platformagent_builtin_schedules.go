@@ -115,7 +115,7 @@ const (
 // complianceAuditCanaryPrompt is the task's request; the fleet-audit persona delegates one
 // cluster task per cluster the delegate tool lists in scope (scopeClusters, #6789).
 var complianceAuditCanaryPrompt = "Run the compliance-audit fleet audit (audit id compliance-audit) on every cluster the delegate tool lists as in scope.\n\n" +
-	collectorChildRecordSteps("compliance-audit")
+	collectorChildRecordSteps("compliance-audit", true)
 
 // fleetAuditScripts is where the worker image carries the fleet-audit scripts (a2a/Dockerfile.worker).
 const fleetAuditScripts = "/opt/kube-agents/scripts/fleet-audit/"
@@ -162,16 +162,28 @@ func collectorChildSealCommand(audit string) string {
 // and the model never retypes it. The parent merges the records by the saved paths, each bound
 // to the cluster it delegated. It has no collector manifest of its own, so it finishes with the
 // waiver, as a parent without one always has.
-func collectorChildRecordSteps(audit string) string {
+//
+// With workspace, the parent first clones the GitOps repository (`workspace`, #10462) and hands
+// the checkout to `assemble --workspace`, which writes where each manual fix belongs, as the
+// Hermes job's collector does from its own workspace. Only an audit whose schedule the broker's
+// scheduled reads table lists (credential_proxy.REPORT_VCS_READ_SCHEDULES) can clone; on any
+// other run `workspace` prints one gap line, and `assemble` runs without the flag.
+func collectorChildRecordSteps(audit string, workspace bool) string {
+	source := "--record-file <project>/<location>/<cluster>=<that child's saved path> ..."
+	before := ""
+	if workspace {
+		source += " --workspace <the checkout path>"
+		before = "Before `assemble`, run the skill's `audit_report.py workspace --audit " + audit + "` once, as its own command. " +
+			"If it prints a path, that is the checkout path; if it prints a `no candidate will carry a declaration` line instead, leave `--workspace` out of `assemble`. "
+	}
 	return "Each cluster task's text: run `python3 " + fleetAuditScripts + "collect.py " + audit +
 		" --project <project> --cluster <location>/<cluster> --scope-projects <project> --out " + collectorChildManifestFile + "`, " +
 		"then, as its own command, exactly `" + collectorChildSealCommand(audit) + "`, " +
 		"and end with a one-line reply; the worker returns the record that command prints, so never copy it into your reply.\n\n" +
 		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
 		"Give `assemble` one `--record-file` pair for each cluster you delegated; a cluster whose report has no `Saved verbatim to` line, or no report, gets its pair with nothing after the `=`. " +
-		fleetAuditFinishSteps(audit,
-			"--record-file <project>/<location>/<cluster>=<that child's saved path> ...",
-			collectorRecordWaiver) +
+		before +
+		fleetAuditFinishSteps(audit, source, collectorRecordWaiver) +
 		" If `assemble` refuses a record, that cluster is not inspected: never edit a saved file or run `assemble` again."
 }
 
@@ -211,7 +223,7 @@ const (
 
 // aiSecurityAuditCanaryPrompt: the compliance canary's record route, on its own collector stream.
 var aiSecurityAuditCanaryPrompt = "Run the ai-security-audit fleet audit (audit id ai-security-audit) on every cluster the delegate tool lists as in scope.\n\n" +
-	collectorChildRecordSteps("ai-security-audit")
+	collectorChildRecordSteps("ai-security-audit", false)
 
 // The upgrade-retrospective canary (#5620): the weekly upgrade retrospective in shadow on the
 // fleet-audit profile, beside the Hermes job. The collector keeps state (a ledger and guards) in the

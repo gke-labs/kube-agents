@@ -1046,7 +1046,35 @@ func TestTheCollectorCanariesRunTheRecordRoute(t *testing.T) {
 				t.Errorf("the %s canary's prompt doesn't say %q", audit, part)
 			}
 		}
-		assertTheRecordRoute(t, audit, prompt, audit, "--record-file <project>/<location>/<cluster>=<that child's saved path> ...", collectorRecordWaiver)
+		source := "--record-file <project>/<location>/<cluster>=<that child's saved path> ..."
+		if audit == "compliance-audit" {
+			source += " --workspace <the checkout path>"
+		}
+		assertTheRecordRoute(t, audit, prompt, audit, source, collectorRecordWaiver)
+	}
+}
+
+// The compliance canary's parent clones the GitOps repository before `assemble` and passes the
+// checkout to it (#10462), so its manual fixes carry where they belong. The broker's scheduled
+// reads table lists the compliance audit alone, so the AI security canary's prompt doesn't ask
+// for a checkout it can't get.
+func TestTheComplianceCanaryAssemblesWithTheParentsCheckout(t *testing.T) {
+	prompt := complianceAuditCanaryPrompt
+	for _, part := range []string{
+		"run the skill's `audit_report.py workspace --audit compliance-audit` once, as its own command",
+		"If it prints a path, that is the checkout path",
+		"if it prints a `no candidate will carry a declaration` line instead, leave `--workspace` out of `assemble`",
+		"--workspace <the checkout path>` once",
+	} {
+		if !strings.Contains(prompt, part) {
+			t.Errorf("the compliance canary's prompt doesn't say %q", part)
+		}
+	}
+	if w, a := strings.Index(prompt, "audit_report.py workspace"), strings.Index(prompt, "`assemble --audit"); w < 0 || a < w {
+		t.Error("the compliance canary's prompt doesn't run workspace before assemble")
+	}
+	if strings.Contains(aiSecurityAuditCanaryPrompt, "workspace") {
+		t.Error("the AI security canary's prompt asks for a checkout, but the scheduled reads table doesn't list its audit")
 	}
 }
 
