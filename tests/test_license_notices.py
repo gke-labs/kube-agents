@@ -71,7 +71,7 @@ _BUILT = re.compile(r"go build\b[^\n]*?\s(\.?/?cmd/[^\s;]+)")
 _CHECKED = re.compile(r"go-licenses check((?:\s+\./cmd(?:/\S+)?)+)")
 _SAVED = re.compile(r"go-licenses save((?:\s+\./cmd(?:/\S+)?)+)")
 #: The docs page each image's licenses README points at for its OS packages.
-_SOURCE_PAGE = "https://gke-labs.github.io/kube-agents/reference/third-party-software/"
+_SOURCE_PAGE = "https://kubeagents.dev/reference/third-party-software/"
 _LICENSES_COPY = re.compile(r"COPY --from=\w+ /out/licenses/ /usr/share/licenses/kube-agents/")
 #: A Go build stage, with or without FROM's flags (`--platform=$BUILDPLATFORM`).
 _GO_BUILDER = re.compile(r"^FROM\s+(?:--\S+\s+)*\$\{GOLANG_IMAGE\}", re.MULTILINE)
@@ -296,6 +296,23 @@ class NoticesScriptTest(unittest.TestCase):
 
     def _calls(self):
         return (self.bin_dir / MOCK_GO_LICENSES_LOG).read_text().splitlines()
+
+    def test_a_cdpath_and_a_relative_out_dir_save_the_same_notices(self):
+        """With CDPATH set, cd prints the directory it reached; a relative out-dir is found through it. That
+        output must not become part of the out-dir the script writes to."""
+        proc = subprocess.run(
+            ["sh", str(_TOOL_DIR / "notices.sh"), "save", str(self.module), "out", "./cmd/example"],
+            capture_output=True,
+            text=True,
+            env=get_isolated_test_env(
+                overrides={"PATH": str(self.bin_dir), "GO_LICENSES_BIN": str(self.bin_dir / "mock-go-licenses"), "CDPATH": "."},
+                absent=("GOOS", "GOARCH", "NOTICES_FOR", "LICENSE_FILE"),
+            ),
+            cwd=self.base,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((self.out / "README").is_file())
+        self.assertTrue((self.out / "third_party" / MOCK_DEPENDENCY_MODULE / "LICENSE").is_file())
 
     def test_an_image_build_gets_linux_and_the_operating_system_packages_line(self):
         proc = self._save()

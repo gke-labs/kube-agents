@@ -513,6 +513,23 @@ REPAIR_HOST_OTEL_SCOPE = (
     f"--managed-otel-scope={HOST_OTEL_SCOPE} (docs/ci-pool-projects.md section 2)"
 )
 FINDING_HOST_OTEL_SCOPE = "gke/host-otel-scope"
+# The host cluster must be Autopilot: scripts/provision_ci_pool_project.sh
+# writes no cluster_mode, so full-install builds its default, "autopilot", and
+# the eval install's settings assume it (hack/ci-deploy.sh sizes the
+# credential-proxy memory limit for Autopilot with bursting). A Standard host
+# grades a leased case on different capacity and shows the fleet-wide reads a
+# different host, so a result depends on which project Boskos hands out.
+# `value(autopilot.enabled)` prints this for an Autopilot cluster and nothing
+# for a Standard one. GKE cannot change a cluster's mode in place, so the
+# repair is a rebuild, which takes the cluster away first.
+HOST_AUTOPILOT_ENABLED = "True"
+FINDING_HOST_AUTOPILOT = "gke/host-autopilot"
+REPAIR_HOST_AUTOPILOT = (
+    f"{REPAIR_CONFIRM_PREFIX}GKE cannot change a cluster's mode in place: while Boskos holds the project, "
+    f"delete {HOST_CLUSTER} and recreate it as Autopilot (full-install's default cluster_mode) per "
+    "docs/ci-pool-projects.md section 2, then set the managed-OTel scope again (Terraform cannot); the recreate "
+    "issues a new api_server_key, so no run may hold the lease (section 8)"
+)
 # A missing Compute plant sweeper grant fails the hourly sweep, not a leased
 # run: the sweeper holds nothing an eval run uses.
 FINDING_COMPUTE_SWEEPER_MISSING = "iam/compute-sweeper/missing"
@@ -566,6 +583,9 @@ REPAIR_CALENDAR_MODE_ROLE_ENABLE = (
 # from the pool-state scan (health.py rule 3e), not from runs, so a nightly
 # red of that case on a project with only this finding is the case's record
 # and not a reason to reclassify.
+# A Standard host cluster is here too: an install on it serves and grades the
+# lease (three pool projects ran that way for months), so the finding is no
+# 403 or missing resource; what it costs is comparability across leases.
 # A missing Compute plant sweeper grant is here too: it fails only the sweep.
 # So is a runner's missing network planter role: no case on the blocking roster
 # plants a network, so a presubmit passes without it.
@@ -579,6 +599,7 @@ REPAIR_CALENDAR_MODE_ROLE_ENABLE = (
 # whoever seats it to weigh, and moves this finding out of the set.
 LEASE_SILENT_FINDINGS = frozenset({
     FINDING_HOST_OTEL_SCOPE,
+    FINDING_HOST_AUTOPILOT,
     FINDING_COMPUTE_SWEEPER_MISSING,
     FINDING_PLATFORM_CALENDAR_MODE_ROLE,
     FINDING_RUNNER_NETWORK_ROLE_TEMPLATE.format(slug="prow-runner"),
@@ -1119,12 +1140,14 @@ PULL_SWEEP_MEMBER = "serviceAccount:eval-pull-sweeper@kube-agents-prow.iam.gserv
 
 # The Compute plant sweep (hack/ci_sweep_compute_plants.py, the periodic
 # ci-kube-agents-compute-sweep on main) lists and deletes the plant clusters,
-# forwarding rules, service attachments, backend services, health checks,
-# networks, subnets, addresses and alert policies that a killed run left in a
+# instances, forwarding rules, service attachments, backend services, security
+# policies, health checks, routers, addresses, subnets, network peerings,
+# networks and alert policies that a killed run left in a
 # free project. It holds one project-level custom role with exactly
 # COMPUTE_SWEEP_PERMISSIONS, and nothing else on the project.
-# roles/compute.networkAdmin also covers the sweep, but it holds almost a
-# thousand permissions. A project without the grant fails every
+# No predefined role fits: roles/compute.networkAdmin holds about a
+# thousand permissions and still lacks the cluster, instance, security-policy
+# and alert-policy deletes. A project without the grant fails every
 # sweep there, so the check names the commands that add it -- the provisioning
 # script must not be re-run on a registered project (docs/ci-pool-projects.md
 # sections 5.7 and 8). Kept equal to scripts/provision_ci_pool_project.sh and
@@ -1149,7 +1172,8 @@ COMPUTE_SWEEP_PERMISSIONS = frozenset({
     # `addresses delete --region` (a regional operation). The plant's addresses
     # are INTERNAL, and GCP checks deleteInternal to delete one; delete covers
     # an external address. deleteInternal is at the TESTING support level for
-    # custom roles: a role may hold it, and gcloud warns when it does.
+    # custom roles: a role may hold it, and gcloud asks for confirmation when
+    # a role is created or updated with it.
     "compute.addresses.list",
     "compute.addresses.delete",
     "compute.addresses.deleteInternal",
@@ -1200,6 +1224,29 @@ COMPUTE_SWEEP_PERMISSIONS = frozenset({
     "compute.healthChecks.delete",
     "compute.regionHealthChecks.list",
     "compute.regionHealthChecks.delete",
+    # The kinds the sweep takes so that a stack which plants one can be applied:
+    # a VM, a Cloud Router (its NAT goes with it), a security policy a plant
+    # backend service names, and a network peering.
+    # `gcloud compute instances list` (aggregated), and `instances delete --zone`
+    # (a zonal operation).
+    "compute.instances.list",
+    "compute.instances.delete",
+    "compute.zoneOperations.get",
+    # `gcloud compute routers list` (aggregated), and `routers delete --region`.
+    "compute.routers.list",
+    "compute.routers.delete",
+    # `gcloud compute security-policies list` (aggregated; both scopes held, as
+    # for backend services), and `security-policies delete --global` or
+    # `--region`. The global pair is at the TESTING support level for custom
+    # roles, as deleteInternal is.
+    "compute.securityPolicies.list",
+    "compute.securityPolicies.delete",
+    "compute.regionSecurityPolicies.list",
+    "compute.regionSecurityPolicies.delete",
+    # `gcloud compute networks peerings delete --network`: a peered network is
+    # refused its delete, and the half another network holds towards a plant
+    # network goes by the same call. At the TESTING support level too.
+    "compute.networks.removePeering",
 })
 
 # Every identity that leases a pool project and runs hack/ci-eval-pr.sh in it,
@@ -1216,8 +1263,8 @@ RUNNER_SLUGS = {PROW_RUNNER_MEMBER: "prow-runner", NIGHTLY_RUNNER_MEMBER: "night
 
 # What a stack case needs to plant its own VPC network, subnetwork and internal
 # address in the leased project (bench/tf/prebuilt/subnet-range-exhaustion), and
-# the Cloud Router the planned Cloud NAT stack adds; that stack brings
-# routers.update. Both runners hold it as one project-level custom role. It is
+# the Cloud Router and NAT of bench/tf/prebuilt/networking-cloud-nat-no-ip.
+# Both runners hold it as one project-level custom role. It is
 # custom because roles/compute.networkAdmin holds almost a thousand
 # permissions. What it creates the plant sweep deletes (COMPUTE_SWEEP_PERMISSIONS,
 # below), by the plant description prefix; a project gets this role only
@@ -1246,6 +1293,9 @@ RUNNER_NETWORK_PERMISSIONS = frozenset({
     "compute.routers.create",
     "compute.routers.delete",
     "compute.routers.get",
+    # A NAT is a field of its router: creating, changing or deleting one is a
+    # router update.
+    "compute.routers.update",
     "compute.routers.use",
     # The plant's addresses are INTERNAL: GCP checks createInternal to create
     # one, and addresses.delete accepts delete or deleteInternal, which is what
@@ -3048,9 +3098,9 @@ def check_artifact_registry(project_id: str, project_number: str, location: str 
 
 
 def check_gke_and_state(project_id: str) -> CheckResult:
-    """Verify the host cluster, its CMEK state and managed-OTel scope, the seeded clusters' names, and the state bucket.
+    """Verify the host cluster, its CMEK state, managed-OTel scope and Autopilot mode, the seeded clusters' names, and the state bucket.
 
-    Names, encryption and the host's telemetry scope only. Whether those clusters hold the planted fixtures is
+    Names, encryption and the host's telemetry scope and cluster mode only. Whether those clusters hold the planted fixtures is
     check_seeded_fleet_fixtures() below, and the two are far apart: an apply
     that created the clusters and died before the Kubernetes provider ran
     satisfies every assertion here.
@@ -3063,20 +3113,20 @@ def check_gke_and_state(project_id: str) -> CheckResult:
     clusters_checked = False
     bucket_checked = False
 
-    # name, encryption state and managed-OTel scope in one listing: a separate
+    # name, encryption state, managed-OTel scope and Autopilot mode in one listing: a separate
     # describe would need the cluster's location, which this call is what
     # would have told us.
     rc, out, err = run_cmd([
         "gcloud", "container", "clusters", "list",
         f"--project={project_id}",
-        "--format=value(name,databaseEncryption.state,managedOpentelemetryConfig.scope)",
+        "--format=value(name,databaseEncryption.state,managedOpentelemetryConfig.scope,autopilot.enabled)",
     ])
     if rc != 0:
         if not _record_unreadable(
             err,
             f"Failed listing clusters: {err.strip()}",
             f"Could not list the clusters in {project_id}, so neither the four expected clusters nor "
-            f"{HOST_CLUSTER}'s CMEK state and managed-OTel scope were checked",
+            f"{HOST_CLUSTER}'s CMEK state, managed-OTel scope and cluster mode were checked",
             details,
             warnings,
         ):
@@ -3085,13 +3135,14 @@ def check_gke_and_state(project_id: str) -> CheckResult:
         partial = next((line.strip() for line in err.splitlines() if PARTIAL_LISTING_RE.search(line)), err.strip())
         warnings.append(Unread(
             f"Could not list all the clusters in {project_id} ({partial}), so neither the four expected "
-            f"clusters nor {HOST_CLUSTER}'s CMEK state and managed-OTel scope were checked"
+            f"clusters nor {HOST_CLUSTER}'s CMEK state, managed-OTel scope and cluster mode were checked"
         ))
     else:
         clusters_checked = True
 
     encryption_by_cluster = {}
     otel_scope_by_cluster = {}
+    autopilot_by_cluster = {}
     if clusters_checked:
         for line in out.splitlines():
             if not line.strip():
@@ -3102,6 +3153,7 @@ def check_gke_and_state(project_id: str) -> CheckResult:
             fields = line.split("\t")
             encryption_by_cluster[fields[0]] = fields[1] if len(fields) > 1 else ""
             otel_scope_by_cluster[fields[0]] = fields[2] if len(fields) > 2 else ""
+            autopilot_by_cluster[fields[0]] = fields[3] if len(fields) > 3 else ""
 
         missing_clusters = EXPECTED_CLUSTERS - set(encryption_by_cluster)
         if missing_clusters:
@@ -3131,6 +3183,15 @@ def check_gke_and_state(project_id: str) -> CheckResult:
                     f"{HOST_OTEL_SCOPE}; an install on it finds no managed collector and exports no traces",
                     REPAIR_HOST_OTEL_SCOPE.format(project_id=project_id),
                 )
+            if autopilot_by_cluster[HOST_CLUSTER] != HOST_AUTOPILOT_ENABLED:
+                passed = False
+                _drift(
+                    details, findings, FINDING_HOST_AUTOPILOT,
+                    f"{HOST_CLUSTER} is a Standard cluster (autopilot.enabled is "
+                    f"'{autopilot_by_cluster[HOST_CLUSTER] or 'unset'}'), not Autopilot as full-install builds it; "
+                    "a case leased here grades on other capacity than on the rest of the pool",
+                    REPAIR_HOST_AUTOPILOT,
+                )
 
     # `buckets describe` needs storage.buckets.get, which `storage ls` does not,
     # so this is the call most likely to be refused for a caller who can see the
@@ -3153,11 +3214,11 @@ def check_gke_and_state(project_id: str) -> CheckResult:
     if not passed:
         message = "GKE/state resources missing"
     elif clusters_checked and bucket_checked:
-        message = f"All {len(EXPECTED_CLUSTERS)} clusters ({', '.join(sorted(EXPECTED_CLUSTERS))}), CMEK, managed-OTel scope, and state bucket present"
+        message = f"All {len(EXPECTED_CLUSTERS)} clusters ({', '.join(sorted(EXPECTED_CLUSTERS))}), CMEK, managed-OTel scope, Autopilot mode, and state bucket present"
     else:
         verified = []
         unchecked = []
-        (verified if clusters_checked else unchecked).append("clusters, CMEK and managed-OTel scope")
+        (verified if clusters_checked else unchecked).append("clusters, CMEK, managed-OTel scope and Autopilot mode")
         (verified if bucket_checked else unchecked).append("state bucket")
         prefix = f"{'; '.join(verified)} present; " if verified else ""
         message = f"{prefix}{'; '.join(unchecked)} not checked"

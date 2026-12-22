@@ -489,12 +489,19 @@ def answer_message(markdown: str) -> dict | None:
     with its line; a command word is not, since saying it would invite the typed
     command its button was refused to prevent.
 
+    The confirm marker the gateway will take from the posted text, ``[confirm: <summary>]``,
+    comes off first (``slack_moments.posted_offer``, the finder the gateway's rule shares):
+    the gateway draws its Confirm control, so the layout shows no line and makes no choice
+    of it, and a step line just above or below it is still the answer's step. A marker the
+    gateway won't take stays, as prose.
+
     A step that reads as a fixed option reply (:data:`FIXED_OPTION_REPLY`) is no
     button either, as in the Go port (``a2a/lib/chatanswer``): a click on it would
     arrive as a click on an incident option, and an answer is no triage of an
     alert, so it has no such option. It is said in words, as a step too long for a
     button is. An offer with such a label keeps the plain layout, as for a command.
     """
+    markdown = _moments.without_posted_offer(markdown)
     step = _moments.next_step(markdown)[1]
     refused = _moments.refused_step(markdown)
     markdown = _moments.visible_text(markdown)
@@ -617,8 +624,8 @@ def report_message(
 
 
 def _pr_layout(url: str) -> tuple[str, str, str, str, str]:
-    """:data:`slack_moments.MR_LAYOUT` for a GitLab merge request url, else ``PR_LAYOUT``, as :func:`slack_moments.pr_opened` picks."""
-    return _moments.MR_LAYOUT if _moments.MR_URL.match(url) else _moments.PR_LAYOUT
+    """The layout :func:`slack_moments.pr_opened` picks for ``url`` (:func:`slack_moments.pr_layout`)."""
+    return _moments.pr_layout(url)
 
 
 def _evidence(url: str, number: str, line: str) -> str:
@@ -730,8 +737,18 @@ def triage_message(triage: Mapping[str, Any], fold_text: str) -> dict | None:
     )
 
 
+def _triage_button_text(label: Any) -> str:
+    """An incident choice's label as its button shows it: ``_triage_label`` without its Unicode
+    format characters, on one line, clipped (the text that ``_choice`` gives the button)."""
+    return _presenter._clip(_line(_button_text(_triage_label(label))), _presenter.BUTTON_TEXT_MAX)
+
+
 def triage_text(triage: Mapping[str, Any], report: str) -> str:
-    """The alert edit's fallback: the headline, each option with the reply that asks for it, then the report."""
-    offers = [TRIAGE_OFFER.format(label=_triage_label(label), reply=reply) for label, reply, _rec in triage["choices"]]
-    head = "\n".join([_headline(triage["headline"]), *([triage["detail"]] if triage.get("detail") else []), *offers])
+    """The alert edit's fallback: the headline, the detail, each option by its button's text
+    with the reply that asks for it, then the report. The headline and the detail are read
+    without their Unicode format characters (``_button_text``) and are on one line each; a
+    line that is empty then is left out."""
+    offers = [TRIAGE_OFFER.format(label=_triage_button_text(label), reply=reply) for label, reply, _rec in triage["choices"]]
+    lines = [_headline(_button_text(triage["headline"])), _line(_button_text(triage.get("detail")))]
+    head = "\n".join([*(line for line in lines if line), *offers])
     return f"{head}\n\n{report}"

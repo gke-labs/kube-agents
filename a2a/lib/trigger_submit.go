@@ -126,11 +126,24 @@ var incidentSourcePattern = regexp.MustCompile(`^a2a-[a-z0-9-]{1,28}$`)
 // thread delivery's rows never replace a scheduled report's.
 const IncidentSourceSchedule = "a2a-schedule"
 
+// IncidentSourceAlert is the incident source of an alert route's posted
+// report (the gateway's keepIncident): reserved as IncidentSourceSchedule
+// is, so a thread delivery never writes or replaces a row under it.
+const IncidentSourceAlert = "a2a-alert"
+
 // ValidIncidentSource reports whether s is an incident source a thread
 // delivery may write under: one of the gateway's, never the scheduled
-// reports'.
+// reports' and never the alert runs'.
 func ValidIncidentSource(s string) bool {
-	return s != IncidentSourceSchedule && incidentSourcePattern.MatchString(s)
+	return s != IncidentSourceSchedule && s != IncidentSourceAlert && incidentSourcePattern.MatchString(s)
+}
+
+// ValidKeptIncidentSource reports whether s is an incident source a keep of
+// the gateway may name (IncidentKeep.Source): a thread delivery's
+// (ValidIncidentSource), or the alert runs' own, which only the gateway's
+// post of an alert run names.
+func ValidKeptIncidentSource(s string) bool {
+	return s == IncidentSourceAlert || ValidIncidentSource(s)
 }
 
 // IncidentSourceOf is d's incident source: its own, or the default.
@@ -577,7 +590,8 @@ type TriggerStatusReply struct {
 	// State is the task's A2A state, and Terminal whether it has ended. A
 	// completed run the gateway fails for want of its stored report answers
 	// failed, with Reason no-stored-report (no-cluster-in-scope when the
-	// install's scope definitely holds no cluster); until such a run's record has
+	// install's scope definitely holds no cluster, scope-listing-unavailable
+	// when the run's cluster listing was unavailable); until such a run's record has
 	// decided, its terminal is held back for at most three minutes
 	// (working, not Terminal). See a2a/gateway/trigger_ingress.go
 	// handleTriggerStatus.
@@ -596,8 +610,9 @@ type TriggerStatusReply struct {
 	// `reason: <token>[ - detail]` terminal message, never its detail, and
 	// only a token the gateway knows (its reason tables); or, on a completed
 	// run the gateway fails for want of its stored report, no-stored-report,
-	// or no-cluster-in-scope when the install's scope definitely holds no
-	// cluster. Omitted otherwise.
+	// or in its place no-cluster-in-scope when the install's scope definitely
+	// holds no cluster and scope-listing-unavailable when the run's cluster
+	// listing was unavailable. Omitted otherwise.
 	// The reconciler stores it on the run (AgentScheduleRun.reason).
 	Reason string `json:"reason,omitempty"`
 	// DeliveryReason is why the report was not posted, or may not have been:

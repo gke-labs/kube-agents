@@ -1290,7 +1290,7 @@ Scheduled runs and kanban wake turns do not read this block. Hermes builds their
 `tools/terminal_scope.build_profile_terminal_scope`, from the profile's own `.env` and
 `config.yaml` only, so `deploy/shared/terminal_env_pin.py` copies the block's
 Hermes keys into each profile's `.env` and asks Hermes to confirm they resolve: at
-start-up (entrypoint step 4b; [Container entrypoint](/kube-agents/deploy/docker-images/#container-entrypoint)
+start-up (entrypoint step 4b; [Container entrypoint](https://kubeagents.dev/deploy/docker-images/#container-entrypoint)
 says which failures stop the container) and when `cluster_agent_profile.py` scaffolds a profile. The image build's
 `--build-check` fails when a Hermes bump breaks the copy, and warns once Hermes
 resolves the managed backend without it. The same check reads the terminal tool's

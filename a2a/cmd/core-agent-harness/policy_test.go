@@ -657,3 +657,6 @@ func TestAnyShellCommandNeedsTheShellAndNoWrite(t *testing.T) {
 		t.Errorf("a prefix-limited shell runs in mode %q, want allow", opts.Mode)
 	}
 }
+
+// Capabilities is model.LLM's (adk v2.9): the zero value, no optional capabilities.
+func (*fakeLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }

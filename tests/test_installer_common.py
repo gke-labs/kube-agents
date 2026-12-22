@@ -6281,7 +6281,7 @@ class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
     - a comma-separated SLACK_BOT_TOKEN list makes the Slack backend fail
       at connect."""
 
-    _DOC = "https://gke-labs.github.io/kube-agents/install/slack-app/#allowed-users"
+    _DOC = "https://kubeagents.dev/install/slack-app/#allowed-users"
     _TOKEN = "xoxb-1-secretpart"
 
     def _run(self, slack="true", chat="false", allowlist="", home="", token="", flags=False, cwd=None):
@@ -7668,6 +7668,259 @@ exit 1
             "Large-fleet storage recommendation: at 250 cluster(s), the 8Gi + N x 400Mi provisioning formula passes 100Gi (~235 profiles); set spec.storage.expectedClusterProfiles=250 on the PlatformAgent CR (or platformAgent.storage.expectedClusterProfiles=250 via TF_VAR_extra_helm_values)",
             proc_100gi.stdout,
         )
+
+
+class TargetImageCheckTest(unittest.TestCase):
+    """check_target_images_exist: before an upgrade's first write, the registry
+    is asked for each first-party image of the target tree's images.json at the
+    run's prefix and tag. Only a definite "absent" for an image the install
+    names stops the run. The tree here is a fixture: its images.json, and a
+    probe library that answers from a table, so no test reaches a registry."""
+
+    _PREFIX = "registry.example.com/mirror"
+    _TAG = "1.2.3"
+    _NAMES = ("platform-agent", "k8s-operator", "a2a", "a2a-worker", "github-token-minter")
+    # What the install names: the agent and the operator by tag, a2a-worker by
+    # digest, and a longer name that only starts with "a2a".
+    _REFERENCES = {
+        "items": [
+            {"spec": {"image": f"{_PREFIX}/platform-agent:1.2.2"}},
+            {"spec": {"image": f"{_PREFIX}/k8s-operator:1.2.2"}},
+            {"spec": {"image": f"{_PREFIX}/a2a-worker@sha256:abc"}},
+            # Not references, though each carries an image's name after a parent
+            # segment and before a colon: a URL, a path list and a status message.
+            {"spec": {"env": [{"value": "https://example.com/github-token-minter:8080"},
+                              {"value": "/opt/github-token-minter:/usr/bin"}]},
+             "status": {"message": "dial unix /run/github-token-minter: connect: no such file"}},
+        ]
+    }
+
+    def _tree(self, tmp, statuses, library=True):
+        tree = pathlib.Path(tmp) / "tree"
+        (tree / "scripts" / "release").mkdir(parents=True)
+        images = [{"name": n, "origin": "first-party", "override": f"{n.upper().replace('-', '_')}_IMAGE"} for n in self._NAMES]
+        images.append({"name": "litellm", "origin": "third-party", "tag": "v1"})
+        (tree / "images.json").write_text(json.dumps({"images": images}))
+        if library:
+            table = "\n".join(f'    "{self._PREFIX}/{n}:{self._TAG}") echo {s} ;;' for n, s in statuses.items())
+            (tree / "scripts" / "release" / "common.sh").write_text(
+                "set -euo pipefail\nreadonly IMAGE_CHECK_PRESENT=library-owned\n"
+                f'registry_image_status() {{\n  case "$1" in\n{table}\n    *) echo error ;;\n  esac\n}}\n'
+            )
+        return tree
+
+    def _run(self, statuses, mode="", kubectl="references", library=True, env=None, summary=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = self._tree(tmp, statuses, library)
+            bin_dir = pathlib.Path(tmp) / "bin"
+            bin_dir.mkdir()
+            calls = pathlib.Path(tmp) / "kubectl.calls"
+            body = {
+                "references": f"case \"$*\" in *deployments,*) cat <<'JSON'\n{json.dumps(self._REFERENCES)}\nJSON\n;; *) exit 1 ;; esac",
+                "fails": "exit 1",
+            }[kubectl]
+            (bin_dir / "kubectl").write_text(f'#!/usr/bin/env bash\necho "$*" >> "{calls}"\n{body}\n')
+            (bin_dir / "kubectl").chmod(0o755)
+            script = (
+                'print_info() { echo "INFO: $*"; }\nprint_warning() { echo "WARN: $*"; }\n'
+                'print_error() { echo "ERROR: $*"; }\nprint_success() { echo "OK: $*"; }\n'
+                f'source "{_INSTALLER_COMMON}"\n'
+                f'rc=0; check_target_images_exist "{tree}" "{self._PREFIX}/" "{self._TAG}" kube-agents {mode} || rc=$?\n'
+                'echo "rc=$rc"\n' + ("print_target_image_check_summary\n" if summary else "")
+            )
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                  env=get_isolated_test_env(env, bin_dir=bin_dir), cwd=str(_REPO_ROOT))
+            proc.kubectl_calls = calls.read_text() if calls.exists() else ""
+            return proc
+
+    def _all(self, status, **other):
+        return {**{n: status for n in self._NAMES}, **other}
+
+    def test_a_full_set_passes_and_does_not_read_the_cluster(self):
+        proc = self._run(self._all("present"))
+        self.assertEqual(
+            proc.stdout,
+            f"INFO: Asking {self._PREFIX} for the images at {self._TAG}...\nOK: {self._PREFIX} holds every image at {self._TAG}.\nrc=0\n",
+            proc.stderr,
+        )
+        self.assertEqual(proc.kubectl_calls, "")
+
+    def test_a_missing_image_the_install_names_refuses_and_lists_each_reference(self):
+        proc = self._run(self._all("present", **{"k8s-operator": "absent", "a2a-worker": "absent"}))
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("ERROR: Refusing to upgrade:", proc.stdout)
+        self.assertIn(f"\n    {self._PREFIX}/k8s-operator:{self._TAG}\n    {self._PREFIX}/a2a-worker:{self._TAG}\n", proc.stdout)
+        self.assertIn("Nothing was changed.", proc.stdout)
+        self.assertIn("--skip-image-check", proc.stdout)
+        self.assertNotIn("platform-agent:", proc.stdout)
+
+    def test_the_refusal_names_the_registry_setting_the_mode_reads(self):
+        statuses = self._all("present", **{"k8s-operator": "absent"})
+        proc = self._run(statuses)
+        self.assertIn("or set REGISTRY_PREFIX to the registry that holds them.", proc.stdout, proc.stderr)
+        # A retag keeps the registry the install serves from: REGISTRY_PREFIX alone changes nothing there.
+        proc = self._run(statuses, mode="refuse served")
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertNotIn("or set REGISTRY_PREFIX", proc.stdout)
+        self.assertIn("upgrade with --upgrade-mode=full and REGISTRY_PREFIX set to it.", proc.stdout)
+
+    def test_a_partial_set_the_install_does_not_name_warns_and_goes_on(self):
+        proc = self._run(self._all("present", **{"github-token-minter": "absent"}))
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn("WARN: ", proc.stdout)
+        self.assertIn("which this install does not use today:", proc.stdout)
+        self.assertIn(f"\n    {self._PREFIX}/github-token-minter:{self._TAG}\n", proc.stdout)
+        self.assertNotIn("ERROR", proc.stdout)
+
+    def test_a_name_that_starts_another_name_is_not_read_into_it(self):
+        # The install names a2a-worker; "a2a" is another image, which it does not name.
+        proc = self._run(self._all("present", a2a="absent"))
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn(f"\n    {self._PREFIX}/a2a:{self._TAG}\n", proc.stdout)
+        self.assertNotIn("ERROR", proc.stdout)
+
+    def test_a_url_or_a_path_that_carries_the_name_is_not_a_reference(self):
+        cases = {
+            '"image": "x/web-console:1"': True, '"x/web-console@sha256:ab"': True, '"host:5000/web-console:1"': True,
+            '"ghcr.io/gke-labs/kube-agents/web-console:1.2.3@sha256:ab"': True,
+            '"http://web-console:8080"': False, '"/web-console"': False, '"/var/lib/web-console"': False,
+            '"x/web-console-next:1"': False, '"x/my-web-console:1"': False,
+            # A parent segment before the name and a colon after it, in a value that is not a reference.
+            '"https://example.com/web-console:8080"': False, '"value": "/opt/web-console:/usr/bin"': False,
+            '"/var/lib/web-console:ro"': False, '"message": "dial unix /run/web-console: connect: no such file"': False,
+            '"pulling x/web-console:1 failed"': False, '"--from=x/web-console:1/bin"': False,
+            # What is left: a value that is not an image but has a reference's whole shape counts as one.
+            # The error goes one way: the check refuses or warns for it, and never passes a missing image.
+            '"value": "example.com/web-console:8080"': True,
+        }
+        for text, referenced in cases.items():
+            with self.subTest(text=text):
+                proc = subprocess.run(
+                    ["bash", "-c", f'source "{_INSTALLER_COMMON}"; target_image_is_referenced web-console "$1"', "_", text],
+                    capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT))
+                self.assertEqual(proc.returncode == 0, referenced, proc.stderr)
+
+    def test_a_missing_image_with_unreadable_workloads_refuses(self):
+        proc = self._run(self._all("present", **{"github-token-minter": "absent"}), kubectl="fails")
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("the workloads in namespace kube-agents could not be read", proc.stdout)
+
+    def test_a_registry_that_cannot_be_asked_warns_once_and_goes_on(self):
+        for library in (True, False):
+            with self.subTest(library=library):
+                proc = self._run({}, library=library)
+                self.assertIn("rc=0", proc.stdout, proc.stderr)
+                self.assertEqual(proc.stdout.count("WARN: "), 1, proc.stdout)
+                self.assertIn("the upgrade goes on without that check", proc.stdout)
+                self.assertIn(f"WARN: Could not ask {self._PREFIX} whether it holds the images", proc.stdout)
+                self.assertNotIn("ERROR", proc.stdout)
+
+    def test_an_image_that_cannot_be_asked_is_named_only_when_the_install_names_it(self):
+        proc = self._run(self._all("present", **{"github-token-minter": "error"}))
+        self.assertTrue(proc.stdout.endswith(f"...\nOK: {self._PREFIX} holds every image this install uses at {self._TAG}.\nrc=0\n"), proc.stdout + proc.stderr)
+        proc = self._run(self._all("present", **{"k8s-operator": "error"}))
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn(f"WARN: {self._PREFIX} did not answer for these images", proc.stdout)
+        self.assertIn("The upgrade goes on", proc.stdout)
+        self.assertNotIn("does not hold", proc.stdout)
+        self.assertIn(f"\n    {self._PREFIX}/k8s-operator:{self._TAG}\n", proc.stdout)
+
+    def test_no_answer_with_unreadable_workloads_says_the_workloads_were_not_read(self):
+        proc = self._run(self._all("present", **{"github-token-minter": "error"}), kubectl="fails")
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertIn("did not answer for these images", proc.stdout)
+        self.assertIn("the workloads in namespace kube-agents could not be read", proc.stdout)
+        self.assertNotIn("which this install uses.", proc.stdout)
+        self.assertIn(f"\n    {self._PREFIX}/github-token-minter:{self._TAG}\n", proc.stdout)
+
+    def test_the_served_registry_is_read_off_the_deployment_the_mode_moves(self):
+        kubectl = (
+            "#!/usr/bin/env bash\n"
+            'case "$*" in\n'
+            '  *"deployment kube-agents-controller-manager "*\'@.name=="manager"\'*) echo "operator.example.com/x/k8s-operator:1" ;;\n'
+            '  *"deployment platform-agent-gateway "*\'@.name=="platform-agent"\'*) echo "agent.example.com:5000/y/platform-agent:1" ;;\n'
+            "  *) exit 1 ;;\n"
+            "esac\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = pathlib.Path(tmp) / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "kubectl").write_text(kubectl)
+            (bin_dir / "kubectl").chmod(0o755)
+            script = (
+                f'source "{_INSTALLER_COMMON}"\n'
+                'for mode in operator harness full ""; do echo "$mode=$(running_image_registry kube-agents "$mode")"; done\n'
+                'echo "tag=$(running_image_tag kube-agents)"\n'
+            )
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                  env=get_isolated_test_env(bin_dir=bin_dir), cwd=str(_REPO_ROOT))
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            ["operator=operator.example.com/x", "harness=agent.example.com:5000/y", "full=agent.example.com:5000/y",
+             "=agent.example.com:5000/y", "tag=1"],
+            proc.stderr,
+        )
+
+    def test_warn_mode_reports_and_the_summary_says_it_again(self):
+        proc = self._run(self._all("present", **{"k8s-operator": "absent"}), mode="warn", summary=True)
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        self.assertNotIn("ERROR", proc.stdout)
+        before, after = proc.stdout.split("rc=0\n")
+        self.assertIn(f"\n    {self._PREFIX}/k8s-operator:{self._TAG}\n", before)
+        self.assertIn("will stop before it changes anything", before)
+        self.assertIn("WARN: ", after)
+        self.assertIn("k8s-operator", after)
+        self.assertEqual(self._run(self._all("present"), mode="warn", summary=True).stdout.split("rc=0\n")[1], "")
+
+    def test_a_per_image_variable_in_the_environment_hides_no_image(self):
+        # The installer takes no *_IMAGE override: the apply renders <prefix>/<name>:<tag> whatever the shell holds.
+        proc = self._run(self._all("present", **{"k8s-operator": "absent"}), env={"K8S_OPERATOR_IMAGE": "elsewhere/op:1"})
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn(f"\n    {self._PREFIX}/k8s-operator:{self._TAG}\n", proc.stdout)
+
+    def test_the_names_are_the_first_party_entries_of_the_inventory(self):
+        proc = subprocess.run(["bash", "-c", f'source "{_INSTALLER_COMMON}"; target_image_names "{_REPO_ROOT}"'],
+                              capture_output=True, text=True, env=get_isolated_test_env(), cwd=str(_REPO_ROOT))
+        inventory = json.loads((_REPO_ROOT / "images.json").read_text())["images"]
+        self.assertEqual(proc.stdout.split(), [i["name"] for i in inventory if i["origin"] == "first-party"], proc.stderr)
+        self.assertIn("k8s-operator", proc.stdout.split())
+
+    def test_the_release_library_answers_in_the_three_words_the_check_reads(self):
+        """The probe is scripts/release/common.sh's registry_image_status, run
+        in a shell of its own. Against a stub curl that answers 200, 404 and
+        500, this tree's library must give present, absent and error, through
+        the function the check calls; a library that loses the function, or
+        changes a word, fails here."""
+        curl = (
+            "#!/usr/bin/env bash\n"
+            'case "$*" in "--connect-timeout 10 --max-time 30 "*) ;; *) exit 28 ;; esac\n'
+            'case "$*" in\n'
+            '  *"/token?"*) echo \'{"token":"t"}\' ;;\n'
+            "  *platform-agent/manifests/*) printf 200 ;;\n"
+            "  *k8s-operator/manifests/*) printf 404 ;;\n"
+            "  *) printf 500 ;;\n"
+            "esac\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = create_minimal_tools_bin(tmp)
+            (bin_dir / "curl").write_text(curl)
+            (bin_dir / "curl").chmod(0o755)
+            script = (
+                f'source "{_INSTALLER_COMMON}"\n'
+                f'target_image_statuses "{_REPO_ROOT}" ghcr.io/example/kube-agents 1.2.3 platform-agent k8s-operator a2a-worker | sort\n'
+                'echo "options=$-"\n'
+            )
+            env = get_isolated_test_env()
+            env["PATH"] = str(bin_dir)
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, cwd=tmp)
+        self.assertEqual(
+            proc.stdout.splitlines()[:3],
+            ["a2a-worker error", "k8s-operator absent", "platform-agent present"],
+            proc.stderr,
+        )
+        # The library's `set -euo pipefail` stays in its own shell.
+        self.assertNotIn("e", proc.stdout.splitlines()[3].split("=")[1])
+        self.assertEqual(proc.stderr, "")
 
 
 if __name__ == "__main__":
